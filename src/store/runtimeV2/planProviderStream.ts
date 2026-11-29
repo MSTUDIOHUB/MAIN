@@ -1,8 +1,11 @@
 import type { AgentMessage } from "../../lib/agentMessages";
 import type { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import { acquireModelLane } from "../../lib/modelLaneCoordinator";
+import { isRequiredToolChoiceCompatibilityErrorMessage } from "../../lib/providerCompatibility";
+import { classifyProviderRequestFailure } from "../../lib/providerRequestFailure";
+import { isUnsupportedJsonSchemaResponseFormat } from "../../lib/streamResponseFormat";
 import { RUNTIME_V2_LIFECYCLE_DEADLINE_CODE } from "../../lib/runtime-v2/lifecycle";
-import type { OpenAiToolChoice, StreamResult, StreamSettings } from "../../lib/streaming";
+import type { OpenAiToolChoice, StreamRequestOptions, StreamResult, StreamSettings } from "../../lib/streaming";
 import { streamChatCompletion } from "../../lib/streaming";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import { withRuntimeV2HardDeadline, withRuntimeV2ProgressDeadline } from "./hardDeadline";
@@ -29,6 +32,7 @@ export async function executePlanProviderStream(input: {
   readonly parentRunId: string;
   readonly runId: string;
   readonly turnId: string;
+  readonly sessionKey: string;
   readonly requestId: string;
   readonly requestTrace: Record<string, unknown>;
   readonly deadlineAt: number;
@@ -41,6 +45,7 @@ export async function executePlanProviderStream(input: {
   readonly maxOutputTokens?: number;
   readonly toolChoice?: OpenAiToolChoice;
   readonly responseFormat?: Readonly<Record<string, unknown>>;
+  readonly jsonObjectFallbackInstruction?: string;
   readonly reasoningOnlyTimeoutMs?: number;
   readonly transport: PlanProviderTransport;
   readonly allowPublicText: boolean;
@@ -96,77 +101,142 @@ export async function executePlanProviderStream(input: {
               requestTimedOut = true;
               input.requestAbort.abort("runtime_v2_plan_provider_request_timeout");
             },
-            task: ({ markProgress }) => streamChatCompletion(
-              input.requestMessages,
-              input.requestSettings,
-              {
-                onToken: (token) => {
-                  lane.markFirstToken();
-                  streamedText += token;
-                },
-                ...(input.allowPublicText && input.onPublicText
-                  ? { onPublicText: input.onPublicText }
-                  : {}),
-                onDone: () => undefined,
-                onError: () => undefined,
-                onRequestDispatched: () => {
-                  const dispatch = ++dispatchCount;
-                  dispatchedAt = Date.now();
-                  firstTransportMs = firstPromptProgressMs = firstDecodedMs = null;
-                  streamId = undefined;
-                  promptProgress = undefined;
-                  streamedText = "";
-                  const onDecodedOutput = input.activity.requestDispatched();
-                  return () => {
-                    if (dispatchCount !== dispatch) return;
-                    firstDecodedMs ??= Date.now() - dispatchedAt;
-                    onDecodedOutput();
-                  };
-                },
-                onLifecycle: (event) => {
-                  if (event.streamId) streamId = event.streamId;
-                  if (event.phase === "first_chunk") {
-                    firstTransportMs = event.elapsedMs ?? (dispatchedAt ? Date.now() - dispatchedAt : null);
-                  }
-                  if (event.phase === "first_chunk" || event.phase === "chunk_progress") {
-                    markProgress();
-                  }
-                  if (event.phase === "prompt_progress") {
-                    firstPromptProgressMs ??= event.elapsedMs ?? (dispatchedAt ? Date.now() - dispatchedAt : null);
-                    promptProgress = {
-                      processedTokens: event.processedTokens,
-                      totalTokens: event.totalTokens,
-                      cachedTokens: event.cachedTokens,
-                    };
-                    input.activity.reportPromptProgress({ ...promptProgress, percent: event.percent });
-                    markProgress();
-                  }
-                  if (event.phase === "model_progress") {
-                    firstDecodedMs ??= event.elapsedMs ?? (dispatchedAt ? Date.now() - dispatchedAt : null);
+            task: async ({ markProgress }) => {
+              const downgradedStreamOptions: Pick<
+                StreamRequestOptions,
+                | "includeStreamUsage"
+                | "includePromptProgress"
+                | "includeThinkingControl"
+                | "includeAssistantReasoningReplay"
+              > = {};
+              const dispatch = (
+                toolChoice: OpenAiToolChoice | undefined,
+                responseFormat: Readonly<Record<string, unknown>> | undefined,
+                requestMessages: AgentMessage[],
+              ) => streamChatCompletion(
+                requestMessages,
+                input.requestSettings,
+                {
+                  onToken: (token) => {
                     lane.markFirstToken();
-                  }
-                  if (event.phase === "response_format_downgraded") {
-                    input.logStoreEvent("runtime_v2_plan_provider_response_format_downgraded", {
-                      turnId: input.turnId,
-                      runId: input.runId,
-                      requestId: input.requestId,
-                      transport: input.transport,
-                      reason: event.status,
-                    });
-                  }
+                    streamedText += token;
+                  },
+                  ...(input.allowPublicText && input.onPublicText
+                    ? { onPublicText: input.onPublicText }
+                    : {}),
+                  onDone: () => undefined,
+                  onError: () => undefined,
+                  onRequestDispatched: () => {
+                    const dispatch = ++dispatchCount;
+                    dispatchedAt = Date.now();
+                    firstTransportMs = firstPromptProgressMs = firstDecodedMs = null;
+                    streamId = undefined;
+                    promptProgress = undefined;
+                    streamedText = "";
+                    const onDecodedOutput = input.activity.requestDispatched();
+                    return () => {
+                      if (dispatchCount !== dispatch) return;
+                      firstDecodedMs ??= Date.now() - dispatchedAt;
+                      onDecodedOutput();
+                    };
+                  },
+                  onLifecycle: (event) => {
+                    if (event.streamId) streamId = event.streamId;
+                    if (event.phase === "first_chunk") {
+                      firstTransportMs = event.elapsedMs ?? (dispatchedAt ? Date.now() - dispatchedAt : null);
+                    }
+                    if (event.phase === "first_chunk" || event.phase === "chunk_progress") {
+                      markProgress();
+                    }
+                    if (event.phase === "prompt_progress") {
+                      firstPromptProgressMs ??= event.elapsedMs ?? (dispatchedAt ? Date.now() - dispatchedAt : null);
+                      promptProgress = {
+                        processedTokens: event.processedTokens,
+                        totalTokens: event.totalTokens,
+                        cachedTokens: event.cachedTokens,
+                      };
+                      input.activity.reportPromptProgress({ ...promptProgress, percent: event.percent });
+                      markProgress();
+                    }
+                    if (event.phase === "model_progress") {
+                      firstDecodedMs ??= event.elapsedMs ?? (dispatchedAt ? Date.now() - dispatchedAt : null);
+                      lane.markFirstToken();
+                    }
+                    if (event.phase === "optional_field_downgraded") {
+                      if (event.status === "stream_usage") downgradedStreamOptions.includeStreamUsage = false;
+                      if (event.status === "prompt_progress") downgradedStreamOptions.includePromptProgress = false;
+                      if (event.status === "thinking_control") downgradedStreamOptions.includeThinkingControl = false;
+                      if (event.status === "assistant_reasoning_replay") downgradedStreamOptions.includeAssistantReasoningReplay = false;
+                    }
+                    if (event.phase === "response_format_downgraded") {
+                      input.logStoreEvent("runtime_v2_plan_provider_response_format_downgraded", {
+                        turnId: input.turnId,
+                        runId: input.runId,
+                        requestId: input.requestId,
+                        transport: input.transport,
+                        reason: event.status,
+                      });
+                    }
+                  },
                 },
-              },
-              input.requestAbort.signal,
-              input.offeredTools,
-              input.maxOutputTokens,
-              {
-                ...(input.toolChoice ? { toolChoice: input.toolChoice } : {}),
-                responseFormat: input.responseFormat,
-                timeoutMs: input.requestTimeoutMs,
-                contextOwnership: "caller",
-                reasoningOnlyTimeoutMs: input.reasoningOnlyTimeoutMs,
-              },
-            ),
+                input.requestAbort.signal,
+                input.offeredTools,
+                input.maxOutputTokens,
+                {
+                  usageOwner: { sessionKey: input.sessionKey, turnId: input.turnId },
+                  ...downgradedStreamOptions,
+                  ...(toolChoice ? { toolChoice } : {}),
+                  responseFormat,
+                  timeoutMs: input.requestTimeoutMs,
+                  contextOwnership: "caller",
+                  reasoningOnlyTimeoutMs: input.reasoningOnlyTimeoutMs,
+                },
+              );
+              try {
+                return await dispatch(input.toolChoice, input.responseFormat, input.requestMessages);
+              } catch (error) {
+                const failure = classifyProviderRequestFailure(error);
+                const status = failure?.status;
+                const errMsg = error instanceof Error ? error.message : String(error);
+                if (
+                  failure?.kind !== "rejected" ||
+                  input.requestAbort.signal.aborted ||
+                  firstTransportMs !== null ||
+                  firstDecodedMs !== null ||
+                  streamedText.length > 0 ||
+                  (status !== 400 && status !== 422)
+                ) {
+                  throw error;
+                }
+                if (
+                  (input.toolChoice === "required" || typeof input.toolChoice === "object") &&
+                  input.offeredTools.length > 0 &&
+                  isRequiredToolChoiceCompatibilityErrorMessage(errMsg)
+                ) {
+                  return dispatch("auto", input.responseFormat, input.requestMessages);
+                }
+                if (
+                  input.transport === "structured_response" &&
+                  input.responseFormat?.type === "json_schema" &&
+                  input.jsonObjectFallbackInstruction &&
+                  isUnsupportedJsonSchemaResponseFormat(errMsg)
+                ) {
+                  input.logStoreEvent("runtime_v2_plan_provider_response_format_downgraded", {
+                    turnId: input.turnId,
+                    runId: input.runId,
+                    requestId: input.requestId,
+                    transport: input.transport,
+                    reason: "json_schema_to_json_object",
+                  });
+                  return dispatch(
+                    input.toolChoice,
+                    { type: "json_object" },
+                    [...input.requestMessages, { role: "system", content: input.jsonObjectFallbackInstruction }],
+                  );
+                }
+                throw error;
+              }
+            },
           });
         } catch (error) {
           lane.reportFailure(error);

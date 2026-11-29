@@ -1099,17 +1099,156 @@ test("direct Execute completion covers every contracted target and validation", 
   assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(missingCheck), false, "a declared build cannot be silently skipped");
   const complete = aggregateWithValidation("npm test", true, ["behavioral"], { ...contract, changes: [{ ...contract.changes[0], targets: ["src/main.js"] }], validations: [contract.validations[0]] });
   assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(complete), true);
-  let bothChecks = providerResult(missingCheck, { toolCalls: [{ id: "remaining-build", name: "run_command", arguments: { command: "npm run build" } }] });
+  assert.deepEqual(runtime.decideNextCommands(missingCheck)[0].payload.arguments, { command: "npm run build", cwd: "." });
+  let bothChecks = missingCheck;
   bothChecks = executePendingTool(bothChecks, { type: "validation.completed", passed: true, evidence: [{ id: "build-evidence", kind: "validation", target: "npm run build", version: "passed" }], presentation: { toolName: "run_command", target: "npm run build" } });
   assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(bothChecks), true, "all declared checks may conclude");
   bothChecks = providerResult(bothChecks, { toolCalls: [{ id: "later-edit", name: "apply_patch", arguments: { patch: "fixture" } }] });
   bothChecks = executePendingTool(bothChecks, { type: "tool.completed", status: "succeeded", evidence: [{ id: "newer-edit", kind: "mutation", target: "src/main.js", version: "v3" }] });
   assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(bothChecks), false, "a later edit invalidates both earlier checks");
-  let failedCheck = providerResult(missingCheck, { toolCalls: [{ id: "test-now-fails", name: "run_command", arguments: { command: "npm test" } }] });
-  failedCheck = executePendingTool(failedCheck, { type: "validation.completed", passed: false, failureKind: "assertion_failed", evidence: [{ id: "regressed-test", kind: "validation", target: "npm test", version: "failed" }], presentation: { toolName: "run_command", target: "npm test" } });
-  failedCheck = providerResult(failedCheck, { toolCalls: [{ id: "other-check-passes", name: "run_command", arguments: { command: "npm run build" } }] });
+  let failedCheck = aggregateWithValidation("npm test", false, ["behavioral"], { ...contract, changes: [{ ...contract.changes[0], targets: ["src/main.js"] }] });
   failedCheck = executePendingTool(failedCheck, { type: "validation.completed", passed: true, evidence: [{ id: "other-build", kind: "validation", target: "npm run build", version: "passed" }], presentation: { toolName: "run_command", target: "npm run build" } });
   assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(failedCheck), false, "passing a different check cannot revive an older pass for a now-failing obligation");
+});
+
+test("Execute contract revisions retain current file effects and require the revised checks", () => {
+  const target = "src/main.js";
+  const pendingTarget = "src/toolbar.js";
+  const version = `sha256-${"a".repeat(64)}`;
+  const olderVersion = `sha256-${"b".repeat(64)}`;
+  const { runtimeV2DirectExecuteContractCoverage } = loadTs("src/lib/runtime-v2/phaseTransition.ts");
+  const { deriveRuntimeV2ExecutionContractAdvance } = loadTs("src/store/runtimeV2/executionContractAdvance.ts");
+  const change = (operation, path = target) => ({
+    operation, targets: [path], change: "Apply the repair", expected_outcome: "Works",
+  });
+  const record = (state, key, changes, commands) => {
+    const contract = commandFor(state, "execute_tool", key, {
+      toolName: "record_execution_contract",
+      arguments: {
+        summary: "Repair and verify the behavior",
+        changes,
+        validations: commands.map(command => ({ kind: "finite_command", command, expected_outcome: "Passes" })),
+      },
+    });
+    state = schedule(state, contract);
+    return runtime.transition(state, event(state, "tool.completed", {
+      run: baseRun, idempotencyKey: key, status: "succeeded", evidence: [],
+    }));
+  };
+  const validate = (state, id, command) => {
+    assert.equal(runtime.decideNextCommands(state)[0].payload.arguments.command, command);
+    return executePendingTool(state, {
+      type: "validation.completed", passed: true,
+      evidence: [{ id, kind: "validation", target: command, version: "passed" }],
+      presentation: { toolName: "run_command", target: command },
+    });
+  };
+
+  let state = record(executeAggregate("acting"), "initial-contract", [change("modify")], ["npm test"]);
+  state = providerResult(state, { toolCalls: [{ id: "edit-main", name: "replace_in_file", arguments: { path: target } }] });
+  state = executePendingTool(state, {
+    type: "tool.completed", status: "succeeded", effectKind: "workspace_change",
+    evidence: [{ id: "edit-receipt", kind: "mutation", target, version, previousVersion: olderVersion }],
+  });
+  state = runtime.transition(state, event(state, "phase.changed", {
+    run: baseRun, phase: "validating", reason: "mutation committed",
+  }));
+  const original = validate(state, "original-test", "npm test");
+  const checks = ["npm test", "npm run build"];
+  const revisedChange = { ...change("modify"), expected_outcome: "Works with the corrected test tolerance" };
+  const revised = record(original, "revised-contract", [revisedChange], checks);
+  assert.deepEqual(runtimeV2DirectExecuteContractCoverage(revised), {
+    complete: false, pendingTargets: [], missingValidationIndexes: [0, 1],
+  });
+  assert.deepEqual(deriveRuntimeV2ExecutionContractAdvance(revised).committedTargets, [target]);
+  assert.deepEqual(deriveRuntimeV2ExecutionContractAdvance(revised).pendingTargets, []);
+  const rechecked = validate(revised, "revised-test", "npm test");
+  assert.equal(runtime.decideNextCommands(rechecked)[0].payload.arguments.command, "npm run build");
+  const finished = validate(rechecked, "revised-build", "npm run build");
+  assert.equal(runtime.decideNextCommands(finished)[0].payload.mode, "conclude");
+
+  const expanded = record(original, "expanded-contract", [revisedChange, change("create", pendingTarget)], checks);
+  assert.deepEqual(runtimeV2DirectExecuteContractCoverage(expanded).pendingTargets, [pendingTarget]);
+  const changedOperation = record(original, "delete-contract", [change("delete")], checks);
+  assert.deepEqual(runtimeV2DirectExecuteContractCoverage(changedOperation).pendingTargets, [target]);
+  const reintroduced = record(changedOperation, "modify-again-contract", [revisedChange], checks);
+  assert.deepEqual(runtimeV2DirectExecuteContractCoverage(reintroduced).pendingTargets, [target]);
+  const drifted = runtime.transition(finished, event(finished, "observation.recorded", {
+    run: baseRun, evidence: { id: "drifted-file", kind: "source", target, version: olderVersion },
+  }));
+  assert.deepEqual(runtimeV2DirectExecuteContractCoverage(drifted).pendingTargets, [target]);
+  assert.equal(runtime.decideNextCommands(drifted)[0].payload.mode, "validate");
+});
+
+async function assertSingleAcceptanceConclusion(state, decision) {
+  const fixture = providerRecoveryFixture(async () => assert.fail("acceptance is settled"), undefined,
+    runtime.replayRuntimeV2Events(state.events));
+  await fixture.controller.driveOnce(decision);
+  await fixture.restart().resumeTerminalProjection();
+  const completed = fixture.restart().snapshot().aggregate;
+  assert.equal(completed.terminalOutcome.resultKind, decision.resultKind);
+  assert.equal(completed.events.filter(item => item.type === "run.completed").length, 1);
+  assert.equal(completed.events.filter(item => item.type === "turn.completed").length, 1);
+  assert.equal(completed.events.filter(item => item.type === "projection.published" && item.audience === "final").length, 1);
+  const finals = fixture.projections.filter(item => item.projection.audience === "final");
+  assert.equal(new Set(finals.map(item => item.projection.id)).size, 1);
+}
+
+test("an unrequested legacy desktop check cannot erase static passes or keep an edited Turn active", async () => {
+  const contract = {
+    changes: [{ operation: "modify", targets: ["src/main.js"], change: "repair", expected_outcome: "works" }],
+    validations: [
+      { kind: "finite_command", command: "npm run build", expected_outcome: "compiles" },
+      { kind: "finite_command", command: "npm test", expected_outcome: "test suite passes" },
+      { kind: "desktop", expected_outcome: "actual desktop restart remains unverified" },
+    ],
+  };
+  let state = aggregateWithValidation("npm run build", true, [null], contract);
+  const coverage = loadTs("src/lib/runtime-v2/phaseTransition.ts").runtimeV2DirectExecuteContractCoverage;
+  const end = loadTs("src/store/runtimeV2/executionOutcome.ts").runtimeV2ExecuteTerminalDecision;
+  assert.equal(end({ aggregate: state, signal: new AbortController().signal }), null);
+  assert.equal(runtime.decideNextCommands(state)[0].payload.arguments.command, "npm test");
+  state = executePendingTool(state, { type: "validation.completed", passed: true,
+    evidence: [{ id: "test-evidence", kind: "validation", target: "npm test", version: "pass" }],
+    presentation: { toolName: "run_command", target: "npm test" } });
+  state = providerResult(state, { toolCalls: [{ id: "legacy-desktop", name: "computer_use", arguments: { app_name: "Fixture", actions: "press: Enter" } }] });
+  state = executePendingTool(state, { type: "validation.completed", passed: false, failureKind: "assertion_failed",
+    evidence: [{ id: "desktop-evidence", kind: "validation", target: "Fixture", version: "fail" }],
+    presentation: { toolName: "computer_use", target: "Fixture" } });
+  assert.deepEqual(coverage(state).missingValidationIndexes, [2]);
+  const terminal = end({ aggregate: state, signal: new AbortController().signal, language: "en" });
+  assert.equal(terminal.resultKind, "partial");
+  assert.match(terminal.finalMarkdown, /desktop restart remains unverified/);
+  assert.equal(runtime.decideNextCommands(state, terminal)[0].kind, "finalize_turn");
+  await assertSingleAcceptanceConclusion(state, terminal);
+});
+
+test("a browser pass settles only its declared action and assertion slot", async () => {
+  const first = { kind: "browser", url: "http://127.0.0.1:4173", actions: "click: #restart", checks: "text: Ready", expected_outcome: "mouse" };
+  const second = { ...first, actions: "press: Enter", expected_outcome: "keyboard" };
+  let state = aggregateWithValidation("npm run build", true, ["interaction"], {
+    changes: [{ operation: "modify", targets: ["src/main.js"], change: "repair", expected_outcome: "works" }],
+    validations: [{ kind: "finite_command", command: "npm run build", expected_outcome: "compiles" }, first, second],
+  });
+  const coverage = loadTs("src/lib/runtime-v2/phaseTransition.ts").runtimeV2DirectExecuteContractCoverage;
+  const validate = (name, pass) => executePendingTool(state, { type: "validation.completed", passed: pass,
+    ...(!pass ? { failureKind: "assertion_failed" } : {}),
+    evidence: [{ id: name, kind: "validation", target: first.url, version: pass ? "pass" : "fail" }],
+    presentation: { toolName: "browser_evaluate", target: first.url } });
+  const firstCommand = runtime.decideNextCommands(state)[0];
+  assert.equal(firstCommand.payload.arguments.actions, first.actions);
+  state = validate("mouse-evidence", true);
+  assert.deepEqual(coverage(state).missingValidationIndexes, [2]);
+  const secondCommand = runtime.decideNextCommands(state)[0];
+  assert.equal(secondCommand.payload.arguments.actions, second.actions);
+  assert.notEqual(secondCommand.payload.validationAuthority.contractSlot.slotId, firstCommand.payload.validationAuthority.contractSlot.slotId);
+  state = validate("keyboard-evidence", true);
+  assert.equal(runtime.decideNextCommands(state)[0].payload.mode, "conclude");
+  state = providerResult(state, { visibleText: "The mouse and keyboard checks both passed." });
+  const end = loadTs("src/store/runtimeV2/executionOutcome.ts").runtimeV2ExecuteTerminalDecision;
+  const terminal = end({ aggregate: state, signal: new AbortController().signal });
+  assert.equal(terminal?.resultKind, "success");
+  await assertSingleAcceptanceConclusion(state, terminal);
 });
 
 test("replayed tool commentary in Execute conclusion remains under the recovery lease", () => {
@@ -3173,6 +3312,128 @@ test("an adapter-confirmed provider transport boundary is a hard stop without a 
     reason: "provider_transports_unavailable",
     publish: true,
   });
+});
+
+function providerRecoveryFixture(request, options, aggregate = executeAggregate()) {
+  let checkpoint = runtime.createRuntimeV2Checkpoint({
+    revision: aggregate.events.length,
+    aggregate,
+    updatedAt: aggregate.updatedAt,
+  });
+  let clock = aggregate.updatedAt;
+  let id = 0;
+  const projections = [];
+  const ports = {
+    checkpoint: {
+      async load() { return checkpoint; },
+      async append(input) {
+        const appended = runtime.appendRuntimeV2Checkpoint({ ...input, checkpoint });
+        assert.equal(appended.disposition, "committed");
+        checkpoint = appended.checkpoint;
+        return appended;
+      },
+    },
+    provider: { request },
+    tool: { async execute() { assert.fail("no tool should execute in the recovery fixture"); } },
+    scheduler: { async execute() { assert.fail("no child should execute in the recovery fixture"); } },
+    projection: { async publish(entry) { projections.push(entry); } },
+    clockId: {
+      now: () => clock,
+      nextId: (scope) => `${scope}-${++id}`,
+      nextIdempotencyKey: ({ kind }) => `${kind}-${++id}`,
+    },
+  };
+  return {
+    controller: new runtime.RuntimeV2Controller(ports, checkpoint, options),
+    restart(newOptions = options) {
+      const wire = runtime.serializeRuntimeV2CheckpointMap({ [baseTurn.turnId]: checkpoint });
+      checkpoint = runtime.normalizeRuntimeV2Checkpoint(wire[baseTurn.turnId]);
+      return new runtime.RuntimeV2Controller(ports, checkpoint, newOptions);
+    },
+    advance(ms) { clock += ms; },
+    projections,
+  };
+}
+
+test("deterministic provider rejection persists its terminal boundary in the failed request receipt", async () => {
+  const { PROVIDER_REQUEST_REJECTED } = loadTs("src/lib/providerRequestFailure.ts");
+  let requests = 0;
+  const fixture = providerRecoveryFixture(async () => {
+    requests += 1;
+    throw new Error('HTTP 400 Bad Request: {"error":{"message":"The `reasoning_content` in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}');
+  });
+  await fixture.controller.driveOnce();
+  const stopped = fixture.controller.snapshot().aggregate;
+  assert.equal(stopped.events.findLast(event => event.type === "command.completed").failureReasonCode, PROVIDER_REQUEST_REJECTED);
+  assert.equal(stopped.terminalOutcome, null, "simulate restart after the failed request is committed");
+  const resumed = fixture.restart();
+  await resumed.driveOnce();
+  const finished = resumed.snapshot().aggregate;
+  assert.equal(requests, 1);
+  assert.equal(finished.terminalOutcome.resultKind, "error");
+  assert.equal(finished.terminalOutcome.reason, PROVIDER_REQUEST_REJECTED);
+  assert.equal(finished.events.filter(event => event.type === "run.completed").length, 1);
+  assert.equal(finished.events.filter(event => event.type === "turn.completed").length, 1);
+  assert.equal(fixture.projections.filter(entry => entry.projection.audience === "final").length, 1);
+});
+
+test("transient provider Retry-After persists and remains abortable after a checkpoint restart", async () => {
+  const { createProviderHttpError, PROVIDER_REQUEST_TRANSIENT } = loadTs("src/lib/providerRequestFailure.ts");
+  let requests = 0;
+  const fixture = providerRecoveryFixture(async () => {
+    requests += 1;
+    throw createProviderHttpError(429, "Too Many Requests", '{"error":{"code":"rate_limit_exceeded"}}', "7");
+  });
+  await fixture.controller.driveOnce();
+  const failed = fixture.controller.snapshot().aggregate.events.findLast(event => event.type === "command.completed");
+  assert.equal(failed.failureReasonCode, PROVIDER_REQUEST_TRANSIENT);
+  assert.equal(failed.providerRetryAt, failed.at + 7_000);
+
+  fixture.advance(1_000);
+  const cancel = new AbortController();
+  const waits = [];
+  const resumed = fixture.restart({
+    abortSignal: cancel.signal,
+    logEvent(event, data) {
+      if (event !== "runtime_v2_provider_retry_wait") return;
+      waits.push(data.delayMs);
+      queueMicrotask(() => cancel.abort());
+    },
+  });
+  await resumed.driveOnce();
+  assert.deepEqual(waits, [6_000]);
+  assert.equal(requests, 1);
+  assert.equal(resumed.snapshot().aggregate.terminalOutcome.resultKind, "canceled");
+});
+
+test("a transient provider rejection can recover when its next dispatch becomes due", async () => {
+  const { createProviderHttpError } = loadTs("src/lib/providerRequestFailure.ts");
+  let requests = 0;
+  const fixture = providerRecoveryFixture(async () => {
+    if (++requests === 1) throw createProviderHttpError(503, "Service Unavailable", "", "2");
+    return { visibleText: "Provider recovered.", toolCalls: [], diagnostics: [] };
+  });
+  await fixture.controller.driveOnce();
+  fixture.advance(2_000);
+  const resumed = fixture.restart();
+  await resumed.driveOnce();
+  assert.equal(requests, 2);
+  const restored = resumed.snapshot().aggregate;
+  assert.equal(restored.events.findLast(event => event.type === "provider.responded").result.visibleText, "Provider recovered.");
+  assert.equal(restored.recovery.exhausted, null);
+});
+
+test("provider request failure classification preserves context recovery and reads Rust proxy Retry-After", () => {
+  const { classifyProviderRequestFailure } = loadTs("src/lib/providerRequestFailure.ts");
+  assert.equal(classifyProviderRequestFailure(new Error('HTTP 400: {"error":{"code":"context_length_exceeded"}}')), null);
+  assert.equal(classifyProviderRequestFailure(new Error('HTTP 429: {"error":{"code":"insufficient_quota"}}')).kind, "rejected");
+  assert.equal(classifyProviderRequestFailure(new Error("请求失败: MODEL_NETWORK_TRANSIENT: error sending request")).kind, "transient");
+  assert.equal(classifyProviderRequestFailure(new Error('HTTP 529: {"error":{"type":"overloaded_error"}}')).kind, "transient");
+  assert.equal(classifyProviderRequestFailure(new Error('HTTP 400: {"error":{"code":400,"status":"INVALID_ARGUMENT"}}')).code, "INVALID_ARGUMENT");
+  assert.deepEqual(
+    classifyProviderRequestFailure(new Error('HTTP 503 Service Unavailable: {"error":{"type":"server_error"}}\nRetry-After: 12')),
+    { kind: "transient", status: 503, code: "server_error", retryAfterMs: 12_000 },
+  );
 });
 
 test("the shared lifecycle deadline is a boundary, not a transport recovery", async () => {

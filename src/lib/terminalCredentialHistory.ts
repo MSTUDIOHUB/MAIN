@@ -119,13 +119,16 @@ export function createTerminalCredentialProjection(source: unknown): TerminalCre
 }
 
 /** A redacted source window no longer demonstrates exact-byte coverage. */
-export function projectTerminalCredentialModelMessages<T extends { role: string; content?: unknown }>(
+export function projectTerminalCredentialModelMessages<T extends { role: string; content?: unknown; providerAssistantReplay?: unknown }>(
   messages: T[], project: TerminalCredentialProjection,
 ): T[] {
   const safe = project(messages);
   if (safe === messages) return messages;
   return safe.map((message, index) => {
     const original = messages[index];
+    if (original.providerAssistantReplay && message.providerAssistantReplay !== original.providerAssistantReplay) {
+      return { ...message, providerAssistantReplay: undefined };
+    }
     if (message.role !== "tool" || message.content === original.content ||
         typeof original.content !== "string" || !extractExactReadFileWindow(original.content)) return message;
     return { ...message, content: "The historical source window contains a redacted credential. Exact source coverage is unavailable." };

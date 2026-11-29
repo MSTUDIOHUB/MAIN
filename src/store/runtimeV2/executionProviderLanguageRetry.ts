@@ -248,6 +248,7 @@ export async function retryRuntimeV2ProviderLanguageMismatch(input: {
       input.textEnvelope ? [] : input.providerTools,
       input.maxOutputTokens,
       {
+        usageOwner: input.command.run,
         ...(input.effectiveToolChoice ? { toolChoice: input.effectiveToolChoice } : {}),
         ...(input.visualTransportBinding ? { visualTransportBinding: input.visualTransportBinding } : {}),
         timeoutMs: input.timeoutMs,

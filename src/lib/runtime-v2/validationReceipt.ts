@@ -74,7 +74,7 @@ const workspaceNetChangesByLedger = new WeakMap<readonly RuntimeV2Event[], {
   changes: readonly RuntimeV2WorkspaceNetChange[];
 }>();
 
-function comparableMutationVersion(version: string | null | undefined): string | null | undefined {
+export function comparableMutationVersion(version: string | null | undefined): string | null | undefined {
   if (version?.startsWith("deleted:")) return "deleted";
   return version && /^[a-f0-9]{64}$/.test(version) ? `sha256-${version}` : version;
 }

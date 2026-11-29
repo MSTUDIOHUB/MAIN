@@ -20,6 +20,10 @@ import {
   isSafeProtocolPackagePath,
 } from "./protocolPackages";
 import { getBuiltinEngineNavigatorSkills } from "./engineManualSkills";
+import {
+  getBuiltinEngineeringSkills,
+  type BuiltinEngineeringSkillModes,
+} from "./builtinEngineeringSkills";
 
 export type SkillCatalogSource = "panel" | "personal" | "workspace" | "package";
 export type SkillPlatformSource = "codex" | "claude" | "gemini" | "custom";
@@ -29,6 +33,7 @@ export interface SkillCatalogEntry {
   readonly name: string;
   readonly description: string;
   readonly source: SkillCatalogSource;
+  readonly isBuiltIn?: boolean;
   readonly content: string;
   readonly entryPath: string | null;
   readonly basePath: string | null;
@@ -497,6 +502,7 @@ export async function loadSkillCatalog(input: {
   readonly externalSkillSelections?: readonly ExternalSkillSelection[];
   readonly externalSkillSources?: ExternalSkillSources;
   readonly activeEnginePresetIds?: readonly string[];
+  readonly builtinEngineeringSkillModes?: BuiltinEngineeringSkillModes;
 }): Promise<SkillCatalogSnapshot> {
   const workspace = String(input.workspace || "").trim();
   const entries: SkillCatalogEntry[] = [];
@@ -741,6 +747,15 @@ export async function loadSkillCatalog(input: {
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index]!;
     if (priority(entry) > preferred.get(entry.name.toLocaleLowerCase())!) entries.splice(index, 1);
+  }
+  if (input.builtinEngineeringSkillModes !== undefined) {
+    const existingNames = new Set(entries.map((entry) => entry.name.toLocaleLowerCase()));
+    for (const builtinEntry of getBuiltinEngineeringSkills(input.builtinEngineeringSkillModes)) {
+      const key = builtinEntry.name.toLocaleLowerCase();
+      if (existingNames.has(key)) continue;
+      existingNames.add(key);
+      entries.push(freezeEntry(builtinEntry));
+    }
   }
   const prompt = String(input.userPrompt || "");
   const requestedReferences = explicitSkillReferences(prompt);

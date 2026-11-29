@@ -10,18 +10,24 @@ import {
   summarizeRuntimeV2ExecuteEvidence,
   type RuntimeV2ExecutePhaseTransition,
   type RuntimeV2ResultKind,
+  type TurnAggregateV1,
 } from "../../lib/runtime-v2";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
 import { deriveUnityCompilation, unresolvedUnityEditorCheck, unityCompilationMessage } from "../../lib/runtime-v2/unityCompilation";
-import { deriveRuntimeV2ExecutionContract } from "../../lib/runtime-v2/executionContract";
+import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractSlots } from "../../lib/runtime-v2/executionContract";
+import { runtimeV2ContractValidationAttempts } from "../../lib/runtime-v2/executionContractCoverage";
+import { runtimeV2DirectExecuteContractCoverage } from "../../lib/runtime-v2/phaseTransition";
 import { runtimeV2PendingGuidance } from "../../lib/runtime-v2/guidance";
+import { deriveRuntimeV2ReviewDispositionLedger } from "../../lib/runtime-v2/reviewFindings";
 import { runtimeV2DeliveredWorkspacePaths } from "../../lib/runtime-v2/validationReceipt";
+import { describeWorkspaceToolFailure } from "../../lib/workspaceToolFailure";
 import { executionRecoveryOptions } from "./executionBlocker";
 
 export function runtimeV2ExecuteTerminalDecision(input: {
   aggregate: ReturnType<RuntimeV2Controller["snapshot"]>["aggregate"];
   signal: AbortSignal;
+  language?: "en" | "zh";
 }): {
   resultKind: RuntimeV2ResultKind;
   resultReason: string;
@@ -29,6 +35,8 @@ export function runtimeV2ExecuteTerminalDecision(input: {
 } | null {
   const { aggregate, signal } = input;
   if (!aggregate) return null;
+  const deferred = !signal.aborted && deferredContractValidation(aggregate, input.language);
+  if (deferred) return deferred;
   const evidence = summarizeRuntimeV2ExecuteEvidence(aggregate, {
     isMutationToolName: isWorkspaceMutationToolName,
   });
@@ -57,6 +65,38 @@ export function runtimeV2ExecuteTerminalDecision(input: {
     ...decision,
     ...(finalMarkdown ? { finalMarkdown } : {}),
   };
+}
+
+function deferredContractValidation(aggregate: TurnAggregateV1, language: "en" | "zh" = "zh") {
+  if (aggregate.strategy !== "execute" || aggregate.workPlan || !["validating", "acting"].includes(aggregate.phase) ||
+      aggregate.run?.status !== "running" || aggregate.pendingToolCalls.length || aggregate.scheduledCommands.length ||
+      runtimeV2PendingGuidance(aggregate) || aggregate.subagents.some(job => job.status === "queued" || job.status === "running") ||
+      deriveRuntimeV2ReviewDispositionLedger(aggregate).pendingBlockingCount > 0) return;
+  const contract = deriveRuntimeV2ExecutionContract(aggregate);
+  if (!contract) return;
+  const coverage = runtimeV2DirectExecuteContractCoverage(aggregate);
+  if (coverage.pendingTargets.length || !coverage.missingValidationIndexes.length) return;
+  const attempts = runtimeV2ContractValidationAttempts(aggregate, contract);
+  const missing = runtimeV2ExecutionContractSlots(contract).filter(slot => coverage.missingValidationIndexes.includes(slot.index));
+  const latestResponse = [...aggregate.events].reverse().find(event => event.type === "provider.responded" &&
+    event.run.runId === aggregate.run?.identity.runId);
+  const modelFinishedCorrection = latestResponse?.type === "provider.responded" && !latestResponse.result.toolCalls.length &&
+    !latestResponse.result.diagnostics.length && latestResponse.sequence > Math.max(-1, ...Array.from(attempts.values(), item => item.sequence)) &&
+    deriveRuntimeV2ProviderRecoveryPressure(aggregate)?.reason === "non_actionable_response";
+  if (!missing.every(({ check, slotId }) => (check.kind === "desktop" && !aggregate.objective.desktopValidationRequested) ||
+      attempts.get(slotId)?.failureKind === "not_executed" || (modelFinishedCorrection && attempts.has(slotId)))) return;
+  const english = language === "en";
+  const resultKind = runtimeV2DeliveredWorkspacePaths(aggregate).length > 0 ? "partial" as const : "blocked" as const;
+  const resultReason = english ? "Required validation is incomplete." : "部分必需验收尚未通过。";
+  const details = missing.map(({ check, slotId }) => {
+    const attempt = attempts.get(slotId);
+    const reason = check.kind === "desktop" && !aggregate.objective.desktopValidationRequested
+      ? (english ? "Real desktop validation was not requested." : "本轮未要求真实桌面验证。")
+      : describeWorkspaceToolFailure(attempt?.failureReasonCode, language)?.cardMessage ||
+        attempt?.presentation?.observationSummary || (english ? "No passing result was obtained." : "未取得通过回执。");
+    return `- ${check.expectedOutcome} · ${reason.slice(0, 400)}`;
+  });
+  return { resultKind, resultReason, finalMarkdown: [resultReason, "", ...details].join("\n") };
 }
 
 export function runtimeV2ValidationRecoveryDecision(input: {

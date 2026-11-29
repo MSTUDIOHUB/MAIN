@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import fs from "node:fs";
+import path from "node:path";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
@@ -572,4 +574,74 @@ test("review disposition enforces hard verification evidence, allows new-plan sa
   });
   assert.equal(brokenOutcome.resultKind, "partial");
   assert.match(brokenOutcome.resultReason, /rev-pool:f1/);
+});
+
+test("review subagent prompts and parent disposition guidance enforce two-stage review and independent verification", () => {
+  let state = makePlanState({ automated: true });
+  state = ev(state, "command.scheduled", {
+    run, command: { idempotencyKey: "mut-base", kind: "execute_tool", run, phase: "acting", payload: { toolName: "write_file", arguments: { path: "Assets/MFramework/Pool/ObjectPoolBase.cs" } } },
+  });
+  state = ev(state, "tool.completed", {
+    run, idempotencyKey: "mut-base", status: "succeeded", effectKind: "workspace_change",
+    mutationRequests: [{ target: "Assets/MFramework/Pool/ObjectPoolBase.cs", operation: "create" }],
+    evidence: [{ id: "m-base", kind: "mutation", target: "Assets/MFramework/Pool/ObjectPoolBase.cs", version: "sha256-" + "2".repeat(64) }],
+  });
+  const proactive = deriveProactiveCollaboration({
+    state,
+    preference: "preferred",
+    capacity: 2,
+    requestMode: "parallel",
+    workspace: turn.workspaceKey,
+    language: "en",
+    now: 60,
+  });
+  assert.ok(proactive && "candidate" in proactive);
+  assert.match(proactive.candidate.objective, /First verify spec compliance/);
+  assert.match(proactive.candidate.objective, /test rigor/);
+  assert.match(proactive.candidate.objective, /spec-breaking/);
+
+  const runnerSource = fs.readFileSync(
+    path.join(process.cwd(), "src/store/runtimeV2/executionSubagentRunner.ts"),
+    "utf8",
+  );
+  assert.match(runnerSource, /\(1\) Spec compliance/);
+  assert.match(runnerSource, /\(2\) Code quality/);
+
+  const { recordRuntimeV2JoinedChildAnchor } = load("src/store/runtimeV2/executionSubagentJoin.ts");
+  const live = { messages: [] };
+  recordRuntimeV2JoinedChildAnchor(live, {
+    job: {
+      id: "rev-1",
+      scopeKey: "review:pool",
+      allowedPaths: ["Assets/MFramework/Pool/ObjectPoolBase.cs"],
+      taskKind: "review",
+    },
+    status: "completed",
+    summary: "[BLOCKING] Assets/MFramework/Pool/ObjectPoolBase.cs: missing base contract.",
+    evidence: [{ id: "ev-1", kind: "source", target: "Assets/MFramework/Pool/ObjectPoolBase.cs", version: "v1" }],
+    report: {
+      schemaVersion: "runtime-v2-subagent-report.v1",
+      summary: "Found one issue.",
+      findings: [{ statement: "[BLOCKING] Assets/MFramework/Pool/ObjectPoolBase.cs: missing base contract.", evidenceIds: ["ev-1"] }],
+      unresolved: [],
+    },
+  });
+  const joinAnchor = String(live.messages[0]?.content || "");
+  assert.match(joinAnchor, /independently verify each \[BLOCKING\] finding.*rather than agreeing blindly/);
+  assert.match(joinAnchor, /falsified/);
+
+  const { runtimeV2ToolDefinitions } = load("src/store/runtimeV2/executionToolDefinitions.ts");
+  const resolveTool = runtimeV2ToolDefinitions().find(
+    (tool) => tool.function.name === "resolve_review_finding",
+  );
+  assert.ok(resolveTool);
+  assert.match(resolveTool.function.description, /rather than agreeing performatively/);
+  assert.match(resolveTool.function.description, /false positive/);
+
+  const providerContextSource = fs.readFileSync(
+    path.join(process.cwd(), "src/store/runtimeV2/executionProviderContext.ts"),
+    "utf8",
+  );
+  assert.match(providerContextSource, /Independently verify every pending \[BLOCKING\] review finding/);
+  assert.match(providerContextSource, /refute false positives with evidence \(falsified\)/);
 });

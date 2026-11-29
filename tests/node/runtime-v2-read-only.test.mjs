@@ -454,6 +454,92 @@ test("cold restore reconstructs exact tool pairs and evidence ordinals from the 
   assert.equal(progress.deriveReadOnlyRecoveryWindow(result.aggregate), null);
 });
 
+test("Cloud thinking Analyze settles both searches and replays the exact assistant and raw IDs after restore", async () => {
+  const provider = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderPort.ts"));
+  const streaming = loadTs(path.join(workspaceRoot, "src/lib/streaming.ts"));
+  const { projectOpenAiChatHistory, resolveOpenAiChatConnectionIdentity } = loadTs(path.join(workspaceRoot, "src/lib/openAiChatReplay.ts"));
+  for (const [endpoint, model, reasoningField] of [
+    ["https://api.deepseek.com/v1", "deepseek-v4-pro", "reasoning_content"],
+    ["https://api.siliconflow.cn/v1", "Qwen/Qwen3-Thinking", "reasoning"],
+  ]) {
+    const connectionIdentity = resolveOpenAiChatConnectionIdentity({
+      baseUrl: endpoint, apiKey: "fixture", apiProtocol: "openai", apiFormat: "chat_completions", provider: "OpenAI",
+    });
+    const native = {
+      connectionIdentity,
+      model,
+      content: "I will search the scripts.",
+      reasoningContent: " \nSearch both ways.\n ",
+      reasoningField,
+      toolCalls: [
+        { id: "provider-glob", name: "glob_search", arguments: '{ "pattern": "**/*.cs" }' },
+        { id: "provider-grep", name: "grep_search", arguments: '{ "query": "Rigidbody|AddForce" }' },
+      ],
+    };
+    const live = types.createRuntimeV2LiveExecutionState();
+    const seenTools = [];
+    const h = harness([], { toolExecute: ({ command }) => {
+      const message = `${command.payload.toolName} result: Ball.cs`;
+      seenTools.push(command.payload.toolName);
+      providerHistory.appendRuntimeV2ToolResultHistory(live, command.payload.toolCallId, message);
+      return receipt(command, {}, { modelContent: message });
+    } });
+    const state = {
+      config: { activeProfile: "cloud", cloudServers: [], cloud: { provider: "OpenAI", model, endpoint, apiKey: "fixture", toolProtocol: "native" } },
+      conversationTurns: [{ id: turn.turnId, userPrompt: "Find the Rigidbody scripts." }],
+    };
+    const port = provider.createRuntimeV2ProviderPort({
+      get: () => state, live, now: Date.now, nextId: h.ports.clockId.nextId, logStoreEvent() {},
+      context: { runtimeRunIntent: "analyze", readOnlyStrategy: "analyze", runWorkspace: "/fixture", requiredCapabilities: ["workspace_read"], phaseLanguage: "en", turnId: turn.turnId },
+    });
+    let providerFailure;
+    h.ports.provider = {
+      async request(input) {
+        try { return await port.request(input); }
+        catch (error) { providerFailure = error; h.abort.abort(); throw error; }
+      },
+    };
+    const encode = (messages) => projectOpenAiChatHistory(messages, {
+      connectionIdentity, model, nativeTools: true, includeReasoning: true, mapMessage: ({ role, content }) => ({ role, content }),
+    });
+    let sent = [];
+    let attempts = 0;
+    const original = streaming.streamChatCompletion;
+    streaming.streamChatCompletion = async (messages, _settings, _callbacks, _signal, tools) => {
+      assert.ok(tools.some(tool => tool.function.name === "glob_search"));
+      if (++attempts === 1) {
+        return { content: native.content, semanticContent: native.content, finishReason: "tool_calls",
+          toolCalls: native.toolCalls.map((call, index) => ({ ...call, index })), providerAssistantReplay: native };
+      }
+      sent = encode(messages).filter(message => message.role === "tool" || message.tool_calls?.length);
+      return { content: "Ball.cs contains the Rigidbody code.", semanticContent: "Ball.cs contains the Rigidbody code.",
+        finishReason: "stop", toolCalls: [],
+        providerAssistantReplay: { connectionIdentity, model, content: "Ball.cs contains the Rigidbody code.", reasoningContent: "Both reads agree. ", reasoningField, toolCalls: [] } };
+    };
+    try {
+      const result = await runLoop(h, { strategy: "analyze" });
+      if (providerFailure) throw providerFailure;
+      assert.equal(result.resultKind, "success");
+      assert.equal(attempts, 2);
+      assert.deepEqual(seenTools, ["glob_search", "grep_search"]);
+      assert.deepEqual(sent, [
+        { role: "assistant", content: native.content, [reasoningField]: native.reasoningContent,
+          tool_calls: native.toolCalls.map(({ id, name, arguments: raw }) => ({ id, type: "function", function: { name, arguments: raw } })) },
+        { role: "tool", content: "glob_search result: Ball.cs", tool_call_id: "provider-glob" },
+        { role: "tool", content: "grep_search result: Ball.cs", tool_call_id: "provider-grep" },
+      ]);
+      const replayed = runtime.replayRuntimeV2Events(JSON.parse(JSON.stringify(result.aggregate.events)));
+      const restored = types.createRuntimeV2LiveExecutionState();
+      history.restoreReadOnlyHistory(restored, replayed);
+      assert.deepEqual(encode(restored.messages).filter(message => message.role === "tool" || message.tool_calls?.length), sent);
+      assert.equal(encode(restored.messages).at(-1)?.[reasoningField], "Both reads agree. ");
+      const projections = result.aggregate.events.filter(event => event.type === "projection.published").map(event => event.projection);
+      assert.equal(projections.filter(projection => projection.kind === "final").length, 1);
+      assert.ok(projections.every(projection => !projection.markdown.includes(native.reasoningContent.trim())));
+    } finally { streaming.streamChatCompletion = original; }
+  }
+});
+
 test("Chat tools use the snapshot, reject workspace tools, and conclude has an empty surface", async () => {
   let state = { config: {}, webSearchEnabled: false };
   const input = { get: () => state, context: { runtimeRunIntent: "respond", runWorkspace: "", networkRead: enabled, turnId: turn.turnId }, live: types.createRuntimeV2LiveExecutionState() };

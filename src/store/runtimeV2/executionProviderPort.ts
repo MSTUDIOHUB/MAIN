@@ -61,6 +61,7 @@ import {
   rejectRuntimeV2UnexpectedProviderTool,
   rejectRuntimeV2FailedShellPredecessor,
 } from "./executionProviderSurfaceRejection";
+import { providerAssistantHistory, withProviderToolCallIds } from "./providerChatHistory";
 
 export { runtimeV2RepeatedActionFeedback } from "./executionProviderFeedback";
 export { runtimeV2ExecutionProviderDeadlineAt };
@@ -411,13 +412,7 @@ export function createRuntimeV2ProviderPort(
               observed: input.live.latestProviderRequestRejectedIdentities, nextId: () => input.nextId("provider-rejected-tool-call"),
             });
             const feedback = actionReceipts.map(receipt => receipt.feedback).join("\n");
-            appendRuntimeV2RejectedToolCallBatchHistory(input.live, actionReceipts);
-            appendRuntimeV2ProviderFeedbackHistory(input.live, {
-              code: "repeated_action_rejected",
-              feedback,
-            });
-            input.live.latestProviderAssistantReasoning = null;
-            result = {
+            result = withProviderToolCallIds({
               ...result,
               visibleText: "",
               toolCalls: [],
@@ -431,7 +426,13 @@ export function createRuntimeV2ProviderPort(
                   retryable: true,
                 },
               ],
-            };
+            }, schedulingCalls, actionReceipts.map(receipt => receipt.call));
+            if (!providerAssistantHistory(result)) appendRuntimeV2RejectedToolCallBatchHistory(input.live, actionReceipts);
+            appendRuntimeV2ProviderFeedbackHistory(input.live, {
+              code: "repeated_action_rejected",
+              feedback,
+            });
+            input.live.latestProviderAssistantReasoning = null;
             rememberRuntimeV2ProviderResult(input, result, command, tools);
             input.logStoreEvent("runtime_v2_provider_action_rejected", {
               turnId: command.run.turnId,
@@ -485,12 +486,17 @@ export function createRuntimeV2ProviderPort(
               parallelReadCount,
             );
           });
-          result = {
+          const deferredReceipts = discardedCalls.length
+            ? runtimeV2DeferredToolReceipts(discardedCalls, () => input.nextId("provider-deferred-tool-call"))
+            : undefined;
+          result = withProviderToolCallIds({
             ...result,
             toolCalls: scopedCalls,
-            ...(discardedCalls.length ? { actionReceipts: runtimeV2DeferredToolReceipts(discardedCalls, () => input.nextId("provider-deferred-tool-call")) } : {}),
-          };
-          if (result.actionReceipts?.length) appendRuntimeV2RejectedToolCallBatchHistory(input.live, result.actionReceipts);
+            ...(deferredReceipts ? { actionReceipts: deferredReceipts } : {}),
+          }, [...selectedCalls, ...discardedCalls], [...scopedCalls, ...(deferredReceipts || []).map(receipt => receipt.call)]);
+          if (result.actionReceipts?.length && !providerAssistantHistory(result)) {
+            appendRuntimeV2RejectedToolCallBatchHistory(input.live, result.actionReceipts);
+          }
           scopedCalls.forEach((call, index) => {
             const covered = coveredReads[index];
             if (!covered?.receipt) return;

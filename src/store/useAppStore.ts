@@ -18,7 +18,8 @@ import { createRuntimeV2ExecutionBlockerView, resolveRuntimeV2ExecutionBlocker, 
 import { installRuntimeV2ExecutionDecisionReplay } from "./runtimeV2/executionDecisionReplay";
 import { reconcileRuntimeV2TimelineBlocks } from "./runtimeV2/projectionTimeline";
 import { deriveStreamSettings } from "../lib/providerLaneSettings";
-import { buildOpenAiCompatibleReasoningRequestExtras } from "../lib/streaming";
+import { buildOpenAiCompatibleReasoningRequestExtras, extractProviderTokenUsage } from "../lib/streaming";
+import { beginProviderUsageAttempt, type ProviderUsageOwner } from "../lib/providerTokenUsage";
 // store/useAppStore.ts
 // Zustand global state for Local Agent IDE
 // All state that was previously scattered as useState in the monolith lives here.
@@ -193,7 +194,8 @@ import {
   extractOpenAiResponsesInstructions,
   extractGeminiResponseText,
   extractOpenAiResponseText,
-  parseOpenAiResponsesSseText,
+  parseOpenAiResponsesSsePayload,
+  resolveOpenAiResponsesTerminalState,
   buildCloudHeaders,
   buildCloudMessagesApiUrl,
   extractAnthropicResponseText,
@@ -298,6 +300,12 @@ import {
 import { getFilePreviewStrategy } from "../lib/filePreviewStrategy";
 import { normalizeExternalSkillSelections, type ExternalSkillSelection } from "../lib/externalSkillSelections";
 import { normalizeExternalSkillSources, type ExternalSkillSource, type ExternalSkillSources } from "../lib/externalSkillSources";
+import {
+  normalizeBuiltinEngineeringSkillModes,
+  type BuiltinEngineeringSkillId,
+  type BuiltinEngineeringSkillMode,
+  type BuiltinEngineeringSkillModes,
+} from "../lib/builtinEngineeringSkills";
 import {
   sanitizeUserContextItemsForPersist,
 } from "../lib/userContextItems";
@@ -1376,7 +1384,9 @@ export interface AppState {
   skills: Skill[];
   externalSkillSelections: ExternalSkillSelection[];
   externalSkillSources: ExternalSkillSources;
+  builtinEngineeringSkillModes: BuiltinEngineeringSkillModes;
   setExternalSkillSource: (source: ExternalSkillSource, enabled: boolean) => void;
+  setBuiltinEngineeringSkillMode: (id: BuiltinEngineeringSkillId, mode: BuiltinEngineeringSkillMode) => void;
   setExternalSkillSelection: (selection: ExternalSkillSelection) => void;
   setSkills: (v: Skill[]) => void;
   toggleSkill: (id: string) => void;
@@ -6913,7 +6923,10 @@ export function sanitizeTaskBlocksForPersist(blocks: TaskBlock[]): TaskBlock[] {
           ...(b.revertStatus ? { revertStatus: b.revertStatus } : {}),
           ...(b.revertMessage ? { revertMessage: String(b.revertMessage) } : {}),
         };
-      case "system":
+      case "system": {
+        const [image] = b.variant === "unity_game_view_capture" && b.image?.kind === "image"
+          ? sanitizeUserContextItemsForPersist([b.image]) || []
+          : [];
         return {
           id: b.id,
           turnId: b.turnId,
@@ -6922,6 +6935,7 @@ export function sanitizeTaskBlocksForPersist(blocks: TaskBlock[]): TaskBlock[] {
           content: String(b.content),
           ...(b.icon ? { icon: String(b.icon) } : {}),
           ...(b.variant ? { variant: b.variant } : {}),
+          ...(image?.thumbnailDataUrl?.startsWith("data:image/jpeg;base64,") ? { image } : {}),
           ...(b.planExecutionProgress
             ? { planExecutionProgress: normalizeStoredPlanExecutionProgressSnapshot(b.planExecutionProgress) || undefined }
             : {}),
@@ -6965,6 +6979,7 @@ export function sanitizeTaskBlocksForPersist(blocks: TaskBlock[]): TaskBlock[] {
               })()
             : {}),
         };
+      }
       default:
         return b;
     }
@@ -8402,6 +8417,7 @@ export const useAppStore = create<AppState>()(
     // capability. Keep the Turn visibly running/paused until commitCanceledTurn
     // has durably persisted (or explicitly selected memory fallback) and the
     // owner-scoped terminal projection publishes idle with the conclusion.
+    if (current.currentTurnId === turnId) current.abortController?.abort();
     sessionSet((state) => {
       const action = state.activeActionRequest;
       const ownsAction = !!action &&
@@ -8427,10 +8443,7 @@ export const useAppStore = create<AppState>()(
     return true;
   },
   stopGeneration: () => {
-    const currentTurnId = get().currentTurnId;
-
-    get().abortController?.abort();
-    const currentStatus = get().agentStatus;
+    const { currentTurnId, agentStatus, abortController } = get();
     const clearCurrentTurnOptions = () => {
       if (!currentTurnId) return;
       set((s) => ({
@@ -8443,10 +8456,12 @@ export const useAppStore = create<AppState>()(
     };
     clearCurrentTurnOptions();
     if (currentTurnId) {
-      get().closeTurnAsCanceled(currentTurnId, {
-        reason: currentStatus === "pending_review" ? "review_cancelled" : "user_cancelled",
+      const fenced = get().closeTurnAsCanceled(currentTurnId, {
+        reason: agentStatus === "pending_review" ? "review_cancelled" : "user_cancelled",
       });
+      if (!fenced) abortController?.abort();
     } else {
+      abortController?.abort();
       set({
         isGenerating: false,
         abortController: null,
@@ -9292,8 +9307,15 @@ export const useAppStore = create<AppState>()(
   skills: defaultSkills,
   externalSkillSelections: [],
   externalSkillSources: normalizeExternalSkillSources(undefined),
+  builtinEngineeringSkillModes: normalizeBuiltinEngineeringSkillModes(undefined),
   setExternalSkillSource: (source, enabled) => set((state) => ({
     externalSkillSources: normalizeExternalSkillSources({ ...state.externalSkillSources, [source]: enabled }),
+  })),
+  setBuiltinEngineeringSkillMode: (id, mode) => set((state) => ({
+    builtinEngineeringSkillModes: normalizeBuiltinEngineeringSkillModes({
+      ...state.builtinEngineeringSkillModes,
+      [id]: mode,
+    }),
   })),
   setExternalSkillSelection: (selection) => set((state) => ({
     externalSkillSelections: normalizeExternalSkillSelections([...state.externalSkillSelections, selection]),
@@ -9441,6 +9463,7 @@ export const useAppStore = create<AppState>()(
         undefined,
         state.externalSkillSelections,
         state.externalSkillSources,
+        state.builtinEngineeringSkillModes,
       );
       if (
         workspaceInstructionProjectionOwner.canCommit(
@@ -9468,6 +9491,7 @@ export const useAppStore = create<AppState>()(
         options.instructionIo,
         state.externalSkillSelections,
         state.externalSkillSources,
+        state.builtinEngineeringSkillModes,
       ),
       loadHooksConfig(requestedWorkspace),
     ]);
@@ -11020,6 +11044,7 @@ export const useAppStore = create<AppState>()(
       skills: defaultSkills,
       externalSkillSelections: [],
       externalSkillSources: normalizeExternalSkillSources(undefined),
+      builtinEngineeringSkillModes: normalizeBuiltinEngineeringSkillModes(undefined),
       knowledgeBases: defaultKnowledgeBases,
       mcpServers: DEFAULT_MCP_SERVERS,
       mcpDiscoveredTools: [],
@@ -12425,17 +12450,19 @@ export const useAppStore = create<AppState>()(
         return false;
       }
     }
-    state.abortController?.abort();
     const canceledTurnId = state.activeActionRequest?.kind === "plan_review"
       ? state.activeActionRequest.turnId
       : state.currentTurnId;
     if (canceledTurnId) {
-      get().closeTurnAsCanceled(canceledTurnId, {
+      const fenced = get().closeTurnAsCanceled(canceledTurnId, {
         reason: "plan_rejected",
         message: state.config.language === "en"
           ? "The plan was rejected by the user; this turn is now closed."
           : "用户已拒绝计划，本回合已完成收口。",
       });
+      if (!fenced) state.abortController?.abort();
+    } else {
+      state.abortController?.abort();
     }
     const rejectionSessionKey = resolveSessionRuntimeKey(
       resolveSessionWorkspaceKey(state.currentWorkspace),
@@ -15953,7 +15980,8 @@ export const useAppStore = create<AppState>()(
         void startSubmitBlockingPreflightEffect({
           effect: blockingPreflightEffect,
           runIntentPreflight: async (request) => {
-            const turnId = blockingPreflightEffect.originalOptions?.workspaceInstructionClaim?.turnId ?? null;
+            const usageOwner = blockingPreflightEffect.originalOptions?.workspaceInstructionClaim;
+            const turnId = usageOwner?.turnId ?? null;
             const onDiagnostic: NonNullable<Parameters<typeof runIntentPreflight>[0]["onDiagnostic"]> = (diagnostic) => logStoreEvent("intent_preflight_rejected", {
               sessionKey: blockingPreflightEffect.sendOriginSessionKey,
               turnId,
@@ -15979,6 +16007,7 @@ export const useAppStore = create<AppState>()(
               ].filter(({ content }) => !!content.trim()));
               const first = await runIntentFirstResponse({
                 ...request,
+                usageOwner,
                 previousInvestigation,
                 recentConversation,
                 mentionedPaths: mentionSnapshot,
@@ -15988,7 +16017,7 @@ export const useAppStore = create<AppState>()(
               });
               if (first || request.signal?.aborted) return first;
             }
-            return runIntentPreflight({ ...request, previousInvestigation, onDiagnostic });
+            return runIntentPreflight({ ...request, usageOwner, previousInvestigation, onDiagnostic });
           },
           getState: get,
           setState: set,
@@ -16417,7 +16446,10 @@ export const useAppStore = create<AppState>()(
     });
     void startSubmitSemanticMetadataEffect({
       decision: semanticMetadataDecision,
-      requestSemanticTurnMetadata,
+      requestSemanticTurnMetadata: (request) => requestSemanticTurnMetadata({
+        ...request,
+        usageOwner: { sessionKey: runSessionKey, turnId },
+      }),
       getLatestSnapshot: () => {
         const latestState = sessionGet();
         return {
@@ -16545,6 +16577,7 @@ export const useAppStore = create<AppState>()(
           skills: admissionState.skills,
           externalSkillSelections: admissionState.externalSkillSelections,
           externalSkillSources: admissionState.externalSkillSources,
+          builtinEngineeringSkillModes: admissionState.builtinEngineeringSkillModes,
           associatedPaths,
           userPrompt,
           includeProjectBaseline: options?.includeProjectBaseline,
@@ -16862,6 +16895,9 @@ export const useAppStore = create<AppState>()(
         skills: normalizePersistedSkills(persistedState.skills ?? current.skills),
         externalSkillSelections: normalizeExternalSkillSelections(persistedState.externalSkillSelections),
         externalSkillSources: normalizeExternalSkillSources(persistedState.externalSkillSources),
+        builtinEngineeringSkillModes: normalizeBuiltinEngineeringSkillModes(
+          persistedState.builtinEngineeringSkillModes,
+        ),
         config: {
           ...current.config,
           ...(persistedConfig as any),
@@ -16998,6 +17034,7 @@ async function requestSemanticTurnMetadata(params: {
   intent: ResolvedRunIntent;
   language: "zh" | "en";
   config: AppConfig;
+  usageOwner: ProviderUsageOwner;
   contextSignals?: TurnInputContextSignals;
   priorTurnContext?: {
     userPrompt: string;
@@ -17005,6 +17042,7 @@ async function requestSemanticTurnMetadata(params: {
     summary: string;
   };
 }): Promise<SemanticTurnMetadata | null> {
+  let settleUsage: ReturnType<typeof beginProviderUsageAttempt> | undefined;
   try {
     const isCloud = params.config.activeProfile === "cloud";
     const ac = isCloud ? params.config.cloud : params.config.local;
@@ -17122,6 +17160,7 @@ async function requestSemanticTurnMetadata(params: {
 
     let j: any;
     if (isCloud) {
+      settleUsage = beginProviderUsageAttempt(params.usageOwner);
       const result = await invoke<string>("proxy_request", {
         url,
         method: "POST",
@@ -17131,9 +17170,15 @@ async function requestSemanticTurnMetadata(params: {
         tokenRef: cloudTokenRef,
       });
       const contentType = (result.match(/^__CONTENT_TYPE__:(.*)\n/) || [])[1]?.trim() || "";
-      j = contentType.includes("text/event-stream")
-        ? { output_text: parseOpenAiResponsesSseText(result.replace(/^__CONTENT_TYPE__:.*\n/, "")) }
-        : JSON.parse(result);
+      if (contentType.includes("text/event-stream")) {
+        j = parseOpenAiResponsesSsePayload(result.replace(/^__CONTENT_TYPE__:.*\n/, ""));
+        settleUsage(extractProviderTokenUsage(j));
+        const { status } = resolveOpenAiResponsesTerminalState(j);
+        if (status === "failed" || status === "incomplete" || status === "in_progress") return null;
+      } else {
+        j = JSON.parse(result);
+        settleUsage(extractProviderTokenUsage(j));
+      }
     } else {
       const r = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
       if (!r.ok) return null;
@@ -17191,6 +17236,8 @@ async function requestSemanticTurnMetadata(params: {
     });
   } catch {
     return null;
+  } finally {
+    settleUsage?.();
   }
 }
 

@@ -413,6 +413,12 @@ function transcriptToolGroupMessages(
     delete assistant.reasoning_content;
     delete assistant.reasoning;
   }
+  if (
+    calls.length !== (group.assistant.tool_calls?.length || 0) ||
+    calls.some((call) => compactCorrectiveFailureCallIds.has(call.id))
+  ) {
+    delete assistant.providerAssistantReplay;
+  }
   return [{
     ...assistant,
     tool_calls: historyCalls,

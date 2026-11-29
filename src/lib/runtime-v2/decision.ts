@@ -16,11 +16,13 @@ import type { RuntimeV2Event } from "./events";
 import { runtimeV2ActionFingerprint } from "./recovery";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
+import { directContractValidationAuthority, nextDirectContractValidation } from "./executionContractScheduling";
 import { resolveRuntimeV2SubagentReferences, runtimeV2SubagentModelHandle } from "./subagents";
 import { deriveRuntimeV2PlanExecutionCoverage, resolveRuntimeV2PlanValidationScope, runtimeV2PlanValidationAuthority } from "./planExecution";
 import { deriveRuntimeV2ReviewDispositionLedger } from "./reviewFindings";
 import { isRuntimeV2ValidationToolCall, runtimeV2DirectExecuteReadyForConclusion } from "./phaseTransition";
 import { deriveRuntimeV2ValidationBoundary, latestRuntimeV2WorkspaceChange, resolveRuntimeV2DirectExecuteValidationAuthority } from "./validationReceipt";
+import { PROVIDER_REQUEST_REJECTED } from "../providerRequestFailure";
 
 export interface RuntimeV2DecisionInput {
   /**
@@ -601,7 +603,7 @@ export function decideNextCommands(
     const finalJoin = finalJoinActiveSubagentsCommand(state);
     if (finalJoin) return [finalJoin];
     return [makeCommand(state, "finalize_turn", {
-      resultKind: state.recovery.exhausted.scope === "transport"
+      resultKind: state.recovery.exhausted.scope === "transport" && state.recovery.exhausted.reason !== PROVIDER_REQUEST_REJECTED
         ? "error"
         : exhaustedRuntimeV2ResultKind(state),
       resultReason: state.recovery.exhausted.reason,
@@ -699,13 +701,7 @@ export function decideNextCommands(
       !validationAuthority &&
       state.strategy === "execute"
     ) {
-      validationAuthority =
-        resolveRuntimeV2DirectExecuteValidationAuthority({
-          aggregate: state,
-          turnId: state.turn.turnId,
-          objective: state.objective,
-          validationId: toolCall.id,
-        }) || undefined;
+      validationAuthority = directContractValidationAuthority(state, toolCall);
     }
     const executionArguments = kind === "execute_validation"
       ? Object.fromEntries(
@@ -733,6 +729,8 @@ export function decideNextCommands(
   if (settledProactive.length) return [boundedCommand(state, "join_subagents", { jobIds: settledProactive.map(job => job.id) })];
   const unityPlayMode = nextRuntimeV2UnityPlayModeValidation(state);
   if (unityPlayMode) return [boundedCommand(state, "execute_validation", { ...unityPlayMode })];
+  const contracted = nextDirectContractValidation(state);
+  if (contracted) return [boundedCommand(state, "execute_validation", contracted)];
   const approvedPlanCoverage = state.strategy === "plan" && state.workPlan?.status === "approved"
     ? deriveRuntimeV2PlanExecutionCoverage(state)
     : null;

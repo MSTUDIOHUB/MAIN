@@ -469,7 +469,7 @@ export function toolCompletionFor(
     input,
     command,
     passed,
-    [{
+    validationFailureKind === "not_executed" ? [] : [{
       id: nextEvidenceId(input.live),
       kind: "validation",
       target: target || toolName,

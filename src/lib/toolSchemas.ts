@@ -1081,7 +1081,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           launch: { type: "boolean", description: "可选，是否先启动应用，默认 false。开发态 Tauri 通常先用 execute_command 启动，再用本工具控制。" },
           activate: { type: "boolean", description: "可选，执行前是否将目标应用置于前台，默认 true。" },
           actions: { type: "string", description: "可选，逐行受限桌面动作 DSL：activate；inspect；click: 无障碍名称；fill: 无障碍名称 => 文本；press: Enter|Tab|Escape|Space|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Delete；wait_for: 可访问文本；wait: 毫秒；choose_file: 工作区相对文件。click/fill 使用 Accessibility 标签而非坐标。" },
-          checks: { type: "string", description: "可选，逐行断言 DSL：text: 文本；not_text: 文本；window: 标题；not_window: 标题；role: AXRole；not_role: AXRole；dialog: visible|hidden。交互验收应使用动作前为假、动作后为真的断言（例如 dialog: visible），避免用初始已存在的文本充当因果证据。" },
+          checks: { type: "string", description: "用于验收时必填。逐行断言 DSL：text: 文本；not_text: 文本；window: 标题；not_window: 标题；role: AXRole；not_role: AXRole；dialog: visible|hidden。交互验收使用动作前为假、动作后为真的可观察断言。" },
           screenshot: { type: "boolean", description: "可选，是否截取目标应用首个窗口到 .MAIN/desktop-validation/，默认 false。截图会捕获真实桌面内容，应仅在验收确有需要时开启。" },
           timeout_ms: { type: "number", description: "可选，整次桌面控制调用的总时间预算，默认 15000，最大 120000；预算耗尽会返回结构化 timeout，不会由宿主强杀后丢失诊断。" },
         },

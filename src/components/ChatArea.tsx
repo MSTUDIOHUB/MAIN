@@ -2895,6 +2895,7 @@ export default function ChatArea({
     previousFirstTurnIdRef.current = firstTurnId;
     if (!sessionChanged && !replacedHistory) return;
 
+    setPreviewImageItem(null);
     setIsAutoScroll(true);
     setActiveVisibleTurnId(visibleConversationTurns[visibleConversationTurns.length - 1]?.id ?? null);
     const rafId = window.requestAnimationFrame(() => {
@@ -3488,6 +3489,29 @@ export default function ChatArea({
     }
 
     if (block.type === "system") {
+      if (block.variant === "unity_game_view_capture") {
+        const image = block.image;
+        const fullImage = typeof image?.previewDataUrl === "string" && image.previewDataUrl.startsWith("data:image/png;base64,")
+          ? image.previewDataUrl : undefined;
+        const thumbnail = typeof image?.thumbnailDataUrl === "string" && image.thumbnailDataUrl.startsWith("data:image/jpeg;base64,")
+          ? image.thumbnailDataUrl : undefined;
+        const preview = fullImage || thumbnail;
+        if (!preview) return null;
+        const label = language === "zh" ? "Unity 游戏画面" : "Unity Game View";
+        return (
+          <figure key={block.id} data-testid="unity-game-view-capture" className="w-fit max-w-full">
+            <button
+              type="button"
+              aria-label={language === "zh" ? "预览 Unity 游戏画面" : "Preview Unity Game View"}
+              className="theme-subtle-border block max-w-full overflow-hidden rounded-lg border focus-visible:outline-2 focus-visible:outline-offset-2"
+              onClick={() => setPreviewImageItem({ ...image, label, previewDataUrl: preview })}
+            >
+              <img alt={label} src={thumbnail || preview} loading="lazy" className="block h-auto max-h-64 max-w-full object-contain" />
+            </button>
+            <figcaption className="mt-1 text-xs text-[var(--surface-text-muted)]">{label}</figcaption>
+          </figure>
+        );
+      }
       if (block.variant === "context_compression") {
         return <ContextCompressionNotice key={`${block.id}-${index}`} block={block} language={language} />;
       }
@@ -3840,6 +3864,12 @@ export default function ChatArea({
         block.visibility === "assistant_update" &&
         substantiveIntermediateAgentBlockIds.has(block.id)
       );
+    const publicTurnUpdates = [
+      ...publicAssistantUpdates,
+      ...blocks.flatMap((block, blockIndex) => block.type === "system" && block.variant === "unity_game_view_capture"
+        ? [{ block, blockIndex }]
+        : []),
+    ].sort((left, right) => left.blockIndex - right.blockIndex);
     const hasFoldableProcessBlocks = blocks.some((block) => {
       if (!block || block.type === "user" || block.type === "thought") return false;
       if (block.type === "agent") return block.hiddenProcess === true;
@@ -3849,6 +3879,7 @@ export default function ChatArea({
           block.variant !== "plan_quality_gate" &&
           block.variant !== "plan_execution_checkpoint" &&
           block.variant !== "execution_checkpoint" &&
+          block.variant !== "unity_game_view_capture" &&
           block.variant !== "game_studio_local_markdown";
       }
       if (block.type === "tool") {
@@ -4106,6 +4137,7 @@ export default function ChatArea({
           block.variant !== "plan_quality_gate" &&
           block.variant !== "plan_execution_checkpoint" &&
           block.variant !== "execution_checkpoint" &&
+          block.variant !== "unity_game_view_capture" &&
           block.variant !== "game_studio_local_markdown");
     };
     const phaseLabels = {
@@ -4352,7 +4384,7 @@ export default function ChatArea({
           {!isTurnExpanded ? (
             <React.Fragment key="collapsed-process-visible-messages">
               {additionalVisibleUserBlocks.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
-              {publicAssistantUpdates.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
+              {publicTurnUpdates.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
               {questionHistoryEntries.length > 0 && (
                 <UserQuestionAnswerHistory
                   entries={questionHistoryEntries}
@@ -4366,7 +4398,7 @@ export default function ChatArea({
             </React.Fragment>
           ) : shouldArchiveCompletedProcess ? (
             <>
-              {publicAssistantUpdates.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
+              {publicTurnUpdates.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
               {questionHistoryEntries.length > 0 && (
                 <UserQuestionAnswerHistory
                   entries={questionHistoryEntries}

@@ -179,7 +179,10 @@ export async function runIntentFirstResponse(params: Parameters<typeof runIntent
             body = parsed.body;
             if (delta) consumer?.(delta);
           },
-        }, controller.signal, [], 2048, { contextOwnership: "caller" });
+        }, controller.signal, [], 2048, {
+          ...(params.usageOwner ? { usageOwner: params.usageOwner } : {}),
+          contextOwnership: "caller",
+        });
       } finally {
         lane.release();
       }

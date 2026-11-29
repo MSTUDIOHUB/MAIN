@@ -39,10 +39,12 @@ export interface RuntimeV2ReadOnlyLoopResult {
 
 /** Independent read-only strategies sharing the canonical controller. */
 export async function runRuntimeV2ReadOnlyLoop(input: RuntimeV2ReadOnlyLoopInput): Promise<RuntimeV2ReadOnlyLoopResult> {
+  let retryDeadlineAt: number | undefined;
   const controller = new RuntimeV2Controller(input.ports, input.initial, {
     abortSignal: input.signal,
     isExternalCancellationPending: input.isExternalCancellationPending,
     logEvent: input.logEvent,
+    providerRetryDeadlineAt: () => retryDeadlineAt,
   });
   if (!input.initial) await controller.admit({
     turn: input.turn, run: input.run, strategy: input.strategy || "chat", objective: input.objective,
@@ -53,6 +55,7 @@ export async function runRuntimeV2ReadOnlyLoop(input: RuntimeV2ReadOnlyLoopInput
     acceptanceCriteria: ["current_complete_answer_without_unexecuted_actions"], initialPhase: input.collectWorkspace ? "preparing" : "observing",
   });
   const startedAt = controller.snapshot().aggregate?.events.find((event) => event.type === "run.started")?.at ?? input.now();
+  retryDeadlineAt = input.deadlineMs === undefined ? undefined : startedAt + input.deadlineMs;
   if (input.initial?.aggregate?.terminalOutcome || input.initial?.aggregate?.phase === "finalizing") await controller.resumeTerminalProjection();
   else if (input.initial?.aggregate?.strategy === "analyze" && !input.signal.aborted) await controller.restoreProactiveSubagents();
   while (true) {
@@ -77,6 +80,7 @@ export async function runRuntimeV2ReadOnlyLoop(input: RuntimeV2ReadOnlyLoopInput
       continue;
     }
     if (state.scheduledCommands.length) { await controller.resumeScheduled(); continue; }
+    if (state.recovery.exhausted) { await controller.driveOnce(); continue; }
     // Inspect a slow request's result BEFORE considering elapsed recovery time.
     const answer = latestReadOnlyAnswer(state, { allowPendingChildJoin: true });
     if (answer) {
@@ -92,7 +96,7 @@ export async function runRuntimeV2ReadOnlyLoop(input: RuntimeV2ReadOnlyLoopInput
     }
     // A malformed conclusion is recoverable protocol evidence. The durable
     // stall lease bounds retries; an individual weak response is not terminal.
-    if (input.deadlineMs !== undefined && input.now() - startedAt >= input.deadlineMs) {
+    if (retryDeadlineAt !== undefined && input.now() >= retryDeadlineAt) {
       await controller.driveOnce({ resultKind: "error", resultReason: "调用方指定的运行时限已到，未生成可发布的回答。" });
       continue;
     }

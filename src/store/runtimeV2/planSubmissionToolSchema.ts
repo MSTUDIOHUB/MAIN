@@ -14,7 +14,7 @@ export const SUBMIT_WORK_PLAN_TOOL: ToolDefinition = {
         planMarkdown: {
           type: "string",
           description:
-            "清晰的 Markdown 计划正文（包含问题诊断、设计思路与关键注意事项）。",
+            "清晰的 Markdown 计划正文（包含问题诊断、方案选型与取舍、文件职责边界 File Structure 与关键接口约定、主要风险与注意事项）。",
         },
         changes: {
           type: "array",
@@ -32,11 +32,11 @@ export const SUBMIT_WORK_PLAN_TOOL: ToolDefinition = {
                 type: "array",
                 minItems: 1,
                 items: { type: "string" },
-                description: "涉及的工作区相对文件路径列表",
+                description: "涉及的工作区相对文件路径列表；单步尽量聚焦单一职责的精确文件集合，避免无关模块混入同一步骤，以便按 dependsOn 排序或互斥并行。",
               },
               change: {
                 type: "string",
-                description: "具体的代码或行为改动说明",
+                description: "具体的代码或行为改动说明，写明目标符号/接口签名、核心逻辑决策与边界行为，避免“优化实现”类泛化描述。",
               },
               expectedOutcome: { type: "string", description: "可选，预期结果" },
               basis: {
@@ -79,7 +79,7 @@ export const SUBMIT_WORK_PLAN_TOOL: ToolDefinition = {
               useProjectEditor: { type: "boolean", description: "Unity 或团结 PlayMode 验收设置为 true。命令用 unity test . --mode PlayMode --filter SuiteName，填写确定的正整数用例数。审批涵盖同一工程版本和测试筛选的在线与批处理方式。" },
               expectedOutcome: {
                 type: "string",
-                description: "预期的验证通过结果说明",
+                description: "预期的验证通过结果与失败判据（能区分改动前后行为是否生效）。",
               },
               required: { type: "boolean", description: "可选，finite_command、browser、desktop 默认 true；assertion、advisory 始终为 false，即使填写 true。" },
               stepIndexes: {

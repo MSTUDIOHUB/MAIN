@@ -7996,6 +7996,12 @@ function seedComposerMainShortcutsScenario() {
     }));
   };
 
+  bridge.setActiveProfile = (profile: "local" | "cloud") => {
+    useAppStore.setState((state) => ({
+      config: { ...state.config, activeProfile: profile },
+    }));
+  };
+
   bridge.admitProjectInitDirect = () =>
     useAppStore.getState().acceptWorkspaceInstruction({
       text: "/init",
@@ -9957,6 +9963,12 @@ function seedCloudToolProtocolScenario(scenario: string) {
   bridge.setThemeMode = (mode: "system" | "light" | "dark" | "black") => {
     useAppStore.setState((state) => ({
       config: { ...state.config, themeMode: mode },
+    }));
+  };
+
+  bridge.setActiveProfile = (profile: "local" | "cloud") => {
+    useAppStore.setState((state) => ({
+      config: { ...state.config, activeProfile: profile },
     }));
   };
 

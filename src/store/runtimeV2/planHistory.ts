@@ -4,14 +4,17 @@ import type { AgentMessage } from "../../lib/agentMessages";
 import { runtimeV2ClarificationMessage } from "./clarificationHistory";
 import type { RuntimeV2RunIdentity, TurnAggregateV1, WorkPlanRuntimeEvidence } from "../../lib/runtime-v2";
 import { planSkillReceipt } from "./planSkillGuidance";
+import { providerAssistantHistory, providerToolResultId } from "./providerChatHistory";
 
 /** Keep a tool reply with its latest invocation, even when recovery has
  * appended context or diagnostics after the unfinished exchange. */
 export function appendPlanToolResult(messages: AgentMessage[], callId: string, content: string): void {
-  const result: AgentMessage = { role: "tool", tool_call_id: callId, content };
   for (let i = messages.length - 1; i >= 0; i--) {
     const parent = messages[i]!;
     if (parent.role !== "assistant" || !parent.tool_calls?.some(call => call.id === callId)) continue;
+    const providerToolCallId = providerToolResultId(parent, callId);
+    const result: AgentMessage = { role: "tool", tool_call_id: callId, content,
+      ...(providerToolCallId ? { providerToolCallId } : {}) };
     const groupIds = new Set(parent.tool_calls.map(call => call.id));
     let end = i + 1;
     while (messages[end]?.role === "tool" && groupIds.has(messages[end]!.tool_call_id!)) {
@@ -24,7 +27,7 @@ export function appendPlanToolResult(messages: AgentMessage[], callId: string, c
     messages.splice(end, 0, result);
     return;
   }
-  messages.push(result);
+  messages.push({ role: "tool", tool_call_id: callId, content });
 }
 
 /** Rebuild the Plan transcript and its evidence index from the sole ledger.
@@ -58,7 +61,7 @@ export function restorePlanHistory(input: {
     if (reply) input.messages.push(reply);
     if (event.type === "provider.responded") {
       const calls = event.result.toolCalls;
-      input.messages.push({ role: "assistant", content: event.result.visibleText || "",
+      input.messages.push(providerAssistantHistory(event.result) ?? { role: "assistant", content: event.result.visibleText || "",
         ...(calls.length ? { tool_calls: calls.map((call) => ({ id: call.id, type: "function" as const, function: { name: call.name, arguments: JSON.stringify(call.arguments) } })) } : {}),
       });
       for (const call of calls) {
@@ -66,10 +69,10 @@ export function restorePlanHistory(input: {
         const receipt = scheduled ? receipts.get(scheduled.command.idempotencyKey) : undefined;
         const content = receipt?.type === "tool.completed" ? receipt.modelContent ?? receipt.presentation?.message : undefined;
         if (!receipt && input.omitUnsettledCalls && event === responses[responses.length - 1] && input.aggregate.pendingToolCalls.some(pending => pending.id === call.id)) continue;
-        input.messages.push({ role: "tool", tool_call_id: call.id, content: content ?? JSON.stringify({
+        appendPlanToolResult(input.messages, call.id, content ?? JSON.stringify({
           status: receipt?.status || "interrupted", historicalContentUnavailable: true,
           instruction: "The old checkpoint did not retain this receipt body. Read the source again if needed; do not infer missing facts.",
-        }) });
+        }));
       }
       if (event.result.diagnostics.length) input.messages.push({ role: "system", content: JSON.stringify({ planProviderFeedback: event.result.diagnostics }) });
     }

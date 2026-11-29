@@ -217,6 +217,22 @@ fn selected_suites(
     Some(json!({"status":"discovered", "suites":suites}))
 }
 
+pub(super) fn contains_declared_fixture(project: &Path, sources: &[String], fixture: &str) -> bool {
+    candidates(project, sources).0.contains(fixture)
+}
+
+pub(super) fn matches_declared_cases(result: &Value, fixture: &str, expected: &[String]) -> bool {
+    let fixtures = BTreeSet::from([fixture.to_string()]);
+    selected_suites(result, &fixtures, &BTreeSet::new())
+        .and_then(|result| result.pointer("/suites/0/cases").cloned())
+        .is_some_and(|value| {
+            value.as_array().is_some_and(|cases| {
+                cases.len() == expected.len() &&
+                    cases.iter().all(|case| case.as_str().is_some_and(|name| expected.iter().any(|item| item == name)))
+            })
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,8 +270,12 @@ mod tests {
             selected_suites(&report, &candidates, &BTreeSet::new()).unwrap()["suites"],
             json!([{"filter":"Controls.Receiver","cases":["Controls.Receiver.Works(1)"]}])
         );
+        let names = vec!["Controls.Receiver.Works(1)".to_string()];
+        assert!(matches_declared_cases(&report, "Controls.Receiver", &names));
+        assert!(!matches_declared_cases(&report, "Controls.Receiver", &["Controls.Receiver.Works(2)".into()]));
         report["Tests"][2] = item("Controls.ReceiverMock.Works", "Other.Tests", false);
         assert!(selected_suites(&report, &candidates, &BTreeSet::new()).is_none());
+        assert!(!matches_declared_cases(&report, "Controls.Receiver", &names));
     }
 }
 

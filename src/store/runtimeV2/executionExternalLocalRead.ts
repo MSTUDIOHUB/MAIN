@@ -58,12 +58,14 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
   readonly failureContextTarget: string;
   readonly signal?: AbortSignal;
 }): Promise<RuntimeV2ToolAuthorizationResolution> {
+  input.signal?.throwIfAborted();
   let authorization = await authorizeToolForCurrentTurn(
     input.ports,
     input.toolName,
     input.args,
     { command: input.command, target: input.target },
   );
+  input.signal?.throwIfAborted();
   if (
     !authorization.allowed &&
     authorization.approvalRequired === true &&
@@ -97,6 +99,9 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
       shellPermissionDecision: authorization.shellPermissionDecision,
       signal: input.signal,
     });
+    // The owner cancellation transaction settles an instruction that never
+    // ran. Returning an authorization failure here would race its checkpoint.
+    input.signal?.throwIfAborted();
     if (review.action === "reject") {
       const externalRead = authorization.risk === "local_file_read";
       const reason = input.ports.context.phaseLanguage === "en"
@@ -150,6 +155,7 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
     if (review.action === "accept") {
       const pendingAuthorization = authorization;
       authorization = await authorizeToolForCurrentTurn(input.ports, input.toolName, input.args, { command: input.command, target: input.target });
+      input.signal?.throwIfAborted();
       const sameReview = authorization.approvalRequired === true &&
         authorization.risk === pendingAuthorization.risk &&
         authorization.approvalRequiredCapability === pendingAuthorization.approvalRequiredCapability;

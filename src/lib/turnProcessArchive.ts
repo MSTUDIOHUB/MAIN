@@ -174,6 +174,7 @@ function isProcessArchiveCandidate(block: any, finalVisibleAgentIndex: number, b
     return block.variant !== "context_compression" &&
       block.variant !== "plan_quality_gate" &&
       block.variant !== "plan_execution_checkpoint" &&
+      block.variant !== "unity_game_view_capture" &&
       block.variant !== "execution_checkpoint";
   }
   return block.type === "tool" || block.type === "progress" || block.type === "thought" || block.type === "jobList" || block.type === "agent" || block.type === "system";
@@ -192,6 +193,7 @@ function isLiveProcessCandidate(block: any): boolean {
     return block.variant !== "context_compression" &&
       block.variant !== "plan_quality_gate" &&
       block.variant !== "plan_execution_checkpoint" &&
+      block.variant !== "unity_game_view_capture" &&
       block.variant !== "execution_checkpoint";
   }
   if (block.type === "tool") {

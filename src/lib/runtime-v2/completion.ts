@@ -240,7 +240,7 @@ export function decideRuntimeV2TerminalOutcome(
     const hasVerifiedEffect =
       facts.mutationCount > 0 &&
       facts.hasAcceptanceValidation &&
-      facts.failedValidationCount === 0;
+      (facts.failedValidationCount === 0 || !!deriveRuntimeV2ExecutionContract(aggregate));
     if (!facts.hasProviderConclusion) return null;
     if (hasVerifiedEffect) {
       if (reviewLedger.breaksAcceptance) {

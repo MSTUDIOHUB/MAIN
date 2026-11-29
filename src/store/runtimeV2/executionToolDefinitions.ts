@@ -22,7 +22,7 @@ const RESOLVE_REVIEW_FINDING_TOOL: ToolDefinition = {
   function: {
     name: RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
     description:
-      "Record the parent's verified disposition for a review subagent finding. Use 'repaired' only after committed post-finding workspace mutation evidence fixes the defect; 'falsified' only with current-hash source or passing validation evidence refuting it; 'deferred_unresolved' with explicit breaks_acceptance boolean when leaving it unresolved.",
+      "Record the parent's verified disposition for a review subagent finding. Evaluate every finding technically against actual code and tests rather than agreeing performatively. Use 'repaired' only after committed post-finding workspace mutation evidence fixes a confirmed defect; 'falsified' with current-hash source or passing validation evidence when the finding is a false positive; 'deferred_unresolved' with explicit breaks_acceptance boolean when leaving it unresolved.",
     parameters: {
       type: "object",
       properties: {

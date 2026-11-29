@@ -17,6 +17,7 @@ import {
 } from "../../lib/streaming";
 import { runtimeV2ExecutionEditorGuidance } from "./executionEditorGuidance";
 import { runtimeV2UnityCompilerDecision } from "../../lib/runtime-v2/unityRepairLoop";
+import { runtimeV2DeclaredUnityPlayModeInstruction } from "../../lib/runtime-v2/unityPlayMode";
 import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES, UNITY_GAME_VIEW_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { runtimeV2GameViewRequestContext, withRuntimeV2GameViewFallback } from "./executionUnityGameView";
 import type { ToolDefinition } from "../../lib/toolSchemas";
@@ -261,6 +262,7 @@ async function performRuntimeV2ProviderRequest(
     content: [
       approvedPlan?.frontierInstruction || "",
       editorGuidance.instruction,
+      requestMode === "validate" ? runtimeV2DeclaredUnityPlayModeInstruction(aggregate) : "",
       projectValidationReceipt,
       aggregate?.strategy === "execute" && executionContract
         ? `Execution contract coverage (current mutation boundary): ${JSON.stringify(runtimeV2DirectExecuteContractCoverage(aggregate))}. Complete the missing targets and declared checks before a success report.`
@@ -576,6 +578,7 @@ async function performRuntimeV2ProviderRequest(
       input.textEnvelope ? [] : providerTools,
       maxOutputTokens,
       {
+        usageOwner: input.command.run,
         ...(effectiveToolChoice ? { toolChoice: effectiveToolChoice } : {}),
         ...gameView.options,
         timeoutMs: input.timeoutMs,
@@ -675,6 +678,7 @@ async function performRuntimeV2ProviderRequest(
         input.textEnvelope ? [] : providerTools,
         maxOutputTokens,
         {
+          usageOwner: input.command.run,
           ...(effectiveToolChoice ? { toolChoice: effectiveToolChoice } : {}),
           ...gameView.options,
           timeoutMs: input.timeoutMs,
@@ -778,6 +782,9 @@ async function performRuntimeV2ProviderRequest(
         : []),
     ],
   });
+  const providerResult = result.providerAssistantReplay && !outputTruncated
+    ? { ...normalized, providerAssistantReplay: result.providerAssistantReplay }
+    : normalized;
   input.ports.logStoreEvent("runtime_v2_provider_normalized_shape", {
     turnId: input.command.run.turnId, runId: input.command.run.runId,
     mode: input.command.payload.mode,
@@ -787,6 +794,6 @@ async function performRuntimeV2ProviderRequest(
     visibleTextChars: normalized.visibleText?.length || 0,
   });
   return carryReasoningFallback && normalized.toolCalls.length > 0 && !normalized.diagnostics.length
-    ? { ...normalized, reasoningActionScope }
-    : normalized;
+    ? { ...providerResult, reasoningActionScope }
+    : providerResult;
 }

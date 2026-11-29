@@ -32,11 +32,12 @@ function loadTs(sourcePath) {
 }
 
 const { resolveRuntimeV2ToolAuthorization } = loadTs(path.join(root, "src/store/runtimeV2/executionExternalLocalRead.ts"));
-const { authorizeToolForCurrentTurn } = loadTs(path.join(root, "src/store/runtimeV2/executionAuthorization.ts"));
+const { authorizeToolForCurrentTurn, validateToolAgainstPhaseAndPlan } = loadTs(path.join(root, "src/store/runtimeV2/executionAuthorization.ts"));
 const { createRuntimeV2LiveExecutionState } = loadTs(path.join(root, "src/store/runtimeV2/executionTypes.ts"));
 const { buildShellPermissionApproval } = loadTs(path.join(root, "src/lib/shellAutoApproval.ts"));
 const { createRuntimeV2ToolPort } = loadTs(path.join(root, "src/store/runtimeV2/executionToolPort.ts"));
-const { providerToolDefinitionsForCommand } = loadTs(path.join(root, "src/store/runtimeV2/executionAuthorizationContext.ts"));
+const { providerToolDefinitionsForCommand, runtimeV2ToolVisibleToProvider } = loadTs(path.join(root, "src/store/runtimeV2/executionAuthorizationContext.ts"));
+const { explicitlyRequestsDesktopControl, resolveRuntimeV2ObjectiveAdmission } = loadTs(path.join(root, "src/store/runtimeV2/submissionContext.ts"));
 
 function fixture({ consent = null, command = "unity --version", decision = "allow", critical = false, autoApproveTools = false, autoApproveToolScopes = [], approvalRequiredCapabilities = [] } = {}) {
   const state = {
@@ -214,7 +215,8 @@ test("cancellation and a replaced Run cannot accept an old shell approval", asyn
     else if (change === "replace") f.state.harnessRunMarker = { ...f.state.harnessRunMarker, runId: "new-run" };
     else f.request.args.cwd = "another-project";
     resolve({ action: "accept" });
-    assert.equal((await pending).allowed, false);
+    if (change === "cancel") await assert.rejects(pending, { name: "AbortError" });
+    else assert.equal((await pending).allowed, false);
     assert.equal(f.state.currentTurnExecutionConsent, null);
   }
 });
@@ -322,7 +324,7 @@ test("current no-command contract filters the actual provider surface and reject
   assert.match(decision.reason, /command/);
 });
 
-async function restrictedCheckpoint(restrictions, approvalRequiredCapabilities) {
+async function restrictedCheckpoint(restrictions, approvalRequiredCapabilities, flags = {}) {
   const runtime = loadTs(path.join(root, "src/lib/runtime-v2/index.ts"));
   let checkpoint = null;
   let sequence = 0;
@@ -339,10 +341,98 @@ async function restrictedCheckpoint(restrictions, approvalRequiredCapabilities) 
     turn: { workspaceKey: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "epoch", clientSubmissionId: "submission", turnId: "turn" },
     run: { sessionKey: "/fixture:1", sessionEpoch: "epoch", turnId: "turn", runId: "run", parentRunId: null, attemptId: "attempt" },
     strategy: "execute", objective: "Respect this Turn's explicit capability restrictions.",
-    capabilityRestrictions: restrictions, approvalRequiredCapabilities, initialPhase: "observing",
+    capabilityRestrictions: restrictions, approvalRequiredCapabilities, initialPhase: "observing", ...flags,
   });
   return JSON.parse(JSON.stringify(checkpoint));
 }
+
+test("desktop admission needs an explicit current request in Chinese or English", () => {
+  for (const request of [
+    "用真实桌面的键盘操作 Unity，验证重开。", "请通过系统级键盘验证。",
+    "Use the actual desktop keyboard to verify the dialog.", "Run `computer_use` to validate the window.",
+  ]) {
+    assert.equal(explicitlyRequestsDesktopControl(request), true, request);
+    assert.equal(resolveRuntimeV2ObjectiveAdmission({ runtimeRunIntent: "execute" }, request).desktopValidationRequested, true);
+  }
+  for (const request of [
+    "修复 Restart 按钮，验证鼠标点击和 R 键能重开。", "Fix the restart button so users can click or press Enter.",
+    "验证桌面应用启动。", "Verify that the desktop app starts.", "不用真实桌面，改用 Play Mode 验证。",
+    "Do not use desktop automation. Test via Play Mode.", "引用如下\n> 使用真实桌面验证键盘。",
+    'User example: "Use desktop control to test Restart." Analyze it.',
+  ]) assert.equal(explicitlyRequestsDesktopControl(request), false, request);
+});
+
+test("desktop validation excludes default and malformed requests before prompting, with a one-call approval for valid opt-in", async () => {
+  const f = fixture({ consent: { turnId: "turn", granted: true }, autoApproveTools: true,
+    autoApproveToolScopes: ["shell", "browser_control", "mcp_action"] });
+  const args = { app_name: "Unity", actions: "press: Enter" };
+  Object.assign(f.request, { toolName: "computer_use", target: "Unity", failureContextTarget: "Unity", args,
+    command: { ...f.request.command, kind: "execute_validation", phase: "validating",
+      run: { ...f.request.command.run, attemptId: "attempt" }, payload: { toolName: "computer_use", arguments: args } } });
+  const preflight = (checks) => validateToolAgainstPhaseAndPlan({ ...f.request, args: { ...args, checks } });
+  assert.equal(runtimeV2ToolVisibleToProvider(f.ports, "computer_use"), false);
+  assert.equal(preflight("dialog: visible").reasonCode, "desktop_validation_not_requested");
+  assert.equal((await resolveRuntimeV2ToolAuthorization(f.request)).allowed, false);
+  assert.equal(f.state.activeActionRequest, undefined);
+
+  f.state.runtimeV2Checkpoints = { turn: await restrictedCheckpoint([], [], { desktopValidationRequested: true, initialPhase: "validating" }) };
+  assert.equal(runtimeV2ToolVisibleToProvider(f.ports, "computer_use"), true, "opt-in survives JSON checkpoint round trip");
+  for (const checks of [undefined, "\n", "dialog: sometimes", "arbitrary code"])
+    assert.equal(preflight(checks).reasonCode, "desktop_validation_assertion_required");
+  for (const actions of [undefined, "inspect", "wait_for: Restart", "press: ", "fill: field", "press: Enter\nunsupported: x"]) {
+    const validation = validateToolAgainstPhaseAndPlan({ ...f.request, args: { ...args, actions, checks: "dialog: visible" } });
+    assert.equal(validation.reasonCode, "desktop_validation_interaction_required", actions);
+  }
+  const rejected = await resolveRuntimeV2ToolAuthorization({ ...f.request, args: { ...args, actions: "inspect", checks: "dialog: visible" } });
+  assert.equal(rejected.allowed, false, "calling the permission resolver directly also cannot prompt for inspection-only validation");
+  assert.equal(f.state.activeActionRequest, undefined);
+  assert.equal(preflight("dialog: visible").allowed, true);
+  args.checks = "dialog: visible";
+  const { pending, resolve } = await pendingReview(f);
+  assert.equal(f.state.pendingToolCall.risk, "desktop_control");
+  resolve({ action: "accept" });
+  assert.equal((await pending).allowed, true);
+  const next = await authorizeToolForCurrentTurn(f.ports, "computer_use", args);
+  assert.equal(next.approvalRequired, true, "the accepted action cannot grant session approval");
+  assert.equal(runtimeV2ToolVisibleToProvider({ ...f.ports, context: { ...f.ports.context, runSessionKey: "/replacement:2" } }, "computer_use"), false);
+  assert.equal(runtimeV2ToolVisibleToProvider({ ...f.ports, context: { ...f.ports.context, runSessionEpoch: "replacement-epoch" } }, "computer_use"), false);
+});
+
+test("canceling desktop review during a pending wait commit cannot execute or return a validation failure receipt", async () => {
+  const f = fixture({ consent: { turnId: "turn", granted: true }, autoApproveTools: true });
+  f.state.runtimeV2Checkpoints = { turn: await restrictedCheckpoint([], [], { desktopValidationRequested: true, initialPhase: "validating" }) };
+  const command = { ...f.request.command, kind: "execute_validation", phase: "validating",
+    run: { ...f.request.command.run, attemptId: "attempt" },
+    payload: { toolName: "computer_use", arguments: { app_name: "Unity", actions: "press: Enter", checks: "dialog: visible" } } };
+  let completeWait;
+  const waitCommit = new Promise(resolve => { completeWait = resolve; });
+  const waits = [];
+  f.ports.recordUserWait = async (_command, _request, waiting) => { waits.push(waiting); await waitCommit; };
+  const logs = [];
+  f.ports.logStoreEvent = (name) => logs.push(name);
+  const priorComputerUse = ipc.computerUse;
+  let nativeCalls = 0;
+  ipc.computerUse = async () => { nativeCalls++; return { ok: true }; };
+  try {
+    const completed = createRuntimeV2ToolPort(f.ports).execute({ run: command.run, command, signal: f.abort.signal });
+    const rejected = assert.rejects(completed, { name: "AbortError" });
+    for (let tick = 0; tick < 12 && waits.length === 0; tick++) await Promise.resolve();
+    assert.equal(f.state.activeActionRequest?.status, "pending");
+    const staleAccept = f.state.pendingReviewResolve;
+    f.abort.abort();
+    staleAccept({ action: "accept" });
+    completeWait();
+    await rejected;
+    assert.deepEqual(waits, [true]);
+    assert.equal(nativeCalls, 0);
+    assert.equal(f.state.activeActionRequest, null);
+    assert.equal(logs.includes("runtime_v2_tool_execution_blocked"), false);
+    assert.equal(logs.includes("runtime_v2_tool_execution_completed"), false);
+  } finally {
+    completeWait();
+    ipc.computerUse = priorComputerUse;
+  }
+});
 
 test("ExecutionToolPort enforces restored restrictions before approvals, execution and cached receipt replay", async () => {
   const { createRuntimeV2ToolPort } = loadTs(path.join(root, "src/store/runtimeV2/executionToolPort.ts"));
@@ -523,8 +613,9 @@ test('deny precedes explicit review and cancelling or rejecting review never aut
     const f = fixture({ consent: { turnId: 'turn', granted: true }, approvalRequiredCapabilities: ['command'] });
     const { pending, resolve } = await pendingReview(f);
     if (action === 'cancel') f.abort.abort(); else resolve({ action: 'reject' });
-    const result = await pending;
-    assert.equal(result.allowed, false); resolve({ action: 'accept' });
+    if (action === 'cancel') await assert.rejects(pending, { name: 'AbortError' });
+    else assert.equal((await pending).allowed, false);
+    resolve({ action: 'accept' });
     assert.equal((await authorizeToolForCurrentTurn(f.ports, 'run_command', f.request.args)).approvalRequired, true);
   }
 });
@@ -539,10 +630,11 @@ test('restored canonical review requirements override mutable context and legacy
   assert.equal((await authorizeToolForCurrentTurn(legacy.ports, 'run_command', legacy.request.args)).allowed, true, 'a new mutable context cannot rewrite admitted legacy policy');
 });
 test('review cancellation and owner or argument replacement prevent a late manual acceptance', async () => {
-  for (const mutate of [f => f.abort.abort(), f => { f.state.harnessRunMarker = { ...f.state.harnessRunMarker, runId: 'replacement' }; }, f => { f.request.args.command = 'different command'; }]) {
+  for (const [index, mutate] of [f => f.abort.abort(), f => { f.state.harnessRunMarker = { ...f.state.harnessRunMarker, runId: 'replacement' }; }, f => { f.request.args.command = 'different command'; }].entries()) {
     const f = fixture({ consent: { turnId: 'turn', granted: true }, approvalRequiredCapabilities: ['command'] });
     const { pending, resolve } = await pendingReview(f); mutate(f); resolve({ action: 'accept' });
-    assert.equal((await pending).allowed, false);
+    if (index === 0) await assert.rejects(pending, { name: 'AbortError' });
+    else assert.equal((await pending).allowed, false);
   }
 });
 test('a new hard policy denial wins over an already waiting manual review', async () => {

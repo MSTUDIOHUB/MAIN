@@ -67,6 +67,74 @@ const planContinuationCandidates = [
   { id: "collector:v1", title: "Unity collector", objective: "Prototype a collectible game", status: "review" },
 ];
 
+test("documented thinking cloud endpoints request non-thinking or low reasoning and unknown thinking endpoints recover once on reasoning truncation", async () => {
+  for (const [endpoint, apiFormat, model, reasoningRequest] of [
+    ["https://api.deepseek.com/v1", "chat_completions", "deepseek-v4-pro", "off"],
+    ["https://api.deepseek.com", "chat_completions", "deepseek-v4-pro", "off"],
+    ["https://api.moonshot.cn/v1", "chat_completions", "kimi-k2.6", "off"],
+    ["https://api.moonshot.ai/v1", "chat_completions", "kimi-k3.1-pro", "off"],
+    ["https://api.moonshot.cn/v1", "chat_completions", "moonshot-v1-8k", undefined],
+    ["https://open.bigmodel.cn/api/paas/v4", "chat_completions", "glm-4.6", "off"],
+    ["https://open.bigmodel.cn/api/paas/v4", "chat_completions", "glm-4", undefined],
+    ["https://ark.cn-beijing.volces.com/api/v3", "chat_completions", "doubao-seed", "off"],
+    ["https://api.deepseek.com", "responses", "deepseek-v4-pro", undefined],
+    ["https://api.deepseek.com.fixture.invalid/v1", "chat_completions", "thinking-model", undefined],
+  ]) {
+    const result = await loadPreflight(null, async (_messages, settings, _callbacks, _signal, tools, maxTokens, options) => {
+      assert.equal(settings.reasoningRequest, reasoningRequest, `${endpoint} ${model}`);
+      assert.deepEqual(tools, []);
+      assert.equal(maxTokens, 512);
+      assert.deepEqual(options.responseFormat, { type: "json_object" });
+      return { content: JSON.stringify(candidate()), finishReason: "stop", toolCalls: [] };
+    })({
+      ...params,
+      config: { activeProfile: "cloud", cloud: { provider: "OpenAI Compatible", endpoint, apiFormat, model } },
+    });
+    assert.equal(result.intent, "respond");
+  }
+  // Note: ark.cn-beijing.volces.com supports thinking toggle too; verify it requests off and unknown gateway retries with 4096 when reasoning truncates.
+  const arkSettings = [];
+  await loadPreflight(null, async (_messages, settings) => {
+    arkSettings.push(settings.reasoningRequest);
+    return { content: JSON.stringify(candidate()), finishReason: "stop", toolCalls: [] };
+  })({
+    ...params,
+    config: { activeProfile: "cloud", cloud: { provider: "OpenAI Compatible", endpoint: "https://ark.cn-beijing.volces.com/api/v3", apiFormat: "chat_completions", model: "doubao-seed" } },
+  });
+  assert.deepEqual(arkSettings, ["off"]);
+
+  const caps = [];
+  const recovered = await loadPreflight(null, async (_messages, settings, _callbacks, _signal, _tools, maxTokens, options) => {
+    caps.push({ reasoningRequest: settings.reasoningRequest, maxTokens, limit: options.reasoningOnlyCharLimit });
+    if (caps.length === 1) {
+      return { content: "", reasoningContent: "weighing options...", finishReason: "length", toolCalls: [] };
+    }
+    return { content: JSON.stringify(candidate()), finishReason: "stop", toolCalls: [] };
+  })({
+    ...params,
+    config: { activeProfile: "cloud", cloud: { provider: "OpenAI Compatible", endpoint: "https://api.siliconflow.cn/v1", apiFormat: "chat_completions", model: "Qwen/Qwen3-Thinking" } },
+  });
+  assert.equal(recovered.intent, "respond");
+  assert.deepEqual(caps, [
+    { reasoningRequest: undefined, maxTokens: 512, limit: undefined },
+    { reasoningRequest: undefined, maxTokens: 4096, limit: 12_000 },
+  ]);
+
+  let emptyLengthCalls = 0;
+  const emptyLengthDiagnostics = [];
+  const failed = await loadPreflight(null, async () => {
+    emptyLengthCalls += 1;
+    return { content: "", finishReason: "length", toolCalls: [] };
+  })({
+    ...params,
+    onDiagnostic: (item) => emptyLengthDiagnostics.push(item),
+    config: { activeProfile: "cloud", cloud: { provider: "OpenAI Compatible", endpoint: "https://api.siliconflow.cn/v1", apiFormat: "chat_completions", model: "Qwen/Qwen3-Thinking" } },
+  });
+  assert.equal(failed, null);
+  assert.equal(emptyLengthCalls, 1);
+  assert.deepEqual(emptyLengthDiagnostics, [{ code: "incomplete_output", finishReason: "length", contentChars: 0 }]);
+});
+
 test("one tool-free semantic request distinguishes continuing, revising and discussing a scoped plan", async () => {
   for (const [input, kind, expectedIntent, language] of [
     ["继续完成计划方案", "continue", "respond", "zh"],

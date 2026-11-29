@@ -112,6 +112,8 @@ export type RuntimeV2CompletionRequirement =
 export type RuntimeV2ToolEffectKind = "observation" | "workspace_change" | "external_operation";
 
 export interface RuntimeV2Objective {
+  /** Explicit current-user opt-in to OS-level desktop control. Per-call authorization still applies. */
+  readonly desktopValidationRequested?: true;
   readonly text: string;
   readonly completionRequirement?: RuntimeV2CompletionRequirement;
   /** Immutable current-request restrictions; never tool approval or scope. */
@@ -152,6 +154,7 @@ export interface RuntimeV2ExecutionValidationAuthority {
   readonly revision: number;
   readonly digest: string;
   readonly validationId: string;
+  readonly contractSlot?: { readonly revision: number; readonly slotId: string };
   readonly criterionIds: readonly string[];
   readonly targetPaths: readonly string[];
   readonly expectedTestCases?: number;
@@ -239,6 +242,7 @@ export interface RuntimeV2CommandReceipt {
   readonly actionFingerprint: string;
   readonly status: "succeeded" | "failed" | "canceled";
   readonly completedAt: number;
+  readonly providerRetryAt?: number;
 }
 
 export interface RuntimeV2TerminalOutcome {
@@ -283,6 +287,9 @@ export interface RuntimeV2NormalizedProviderResult {
   readonly commentary?: string;
   readonly toolCalls: readonly RuntimeV2NormalizedToolCall[];
   readonly diagnostics: readonly RuntimeV2ProviderDiagnostic[];
+  /** Provider-only continuation for this response's existing event owner. */
+  readonly providerAssistantReplay?: import("../openAiChatReplay").OpenAiChatAssistantReplay;
+  readonly providerToolCallIds?: Readonly<Record<string, string>>;
   /** Settled without execution at admission. These close every original
    * tool pair and survive restart without entering the effect scheduler. */
   readonly actionReceipts?: readonly {

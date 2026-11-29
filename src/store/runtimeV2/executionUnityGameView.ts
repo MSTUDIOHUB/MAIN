@@ -3,7 +3,9 @@ import { isProviderImageContentCompatibilityErrorMessage, type CompatibilityMess
 import { runtimeV2WorkspaceChangeReceipts, type RuntimeV2Command, type TurnAggregateV1 } from "../../lib/runtime-v2";
 import { UNITY_GAME_VIEW_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import type { ToolDefinition } from "../../lib/toolSchemas";
+import type { UserContextItem } from "../../lib/userContextItems";
 import { resolveTurnVisualPayloadBinding, resolveVisualContextDeliveryStateFromReceipt, type VisualTransportReceipt } from "../../lib/visualContext";
+import { createPersistedImageThumbnail } from "../../utils/imageUtils";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 
@@ -19,6 +21,7 @@ export const UNITY_GAME_VIEW_DEFINITION: ToolDefinition = {
 export interface RuntimeV2UnityGameViewCapture {
   readonly command: Pick<RuntimeV2Command, "run" | "idempotencyKey">;
   readonly imageDataUrl: string;
+  readonly thumbnailDataUrl?: string;
   sent?: true;
 }
 
@@ -45,12 +48,48 @@ export async function captureRuntimeV2UnityGameView(
       !Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) {
     return { status: "unavailable", message: result?.message || "The Unity Editor did not return a usable Game View frame." };
   }
-  // The text receipt is durable. Pixels stay in the current Run's memory and
-  // never enter the canonical transcript, checkpoint or tool presentation.
-  ports.live.unityGameViewCapture = { command, imageDataUrl };
+  const thumbnailDataUrl = await createPersistedImageThumbnail(imageDataUrl, [512, 256, 96]).catch(() => null);
+  signal.throwIfAborted();
+  // Full pixels are live data. A separate bounded thumbnail can be saved by
+  // the chat projection. The model-facing receipt and checkpoint stay text-only.
+  ports.live.unityGameViewCapture = { command, imageDataUrl, thumbnailDataUrl: thumbnailDataUrl || undefined };
   return {
     status: "captured", width, height,
     message: "A Game View frame was captured. Inspect the image attached to the model request when available. A file path or this receipt alone does not show the pixels. Re-capture if the image is unavailable after resuming.",
+  };
+}
+
+function runtimeV2UnityGameViewReceipt(
+  aggregate: TurnAggregateV1 | null | undefined,
+  run: RuntimeV2Command["run"],
+  capture: RuntimeV2UnityGameViewCapture | undefined,
+) {
+  if (!aggregate || !capture || run.runId !== capture.command.run.runId ||
+      run.turnId !== capture.command.run.turnId || run.sessionKey !== capture.command.run.sessionKey ||
+      run.sessionEpoch !== capture.command.run.sessionEpoch || run.attemptId !== capture.command.run.attemptId) return;
+  return aggregate.events.find(event => event.type === "tool.completed" &&
+    event.run.runId === run.runId && event.idempotencyKey === capture.command.idempotencyKey &&
+    event.status === "succeeded" && event.effectKind === "observation");
+}
+
+export function runtimeV2UnityGameViewAttachment(
+  aggregate: TurnAggregateV1,
+  run: RuntimeV2Command["run"],
+  capture: RuntimeV2UnityGameViewCapture | undefined,
+  language: "zh" | "en",
+): { toolCallId: string; image: UserContextItem } | undefined {
+  const receipt = runtimeV2UnityGameViewReceipt(aggregate, run, capture);
+  if (!capture || !receipt || receipt.type !== "tool.completed") return;
+  return {
+    toolCallId: receipt.idempotencyKey,
+    image: {
+      id: `unity-game-view:${receipt.idempotencyKey}`,
+      kind: "image",
+      label: language === "zh" ? "Unity 游戏画面" : "Unity Game View",
+      status: "ready",
+      previewDataUrl: capture.imageDataUrl,
+      thumbnailDataUrl: capture.thumbnailDataUrl,
+    },
   };
 }
 
@@ -59,13 +98,9 @@ export function runtimeV2UnityGameViewMessage(
   run: RuntimeV2Command["run"],
   capture: RuntimeV2UnityGameViewCapture | undefined,
 ): CompatibilityMessage | undefined {
-  if (!aggregate || !capture || run.runId !== capture.command.run.runId ||
-      run.turnId !== capture.command.run.turnId || run.sessionKey !== capture.command.run.sessionKey ||
-      run.sessionEpoch !== capture.command.run.sessionEpoch || run.attemptId !== capture.command.run.attemptId) return;
-  const receipt = aggregate.events.find(event => event.type === "tool.completed" &&
-    event.run.runId === run.runId && event.idempotencyKey === capture.command.idempotencyKey &&
-    event.status === "succeeded" && event.effectKind === "observation");
-  if (!receipt || runtimeV2WorkspaceChangeReceipts(aggregate).some(change => change.sequence > receipt.sequence)) return;
+  const receipt = runtimeV2UnityGameViewReceipt(aggregate, run, capture);
+  if (!aggregate || !capture || !receipt) return;
+  if (runtimeV2WorkspaceChangeReceipts(aggregate).some(change => change.sequence > receipt.sequence)) return;
   // Resuming after a user action or running another Editor-affecting action
   // can change the Game View even when nothing was written to disk.
   const laterEvents = aggregate.events.filter(event => event.sequence > receipt.sequence);

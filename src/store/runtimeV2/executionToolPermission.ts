@@ -75,6 +75,7 @@ export async function requestRuntimeV2ToolPermission(input: {
   readonly shellPermissionDecision?: ShellPermissionDecision;
   readonly signal?: AbortSignal;
 }): Promise<ToolReviewDecision> {
+  if (input.signal?.aborted) return { action: "error", error: "RUNTIME_V2_PERMISSION_REQUEST_CANCELED" };
   const set = input.ports.set;
   const externalRead = input.risk === "local_file_read";
   const normalizedTarget = externalRead
@@ -282,10 +283,14 @@ export async function requestRuntimeV2ToolPermission(input: {
   if (input.signal?.aborted) abort();
   else input.signal?.addEventListener("abort", abort, { once: true });
 
-  await input.ports.recordUserWait?.(input.command.idempotencyKey, request.requestId, true);
-  const resolved = await decision;
-  if (!input.signal?.aborted) await input.ports.recordUserWait?.(input.command.idempotencyKey, request.requestId, false);
-  input.signal?.removeEventListener("abort", abort);
+  let resolved: ToolReviewDecision;
+  try {
+    if (!input.signal?.aborted) await input.ports.recordUserWait?.(input.command.idempotencyKey, request.requestId, true);
+    resolved = await decision;
+    if (!input.signal?.aborted) await input.ports.recordUserWait?.(input.command.idempotencyKey, request.requestId, false);
+  } finally {
+    input.signal?.removeEventListener("abort", abort);
+  }
   if (resolved.action === "accept" && (
     input.signal?.aborted ||
     !ownsRuntimeV2PermissionRun(input.ports.get(), input.command) ||

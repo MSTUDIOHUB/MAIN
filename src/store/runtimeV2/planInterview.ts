@@ -14,6 +14,7 @@ import { SUBMIT_PLAN_DOCUMENT } from "./planDocumentProtocol";
 import { resolvePlanDocumentSaveRecovery } from "./planDocumentSavePort";
 import { settlePlanPause } from "./planQuestionControl";
 import { recoverRuntimeV2PlanCheckpointBoundary, restoreRuntimeV2PlanEmergencyTerminal } from "./planCheckpointRecovery";
+import { latestPlanProviderRequestRejected, PLAN_PROVIDER_RECOVERY_STALLED, planProviderRecoveryStalled, planProviderRequestRejection } from "./planProviderFailure";
 
 /** One durable interview owner, shared by conceptual plans and /规则 drafts. */
 export async function runRuntimeV2PlanInterview(input: RuntimeV2PlanRunnerInput) {
@@ -111,7 +112,10 @@ export async function runRuntimeV2PlanInterview(input: RuntimeV2PlanRunnerInput)
     const settlement = await recoverRuntimeV2PlanCheckpointBoundary({ ...recovery, error, canUseReservedTerminal: true });
     if (settlement) return settlement;
     const canceled = input.context.abortCtrl.signal.aborted;
-    const reason = canceled ? "用户停止了计划访谈。" : "计划访谈未能完成；已保留原始目标、问题与已确认答案。";
+    let reason = "计划访谈未能完成；已保留原始目标、问题与已确认答案。";
+    if (canceled) reason = "用户停止了计划访谈。";
+    else if (latestPlanProviderRequestRejected(ledger.snapshot(), identity.run)) reason = planProviderRequestRejection(input.context.phaseLanguage).reason;
+    else if (error instanceof Error && error.message === PLAN_PROVIDER_RECOVERY_STALLED) reason = planProviderRecoveryStalled(input.context.phaseLanguage).reason;
     input.logStoreEvent("runtime_v2_plan_interview_failed", { turnId: identity.turn.turnId, error: String(error) });
     try {
       await ledger.finishTerminal({ run: identity.run, resultKind: canceled ? "canceled" : "error", reason });

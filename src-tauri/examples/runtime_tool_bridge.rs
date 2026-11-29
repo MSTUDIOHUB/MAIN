@@ -317,9 +317,11 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
                 .map_err(|error| error.to_string())?;
             let binding: Option<tauri_app_lib::UnityConsoleCheckBinding> = serde_json::from_value(args["consoleBinding"].clone())
                 .map_err(|error| error.to_string())?;
-            let result = tauri_app_lib::run_unity_test_project(&root,
+            let expectation: Option<tauri_app_lib::UnityPlayModeExpectation> = serde_json::from_value(args["expectation"].clone())
+                .map_err(|error| error.to_string())?;
+            let result = tauri_app_lib::run_scoped_unity_test_project(&root,
                 args["approvedCommand"].as_str().ok_or("Missing admitted test command")?,
-                approval.as_ref(), binding.as_ref(), versions.as_ref(),
+                approval.as_ref(), binding.as_ref(), versions.as_ref(), expectation.as_ref(),
                 args["deadlineAt"].as_u64().ok_or("Missing Editor deadline")?, &AtomicBool::new(false))?;
             serde_json::to_value(result).map_err(|error| error.to_string())
         }

@@ -30,7 +30,7 @@ import { runtimeV2UnityPlayModeUnavailable } from "../../lib/runtime-v2/unityPla
 import { normalizeNetworkRead } from "../../lib/networkRead";
 import { resolveSubagentCapacityPolicy } from "../../lib/subagents";
 import type { ConversationTurn } from "../../lib/workflowModels";
-import { awaitCanceledTurnTerminalProjection, getPendingSessionCancellation } from "../sessionCancellationBarrier";
+import { watchRuntimeV2ExecutionCancellation } from "./executionCancellation";
 import {
   createRuntimeV2CheckpointPort,
   getRuntimeV2Checkpoint,
@@ -56,6 +56,7 @@ import {
   runtimeV2TerminalOutcomeToLegacy,
 } from "./executionRunnerIdentity";
 import { createRuntimeV2ProjectionPort } from "./projectionPort";
+import { runtimeV2UnityGameViewAttachment } from "./executionUnityGameView";
 import { restoreRuntimeV2SkillHistory } from "./executionSkillHistory";
 import { restoreRuntimeV2ExecutionHistory } from "./executionProviderHistory";
 import { projectFiniteValidationCommands } from "./executionProviderContext";
@@ -186,16 +187,27 @@ export async function runSubmitRuntimeV2Execute(
     now: Date.now,
     logStoreEvent: input.logStoreEvent,
   };
+  const signal = input.context.abortCtrl.signal;
+  const cancellation = watchRuntimeV2ExecutionCancellation(identity.turn, signal, input.get);
   const controller = new RuntimeV2Controller({
     checkpoint,
     provider: createRuntimeV2ProviderPort(executionPorts),
     tool: createRuntimeV2ToolPort(executionPorts),
     scheduler: createRuntimeV2SchedulerPort(executionPorts),
-    projection: createRuntimeV2ProjectionPort({ get: input.get, set: input.set, nextTaskId: () => input.get()._nextTaskId(), language: input.context.phaseLanguage, logStoreEvent: input.logStoreEvent }),
+    projection: createRuntimeV2ProjectionPort({
+      get: input.get,
+      set: input.set,
+      nextTaskId: () => input.get()._nextTaskId(),
+      language: input.context.phaseLanguage,
+      logStoreEvent: input.logStoreEvent,
+      getUnityGameViewAttachment: (aggregate) => runtimeV2UnityGameViewAttachment(
+        aggregate, identity.run, live.unityGameViewCapture, input.context.phaseLanguage,
+      ),
+    }),
     clockId: { now: Date.now, nextId, nextIdempotencyKey: ({ run, kind }) => `${run.runId}:${kind}:${nextId("idempotency")}` },
   }, existing ? { aggregate: existing.aggregate, revision: existing.revision } : undefined, {
-    abortSignal: input.context.abortCtrl.signal,
-    isExternalCancellationPending: () => getPendingSessionCancellation(identity.turn.sessionKey)?.turnId === identity.turn.turnId,
+    abortSignal: signal,
+    isExternalCancellationPending: cancellation.isPending,
     logEvent: input.logStoreEvent,
   });
   let providerRecoveryLease: RuntimeV2ProviderRecoveryStallLease | null = null;
@@ -220,6 +232,7 @@ export async function runSubmitRuntimeV2Execute(
         run: identity.run,
         strategy: continuationReference ? "plan" : "execute",
         objective: continuationSource ? continuationSource.aggregate.objective.text : admission.objective,
+        desktopValidationRequested: admission.desktopValidationRequested,
         subagentRequirement: input.context.turnInputContextSignals?.subagentRequirement,
         completionRequirement: continuationSource ? undefined : admission.completionRequirement,
         networkRead: input.context.networkRead,
@@ -473,6 +486,7 @@ export async function runSubmitRuntimeV2Execute(
       const terminal = runtimeV2ExecuteTerminalDecision({
         aggregate: before,
         signal: input.context.abortCtrl.signal,
+        language: input.context.phaseLanguage,
       });
       if (terminal) {
         await controller.driveOnce(terminal);
@@ -638,20 +652,7 @@ export async function runSubmitRuntimeV2Execute(
     );
   } catch (error) {
     const aggregate = controller.snapshot().aggregate;
-    const externallySettledCancellation =
-      input.context.abortCtrl.signal.aborted &&
-      await awaitCanceledTurnTerminalProjection({
-        sessionKey: identity.turn.sessionKey,
-        turnId: identity.turn.turnId,
-        getProjection: () => {
-          const state = input.get();
-          return {
-            runtimeEvents: state.runtimeEvents || [],
-            taskFlow: state.taskFlow || [],
-          };
-        },
-      });
-    if (externallySettledCancellation) {
+    if (await cancellation.waitForTerminal()) {
       for (const childAbort of live.childAbortControllers.values()) {
         childAbort.abort("runtime_v2_parent_canceled");
       }
@@ -789,6 +790,7 @@ export async function runSubmitRuntimeV2Execute(
     }
     throw error;
   } finally {
+    cancellation.dispose();
     clearInterval(input.context.timerInterval as ReturnType<typeof setInterval>);
   }
 }

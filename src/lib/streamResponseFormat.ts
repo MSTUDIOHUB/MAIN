@@ -41,6 +41,32 @@ export function isUnsupportedPromptProgressOption(message: string): boolean {
   return isRejectedOptionalStreamField(message, "return_progress", ["return_progress"]);
 }
 
+export function isUnsupportedThinkingOption(message: string): boolean {
+  return isRejectedOptionalStreamField(
+    message,
+    "(?:thinking(?:\\.type)?|reasoning_effort|chat_template_kwargs(?:\\.enable_thinking)?|enable_thinking|thinking_budget)",
+    ["thinking", "thinking.type", "reasoning_effort", "chat_template_kwargs", "chat_template_kwargs.enable_thinking", "enable_thinking", "thinking_budget"],
+  );
+}
+
+export function isUnsupportedAssistantReasoningOption(message: string): boolean {
+  return isRejectedOptionalStreamField(
+    message,
+    "(?:messages(?:\\[\\d+\\]|\\.\\d+)\\.(?:reasoning_content|reasoning)|reasoning_content|reasoning)",
+    ["reasoning_content", "reasoning"],
+  );
+}
+
+export function isUnsupportedJsonSchemaResponseFormat(message: string): boolean {
+  const text = String(message || "").toLowerCase();
+  if (!/^http\s+(?:400|422)\b/.test(text.trim())) return false;
+  if (/invalid[_ -]*(?:json[_ -]*)?schema|schema (?:is |was )?(?:invalid|unsupported)|unsupported (?:schema|keyword)|schema validation|\b(?:anyof|oneof|allof|additionalproperties|keyword)\b/.test(text)) {
+    return false;
+  }
+  if (!text.includes("json_schema") && !text.includes("response_format")) return false;
+  return /(?:json_schema[^.\r\n]{0,40}(?:not supported|unsupported|not allowed|invalid)|(?:only|expected|input should be|supported (?:values?|types?))[^.\r\n]{0,50}json_object)/.test(text);
+}
+
 function isRejectedOptionalStreamField(message: string, fieldPattern: string, params: readonly string[]): boolean {
   const text = String(message || "").toLowerCase();
   if (!/^http\s+(?:400|422)\b/.test(text.trim())) return false;

@@ -2352,9 +2352,9 @@ test("OpenAI-compatible chat replays assistant reasoning only with a discovered 
       { role: "tool", content: "ok", tool_call_id: "call_1" },
     ],
     {
-      baseUrl: "https://api.deepseek.com/v1",
+      baseUrl: "https://cloud-fixture.invalid/v1",
       apiKey: "test-key",
-      model: "deepseek-v4-pro",
+      model: "cloud-thinking-fixture",
       apiProtocol: "openai",
       apiFormat: "chat_completions",
       provider: "OpenAI",

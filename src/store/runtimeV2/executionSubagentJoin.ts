@@ -63,7 +63,7 @@ export function recordRuntimeV2JoinedChildAnchor(
       ? "When relying on a child fact, explicitly cite its exact evidence id in the next structured action or final answer."
       : "No child evidence id is available for parent adoption; continue the objective directly.",
     reviewFindingLines.some((line) => line.includes("[BLOCKING]"))
-      ? "Action required: verify each [BLOCKING] finding against current source/validation, repair within authorized scope if confirmed, and settle every blocking finding with resolve_review_finding."
+      ? "Action required: independently verify each [BLOCKING] finding against current source/validation rather than agreeing blindly; repair confirmed defects within authorized scope (repaired), or refute false positives with concrete evidence (falsified), and settle every blocking finding with resolve_review_finding."
       : "",
   ].filter(Boolean).join("\n");
   upsertRuntimeV2ContextAnchor(live, { key: contextEntryId, content });

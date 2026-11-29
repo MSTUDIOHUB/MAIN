@@ -19,6 +19,7 @@ import type { RuntimeV2Command } from "../../lib/runtime-v2";
 import { isRuntimeV2EditorDiagnosticRepair } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { aggregateForCurrentTurn } from "./executionAggregate";
+import { runtimeV2DesktopControlRequested } from "./executionDesktopValidation";
 import {
   deriveRuntimeV2ProviderEffectFacts,
   latestRuntimeV2CorrectiveMutationFailure,
@@ -365,6 +366,7 @@ export function filterRuntimeV2CapabilityRestrictedTools(
 }
 
 export function runtimeV2ToolVisibleToProvider(input: RuntimeV2ExecutionPortsInput, name: string): boolean {
+  if (name === "computer_use" && !runtimeV2DesktopControlRequested(input)) return false;
   if (runtimeV2ToolCapabilityRestriction(input, name)) return false;
   const origin = resolvedRuntimeV2CatalogEntry(authorizationFor(input), name)?.mcpTool?._mainMcpOrigin;
   // Repair uses the Console adapter that yields bound, typed Editor evidence.

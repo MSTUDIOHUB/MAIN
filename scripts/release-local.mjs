@@ -5,10 +5,11 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { APP_NAME, parseAppVersion, readArchivedReleaseNotes, syncReleaseVersions, writeUpdaterManifest, toWindowsWixVersion } from "./release_tools.mjs";
+import { APP_NAME, UPDATER_PLATFORM_ASSETS, parseAppVersion, readArchivedReleaseNotes, syncReleaseVersions, writeUpdaterManifest, toWindowsWixVersion } from "./release_tools.mjs";
 
 const DEFAULT_RELEASE_REPO = "MSTUDIOHUB/MAIN-Releases";
 const DEFAULT_UPDATE_REPO = "MSTUDIOHUB/MAIN-UpdateFeed";
+const MAC_ARM64_TARGET = "aarch64-apple-darwin";
 const WINDOWS_X64_TARGET = "x86_64-pc-windows-msvc";
 const RELEASE_NOTES_FILE_NAME = "release_notes.md";
 
@@ -186,8 +187,8 @@ function validateOptions(options) {
     fail(`Invalid updater repo: ${options.updateRepo}`);
   }
 
-  if (options.platform === "mac" && process.platform !== "darwin") {
-    fail("macOS local release assets must be built on macOS.");
+  if (options.platform === "mac" && (process.platform !== "darwin" || process.arch !== "arm64")) {
+    fail("macOS local release assets require Apple Silicon and an arm64 Node.js runtime.");
   }
 
   if (options.platform === "windows" && process.platform !== "win32") {
@@ -352,7 +353,7 @@ function cleanXattrs(paths, rootDir) {
   }
 }
 
-async function ensureMacExecutableName(appPath) {
+async function prepareMacExecutable(appPath) {
   const infoPlistPath = path.join(appPath, "Contents", "Info.plist");
   const macosDir = path.join(appPath, "Contents", "MacOS");
   const expectedName = runOutput("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleExecutable", infoPlistPath]).stdout.trim();
@@ -376,6 +377,10 @@ async function ensureMacExecutableName(appPath) {
   }
 
   const currentPath = executableFiles[0];
+  const architecture = runOutput("lipo", ["-archs", currentPath]).stdout.trim();
+  if (architecture !== "arm64") {
+    fail(`Expected an arm64-only executable in ${appPath}, found ${architecture}.`);
+  }
   const expectedPath = path.join(macosDir, expectedName);
 
   if (path.basename(currentPath) !== expectedName) {
@@ -389,7 +394,7 @@ async function ensureMacExecutableName(appPath) {
 }
 
 async function signMacAppIfNeeded(appPath) {
-  await ensureMacExecutableName(appPath);
+  await prepareMacExecutable(appPath);
   cleanXattrs([appPath], path.dirname(appPath));
 
   if (!hasAppleSigningIdentity()) {
@@ -399,8 +404,8 @@ async function signMacAppIfNeeded(appPath) {
   run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath]);
 }
 
-function buildMacTarget(rootDir, target) {
-  const args = ["run", "tauri", "build", "--", "--target", target, "--bundles", "app"];
+function buildMacTarget(rootDir) {
+  const args = ["run", "tauri", "build", "--", "--target", MAC_ARM64_TARGET, "--bundles", "app"];
   if (!hasAppleSigningIdentity()) {
     args.push("--no-sign");
   }
@@ -537,66 +542,35 @@ async function buildMacAssets({ rootDir, version, assetsDir, skipBuild }) {
   );
 
   if (!skipBuild) {
-    ensureRustTargets(rootDir, ["aarch64-apple-darwin", "x86_64-apple-darwin"]);
-    run("cargo", ["clean", "-p", "tauri-app", "--manifest-path", path.join(rootDir, "src-tauri", "Cargo.toml")], { cwd: rootDir });
+    ensureRustTargets(rootDir, [MAC_ARM64_TARGET]);
+    run("cargo", ["clean", "-p", "tauri-app", "--target", MAC_ARM64_TARGET, "--manifest-path", path.join(rootDir, "src-tauri", "Cargo.toml")], { cwd: rootDir });
     run(npmCommand(), ["run", "icon:app"], { cwd: rootDir });
-    buildMacTarget(rootDir, "universal-apple-darwin");
-    buildMacTarget(rootDir, "aarch64-apple-darwin");
+    buildMacTarget(rootDir);
   }
 
-  const targets = [
-    {
-      appPath: path.join(rootDir, "src-tauri", "target", "universal-apple-darwin", "release", "bundle", "macos", `${APP_NAME}.app`),
-      zipName: `${APP_NAME}_${version}_macOS_universal.zip`,
-      updaterName: `${APP_NAME}_${version}_updater_darwin_x86_64.app.tar.gz`,
-    },
-    {
-      appPath: path.join(rootDir, "src-tauri", "target", "aarch64-apple-darwin", "release", "bundle", "macos", `${APP_NAME}.app`),
-      zipName: `${APP_NAME}_${version}_macOS_apple_silicon.zip`,
-      updaterName: `${APP_NAME}_${version}_updater_darwin_aarch64.app.tar.gz`,
-    },
-  ];
+  const appPath = path.join(rootDir, "src-tauri", "target", MAC_ARM64_TARGET, "release", "bundle", "macos", `${APP_NAME}.app`);
+  if (!(await pathExists(appPath))) {
+    fail(`Missing macOS app bundle: ${appPath}`);
+  }
+  await verifyMacAppVersion(appPath, version);
+  await signMacAppIfNeeded(appPath);
 
-  for (const target of targets) {
-    if (!(await pathExists(target.appPath))) {
-      fail(`Missing macOS app bundle: ${target.appPath}`);
-    }
+  const zipPath = path.join(assetsDir, `${APP_NAME}_${version}_macOS_apple_silicon.zip`);
+  const updaterPath = path.join(assetsDir, `${APP_NAME}_${version}_updater_darwin_aarch64.app.tar.gz`);
+  await fs.rm(zipPath, { force: true });
+  await fs.rm(updaterPath, { force: true });
 
-    await verifyMacAppVersion(target.appPath, version);
+  zipMacApp({ rootDir, appPath, outputPath: zipPath });
+  createTarGz({ rootDir, appPath, outputPath: updaterPath });
+  await signUpdaterArtifact(rootDir, updaterPath);
 
-    await signMacAppIfNeeded(target.appPath);
-
-    const zipPath = path.join(assetsDir, target.zipName);
-    const updaterPath = path.join(assetsDir, target.updaterName);
-    await fs.rm(zipPath, { force: true });
-    await fs.rm(updaterPath, { force: true });
-
-    zipMacApp({ rootDir, appPath: target.appPath, outputPath: zipPath });
-    createTarGz({ rootDir, appPath: target.appPath, outputPath: updaterPath });
-    await signUpdaterArtifact(rootDir, updaterPath);
-
-    if (!(await pathExists(`${updaterPath}.sig`))) {
-      fail(`Failed to sign macOS updater artifact: ${updaterPath}`);
-    }
+  if (!(await pathExists(`${updaterPath}.sig`))) {
+    fail(`Failed to sign macOS updater artifact: ${updaterPath}`);
   }
 }
 
 function psQuote(value) {
   return `'${String(value).replace(/'/g, "''")}'`;
-}
-
-function compressArchive(sourcePath, destinationPath, rootDir) {
-  run(
-    "powershell",
-    [
-      "-NoProfile",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-Command",
-      `Compress-Archive -LiteralPath ${psQuote(sourcePath)} -DestinationPath ${psQuote(destinationPath)} -Force`,
-    ],
-    { cwd: rootDir },
-  );
 }
 
 function windowsReleaseDir(rootDir) {
@@ -710,9 +684,12 @@ async function buildWindowsAssets({ rootDir, version, assetsDir, skipBuild }) {
   }
   await verifyWindowsExeVersion(portableExe, version);
 
+  const portableZip = path.join(path.dirname(portableExe), `${APP_NAME}_${version}_windows_x64.zip`);
+  if (!(await pathExists(portableZip))) {
+    fail(`Missing Windows portable ZIP with browser resources: ${portableZip}`);
+  }
   const zipPath = path.join(assetsDir, `${APP_NAME}_${version}_windows_x64.zip`);
-  await fs.rm(zipPath, { force: true });
-  compressArchive(portableExe, zipPath, rootDir);
+  await fs.copyFile(portableZip, zipPath);
 
   const nsisInstaller = await findLatestNsisInstaller(rootDir);
   await verifyWindowsExeVersion(nsisInstaller, version);
@@ -754,7 +731,6 @@ export async function writeReleaseNotes({ rootDir, version, outputPath }) {
     "",
     "## Downloads",
     "",
-    `- macOS Universal: download \`${APP_NAME}_${version}_macOS_universal.zip\``,
     `- macOS Apple Silicon: download \`${APP_NAME}_${version}_macOS_apple_silicon.zip\``,
     `- Windows: download \`${APP_NAME}_${version}_windows_x64.zip\``,
     "",
@@ -910,11 +886,21 @@ async function publishAssets({ rootDir, tag, stageDir, assetsDir, notesPath, opt
   });
 
   const assetNames = await fs.readdir(assetsDir);
+  const supportedDownloadNames = new Set([
+    `${APP_NAME}_${options.version}_macOS_apple_silicon.zip`,
+    `${APP_NAME}_${options.version}_windows_x64.zip`,
+  ]);
+  const supportedUpdaterNames = new Set(["latest.json"]);
+  for (const spec of UPDATER_PLATFORM_ASSETS) {
+    const name = spec.fileName({ appName: APP_NAME, version: options.version });
+    supportedUpdaterNames.add(name);
+    supportedUpdaterNames.add(`${name}.sig`);
+  }
   const downloadAssets = assetNames
-    .filter((fileName) => fileName.endsWith(".zip"))
+    .filter((fileName) => supportedDownloadNames.has(fileName))
     .map((fileName) => path.join(assetsDir, fileName));
   const updaterAssets = assetNames
-    .filter((fileName) => fileName.includes("_updater_") || fileName === "latest.json")
+    .filter((fileName) => supportedUpdaterNames.has(fileName))
     .map((fileName) => path.join(assetsDir, fileName));
 
   if (downloadAssets.length === 0) {

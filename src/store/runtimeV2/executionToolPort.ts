@@ -62,7 +62,7 @@ import { runtimeV2StructuredToolOutcome, unityValidationToolTimeoutMs } from "./
 import { runtimeV2BoundEditorObservation, runtimeV2CatalogToolSource, runtimeV2ToolVisibleToProvider } from "./executionAuthorizationContext";
 import { parseResultRecord } from "./executionEvidence";
 import { executeRuntimeV2UnityTool } from "./executionUnityRepair";
-import { boundRuntimeV2UnityPlayMode, executeManagedUnityPlayMode, rejectedUnityPlayModeBinding, unityPlayModeConsoleFailure, unityPlayModePrerequisiteUnavailable } from "./executionUnityPlayMode";
+import { boundRuntimeV2UnityPlayMode, executeManagedUnityPlayMode, rejectedUnityPlayModeBinding, unityPlayModeConsoleFailure, unityPlayModePrerequisiteFailureReason } from "./executionUnityPlayMode";
 import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorConsoleDebugSummary, runtimeV2EditorConsoleEvidence, type RuntimeV2PipelineConsoleSample } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { UNITY_MCP_CONSOLE_ARGS, UNITY_MCP_REPAIR_CONSOLE_ARGS } from "../../lib/workspaceMcp";
 import { runtimeV2CollaborationDiscoveryToolNames } from "./executionProviderTools";
@@ -409,7 +409,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           ? { status: "failed" as const, failureKind: "execution_failed" as const,
               failureReasonCode: unityConsoleSnapshot ? "unity_console_result_unverified" : "mcp_result_unverified" }
           : runtimeV2StructuredToolOutcome(toolName, rawOutput, args, command.payload.validationAuthority);
-        const consoleVerification = playMode && toolOutcome.status === "succeeded" ? unityPlayModeConsoleFailure(postPlayModeConsole) : undefined;
+        const consoleVerification = playMode && playMode.kind !== "direct_execute" && toolOutcome.status === "succeeded" ? unityPlayModeConsoleFailure(postPlayModeConsole) : undefined;
         const outcome = consoleVerification ? { status: "failed" as const, failureKind: consoleVerification.kind,
           failureReasonCode: consoleVerification.reason } : toolOutcome;
         const consoleFallback = unverified && unityConsoleSnapshot
@@ -526,8 +526,8 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
         const classified = isReadTool ? classifyWorkspaceReadFailure(rawErr) : undefined;
         const described = classified ? describeWorkspaceToolFailure(classified.code, input.context.phaseLanguage) : undefined;
         const failureTarget = sourceMismatch?.target || failureContextTarget;
-        const playModeUnavailable = playMode && unityPlayModePrerequisiteUnavailable(rawErr);
-        const failureReasonCode = playModeUnavailable ? "unity_playmode_prerequisite_unavailable"
+        const playModeUnavailable = playMode && unityPlayModePrerequisiteFailureReason(rawErr);
+        const failureReasonCode = playModeUnavailable ? playMode.kind === "direct_execute" ? playModeUnavailable : "unity_playmode_prerequisite_unavailable"
           : sourceMismatch ? MUTATION_SOURCE_CHANGED_REASON : classified?.code;
         const failureContent = sourceMismatch
           ? `MUTATION_SOURCE_CHANGED: ${rawErr} The edit was rejected before writing.\n${runtimeV2MutationSourceRefreshInstruction(sourceMismatch)}`

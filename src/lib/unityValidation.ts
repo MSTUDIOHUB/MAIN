@@ -94,7 +94,8 @@ export function verifiedUnityValidationResult(
     const reports = Array.isArray(result.unityTestReports) ? result.unityTestReports : [];
     return reports.length === invocations.length && reports.every(report =>
       report?.status === "verified" && Number.isSafeInteger(report?.passed) && report.passed > 0) &&
-      (expectedTestCases === undefined || reports.length === 1 && reports[0].passed === expectedTestCases);
+      (expectedTestCases === undefined || reports.length === 1 && reports[0].passed === expectedTestCases) &&
+      (!expectedTestCaseNames || reports.length === 1 && exactUnityTestCases(reports[0].testCaseNames, expectedTestCaseNames));
   }
   if (!first || invocations.length !== 1 || result.stdoutTruncated === true) return false;
   const envelope = jsonRecord(result.stdout);
@@ -108,17 +109,16 @@ export function verifiedUnityValidationResult(
   const summary = record(verdict.summary ?? verdict.Summary);
   const total = summary?.total ?? summary?.Total;
   const outcomes = verdict.results ?? verdict.Results;
-  const observedNames = Array.isArray(outcomes) ? new Set(outcomes.map(outcome => {
+  const observedNames = Array.isArray(outcomes) ? outcomes.map(outcome => {
     const result = record(outcome);
     return result?.fullName ?? result?.FullName;
-  })) : undefined;
+  }) : undefined;
   return (verdict.success ?? verdict.Success) === true &&
     String(verdict.mode ?? verdict.Mode).toLowerCase() === "playmode" &&
     String(verdict.filterApplied ?? verdict.FilterApplied).replace(/^testname: /i, "") === first.filter &&
     typeof total === "number" && Number.isSafeInteger(total) && total > 0 &&
     (expectedTestCases === undefined || total === expectedTestCases) &&
-    (!expectedTestCaseNames || expectedTestCaseNames.length === total && observedNames?.size === total &&
-      expectedTestCaseNames.every(name => observedNames.has(name))) &&
+    (!expectedTestCaseNames || expectedTestCaseNames.length === total && exactUnityTestCases(observedNames, expectedTestCaseNames)) &&
     (summary?.passed ?? summary?.Passed) === total && (summary?.failed ?? summary?.Failed) === 0 &&
     (summary?.skipped ?? summary?.Skipped) === 0 && (summary?.inconclusive ?? summary?.Inconclusive) === 0 &&
     Array.isArray(outcomes) && outcomes.length === total && outcomes.every(outcome => {
@@ -129,9 +129,15 @@ export function verifiedUnityValidationResult(
     });
 }
 
+function exactUnityTestCases(observed: unknown, expected: readonly string[]): boolean {
+  if (!Array.isArray(observed) || observed.length !== expected.length) return false;
+  const unique = new Set(observed);
+  return unique.size === observed.length && new Set(expected).size === expected.length && expected.every(name => unique.has(name));
+}
+
 export function verifiedProjectEditorPlayModeResult(filter: string, output: unknown, expectedTestCases: number | undefined,
   expectedTestCaseNames?: readonly string[]): boolean {
   if (!expectedTestCases || expectedTestCases < 1) return false;
-  return (!expectedTestCaseNames && verifiedUnityValidationResult([{ kind: "batch" }], output, expectedTestCases)) ||
+  return verifiedUnityValidationResult([{ kind: "batch" }], output, expectedTestCases, expectedTestCaseNames) ||
     verifiedUnityValidationResult([{ kind: "live_playmode", filter, timeoutSeconds: 90 }], output, expectedTestCases, expectedTestCaseNames);
 }

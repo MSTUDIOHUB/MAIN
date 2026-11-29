@@ -25,11 +25,13 @@ import {
 } from "./projection";
 import { transition } from "./reducer";
 import {
-  decideRuntimeV2CommandFailureRecovery,
+  applyRuntimeV2CommandFailure,
   decideRuntimeV2SemanticFailureRecovery,
   repeatsCommittedRuntimeV2SourceEvidence,
   repeatsRuntimeV2ProjectionInCurrentPhase,
+  runtimeV2ProviderRetryState,
   shouldRecordRuntimeV2SoftSignal,
+  waitForRuntimeV2ProviderDispatch,
 } from "./controllerRecovery";
 import { runtimeV2SubagentHandoffApplicationDrafts } from "./subagentHandoff";
 import { executeRuntimeV2SchedulerLifecycle, restoreRuntimeV2ProactiveSchedules } from "./schedulerLifecycle";
@@ -37,8 +39,15 @@ export interface RuntimeV2ControllerSnapshot {
   readonly aggregate: TurnAggregateV1 | null;
   readonly revision: number;
 }
+interface RuntimeV2ControllerOptions {
+  readonly abortSignal?: AbortSignal;
+  readonly isExternalCancellationPending?: () => boolean;
+  readonly logEvent?: (event: string, data: Record<string, unknown>) => void;
+  readonly providerRetryDeadlineAt?: () => number | undefined;
+}
 type RuntimeV2SoftSignal = Extract<RuntimeV2Event, { readonly type: "soft_signal.observed" }>["signal"];
 export interface RuntimeV2Admission {
+  readonly desktopValidationRequested?: true;
   readonly workspaceInstructionContext?: string;
   readonly knowledgeContext?: import("../knowledgeReferences").KnowledgeContextPacket;
   readonly networkRead?: import("../networkRead").NetworkReadPolicy;
@@ -65,7 +74,7 @@ export class RuntimeV2Controller {
   private aggregate: TurnAggregateV1 | null = null;
   private revision = 0;
   private readonly abortSignal: AbortSignal | null;
-  constructor(private readonly ports: RuntimeV2Ports, initial?: RuntimeV2ControllerSnapshot, private readonly options?: { readonly abortSignal?: AbortSignal; readonly isExternalCancellationPending?: () => boolean; readonly logEvent?: (event: string, data: Record<string, unknown>) => void }) {
+  constructor(private readonly ports: RuntimeV2Ports, initial?: RuntimeV2ControllerSnapshot, private readonly options?: RuntimeV2ControllerOptions) {
     this.aggregate = initial?.aggregate || null;
     this.revision = initial?.revision || 0;
     this.abortSignal = options?.abortSignal || null;
@@ -116,6 +125,7 @@ export class RuntimeV2Controller {
       turn: input.turn,
       strategy: input.strategy,
       objective: input.objective,
+      ...(input.desktopValidationRequested === true ? { desktopValidationRequested: true } : {}),
       ...(input.subagentRequirement ? { subagentRequirement: input.subagentRequirement } : {}),
       ...(input.completionRequirement ? { completionRequirement: input.completionRequirement } : {}),
       ...(input.capabilityRestrictions !== undefined ? {
@@ -339,6 +349,14 @@ export class RuntimeV2Controller {
     const state = this.requireAggregate();
     const next = decideNextCommands(state, input)[0];
     if (!next) return false;
+    const retry = next.kind === "request_model" ? runtimeV2ProviderRetryState(state) : null;
+    if (retry) {
+      const readiness = await waitForRuntimeV2ProviderDispatch({ aggregate: state, command: next, retry,
+        now: this.ports.clockId.now(), deadlineAt: this.options?.providerRetryDeadlineAt?.(),
+        signal: this.abortSignal ?? undefined, logEvent: this.options?.logEvent });
+      if (readiness === "aborted" || this.abortSignal?.aborted) return this.driveOnce(input);
+      if (readiness === "deadline") return true;
+    }
     try {
       await this.schedule(next);
     } catch (error) {
@@ -563,66 +581,35 @@ export class RuntimeV2Controller {
     command: RuntimeV2Command,
     status: "succeeded" | "failed" | "canceled",
     failureReasonCode?: string,
+    providerRetryDelay?: number,
   ): Promise<void> {
     const state = this.requireAggregate();
     if (!state.run || !state.scheduledCommands.some((item) => item.idempotencyKey === command.idempotencyKey)) return;
+    const eventBase = this.eventBase();
     await this.apply(asEvent({
-      ...this.eventBase(),
+      ...eventBase,
       type: "command.completed",
       run: state.run.identity,
       idempotencyKey: command.idempotencyKey,
       status,
       ...(failureReasonCode ? { failureReasonCode } : {}),
+      ...(providerRetryDelay !== undefined ? {
+        providerRetryAt: eventBase.at + Math.min(providerRetryDelay, Number.MAX_SAFE_INTEGER - eventBase.at),
+      } : {}),
     }));
   }
 
   private async handleCommandFailure(command: RuntimeV2Command, error: unknown): Promise<void> {
-    const decision = decideRuntimeV2CommandFailureRecovery({
-      aggregate: this.requireAggregate(),
+    await applyRuntimeV2CommandFailure({
       command,
       error,
+      state: () => this.requireAggregate(),
+      settle: (status, code, delay) => this.settleScheduledCommand(command, status, code, delay),
+      commit: (event) => this.apply(this.rebasePortEvent(event)),
+      signal: (signal) => this.applySoftSignal(signal),
+      publish: () => this.publish(buildRuntimeV2CapsuleProjection(
+        this.requireAggregate(), this.ports.clockId.nextId("capsule"))),
     });
-    const rawFailureCode = error && typeof error === "object" && "failureReasonCode" in error
-      ? (error as { failureReasonCode?: unknown }).failureReasonCode
-      : undefined;
-    const failureReasonCode = typeof rawFailureCode === "string" && rawFailureCode.trim() ? rawFailureCode.trim() : undefined;
-    await this.settleScheduledCommand(
-      command,
-      decision.kind === "lifecycle_boundary" ? "canceled" : "failed",
-      decision.kind === "lifecycle_boundary" ? undefined : failureReasonCode,
-    );
-    const state = this.requireAggregate();
-    if (
-      !state.run ||
-      state.terminalOutcome ||
-      decision.kind === "lifecycle_boundary"
-    ) return;
-    if (decision.kind === "signal") {
-      await this.applySoftSignal(decision.signal);
-    } else if (decision.kind === "record") {
-      await this.apply(asEvent({
-        ...this.eventBase(),
-        type: "recovery.recorded",
-        run: state.run.identity,
-        scope: decision.scope,
-        fingerprint: decision.fingerprint,
-      }));
-    } else if (decision.kind === "hard_stop") {
-      await this.apply(asEvent({
-        ...this.eventBase(),
-        type: "recovery.exhausted",
-        run: state.run.identity,
-        scope: decision.scope,
-        fingerprint: decision.fingerprint,
-        reason: decision.reason,
-      }));
-    }
-    if (decision.publish) {
-      await this.publish(buildRuntimeV2CapsuleProjection(
-        this.requireAggregate(),
-        this.ports.clockId.nextId("capsule"),
-      ));
-    }
   }
 
   /** A backend can return a well-formed structural failure without throwing.

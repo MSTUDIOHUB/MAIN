@@ -67,6 +67,7 @@ export type RuntimeV2Event =
     })
   | (RuntimeV2EventBase & {
       readonly type: "turn.admitted";
+      readonly desktopValidationRequested?: true;
       readonly planPurpose?: "plan" | "rules";
       /** Exact prior saved draft selected for a new completion Turn; data only. */
       readonly sourcePlanDraft?: import("../planDrafts").PlanDraftRecord;
@@ -126,6 +127,8 @@ export type RuntimeV2Event =
        * rather than transient logs or provider prose, owns bounded recovery
        * decisions across process restarts. */
       readonly failureReasonCode?: string;
+      /** Earliest dispatch time for the next model request after a transient failure. */
+      readonly providerRetryAt?: number;
     })
   | (RuntimeV2EventBase & {
       readonly type: "provider.responded";

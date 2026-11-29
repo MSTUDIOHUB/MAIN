@@ -1,4 +1,5 @@
 import { normalizeCloudProtocol, normalizeLocalToolProtocol, resolveEffectiveCloudApiFormat } from "./cloudProtocol";
+import { supportsOpenAiReasoningControl } from "./openAiChatReplay";
 import { resolveJsonObjectOutputOptions, streamChatCompletion, type StreamResult, type StreamSettings } from "./streaming";
 import {
   getIntentPolicy,
@@ -15,6 +16,7 @@ import { normalizeConversationDisplayTitle } from "./workflowModels";
 import { shouldUseRustProxyForLocalProvider } from "./localProviderRouting";
 import { TURN_CAPABILITIES, type SemanticCapability } from "./turnCapabilities";
 import { normalizeTurnClarification } from "./turnClarification";
+import type { ProviderUsageOwner } from "./providerTokenUsage";
 
 type PreflightConfig = Pick<AppConfig, "activeProfile" | "local" | "cloud" | "cloudExperimentalLoginEnabled">;
 type DiagnosticField = "result" | "semantic" | "semantic.objective" | "semantic.workType" | "semantic.answerFormat" |
@@ -48,7 +50,7 @@ export function deriveIntentStreamSettings(config: PreflightConfig): StreamSetti
     };
   }
   const cloudAuthMode = config.cloudExperimentalLoginEnabled === true ? config.cloud.auth?.mode ?? "api_key" : "api_key";
-  return {
+  const settings: StreamSettings = {
     baseUrl: config.cloud.endpoint || "https://api.openai.com/v1",
     apiKey: config.cloud.apiKey,
     model: config.cloud.model,
@@ -68,6 +70,9 @@ export function deriveIntentStreamSettings(config: PreflightConfig): StreamSetti
     provider: config.cloud.provider,
     useRustProxy: true,
   };
+  return supportsOpenAiReasoningControl(settings)
+    ? { ...settings, reasoningRequest: "off" }
+    : settings;
 }
 
 function normalizeCapabilities(value: unknown): SemanticCapability[] | null {
@@ -240,6 +245,7 @@ export async function runIntentPreflight(params: {
   previousInvestigation?: { readonly turnId: string; readonly request: string; readonly findings: string };
   planContinuationCandidates?: readonly PlanContinuationCandidate[];
   signal?: AbortSignal;
+  usageOwner?: ProviderUsageOwner;
   config: PreflightConfig;
   onDiagnostic?: (diagnostic: IntentPreflightDiagnostic) => void;
 }): Promise<IntentPreflightResult | null> {
@@ -265,15 +271,40 @@ export async function runIntentPreflight(params: {
 
   let streamFailed = false;
   try {
-    const result = await streamChatCompletion(
-      [{ role: "system", content: `Interpret MAIN's current user request. Return one complete JSON object only; no prose, markdown or tools.\n${systemPrompt}` }, { role: "user", content: userPrompt }],
+    const messages = [{ role: "system" as const, content: `Interpret MAIN's current user request. Return one complete JSON object only; no prose, markdown or tools.\n${systemPrompt}` }, { role: "user" as const, content: userPrompt }];
+    const callbacks = { onToken: () => {}, onDone: () => {}, onError: () => { streamFailed = true; } };
+    const formatOptions = resolveJsonObjectOutputOptions(settings);
+    const usageOptions = params.usageOwner ? { usageOwner: params.usageOwner } : {};
+    let result = await streamChatCompletion(
+      messages,
       settings,
-      { onToken: () => {}, onDone: () => {}, onError: () => { streamFailed = true; } },
+      callbacks,
       params.signal,
       [],
       512,
-      { ...resolveJsonObjectOutputOptions(settings), contextOwnership: "caller" },
+      { ...formatOptions, ...usageOptions, contextOwnership: "caller" },
     );
+    if (
+      !params.signal?.aborted &&
+      !streamFailed &&
+      !result.clientStopReason &&
+      !result.protocolViolation &&
+      !result.toolCalls?.length &&
+      result.finishReason === "length" &&
+      !result.content.trim() &&
+      Boolean(result.reasoningContent?.trim())
+    ) {
+      streamFailed = false;
+      result = await streamChatCompletion(
+        messages,
+        settings,
+        callbacks,
+        params.signal,
+        [],
+        4096,
+        { ...formatOptions, ...usageOptions, contextOwnership: "caller", reasoningOnlyCharLimit: 12_000 },
+      );
+    }
     if (params.signal?.aborted) return reject("cancelled", undefined, result);
     if (streamFailed) return reject("stream_error", undefined, result);
     if (result.finishReason !== "stop") return reject("incomplete_output", undefined, result);

@@ -15,7 +15,7 @@ use shader_import::connected_shader_import_result;
 use shader_import::import_shaders_connected;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -271,10 +271,14 @@ fn attribute(start: &BytesStart<'_>, key: &[u8]) -> Option<String> {
 }
 
 fn parse_nunit_pass(xml: &[u8], filter: &[(bool, Regex)]) -> Option<usize> {
+    parse_nunit_passing_cases(xml, filter).map(|names| names.len())
+}
+
+fn parse_nunit_passing_cases(xml: &[u8], filter: &[(bool, Regex)]) -> Option<Vec<String>> {
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().expand_empty_elements = true;
     let mut total = None;
-    let mut passed = 0;
+    let mut passed = BTreeSet::new();
     let mut depth = 0usize;
     let mut root_closed = false;
     loop {
@@ -313,7 +317,9 @@ fn parse_nunit_pass(xml: &[u8], filter: &[(bool, Regex)]) -> Option<usize> {
                 {
                     return None;
                 }
-                passed += 1;
+                if !passed.insert(name) {
+                    return None;
+                }
                 depth += 1;
             }
             Event::Start(_) => depth += 1,
@@ -322,26 +328,29 @@ fn parse_nunit_pass(xml: &[u8], filter: &[(bool, Regex)]) -> Option<usize> {
                 root_closed |= depth == 0;
             }
             Event::Eof => {
-                return (root_closed && depth == 0 && total == Some(passed)).then_some(passed)
+                return (root_closed && depth == 0 && total == Some(passed.len()))
+                    .then(|| passed.into_iter().collect())
             }
             _ => {}
         }
     }
 }
 
-fn nunit_report_summary(xml: &[u8]) -> Option<String> {
+fn nunit_report_summary(xml: &[u8]) -> Option<(usize, String)> {
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().expand_empty_elements = true;
     let mut counts = None;
+    let mut total = None;
     let mut failures = Vec::new();
     loop {
         match reader.read_event().ok()? {
             Event::DocType(_) => return None,
             Event::Start(start) if start.name().as_ref() == b"test-run" && counts.is_none() => {
                 let count = |name| attribute(&start, name)?.parse::<usize>().ok();
+                total = count(b"total");
                 counts = Some(format!(
                     "PlayMode: {} total, {} passed, {} failed, {} skipped.",
-                    count(b"total")?,
+                    total?,
                     count(b"passed")?,
                     count(b"failed")?,
                     count(b"skipped")?
@@ -363,12 +372,12 @@ fn nunit_report_summary(xml: &[u8]) -> Option<String> {
             _ => {}
         }
     }
-    Some(
+    Some((total?,
         std::iter::once(counts?)
             .chain(failures)
             .collect::<Vec<_>>()
             .join("\n"),
-    )
+    ))
 }
 
 fn asset_path<'a>(value: &'a str, extension: &str) -> Result<&'a str, String> {
@@ -1380,6 +1389,10 @@ fn same_lexical_path(left: &Path, right: &Path) -> bool {
 }
 
 fn editor_check_versions(project: &Path, targets: &[String]) -> Result<Vec<Value>, String> {
+    workspace_check_versions(project, targets, true)
+}
+
+fn workspace_check_versions(project: &Path, targets: &[String], compilation_only: bool) -> Result<Vec<Value>, String> {
     if targets.len() > EDITOR_CHECK_TARGET_LIMIT {
         return Err("UNITY_CHECK_TARGET_LIMIT".to_string());
     }
@@ -1392,14 +1405,13 @@ fn editor_check_versions(project: &Path, targets: &[String]) -> Result<Vec<Value
                 .and_then(|ext| ext.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if !is_unity_asset_path(relative)
-                || !relative
+            if !relative
                     .components()
                     .all(|part| matches!(part, std::path::Component::Normal(_)))
-                || !matches!(
+                || compilation_only && (!is_unity_asset_path(relative) || !matches!(
                     extension.as_str(),
                     "cs" | "asmdef" | "asmref" | "shader" | "hlsl" | "cginc" | "compute"
-                )
+                ))
             {
                 return Err("UNITY_INVALID_CHECK_TARGET".to_string());
             }
@@ -1789,7 +1801,7 @@ pub(crate) fn run_live_playmode(
     if status_exit != 0
         || !matches!(
             playmode_command_result(project, pid, &status, true).and_then(|result| result.get("status")).and_then(Value::as_str),
-            Some("no_tests" | "completed" | "error")
+            Some("no_tests" | "completed" | "error" | "cancelled" | "canceled")
         )
     {
         return Err(
@@ -1910,18 +1922,49 @@ fn valid_playmode_filter(filter: &str) -> bool {
 fn test_project_playmode(
     project: &Path,
     filter: &str,
+    expected_cases: Option<&[String]>,
     deadline_at: u64,
     canceled: &AtomicBool,
 ) -> Result<TerminalCommandOutput, String> {
     let editor = ProjectEditor::read(project)?
         .ok_or_else(|| "UNITY_PROJECT_REQUIRED: ProjectVersion.txt is unavailable".to_string())?;
     if let EditorRoute::Connected { pid } = editor_route(project, &editor, deadline_at, canceled)? {
+        let project_path = project_argument(project);
+        let pid_arg = pid.to_string();
+        if expected_cases.is_some() {
+            let args = ["command", "editor", "status", "--project-path", &project_path, "--pid", &pid_arg,
+                "--caller", "plugin", "--skill", "unity-cli"];
+            let (code, status) = run_cli_result(project, "Unity Editor status before PlayMode", &args,
+                available_time(deadline_at, canceled, 100)?.min(Duration::from_secs(8)), Some(canceled))?;
+            let status = (code == 0).then(|| {
+                playmode_command_result(project, pid, &status, true).or_else(|| {
+                    let path = status.get("projectPath")?.as_str()?;
+                    let version = status.get("unityVersion")?.as_str()?;
+                    (status.get("data").is_none() && version == editor.version &&
+                        Path::new(path).canonicalize().is_ok_and(|path| path == project)).then_some(&status)
+                })
+            }).flatten()
+                .ok_or("UNITY_EDITOR_NOT_READY: the bound Editor did not return its current PlayMode state.")?;
+            if status.get("playMode").and_then(Value::as_str) != Some("stopped") ||
+                status.get("compiling").and_then(Value::as_bool) != Some(false) ||
+                status.get("domainReloadInProgress").and_then(Value::as_bool) != Some(false) {
+                return Err("UNITY_PLAYMODE_BUSY: the bound Editor is playing, compiling, or reloading.".into());
+            }
+        }
         let compilation = compile_connected(project, deadline_at, canceled)?;
         if compilation.get("status").and_then(Value::as_str) != Some("passed") {
             return Err(format!("UNITY_COMPILE_FAILED: {compilation}"));
         }
-        let project_path = project_argument(project);
-        let pid_arg = pid.to_string();
+        if let Some(expected_cases) = expected_cases {
+            let args = ["command", "test", "list", "--project-path", &project_path, "--pid", &pid_arg,
+                "--caller", "plugin", "--skill", "unity-cli", "--mode", "playmode"];
+            let (code, list) = run_cli_result(project, "Unity PlayMode discovery", &args,
+                available_time(deadline_at, canceled, 100)?.min(Duration::from_secs(10)), Some(canceled))?;
+            if code != 0 || !playmode_command_result(project, pid, &list, true)
+                .is_some_and(|result| playmode_evidence::matches_declared_cases(result, filter, expected_cases)) {
+                return Err("UNITY_PLAYMODE_CASES_UNAVAILABLE: the Editor did not discover the exact expected PlayMode cases.".into());
+            }
+        }
         let args = [
             "command",
             "test",
@@ -1943,7 +1986,7 @@ fn test_project_playmode(
             "90",
         ];
         let process = unity_cli_command(project, &args)?;
-        return run_live_playmode(
+        let output = run_live_playmode(
             project,
             project,
             filter,
@@ -1959,13 +2002,31 @@ fn test_project_playmode(
                     Some(canceled),
                 )
             },
-        );
+        )?;
+        if expected_cases.is_some() {
+            if output.timed_out {
+                return Err("UNITY_PLAYMODE_TIMEOUT: the Editor did not publish a fresh PlayMode report before the deadline.".into());
+            }
+            let report = serde_json::from_str::<Value>(&output.stdout).ok();
+            let verdict = report.as_ref().and_then(|item| item.pointer("/data/result"));
+            let count = verdict.and_then(|item| item.get("summary").or_else(|| item.get("Summary")))
+                .and_then(|summary| summary.get("total").or_else(|| summary.get("Total"))).and_then(Value::as_u64);
+            match count {
+                Some(0) => return Err("UNITY_PLAYMODE_CASES_UNAVAILABLE: the Editor ran no PlayMode cases.".into()),
+                None => return Err("UNITY_PLAYMODE_REPORT_UNAVAILABLE: the Editor did not return a fresh structured PlayMode report.".into()),
+                _ => {}
+            }
+        }
+        return Ok(output);
     }
 
     let temp = tempfile::tempdir().map_err(|_| "UNITY_TEST_REPORT_UNAVAILABLE".to_string())?;
     let report = temp.path().join("tests.xml");
     let log = temp.path().join("editor.log");
-    let escaped_filter = regex::escape(filter);
+    let escaped_filter = match expected_cases {
+        Some(cases) => format!("^(?:{})$", cases.iter().map(|name| regex::escape(name)).collect::<Vec<_>>().join("|")),
+        None => regex::escape(filter),
+    };
     let mut output = run_batch_editor(
         project,
         &editor,
@@ -1982,6 +2043,9 @@ fn test_project_playmode(
         deadline_at,
         canceled,
     )?;
+    if expected_cases.is_some() && output.timed_out {
+        return Err("UNITY_PLAYMODE_TIMEOUT: the batch Editor exceeded the PlayMode deadline.".into());
+    }
     let matched = nunit_filter(&escaped_filter).unwrap_or_default();
     let report_bytes = (|| {
         let metadata = fs::symlink_metadata(&report).ok()?;
@@ -1990,31 +2054,52 @@ fn test_project_playmode(
         }
         fs::read(report).ok()
     })();
+    let summary = report_bytes.as_deref().and_then(nunit_report_summary);
+    let diagnostics = fs::File::open(&log).ok()
+        .map(|file| batch_compile_diagnostics(project, file)).unwrap_or_default();
+    if expected_cases.is_some() && diagnostics.is_empty() {
+        match summary.as_ref().map(|(total, _)| *total) {
+            Some(0) => return Err("UNITY_PLAYMODE_CASES_UNAVAILABLE: the batch Editor ran no matching PlayMode cases.".into()),
+            None if batch_graphics_unavailable(&log) => return Err("UNITY_PLAYMODE_GRAPHICS_UNAVAILABLE: the batch Editor could not initialize a graphics device for PlayMode.".into()),
+            None => return Err("UNITY_PLAYMODE_REPORT_UNAVAILABLE: the batch Editor did not produce a fresh PlayMode report.".into()),
+            _ => {}
+        }
+    }
     let verified = report_bytes
         .as_deref()
         .filter(|_| output.success)
-        .and_then(|bytes| parse_nunit_pass(bytes, &matched));
-    output.unity_test_reports = Some(match verified {
-        Some(passed) => json!([{ "status": "verified", "passed": passed }]),
+        .and_then(|bytes| parse_nunit_passing_cases(bytes, &matched))
+        .filter(|names| expected_cases.is_none_or(|expected| exact_case_names(names, expected)));
+    output.unity_test_reports = Some(match &verified {
+        Some(names) => json!([{ "status": "verified", "passed": names.len(), "testCaseNames": names }]),
         None => json!([{ "status": "fresh_nonempty_passing_report_unavailable" }]),
     });
     output.stdout = match verified {
-        Some(passed) => format!("PlayMode: {passed} matching tests passed ({filter})."),
-        None => report_bytes
-            .as_deref()
-            .and_then(nunit_report_summary)
+        Some(names) => format!("PlayMode: {} matching tests passed ({filter}).", names.len()),
+        None => summary.map(|(_, summary)| summary)
             .unwrap_or_else(|| {
                 format!("PlayMode did not return a fresh nonempty passing report for {filter}.")
             }),
     };
-    if let Ok(log) = fs::File::open(log) {
-        let diagnostics = batch_compile_diagnostics(project, log);
-        if !diagnostics.is_empty() {
-            output.success = false;
-            output.stderr = serde_json::to_string(&diagnostics).unwrap_or_default();
-        }
+    if !diagnostics.is_empty() {
+        output.success = false;
+        output.stderr = serde_json::to_string(&diagnostics).unwrap_or_default();
     }
     Ok(output)
+}
+
+fn batch_graphics_unavailable(log: &Path) -> bool {
+    let mut bytes = Vec::new();
+    if fs::File::open(log).and_then(|file| file.take(512 * 1024).read_to_end(&mut bytes)).is_err() {
+        return false;
+    }
+    String::from_utf8_lossy(&bytes).lines().map(str::trim).any(|line| matches!(line,
+        "Failed to initialize graphics." | "Failed to initialize graphics device." |
+        "GfxDevice: Failed to create graphics device." | "No compatible graphics device found."))
+}
+
+fn exact_case_names(actual: &[String], expected: &[String]) -> bool {
+    actual.len() == expected.len() && actual.iter().collect::<HashSet<_>>() == expected.iter().collect::<HashSet<_>>()
 }
 
 fn fresh_live_report(
@@ -2448,6 +2533,7 @@ pub async fn unity_test_project(
     permission_approval: Option<crate::harness::permissions::ShellPermissionApproval>,
     console_binding: Option<UnityConsoleCheckBinding>,
     expected_versions: Option<HashMap<String, Option<String>>>,
+    expectation: Option<UnityPlayModeExpectation>,
     operation_id: String,
     deadline_at: u64,
 ) -> Result<TerminalCommandOutput, String> {
@@ -2457,13 +2543,21 @@ pub async fn unity_test_project(
     let project = resolve_workspace_root(&state, Some(workspace))?;
     let canceled = editor_cancellation(&operation_id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let result = run_unity_test_project(&project, &approved_command, permission_approval.as_ref(), console_binding.as_ref(),
-            expected_versions.as_ref(), deadline_at, &canceled);
+        let result = run_scoped_unity_test_project(&project, &approved_command, permission_approval.as_ref(), console_binding.as_ref(),
+            expected_versions.as_ref(), expectation.as_ref(), deadline_at, &canceled);
         if let Ok(mut active) = editor_cancellations().lock() {
             active.remove(&operation_id);
         }
         result
     }).await.map_err(|error| format!("UNITY_PLAYMODE_TASK_FAILED: {error}"))?
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnityPlayModeExpectation {
+    editor_version: Option<String>,
+    test_case_names: Vec<String>,
+    test_source_paths: Vec<String>,
 }
 
 #[doc(hidden)]
@@ -2476,12 +2570,57 @@ pub fn run_unity_test_project(
     deadline_at: u64,
     canceled: &AtomicBool,
 ) -> Result<TerminalCommandOutput, String> {
+    run_scoped_unity_test_project(project, approved_command, permission_approval, console_binding,
+        expected_versions, None, deadline_at, canceled)
+}
+
+#[doc(hidden)]
+pub fn run_scoped_unity_test_project(
+    project: &Path,
+    approved_command: &str,
+    permission_approval: Option<&crate::harness::permissions::ShellPermissionApproval>,
+    console_binding: Option<&UnityConsoleCheckBinding>,
+    expected_versions: Option<&HashMap<String, Option<String>>>,
+    expectation: Option<&UnityPlayModeExpectation>,
+    deadline_at: u64,
+    canceled: &AtomicBool,
+) -> Result<TerminalCommandOutput, String> {
     let filter = managed_playmode_filter(approved_command)
         .ok_or_else(|| "UNITY_PLAYMODE_COMMAND_INVALID: expected the reviewed exact project PlayMode command".to_string())?;
     crate::harness::permissions::PermissionGuard::from_workspace(project)
         .and_then(|guard| guard.validate_with_approval(approved_command, permission_approval))
         .map_err(|error| error.to_string())?;
+    let expected_cases = expectation.map(|value| value.test_case_names.as_slice());
+    if expected_cases.is_some_and(|names| names.is_empty() || names.len() > 128 ||
+        names.iter().collect::<HashSet<_>>().len() != names.len() || names.iter().any(|name|
+            name.len() > 500 || name.contains(';') || name.chars().any(char::is_control) ||
+            !name.strip_prefix(filter).is_some_and(|tail| tail.starts_with('.') && tail.len() > 1))) {
+        return Err("UNITY_PLAYMODE_COMMAND_INVALID: invalid exact PlayMode test case names.".into());
+    }
+    if expectation.is_some() && expected_versions.is_none_or(HashMap::is_empty) {
+        return Err("UNITY_CHECK_TARGET_CHANGED: the PlayMode check has no admitted project file versions.".into());
+    }
+    let admitted_editor = if let Some(expectation) = expectation {
+        if expectation.test_source_paths.is_empty() || expectation.test_source_paths.len() > 32 ||
+            expectation.test_source_paths.iter().any(|path| !is_unity_asset_path(Path::new(path)) || !path.to_ascii_lowercase().ends_with(".cs") ||
+                !expected_versions.and_then(|versions| versions.get(path)).is_some_and(Option::is_some)) {
+            return Err("UNITY_CHECK_TARGET_CHANGED: a PlayMode test source has no admitted file version.".into());
+        }
+        let editor = ProjectEditor::read(project)?.ok_or("UNITY_PROJECT_REQUIRED: no bound test project")?;
+        if expectation.editor_version.as_ref().is_some_and(|expected| &editor.version != expected) {
+            return Err("UNITY_PROJECT_VERSION_CHANGED: the PlayMode project version differs from the admitted version.".into());
+        }
+        Some(editor)
+    } else {
+        None
+    };
     let verify = || {
+        if let Some(admitted) = &admitted_editor {
+            if !ProjectEditor::read(project)?.is_some_and(|editor|
+                editor.version == admitted.version && editor.tuanjie_version == admitted.tuanjie_version) {
+                return Err("UNITY_PROJECT_VERSION_CHANGED: the PlayMode project version changed during verification.".into());
+            }
+        }
         if let Some(binding) = console_binding {
             let editor = ProjectEditor::read(project)?.ok_or("UNITY_PROJECT_REQUIRED: no bound test project")?;
             if editor.version != binding.editor_version ||
@@ -2491,7 +2630,7 @@ pub fn run_unity_test_project(
         }
         if let Some(versions) = expected_versions {
             let targets: Vec<String> = versions.keys().cloned().collect();
-            if editor_check_versions(project, &targets)?.iter().any(|target| {
+            if workspace_check_versions(project, &targets, expectation.is_none())?.iter().any(|target| {
                 target.get("path").and_then(Value::as_str).and_then(|path| versions.get(path))
                     .is_none_or(|expected| target.get("version") != Some(&json!(expected)))
             }) { return Err("UNITY_CHECK_TARGET_CHANGED: a file changed around PlayMode verification.".to_string()); }
@@ -2499,7 +2638,12 @@ pub fn run_unity_test_project(
         Ok(())
     };
     verify()?;
-    let output = test_project_playmode(project, filter, deadline_at, canceled)?;
+    if let Some(expectation) = expectation {
+        if !playmode_evidence::contains_declared_fixture(project, &expectation.test_source_paths, filter) {
+            return Err("UNITY_PLAYMODE_CASES_UNAVAILABLE: the exact suite does not appear in the admitted PlayMode test sources.".into());
+        }
+    }
+    let output = test_project_playmode(project, filter, expected_cases, deadline_at, canceled)?;
     verify()?;
     Ok(output)
 }
@@ -2837,6 +2981,53 @@ mod tests {
     }
 
     #[test]
+    fn managed_playmode_graphics_failure_requires_a_native_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let log = root.path().join("editor.log");
+        fs::write(&log, "Fixture assertion: expected a graphics device\n").unwrap();
+        assert!(!batch_graphics_unavailable(&log));
+        fs::write(&log, "Initialize engine version: 6000.6.5f1\nFailed to initialize graphics device.\n").unwrap();
+        assert!(batch_graphics_unavailable(&log));
+    }
+
+    #[test]
+    #[ignore = "requires the disposable TestCli restart fixture and Unity 6000.6.5f1"]
+    fn managed_playmode_checks_exact_testcli_restart_cases() {
+        let project = fs::canonicalize(std::env::var_os("MAIN_DISPOSABLE_UNITY_FIXTURE").unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(project.join(".main-unity-disposable")).unwrap().trim(), "isolated test workspace");
+        let route = std::env::var("MAIN_FIXTURE_EDITOR_ROUTE").unwrap();
+        let source = "Assets/Tests/PlayMode/RestartAcceptance.cs".to_string();
+        let paths = vec![source.clone(), "Assets/Tests/PlayMode/Main.Breakout.Tests.asmdef".into(),
+            "Assets/Scripts/Breakout/Bootstrap.cs".into(), "Assets/Scripts/Breakout/GameController.cs".into()];
+        let expected_versions = editor_check_versions(&project, &paths).unwrap().iter().map(|entry| (
+            entry["path"].as_str().unwrap().to_string(), Some(entry["version"].as_str().unwrap().to_string()),
+        )).collect();
+        let filter = "MainBreakoutAcceptance.RestartAcceptance";
+        let approved_command = format!("unity test . --mode PlayMode --filter {filter}");
+        let approval = crate::harness::permissions::ShellPermissionApproval {
+            command: approved_command.clone(), approved_at_ms: None, scope: Some("once".into()), rules: Vec::new(), risk_level: None,
+        };
+        let expectation = UnityPlayModeExpectation {
+            editor_version: Some("6000.6.5f1".into()), test_source_paths: vec![source],
+            test_case_names: vec![format!("{filter}.KeyboardRestarts"), format!("{filter}.MouseClickRestarts")],
+        };
+        let deadline_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 + 120_000;
+        let output = run_scoped_unity_test_project(&project, &approved_command, Some(&approval), None,
+            Some(&expected_versions), Some(&expectation), deadline_at, &AtomicBool::new(false)).unwrap();
+        assert!(output.success, "{}\n{}", output.stdout, output.stderr);
+        if route == "connected" {
+            let result: Value = serde_json::from_str(&output.stdout).unwrap();
+            let cases = result.pointer("/data/result/results").and_then(Value::as_array).unwrap();
+            assert!(cases.iter().all(|case| case.get("status").or_else(|| case.get("Status")).and_then(Value::as_str) == Some("Passed")), "{result}");
+            let observed = cases.iter().map(|case| case.get("fullName").or_else(|| case.get("FullName"))
+                .and_then(Value::as_str).unwrap().to_string()).collect::<Vec<_>>();
+            assert!(exact_case_names(&observed, &expectation.test_case_names));
+        } else {
+            assert_eq!(output.unity_test_reports.unwrap()[0]["testCaseNames"], json!(expectation.test_case_names));
+        }
+    }
+
+    #[test]
     #[ignore = "launches a matching batch Editor on a newly created disposable project"]
     fn disposable_project_batch_compiles_bad_then_fixed_csharp() {
         let version = std::env::var("MAIN_DISPOSABLE_EDITOR_VERSION").unwrap();
@@ -3058,7 +3249,7 @@ mod tests {
             "{passed}"
         );
         let tests =
-            test_project_playmode(&project, "FixturePlayModeTests", deadline(), &canceled).unwrap();
+            test_project_playmode(&project, "FixturePlayModeTests", None, deadline(), &canceled).unwrap();
         assert!(
             tests.success,
             "{}",
@@ -3085,6 +3276,7 @@ mod tests {
         let missing = test_project_playmode(
             &project,
             "NoSuchFixturePlayModeSuite",
+            None,
             deadline(),
             &canceled,
         )

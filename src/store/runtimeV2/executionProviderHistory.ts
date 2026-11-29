@@ -32,6 +32,7 @@ import type {
   RuntimeV2LiveExecutionState,
 } from "./executionTypes";
 import { stripResidueToolMarkup } from "../../lib/runtime-v2/providerAnswer";
+import { providerAssistantHistory, providerToolResultId } from "./providerChatHistory";
 export { upsertRuntimeV2ContextAnchor } from "./executionProviderAnchors";
 
 /** Restore actual receipts, never execute tools to reconstruct context. */
@@ -78,6 +79,14 @@ export function restoreRuntimeV2ExecutionHistory(live: RuntimeV2LiveExecutionSta
     const reply = runtimeV2ClarificationMessage(event);
     if (reply) live.messages.push(reply);
     if (event.type !== "provider.responded") continue;
+    if (event.run?.runId && event.run.runId === aggregate.run?.identity.runId &&
+        appendRuntimeV2ProviderNativeHistory(live, event.result)) {
+      for (const call of event.result.toolCalls) {
+        const content = results.get(call.id);
+        if (content !== undefined) appendRuntimeV2ToolResultHistory(live, call.id, content);
+      }
+      continue;
+    }
     const calls = event.result.toolCalls.filter(call => results.has(call.id));
     if (calls.length) {
       appendRuntimeV2AssistantToolCallHistory(live, { ...event.result, toolCalls: calls });
@@ -187,6 +196,21 @@ export function appendRuntimeV2AssistantToolCallHistory(
   live.latestProviderAssistantReasoning = null;
 }
 
+export function appendRuntimeV2ProviderNativeHistory(
+  live: RuntimeV2LiveExecutionState,
+  result: RuntimeV2NormalizedProviderResult,
+): boolean {
+  const assistant = providerAssistantHistory(result);
+  if (!assistant) return false;
+  if (live.messages.some(message => message.providerAssistantReplay === assistant.providerAssistantReplay)) return true;
+  live.messages.push(assistant);
+  for (const receipt of result.actionReceipts || []) {
+    appendRuntimeV2ToolResultHistory(live, receipt.call.id,
+      `[runtime-v2 rejected action: ${receipt.actionIdentity}]\n${receipt.feedback}`);
+  }
+  return true;
+}
+
 export function rememberRuntimeV2ProviderResult(
   ports: RuntimeV2ExecutionPortsInput,
   result: RuntimeV2NormalizedProviderResult,
@@ -194,6 +218,7 @@ export function rememberRuntimeV2ProviderResult(
   tools?: readonly unknown[] | null,
 ): void {
   ports.live.latestProviderResult = result;
+  const nativeAssistant = appendRuntimeV2ProviderNativeHistory(ports.live, result);
   const toolsClosed =
     command?.payload?.mode === "conclude" ||
     command?.payload?.conclusionKind === "read_only" ||
@@ -205,7 +230,7 @@ export function rememberRuntimeV2ProviderResult(
     // corrective feedback. Do not replace that with its diagnostic identity.
     const feedback = result.diagnostics.filter((item) => item.code !== "repeated_action_rejected");
     if (feedback.length) appendRuntimeV2ProviderFeedbackHistory(ports.live, {
-      visibleText: toolsClosed
+      visibleText: nativeAssistant ? undefined : toolsClosed
         ? stripResidueToolMarkup(result.visibleText || "", { concludeMode: true })
         : result.visibleText,
       code: feedback.map((item) => item.code).join(","),
@@ -228,7 +253,7 @@ export function rememberRuntimeV2ProviderResult(
     // Preserve that distinction beside the actual reply in the same transcript
     // before the next decision workset is projected.
     appendRuntimeV2ProviderFeedbackHistory(ports.live, {
-      visibleText: ports.live.latestVisibleText,
+      visibleText: nativeAssistant ? undefined : ports.live.latestVisibleText,
       code: ports.live.latestVisibleText ? "non_actionable_response" : "empty_response",
       feedback: ports.live.latestVisibleText ? [
         "A complete no-tool reply was received; it was not empty and no protocol error was reported.",
@@ -243,7 +268,7 @@ export function rememberRuntimeV2ProviderResult(
     ports.live.latestVisibleText = "";
     return;
   }
-  if (ports.live.latestVisibleText) {
+  if (ports.live.latestVisibleText && !nativeAssistant) {
     appendRuntimeV2AssistantTextHistory(
       ports.live,
       ports.live.latestVisibleText,
@@ -257,7 +282,7 @@ export function rememberRuntimeV2ProviderResult(
       ports.live.latestProviderRequestSourceCoverage,
     );
   }
-  appendRuntimeV2AssistantToolCallHistory(ports.live, result);
+  if (!nativeAssistant) appendRuntimeV2AssistantToolCallHistory(ports.live, result);
 }
 
 export function appendRuntimeV2ToolResultHistory(
@@ -266,11 +291,11 @@ export function appendRuntimeV2ToolResultHistory(
   content: string,
 ): void {
   if (!toolCallId) return;
-  const hasParent = live.messages.some((message) =>
+  const parent = live.messages.find((message) =>
     message.role === "assistant" &&
     message.tool_calls?.some((call) => call.id === toolCallId)
   );
-  if (!hasParent) return;
+  if (!parent) return;
   const existing = live.messages.find((message) =>
     message.role === "tool" &&
     message.tool_call_id === toolCallId
@@ -279,11 +304,21 @@ export function appendRuntimeV2ToolResultHistory(
     existing.content = content;
     return;
   }
-  live.messages.push({
+  const providerToolCallId = providerToolResultId(parent, toolCallId);
+  const message: AgentMessage = {
     role: "tool",
     tool_call_id: toolCallId,
     content,
-  });
+    ...(providerToolCallId === undefined ? {} : { providerToolCallId }),
+  };
+  if (providerToolCallId === undefined) {
+    live.messages.push(message);
+    return;
+  }
+  let insertAt = live.messages.indexOf(parent) + 1;
+  while (live.messages[insertAt]?.role === "tool" &&
+    parent.tool_calls?.some(call => call.id === live.messages[insertAt]?.tool_call_id)) insertAt += 1;
+  live.messages.splice(insertAt, 0, message);
 }
 
 /**

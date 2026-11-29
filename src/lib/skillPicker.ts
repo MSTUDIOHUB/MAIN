@@ -1,5 +1,6 @@
 import type { Skill } from "./appTypes";
 import { loadSkillCatalog, skillReference, type SkillCatalogSnapshot } from "./agentSkills";
+import type { BuiltinEngineeringSkillModes } from "./builtinEngineeringSkills";
 import type { ExternalSkillSelection } from "./externalSkillSelections";
 import type { ExternalSkillSources } from "./externalSkillSources";
 
@@ -44,12 +45,13 @@ export function buildSkillPickerCandidates(snapshot: SkillCatalogSnapshot): Skil
   return snapshot.entries.map((entry) => {
     const safeName = /^[\p{L}\p{N}_-]+$/u.test(entry.name) && !RESERVED_REFERENCE.test(entry.name)
       && names.get(entry.name.toLocaleLowerCase()) === 1;
-    const sourceLabel = entry.source === "panel" ? "自定义规则"
-      : entry.source === "package" ? "技能包"
-        : entry.source === "workspace" ? "项目技能"
-          : entry.platformSource === "codex" ? "Codex"
-            : entry.platformSource === "claude" ? "Claude Code"
-              : entry.platformSource === "gemini" ? "Gemini / Antigravity" : "本机技能";
+    const sourceLabel = entry.isBuiltIn ? "内置技能"
+      : entry.source === "panel" ? "自定义规则"
+        : entry.source === "package" ? "技能包"
+          : entry.source === "workspace" ? "项目技能"
+            : entry.platformSource === "codex" ? "Codex"
+              : entry.platformSource === "claude" ? "Claude Code"
+                : entry.platformSource === "gemini" ? "Gemini / Antigravity" : "本机技能";
     return {
       id: entry.id, name: entry.name, description: entry.description, sourceLabel,
       ...(entry.packageName ? { packageName: entry.packageName } : {}),
@@ -74,12 +76,16 @@ export async function loadSkillPickerCandidates(input: {
   readonly skills: readonly Skill[];
   readonly externalSkillSelections: readonly ExternalSkillSelection[];
   readonly externalSkillSources?: ExternalSkillSources;
+  readonly builtinEngineeringSkillModes?: BuiltinEngineeringSkillModes;
 }): Promise<SkillPickerCandidate[]> {
   const snapshot = await loadSkillCatalog({
     workspace: input.workspace,
     skills: [...input.skills],
     externalSkillSelections: input.externalSkillSelections.map((selection) => ({ ...selection })),
     externalSkillSources: input.externalSkillSources ? { ...input.externalSkillSources } : undefined,
+    ...(input.builtinEngineeringSkillModes
+      ? { builtinEngineeringSkillModes: { ...input.builtinEngineeringSkillModes } }
+      : {}),
   });
   return buildSkillPickerCandidates(snapshot);
 }

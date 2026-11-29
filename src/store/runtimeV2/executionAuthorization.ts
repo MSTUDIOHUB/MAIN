@@ -58,6 +58,7 @@ import {
   runtimeV2ToolRiskForCall,
   type RuntimeV2ToolAuthorizationResult,
 } from "./executionAuthorizationContext";
+import { desktopControlPreapprovalRejection } from "./executionDesktopValidation";
 import {
   requiresApprovedPlanRepairLease,
   validateResolveReviewFindingToolAuthorization,
@@ -94,6 +95,10 @@ export function validateToolAgainstPhaseAndPlan(input: {
   readonly writeFileTarget?: WorkspaceWriteFileTargetFact;
 }): RuntimeV2PlanToolAuthorizationResult {
   const aggregate = aggregateForCurrentTurn(input.ports);
+  if (input.toolName === "computer_use") {
+    const rejection = desktopControlPreapprovalRejection(input);
+    if (rejection) return rejection;
+  }
   const durableChildWritePending = (aggregate?.subagents || []).some(
     (job) =>
       (job.status === "queued" || job.status === "running") &&
@@ -366,6 +371,10 @@ export async function authorizeToolForCurrentTurn(
     };
   }
   const exposedName = catalogResolution.entry.exposedName;
+  if (exposedName === "computer_use") {
+    const rejection = desktopControlPreapprovalRejection({ ports: input, command: scopedCall?.command, args });
+    if (rejection) return { allowed: false, reason: rejection.reason, allowExternalLocalRead: false };
+  }
   const restriction = runtimeV2ToolCapabilityRestriction(input, exposedName, args);
   if (restriction) return {
     allowed: false,

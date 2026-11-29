@@ -49,7 +49,13 @@ function harness({ workspace = "", purpose = "plan", responses = [questionCall()
   const mocks = new Map([
     ["../../lib/providerLaneSettings", { deriveBudgetedStreamSettings: () => ({ provider: "fixture", toolProtocol: "auto" }), deriveProviderAdapterCapabilities: () => ({ nativeToolRoundTrip: true, reasoningToggle: false }) }],
     ["../../lib/modelLaneCoordinator", { acquireModelLane: async () => ({ release() {}, markFirstToken() {}, reportFailure() {}, setPressureHandler() {} }) }],
-    ["../../lib/streaming", { isStreamOutputLimited: () => false, streamChatCompletion: async (...args) => { calls.push(args); if (!responses.length) { context.abortCtrl.abort("fixture exhausted without convergence"); assert.fail("fixture must not silently loop"); } return responses.shift(); } }],
+    ["../../lib/streaming", { isStreamOutputLimited: () => false, streamChatCompletion: async (...args) => {
+      calls.push(args);
+      if (!responses.length) { context.abortCtrl.abort("fixture exhausted without convergence"); assert.fail("fixture must not silently loop"); }
+      const response = responses.shift();
+      if (response instanceof Error) throw response;
+      return response;
+    } }],
     ["../../lib/subagents", { resolveSubagentCapacityPolicy: () => ({ maxActiveRequests: subagentCapacity, modelRequestMode: subagentCapacity ? "parallel" : "serialized" }) }],
     ["../../lib/ipc", { inspectProjectInitTarget: async () => { inspections.push(workspace); return { canonicalWorkspace: workspace, targetPath: `${workspace}/AGENTS.md`, exists: true, content: "# Existing rules\n", contentVersion: "base-version" }; },
       savePlanDocument: async input => { saves.push(input); if (saveFault) throw new Error(saveFault); const key = `${input.owner.sessionKey}:${input.documentId}`;
@@ -139,6 +145,29 @@ test("a global Plan confirms real choices, resumes the same Run and saves a conc
   assert.equal(aggregate.events.filter(e => e.type === "turn.completed").length, 1);
   assert.equal(h.effects.length, 0);
   assert.equal(h.load("src/lib/planDocumentRecords.ts").resolvePlanDocumentFromAggregate(aggregate).markdown, h.saves[0].markdown);
+});
+
+test("a deterministically rejected Plan interview request closes without another model request", async () => {
+  const h = harness({ responses: [new Error('HTTP 400: {"error":{"code":"invalid_request_error"}}')] });
+  assert.equal((await h.run()).outcome.resultKind, "error");
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.saves.length, 0);
+  const { events } = h.get().runtimeV2Checkpoints[h.context.turnId].aggregate;
+  assert.equal(events.filter(event => event.type === "command.completed" && event.failureReasonCode === "provider_request_rejected").length, 1);
+  assert.equal(events.filter(event => event.type === "run.completed").length, 1);
+  assert.equal(events.filter(event => event.type === "turn.completed").length, 1);
+  const finals = h.projections.filter(projection => projection.audience === "final");
+  assert.equal(finals.length, 1);
+  assert.match(finals[0].projection.markdown, /provider rejected the plan request/i);
+});
+
+test("Plan interview can change a rejected required tool constraint once before terminal rejection", async () => {
+  const h = harness({ responses: [new Error('HTTP 400: {"error":{"message":"tool_choice required is not supported"}}'),
+    new Error('HTTP 401: {"error":{"code":"invalid_api_key"}}')] });
+  assert.equal((await h.run()).outcome.resultKind, "error");
+  assert.deepEqual(h.calls.map(call => call[6].toolChoice), ["required", "auto"]);
+  assert.equal(h.get().runtimeV2Checkpoints[h.context.turnId].aggregate.events.filter(event =>
+    event.type === "command.completed" && event.failureReasonCode === "provider_request_rejected").length, 1);
 });
 
 test("a Plan tool response projects the provider's public prose once and records causal request metrics", async () => {

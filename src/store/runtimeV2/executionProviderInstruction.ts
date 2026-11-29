@@ -285,7 +285,7 @@ export function providerModeInstruction(
       recoveryGuidance,
       toolSurface.editorDiagnosticRepair
         ? "Use the current Editor compiler and Shader import receipts to settle static Console diagnostics. Runtime exceptions require a reproduction or test in the project. Continue any remaining fixes or report the verified outcome."
-        : "Verify the latest committed mutation by running a finite validation tool (such as run_command for build/test/lint/typecheck, or browser_evaluate/computer_use for UI verification) before returning your final summary; read_file or prose alone does not satisfy validation. Still-needed authorized external actions remain available. Ordinary shell actions produce tool results and do not discharge file validation debt attached to the newest committed mutation. If verification reveals an issue, fix the code and re-verify.",
+        : "Verify the latest committed mutation with a finite validation tool from the project's native test or interaction workflow for the affected behavior. A build, test, or inline assertion may use run_command; browser_evaluate is for browser UI. An explicitly requested or plan-approved OS-level desktop validation requires an observable post-action check and separate approval. read_file or prose alone does not satisfy validation. Still-needed authorized external actions remain available. Ordinary shell actions produce tool results and do not discharge file validation debt attached to the newest committed mutation. If verification reveals an issue, fix the code and re-verify.",
       sourceGuidance,
       creationGuidance,
       validationGuidance,

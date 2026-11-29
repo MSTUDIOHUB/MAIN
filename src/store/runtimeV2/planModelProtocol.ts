@@ -202,14 +202,14 @@ export function isPlanSubmissionStage(stage: PlanModelStage): boolean {
  * response format. The result must pass the same WorkPlan compiler and
  * validator as a native call; this schema does not grant lifecycle authority.
  */
-export const WORK_PLAN_STRUCTURED_RESPONSE_FORMAT: Readonly<Record<string, unknown>> = {
+export const WORK_PLAN_STRUCTURED_RESPONSE_FORMAT = {
   type: "json_schema",
   json_schema: {
     name: "runtime_v2_work_plan_submission",
     strict: false,
     schema: SUBMIT_WORK_PLAN_TOOL.function.parameters,
   },
-};
+} as const;
 
 export const WORK_PLAN_VALIDATION_REPAIR_FORMAT = {
   type: "json_schema",
@@ -313,7 +313,7 @@ export function providerPlanMessages(input: {
         ...(input.context.projectBaselineContext?.facts.runtimes.some(runtime => ["unity", "tuanjie"].includes(runtime.name)) ? [
           "For Unity or Tuanjie tests, check the project's existing test and runtime assembly definitions and references. Include each necessary .asmdef in the reviewed changes, with dependencies. A PlayMode test using yield must return IEnumerator. Bind PlayMode to a named suite with useProjectEditor and expectedTestCases so the same reviewed check can use the exact Editor or batch mode.",
         ] : []),
-        "Submit one concise WorkPlan with scope, key decisions, structured changes and runnable validations. Give each check its working directory where needed and a concrete expected result. Keep manual checks supplemental.",
+        "Submit one concise WorkPlan with scope, key approach tradeoffs, a file-structure map (single responsibility and key interfaces per created/modified file), structured changes, and runnable validations. Right-size each step in changes[] to one self-contained, verifiable responsibility with exact targets—do not bundle unrelated modules into one vague step, and state concrete symbols, interfaces, and behavior decisions rather than generic intent. If the request spans multiple independent subsystems, propose splitting when ask_plan_questions is available or bound the phase clearly in risks. Give each check its working directory where needed and a concrete pass/fail outcome. Keep manual checks supplemental.",
         "Implementation acceptance normally needs a runnable behavioral test, executable assertion, or supported interaction that observes the user's outcome. Build, lint and typecheck are supplemental unless the admitted criterion explicitly asks for static verification.",
         `[ADMITTED CRITERIA]\n${criteria.map((criterion) => `${criterion.id}: ${criterion.text}`).join("\n")}`,
         collaborationRequired
@@ -401,7 +401,7 @@ export function synthesisPlanTranscript(input: {
         input.canAskPlanQuestions && (input.transport === "structured_response"
           ? "If a consequential new user decision blocks completion, put the specific question in the questions field so MAIN pauses for an answer. Treat explicit requirements in the original request and confirmed answers as resolved decisions."
           : PLAN_CLARIFICATION_GUIDANCE),
-        "Explicitly declare dependsOn 0-based step indexes between shared interfaces/base classes, consumer modules, and final assembly entrypoints; omitted dependsOn means [] (no dependencies) and is never auto-inferred. Preserve every admitted criterion and bounded validation. Cite the exact IDs of any adopted child evidence. A rejected submission is not a new fact or approval.",
+        "Keep each step focused on one clear file-responsibility boundary with concrete symbol/behavior edits, and explicitly declare dependsOn 0-based step indexes between shared interfaces/base classes, consumer modules, and final assembly entrypoints; omitted dependsOn means [] (no dependencies) and is never auto-inferred. Preserve every admitted criterion and bounded validation. Cite the exact IDs of any adopted child evidence. A rejected submission is not a new fact or approval.",
       ].filter(Boolean).join(" "),
     },
   ];

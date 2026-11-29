@@ -113,28 +113,38 @@ test("syncReleaseVersions updates all version sources", async () => {
   assert.match(cargoToml, /^version = "1.2.0-beta.2"$/m);
 });
 
-test("collectPublicReleaseArtifacts discovers built assets", async () => {
+test("collectPublicReleaseArtifacts discovers Apple Silicon and Windows assets from supported targets", async () => {
   const rootDir = await createTempWorkspace();
   const version = "1.1.1";
   const baseDir = path.join(rootDir, "src-tauri", "target", "release");
+  const macDir = path.join(rootDir, "src-tauri", "target", "aarch64-apple-darwin", "release");
+  const oldMacDir = path.join(rootDir, "src-tauri", "target", "universal-apple-darwin", "release", "bundle", "macos");
+  const shareName = `MAIN-${version}-macOS-apple-silicon-unsigned-share.zip`;
 
   await fs.mkdir(path.join(baseDir, "bundle", "macos"), { recursive: true });
-  await fs.mkdir(path.join(baseDir, "bundle", "dmg"), { recursive: true });
+  await fs.mkdir(path.join(macDir, "bundle", "macos"), { recursive: true });
+  await fs.mkdir(path.join(macDir, "bundle", "dmg"), { recursive: true });
+  await fs.mkdir(oldMacDir, { recursive: true });
   await fs.mkdir(path.join(baseDir, "portable"), { recursive: true });
   await fs.mkdir(path.join(baseDir, "bundle", "nsis"), { recursive: true });
 
-  await fs.writeFile(path.join(baseDir, "bundle", "macos", `MAIN-${version}-macOS-unsigned-share.zip`), "zip");
-  await fs.writeFile(path.join(baseDir, "bundle", "dmg", `MAIN_${version}_aarch64.dmg`), "dmg");
+  await fs.writeFile(path.join(macDir, "bundle", "macos", shareName), "arm64 share placeholder");
+  await fs.writeFile(path.join(baseDir, "bundle", "macos", `MAIN-${version}-macOS-unsigned-share.zip`), "stale share placeholder");
+  await fs.writeFile(path.join(oldMacDir, shareName), "stale share placeholder in an unsupported directory");
+  await fs.writeFile(path.join(macDir, "bundle", "dmg", `MAIN_${version}_aarch64.dmg`), "dmg placeholder");
+  await fs.writeFile(path.join(macDir, "bundle", "dmg", `MAIN_${version}_x64.dmg`), "stale dmg placeholder");
   await fs.writeFile(path.join(baseDir, "portable", `MAIN-${version}-windows-portable.exe`), "portable");
+  await fs.writeFile(path.join(baseDir, "portable", `MAIN_${version}_windows_x64.zip`), "portable with runtime");
   await fs.writeFile(path.join(baseDir, "bundle", "nsis", `MAIN_${version}_x64-setup.exe`), "nsis");
 
   const artifacts = await collectPublicReleaseArtifacts({ rootDir, version });
+  assert.equal(artifacts[0].sourcePath, path.join(macDir, "bundle", "macos", shareName));
   assert.deepEqual(
     artifacts.map((artifact) => artifact.fileName),
     [
-      `MAIN-${version}-macOS-unsigned-share.zip`,
+      shareName,
       `MAIN_${version}_aarch64.dmg`,
-      `MAIN-${version}-windows-portable.exe`,
+      `MAIN_${version}_windows_x64.zip`,
       `MAIN_${version}_x64-setup.exe`,
     ],
   );
@@ -144,12 +154,14 @@ test("preparePublicRelease copies assets and writes metadata", async () => {
   const rootDir = await createTempWorkspace();
   const version = "1.1.1";
   const baseDir = path.join(rootDir, "src-tauri", "target", "release");
+  const macDirectory = path.join(rootDir, "src-tauri", "target", "aarch64-apple-darwin", "release", "bundle", "macos");
+  const shareName = `MAIN-${version}-macOS-apple-silicon-unsigned-share.zip`;
 
-  await fs.mkdir(path.join(baseDir, "bundle", "macos"), { recursive: true });
+  await fs.mkdir(macDirectory, { recursive: true });
   await fs.mkdir(path.join(baseDir, "portable"), { recursive: true });
 
-  await fs.writeFile(path.join(baseDir, "bundle", "macos", `MAIN-${version}-macOS-unsigned-share.zip`), "zip-content");
-  await fs.writeFile(path.join(baseDir, "portable", `MAIN-${version}-windows-portable.exe`), "exe-content");
+  await fs.writeFile(path.join(macDirectory, shareName), "zip-content");
+  await fs.writeFile(path.join(baseDir, "portable", `MAIN_${version}_windows_x64.zip`), "portable with runtime");
 
   const result = await preparePublicRelease({
     rootDir,
@@ -165,8 +177,8 @@ test("preparePublicRelease copies assets and writes metadata", async () => {
   assert.equal(metadata.latestUrl, "https://github.com/mstudiohub/MAIN-Releases/releases/latest");
   assert.equal(metadata.assets.length, 2);
   assert.deepEqual(copiedAssetNames, [
-    `MAIN-${version}-macOS-unsigned-share.zip`,
-    `MAIN-${version}-windows-portable.exe`,
+    shareName,
+    `MAIN_${version}_windows_x64.zip`,
   ]);
   assert.deepEqual(stageFileNames, ["assets", "release-metadata.json", "release-notes.md", "website-links.json"]);
   assert.doesNotMatch(notes, /SHA256SUMS/);
@@ -232,12 +244,16 @@ test("writeUpdaterManifest writes local updater entries and preserves existing p
   );
 });
 
-test("writeUpdaterManifest can preserve existing notes for asset-only platform uploads", async () => {
+test("writeUpdaterManifest preserves notes and supported asset URLs for asset-only uploads", async () => {
   const rootDir = await createTempWorkspace();
   const version = "1.1.1";
   const assetsDir = path.join(rootDir, "release-assets");
   const notesPath = path.join(assetsDir, "release_notes.md");
   const existingManifestPath = path.join(rootDir, "existing-latest.json");
+  const retiredAsset = {
+    signature: "stale-signature",
+    url: `https://github.com/mstudiohub/MAIN-UpdateFeed/releases/download/v${version}/MAIN_${version}_updater_darwin_x86_64.app.tar.gz`,
+  };
 
   await fs.mkdir(assetsDir, { recursive: true });
   await fs.writeFile(notesPath, "# Windows upload notes\n");
@@ -255,6 +271,9 @@ test("writeUpdaterManifest can preserve existing notes for asset-only platform u
             signature: "mac-signature",
             url: `https://github.com/mstudiohub/MAIN-UpdateFeed/releases/download/v${version}/MAIN_${version}_updater_darwin_aarch64.app.tar.gz`,
           },
+          "darwin-aarch64-app": retiredAsset,
+          "darwin-x86_64": retiredAsset,
+          "darwin-x86_64-app": retiredAsset,
         },
       },
       null,
@@ -278,6 +297,7 @@ test("writeUpdaterManifest can preserve existing notes for asset-only platform u
   assert.equal(manifest.platforms["darwin-aarch64"].signature, "mac-signature");
   assert.equal(manifest.platforms["windows-x86_64"].signature, "windows-signature");
   assert.equal(manifest.platforms["windows-x86_64-nsis"].signature, "windows-signature");
+  assert.deepEqual(Object.keys(manifest.platforms).sort(), ["darwin-aarch64", "windows-x86_64", "windows-x86_64-nsis"]);
 });
 
 async function writeArchivedNotes(rootDir, version, text) {
@@ -289,7 +309,7 @@ async function writeArchivedNotes(rootDir, version, text) {
 async function writePublicArtifact(rootDir, version) {
   const directory = path.join(rootDir, "src-tauri", "target", "release", "portable");
   await fs.mkdir(directory, { recursive: true });
-  await fs.writeFile(path.join(directory, `MAIN-${version}-windows-portable.exe`), "portable");
+  await fs.writeFile(path.join(directory, `MAIN_${version}_windows_x64.zip`), "portable with runtime");
 }
 
 async function writeWindowsUpdater(assetsDir, version) {
@@ -310,7 +330,10 @@ test("public staging and a merged updater publish the same exact authored notes"
   assert.equal(await fs.readFile(staged.notesPath, "utf8"), authored);
   await writeWindowsUpdater(staged.assetsDir, version);
   const existingManifestPath = path.join(rootDir, "existing.json");
-  const preservedMac = { signature: "preserved-mac-signature", url: "https://example.invalid/mac.tar.gz" };
+  const preservedMac = {
+    signature: "preserved-mac-signature",
+    url: `https://github.com/owner/updates/releases/download/v${version}/MAIN_${version}_updater_darwin_aarch64.app.tar.gz`,
+  };
   await fs.writeFile(existingManifestPath, JSON.stringify({ version, notes: "OLD_INCORRECT_NOTES", platforms: {
     "darwin-aarch64": preservedMac, "darwin-aarch64-app": preservedMac,
   } }));
@@ -432,11 +455,9 @@ test("desktop Actions generation preserves the same canonical notes in its actua
   await fs.copyFile(new URL("../../scripts/release_tools.mjs", import.meta.url), path.join(rootDir, "scripts", "release_tools.mjs"));
   const assetsDir = path.join(rootDir, "release-assets");
   await writeWindowsUpdater(assetsDir, version);
-  for (const architecture of ["x86_64", "aarch64"]) {
-    const file = path.join(assetsDir, `MAIN_${version}_updater_darwin_${architecture}.app.tar.gz`);
-    await fs.writeFile(file, `${architecture} bytes`);
-    await fs.writeFile(`${file}.sig`, `${architecture}-signature\n`);
-  }
+  const appleSiliconAsset = path.join(assetsDir, `MAIN_${version}_updater_darwin_aarch64.app.tar.gz`);
+  await fs.writeFile(appleSiliconAsset, "Apple Silicon updater placeholder");
+  await fs.writeFile(`${appleSiliconAsset}.sig`, "aarch64-signature\n");
   const options = { cwd: rootDir, env: { ...process.env, VERSION: version, APP_NAME: "MAIN", UPDATE_REPO: "owner/updates" }, stdio: "pipe" };
   execFileSync("bash", ["-c", notesStep.run], options);
   const notesPath = path.join(assetsDir, "release_notes.md");
@@ -445,7 +466,7 @@ test("desktop Actions generation preserves the same canonical notes in its actua
   const manifest = JSON.parse(await fs.readFile(path.join(assetsDir, "latest.json"), "utf8"));
   assert.equal(manifest.notes, authored);
   assert.equal(manifest.platforms["darwin-aarch64"].signature, "aarch64-signature");
-  assert.equal(manifest.platforms["darwin-x86_64"].signature, "x86_64-signature");
+  assert.deepEqual(Object.keys(manifest.platforms).sort(), ["darwin-aarch64", "darwin-aarch64-app", "windows-x86_64", "windows-x86_64-nsis"]);
   assert.equal(manifest.platforms["windows-x86_64"].signature, "new-windows-signature");
   await writeArchivedNotes(rootDir, version, " \n\t");
   assert.throws(() => execFileSync("bash", ["-c", notesStep.run], options));

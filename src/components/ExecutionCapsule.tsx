@@ -398,7 +398,9 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
     openPlan: language === "zh" ? "查看计划" : "Open Plan",
     openDiff: language === "zh" ? "查看变更" : "Open Diff",
     accept: language === "zh" ? "接受" : "Accept",
-    approveDiffOnce: language === "zh" ? "批准此工具请求" : "Approve This Request",
+    approveDiffOnce: requiresPerCallApproval
+      ? language === "zh" ? "仅批准这次操作" : "Approve This Action Only"
+      : language === "zh" ? "批准此工具请求" : "Approve This Request",
     approveDiffSession: language === "zh" ? "开启自动审查并批准" : "Turn On Auto Review",
     reject: language === "zh" ? "拒绝" : "Reject",
     approvePlan: language === "zh" ? "开始执行" : "Start Execution",
@@ -416,6 +418,8 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
       ? language === "zh"
         ? "本轮要求逐次单独审批"
         : "This Turn requires separate approval for each call"
+      : permissionRisk === "desktop_control"
+      ? language === "zh" ? "这次操作会控制真实桌面应用，需要单独批准。" : "This action controls a real desktop app and requires separate approval."
       : requiresPerCallApproval
       ? language === "zh"
         ? "此风险级别每次只能单独审批"
@@ -444,8 +448,8 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
       : hasOperationProposalApproval ? "Submit Feedback" : "Confirm",
     executionConsentTitle: language === "zh" ? "允许开始执行本轮改动？" : "Allow this turn to start making changes?",
     executionConsentHint: language === "zh"
-      ? "这是本轮第一次真实写入/命令动作。确认后 MAIN 会继续；开启自动审查会在本会话自动批准非破坏性文件修改、命令、本地读取、MCP 动作和浏览器验证。"
-      : "This is the first real write/command action in this turn. MAIN continues after confirmation; Auto Review approves non-destructive file changes, commands, local reads, MCP actions, and browser validation in this session.",
+      ? "这是本轮第一次写入或命令操作。确认后 MAIN 会继续。自动审查会批准会话授权范围内的操作，桌面控制和破坏性操作仍需单次审批。"
+      : "This is the first write or command in this turn. MAIN continues after confirmation. Auto Review approves eligible session actions. Desktop control and destructive actions require approval each time.",
     approveExecuteOnce: language === "zh" ? "直接执行本轮" : "Run This Turn",
     approveThread: language === "zh" ? "开启自动审查并执行" : "Auto Review And Run",
     dismiss: language === "zh" ? "取消/继续调整" : "Cancel / Adjust",
@@ -475,8 +479,8 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
       ? "批准当前回合继续执行；后续审批仍按设置处理。"
       : "Allows this turn to continue; later reviews follow your settings.",
     autoReviewInfo: language === "zh"
-      ? "开启后本会话会自动批准非破坏性文件修改、终端命令、本地文件读取、MCP 动作和浏览器验证。"
-      : "When enabled, MAIN auto-approves non-destructive file changes, shell commands, local file reads, MCP actions, and browser validation in this session.",
+      ? "自动审查会批准本会话授权范围内的操作。桌面控制和破坏性操作每次单独审批。"
+      : "Auto Review approves eligible actions within this session’s allowed scopes. Desktop control and destructive actions require approval each time.",
     autoValidation: language === "zh" ? "自动验证" : "Auto validation",
     userValidation: language === "zh" ? "待用户验证" : "User validation",
     taskSummary: activeProgressMode === "execution"
@@ -487,7 +491,7 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
       ? `共 ${progressItems.length} 个任务，已完成 ${completedCount} 个`
       : `${completedCount}/${progressItems.length} tasks completed`,
     executionStage: language === "zh" ? "执行步骤" : "Execution",
-  }), [activeProgressMode, completedCount, hasOperationProposalApproval, language, progressItems.length, requiresPerCallApproval]);
+  }), [activeProgressMode, completedCount, hasOperationProposalApproval, language, permissionApprovalRequiredCapability, permissionRisk, progressItems.length, requiresPerCallApproval]);
 
   const isBlackTheme = themeMode === "black";
   const activeRunOutline = isRunActive
@@ -1128,7 +1132,7 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
                         data-testid="execution-capsule-tool-approve-once"
                         onClick={() => permissionIdentity && onApproveDiffOnce?.(permissionIdentity)}
                         className="theme-plan-primary rounded-lg px-4 py-2 text-[12px] font-semibold"
-                        title={copy.executeOnceInfo}
+                        title={requiresPerCallApproval ? copy.approveDiffOnce : copy.executeOnceInfo}
                       >
                         {copy.approveDiffOnce}
                       </button>

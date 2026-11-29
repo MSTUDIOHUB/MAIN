@@ -103,6 +103,11 @@ export function summarizePendingPatchTarget(patch: string): string {
   return `${targets[0]}${targets.length > 1 ? ` +${targets.length - 1}` : ""}`;
 }
 
+function discloseDesktopActionLine(line: string, hiddenValue: string): string {
+  const fill = /^(fill\s*:[^\r\n]*?)=>[\s\S]*$/i.exec(line.trim());
+  return fill ? `${redactPendingReviewSecrets(fill[1]).trimEnd()} => ${hiddenValue}` : redactPendingReviewSecrets(line);
+}
+
 export function summarizeDesktopControlTarget(args: Record<string, unknown>): string {
   const appName = String(args.app_name || args.appName || args.app || "desktop app").trim() || "desktop app";
   const actionLines = String(args.actions || "")
@@ -110,7 +115,7 @@ export function summarizeDesktopControlTarget(args: Record<string, unknown>): st
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith("#"))
     .slice(0, 3)
-    .map((line) => line.replace(/^(fill\s*:[^=]{0,240})=>[\s\S]*$/i, "$1=> [text]"));
+    .map((line) => discloseDesktopActionLine(line, "[text]"));
   const launchOnly = args.launch === true || args.launch === "true";
   const actionSummary = actionLines.length > 0
     ? actionLines.join("; ")
@@ -150,6 +155,23 @@ export function derivePendingReviewArgumentDisclosure(
   toolName: string,
   args: Record<string, unknown>,
 ): PendingReviewArgumentDisclosure | null {
+  if (toolName === "computer_use") {
+    const launch = args.launch === true || args.launch === "true";
+    const appPath = args.app_path ?? args.appPath;
+    const actions = typeof args.actions === "string" ? args.actions.trim().split(/\r?\n/)
+      .map(line => discloseDesktopActionLine(line, "[redacted]")).join("\n") : "";
+    const checks = typeof args.checks === "string" ? redactPendingReviewSecrets(args.checks.trim()) : "";
+    const detail = [
+      ...(launch ? ["launch: true"] : []),
+      ...(launch && typeof appPath === "string" && appPath.trim() ? [`app_path: ${redactPendingReviewSecrets(appPath.trim())}`] : []),
+      ...(args.activate === false || args.activate === "false" ? ["activate: false"] : []),
+      ...(actions ? [`actions\n${actions}`] : []),
+      ...(checks ? [`checks\n${checks}`] : []),
+      ...(args.screenshot === true || args.screenshot === "true" ? ["screenshot: true"] : []),
+    ].join("\n");
+    const summarized = actions.split(/\r?\n/).filter(line => line.trim() && !line.trimStart().startsWith("#")).length > 3;
+    return detail ? { argumentName: "computer_use", detail, summaryTruncated: summarized } : null;
+  }
   const preferredKeys = toolName === "run_command" || toolName === "execute_command"
     ? ["command", "cmd", "input"]
     : toolName === "send_pty_input"

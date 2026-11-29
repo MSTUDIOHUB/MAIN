@@ -13,18 +13,19 @@ import { runtimeV2BuiltinCapabilityRestriction } from "./executionCapabilityRest
 import { normalizeTurnCapabilityRestrictions } from "../../lib/turnCapabilities";
 import { normalizeNetworkRead } from "../../lib/networkRead";
 import { deriveBudgetedStreamSettings, deriveProviderAdapterCapabilities } from "../../lib/providerLaneSettings";
+import { isOpenAiCloudChatCompletions, prefersJsonObjectStructuredOutput } from "../../lib/openAiChatReplay";
+import { mapProviderToolCallIds, providerAssistantHistory } from "./providerChatHistory";
 import { boundReadOnlyHistory } from "./readOnlyHistory";
 import { projectPlanSkillGuidance } from "./planSkillGuidance";
 import { isStreamOutputLimited } from "../../lib/streaming";
 import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import {
   normalizeProviderResponseV1,
-  runtimeV2CheckpointWriteFailureReason,
   type RuntimeV2NormalizedProviderResult,
   type RuntimeV2RunIdentity,
   type WorkPlanRuntimeEvidence,
 } from "../../lib/runtime-v2";
-import { PlanLedger } from "./planLedger";
+import type { PlanLedger } from "./planLedger";
 import {
   PLAN_MODEL_REQUEST_TIMEOUT_MS,
   PLAN_SYNTHESIS_RECOVERY_MAX_TOKENS,
@@ -36,7 +37,6 @@ import {
   applyWorkPlanValidationRepair,
   boundedPlanTranscript,
   decodeExactStructuredPlanResponse,
-  isPlanProviderRequestTimeout,
   isPlanSubmissionStage,
   planModelTools,
   planProviderResponseDiagnostics,
@@ -49,14 +49,11 @@ import {
 } from "./planModelProtocol";
 import type { RuntimeV2SubmissionContext } from "./submissionContext";
 import { formatRuntimeV2ToolSchemaHint, normalizeRuntimeV2ProviderToolCalls, runtimeV2ProviderToolArgumentViolation } from "./executionProviderTools";
-import { PLAN_REQUIRED_COLLABORATION_PROVIDER_TIMEOUT_CODE } from "./planCollaborationAcquisition";
-import { RUNTIME_V2_LIFECYCLE_DEADLINE_CODE, RuntimeV2LifecycleDeadlineError } from "../../lib/runtime-v2/lifecycle";
 import { planRequestMetrics } from "./planRequestMetrics";
 import { adaptPlanBlockingQuestions, admittedPlanQuestionPurpose, ASK_PLAN_QUESTIONS } from "./planQuestionTool";
-import { isPlanStreamRepetition, PLAN_REPETITION_FALLBACK_FAILED, PLAN_STREAM_REPETITION_CODE } from "./planRepetitionRecovery";
 import { buildPlanToolAdmissionRejectionMessages, replaceTrailingPlanAdmissionRejectionGroup } from "./planProviderAdmission";
-import { PLAN_VALIDATION_REPAIR_FAILED } from "./planValidationRecovery";
 import { executePlanProviderStream, type PlanProviderStreamMetrics } from "./planProviderStream";
+import { settleFailedPlanProviderRequest } from "./planProviderFailure";
 type StoreGet = () => any;
 type RuntimeV2PlanLog = (event: string, data?: Record<string, unknown>) => void;
 const PLAN_REASONING_ONLY_TIMEOUT_MS = 60_000;
@@ -97,6 +94,8 @@ export async function requestPlanModel(input: {
   );
   const budget = input.context.runtimeContextBudget;
   const settings = deriveBudgetedStreamSettings(input.get().config, budget);
+  const openAiCloudChat = isOpenAiCloudChatCompletions(settings);
+  const useJsonObject = prefersJsonObjectStructuredOutput(settings);
   const requestedTransport = submissionStage && (!input.submissionRepairPending || input.explicitFallback)
     ? input.transport ?? "native_tool"
     : "native_tool";
@@ -104,6 +103,7 @@ export async function requestPlanModel(input: {
   const repairReasoningDisabled = (
     input.submissionRepairPending || input.compactRecovery === true
   ) &&
+    !openAiCloudChat &&
     adapterCapabilities.reasoningToggle;
   const requestSettings = repairReasoningDisabled
     ? { ...settings, reasoningRequest: "off" as const, preserveAssistantReasoning: false }
@@ -114,7 +114,12 @@ export async function requestPlanModel(input: {
       ? "text_envelope"
       : requestedTransport;
   const structuredResponse = transport === "structured_response";
-  const responseFormat = structuredResponse ? input.validationRepair ? WORK_PLAN_VALIDATION_REPAIR_FORMAT : WORK_PLAN_STRUCTURED_RESPONSE_FORMAT : undefined;
+  const structuredFormat = input.validationRepair ? WORK_PLAN_VALIDATION_REPAIR_FORMAT : WORK_PLAN_STRUCTURED_RESPONSE_FORMAT;
+  const responseFormat = !structuredResponse ? undefined
+    : useJsonObject ? { type: "json_object" } : structuredFormat;
+  const jsonObjectFallbackInstruction = structuredResponse
+    ? `Return one complete JSON object matching ${structuredFormat.json_schema.name}: ${JSON.stringify(structuredFormat.json_schema.schema)}.`
+    : undefined;
   const textEnvelope = transport === "text_envelope";
   const activeSubagents = Array.isArray(input.collaboration.activeSubagents) ? input.collaboration.activeSubagents : [];
   const remainingSubagentCapacity = Math.max(0, Math.floor(Number(input.collaboration.remainingSubagentCapacity) || 0));
@@ -218,6 +223,9 @@ export async function requestPlanModel(input: {
     if (input.validationRepair) {
       appendRuntimeV2GuidanceHistory(planRequestMessages, input.ledger.snapshot(), input.run, command.idempotencyKey);
     }
+    if (useJsonObject && jsonObjectFallbackInstruction) {
+      planRequestMessages.push({ role: "system", content: jsonObjectFallbackInstruction });
+    }
     const delegationHints = input.collaboration.delegationHints;
     if (!collaborationRequired && advertisedToolNames.includes("spawn_subagent") && Array.isArray(delegationHints) && delegationHints.length) {
       planRequestMessages.push({ role: "system", content:
@@ -294,6 +302,7 @@ export async function requestPlanModel(input: {
       parentRunId: input.run.runId,
       runId: input.run.runId,
       turnId: input.run.turnId,
+      sessionKey: input.run.sessionKey,
       requestId: command.idempotencyKey,
       requestTrace,
       deadlineAt: input.deadlineAt,
@@ -306,6 +315,7 @@ export async function requestPlanModel(input: {
       maxOutputTokens,
       toolChoice,
       responseFormat,
+      ...(!useJsonObject && jsonObjectFallbackInstruction ? { jsonObjectFallbackInstruction } : {}),
       reasoningOnlyTimeoutMs,
       transport,
       allowPublicText: !structuredResponse && !textEnvelope && !input.submissionRepairPending,
@@ -390,7 +400,7 @@ export async function requestPlanModel(input: {
           planTools,
         )
       : null;
-    const admitted = unexpectedToolNames.length === 0 && !argumentViolation
+    const admittedResult = unexpectedToolNames.length === 0 && !argumentViolation
       ? normalized
       : {
           ...normalized,
@@ -416,6 +426,14 @@ export async function requestPlanModel(input: {
                 },
           ],
         };
+    const replay = !structuredResponse && !textEnvelope && !outputTruncated && !result.protocolViolation &&
+      unexpectedToolNames.length === 0 && !argumentViolation ? result.providerAssistantReplay : undefined;
+    const providerToolCallIds = mapProviderToolCallIds(replay, result.toolCalls, admittedResult.toolCalls);
+    const admitted: RuntimeV2NormalizedProviderResult = {
+      ...admittedResult,
+      ...(replay ? { providerAssistantReplay: replay } : {}),
+      ...(providerToolCallIds ? { providerToolCallIds } : {}),
+    };
     input.logStoreEvent("runtime_v2_plan_provider_response_shape", {
       ...requestTrace,
       streamId: streamMetrics.streamId,
@@ -464,7 +482,7 @@ export async function requestPlanModel(input: {
         }),
       );
     } else {
-      input.messages.push({
+      input.messages.push(providerAssistantHistory(admitted) ?? {
         role: "assistant",
         content: structuredCandidate ? "" : actionableText,
         ...(admitted.toolCalls.length > 0
@@ -495,47 +513,13 @@ export async function requestPlanModel(input: {
         ? (error as { planStreamMetrics?: PlanProviderStreamMetrics }).planStreamMetrics
         : undefined
     ) ?? streamMetrics;
-    if (runtimeV2CheckpointWriteFailureReason(error)) throw error;
-    const providerRequestTimedOut = !failedMetrics.lifecycleTimedOut && (failedMetrics.requestTimedOut || isPlanProviderRequestTimeout(
-      error,
-      requestAbort.signal,
-      input.context.abortCtrl.signal,
-    ));
-    const canceled = input.context.abortCtrl.signal.aborted;
-    const failureReasonCode = canceled ? undefined
-      : failedMetrics.lifecycleTimedOut ? RUNTIME_V2_LIFECYCLE_DEADLINE_CODE
-      : providerRequestTimedOut && requiredSpawn ? PLAN_REQUIRED_COLLABORATION_PROVIDER_TIMEOUT_CODE
-      : input.validationRepair || input.validationDiscoveryFocus ? PLAN_VALIDATION_REPAIR_FAILED
-      : isPlanStreamRepetition(error) ? PLAN_STREAM_REPETITION_CODE
-      : input.repetitionFallback ? PLAN_REPETITION_FALLBACK_FAILED : undefined;
-    await input.ledger.settleCommand({
-      type: "command.completed",
-      run: input.run,
-      idempotencyKey: command.idempotencyKey,
-      status: canceled ? "canceled" : "failed",
-      ...(failureReasonCode ? { failureReasonCode } : {}),
+    return await settleFailedPlanProviderRequest({
+      error, ledger: input.ledger, run: input.run, commandKey: command.idempotencyKey,
+      stage: input.stage, transport, requestTrace, requestTimeoutMs, metrics: failedMetrics,
+      requestSignal: requestAbort.signal, parentSignal: input.context.abortCtrl.signal,
+      requiredSpawn, validationRecovery: !!(input.validationRepair || input.validationDiscoveryFocus),
+      repetitionFallback: !!input.repetitionFallback, logStoreEvent: input.logStoreEvent,
     });
-    input.logStoreEvent("runtime_v2_plan_provider_request_closed", {
-      ...requestTrace,
-      streamId: failedMetrics.streamId,
-      dispatchCount: failedMetrics.dispatchCount,
-      dispatchElapsedMs: failedMetrics.dispatchedAt ? Date.now() - failedMetrics.dispatchedAt : null,
-      firstTransportMs: failedMetrics.firstTransportMs,
-      firstPromptProgressMs: failedMetrics.firstPromptProgressMs,
-      firstDecodedMs: failedMetrics.firstDecodedMs,
-      failureReasonCode,
-      stage: input.stage,
-      transport,
-      timeoutMs: requestTimeoutMs,
-      timedOut: providerRequestTimedOut,
-      lifecycleTimedOut: failedMetrics.lifecycleTimedOut,
-      errorName: error instanceof Error ? error.name : "",
-      error: error instanceof Error ? error.message : String(error || ""),
-    });
-    if (failedMetrics.lifecycleTimedOut) throw new RuntimeV2LifecycleDeadlineError();
-    throw providerRequestTimedOut
-      ? new Error("RUNTIME_V2_PLAN_PROVIDER_REQUEST_TIMEOUT")
-      : error;
   } finally {
     activity.finish();
     input.context.abortCtrl.signal.removeEventListener("abort", forwardAbort);

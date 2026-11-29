@@ -11,7 +11,7 @@ export function unityValidationToolTimeoutMs(toolName: string, args: Record<stri
  * content, MCP payloads and diagnostic prose do not carry execution status. */
 export function runtimeV2StructuredToolOutcome(toolName: string, output: unknown, args: Record<string, unknown> = {}, authority?: unknown): {
   readonly status: "succeeded" | "failed";
-  readonly failureKind?: "execution_failed";
+  readonly failureKind?: "execution_failed" | "not_executed";
   readonly failureReasonCode?: string;
 } {
   const result = output && typeof output === "object" && !Array.isArray(output)
@@ -38,6 +38,11 @@ export function runtimeV2StructuredToolOutcome(toolName: string, output: unknown
       }
     }
   } else if (toolName === "browser_evaluate" && result?.ok === false) {
+    const prerequisite = result.failureType;
+    if (result.navigationCompleted === false &&
+      (prerequisite === "browser_runtime_unavailable" || prerequisite === "browser_service_not_ready")) {
+      return { status: "failed", failureKind: "not_executed", failureReasonCode: prerequisite };
+    }
     reason = "browser_execution_failed";
   } else if (toolName === "unity_create_scene" && (result?.success !== true ||
     typeof result.version !== "string" || !/^sha256-[a-f\d]{64}$/.test(result.version))) {

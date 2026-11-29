@@ -121,6 +121,10 @@ test("provider compatibility error helper matches weak OpenAI-compatible gateway
   );
   assert.equal(
     isProviderCompatibilityErrorMessage('HTTP 400 Bad Request: {"error":{"message":"The `reasoning_content` in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}'),
+    false,
+  );
+  assert.equal(
+    isProviderCompatibilityErrorMessage('HTTP 400 Bad Request: {"error":{"message":"Unsupported parameter: reasoning_content"}}'),
     true,
   );
   assert.equal(
@@ -150,6 +154,18 @@ test("required tool_choice incompatibility is classified without disabling nativ
     "InternalError.Algo.InvalidParameter: The tool_choice parameter does not support being set to required or object in thinking mode";
   assert.equal(
     isRequiredToolChoiceCompatibilityErrorMessage(thinkingModeError),
+    true,
+  );
+  assert.equal(
+    isRequiredToolChoiceCompatibilityErrorMessage(
+      "HTTP 400: Thinking mode does not support tool_choice",
+    ),
+    true,
+  );
+  assert.equal(
+    isRequiredToolChoiceCompatibilityErrorMessage(
+      "HTTP 400: Cannot specify tool_choice function while reasoning is enabled",
+    ),
     true,
   );
   assert.equal(
@@ -490,4 +506,20 @@ test("XML compatibility preserves exact read_file windows beyond the generic 800
     },
   ]);
   assert.equal(legacyConverted[1].content.includes(exactRead), true);
+});
+
+test("transient 429/503 and auth failures never classify as compatibility fallbacks even when body mentions tools", async () => {
+  const { createProviderHttpError, classifyProviderRequestFailure } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/providerRequestFailure.ts"));
+  for (const status of [401, 403, 429, 502, 503]) {
+    const message = `HTTP ${status}: {"error":{"type":"rate_limit_error","message":"Request limit for tools and tool_choice required was exceeded."}}`;
+    assert.equal(isProviderCompatibilityErrorMessage(message), false, `status ${status}`);
+    assert.equal(isNativeToolCompatibilityErrorMessage(message), false, `status ${status}`);
+    assert.equal(isRequiredToolChoiceCompatibilityErrorMessage(message), false, `status ${status}`);
+    assert.equal(isProviderImageContentCompatibilityErrorMessage(message), false, `status ${status}`);
+  }
+  const err429 = createProviderHttpError(429, "Too Many Requests", "HTTP 400: unsupported parameter response_format", "30");
+  assert.match(err429.message, /^HTTP 429:/);
+  assert.deepEqual(classifyProviderRequestFailure(err429), {
+    kind: "transient", status: 429, code: undefined, retryAfterMs: 30_000,
+  });
 });

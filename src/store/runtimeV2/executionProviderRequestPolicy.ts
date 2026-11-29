@@ -158,6 +158,9 @@ export function providerMessageChars(
     }[];
     readonly reasoning_content?: string;
     readonly reasoning?: string;
+    readonly providerAssistantReplay?: {
+      readonly reasoningContent?: string;
+    };
   },
 ): number {
   const contentChars = typeof message.content === "string"
@@ -168,7 +171,12 @@ export function providerMessageChars(
         0,
       );
   return contentChars +
-    String(message.reasoning_content || message.reasoning || "").length;
+    String(
+      message.reasoning_content ||
+        message.reasoning ||
+        message.providerAssistantReplay?.reasoningContent ||
+        "",
+    ).length;
 }
 
 export function runtimeV2ExecutionProviderOutputTokenLimit(

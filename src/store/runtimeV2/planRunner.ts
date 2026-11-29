@@ -31,6 +31,9 @@ import { ASK_PLAN_QUESTIONS, hasExecutablePlanChoice } from "./planQuestionTool"
 import { recoverPendingPlanReadBatch, replayPendingPlanReadBatch } from "./planReadRecovery";
 import { isPlanStreamRepetition, planRepetitionRecovery, restorePlanSynthesisTransport } from "./planRepetitionRecovery";
 import { planValidationRecovery } from "./planValidationRecovery";
+import { latestPlanProviderRequestRejected, planProviderRecoveryStalled, planProviderRequestRejection, waitForPlanProviderRetry } from "./planProviderFailure";
+import { runtimeV2ProviderRetryState } from "../../lib/runtime-v2/controllerRecovery";
+import { classifyProviderRequestFailure } from "../../lib/providerRequestFailure";
 export type { RuntimeV2PlanRunnerInput } from "./planRunnerTypes";
 
 function truncatedBeforePlanAction(result: RuntimeV2NormalizedProviderResult): boolean {
@@ -58,7 +61,7 @@ export async function runSubmitRuntimeV2Plan(
   const focusedRevision = bootstrap.revisionOf?.focused === true;
   const admittedCriterionIds = objective.acceptanceCriteria.map((_, index) => objective.acceptanceCriterionIds?.[index] || `criterion-${index + 1}`);
   try {
-    await planCollaboration.restoreProactive();
+    if (!latestPlanProviderRequestRejected(ledger.snapshot(), identity.run)) await planCollaboration.restoreProactive();
     let sealedPlan: SealedWorkPlanV1 | null = null;
     const initialCollaboration = planCollaboration.current().payload;
     if (initialCollaboration.collaborationRequired === true && initialCollaboration.collaborationRequirementMet !== true) {
@@ -87,6 +90,10 @@ export async function runSubmitRuntimeV2Plan(
     let submissionRepairPending = initialLifecycle.submissionRepairPending;
     while (!sealedPlan && !terminalFailure) {
       if (input.context.abortCtrl.signal.aborted) throw new Error("RUNTIME_V2_PLAN_ABORTED");
+      if (latestPlanProviderRequestRejected(ledger.snapshot(), identity.run)) {
+        terminalFailure = planProviderRequestRejection(input.context.phaseLanguage);
+        break;
+      }
       const lifecycle = planLifecycle.current();
       if (lifecycle.submissionRepairPending) {
         stage = "synthesis";
@@ -135,6 +142,10 @@ export async function runSubmitRuntimeV2Plan(
       if ((recoveryExpired || repetition?.kind === "exhausted" || validation) && planCollaboration.activeChildCount() > 0) {
         await planCollaboration.joinActive("plan_recovery_waits_for_active_children");
         continue;
+      }
+      if (recoveryExpired && runtimeV2ProviderRetryState(ledger.snapshot()!)) {
+        terminalFailure = planProviderRecoveryStalled(input.context.phaseLanguage);
+        break;
       }
       const draftFallback = await maybeRecoverExhaustedPlanValidationDraft({
         runner: input, ledger, run: identity.run, aggregate: ledger.snapshot()!,
@@ -211,6 +222,8 @@ export async function runSubmitRuntimeV2Plan(
         }
         effectiveTransport = stage === "synthesis" && !validationDiscoveryFocus ? synthesisTransport : "native_tool";
         const recoveredResponse = recoveredQuestion?.result ?? recoveredSubmission?.result;
+        if (!recoveredResponse && !await waitForPlanProviderRetry({ aggregate: ledger.snapshot()!, deadlineAt,
+          recoveryStartedAt: recovery?.startedAt, signal: input.context.abortCtrl.signal })) continue;
         response = recoveredResponse ? { ...recoveredResponse,
           advertisedToolNames: recoveredResponse.toolCalls.map(call => call.name), transport: effectiveTransport,
         } : await requestPlanModel({
@@ -241,6 +254,10 @@ export async function runSubmitRuntimeV2Plan(
         if (runtimeV2CheckpointWriteFailureReason(error)) throw error;
         if (input.context.abortCtrl.signal.aborted) throw error;
         if (isRuntimeV2LifecycleDeadlineError(error)) continue;
+        if (latestPlanProviderRequestRejected(ledger.snapshot(), identity.run)) {
+          terminalFailure = planProviderRequestRejection(input.context.phaseLanguage);
+          break;
+        }
         const attempted = [...(ledger.snapshot()?.events || [])].reverse().find((entry) => entry.type === "command.scheduled" && entry.command.kind === "request_model" && entry.run.runId === identity.run.runId);
         if (attempted?.type === "command.scheduled") effectiveTransport = attempted.command.payload.transport as PlanProviderTransport;
         const detail = error instanceof Error ? error.message : String(error);
@@ -282,6 +299,7 @@ export async function runSubmitRuntimeV2Plan(
           });
           break;
         }
+        if (classifyProviderRequestFailure(error)?.kind === "transient" && runtimeV2ProviderRetryState(ledger.snapshot()!)) continue;
         await ledger.recordSoftSignal(identity.run, "protocol_drift");
         if (isPlanStreamRepetition(error) || repetition?.kind === "alternate" || validationRepair || validationDiscoveryFocus) continue;
         if (!isPlanSubmissionStage(stage)) {
@@ -436,13 +454,9 @@ export async function runSubmitRuntimeV2Plan(
             appendPlanToolResult(messages, call.id, "New user guidance arrived while this plan was being drafted. Consider it before submitting again.");
             continue;
           }
-          messages.push({
-            role: "tool",
-            tool_call_id: call.id,
-            content: joined
+          appendPlanToolResult(messages, call.id, joined
               ? `WORK_PLAN_REJECTED: active planning children were joined first. Review the delivered child evidence and cite any adopted exact ID in changes[].basis: ${evidence.filter((entry) => entry.id.startsWith("child:")).map((entry) => entry.id).join(", ") || "none"}. Then submit the complete plan again.`
-              : "WORK_PLAN_REJECTED: active planning children could not be joined safely. Continue parent discovery without relying on unfinished child work.",
-          });
+              : "WORK_PLAN_REJECTED: active planning children could not be joined safely. Continue parent discovery without relying on unfinished child work.");
           stage = joined ? "synthesis" : "discovery";
           submissionRepairPending = joined;
           continue;
@@ -450,11 +464,7 @@ export async function runSubmitRuntimeV2Plan(
         const candidate = decodeStructuredPlanArguments(call.arguments);
         if (!candidate || typeof candidate.planMarkdown !== "string" || !candidate.planMarkdown.trim()) {
           await settlePlanTool({ ledger, run: identity.run, call, status: "failed" });
-          messages.push({
-            role: "tool",
-            tool_call_id: call.id,
-            content: "WORK_PLAN_REJECTED: submit one JSON object with a non-empty planMarkdown body.",
-          });
+          appendPlanToolResult(messages, call.id, "WORK_PLAN_REJECTED: submit one JSON object with a non-empty planMarkdown body.");
           input.logStoreEvent("runtime_v2_plan_submission_rejected", {
             turnId: identity.turn.turnId,
             runId: identity.run.runId,

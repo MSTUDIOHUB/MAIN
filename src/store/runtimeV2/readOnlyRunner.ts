@@ -27,6 +27,7 @@ import {
   createRuntimeV2ToolPort,
 } from "./executionPorts";
 import { createRuntimeV2ProjectionPort } from "./projectionPort";
+import { runtimeV2UnityGameViewAttachment } from "./executionUnityGameView";
 import { deriveProactiveCollaboration } from "./proactiveSubagents";
 import type { RuntimeV2SubmissionContext } from "./submissionContext";
 import { resolveRuntimeV2SessionEpoch } from "./sessionIdentity";
@@ -213,6 +214,9 @@ export async function runSubmitRuntimeV2ReadOnly(
       nextTaskId: () => input.get()._nextTaskId(),
       language: input.context.phaseLanguage,
       logStoreEvent: input.logStoreEvent,
+      getUnityGameViewAttachment: (aggregate) => runtimeV2UnityGameViewAttachment(
+        aggregate, identity.run, live.unityGameViewCapture, input.context.phaseLanguage,
+      ),
     }),
     clockId: {
       now,

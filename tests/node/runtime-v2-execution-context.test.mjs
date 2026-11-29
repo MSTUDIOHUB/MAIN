@@ -10372,6 +10372,9 @@ test("one-Turn consent reaches browser execution while desktop control still req
     true,
     "desktop control is discoverable, with independent per-call approval",
   );
+  const request = "Use the actual desktop keyboard in MAIN and verify the dialog opens.";
+  const turn = { workspaceKey: "/tmp/runtime-v2-browser-authorization", sessionKey: "desktop-permission",
+    sessionEpoch: "epoch", clientSubmissionId: "submission", turnId: "turn" };
   const state = {
     config: {},
     currentTurnExecutionConsent: {
@@ -10385,6 +10388,7 @@ test("one-Turn consent reaches browser execution while desktop control still req
     get: () => state,
     context: {
       turnId: "turn",
+      runSessionKey: turn.sessionKey,
       runWorkspace: "/tmp/runtime-v2-browser-authorization",
     },
     live: {
@@ -10407,8 +10411,19 @@ test("one-Turn consent reaches browser execution while desktop control still req
     { app_name: "MAIN" },
   );
   assert.equal(desktop.allowed, false);
-  assert.equal(desktop.approvalRequired, true);
-  assert.match(desktop.reason || "", /审批|approval/i);
+  assert.equal(desktop.approvalRequired, undefined);
+  const aggregate = runtime.transition(null, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: 0, eventId: "admitted-desktop", at: 1,
+    type: "turn.admitted", strategy: "execute", turn, objective: request, desktopValidationRequested: true,
+    constraints: [], acceptanceCriteria: [request],
+  });
+  state.runtimeV2Checkpoints = { turn: runtime.createRuntimeV2Checkpoint({ revision: 1, aggregate, updatedAt: 1 }) };
+  const allowedOnce = await authorization.authorizeToolForCurrentTurn(ports, "computer_use", {
+    app_name: "MAIN", actions: "press: Enter", checks: "dialog: visible",
+  });
+  assert.equal(allowedOnce.allowed, false);
+  assert.equal(allowedOnce.approvalRequired, true);
+  assert.match(allowedOnce.reason || "", /审批|approval/i);
 });
 
 test("external local read approval preserves the execution boundary flag", async () => {

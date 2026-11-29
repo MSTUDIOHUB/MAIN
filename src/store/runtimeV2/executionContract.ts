@@ -1,7 +1,8 @@
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import type { TurnAggregateV1 } from "../../lib/runtime-v2";
 import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
-import { analyzeValidationCommand } from "../../lib/validationContract";
+import { analyzeValidationCommand, normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
+import { projectEditorPlayModeFilter } from "../../lib/unityValidation";
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
 import { finiteValidationCommandRejection } from "./executionValidationCommand";
 import {
@@ -14,6 +15,16 @@ import {
   type RuntimeV2ExecutionContract,
   type RuntimeV2ExecutionContractOperation,
 } from "../../lib/runtime-v2/executionContract";
+
+const validationInvocationProperties = {
+  cwd: { type: "string", description: "Workspace-relative directory for a finite command, default ." },
+  url: { type: "string", description: "Local page URL for browser validation." },
+  app_name: { type: "string", description: "Application name for explicitly requested desktop validation." },
+  actions: { type: "string", description: "Exact action DSL for the specified browser or desktop validator." },
+  checks: { type: "string", description: "Exact post-action assertion DSL for the specified validator." },
+  expected_test_case_names: { type: "array", items: { type: "string" }, description: "Full names for the designated Unity PlayMode cases." },
+  test_source_paths: { type: "array", items: { type: "string" }, description: "Workspace-relative C# sources implementing the Unity test cases." },
+};
 export {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
   deriveRuntimeV2ExecutionContract,
@@ -79,18 +90,19 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
           type: "array",
           minItems: 1,
           description:
-            "Static and behavioral checks. For a user-visible objective, build/lint/typecheck alone is invalid; include a real test/inline assertion or browser/desktop observation.",
+            "Use unity_playmode for Unity game interactions, browser for Web UI, or a finite test. Use desktop only when the user explicitly requests real desktop validation.",
           items: {
             type: "object",
             properties: {
               kind: {
                 type: "string",
-                enum: ["finite_command", "browser", "desktop", "assertion"],
+                enum: ["finite_command", "browser", "desktop", "unity_playmode", "assertion"],
               },
+              ...validationInvocationProperties,
               command: {
                 type: "string",
                 description:
-                  "For finite_command only: one bounded build, test, lint, typecheck, check, or inline_assertion without shell pipes (no | tail, | head, | grep) and using only && (never ; or ||). When the workspace has no build/test runner, use python3 -c \"...; assert ...\" or node -e \"...; assert.ok(...)\" so failures exit non-zero.",
+                  "For unity_playmode use exactly unity test . --mode PlayMode --filter <suite> and include expected_test_case_names and test_source_paths. For finite_command use one bounded build, test, lint, typecheck, check, or inline assertion with a reliable exit code.",
               },
               expected_outcome: {
                 type: "string",
@@ -106,7 +118,8 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
           anyOf: [{
             type: "object",
             properties: {
-              kind: { type: "string", enum: ["finite_command"] },
+              kind: { type: "string", enum: ["finite_command", "unity_playmode"] },
+              ...validationInvocationProperties,
               command: {
                 type: "string",
                 description:
@@ -123,6 +136,7 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
             type: "object",
             properties: {
               kind: { type: "string", enum: ["browser", "desktop"] },
+              ...validationInvocationProperties,
               expected_outcome: {
                 type: "string",
                 description:
@@ -167,7 +181,28 @@ export function validateRuntimeV2ExecutionContractSubmission(input: {
     );
   }
   for (const validation of parsed.validations) {
+    if (validation.kind === "desktop" && !input.aggregate.objective.desktopValidationRequested) {
+      issues.push("Desktop validation requires an explicit request for real desktop verification. Use project-native or browser validation for application behavior.");
+    }
+    if (validation.kind === "desktop" && (!validation.appName || !validation.actions || !validation.checks)) {
+      issues.push("Desktop validation requires app_name, actions, and causal checks.");
+    }
+    if (validation.kind === "browser" && (!validation.url || !validation.actions || !validation.checks)) {
+      issues.push("Browser validation requires url, actions, and causal checks.");
+    }
+    if (validation.kind === "unity_playmode") {
+      const filter = projectEditorPlayModeFilter(validation.command || "");
+      const cases = validation.expectedTestCaseNames || [];
+      const paths = validation.testSourcePaths || [];
+      if (!filter || (validation.cwd && validation.cwd !== ".") || !cases.length ||
+          cases.some(name => !name.startsWith(`${filter}.`)) || !paths.length || paths.some(path => !/\.cs$/i.test(path))) {
+        issues.push("Unity PlayMode requires the exact workspace-root test command, fully qualified test names under its suite, and workspace-relative C# test source paths.");
+      }
+    }
     if (validation.kind !== "finite_command") continue;
+    if (normalizeValidationWorkspaceCwd(validation.cwd, input.aggregate.turn?.workspaceKey) === null) {
+      issues.push("Finite validators must run in the workspace.");
+    }
     const rejection = finiteValidationCommandRejection(validation.command);
     if (!rejection) continue;
     issues.push(
@@ -180,7 +215,7 @@ export function validateRuntimeV2ExecutionContractSubmission(input: {
   const acceptanceRequirements =
     input.aggregate.objective?.acceptanceEvidenceRequirements || [];
   const hasInteractionValidation = parsed.validations.some((validation) =>
-    validation.kind === "browser" || validation.kind === "desktop"
+    validation.kind === "browser" || validation.kind === "desktop" || validation.kind === "unity_playmode"
   );
   const hasBehavioralFiniteValidation = parsed.validations.some(
     (validation) => {
@@ -200,7 +235,7 @@ export function validateRuntimeV2ExecutionContractSubmission(input: {
     !hasInteractionValidation
   ) {
     issues.push(
-      "the runtime-owned interaction acceptance floor requires a browser or desktop validation with an observable post-action result; a static command cannot replace it.",
+      "the runtime-owned interaction acceptance floor requires a Unity, browser, or explicitly requested desktop validation with an observable post-action result; a static command cannot replace it.",
     );
   }
   if (

@@ -13,7 +13,7 @@
 
 ## 快速开始
 
-1. 下载与你的系统匹配的 ZIP，解压后启动 MAIN。公开版本提供 macOS Apple Silicon、macOS 通用版和 Windows x64。[下载最新版本](https://github.com/MSTUDIOHUB/MAIN-Releases/releases/latest) · [安装与更新](docs/main-manual/install-and-update.md)
+1. 下载与你的系统匹配的 ZIP，解压后启动 MAIN。当前支持 macOS Apple Silicon 和 Windows x64。[下载最新版本](https://github.com/MSTUDIOHUB/MAIN-Releases/releases/latest) · [安装与更新](docs/main-manual/install-and-update.md)
 2. 点击顶部模型状态进入设置。使用本地模型时，启动 LM Studio、Ollama 或 OMLX，填写服务地址并扫描模型。使用云端模型时，选择 OpenAI Compatible（Chat Completions）、OpenAI Responses API、Anthropic 或 Gemini，填写服务地址、模型和所需凭证。[本地模型配置](docs/main-manual/local-models.md) · [云端模型配置](docs/main-manual/cloud-models.md)
 3. 在左侧添加项目文件夹并打开会话。第一次可以发送「请只读分析这个项目，指出主要入口和测试命令」，然后查看读取记录和结论。[快速开始手册](docs/main-manual/quickstart.md)
 

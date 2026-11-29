@@ -100,7 +100,7 @@ Chat/analyze 的 canonical ledger 保留原有对话和当前完整 assistant/to
 
 展示文本去重只在同一 canonical 事实边界内成立。新的命令、工具或验证回执、provider 响应与本 Run 的其他事实必须允许同文投影再次同步现有视图；纯 `projection.published` 不推进该边界。工具卡片的完成状态仍由精确 Turn/Run/command 回执派生，不能等下一段不同措辞或最终答复才结清，也不能从展示文本推断执行成功。没有新事实的重复投影继续幂等合并。
 
-直接 Execute 的已记录执行契约由 core 唯一解析和回放；工具声明与接纳仍由 Store adapter 负责。完成门控除了原有的最终修改边界、验收 authority、版本和证据类型校验，还要求覆盖契约中全部非 preserve 目标，以及最终修改之后的每项声明验证。有限命令必须匹配实际已执行的契约命令，下一次验证优先选择尚未覆盖的项。没有契约的历史/简单 Execute 继续遵守原有 typed 或 unclassified 验收规则，不从自然语言猜测行为类别。
+直接 Execute 的已记录执行契约由 core 唯一解析和回放；工具声明与接纳仍由 Store adapter 负责。完成要求覆盖契约中全部非 preserve 目标。修订沿用同一 Turn 内持续获准且版本仍有效的文件修改回执，每项声明验证须在当前契约和最终修改边界之后通过。同一项采用独立身份与最新回执，独立验收失败不覆盖其他项目的通过记录。Runtime 使用契约原命令与工作目录执行尚未尝试的有限命令。没有契约的历史或简单 Execute 继续遵守原有验收规则。
 
 Web 工具的代理 HTTP 成功不能证明源站成功：Jina fallback 保留原始失败、代理状态和可观察源站状态；源站状态不能确认时正文仅作未核实上下文，不产生成功来源证据或续租。Bing 解析使用结果标题链接并解包真实目标 URL；历史跟踪 URL 也按真实目标比较版本。外部搜索结果的语义相关性仍需模型核对，Runtime 不使用语言、站点正文关键词或金融问题特判。
 
@@ -296,6 +296,8 @@ OpenCode 的公开实现提供了一个有价值的对照，但不是可直接�
 已经接线：
 
 - 同一个 Runtime authority resolver 生成 Execute 工具面并执行授权；本 Turn consent 可允许 `browser_evaluate`，桌面控制仍保留逐次授权。
+- 安装版的 `browser_evaluate` 使用随包提供的 Node 和无头 Chromium。普通直接修复优先使用工程内验收；真实桌面操作需要当前用户明确提出，已批准 WorkPlan 继续按审批范围执行。必需的桌面验收不可用时，Runtime 保留已有改动并说明未验证项。
+- 直接 Execute 的 `unity_playmode` 验收绑定工程、源码版本、测试源码、筛选与完整用例名。已打开工程使用匹配的 Pipeline Editor，确认关闭的工程使用匹配版本的批处理。通过需要新鲜报告，且完整用例名及各项通过结果与声明一致。
 - browser validation 只有在存在因果关联的 passed assertion，且没有 page/console error 时才算通过；静态 build 不能单独覆盖行为 criterion。
 - WorkPlan 明确声明的 `behavioral`、`interaction`、`static` 证据类型必须严格保持。普通 Execute 可以用真实有限验证覆盖未分类条件。如果当前改动已获 Editor 核验，模型仍在验证阶段直接给出总结，而且工作区声明了唯一有限测试入口，Runtime 可按现有权限执行一次该测试。测试前复核入口来源的文件版本，真实回执仍按本轮修改边界校验。最终报告如实说明实际验证内容。
 - 普通工作区 Plan 直接进入 WorkPlan discovery，可为真实取舍调用 `ask_plan_questions`，不要求例行访谈。`/grill-me` 与明确的访谈请求进入文档访谈，提交前需要有效答复。访谈只提供决策证据，实施仍使用独立 WorkPlan 审批。
@@ -322,6 +324,7 @@ OpenCode 的公开实现提供了一个有价值的对照，但不是可直接�
 - mutation preflight 检查的是整份拟写入 post-image，不是补丁片段本身。原文件语法干净时，post-image 不得引入任何解析或模块早期错误；原文件已经损坏时，允许有界的分步修复，但拟写入诊断必须是既有完整诊断集合的严格子集：错误总数下降、报告未截断、且没有新增 error kind/symbol 或增加其重数。否则仍拒绝落盘。这样既不会要求弱模型一次原子清除多个独立旧错误，也不能用“错误数减少”掩盖新引入的破坏。
 - 有限命令验收必须保留真实退出状态。文件描述符重定向（如 `2>&1`）不是后台进程，但包含 `| head` / `| tee` 等未保证 `pipefail` 的管道仍因退出状态含糊而拒绝；工作区根目录是默认 `cwd`，也接受 fail-fast 的安全目录前缀。分类器只承认具有可判定退出语义的测试、构建、lint、typecheck、check 与内联断言工具族；直接 CLI 调用与 package script 使用同一验收语义，不能把任意 shell 命令放宽为验证。
 - Unity 系工程按工作区的 `ProjectVersion.txt` 选择对应引擎和版本。脚本写入提交后单独持久化编译回执，编译失败拦住 PlayMode 并保留结构化诊断。Shader 导入优先使用原生 Editor 通道，符合权限时也可由精确绑定的 MCP Editor 运行同一同步导入程序。通过回执需要匹配工程、Editor 版本、逐文件导入结果及本轮写入的文件版本。明确获批的 PlayMode 工程编辑器路径使用同一筛选和预期用例数，按精确工程选择已连接的编辑器或批处理。旧命令授权与额外文件操作需要经过范围修订。
+- Unity Game View 工具从当前 Unity 项目的 Editor 取图。已提交的观察回执允许同一 Run 把内存中的原始帧送入模型请求；修改、后续 Editor 操作或重启后须重新截图。ChatArea 在所属 Turn 展示该帧，会话存储保留缩略图。截图记录的是画面观察，行为验收依然需要相应的测试或断言。
 - checkpoint v5 只持久化一份 canonical event ledger；动作/idempotency identity 使用固定长度摘要，避免把大参数反复写入 projection。Session、UI、调试器和 E2E 读取原始 checkpoint 时必须先调用统一 normalizer 重放 ledger，再访问 materialized aggregate；不得直接依赖可选 `.aggregate`，也不得为方便观察重新持久化第二份 aggregate/events。
 - Execute 的 durable ledger 会派生 `source_only_frontier`。它只改变下一次请求的推进指引和稳定工具排序，不改变授权工具集合或 action identity；新增不同源码证据不能清除此压力，mutation receipt 才能清除。
 
@@ -330,7 +333,6 @@ OpenCode 的公开实现提供了一个有价值的对照，但不是可直接�
 - 没有通用 `MutationTransactionV1`、修改前镜像或 CAS 自动回滚器。当前只有修改前 scope/version preflight、修改 receipt 和后续验证；不能声称语法破坏会被自动恢复。
 - mutation preflight 不是完整 typecheck 或跨文件引用分析。它能拒绝当前支持语言的解析错误和已实现的模块早期错误，但不能单凭这一关证明变量已定义、导入有效或项目可构建；这些仍需最终静态验证。
 - 没有 Runtime 所有的长驻 dev-service 启动/readiness/清理生命周期。有限 validation 会拒绝 `npm run dev` 这类长驻命令；服务启动本身也不是验收。
-- Unity Game View 工具从当前 Unity 项目的 Editor 取图。已提交的观察回执允许同一 Run 把图像作为图片输入送入模型请求，像素只留在内存，修改、后续 Editor 操作或重启后须重新截图。截图是画面观察，行为验收依然需要相应的测试或断言。Browser 截图仍由其原有工具回执管理。
 
 ## 8. Runtime 修改门
 

@@ -30,6 +30,10 @@ async function nativeRequest({ settings: overrides = {}, responseFormat = { type
     const failure = fail?.(bodies.length);
     queueMicrotask(() => {
       if (abort) controller.abort();
+      if (failure && typeof failure === 'object') {
+        listeners.get('chat-stream-done')?.({ payload: { stream_id: args.streamId, status: 'error', ...failure } });
+        return;
+      }
       if (failure && !afterOutput) { listeners.get('chat-stream-done')?.({ payload: { stream_id: args.streamId, status: 'error', error: failure } }); return; }
       const chunk = overrides.provider === 'Ollama' ? JSON.stringify({ message: { content }, done: true, done_reason: 'stop' }) + '\n'
         : 'data: ' + JSON.stringify({ choices: [{ delta: hidden ? { reasoning_content: 'hidden progress' } : { content }, finish_reason: failure ? null : 'stop' }] }) + '\n\n';
@@ -72,11 +76,38 @@ test('native format fallback does not repeat and final errors are delivered once
   const r = await nativeRequest({ fail: () => 'HTTP 422: unsupported response_format', tolerateError: true });
   assert.equal(r.bodies.length, 2); assert.equal(r.errors.length, 1); assert.equal(r.done, 0); assert.equal(r.listeners.size, 0);
 });
+test('Rust SSE errors carry HTTP status and Retry-After to provider recovery', async () => {
+  const { classifyProviderRequestFailure } = loadStreaming(async () => {}, async () => () => {}, 'src/lib/providerRequestFailure.ts');
+  const r = await nativeRequest({
+    fail: () => ({ http_status: 429, retry_after: '7', error: 'HTTP 429 Too Many Requests: {"error":{"code":"rate_limit_exceeded"}}' }),
+    tolerateError: true,
+  });
+  assert.equal(r.bodies.length, 1);
+  assert.equal(r.errors.length, 1);
+  assert.deepEqual(classifyProviderRequestFailure(r.error), {
+    kind: 'transient', status: 429, code: 'rate_limit_exceeded', retryAfterMs: 7000,
+  });
+});
 test('invalid schema, unrelated HTTP errors and interrupted streams never withdraw the format contract', async () => {
   for (const message of ['HTTP 400: invalid schema in response_format', 'HTTP 400: invalid_json_schema for response_format', 'HTTP 400: messages invalid', 'HTTP 400: messages contain unsupported role; response_format=json_object', 'HTTP 400: response_format.json_schema uses unsupported keyword anyOf', 'HTTP 500: response_format unsupported', 'HTTP 500: backend error 400 response_format unsupported', 'stream interrupted response_format unsupported']) {
     const r = await nativeRequest({ fail: () => message, tolerateError: true });
     assert.equal(r.bodies.length, 1, message); assert.equal(r.errors.length, 1); assert.equal(r.done, 0);
   }
+});
+test('optional thinking, assistant reasoning, and json_schema fallback matchers reject invalid schemas safely', () => {
+  const {
+    isUnsupportedThinkingOption,
+    isUnsupportedAssistantReasoningOption,
+    isUnsupportedJsonSchemaResponseFormat,
+  } = loadStreaming(async () => {}, async () => () => {}, 'src/lib/streamResponseFormat.ts');
+  assert.equal(isUnsupportedThinkingOption('HTTP 400: Unsupported parameter: thinking'), true);
+  assert.equal(isUnsupportedThinkingOption('HTTP 422: {"detail":[{"type":"extra_forbidden","loc":["body","thinking_budget"]}]}'), true);
+  assert.equal(isUnsupportedThinkingOption('HTTP 400: thinking mode error'), false);
+  assert.equal(isUnsupportedAssistantReasoningOption('HTTP 400: Unknown field messages[1].reasoning_content'), true);
+  assert.equal(isUnsupportedAssistantReasoningOption('HTTP 400: The `reasoning_content` in the thinking mode must be passed back to the API.'), false);
+  assert.equal(isUnsupportedJsonSchemaResponseFormat('HTTP 400: response_format.type json_schema is not supported; only json_object is supported'), true);
+  assert.equal(isUnsupportedJsonSchemaResponseFormat('HTTP 400: invalid schema in response_format'), false);
+  assert.equal(isUnsupportedJsonSchemaResponseFormat('HTTP 400: response_format.json_schema uses unsupported keyword anyOf'), false);
 });
 test('visible output, hidden output and cancellation all fence optional-format retries', async () => {
   for (const options of [{ afterOutput: true }, { afterOutput: true, hidden: true }, { abort: true }]) {

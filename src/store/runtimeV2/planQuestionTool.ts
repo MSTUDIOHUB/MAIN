@@ -2,7 +2,7 @@ import type { ToolDefinition } from "../../lib/toolSchemas";
 import type { RuntimeV2NormalizedProviderResult, TurnAggregateV1 } from "../../lib/runtime-v2";
 
 export const ASK_PLAN_QUESTIONS = "ask_plan_questions";
-export const PLAN_CLARIFICATION_GUIDANCE = "Keep clarifying throughout planning, including after earlier answers, during synthesis, and when revising a draft. If a new decision owned by the user would materially change the scope, method, or acceptance checks, use ask_plan_questions with the specific question and why the answer matters. Resolve facts you can discover with safe reads. Treat explicit requirements in the original request and confirmed answers as resolved decisions. Continue directly when there is no unresolved user decision. Answers never approve execution.";
+export const PLAN_CLARIFICATION_GUIDANCE = "Keep clarifying throughout planning, including after earlier answers, during synthesis, and when revising a draft. If a new decision owned by the user would materially change the scope, method, or acceptance checks, use ask_plan_questions with the specific question, why it matters, and 2-3 concrete options with concise tradeoffs (recommended choice first) when alternatives exist. Flag oversized multi-subsystem scopes for splitting rather than bundling unrelated deliverables. Resolve facts you can discover with safe reads. Treat explicit requirements in the original request and confirmed answers as resolved decisions. Continue directly when there is no unresolved user decision. Answers never approve execution.";
 
 export function hasExecutablePlanChoice(aggregate: TurnAggregateV1): boolean {
   if (aggregate.events.some(event => event.type === "turn.admitted" && !!event.sourcePlanDraft)) return true;

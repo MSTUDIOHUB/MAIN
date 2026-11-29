@@ -1,6 +1,7 @@
 import { retireRemovedFeatures } from "./retiredFeatureMigration";
 import { normalizeExternalSkillSelections } from "./externalSkillSelections";
 import { normalizeExternalSkillSources } from "./externalSkillSources";
+import { normalizeBuiltinEngineeringSkillModes } from "./builtinEngineeringSkills";
 import { normalizeGithubSkillSource } from "./githubSkillSource";
 import { planSessionTerminalCredentialCleanup } from "./terminalCredentialHistory";
 
@@ -133,11 +134,14 @@ export function stripLegacyRuntimeFieldsFromPersistedState(
   if (nextState.skills) nextState.skills = normalizePersistedSkills(nextState.skills);
   nextState.externalSkillSelections = normalizeExternalSkillSelections(nextState.externalSkillSelections);
   nextState.externalSkillSources = normalizeExternalSkillSources(nextState.externalSkillSources);
+  nextState.builtinEngineeringSkillModes = normalizeBuiltinEngineeringSkillModes(
+    nextState.builtinEngineeringSkillModes,
+  );
   return nextState;
 }
 
 const LOCAL_PERSIST_FIELDS = [
-  "config", "skills", "externalSkillSelections", "externalSkillSources", "knowledgeBases",
+  "config", "skills", "externalSkillSelections", "externalSkillSources", "builtinEngineeringSkillModes", "knowledgeBases",
   "sessionsByWorkspace", "workspaces", "activeSessionByWorkspace", "currentWorkspace",
   "selectedWorkspace", "currentSessionId", "preferredResponseLanguage", "mcpServers",
   "managedProjectRulesByWorkspace",
@@ -151,6 +155,9 @@ export function buildPersistedAppState(state: Record<string, any>): Record<strin
     skills: normalizePersistedSkills(state.skills),
     externalSkillSelections: normalizeExternalSkillSelections(state.externalSkillSelections),
     externalSkillSources: normalizeExternalSkillSources(state.externalSkillSources),
+    builtinEngineeringSkillModes: normalizeBuiltinEngineeringSkillModes(
+      state.builtinEngineeringSkillModes,
+    ),
     sessionsByWorkspace: stripSessionsByWorkspaceForLocalPersist(state.sessionsByWorkspace),
   };
 }

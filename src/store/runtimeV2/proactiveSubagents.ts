@@ -419,13 +419,13 @@ export function deriveProactiveCollaboration(input: {
       )];
       const auditTargets = [...new Set([...step.targets, ...prerequisitePaths])].slice(0, RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS);
       const contractQuestion = prerequisitePaths.length > 0
-        ? `Check interface compatibility, type conformance, inheritance contracts, and acceptance compliance against prerequisite files (${prerequisitePaths.join(", ")}).`
-        : "Check type safety, interface conformance, and acceptance compliance.";
+        ? `First verify spec compliance (no missing behavior or out-of-scope edits), then check interface compatibility, type conformance, inheritance contracts, edge cases, and test rigor against prerequisite files (${prerequisitePaths.join(", ")}).`
+        : "First verify spec compliance (no missing behavior or out-of-scope edits), then check type safety, interface conformance, edge cases, and test rigor.";
       add(
         "review",
         input.language === "zh" ? "高风险改动合同审查" : "Risk review of committed changes",
         auditTargets,
-        `Review ${step.targets.join(", ")} against step outcome (${planStep.expectedOutcome}). ${contractQuestion} Prefix any concrete compile, type, inheritance, or contract-breaking defect with [BLOCKING] (naming exact file path and symbol); prefix clean confirmations or minor notes with [ADVISORY].`,
+        `Review ${step.targets.join(", ")} against step outcome (${planStep.expectedOutcome}). ${contractQuestion} Prefix any concrete spec-breaking, compile, type, inheritance, or contract-breaking defect with [BLOCKING] (naming exact file path and symbol); prefix clean confirmations or minor notes with [ADVISORY].`,
         ["committed_change_review", step.operation, [...planStep.criterionIds || []].sort()],
         step.targets,
       );
