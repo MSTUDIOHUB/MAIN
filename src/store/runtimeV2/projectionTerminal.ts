@@ -11,6 +11,7 @@ import {
   readHarnessRunMarker,
   type HarnessRunMarker,
 } from "../../lib/harnessCrashTelemetry";
+import { PROVIDER_REQUEST_REJECTED } from "../../lib/providerRequestFailure";
 
 /** Mirror only an accepted canonical final to its exact outer crash marker. */
 export function syncRuntimeV2TerminalHarnessMarker(input: {
@@ -50,6 +51,21 @@ export function localizedRuntimeV2FinalProjection(
   projection: RuntimeV2Projection,
   language: "zh" | "en",
 ): RuntimeV2Projection {
+  if (aggregate.terminalOutcome?.reason === PROVIDER_REQUEST_REJECTED) {
+    const partial = aggregate.terminalOutcome.resultKind === "partial";
+    const markdown = language === "en"
+      ? [
+          partial ? "### Partially completed" : "### Execution failed",
+          "",
+          "The model service rejected the request. Completed tool results and changes have been preserved.",
+        ].join("\n")
+      : [
+          partial ? "### 已部分完成" : "### 执行失败",
+          "",
+          "模型服务拒绝了请求。已保留完成的工具结果和修改。",
+        ].join("\n");
+    return { ...projection, markdown };
+  }
   if (
     aggregate.terminalOutcome?.reason ===
       "provider_transports_unavailable" ||

@@ -35,6 +35,7 @@ release-output/
 
 # Rust / Tauri build output
 src-tauri/target/
+src-tauri/.main-browser-runtime-stage-*/
 
 # Test artifacts
 test-results/

@@ -11,12 +11,13 @@ export function unityValidationToolTimeoutMs(toolName: string, args: Record<stri
  * content, MCP payloads and diagnostic prose do not carry execution status. */
 export function runtimeV2StructuredToolOutcome(toolName: string, output: unknown, args: Record<string, unknown> = {}, authority?: unknown): {
   readonly status: "succeeded" | "failed";
-  readonly failureKind?: "execution_failed";
+  readonly failureKind?: "execution_failed" | "not_executed";
   readonly failureReasonCode?: string;
 } {
   const result = output && typeof output === "object" && !Array.isArray(output)
     ? output as Record<string, unknown> : null;
   let reason: string | undefined;
+  if (toolName === "capture_unity_game_view" && result?.status !== "captured") reason = "unity_game_view_unavailable";
   if (toolName === "run_command") {
     if (!result) reason = "command_result_unverified";
     else if (result.timedOut === true) reason = "command_timed_out";
@@ -26,10 +27,10 @@ export function runtimeV2StructuredToolOutcome(toolName: string, output: unknown
     else {
       const command = String(args.command || "");
       const unity = unityValidationInvocations(command);
-      const review = authority as { expectedTestCases?: number; useProjectEditor?: true } | undefined;
+      const review = authority as { expectedTestCases?: number; expectedTestCaseNames?: readonly string[]; useProjectEditor?: true } | undefined;
       if (review?.useProjectEditor) {
         const filter = projectEditorPlayModeFilter(command);
-        if (!filter || !verifiedProjectEditorPlayModeResult(filter, result, review.expectedTestCases)) reason = "unity_validation_verdict_unverified";
+        if (!filter || !verifiedProjectEditorPlayModeResult(filter, result, review.expectedTestCases, review.expectedTestCaseNames)) reason = "unity_validation_verdict_unverified";
       } else if (unity.length > 0 && !verifiedUnityValidationResult(unity, result, review?.expectedTestCases)) {
         reason = "unity_validation_verdict_unverified";
       } else if (unity.length === 0 && isUnmanagedUnityVerification(command)) {
@@ -37,6 +38,11 @@ export function runtimeV2StructuredToolOutcome(toolName: string, output: unknown
       }
     }
   } else if (toolName === "browser_evaluate" && result?.ok === false) {
+    const prerequisite = result.failureType;
+    if (result.navigationCompleted === false &&
+      (prerequisite === "browser_runtime_unavailable" || prerequisite === "browser_service_not_ready")) {
+      return { status: "failed", failureKind: "not_executed", failureReasonCode: prerequisite };
+    }
     reason = "browser_execution_failed";
   } else if (toolName === "unity_create_scene" && (result?.success !== true ||
     typeof result.version !== "string" || !/^sha256-[a-f\d]{64}$/.test(result.version))) {

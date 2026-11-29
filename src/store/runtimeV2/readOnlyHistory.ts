@@ -2,7 +2,7 @@ import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
 import type { AgentMessage } from "../../lib/agentMessages";
 import { estimateMessagesTokens, estimateTokens } from "../../lib/contextTrim";
 import type { TurnAggregateV1 } from "../../lib/runtime-v2/aggregate";
-import { appendRuntimeV2AssistantToolCallHistory, appendRuntimeV2ProviderFeedbackHistory, appendRuntimeV2ToolResultHistory, upsertRuntimeV2ContextAnchor } from "./executionProviderHistory";
+import { appendRuntimeV2AssistantToolCallHistory, appendRuntimeV2ProviderFeedbackHistory, appendRuntimeV2ProviderNativeHistory, appendRuntimeV2ToolResultHistory, upsertRuntimeV2ContextAnchor } from "./executionProviderHistory";
 import type { RuntimeV2LiveExecutionState } from "./executionTypes";
 import { runtimeV2ClarificationMessage } from "./clarificationHistory";
 import { projectPlanSkillGuidance } from "./planSkillGuidance";
@@ -18,9 +18,11 @@ export function restoreReadOnlyHistory(live: RuntimeV2LiveExecutionState, aggreg
     const reply = runtimeV2ClarificationMessage(event);
     if (reply) live.messages.push(reply);
     if (event.type === "provider.responded") {
-      if (event.result.toolCalls.length) appendRuntimeV2AssistantToolCallHistory(live, event.result);
-      else if (event.result.diagnostics.length) appendRuntimeV2ProviderFeedbackHistory(live, { visibleText: event.result.visibleText, code: event.result.diagnostics.map((item) => item.code).join(","), feedback: event.result.diagnostics.map((item) => item.message).join("\n") });
-      else if (event.result.visibleText && !event.result.diagnostics.length) live.messages.push({ role: "assistant", content: event.result.visibleText });
+      const nativeAssistant = !!event.run?.runId && event.run.runId === aggregate.run?.identity.runId &&
+        appendRuntimeV2ProviderNativeHistory(live, event.result);
+      if (!nativeAssistant && event.result.toolCalls.length) appendRuntimeV2AssistantToolCallHistory(live, event.result);
+      else if (event.result.diagnostics.length) appendRuntimeV2ProviderFeedbackHistory(live, { visibleText: nativeAssistant ? undefined : event.result.visibleText, code: event.result.diagnostics.map((item) => item.code).join(","), feedback: event.result.diagnostics.map((item) => item.message).join("\n") });
+      else if (!nativeAssistant && event.result.visibleText) live.messages.push({ role: "assistant", content: event.result.visibleText });
       live.latestProviderResult = event.result;
     } else if (event.type === "tool.completed") {
       const callId = String(commands.get(event.idempotencyKey)?.payload.toolCallId || "");

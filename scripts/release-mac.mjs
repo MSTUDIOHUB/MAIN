@@ -64,18 +64,21 @@ function runCommand(command, args, options) {
 }
 
 export async function main(argv = process.argv) {
+  if (process.platform !== "darwin" || process.arch !== "arm64") {
+    throw new Error("The macOS share package requires Apple Silicon and an arm64 Node.js runtime.");
+  }
   const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
   const { version, source } = await resolveReleaseMacVersion({ argv, rootDir });
   const result = await syncReleaseVersions({ rootDir, version });
   const zipPath = path.join(
     rootDir,
     "src-tauri",
     "target",
+    "aarch64-apple-darwin",
     "release",
     "bundle",
     "macos",
-    `MAIN-${result.version}-macOS-unsigned-share.zip`,
+    `MAIN-${result.version}-macOS-apple-silicon-unsigned-share.zip`,
   );
 
   if (source === "package.json") {
@@ -87,7 +90,7 @@ export async function main(argv = process.argv) {
   console.log(`- Windows wix version: ${result.windowsWixVersion}`);
   console.log("");
 
-  await runCommand(npmCommand, ["run", "build:mac:share"], { cwd: rootDir });
+  await runCommand("npm", ["run", "build:mac:share"], { cwd: rootDir });
   await fs.access(zipPath);
 
   console.log("");

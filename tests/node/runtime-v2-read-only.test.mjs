@@ -454,6 +454,92 @@ test("cold restore reconstructs exact tool pairs and evidence ordinals from the 
   assert.equal(progress.deriveReadOnlyRecoveryWindow(result.aggregate), null);
 });
 
+test("Cloud thinking Analyze settles both searches and replays the exact assistant and raw IDs after restore", async () => {
+  const provider = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderPort.ts"));
+  const streaming = loadTs(path.join(workspaceRoot, "src/lib/streaming.ts"));
+  const { projectOpenAiChatHistory, resolveOpenAiChatConnectionIdentity } = loadTs(path.join(workspaceRoot, "src/lib/openAiChatReplay.ts"));
+  for (const [endpoint, model, reasoningField] of [
+    ["https://api.deepseek.com/v1", "deepseek-v4-pro", "reasoning_content"],
+    ["https://api.siliconflow.cn/v1", "Qwen/Qwen3-Thinking", "reasoning"],
+  ]) {
+    const connectionIdentity = resolveOpenAiChatConnectionIdentity({
+      baseUrl: endpoint, apiKey: "fixture", apiProtocol: "openai", apiFormat: "chat_completions", provider: "OpenAI",
+    });
+    const native = {
+      connectionIdentity,
+      model,
+      content: "I will search the scripts.",
+      reasoningContent: " \nSearch both ways.\n ",
+      reasoningField,
+      toolCalls: [
+        { id: "provider-glob", name: "glob_search", arguments: '{ "pattern": "**/*.cs" }' },
+        { id: "provider-grep", name: "grep_search", arguments: '{ "query": "Rigidbody|AddForce" }' },
+      ],
+    };
+    const live = types.createRuntimeV2LiveExecutionState();
+    const seenTools = [];
+    const h = harness([], { toolExecute: ({ command }) => {
+      const message = `${command.payload.toolName} result: Ball.cs`;
+      seenTools.push(command.payload.toolName);
+      providerHistory.appendRuntimeV2ToolResultHistory(live, command.payload.toolCallId, message);
+      return receipt(command, {}, { modelContent: message });
+    } });
+    const state = {
+      config: { activeProfile: "cloud", cloudServers: [], cloud: { provider: "OpenAI", model, endpoint, apiKey: "fixture", toolProtocol: "native" } },
+      conversationTurns: [{ id: turn.turnId, userPrompt: "Find the Rigidbody scripts." }],
+    };
+    const port = provider.createRuntimeV2ProviderPort({
+      get: () => state, live, now: Date.now, nextId: h.ports.clockId.nextId, logStoreEvent() {},
+      context: { runtimeRunIntent: "analyze", readOnlyStrategy: "analyze", runWorkspace: "/fixture", requiredCapabilities: ["workspace_read"], phaseLanguage: "en", turnId: turn.turnId },
+    });
+    let providerFailure;
+    h.ports.provider = {
+      async request(input) {
+        try { return await port.request(input); }
+        catch (error) { providerFailure = error; h.abort.abort(); throw error; }
+      },
+    };
+    const encode = (messages) => projectOpenAiChatHistory(messages, {
+      connectionIdentity, model, nativeTools: true, includeReasoning: true, mapMessage: ({ role, content }) => ({ role, content }),
+    });
+    let sent = [];
+    let attempts = 0;
+    const original = streaming.streamChatCompletion;
+    streaming.streamChatCompletion = async (messages, _settings, _callbacks, _signal, tools) => {
+      assert.ok(tools.some(tool => tool.function.name === "glob_search"));
+      if (++attempts === 1) {
+        return { content: native.content, semanticContent: native.content, finishReason: "tool_calls",
+          toolCalls: native.toolCalls.map((call, index) => ({ ...call, index })), providerAssistantReplay: native };
+      }
+      sent = encode(messages).filter(message => message.role === "tool" || message.tool_calls?.length);
+      return { content: "Ball.cs contains the Rigidbody code.", semanticContent: "Ball.cs contains the Rigidbody code.",
+        finishReason: "stop", toolCalls: [],
+        providerAssistantReplay: { connectionIdentity, model, content: "Ball.cs contains the Rigidbody code.", reasoningContent: "Both reads agree. ", reasoningField, toolCalls: [] } };
+    };
+    try {
+      const result = await runLoop(h, { strategy: "analyze" });
+      if (providerFailure) throw providerFailure;
+      assert.equal(result.resultKind, "success");
+      assert.equal(attempts, 2);
+      assert.deepEqual(seenTools, ["glob_search", "grep_search"]);
+      assert.deepEqual(sent, [
+        { role: "assistant", content: native.content, [reasoningField]: native.reasoningContent,
+          tool_calls: native.toolCalls.map(({ id, name, arguments: raw }) => ({ id, type: "function", function: { name, arguments: raw } })) },
+        { role: "tool", content: "glob_search result: Ball.cs", tool_call_id: "provider-glob" },
+        { role: "tool", content: "grep_search result: Ball.cs", tool_call_id: "provider-grep" },
+      ]);
+      const replayed = runtime.replayRuntimeV2Events(JSON.parse(JSON.stringify(result.aggregate.events)));
+      const restored = types.createRuntimeV2LiveExecutionState();
+      history.restoreReadOnlyHistory(restored, replayed);
+      assert.deepEqual(encode(restored.messages).filter(message => message.role === "tool" || message.tool_calls?.length), sent);
+      assert.equal(encode(restored.messages).at(-1)?.[reasoningField], "Both reads agree. ");
+      const projections = result.aggregate.events.filter(event => event.type === "projection.published").map(event => event.projection);
+      assert.equal(projections.filter(projection => projection.kind === "final").length, 1);
+      assert.ok(projections.every(projection => !projection.markdown.includes(native.reasoningContent.trim())));
+    } finally { streaming.streamChatCompletion = original; }
+  }
+});
+
 test("Chat tools use the snapshot, reject workspace tools, and conclude has an empty surface", async () => {
   let state = { config: {}, webSearchEnabled: false };
   const input = { get: () => state, context: { runtimeRunIntent: "respond", runWorkspace: "", networkRead: enabled, turnId: turn.turnId }, live: types.createRuntimeV2LiveExecutionState() };
@@ -465,6 +551,117 @@ test("Chat tools use the snapshot, reject workspace tools, and conclude has an e
   state.webSearchEnabled = true;
   const legacy = { ...input, context: { ...input.context, networkRead: undefined }, live: types.createRuntimeV2LiveExecutionState() };
   assert.equal(auth.providerToolDefinitionsForCommand(legacy, { payload: { mode: "chat" } }).some((item) => item.function.name === "web_search"), false);
+});
+
+test("source-free Chat in a coding workspace does not build a tool catalog or replay project source", () => {
+  const selector = loadTs(path.join(workspaceRoot, "src/lib/runtimeEngineSelection.ts"));
+  const selection = { effectiveIntent: "respond", runtimeIntent: "respond", runWorkspace: "/fixture", requiredCapabilities: [] };
+  assert.equal(selector.resolveRuntimeV2VisibleRunnerKind(selection), "chat");
+  assert.equal(selector.resolveRuntimeV2VisibleRunnerKind({ ...selection, hasAttachedFiles: true }), "workspace_read");
+  assert.equal(selector.resolveRuntimeV2VisibleRunnerKind({ ...selection, requiredCapabilities: ["workspace_read"] }), "workspace_read");
+  assert.equal(selector.resolveRuntimeV2VisibleRunnerKind({ ...selection, checkpointStrategy: "analyze" }), "workspace_read");
+
+  const state = {
+    config: {},
+    conversationTurns: [{ id: "prior", userPrompt: "Earlier question", summary: "Earlier visible answer" }, { id: turn.turnId, userPrompt: "Current question" }],
+    agentMessages: [{ role: "user", content: "Appended earlier source bytes" }, { role: "user", content: "Current question", runtimeTurnId: turn.turnId }],
+    mcpDiscoveredTools: [{ name: "unrelated_mcp" }],
+  };
+  const input = {
+    get: () => state,
+    context: { runtimeRunIntent: "respond", runWorkspace: "/fixture", requiredCapabilities: [], readOnlyStrategy: "chat", phaseLanguage: "en", turnId: turn.turnId, workspaceInstructionContext: "Project-only rule" },
+    live: types.createRuntimeV2LiveExecutionState(),
+  };
+  assert.deepEqual(auth.providerToolDefinitionsForCommand(input, { payload: { mode: "chat" } }), []);
+  assert.equal(input.live.authorization, null);
+  const contents = providerHistory.providerHistory(input.live, input).messages.map(message => message.content).join("\n");
+  assert.match(contents, /Earlier question\nEarlier visible answer\nCurrent question/);
+  assert.doesNotMatch(contents, /\/fixture|Appended earlier source bytes|Project-only rule|unrelated_mcp/);
+});
+
+test("prepared Chat streams through its canonical activity, is adopted once, and falls back when unavailable", async () => {
+  const provider = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderPort.ts"));
+  const streaming = loadTs(path.join(workspaceRoot, "src/lib/streaming.ts"));
+  const activity = loadTs(path.join(workspaceRoot, "src/lib/capsuleLiveActivity.ts"));
+  const request = (port, key, signal = new AbortController().signal) => port.request({ run, signal,
+    command: { kind: "request_model", idempotencyKey: key, run, phase: "observing", payload: { mode: "chat" } },
+  });
+  const userPrompt = "请只回复 BENCH-742。";
+  const state = { config: { activeProfile: "local", local: { provider: "omlx", endpoint: "http://fixture.invalid", model: "fixture", toolProtocol: "native" } },
+    conversationTurns: [{ id: turn.turnId, userPrompt }],
+  };
+  const makePort = (read) => provider.createRuntimeV2ProviderPort({ get: () => state,
+    context: { runtimeRunIntent: "respond", runWorkspace: "/fixture", requiredCapabilities: [], readOnlyStrategy: "chat", phaseLanguage: "en", turnId: turn.turnId, preparedChatAnswer: { read } },
+    live: types.createRuntimeV2LiveExecutionState(), logStoreEvent() {},
+  });
+  const original = streaming.streamChatCompletion;
+  let wireCount = 0;
+  streaming.streamChatCompletion = async (messages, _settings, _callbacks, _signal, tools) => {
+    wireCount++;
+    assert.deepEqual(tools, []);
+    const latestUser = [...messages].reverse().find(message => message.role === "user");
+    assert.deepEqual(latestUser, { role: "user", content: userPrompt });
+    if (messages.every(message => message.role !== "assistant")) assert.equal(messages.at(-1), latestUser);
+    return { content: "Ordinary answer.", semanticContent: "Ordinary answer.", toolCalls: [], finishReason: "stop" };
+  };
+  try {
+    let preparedReads = 0;
+    const port = makePort(async ({ onText }) => {
+      preparedReads++;
+      onText("Prepared ");
+      onText("answer.");
+      assert.equal(activity.getCapsuleLiveActivitySnapshot().find(item => item.run.runId === run.runId)?.publicCommentary, "Prepared answer.");
+      return { visibleText: "Prepared answer." };
+    });
+    assert.equal((await request(port, "prepared")).visibleText, "Prepared answer.");
+    assert.equal(wireCount, 0);
+    assert.equal((await request(port, "next")).visibleText, "Ordinary answer.");
+    assert.equal(wireCount, 1);
+    assert.equal(preparedReads, 1);
+    assert.equal((await request(makePort(async () => null), "fallback")).visibleText, "Ordinary answer.");
+    assert.equal(wireCount, 2);
+    const canceled = new AbortController();
+    canceled.abort();
+    await assert.rejects(() => request(makePort(async () => { preparedReads++; return null; }), "canceled", canceled.signal));
+    assert.equal(preparedReads, 1);
+    assert.equal(wireCount, 2);
+  } finally { streaming.streamChatCompletion = original; }
+});
+
+test("prepared Analyze accepts only currently advertised, schema-valid source proposals", async () => {
+  const provider = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderPort.ts"));
+  const streaming = loadTs(path.join(workspaceRoot, "src/lib/streaming.ts"));
+  const createPort = (name, args, capabilityRestrictions) => provider.createRuntimeV2ProviderPort({
+    get: () => ({ config: { activeProfile: "local", local: { provider: "omlx", endpoint: "http://fixture.invalid", model: "fixture", toolProtocol: "native" } } }),
+    context: { runtimeRunIntent: "analyze", runWorkspace: "/fixture", readOnlyStrategy: "analyze", phaseLanguage: "en", turnId: turn.turnId, capabilityRestrictions,
+      preparedWorkspaceRead: { toolCalls: [{ index: 0, id: "prepared-read", name, arguments: JSON.stringify(args) }] } },
+    live: types.createRuntimeV2LiveExecutionState(), nextId: () => "canonical-call", now: Date.now, logStoreEvent() {},
+  });
+  const request = (port, key) => port.request({ run, signal: new AbortController().signal,
+    command: { kind: "request_model", idempotencyKey: key, run, phase: "observing", payload: { mode: "analyze" } },
+  });
+  const original = streaming.streamChatCompletion;
+  let wireCount = 0;
+  streaming.streamChatCompletion = async (_messages, _settings, _callbacks, _signal, tools) => {
+    wireCount++;
+    assert.ok(tools.every(tool => !["write_file", "run_command"].includes(tool.function.name)));
+    return { content: "Ordinary answer.", semanticContent: "Ordinary answer.", toolCalls: [], finishReason: "stop" };
+  };
+  try {
+    const port = createPort("read_file", { path: "src/example.cs" });
+    const result = await request(port, "prepare-read");
+    assert.deepEqual(result.toolCalls, [{ id: "canonical-call", name: "read_file", arguments: { path: "src/example.cs" } }]);
+    assert.equal(wireCount, 0);
+    await request(port, "next");
+    for (const [name, args, restrictions] of [
+      ["write_file", { path: "src/example.cs", content: "void X() {}" }],
+      ["read_file", {}],
+      ["read_file", { path: "../outside.cs" }],
+      ["read_file", { path: "/other_workspace/Outside.cs" }],
+      ["read_file", { path: "src/example.cs" }, ["workspace_read"]],
+    ]) assert.equal((await request(createPort(name, args, restrictions), `reject-${wireCount}`)).visibleText, "Ordinary answer.");
+    assert.equal(wireCount, 6);
+  } finally { streaming.streamChatCompletion = original; }
 });
 
 test("enabled Chat and analyze require source checks for current facts without forcing ordinary chat to search", () => {

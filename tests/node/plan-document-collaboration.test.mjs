@@ -63,3 +63,20 @@ test("Plan exposes relevant Skill metadata and exact explicit selections before 
   assert.ok(tools.some(tool => tool.function.name === "load_skill"));
   assert.ok(!tools.some(tool => ["run_command", "execute_command", "write_file"].includes(tool.function.name)));
 });
+
+test("/grill-me interview enforces high-leverage option comparison, scope splitting, and per-file boundaries", () => {
+  const context = {
+    runWorkspace: "/fixture",
+    runSessionKey: "/fixture:1",
+    phaseLanguage: "en",
+    planPurpose: "plan",
+    planInterviewMode: "grill",
+    turnInputContextSignals: { subagentPreference: "unspecified", subagentRequirement: "optional" },
+  };
+  const [system] = planDocumentMessages(context, "Design a multi-module caching and sync feature.");
+  assert.match(system.content, /1-3 highest-leverage decisions/);
+  assert.match(system.content, /2-3 concrete options with concise tradeoffs/);
+  assert.match(system.content, /multiple independent subsystems.*propose splitting/i);
+  assert.match(system.content, /per-file responsibilities and interfaces/i);
+  assert.doesNotMatch(system.content, /implementation child|stages one transaction|explicitly requires delegation/);
+});

@@ -5,23 +5,72 @@ import type {
   RuntimeV2Projection,
   RuntimeV2RecoveryScope,
 } from "./contracts";
-import type { RuntimeV2Event } from "./events";
+import type { RuntimeV2Event, RuntimeV2EventDraft } from "./events";
 import {
   isRuntimeV2ProviderProtocolError,
   isRuntimeV2ProviderTransportsUnavailableError,
 } from "./providerLane";
-import { isRuntimeV2LifecycleDeadlineError } from "./lifecycle";
+import { isRuntimeV2LifecycleDeadlineError, RUNTIME_V2_PROVIDER_RECOVERY_STALL_MS } from "./lifecycle";
+import { deriveRuntimeV2ProviderRecoveryWindow } from "./decision";
 import {
   canRecordRuntimeV2Recovery,
   runtimeV2ActionFingerprint,
   runtimeV2RecoveryScopeForCommandFailure,
 } from "./recovery";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
+import {
+  classifyProviderRequestFailure,
+  PROVIDER_REQUEST_REJECTED,
+  PROVIDER_REQUEST_TRANSIENT,
+  providerRetryDelayMs,
+  waitForProviderRetry,
+} from "../providerRequestFailure";
 
 type RuntimeV2SoftSignal = Extract<
   RuntimeV2Event,
   { readonly type: "soft_signal.observed" }
 >["signal"];
+
+export function runtimeV2ProviderRetryState(state: TurnAggregateV1): { retryAt: number; failures: number } | null {
+  let retryAt: number | undefined;
+  let failures = 0;
+  for (let index = state.completedCommands.length - 1; index >= 0; index -= 1) {
+    const receipt = state.completedCommands[index];
+    if (receipt.kind !== "request_model") continue;
+    if (receipt.providerRetryAt === undefined) break;
+    retryAt ??= receipt.providerRetryAt;
+    failures += 1;
+  }
+  return retryAt === undefined ? null : { retryAt, failures };
+}
+
+export async function waitForRuntimeV2ProviderDispatch(input: {
+  readonly aggregate: TurnAggregateV1;
+  readonly command: RuntimeV2Command;
+  readonly retry: NonNullable<ReturnType<typeof runtimeV2ProviderRetryState>>;
+  readonly now: number;
+  readonly deadlineAt?: number;
+  readonly signal?: AbortSignal;
+  readonly logEvent?: (event: string, data: Record<string, unknown>) => void;
+}): Promise<"ready" | "aborted" | "deadline"> {
+  if (input.retry.retryAt <= input.now) return "ready";
+  const window = deriveRuntimeV2ProviderRecoveryWindow(input.aggregate);
+  const deadlineAt = Math.min(input.deadlineAt ?? Infinity,
+    window ? window.startedAt + RUNTIME_V2_PROVIDER_RECOVERY_STALL_MS : Infinity);
+  const wakeAt = Math.min(input.retry.retryAt, deadlineAt);
+  input.logEvent?.("runtime_v2_provider_retry_wait", {
+    turnId: input.command.run.turnId, runId: input.command.run.runId, commandKey: input.command.idempotencyKey,
+    delayMs: Math.max(0, wakeAt - input.now), consecutiveFailures: input.retry.failures,
+  });
+  try {
+    await waitForProviderRetry(wakeAt - input.now, input.signal);
+  } catch (error) {
+    if (!input.signal?.aborted) throw error;
+  }
+  if (input.signal?.aborted) return "aborted";
+  // The runner owns the terminal outcome when its clock boundary expires.
+  return wakeAt === deadlineAt ? "deadline" : "ready";
+}
 
 function currentPhaseBoundary(aggregate: TurnAggregateV1): number {
   for (let index = aggregate.events.length - 1; index >= 0; index -= 1) {
@@ -132,12 +181,12 @@ export type RuntimeV2FailureRecoveryDecision =
       readonly publish: boolean;
     }
   | {
-      /** The provider adapter, rather than a retry count, proved that no
-       * compatible request path remains for this Run. */
+      /** The provider adapter established a deterministic request rejection
+       * or established that no compatible request path remains. */
       readonly kind: "hard_stop";
       readonly scope: "transport";
       readonly fingerprint: string;
-      readonly reason: "provider_transports_unavailable";
+      readonly reason: "provider_transports_unavailable" | typeof PROVIDER_REQUEST_REJECTED;
       readonly publish: true;
     };
 
@@ -152,8 +201,22 @@ export function decideRuntimeV2CommandFailureRecovery(input: {
       publish: false,
     };
   }
-  if (input.command.kind === "schedule_subagents" && input.command.payload.proactiveKey) {
+  if (input.command.kind === "schedule_subagents" &&
+      (input.command.payload.proactiveKey || input.command.payload.optionalDelegationRejected)) {
     return { kind: "continue", publish: true };
+  }
+  if (
+    input.command.kind === "request_model" &&
+    (!isRuntimeV2ProviderProtocolError(input.error) || input.error.code === "native_tools_unsupported") &&
+    classifyProviderRequestFailure(input.error)?.kind === "rejected"
+  ) {
+    return {
+      kind: "hard_stop",
+      scope: "transport",
+      fingerprint: `transport:${runtimeV2ActionFingerprint(input.command)}`,
+      reason: PROVIDER_REQUEST_REJECTED,
+      publish: true,
+    };
   }
   if (isRuntimeV2ProviderProtocolError(input.error)) {
     return {
@@ -210,6 +273,51 @@ export function decideRuntimeV2CommandFailureRecovery(input: {
     kind: "continue",
     publish: true,
   };
+}
+
+export async function applyRuntimeV2CommandFailure(input: {
+  readonly command: RuntimeV2Command;
+  readonly error: unknown;
+  readonly state: () => TurnAggregateV1;
+  readonly settle: (status: "failed" | "canceled", code?: string, delay?: number) => Promise<void>;
+  readonly commit: (event: RuntimeV2EventDraft) => Promise<unknown>;
+  readonly signal: (signal: RuntimeV2SoftSignal) => Promise<unknown>;
+  readonly publish: () => Promise<void>;
+}): Promise<void> {
+  const { command, error } = input;
+  const aggregate = input.state();
+  const decision = decideRuntimeV2CommandFailureRecovery({ aggregate, command, error });
+  const rawFailureCode = error && typeof error === "object" && "failureReasonCode" in error
+    ? (error as { failureReasonCode?: unknown }).failureReasonCode
+    : undefined;
+  const failureReasonCode = typeof rawFailureCode === "string" && rawFailureCode.trim() ? rawFailureCode.trim() : undefined;
+  const requestRejected = decision.kind === "hard_stop" && decision.reason === PROVIDER_REQUEST_REJECTED;
+  const transientFailure = command.kind === "request_model" && decision.kind !== "lifecycle_boundary" &&
+    !isRuntimeV2ProviderProtocolError(error) ? classifyProviderRequestFailure(error) : null;
+  const providerRetryDelay = transientFailure?.kind === "transient" ? providerRetryDelayMs(
+    (runtimeV2ProviderRetryState(aggregate)?.failures ?? 0) + 1,
+    transientFailure.retryAfterMs,
+  ) : undefined;
+  await input.settle(
+    decision.kind === "lifecycle_boundary" ? "canceled" : "failed",
+    decision.kind === "lifecycle_boundary" ? undefined
+      : requestRejected ? PROVIDER_REQUEST_REJECTED
+      : providerRetryDelay !== undefined ? PROVIDER_REQUEST_TRANSIENT
+      : failureReasonCode,
+    providerRetryDelay,
+  );
+  const state = input.state();
+  if (!state.run || state.terminalOutcome || decision.kind === "lifecycle_boundary") return;
+  if (decision.kind === "signal") {
+    await input.signal(decision.signal);
+  } else if (decision.kind === "record") {
+    await input.commit({ type: "recovery.recorded", run: state.run.identity,
+      scope: decision.scope, fingerprint: decision.fingerprint });
+  } else if (decision.kind === "hard_stop" && !requestRejected) {
+    await input.commit({ type: "recovery.exhausted", run: state.run.identity,
+      scope: decision.scope, fingerprint: decision.fingerprint, reason: decision.reason });
+  }
+  if (decision.publish) await input.publish();
 }
 
 export function decideRuntimeV2SemanticFailureRecovery(input: {

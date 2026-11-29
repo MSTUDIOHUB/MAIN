@@ -412,22 +412,9 @@ for (const width of [1440, 640]) {
   }
 }
 
-for (const review of ["shell", "file", "restored shell"] as const) {
+for (const review of ["shell", "file", "restored shell", "desktop"] as const) {
   test(`pending ${review} review can cancel the real App Turn without executing its tool`, async ({ page }) => {
-    await installTauriSessionPersistenceMock(page);
-    await page.addInitScript(() => {
-      const internals = (window as any).__TAURI_INTERNALS__;
-      const invoke = internals.invoke;
-      const calls: string[] = [];
-      (window as any).__REVIEW_CANCEL_NATIVE_EXECUTIONS__ = calls;
-      internals.invoke = async (command: string, args: unknown) => {
-        if (["run_command", "exec_command", "execute_command", "write_file", "write_file_create_new", "write_file_atomic", "apply_patch", "delete_workspace_path"].includes(command)) {
-          calls.push(command);
-          throw new Error("Pending tool must never execute during cancellation");
-        }
-        return invoke(command, args);
-      };
-    });
+    await installTauriSessionPersistenceMock(page, true);
     await page.goto(`/?e2eScenario=${review !== "file" ? "execution-capsule-pending-tool-review" : "execution-capsule-orphan-pending-review"}`);
     const identity = await page.evaluate(async (kind) => {
       const bridge = (window as any).__CODELY_E2E__;
@@ -435,11 +422,34 @@ for (const review of ["shell", "file", "restored shell"] as const) {
       else bridge?.showOrphanPendingReviewPrompt?.();
       const { useAppStore } = await import("/src/store/useAppStore.ts");
       if (kind === "restored shell") useAppStore.setState({ pendingReviewResolve: null });
+      if (kind === "desktop") {
+        const { buildToolPermissionActionRequest } = await import("/src/lib/pendingToolReview.ts");
+        useAppStore.setState((state: any) => {
+          const toolCall = { toolCallId: state.pendingToolCall.toolCallId, name: "computer_use", risk: "desktop_control",
+            arguments: { app_name: "Unity", actions: "activate\npress: Enter", checks: "dialog: hidden" } };
+          const request = buildToolPermissionActionRequest({ ...state.activeActionRequest, toolCall });
+          return { activeActionRequest: request, pendingToolCall: toolCall, autoApproveTools: true, abortController: new AbortController(),
+            taskFlow: state.taskFlow.map((block: any) => block.id === state.pendingReviewTaskId
+              ? { ...block, toolName: "computer_use", target: request.target } : block) };
+        });
+      }
       const state = useAppStore.getState();
       return { turnId: state.currentTurnId, requestId: state.activeActionRequest?.requestId };
     }, review);
     const card = page.getByTestId("execution-capsule-tool-review");
     await expect(card).toBeVisible();
+    if (review === "desktop") {
+      for (const mode of ["light", "dark", "black"]) {
+        await page.evaluate(appearance => (window as any).__CODELY_E2E__?.setThemeMode?.(appearance), mode);
+        await expect(page.locator("html")).toHaveAttribute("data-theme", mode);
+        await expect(card.getByText("这次操作会控制真实桌面应用，需要单独批准。")).toBeVisible();
+        await expect(page.getByTestId("execution-capsule-tool-review-target")).toContainText("Unity");
+        await expect(page.getByTestId("execution-capsule-tool-review-argument")).toContainText("press: Enter");
+        await expect(page.getByTestId("execution-capsule-tool-review-argument")).toContainText("dialog: hidden");
+        await expect(page.getByTestId("execution-capsule-tool-approve-once")).toHaveText("仅批准这次操作");
+        await expect(page.getByTestId("execution-capsule-tool-approve-session")).toHaveCount(0);
+      }
+    }
     await expect(page.getByTestId("composer-stop-button")).toHaveCount(0);
     const cancel = card.getByRole("button", { name: "结束本轮", exact: true });
     await expect(cancel).toBeVisible();
@@ -735,23 +745,32 @@ async function prepareFormalPlanReview(
   await expect(page.getByTestId("plan-approve-button")).toBeVisible();
 }
 
-async function installTauriSessionPersistenceMock(page: Page) {
-  await page.addInitScript(() => {
+async function installTauriSessionPersistenceMock(page: Page, trackNativeExecution = false) {
+  await page.addInitScript((trackNative) => {
     (window as any).__TAURI_EVENT_PLUGIN_INTERNALS__ ??= { unregisterListener: () => {} };
     const internals = ((window as any).__TAURI_INTERNALS__ ??= {});
+    let callbackId = 0;
+    internals.transformCallback ??= () => ++callbackId;
+    internals.unregisterCallback ??= () => {};
     internals.metadata ??= {
       currentWindow: { label: "main" },
       currentWebview: { label: "main" },
     };
+    const calls: string[] = [];
+    if (trackNative) (window as any).__REVIEW_CANCEL_NATIVE_EXECUTIONS__ = calls;
     internals.invoke = async (cmd: string, args?: Record<string, unknown>) => {
+      if (trackNative && ["run_command", "exec_command", "execute_command", "computer_use", "write_file", "write_file_create_new", "write_file_atomic", "apply_patch", "delete_workspace_path"].includes(cmd)) {
+        calls.push(cmd);
+        throw new Error("Pending tool must never execute during cancellation");
+      }
       if (cmd === "plugin:event|listen") return 1;
       if (cmd === "plugin:event|unlisten") return null;
       if (cmd === "get_system_memory") return { total_gb: 32, available_gb: 24 };
       if (cmd === "save_project_session") return args?.session ?? null;
-      if (cmd === "list_project_sessions") return [];
+      if (["list_project_sessions", "list_all_session_snapshots", "list_legacy_session_files", "rebuild_project_sessions_index", "discover_personal_agent_skills"].includes(cmd)) return [];
       return null;
     };
-  });
+  }, trackNativeExecution);
 }
 
 test("typed Plan review Capsule preserves the exact request and artifact identity", async ({ page }) => {

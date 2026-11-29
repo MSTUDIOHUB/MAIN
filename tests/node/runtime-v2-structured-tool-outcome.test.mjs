@@ -119,6 +119,25 @@ test("only known tool contracts own failure; user source and stderr words cannot
   assert.equal(outcome("browser_evaluate", { ok: false }).status, "failed");
 });
 
+test("browser prerequisites are recorded as unexecuted with no validation evidence", () => {
+  const { runtimeV2StructuredToolOutcome } = load("src/store/runtimeV2/executionToolOutcome.ts");
+  const { toolCompletionFor } = load("src/store/runtimeV2/executionEvidence.ts");
+  const { runtimeV2ToolOutcomePresentation } = load("src/store/runtimeV2/toolOutcomePresentation.ts");
+  const toolName = "browser_evaluate";
+  const command = { kind: "execute_validation", run: {}, idempotencyKey: "browser", payload: {} };
+  for (const failureType of ["browser_runtime_unavailable", "browser_service_not_ready"]) {
+    const raw = { ok: false, failureType, navigationCompleted: false, assertions: [] };
+    const result = runtimeV2StructuredToolOutcome(toolName, raw);
+    const receipt = toolCompletionFor({}, command, toolName, {}, "http://localhost/", raw,
+      result.status, result.failureKind, undefined, undefined, result.failureReasonCode);
+    assert.equal(receipt.failureKind, "not_executed");
+    assert.equal(receipt.failureReasonCode, failureType);
+    assert.deepEqual(receipt.evidence, []);
+    assert.equal(runtimeV2ToolOutcomePresentation(receipt, "en").toolOutcome, "not_executed");
+  }
+  assert.equal(runtimeV2StructuredToolOutcome(toolName, { ok: false, failureType: "assertion_failed", navigationCompleted: true }).failureKind, "execution_failed");
+});
+
 test("a Unity process exit cannot stand in for a fresh, nonempty test verdict", () => {
   const { runtimeV2StructuredToolOutcome: outcome } = load("src/store/runtimeV2/executionToolOutcome.ts");
   const process = { success: true, exitCode: 0, timedOut: false };
@@ -140,6 +159,10 @@ test("a Unity process exit cannot stand in for a fresh, nonempty test verdict", 
   const managed = { command: "unity test . --mode PlayMode --filter BreakoutTests" };
   const authority = { useProjectEditor: true, expectedTestCases: 1 };
   assert.equal(outcome("run_command", result({}), managed, authority).status, "succeeded");
+  assert.equal(outcome("run_command", result({}), managed, { ...authority, expectedTestCaseNames: ["BreakoutTests.SceneLoads"] }).status, "succeeded");
+  assert.equal(outcome("run_command", result({}), managed, { ...authority, expectedTestCaseNames: ["BreakoutTests.OtherCase"] }).status, "failed");
+  assert.equal(outcome("run_command", { ...process, unityTestReports: [{ status: "verified", passed: 1 }] }, managed,
+    { ...authority, expectedTestCaseNames: ["BreakoutTests.SceneLoads"] }).status, "failed", "a count-only report cannot replace exact discovered cases");
   assert.equal(outcome("run_command", result({}), managed).status, "failed", "old batch approval cannot adopt live results");
   assert.equal(outcome("run_command", { ...process, unityTestReports: [{ status: "verified", passed: 1 }] }, managed, authority).status, "succeeded");
   assert.equal(outcome("run_command", { ...process, unityTestReports: [{ status: "verified", passed: 0 }] }, managed, authority).status, "failed");

@@ -455,7 +455,9 @@ export default function ActionCard({ blockId, toolName, target, toolStatus, tool
                   onClick={onAllow}
                   className="px-3 py-1.5 text-[11px] font-medium rounded-md theme-bg text-white hover:opacity-90 transition-opacity shadow-sm"
                 >
-                  {isShellApprovalGated
+                  {requiresPerCallApproval
+                    ? language === "zh" ? "仅批准这次操作" : "Approve This Action Only"
+                    : isShellApprovalGated
                     ? language === "zh" ? "允许一次" : "Allow Once"
                     : language === "zh" ? "允许执行" : "Allow & Run"}
                 </button>
@@ -567,9 +569,11 @@ export default function ActionCard({ blockId, toolName, target, toolStatus, tool
           </div>
         )}
 
-        {isPending && permissionApprovalRequiredCapability && (
+        {isPending && (permissionApprovalRequiredCapability || permissionRisk === "desktop_control") && (
           <p className="mt-2 text-[11px] text-[var(--text-secondary)]">
-            {language === "zh" ? "本轮要求这类操作逐次单独批准；自动审查不能代替此次批准。" : "This Turn requires separate approval for each matching action; Auto Review cannot replace it."}
+            {permissionRisk === "desktop_control"
+              ? language === "zh" ? "这次操作会控制真实桌面应用，需要单独批准。" : "This action controls a real desktop app and requires separate approval."
+              : language === "zh" ? "本轮要求这类操作逐次单独批准。" : "This turn requires separate approval for each matching action."}
           </p>
         )}
         {/* Auto-approve toggle — only when pending */}
@@ -583,8 +587,8 @@ export default function ActionCard({ blockId, toolName, target, toolStatus, tool
               />
                 <span className="text-[11px] text-[#71717a] group-hover:text-[#a1a1aa] transition-colors">
                   {language === "zh"
-                    ? "开启自动审查并批准当前请求；本会话后续非破坏性工具会自动继续"
-                    : "Turn on Auto Review and approve this request; later non-destructive tools continue automatically"}
+                    ? "开启自动审查并批准当前请求。后续操作按本会话授权范围自动批准。"
+                    : "Turn on Auto Review and approve this request. Future eligible actions use this session’s allowed scopes."}
                 </span>
               </label>
             </div>

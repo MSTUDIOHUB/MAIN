@@ -78,6 +78,8 @@ timeout 错误，只是一次请求失败；它保留原始错误并回到共享
 
 普通 Execute 的时间语义是“进展驱动”，不是“从接纳开始倒计时”：模型推理、持续流式输出、真实工具动作、证据收集、修改和验证无论总耗时多久，都不能因为 Turn 年龄被取消。10 分钟只用于 `provider recovery stall lease`：它从第一次没有形成可执行结果的 provider 决策开始，在模型持续重复已拒绝动作、返回空动作或请求持续失败且没有新进展时累计；任一可执行决策或新的工具/证据边界立即清零。该 lease 只在两次动作之间检查，不中断正在进行的慢模型请求或工具。读取和有限验证仍可有单操作 watchdog；单操作超时是可恢复失败，不是整轮终态。
 
+验证阶段的无工具总结保留在账本中供恢复使用。ChatArea 只展示已接纳的操作进展和正式回复。验证仍缺必要回执、且替代恢复未产生动作时，暂停并说明缺项。对于已确认缺少完整 Unity 工程、也没有可用工程验证的直接执行，运行时根据交付净变化生成 `partial` 或 `blocked`。模型总结和重复次数均不能补足验收。
+
 自然语言中的分析、报告和总结只描述输出组织，不能压掉实现和验证目标。当前操作限制经语义解析后进入既有 canonical admission/checkpoint，工具面与执行授权共同窄化；批准具体动作不能突破当前限制。历史引文和 baseline 不能作为本轮限制。逐工具审批、参数、路径与源码新鲜度继续独立校验。
 
 自然语言续接由同一次无工具预检从当前 Session 提供的计划候选中选择，区分继续、修订、讨论和新请求。候选 ID 需要精确匹配，多个候选都可能符合时先询问具体目标。计划绑定、审批和工作区状态校验由运行时独立完成。通过验证的续跑首轮模型请求使用已批准计划、确认记录、当前请求和精确绑定的 Skill 指引，既往工具效果仍由各自账本记录。
@@ -98,7 +100,7 @@ Chat/analyze 的 canonical ledger 保留原有对话和当前完整 assistant/to
 
 展示文本去重只在同一 canonical 事实边界内成立。新的命令、工具或验证回执、provider 响应与本 Run 的其他事实必须允许同文投影再次同步现有视图；纯 `projection.published` 不推进该边界。工具卡片的完成状态仍由精确 Turn/Run/command 回执派生，不能等下一段不同措辞或最终答复才结清，也不能从展示文本推断执行成功。没有新事实的重复投影继续幂等合并。
 
-直接 Execute 的已记录执行契约由 core 唯一解析和回放；工具声明与接纳仍由 Store adapter 负责。完成门控除了原有的最终修改边界、验收 authority、版本和证据类型校验，还要求覆盖契约中全部非 preserve 目标，以及最终修改之后的每项声明验证。有限命令必须匹配实际已执行的契约命令，下一次验证优先选择尚未覆盖的项。没有契约的历史/简单 Execute 继续遵守原有 typed 或 unclassified 验收规则，不从自然语言猜测行为类别。
+直接 Execute 的已记录执行契约由 core 唯一解析和回放；工具声明与接纳仍由 Store adapter 负责。完成要求覆盖契约中全部非 preserve 目标。修订沿用同一 Turn 内持续获准且版本仍有效的文件修改回执，每项声明验证须在当前契约和最终修改边界之后通过。同一项采用独立身份与最新回执，独立验收失败不覆盖其他项目的通过记录。Runtime 使用契约原命令与工作目录执行尚未尝试的有限命令。没有契约的历史或简单 Execute 继续遵守原有验收规则。
 
 Web 工具的代理 HTTP 成功不能证明源站成功：Jina fallback 保留原始失败、代理状态和可观察源站状态；源站状态不能确认时正文仅作未核实上下文，不产生成功来源证据或续租。Bing 解析使用结果标题链接并解包真实目标 URL；历史跟踪 URL 也按真实目标比较版本。外部搜索结果的语义相关性仍需模型核对，Runtime 不使用语言、站点正文关键词或金融问题特判。
 
@@ -262,7 +264,8 @@ OpenCode 的公开实现提供了一个有价值的对照，但不是可直接�
 
 ## 6. 子智能体边界
 
-- `subagentPreference=preferred` 开启主动协作。Runtime 在发现可独立交付的范围且模型通道允许时，通过现有调度器启动只读子任务，父线程继续推进。模型主动提出的合法候选优先。普通 Execute 取得独立的版本化源码后，可以把准入时已核验版本和依赖来源交给子任务复核。计划和执行契约继续按各自的结构化证据生成候选，调度身份持久化去重。协作开关随本轮准入快照保存，只有用户的显式强制指令可产生 `subagentRequirement=required`。可选子任务的失败或缺席不改变写入、验证与完成的权威边界。
+- `subagentPreference=preferred` 允许模型提出可选协作。父模型通过 `spawn_subagent` 指明可独立交付的结果、主要文件、当前来源证据和自己能同时推进的工作。Runtime 从实际 `read_file` 与已提交变更取得版本，并根据当前独立分支或计划步骤接纳只读提案。调度身份由父 Run、独立交付范围、主要目标及其版本构成。搜索、任务改名和辅助路径变化沿用原身份。已知版本与依赖由父线程直接使用。只有主要证据真实变化且任务仍能独立交付才可再次派发。协作开关随本轮准入快照保存，只有用户的显式强制指令可产生 `subagentRequirement=required`。
+- 可选任务在并发槽或内存不足时跳过。父线程需要结果才能继续时，在 `wait_subagents` 点名子任务与依赖动作。其他可选任务在父线程收口时释放。交接注入有对应新证据的相关发现，采用仍需父线程引用精确证据 ID。容量、实际父子请求重叠、排队耗时、拒绝和采用由各自回执记录。旧版自动派发的未完成任务在恢复时取消，已获接纳的模型提案按原任务身份恢复。
 - Plan 中尚未满足的 `required` 协作只开放精确 `spawn_subagent` 获取面。若该 provider 请求在 child admission 前超时，runtime 只允许在同一真实 discovery/native surface 上重试一次；两次失败由配对的 durable `request_model` command receipt 计数，冷恢复不得续租，也不得谎称已切换到 synthesis/structured transport。第二次超时以专用 `blocked` 原因有限收口；容量不足、provider 超时和用户取消必须保持不同事实。
 - `explore`、`review`、`validate` 只读 child 适合并行调查。`implement/write` 需要实施契约、已批准 WorkPlan 或明确修正授权。调用指定 create/modify/delete、具体方案、成功标准和互斥的精确文件目标，并满足当前路径和操作的源码要求。
 - 子智能体接收的是有界的父上下文胶囊，而不是整段对话或父模型私有推理：原始目标、验收条件、已批准 WorkPlan、相关父证据目录、当前范围内的完整版本化源码窗口和同一份 workspace instruction snapshot。继承证据必须带 provenance，不能因协议不允许引用而被迫重读。
@@ -293,6 +296,8 @@ OpenCode 的公开实现提供了一个有价值的对照，但不是可直接�
 已经接线：
 
 - 同一个 Runtime authority resolver 生成 Execute 工具面并执行授权；本 Turn consent 可允许 `browser_evaluate`，桌面控制仍保留逐次授权。
+- 安装版的 `browser_evaluate` 使用随包提供的 Node 和无头 Chromium。普通直接修复优先使用工程内验收；真实桌面操作需要当前用户明确提出，已批准 WorkPlan 继续按审批范围执行。必需的桌面验收不可用时，Runtime 保留已有改动并说明未验证项。
+- 直接 Execute 的 `unity_playmode` 验收绑定工程、源码版本、测试源码、筛选与完整用例名。已打开工程使用匹配的 Pipeline Editor，确认关闭的工程使用匹配版本的批处理。通过需要新鲜报告，且完整用例名及各项通过结果与声明一致。
 - browser validation 只有在存在因果关联的 passed assertion，且没有 page/console error 时才算通过；静态 build 不能单独覆盖行为 criterion。
 - WorkPlan 明确声明的 `behavioral`、`interaction`、`static` 证据类型必须严格保持。普通 Execute 可以用真实有限验证覆盖未分类条件。如果当前改动已获 Editor 核验，模型仍在验证阶段直接给出总结，而且工作区声明了唯一有限测试入口，Runtime 可按现有权限执行一次该测试。测试前复核入口来源的文件版本，真实回执仍按本轮修改边界校验。最终报告如实说明实际验证内容。
 - 普通工作区 Plan 直接进入 WorkPlan discovery，可为真实取舍调用 `ask_plan_questions`，不要求例行访谈。`/grill-me` 与明确的访谈请求进入文档访谈，提交前需要有效答复。访谈只提供决策证据，实施仍使用独立 WorkPlan 审批。
@@ -319,6 +324,7 @@ OpenCode 的公开实现提供了一个有价值的对照，但不是可直接�
 - mutation preflight 检查的是整份拟写入 post-image，不是补丁片段本身。原文件语法干净时，post-image 不得引入任何解析或模块早期错误；原文件已经损坏时，允许有界的分步修复，但拟写入诊断必须是既有完整诊断集合的严格子集：错误总数下降、报告未截断、且没有新增 error kind/symbol 或增加其重数。否则仍拒绝落盘。这样既不会要求弱模型一次原子清除多个独立旧错误，也不能用“错误数减少”掩盖新引入的破坏。
 - 有限命令验收必须保留真实退出状态。文件描述符重定向（如 `2>&1`）不是后台进程，但包含 `| head` / `| tee` 等未保证 `pipefail` 的管道仍因退出状态含糊而拒绝；工作区根目录是默认 `cwd`，也接受 fail-fast 的安全目录前缀。分类器只承认具有可判定退出语义的测试、构建、lint、typecheck、check 与内联断言工具族；直接 CLI 调用与 package script 使用同一验收语义，不能把任意 shell 命令放宽为验证。
 - Unity 系工程按工作区的 `ProjectVersion.txt` 选择对应引擎和版本。脚本写入提交后单独持久化编译回执，编译失败拦住 PlayMode 并保留结构化诊断。Shader 导入优先使用原生 Editor 通道，符合权限时也可由精确绑定的 MCP Editor 运行同一同步导入程序。通过回执需要匹配工程、Editor 版本、逐文件导入结果及本轮写入的文件版本。明确获批的 PlayMode 工程编辑器路径使用同一筛选和预期用例数，按精确工程选择已连接的编辑器或批处理。旧命令授权与额外文件操作需要经过范围修订。
+- Unity Game View 工具从当前 Unity 项目的 Editor 取图。已提交的观察回执允许同一 Run 把内存中的原始帧送入模型请求；修改、后续 Editor 操作或重启后须重新截图。ChatArea 在所属 Turn 展示该帧，会话存储保留缩略图。截图记录的是画面观察，行为验收依然需要相应的测试或断言。
 - checkpoint v5 只持久化一份 canonical event ledger；动作/idempotency identity 使用固定长度摘要，避免把大参数反复写入 projection。Session、UI、调试器和 E2E 读取原始 checkpoint 时必须先调用统一 normalizer 重放 ledger，再访问 materialized aggregate；不得直接依赖可选 `.aggregate`，也不得为方便观察重新持久化第二份 aggregate/events。
 - Execute 的 durable ledger 会派生 `source_only_frontier`。它只改变下一次请求的推进指引和稳定工具排序，不改变授权工具集合或 action identity；新增不同源码证据不能清除此压力，mutation receipt 才能清除。
 
@@ -327,7 +333,6 @@ OpenCode 的公开实现提供了一个有价值的对照，但不是可直接�
 - 没有通用 `MutationTransactionV1`、修改前镜像或 CAS 自动回滚器。当前只有修改前 scope/version preflight、修改 receipt 和后续验证；不能声称语法破坏会被自动恢复。
 - mutation preflight 不是完整 typecheck 或跨文件引用分析。它能拒绝当前支持语言的解析错误和已实现的模块早期错误，但不能单凭这一关证明变量已定义、导入有效或项目可构建；这些仍需最终静态验证。
 - 没有 Runtime 所有的长驻 dev-service 启动/readiness/清理生命周期。有限 validation 会拒绝 `npm run dev` 这类长驻命令；服务启动本身也不是验收。
-- 没有通用视觉证据 artifact 回流协议。browser 结构化断言可证明页面行为，但不能声称每次截图都会自动作为图片进入下一次模型修正请求。
 
 ## 8. Runtime 修改门
 

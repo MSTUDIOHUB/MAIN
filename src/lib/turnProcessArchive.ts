@@ -166,6 +166,7 @@ function isProcessArchiveCandidate(block: any, finalVisibleAgentIndex: number, b
   if (!block || block.type === "user") return false;
   if (isQuestionnaireAnchorBlock(block)) return false;
   if (isFinalConclusionBlock(block, finalVisibleAgentIndex, blockIndex)) return false;
+  if (block.type === "agent" && block.visibility === "assistant_update") return false;
   if (isPlanGenerationFailureBlock(block)) return false;
   if (isPlanCandidateBlock(block) && !isReviewablePlanBlock(block)) return false;
   if (block.type === "agent" && block.archivedProposal) return false;
@@ -173,6 +174,7 @@ function isProcessArchiveCandidate(block: any, finalVisibleAgentIndex: number, b
     return block.variant !== "context_compression" &&
       block.variant !== "plan_quality_gate" &&
       block.variant !== "plan_execution_checkpoint" &&
+      block.variant !== "unity_game_view_capture" &&
       block.variant !== "execution_checkpoint";
   }
   return block.type === "tool" || block.type === "progress" || block.type === "thought" || block.type === "jobList" || block.type === "agent" || block.type === "system";
@@ -191,6 +193,7 @@ function isLiveProcessCandidate(block: any): boolean {
     return block.variant !== "context_compression" &&
       block.variant !== "plan_quality_gate" &&
       block.variant !== "plan_execution_checkpoint" &&
+      block.variant !== "unity_game_view_capture" &&
       block.variant !== "execution_checkpoint";
   }
   if (block.type === "tool") {

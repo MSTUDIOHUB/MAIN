@@ -1,7 +1,7 @@
 {
   "name": "main-local-agent",
   "private": true,
-  "version": "2.4.1",
+  "version": "2.4.4",
   "description": "An open-source, local-first desktop agent workbench for building and operating model-agnostic AI agents.",
   "license": "Apache-2.0",
   "repository": {
@@ -21,8 +21,8 @@
     "tauri": "tauri",
     "icon:app": "node scripts/generate-icons.mjs",
     "build:desktop": "npm run tauri build",
-    "build:mac": "npm run tauri build -- --bundles app,dmg",
-    "build:mac:unsigned": "npm run tauri build -- --bundles app,dmg --no-sign",
+    "build:mac": "npm run tauri build -- --target aarch64-apple-darwin --bundles app,dmg",
+    "build:mac:unsigned": "npm run tauri build -- --target aarch64-apple-darwin --bundles app,dmg --no-sign",
     "build:mac:share": "bash scripts/build-mac-share.sh",
     "build:windows:portable": "powershell -ExecutionPolicy Bypass -File scripts/build-windows-portable.ps1",
     "build:windows": "npm run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis,msi",

@@ -45,6 +45,12 @@ async function loadAgentSkillsModule(ipcStubs) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText;
   new Function("exports", "module", engineOutput)(engineModule.exports, engineModule);
+  const builtinModule = { exports: {} };
+  const builtinSource = await fs.readFile(path.join(workspaceRoot, "src/lib/builtinEngineeringSkills.ts"), "utf8");
+  const builtinOutput = ts.transpileModule(builtinSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  new Function("exports", "module", builtinOutput)(builtinModule.exports, builtinModule);
   const module = { exports: {} };
   const localRequire = (specifier) => {
     if (specifier === "yaml") return createRequire(import.meta.url)(specifier);
@@ -53,6 +59,7 @@ async function loadAgentSkillsModule(ipcStubs) {
     if (specifier === "./externalSkillSelections") return selectionModule.exports;
     if (specifier === "./externalSkillSources") return sourcesModule.exports;
     if (specifier === "./engineManualSkills") return engineModule.exports;
+    if (specifier === "./builtinEngineeringSkills") return builtinModule.exports;
     throw new Error(`Unexpected require in test: ${specifier}`);
   };
   new Function("exports", "module", "require", transpiled)(

@@ -26,6 +26,7 @@ import { deriveRuntimeV2ValidationCorrectionWindow } from "./executionValidation
 import {
   runtimeV2ProviderToolArgumentViolation,
 } from "./executionProviderTools";
+import { providerAssistantHistory, withProviderToolCallIds } from "./providerChatHistory";
 
 function rejectedProviderResult(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
@@ -44,21 +45,22 @@ function rejectedProviderResult(input: {
     code: input.feedbackCode,
     feedback: input.feedback,
   });
-  const rejectedResult: RuntimeV2NormalizedProviderResult = {
+  const actionReceipts = input.result.toolCalls.map((call) => {
+    const rejected = call.id === input.rejectedCall.id || (input.reason === "tool_surface_rejected" && call.name === input.rejectedCall.name);
+    const identity = input.actionIdentity && call.id === input.rejectedCall.id ? input.actionIdentity
+      : input.reason === "tool_surface_rejected" ? runtimeV2UnavailableToolSemanticIdentity(call) : runtimeV2ProviderToolCallIdentity(call);
+    const safeCall = { ...call, id: input.ports.nextId("provider-settled-tool-call"), arguments: ["write_file", "replace_in_file", "apply_patch"].includes(call.name)
+      ? { runtime_v2_rejected_action: identity, effect: "none" } : call.arguments };
+    const feedback = rejected ? input.feedback : "ACTION_NOT_EXECUTED: provider_batch_predecessor_failed. No effect ran; propose this action again after correcting the rejected batch.";
+    return { call: safeCall, actionIdentity: identity, status: rejected ? "rejected" as const : "not_executed" as const,
+      reasonCode: rejected ? input.reason : "provider_batch_predecessor_failed", feedback,
+      priorFeedbackObserved: rejected && input.ports.live.latestProviderRequestRejectedIdentities?.has(identity) === true };
+  });
+  const rejectedResult = withProviderToolCallIds({
     ...input.result,
     visibleText: "",
     toolCalls: [],
-    actionReceipts: input.result.toolCalls.map((call) => {
-      const rejected = call.id === input.rejectedCall.id || (input.reason === "tool_surface_rejected" && call.name === input.rejectedCall.name);
-      const identity = input.actionIdentity && call.id === input.rejectedCall.id ? input.actionIdentity
-        : input.reason === "tool_surface_rejected" ? runtimeV2UnavailableToolSemanticIdentity(call) : runtimeV2ProviderToolCallIdentity(call);
-      const safeCall = { ...call, id: input.ports.nextId("provider-settled-tool-call"), arguments: ["write_file", "replace_in_file", "apply_patch"].includes(call.name)
-        ? { runtime_v2_rejected_action: identity, effect: "none" } : call.arguments };
-      const feedback = rejected ? input.feedback : "ACTION_NOT_EXECUTED: provider_batch_predecessor_failed. No effect ran; propose this action again after correcting the rejected batch.";
-      return { call: safeCall, actionIdentity: identity, status: rejected ? "rejected" as const : "not_executed" as const,
-        reasonCode: rejected ? input.reason : "provider_batch_predecessor_failed", feedback,
-        priorFeedbackObserved: rejected && input.ports.live.latestProviderRequestRejectedIdentities?.has(identity) === true };
-    }),
+    actionReceipts,
     diagnostics: [
       ...input.result.diagnostics,
       {
@@ -68,8 +70,10 @@ function rejectedProviderResult(input: {
         retryable: true,
       },
     ],
-  };
-  appendRuntimeV2RejectedToolCallBatchHistory(input.ports.live, rejectedResult.actionReceipts!);
+  }, input.result.toolCalls, actionReceipts.map(receipt => receipt.call));
+  if (!providerAssistantHistory(rejectedResult)) {
+    appendRuntimeV2RejectedToolCallBatchHistory(input.ports.live, actionReceipts);
+  }
   rememberRuntimeV2ProviderResult(input.ports, rejectedResult, input.command);
   input.ports.logStoreEvent("runtime_v2_provider_action_rejected", {
     turnId: input.command.run.turnId,

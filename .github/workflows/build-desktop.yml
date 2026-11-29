@@ -37,7 +37,7 @@ env:
 
 jobs:
   macos:
-    name: Build macOS zip
+    name: Build macOS Apple Silicon zip
     runs-on: macos-15
     env:
       VERSION: ${{ inputs.version }}
@@ -52,6 +52,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Verify Apple Silicon runner
+        run: test "$(uname -m)" = arm64
+
       - uses: actions/setup-node@v6
         with:
           node-version: 20
@@ -59,7 +62,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: aarch64-apple-darwin
 
       - name: Install dependencies
         run: npm ci
@@ -85,15 +88,6 @@ jobs:
       - name: Generate app icons
         run: npm run icon:app
 
-      - name: Build macOS universal app bundle
-        shell: bash
-        run: |
-          if [[ -n "${APPLE_CERTIFICATE}" || -n "${APPLE_SIGNING_IDENTITY}" ]]; then
-            npm run tauri build -- --target universal-apple-darwin --bundles app
-          else
-            npm run tauri build -- --target universal-apple-darwin --bundles app --no-sign
-          fi
-
       - name: Build macOS Apple Silicon app bundle
         shell: bash
         run: |
@@ -103,34 +97,30 @@ jobs:
             npm run tauri build -- --target aarch64-apple-darwin --bundles app --no-sign
           fi
 
-      - name: Zip macOS app bundles
+      - name: Verify packaged Apple Silicon headless runtime
+        run: |
+          set -euo pipefail
+          arm_app="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/${APP_NAME}.app"
+          test "$(lipo -archs "$arm_app/Contents/MacOS/$APP_NAME")" = arm64
+          node scripts/smoke-browser-runtime.mjs "$arm_app/Contents/Resources" darwin-arm64
+          MAIN_PACKAGED_BROWSER_TEST_EXE="$PWD/$arm_app/Contents/MacOS/$APP_NAME" cargo test --manifest-path src-tauri/Cargo.toml --release --target aarch64-apple-darwin --features tauri/custom-protocol --lib tests::browser_evaluate_launches_packaged_runtime_through_native_adapter -- --ignored --exact
+
+      - name: Zip macOS Apple Silicon app bundle
         shell: bash
         run: |
           set -euo pipefail
 
           mkdir -p release-assets
 
-          zip_app() {
-            local app_path="$1"
-            local zip_name="$2"
+          app_path="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/${APP_NAME}.app"
+          test -d "$app_path"
 
-            test -d "$app_path"
+          if [[ -z "${APPLE_CERTIFICATE}" && -z "${APPLE_SIGNING_IDENTITY}" ]]; then
+            codesign --force --deep --sign - "$app_path"
+            codesign --verify --deep --strict --verbose=2 "$app_path"
+          fi
 
-            if [[ -z "${APPLE_CERTIFICATE}" && -z "${APPLE_SIGNING_IDENTITY}" ]]; then
-              codesign --force --deep --sign - "$app_path"
-              codesign --verify --deep --strict --verbose=2 "$app_path"
-            fi
-
-            ditto -c -k --sequesterRsrc --keepParent "$app_path" "release-assets/$zip_name"
-          }
-
-          zip_app \
-            "src-tauri/target/universal-apple-darwin/release/bundle/macos/${APP_NAME}.app" \
-            "${APP_NAME}_${VERSION}_macOS_universal.zip"
-
-          zip_app \
-            "src-tauri/target/aarch64-apple-darwin/release/bundle/macos/${APP_NAME}.app" \
-            "${APP_NAME}_${VERSION}_macOS_apple_silicon.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$app_path" "release-assets/${APP_NAME}_${VERSION}_macOS_apple_silicon.zip"
 
       - name: Collect macOS updater artifacts
         shell: bash
@@ -193,10 +183,6 @@ jobs:
           }
 
           create_updater_artifact \
-            "src-tauri/target/universal-apple-darwin/release/bundle/macos/${APP_NAME}.app" \
-            "darwin_x86_64"
-
-          create_updater_artifact \
             "src-tauri/target/aarch64-apple-darwin/release/bundle/macos/${APP_NAME}.app" \
             "darwin_aarch64"
 
@@ -206,7 +192,10 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: main-macos-assets
-          path: release-assets/*
+          path: |
+            release-assets/${{ env.APP_NAME }}_${{ env.VERSION }}_macOS_apple_silicon.zip
+            release-assets/${{ env.APP_NAME }}_${{ env.VERSION }}_updater_darwin_aarch64.app.tar.gz
+            release-assets/${{ env.APP_NAME }}_${{ env.VERSION }}_updater_darwin_aarch64.app.tar.gz.sig
           if-no-files-found: error
           retention-days: 7
 
@@ -253,20 +242,20 @@ jobs:
       - name: Build Windows updater installer
         run: npm run tauri build -- --target $env:WINDOWS_TARGET --bundles nsis
 
-      - name: Zip Windows portable package
+      - name: Collect Windows portable ZIP
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $exePath = "src-tauri\target\release\portable\${env:APP_NAME}-${env:VERSION}-windows-portable.exe"
-          $zipPath = "release-assets\${env:APP_NAME}_${env:VERSION}_windows_x64.zip"
+          $zipName = "${env:APP_NAME}_${env:VERSION}_windows_x64.zip"
+          $zipPath = "src-tauri\target\release\portable\$zipName"
 
-          if (!(Test-Path $exePath)) {
-            throw "Missing Windows portable exe: $exePath"
+          if (!(Test-Path $zipPath)) {
+            throw "Missing Windows portable ZIP: $zipPath"
           }
 
           New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
-          Compress-Archive -Path $exePath -DestinationPath $zipPath -Force
+          Copy-Item -LiteralPath $zipPath -Destination (Join-Path "release-assets" $zipName) -Force
 
       - name: Collect Windows updater artifacts
         shell: pwsh
@@ -294,6 +283,29 @@ jobs:
           }
 
           Get-ChildItem release-assets | Format-Table Name, Length
+
+      - name: Verify packaged Windows headless runtimes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $smokeRoot = Join-Path $env:RUNNER_TEMP "main-browser-smoke"
+          $portable = Join-Path $smokeRoot "portable"
+          $installer = Join-Path $smokeRoot "installer"
+          Expand-Archive "release-assets\${env:APP_NAME}_${env:VERSION}_windows_x64.zip" -DestinationPath $portable -Force
+          node scripts/smoke-browser-runtime.mjs $portable win32-x64
+          if ($LASTEXITCODE -ne 0) { throw "Portable headless browser smoke failed" }
+          $portableExe = Join-Path $portable "${env:APP_NAME}-${env:VERSION}-windows-portable.exe"
+          if (!(Test-Path $portableExe)) { throw "Portable package has no MAIN executable" }
+          $env:MAIN_PACKAGED_BROWSER_TEST_EXE = $portableExe
+          cargo test --manifest-path src-tauri/Cargo.toml --release --target $env:WINDOWS_TARGET --features tauri/custom-protocol --lib tests::browser_evaluate_launches_packaged_runtime_through_native_adapter -- --ignored --exact
+          if ($LASTEXITCODE -ne 0) { throw "Portable native browser smoke failed" }
+          $sevenZip = Join-Path $env:ProgramFiles "7-Zip\7z.exe"
+          & $sevenZip x "-o$installer" "release-assets\${env:APP_NAME}_${env:VERSION}_updater_windows_x86_64.exe" -y
+          if ($LASTEXITCODE -ne 0) { throw "Unable to open the packaged NSIS resources" }
+          $adapter = Get-ChildItem -LiteralPath $installer -Recurse -File -Filter "browser_evaluate.mjs" | Select-Object -First 1
+          if ($null -eq $adapter) { throw "NSIS package has no browser adapter" }
+          node scripts/smoke-browser-runtime.mjs $adapter.Directory.Parent.FullName win32-x64
+          if ($LASTEXITCODE -ne 0) { throw "NSIS headless browser smoke failed" }
 
       - name: Upload Windows assets
         uses: actions/upload-artifact@v7
@@ -357,7 +369,6 @@ jobs:
             echo ""
             echo "## Downloads"
             echo ""
-            echo "- macOS Universal: download \`${APP_NAME}_${VERSION}_macOS_universal.zip\`"
             echo "- macOS Apple Silicon: download \`${APP_NAME}_${VERSION}_macOS_apple_silicon.zip\`"
             echo "- Windows: download \`${APP_NAME}_${VERSION}_windows_x64.zip\`"
             echo ""
@@ -428,7 +439,6 @@ jobs:
                   "url": asset_url(file_name),
               }
 
-          darwin_x86_64 = platform_entry(f"{app_name}_{version}_updater_darwin_x86_64.app.tar.gz")
           darwin_aarch64 = platform_entry(f"{app_name}_{version}_updater_darwin_aarch64.app.tar.gz")
           windows_x86_64 = platform_entry(f"{app_name}_{version}_updater_windows_x86_64.exe")
 
@@ -437,8 +447,6 @@ jobs:
               "notes": (assets_dir / "release_notes.md").read_bytes().decode("utf-8"),
               "pub_date": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
               "platforms": {
-                  "darwin-x86_64": darwin_x86_64,
-                  "darwin-x86_64-app": darwin_x86_64,
                   "darwin-aarch64": darwin_aarch64,
                   "darwin-aarch64-app": darwin_aarch64,
                   "windows-x86_64": windows_x86_64,
@@ -467,6 +475,18 @@ jobs:
 
           tag="v${VERSION}"
           create_flags=()
+          download_assets=(
+            "release-assets/${APP_NAME}_${VERSION}_macOS_apple_silicon.zip"
+            "release-assets/${APP_NAME}_${VERSION}_windows_x64.zip"
+            release-assets/release_notes.md
+          )
+          updater_assets=(
+            "release-assets/${APP_NAME}_${VERSION}_updater_darwin_aarch64.app.tar.gz"
+            "release-assets/${APP_NAME}_${VERSION}_updater_darwin_aarch64.app.tar.gz.sig"
+            "release-assets/${APP_NAME}_${VERSION}_updater_windows_x86_64.exe"
+            "release-assets/${APP_NAME}_${VERSION}_updater_windows_x86_64.exe.sig"
+            release-assets/latest.json
+          )
 
           if [[ "${{ inputs.draft }}" == "true" ]]; then
             create_flags+=(--draft)
@@ -489,14 +509,12 @@ jobs:
               --yes >/dev/null 2>&1 || true
 
             gh release upload "$tag" \
-              release-assets/*.zip \
-              release-assets/release_notes.md \
+              "${download_assets[@]}" \
               --repo "$RELEASE_REPO" \
               --clobber
           else
             gh release create "$tag" \
-              release-assets/*.zip \
-              release-assets/release_notes.md \
+              "${download_assets[@]}" \
               --repo "$RELEASE_REPO" \
               --title "${APP_NAME} ${VERSION}" \
               --notes-file release-assets/release_notes.md \
@@ -516,14 +534,12 @@ jobs:
               --yes >/dev/null 2>&1 || true
 
             gh release upload "$tag" \
-              release-assets/*_updater_* \
-              release-assets/latest.json \
+              "${updater_assets[@]}" \
               --repo "$UPDATE_REPO" \
               --clobber
           else
             gh release create "$tag" \
-              release-assets/*_updater_* \
-              release-assets/latest.json \
+              "${updater_assets[@]}" \
               --repo "$UPDATE_REPO" \
               --title "${APP_NAME} Updater ${VERSION}" \
               --notes-file release-assets/release_notes.md \

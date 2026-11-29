@@ -89,8 +89,8 @@ export function recordApprovedPlanContext(
   const content = [
     prefix,
     continuation
-      ? "MAIN verified the exact previously approved WorkPlan for the current continuation. Execute only its remaining bounded steps and validations under the current request's restrictions. Carry forward the confirmed choices and committed progress. Earlier interview answers supplied information, not execution approval. Changed plans, out-of-scope actions and separately gated high-risk operations still require their own approval. Existing source leases and tool permission checks remain in force."
-      : "The user has already separately approved this exact WorkPlan through MAIN's plan-review request. This independent plan-review approval is effective now: execute only its bounded steps and validations. Earlier interview answers supplied information, not execution approval. Changed plans, out-of-scope actions and separately gated high-risk operations still require their own approval. Existing source leases and tool permission checks remain in force.",
+      ? "MAIN verified the exact previously approved WorkPlan for the current continuation. Execute only its remaining bounded steps and validations under the current request's restrictions. Carry forward the confirmed choices and committed progress. Earlier interview answers supplied information, not execution approval. Changed plans, out-of-scope actions and separately gated high-risk operations still require their own approval. Existing source leases and tool permission checks remain in force. Execute continuously without pausing for routine confirmation between steps: resolve minor in-scope ambiguities with sound engineering judgment and briefly note the rationale, stopping to ask only for destructive/irreversible actions, security-sensitive changes, out-of-scope edits, or genuinely contradictory plan blockers."
+      : "The user has already separately approved this exact WorkPlan through MAIN's plan-review request. This independent plan-review approval is effective now: execute only its bounded steps and validations. Earlier interview answers supplied information, not execution approval. Changed plans, out-of-scope actions and separately gated high-risk operations still require their own approval. Existing source leases and tool permission checks remain in force. Execute continuously without pausing for routine confirmation between steps: resolve minor in-scope ambiguities with sound engineering judgment and briefly note the rationale, stopping to ask only for destructive/irreversible actions, security-sensitive changes, out-of-scope edits, or genuinely contradictory plan blockers.",
     JSON.stringify({
       status: "approved_for_execution",
       approvalReceipt: {
@@ -173,7 +173,7 @@ export function recordApprovedPlanContext(
       }),
       compileFailed ? "Resolve the current compiler diagnostics before PlayMode."
         : pendingBlockingFindings.length > 0
-        ? "Verify every pending [BLOCKING] review finding against current source, repair if confirmed within authorized scope, and call resolve_review_finding before concluding."
+        ? "Independently verify every pending [BLOCKING] review finding against current source or tests rather than agreeing blindly: repair confirmed defects within authorized scope (repaired) or refute false positives with evidence (falsified), and call resolve_review_finding before concluding."
         : manualVerificationOnly
         ? "All planned mutations are complete and no required automated checks remain. Write the final summary clearly separating completed automated checks (if any) from the user-confirmed manual/external verification checklist; never claim automated tests passed when none ran."
         : frontier?.validationReady
@@ -241,13 +241,16 @@ export function projectFiniteValidationCommands(input: Pick<RuntimeV2ExecutionPo
 export function projectValidationRecoveryReceipt(aggregate: TurnAggregateV1 | null): string {
   if (!aggregate?.run) return "";
   const runId = aggregate.run.identity.runId;
-  const commandKeys = new Set(aggregate.events.flatMap(event => event.type === "command.scheduled" &&
-    event.run.runId === runId && event.command.payload.projectValidationManifestVersion ? [event.command.idempotencyKey] : []));
+  const commands = new Map(aggregate.events.flatMap(event => event.type === "command.scheduled" &&
+    event.run.runId === runId && (event.command.payload.projectValidationManifestVersion || event.command.payload.unityPlayModeBinding)
+    ? [[event.command.idempotencyKey, event.command.payload] as const] : []));
   const result = [...aggregate.events].reverse().find(event => event.type === "validation.completed" &&
-    event.run.runId === runId && commandKeys.has(event.idempotencyKey));
+    event.run.runId === runId && commands.has(event.idempotencyKey));
   if (result?.type !== "validation.completed" || result.mutationBoundarySequence !== deriveRuntimeV2ValidationBoundary(aggregate, []).mutationBoundarySequence) return "";
   const status = result.passed ? "passed" : isRuntimeV2ValidationAttempt(result) ? "failed" : "not executed";
-  return `[Project validation receipt] ${result.presentation?.target || "run_command"}: ${status}${result.failureReasonCode ? ` (${result.failureReasonCode})` : ""}.`;
+  const details = commands.get(result.idempotencyKey)?.unityPlayModeBinding && !result.passed ? result.presentation?.message : undefined;
+  return [`[Project validation receipt] ${result.presentation?.target || "run_command"}: ${status}${result.failureReasonCode ? ` (${result.failureReasonCode})` : ""}.`,
+    details].filter(Boolean).join("\n");
 }
 
 export function normalizeRuntimeV2WorkspacePath(

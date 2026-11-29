@@ -1,4 +1,6 @@
 import type { AgentMessage } from "../../lib/agentMessages";
+import { classifyProviderRequestFailure } from "../../lib/providerRequestFailure";
+import { providerAssistantHistory, providerToolResultId } from "./providerChatHistory";
 import { filterRuntimeV2CapabilityRestrictedTools, runtimeV2ToolCapabilityRestriction, runtimeV2ToolApprovalCapability } from "./executionAuthorizationContext";
 import {
   isSkillVisibleToModel,
@@ -207,13 +209,14 @@ function childFailureResult(input: {
   const deadlineExceeded = runtimeV2ChildDeadlineExceeded({ signal: input.signal, deadlineAt: input.deadlineAt });
   const canceled = input.signal.aborted && !deadlineExceeded;
   const resource = !canceled ? asModelLaneResourceInterruption(input.error)?.causeKind : undefined;
+  const requestRejected = !canceled && classifyProviderRequestFailure(input.error)?.kind === "rejected";
   const status = canceled ? "canceled" : resource || input.evidence.length > 0 ? "degraded" : "failed";
   if (input.telemetry) input.telemetry.closedAt = input.now;
   return {
     job: input.job,
     status,
     ...(resource ? { resourceInterruption: resource } : {}),
-    summary: runtimeV2SubagentFailureSummary({
+    summary: (requestRejected ? "模型服务拒绝了子任务请求。" : "") + runtimeV2SubagentFailureSummary({
       canceled,
       recoveryStalled: input.recoveryStalled,
       deadlineExceeded,
@@ -297,7 +300,7 @@ async function runRuntimeV2Child(input: {
       input.job.taskKind === "implement"
         ? "You may stage coherent mutation calls matching the assigned operation and exclusive allowed_paths (one multi-file patch or one staged call per target file). Runtime stages each transaction without changing the live workspace; once every target is staged after CHILD_MUTATION_STAGED, cite its evidence ids and conclude. Do not broaden or redesign the parent plan."
         : input.job.taskKind === "review"
-          ? "This child is read-only. Never request or simulate file changes. Format each distinct finding on its own line starting with [BLOCKING] for compile/type/inheritance/acceptance-breaking defects or [ADVISORY] for clean confirmations and minor notes, citing exact file paths or evidence ids."
+          ? "This child is read-only. Never request or simulate file changes. Verify actual source files rather than trusting summaries, in two stages: (1) Spec compliance—check for missing requirements, behavior drift, or out-of-scope edits against the objective and acceptance criteria; (2) Code quality—check compile/type/interface/inheritance contracts, edge cases, error handling, and whether tests verify real behavior instead of mocks or weak assertions. Format each distinct finding on its own line starting with [BLOCKING] for spec-breaking, compile/type/contract, or acceptance-breaking defects, or [ADVISORY] for clean confirmations and minor notes, citing exact file paths, symbols, or evidence ids."
           : "This child is read-only. Never request or simulate file changes.",
       "Use the parent context as current context; do not reread an unchanged fact merely to reconstruct the task.",
       input.job.taskKind === "validate" && !input.job.proactiveKey
@@ -369,7 +372,7 @@ async function runRuntimeV2Child(input: {
           recoveryOccurrence: recoveryLease?.occurrence || 0,
         });
       } catch (error) {
-        if (asModelLaneResourceInterruption(error)) throw error;
+        if (asModelLaneResourceInterruption(error) || classifyProviderRequestFailure(error)?.kind === "rejected") throw error;
         if (
           evidence.length + inheritedEvidence.length > 0 &&
           !input.signal.aborted
@@ -419,7 +422,7 @@ async function runRuntimeV2Child(input: {
               evidenceCount: evidence.length,
               reason,
             });
-            if (summary.trim()) messages.push({ role: "assistant", content: summary });
+            if (summary.trim()) messages.push(providerAssistantHistory(result) ?? { role: "assistant", content: summary });
             messages.push({
               role: "user",
               content: buildRuntimeV2SubagentReportRepairPrompt({
@@ -455,18 +458,24 @@ async function runRuntimeV2Child(input: {
           previouslyRejectedIdentities:
             rejectedClosedActionIdentities,
         });
-      messages.push({
-        role: "assistant",
+      const assistant = providerAssistantHistory(result) ?? {
+        role: "assistant" as const,
         content: result.visibleText || "",
         tool_calls: calls.map((call) => ({
           id: call.id,
-          type: "function",
+          type: "function" as const,
           function: {
             name: call.name,
             arguments: JSON.stringify(call.arguments),
           },
         })),
-      });
+      };
+      messages.push(assistant);
+      const appendToolResult = (callId: string, content: string) => {
+        const providerToolCallId = providerToolResultId(assistant, callId);
+        messages.push({ role: "tool", tool_call_id: callId, content,
+          ...(providerToolCallId ? { providerToolCallId } : {}) });
+      };
       const parallelReadCount = runtimeV2ParallelReadCount(calls);
       let progressed = false;
       let closedObservationLoopDetected = false;
@@ -475,12 +484,8 @@ async function runRuntimeV2Child(input: {
           rejectedClosedActionIdentities.add(
             runtimeV2ProviderToolCallIdentity(call),
           );
-          messages.push({
-            role: "tool",
-            tool_call_id: call.id,
-            content:
-              "REPEATED_ACTION_REJECTED: this exact action already completed in the current child boundary. Use retained evidence, choose a different missing source, or conclude.",
-          });
+          appendToolResult(call.id,
+            "REPEATED_ACTION_REJECTED: this exact action already completed in the current child boundary. Use retained evidence, choose a different missing source, or conclude.");
           continue;
         }
         if (!await childToolAllowed({
@@ -489,12 +494,8 @@ async function runRuntimeV2Child(input: {
           name: call.name,
           args: { ...call.arguments },
         })) {
-          messages.push({
-            role: "tool",
-            tool_call_id: call.id,
-            content:
-              "TOOL_BLOCKED: this action is outside the child's read-only scope. Choose an allowed bounded action or conclude from inherited evidence.",
-          });
+          appendToolResult(call.id,
+            "TOOL_BLOCKED: this action is outside the child's read-only scope. Choose an allowed bounded action or conclude from inherited evidence.");
           continue;
         }
         if (MUTATION_CHILD_TOOL_NAMES.has(call.name)) {
@@ -510,20 +511,12 @@ async function runRuntimeV2Child(input: {
             evidenceId,
           });
           if (!stage.allowed || !stage.staged) {
-            messages.push({
-              role: "tool",
-              tool_call_id: call.id,
-              content: stage.message,
-            });
+            appendToolResult(call.id, stage.message);
             continue;
           }
           const upsert = upsertStagedChildMutation(stagedMutations, stage.staged);
           if (!upsert.ok) {
-            messages.push({
-              role: "tool",
-              tool_call_id: call.id,
-              content: upsert.message,
-            });
+            appendToolResult(call.id, upsert.message);
             continue;
           }
           if (upsert.replacedEvidenceId) {
@@ -545,11 +538,7 @@ async function runRuntimeV2Child(input: {
             `${stagedEvidence.kind}:${stagedEvidence.target}:${stagedEvidence.version}`,
           );
           progressed = true;
-          messages.push({
-            role: "tool",
-            tool_call_id: call.id,
-            content: stage.message,
-          });
+          appendToolResult(call.id, stage.message);
           input.ports.logStoreEvent(
             "runtime_v2_subagent_mutation_staged",
             {
@@ -647,10 +636,7 @@ async function runRuntimeV2Child(input: {
           } else {
             rejectedClosedObservationFingerprints.add(fingerprint);
           }
-          messages.push({
-            role: "tool",
-            tool_call_id: call.id,
-            content: [
+          appendToolResult(call.id, [
               childEvidence
                 ? `CHILD_EVIDENCE_ID: ${childEvidence.id}`
                 : "CHILD_EVIDENCE_REPEAT",
@@ -664,16 +650,9 @@ async function runRuntimeV2Child(input: {
                     `VERSION: ${version || "unversioned"}`,
                     "The unchanged result is already retained in this child context; use it or conclude instead of rereading it.",
                   ].join("\n"),
-            ].filter(Boolean).join("\n"),
-          });
+            ].filter(Boolean).join("\n"));
         } catch (error) {
-          messages.push({
-            role: "tool",
-            tool_call_id: call.id,
-            content: `TOOL_FAILED: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          });
+          appendToolResult(call.id, `TOOL_FAILED: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
       if (closedActionLoopDetected || closedObservationLoopDetected) {
