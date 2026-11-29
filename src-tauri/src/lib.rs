@@ -2153,7 +2153,7 @@ fn configure_login_env_probe(command: &mut ProcessCommand, shell: &str) {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(not(target_os = "windows"), test))]
 fn is_valid_env_key(key: &str) -> bool {
     !key.is_empty()
         && key
@@ -2161,7 +2161,7 @@ fn is_valid_env_key(key: &str) -> bool {
             .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(not(target_os = "windows"), test))]
 fn parse_login_shell_env_output(output: &str) -> HashMap<String, String> {
     let mut env = HashMap::new();
 
