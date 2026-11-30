@@ -24,8 +24,9 @@ const instruction = loadTs(path.join(root, 'src/store/runtimeV2/executionProvide
 const { resolveRuntimeV2ObjectiveAdmission } = loadTs(path.join(root, 'src/store/runtimeV2/submissionContext.ts'));
 const streaming = loadTs(path.join(root, 'src/lib/streaming.ts'));
 const ipc = loadTs(path.join(root, 'src/lib/ipc.ts'));
+const { formatSourceNavigationForModel } = loadTs(path.join(root, 'src/lib/sourceNavigation.ts'));
 
-function fixture({ strategy = 'execute', objective = 'Create src/new-controller.ts and verify the requested behavior.', unreadableTarget = null, unknownProbeTarget = null, raceOnCreate = false } = {}) {
+function fixture({ strategy = 'execute', objective = 'Create src/new-controller.ts and verify the requested behavior.', unreadableTarget = null, unknownProbeTarget = null, raceOnCreate = false, sourceNavigation } = {}) {
   let ordinal = 0; let aggregate = null;
   const files = new Map([['config/version.txt', 'version: 1\n'], ['src/existing-controller.ts', 'export const value = 1;\n']]);
   const writes = []; const shellCalls = []; const wires = [];
@@ -51,6 +52,7 @@ function fixture({ strategy = 'execute', objective = 'Create src/new-controller.
   stub(ipc, 'readFile', async target => { if (target === unreadableTarget) throw Object.assign(new Error('read denied'), { code: 'EACCES' }); if (!files.has(target)) throw Object.assign(new Error('not found'), { code: 'ENOENT' }); return files.get(target); });
   stub(ipc, 'getFileMetadata', async target => { if (target === unknownProbeTarget) throw new Error('FILE_METADATA_UNAVAILABLE: probe failed'); if (!files.has(target)) throw new Error('FILE_METADATA_NOT_FOUND: absent'); return { path: `/fixture/${target}`, sizeBytes: files.get(target).length, modifiedMs: 1 }; });
   stub(ipc, 'readFileWindow', async target => { const content = await ipc.readFile(target); return { content, contentVersion: runtime.runtimeV2EvidenceVersion(content), startLine: 1, endLine: 1, totalLines: 1, totalChars: content.length, returnedChars: content.length, truncated: false }; });
+  stub(ipc, 'readSourceNavigation', async (args) => sourceNavigation?.(args) ?? { kind: 'source', window: await ipc.readFileWindow(args.path) });
   stub(ipc, 'writeFile', async (target, content) => { writes.push(target); files.set(target, content); });
   stub(ipc, 'writeFileCreateNew', async (target, content) => { if (raceOnCreate) files.set(target, 'concurrent file'); if (files.has(target)) throw new Error('CREATE_NEW_TARGET_EXISTS'); writes.push(target); files.set(target, content); });
   stub(ipc, 'checkSourceSyntax', async target => ({ path: target, language: 'typescript', applicable: true, hasErrors: false, errorCount: 0 }));
@@ -91,6 +93,63 @@ function fixture({ strategy = 'execute', objective = 'Create src/new-controller.
     restore() { for (const [name, [object, value]] of originals) object[name] = value; },
   };
 }
+
+test('Analyze routes original file intent to native navigation, then records only the requested symbol bytes as evidence', async () => {
+  const path = 'src/existing-controller.ts';
+  const content = 'export const value = 1;\n';
+  const version = runtime.runtimeV2EvidenceVersion(content);
+  const native = [];
+  const f = fixture({ strategy: 'analyze', objective: `Inspect ${path}.`, sourceNavigation(args) {
+    native.push(args);
+    return args.autoOutline ? {
+      kind: 'navigation', path, contentVersion: version, totalLines: 801, reason: 'large_file', truncated: false,
+      symbols: [{ name: 'value', qualifiedName: 'value', selector: 'value@801:1', signature: 'const value', startLine: 801, endLine: 801 }],
+    } : {
+      kind: 'source', window: { path, content, contentVersion: version, startLine: 801, endLine: 801,
+        totalLines: 801, totalChars: 10000, returnedChars: content.length, truncated: true },
+    };
+  } });
+  try {
+    f.action({ name: 'read_file', arguments: { path } });
+    const overview = await f.execute((await f.request()).toolCalls[0]);
+    assert.equal(JSON.parse(overview.modelContent).type, 'workspace.source_navigation');
+    assert.deepEqual(overview.evidence, []);
+    assert.equal(native[0].autoOutline, true);
+    assert.equal(native[0].maxChars, 24_000);
+
+    f.action({ name: 'read_file', arguments: { path, symbol: 'value@801:1', expected_version: version } });
+    const slice = await f.execute((await f.request()).toolCalls[0]);
+    assert.match(slice.modelContent, /returnedLines: 801-801/);
+    assert.equal(slice.evidence[0]?.version, version);
+    assert.equal(native[1].symbol, 'value@801:1');
+    assert.equal(native[1].expectedVersion, version);
+
+    f.action({ name: 'read_file', arguments: { path, start_line: 1, end_line: 1 } });
+    const explicit = (await f.request()).toolCalls[0];
+    assert.equal(explicit.arguments.start_line, 1);
+    const initialLines = await f.execute(explicit);
+    assert.match(initialLines.modelContent, /returnedLines: 1-1/);
+    assert.equal(native.length, 2);
+
+    const replayCall = { id: 'cached-outline', name: 'read_file', arguments: { path } };
+    f.live.messages.push({ role: 'assistant', content: '', tool_calls: [{ id: replayCall.id, type: 'function',
+      function: { name: replayCall.name, arguments: JSON.stringify(replayCall.arguments) } }] });
+    f.live.coveredReadToolResults.set(replayCall.id, formatSourceNavigationForModel({
+      type: 'workspace.source_navigation', path, reason: 'large_file', contentVersion: version,
+      symbols: Array.from({ length: 40 }, (_, i) => ({ name: `f${i}`, qualifiedName: `f${i}`,
+        signature: `function f${i}()`, startLine: i * 20 + 1, endLine: i * 20 + 2 })),
+    }, 8_000));
+    f.live.parallelReadCountByToolCallId.set(replayCall.id, 24);
+    const replay = await f.execute(replayCall);
+    assert.equal(replay.receiptOrigin, 'replayed');
+    assert.equal(JSON.parse(replay.modelContent).truncated, true);
+    assert.ok(replay.modelContent.length <= 1_000);
+    assert.deepEqual(replay.evidence, []);
+    assert.equal(native.length, 2);
+  } finally {
+    f.restore();
+  }
+});
 
 test('real Execute request describes authorized new creation consistently with real ToolPort policy despite unrelated visible metadata', async () => {
   const f = fixture();

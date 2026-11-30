@@ -2,12 +2,12 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "MAIN",
   "mainBinaryName": "MAIN",
-  "version": "2.4.1",
+  "version": "2.4.5",
   "identifier": "com.localagent.ide",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build && node scripts/stage-browser-runtime.mjs",
     "frontendDist": "../dist"
   },
   "app": {
@@ -32,7 +32,8 @@
     "createUpdaterArtifacts": true,
     "resources": {
       "../scripts/browser_evaluate.mjs": "scripts/browser_evaluate.mjs",
-      "../scripts/computer_use.mjs": "scripts/computer_use.mjs"
+      "../scripts/computer_use.mjs": "scripts/computer_use.mjs",
+      "browser-runtime": "browser-runtime"
     },
     "icon": [
       "icons/32x32.png",

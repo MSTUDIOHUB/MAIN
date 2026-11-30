@@ -4,6 +4,7 @@ import {
   type ToolDefinition,
 } from "./toolSchemas";
 import { buildToolProtocolCard } from "./systemPrompt";
+import { tokenCount, type ProviderTokenUsage } from "./providerTokenUsage";
 import {
   buildContextMemoryState,
   contextMemoryContentToText,
@@ -139,6 +140,7 @@ export interface StreamResultLike {
   finishReason: "stop" | "length" | "tool_calls" | null;
   reasoningContent?: string;
   reasoningField?: "reasoning_content" | "reasoning";
+  usage?: ProviderTokenUsage;
 }
 
 export interface OpenAiResponsesInputCandidate {
@@ -1645,6 +1647,7 @@ function mapAnthropicStopReason(stopReason: unknown): StreamResultLike["finishRe
 export function createAnthropicStreamProcessor(
   onToken: (token: string) => void,
   onModelOutput?: () => void,
+  onUsageReceipt?: (usage: ProviderTokenUsage) => void,
 ): AnthropicStreamProcessor {
   let buffer = "";
   let currentEvent: string | null = null;
@@ -1653,6 +1656,8 @@ export function createAnthropicStreamProcessor(
   let reasoningContent = "";
   let finishReason: StreamResultLike["finishReason"] = null;
   let terminalSeen = false;
+  let inputUsage: Record<string, unknown> = {};
+  let usage: ProviderTokenUsage | undefined;
 
   const toolCallsMap = new Map<number, StreamedToolCallLike>();
   const toolInputFallbacks = new Map<number, unknown>();
@@ -1675,6 +1680,11 @@ export function createAnthropicStreamProcessor(
     }
 
     switch (eventType) {
+      case "message_start": {
+        const startUsage = payload?.message?.usage;
+        if (startUsage && typeof startUsage === "object") inputUsage = startUsage;
+        return;
+      }
       case "content_block_start": {
         const index = typeof payload?.index === "number" ? payload.index : 0;
         const contentBlock = payload?.content_block;
@@ -1733,6 +1743,17 @@ export function createAnthropicStreamProcessor(
       }
       case "message_delta": {
         finishReason = mapAnthropicStopReason(payload?.delta?.stop_reason ?? payload?.stop_reason);
+        const reported = { ...inputUsage, ...payload?.usage };
+        const fresh = tokenCount(reported.input_tokens);
+        const output = tokenCount(payload?.usage?.output_tokens);
+        if (finishReason !== null && fresh !== undefined && output !== undefined) {
+          const read = tokenCount(reported.cache_read_input_tokens);
+          const written = tokenCount(reported.cache_creation_input_tokens) ?? 0;
+          const input = fresh + (read ?? 0) + written;
+          usage = { inputTokens: input, outputTokens: output, totalTokens: input + output,
+            ...(read !== undefined ? { cachedInputTokens: read } : {}) };
+          onUsageReceipt?.(usage);
+        }
         return;
       }
       case "error": {
@@ -1743,7 +1764,6 @@ export function createAnthropicStreamProcessor(
         terminalSeen = true;
         return;
       case "ping":
-      case "message_start":
       case "content_block_stop":
       default:
         return;
@@ -1796,6 +1816,7 @@ export function createAnthropicStreamProcessor(
         content: fullContent,
         toolCalls: finalizeStreamedToolCalls(toolCallsMap),
         finishReason,
+        ...(usage ? { usage } : {}),
         ...(reasoningContent.trim()
           ? { reasoningContent, reasoningField: "reasoning" as const }
           : {}),

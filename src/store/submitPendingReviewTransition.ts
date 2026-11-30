@@ -63,9 +63,19 @@ export function applySubmitPendingReviewTransition<TState extends SubmitPendingR
     pendingReviewTaskId: input.state.pendingReviewTaskId,
   });
 
-  if (input.state.abortController) {
+  const { currentTurnId, abortController, pendingReviewResolve } = input.state;
+  if (currentTurnId) {
+    input.closeTurnAsCanceled(currentTurnId, {
+      reason: "superseded_by_new_user_turn",
+      message: /[^\x00-\x7F]/.test(input.text)
+        ? "新的用户指令已取代待审核操作；旧回合已取消并完成收口。"
+        : "A new user instruction superseded the pending review; the previous turn was canceled and closed.",
+    });
+  }
+
+  if (abortController) {
     try {
-      input.state.abortController.abort();
+      abortController.abort();
     } catch (error) {
       (input.logError || console.error)(
         "Failed to abort controller during pending_review transition:",
@@ -74,9 +84,9 @@ export function applySubmitPendingReviewTransition<TState extends SubmitPendingR
     }
   }
 
-  if (input.state.pendingReviewResolve) {
+  if (pendingReviewResolve) {
     try {
-      input.state.pendingReviewResolve({ action: "reject" });
+      pendingReviewResolve({ action: "reject" });
     } catch (error) {
       (input.logError || console.error)(
         "Failed to resolve pendingReviewResolve during pending_review transition:",
@@ -85,14 +95,7 @@ export function applySubmitPendingReviewTransition<TState extends SubmitPendingR
     }
   }
 
-  if (input.state.currentTurnId) {
-    input.closeTurnAsCanceled(input.state.currentTurnId, {
-      reason: "superseded_by_new_user_turn",
-      message: /[^\x00-\x7F]/.test(input.text)
-        ? "新的用户指令已取代待审核操作；旧回合已取消并完成收口。"
-        : "A new user instruction superseded the pending review; the previous turn was canceled and closed.",
-    });
-  } else {
+  if (!currentTurnId) {
     input.setState({
       agentStatus: "idle",
       isGenerating: false,

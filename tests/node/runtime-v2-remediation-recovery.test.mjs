@@ -175,10 +175,16 @@ test("checkpoint restore preserves pending blocking review findings, conditional
   assert.equal(kernel.canFinalizeApprovedWorkPlanWithoutModel(guided), false, "post-approval guidance disables zero-LLM finalization skip");
 
   const hugeCode = "public class Pool {}\n".repeat(120);
+  const replayStub = {
+    model: "thinking-model",
+    content: "",
+    reasoningContent: "Need to write Pool.cs. ".repeat(20),
+    toolCalls: [{ id: "raw-tc1", name: "write_file", arguments: JSON.stringify({ path: "Assets/Pool.cs", content: hugeCode }) }],
+  };
   const origMessages = [
     { role: "system", content: "Approved plan anchor" },
     { role: "user", content: "Implement Pool" },
-    { role: "assistant", content: "", tool_calls: [{ id: "tc1", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "Assets/Pool.cs", content: hugeCode }) } }] },
+    { role: "assistant", content: "", providerAssistantReplay: replayStub, tool_calls: [{ id: "tc1", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "Assets/Pool.cs", content: hugeCode }) } }] },
     { role: "tool", tool_call_id: "tc1", content: "OK: written\n" + hugeCode },
     { role: "user", content: "请解释为什么 Pool 设计成单继承", runtimeGuidanceId: "g-1" },
   ];
@@ -186,11 +192,58 @@ test("checkpoint restore preserves pending blocking review findings, conditional
   assert.equal(origMessages[3].content.length > 600, true, "original canonical messages remain unmutated");
   assert.match(compacted[3].content, /Compacted for conclude/);
   assert.ok(JSON.parse(compacted[2].tool_calls[0].function.arguments).compactedFromChars > 600);
+  assert.equal(compacted[2].providerAssistantReplay, undefined, "compacting arguments clears stale providerAssistantReplay");
   assert.equal(compacted[4].content, "请解释为什么 Pool 设计成单继承");
   assert.match(compacted.at(-1).content, /Runtime v2 terminal acceptance ledger snapshot/);
+
+  const { buildRuntimeV2DecisionView } = load("src/store/runtimeV2/executionProviderDecisionView.ts");
+  const { estimateMessagesTokens } = load("src/lib/contextTrim.ts");
+  const rejectedMutationMessages = [
+    { role: "system", content: "[MAIN RUNTIME V2]" },
+    { role: "user", content: "Update Pool.cs" },
+    { role: "assistant", content: "", providerAssistantReplay: replayStub, tool_calls: [{ id: "tc-fail", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "Assets/Pool.cs", content: hugeCode }) } }] },
+    { role: "tool", tool_call_id: "tc-fail", content: "patch_mismatch: line 1" },
+  ];
+  const baseTokens = estimateMessagesTokens([{ role: "assistant", content: "" }]);
+  const replayTokens = estimateMessagesTokens([{ role: "assistant", content: "", providerAssistantReplay: replayStub }]);
+  assert.ok(replayTokens > baseTokens, "estimateMessagesTokens counts providerAssistantReplay.reasoningContent");
+  const decisionView = buildRuntimeV2DecisionView(rejectedMutationMessages, {
+    committedMutationTargetsByToolCallId: new Map(),
+    failedValidationToolCallIds: new Set(),
+    correctiveMutationFailureToolCallIds: new Set(["tc-fail"]),
+    correctiveMutationRequirementsByToolCallId: new Map(),
+    replayedToolCallIds: new Set(),
+    sourceObservationsByToolCallId: new Map(),
+  });
+  const compactedAssistant = decisionView.find((m) => m.role === "assistant" && m.tool_calls?.length);
+  assert.equal(compactedAssistant.providerAssistantReplay, undefined, "redacting corrective failure clears providerAssistantReplay");
 
   const guidedFinal = kernel.buildRuntimeV2FinalProjection(guided, "final-guided", "success", "ok", "Pool 采用单继承是因为接口职责清晰。", "zh");
   assert.match(guidedFinal.markdown, /Pool 采用单继承是因为接口职责清晰/);
   assert.match(guidedFinal.markdown, /#### 验收与交付事实/);
   assert.match(guidedFinal.markdown, /Assets\/Pool\.cs/);
+
+  const { createProviderHttpError, classifyProviderRequestFailure } = load("src/lib/providerRequestFailure.ts");
+  const { classifyAndRecordRuntimeV2ProviderAttemptError } = load("src/store/runtimeV2/executionProviderErrorClassification.ts");
+  for (const status of [429, 503]) {
+    const err = createProviderHttpError(
+      status,
+      "Rate Limited",
+      '{"error":{"type":"rate_limit_error","message":"Request limit for tools was exceeded; wait before retrying."}}',
+      "30",
+    );
+    const classified = classifyAndRecordRuntimeV2ProviderAttemptError({
+      error: err,
+      textEnvelope: false,
+      attemptVariant: "native_tools",
+      command: { kind: "request_model", idempotencyKey: "k-rate", run },
+      live: { messages: [], provenStructuredToolTransports: new Set() },
+      logStoreEvent() {},
+    });
+    assert.equal(classified.protocolFallbackAllowed, false, `status ${status} must not swap transports`);
+    assert.equal(classified.lastError, err, `status ${status} must retain original HTTP failure`);
+    assert.deepEqual(classifyProviderRequestFailure(classified.lastError), {
+      kind: "transient", status, code: "rate_limit_error", retryAfterMs: 30_000,
+    });
+  }
 });

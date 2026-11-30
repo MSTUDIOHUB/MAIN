@@ -10,8 +10,11 @@ import { checkCarriedWorkPlanTargets } from "./approvedPlanContinuation";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import { deriveUnityCompilation, unityCompilationMessage, unityCompilationTarget, type ApprovedPlanExecutionRepair } from "../../lib/runtime-v2/unityCompilation";
 import { projectEditorPlayModeFilter, unityCommandArguments } from "../../lib/unityValidation";
-import { unityValidationInvocations } from "../../lib/validationContract";
+import { commandContainsShellExecutable, unityValidationInvocations } from "../../lib/validationContract";
+import { isRuntimeV2EditorDiagnosticRepair } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { readFileWindow } from "../../lib/ipc";
+import { deriveRuntimeV2ExecutionContract } from "../../lib/runtime-v2/executionContract";
+import { runtimeV2ContractSlotForCall, runtimeV2ContractValidationAttempts } from "../../lib/runtime-v2/executionContractCoverage";
 
 export async function projectValidationManifestDriftReceipt(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
@@ -75,14 +78,49 @@ export function runtimeV2ToolPreExecutionReceipt(input: {
   const interrupted = interruptedRuntimeV2ShellBatchReceipt(input);
   if (interrupted) return interrupted;
   const restriction = runtimeV2ToolCapabilityRestriction(ports, toolName, args);
-  if (!restriction) return null;
-  const content = `TURN_CAPABILITY_RESTRICTED: ${restriction}`;
+  if (restriction) {
+    const content = `TURN_CAPABILITY_RESTRICTED: ${restriction}`;
+    recordToolResultHistory({ ports, command, toolName, target, status: "blocked", content });
+    const receipt = toolCompletionFor(ports, command, toolName, args, target, content,
+      "blocked", "not_authorized", undefined, undefined, "turn_capability_restricted");
+    return receipt.type === "validation.completed"
+      ? { ...receipt, evidence: [], failureKind: "not_executed", failureReasonCode: "turn_capability_restricted" }
+      : receipt;
+  }
+  const aggregate = aggregateForCurrentTurn(ports);
+  const contract = command.kind === "execute_validation" ? deriveRuntimeV2ExecutionContract(aggregate) : null;
+  if (aggregate && contract) {
+    const slot = runtimeV2ContractSlotForCall(contract, toolName, args, aggregate.turn.workspaceKey);
+    const managedUnity = slot?.check.kind === "unity_playmode" && !command.payload.unityPlayModeBinding;
+    const alreadyAttempted = !!slot && slot.check.kind !== "unity_playmode" &&
+      runtimeV2ContractValidationAttempts(aggregate, contract).has(slot.slotId);
+    if (managedUnity || alreadyAttempted) {
+      const reason = managedUnity ? "contract_unity_managed_validation_required" : "contract_validation_already_attempted";
+      const content = managedUnity
+        ? "Runtime runs this PlayMode check using the bound project Editor once compilation and the declared test files are ready."
+        : "This validation already has a receipt for the current contract and workspace version. Use that receipt to finish or correct the underlying issue.";
+      recordToolResultHistory({ ports, command, toolName, target, status: "blocked", content });
+      const receipt = toolCompletionFor(ports, command, toolName, args, target, content, "blocked", "not_executed", undefined, undefined, reason);
+      return receipt.type === "validation.completed" ? { ...receipt, evidence: [] } : receipt;
+    }
+  }
+  const shell = toolName === "run_command" && typeof args.command === "string" ? args.command : "";
+  if (!shell) return null;
+  const inspectProcesses = commandContainsShellExecutable(shell, "ps");
+  const wait = commandContainsShellExecutable(shell, "sleep");
+  if (!inspectProcesses && !wait) return null;
+  if (!isRuntimeV2EditorDiagnosticRepair(aggregate)) return null;
+  const compile = wait ? deriveUnityCompilation(aggregate)?.receipt?.result : undefined;
+  const reason = compile?.status === "failed" ? "unity_compilation_already_failed" : "unity_editor_status_requires_bound_probe";
+  const content = compile?.status === "failed"
+    ? `The bound Editor already returned a compilation failure. Inspect the reported source and assembly definitions using workspace tools, then correct the cause before rechecking.\n${unityCompilationMessage(compile)}`
+    : "Use the bound Unity Console reader for this workspace's Editor connection and compilation state. The runtime performs bounded checks when the Editor is busy.";
   recordToolResultHistory({ ports, command, toolName, target, status: "blocked", content });
+  ports.logStoreEvent("runtime_v2_tool_execution_blocked", { turnId: command.run.turnId,
+    runId: command.run.runId, commandKind: command.kind, toolName, reasonCode: reason });
   const receipt = toolCompletionFor(ports, command, toolName, args, target, content,
-    "blocked", "not_authorized", undefined, undefined, "turn_capability_restricted");
-  return receipt.type === "validation.completed"
-    ? { ...receipt, evidence: [], failureKind: "not_executed", failureReasonCode: "turn_capability_restricted" }
-    : receipt;
+    "blocked", "not_executed", undefined, undefined, reason);
+  return receipt.type === "validation.completed" ? { ...receipt, evidence: [] } : receipt;
 }
 
 /** Automatic preparation requires a real project scope and cannot exercise a

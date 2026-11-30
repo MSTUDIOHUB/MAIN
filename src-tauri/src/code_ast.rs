@@ -6,12 +6,13 @@ use std::time::UNIX_EPOCH;
 use tree_sitter::{Language, Node, Parser};
 use walkdir::WalkDir;
 
-const MAX_AST_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_AST_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_REFERENCE_FILE_BYTES: u64 = 768 * 1024;
 const MAX_REFERENCE_FILES: usize = 500;
 const DEFAULT_RESULT_LIMIT: usize = 80;
 const MAX_RESULT_LIMIT: usize = 200;
 const MAX_REPORTED_SYNTAX_ERRORS: usize = 32;
+const MAX_NAVIGATION_CANDIDATES: usize = 8;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -242,14 +243,489 @@ fn parse_source(path: &Path, source: &[u8]) -> Result<(&'static str, tree_sitter
             path.display()
         )
     })?;
+    Ok((language_name, parse_with_language(language, source)?))
+}
+
+fn parse_with_language(language: Language, source: &[u8]) -> Result<tree_sitter::Tree, String> {
     let mut parser = Parser::new();
     parser
         .set_language(&language)
         .map_err(|error| format!("AST_LANGUAGE_INIT_FAILED: {error}"))?;
-    let tree = parser
+    parser
         .parse(source, None)
-        .ok_or_else(|| "AST_PARSE_FAILED: parser returned no syntax tree.".to_string())?;
-    Ok((language_name, tree))
+        .ok_or_else(|| "AST_PARSE_FAILED: parser returned no syntax tree.".to_string())
+}
+
+fn navigation_languages(path: &Path) -> Vec<Language> {
+    if let Some((_, language)) = language_for_path(path) {
+        return vec![language];
+    }
+    let Some(ext) = path.extension().and_then(|value| value.to_str()) else {
+        return Vec::new();
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "c" => vec![tree_sitter_c::LANGUAGE.into()],
+        "cc" | "cpp" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" => {
+            vec![tree_sitter_cpp::LANGUAGE.into()]
+        }
+        "h" => vec![
+            tree_sitter_c::LANGUAGE.into(),
+            tree_sitter_cpp::LANGUAGE.into(),
+        ],
+        "gd" => vec![tree_sitter_gdscript::LANGUAGE.into()],
+        _ => Vec::new(),
+    }
+}
+
+fn markdown_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown"))
+}
+
+pub(crate) fn supports_source_navigation(path: &Path) -> bool {
+    markdown_path(path) || !navigation_languages(path).is_empty()
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NavigationSymbol {
+    pub name: String,
+    pub qualified_name: String,
+    pub selector: String,
+    pub signature: String,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct NavigationSymbols {
+    pub symbols: Vec<NavigationSymbol>,
+    pub match_count: usize,
+    pub candidate_total: usize,
+    candidates: Vec<(usize, NavigationSymbol)>,
+}
+
+fn split_identifier_tokens(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+
+    let flush = |buf: &mut String, out: &mut Vec<String>| {
+        if !buf.is_empty() {
+            let lower = buf.to_lowercase();
+            let keep = if lower.is_ascii() {
+                lower.len() >= 3
+            } else {
+                lower.chars().count() >= 2
+            };
+            if keep {
+                out.push(lower);
+            }
+            buf.clear();
+        }
+    };
+
+    for (index, &ch) in chars.iter().enumerate() {
+        if !ch.is_alphanumeric() {
+            flush(&mut current, &mut tokens);
+            continue;
+        }
+        if ch.is_uppercase() && !current.is_empty() {
+            let prev = chars[index - 1];
+            let next_is_lower = chars.get(index + 1).is_some_and(|next| next.is_lowercase());
+            if prev.is_lowercase() || prev.is_numeric() || (prev.is_uppercase() && next_is_lower) {
+                flush(&mut current, &mut tokens);
+            }
+        }
+        current.push(ch);
+    }
+    flush(&mut current, &mut tokens);
+    tokens
+}
+
+fn bounded_edit_distance(a: &str, b: &str, max_dist: usize) -> Option<usize> {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    if ac.len().abs_diff(bc.len()) > max_dist {
+        return None;
+    }
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut curr = vec![0usize; bc.len() + 1];
+    for (i, &ca) in ac.iter().enumerate() {
+        curr[0] = i + 1;
+        let mut row_min = curr[0];
+        for (j, &cb) in bc.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            row_min = row_min.min(curr[j + 1]);
+        }
+        if row_min > max_dist {
+            return None;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    let dist = prev[bc.len()];
+    (dist <= max_dist).then_some(dist)
+}
+
+fn score_navigation_candidate(query: &str, symbol: &NavigationSymbol) -> usize {
+    let base = query.split_once('@').map_or(query, |(head, _)| head).trim();
+    if base.is_empty() {
+        return 0;
+    }
+    let base_lower = base.to_lowercase();
+    let name_lower = symbol.name.to_lowercase();
+    let qualified_lower = symbol.qualified_name.to_lowercase();
+
+    let norm_key = |value: &str| -> String {
+        value
+            .chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .flat_map(|ch| ch.to_lowercase())
+            .collect()
+    };
+    let norm_base = norm_key(base);
+    let norm_name = norm_key(&symbol.name);
+    let norm_qualified = norm_key(&symbol.qualified_name);
+
+    let mut score = 0usize;
+    if base == symbol.name || base == symbol.qualified_name {
+        score = score.max(1000);
+    } else if base_lower == name_lower || base_lower == qualified_lower {
+        score = score.max(950);
+    } else if !norm_base.is_empty() && (norm_base == norm_name || norm_base == norm_qualified) {
+        score = score.max(900);
+    } else if qualified_lower.ends_with(&format!(".{base_lower}"))
+        || base_lower.ends_with(&format!(".{name_lower}"))
+    {
+        score = score.max(800);
+    } else if base_lower.chars().count() >= 2 {
+        if name_lower.starts_with(&base_lower) || base_lower.starts_with(&name_lower) {
+            score = score.max(500);
+        } else if name_lower.contains(&base_lower) || base_lower.contains(&name_lower) {
+            score = score.max(400);
+        } else if qualified_lower.contains(&base_lower) {
+            score = score.max(300);
+        }
+    }
+
+    let mut q_tokens = split_identifier_tokens(base);
+    q_tokens.sort();
+    q_tokens.dedup();
+    let s_tokens = split_identifier_tokens(&symbol.qualified_name);
+    let overlap = q_tokens
+        .iter()
+        .filter(|token| s_tokens.contains(token))
+        .count();
+    score += overlap * 120;
+
+    let tail = base_lower.rsplit('.').next().unwrap_or(&base_lower);
+    if tail.chars().count() >= 4 && name_lower.chars().count() >= 4 {
+        if let Some(dist) = bounded_edit_distance(tail, &name_lower, 2) {
+            if dist > 0 {
+                score = score.max(250usize.saturating_sub(dist * 50));
+            }
+        }
+    }
+
+    score
+}
+
+impl NavigationSymbols {
+    fn record(&mut self, symbol: NavigationSymbol, query: Option<&str>, limit: usize) {
+        if let Some(query) = query {
+            let exact = query == symbol.name
+                || query == symbol.qualified_name
+                || query == symbol.selector;
+            if exact {
+                if self.match_count == 0 {
+                    self.candidates.clear();
+                }
+                self.match_count += 1;
+                if self.symbols.len() < limit {
+                    self.symbols.push(symbol);
+                }
+            } else if self.match_count == 0 {
+                let score = score_navigation_candidate(query, &symbol);
+                if score > 0 {
+                    self.candidates.push((score, symbol));
+                }
+            }
+            return;
+        }
+        self.match_count += 1;
+        if self.symbols.len() < limit {
+            self.symbols.push(symbol);
+        }
+    }
+
+    fn finish(mut self, limit: usize) -> Self {
+        if self.match_count == 0 && !self.candidates.is_empty() {
+            let mut candidates = std::mem::take(&mut self.candidates);
+            self.candidate_total = candidates.len();
+            candidates.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.start_line.cmp(&b.1.start_line))
+                    .then_with(|| a.1.selector.cmp(&b.1.selector))
+            });
+            self.symbols = candidates
+                .into_iter()
+                .take(limit.min(MAX_NAVIGATION_CANDIDATES))
+                .map(|(_, symbol)| symbol)
+                .collect();
+        } else {
+            self.candidates.clear();
+        }
+        self
+    }
+}
+
+fn inner_declarator(node: Node<'_>) -> Option<Node<'_>> {
+    if let Some(child) = node.child_by_field_name("declarator") {
+        return Some(child);
+    }
+    if matches!(
+        node.kind(),
+        "reference_declarator" | "parenthesized_declarator" | "attributed_declarator"
+    ) {
+        let mut cursor = node.walk();
+        return node.named_children(&mut cursor).find(|child| {
+            let kind = child.kind();
+            kind.ends_with("declarator")
+                || kind.ends_with("identifier")
+                || matches!(
+                    kind,
+                    "operator_name" | "destructor_name" | "template_function" | "template_method"
+                )
+        });
+    }
+    None
+}
+
+fn navigation_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut declarator = inner_declarator(node);
+    while let Some(current) = declarator {
+        if current.kind().ends_with("identifier")
+            || matches!(current.kind(), "operator_name" | "destructor_name")
+        {
+            return Some(compact_text(node_text(current, source), 160).replace("::", "."));
+        }
+        declarator = inner_declarator(current);
+    }
+    symbol_name_node(node).map(|part| compact_text(node_text(part, source), 160).replace("::", "."))
+}
+
+fn has_function_declarator(node: Node<'_>) -> bool {
+    let mut declarator = inner_declarator(node);
+    while let Some(current) = declarator {
+        if current.kind() == "function_declarator" {
+            return true;
+        }
+        declarator = inner_declarator(current);
+    }
+    false
+}
+
+fn is_navigation_declaration(node: Node<'_>) -> bool {
+    let kind = node.kind();
+    is_declaration_kind(kind)
+        || matches!(
+            kind,
+            "class_specifier"
+                | "struct_specifier"
+                | "enum_specifier"
+                | "union_specifier"
+                | "namespace_definition"
+                | "file_scoped_namespace_declaration"
+                | "class_name_statement"
+                | "signal_statement"
+                | "preproc_def"
+                | "preproc_function_def"
+                | "type_definition"
+        )
+        || (matches!(kind, "declaration" | "field_declaration") && has_function_declarator(node))
+}
+
+fn navigation_qualifier(node: Node<'_>, source: &[u8]) -> String {
+    let mut scopes = Vec::new();
+    let mut parent = node.parent();
+    while let Some(scope) = parent {
+        if matches!(
+            scope.kind(),
+            "class_declaration"
+                | "class_definition"
+                | "class_specifier"
+                | "struct_specifier"
+                | "struct_declaration"
+                | "enum_specifier"
+                | "enum_declaration"
+                | "union_specifier"
+                | "namespace_declaration"
+                | "namespace_definition"
+                | "module"
+                | "mod_item"
+                | "impl_item"
+                | "interface_declaration"
+                | "record_declaration"
+                | "trait_item"
+        ) {
+            if let Some(name) = navigation_name(scope, source) {
+                scopes.push(name);
+            }
+        }
+        parent = scope.parent();
+    }
+    scopes.reverse();
+    scopes.join(".")
+}
+
+fn declaration_for_navigation(node: Node<'_>) -> Node<'_> {
+    if let Some(parent) = node.parent() {
+        if matches!(
+            parent.kind(),
+            "export_statement" | "decorated_definition" | "template_declaration"
+        ) {
+            return parent;
+        }
+    }
+    node
+}
+
+fn markdown_navigation_symbols(
+    source: &str,
+    query: Option<&str>,
+    limit: usize,
+) -> NavigationSymbols {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+    let mut headings = Vec::new();
+    let mut current = None;
+    let line_breaks = source
+        .match_indices('\n')
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    for (event, range) in Parser::new(source).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                let line = line_breaks.partition_point(|index| *index < range.start) + 1;
+                current = Some((level as usize, line, String::new()));
+            }
+            Event::Text(text) | Event::Code(text) => {
+                if let Some((_, _, title)) = &mut current {
+                    title.push_str(&text);
+                }
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(heading) = current.take() {
+                    headings.push(heading);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut sections: Vec<NavigationSymbol> = Vec::new();
+    let mut parents: Vec<(usize, usize)> = Vec::new();
+    let last_line = line_breaks.len() + usize::from(!source.ends_with('\n'));
+    for (level, start_line, title) in headings {
+        while parents
+            .last()
+            .is_some_and(|(parent_level, _)| *parent_level >= level)
+        {
+            if let Some((_, index)) = parents.pop() {
+                let symbol: &mut NavigationSymbol = &mut sections[index];
+                symbol.end_line = start_line - 1;
+            }
+        }
+        let name = compact_text(&title, 160);
+        let qualified_name = parents.last().map_or_else(
+            || name.clone(),
+            |(_, index)| format!("{}.{}", sections[*index].qualified_name, name),
+        );
+        parents.push((level, sections.len()));
+        sections.push(NavigationSymbol {
+            selector: format!("{qualified_name}@{start_line}:1"),
+            signature: format!("{} {name}", "#".repeat(level)),
+            name,
+            qualified_name,
+            start_line,
+            end_line: last_line,
+        });
+    }
+    let mut result = NavigationSymbols::default();
+    for section in sections {
+        result.record(section, query, limit);
+    }
+    result.finish(limit)
+}
+
+pub(crate) fn source_navigation_symbols(
+    path: &Path,
+    source: &str,
+    query: Option<&str>,
+    limit: usize,
+) -> Result<NavigationSymbols, String> {
+    let query = query.map(|value| value.trim().replace("::", "."));
+    if markdown_path(path) {
+        return Ok(markdown_navigation_symbols(source, query.as_deref(), limit));
+    }
+    let mut best_tree = None;
+    for language in navigation_languages(path) {
+        let parsed = parse_with_language(language, source.as_bytes())?;
+        let errors = count_errors(parsed.root_node());
+        if best_tree.as_ref().is_none_or(|(count, _)| errors < *count) {
+            best_tree = Some((errors, parsed));
+        }
+        if errors == 0 {
+            break;
+        }
+    }
+    let Some((_, tree)) = best_tree else {
+        return Err("SOURCE_NAVIGATION_UNSUPPORTED_LANGUAGE".to_string());
+    };
+    let mut result = NavigationSymbols::default();
+    let bytes = source.as_bytes();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if is_navigation_declaration(node) && !node.has_error() {
+            if let Some(declared_name) =
+                navigation_name(node, bytes).filter(|value| !value.is_empty())
+            {
+                let scope = navigation_qualifier(node, bytes);
+                let name = declared_name
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&declared_name)
+                    .to_string();
+                let qualified_name = if scope.is_empty() {
+                    declared_name
+                } else {
+                    format!("{scope}.{declared_name}")
+                };
+                let declaration = declaration_for_navigation(node);
+                let start = declaration.start_position();
+                let end = declaration.end_position();
+                let start_line = start.row + 1;
+                result.record(
+                    NavigationSymbol {
+                        selector: format!("{qualified_name}@{start_line}:{}", start.column + 1),
+                        name,
+                        qualified_name,
+                        signature: signature_for_node(node, bytes),
+                        start_line,
+                        end_line: (end.row + usize::from(end.column != 0)).max(start_line),
+                    },
+                    query.as_deref(),
+                    limit,
+                );
+            }
+        }
+        let mut cursor = node.walk();
+        let children = node.named_children(&mut cursor).collect::<Vec<_>>();
+        stack.extend(children.into_iter().rev());
+    }
+    Ok(result.finish(limit))
 }
 
 fn count_errors(root: Node<'_>) -> usize {

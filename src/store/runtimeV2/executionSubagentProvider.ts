@@ -1,10 +1,12 @@
 import type { AgentMessage } from "../../lib/agentMessages";
+import { buildRuntimeLanguageDirective } from "../../lib/languageContract";
 import { acquireModelLane, ModelLaneResourceInterruption } from "../../lib/modelLaneCoordinator";
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import { deriveBudgetedStreamSettings } from "../../lib/providerLaneSettings";
 import { boundRuntimeMessagesToContext } from "../../lib/runtimeContextBudget";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
 import { isStreamOutputLimited, streamChatCompletion } from "../../lib/streaming";
+import { classifyProviderRequestFailure } from "../../lib/providerRequestFailure";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import {
   isRequiredToolChoiceCompatibilityErrorMessage,
@@ -34,6 +36,8 @@ import {
   scopeRuntimeV2ProviderToolCallIds,
 } from "./providerToolSurface";
 import { withRuntimeV2HardDeadline } from "./hardDeadline";
+import { mapProviderToolCallIds } from "./providerChatHistory";
+import { runtimeV2ProviderContextAudit } from "./providerContextAudit";
 
 const RUNTIME_V2_SUBAGENT_PROVIDER_TIMEOUT_ERROR =
   "RUNTIME_V2_SUBAGENT_PROVIDER_REQUEST_TIMEOUT";
@@ -75,6 +79,10 @@ export async function requestRuntimeV2ChildStep(input: {
     try {
       const requestMessages: AgentMessage[] = [
         ...input.messages,
+        {
+          role: "system" as const,
+          content: buildRuntimeLanguageDirective(input.ports.context.phaseLanguage),
+        },
         ...(input.responseMode === "action_or_final" &&
             input.recoveryOccurrence > 0
           ? [{
@@ -160,7 +168,8 @@ export async function requestRuntimeV2ChildStep(input: {
               agentKind: "subagent",
               subagentId: input.job.id,
               parentRunId: input.job.parentRunId,
-              ...(input.job.proactiveKey ? { optionalOverlap: true as const } : {}),
+              ...(input.job.proactiveKey && !input.ports.live.childTelemetry.get(input.job.id)?.dependencyRequired
+                ? { optionalOverlap: true as const } : {}),
               signal: requestController.signal,
               onDebugEvent: (event, data) => {
                 if (event === "model_lane_admission") memoryWait = data.decision === "queued" &&
@@ -190,6 +199,15 @@ export async function requestRuntimeV2ChildStep(input: {
                   budget,
                 ),
                 {
+                  contextAudit: runtimeV2ProviderContextAudit({
+                    runId: input.job.run.runId,
+                    turnId: input.job.run.turnId,
+                    parentRunId: input.job.parentRunId,
+                    commandKey: epoch.actionKey,
+                    lane: "child",
+                    compacted: boundedRequestMessages.length < requestMessages.length,
+                    log: input.ports.logStoreEvent,
+                  }, input.ports.context, input.ports.live.authorization?.toolCatalog),
                   onToken: (token) => {
                     activeLane.markFirstToken();
                     streamedText += token;
@@ -216,6 +234,7 @@ export async function requestRuntimeV2ChildStep(input: {
                 attempt.textEnvelope ? [] : [...input.tools],
                 maxOutputTokens,
                 {
+                  usageOwner: input.job.run,
                   ...(attempt.toolChoice
                     ? { toolChoice: attempt.toolChoice }
                     : {}),
@@ -360,13 +379,19 @@ export async function requestRuntimeV2ChildStep(input: {
           reasoningChars: String(wire.reasoningContent || "").length,
           diagnosticCodes: normalized.diagnostics.map((item) => item.code),
         });
+        const toolCalls = scopeRuntimeV2ProviderToolCallIds(
+          normalized.toolCalls,
+          () => input.ports.nextId("subagent-tool-call"),
+        );
+        const replay = !attempt.textEnvelope && !outputTruncated && !wire.protocolViolation
+          ? wire.providerAssistantReplay : undefined;
+        const providerToolCallIds = mapProviderToolCallIds(replay, wire.toolCalls, toolCalls);
         return {
           ...normalized,
           visibleText,
-          toolCalls: scopeRuntimeV2ProviderToolCallIds(
-            normalized.toolCalls,
-            () => input.ports.nextId("subagent-tool-call"),
-          ),
+          toolCalls,
+          ...(replay ? { providerAssistantReplay: replay } : {}),
+          ...(providerToolCallIds ? { providerToolCallIds } : {}),
         };
       } catch (error) {
         if (memoryWait && (error instanceof Error ? error.message : String(error)) === RUNTIME_V2_SUBAGENT_PROVIDER_TIMEOUT_ERROR) {
@@ -392,7 +417,9 @@ export async function requestRuntimeV2ChildStep(input: {
       const errorMessage = error instanceof Error
         ? error.message
         : String(error);
-      lastError = !attempt.textEnvelope &&
+      const requestFailure = classifyProviderRequestFailure(error);
+      lastError = requestFailure?.kind !== "transient" &&
+          !attempt.textEnvelope &&
           attempt.toolChoice === "required" &&
           isRequiredToolChoiceCompatibilityErrorMessage(errorMessage)
         ? new RuntimeV2ProviderProtocolError(
@@ -400,6 +427,17 @@ export async function requestRuntimeV2ChildStep(input: {
             errorMessage,
           )
         : error;
+      if (!isRuntimeV2ProviderProtocolError(lastError) && requestFailure?.kind === "rejected") {
+        input.ports.logStoreEvent("runtime_v2_subagent_provider_request_rejected", {
+          turnId: input.job.run.turnId,
+          runId: input.job.run.runId,
+          jobId: input.job.id,
+          transport: attempt.variant,
+          httpStatus: requestFailure.status,
+          providerCode: requestFailure.code,
+        });
+        throw lastError;
+      }
       const fallbackAllowed =
         runtimeV2ProviderProtocolErrorAllowsTransportFallback(
           lastError,

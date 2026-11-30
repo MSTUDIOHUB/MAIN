@@ -49,6 +49,14 @@ test("ChatArea checkpoints stay durable while Capsule shows only live guidance",
   await expect(page.getByTestId("effective-progress-ledger")).toHaveCount(0);
 
   const runStatusTrigger = page.getByTitle("查看本轮活动");
+  await runStatusTrigger.hover();
+  await expect(runStatusTrigger).toHaveCSS("border-top-color", "rgba(0, 0, 0, 0)");
+  const hoverFitsScrollContainer = await runStatusTrigger.evaluate((button) => {
+    const buttonBounds = button.getBoundingClientRect();
+    const scrollBounds = button.closest(".agent-explanation-scroll-container")!.getBoundingClientRect();
+    return buttonBounds.left >= scrollBounds.left && buttonBounds.right <= scrollBounds.right;
+  });
+  expect(hoverFitsScrollContainer).toBe(true);
   await runStatusTrigger.click();
   const progressPopover = page.getByTestId("effective-progress-popover");
   await expect(progressPopover).toBeVisible();

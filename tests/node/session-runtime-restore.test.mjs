@@ -87,6 +87,9 @@ const {
 const { beginSessionCancellation, getPendingSessionCancellation } = loadTranspiledModuleSync(
   path.join(workspaceRoot, "src/store/sessionCancellationBarrier.ts"),
 );
+const { watchRuntimeV2ExecutionCancellation } = loadTranspiledModuleSync(
+  path.join(workspaceRoot, "src/store/runtimeV2/executionCancellation.ts"),
+);
 const actionRequests = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/actionRequest.ts"));
 const pendingToolReview = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/pendingToolReview.ts"));
 const turnEvents = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/turnEvents.ts"));
@@ -983,13 +986,13 @@ test("delayed FIFO bootstrap keeps its owner through ACK and truthfully closes a
   const defaultDateNow = Date.now;
   let fixtureNow = defaultDateNow();
   const localStorageValues = new Map();
-  let signalTreeStarted;
-  const treeStarted = new Promise((resolve) => {
-    signalTreeStarted = resolve;
+  let signalAdmissionStarted;
+  const admissionStarted = new Promise((resolve) => {
+    signalAdmissionStarted = resolve;
   });
-  let releaseTree;
-  const treeGate = new Promise((resolve) => {
-    releaseTree = resolve;
+  let releaseAdmission;
+  const admissionGate = new Promise((resolve) => {
+    releaseAdmission = resolve;
   });
   const streamInvocations = [];
   const semanticRequests = [];
@@ -1018,10 +1021,10 @@ test("delayed FIFO bootstrap keeps its owner through ACK and truthfully closes a
     };
     Date.now = () => fixtureNow;
     tauriInvoke = async (command, args) => {
-      if (command === "get_project_skeleton") {
-        signalTreeStarted();
-        await treeGate;
-        return "src/\n  main.ts";
+      if (command === "canonicalize_workspace_path") {
+        signalAdmissionStarted();
+        await admissionGate;
+        return args.path;
       }
       if (command === "start_chat_stream") {
         streamInvocations.push(args);
@@ -1082,7 +1085,7 @@ test("delayed FIFO bootstrap keeps its owner through ACK and truthfully closes a
     }, true);
 
     assert.equal(useAppStore.getState().dispatchNextWorkspaceInstruction(sessionKey), true);
-    await treeStarted;
+    await admissionStarted;
     assert.equal(semanticRequests.length, 1, "the admitted FIFO head is interpreted exactly once");
     assert.equal(streamInvocations.length, 0, "the runtime failure fixture starts only after semantic admission and discovery");
     assert.equal(
@@ -1090,7 +1093,7 @@ test("delayed FIFO bootstrap keeps its owner through ACK and truthfully closes a
       0,
       "FIFO ACK must be saved while workspace discovery is still pending",
     );
-    releaseTree();
+    releaseAdmission();
 
     const settled = await waitForStoreState((state) =>
       streamInvocations.length > 0 &&
@@ -1144,7 +1147,7 @@ test("delayed FIFO bootstrap keeps its owner through ACK and truthfully closes a
       1,
     );
   } finally {
-    releaseTree?.();
+    releaseAdmission?.();
     semanticPreflightStream = null;
     Date.now = defaultDateNow;
     tauriInvoke = defaultTauriInvoke;
@@ -3693,6 +3696,25 @@ test("session sync treats return-current-state updaters as no-ops while preservi
   }
 });
 
+test("an aborted Run retains its exact settled cancellation after the Session releases the fence", async () => {
+  const owner = { sessionKey: "runtime-cancellation-observer", turnId: "stopped-turn" };
+  const abort = new AbortController();
+  const watcher = watchRuntimeV2ExecutionCancellation(owner, abort.signal, () => ({ runtimeEvents: [], taskFlow: [] }));
+  try {
+    assert.equal(watcher.isPending(), false);
+    const { cancellation } = beginSessionCancellation(owner.sessionKey, owner.turnId, async () => ({
+      ...owner, terminalSettled: true, disposition: "committed",
+    }));
+    abort.abort();
+    await cancellation.promise;
+    assert.equal(getPendingSessionCancellation(owner.sessionKey), null);
+    assert.equal(watcher.isPending(), true);
+    assert.equal(await watcher.waitForTerminal(), true);
+  } finally {
+    watcher.dispose();
+  }
+});
+
 test("late cancellation reconciliation cannot cancel a successor Run on the same Turn", async () => {
   const originalState = useAppStore.getState();
   const workspace = "/tmp/session-cancel-successor";
@@ -3803,12 +3825,14 @@ test("late cancellation reconciliation cannot cancel a successor Run on the same
       pendingToolCall: null,
     }, true);
 
-    assert.equal(useAppStore.getState().closeTurnAsCanceled(turnId, {
-      reason: "late_user_cancelled",
-      message: "Old run canceled.",
-    }), true);
+    let cancellationAtAbort;
+    oldController.signal.addEventListener("abort", () => {
+      cancellationAtAbort = getPendingSessionCancellation(sessionKey);
+    }, { once: true });
+    useAppStore.getState().stopGeneration();
     const cancellation = getPendingSessionCancellation(sessionKey);
     assert.ok(cancellation);
+    assert.equal(cancellationAtAbort, cancellation, "Stop publishes the exact fence before aborting a waiting Run");
 
     useAppStore.setState((state) => ({
       harnessRunMarker: successorMarker,
@@ -3838,6 +3862,7 @@ test("late cancellation reconciliation cannot cancel a successor Run on the same
     assert.equal(settlement.terminalSettled, false);
     assert.equal(settlement.disposition, "reconciliation_exhausted:owner_transferred");
     assert.equal(current.abortController, successorController);
+    assert.equal(successorController.signal.aborted, false);
     assert.equal(current.harnessRunMarker, successorMarker);
     assert.equal(current.activeActionRequest, successorRequest);
     assert.equal(current.isGenerating, true);

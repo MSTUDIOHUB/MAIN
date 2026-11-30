@@ -638,7 +638,7 @@ export function formatReadFileWindowForModel(
 export function formatReadFileWindowPayloadForModel(
   path: string,
   payload: ReadFileWindowPayload,
-  _args: Record<string, unknown> = {},
+  args: Record<string, unknown> = {},
 ): string {
   const content = String(payload.content || "");
   const returnedStartLine = Math.max(0, Number(payload.startLine) || 0);
@@ -667,7 +667,12 @@ export function formatReadFileWindowPayloadForModel(
     returnedStartLine > 1 &&
     returnedEndLine >= totalLines &&
     nextStartLine === undefined;
-  const continuationNote = nextStartChar !== undefined
+  const selectedSymbol = typeof args.symbol === "string" && args.symbol.trim();
+  const continuationNote = selectedSymbol
+    ? nextStartChar !== undefined || nextStartLine !== undefined
+      ? "note: Continue within this symbol by reusing symbol and contentVersion as expected_version, with the nextStartChar or nextStartLine cursor."
+      : "note: This result ends at the selected symbol boundary. Read other ranges separately if needed."
+    : nextStartChar !== undefined
     ? `note: This is a bounded character window. Continue with start_char: ${nextStartChar} on the same content version; character cursors are 0-based and end-exclusive, so adjacent results concatenate without overlap or loss. Do not use run_command merely to page file contents.`
     : reachesLineEof
       ? "note: This bounded line window reaches EOF. Do not request a line past totalLines; combine it with prior same-version windows, or request only an earlier missing range. Do not use run_command merely to page file contents."

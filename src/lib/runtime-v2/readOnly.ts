@@ -14,10 +14,12 @@ export interface RuntimeV2ReadOnlyLoopInput {
   readonly turn: RuntimeV2TurnIdentity;
   readonly run: RuntimeV2RunIdentity;
   readonly objective: string;
+  readonly subagentRequirement?: TurnAggregateV1["subagentRequirement"];
   readonly capabilityRestrictions?: readonly import("../turnCapabilities").TurnCapability[];
   readonly approvalRequiredCapabilities?: readonly import("../turnCapabilities").TurnCapability[];
   readonly signal: AbortSignal;
   readonly isExternalCancellationPending?: () => boolean;
+  readonly logEvent?: (event: string, data: Record<string, unknown>) => void;
   readonly initial?: RuntimeV2ControllerSnapshot;
   readonly now: () => number;
   /** Explicit caller budget only; ordinary local-model Turns have no deadline. */
@@ -26,7 +28,7 @@ export interface RuntimeV2ReadOnlyLoopInput {
   readonly networkRead?: NetworkReadPolicy;
   readonly strategy?: "chat" | "analyze";
   readonly collectWorkspace?: boolean;
-  readonly decisionInput?: () => RuntimeV2DecisionInput;
+  readonly decisionInput?: (state: TurnAggregateV1) => RuntimeV2DecisionInput;
   readonly blocked?: () => { reason: string; finalMarkdown: string } | null;
 }
 export interface RuntimeV2ReadOnlyLoopResult {
@@ -37,19 +39,25 @@ export interface RuntimeV2ReadOnlyLoopResult {
 
 /** Independent read-only strategies sharing the canonical controller. */
 export async function runRuntimeV2ReadOnlyLoop(input: RuntimeV2ReadOnlyLoopInput): Promise<RuntimeV2ReadOnlyLoopResult> {
+  let retryDeadlineAt: number | undefined;
   const controller = new RuntimeV2Controller(input.ports, input.initial, {
     abortSignal: input.signal,
     isExternalCancellationPending: input.isExternalCancellationPending,
+    logEvent: input.logEvent,
+    providerRetryDeadlineAt: () => retryDeadlineAt,
   });
   if (!input.initial) await controller.admit({
     turn: input.turn, run: input.run, strategy: input.strategy || "chat", objective: input.objective,
+    subagentRequirement: input.subagentRequirement,
     capabilityRestrictions: input.capabilityRestrictions,
     approvalRequiredCapabilities: input.approvalRequiredCapabilities,
     networkRead: input.networkRead, knowledgeContext: input.knowledgeContext, workspaceInstructionContext: input.workspaceInstructionContext, constraints: ["read_only", "no_external_side_effects"],
     acceptanceCriteria: ["current_complete_answer_without_unexecuted_actions"], initialPhase: input.collectWorkspace ? "preparing" : "observing",
   });
   const startedAt = controller.snapshot().aggregate?.events.find((event) => event.type === "run.started")?.at ?? input.now();
+  retryDeadlineAt = input.deadlineMs === undefined ? undefined : startedAt + input.deadlineMs;
   if (input.initial?.aggregate?.terminalOutcome || input.initial?.aggregate?.phase === "finalizing") await controller.resumeTerminalProjection();
+  else if (input.initial?.aggregate?.strategy === "analyze" && !input.signal.aborted) await controller.restoreProactiveSubagents();
   while (true) {
     const state = controller.snapshot().aggregate;
     if (!state) throw new Error("RUNTIME_V2_READ_ONLY_AGGREGATE_MISSING");
@@ -72,6 +80,7 @@ export async function runRuntimeV2ReadOnlyLoop(input: RuntimeV2ReadOnlyLoopInput
       continue;
     }
     if (state.scheduledCommands.length) { await controller.resumeScheduled(); continue; }
+    if (state.recovery.exhausted) { await controller.driveOnce(); continue; }
     // Inspect a slow request's result BEFORE considering elapsed recovery time.
     const answer = latestReadOnlyAnswer(state, { allowPendingChildJoin: true });
     if (answer) {
@@ -87,7 +96,7 @@ export async function runRuntimeV2ReadOnlyLoop(input: RuntimeV2ReadOnlyLoopInput
     }
     // A malformed conclusion is recoverable protocol evidence. The durable
     // stall lease bounds retries; an individual weak response is not terminal.
-    if (input.deadlineMs !== undefined && input.now() - startedAt >= input.deadlineMs) {
+    if (retryDeadlineAt !== undefined && input.now() >= retryDeadlineAt) {
       await controller.driveOnce({ resultKind: "error", resultReason: "调用方指定的运行时限已到，未生成可发布的回答。" });
       continue;
     }
@@ -95,7 +104,7 @@ export async function runRuntimeV2ReadOnlyLoop(input: RuntimeV2ReadOnlyLoopInput
       await controller.changePhase("observing", "已取得概览，继续读取缺失的证据或回答。");
       continue;
     }
-    if (!await controller.driveOnce(input.decisionInput?.())) {
+    if (!await controller.driveOnce(input.decisionInput?.(state))) {
       await controller.driveOnce({ resultKind: "error", resultReason: "没有可继续的只读动作或可发布的模型回答。" });
     }
   }

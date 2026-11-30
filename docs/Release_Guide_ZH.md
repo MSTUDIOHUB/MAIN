@@ -57,7 +57,7 @@ npm run release:desktop -- <version> --no-watch
 npm run release:desktop -- <version> --dry-run
 ```
 
-workflow `build-desktop.yml` 在隔离 runner 中构建 macOS Universal、macOS Apple Silicon 与 Windows x64，生成 updater 签名和 `latest.json`，再分别发布到下载仓库与更新源仓库。`--dry-run` 只打印 workflow 命令，不做 preflight 或远端写入；`--no-watch` 触发后立即返回。
+workflow `build-desktop.yml` 在隔离 runner 中构建 macOS Apple Silicon 与 Windows x64，生成 updater 签名和 `latest.json`，再分别发布到下载仓库与更新源仓库。`--dry-run` 只打印 workflow 命令，不做 preflight 或远端写入；`--no-watch` 触发后立即返回。
 
 如果同版本 Release 已存在，`release:desktop` 会在触发前拒绝。需要重发时应使用新版本；不要把公开过的版本号静默替换成另一组二进制。
 
@@ -65,7 +65,7 @@ workflow `build-desktop.yml` 在隔离 runner 中构建 macOS Universal、macOS 
 
 GitHub Actions 不可用时，可以在对应原生系统上构建。两个平台脚本都会同步版本、清理 `tauri-app` 构建缓存、核验产物版本、生成 updater 签名与 manifest；`--skip-build` 会复用现有产物，只适合已经确认产物与版本完全匹配的恢复场景。
 
-### macOS
+### macOS Apple Silicon
 
 默认从仓库外读取：
 
@@ -125,10 +125,10 @@ release-output/local/v<version>/assets/
 npm run build:mac:share
 ```
 
-生成 ad-hoc signed 的 macOS 分享 zip：
+生成 ad-hoc signed 的 Apple Silicon 分享 zip：
 
 ```text
-src-tauri/target/release/bundle/macos/MAIN-<version>-macOS-unsigned-share.zip
+src-tauri/target/aarch64-apple-darwin/release/bundle/macos/MAIN-<version>-macOS-apple-silicon-unsigned-share.zip
 ```
 
 Windows PowerShell：
@@ -138,14 +138,15 @@ npm run build:windows:portable
 npm run build:windows
 ```
 
-前者生成单文件 portable exe，后者生成 NSIS/MSI。未使用 Developer ID / notarization 或 Windows 代码签名证书时，系统可能显示未知开发者或 SmartScreen 警告；不能把这种测试包描述为已完成正式平台签名。
+前者在 portable 目录生成 Windows ZIP，归档内含同级的 exe、`scripts` 与 `browser-runtime`。后者生成 NSIS/MSI。未使用 Developer ID / notarization 或 Windows 代码签名证书时，系统可能显示未知开发者或 SmartScreen 警告；不能把这种测试包描述为已完成正式平台签名。
+
+macOS Apple Silicon 和 Windows x64 的桌面构建在构建阶段准备 Node.js、Playwright Core 与匹配的 Chromium Headless Shell。安装版的本地页面验证无需再下载浏览器。macOS 上该运行时要求 13.5 或更新版本。
 
 ## 公开资产契约
 
 `MAIN-Releases` 当前只接收：
 
 ```text
-MAIN_<version>_macOS_universal.zip
 MAIN_<version>_macOS_apple_silicon.zip
 MAIN_<version>_windows_x64.zip
 release_notes.md
@@ -154,8 +155,6 @@ release_notes.md
 `MAIN-UpdateFeed` 当前只接收：
 
 ```text
-MAIN_<version>_updater_darwin_x86_64.app.tar.gz
-MAIN_<version>_updater_darwin_x86_64.app.tar.gz.sig
 MAIN_<version>_updater_darwin_aarch64.app.tar.gz
 MAIN_<version>_updater_darwin_aarch64.app.tar.gz.sig
 MAIN_<version>_updater_windows_x86_64.exe
@@ -167,9 +166,9 @@ latest.json
 
 ## 发布后验收
 
-1. 检查 `MAIN-Releases/releases/tag/v<version>` 只有三套用户 zip 与发布说明。
-2. 检查 `MAIN-UpdateFeed/releases/tag/v<version>` 包含三平台 updater、每个对应 `.sig` 和 `latest.json`。
-3. 校验 `latest.json` 是合法 JSON，version 正确，并同时包含 `darwin-x86_64`、`darwin-aarch64` 与 `windows-x86_64` 映射。
+1. 检查 `MAIN-Releases/releases/tag/v<version>` 包含 macOS Apple Silicon 和 Windows x64 用户 zip 与发布说明。
+2. 检查 `MAIN-UpdateFeed/releases/tag/v<version>` 包含这两个平台的 updater、各自的 `.sig` 和 `latest.json`。
+3. 校验 `latest.json` 是合法 JSON，version 正确，平台映射为 `darwin-aarch64` 与 `windows-x86_64` 及其安装包别名。
 4. 确认 manifest URL 指向 `MAIN-UpdateFeed` 的同版本资产，签名字段非空。
 5. 在一台干净机器上分别解压/安装下载包，验证启动、版本显示和更新检查。
 6. 只有 Release 真正公开后，才把官网入口指向 `MAIN-Releases/releases/latest`，并确认 updater 的 `/releases/latest/download/latest.json` 已解析到本版本。

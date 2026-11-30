@@ -70,6 +70,8 @@ test.beforeEach(async ({ page }) => {
         };
       }
       if (
+        cmd === "list_all_session_snapshots" ||
+        cmd === "list_legacy_session_files" ||
         cmd === "list_project_sessions" ||
         cmd === "rebuild_project_sessions_index"
       )
@@ -369,6 +371,87 @@ test("cloud Responses falls back from native tools to the Runtime v2 text envelo
     });
 });
 
+test("Composer shows the latest owned Turn's reported usage separately from its context estimate", async ({ page }, testInfo) => {
+  await page.goto("/?e2eScenario=cloud-tool-fallback");
+  const trigger = page.getByTestId("composer-cloud-usage-trigger");
+  const tooltip = page.getByTestId("composer-cloud-usage-tooltip");
+  const localUsage = page.getByTestId("composer-local-context-usage");
+  const context = page.getByTestId("composer-context-estimate");
+  const api = page.getByTestId("composer-turn-api-usage");
+  const apiDetails = page.getByTestId("composer-turn-api-usage-details");
+
+  await expect(trigger).toBeVisible();
+  await expect(localUsage).toHaveCount(0);
+  await expect(tooltip).toHaveCount(0);
+
+  await trigger.hover();
+  await expect(tooltip).toBeVisible();
+  await expect(context).toHaveText(/预估上下文消耗\s*~[\d,]+ tokens/);
+  await expect(api).toHaveText(/本轮 API 已回报\s*—/);
+
+  await page.keyboard.press("Escape");
+  await expect(tooltip).toHaveCount(0);
+  await page.mouse.move(0, 0);
+
+  await page.evaluate(() => {
+    const internals = (window as any).__TAURI_INTERNALS__;
+    const invoke = internals.invoke;
+    const usage = ((window as any).__USAGE_RECEIPTS__ = { completed: 0, failed: 0 });
+    internals.invoke = async (command: string, args: unknown) => {
+      try {
+        const response = await invoke(command, args);
+        if (command !== "proxy_request") return response;
+        usage.completed++;
+        return JSON.stringify({
+          ...JSON.parse(response),
+          usage: { input_tokens: 1000, output_tokens: 25, total_tokens: 1025,
+            input_tokens_details: { cached_tokens: 800 } },
+        });
+      } catch (error) {
+        if (command === "proxy_request") usage.failed++;
+        throw error;
+      }
+    };
+  });
+
+  expect(await page.evaluate(() => (window as any).__CODELY_E2E__?.sendCloudMessage?.())).toBe(true);
+  await expect(page.getByText("已读取 README.md，确认包含 fallback-ok。")).toBeVisible();
+  await expect.poll(async () => {
+    const { completed, failed } = await page.evaluate(() => (window as any).__USAGE_RECEIPTS__);
+    return completed >= 2 && failed > 0;
+  }).toBe(true);
+
+  await trigger.hover();
+  await expect(tooltip).toBeVisible();
+  const { completed } = await page.evaluate(() => (window as any).__USAGE_RECEIPTS__);
+  await expect(api).toHaveText(new RegExp(`本轮 API 已回报.*${(completed * 1025).toLocaleString("zh-CN")} tokens（部分）`));
+  await expect(apiDetails).toContainText(`缓存命中输入 ${(completed * 800).toLocaleString("zh-CN")}`);
+  await expect(apiDetails).toContainText(/次请求未回报用量/);
+  await expect(context).toHaveText(/预估上下文消耗\s*~[\d,]+ tokens/);
+  await tooltip.hover();
+  await expect(tooltip).toBeVisible();
+
+  for (const theme of ["light", "dark", "black"]) {
+    await page.evaluate((mode) => (window as any).__CODELY_E2E__?.setThemeMode?.(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await trigger.hover();
+    await expect(tooltip).toBeVisible();
+    await trigger.locator("xpath=../../..").screenshot({ path: testInfo.outputPath(`composer-usage-${theme}.png`) });
+  }
+
+  await page.evaluate(() => (window as any).__CODELY_E2E__?.setActiveProfile?.("local"));
+  await expect(trigger).toHaveCount(0);
+  await expect(tooltip).toHaveCount(0);
+  await expect(localUsage).toBeVisible();
+  await expect(localUsage).toHaveText(/\d+\.\d+%/);
+
+  await page.evaluate(() => (window as any).__CODELY_E2E__?.setActiveProfile?.("cloud"));
+  await page.getByTestId("workspace-new-session").first().click();
+  await trigger.hover();
+  await expect(tooltip).toBeVisible();
+  await expect(api).toHaveText(/本轮 API 已回报\s*—/);
+});
+
 test("tool flow shows progress narration without exposing raw protocol", async ({
   page,
 }) => {
@@ -405,13 +488,9 @@ test("global chat without explicit files does not expose workspace tools", async
   page,
 }) => {
   await page.goto("/?e2eScenario=global-chat-tool-scope");
-
-  const sent = await page.evaluate(() =>
-    (window as any).__CODELY_E2E__?.sendCloudMessage?.(
-      "这是全局聊天，请直接回答一个普通问题。",
-    ),
-  );
-  expect(sent).toBe(true);
+  await page.getByTitle("新建聊天", { exact: true }).click();
+  await page.getByTestId("composer-textarea").fill("这是全局聊天，请直接回答一个普通问题。");
+  await page.getByTestId("composer-send-button").click();
 
   await expect(
     page
@@ -453,6 +532,8 @@ test("global chat without explicit files does not expose workspace tools", async
         ];
         return {
           names,
+          providerRequests: requests.length,
+          latestUserContent: [...(parsed.input || [])].reverse().find((item: any) => item.role === "user")?.content,
           leakedWorkspaceTools: names.filter((name: string) =>
             workspaceToolNames.includes(name),
           ),
@@ -465,7 +546,9 @@ test("global chat without explicit files does not expose workspace tools", async
       }),
     )
     .toEqual({
-      names: ["tool_search"],
+      names: [],
+      providerRequests: 1,
+      latestUserContent: "这是全局聊天，请直接回答一个普通问题。",
       leakedWorkspaceTools: [],
       listDirectoryCalls: [],
       getProjectSkeletonCalls: 0,

@@ -22,7 +22,7 @@ function loadStreaming(invoke, listen, entry = 'src/lib/streaming.ts') {
 }
 const messages = [{ role: 'system', content: 'Return a JSON object only.' }, { role: 'user', content: 'Inspect the requested operation.' }];
 const settings = { baseUrl: 'http://127.0.0.1:8000/v1', apiKey: '', model: 'fixture', provider: 'OMLX', apiProtocol: 'openai', useRustProxy: true };
-async function nativeRequest({ settings: overrides = {}, responseFormat = { type: 'json_object' }, tools = [], fail, afterOutput = false, hidden = false, abort = false, content = '{"ok":true}', tolerateError = false } = {}) {
+async function nativeRequest({ settings: overrides = {}, responseFormat = { type: 'json_object' }, tools = [], fail, afterOutput = false, hidden = false, abort = false, content = '{"ok":true}', tolerateError = false, contextAudit, usage, requestMessages = messages } = {}) {
   const bodies = []; const listeners = new Map(); const errors = []; const lifecycle = []; let done = 0; const controller = new AbortController();
   const api = loadStreaming(async (name, args) => {
     if (name === 'cancel_chat_stream') return;
@@ -30,15 +30,19 @@ async function nativeRequest({ settings: overrides = {}, responseFormat = { type
     const failure = fail?.(bodies.length);
     queueMicrotask(() => {
       if (abort) controller.abort();
+      if (failure && typeof failure === 'object') {
+        listeners.get('chat-stream-done')?.({ payload: { stream_id: args.streamId, status: 'error', ...failure } });
+        return;
+      }
       if (failure && !afterOutput) { listeners.get('chat-stream-done')?.({ payload: { stream_id: args.streamId, status: 'error', error: failure } }); return; }
       const chunk = overrides.provider === 'Ollama' ? JSON.stringify({ message: { content }, done: true, done_reason: 'stop' }) + '\n'
-        : 'data: ' + JSON.stringify({ choices: [{ delta: hidden ? { reasoning_content: 'hidden progress' } : { content }, finish_reason: failure ? null : 'stop' }] }) + '\n\n';
+        : 'data: ' + JSON.stringify({ choices: [{ delta: hidden ? { reasoning_content: 'hidden progress' } : { content }, finish_reason: failure ? null : 'stop' }], usage }) + '\n\n';
       listeners.get('chat-stream-chunk')?.({ payload: { stream_id: args.streamId, chunk } });
       listeners.get('chat-stream-done')?.({ payload: { stream_id: args.streamId, status: failure ? 'error' : 'success', ...(failure ? { error: failure } : {}) } });
     });
   }, async (name, listener) => { listeners.set(name, listener); return () => listeners.delete(name); });
   let result; let error;
-  try { result = await api.streamChatCompletion(messages, { ...settings, ...overrides }, { onToken() {}, onDone() { done++; }, onError(error) { errors.push(error.message); }, onLifecycle(event) { lifecycle.push(event); } }, controller.signal, tools, 512, { responseFormat, reasoningOnlyCharLimit: null, contextOwnership: 'caller' }); }
+  try { result = await api.streamChatCompletion(requestMessages, { ...settings, ...overrides }, { contextAudit, onToken() {}, onDone() { done++; }, onError(error) { errors.push(error.message); }, onLifecycle(event) { lifecycle.push(event); } }, controller.signal, tools, 512, { responseFormat, reasoningOnlyCharLimit: null, contextOwnership: 'caller' }); }
   catch (caught) { if (!tolerateError) throw caught; error = caught; }
   return { bodies, errors, done, result, error, api, listeners, lifecycle };
 }
@@ -68,15 +72,101 @@ test('native optional format rejection retries once without leaking a failed ter
     { phase: 'response_format_downgraded', status: 'unsupported_response_format' },
   ]);
 });
+
+test('context audit observes each native dispatch and settlement without exporting its contents', async () => {
+  const records = [];
+  const sections = { workspaceRules: 'private-workspace-rules', skillCatalog: 'private-skill-list', skillBody: 'private-skill-text' };
+  const mcpTool = 'private_mcp_tool';
+  const { bodies } = await nativeRequest({
+    contextAudit: {
+      runId: 'audit-run', turnId: 'audit-turn', parentRunId: 'audit-parent', commandKey: 'audit-step', lane: 'child',
+      sections: () => sections, isMcpTool: name => name === mcpTool, log: (event, payload) => records.push({ event, payload }),
+    },
+    requestMessages: [{ role: 'system', content: Object.values(sections).join('\n') }, { role: 'user', content: 'private-user-statement' }],
+    settings: { model: 'private-model-name' },
+    tools: [{ type: 'function', function: { name: mcpTool, description: 'private-schema', parameters: { type: 'object', properties: {} } } }],
+    fail: attempt => attempt === 1 ? 'HTTP 400: unsupported parameter response_format' : null,
+    usage: { prompt_tokens: 4100, completion_tokens: 290, prompt_tokens_details: { cached_tokens: 3000 } },
+  });
+  assert.equal(bodies.length, 2);
+  assert.deepEqual(records.map(({ event }) => event), [
+    'runtime_v2_provider_context_audit', 'runtime_v2_provider_context_audit_settled',
+    'runtime_v2_provider_context_audit', 'runtime_v2_provider_context_audit_settled',
+  ]);
+  const [first, rejected, retry, completed] = records.map(({ payload }) => payload);
+  assert.equal(retry.dispatchSequence, first.dispatchSequence + 1);
+  assert.equal(rejected.dispatchSequence, first.dispatchSequence);
+  assert.equal(completed.dispatchSequence, retry.dispatchSequence);
+  assert.equal(retry.protocol, 'openai_chat');
+  assert.deepEqual(retry.prefixChanges, ['request_options']);
+  assert.equal(retry.commonMessageCount, 2);
+  assert.ok(retry.estimates.workspaceRules > 0 && retry.estimates.skillCatalog > 0 && retry.estimates.skillBody > 0);
+  assert.equal(retry.mcpSchemaCount, 1);
+  assert.equal(rejected.inputTokens, null);
+  assert.equal(rejected.mcpSchemasWithoutCall, null);
+  assert.equal(completed.inputTokens, 4100);
+  assert.equal(completed.uncachedInputTokens, 1100);
+  assert.equal(completed.mcpSchemasWithoutCall, 1);
+  assert.equal(completed.estimatedMcpTokensWithoutCall, retry.estimates.mcpSchema);
+  assert.doesNotMatch(JSON.stringify(records), /private|127\.0\.0\.1/u);
+});
+
+test('context audit distinguishes reordered tools, changed descriptions, compaction, and a model switch', () => {
+  const { beginProviderContextAudit } = loadStreaming(async () => {}, async () => () => {}, 'src/lib/providerContextAudit.ts');
+  const records = [];
+  const audit = { runId: 'shape-run', turnId: 'shape-turn', commandKey: 'shape-step', lane: 'main',
+    log: (event, payload) => records.push({ event, payload }) };
+  const toolA = { name: 'a', description: 'tool A fixture' };
+  const toolB = { name: 'b', description: 'tool B fixture' };
+  const receipt = [{ role: 'assistant', tool_calls: [{ id: 'skill-call', function: { name: 'load_skill' } }] }, {
+    role: 'tool', tool_call_id: 'skill-call', content: JSON.stringify({ type: 'skill.loaded', content: 'Loaded Skill body' }),
+  }];
+  const modelMessages = [...messages, ...receipt];
+  const url = 'https://fixture.example/api/chat/completions';
+  beginProviderContextAudit(audit, { messages: modelMessages, tools: [toolA, toolB] }, 'same', url, 'openai_chat');
+  beginProviderContextAudit(audit, { messages: modelMessages, tools: [toolB, toolA] }, 'same', url, 'openai_chat');
+  beginProviderContextAudit({ ...audit, compacted: true }, { messages, tools: [toolB, { ...toolA, description: 'edited' }] }, 'other', url, 'openai_chat');
+  assert.deepEqual(records.map(row => row.payload.prefixChanges), [[], ['tool_order'], ['model', 'tool_schema', 'compaction']]);
+  assert.equal(records[1].payload.commonMessageCount, modelMessages.length);
+  assert.ok(records[1].payload.estimates.skillBody > 0);
+  assert.equal(records[2].payload.estimates.skillBody, 0);
+});
 test('native format fallback does not repeat and final errors are delivered once', async () => {
   const r = await nativeRequest({ fail: () => 'HTTP 422: unsupported response_format', tolerateError: true });
   assert.equal(r.bodies.length, 2); assert.equal(r.errors.length, 1); assert.equal(r.done, 0); assert.equal(r.listeners.size, 0);
+});
+test('Rust SSE errors carry HTTP status and Retry-After to provider recovery', async () => {
+  const { classifyProviderRequestFailure } = loadStreaming(async () => {}, async () => () => {}, 'src/lib/providerRequestFailure.ts');
+  const r = await nativeRequest({
+    fail: () => ({ http_status: 429, retry_after: '7', error: 'HTTP 429 Too Many Requests: {"error":{"code":"rate_limit_exceeded"}}' }),
+    tolerateError: true,
+  });
+  assert.equal(r.bodies.length, 1);
+  assert.equal(r.errors.length, 1);
+  assert.deepEqual(classifyProviderRequestFailure(r.error), {
+    kind: 'transient', status: 429, code: 'rate_limit_exceeded', retryAfterMs: 7000,
+  });
 });
 test('invalid schema, unrelated HTTP errors and interrupted streams never withdraw the format contract', async () => {
   for (const message of ['HTTP 400: invalid schema in response_format', 'HTTP 400: invalid_json_schema for response_format', 'HTTP 400: messages invalid', 'HTTP 400: messages contain unsupported role; response_format=json_object', 'HTTP 400: response_format.json_schema uses unsupported keyword anyOf', 'HTTP 500: response_format unsupported', 'HTTP 500: backend error 400 response_format unsupported', 'stream interrupted response_format unsupported']) {
     const r = await nativeRequest({ fail: () => message, tolerateError: true });
     assert.equal(r.bodies.length, 1, message); assert.equal(r.errors.length, 1); assert.equal(r.done, 0);
   }
+});
+test('optional thinking, assistant reasoning, and json_schema fallback matchers reject invalid schemas safely', () => {
+  const {
+    isUnsupportedThinkingOption,
+    isUnsupportedAssistantReasoningOption,
+    isUnsupportedJsonSchemaResponseFormat,
+  } = loadStreaming(async () => {}, async () => () => {}, 'src/lib/streamResponseFormat.ts');
+  assert.equal(isUnsupportedThinkingOption('HTTP 400: Unsupported parameter: thinking'), true);
+  assert.equal(isUnsupportedThinkingOption('HTTP 422: {"detail":[{"type":"extra_forbidden","loc":["body","thinking_budget"]}]}'), true);
+  assert.equal(isUnsupportedThinkingOption('HTTP 400: thinking mode error'), false);
+  assert.equal(isUnsupportedAssistantReasoningOption('HTTP 400: Unknown field messages[1].reasoning_content'), true);
+  assert.equal(isUnsupportedAssistantReasoningOption('HTTP 400: The `reasoning_content` in the thinking mode must be passed back to the API.'), false);
+  assert.equal(isUnsupportedJsonSchemaResponseFormat('HTTP 400: response_format.type json_schema is not supported; only json_object is supported'), true);
+  assert.equal(isUnsupportedJsonSchemaResponseFormat('HTTP 400: invalid schema in response_format'), false);
+  assert.equal(isUnsupportedJsonSchemaResponseFormat('HTTP 400: response_format.json_schema uses unsupported keyword anyOf'), false);
 });
 test('visible output, hidden output and cancellation all fence optional-format retries', async () => {
   for (const options of [{ afterOutput: true }, { afterOutput: true, hidden: true }, { abort: true }]) {

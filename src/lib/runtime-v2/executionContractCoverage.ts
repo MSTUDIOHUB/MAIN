@@ -1,40 +1,226 @@
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2Event } from "./events";
-import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractMutationTargets, scheduledCommandsByKey } from "./executionContract";
-import { workspacePathsReferToSameFile } from "../workspacePaths";
-import { analyzeValidationCommand } from "../validationContract";
-import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
-import { runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
+import { deriveRuntimeV2ExecutionContractRevisions, runtimeV2ExecutionContractSlots, scheduledCommandsByKey, type RuntimeV2ExecutionContract, type RuntimeV2ExecutionContractValidation } from "./executionContract";
+import { analyzeValidationCommand, normalizeValidationWorkspaceCwd } from "../validationContract";
+import { canonicalJson } from "../canonicalJson";
+import { resolveWorkspaceMutationRequests, type WorkspaceMutationOperation } from "../workspaceMutationTools";
+import {
+  comparableMutationVersion,
+  isRuntimeV2FileVersion,
+  runtimeV2DeliveredWorkspacePaths,
+  runtimeV2WorkspaceChangeReceipts,
+} from "./validationReceipt";
 
-/** Uses only already-admitted, passing validators at the current mutation
- * boundary. Declared checks are obligations, not optional report decoration. */
+/** Keep same-Turn effects across a revision while the exact target and
+ * operation stay in scope and the ledger still supports its written version. */
+export function deriveRuntimeV2ExecutionContractMutationCoverage(
+  state: TurnAggregateV1,
+  revisions = deriveRuntimeV2ExecutionContractRevisions(state),
+) {
+  const contract = revisions[revisions.length - 1];
+  const committedTargets: string[] = [];
+  const pendingTargets: string[] = [];
+  let latestMutationSequence: number | null = null;
+  let latestMutationTargets: string[] = [];
+  if (!contract) return { committedTargets, pendingTargets, latestMutationSequence, latestMutationTargets };
+
+  const pathFor = (target: string) => normalizeValidationWorkspaceCwd(target, state.turn.workspaceKey);
+  const commands = scheduledCommandsByKey(state);
+  const delivered = new Set(runtimeV2DeliveredWorkspacePaths(state).map(pathFor));
+  const mutations = new Map<string, {
+    sequence: number;
+    operation?: WorkspaceMutationOperation | null;
+    version: string | null;
+  }>();
+  for (const receipt of runtimeV2WorkspaceChangeReceipts(state)) {
+    if (receipt.run.turnId !== state.turn.turnId || receipt.run.sessionEpoch !== state.turn.sessionEpoch ||
+        receipt.run.sessionKey !== state.turn.sessionKey) continue;
+    const command = receipt.type === "tool.completed" ? commands.get(receipt.idempotencyKey) : undefined;
+    const toolName = String(command?.payload.toolName || "");
+    const requests = receipt.type === "tool.completed" ? receipt.mutationRequests ?? resolveWorkspaceMutationRequests(
+      toolName, command?.payload.arguments as Record<string, unknown> | undefined, receipt.presentation?.target,
+    ) : undefined;
+    const childOperation = receipt.type === "subagent.completed"
+      ? state.subagents.find(job => job.id === receipt.jobId)?.implementationOperation
+      : undefined;
+    for (const item of receipt.evidence) {
+      if (item.kind !== "mutation") continue;
+      const path = pathFor(item.target);
+      if (!path) continue;
+      let operation = childOperation ?? requests?.find(request => pathFor(request.target) === path)?.operation;
+      if (receipt.type === "tool.completed" && toolName === "write_file" && !receipt.mutationRequests) {
+        // A historical write_file may either create a path or overwrite it.
+        const previousVersion = comparableMutationVersion(item.previousVersion);
+        operation = previousVersion === "deleted" ? "create" : previousVersion ? "modify" : undefined;
+      }
+      mutations.set(path, { sequence: receipt.sequence, operation, version: item.version });
+    }
+  }
+
+  const observations = new Map<string, { sequence: number; version: string }>();
+  for (const event of state.events) {
+    if (event.type !== "observation.recorded" && (event.type !== "tool.completed" || event.status !== "succeeded" ||
+        event.receiptOrigin === "replayed")) continue;
+    const evidence = event.type === "observation.recorded" ? [event.evidence] : event.evidence;
+    for (const item of evidence) {
+      const path = pathFor(item.target);
+      if (path && item.kind === "source" && item.version && isRuntimeV2FileVersion(item.version)) {
+        observations.set(path, { sequence: event.sequence, version: comparableMutationVersion(item.version) ?? item.version });
+      }
+    }
+    if (event.type === "tool.completed") {
+      for (const item of event.observedWorkspaceRemovals || []) {
+        const path = pathFor(item.target);
+        if (path) observations.set(path, { sequence: event.sequence, version: "deleted" });
+      }
+    }
+  }
+
+  const targetOperations = contract.changes.flatMap(change => change.operation === "preserve" ? [] :
+    change.targets.map(target => ({ target, operation: change.operation })));
+  for (const { target, operation } of targetOperations) {
+    if (committedTargets.includes(target) || pendingTargets.includes(target)) continue;
+    const path = pathFor(target);
+    const mutation = path ? mutations.get(path) : undefined;
+    if (!path || !mutation || (mutation.operation && mutation.operation !== operation)) {
+      pendingTargets.push(target);
+      continue;
+    }
+    let admittedAt = contract.recordedAtSequence;
+    for (let index = revisions.length - 2; index >= 0; index -= 1) {
+      const prior = revisions[index]!;
+      if (!prior.changes.some(item => item.operation === operation && item.targets.some(candidate => pathFor(candidate) === path))) break;
+      admittedAt = prior.recordedAtSequence;
+    }
+    const version = isRuntimeV2FileVersion(mutation.version) ? comparableMutationVersion(mutation.version) : null;
+    const observation = observations.get(path);
+    const inherited = mutation.sequence < contract.recordedAtSequence;
+    const drifted = version && observation && observation.sequence > mutation.sequence && observation.version !== version;
+    const effective = !version || (delivered.has(path) && (version === "deleted") === (operation === "delete"));
+    if (mutation.sequence <= admittedAt || drifted || !effective ||
+        (inherited && (!version || mutation.operation !== operation))) {
+      pendingTargets.push(target);
+      continue;
+    }
+    committedTargets.push(target);
+    if (latestMutationSequence === null || mutation.sequence > latestMutationSequence) {
+      latestMutationSequence = mutation.sequence;
+      latestMutationTargets = [];
+    }
+    if (mutation.sequence === latestMutationSequence) latestMutationTargets.push(target);
+  }
+  return { committedTargets, pendingTargets, latestMutationSequence, latestMutationTargets };
+}
+
+type ValidationReceipt = Extract<RuntimeV2Event, { type: "validation.completed" }>;
+
+export function runtimeV2ContractValidationInvocation(check: RuntimeV2ExecutionContractValidation) {
+  if ((check.kind === "finite_command" || check.kind === "assertion") && check.command) {
+    return { toolName: "run_command", arguments: { command: check.command, cwd: check.cwd || "." } };
+  }
+  if (!check.actions || !check.checks) return;
+  if (check.kind === "browser" && check.url) return {
+    toolName: "browser_evaluate", arguments: { url: check.url, actions: check.actions, checks: check.checks },
+  };
+  if (check.kind === "desktop" && check.appName) return {
+    toolName: "computer_use", arguments: { app_name: check.appName, actions: check.actions, checks: check.checks },
+  };
+}
+
+function matchesValidationInvocation(check: RuntimeV2ExecutionContractValidation, tool: string, args: Record<string, unknown>, workspace: string) {
+  const suppliedCommand = String(args.command || args.cmd || "").trim();
+  if (check.kind === "unity_playmode") return tool === "run_command" && suppliedCommand === check.command &&
+    normalizeValidationWorkspaceCwd(args.cwd, workspace) === ".";
+  const invocation = runtimeV2ContractValidationInvocation(check);
+  if (invocation) {
+    if (invocation.toolName !== tool) return false;
+    if (tool === "run_command") {
+      const cwd = normalizeValidationWorkspaceCwd(check.cwd, workspace);
+      return cwd !== null && suppliedCommand === check.command && normalizeValidationWorkspaceCwd(args.cwd, workspace) === cwd;
+    }
+    return Object.entries(invocation.arguments).every(([name, value]) => String(args[name] || "").trim() === value);
+  }
+  if (check.kind === "browser") return tool === "browser_evaluate";
+  if (check.kind === "desktop") return tool === "computer_use";
+  const spec = analyzeValidationCommand(suppliedCommand).spec;
+  return check.kind === "assertion" && tool === "run_command" && spec?.kind === "finite_command" && spec.capability === "inline_assertion";
+}
+
+export function runtimeV2ContractSlotForCall(contract: RuntimeV2ExecutionContract, tool: string, args: Record<string, unknown>, workspace: string) {
+  const matching = runtimeV2ExecutionContractSlots(contract).filter(({ check }) => matchesValidationInvocation(check, tool, args, workspace));
+  const [slot] = matching;
+  return matching.length === 1 ? slot : undefined;
+}
+
+export function runtimeV2ContractValidationAttempts(state: TurnAggregateV1, contract: RuntimeV2ExecutionContract) {
+  const commands = scheduledCommandsByKey(state);
+  const slots = runtimeV2ExecutionContractSlots(contract);
+  const mutations = runtimeV2WorkspaceChangeReceipts(state);
+  const boundary = mutations[mutations.length - 1]?.sequence ?? -1;
+  const workspace = state.turn.workspaceKey;
+  const testObservations = new Map<string, { readonly sequence: number; readonly version: string }>();
+  if (slots.some(({ check }) => check.kind === "unity_playmode")) {
+    for (const event of state.events) {
+      const evidence = event.type === "observation.recorded" ? [event.evidence]
+        : event.type === "tool.completed" && event.status === "succeeded" && event.receiptOrigin !== "replayed" ? event.evidence : [];
+      for (const item of evidence) {
+        const path = item.kind === "source" && item.version && normalizeValidationWorkspaceCwd(item.target, workspace);
+        if (path && item.version) testObservations.set(path, { sequence: event.sequence, version: item.version.replace(/^sha256-/, "") });
+      }
+    }
+  }
+  const attempts = new Map<string, ValidationReceipt>();
+  for (const event of state.events) {
+    if (event.type !== "validation.completed" || event.sequence <= Math.max(boundary, contract.recordedAtSequence) ||
+        event.run.runId !== state.run?.identity.runId || event.run.turnId !== state.turn.turnId ||
+        event.run.sessionKey !== state.turn.sessionKey || event.run.sessionEpoch !== state.turn.sessionEpoch ||
+        event.failureReasonCode === "contract_validation_already_attempted") continue;
+    const command = commands.get(event.idempotencyKey);
+    if (command?.kind !== "execute_validation") continue;
+    const authority = command.payload.validationAuthority as ValidationReceipt["authority"];
+    const bound = authority?.contractSlot;
+    const args = (command.payload.arguments || {}) as Record<string, unknown>;
+    const tool = String(command.payload.toolName || "");
+    const slot = bound
+      ? bound.revision === contract.revision && slots.find(item => item.slotId === bound.slotId &&
+        matchesValidationInvocation(item.check, tool, args, state.turn.workspaceKey))
+      : runtimeV2ContractSlotForCall(contract, tool, args, state.turn.workspaceKey);
+    if (!slot || (bound && (event.authority?.contractSlot?.revision !== bound.revision ||
+        event.authority.contractSlot.slotId !== bound.slotId))) continue;
+    if (slot.check.kind === "unity_playmode") {
+      const binding = command.payload.unityPlayModeBinding as { expectedVersions?: Record<string, string | null> } | undefined;
+      if (!bound || authority?.useProjectEditor !== true || !binding?.expectedVersions ||
+          canonicalJson(authority.expectedTestCaseNames ?? []) !== canonicalJson(slot.check.expectedTestCaseNames ?? [])) continue;
+      const drifted = (slot.check.testSourcePaths || []).some(target => {
+        const path = normalizeValidationWorkspaceCwd(target, workspace);
+        if (!path) return true;
+        const observed = testObservations.get(path);
+        return observed && observed.sequence > event.sequence &&
+          observed.version !== binding.expectedVersions?.[path]?.replace(/^sha256-/, "");
+      });
+      if (drifted) continue;
+    }
+    const previous = attempts.get(slot.slotId);
+    // A tool that never ran cannot contradict a pass from this same version.
+    if (event.failureKind !== "not_executed" || !previous?.passed || previous.failureKind === "not_executed") {
+      attempts.set(slot.slotId, event);
+    }
+  }
+  return attempts;
+}
+
 export function deriveRuntimeV2ExecutionContractCoverage(
   state: TurnAggregateV1,
-  currentPasses: readonly Extract<RuntimeV2Event, { type: "validation.completed" }>[],
+  currentPasses: readonly ValidationReceipt[],
 ) {
-  const contract = deriveRuntimeV2ExecutionContract(state);
+  const revisions = deriveRuntimeV2ExecutionContractRevisions(state);
+  const contract = revisions[revisions.length - 1];
   if (!contract) return { complete: true, pendingTargets: [], missingValidationIndexes: [] };
-  const commands = scheduledCommandsByKey(state);
-  const mutations = runtimeV2WorkspaceChangeReceipts(state).flatMap((event) => event.type === "tool.completed" && event.sequence > contract.recordedAtSequence
-    ? event.evidence.filter((item) => item.kind === "mutation") : []);
-  const pendingTargets = runtimeV2ExecutionContractMutationTargets(contract).filter((target) =>
-    !mutations.some((item) => workspacePathsReferToSameFile(item.target, target)));
-  const missingValidationIndexes = contract.validations.flatMap((check, index) => {
-    const latest = [...state.events].reverse().find((event) => {
-      if (!isRuntimeV2ValidationAttempt(event)) return false;
-      if (event.sequence <= contract.recordedAtSequence) return false;
-      const request = commands.get(event.idempotencyKey);
-      const args = request?.payload.arguments as Record<string, unknown> | undefined;
-      const name = request?.payload.toolName;
-      if (check.kind === "finite_command") return name === "run_command" && String(args?.command || "").trim() === check.command?.trim();
-      if (check.kind === "browser") return name === "browser_evaluate";
-      if (check.kind === "desktop") return name === "computer_use";
-      const analysis = analyzeValidationCommand(String(args?.command || ""));
-      return name === "run_command" && analysis.spec?.kind === "finite_command" && analysis.spec.capability === "inline_assertion";
-    });
-    // A later failure of this exact obligation invalidates its earlier pass,
-    // even if an unrelated validator subsequently succeeds.
-    const covered = latest?.type === "validation.completed" && currentPasses.some((event) => isRuntimeV2ValidationAttempt(event) && event.passed && event.sequence === latest.sequence);
+  const { pendingTargets } = deriveRuntimeV2ExecutionContractMutationCoverage(state, revisions);
+  const attempts = runtimeV2ContractValidationAttempts(state, contract);
+  const missingValidationIndexes = runtimeV2ExecutionContractSlots(contract).flatMap(({ slotId, index }) => {
+    const latest = attempts.get(slotId);
+    const covered = latest?.passed && currentPasses.some(event => event.sequence === latest.sequence);
     return covered ? [] : [index];
   });
   return { complete: !pendingTargets.length && !missingValidationIndexes.length, pendingTargets, missingValidationIndexes };

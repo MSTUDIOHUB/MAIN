@@ -162,40 +162,40 @@ async function findMatchesInDirectory(directoryPath, regex) {
 
 export async function collectPublicReleaseArtifacts({ rootDir, version, appName = APP_NAME }) {
   const escapedVersion = escapeRegex(version);
-  const POSSIBLE_TARGETS = [
-    "release",
-    "x86_64-pc-windows-msvc/release",
-    "universal-apple-darwin/release",
-    "aarch64-apple-darwin/release",
-    "x86_64-apple-darwin/release",
-  ];
+  const macTargets = ["aarch64-apple-darwin/release"];
+  const windowsTargets = ["release", "x86_64-pc-windows-msvc/release"];
 
   const specs = [
     {
       id: "mac-share-zip",
-      label: "macOS unsigned share zip",
-      relativeExactPath: path.join("bundle", "macos", `${appName}-${version}-macOS-unsigned-share.zip`),
+      label: "macOS Apple Silicon unsigned share ZIP",
+      targets: macTargets,
+      relativeExactPath: path.join("bundle", "macos", `${appName}-${version}-macOS-apple-silicon-unsigned-share.zip`),
     },
     {
       id: "mac-dmg",
-      label: "macOS dmg",
+      label: "macOS Apple Silicon DMG",
+      targets: macTargets,
       relativeDirectoryPath: path.join("bundle", "dmg"),
-      regex: new RegExp(`^${escapeRegex(appName)}_${escapedVersion}_.+\\.dmg$`, "i"),
+      regex: new RegExp(`^${escapeRegex(appName)}_${escapedVersion}_(?:aarch64|arm64)\\.dmg$`, "i"),
     },
     {
       id: "windows-portable",
-      label: "Windows portable exe",
-      relativeExactPath: path.join("portable", `${appName}-${version}-windows-portable.exe`),
+      label: "Windows portable ZIP",
+      targets: windowsTargets,
+      relativeExactPath: path.join("portable", `${appName}_${version}_windows_x64.zip`),
     },
     {
       id: "windows-nsis",
       label: "Windows NSIS installer",
+      targets: windowsTargets,
       relativeDirectoryPath: path.join("bundle", "nsis"),
       regex: new RegExp(`^${escapeRegex(appName)}_${escapedVersion}_.+\\.exe$`, "i"),
     },
     {
       id: "windows-msi",
       label: "Windows MSI installer",
+      targets: windowsTargets,
       relativeDirectoryPath: path.join("bundle", "msi"),
       regex: new RegExp(`^${escapeRegex(appName)}_${escapedVersion}_.+\\.msi$`, "i"),
     },
@@ -206,7 +206,7 @@ export async function collectPublicReleaseArtifacts({ rootDir, version, appName 
   for (const spec of specs) {
     if (spec.relativeExactPath) {
       const candidates = [];
-      for (const target of POSSIBLE_TARGETS) {
+      for (const target of spec.targets) {
         const fullPath = path.join(rootDir, "src-tauri", "target", target, spec.relativeExactPath);
         if (await pathExists(fullPath)) {
           const stat = await fs.stat(fullPath);
@@ -227,7 +227,7 @@ export async function collectPublicReleaseArtifacts({ rootDir, version, appName 
 
     if (spec.relativeDirectoryPath && spec.regex) {
       const basenameToArtifact = new Map();
-      for (const target of POSSIBLE_TARGETS) {
+      for (const target of spec.targets) {
         const dirPath = path.join(rootDir, "src-tauri", "target", target, spec.relativeDirectoryPath);
         if (!(await pathExists(dirPath))) {
           continue;
@@ -398,11 +398,6 @@ export async function preparePublicRelease({
 
 export const UPDATER_PLATFORM_ASSETS = [
   {
-    id: "darwin-x86_64",
-    fileName: ({ appName, version }) => `${appName}_${version}_updater_darwin_x86_64.app.tar.gz`,
-    aliases: ["darwin-x86_64", "darwin-x86_64-app"],
-  },
-  {
     id: "darwin-aarch64",
     fileName: ({ appName, version }) => `${appName}_${version}_updater_darwin_aarch64.app.tar.gz`,
     aliases: ["darwin-aarch64", "darwin-aarch64-app"],
@@ -448,9 +443,7 @@ export async function buildUpdaterManifest({
 
   const existingManifest = await readExistingManifest(existingManifestPath, version);
   const manifestNotes = preserveExistingNotes && existingManifest?.notes ? existingManifest.notes : notes;
-  const platforms = {
-    ...(existingManifest?.platforms || {}),
-  };
+  const platforms = {};
   const discoveredPlatformIds = [];
 
   for (const spec of UPDATER_PLATFORM_ASSETS) {
@@ -458,6 +451,13 @@ export async function buildUpdaterManifest({
     const assetPath = path.join(assetsDir, fileName);
 
     if (!(await pathExists(assetPath))) {
+      for (const alias of spec.aliases) {
+        const entry = existingManifest?.platforms[alias];
+        if (typeof entry?.url === "string" && URL.canParse(entry.url) &&
+            new URL(entry.url).pathname.endsWith(`/${encodeURIComponent(fileName)}`)) {
+          platforms[alias] = entry;
+        }
+      }
       continue;
     }
 

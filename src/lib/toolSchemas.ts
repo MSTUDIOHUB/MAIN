@@ -516,7 +516,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
           objective: { type: "string", description: "子智能体要独立完成的明确目标" },
           delegation_reason: { type: "string", description: "可选：为什么该任务值得独立委派；省略时由运行时补充中性原因" },
-          success_criteria: { type: "string", description: "可选：可判定的成功标准；省略时要求返回与目标相关的实质性工具证据" },
+          evidence_refs: { type: "string", description: "可选协作提案必填。源码审查填写主要目标对应的确切证据 ID。由运行时列出的其他固定候选也可引用回执里的精确工作区文件路径。多个引用以逗号或换行分隔。" },
+          parent_work: { type: "string", description: "可选协作提案必填。说明子任务运行期间父线程会同时推进的独立工作，并引用已知的父线程目标路径。" },
+          parent_paths: { type: "string", description: "源码审查的可选协作提案必填。填写父线程会继续处理的已读取工作区相对路径，以逗号或换行分隔。与 required_paths 不重叠，最多 6 个。" },
+          success_criteria: { type: "string", description: "可选协作提案必填。描述可判定的具体交付标准，并指明需要引用的证据。" },
           name: { type: "string", description: "可选显示名称，如 Euler；省略时由 MAIN 自动命名" },
           role: { type: "string", description: "可选角色，如 explorer、reviewer、tester、docs" },
           scope: { type: "string", description: "可选的职责边界说明；不能替代 objective 和 success_criteria" },
@@ -549,12 +552,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "wait_subagents",
-      description: "等待并汇合当前父回合创建的一个或全部子智能体。省略 subagent_ids 时等待本回合全部子智能体；返回摘要、证据、阻塞原因和剩余工作。",
+      description: "汇合当前父回合的子智能体。涉及可选子任务时，填写需要的子任务 ID，并说明父线程的哪项后续动作依赖这份交付。",
       parameters: {
         type: "object",
         properties: {
           subagent_ids: { type: "string", description: "可选，逗号分隔的子智能体 ID；省略则等待全部" },
           collaboration_task_ids: { type: "string", description: "可选，逗号分隔的一次性任务 ID；可与 subagent_ids 二选一" },
+          dependency: { type: "string", description: "等待可选子任务必填。描述依赖其交付的具体父线程动作。" },
         },
         required: [],
       },
@@ -668,7 +672,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "repo_map_search",
-      description: "在 MAIN 内置代码图谱中按符号名、签名、文件路径搜索。优先用于定位相关源码，返回路径、行号、符号类型和短签名，不返回大段源码。",
+      description: "在本地代码图谱中定位符号。命中带 contentVersion 时含当前源码行区间，可将 selector 交给 read_file；其余位置是索引提示。",
       parameters: {
         type: "object",
         properties: {
@@ -763,7 +767,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "read_file",
-      description: "读取源码、Markdown、JSON、日志、纯文本等文件的内容窗口。工作区外的本机绝对路径会先请求用户授权，授权后通过临时附件副本读取。大文件不会伪装成完整内容，会返回 truncated、totalLines、totalChars、returnedLines、nextStartLine 等元数据；需要后续内容时继续用 start_line/end_line/max_lines 读取指定行区间。若单行超过窗口，会返回 0-based、end-exclusive 的 returnedCharRange/nextStartChar；用 start_char 和 max_chars 继续同一版本，相邻结果可直接拼接。遇到 TypeScript/测试报错行号时，优先读取报错行附近窗口，不要全量读取大文件，也不要用 run_command 分段分页读文件。",
+      description: "读取源码、Markdown 或文本的带版本精确内容窗口。仅传 path 时，受支持的大文件可能先返回符号目录；用 symbol 或精确行号读取正文。工作区外的本机文件需要用户授权并通过附件副本读取。truncated 时按 nextStartLine 或 nextStartChar 续读同一版本。",
       parameters: {
         type: "object",
         properties: {
@@ -771,12 +775,14 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           start_line: {
             type: "number",
             description: "可选，1-based 起始行号。适合读取报错行附近或继续读取 nextStartLine。",
-            runtimeIdentityDefault: 1,
           },
           end_line: { type: "number", description: "可选，1-based 结束行号。可与 start_line 搭配读取精确范围。" },
           max_lines: { type: "number", description: "可选，最多返回多少行。大文件默认只返回安全窗口；继续读取时通常传 nextStartLine 和 max_lines。" },
           start_char: { type: "number", description: "可选，0-based Unicode code-point 字符游标。仅用于 returnedCharRange/nextStartChar 续读；不要与行窗口参数混用。" },
           max_chars: { type: "number", description: "可选，字符窗口上限。与 start_char 配合可无损续读超长单行。" },
+          view: { type: "string", enum: ["source"], description: "从文件开头读取原文窗口，即使文件有符号目录。" },
+          symbol: { type: "string", description: "工作区内的限定符号名（如 PoolManager.Release）、目录返回的 selector 或 Markdown 标题。符号续读传同一 symbol、expected_version 和一个续读游标。显式行区间优先。" },
+          expected_version: { type: "string", description: "可选，同版本继续读取时传入上次返回的 contentVersion。" },
         },
         required: ["path"],
       },
@@ -1078,7 +1084,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           launch: { type: "boolean", description: "可选，是否先启动应用，默认 false。开发态 Tauri 通常先用 execute_command 启动，再用本工具控制。" },
           activate: { type: "boolean", description: "可选，执行前是否将目标应用置于前台，默认 true。" },
           actions: { type: "string", description: "可选，逐行受限桌面动作 DSL：activate；inspect；click: 无障碍名称；fill: 无障碍名称 => 文本；press: Enter|Tab|Escape|Space|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Delete；wait_for: 可访问文本；wait: 毫秒；choose_file: 工作区相对文件。click/fill 使用 Accessibility 标签而非坐标。" },
-          checks: { type: "string", description: "可选，逐行断言 DSL：text: 文本；not_text: 文本；window: 标题；not_window: 标题；role: AXRole；not_role: AXRole；dialog: visible|hidden。交互验收应使用动作前为假、动作后为真的断言（例如 dialog: visible），避免用初始已存在的文本充当因果证据。" },
+          checks: { type: "string", description: "用于验收时必填。逐行断言 DSL：text: 文本；not_text: 文本；window: 标题；not_window: 标题；role: AXRole；not_role: AXRole；dialog: visible|hidden。交互验收使用动作前为假、动作后为真的可观察断言。" },
           screenshot: { type: "boolean", description: "可选，是否截取目标应用首个窗口到 .MAIN/desktop-validation/，默认 false。截图会捕获真实桌面内容，应仅在验收确有需要时开启。" },
           timeout_ms: { type: "number", description: "可选，整次桌面控制调用的总时间预算，默认 15000，最大 120000；预算耗尽会返回结构化 timeout，不会由宿主强杀后丢失诊断。" },
         },
@@ -1149,7 +1155,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "get_project_skeleton",
-      description: "极速获取项目宏观目录树。支持 Unity 感知：自动识别 .asmdef 模块边界、折叠超过12个 .cs 文件的目录、弹性穿透无关键文件的层级。优先用于全局架构理解。",
+      description: "查看工作区或子目录的结构。需要带文件行数、符号签名与行区间的目录导航时使用 detail: symbols，再用 read_file 读取相关源码。",
       parameters: {
         type: "object",
         properties: {
@@ -1157,6 +1163,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
             type: "number",
             description: "目录遍历最大深度（默认 4）",
           },
+          path: { type: "string", description: "可选，工作区内的子目录，默认根目录。" },
+          detail: { type: "string", enum: ["tree", "symbols"], description: "可选，路径树或带文件行数与符号范围的骨架。" },
         },
         required: [],
       },
@@ -1166,13 +1174,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "get_file_outline",
-      description: "提取 C# 文件的类型定义和 public/protected 成员签名（方法、属性），剔除函数体。用于在不读取完整源码的情况下快速理解类的接口和耦合关系。",
+      description: "查看支持语言的文件结构和符号签名与行区间，供后续定位源码。",
       parameters: {
         type: "object",
         properties: {
           path: {
             type: "string",
-            description: "C# 文件路径（相对于工作区根目录，或绝对路径）",
+            description: "工作区内的文件路径。",
           },
         },
         required: ["path"],

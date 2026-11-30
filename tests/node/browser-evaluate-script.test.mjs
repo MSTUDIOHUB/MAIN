@@ -4,7 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { access, cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import fsSync from "node:fs";
 
 const workspaceRoot = process.cwd();
@@ -28,8 +28,8 @@ async function startServer(html) {
   };
 }
 
-async function runBrowserEvaluate(input, cwd = workspaceRoot) {
-  const child = spawn(process.execPath, [browserEvaluateScript], {
+async function runBrowserEvaluate(input, cwd = workspaceRoot, script = browserEvaluateScript) {
+  const child = spawn(process.execPath, [script], {
     cwd,
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -114,7 +114,7 @@ test("browser evaluator reports a stable missing-selector specification error wi
   assert.equal(first.failedAction.selectorFingerprint, second.failedAction.selectorFingerprint);
 });
 
-test("browser evaluator keeps a navigation failure transient instead of labeling it as a deterministic blank page", async () => {
+test("browser evaluator reports an unreachable local service before page assertions run", async () => {
   const server = await startServer("<!doctype html><main>temporary</main>");
   const unavailableUrl = server.url;
   await server.close();
@@ -126,11 +126,27 @@ test("browser evaluator keeps a navigation failure transient instead of labeling
   });
 
   assert.equal(result.ok, false);
-  assert.ok(result.failureReasons.includes("runtime_error"));
+  assert.deepEqual(result.failureReasons, ["browser_service_not_ready"]);
+  assert.equal(result.failureType, "browser_service_not_ready");
   assert.equal(result.failureReasons.includes("blank_page"), false);
   assert.equal(result.navigationCompleted, false);
   assert.equal(result.validationSpecError, null);
   assert.match(result.error, /ERR_CONNECTION_REFUSED|ECONNREFUSED/);
+});
+
+test("a packaged browser runtime missing its Playwright module reports not-ready before navigation", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "main-missing-browser-runtime-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const scripts = path.join(directory, "scripts");
+  const runtime = path.join(directory, "browser-runtime", "runtime");
+  await Promise.all([mkdir(scripts), mkdir(runtime, { recursive: true })]);
+  const script = path.join(scripts, "browser_evaluate.mjs");
+  await Promise.all([cp(browserEvaluateScript, script), writeFile(path.join(runtime, "manifest.json"), "{}")]);
+  const result = await runBrowserEvaluate({ url: "http://127.0.0.1:1", checks: "text: Ready", screenshot: false }, directory, script);
+  assert.equal(result.ok, false);
+  assert.equal(result.failureType, "browser_runtime_unavailable");
+  assert.equal(result.navigationCompleted, false);
+  assert.deepEqual(result.assertions, []);
 });
 
 test("browser evaluator completes a DOM validation without a title/body mismatch", async (t) => {

@@ -1099,17 +1099,156 @@ test("direct Execute completion covers every contracted target and validation", 
   assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(missingCheck), false, "a declared build cannot be silently skipped");
   const complete = aggregateWithValidation("npm test", true, ["behavioral"], { ...contract, changes: [{ ...contract.changes[0], targets: ["src/main.js"] }], validations: [contract.validations[0]] });
   assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(complete), true);
-  let bothChecks = providerResult(missingCheck, { toolCalls: [{ id: "remaining-build", name: "run_command", arguments: { command: "npm run build" } }] });
+  assert.deepEqual(runtime.decideNextCommands(missingCheck)[0].payload.arguments, { command: "npm run build", cwd: "." });
+  let bothChecks = missingCheck;
   bothChecks = executePendingTool(bothChecks, { type: "validation.completed", passed: true, evidence: [{ id: "build-evidence", kind: "validation", target: "npm run build", version: "passed" }], presentation: { toolName: "run_command", target: "npm run build" } });
   assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(bothChecks), true, "all declared checks may conclude");
   bothChecks = providerResult(bothChecks, { toolCalls: [{ id: "later-edit", name: "apply_patch", arguments: { patch: "fixture" } }] });
   bothChecks = executePendingTool(bothChecks, { type: "tool.completed", status: "succeeded", evidence: [{ id: "newer-edit", kind: "mutation", target: "src/main.js", version: "v3" }] });
   assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(bothChecks), false, "a later edit invalidates both earlier checks");
-  let failedCheck = providerResult(missingCheck, { toolCalls: [{ id: "test-now-fails", name: "run_command", arguments: { command: "npm test" } }] });
-  failedCheck = executePendingTool(failedCheck, { type: "validation.completed", passed: false, failureKind: "assertion_failed", evidence: [{ id: "regressed-test", kind: "validation", target: "npm test", version: "failed" }], presentation: { toolName: "run_command", target: "npm test" } });
-  failedCheck = providerResult(failedCheck, { toolCalls: [{ id: "other-check-passes", name: "run_command", arguments: { command: "npm run build" } }] });
+  let failedCheck = aggregateWithValidation("npm test", false, ["behavioral"], { ...contract, changes: [{ ...contract.changes[0], targets: ["src/main.js"] }] });
   failedCheck = executePendingTool(failedCheck, { type: "validation.completed", passed: true, evidence: [{ id: "other-build", kind: "validation", target: "npm run build", version: "passed" }], presentation: { toolName: "run_command", target: "npm run build" } });
   assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(failedCheck), false, "passing a different check cannot revive an older pass for a now-failing obligation");
+});
+
+test("Execute contract revisions retain current file effects and require the revised checks", () => {
+  const target = "src/main.js";
+  const pendingTarget = "src/toolbar.js";
+  const version = `sha256-${"a".repeat(64)}`;
+  const olderVersion = `sha256-${"b".repeat(64)}`;
+  const { runtimeV2DirectExecuteContractCoverage } = loadTs("src/lib/runtime-v2/phaseTransition.ts");
+  const { deriveRuntimeV2ExecutionContractAdvance } = loadTs("src/store/runtimeV2/executionContractAdvance.ts");
+  const change = (operation, path = target) => ({
+    operation, targets: [path], change: "Apply the repair", expected_outcome: "Works",
+  });
+  const record = (state, key, changes, commands) => {
+    const contract = commandFor(state, "execute_tool", key, {
+      toolName: "record_execution_contract",
+      arguments: {
+        summary: "Repair and verify the behavior",
+        changes,
+        validations: commands.map(command => ({ kind: "finite_command", command, expected_outcome: "Passes" })),
+      },
+    });
+    state = schedule(state, contract);
+    return runtime.transition(state, event(state, "tool.completed", {
+      run: baseRun, idempotencyKey: key, status: "succeeded", evidence: [],
+    }));
+  };
+  const validate = (state, id, command) => {
+    assert.equal(runtime.decideNextCommands(state)[0].payload.arguments.command, command);
+    return executePendingTool(state, {
+      type: "validation.completed", passed: true,
+      evidence: [{ id, kind: "validation", target: command, version: "passed" }],
+      presentation: { toolName: "run_command", target: command },
+    });
+  };
+
+  let state = record(executeAggregate("acting"), "initial-contract", [change("modify")], ["npm test"]);
+  state = providerResult(state, { toolCalls: [{ id: "edit-main", name: "replace_in_file", arguments: { path: target } }] });
+  state = executePendingTool(state, {
+    type: "tool.completed", status: "succeeded", effectKind: "workspace_change",
+    evidence: [{ id: "edit-receipt", kind: "mutation", target, version, previousVersion: olderVersion }],
+  });
+  state = runtime.transition(state, event(state, "phase.changed", {
+    run: baseRun, phase: "validating", reason: "mutation committed",
+  }));
+  const original = validate(state, "original-test", "npm test");
+  const checks = ["npm test", "npm run build"];
+  const revisedChange = { ...change("modify"), expected_outcome: "Works with the corrected test tolerance" };
+  const revised = record(original, "revised-contract", [revisedChange], checks);
+  assert.deepEqual(runtimeV2DirectExecuteContractCoverage(revised), {
+    complete: false, pendingTargets: [], missingValidationIndexes: [0, 1],
+  });
+  assert.deepEqual(deriveRuntimeV2ExecutionContractAdvance(revised).committedTargets, [target]);
+  assert.deepEqual(deriveRuntimeV2ExecutionContractAdvance(revised).pendingTargets, []);
+  const rechecked = validate(revised, "revised-test", "npm test");
+  assert.equal(runtime.decideNextCommands(rechecked)[0].payload.arguments.command, "npm run build");
+  const finished = validate(rechecked, "revised-build", "npm run build");
+  assert.equal(runtime.decideNextCommands(finished)[0].payload.mode, "conclude");
+
+  const expanded = record(original, "expanded-contract", [revisedChange, change("create", pendingTarget)], checks);
+  assert.deepEqual(runtimeV2DirectExecuteContractCoverage(expanded).pendingTargets, [pendingTarget]);
+  const changedOperation = record(original, "delete-contract", [change("delete")], checks);
+  assert.deepEqual(runtimeV2DirectExecuteContractCoverage(changedOperation).pendingTargets, [target]);
+  const reintroduced = record(changedOperation, "modify-again-contract", [revisedChange], checks);
+  assert.deepEqual(runtimeV2DirectExecuteContractCoverage(reintroduced).pendingTargets, [target]);
+  const drifted = runtime.transition(finished, event(finished, "observation.recorded", {
+    run: baseRun, evidence: { id: "drifted-file", kind: "source", target, version: olderVersion },
+  }));
+  assert.deepEqual(runtimeV2DirectExecuteContractCoverage(drifted).pendingTargets, [target]);
+  assert.equal(runtime.decideNextCommands(drifted)[0].payload.mode, "validate");
+});
+
+async function assertSingleAcceptanceConclusion(state, decision) {
+  const fixture = providerRecoveryFixture(async () => assert.fail("acceptance is settled"), undefined,
+    runtime.replayRuntimeV2Events(state.events));
+  await fixture.controller.driveOnce(decision);
+  await fixture.restart().resumeTerminalProjection();
+  const completed = fixture.restart().snapshot().aggregate;
+  assert.equal(completed.terminalOutcome.resultKind, decision.resultKind);
+  assert.equal(completed.events.filter(item => item.type === "run.completed").length, 1);
+  assert.equal(completed.events.filter(item => item.type === "turn.completed").length, 1);
+  assert.equal(completed.events.filter(item => item.type === "projection.published" && item.audience === "final").length, 1);
+  const finals = fixture.projections.filter(item => item.projection.audience === "final");
+  assert.equal(new Set(finals.map(item => item.projection.id)).size, 1);
+}
+
+test("an unrequested legacy desktop check cannot erase static passes or keep an edited Turn active", async () => {
+  const contract = {
+    changes: [{ operation: "modify", targets: ["src/main.js"], change: "repair", expected_outcome: "works" }],
+    validations: [
+      { kind: "finite_command", command: "npm run build", expected_outcome: "compiles" },
+      { kind: "finite_command", command: "npm test", expected_outcome: "test suite passes" },
+      { kind: "desktop", expected_outcome: "actual desktop restart remains unverified" },
+    ],
+  };
+  let state = aggregateWithValidation("npm run build", true, [null], contract);
+  const coverage = loadTs("src/lib/runtime-v2/phaseTransition.ts").runtimeV2DirectExecuteContractCoverage;
+  const end = loadTs("src/store/runtimeV2/executionOutcome.ts").runtimeV2ExecuteTerminalDecision;
+  assert.equal(end({ aggregate: state, signal: new AbortController().signal }), null);
+  assert.equal(runtime.decideNextCommands(state)[0].payload.arguments.command, "npm test");
+  state = executePendingTool(state, { type: "validation.completed", passed: true,
+    evidence: [{ id: "test-evidence", kind: "validation", target: "npm test", version: "pass" }],
+    presentation: { toolName: "run_command", target: "npm test" } });
+  state = providerResult(state, { toolCalls: [{ id: "legacy-desktop", name: "computer_use", arguments: { app_name: "Fixture", actions: "press: Enter" } }] });
+  state = executePendingTool(state, { type: "validation.completed", passed: false, failureKind: "assertion_failed",
+    evidence: [{ id: "desktop-evidence", kind: "validation", target: "Fixture", version: "fail" }],
+    presentation: { toolName: "computer_use", target: "Fixture" } });
+  assert.deepEqual(coverage(state).missingValidationIndexes, [2]);
+  const terminal = end({ aggregate: state, signal: new AbortController().signal, language: "en" });
+  assert.equal(terminal.resultKind, "partial");
+  assert.match(terminal.finalMarkdown, /desktop restart remains unverified/);
+  assert.equal(runtime.decideNextCommands(state, terminal)[0].kind, "finalize_turn");
+  await assertSingleAcceptanceConclusion(state, terminal);
+});
+
+test("a browser pass settles only its declared action and assertion slot", async () => {
+  const first = { kind: "browser", url: "http://127.0.0.1:4173", actions: "click: #restart", checks: "text: Ready", expected_outcome: "mouse" };
+  const second = { ...first, actions: "press: Enter", expected_outcome: "keyboard" };
+  let state = aggregateWithValidation("npm run build", true, ["interaction"], {
+    changes: [{ operation: "modify", targets: ["src/main.js"], change: "repair", expected_outcome: "works" }],
+    validations: [{ kind: "finite_command", command: "npm run build", expected_outcome: "compiles" }, first, second],
+  });
+  const coverage = loadTs("src/lib/runtime-v2/phaseTransition.ts").runtimeV2DirectExecuteContractCoverage;
+  const validate = (name, pass) => executePendingTool(state, { type: "validation.completed", passed: pass,
+    ...(!pass ? { failureKind: "assertion_failed" } : {}),
+    evidence: [{ id: name, kind: "validation", target: first.url, version: pass ? "pass" : "fail" }],
+    presentation: { toolName: "browser_evaluate", target: first.url } });
+  const firstCommand = runtime.decideNextCommands(state)[0];
+  assert.equal(firstCommand.payload.arguments.actions, first.actions);
+  state = validate("mouse-evidence", true);
+  assert.deepEqual(coverage(state).missingValidationIndexes, [2]);
+  const secondCommand = runtime.decideNextCommands(state)[0];
+  assert.equal(secondCommand.payload.arguments.actions, second.actions);
+  assert.notEqual(secondCommand.payload.validationAuthority.contractSlot.slotId, firstCommand.payload.validationAuthority.contractSlot.slotId);
+  state = validate("keyboard-evidence", true);
+  assert.equal(runtime.decideNextCommands(state)[0].payload.mode, "conclude");
+  state = providerResult(state, { visibleText: "The mouse and keyboard checks both passed." });
+  const end = loadTs("src/store/runtimeV2/executionOutcome.ts").runtimeV2ExecuteTerminalDecision;
+  const terminal = end({ aggregate: state, signal: new AbortController().signal });
+  assert.equal(terminal?.resultKind, "success");
+  await assertSingleAcceptanceConclusion(state, terminal);
 });
 
 test("replayed tool commentary in Execute conclusion remains under the recovery lease", () => {
@@ -1297,6 +1436,280 @@ test("an admitted exact command requires its own executed result", () => {
   assert.equal(commandOnlyOutcome(state)?.resultKind, "success");
 });
 
+test("Pipeline history does not authorize diagnostic targets or replace a fresh same-Editor repair verdict", () => {
+  const { runtimeV2EditorConsoleEvidence, runtimeV2EditorDiagnosticScope } = loadTs("src/lib/runtime-v2/editorConsoleEvidence.ts");
+  const { verifiedUnityConsoleRepair } = loadTs("src/lib/runtime-v2/unityCompilation.ts");
+  const { ensureVersionedReadFileResultForModel } = loadTs("src/lib/readFileWindow.ts");
+  const { runtimeV2ToolPreExecutionReceipt } = loadTs("src/store/runtimeV2/executionToolGateReceipt.ts");
+  const path = "Assets/Tests/BreakoutTests.cs";
+  const asmdef = "Assets/Tests/Tests.asmdef";
+  const binding = { instanceId: "unity-official-mcp:21", editorPid: 21, editorVersion: "6000.6.5f1" };
+  const initialSampleAt = Date.parse("2026-11-27T07:01:01.000Z");
+  const initial = runtimeV2EditorConsoleEvidence({ workspace: baseTurn.workspaceKey, binding, args: {}, result: {
+    success: true, data: {
+      items: Array.from({ length: 10 }, (_, idx) => ({ type: "Error", message: `${path}(${idx + 1},5): error CS0246: Missing type.` })),
+      total: 10, cursor: 0, truncated: false,
+      consoleEvidence: { rowSource: "retained", retainedErrors: 10, retainedWarnings: 0, retainedWindowComplete: true },
+      groundTruth: { ageMs: 60, sampledUtc: new Date(initialSampleAt).toISOString(), consoleErrors: 2, consoleWarnings: 0, compiling: false, compilationFailed: true },
+    },
+  } });
+  assert.deepEqual(initial.diagnostics, []);
+  assert.equal(initial.retainedDiagnostics.length, 10);
+  assert.equal(initial.pipeline.live.errors, 2);
+  assert.equal(initial.complete, false);
+  const console = (state, evidence) => operationReceipt(state, "unity_official_mcp_console", {
+    name: "unity_official_mcp_console", arguments: {}, effectKind: "observation", evidence: [], editorConsole: evidence,
+  });
+  let state = console(executeAggregate("observing", [null], { kind: "workspace_change", editorDiagnostics: true }), initial);
+  assert.deepEqual(runtimeV2EditorDiagnosticScope(state).diagnostics, []);
+  const hash = char => `sha256-${char.repeat(64)}`;
+  const read = (previous, char) => operationReceipt(previous, path, { name: "read_file", arguments: { path },
+    modelContent: ensureVersionedReadFileResultForModel(path, "class BreakoutTests {}", hash(char)),
+    evidence: [{ id: `exact-tests-source-${char}`, kind: "source", target: path, version: hash(char) }],
+  });
+  const source = read(state, "a");
+  const write = (previous, char) => operationReceipt(previous, asmdef, {
+    name: "write_file", arguments: { path: asmdef, content: "fixed references" }, effectKind: "workspace_change",
+    evidence: [{ id: `asmdef-${char}`, kind: "mutation", target: asmdef, version: hash(char) }],
+  });
+  const check = (previous, char, change) => {
+    const command = runtime.decideNextCommands(previous, { checkUnityCompilation: true })[0];
+    assert.equal(command.payload.target, asmdef, "retained paths cannot widen the compiler check");
+    previous = schedule(previous, command);
+    return runtime.transition(previous, event(previous, "tool.completed", { run: baseRun, idempotencyKey: command.idempotencyKey,
+      status: change.status === "failed" ? "failed" : "succeeded", evidence: [], modelContent: JSON.stringify({
+        status: "passed", projectRoot: ".", editor: "connected", editorPid: binding.editorPid, editorVersion: binding.editorVersion,
+        kind: "csharp", targets: [{ path: asmdef, version: hash(char) }], ...change,
+      }),
+    }));
+  };
+  const compiled = write(source, "b");
+  const closed = { ...initial.pipeline.live, errors: 0, compilationFailed: false, sampledAt: initialSampleAt + 5_000 };
+  assert.equal(verifiedUnityConsoleRepair(check(compiled, "b", {})), null);
+  assert.equal(verifiedUnityConsoleRepair(check(compiled, "b", { postCompileConsole: { ...closed, ageMs: 2_001 } })), null);
+  assert.equal(verifiedUnityConsoleRepair(check(compiled, "b", { postCompileConsole: closed, editorPid: 23 })), null);
+  assert.equal(verifiedUnityConsoleRepair(check(compiled, "c", { postCompileConsole: closed })), null);
+  assert.equal(verifiedUnityConsoleRepair(check(write(state, "b"), "b", { postCompileConsole: closed })), null);
+  const search = operationReceipt(state, path, { name: "grep_search", arguments: { pattern: "BreakoutTests" },
+    modelContent: ensureVersionedReadFileResultForModel(path, "class BreakoutTests {}", hash("a")),
+    evidence: [{ id: "grep-hit", kind: "source", target: path, version: hash("a") }],
+  });
+  assert.equal(verifiedUnityConsoleRepair(check(write(search, "b"), "b", { postCompileConsole: closed })), null);
+  const failed = check(compiled, "b", { status: "failed", postCompileConsole: closed });
+  assert.equal(verifiedUnityConsoleRepair(failed), null);
+  const shellGate = (aggregate, commandLine) => {
+    const checkpoint = runtime.createRuntimeV2Checkpoint({ revision: aggregate.nextSequence, aggregate, updatedAt: aggregate.updatedAt });
+    const args = { command: commandLine };
+    return runtimeV2ToolPreExecutionReceipt({
+      ports: { get: () => ({ runtimeV2Checkpoints: { [baseTurn.turnId]: checkpoint } }),
+        context: { turnId: baseTurn.turnId, runWorkspace: baseTurn.workspaceKey }, live: { messages: [] }, logStoreEvent() {} },
+      command: { run: baseRun, kind: "execute_tool", phase: "acting", idempotencyKey: "unity-state-check",
+        payload: { toolName: "run_command", arguments: args } }, toolName: "run_command", args, target: commandLine,
+    });
+  };
+  assert.equal(shellGate(state, "ps aux | grep Unity")?.failureReasonCode, "unity_editor_status_requires_bound_probe");
+  assert.equal(shellGate(failed, "sleep 15 && stat Tests.csproj")?.failureReasonCode, "unity_compilation_already_failed");
+  assert.equal(shellGate(failed, "unity --version"), null);
+  const verified = check(compiled, "b", { postCompileConsole: closed });
+  assert.equal(verifiedUnityConsoleRepair(runtime.replayRuntimeV2Events(verified.events))?.receipts.length, 1);
+  const restarted = console(verified, { ...initial, instanceId: "unity-cli:23", editorPid: 23,
+    pipeline: { ...initial.pipeline, live: closed } });
+  assert.equal(verifiedUnityConsoleRepair(restarted), null);
+  assert.equal(runtimeV2EditorDiagnosticScope(restarted).editorPid, 23);
+  assert.equal(runtime.decideNextCommands(restarted, { checkUnityCompilation: true })[0]?.payload.toolName, "unity_compile_project");
+  const newFailure = console(restarted, { ...initial, instanceId: "unity-cli:23", editorPid: 23,
+    pipeline: { ...initial.pipeline, live: { ...initial.pipeline.live, sampledAt: closed.sampledAt + 1_000 } } });
+  const corrected = write(read(newFailure, "d"), "e");
+  assert.equal(verifiedUnityConsoleRepair(check(corrected, "e", { postCompileConsole: closed })), null);
+  const correctedCheck = check(corrected, "e", { editorPid: 23, postCompileConsole: { ...closed, sampledAt: closed.sampledAt + 2_000 } });
+  assert.equal(verifiedUnityConsoleRepair(correctedCheck)?.receipts.length, 1);
+  const later = console(check(compiled, "b", {}), { ...initial, instanceId: "unity-cli:21",
+    pipeline: { ...initial.pipeline, live: closed } });
+  assert.equal(verifiedUnityConsoleRepair(later)?.receipts.length, 1);
+
+  const { runtimeV2UnityPlayModeBindingForCommand, runtimeV2UnityPlayModeUnavailable } = loadTs("src/lib/runtime-v2/unityPlayMode.ts");
+  const filter = "Example.Acceptance.ArenaFixture";
+  const cases = [`${filter}.Spawn`, `${filter}.Reset`];
+  const discovery = { status: "discovered", suites: [{ filter, cases }] };
+  const validate = current => runtime.transition(current, event(current, "phase.changed", {
+    run: baseRun, phase: "validating", reason: "mutation_committed",
+  }));
+  const testing = validate(check(compiled, "b", { postCompileConsole: closed, playMode: discovery }));
+  const checkCase = runtime.decideNextCommands(runtime.replayRuntimeV2Events(testing.events))[0];
+  assert.equal(checkCase.kind, "execute_validation");
+  assert.equal(checkCase.payload.arguments.command, `unity test . --mode PlayMode --filter ${filter}`);
+  assert.deepEqual(checkCase.payload.validationAuthority.expectedTestCaseNames, cases);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(testing), false);
+  assert.equal(runtimeV2UnityPlayModeBindingForCommand(testing, checkCase), undefined, "requires a scheduled check");
+  const checking = schedule(testing, checkCase);
+  assert.deepEqual(runtimeV2UnityPlayModeBindingForCommand(checking, checkCase)?.expectedVersions, { [asmdef]: hash("b") });
+  const authority = checkCase.payload.validationAuthority;
+  const settleTest = (passed, failure = {}) => runtime.transition(checking, event(checking, "validation.completed", {
+    run: baseRun, idempotencyKey: checkCase.idempotencyKey, passed, authority,
+    ...runtime.deriveRuntimeV2ValidationBoundary(checking, authority.targetPaths),
+    evidence: [{ id: "Editor runner verdict", kind: "validation", target: checkCase.payload.arguments.command, version: "verified" }],
+    presentation: { toolName: "run_command", target: checkCase.payload.arguments.command }, ...failure,
+  }));
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(settleTest(false)), false);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(settleTest(true)), false, "tests alone cannot replace the fresh post-test Console");
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(settleTest(true, { postPlayModeConsole: { ...closed, errors: 1 } })), false);
+  const settled = settleTest(true, { postPlayModeConsole: closed });
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(runtime.replayRuntimeV2Events(settled.events)), true);
+  const restartedAfterTests = console(settled, { ...initial, instanceId: "unity-cli:23", editorPid: 23,
+    pipeline: { ...initial.pipeline, live: { ...closed, sampledAt: closed.sampledAt + 1_000 } } });
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(restartedAfterTests), false, "a different Editor cannot reuse the original test receipt");
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(check(write(settled, "d"), "d", {
+    postCompileConsole: closed, playMode: discovery,
+  })), false, "the old test pass cannot verify newly compiled bytes");
+  const unavailable = settleTest(false, { failureKind: "not_executed", evidence: [] });
+  const blockedAt = runtimeV2UnityPlayModeUnavailable(unavailable)?.sequence;
+  assert.ok(blockedAt && blockedAt < unavailable.events.at(-1).sequence);
+  const requestId = "retry-playmode";
+  const paused = runtime.transition(unavailable, event(unavailable, "run.paused", { run: baseRun, blocker: {
+    requestId, reasonCode: "unity_editor_verification_pending", evidenceSequence: blockedAt, options: ["recheck", "stop"], message: "Verify tests again",
+  } }));
+  const choice = runtime.transition(paused, event(paused, "run.decision_recorded", { run: baseRun, requestId, choice: "recheck" }));
+  const resumed = runtime.transition(choice, event(choice, "run.resumed", { run: baseRun, requestId }));
+  assert.equal(runtime.decideNextCommands(resumed, { checkUnityCompilation: true })[0].payload.target, asmdef, "recheck refreshes the compilation and test discovery");
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(check(compiled, "b", { postCompileConsole: closed, playMode: {
+    status: "discovered", suites: [],
+  } })), true, "compile-only remains valid when the Editor identifies no applicable PlayMode tests");
+});
+
+test("Unity repair observes the current compiler, diagnoses assembly references and verifies the newest edit", () => {
+  const { runtimeV2UnityCompilerDecision, runtimeV2UnityRepairContext, runtimeV2UnityRepairPayloadForCommand } = loadTs("src/lib/runtime-v2/unityRepairLoop.ts");
+  const { verifiedUnityConsoleRepair } = loadTs("src/lib/runtime-v2/unityCompilation.ts");
+  const { runtimeV2EvidenceVersion } = loadTs("src/lib/runtime-v2/evidenceVersion.ts");
+  const binding = { instanceId: "unity-official-mcp:21", editorVersion: "6000.6.5f1", editorPid: 21 };
+  const path = "Assets/Scripts/Paddle.cs";
+  const historical = "Assets/Tests/History.cs";
+  const nextPath = "Assets/Tests/BreakoutTests.cs";
+  const asmdef = "Assets/Scripts/Breakout.asmdef";
+  const hash = value => `sha256-${value.repeat(64)}`;
+  const sample = { ageMs: 10, sampledAt: 1000, compiling: false, compilationFailed: true, errors: 2, warnings: 0 };
+  const observe = (previous, owner, live = sample) => operationReceipt(previous, "Console", {
+    name: "unity_official_mcp_console", arguments: {}, effectKind: "observation", evidence: [],
+    editorConsole: { ...owner, complete: false, diagnostics: [],
+      retainedDiagnostics: [{ kind: "csharp", path: historical, code: "CS0246" }],
+      pipeline: { retainedWindowComplete: false, live } },
+  });
+  const command = previous => runtime.decideNextCommands(previous, { checkUnityCompilation: true })[0];
+  const settle = (previous, dispatched, result, status = "succeeded") => {
+    const queued = schedule(previous, dispatched);
+    return runtime.transition(queued, event(queued, "tool.completed", { run: baseRun, idempotencyKey: dispatched.idempotencyKey,
+      status, evidence: [], modelContent: JSON.stringify(result) }));
+  };
+  const compilerResult = (targets, diagnostics = [], extra = {}) => ({ kind: "csharp", projectRoot: ".", editor: "connected",
+    editorPid: 21, editorVersion: binding.editorVersion, status: diagnostics.length ? "failed" : "passed", targets, diagnostics, ...extra });
+  const diagnostic = (file, code) => ({ file, code, line: 2, column: 19, message: "Assembly reference unavailable." });
+  const write = (previous, version) => operationReceipt(previous, asmdef, { name: "replace_in_file", arguments: { path: asmdef },
+    effectKind: "workspace_change", evidence: [{ id: `edit-${version}`, kind: "mutation", target: asmdef, version: hash(version) }] });
+
+  let state = observe(executeAggregate("observing", [null], { kind: "workspace_change", editorDiagnostics: true }), binding);
+  const baseline = command(state);
+  assert.equal(baseline.payload.runtimeOwnedUnityBaselineCompile, true);
+  assert.deepEqual(baseline.payload.sourcePaths, [historical]);
+  assert.equal(runtimeV2UnityRepairPayloadForCommand(state, baseline), undefined, "must be durably scheduled before executing");
+  assert.equal(runtimeV2UnityRepairPayloadForCommand(schedule(state, baseline), baseline).editorPid, binding.editorPid);
+  assert.equal(runtimeV2UnityRepairPayloadForCommand(schedule(state, baseline), { ...baseline,
+    payload: { ...baseline.payload, sourcePaths: [path] } }), undefined, "cannot mutate a queued command's exact scope");
+  state = settle(state, baseline, compilerResult([{ path: historical, version: hash("a") }], [diagnostic(path, "CS0234")]));
+  const originalDecision = runtimeV2UnityCompilerDecision(state);
+  assert.ok(originalDecision?.key);
+  assert.equal(originalDecision.repeated, false);
+  assert.equal(verifiedUnityConsoleRepair(state), null, "a baseline diagnosis does not verify a repair");
+  const assembly = command(state);
+  assert.equal(assembly.payload.toolName, "unity_inspect_assemblies");
+  assert.deepEqual(assembly.payload.sourcePaths, [path], "the live compiler, not its retained Console hint, selects the scope");
+  const report = { complete: true, sources: [{ path, assembly: { name: "Breakout", path: asmdef, predefined: false,
+    references: [{ reference: "UnityEngine.InputSystem", status: "missing", candidate: { name: "Unity.InputSystem" } }] } }] };
+  state = settle(state, assembly, report);
+  assert.deepEqual(runtimeV2UnityRepairContext(runtime.replayRuntimeV2Events(state.events)).assemblyReport.report, report);
+  state = observe(state, binding, { ...sample, sampledAt: 2000 });
+  assert.equal(command(state), undefined, "an unchanged sample cannot repeat either operation");
+
+  for (const pattern of ["**/InputSystem.dll", "Packages/com.unity.inputsystem/**"]) {
+    state = providerResult(state, { toolCalls: [{ id: `glob-${pattern}`, name: "glob_search", arguments: { pattern } }] });
+    state = executePendingTool(state, { type: "tool.completed", status: "succeeded", effectKind: "observation",
+      evidence: [{ id: `empty-${pattern}`, kind: "source", target: pattern, version: runtimeV2EvidenceVersion([]) }],
+      presentation: { toolName: "glob_search", target: pattern }, modelContent: "TOOL_RESULT_EMPTY" });
+  }
+  assert.ok(runtime.deriveRuntimeV2ProviderRecoveryPressure(state)?.occurrence >= 2, "empty searches cannot renew the recovery lease");
+  assert.equal(command(state), undefined);
+
+  state = write(state, "b");
+  const firstCheck = command(state);
+  assert.equal(firstCheck.payload.runtimeOwnedUnityCompile, true);
+  assert.equal(runtimeV2UnityRepairContext(state).assemblyReport, undefined, "a new mutation invalidates previous diagnosis");
+  const sameFault = settle(state, firstCheck, compilerResult([{ path: asmdef, version: hash("b") }], [
+    { ...diagnostic(path, "CS0234"), line: 5, column: 12 },
+  ]), "failed");
+  assert.deepEqual(runtimeV2UnityCompilerDecision(runtime.replayRuntimeV2Events(sameFault.events)), {
+    key: originalDecision.key, repeated: true,
+  }, "moving the source line or rechecking newer bytes does not change the actual failed finding");
+  let repeatedDiscovery = settle(sameFault, command(sameFault), report);
+  for (const [pattern, line] of [["first declaration query", 5], ["equivalent declaration query", 5], ["new candidate query", 12]]) {
+    repeatedDiscovery = providerResult(repeatedDiscovery, { toolCalls: [{ id: pattern, name: "grep_search", arguments: { query: pattern } }] });
+    repeatedDiscovery = executePendingTool(repeatedDiscovery, { type: "tool.completed", status: "succeeded", effectKind: "observation",
+      evidence: [{ id: pattern, kind: "source", target: pattern, version: runtimeV2EvidenceVersion([{ path, line }]) }],
+      presentation: { toolName: "grep_search", target: pattern }, modelContent: `query: ${pattern}\n${path}:${line}` });
+  }
+  assert.ok(runtime.deriveRuntimeV2ProviderRecoveryPressure(repeatedDiscovery)?.occurrence >= 2,
+    "equivalent searches and further uninspected candidates do not renew progress");
+  const unavailable = settle(state, firstCheck, { status: "unavailable", kind: "csharp" }, "failed");
+  assert.equal(command(unavailable), undefined, "interruption keeps the committed edit pending verification");
+  assert.equal(runtimeV2UnityRepairContext(unavailable).diagnostic, undefined, "interruption is not a compiler diagnostic");
+  const pending = { requestId: "verify-committed-edit", reasonCode: "unity_editor_verification_pending",
+    evidenceSequence: unavailable.events.at(-1).sequence, message: "Editor not ready.", options: ["recheck", "stop"] };
+  const paused = runtime.transition(unavailable, event(unavailable, "run.paused", { run: baseRun, blocker: pending }));
+  const recorded = runtime.transition(paused, event(paused, "run.decision_recorded", { run: baseRun,
+    requestId: pending.requestId, choice: "recheck" }));
+  const resumed = runtime.transition(recorded, event(recorded, "run.resumed", { run: baseRun, requestId: pending.requestId }));
+  assert.equal(command(resumed).payload.mutationSequence, firstCheck.payload.mutationSequence, "resume verifies the existing edit without applying it twice");
+  const newerEditor = observe(unavailable, { ...binding, instanceId: "unity-cli:23", editorPid: 23 });
+  assert.equal(command(newerEditor).payload.mutationSequence, firstCheck.payload.mutationSequence,
+    "a verified replacement Editor reopens the pending compile at the same edit");
+  const stopped = runtime.transition(paused, event(paused, "run.decision_recorded", { run: baseRun,
+    requestId: pending.requestId, choice: "stop" }));
+  assert.equal(runtime.tryTransition(stopped, event(stopped, "run.resumed", { run: baseRun, requestId: pending.requestId })).disposition, "rejected");
+  assert.equal(command(stopped), undefined, "manual stop cannot schedule a retry");
+  state = settle(state, firstCheck, compilerResult([{ path: asmdef, version: hash("b") }], [diagnostic(nextPath, "CS0246")]), "failed");
+  assert.notEqual(runtimeV2UnityCompilerDecision(state).key, originalDecision.key);
+  assert.equal(runtimeV2UnityCompilerDecision(state).repeated, false);
+  assert.equal(verifiedUnityConsoleRepair(state), null);
+  assert.deepEqual(command(state).payload.sourcePaths, [nextPath], "the new compiler errors drive the next diagnosis");
+  state = settle(state, command(state), { complete: false, sources: [] });
+  state = write(state, "c");
+  state = settle(state, command(state), compilerResult([{ path: asmdef, version: hash("c") }], [], {
+    postCompileConsole: { ...sample, sampledAt: 3000, errors: 0, compilationFailed: false },
+  }));
+  assert.equal(command(state), undefined);
+  assert.equal(verifiedUnityConsoleRepair(runtime.replayRuntimeV2Events(state.events))?.receipts.length, 1);
+
+  let interrupted = observe(executeAggregate("observing", [null], { kind: "workspace_change", editorDiagnostics: true }), binding);
+  interrupted = settle(interrupted, command(interrupted), { status: "unavailable", kind: "csharp" }, "failed");
+  assert.equal(command(interrupted), undefined, "an unavailable result does not loop automatically");
+  const recheck = "unity-baseline-recheck";
+  interrupted = runtime.transition(interrupted, event(interrupted, "run.paused", { run: baseRun,
+    blocker: { requestId: recheck, reasonCode: "recovery_stalled", evidenceSequence: interrupted.events.at(-1).sequence,
+      message: "Check the Editor connection.", options: ["recheck", "stop"] } }));
+  assert.equal(command(interrupted), undefined);
+  interrupted = runtime.transition(interrupted, event(interrupted, "run.decision_recorded", { run: baseRun, requestId: recheck, choice: "recheck" }));
+  interrupted = runtime.transition(interrupted, event(interrupted, "run.resumed", { run: baseRun, requestId: recheck }));
+  assert.equal(command(interrupted).payload.runtimeOwnedUnityBaselineCompile, true);
+  const reconnected = observe(interrupted, { ...binding, instanceId: "unity-cli:23", editorPid: 23 });
+  assert.equal(command(reconnected).payload.editorPid, 23, "a new bound Editor opens a new diagnostic boundary");
+
+  const toolOnly = write(executeAggregate("observing", [null], { kind: "workspace_change" }), "d");
+  const toolCheck = command(toolOnly);
+  const afterWrongVersion = settle(toolOnly, toolCheck,
+    compilerResult([{ path: asmdef, version: hash("e") }], [diagnostic(path, "CS0234")]), "failed");
+  assert.equal(command(afterWrongVersion), undefined, "a failed result for other file bytes cannot trigger inspection");
+  const afterNativeFailure = settle(toolOnly, toolCheck,
+    compilerResult([{ path: asmdef, version: hash("d") }], [diagnostic(path, "CS0234")]), "failed");
+  assert.deepEqual(command(afterNativeFailure).payload.sourcePaths, [path], "an exact post-write compiler result needs no Console prerequisite");
+});
+
 test("Console repairs need verified C# and Shader results for the original targets and final versions", () => {
   const { runtimeV2EditorConsoleEvidence } = loadTs("src/lib/runtime-v2/editorConsoleEvidence.ts");
   const { verifiedUnityConsoleRepair } = loadTs("src/lib/runtime-v2/unityCompilation.ts");
@@ -1372,12 +1785,20 @@ test("ordinary Execute delegates two separate versioned diagnostic branches whil
   for (const path of [first, second]) {
     const collaboration = deriveProactiveCollaboration({ ...policy, state });
     assert.ok(collaboration?.candidate, `${path}: ${JSON.stringify(collaboration)}`);
-    assert.deepEqual(collaboration.candidate.allowedPaths, [path]);
+    const candidate = collaboration.candidate;
+    assert.deepEqual(candidate.allowedPaths, [path]);
+    const spawnId = `propose-${path}`;
+    state = providerResult(state, { toolCalls: [{ id: spawnId, name: "spawn_subagent", arguments: {
+      task_kind: "review", objective: "Trace this shader's exact diagnostic and suggest a minimal fix.",
+      required_paths: path, evidence_refs: candidate.primaryEvidence[0].id,
+      success_criteria: "Return a cause and exact source evidence.", parent_work: `Fix the C# error in ${script}.`,
+    } }] });
     const command = runtime.decideNextCommands(state, { subagentPreference: "preferred", subagentCapacity: 2,
       subagentRequestMode: "parallel", proactiveCollaboration: collaboration })[0];
     assert.equal(command.kind, "schedule_subagents");
+    assert.equal(command.payload.toolCallId, spawnId);
     state = schedule(state, command);
-    const { jobs } = runtime.scheduleRuntimeV2Subagents({ parentRun: baseRun, candidates: [collaboration.candidate],
+    const { jobs } = runtime.scheduleRuntimeV2Subagents({ parentRun: baseRun, candidates: [{ ...candidate, sourceToolCallId: spawnId }],
       existingJobs: state.subagents, maxActiveJobs: 2, requestedAt: state.updatedAt, nextId: () => path });
     state = runtime.transition(state, event(state, "subagents.scheduled", { run: baseRun, jobs, maxActiveSubagents: 2 }));
     state = runtime.transition(state, event(state, "command.completed", { run: baseRun, idempotencyKey: command.idempotencyKey, status: "succeeded" }));
@@ -1386,6 +1807,37 @@ test("ordinary Execute delegates two separate versioned diagnostic branches whil
   const next = runtime.decideNextCommands(state, { subagentPreference: "preferred", subagentCapacity: 2, subagentRequestMode: "parallel" })[0];
   assert.equal(next.kind, "request_model");
   assert.equal(next.payload.activeSubagents.length, 2);
+  const tryWait = (args) => runtime.decideNextCommands(providerResult(state, { toolCalls: [{
+    id: `wait-${++eventCounter}`, name: "wait_subagents", arguments: args,
+  }] }))[0];
+  const handle = state.subagents[0].scopeKey;
+  assert.equal(tryWait({ subagent_ids: handle }).payload.optionalJoinRejected, true);
+  assert.deepEqual(tryWait({ subagent_ids: handle, dependency: "The affected Shader include must be identified before editing it." }).payload.jobIds, [first]);
+  const { recordRuntimeV2JoinedChildAnchor } = loadTs("src/store/runtimeV2/executionSubagentJoin.ts");
+  const live = { messages: [] };
+  const used = [];
+  for (const original of state.subagents) {
+    const job = { ...original, status: "completed" };
+    for (const phase of ["request_opened", "first_token", "closed"]) {
+      state = runtime.transition(state, event(state, "subagent.telemetry", { run: baseRun, telemetry: { jobId: job.id, phase, at: state.updatedAt + 1 } }));
+    }
+    const cited = { id: `child-proof-${used.length}`, kind: "subagent", target: job.allowedPaths[0], version: `sha256-${"b".repeat(64)}` };
+    const uncited = { ...cited, id: `auxiliary-child-proof-${used.length}` };
+    const evidence = [cited, uncited];
+    const summary = `Found the independent shader cause (${cited.id}).`;
+    const report = runtime.compileRuntimeV2SubagentTextReport({ summary, evidence });
+    const handoff = recordRuntimeV2JoinedChildAnchor(live, { job, status: "completed", evidence, inheritedEvidence: [], report, summary });
+    assert.deepEqual(handoff.evidenceIds, [cited.id]);
+    assert.equal(handoff.delivered, true);
+    assert.doesNotMatch(live.messages.at(-1).content, /auxiliary-child-proof/);
+    state = runtime.transition(state, event(state, "subagent.completed", { run: baseRun, jobId: job.id, status: "completed", evidence, report, summary }));
+    state = runtime.transition(state, event(state, "subagent.handoff_delivered", { run: baseRun, jobId: job.id, contextEntryId: handoff.contextEntryId, evidenceIds: handoff.evidenceIds }));
+    used.push(cited.id);
+  }
+  state = providerResult(state, { visibleText: `I will apply the two independent shader diagnoses (${used.join(", ")}) and verify both imports.` });
+  const sourceEvent = state.events.at(-1);
+  const applied = runtime.runtimeV2SubagentHandoffApplicationDrafts({ state, sourceEvent });
+  assert.deepEqual(applied.flatMap(item => item.evidenceIds), used);
 });
 
 test("a runtime-only Console repair needs a corresponding Editor test after the scene change", () => {
@@ -2860,6 +3312,128 @@ test("an adapter-confirmed provider transport boundary is a hard stop without a 
     reason: "provider_transports_unavailable",
     publish: true,
   });
+});
+
+function providerRecoveryFixture(request, options, aggregate = executeAggregate()) {
+  let checkpoint = runtime.createRuntimeV2Checkpoint({
+    revision: aggregate.events.length,
+    aggregate,
+    updatedAt: aggregate.updatedAt,
+  });
+  let clock = aggregate.updatedAt;
+  let id = 0;
+  const projections = [];
+  const ports = {
+    checkpoint: {
+      async load() { return checkpoint; },
+      async append(input) {
+        const appended = runtime.appendRuntimeV2Checkpoint({ ...input, checkpoint });
+        assert.equal(appended.disposition, "committed");
+        checkpoint = appended.checkpoint;
+        return appended;
+      },
+    },
+    provider: { request },
+    tool: { async execute() { assert.fail("no tool should execute in the recovery fixture"); } },
+    scheduler: { async execute() { assert.fail("no child should execute in the recovery fixture"); } },
+    projection: { async publish(entry) { projections.push(entry); } },
+    clockId: {
+      now: () => clock,
+      nextId: (scope) => `${scope}-${++id}`,
+      nextIdempotencyKey: ({ kind }) => `${kind}-${++id}`,
+    },
+  };
+  return {
+    controller: new runtime.RuntimeV2Controller(ports, checkpoint, options),
+    restart(newOptions = options) {
+      const wire = runtime.serializeRuntimeV2CheckpointMap({ [baseTurn.turnId]: checkpoint });
+      checkpoint = runtime.normalizeRuntimeV2Checkpoint(wire[baseTurn.turnId]);
+      return new runtime.RuntimeV2Controller(ports, checkpoint, newOptions);
+    },
+    advance(ms) { clock += ms; },
+    projections,
+  };
+}
+
+test("deterministic provider rejection persists its terminal boundary in the failed request receipt", async () => {
+  const { PROVIDER_REQUEST_REJECTED } = loadTs("src/lib/providerRequestFailure.ts");
+  let requests = 0;
+  const fixture = providerRecoveryFixture(async () => {
+    requests += 1;
+    throw new Error('HTTP 400 Bad Request: {"error":{"message":"The `reasoning_content` in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}');
+  });
+  await fixture.controller.driveOnce();
+  const stopped = fixture.controller.snapshot().aggregate;
+  assert.equal(stopped.events.findLast(event => event.type === "command.completed").failureReasonCode, PROVIDER_REQUEST_REJECTED);
+  assert.equal(stopped.terminalOutcome, null, "simulate restart after the failed request is committed");
+  const resumed = fixture.restart();
+  await resumed.driveOnce();
+  const finished = resumed.snapshot().aggregate;
+  assert.equal(requests, 1);
+  assert.equal(finished.terminalOutcome.resultKind, "error");
+  assert.equal(finished.terminalOutcome.reason, PROVIDER_REQUEST_REJECTED);
+  assert.equal(finished.events.filter(event => event.type === "run.completed").length, 1);
+  assert.equal(finished.events.filter(event => event.type === "turn.completed").length, 1);
+  assert.equal(fixture.projections.filter(entry => entry.projection.audience === "final").length, 1);
+});
+
+test("transient provider Retry-After persists and remains abortable after a checkpoint restart", async () => {
+  const { createProviderHttpError, PROVIDER_REQUEST_TRANSIENT } = loadTs("src/lib/providerRequestFailure.ts");
+  let requests = 0;
+  const fixture = providerRecoveryFixture(async () => {
+    requests += 1;
+    throw createProviderHttpError(429, "Too Many Requests", '{"error":{"code":"rate_limit_exceeded"}}', "7");
+  });
+  await fixture.controller.driveOnce();
+  const failed = fixture.controller.snapshot().aggregate.events.findLast(event => event.type === "command.completed");
+  assert.equal(failed.failureReasonCode, PROVIDER_REQUEST_TRANSIENT);
+  assert.equal(failed.providerRetryAt, failed.at + 7_000);
+
+  fixture.advance(1_000);
+  const cancel = new AbortController();
+  const waits = [];
+  const resumed = fixture.restart({
+    abortSignal: cancel.signal,
+    logEvent(event, data) {
+      if (event !== "runtime_v2_provider_retry_wait") return;
+      waits.push(data.delayMs);
+      queueMicrotask(() => cancel.abort());
+    },
+  });
+  await resumed.driveOnce();
+  assert.deepEqual(waits, [6_000]);
+  assert.equal(requests, 1);
+  assert.equal(resumed.snapshot().aggregate.terminalOutcome.resultKind, "canceled");
+});
+
+test("a transient provider rejection can recover when its next dispatch becomes due", async () => {
+  const { createProviderHttpError } = loadTs("src/lib/providerRequestFailure.ts");
+  let requests = 0;
+  const fixture = providerRecoveryFixture(async () => {
+    if (++requests === 1) throw createProviderHttpError(503, "Service Unavailable", "", "2");
+    return { visibleText: "Provider recovered.", toolCalls: [], diagnostics: [] };
+  });
+  await fixture.controller.driveOnce();
+  fixture.advance(2_000);
+  const resumed = fixture.restart();
+  await resumed.driveOnce();
+  assert.equal(requests, 2);
+  const restored = resumed.snapshot().aggregate;
+  assert.equal(restored.events.findLast(event => event.type === "provider.responded").result.visibleText, "Provider recovered.");
+  assert.equal(restored.recovery.exhausted, null);
+});
+
+test("provider request failure classification preserves context recovery and reads Rust proxy Retry-After", () => {
+  const { classifyProviderRequestFailure } = loadTs("src/lib/providerRequestFailure.ts");
+  assert.equal(classifyProviderRequestFailure(new Error('HTTP 400: {"error":{"code":"context_length_exceeded"}}')), null);
+  assert.equal(classifyProviderRequestFailure(new Error('HTTP 429: {"error":{"code":"insufficient_quota"}}')).kind, "rejected");
+  assert.equal(classifyProviderRequestFailure(new Error("请求失败: MODEL_NETWORK_TRANSIENT: error sending request")).kind, "transient");
+  assert.equal(classifyProviderRequestFailure(new Error('HTTP 529: {"error":{"type":"overloaded_error"}}')).kind, "transient");
+  assert.equal(classifyProviderRequestFailure(new Error('HTTP 400: {"error":{"code":400,"status":"INVALID_ARGUMENT"}}')).code, "INVALID_ARGUMENT");
+  assert.deepEqual(
+    classifyProviderRequestFailure(new Error('HTTP 503 Service Unavailable: {"error":{"type":"server_error"}}\nRetry-After: 12')),
+    { kind: "transient", status: 503, code: "server_error", retryAfterMs: 12_000 },
+  );
 });
 
 test("the shared lifecycle deadline is a boundary, not a transport recovery", async () => {

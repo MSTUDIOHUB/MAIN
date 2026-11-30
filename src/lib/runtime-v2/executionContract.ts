@@ -1,6 +1,8 @@
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2EvidenceReference } from "./contracts";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
+import { canonicalJson } from "../canonicalJson";
+import { sha256Hex } from "../sha256";
 
 export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME =
   "record_execution_contract";
@@ -23,8 +25,16 @@ export interface RuntimeV2ExecutionContractValidation {
     | "finite_command"
     | "browser"
     | "desktop"
+    | "unity_playmode"
     | "assertion";
   readonly command?: string;
+  readonly cwd?: string;
+  readonly url?: string;
+  readonly appName?: string;
+  readonly actions?: string;
+  readonly checks?: string;
+  readonly expectedTestCaseNames?: readonly string[];
+  readonly testSourcePaths?: readonly string[];
   readonly expectedOutcome: string;
 }
 
@@ -110,7 +120,7 @@ function normalizeValidations(
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const record = entry as Record<string, unknown>;
     const kind = boundedString(record.kind, 32);
-    if (!["finite_command", "browser", "desktop", "assertion"].includes(kind)) {
+    if (!["finite_command", "browser", "desktop", "unity_playmode", "assertion"].includes(kind)) {
       continue;
     }
     const command = boundedString(record.command, 1_000);
@@ -118,10 +128,29 @@ function normalizeValidations(
       record.expected_outcome ?? record.expectedOutcome,
       1_000,
     );
-    if (!expectedOutcome || (kind === "finite_command" && !command)) continue;
+    if (!expectedOutcome || ((kind === "finite_command" || kind === "unity_playmode") && !command)) continue;
+    const cwd = boundedString(record.cwd, 400);
+    const url = boundedString(record.url, 2048);
+    const appName = boundedString(record.app_name ?? record.appName, 256);
+    const actions = boundedString(record.actions, 8_000);
+    const checks = boundedString(record.checks, 8_000);
+    const caseNames = record.expected_test_case_names ?? record.expectedTestCaseNames;
+    const declaredTestPaths = record.test_source_paths ?? record.testSourcePaths;
+    const expectedTestCaseNames = Array.isArray(caseNames) && caseNames.length <= 128 &&
+      new Set(caseNames).size === caseNames.length && caseNames.every(name => typeof name === "string" && name.length <= 500 &&
+        name === name.trim() && !/[;\u0000-\u001f\u007f]/.test(name)) ? [...caseNames].sort() as string[] : [];
+    const testSourcePaths = Array.isArray(declaredTestPaths) && declaredTestPaths.length <= 32 &&
+      declaredTestPaths.every(path => typeof path === "string" && path.length <= 400 && normalizeTarget(path))
+      ? [...new Set(declaredTestPaths.map(normalizeTarget))].sort() : [];
     validations.push({
       kind: kind as RuntimeV2ExecutionContractValidation["kind"],
       ...(command ? { command } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(kind === "browser" && url ? { url } : {}),
+      ...(kind === "desktop" && appName ? { appName } : {}),
+      ...((kind === "browser" || kind === "desktop") && actions ? { actions } : {}),
+      ...((kind === "browser" || kind === "desktop") && checks ? { checks } : {}),
+      ...(kind === "unity_playmode" ? { expectedTestCaseNames, testSourcePaths } : {}),
       expectedOutcome,
     });
   }
@@ -146,16 +175,33 @@ export function parseRuntimeV2ExecutionContractArguments(
     summary: boundedString(args.summary, 4_000),
     rootCauses: stringArray(args.root_causes ?? args.rootCauses, 12, 1_500),
     changes: normalizeChanges(args.changes),
-    validations: [...validations, ...behavioralValidation].filter(
-      (validation, index, all) => all.findIndex((candidate) =>
-        candidate.kind === validation.kind &&
-        candidate.command === validation.command &&
-        candidate.expectedOutcome === validation.expectedOutcome
-      ) === index,
-    ),
+    validations: uniqueValidations([...validations, ...behavioralValidation]),
     revisionReason:
       boundedString(args.revision_reason ?? args.revisionReason, 2_000) || null,
   };
+}
+
+function validationIdentity(check: RuntimeV2ExecutionContractValidation): string {
+  const { expectedOutcome, ...invocation } = check;
+  return canonicalJson(check.command || check.url || check.appName
+    ? { ...invocation, ...(check.command ? { cwd: check.cwd || "." } : {}) }
+    : { ...invocation, expectedOutcome });
+}
+
+function uniqueValidations(checks: RuntimeV2ExecutionContractValidation[]) {
+  const seen = new Set<string>();
+  return checks.filter(check => {
+    const identity = validationIdentity(check);
+    if (seen.has(identity)) return false;
+    seen.add(identity);
+    return true;
+  });
+}
+
+export function runtimeV2ExecutionContractSlots(contract: RuntimeV2ExecutionContract) {
+  return contract.validations.map((check, index) => ({
+    index, check, slotId: `check-${sha256Hex(validationIdentity(check))}`,
+  }));
 }
 
 export function scheduledCommandsByKey(
@@ -185,13 +231,12 @@ export function versionedSourceEvidenceBefore(
     .filter((evidence) => evidence.kind === "source" && !!evidence.version);
 }
 
-export function deriveRuntimeV2ExecutionContract(
+export function deriveRuntimeV2ExecutionContractRevisions(
   aggregate: TurnAggregateV1 | null,
-): RuntimeV2ExecutionContract | null {
-  if (!aggregate) return null;
+): readonly RuntimeV2ExecutionContract[] {
+  if (!aggregate) return [];
   const commands = scheduledCommandsByKey(aggregate);
-  let contract: RuntimeV2ExecutionContract | null = null;
-  let revision = 0;
+  const revisions: RuntimeV2ExecutionContract[] = [];
   for (const event of aggregate.events) {
     if (event.type !== "tool.completed" || event.status !== "succeeded") continue;
     const command = commands.get(event.idempotencyKey);
@@ -207,7 +252,6 @@ export function deriveRuntimeV2ExecutionContract(
       ? command.payload.arguments as Record<string, unknown>
       : {};
     const parsed = parseRuntimeV2ExecutionContractArguments(args);
-    revision += 1;
     const relevantTargets = parsed.changes.flatMap((change) => change.targets);
     const sourceEvidenceIds = versionedSourceEvidenceBefore(
       aggregate,
@@ -215,15 +259,22 @@ export function deriveRuntimeV2ExecutionContract(
     ).filter((evidence) => relevantTargets.some((target) =>
       workspacePathsReferToSameFile(evidence.target, target)
     )).map((evidence) => evidence.id);
-    contract = {
+    revisions.push({
       schemaVersion: "runtime-v2-execution-contract.v1",
-      revision,
+      revision: revisions.length + 1,
       ...parsed,
       sourceEvidenceIds: [...new Set(sourceEvidenceIds)],
       recordedAtSequence: event.sequence,
-    };
+    });
   }
-  return contract;
+  return revisions;
+}
+
+export function deriveRuntimeV2ExecutionContract(
+  aggregate: TurnAggregateV1 | null,
+): RuntimeV2ExecutionContract | null {
+  const revisions = deriveRuntimeV2ExecutionContractRevisions(aggregate);
+  return revisions[revisions.length - 1] || null;
 }
 
 export function runtimeV2ExecutionContractMutationTargets(

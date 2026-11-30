@@ -2,15 +2,18 @@ import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
 import type { AgentMessage } from "../../lib/agentMessages";
 import { estimateMessagesTokens, estimateTokens } from "../../lib/contextTrim";
 import type { TurnAggregateV1 } from "../../lib/runtime-v2/aggregate";
-import { appendRuntimeV2AssistantToolCallHistory, appendRuntimeV2ProviderFeedbackHistory, appendRuntimeV2ToolResultHistory, upsertRuntimeV2ContextAnchor } from "./executionProviderHistory";
+import type { RuntimeV2Event } from "../../lib/runtime-v2/events";
+import { appendRuntimeV2AssistantToolCallHistory, appendRuntimeV2ProviderFeedbackHistory, appendRuntimeV2ProviderNativeHistory, appendRuntimeV2ToolResultHistory, upsertRuntimeV2ContextAnchor } from "./executionProviderHistory";
 import type { RuntimeV2LiveExecutionState } from "./executionTypes";
 import { runtimeV2ClarificationMessage } from "./clarificationHistory";
 import { projectPlanSkillGuidance } from "./planSkillGuidance";
+import { recordRuntimeV2JoinedChildAnchor } from "./executionSubagentJoin";
 
 /** A replay adapter, not another history owner. No new evidence is minted. */
 export function restoreReadOnlyHistory(live: RuntimeV2LiveExecutionState, aggregate: TurnAggregateV1): void {
   const commands = new Map(aggregate.events.flatMap((event) => event.type === "command.scheduled" ? [[event.command.idempotencyKey, event.command] as const] : []));
   const hasGuidance = aggregate.events.some(event => event.type === "guidance.admitted");
+  const completedChildren = new Map<string, Extract<RuntimeV2Event, { type: "subagent.completed" }>>();
   for (const event of aggregate.events) {
     if (hasGuidance && event.type === "command.scheduled" && event.command.kind === "request_model") {
       appendRuntimeV2GuidanceHistory(live.messages, aggregate, event.run, event.command.idempotencyKey);
@@ -18,15 +21,27 @@ export function restoreReadOnlyHistory(live: RuntimeV2LiveExecutionState, aggreg
     const reply = runtimeV2ClarificationMessage(event);
     if (reply) live.messages.push(reply);
     if (event.type === "provider.responded") {
-      if (event.result.toolCalls.length) appendRuntimeV2AssistantToolCallHistory(live, event.result);
-      else if (event.result.diagnostics.length) appendRuntimeV2ProviderFeedbackHistory(live, { visibleText: event.result.visibleText, code: event.result.diagnostics.map((item) => item.code).join(","), feedback: event.result.diagnostics.map((item) => item.message).join("\n") });
-      else if (event.result.visibleText && !event.result.diagnostics.length) live.messages.push({ role: "assistant", content: event.result.visibleText });
+      const nativeAssistant = !!event.run?.runId && event.run.runId === aggregate.run?.identity.runId &&
+        appendRuntimeV2ProviderNativeHistory(live, event.result);
+      if (!nativeAssistant && event.result.toolCalls.length) appendRuntimeV2AssistantToolCallHistory(live, event.result);
+      else if (event.result.diagnostics.length) appendRuntimeV2ProviderFeedbackHistory(live, { visibleText: nativeAssistant ? undefined : event.result.visibleText, code: event.result.diagnostics.map((item) => item.code).join(","), feedback: event.result.diagnostics.map((item) => item.message).join("\n") });
+      else if (!nativeAssistant && event.result.visibleText) live.messages.push({ role: "assistant", content: event.result.visibleText });
       live.latestProviderResult = event.result;
     } else if (event.type === "tool.completed") {
       const callId = String(commands.get(event.idempotencyKey)?.payload.toolCallId || "");
       appendRuntimeV2ToolResultHistory(live, callId, event.modelContent ?? JSON.stringify({ status: event.status, evidence: event.evidence, historicalContentUnavailable: true, instruction: "This old checkpoint did not retain the receipt body. Re-read if its content is needed; metadata alone does not support an answer." }));
     } else if (event.type === "observation.recorded" && event.modelContent) {
       upsertRuntimeV2ContextAnchor(live, { key: "workspace-overview", content: event.modelContent });
+    } else if (aggregate.strategy === "analyze" && event.type === "subagent.completed") {
+      completedChildren.set(event.jobId, event);
+    } else if (aggregate.strategy === "analyze" && event.type === "subagent.handoff_delivered") {
+      const job = aggregate.subagents.find(candidate => candidate.id === event.jobId);
+      const completion = completedChildren.get(event.jobId);
+      if (job && completion) recordRuntimeV2JoinedChildAnchor(live, {
+        job, status: completion.status, summary: completion.summary, report: completion.report ?? null,
+        inheritedEvidence: completion.inheritedEvidence ?? [],
+        evidence: completion.evidence.filter(item => event.evidenceIds.includes(item.id)),
+      }, true);
     }
   }
   live.evidenceCounter = aggregate.evidence.reduce((max, item) => Math.max(max, /^E\d+$/.test(item.id) ? Number(item.id.slice(1)) : 0), 0);

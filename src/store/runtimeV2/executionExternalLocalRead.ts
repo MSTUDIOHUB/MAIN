@@ -13,6 +13,8 @@ import {
 import { requestRuntimeV2ToolPermission } from "./executionToolPermission";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import { getShellPermissionCommandForTool } from "../../lib/shellAutoApproval";
+import { ENABLE_UNITY_OFFICIAL_MCP_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { dismissRuntimeV2UnityOfficialMcpOffer } from "./executionUnityOfficialMcp";
 
 const shellDenialRecovery = new Map([
   ["trusted_execution::PathnameExpansion", {
@@ -56,12 +58,14 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
   readonly failureContextTarget: string;
   readonly signal?: AbortSignal;
 }): Promise<RuntimeV2ToolAuthorizationResolution> {
+  input.signal?.throwIfAborted();
   let authorization = await authorizeToolForCurrentTurn(
     input.ports,
     input.toolName,
     input.args,
     { command: input.command, target: input.target },
   );
+  input.signal?.throwIfAborted();
   if (
     !authorization.allowed &&
     authorization.approvalRequired === true &&
@@ -95,6 +99,9 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
       shellPermissionDecision: authorization.shellPermissionDecision,
       signal: input.signal,
     });
+    // The owner cancellation transaction settles an instruction that never
+    // ran. Returning an authorization failure here would race its checkpoint.
+    input.signal?.throwIfAborted();
     if (review.action === "reject") {
       const externalRead = authorization.risk === "local_file_read";
       const reason = input.ports.context.phaseLanguage === "en"
@@ -111,7 +118,11 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
         : externalRead
           ? `未读取 \`${requestedPath}\`：你拒绝了工作区外本地文件访问。本轮未导入或读取该文件。`
           : `未对 \`${requestedPath}\` 执行 \`${input.toolName}\`：你拒绝了这次单独授权。`;
-      input.ports.live.permissionRejection = { reason, finalMarkdown };
+      if (input.toolName === ENABLE_UNITY_OFFICIAL_MCP_TOOL) {
+        dismissRuntimeV2UnityOfficialMcpOffer(input.ports);
+      } else {
+        input.ports.live.permissionRejection = { reason, finalMarkdown };
+      }
       recordToolResultHistory({
         ports: input.ports,
         command: input.command,
@@ -144,6 +155,7 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
     if (review.action === "accept") {
       const pendingAuthorization = authorization;
       authorization = await authorizeToolForCurrentTurn(input.ports, input.toolName, input.args, { command: input.command, target: input.target });
+      input.signal?.throwIfAborted();
       const sameReview = authorization.approvalRequired === true &&
         authorization.risk === pendingAuthorization.risk &&
         authorization.approvalRequiredCapability === pendingAuthorization.approvalRequiredCapability;

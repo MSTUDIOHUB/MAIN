@@ -28,8 +28,10 @@ import {
 } from "../lib/thoughtDisplay";
 import { deriveTurnProgressItems } from "../lib/turnProgress";
 import { useAppStore } from "../store/useAppStore";
+import { useEffectiveThemeMode } from "./useThemePalette";
 import { resolveRuntimeV2PlanReviewFromAggregate } from "../store/runtimeV2/workPlanAdapter";
 import { isRuntimeV2ValidationAttempt, normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2";
+import { buildInterimCommentaryHistory, trimRepeatedInterimCommentary } from "../lib/runtime-v2/interimCommentary";
 import {
   deriveTurnElapsedSeconds,
   resolveTurnRunTimeWindow,
@@ -498,7 +500,7 @@ function TurnSummaryCard({
 
 function ContextCompressionNotice({ block, language }: { block: any; language: "zh" | "en" }) {
   const [isExpanded, setIsExpanded] = useState(false);
-  const themeMode = useAppStore((s) => s.config.themeMode);
+  const themeMode = useEffectiveThemeMode();
   const isLightTheme = themeMode === "light";
   const isBlackTheme = themeMode === "black";
   const stats = block.contextCompression || {};
@@ -1809,7 +1811,7 @@ function renderCompactMarkdownInline(text: string, keyPrefix: string): React.Rea
       );
     } else if (token.startsWith("`") && token.endsWith("`")) {
       nodes.push(
-        <code key={`${keyPrefix}-code-${index}`} className="max-w-full whitespace-normal break-all rounded border border-[var(--surface-border-soft)] bg-[color-mix(in_srgb,var(--accent)_10%,transparent)] px-1 py-[1px] font-mono text-[0.92em] text-[var(--surface-text)]">
+        <code key={`${keyPrefix}-code-${index}`} className="chat-inline-code whitespace-normal font-mono">
           {token.slice(1, -1)}
         </code>,
       );
@@ -2564,8 +2566,9 @@ export default function ChatArea({
   onQuickReply,
 }) {
   const language = config.language === "en" ? "en" : "zh";
-  const isLightThemeMode = config.themeMode === "light";
-  const isBlackThemeMode = config.themeMode === "black";
+  const effectiveThemeMode = useEffectiveThemeMode();
+  const isLightThemeMode = effectiveThemeMode === "light";
+  const isBlackThemeMode = effectiveThemeMode === "black";
   const resolvedChatFontSize = Math.min(20, Math.max(10, Number(config.chatFontSize) || 13));
   const resolvedTurnProcessFontSize = resolveTurnProcessFontSize(resolvedChatFontSize);
   const copy = useMemo(() => ({
@@ -2892,6 +2895,7 @@ export default function ChatArea({
     previousFirstTurnIdRef.current = firstTurnId;
     if (!sessionChanged && !replacedHistory) return;
 
+    setPreviewImageItem(null);
     setIsAutoScroll(true);
     setActiveVisibleTurnId(visibleConversationTurns[visibleConversationTurns.length - 1]?.id ?? null);
     const rafId = window.requestAnimationFrame(() => {
@@ -3351,22 +3355,6 @@ export default function ChatArea({
     setActiveVisibleTurnId(visibleConversationTurns.at(-1)?.id || null);
   }, [visibleConversationTurns]);
 
-  useEffect(() => {
-    if (!isAutoScroll) return;
-
-    const el = chatContainerRef.current;
-    if (!el) return;
-
-    const rafId = window.requestAnimationFrame(() => {
-      el.scrollTo({ top: el.scrollHeight, behavior: isStreaming ? "auto" : "smooth" });
-      lastScrollTopRef.current = el.scrollTop;
-    });
-
-    return () => {
-      window.cancelAnimationFrame(rafId);
-    };
-  }, [taskFlow, isAutoScroll, isStreaming]);
-
   const togglePanelTab = useCallback((tab: "plan" | "diff" | "terminal" | "subagents" | "file") => {
     const isCurrentlyOpen =
       (tab === "plan" && showPlanPanel && rightPanelTab === "plan") ||
@@ -3501,6 +3489,29 @@ export default function ChatArea({
     }
 
     if (block.type === "system") {
+      if (block.variant === "unity_game_view_capture") {
+        const image = block.image;
+        const fullImage = typeof image?.previewDataUrl === "string" && image.previewDataUrl.startsWith("data:image/png;base64,")
+          ? image.previewDataUrl : undefined;
+        const thumbnail = typeof image?.thumbnailDataUrl === "string" && image.thumbnailDataUrl.startsWith("data:image/jpeg;base64,")
+          ? image.thumbnailDataUrl : undefined;
+        const preview = fullImage || thumbnail;
+        if (!preview) return null;
+        const label = language === "zh" ? "Unity 游戏画面" : "Unity Game View";
+        return (
+          <figure key={block.id} data-testid="unity-game-view-capture" className="w-fit max-w-full">
+            <button
+              type="button"
+              aria-label={language === "zh" ? "预览 Unity 游戏画面" : "Preview Unity Game View"}
+              className="theme-subtle-border block max-w-full overflow-hidden rounded-lg border focus-visible:outline-2 focus-visible:outline-offset-2"
+              onClick={() => setPreviewImageItem({ ...image, label, previewDataUrl: preview })}
+            >
+              <img alt={label} src={thumbnail || preview} loading="lazy" className="block h-auto max-h-64 max-w-full object-contain" />
+            </button>
+            <figcaption className="mt-1 text-xs text-[var(--surface-text-muted)]">{label}</figcaption>
+          </figure>
+        );
+      }
       if (block.variant === "context_compression") {
         return <ContextCompressionNotice key={`${block.id}-${index}`} block={block} language={language} />;
       }
@@ -3803,6 +3814,7 @@ export default function ChatArea({
         !isQuestionnaireAnchor(block) &&
         !block.hiddenProcess &&
         block.visibility !== "user_progress" &&
+        block.visibility !== "assistant_update" &&
         hasRenderableAgentBlock(block)
       )?.idx ?? -1;
     // New completed turns carry an explicit semantic final. The legacy
@@ -3852,6 +3864,12 @@ export default function ChatArea({
         block.visibility === "assistant_update" &&
         substantiveIntermediateAgentBlockIds.has(block.id)
       );
+    const publicTurnUpdates = [
+      ...publicAssistantUpdates,
+      ...blocks.flatMap((block, blockIndex) => block.type === "system" && block.variant === "unity_game_view_capture"
+        ? [{ block, blockIndex }]
+        : []),
+    ].sort((left, right) => left.blockIndex - right.blockIndex);
     const hasFoldableProcessBlocks = blocks.some((block) => {
       if (!block || block.type === "user" || block.type === "thought") return false;
       if (block.type === "agent") return block.hiddenProcess === true;
@@ -3861,6 +3879,7 @@ export default function ChatArea({
           block.variant !== "plan_quality_gate" &&
           block.variant !== "plan_execution_checkpoint" &&
           block.variant !== "execution_checkpoint" &&
+          block.variant !== "unity_game_view_capture" &&
           block.variant !== "game_studio_local_markdown";
       }
       if (block.type === "tool") {
@@ -3882,7 +3901,7 @@ export default function ChatArea({
       shouldRenderCompletedProcessArchive &&
       isFinishedTurn &&
       finalVisibleAgentIndex >= 0 &&
-      !hasSubstantiveIntermediateAgentText &&
+      substantiveIntermediateAgentBlockIds.size === publicAssistantUpdates.length &&
       !shouldKeepContinuousProcessTimeline;
     let processArchive = null;
     if (shouldArchiveCompletedProcess) {
@@ -4029,6 +4048,9 @@ export default function ChatArea({
         // Its structured tool evidence is rendered by the process timeline and
         // capsule; repeating the prose in ChatArea creates a false checkpoint.
         if (item.block?.type === "agent" && item.block.visibility === "user_progress") return null;
+        if (item.block?.type === "agent" && item.block.visibility === "assistant_update") {
+          return substantiveIntermediateAgentBlockIds.has(item.block.id) ? renderBlockItem(item) : null;
+        }
         // A completed turn's exact final assistant answer is canonical visible
         // context. Never let process-narration heuristics consume it merely
         // because it mentions the tool result that immediately preceded it.
@@ -4115,6 +4137,7 @@ export default function ChatArea({
           block.variant !== "plan_quality_gate" &&
           block.variant !== "plan_execution_checkpoint" &&
           block.variant !== "execution_checkpoint" &&
+          block.variant !== "unity_game_view_capture" &&
           block.variant !== "game_studio_local_markdown");
     };
     const phaseLabels = {
@@ -4171,7 +4194,7 @@ export default function ChatArea({
     const proposalCheckpointBlock = hasProposalCheckpoint ? blocks[proposalBlockIndex] : null;
     const proposalApprovalBlock = approvalBlockIndex >= 0 ? blocks[approvalBlockIndex] : null;
     const displayTurnTitle = turnPresentation.title;
-    const isLightThemeMode = config.themeMode === "light";
+    const isLightThemeMode = effectiveThemeMode === "light";
     const processItemCount = Math.max(0, collapsedProcessCount);
     const canToggleProcess = processItemCount > 0;
     const turnHeaderClass = "turn-state-anchor flex w-full items-center justify-between gap-4 rounded-xl border px-3 py-2 text-left transition-colors";
@@ -4358,25 +4381,10 @@ export default function ChatArea({
               />
             </React.Fragment>
           )}
-          {isTurnExpanded &&
-            isActiveRunningTurn &&
-            requestStage &&
-            !blocks.some((block) => block.type === "agent" && block.isStreaming && String(block.content || "").trim().length > 0) && (
-            <div
-              data-testid="chat-area-live-model-progress"
-              className="ml-9 flex min-w-0 max-w-[calc(100%-2.25rem)] items-start gap-2 rounded-xl border border-[var(--surface-border-soft)] bg-[var(--surface-1)] px-3 py-2 text-[12px] text-[var(--surface-text)]"
-            >
-              <span aria-hidden="true" className="mt-1.5 h-2 w-2 shrink-0 animate-pulse rounded-full bg-[var(--accent)]" />
-              <div className="min-w-0 flex-1">
-                <CapsuleActivityText line={capsuleActivityLine} language={language} />
-              </div>
-            </div>
-          )}
-
           {!isTurnExpanded ? (
             <React.Fragment key="collapsed-process-visible-messages">
               {additionalVisibleUserBlocks.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
-              {publicAssistantUpdates.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
+              {publicTurnUpdates.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
               {questionHistoryEntries.length > 0 && (
                 <UserQuestionAnswerHistory
                   entries={questionHistoryEntries}
@@ -4390,6 +4398,7 @@ export default function ChatArea({
             </React.Fragment>
           ) : shouldArchiveCompletedProcess ? (
             <>
+              {publicTurnUpdates.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
               {questionHistoryEntries.length > 0 && (
                 <UserQuestionAnswerHistory
                   entries={questionHistoryEntries}
@@ -4445,6 +4454,23 @@ export default function ChatArea({
             return nodes;
           })()}
 
+          {isActiveRunningTurn && liveAssistantCommentary &&
+            !blocks.some((block) => block.type === "agent" && block.streaming && String(block.content || "").trim()) && (
+              <div data-testid="assistant-live-output">
+                <AgentContentBlock
+                  key={currentModelRequest?.key}
+                  block={{
+                    id: `live-output-${currentModelRequest?.key}`,
+                    turnId: turn.id,
+                    content: liveAssistantCommentary,
+                    streaming: true,
+                  }}
+                  language={language}
+                  chatFontSize={resolvedChatFontSize}
+                />
+              </div>
+          )}
+
           {shouldShowTurnChanges && (
             <TurnChangesCard
               key="turn-changes-card"
@@ -4492,7 +4518,7 @@ export default function ChatArea({
                 status={turnPresentation.statusLabel}
                 statusToneClass={getTurnStatusTone(turnPresentation.status)}
                 language={language}
-                themeMode={config.themeMode}
+                themeMode={effectiveThemeMode}
                 chatFontSize={resolvedChatFontSize}
                 planTasks={[]}
                 planStage="idle"
@@ -4610,6 +4636,33 @@ export default function ChatArea({
   const currentTool = runningTools[runningTools.length - 1];
   const currentModelRequest = currentActivities.find(activity => activity.kind === "model");
   const requestStage = currentModelRequest?.stage;
+  const modelRun = currentModelRequest?.run;
+  const modelCommandKey = currentModelRequest?.commandKey;
+  const commentaryPresentation = useMemo(() => {
+    if (!modelRun || !modelCommandKey) return null;
+    const events = capsuleAggregate?.events || [];
+    const request = events.find((event) => event.type === "command.scheduled" &&
+      event.command.idempotencyKey === modelCommandKey && event.command.kind === "request_model");
+    return {
+      history: buildInterimCommentaryHistory(events, modelRun, modelCommandKey),
+      concludes: request?.command.payload.mode === "conclude" || request?.command.payload.conclusionKind === "read_only",
+    };
+  }, [capsuleAggregate?.events, modelRun, modelCommandKey]);
+  const publicCommentary = commentaryPresentation?.history.publishedCurrent ? undefined : currentModelRequest?.publicCommentary;
+  const liveAssistantCommentary = publicCommentary && commentaryPresentation && !commentaryPresentation.concludes
+    ? trimRepeatedInterimCommentary(publicCommentary, commentaryPresentation.history, true)
+    : publicCommentary;
+
+  useEffect(() => {
+    if (!isAutoScroll) return;
+    const el = chatContainerRef.current;
+    if (!el) return;
+    const rafId = window.requestAnimationFrame(() => {
+      el.scrollTo({ top: el.scrollHeight, behavior: isStreaming ? "auto" : "smooth" });
+      lastScrollTopRef.current = el.scrollTop;
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [taskFlow, liveAssistantCommentary, isAutoScroll, isStreaming]);
 
   const legacyTool = !rawCapsuleCheckpoint && capsuleIsRunActive && !capsuleActionKind && capsuleActivityRunId
     ? [...capsuleTurnBlocks].reverse().find(block => block.type === "tool" && block.audience !== "internal" &&
@@ -4653,11 +4706,12 @@ export default function ChatArea({
     };
     const modelContext = currentModelRequest?.kind === "model" ? currentModelRequest.context : undefined;
     const modelPromptProgress = currentModelRequest?.kind === "model" ? currentModelRequest.promptProgress : undefined;
-    const modelDetail = modelContext
-      ? formatCapsuleModelDetailWithProgress(modelContext, modelPromptProgress, language)
-      : undefined;
+    const modelDetail = formatCapsuleModelDetailWithProgress(modelContext, modelPromptProgress, language);
+    const isProcessingContext = requestStage === "waiting" && !!modelPromptProgress;
     capsuleActivityLine = {
-      title: modelStatus[requestStage][language],
+      title: isProcessingContext
+        ? (language === "zh" ? "正在处理上下文" : "Processing context")
+        : modelStatus[requestStage][language],
       ...(modelDetail ? { detail: modelDetail } : {}),
       live: true,
       waitingSince: requestStage === "waiting" ? currentModelRequest?.startedAt : undefined,
@@ -4693,7 +4747,7 @@ export default function ChatArea({
     <PlanReviewCapsule
       request={planReviewActionRequest}
       language={language}
-      themeMode={config.themeMode}
+      themeMode={effectiveThemeMode}
       onOpenPlan={() => openRightPanelTab("plan")}
       opensApprovalDialog={Boolean(openApprovalDialog)}
       onApprove={openApprovalDialog || (() => approvePlan(undefined, planReviewActionRequest))}
@@ -4722,7 +4776,7 @@ export default function ChatArea({
       status={copy.turnStatusLabels.awaiting_input || (language === "zh" ? "待选择" : "Awaiting choice")}
       statusToneClass={getTurnStatusTone("awaiting_input")}
       language={language}
-      themeMode={config.themeMode}
+      themeMode={effectiveThemeMode}
       chatFontSize={resolvedChatFontSize}
       planTasks={[]}
       planStage="idle"
@@ -4766,7 +4820,7 @@ export default function ChatArea({
       status={capsuleStatusLabel}
       statusToneClass={getTurnStatusTone(capsuleControlTurnStatusKey || "awaiting_input")}
       language={language}
-      themeMode={config.themeMode}
+      themeMode={effectiveThemeMode}
       chatFontSize={resolvedChatFontSize}
       planTasks={shouldShowPinnedPlanTasks ? planTasks : []}
       planExecutionEvidenceLedger={shouldShowPinnedPlanTasks ? planExecutionEvidenceLedger : []}
@@ -4802,7 +4856,7 @@ export default function ChatArea({
         status={language === "zh" ? "待选择" : "Awaiting choice"}
         statusToneClass={getTurnStatusTone("awaiting_input")}
         language={language}
-        themeMode={config.themeMode}
+        themeMode={effectiveThemeMode}
         chatFontSize={resolvedChatFontSize}
         planTasks={[]}
         planStage="idle"
@@ -4920,7 +4974,7 @@ export default function ChatArea({
         ref={chatContainerRef}
         onScroll={handleScroll}
         data-testid="chat-scroll-container"
-        className="flex-1 overflow-y-auto px-5 pt-5 transition-[padding-bottom] duration-250 ease-out"
+        className="chat-transcript flex-1 overflow-y-auto px-5 pt-5 transition-[padding-bottom] duration-250 ease-out"
         style={{ paddingBottom: `max(50vh, ${composerPaddingBottom}px)` }}
       >
 
@@ -5164,7 +5218,7 @@ export default function ChatArea({
                             aria-expanded={showProgressPopover}
                             aria-haspopup="dialog"
                             aria-controls="run-status-popover"
-                            className="mt-0.5 shrink-0 mr-2.5 flex items-center justify-center h-6 w-6 rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] group hover:bg-[var(--accent)] hover:border-transparent hover:scale-105 active:scale-95 transition-all cursor-pointer"
+                            className="mt-0.5 shrink-0 mr-2.5 flex items-center justify-center h-6 w-6 rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] group hover:bg-[var(--accent)] hover:border-transparent active:scale-95 transition-all cursor-pointer"
                             title={language === "zh" ? "查看本轮活动" : "View turn activity"}
                           >
                             <IconLogoM className="h-3.5 w-3.5 text-[var(--accent-light)] group-hover:text-[var(--accent-contrast)] pointer-events-none transition-colors" />
