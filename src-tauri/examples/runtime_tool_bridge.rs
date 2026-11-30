@@ -191,6 +191,13 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
     let root = trusted_execution::canonical_workspace_root(workspace).map_err(|e| e.to_string())?;
     let command = args["command"].as_str().unwrap_or_default();
     match request["cmd"].as_str().unwrap_or_default() {
+        "read_source_navigation" => tauri_app_lib::read_source_navigation_for_harness(
+            &root, args["path"].as_str().ok_or("Missing source path")?.to_owned(), args,
+        ),
+        "get_project_skeleton" => tauri_app_lib::project_skeleton_in_workspace(
+            &root, args["path"].as_str(), args["detail"].as_str(),
+            args.get("depth").cloned(), args["maxChars"].as_u64().map(|value| value as usize),
+        ).map(Value::String),
         "save_plan_document" => {
             let input: tauri_app_lib::plan_documents::SavePlanDocumentInput = serde_json::from_value(args["input"].clone()).map_err(|e| e.to_string())?;
             if let Some(workspace) = &input.owner.workspace {

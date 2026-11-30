@@ -167,7 +167,9 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       prompt: objectiveText,
       // Runtime admission already checked collaboration, capacity and runway.
       // Tool discovery must not hide that admitted capability from this request.
-      alwaysInclude: new Set([...collaboration, ...globalNetworkTools, ...activeKnowledgeTools, ...visibleObservations]),
+      alwaysInclude: new Set([...collaboration, ...globalNetworkTools, ...activeKnowledgeTools, ...visibleObservations,
+        ...(hasWorkspace && !input.ports.context.turnInputContextSignals?.mentionedFilePaths?.length &&
+            !input.ports.context.turnInputContextSignals?.attachedFilePaths?.length ? ["get_project_skeleton"] : [])]),
     });
   }
 

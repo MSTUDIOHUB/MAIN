@@ -173,38 +173,82 @@ test("analyze joins an active child after a valid parent draft and regenerates t
   let joined = false;
   let schedulerAttempts = 0;
   const childEvidence = { id: "child-review:E1", kind: "subagent", target: "src/source.ts", version: "source-v1" };
-  const completedAnswer = { visibleText: "已整合子任务证据 child-review:E1 的最终答复。", toolCalls: [], diagnostics: [] };
+  const childReport = runtime.compileRuntimeV2SubagentReport({ evidence: [childEvidence], draft: {
+    summary: "The source implementation omits a required error path.",
+    findings: [{ severity: "blocking", statement: "src/source.ts:2 omits a required error path.", evidence_ids: [childEvidence.id] }],
+    unresolved: [],
+  } });
+  const completedAnswer = { visibleText: "严重问题：src/source.ts:2 缺少必要的错误处理（证据 child-review:E1）。", toolCalls: [], diagnostics: [] };
   const surface = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/providerToolSurface.ts"));
-  const initialBatch = surface.boundRuntimeV2ProviderToolCalls([
-    { id: "spawn-child", name: "spawn_subagent", arguments: { objective: "Review source" } },
-    { id: "parent-read-1", name: "read_file", arguments: { path: "README.md" } },
-    { id: "parent-read-2", name: "read_file", arguments: { path: "src/main.ts" } },
-  ], new Set(), new Set(), { maxSpawnSubagents: 1 });
+  const { deriveProactiveCollaboration } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/proactiveSubagents.ts"));
+  const { runtimeV2ModelSelectedSubagentCandidate } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionSubagentCandidate.ts"));
+  const { createRuntimeV2SchedulerPort } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionSchedulerPort.ts"));
+  const { ensureVersionedReadFileResultForModel } = loadTs(path.join(workspaceRoot, "src/lib/readFileWindow.ts"));
+  const live = types.createRuntimeV2LiveExecutionState();
+  const scheduler = createRuntimeV2SchedulerPort({ live, context: { readOnlyStrategy: "analyze", turnId: turn.turnId },
+    get: () => ({}), now: () => 100, logStoreEvent() {} });
+  const assertReportGuidance = (messages) => {
+    const handoff = String(messages.find(message => String(message.content).startsWith("[runtime-v2 context: child:child-review]"))?.content);
+    assert.match(handoff, /\[BLOCKING\]: src\/source\.ts:2 omits a required error path/);
+    assert.match(handoff, /Report confirmed issues with their severity, exact locations, and evidence/);
+    assert.doesNotMatch(handoff, /resolve_review_finding|repair confirmed defects/);
+  };
   const h = harness([
-    { visibleText: "", toolCalls: initialBatch.accepted, diagnostics: [] },
+    { visibleText: "", toolCalls: [
+      { id: "initial-read-parent", name: "read_file", arguments: { path: "src/main.ts" } },
+      { id: "initial-read-child", name: "read_file", arguments: { path: "src/source.ts" } },
+    ], diagnostics: [] },
     () => {
-      assert.equal(h.read().toolCalls, 2, "the decision's independent reads execute before another provider request");
+      assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(h.requests[0].payload), false);
+      const request = h.requests[1];
+      const tools = auth.providerToolDefinitionsForCommand({
+        get: () => ({ config: {} }), context: { runtimeRunIntent: "analyze", runWorkspace: turn.workspaceKey, turnId: turn.turnId },
+        live: types.createRuntimeV2LiveExecutionState(),
+      }, request);
+      assert.ok(tools.some(tool => tool.function.name === "spawn_subagent"), "the actual provider surface exposes the source-backed proposal");
+      const source = request.payload.delegationSourceTargets.find(target => target.path === "src/source.ts");
+      const decisionBatch = surface.boundRuntimeV2ProviderToolCalls([
+        { id: "spawn-child", name: "spawn_subagent", arguments: {
+          name: "Source reviewer", role: "Review source contracts", task_kind: "review", access_mode: "read",
+          objective: "Review the source contract", required_paths: source.path, evidence_refs: source.id,
+          parent_paths: "src/main.ts", parent_work: "Review main entry and ownership", success_criteria: "Return exact file evidence",
+        } },
+        { id: "parent-read-1", name: "read_file", arguments: { path: "README.md" } },
+        { id: "parent-read-2", name: "read_file", arguments: { path: "src/main.ts" } },
+      ], new Set(), new Set(), { maxSpawnSubagents: 1 });
+      return { visibleText: "", toolCalls: decisionBatch.accepted, diagnostics: [] };
+    },
+    () => {
+      assert.equal(h.read().toolCalls, 4, "the decision's independent reads execute before another provider request");
       return { visibleText: "交接前的完整父线程答复。", toolCalls: [], diagnostics: [] };
     },
     ({ abort }) => {
       // Bound the failing fixture: an unnecessary provider request before
       // joining cannot spin forever while the child is still in flight.
       if (!joined) abort.abort();
+      assertReportGuidance(live.messages);
       return completedAnswer;
     },
     ({ abort }) => { abort.abort(); return { visibleText: "", toolCalls: [], diagnostics: [] }; },
   ], {
-    toolExecute: ({ command }) => receipt(command, { content: "Parent source fact" }, {
-      evidence: [{ id: `E-${command.payload.toolCallId}`, kind: "source", target: command.payload.arguments.path, version: "source-v1" }],
-    }),
-    prepareSchedule: async ({ command }) => ({
-      type: "subagents.scheduled", run: command.run, maxActiveSubagents: 1,
-      jobs: runtime.scheduleRuntimeV2Subagents({
-        parentRun: command.run, maxActiveJobs: 1, requestedAt: 100,
-        nextId: () => "child-review",
-        candidates: [{ scopeKey: "source-review", taskKind: "review", accessMode: "read", objective: "Review source", allowedPaths: ["src/source.ts"], sourceToolCallId: command.payload.toolCallId }],
-      }).jobs,
-    }),
+    toolExecute: ({ command }) => {
+      const path = command.payload.arguments.path;
+      const version = `sha256-${"a".repeat(64)}`;
+      return receipt(command, {}, {
+        modelContent: ensureVersionedReadFileResultForModel(path, `Source fact for ${path}`, version),
+        evidence: [{ id: `E-${command.payload.toolCallId}`, kind: "source", target: path, version }],
+      });
+    },
+    prepareSchedule: async ({ command }) => {
+      assert.match(command.payload.proactiveKey, /^[a-f0-9]{64}$/);
+      assert.equal(command.payload.optionalSourceVersions.length, 2);
+      const candidate = runtimeV2ModelSelectedSubagentCandidate(command);
+      return { type: "subagents.scheduled", run: command.run, maxActiveSubagents: 1,
+        jobs: runtime.scheduleRuntimeV2Subagents({
+          parentRun: command.run, maxActiveJobs: 1, requestedAt: 100,
+          nextId: () => "child-review", candidates: [candidate],
+        }).jobs };
+    },
     schedulerExecute: async ({ command, scheduledSubagents }) => {
       const job = scheduledSubagents[0];
       // A broken join adapter must fail this finite fixture promptly too.
@@ -216,18 +260,24 @@ test("analyze joins an active child after a valid parent draft and regenerates t
       assert.equal(progress.latestReadOnlyAnswer(beforeJoin), "", "a pending child draft cannot pass the ordinary acceptance gate");
       assert.equal(progress.latestReadOnlyAnswer(beforeJoin, { allowPendingChildJoin: true }), "交接前的完整父线程答复。");
       joined = true;
-      return [
-        { type: "subagent.telemetry", run: command.run, telemetry: { jobId: job.id, phase: "closed", at: 100 } },
-        { type: "subagent.completed", run: command.run, jobId: job.id, status: "degraded", summary: "A source fact is ready for the parent.", evidence: [childEvidence] },
-        { type: "subagent.handoff_delivered", run: command.run, jobId: job.id, contextEntryId: `child:${job.id}`, evidenceIds: [childEvidence.id] },
-      ];
+      live.childRuns.set(job.id, Promise.resolve({ job, status: "completed", summary: childReport.summary,
+        evidence: [childEvidence], report: childReport, inheritedEvidence: [] }));
+      return scheduler.execute({ command, run: command.run, signal: h.abort.signal, scheduledSubagents });
     },
   });
-  const result = await runLoop(h, { strategy: "analyze", decisionInput: () => ({ subagentPreference: "allowed", subagentCapacity: 1 }) });
+  const result = await runLoop(h, { strategy: "analyze", decisionInput: (state) => ({
+    subagentPreference: "preferred", subagentCapacity: 1, subagentRequestMode: "parallel",
+    proactiveCollaboration: deriveProactiveCollaboration({ state, preference: "preferred", capacity: 1,
+      requestMode: "parallel", workspace: turn.workspaceKey, now: h.now() }),
+  }) });
   assert.equal(result.resultKind, "success");
-  assert.equal(h.requests.length, 3);
-  assert.deepEqual(result.aggregate.events.filter((event) => event.type === "command.scheduled").map((event) => event.command.kind), ["request_model", "schedule_subagents", "execute_tool", "execute_tool", "request_model", "join_subagents", "request_model", "finalize_turn"]);
+  assert.equal(h.requests.length, 4);
+  assert.deepEqual(result.aggregate.events.filter((event) => event.type === "command.scheduled").map((event) => event.command.kind),
+    ["request_model", "execute_tool", "execute_tool", "request_model", "schedule_subagents", "execute_tool", "execute_tool", "request_model", "join_subagents", "request_model", "finalize_turn"]);
   assert.equal(h.requests.at(-1).payload.mode, "analyze", "joining must preserve ordinary read authority");
+  const restoredLive = types.createRuntimeV2LiveExecutionState();
+  history.restoreReadOnlyHistory(restoredLive, result.aggregate);
+  assertReportGuidance(restoredLive.messages);
   assert.equal(progress.latestReadOnlyAnswer({ ...result.aggregate, terminalOutcome: null }), completedAnswer.visibleText);
   const adoption = result.aggregate.events.find((event) => event.type === "subagent.handoff_applied");
   const parentResponse = result.aggregate.events.find((event) => event.eventId === adoption.sourceEventId);

@@ -861,6 +861,29 @@ html[data-theme="light"] #root {
   height: 0;
 }
 
+.markdown-inline-code {
+  border-color: var(--accent-subtle-border, rgba(147, 51, 234, 0.3));
+  background-color: var(--accent-subtle, rgba(147, 51, 234, 0.15));
+  color: var(--inline-chip-text, #f5f5f5);
+}
+
+.chat-transcript :is(.markdown-inline-code, .chat-inline-code) {
+  --chat-inline-code-size: 0.94em;
+  --chat-inline-code-leading: normal;
+  border: 0;
+  border-radius: 0.25em;
+  padding: 0.06em 0.25em;
+  background-color: color-mix(in srgb, var(--surface-text) 7%, transparent);
+  color: inherit;
+  font-size: var(--chat-inline-code-size);
+  overflow-wrap: anywhere;
+}
+
+.chat-transcript [data-markdown-heading-level] .markdown-inline-code {
+  padding: 0;
+  background: none;
+}
+
 /* Conversational live guidance owns the Capsule's primary text surface.
  * Markdown stays fully readable in every theme instead of inheriting the
  * transcript renderer's muted paragraph colors. */

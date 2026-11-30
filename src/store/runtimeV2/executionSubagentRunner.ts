@@ -10,6 +10,7 @@ import {
 } from "../../lib/agentSkills";
 import { isProjectBaselineForWorkspace, renderProjectBaselineContext } from "../../lib/workspaceAdmission";
 import { executeTool } from "../../lib/toolExecutor";
+import { isSourceNavigationResult, sourceReadIntent } from "../../lib/sourceNavigation";
 import { getToolTarget } from "../../lib/toolTarget";
 import {
   advanceRuntimeV2ChildRecoveryStallLease,
@@ -571,6 +572,7 @@ async function runRuntimeV2Child(input: {
             {
               toolCatalog: authorizationFor(input.ports).toolCatalog,
               skillCatalog: input.ports.context.skillCatalog,
+              ...(call.name === "read_file" ? { sourceReadIntent: sourceReadIntent(call.arguments) } : {}),
             },
           );
           const output = runtimeV2ChildToolOutputContent(
@@ -579,6 +581,15 @@ async function runRuntimeV2Child(input: {
             input.ports.context.runtimeContextBudget,
             { parallelReadCount },
           );
+          if (isSourceNavigationResult(rawOutput)) {
+            appendToolResult(call.id, output);
+            progressed = true;
+            input.ports.logStoreEvent("runtime_v2_subagent_source_navigation", {
+              turnId: input.job.run.turnId, runId: input.job.run.runId, jobId: input.job.id,
+              navigationReason: rawOutput.reason, symbolCount: rawOutput.symbols?.length ?? 0, resultChars: output.length,
+            });
+            continue;
+          }
           const isValidation = VALIDATION_CHILD_TOOL_NAMES.has(
             call.name,
           );

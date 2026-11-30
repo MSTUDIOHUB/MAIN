@@ -30,6 +30,7 @@ import {
   runtimeV2ToolHasStructuredValidatorContract,
 } from "./executionEffectEvidence";
 import { runtimeV2ProviderToolCallIdentity } from "./providerReadReceipts";
+import { isSourceNavigationResult } from "../../lib/sourceNavigation";
 
 type RuntimeV2ToolFailureKind = NonNullable<Extract<
   RuntimeV2EventDraft,
@@ -425,6 +426,9 @@ export function toolCompletionFor(
       return toolName === "run_command" && failureReasonCode === "command_exit_nonzero"
         ? { ...failure, diagnosticVersion: runtimeV2ValidationEvidenceVersion(output) }
         : failure;
+    }
+    if (isSourceNavigationResult(output)) {
+      return toolResultEvent(command, status, [], undefined, presentation, failureReasonCode, "observation");
     }
     const projection = runtimeV2ToolEvidenceProjection({
       ports: input,

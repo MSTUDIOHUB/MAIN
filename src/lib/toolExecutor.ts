@@ -35,6 +35,7 @@ import {
   ingestAttachmentFile,
   readFile,
   readFileWindow,
+  readSourceNavigation,
   readDocument,
   webFetch,
   webSearch,
@@ -62,6 +63,7 @@ import { UNITY_CREATE_SCENE_TOOL } from "./workspaceMutationTools";
 import { formatDirectoryNodesForTool } from "./workspacePaths";
 import { builtInToolRequiresWorkspace } from "./workspaceToolScope";
 import { formatReadFileWindowForModel, formatReadFileWindowPayloadForModel } from "./readFileWindow";
+import { sourceReadIntent, type SourceReadIntent, type SourceNavigationResult } from "./sourceNavigation";
 import { applyWorkspacePatch, summarizeApplyPatchTarget } from "./applyPatchTool";
 import { inferMutationRecoveryRange, WorkspaceMutationSourceMismatch } from "./workspaceMutationPreflight";
 import { sha256Hex } from "./sha256";
@@ -206,9 +208,9 @@ function assertWorkspaceAvailableForTool(
   );
 }
 
-function isMissingReadFileWindowCommand(error: unknown): boolean {
+function isMissingReadCommand(error: unknown, command: "read_file_window" | "read_source_navigation"): boolean {
   const message = error instanceof Error ? error.message : String(error || "");
-  return /read_file_window/i.test(message) && /(unknown|not found|unhandled|not implemented|command)/i.test(message);
+  return message.toLowerCase().includes(command) && /(unknown|not found|unhandled|not implemented)/i.test(message);
 }
 
 async function resolveWorkspaceForReadPath(
@@ -244,6 +246,8 @@ export interface ToolExecutionOptions {
   isUnityOfficialMcpEnabled?: () => boolean;
   networkRead?: import("./networkRead").NetworkReadPolicy;
   allowExternalLocalRead?: boolean;
+  /** Classification of the provider call before Runtime supplied a read budget. */
+  sourceReadIntent?: SourceReadIntent;
   shellPermissionApproval?: ShellPermissionApproval;
   toolCatalog?: ToolCatalog;
   availableToolNames?: ReadonlySet<string>;
@@ -450,6 +454,8 @@ export async function executeTool(
       const maxLines = parseWindowLineArg(args, "max_lines");
       const maxChars = parseWindowLineArg(args, "max_chars");
       const startChar = parseWindowCharArg(args, "start_char");
+      const intent = options.sourceReadIntent ?? sourceReadIntent(args);
+      const expectedVersion = parseOptionalString(args.expected_version)?.trim();
       let content: string;
       if (shouldReturnRawReadFile(args)) {
         if (readWorkspace !== workspace) {
@@ -462,7 +468,26 @@ export async function executeTool(
         return content;
       }
 
+      const workspaceSource = !!workspace && readWorkspace === workspace && !prepared.externalLocalReadIngested && !isChatAttachmentPath(rawPath);
+      if (!workspaceSource && (intent === "symbol" || expectedVersion)) {
+        throw new Error("Symbol reads and version checks require a file in the active workspace.");
+      }
       if (readWorkspace !== workspace || !shouldUseChatTempStorage(workspace, sessionKey)) {
+        if (workspaceSource && (intent !== "source" || expectedVersion)) {
+          try {
+            const result = await readSourceNavigation({
+              path: rawPath, workspace, startLine, endLine, maxLines, maxChars, startChar, expectedVersion,
+              autoOutline: intent === "auto" && !expectedVersion,
+              ...(intent === "symbol" ? { symbol: parseOptionalString(args.symbol)?.trim() } : {}),
+            });
+            if (result.kind === "source") return formatReadFileWindowPayloadForModel(rawPath, result.window,
+              intent === "symbol" ? { symbol: args.symbol } : {});
+            const { kind: _kind, ...navigation } = result;
+            return { type: "workspace.source_navigation", ...navigation } satisfies SourceNavigationResult;
+          } catch (error) {
+            if (intent !== "auto" || expectedVersion || !isMissingReadCommand(error, "read_source_navigation")) throw error;
+          }
+        }
         try {
           const payload = await readFileWindow(
             rawPath,
@@ -475,7 +500,7 @@ export async function executeTool(
           );
           return formatReadFileWindowPayloadForModel(rawPath, payload, args);
         } catch (error) {
-          if (!isMissingReadFileWindowCommand(error)) throw error;
+          if (!isMissingReadCommand(error, "read_file_window")) throw error;
           content = await readFile(rawPath, readWorkspace);
           return formatReadFileWindowForModel(rawPath, content, args);
         }
@@ -909,12 +934,33 @@ export async function executeTool(
 
     case "get_project_skeleton": {
       const depth = typeof args.depth === "string" ? parseInt(args.depth, 10) : args.depth;
-      return await invoke<string>("get_project_skeleton", { depth, workspace });
+      const path = parseOptionalString(args.path)?.trim();
+      const detail = parseOptionalString(args.detail) ?? (path ? "symbols" : undefined);
+      const overview = await invoke<string>("get_project_skeleton", {
+        depth, workspace, path, detail, maxChars: parseWindowLineArg(args, "max_chars"),
+      });
+      return {
+        type: "workspace.source_navigation", reason: "directory_outline", path: path ?? ".", overview,
+        truncated: overview.includes("[more entries omitted;") || overview.includes("outline omitted by subtree read budget"),
+      } satisfies SourceNavigationResult;
     }
 
     case "get_file_outline": {
       const outlinePath = (args.path as string) || "";
-      return await getFileOutline(outlinePath, workspace);
+      if (workspace && outlinePath) {
+        try {
+          const result = await readSourceNavigation({ path: outlinePath, workspace, outlineOnly: true,
+            maxChars: Math.min(parseWindowLineArg(args, "max_chars") ?? 8_000, 8_000) });
+          if (result.kind === "navigation") {
+            const { kind: _kind, ...navigation } = result;
+            return { type: "workspace.source_navigation", ...navigation } satisfies SourceNavigationResult;
+          }
+        } catch (error) {
+          if (!isMissingReadCommand(error, "read_source_navigation")) throw error;
+        }
+      }
+      const overview = await getFileOutline(outlinePath, workspace);
+      return { type: "workspace.source_navigation", reason: "file_outline", path: outlinePath, overview } satisfies SourceNavigationResult;
     }
 
     case "index_workspace_documents": {

@@ -94,6 +94,8 @@ export function planModelTools(context: RuntimeV2SubmissionContext): ToolDefinit
   return filterToCoreAndUnlockedTools([...planModelToolCandidates(context), ...(canAskPlanQuestions ? [PLAN_QUESTION_TOOL] : []), SUBMIT_WORK_PLAN_TOOL], {
     sessionKey: context.runSessionKey,
     alwaysInclude: [SUBMIT_WORK_PLAN_TOOL_NAME, ...RUNTIME_V2_EDITOR_READ_TOOL_NAMES,
+      ...(context.runWorkspace && !context.turnInputContextSignals?.mentionedFilePaths?.length &&
+          !context.turnInputContextSignals?.attachedFilePaths?.length ? ["get_project_skeleton"] : []),
       ...(context.knowledgeContext?.references.length ? ["knowledge_search", "knowledge_get_excerpt"] : []),
       ...(canAskPlanQuestions ? [PLAN_QUESTION_TOOL.function.name] : [])],
   });
@@ -310,6 +312,7 @@ export function providerPlanMessages(input: {
         "Do not invent file paths or modify project files during planning. Never guess unverified filenames from a folder name; list the subdirectory or search first when its files are not yet in workspace overview.",
         "When the model lane has spare capacity, delegate independent read-only questions grounded in project evidence. Assign exact scopes and continue useful parent work. Reuse returned source evidence before reading the same files again.",
         "Reuse prior read receipts. Inspect the smallest missing fact before expanding scope. Ask only for a consequential decision safe inspection cannot resolve.",
+        input.context.runWorkspace ? "If get_project_skeleton is available, use detail:symbols to locate relevant modules, and read their exact symbols or line ranges before citing source evidence." : "",
         ...(input.context.projectBaselineContext?.facts.runtimes.some(runtime => ["unity", "tuanjie"].includes(runtime.name)) ? [
           "For Unity or Tuanjie tests, check the project's existing test and runtime assembly definitions and references. Include each necessary .asmdef in the reviewed changes, with dependencies. A PlayMode test using yield must return IEnumerator. Bind PlayMode to a named suite with useProjectEditor and expectedTestCases so the same reviewed check can use the exact Editor or batch mode.",
         ] : []),

@@ -4,6 +4,7 @@ import { boundReadOnlyHistory } from "./readOnlyHistory";
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import { buildCapsuleModelActivityContext } from "../../lib/capsuleModelContext";
 import { runtimeV2TranscriptSkillGuidanceWindows } from "./executionProviderSkillTranscript";
+import { runtimeV2MainProviderContextAudit, runtimeV2ProviderTimingLogger } from "./providerContextAudit";
 import { computeContextBudgets, estimateMessagesTokens, estimateTokens, type TrimMessage } from "../../lib/contextTrim";
 import {
   deriveBudgetedStreamSettings,
@@ -272,6 +273,7 @@ async function performRuntimeV2ProviderRequest(
         preferredValidation,
         {
           hasReadFile: toolNames.has("read_file"),
+          hasProjectSkeleton: toolNames.has("get_project_skeleton"),
           editorDiagnosticRepair: editorRepair,
           hasMutation: hasMutationTool,
           hasCreateFile: toolNames.has("write_file"),
@@ -405,6 +407,10 @@ async function performRuntimeV2ProviderRequest(
   input.live.latestProviderRequestRejectedIdentities = new Set(
     [...providerEffectFacts.rejectedActionIdentities].filter(identity => JSON.stringify(messages).includes(identity)),
   );
+  const removedDecisionMessages = Math.max(
+    0,
+    readOnly ? unboundedMessages.length - messages.length : history.messages.length - standardConversation.length,
+  );
   input.ports.logStoreEvent("runtime_v2_context_prepared", {
     turnId: input.command.run.turnId,
     runId: input.command.run.runId,
@@ -438,6 +444,7 @@ async function performRuntimeV2ProviderRequest(
     spawnSubagentAvailable: toolNames.has("spawn_subagent"),
     proactiveCollaborationSkipReason: latestRuntimeV2ProactiveSkipReason(aggregate) ?? null,
     proactiveCollaborationCandidateCount: Array.isArray(input.command.payload.delegationHints) ? input.command.payload.delegationHints.length : 0,
+    proactiveCollaborationSourceTargetCount: Array.isArray(input.command.payload.delegationSourceTargets) ? input.command.payload.delegationSourceTargets.length : 0,
     collaborationRequestMode:
       String(input.command.payload.collaborationRequestMode || "serialized"),
     remainingSubagentCapacity: Math.max(
@@ -490,10 +497,7 @@ async function performRuntimeV2ProviderRequest(
     canonicalConversationMessages: history.messages.length,
     visibleSkillGuidanceWindows: input.live.latestProviderRequestSkillGuidanceWindows.length,
     visibleSkillGuidanceDocuments: new Set(input.live.latestProviderRequestSkillGuidanceWindows.map(window => window.documentKey)).size,
-    removedDecisionMessages: Math.max(
-      0,
-      readOnly ? unboundedMessages.length - messages.length : history.messages.length - standardConversation.length,
-    ),
+    removedDecisionMessages,
   });
   const requestTokenBudget = Math.max(
     2_048,
@@ -504,16 +508,7 @@ async function performRuntimeV2ProviderRequest(
       ) / 4,
     ) + maxOutputTokens,
   );
-  const logRequestTiming = (stage: string, data: Record<string, unknown> = {}) =>
-    input.ports.logStoreEvent("runtime_v2_provider_request_timing", {
-      turnId: input.command.run.turnId,
-      runId: input.command.run.runId,
-      commandKey: input.command.idempotencyKey,
-      phase: input.command.phase,
-      textEnvelope: input.textEnvelope,
-      stage,
-      ...data,
-    });
+  const logRequestTiming = runtimeV2ProviderTimingLogger(input.command, input.textEnvelope, input.ports.logStoreEvent);
   activity.setContext(buildCapsuleModelActivityContext({
     aggregate,
     messages,
@@ -560,6 +555,7 @@ async function performRuntimeV2ProviderRequest(
     lane,
     activity,
     logRequestTiming,
+    contextAudit: runtimeV2MainProviderContextAudit(input.command, input.ports, input.live.authorization?.toolCatalog, removedDecisionMessages > 0),
     // Action requests can return convincing prose without settling any effect.
     // Their public commentary is published only with the admitted tool action.
     allowPublicText: !input.textEnvelope && (readOnly || requestMode === "conclude"),

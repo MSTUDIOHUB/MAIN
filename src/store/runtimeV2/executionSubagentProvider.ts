@@ -37,6 +37,7 @@ import {
 } from "./providerToolSurface";
 import { withRuntimeV2HardDeadline } from "./hardDeadline";
 import { mapProviderToolCallIds } from "./providerChatHistory";
+import { runtimeV2ProviderContextAudit } from "./providerContextAudit";
 
 const RUNTIME_V2_SUBAGENT_PROVIDER_TIMEOUT_ERROR =
   "RUNTIME_V2_SUBAGENT_PROVIDER_REQUEST_TIMEOUT";
@@ -198,6 +199,15 @@ export async function requestRuntimeV2ChildStep(input: {
                   budget,
                 ),
                 {
+                  contextAudit: runtimeV2ProviderContextAudit({
+                    runId: input.job.run.runId,
+                    turnId: input.job.run.turnId,
+                    parentRunId: input.job.parentRunId,
+                    commandKey: epoch.actionKey,
+                    lane: "child",
+                    compacted: boundedRequestMessages.length < requestMessages.length,
+                    log: input.ports.logStoreEvent,
+                  }, input.ports.context, input.ports.live.authorization?.toolCatalog),
                   onToken: (token) => {
                     activeLane.markFirstToken();
                     streamedText += token;

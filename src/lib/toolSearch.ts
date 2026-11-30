@@ -145,7 +145,7 @@ const EXTENDED_TOOL_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   knowledge_get_excerpt: ["knowledge", "excerpt", "chunk", "manual", "知识库", "原文", "片段"],
   list_directory: ["directory", "folder", "ls", "tree", "目录", "文件夹"],
   get_project_skeleton: ["skeleton", "architecture", "tree", "overview", "unity", "骨架", "目录树", "架构"],
-  get_file_outline: ["outline", "signature", "csharp", "c#", "class", "interface", "大纲", "签名"],
+  get_file_outline: ["outline", "signature", "symbol", "class", "interface", "大纲", "签名"],
   code_ast_query: ["ast", "symbol", "definition", "syntax", "语法树", "符号定义"],
   find_symbol_references: ["references", "usages", "callers", "symbol", "引用", "调用方"],
   repo_map_search: ["repomap", "repo_map", "symbol", "search", "仓库索引"],

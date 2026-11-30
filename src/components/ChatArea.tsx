@@ -1811,7 +1811,7 @@ function renderCompactMarkdownInline(text: string, keyPrefix: string): React.Rea
       );
     } else if (token.startsWith("`") && token.endsWith("`")) {
       nodes.push(
-        <code key={`${keyPrefix}-code-${index}`} className="max-w-full whitespace-normal break-all rounded border border-[var(--surface-border-soft)] bg-[color-mix(in_srgb,var(--accent)_10%,transparent)] px-1 py-[1px] font-mono text-[0.92em] text-[var(--surface-text)]">
+        <code key={`${keyPrefix}-code-${index}`} className="chat-inline-code whitespace-normal font-mono">
           {token.slice(1, -1)}
         </code>,
       );
@@ -4974,7 +4974,7 @@ export default function ChatArea({
         ref={chatContainerRef}
         onScroll={handleScroll}
         data-testid="chat-scroll-container"
-        className="flex-1 overflow-y-auto px-5 pt-5 transition-[padding-bottom] duration-250 ease-out"
+        className="chat-transcript flex-1 overflow-y-auto px-5 pt-5 transition-[padding-bottom] duration-250 ease-out"
         style={{ paddingBottom: `max(50vh, ${composerPaddingBottom}px)` }}
       >
 
@@ -5218,7 +5218,7 @@ export default function ChatArea({
                             aria-expanded={showProgressPopover}
                             aria-haspopup="dialog"
                             aria-controls="run-status-popover"
-                            className="mt-0.5 shrink-0 mr-2.5 flex items-center justify-center h-6 w-6 rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] group hover:bg-[var(--accent)] hover:border-transparent hover:scale-105 active:scale-95 transition-all cursor-pointer"
+                            className="mt-0.5 shrink-0 mr-2.5 flex items-center justify-center h-6 w-6 rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] group hover:bg-[var(--accent)] hover:border-transparent active:scale-95 transition-all cursor-pointer"
                             title={language === "zh" ? "查看本轮活动" : "View turn activity"}
                           >
                             <IconLogoM className="h-3.5 w-3.5 text-[var(--accent-light)] group-hover:text-[var(--accent-contrast)] pointer-events-none transition-colors" />

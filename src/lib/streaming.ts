@@ -10,6 +10,7 @@
 // ─────────────────────────────────────────────────────────────────
 
 import { normalizeToolDefinitions, type ToolDefinition } from "./toolSchemas";
+import { beginProviderContextAudit, type ProviderContextAudit, type ProviderContextAuditProtocol } from "./providerContextAudit";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
@@ -557,7 +558,8 @@ interface StreamCallbacks {
   onPublicText?: (text: string) => void;
   /** Presentation observer for a transport attempt. The returned callback
    * observes decoded model output, separate from connection bytes or pings. */
-  onRequestDispatched?: () => (() => void);
+  onRequestDispatched?: (body: Record<string, unknown>, url: string, streamId?: string) => (() => void);
+  readonly contextAudit?: ProviderContextAudit;
   /** Adapter-internal observer for the current wire response's usage. */
   onUsageReceipt?: (usage: ProviderTokenUsage) => void;
   onLifecycle?: (event: {
@@ -1441,7 +1443,7 @@ async function postJsonRequest(
       throw createAbortError();
     }
     try {
-      callbacks?.onRequestDispatched?.();
+      callbacks?.onRequestDispatched?.(body, url, requestId);
       result = await invoke<string>("proxy_request", {
         url,
         method: "POST",
@@ -1465,7 +1467,7 @@ async function postJsonRequest(
     return observePayload(JSON.parse(result));
   }
 
-  callbacks?.onRequestDispatched?.();
+  callbacks?.onRequestDispatched?.(body, url);
   const response = await fetch(url, {
     method: "POST",
     headers,
@@ -2642,7 +2644,7 @@ async function streamViaRustProxy(
 
   // Now safe to start the stream: listeners are fully registered before Rust emits chunks.
   startStreamInvoked = true;
-  onModelOutput = callbacks.onRequestDispatched?.();
+  onModelOutput = callbacks.onRequestDispatched?.(body, apiUrl, streamId);
   invoke("start_chat_stream", {
     streamId,
     url: apiUrl,
@@ -2791,26 +2793,44 @@ async function streamChatCompletionWithUsage(
   options: StreamRequestOptions,
 ): Promise<StreamResult> {
   const owner = options.usageOwner;
-  if (!owner) return streamChatCompletionAttempt(messages, settings, callbacks, signal, tools, maxTokensOverride, options);
+  const audit = callbacks.contextAudit;
+  if (!owner && !audit) return streamChatCompletionAttempt(messages, settings, callbacks, signal, tools, maxTokensOverride, options);
 
   let settleAttempt: ((usage?: ProviderTokenUsage) => void) | undefined;
+  let settleAudit: ReturnType<typeof beginProviderContextAudit> | undefined;
   let reportedUsage: ProviderTokenUsage | undefined;
+  let finalResult: StreamResult | undefined;
+  const finishAttempt = (result?: StreamResult) => {
+    settleAttempt?.(reportedUsage);
+    try { settleAudit?.(reportedUsage, result); }
+    catch { /* Diagnostics cannot affect a provider request. */ }
+  };
   const tracked: StreamCallbacks = {
     ...callbacks,
-    onRequestDispatched() {
-      settleAttempt?.(reportedUsage);
+    onRequestDispatched(body, url, streamId) {
+      finishAttempt();
       reportedUsage = undefined;
-      settleAttempt = beginProviderUsageAttempt(owner);
-      return callbacks.onRequestDispatched?.() ?? (() => {});
+      settleAttempt = owner ? beginProviderUsageAttempt(owner) : undefined;
+      settleAudit = undefined;
+      try {
+        if (audit) {
+          const protocol: ProviderContextAuditProtocol = isOllamaProvider(settings) ? "ollama" :
+            isGeminiProvider(settings) ? "gemini" : isAnthropicProvider(settings) ? "anthropic" :
+              "input" in body ? "openai_responses" : "openai_chat";
+          settleAudit = beginProviderContextAudit(audit, body, settings.model, url, protocol, streamId);
+        }
+      }
+      catch { /* Diagnostics cannot affect a provider request. */ }
+      return callbacks.onRequestDispatched?.(body, url, streamId) ?? (() => {});
     },
     onUsageReceipt(usage) { reportedUsage = usage; },
   };
   try {
-    const result = await streamChatCompletionAttempt(messages, settings, tracked, signal, tools, maxTokensOverride, options);
-    reportedUsage ??= result.usage;
-    return result;
+    finalResult = await streamChatCompletionAttempt(messages, settings, tracked, signal, tools, maxTokensOverride, options);
+    reportedUsage ??= finalResult.usage;
+    return finalResult;
   } finally {
-    settleAttempt?.(reportedUsage);
+    finishAttempt(finalResult);
   }
 }
 
@@ -2945,7 +2965,7 @@ async function streamChatCompletionAttempt(
   let response: Response;
   let onModelOutput: (() => void) | undefined;
   try {
-    onModelOutput = callbacks.onRequestDispatched?.();
+    onModelOutput = callbacks.onRequestDispatched?.(body, apiUrl);
     response = await fetch(apiUrl, {
       method: "POST",
       headers,

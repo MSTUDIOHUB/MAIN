@@ -4,6 +4,8 @@ import type {
   RuntimeV2SubagentTelemetry,
 } from "./contracts";
 
+export const RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS = 6;
+
 // A new child needs enough of the shared lifecycle to collect one independent
 // fact, submit its structured report, and still leave the parent a useful
 // takeover window. Near-deadline delegation only steals time from the writer.

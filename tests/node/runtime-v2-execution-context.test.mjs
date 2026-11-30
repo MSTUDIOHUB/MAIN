@@ -133,6 +133,38 @@ const executionText = loadTs(path.join(
   workspaceRoot,
   "src/store/runtimeV2/executionText.ts",
 ));
+const sourceNavigation = loadTs(path.join(workspaceRoot, "src/lib/sourceNavigation.ts"));
+
+test("workspace navigation remains budgeted discovery even when read_file has an exact file version", () => {
+  const path = "src/large.ts";
+  const contentVersion = `sha256-${"a".repeat(64)}`;
+  const args = { path };
+  const navigation = {
+    type: "workspace.source_navigation", path, reason: "large_file", contentVersion,
+    totalLines: 1000,
+    symbols: Array.from({ length: 20 }, (_, i) => ({ name: `fn${i}`, qualifiedName: `fn${i}`,
+      signature: `function fn${i}()`, startLine: i * 50 + 1, endLine: i * 50 + 4 })),
+  };
+  const live = executionTypes.createRuntimeV2LiveExecutionState();
+  const command = { idempotencyKey: "navigate", kind: "execute_tool", phase: "observing", run: {}, payload: {} };
+  const input = { live, context: { runtimeContextBudget: { readWindowChars: 1200 } } };
+  const modelContent = executionText.boundedRuntimeV2ToolContent("read_file", navigation,
+    input.context.runtimeContextBudget, { parallelReadCount: 2 });
+  assert.ok(modelContent.length <= 600);
+  assert.equal(JSON.parse(modelContent).truncated, true);
+  assert.ok(JSON.parse(modelContent).symbols.length > 0);
+  assert.doesNotMatch(modelContent, /READ_FILE_RESULT/);
+  const event = evidence.toolCompletionFor(input, command, "read_file", args, path, navigation, "succeeded");
+  assert.equal(event.status, "succeeded");
+  assert.deepEqual(event.evidence, []);
+  assert.equal(sourceNavigation.sourceReadIntent(args), "auto");
+  assert.equal(sourceNavigation.sourceReadIntent({ path, start_line: 1 }), "source");
+  assert.equal(sourceNavigation.sourceReadIntent({ path, start_char: 0 }), "source");
+  assert.equal(sourceNavigation.sourceReadIntent({ path, max_chars: 900 }), "source");
+  assert.equal(sourceNavigation.sourceReadIntent({ path, symbol: "fn19" }), "symbol");
+  assert.equal(sourceNavigation.sourceReadIntent({ path, symbol: "fn19", start_line: 952, expected_version: contentVersion }), "symbol");
+  assert.equal(sourceNavigation.sourceReadIntent({ path, symbol: "fn19", start_line: 1, end_line: 3, expected_version: contentVersion }), "source");
+});
 const modelToolReceipt = loadTs(path.join(
   workspaceRoot,
   "src/store/runtimeV2/readOnlyToolReceipt.ts",

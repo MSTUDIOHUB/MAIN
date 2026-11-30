@@ -55,6 +55,9 @@ pub mod planner;
 pub mod runtime;
 pub mod session_store;
 pub mod skill_packages;
+mod source_navigation;
+#[doc(hidden)]
+pub use source_navigation::read_source_navigation_for_harness;
 pub mod task_graph;
 mod terminal_credentials;
 pub mod trusted_execution;
@@ -6073,9 +6076,14 @@ fn build_skeleton_tree(
         if name == ".DS_Store" || should_skip_recursive_search_dir(&name) {
             continue;
         }
-        let path = entry.path();
-        if path.is_dir() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
             dirs.push(entry);
+            continue;
+        }
+        if !file_type.is_file() {
             continue;
         }
         // Skip blacklisted extensions entirely
@@ -6087,7 +6095,8 @@ fn build_skeleton_tree(
             asm_files.push(name);
         } else if name.ends_with(".cs") {
             cs_files.push(name);
-        } else if ext_in_list(&name, SKELETON_WHITELIST_EXT) {
+        } else if ext_in_list(&name, SKELETON_WHITELIST_EXT)
+            || code_ast::supports_source_navigation(Path::new(&name)) {
             other_wl_files.push(name);
         }
     }
@@ -6215,12 +6224,14 @@ fn directory_contains_asmdef(dir: &Path, current: usize, probe_depth: usize) -> 
         if should_skip_recursive_search_dir(&name) || name == ".DS_Store" {
             continue;
         }
-        let path = entry.path();
-        if path.is_dir() {
-            if directory_contains_asmdef(&path, current + 1, probe_depth) {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if directory_contains_asmdef(&entry.path(), current + 1, probe_depth) {
                 return true;
             }
-        } else if name.ends_with(".asmdef") || name.ends_with(".asmref") {
+        } else if file_type.is_file() && (name.ends_with(".asmdef") || name.ends_with(".asmref")) {
             return true;
         }
     }
@@ -6300,27 +6311,53 @@ impl TreeNode {
 }
 
 #[tauri::command]
-fn get_project_skeleton(
-    state: State<WorkspaceState>,
+async fn get_project_skeleton(
+    state: State<'_, WorkspaceState>,
     depth: Option<serde_json::Value>,
     workspace: Option<String>,
+    path: Option<String>,
+    detail: Option<String>,
+    max_chars: Option<usize>,
 ) -> Result<String, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
+    run_file_read_io(move || project_skeleton_in_workspace(
+        &workspace, path.as_deref(), detail.as_deref(), depth, max_chars,
+    )).await
+}
+
+#[doc(hidden)]
+pub fn project_skeleton_in_workspace(
+    workspace: &Path,
+    path: Option<&str>,
+    detail: Option<&str>,
+    depth: Option<serde_json::Value>,
+    max_chars: Option<usize>,
+) -> Result<String, String> {
     let max_depth = match depth {
         Some(serde_json::Value::Number(n)) => n.as_u64().map(|v| v as usize).unwrap_or(4),
         Some(serde_json::Value::String(s)) => s.parse::<usize>().unwrap_or(4),
         _ => 4,
-    };
+    }.min(12);
+    let max_chars = max_chars.unwrap_or(32_000).clamp(1, 32_000);
+    let path = path.map(str::trim).filter(|path| !path.is_empty()).unwrap_or(".");
+    let root = resolve_existing_path(path, workspace)?;
+    if !root.is_dir() {
+        return Err("PROJECT_SKELETON_DIRECTORY_REQUIRED: choose a workspace directory.".to_string());
+    }
+    match detail.unwrap_or(if path == "." { "tree" } else { "symbols" }) {
+        "symbols" => return Ok(source_navigation::project_symbol_skeleton(workspace, &root, max_depth, max_chars)),
+        "tree" => {}
+        _ => return Err("PROJECT_SKELETON_DETAIL_INVALID: choose tree or symbols.".to_string()),
+    }
     let mut tree = String::new();
 
     // 1. Try Git Index first
     let mut git_success = false;
     let timeout = Duration::from_millis(5000);
-    if let Ok(output) = run_git_process(&workspace, &["ls-files"], timeout) {
+    if let Ok(output) = run_git_process(&root, &["ls-files", "-z"], timeout) {
         if output.success {
             let mut root = TreeNode::new("".to_string(), true);
-            for line in output.stdout.lines() {
-                let line = line.trim();
+            for line in output.stdout.split('\0') {
                 if line.is_empty() {
                     continue;
                 }
@@ -6339,20 +6376,14 @@ fn get_project_skeleton(
 
     // 2. Fall back to Native Walker if not a Git repo or Git fails
     if !git_success {
-        build_skeleton_tree(&workspace, 0, max_depth, 0, &mut tree);
-    }
-
-    // Safety: Prevent insane out-of-control project trees from blowing up token count
-    if tree.len() > 32000 {
-        tree.truncate(32000);
-        tree.push_str("... (Project tree too large, truncated)\n");
+        build_skeleton_tree(&root, 0, max_depth, 0, &mut tree);
     }
 
     if tree.is_empty() {
         return Ok("项目当前为空或目录受限。".to_string());
     }
 
-    Ok(tree)
+    Ok(source_navigation::limit_skeleton_output(tree, max_chars, false))
 }
 
 #[tauri::command]
@@ -14027,6 +14058,7 @@ pub fn run() {
             get_file_outline,
             read_file,
             read_file_window,
+            source_navigation::read_source_navigation,
             get_file_metadata,
             observe_worktree_absence,
             inspect_project_init_target,

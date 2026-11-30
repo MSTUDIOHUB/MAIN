@@ -176,13 +176,10 @@ function CodeBlock({ inline = true, className, children, baseFontSize = 13, ...r
 
     return (
       <code
-        className="rounded-md border px-2 py-[1px] font-mono align-baseline"
+        className="markdown-inline-code rounded-md border px-2 py-[1px] font-mono align-baseline"
         style={{
-          borderColor: "var(--accent-subtle-border, rgba(147, 51, 234, 0.3))",
-          backgroundColor: "var(--accent-subtle, rgba(147, 51, 234, 0.15))",
-          color: "var(--inline-chip-text, #f5f5f5)",
-          fontSize: `${Math.max(11, baseFontSize - 1)}px`,
-          lineHeight: `${Math.max(16, baseFontSize + 3)}px`,
+          fontSize: `var(--chat-inline-code-size, ${Math.max(11, baseFontSize - 1)}px)`,
+          lineHeight: `var(--chat-inline-code-leading, ${Math.max(16, baseFontSize + 3)}px)`,
         }}
       >
         {codeStr}

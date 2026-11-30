@@ -92,6 +92,7 @@ test("a canceled retrieval cannot settle into the next owner's context", async (
 
 const receipt = load("src/store/runtimeV2/readOnlyToolReceipt.ts", {
   "../../lib/knowledgeReferences": refs,
+  "../../lib/sourceNavigation": load("src/lib/sourceNavigation.ts"),
   "./readOnlyPolicy": { isChatContext: input => input.context.runtimeIntent === "chat", isReadOnlyContext: () => true },
   "./executionText": { runtimeV2SourceToolContent: value => typeof value === "string" ? value : JSON.stringify(value), boundedRuntimeV2ToolContent: (_name, value) => JSON.stringify(value).slice(0, 12000) },
   "./executionEvidence": { toolResultContentForModel: value => value },

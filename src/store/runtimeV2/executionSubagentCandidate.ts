@@ -1,6 +1,7 @@
-import type {
-  RuntimeV2Command,
-  SchedulerPort,
+import {
+  RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS,
+  type RuntimeV2Command,
+  type SchedulerPort,
 } from "../../lib/runtime-v2";
 import { attachFailureReasonCode } from "../../lib/workspaceToolFailure";
 import {
@@ -8,8 +9,6 @@ import {
   RUNTIME_V2_SUBAGENT_IMPLEMENTATION_OPERATIONS,
   RUNTIME_V2_SUBAGENT_TASK_KINDS,
 } from "../../lib/toolSchemas";
-
-export const RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS = 6;
 
 function boundedArgument(value: unknown, max: number): string {
   return typeof value === "string" ? value.trim().slice(0, max) : "";

@@ -22,7 +22,7 @@ function loadStreaming(invoke, listen, entry = 'src/lib/streaming.ts') {
 }
 const messages = [{ role: 'system', content: 'Return a JSON object only.' }, { role: 'user', content: 'Inspect the requested operation.' }];
 const settings = { baseUrl: 'http://127.0.0.1:8000/v1', apiKey: '', model: 'fixture', provider: 'OMLX', apiProtocol: 'openai', useRustProxy: true };
-async function nativeRequest({ settings: overrides = {}, responseFormat = { type: 'json_object' }, tools = [], fail, afterOutput = false, hidden = false, abort = false, content = '{"ok":true}', tolerateError = false } = {}) {
+async function nativeRequest({ settings: overrides = {}, responseFormat = { type: 'json_object' }, tools = [], fail, afterOutput = false, hidden = false, abort = false, content = '{"ok":true}', tolerateError = false, contextAudit, usage, requestMessages = messages } = {}) {
   const bodies = []; const listeners = new Map(); const errors = []; const lifecycle = []; let done = 0; const controller = new AbortController();
   const api = loadStreaming(async (name, args) => {
     if (name === 'cancel_chat_stream') return;
@@ -36,13 +36,13 @@ async function nativeRequest({ settings: overrides = {}, responseFormat = { type
       }
       if (failure && !afterOutput) { listeners.get('chat-stream-done')?.({ payload: { stream_id: args.streamId, status: 'error', error: failure } }); return; }
       const chunk = overrides.provider === 'Ollama' ? JSON.stringify({ message: { content }, done: true, done_reason: 'stop' }) + '\n'
-        : 'data: ' + JSON.stringify({ choices: [{ delta: hidden ? { reasoning_content: 'hidden progress' } : { content }, finish_reason: failure ? null : 'stop' }] }) + '\n\n';
+        : 'data: ' + JSON.stringify({ choices: [{ delta: hidden ? { reasoning_content: 'hidden progress' } : { content }, finish_reason: failure ? null : 'stop' }], usage }) + '\n\n';
       listeners.get('chat-stream-chunk')?.({ payload: { stream_id: args.streamId, chunk } });
       listeners.get('chat-stream-done')?.({ payload: { stream_id: args.streamId, status: failure ? 'error' : 'success', ...(failure ? { error: failure } : {}) } });
     });
   }, async (name, listener) => { listeners.set(name, listener); return () => listeners.delete(name); });
   let result; let error;
-  try { result = await api.streamChatCompletion(messages, { ...settings, ...overrides }, { onToken() {}, onDone() { done++; }, onError(error) { errors.push(error.message); }, onLifecycle(event) { lifecycle.push(event); } }, controller.signal, tools, 512, { responseFormat, reasoningOnlyCharLimit: null, contextOwnership: 'caller' }); }
+  try { result = await api.streamChatCompletion(requestMessages, { ...settings, ...overrides }, { contextAudit, onToken() {}, onDone() { done++; }, onError(error) { errors.push(error.message); }, onLifecycle(event) { lifecycle.push(event); } }, controller.signal, tools, 512, { responseFormat, reasoningOnlyCharLimit: null, contextOwnership: 'caller' }); }
   catch (caught) { if (!tolerateError) throw caught; error = caught; }
   return { bodies, errors, done, result, error, api, listeners, lifecycle };
 }
@@ -71,6 +71,65 @@ test('native optional format rejection retries once without leaking a failed ter
   assert.deepEqual(lifecycle.filter(event => event.phase === 'response_format_downgraded'), [
     { phase: 'response_format_downgraded', status: 'unsupported_response_format' },
   ]);
+});
+
+test('context audit observes each native dispatch and settlement without exporting its contents', async () => {
+  const records = [];
+  const sections = { workspaceRules: 'private-workspace-rules', skillCatalog: 'private-skill-list', skillBody: 'private-skill-text' };
+  const mcpTool = 'private_mcp_tool';
+  const { bodies } = await nativeRequest({
+    contextAudit: {
+      runId: 'audit-run', turnId: 'audit-turn', parentRunId: 'audit-parent', commandKey: 'audit-step', lane: 'child',
+      sections: () => sections, isMcpTool: name => name === mcpTool, log: (event, payload) => records.push({ event, payload }),
+    },
+    requestMessages: [{ role: 'system', content: Object.values(sections).join('\n') }, { role: 'user', content: 'private-user-statement' }],
+    settings: { model: 'private-model-name' },
+    tools: [{ type: 'function', function: { name: mcpTool, description: 'private-schema', parameters: { type: 'object', properties: {} } } }],
+    fail: attempt => attempt === 1 ? 'HTTP 400: unsupported parameter response_format' : null,
+    usage: { prompt_tokens: 4100, completion_tokens: 290, prompt_tokens_details: { cached_tokens: 3000 } },
+  });
+  assert.equal(bodies.length, 2);
+  assert.deepEqual(records.map(({ event }) => event), [
+    'runtime_v2_provider_context_audit', 'runtime_v2_provider_context_audit_settled',
+    'runtime_v2_provider_context_audit', 'runtime_v2_provider_context_audit_settled',
+  ]);
+  const [first, rejected, retry, completed] = records.map(({ payload }) => payload);
+  assert.equal(retry.dispatchSequence, first.dispatchSequence + 1);
+  assert.equal(rejected.dispatchSequence, first.dispatchSequence);
+  assert.equal(completed.dispatchSequence, retry.dispatchSequence);
+  assert.equal(retry.protocol, 'openai_chat');
+  assert.deepEqual(retry.prefixChanges, ['request_options']);
+  assert.equal(retry.commonMessageCount, 2);
+  assert.ok(retry.estimates.workspaceRules > 0 && retry.estimates.skillCatalog > 0 && retry.estimates.skillBody > 0);
+  assert.equal(retry.mcpSchemaCount, 1);
+  assert.equal(rejected.inputTokens, null);
+  assert.equal(rejected.mcpSchemasWithoutCall, null);
+  assert.equal(completed.inputTokens, 4100);
+  assert.equal(completed.uncachedInputTokens, 1100);
+  assert.equal(completed.mcpSchemasWithoutCall, 1);
+  assert.equal(completed.estimatedMcpTokensWithoutCall, retry.estimates.mcpSchema);
+  assert.doesNotMatch(JSON.stringify(records), /private|127\.0\.0\.1/u);
+});
+
+test('context audit distinguishes reordered tools, changed descriptions, compaction, and a model switch', () => {
+  const { beginProviderContextAudit } = loadStreaming(async () => {}, async () => () => {}, 'src/lib/providerContextAudit.ts');
+  const records = [];
+  const audit = { runId: 'shape-run', turnId: 'shape-turn', commandKey: 'shape-step', lane: 'main',
+    log: (event, payload) => records.push({ event, payload }) };
+  const toolA = { name: 'a', description: 'tool A fixture' };
+  const toolB = { name: 'b', description: 'tool B fixture' };
+  const receipt = [{ role: 'assistant', tool_calls: [{ id: 'skill-call', function: { name: 'load_skill' } }] }, {
+    role: 'tool', tool_call_id: 'skill-call', content: JSON.stringify({ type: 'skill.loaded', content: 'Loaded Skill body' }),
+  }];
+  const modelMessages = [...messages, ...receipt];
+  const url = 'https://fixture.example/api/chat/completions';
+  beginProviderContextAudit(audit, { messages: modelMessages, tools: [toolA, toolB] }, 'same', url, 'openai_chat');
+  beginProviderContextAudit(audit, { messages: modelMessages, tools: [toolB, toolA] }, 'same', url, 'openai_chat');
+  beginProviderContextAudit({ ...audit, compacted: true }, { messages, tools: [toolB, { ...toolA, description: 'edited' }] }, 'other', url, 'openai_chat');
+  assert.deepEqual(records.map(row => row.payload.prefixChanges), [[], ['tool_order'], ['model', 'tool_schema', 'compaction']]);
+  assert.equal(records[1].payload.commonMessageCount, modelMessages.length);
+  assert.ok(records[1].payload.estimates.skillBody > 0);
+  assert.equal(records[2].payload.estimates.skillBody, 0);
 });
 test('native format fallback does not repeat and final errors are delivered once', async () => {
   const r = await nativeRequest({ fail: () => 'HTTP 422: unsupported response_format', tolerateError: true });

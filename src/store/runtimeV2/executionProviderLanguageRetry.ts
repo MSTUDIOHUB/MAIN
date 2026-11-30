@@ -27,12 +27,14 @@ import {
 import { runtimeV2TranscriptSkillGuidanceWindows } from "./executionProviderSkillTranscript";
 import { boundReadOnlyHistory } from "./readOnlyHistory";
 import type { VisualTransportRequestBinding } from "../../lib/visualContext";
+import type { ProviderContextAudit } from "../../lib/providerContextAudit";
 
 export function createRuntimeV2WireCallbacks(input: {
   lane: { markFirstToken: () => void };
   activity: ReturnType<typeof beginCapsuleModelActivity>;
   logRequestTiming: (stage: string, data?: Record<string, unknown>) => void;
   appendStreamedText: (token: string) => void;
+  contextAudit?: ProviderContextAudit;
   allowPublicText?: boolean;
   phaseLanguage?: "zh" | "en";
 }) {
@@ -54,6 +56,7 @@ export function createRuntimeV2WireCallbacks(input: {
       });
     };
     return {
+      contextAudit: input.contextAudit,
       onToken: (token) => {
         onModelProgress();
         input.appendStreamedText(token);

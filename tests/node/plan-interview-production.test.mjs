@@ -599,7 +599,8 @@ test("Plan tool discovery reports current access, preserves unlocks and never su
   assert.equal(searchReceipts.length, 4);
   assert.ok(searchReceipts.every(receipt => receipt.status === "succeeded" && receipt.evidence.length === 0));
   const [first, repeated, child, empty] = searchReceipts.map(receipt => JSON.parse(receipt.modelContent));
-  assert.deepEqual(first.newlyUnlocked, ["get_project_skeleton"]);
+  assert.deepEqual(first.newlyUnlocked, []);
+  assert.deepEqual(first.alreadyAvailable, ["get_project_skeleton"]);
   assert.deepEqual(repeated.newlyUnlocked, []);
   assert.deepEqual(repeated.alreadyAvailable, ["get_project_skeleton"]);
   assert.deepEqual(child.alreadyAvailable, []);
@@ -610,7 +611,7 @@ test("Plan tool discovery reports current access, preserves unlocks and never su
   assert.match(h.calls[3][0].map(message => message.content).join("\n"), /non_novel_evidence/);
   assert.deepEqual(h.logs.filter(item => item.event === "runtime_v2_plan_tool_discovery_completed").map(item => [
     item.data.outcome, item.data.matchedAdvertisedCount, item.data.newlyUnlockedCount,
-  ]), [["unlocked", 0, 1], ["already_available", 1, 0], ["no_match", 0, 0], ["no_match", 0, 0]]);
+  ]), [["already_available", 1, 0], ["already_available", 1, 0], ["no_match", 0, 0], ["no_match", 0, 0]]);
   assert.ok(h.calls[4][4].some(tool => tool.function.name === "read_file"));
   assert.ok(h.calls[4][4].some(tool => tool.function.name === "submit_runtime_v2_work_plan"));
 });

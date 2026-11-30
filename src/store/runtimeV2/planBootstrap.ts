@@ -2,6 +2,7 @@ import type { AgentMessage } from "../../lib/agentMessages";
 import { beginCapsuleToolActivity } from "../../lib/capsuleLiveActivity";
 import type { RuntimeRunSettlement } from "../../lib/runtimeRunSettlement";
 import { executeTool } from "../../lib/toolExecutor";
+import { formatSourceNavigationForModel, isSourceNavigationResult } from "../../lib/sourceNavigation";
 import {
   runtimeV2EvidenceVersion,
   type RuntimeV2RunIdentity,
@@ -130,7 +131,8 @@ async function collectInitialOverview(input: {
           input.runner.context.runWorkspace || "",
           input.runner.context.runSessionKey,
         ).finally(finishActivity);
-    const overview = boundedPlanContent(result, 12_000);
+    const navigation = isSourceNavigationResult(result);
+    const overview = navigation ? formatSourceNavigationForModel(result, 8_000) : boundedPlanContent(result, 12_000);
     await input.ledger.settleCommand({
       type: "command.completed",
       run: input.identity.run,
@@ -152,7 +154,7 @@ async function collectInitialOverview(input: {
       modelContent: overview,
       evidence: {
         id: "E1",
-        kind: "source",
+        kind: navigation ? "tool" : "source",
         target: input.runner.context.runWorkspace || "workspace",
         version: input.evidence[0]!.version,
       },

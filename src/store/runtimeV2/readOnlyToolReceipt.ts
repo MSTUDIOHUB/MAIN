@@ -4,8 +4,12 @@ import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import { isChatContext, isReadOnlyContext } from "./readOnlyPolicy";
 import { boundedRuntimeV2ToolContent, runtimeV2SourceToolContent } from "./executionText";
 import { toolResultContentForModel } from "./executionEvidence";
+import { isSourceNavigationResult } from "../../lib/sourceNavigation";
 
 export function runtimeV2ToolModelContent(input: RuntimeV2ExecutionPortsInput, toolName: string, output: unknown, options: { readonly parallelReadCount?: number } = {}): string {
+  if (isSourceNavigationResult(output)) {
+    return boundedRuntimeV2ToolContent(toolName, output, input.context.runtimeContextBudget, options);
+  }
   if (["knowledge_search", "knowledge_get_excerpt"].includes(toolName)) {
     const count = Math.max(1, Math.floor(Number(options.parallelReadCount) || 1));
     return boundKnowledgeToolResult(output, input.context.knowledgeContext?.references || [],

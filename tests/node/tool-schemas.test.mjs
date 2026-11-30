@@ -371,6 +371,9 @@ test("read_file schema exposes line-window parameters and does not promise full-
   assert.ok(readFile.function.parameters.properties.max_lines);
   assert.ok(readFile.function.parameters.properties.start_char);
   assert.ok(readFile.function.parameters.properties.max_chars);
+  assert.ok(readFile.function.parameters.properties.symbol);
+  assert.ok(readFile.function.parameters.properties.expected_version);
+  assert.deepEqual(readFile.function.parameters.properties.view.enum, ["source"]);
   assert.match(
     readFile.function.parameters.properties.start_char.description,
     /0-based/,

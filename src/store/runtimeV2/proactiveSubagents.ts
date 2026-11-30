@@ -11,27 +11,26 @@ import {
   areRuntimeV2SubagentWriteScopesDisjoint as scopesDisjoint,
   deriveRuntimeV2PlanExecutionCoverage,
   deriveRuntimeV2PlanExecutionFrontier,
+  RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS,
   runtimeV2DelegationRequiresProposal,
   runtimeV2SubagentStartHasRunway,
   type RuntimeV2DecisionInput,
+  type RuntimeV2DelegationSourceTarget,
   type RuntimeV2OptionalDelegationScope,
   type TurnAggregateV1,
 } from "../../lib/runtime-v2";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
-import { RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS } from "./executionSubagentCandidate";
 import { PLAN_REVISION_PATH_OBSERVATION } from "./planRevisionEvidence";
 import { resolveApprovedRuntimeV2WorkPlanFromAggregate } from "./workPlanAdapter";
 
 type Decision = NonNullable<RuntimeV2DecisionInput["proactiveCollaboration"]>;
 
-type SourceUnit = {
-  path: string;
-  declarations: Set<string>;
-  identifiers: Set<string>;
-  references: Set<string>;
+type FileSnapshot = {
+  readonly version: string;
+  readonly evidenceId: string;
+  readonly sourceRead?: true;
+  readonly fullRead?: ExactReadFileWindow;
 };
-
-type FileSnapshot = { readonly version: string; readonly evidenceId: string; readonly fullRead?: ExactReadFileWindow };
 
 /** Discovery tool receipts can point to a file, but only an actual read or a
  * committed write can supply the byte version used in a delegation identity. */
@@ -80,8 +79,10 @@ function currentFileSnapshots(state: TurnAggregateV1, workspace: string, revisio
     const { metadata } = window;
     const fullRead = !metadata.truncated && metadata.returnedChars === metadata.totalChars &&
       metadata.returnedEndLine === metadata.totalLines && metadata.returnedStartLine === (metadata.totalLines ? 1 : 0);
-    if (fullRead) files.set(path, { version, evidenceId: receipt.id, fullRead: window });
-    else if (files.get(path)?.version !== version) files.set(path, { version, evidenceId: receipt.id });
+    if (fullRead) files.set(path, { version, evidenceId: receipt.id, sourceRead: true, fullRead: window });
+    else if (files.get(path)?.version !== version || !files.get(path)?.sourceRead) {
+      files.set(path, { version, evidenceId: receipt.id, sourceRead: true });
+    }
   }
   return files;
 }
@@ -102,54 +103,6 @@ function connectedGroups<T>(items: Iterable<T>, related: (left: T, right: T) => 
     }
   }
   return groups;
-}
-
-function sourceIdentifiers(text: string): Set<string> {
-  // Dollar-prefixed and Unicode identifiers are valid in several supported
-  // languages. Matching whole identifiers avoids path/symbol substrings.
-  return new Set(text.match(/[$_\p{ID_Start}][$_\p{ID_Continue}]*/gu) || []);
-}
-
-function sourceReferences(text: string): Set<string> {
-  return new Set(Array.from(text.matchAll(
-    /(?:^\s*#\s*include\s*|\b(?:from|import|preload|require|extends)\s*\(?\s*)["'<]([^"'<>\n]+)["'>]/gm,
-  ), match => match[1]!.replace(/^res:\/\//, "").replace(/^\.\//, "")));
-}
-
-function independentTaskSourceGroups(state: TurnAggregateV1, files: ReadonlyMap<string, FileSnapshot>, workspace: string) {
-  const units = new Map<string, SourceUnit>();
-  for (const [path, { fullRead: window }] of files) {
-    if (!window) continue;
-    const declarations = new Set(Array.from(window.content.matchAll(
-      /\b(?:class(?:_name)?|interface|struct|enum|record(?:\s+(?:class|struct))?|trait|function|func)\s+(?:[A-Z][A-Z0-9_]*_API\s+)?([$_\p{ID_Start}][$_\p{ID_Continue}]*)/gu,
-    ), match => match[1]!));
-    if (!declarations.size) continue;
-    units.set(path, { path, declarations, identifiers: sourceIdentifiers(window.content), references: sourceReferences(window.content) });
-  }
-  const objectiveText = [state.objective.text, ...state.objective.acceptanceCriteria].join("\n");
-  const objectiveIdentifiers = sourceIdentifiers(objectiveText);
-  const explicitlyRequestedPaths = new Set((objectiveText.match(/(?:\.{0,1}[\\/])?(?:[\w.@+-]+[\\/])*[\w.@+-]+\.[A-Za-z][\w]*/g) || [])
-    .map(value => normalizeValidationWorkspaceCwd(value, workspace)));
-  const targets = new Set(Array.from(units.values()).filter(unit =>
-    explicitlyRequestedPaths.has(unit.path) ||
-    [...unit.declarations].some(name => objectiveIdentifiers.has(name)),
-  ).map(unit => unit.path));
-  if (!targets.size && state.strategy !== "analyze") return [];
-  const referencesUnit = (from: SourceUnit, to: SourceUnit) => {
-    const withoutExtension = to.path.replace(/\.[^.\/]+$/, "");
-    return [...to.declarations].some(name => from.identifiers.has(name)) ||
-      [...from.references].some(reference => reference === to.path || to.path.endsWith(`/${reference}`) ||
-        reference === withoutExtension || withoutExtension.endsWith(`/${reference}`) ||
-        withoutExtension.endsWith(`/${reference}/index`));
-  };
-  const groups = connectedGroups(units.values(), (left, right) => referencesUnit(left, right) || referencesUnit(right, left));
-  // A broad analysis can use independent units from its own versioned reads.
-  // An explicit scope wins over those inferred targets. One connected branch
-  // stays with the parent, including the observed dependencies of that branch.
-  return groups.flatMap(group => {
-    const primary = targets.size ? group.filter(unit => targets.has(unit.path)) : group.slice(0, 1);
-    return primary.length ? [{ paths: group.map(unit => unit.path), primary: primary.map(unit => unit.path) }] : [];
-  });
 }
 
 function csharpAssemblyDependencies(state: TurnAggregateV1, sources: ReadonlyMap<string, FileSnapshot>) {
@@ -272,7 +225,7 @@ export function deriveProactiveCollaboration(input: {
   if (activeJobs.length >= input.capacity) return { reason: "slots_in_use" };
   const attempts = new Map(state.events.flatMap(event => event.type === "command.scheduled" &&
     event.command.kind === "schedule_subagents" && event.run.runId === runId && typeof event.command.payload.proactiveKey === "string"
-    ? [[event.command.payload.proactiveKey, event.sequence] as const] : []));
+    ? [[event.command.payload.proactiveKey, event] as const] : []));
   const approved = resolveApprovedRuntimeV2WorkPlanFromAggregate(state);
   const frontier = approved ? deriveRuntimeV2PlanExecutionFrontier(state) : null;
   const contract = state.strategy === "execute" ? deriveRuntimeV2ExecutionContract(state) : null;
@@ -290,6 +243,14 @@ export function deriveProactiveCollaboration(input: {
   const planning = state.strategy === "plan" && state.phase === "planning" && !approved;
   const candidates: RuntimeV2OptionalDelegationScope[] = [];
   const legacySnapshots = new Map<number, ReadonlyMap<string, FileSnapshot>>();
+  const snapshotsAt = (sequence: number) => {
+    let original = legacySnapshots.get(sequence);
+    if (!original) {
+      original = currentFileSnapshots(state, workspace, revisionTargets, sequence);
+      legacySnapshots.set(sequence, original);
+    }
+    return original;
+  };
   const add = (
     taskKind: "explore" | "review" | "validate",
     name: string,
@@ -314,13 +275,9 @@ export function deriveProactiveCollaboration(input: {
     if (jobs.some(job => {
       if (!job.proactiveKey || job.taskKind !== taskKind || !job.scopeKey.startsWith("proactive:") ||
           !primary.every(path => job.allowedPaths.includes(path))) return false;
-      const sequence = attempts.get(job.proactiveKey);
-      if (sequence === undefined) return true;
-      let original = legacySnapshots.get(sequence);
-      if (!original) {
-        original = currentFileSnapshots(state, workspace, revisionTargets, sequence);
-        legacySnapshots.set(sequence, original);
-      }
+      const attempt = attempts.get(job.proactiveKey);
+      if (!attempt) return true;
+      const original = snapshotsAt(attempt.sequence);
       return !primary.some(path => original.get(path) && original.get(path)?.version !== files.get(path)?.version);
     })) return;
     candidates.push({
@@ -353,13 +310,25 @@ export function deriveProactiveCollaboration(input: {
   }
   if (input.workspace &&
       (directExecute && !isRuntimeV2EditorDiagnosticRepair(state) || state.strategy === "analyze" && state.phase === "observing")) {
-    const [parent, ...branches] = independentTaskSourceGroups(state, files, workspace);
-    for (const branch of branches) {
-      if (!parent || !scopesDisjoint(parent.paths, branch.paths)) continue;
-      add("review", input.language === "zh" ? "独立源码审查" : "Review independent source",
-        branch.paths,
-        `Inspect the requested issue in ${branch.primary.join(", ")}. Report exact evidence and any connection to the parent scope. The parent continues independently on ${parent.paths.join(", ")}. User's objective: ${state.objective.text}`,
-        ["source_review"], branch.primary, parent.paths);
+    // File evidence supports a bounded proposal. The model supplies the actual
+    // task split, which may be independent even when the code has shared dependencies.
+    const sourceTargets: RuntimeV2DelegationSourceTarget[] = [];
+    for (const [path, file] of files) {
+      if (!file.sourceRead || /[,\r\n`'"]/.test(path) || activeJobs.some(job => !scopesDisjoint(job.allowedPaths, [path]))) continue;
+      const reviewed = jobs.some(job => {
+        if (job.taskKind !== "review" || !job.allowedPaths.includes(path)) return false;
+        const attempt = job.proactiveKey ? attempts.get(job.proactiveKey) : undefined;
+        if (!attempt) return true;
+        const args = attempt.command.payload.arguments as Record<string, unknown> | undefined;
+        const primaryPaths = typeof args?.required_paths === "string" ? args.required_paths.split(/[,\n]/).map(item => item.trim()) : job.allowedPaths;
+        if (!primaryPaths.includes(path)) return false;
+        const original = snapshotsAt(attempt.sequence).get(path);
+        return !original || original.version === file.version;
+      });
+      sourceTargets.push({ path, id: file.evidenceId, version: file.version, ...(reviewed ? { parentOnly: true } : {}) });
+    }
+    if (sourceTargets.length > 1 && sourceTargets.some(target => !target.parentOnly)) {
+      return { sourceTargets };
     }
   }
   const baseline = input.baseline;

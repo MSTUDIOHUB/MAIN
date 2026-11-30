@@ -33,6 +33,7 @@ export function closeNoActiveSubagentWaitCall(
 export function recordRuntimeV2JoinedChildAnchor(
   live: RuntimeV2ExecutionPortsInput["live"],
   result: RuntimeV2ChildResult,
+  reportOnly = false,
 ): {
   readonly contextEntryId: string;
   readonly evidenceIds: readonly string[];
@@ -62,7 +63,9 @@ export function recordRuntimeV2JoinedChildAnchor(
     evidenceIds.length > 0
       ? "When relying on a child fact, explicitly cite its exact evidence id in the next structured action or final answer."
       : "No child evidence id is available for parent adoption; continue the objective directly.",
-    reviewFindingLines.some((line) => line.includes("[BLOCKING]"))
+    reportOnly && reviewFindingLines.length > 0
+      ? "Use the available read-only tools to verify material findings as needed. Report confirmed issues with their severity, exact locations, and evidence in the final review. Describe possible changes as recommendations and identify any findings that remain uncertain."
+      : reviewFindingLines.some((line) => line.includes("[BLOCKING]"))
       ? "Action required: independently verify each [BLOCKING] finding against current source/validation rather than agreeing blindly; repair confirmed defects within authorized scope (repaired), or refute false positives with concrete evidence (falsified), and settle every blocking finding with resolve_review_finding."
       : "",
   ].filter(Boolean).join("\n");

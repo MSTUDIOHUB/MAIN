@@ -89,6 +89,7 @@ const realOmlxRequest =
   );
 const realOmlxPlanOnly = process.env.REAL_OMLX_PLAN_ONLY === "1";
 const realOmlxPreferSubagents = process.env.REAL_OMLX_PREFER_SUBAGENTS === "1";
+const sourceNavigationBenchmark = process.env.REAL_OMLX_SOURCE_BENCH;
 const breakoutTask = "实现基本的打砖块游戏，使用2D Sprite做原型创作。UI使用legacy的unity ui，每次打掉砖块得到分数。如果有什么不清楚的向我提问";
 const breakoutReplayConfirmation = process.env.REAL_OMLX_BREAKOUT_REPLAY_CONFIRMATION === "1";
 const breakoutResumeSessionId = Number(process.env.REAL_OMLX_BREAKOUT_RESUME_SESSION_ID || 0);
@@ -1583,7 +1584,16 @@ test.beforeEach(async ({ page }, testInfo) => {
       "",
     ].join("\n"),
   };
-  const seedFiles = realOmlxFixture === "md-viewer"
+  const navigationSeedFiles: Record<string, string> = sourceNavigationBenchmark === "large" ? {
+    "src/DispatchTable.ts": [
+      ...Array.from({ length: 1_260 }, (_, i) => `// Dispatch table maintenance note ${i + 1}`),
+      'export function ReleasePending() { return "BENCH-NAV-742"; }', "",
+    ].join("\n"),
+  } : {
+    "Assets/MFramework/Core/Runtime.cs": "namespace MFramework.Core;\npublic class MFramework { public int Tick(int n) => 10 / n; }\n",
+    "Assets/MFramework/Pool/Store.cs": "namespace MFramework.Pool;\npublic class Store { public int Take(int[] items) => items[items.Length]; }\n",
+  };
+  const seedFiles = sourceNavigationBenchmark ? navigationSeedFiles : realOmlxFixture === "md-viewer"
     ? mdViewerSeedFiles
     : csvSeedFiles;
   if (!customWorkspace) {
@@ -1727,7 +1737,7 @@ test.beforeEach(async ({ page }, testInfo) => {
     prunedDirectories: initialWorkspaceInventory.prunedDirectories,
     skippedEntries: initialWorkspaceInventory.skippedEntries,
   })}`);
-  const fixtureMutationBaseline = realOmlxFixture === "unity" || process.env.REAL_OMLX_BOUND_EDITOR_MCP_URL
+  const fixtureMutationBaseline = sourceNavigationBenchmark || realOmlxFixture === "unity" || process.env.REAL_OMLX_BOUND_EDITOR_MCP_URL
     ? {} : await readFixtureMutationContents(workspace);
   await page.exposeFunction("__MAIN_E2E_INSPECT_FIXTURE_MUTATION", async () =>
     await inspectFixtureMutation(workspace, fixtureMutationBaseline)
@@ -1863,7 +1873,7 @@ test.beforeEach(async ({ page }, testInfo) => {
   const chatStreams = new Map<string, RealOmlxChatStream>();
   const canceledBeforeOpen = new Set<string>();
   const finishStreamEvidence = async (stream: RealOmlxChatStream, complete: boolean, reason: string | null) => {
-    if (process.env.REAL_OMLX_CODING_BENCHMARK) {
+    if (process.env.REAL_OMLX_CODING_BENCHMARK || process.env.REAL_OMLX_SOURCE_BENCH) {
       const wire = providerWire.find(entry => entry.streamId === stream.id);
       if (wire && wire.durationMs === undefined) {
         wire.durationMs = Date.now() - Date.parse(wire.at);
@@ -2306,7 +2316,7 @@ test.beforeEach(async ({ page }, testInfo) => {
     } finally { invocation.finishedAt = Date.now(); }
   });
 
-  await page.addInitScript(({ workspace, endpoint, apiKey, devServerUrl, fixture, limits, productionTools, skills, planOnly, breakoutColdRestore }) => {
+  await page.addInitScript(({ workspace, endpoint, apiKey, devServerUrl, fixture, limits, productionTools, skills, planOnly, breakoutColdRestore, sourceNavigationBenchmark }) => {
     const debugEntries = ((window as any).__REAL_OMLX_DEBUG_LOGS__ ??= []);
     (window as any).__REAL_OMLX_ACCEPTANCE_STATE__ ??= {
       authoringContractIds: [],
@@ -2657,6 +2667,7 @@ test.beforeEach(async ({ page }, testInfo) => {
         return null;
       }
       if (cmd === "get_project_skeleton") {
+        if (sourceNavigationBenchmark) return await (window as any).__MAIN_E2E_NATIVE_TOOL(cmd, args || {});
         const inventory = await readWorkspaceInventory();
         const filePaths = Array.isArray(inventory?.files) ? inventory.files : [];
         const visiblePaths = filePaths
@@ -2895,6 +2906,9 @@ test.beforeEach(async ({ page }, testInfo) => {
         };
       }
       if (cmd === "read_file") return await readText(String(args?.path || ""));
+      if (sourceNavigationBenchmark && cmd === "read_source_navigation") {
+        return await (window as any).__MAIN_E2E_NATIVE_TOOL(cmd, args || {});
+      }
       if (cmd === "check_source_syntax") {
         return await (window as any).__MAIN_E2E_CHECK_SOURCE_SYNTAX(
           String(args?.path || ""),
@@ -2902,6 +2916,11 @@ test.beforeEach(async ({ page }, testInfo) => {
         );
       }
       if (cmd === "read_file_window") {
+        if (sourceNavigationBenchmark) {
+          const result = await (window as any).__MAIN_E2E_NATIVE_TOOL("read_source_navigation", { ...args, autoOutline: false });
+          if (result.kind !== "source") throw new Error("Expected exact source window");
+          return result.window;
+        }
         const path = String(args?.path || "");
         const windowResult = await (window as any).__MAIN_E2E_DISK_READ_WINDOW(path, {
           startLine: args?.startLine ?? args?.start_line,
@@ -3100,7 +3119,7 @@ test.beforeEach(async ({ page }, testInfo) => {
     devServerUrl: realOmlxDevServerUrl,
     fixture: realOmlxFixture,
     limits: REAL_OMLX_WORKSPACE_PROXY_LIMITS,
-    productionTools, skills, planOnly: realOmlxPlanOnly, breakoutColdRestore,
+    productionTools, skills, planOnly: realOmlxPlanOnly, breakoutColdRestore, sourceNavigationBenchmark,
   });
 });
 
@@ -3273,6 +3292,66 @@ test.afterEach(async ({ page }, testInfo) => {
 
 
 for (const model of models) {
+  test(`real OMLX source navigation benchmark with ${model}`, async ({ page }, testInfo) => {
+    test.skip(!sourceNavigationBenchmark);
+    const large = sourceNavigationBenchmark === "large";
+    const requireHandoff = !large && process.env.REAL_OMLX_SOURCE_BENCH_REQUIRE_HANDOFF === "1";
+    const prompt = large
+      ? "只读检查 src/DispatchTable.ts。第一步用 read_file 查看这个文件，只传 path。定位 ReleasePending，用两句话告诉我它返回的确切标记和源码行号。"
+      : requireHandoff
+        ? "只读评估 Assets/MFramework/Core/Runtime.cs 和 Assets/MFramework/Pool/Store.cs。先读两份源码取得证据，再分工。主审查者负责 Core，把 Pool 交给另一名独立的只读审查者，收到对方的报告后再汇总。最后分别说明两个可确定的运行时错误、触发条件和源码位置。"
+        : "只读检查当前 Unity 框架的 Core 和 Pool 模块。分别查看两个模块的源码，指出可确定的运行时错误，说明触发条件并引用文件。最终用两条简短要点回答。";
+    await page.goto(`/?e2eScenario=real-omlx-plan-flow&workspaceConversation=1&model=${encodeURIComponent(model)}`);
+    await expect.poll(() => page.evaluate(() => !!(window as any).__CODELY_E2E__?.readOnlySnapshot)).toBe(true);
+    await page.evaluate((preferSubagents) => (window as any).__CODELY_E2E__.setPreferSubagents(preferSubagents), !large);
+    const counters = async () => {
+      const status = new URL("/api/status", omlxEndpoint);
+      const response = await fetch(status, { headers: { Authorization: `Bearer ${omlxApiKey}` }, signal: AbortSignal.timeout(5_000) });
+      return response.ok ? await response.json() as Record<string, number> : null;
+    };
+    const beforeUsage = await counters().catch(() => null);
+    await page.getByTestId("composer-textarea").fill(prompt);
+    await page.getByTestId("composer-send-button").click();
+    let observed: any;
+    await expect.poll(async () => {
+      observed = await page.evaluate(() => (window as any).__CODELY_E2E__.readOnlySnapshot());
+      return observed.aggregate?.terminalOutcome?.resultKind && !observed.isGenerating;
+    }, { timeout: 420_000, intervals: [250, 500, 1000] }).toBe(true);
+    const aggregate = observed.aggregate;
+    const final = aggregate.events.findLast((event: any) => event.type === "run.completed")?.finalProjection?.markdown ||
+      aggregate.terminalOutcome?.finalMarkdown || "";
+    const files = aggregate.events.filter((event: any) => event.type === "tool.completed" && typeof event.modelContent === "string");
+    const sourceChars = files.reduce((sum: number, event: any) => sum + Number(/\nreturnedChars: (\d+)/.exec(event.modelContent)?.[1] ?? 0), 0);
+    const wire = (page as any).__realOmlxProviderWire as Array<{ usage?: Record<string, number> | null }>;
+    const providerUsage = summarizeBenchmarkUsage(wire.map((entry) => entry.usage || {}));
+    const afterUsage = await counters().catch(() => null);
+    if (beforeUsage && afterUsage && afterUsage.total_requests - beforeUsage.total_requests === wire.length) {
+      providerUsage.inputTokens ??= afterUsage.total_prompt_tokens - beforeUsage.total_prompt_tokens;
+      providerUsage.cachedInputTokens ??= afterUsage.total_cached_tokens - beforeUsage.total_cached_tokens;
+      providerUsage.outputTokens ??= afterUsage.total_completion_tokens - beforeUsage.total_completion_tokens;
+      providerUsage.uncachedInputTokens ??= providerUsage.inputTokens - providerUsage.cachedInputTokens;
+    }
+    const report = { fixture: sourceNavigationBenchmark, model, outcome: aggregate.terminalOutcome.resultKind,
+      providerUsage, providerRequests: wire.length, sourceChars,
+      sourceWindows: files.filter((event: any) => event.modelContent.includes("READ_FILE_RESULT")).length,
+      navigationReceipts: files.filter((event: any) => event.modelContent.includes('"type":"workspace.source_navigation"')).length,
+      childReports: aggregate.subagents.filter((job: any) => job.status === "completed").length,
+      sourceBackedDelegations: aggregate.events.filter((event: any) => event.type === "command.scheduled" &&
+        event.command.kind === "schedule_subagents" && Array.isArray(event.command.payload.optionalSourceVersions)).length,
+      quality: large ? /BENCH-NAV-742/.test(final) && /\bL?1261\b/.test(final)
+        : /Runtime\.cs/.test(final) && /Store\.cs/.test(final) && /(?:除零|除以\s*0|DivideByZero)/i.test(final) && /(?:越界|out of bounds|IndexOutOfRange)/i.test(final),
+    };
+    await fs.writeFile(testInfo.outputPath("source-navigation-benchmark.json"), JSON.stringify(report, null, 2));
+    console.log(`[source-navigation-benchmark] ${JSON.stringify(report)}`);
+    expect(report.outcome).toBe("success");
+    expect(report.quality).toBe(true);
+    if (requireHandoff) {
+      expect(aggregate.subagentRequirement).toBe("optional");
+      expect(report.sourceBackedDelegations).toBeGreaterThan(0);
+      expect(report.childReports).toBeGreaterThan(0);
+    }
+  });
+
   test(`real OMLX coding benchmark with ${model}`, async ({ page }, testInfo) => {
     const scenario = process.env.REAL_OMLX_CODING_BENCHMARK;
     test.skip(!runRealOmlx || !scenario);

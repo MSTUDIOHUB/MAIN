@@ -1134,6 +1134,23 @@ export function readFileWindow(
   });
 }
 
+export function readSourceNavigation(input: {
+  path: string;
+  workspace: string;
+  symbol?: string;
+  expectedVersion?: string;
+  autoOutline?: boolean;
+  outlineOnly?: boolean;
+  startLine?: number;
+  endLine?: number;
+  maxLines?: number;
+  maxChars?: number;
+  startChar?: number;
+}): Promise<{ kind: "source"; window: ReadFileWindowResult } |
+  ({ kind: "navigation" } & Omit<import("./sourceNavigation").SourceNavigationResult, "type">)> {
+  return invoke("read_source_navigation", input);
+}
+
 export function webSearch(
   query: string,
   provider?: WebSearchProvider | string,

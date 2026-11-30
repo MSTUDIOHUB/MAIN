@@ -1,4 +1,4 @@
-import { buildRepositoryIndex, type RepositoryIndex, type SymbolEntry, type ImportEdge } from "./ipc";
+import { buildRepositoryIndex, readSourceNavigation, type RepositoryIndex, type SymbolEntry, type ImportEdge } from "./ipc";
 
 interface RepositoryIndexWithCalls extends RepositoryIndex {
   calls?: Array<{
@@ -105,7 +105,21 @@ export async function repoMapSearch(args: Record<string, unknown>, workspace?: s
       signature: symbol.signature,
       score,
     }));
-  return JSON.stringify({ query, count: matches.length, matches });
+  // The index is a discovery hint. Refresh only the highest-ranked candidates
+  // and publish exact end lines only for unique, current native matches.
+  const currentMatches = workspace ? await Promise.all(matches.map(async (match, index) => {
+    if (index >= 8) return match;
+    const result = await readSourceNavigation({ path: match.file, workspace, outlineOnly: true, symbol: match.name })
+      .catch(() => null);
+    if (result?.kind !== "navigation" || result.reason !== "file_outline" ||
+        !result.contentVersion || result.symbols?.length !== 1) return match;
+    const [symbol] = result.symbols;
+    return {
+      ...match, line: symbol.startLine, endLine: symbol.endLine, contentVersion: result.contentVersion,
+      signature: symbol.signature, selector: symbol.selector ?? symbol.qualifiedName,
+    };
+  })) : matches;
+  return JSON.stringify({ query, count: currentMatches.length, matches: currentMatches });
 }
 
 export async function repoMapFiles(args: Record<string, unknown>, workspace?: string): Promise<string> {

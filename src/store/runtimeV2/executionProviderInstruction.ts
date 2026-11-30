@@ -65,6 +65,7 @@ export function providerModeInstruction(
   preferredValidationCommand = "",
   toolSurface: {
     readonly hasReadFile: boolean;
+    readonly hasProjectSkeleton?: boolean;
     readonly hasMutation: boolean;
     readonly hasCreateFile?: boolean;
     readonly hasSpawnSubagent: boolean;
@@ -156,6 +157,7 @@ export function providerModeInstruction(
   const allSubagentsSettled =
     command.payload.allSubagentsSettled === true &&
     activeSubagents.length === 0;
+  const delegationSourceTargets = command.payload.delegationSourceTargets;
   const collaborationGuidance = [
     failedSubagents.length > 0
       ? `Previous child work did not complete (${failedSubagents.join("; ")}). Continue the objective directly; child failure is never a blocker.`
@@ -168,6 +170,9 @@ export function providerModeInstruction(
       : "",
     toolSurface.hasSpawnSubagent && Array.isArray(command.payload.delegationHints) && command.payload.delegationHints.length
       ? `Independent work candidates backed by the Run ledger: ${JSON.stringify(command.payload.delegationHints.slice(0, 4))}. Use primaryEvidence references for the child and name the path you can work on in parent_work.`
+      : "",
+    toolSurface.hasSpawnSubagent && Array.isArray(delegationSourceTargets) && delegationSourceTargets.length > 1
+      ? `Observed files for a read-only review proposal: ${JSON.stringify(delegationSourceTargets)}. Delegate only if two distinct pieces of work can advance now. Set task_kind=review, access_mode=read, required_paths to exact child targets, evidence_refs to their evidence IDs, and parent_paths to different observed files with independent parent_work. A parentOnly file cannot be a primary child target. Use allowed_paths only to include those child targets and observed supporting files. Include a concrete objective and success_criteria. Shared dependencies can be read on both sides when the deliverables can progress independently.`
       : "",
     toolSurface.hasSpawnSubagent && remainingSubagentCapacity > 0
       ? (() => {
@@ -231,6 +236,9 @@ export function providerModeInstruction(
       mode === "chat"
         ? "Answer the user directly, using available read/search tools only when needed."
         : "Inspect the relevant files or sources with read-only tools, then provide a complete Markdown answer.",
+      mode === "analyze" && toolSurface.hasProjectSkeleton
+        ? "For a broad review, use get_project_skeleton with detail:symbols to locate modules, then read the relevant symbols or line ranges to substantiate findings."
+        : "",
       recoveryGuidance,
       mode === "analyze" ? collaborationGuidance : "",
       responseLanguageHint,

@@ -148,6 +148,12 @@ export function runtimeV2CollaborationPayload(
       ? { proactiveSkipReason: input.proactiveCollaboration.reason }
       : {}),
     delegationHints: runtimeV2DelegationHints(input.proactiveCollaboration),
+    ...(input.proactiveCollaboration && "sourceTargets" in input.proactiveCollaboration
+      ? { delegationSourceTargets: [...input.proactiveCollaboration.sourceTargets].reverse()
+          .sort((left, right) => Number(Boolean(left.parentOnly)) - Number(Boolean(right.parentOnly)))
+          .slice(0, 24).map(({ path, id, parentOnly }) =>
+          ({ path, id, ...(parentOnly ? { parentOnly } : {}) })) }
+      : {}),
     activeSubagents,
     failedSubagents,
     settledSubagentCount,
@@ -629,7 +635,8 @@ export function decideNextCommands(
     if (toolCall.name === "spawn_subagent") {
       const collaboration = runtimeV2CollaborationPayload(state, input);
       const proposal = runtimeV2DelegationRequiresProposal(input.subagentPreference, state.subagentRequirement)
-        ? runtimeV2OptionalDelegationProposal({ state, collaboration: input.proactiveCollaboration, arguments: toolCall.arguments })
+        ? runtimeV2OptionalDelegationProposal({ state, collaboration: input.proactiveCollaboration,
+            toolCallId: toolCall.id, arguments: toolCall.arguments })
         : {};
       return [boundedCommand(state, "schedule_subagents", {
         toolCallId: toolCall.id,

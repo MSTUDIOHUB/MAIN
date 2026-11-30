@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { analyzeProviderContextAudit } from "./provider-context-audit.mjs";
 
 export const READ_FILE_TOOL_NAMES = new Set([
   "read_file",
@@ -876,7 +877,7 @@ function buildAggregate(runs) {
   return aggregate;
 }
 
-export function analyzeAgentRuntimeEvents(events) {
+export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
   const runs = [];
   let currentRun = null;
   const runtimeV2Runs = new Map();
@@ -923,12 +924,17 @@ export function analyzeAgentRuntimeEvents(events) {
     const targetRun = runtimeV2RunId
       ? runtimeV2Runs.get(runtimeV2RunId)
       : currentRun;
-    if (targetRun && isRuntimeMetricEvent(event)) {
+    if (targetRun && isRuntimeMetricEvent(event) && !event.event.startsWith("store.runtime_v2_provider_context_audit")) {
       applyEventToRun(targetRun, event);
     }
   }
 
-  for (const run of runs) finalizeRunWarnings(run);
+  const contextAudit = analyzeProviderContextAudit(events, logText);
+  for (const run of runs) {
+    finalizeRunWarnings(run);
+    const audit = contextAudit.get(run.runId);
+    if (audit) run.contextAudit = audit;
+  }
 
   return {
     schemaVersion: 2,
@@ -938,7 +944,7 @@ export function analyzeAgentRuntimeEvents(events) {
 }
 
 export function analyzeAgentRuntimeLog(logText) {
-  return analyzeAgentRuntimeEvents(parseAgentRuntimeLog(logText));
+  return analyzeAgentRuntimeEvents(parseAgentRuntimeLog(logText), { logText: String(logText) });
 }
 
 function resolveLogPath(inputPath) {

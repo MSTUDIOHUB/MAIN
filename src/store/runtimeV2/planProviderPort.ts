@@ -53,6 +53,7 @@ import { planRequestMetrics } from "./planRequestMetrics";
 import { adaptPlanBlockingQuestions, admittedPlanQuestionPurpose, ASK_PLAN_QUESTIONS } from "./planQuestionTool";
 import { buildPlanToolAdmissionRejectionMessages, replaceTrailingPlanAdmissionRejectionGroup } from "./planProviderAdmission";
 import { executePlanProviderStream, type PlanProviderStreamMetrics } from "./planProviderStream";
+import { runtimeV2ProviderContextAudit } from "./providerContextAudit";
 import { settleFailedPlanProviderRequest } from "./planProviderFailure";
 type StoreGet = () => any;
 type RuntimeV2PlanLog = (event: string, data?: Record<string, unknown>) => void;
@@ -312,6 +313,15 @@ export async function requestPlanModel(input: {
       requestMessages,
       requestSettings,
       offeredTools,
+      contextAudit: runtimeV2ProviderContextAudit({
+        runId: input.run.runId,
+        turnId: input.run.turnId,
+        parentRunId: input.run.parentRunId,
+        commandKey: command.idempotencyKey,
+        lane: "plan",
+        compacted: !!input.compactRecovery || requestMessages.length < unboundedRequestMessages.length,
+        log: input.logStoreEvent,
+      }, input.context, undefined, input.ledger.snapshot()?.objective.text),
       maxOutputTokens,
       toolChoice,
       responseFormat,

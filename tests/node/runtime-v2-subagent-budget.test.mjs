@@ -1392,18 +1392,18 @@ for (const strategy of ["plan", "revision", "execute"]) test(`preferred ${strate
   assert.deepEqual(deriveProactiveCollaboration({ ...facts, state: completed }), { reason: "no_independent_scope" });
 });
 
-test("preferred Execute and Analyze fill only available slots with distinct requested source scopes", () => {
+test("preferred Execute and Analyze admit model-chosen review scopes over exact source evidence", async () => {
   const runtime = loadTsWithMocks("src/lib/runtime-v2/index.ts", new Map());
   const { deriveProactiveCollaboration } = loadTsWithMocks("src/store/runtimeV2/proactiveSubagents.ts", new Map());
-  const { ensureVersionedReadFileResultForModel } = loadTsWithMocks("src/lib/readFileWindow.ts", new Map());
+  const { ensureVersionedReadFileResultForModel, formatReadFileWindowPayloadForModel } = loadTsWithMocks("src/lib/readFileWindow.ts", new Map());
   const { sha256Hex } = loadTsWithMocks("src/lib/sha256.ts", new Map());
   const owner = { workspaceKey: "/fixture", sessionKey: "session", sessionEpoch: "epoch", clientSubmissionId: "submit", turnId: "turn" };
   const run = { sessionKey: owner.sessionKey, sessionEpoch: owner.sessionEpoch, turnId: owner.turnId, runId: "run", parentRunId: null, attemptId: "attempt" };
   const files = [
-    ["Audio.cs", "class Audio { Mixer mixer; }"],
-    ["Renderer.cs", "class Renderer { Mixer mixer; }"],
-    ["Mixer.cs", "class Mixer {}"],
-    ["Input.gd", "class_name GameInput\nextends Node"],
+    ["Audio.cs", "namespace Mixer.Audio; class Audio { Mixer mixer; }"],
+    ["Renderer.cs", "namespace Mixer.Renderer;\nclass Renderer { Mixer mixer; }"],
+    ["Mixer.cs", "namespace Mixer.Core; class Mixer {}"],
+    ["Input.gd", "extends Node\nfunc _ready():\n\tpass"],
     ["Storage.cs", "class Storage {}"],
     ["Clock.h", "class GAME_API GameClock {};"],
     ["Utility.cs", "class Utility {}"],
@@ -1415,63 +1415,150 @@ test("preferred Execute and Analyze fill only available slots with distinct requ
       state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
         sequence, eventId: `source-event-${sequence}`, at: sequence + 1, ...draft });
     };
-    apply({ type: "turn.admitted", turn: owner, strategy, objective: "Review Audio, Renderer, GameInput, scripts/Storage.cs, and GameClock.",
+    apply({ type: "turn.admitted", turn: owner, strategy, objective: "Review the current source.",
       constraints: [], acceptanceCriteria: ["Check each requested source component."] });
     apply({ type: "run.started", run, phase: "observing" });
     const request = runtime.decideNextCommands(state)[0];
     apply({ type: "command.scheduled", run, command: request });
     apply({ type: "provider.responded", run, idempotencyKey: request.idempotencyKey,
-      result: { visibleText: "", diagnostics: [], toolCalls: files.map(([file]) => ({ id: file, name: "read_file", arguments: { path: `scripts/${file}` } })) } });
+      result: { visibleText: "", diagnostics: [], toolCalls: files.map(([file]) => ({ id: file, name: "read_file", arguments: {
+        path: `scripts/${file}`, ...(file === "Renderer.cs" ? { symbol: "Renderer" } : {}),
+      } })) } });
     for (const [file, source] of files) {
       const path = `scripts/${file}`;
       const command = runtime.decideNextCommands(state)[0];
       assert.equal(command.kind, "execute_tool");
       assert.equal(command.payload.toolCallId, file);
+      const version = `sha256-${sha256Hex(source)}`;
       apply({ type: "command.scheduled", run, command });
       apply({ type: "tool.completed", run, idempotencyKey: command.idempotencyKey, status: "succeeded",
-        modelContent: ensureVersionedReadFileResultForModel(path, source, `sha256-${sha256Hex(source)}`),
-        evidence: [{ id: `source:${file}`, target: path, kind: "source", version: `sha256-${sha256Hex(source)}` }] });
+        modelContent: file === "Renderer.cs" ? formatReadFileWindowPayloadForModel(path, {
+          content: "class Renderer { Mixer mixer; }", contentVersion: version,
+          startLine: 2, endLine: 2, totalLines: 2, totalChars: source.length, truncated: true,
+        }) : ensureVersionedReadFileResultForModel(path, source, version),
+        evidence: [{ id: `source:${file}`, target: path, kind: "source", version }] });
     }
     const policy = { preference: "preferred", requestMode: "parallel", workspace: owner.workspaceKey, now: 100 };
     assert.deepEqual(deriveProactiveCollaboration({ ...policy, state, capacity: 0 }), { reason: "no_parallel_capacity" });
-    const onlyLinkedTargets = { ...state, objective: { ...state.objective, text: "Review Audio and Renderer." } };
-    assert.deepEqual(deriveProactiveCollaboration({ ...policy, state: onlyLinkedTargets, capacity: 3 }), { reason: "no_independent_scope" });
     const noSourceProof = { ...state, events: state.events.filter(event => event.type !== "tool.completed") };
     assert.deepEqual(deriveProactiveCollaboration({ ...policy, state: noSourceProof, capacity: 3 }), { reason: "no_independent_scope" });
-    const broadObjective = { ...state, objective: { ...state.objective, text: "Review the current code." } };
-    const broadDecision = deriveProactiveCollaboration({ ...policy, state: broadObjective, capacity: 3 });
-    if (strategy === "analyze") assert.deepEqual(broadDecision.candidate.allowedPaths, ["scripts/Input.gd"]);
-    else assert.deepEqual(broadDecision, { reason: "no_independent_scope" });
+    const noSourceReads = { ...state, events: state.events.map(event => event.type === "command.scheduled" && event.command.kind === "execute_tool"
+      ? { ...event, command: { ...event.command, payload: { ...event.command.payload, toolName: "code_ast_query" } } }
+      : event) };
+    assert.deepEqual(deriveProactiveCollaboration({ ...policy, state: noSourceReads, capacity: 3 }), { reason: "no_independent_scope" }, "navigation cannot stand in for source reads");
+    const opportunity = deriveProactiveCollaboration({ ...policy, state, capacity: 3 });
+    assert.deepEqual(opportunity.sourceTargets.map(({ path }) => path), files.map(([file]) => `scripts/${file}`));
+
+    const rendererScope = {
+      task_kind: "review", objective: "Review the renderer lifecycle and how it consumes the mixer.",
+      required_paths: "scripts/Renderer.cs", allowed_paths: "scripts/Renderer.cs,scripts/Mixer.cs",
+      evidence_refs: "source:Renderer.cs", parent_paths: "scripts/Audio.cs,scripts/Mixer.cs",
+      parent_work: "Review audio ownership and the shared mixer API.",
+      success_criteria: "Return a concrete issue or confirmed behavior with an exact source reference.",
+    };
+    const propose = (overrides) => runtime.runtimeV2OptionalDelegationProposal({
+      state, collaboration: opportunity, arguments: { ...rendererScope, ...overrides },
+    });
+    for (const [overrides, reason] of [
+      [{ parent_paths: "" }, "incomplete_proposal"],
+      [{ parent_paths: "scripts/Renderer.cs" }, "overlapping_parent_scope"],
+      [{ parent_paths: "scripts/not-observed.cs" }, "source_evidence_mismatch"],
+      [{ evidence_refs: "source:Audio.cs" }, "source_evidence_mismatch"],
+      [{ allowed_paths: "scripts/Renderer.cs,scripts/pending.cs" }, "source_evidence_mismatch"],
+      [{ access_mode: "write" }, "optional_requires_read_scope"],
+    ]) assert.equal(propose(overrides).optionalDelegationRejected, reason);
+    assert.ok(propose({}).proactiveKey, "shared read-only support does not make distinct review questions sequential");
+
+    const beforePendingProposal = state;
+    const { parent_paths: _parentPaths, ...oldArgs } = rendererScope;
+    for (const oldRequest of [true, false]) {
+      const decision = { subagentPreference: "preferred", subagentRequestMode: "parallel", subagentCapacity: 3,
+        proactiveCollaboration: opportunity };
+      const request = runtime.decideNextCommands(state, oldRequest ? { ...decision, proactiveCollaboration: { candidate: {
+        taskKind: "review", objective: "Review renderer", primaryEvidence: [{ path: "scripts/Renderer.cs", id: "source:Renderer.cs" }],
+        allowedPaths: ["scripts/Renderer.cs", "scripts/Mixer.cs"], parentPaths: ["scripts/Audio.cs"],
+      } } } : decision)[0];
+      apply({ type: "command.scheduled", run, command: request });
+      apply({ type: "provider.responded", run, idempotencyKey: request.idempotencyKey,
+        result: { visibleText: "", diagnostics: [], toolCalls: [{ id: "pending-spawn", name: "spawn_subagent", arguments: {
+          ...oldArgs, evidence_refs: "scripts/Renderer.cs", parent_work: "Review scripts/Audio.cs directly.",
+        } }] } });
+      const restoredCheckpoint = runtime.createRuntimeV2Checkpoint({ aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt });
+      const restored = runtime.normalizeRuntimeV2Checkpoint(JSON.parse(JSON.stringify(restoredCheckpoint)), owner).aggregate;
+      const pending = runtime.decideNextCommands(restored, decision)[0];
+      assert.equal(pending.kind, "schedule_subagents");
+      if (oldRequest) {
+        assert.equal(pending.payload.arguments.parent_paths, "scripts/Audio.cs");
+        assert.equal(pending.payload.arguments.evidence_refs, "source:Renderer.cs");
+        assert.equal(pending.payload.optionalSourceVersions.length, 3);
+      } else {
+        assert.equal(pending.payload.optionalDelegationRejected, "incomplete_proposal");
+      }
+      state = beforePendingProposal;
+    }
+
     const sourceJobIds = [];
-    for (const capacity of [1, 2, 3]) {
+    const scopedFiles = ["Renderer.cs", "Input.gd", "Storage.cs"];
+    for (const [index, file] of scopedFiles.entries()) {
+      const capacity = index + 1;
       const collaboration = deriveProactiveCollaboration({ ...policy, state, capacity });
-      assert.ok(collaboration?.candidate);
-      const candidate = collaboration.candidate;
+      assert.ok(collaboration?.sourceTargets.some(target => target.path === `scripts/${file}`));
       const decision = { subagentPreference: "preferred", subagentRequestMode: "parallel", subagentCapacity: capacity, proactiveCollaboration: collaboration };
       const nextRequest = runtime.decideNextCommands(state, decision)[0];
       assert.equal(nextRequest.kind, "request_model");
+      assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(nextRequest.payload), true);
       apply({ type: "command.scheduled", run, command: nextRequest });
       const spawnId = `spawn-${capacity}`;
-      const args = {
-        task_kind: candidate.taskKind, objective: "Verify the independent component's behavior against its own implementation.",
-        required_paths: candidate.primaryEvidence.map(item => item.path).join(","),
-        evidence_refs: candidate.primaryEvidence.map(item => item.id).join(","),
-        success_criteria: "Return a concrete issue or confirmed behavior with an exact source reference.",
-        parent_work: `Review ${candidate.parentPaths[0]} directly.`,
+      const args = index === 0 ? rendererScope : {
+        task_kind: "review", objective: `Review ${file} behavior.`,
+        required_paths: `scripts/${file}`, evidence_refs: `source:${file}`,
+        success_criteria: "Find line-level evidence for remaining lifecycle concerns.",
+        parent_paths: "scripts/Audio.cs", parent_work: "Review audio ownership.",
       };
       apply({ type: "provider.responded", run, idempotencyKey: nextRequest.idempotencyKey,
         result: { visibleText: "", diagnostics: [], toolCalls: [{ id: spawnId, name: "spawn_subagent", arguments: args }] } });
       const command = runtime.decideNextCommands(state, decision)[0];
       assert.equal(command.kind, "schedule_subagents");
       assert.equal(command.payload.toolCallId, spawnId);
-      assert.equal(command.payload.proactiveKey, candidate.proactiveKey);
+      assert.match(command.payload.proactiveKey, /^[a-f0-9]{64}$/);
+      assert.equal(command.payload.optionalSourceVersions.length, index === 0 ? 3 : 2);
       assert.equal(command.payload.maxActiveSubagents, capacity);
       apply({ type: "command.scheduled", run, command });
-      const { jobs } = runtime.scheduleRuntimeV2Subagents({ parentRun: run, candidates: [{ ...candidate, sourceToolCallId: spawnId }],
-        existingJobs: state.subagents, maxActiveJobs: capacity, requestedAt: state.updatedAt, nextId: () => `child-${capacity}` });
-      sourceJobIds.push(jobs[0].id);
-      apply({ type: "subagents.scheduled", run, jobs, maxActiveSubagents: capacity });
+      let readCurrentVersions = false;
+      let staleFile = index === 0 ? "scripts/Audio.cs" : null;
+      const log = [];
+      const mocks = new Map([
+        ["./executionAggregate", { aggregateForCurrentTurn: () => state }],
+        ["./executionSubagentRunner", { startRuntimeV2Child: () => assert.fail("do not launch while the scope is stale") }],
+        ["./sessionSourceCarryover", { async defaultReadWorkspaceFileVersion(target) {
+          readCurrentVersions = true;
+          if (target === staleFile) return `sha256-${"0".repeat(64)}`;
+          return command.payload.optionalSourceVersions.find(entry => entry.path === target)?.version;
+        } }],
+      ]);
+      const { createRuntimeV2SchedulerPort } = loadTsWithMocks("src/store/runtimeV2/executionSchedulerPort.ts", mocks);
+      const ports = { live: { messages: [], childRuns: new Map(), childTelemetry: new Map() },
+        nextId: () => `child-${capacity}`, now: () => state.updatedAt, logStoreEvent: (...event) => log.push(event) };
+      const scheduler = createRuntimeV2SchedulerPort(ports);
+      if (staleFile) {
+        await assert.rejects(scheduler.prepareSchedule({ command }), /current primary evidence/);
+        assert.equal(log.at(-1)[1].reason, "stale_source_evidence");
+        staleFile = null;
+      }
+      const scheduled = await scheduler.prepareSchedule({ command });
+      assert.equal(readCurrentVersions, true);
+      sourceJobIds.push(scheduled.jobs[0].id);
+      apply(scheduled);
       apply({ type: "command.completed", run, idempotencyKey: command.idempotencyKey, status: "succeeded" });
+      if (index === 0) {
+        const restoredScheduler = createRuntimeV2SchedulerPort(ports);
+        staleFile = "scripts/Mixer.cs";
+        const checkpoint = runtime.createRuntimeV2Checkpoint({ aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt });
+        const restored = runtime.normalizeRuntimeV2Checkpoint(JSON.parse(JSON.stringify(checkpoint)), owner).aggregate;
+        const restoredCommand = runtime.runtimeV2ProactiveSchedulesToRestore(restored)[0];
+        const rejected = await restoredScheduler.execute({ command: restoredCommand, run, scheduledSubagents: restored.subagents, signal: new AbortController().signal });
+        assert.equal(rejected[0].status, "canceled", "restored work rechecks the exact scope before a provider child can launch");
+      }
       const disposition = deriveProactiveCollaboration({ ...policy, state, capacity });
       assert.deepEqual(disposition, { reason: "slots_in_use" });
       const parent = runtime.decideNextCommands(state, { ...decision, proactiveCollaboration: disposition })[0];
@@ -1483,12 +1570,14 @@ test("preferred Execute and Analyze fill only available slots with distinct requ
         assert.equal(staleDecision.kind, "request_model", "a stale candidate cannot exceed occupied slots");
       }
     }
-    assert.deepEqual(state.subagents.map(job => job.allowedPaths), [["scripts/Input.gd"], ["scripts/Storage.cs"], ["scripts/Clock.h"]]);
+    assert.deepEqual(state.subagents.map(job => job.allowedPaths), [["scripts/Renderer.cs", "scripts/Mixer.cs"], ["scripts/Input.gd"], ["scripts/Storage.cs"]]);
     const restored = JSON.parse(JSON.stringify(runtime.createRuntimeV2Checkpoint({ aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt })));
     assert.deepEqual(runtime.runtimeV2ProactiveSchedulesToRestore(runtime.normalizeRuntimeV2Checkpoint(restored, owner).aggregate).map(command =>
       state.subagents.find(job => job.proactiveKey === command.payload.proactiveKey).id), sourceJobIds);
     const reopened = { ...state, subagents: state.subagents.map(job => ({ ...job, status: "completed" })) };
-    assert.deepEqual(deriveProactiveCollaboration({ ...policy, state: reopened, capacity: 3 }), { reason: "no_independent_scope" });
+    const unassigned = deriveProactiveCollaboration({ ...policy, state: reopened, capacity: 3 });
+    assert.deepEqual(unassigned.sourceTargets.filter(target => target.parentOnly).map(target => target.path).sort(),
+      scopedFiles.map(file => `scripts/${file}`).sort(), "completed primary scopes cannot be leased again at the same version");
   }
 });
 

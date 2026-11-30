@@ -12,6 +12,7 @@ import {
   extractReadFileWindowMetadata,
 } from "../../lib/readFileWindow";
 import { executeTool, type ToolExecutionOptions } from "../../lib/toolExecutor";
+import { isSourceNavigationResult, parseSourceNavigationReceipt, sourceReadIntent } from "../../lib/sourceNavigation";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
 import {
   isRuntimeV2LifecycleDeadlineError,
@@ -190,18 +191,16 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
       }
       const authorization = authorizationResolution.authorization;
       if (cachedSourceReceipt) {
-        const replayedActionIdentity =
-          runtimeV2ProviderToolCallIdentity({
-            name: toolName,
-            arguments: args,
-          });
+        const replayedActionIdentity = runtimeV2ProviderToolCallIdentity({ name: toolName, arguments: args });
+        const navigation = parseSourceNavigationReceipt(cachedSourceReceipt);
+        const replayed = navigation ? runtimeV2ToolModelContent(input, toolName, navigation, { parallelReadCount }) : cachedSourceReceipt;
         recordToolResultHistory({
           ports: input,
           command,
           toolName,
           target,
           status: "succeeded",
-          content: cachedSourceReceipt,
+          content: replayed,
         });
         input.logStoreEvent("runtime_v2_source_receipt_replayed", {
           turnId: command.run.turnId,
@@ -219,7 +218,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           toolName,
           args,
           target,
-          cachedSourceReceipt,
+          navigation ?? replayed,
           "succeeded",
           undefined,
           extractReadFileWindowMetadata(cachedSourceReceipt)
@@ -262,6 +261,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
             },
           } : {}),
           allowExternalLocalRead: authorization.allowExternalLocalRead,
+          ...(toolName === "read_file" ? { sourceReadIntent: sourceReadIntent(args) } : {}),
           ...(toolName === "unity_create_scene" ? { unitySceneAuthority: { signal, lifecycleDeadlineAt: input.lifecycleDeadlineAt } } : {}),
           ...(authorization.shellPermissionApproval
             ? { shellPermissionApproval: authorization.shellPermissionApproval }
@@ -363,7 +363,8 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
             commandKey: command.idempotencyKey, ...trace,
           });
         }
-        const sourceVersion = RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(toolName)
+        const navigation = isSourceNavigationResult(rawOutput);
+        const sourceVersion = RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(toolName) && !navigation
           ? await resolveRuntimeV2SourceEvidenceVersion({
               toolName,
               args,
@@ -373,15 +374,9 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
                 activity: activity("read_file", target),
                 lifecycleDeadlineAt: input.lifecycleDeadlineAt,
                 now: input.now,
-                onTimeout: (timeoutMs, boundary) =>
-                  logRuntimeV2ToolDeadline({
-                    ports: input,
-                    command,
-                    toolName: "read_file",
-                    target: target || null,
-                    timeoutMs,
-                    boundary,
-                  }),
+                onTimeout: (timeoutMs, boundary) => logRuntimeV2ToolDeadline({
+                  ports: input, command, toolName: "read_file", target: target || null, timeoutMs, boundary,
+                }),
                 task: () => executeTool(
                   "read_file",
                   { ...args, __raw: true },
@@ -392,7 +387,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
               }),
             })
           : undefined;
-        const receiptOutput = toolName === "read_file"
+        const receiptOutput = toolName === "read_file" && !navigation
           ? ensureVersionedReadFileResultForModel(
               String(args.path || target || ""),
               rawOutput,
@@ -502,6 +497,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
                 version: entry.version,
               }))
             : [],
+          ...(navigation ? { navigationReason: rawOutput.reason, symbolCount: rawOutput.symbols?.length ?? 0, resultChars: content.length } : {}),
         });
         logRuntimeV2SkillLoad({
           toolName,

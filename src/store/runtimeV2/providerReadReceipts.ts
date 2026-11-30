@@ -202,7 +202,7 @@ export function runtimeV2ProviderReadIsFullyCovered(
   messages: readonly AgentMessage[],
   effects?: RuntimeV2ProviderEffectFacts,
 ): boolean {
-  if (candidate.name !== "read_file") return false;
+  if (candidate.name !== "read_file" || candidate.arguments.symbol || candidate.arguments.expected_version) return false;
   const candidatePath = normalizedReadPath(candidate.arguments.path);
   if (!candidatePath) return false;
   const callsById = new Map<string, {
@@ -390,7 +390,7 @@ export function runtimeV2ProviderReadIsMaterialized(
   candidate: RuntimeV2NormalizedToolCall,
   materialized: readonly RuntimeV2MaterializedSourceCoverage[],
 ): boolean {
-  if (candidate.name !== "read_file") return false;
+  if (candidate.name !== "read_file" || candidate.arguments.symbol || candidate.arguments.expected_version) return false;
   const candidatePath = normalizedReadPath(candidate.arguments.path);
   if (!candidatePath) return false;
   const current = materialized.find((entry) =>
@@ -479,6 +479,7 @@ export function runtimeV2ProviderExactReadReceipt(
   effects?: RuntimeV2ProviderEffectFacts,
 ): string | null {
   if (!isRuntimeV2WorkspaceReadToolName(candidate.name)) return null;
+  if (candidate.name === "read_file" && (candidate.arguments.symbol || candidate.arguments.expected_version)) return null;
   const candidateIdentity =
     runtimeV2ProviderToolCallIdentity(candidate);
   const callsById = new Map<string, {

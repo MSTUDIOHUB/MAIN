@@ -13,6 +13,7 @@ import { readOnlyEvidenceVersion, webEvidenceVersions } from "../../lib/runtime-
 import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES, RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { getToolTarget } from "../../lib/toolTarget";
 import { executeTool } from "../../lib/toolExecutor";
+import { isSourceNavigationResult, sourceReadIntent } from "../../lib/sourceNavigation";
 import { isAbsoluteWorkspacePath, workspacePathsReferToSameFile } from "../../lib/workspacePaths";
 import { extractReadFileWindowMetadata, replayReadFileWindowFromResult } from "../../lib/readFileWindow";
 import {
@@ -100,7 +101,8 @@ async function replayRetainedPlanFile(input: {
   const { call, workspace } = input;
   const normalizePath = (path: string) => path.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
   const path = normalizePath(String(call.arguments.path || ""));
-  if (call.name !== "read_file" || !path || call.arguments.__raw === true) return null;
+  if (call.name !== "read_file" || !path || call.arguments.__raw === true ||
+      call.arguments.symbol || call.arguments.expected_version) return null;
   const absolutePath = (value: string) => isAbsoluteWorkspacePath(value) ? normalizePath(value) : `${normalizePath(workspace)}/${normalizePath(value)}`;
   const target = absolutePath(path);
   const reads = [
@@ -223,6 +225,9 @@ export async function executeReadOnlyPlanTool(input: {
       input.context.runSessionKey,
       {
         skillCatalog: input.context.skillCatalog,
+        ...(input.call.name === "read_file" ? {
+          sourceReadIntent: input.reuseRetainedRead && sourceReadIntent(args) === "auto" ? "source" as const : sourceReadIntent(args),
+        } : {}),
         workspaceMcpSnapshot: input.context.workspaceMcpSnapshot,
         unityConsoleSignal: input.context.abortCtrl?.signal,
         isUnityOfficialMcpEnabled: input.isUnityOfficialMcpEnabled,
@@ -250,7 +255,18 @@ export async function executeReadOnlyPlanTool(input: {
       input.call.name,
       output,
       input.context.runtimeContextBudget,
+      { parallelReadCount: input.parallelReadCount },
     );
+    if (isSourceNavigationResult(output)) {
+      const commandKey = await settlePlanTool({ ledger: input.ledger, run: input.run, call: input.call,
+        status: "succeeded", evidence: [], modelContent: content, receiptOrigin: "executed" });
+      appendPlanToolResult(input.messages, input.call.id, content);
+      input.logStoreEvent("runtime_v2_plan_source_navigation", {
+        turnId: input.run.turnId, runId: input.run.runId, commandKey, toolName: input.call.name,
+        navigationReason: output.reason, symbolCount: output.symbols?.length ?? 0, resultChars: content.length,
+      });
+      return;
+    }
     if (toolDiscovery) {
       const commandKey = await settlePlanTool({ ledger: input.ledger, run: input.run, call: input.call,
         status: "succeeded", modelContent: content, receiptOrigin: "executed" });

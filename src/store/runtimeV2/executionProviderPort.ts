@@ -1,4 +1,5 @@
 import { runtimeV2ProviderOmittedKnowledgeCanReplay } from "./providerReadReceipts";
+import { parseSourceNavigationReceipt } from "../../lib/sourceNavigation";
 import { runtimeV2BoundEditorObservation } from "./executionAuthorizationContext";
 import { UNITY_GAME_VIEW_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { runtimeV2UnityGameViewMessage } from "./executionUnityGameView";
@@ -32,7 +33,6 @@ import {
   completedRuntimeV2ProviderToolCallIdentities,
   runtimeV2ProviderCachedReadCanReplay,
   runtimeV2ProviderCoveredSourceReplayIsClosed,
-  runtimeV2ProviderCoveredReadReceipt,
   runtimeV2ProviderReadIsMaterialized,
   runtimeV2ProviderReusableReadReceipt,
   runtimeV2ProviderToolCallIdentity,
@@ -273,7 +273,11 @@ export function createRuntimeV2ProviderPort(
           if (correctiveSourceRejection) {
             return correctiveSourceRejection;
           }
-          const reusableReadReceipts = new Map(
+          if (input.live.latestProviderActionWindow === "corrective_source") {
+            result = { ...result, toolCalls: result.toolCalls.map((call) => call.name === "read_file"
+              ? { ...call, arguments: { ...call.arguments, view: "source" } } : call) };
+          }
+          const coveredReadReceipts = new Map(
             result.toolCalls.flatMap((call) => {
               const receipt =
                 runtimeV2ProviderReusableReadReceipt(
@@ -289,24 +293,9 @@ export function createRuntimeV2ProviderPort(
                 : [];
             }),
           );
-          const coveredReadReceipts = new Map(
-            result.toolCalls.flatMap((call) => {
-              const identity =
-                runtimeV2ProviderToolCallIdentity(call);
-              const receipt =
-                reusableReadReceipts.get(identity) ||
-                runtimeV2ProviderCoveredReadReceipt(
-                  call,
-                  input.live.messages,
-                  providerEffectFacts,
-                );
-              return receipt
-                ? [[identity, receipt] as const]
-                : [];
-            }),
-          );
           const schedulingCalls = result.toolCalls.map(call => runtimeV2BoundEditorObservation(input, call.name, call.arguments)
             ? { ...call, boundEditorObservation: true as const } : call);
+          const readShare = Math.floor((input.context.runtimeContextBudget?.readWindowChars ?? 12_000) / runtimeV2ParallelReadCount(schedulingCalls));
           result = { ...result, toolCalls: schedulingCalls };
           const completedIdentities = new Set(
             completedRuntimeV2ProviderToolCallIdentities(
@@ -320,6 +309,19 @@ export function createRuntimeV2ProviderPort(
             completedIdentities.delete(runtimeV2ProviderToolCallIdentity({ name: UNITY_GAME_VIEW_TOOL, arguments: {} }));
           }
           for (const call of schedulingCalls) {
+            // Selectors and version checks must run against the current file rather than reusing stale line anchors.
+            if (call.name === "read_file" && (call.arguments.symbol || call.arguments.expected_version)) {
+              completedIdentities.delete(runtimeV2ProviderToolCallIdentity(call));
+              continue;
+            }
+            const identity = runtimeV2ProviderToolCallIdentity(call);
+            const navigation = parseSourceNavigationReceipt(coveredReadReceipts.get(identity));
+            if (navigation?.truncated && (navigation.windowChars ?? Infinity) < Math.min(readShare, 8_000) &&
+                !navigation.symbols?.length && !navigation.overview) {
+              coveredReadReceipts.delete(identity);
+              completedIdentities.delete(identity);
+              continue;
+            }
             if (
               !coveredReadReceipts.has(
                 runtimeV2ProviderToolCallIdentity(call),
@@ -353,10 +355,9 @@ export function createRuntimeV2ProviderPort(
           const rejectedIdentities = new Set(
             providerEffectFacts.rejectedActionIdentities,
           );
-          const knowledgeReadShare = Math.floor((input.context.runtimeContextBudget?.readWindowChars ?? 12_000) / runtimeV2ParallelReadCount(schedulingCalls));
           for (const call of schedulingCalls) {
             if (runtimeV2ProviderOmittedKnowledgeCanReplay(call, input.live.messages,
-              input.context.knowledgeContext?.references || [], knowledgeReadShare)) {
+              input.context.knowledgeContext?.references || [], readShare)) {
               const identity = runtimeV2ProviderToolCallIdentity(call);
               completedIdentities.delete(identity);
               rejectedIdentities.delete(identity);
