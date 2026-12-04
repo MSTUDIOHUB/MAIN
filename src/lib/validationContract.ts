@@ -258,7 +258,11 @@ function splitShellSegments(value: string): SplitShellResult {
   const push = (connector: ValidationShellConnector) => {
     const command = current.trim();
     current = "";
-    if (command) segments.push({ command, connector: nextConnector });
+    if (!command) {
+      if (connector !== "sequence") nextConnector = connector;
+      return;
+    }
+    segments.push({ command, connector: nextConnector });
     nextConnector = connector;
   };
 
@@ -358,10 +362,10 @@ function inlineHasDecidableFailureSemantics(command: string): boolean {
   // outcome. Logging or merely printing an expected value is never enough.
   if (/(?:^|[^\w.])assert(?:\s+|\s*\(|\.)/i.test(command)) return true;
   if (/(?:^|[^\w.])expect\s*(?:\(|\.)/i.test(command)) return true;
-  if (/\bif\b[\s\S]{1,280}\b(?:throw|raise|abort)\b/i.test(command)) return true;
-  if (/\bif\b[\s\S]{1,280}\b(?:process|Deno)\.exit\s*\(\s*[1-9]\d*\s*\)/i.test(command)) return true;
-  if (/\bif\b[\s\S]{1,280}\bsys\.exit\s*\(\s*[1-9]\d*\s*\)/i.test(command)) return true;
-  if (/\bif\b[\s\S]{1,280}\bexit\s*(?:\(\s*)?[1-9]\d*/i.test(command)) return true;
+  if (/\bif\b[\s\S]{1,4096}\b(?:throw|raise|abort)\b/i.test(command)) return true;
+  if (/\bif\b[\s\S]{1,4096}\b(?:process|Deno)\.exit\s*\(\s*[1-9]\d*\s*\)/i.test(command)) return true;
+  if (/\bif\b[\s\S]{1,4096}\bsys\.exit\s*\(\s*[1-9]\d*\s*\)/i.test(command)) return true;
+  if (/\bif\b[\s\S]{1,4096}\bexit\s*(?:\(\s*)?[1-9]\d*/i.test(command)) return true;
   return false;
 }
 

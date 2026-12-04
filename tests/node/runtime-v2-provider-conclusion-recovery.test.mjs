@@ -339,7 +339,7 @@ test("client action guards retain canonical recovery and accurately distinguish 
       assert.deepEqual(result.diagnostics, []);
       assert.deepEqual(fixture.live.messages, [...canonical,
         { role: "assistant", content: "" },
-        { role: "system", content: feedback.content },
+        { role: "system", runtimeSystemOrigin: "main_runtime_v2", content: feedback.content },
       ], "the client guard retains its empty ownership boundary and exact feedback canonically");
     });
   }

@@ -1,4 +1,5 @@
 import type { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
+import type { AgentMessage } from "../../lib/agentMessages";
 import { compactDebugString } from "../../lib/debugLog";
 import { buildCommentaryLanguageAnchor, shouldPublishPublicCommentary } from "../../lib/languageContract";
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
@@ -18,6 +19,7 @@ import {
   type RuntimeV2ExecutionPortsInput,
   type RuntimeV2LiveExecutionState,
 } from "./executionContext";
+import { collectOutboundRejectedActionIdentities } from "./executionProviderFeedback";
 import {
   buildRuntimeV2LanguageRetryFeedback,
   canRuntimeV2RequestConcludeWithProse,
@@ -123,6 +125,8 @@ export function createRuntimeV2RetryMessageRebuilder(input: {
   providerTools: ToolDefinition[];
   providerEffectFacts: ReturnType<typeof import("./executionContext").deriveRuntimeV2ProviderEffectFacts>;
   assembleExecuteRequest: (conversation: any[]) => { messages: any[]; coverage: any } | null;
+  projectMessages?: (messages: AgentMessage[]) => AgentMessage[];
+  measureMessages?: (messages: AgentMessage[]) => number;
 }) {
   let currentRequestMessages = input.initialMessages;
   return (retryHistoryStart: number) => {
@@ -136,19 +140,19 @@ export function createRuntimeV2RetryMessageRebuilder(input: {
           ...input.canonicalDecisionConversation,
           ...input.live.messages.slice(input.initialLiveMessageCount),
         ]);
-    const recoveryMessages =
-      recoveredExecuteRequest?.messages ||
-      (input.budget
+    const preparedMessages = recoveredExecuteRequest?.messages || (input.budget
         ? boundReadOnlyHistory(unboundedRecoveryMessages, {
             contextLimit: input.budget.contextLimit,
             reservedOutputTokens: input.maxOutputTokens,
             tools: input.providerTools,
+            measureMessages: input.measureMessages,
             preserveUserMessages: unboundedRecoveryMessages.some(
               (message) => "runtimeGuidanceId" in message && !!message.runtimeGuidanceId,
             ),
           })
         : unboundedRecoveryMessages);
-    currentRequestMessages = recoveryMessages;
+    const recoveryMessages = recoveredExecuteRequest ? preparedMessages : input.projectMessages?.(preparedMessages) || preparedMessages;
+    currentRequestMessages = preparedMessages;
     input.live.latestProviderRequestSourceCoverage =
       recoveredExecuteRequest?.coverage ||
       materializedRuntimeV2SourceCoverage(
@@ -165,6 +169,10 @@ export function createRuntimeV2RetryMessageRebuilder(input: {
           readTarget,
         }),
       );
+    input.live.latestProviderRequestRejectedIdentities = collectOutboundRejectedActionIdentities(
+      recoveryMessages,
+      aggregateForCurrentTurn(input.ports),
+    );
     return recoveryMessages;
   };
 }

@@ -40,4 +40,6 @@ export interface AgentMessage {
   /** Native provider continuation. Never used as display text or tool authority. */
   providerAssistantReplay?: OpenAiChatAssistantReplay;
   providerToolCallId?: string;
+  /** Optional runtime provenance tag for dynamic non-leading system notes. */
+  runtimeSystemOrigin?: "main_runtime_v2";
 }

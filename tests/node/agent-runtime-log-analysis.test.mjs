@@ -395,3 +395,75 @@ test("Chat and analyze terminal logs retain real context removal metrics", () =>
     assert.equal(report.runs[0].maxDroppedContextEntries, 29);
   }
 });
+
+test("canceled contracted runs count deduplicated committed writes, unique files, contract state, replayed reads, repetition aborts, and single final projection", () => {
+  const turnId = "turn-canceled-contract";
+  const runId = "run-canceled-contract";
+  const files = [
+    "Assets/A.cs", "Assets/B.cs", "Assets/C.cs", "Assets/D.cs",
+    "Assets/E.cs", "Assets/F.cs", "Assets/G.cs", "Assets/H.cs", "Assets/A.cs",
+  ];
+  const lines = [
+    `[1796091426.000] [info] [store.runtime_v2_execute_admitted] {"turnId":"${turnId}","runId":"${runId}","strategy":"execute"}`,
+    `[1796091430.000] [info] [store.runtime_v2_source_receipt_replayed] {"turnId":"${turnId}","runId":"${runId}","toolName":"read_file","target":"Assets/A.cs"}`,
+    `[1796091431.000] [info] [store.runtime_v2_provider_protocol_failed] {"turnId":"${turnId}","runId":"${runId}","error":"STREAM_VISIBLE_TEXT_REPETITION: loop","repetitionAborted":true}`,
+    ...files.flatMap((file, idx) => {
+      const cmdKey = `${runId}:acting:execute_tool:attempt-${idx + 1}:k${idx}`;
+      const line = `[179609144${idx}.000] [info] [store.runtime_v2_tool_execution_completed] {"turnId":"${turnId}","runId":"${runId}","commandKind":"execute_tool","toolName":"replace_in_file","commandKey":"${cmdKey}","target":"${file}","status":"succeeded","effectKind":"workspace_change","mutationCommitted":true,"evidenceVersions":[{"kind":"mutation","target":"${file}","version":"sha256-${String(idx).repeat(64).slice(0, 64)}"}]}`;
+      // Simulate duplicate log replay for write 0 with same commandKey
+      return idx === 0 ? [line, line] : [line];
+    }),
+    `[1796096626.000] [info] [store.runtime_v2_context_prepared] {"turnId":"${turnId}","runId":"${runId}","mode":"validate","preferredValidationAvailable":true,"executionContractRevision":1,"executionContractCommittedTargets":["Assets/A.cs","Assets/B.cs","Assets/C.cs","Assets/D.cs","Assets/E.cs","Assets/F.cs","Assets/G.cs","Assets/H.cs"],"executionContractPendingTargets":{"count":9}}`,
+    `[1796096676.000] [info] [store.runtime_v2_projection_published] {"audience":"final","projectionId":"final-1","turnId":"${turnId}","runId":"${runId}","storeDisposition":"projected","projectionKind":"final","resultKind":"canceled","reason":"user_cancelled"}`,
+    `[1796096676.100] [warn] [store.runtime_v2_projection_skipped] {"audience":"final","projectionId":"final-1","turnId":"${turnId}","runId":"${runId}","storeDisposition":"deduped","projectionKind":"final","resultKind":"canceled","reason":"user_cancelled"}`,
+  ];
+  const report = analyzeAgentRuntimeEvents(parseAgentRuntimeLog(lines.join("\n")));
+  const run = report.runs[0];
+  assert.equal(run.committedMutations, 9);
+  assert.equal(run.committedMutationFileCount, 8);
+  assert.equal(run.replayedReadFileCalls, 1);
+  assert.equal(run.repetitionAborts, 1);
+  assert.equal(run.executionContractPendingTargetCount, 9);
+  assert.equal(run.validationPassRatio, "0/?", "this legacy run did not log its admitted slot count");
+  assert.equal(run.unityCompilationExecuted, false);
+  assert.equal(run.unityCompilationStatus, "not_executed");
+  assert.equal(run.finalProjectionCount, 1);
+});
+
+test("contract coverage follows the current revision and mutation boundary through compact logs and a canceled final", () => {
+  const ev = (name, payload) => ({ event: "store.runtime_v2_" + name, timestamp: "100", payload: { turnId: "t", runId: "r", ...payload } });
+  const legacy = ev("context_prepared", { executionContractRevision: 1,
+    executionContractCommittedTargets: { count: 10, head: ["a"], tail: ["z"] }, executionContractPendingTargets: ["x", "y"] });
+  const snapshot = (seq, revision, boundary, passed) => ({
+    executionContractRevision: revision, executionContractCoverageSequence: seq,
+    executionContractMutationBoundary: boundary, executionContractCommittedTargetCount: 10,
+    executionContractPendingTargetCount: 2, requiredValidationCount: 3, passedRequiredValidationCount: passed,
+  });
+  const check = ev("tool_execution_completed", { commandKind: "execute_validation", validationPassed: true, commandKey: "old-check" });
+  const old = ev("context_prepared", snapshot(12, 1, 8, 2));
+  const newer = ev("ledger_committed", { eventType: "tool.completed", ...snapshot(16, 2, 16, 0) });
+  const final = ev("projection_published", { audience: "final", projectionId: "final", storeDisposition: "projected", resultKind: "canceled", ...snapshot(20, 2, 16, 1) });
+  const { runs: [legacyOnly] } = analyzeAgentRuntimeEvents([legacy, check, check]);
+  assert.equal(legacyOnly.executionContractCommittedTargetCount, 10);
+  assert.equal(legacyOnly.executionContractPendingTargetCount, 2);
+  assert.equal(legacyOnly.validationPassRatio, "?/?");
+  assert.equal(legacyOnly.validationPasses, 1, "duplicate command logs count as a single attempt");
+  const { runs: [current], aggregate } = analyzeAgentRuntimeEvents([legacy, check, check, old, newer, final, old, final]);
+  assert.equal(current.executionContractRevision, 2);
+  assert.equal(current.validationPassRatio, "1/3");
+  assert.equal(aggregate.validationPassRatio, "1/3");
+  assert.equal(current.finalProjectionCount, 1);
+});
+
+test("a fragment and a shader check do not count as a C# compiler run", () => {
+  const events = ["project_fragment", "passed", "failed"].map((status, index) => ({
+    event: "store.runtime_v2_unity_compilation_completed", timestamp: "100",
+    payload: { turnId: "t", runId: "r", checkKind: index === 1 ? "shader_import" : "csharp", status, mutationSequence: index + 1 },
+  }));
+  const fragment = analyzeAgentRuntimeEvents(events.slice(0, 2)).runs[0];
+  assert.equal(fragment.unityCompilationExecuted, false);
+  assert.equal(fragment.unityCompilationStatus, "project_fragment");
+  const compiled = analyzeAgentRuntimeEvents(events).runs[0];
+  assert.equal(compiled.unityCompilationExecuted, true);
+  assert.equal(compiled.unityCompilationStatus, "failed");
+});

@@ -27,6 +27,8 @@ export interface ToolParameterSchema {
   items?: ToolParameterSchema;
   required?: string[];
   minItems?: number;
+  maxItems?: number;
+  maxLength?: number;
   anyOf?: ToolParameterSchema[];
   not?: ToolParameterSchema;
   additionalProperties?: boolean | ToolParameterSchema;

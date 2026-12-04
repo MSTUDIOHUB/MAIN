@@ -202,7 +202,14 @@ test("newer structured editing activity replaces settled ChatArea commentary in 
   await expect(guidance).toHaveText("正在修改 src/components/ExecutionCapsule.tsx");
   await expect(guidance).not.toContainText("正在更新当前运行的展示状态");
   await expect(capsule).not.toContainText("当前判断");
-  await expect(page.locator('[data-testid="chat-scroll-container"]')).toContainText(
+  const chatScroll = page.locator('[data-testid="chat-scroll-container"]');
+  await expect(chatScroll).not.toContainText(
+    "当前判断：已确认展示层入口，正在核对活动状态与运行身份。",
+  );
+  const liveTimeline = page.getByTestId("live-turn-process-timeline");
+  await page.getByTestId("live-turn-process-toggle").click();
+  await liveTimeline.getByTestId("turn-archive-step-toggle").first().click();
+  await expect(liveTimeline).toContainText(
     "当前判断：已确认展示层入口，正在核对活动状态与运行身份。",
   );
   await expect(capsule.getByTestId("capsule-activity-label")).toHaveCount(0);

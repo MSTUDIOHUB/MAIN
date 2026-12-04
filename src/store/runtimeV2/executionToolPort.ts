@@ -15,8 +15,10 @@ import { executeTool, type ToolExecutionOptions } from "../../lib/toolExecutor";
 import { isSourceNavigationResult, parseSourceNavigationReceipt, sourceReadIntent } from "../../lib/sourceNavigation";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
 import {
+  executeUpdateTurnTasksReceiptJson,
   isRuntimeV2LifecycleDeadlineError,
   RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
+  UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
   type RuntimeV2ExecutionValidationAuthority,
   type ToolPort,
 } from "../../lib/runtime-v2";
@@ -48,13 +50,12 @@ import {
   runtimeV2ProviderToolCallIdentity,
 } from "./providerToolSurface";
 import { runtimeV2MutationFailureContextTarget } from "./correctiveMutationPolicy";
-import { MUTATION_SOURCE_CHANGED_REASON, runtimeV2MutationSourceRefreshInstruction } from "./executionMutationRejection";
+import { formatRuntimeV2PostWriteVersionReminder, MUTATION_SOURCE_CHANGED_REASON, runtimeV2MutationSourceRefreshInstruction } from "./executionMutationRejection";
 import { WorkspaceMutationSourceMismatch } from "../../lib/workspaceMutationPreflight";
 import { resolveRuntimeV2ToolAuthorization } from "./executionExternalLocalRead";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
-  deriveRuntimeV2ExecutionContract,
-  parseRuntimeV2ExecutionContractArguments,
+  recordAdmittedRuntimeV2Contract,
 } from "./executionContract";
 import { logRuntimeV2SkillLoad } from "./executionToolDefinitions";
 import { boundUnityWorkspaceWriteVersions, observeRuntimeV2CreatedPathRemovals, recordRuntimeV2CommittedToolEffect } from "./executionEffectEvidence";
@@ -303,28 +304,20 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           input.context.runtimeContextBudget,
           { parallelReadCount },
         );
-        const priorExecutionContract =
-          toolName === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME
-            ? deriveRuntimeV2ExecutionContract(
-                aggregateForCurrentTurn(input),
-              )
-            : null;
+        const recordedContract = toolName === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME
+          ? recordAdmittedRuntimeV2Contract(aggregateForCurrentTurn(input), executionArgs)
+          : undefined;
         const ioStartedAt = input.now();
         let verifiedMcpWriteVersions: readonly { target: string; version: string; previousVersion: string }[] = [];
         let postPlayModeConsole: RuntimeV2PipelineConsoleSample | undefined;
         const rawOutput =
-          toolName === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME
-            ? JSON.stringify({
-                status: "execution_contract_recorded",
-                revision: (priorExecutionContract?.revision || 0) + 1,
-                ...parseRuntimeV2ExecutionContractArguments(executionArgs),
-                effect: "no_workspace_change",
-                next:
-                  "Advance only a listed exact change or validation; revise explicitly if new evidence changes scope.",
-              })
+          recordedContract
+            ? recordedContract.modelContent
             : toolName === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME
               ? executeResolveReviewFindingReceiptJson(aggregateForCurrentTurn(input), executionArgs)
-              : await executeRuntimeV2ToolWithDeadline({
+              : toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME
+                ? executeUpdateTurnTasksReceiptJson(executionArgs)
+                : await executeRuntimeV2ToolWithDeadline({
                 toolName,
                 toolTimeoutMs: unityTimeout ? unityTimeout + 3_000 : undefined,
                 activity: activity(toolName, target),
@@ -427,6 +420,9 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           diffPreview,
           outcome.failureReasonCode,
         );
+        if (recordedContract && completion.type === "tool.completed" && completion.status === "succeeded") {
+          completion = { ...completion, executionContractReceipt: recordedContract.receipt };
+        }
         if (completion.type === "tool.completed" && completion.status === "succeeded" && verifiedMcpWriteVersions.length > 0) {
           completion = { ...completion, effectKind: "workspace_change", evidence: verifiedMcpWriteVersions.map(item => ({
             id: nextEvidenceId(input.live), kind: "mutation", ...item,
@@ -459,6 +455,11 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           effectKind,
           status: semanticStatus,
         });
+        const postWriteReminder = completion.type === "tool.completed" && completion.effectKind === "workspace_change" &&
+          completion.status === "succeeded"
+          ? formatRuntimeV2PostWriteVersionReminder(toolName, completion.evidence)
+          : "";
+        const modelReceiptText = postWriteReminder ? `${output}\n${postWriteReminder}` : output;
         if (completion.type === "validation.completed") {
           input.live.correctiveValidationCommand = null;
           if (postPlayModeConsole) completion = { ...completion, postPlayModeConsole };
@@ -469,7 +470,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           toolName,
           target,
           status: semanticStatus,
-          content: output,
+          content: modelReceiptText,
         });
         input.logStoreEvent("runtime_v2_tool_execution_completed", {
           turnId: command.run.turnId,
@@ -486,10 +487,8 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           mutationCommitted: effectCommitted && effectKind === "workspace_change",
           effectCommitted,
           validationPassed: completion.type === "validation.completed" ? completion.passed : null,
-          executionContractRevision:
-            toolName === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME
-              ? (priorExecutionContract?.revision || 0) + 1
-              : null,
+          executionContractRevision: recordedContract?.receipt.revision ?? null,
+          ...(recordedContract ? { requiredValidationCount: recordedContract.receipt.contract.validations.length } : {}),
           evidenceVersions: completion.type === "tool.completed"
             ? completion.evidence.map((entry) => ({
                 kind: entry.kind,

@@ -276,6 +276,7 @@ export function providerModeInstruction(
       ? "Source evidence alone does not make its files mandatory edit targets. Safe reads remain available for a specific missing fact that blocks the next authorized action."
       : "",
     "Commands and external operations use their own authorization and result evidence, without an unrelated file-source lease or write obligation. For a command or external-operation task, a complete final report is appropriate when actual successful receipts cover the user's full request. A successful intermediate action does not require you to stop; file mutations still require subsequent matching validation.",
+    "When carrying out a multi-step repair or implementation (3+ actions or multiple files), call update_tasks alongside your first concrete tool call with 2-6 concise user-facing tasks (marking the active task in_progress) and update statuses to completed as you progress; skip update_tasks for simple single-step operations, and never call update_tasks alone repeatedly without advancing the work.",
   ].filter(Boolean).join(" ");
   const validationGuidance = [
     toolSurface.validationCorrectionActive
@@ -285,8 +286,22 @@ export function providerModeInstruction(
       ? `The previous validation command is unavailable${toolSurface.failedValidationCommand ? `: ${JSON.stringify(toolSurface.failedValidationCommand)}` : ""}. Choose an available finite validator that tests the same required behavior; do not repeat the unavailable command.`
       : "",
   ].filter(Boolean).join(" ");
-  const contractGuidance = toolSurface.executionContract
-    ? `[execution_contract_v1] ${JSON.stringify(toolSurface.executionContract)} Follow the recorded exact operations and do not broaden into cleanup or redesign; revise it from new evidence when the solution changes. Safe reads and finite checks remain available; early checks cannot discharge pending contract targets or newer mutation debt.`
+  const compactContract = toolSurface.executionContract &&
+      toolSurface.executionContractAdvanceRequired &&
+      (toolSurface.executionContractPendingTargets?.length || 0) > 0
+    ? {
+        revision: toolSurface.executionContract.revision,
+        summary: toolSurface.executionContract.summary,
+        pendingTargets: toolSurface.executionContractPendingTargets,
+        changes: toolSurface.executionContract.changes.filter((change) =>
+          change.targets.some((target) =>
+            toolSurface.executionContractPendingTargets!.includes(target)
+          )
+        ),
+      }
+    : toolSurface.executionContract;
+  const contractGuidance = compactContract
+    ? `[execution_contract_v1] ${JSON.stringify(compactContract)} Follow the recorded exact operations and do not broaden into cleanup or redesign; revise it from new evidence when the solution changes. Safe reads and finite checks remain available; early checks cannot discharge pending contract targets or newer mutation debt.`
     : "";
   if (mode === "validate") {
     return [

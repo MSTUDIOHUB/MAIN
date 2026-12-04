@@ -54,6 +54,7 @@ import { normalizeRuntimeV2ProviderToolCalls } from "./executionProviderTools";
 import {
   buildRuntimeV2RepeatedActionReceipts,
   runtimeV2DeferredToolReceipts,
+  runtimeV2RepeatedBatchOutcome,
 } from "./executionProviderFeedback";
 import {
   rejectRuntimeV2InvalidCorrectiveSourceRead,
@@ -355,6 +356,7 @@ export function createRuntimeV2ProviderPort(
           const rejectedIdentities = new Set(
             providerEffectFacts.rejectedActionIdentities,
           );
+          const sourceAlreadyVisibleIdentities = new Set<string>();
           for (const call of schedulingCalls) {
             if (runtimeV2ProviderOmittedKnowledgeCanReplay(call, input.live.messages,
               input.context.knowledgeContext?.references || [], readShare)) {
@@ -364,10 +366,9 @@ export function createRuntimeV2ProviderPort(
             }
           }
           for (const call of schedulingCalls) {
+            const identity = runtimeV2ProviderToolCallIdentity(call);
             if (
-              coveredReadReceipts.has(
-                runtimeV2ProviderToolCallIdentity(call),
-              ) &&
+              coveredReadReceipts.has(identity) &&
               runtimeV2ProviderReadIsMaterialized(
                 call,
                 input.live.latestProviderRequestSourceCoverage,
@@ -378,9 +379,8 @@ export function createRuntimeV2ProviderPort(
                 providerEffectFacts,
               )
             ) {
-              rejectedIdentities.add(
-                runtimeV2ProviderToolCallIdentity(call),
-              );
+              rejectedIdentities.add(identity);
+              sourceAlreadyVisibleIdentities.add(identity);
             }
           }
           const failedPredecessor = rejectRuntimeV2FailedShellPredecessor({ ports: input, command, result, rejectedIdentities });
@@ -397,21 +397,26 @@ export function createRuntimeV2ProviderPort(
                   : 0,
             },
           );
-          const runtimeRejectedReason =
-            batch.selection === "all_attempted"
-              ? "already_completed" as const
-              : batch.selection === "all_rejected"
-                ? "already_rejected" as const
-                : null;
+          const runtimeRejectedReason = runtimeV2RepeatedBatchOutcome({
+            batchSelection: batch.selection,
+            schedulingCalls,
+            sourceAlreadyVisibleIdentities,
+            identityOf: runtimeV2ProviderToolCallIdentity,
+          });
           if (runtimeRejectedReason) {
             const rejectedCall = schedulingCalls[0]!;
-            const actionIdentity =
-              runtimeV2ProviderToolCallIdentity(rejectedCall);
+            const actionIdentity = runtimeV2ProviderToolCallIdentity(rejectedCall);
             const actionReceipts = buildRuntimeV2RepeatedActionReceipts({
-              calls: schedulingCalls, aggregate: aggregateForCurrentTurn(input), reason: runtimeRejectedReason,
-              workspace: input.context.runWorkspace || "", visibleSourceTargets: input.live.latestProviderRequestSourceCoverage.map(coverage => coverage.target),
-              observed: input.live.latestProviderRequestRejectedIdentities, nextId: () => input.nextId("provider-rejected-tool-call"),
+              calls: schedulingCalls,
+              aggregate: aggregateForCurrentTurn(input),
+              reason: runtimeRejectedReason,
+              sourceAlreadyVisibleIdentities,
+              workspace: input.context.runWorkspace || "",
+              visibleSourceTargets: input.live.latestProviderRequestSourceCoverage.map(coverage => coverage.target),
+              observed: input.live.latestProviderRequestRejectedIdentities,
+              nextId: () => input.nextId("provider-rejected-tool-call"),
             });
+            const resolvedReason = actionReceipts[0]?.reasonCode || runtimeRejectedReason;
             const feedback = actionReceipts.map(receipt => receipt.feedback).join("\n");
             result = withProviderToolCallIds({
               ...result,
@@ -420,27 +425,15 @@ export function createRuntimeV2ProviderPort(
               actionReceipts,
               diagnostics: [
                 ...result.diagnostics,
-                {
-                  code: "repeated_action_rejected",
-                  message:
-                    `${runtimeRejectedReason}:${rejectedCall.name}:${actionIdentity}`,
-                  retryable: true,
-                },
+                { code: "repeated_action_rejected", message: `${resolvedReason}:${rejectedCall.name}:${actionIdentity}`, retryable: true },
               ],
             }, schedulingCalls, actionReceipts.map(receipt => receipt.call));
             if (!providerAssistantHistory(result)) appendRuntimeV2RejectedToolCallBatchHistory(input.live, actionReceipts);
-            appendRuntimeV2ProviderFeedbackHistory(input.live, {
-              code: "repeated_action_rejected",
-              feedback,
-            });
+            appendRuntimeV2ProviderFeedbackHistory(input.live, { code: "repeated_action_rejected", feedback });
             input.live.latestProviderAssistantReasoning = null;
             rememberRuntimeV2ProviderResult(input, result, command, tools);
             input.logStoreEvent("runtime_v2_provider_action_rejected", {
-              turnId: command.run.turnId,
-              runId: command.run.runId,
-              toolName: rejectedCall.name,
-              reason: runtimeRejectedReason,
-              actionIdentity,
+              turnId: command.run.turnId, runId: command.run.runId, toolName: rejectedCall.name, reason: resolvedReason, actionIdentity,
             });
             input.logStoreEvent("runtime_v2_provider_result", {
               turnId: command.run.turnId,
@@ -488,7 +481,13 @@ export function createRuntimeV2ProviderPort(
             );
           });
           const deferredReceipts = discardedCalls.length
-            ? runtimeV2DeferredToolReceipts(discardedCalls, () => input.nextId("provider-deferred-tool-call"))
+            ? runtimeV2DeferredToolReceipts({
+                calls: discardedCalls,
+                nextId: () => input.nextId("provider-deferred-tool-call"),
+                workspace: input.context.runWorkspace || "",
+                sourceAlreadyVisibleIdentities,
+                observed: input.live.latestProviderRequestRejectedIdentities,
+              })
             : undefined;
           result = withProviderToolCallIds({
             ...result,

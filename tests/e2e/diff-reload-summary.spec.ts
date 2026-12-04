@@ -130,14 +130,21 @@ test("live file changes are reachable without opening turn activity", async ({ p
   await expect(page.getByTestId("turn-changes-toggle")).toHaveCount(1);
 });
 
-test("substantive stage conclusions stay visible outside the process archive", async ({ page }) => {
+test("intermediate stage conclusions fold inside process archive while final conclusion stays visible", async ({ page }) => {
   await page.goto("/?e2eScenario=stage-conclusion-preserved");
 
-  await expect(page.getByText("阶段性结论：我已经定位到编译错误的根因。")).toBeVisible();
-  await expect(page.getByText("下一步我会直接修复这些文件并运行验证。")).toBeVisible();
-  const processCard = page.getByTestId("live-turn-process-timeline").first();
+  await expect(page.getByText("阶段性结论：我已经定位到编译错误的根因。")).toHaveCount(0);
+  await expect(page.getByText("已完成当前修复并保留阶段性结论。")).toBeVisible();
+  const processCard = page.locator('[data-testid="live-turn-process-timeline"], [data-testid="turn-activity-archive"]').first();
   await expect(processCard).toBeVisible();
-  await expect(processCard).not.toContainText("阶段性结论：我已经定位到编译错误的根因。");
+  await processCard.getByTestId("turn-process-archive-toggle").click();
+  const stepToggles = processCard.getByTestId("turn-archive-step-toggle");
+  const toggleCount = await stepToggles.count();
+  for (let i = 0; i < toggleCount; i += 1) {
+    await stepToggles.nth(i).click();
+  }
+  await expect(processCard).toContainText("阶段性结论：我已经定位到编译错误的根因。");
+  await expect(processCard).toContainText("下一步我会直接修复这些文件并运行验证。");
 });
 
 test("diff summary exposes concrete files and remains clickable after reload", async ({ page }) => {

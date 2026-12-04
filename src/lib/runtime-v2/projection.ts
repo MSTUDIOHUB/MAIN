@@ -241,6 +241,8 @@ export function buildRuntimeV2FinalProjection(
   const facts = deriveRuntimeV2TerminalAcceptanceFacts(aggregate);
   const hasLedgerFacts =
     facts.hasApprovedWorkPlan ||
+    facts.hasExecutionContract ||
+    facts.missingTargets.length > 0 ||
     facts.deliveredFiles.length > 0 ||
     facts.automatedValidations.totalCount > 0 ||
     facts.unityChecks.length > 0 ||

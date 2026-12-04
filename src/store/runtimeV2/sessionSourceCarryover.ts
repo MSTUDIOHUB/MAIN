@@ -1,4 +1,4 @@
-import { readFileWindow } from "../../lib/ipc";
+import { getFileMetadata, readFileWindow } from "../../lib/ipc";
 import {
   isRuntimeV2FileVersion,
   normalizeRuntimeV2Checkpoint,
@@ -6,6 +6,7 @@ import {
   type RuntimeV2RunIdentity,
   type WorkPlanRuntimeEvidence,
 } from "../../lib/runtime-v2";
+import { scheduledCommandsByKey } from "../../lib/runtime-v2/executionContract";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import { isEphemeralPlanArtifactPath } from "../../lib/workflowModels";
 import { nextEvidenceId } from "./executionEvidence";
@@ -17,6 +18,24 @@ export interface CarriedSessionSourceCandidate {
 }
 
 const DEFAULT_CARRYOVER_MAX_FILES = 48;
+
+const OPTIONAL_WORKSPACE_RULE_PATHS = new Set([
+  "agents.md",
+  "agent.md",
+  "claude.md",
+  ".cursorrules",
+  ".github/copilot-instructions.md",
+]);
+
+function isOptionalWorkspaceRulePath(target: string): boolean {
+  const normalized = target.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+  return OPTIONAL_WORKSPACE_RULE_PATHS.has(normalized);
+}
+
+function isConcreteCarryoverFileTarget(target: string): boolean {
+  return Boolean(target && target !== "." && !target.endsWith("/") &&
+    !/[\u0000-\u001f\u007f]/.test(target));
+}
 
 export function canonicalCarryoverSha256Version(raw: unknown): string | null {
   const value = String(raw || "").trim().toLowerCase();
@@ -32,10 +51,12 @@ function recordCandidateVersion(
   evidence: RuntimeV2EvidenceReference,
 ): void {
   if (evidence.kind !== "source" && evidence.kind !== "mutation") return;
-  const target = normalizeValidationWorkspaceCwd(evidence.target, workspaceKey);
+  const rawTarget = String(evidence.target || "").trim();
+  if (!isConcreteCarryoverFileTarget(rawTarget)) return;
+  const target = normalizeValidationWorkspaceCwd(rawTarget, workspaceKey);
   if (
     !target ||
-    target === "." ||
+    !isConcreteCarryoverFileTarget(target) ||
     isEphemeralPlanArtifactPath(target) ||
     target.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase().startsWith(".main/plans/")
   ) return;
@@ -90,14 +111,20 @@ export function collectPriorSessionVersionedSources(input: {
   const latestByTarget = new Map<string, string>();
   for (const cp of normalizedCheckpoints) {
     let sawEventEvidence = false;
+    const commands = scheduledCommandsByKey(cp.aggregate);
     for (const event of cp.aggregate.events) {
       if (event.type === "observation.recorded") {
         sawEventEvidence = true;
         recordCandidateVersion(latestByTarget, workspaceKey, event.evidence);
-      } else if (
-        (event.type === "tool.completed" && event.status === "succeeded") ||
-        (event.type === "subagent.completed" && event.status === "completed")
-      ) {
+      } else if (event.type === "tool.completed" && event.status === "succeeded") {
+        sawEventEvidence = true;
+        const toolName = String(commands.get(event.idempotencyKey)?.payload.toolName || "").trim();
+        for (const evidence of event.evidence) {
+          if (!toolName || toolName === "read_file" || evidence.kind === "mutation") {
+            recordCandidateVersion(latestByTarget, workspaceKey, evidence);
+          }
+        }
+      } else if (event.type === "subagent.completed" && event.status === "completed") {
         sawEventEvidence = true;
         for (const evidence of event.evidence) {
           recordCandidateVersion(latestByTarget, workspaceKey, evidence);
@@ -129,13 +156,46 @@ export async function defaultReadWorkspaceFileVersion(
   }
 }
 
+type SessionSourceVersionProbe =
+  | { readonly status: "present"; readonly version: string }
+  | { readonly status: "missing" }
+  | { readonly status: "unavailable" };
+
+async function probeWorkspaceFileVersion(target: string, workspace: string): Promise<SessionSourceVersionProbe> {
+  const version = await defaultReadWorkspaceFileVersion(target, workspace);
+  if (version !== null) return { status: "present", version };
+  try {
+    await getFileMetadata(target, workspace);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    if (detail.startsWith("FILE_METADATA_NOT_FOUND:")) return { status: "missing" };
+  }
+  return { status: "unavailable" };
+}
+
+type ReadSessionSourceVersion = (target: string, workspace: string) => Promise<SessionSourceVersionProbe | string | null>;
+
 /** Verify each candidate on disk and admit unchanged files as versioned source
  * observations. Unchanged files satisfy execution-contract & delegation checks,
  * while parent direct line-edits still enforce live window coverage. */
+export interface AdmitReverifiedSessionSourcesResult {
+  readonly admittedCount: number;
+  readonly skippedStaleCount: number;
+  readonly missingCount: number;
+  readonly changedCount: number;
+  readonly unavailableCount: number;
+  readonly optionalRuleAbsentCount: number;
+}
+
+const EMPTY_CARRYOVER_RESULT: AdmitReverifiedSessionSourcesResult = Object.freeze({
+  admittedCount: 0, skippedStaleCount: 0, missingCount: 0, changedCount: 0,
+  unavailableCount: 0, optionalRuleAbsentCount: 0,
+});
+
 export async function admitReverifiedSessionSources(input: {
   readonly candidates: readonly CarriedSessionSourceCandidate[];
   readonly workspaceKey: string;
-  readonly readFileVersion?: (target: string, workspaceKey: string) => Promise<string | null>;
+  readonly readFileVersion?: ReadSessionSourceVersion;
   readonly recordObservation: (evidence: {
     readonly id: string;
     readonly kind: "source";
@@ -144,25 +204,41 @@ export async function admitReverifiedSessionSources(input: {
   }) => Promise<unknown>;
   readonly nextEvidenceId: () => string;
   readonly signal?: AbortSignal;
-}): Promise<{ readonly admittedCount: number; readonly skippedStaleCount: number }> {
-  if (!input.workspaceKey || input.candidates.length === 0) {
-    return { admittedCount: 0, skippedStaleCount: 0 };
-  }
-  const readVersion = input.readFileVersion || defaultReadWorkspaceFileVersion;
+}): Promise<AdmitReverifiedSessionSourcesResult> {
+  if (!input.workspaceKey || input.candidates.length === 0) return EMPTY_CARRYOVER_RESULT;
+  const readVersion = input.readFileVersion || probeWorkspaceFileVersion;
   let admittedCount = 0;
-  let skippedStaleCount = 0;
+  let missingCount = 0;
+  let changedCount = 0;
+  let unavailableCount = 0;
+  let optionalRuleAbsentCount = 0;
   const verified = await Promise.all(
     input.candidates.map(async (candidate) => {
       if (input.signal?.aborted) return null;
-      const diskVersion = await readVersion(candidate.target, input.workspaceKey);
-      return { candidate, matched: diskVersion !== null && diskVersion === candidate.version };
+      const result = await readVersion(candidate.target, input.workspaceKey).catch(() => null);
+      const probe: SessionSourceVersionProbe = typeof result === "string"
+        ? { status: "present", version: result }
+        : result ?? { status: "unavailable" };
+      return { candidate, probe };
     }),
   );
   input.signal?.throwIfAborted();
   for (const entry of verified) {
     if (!entry) continue;
-    if (!entry.matched) {
-      skippedStaleCount += 1;
+    if (entry.probe.status === "missing") {
+      if (isOptionalWorkspaceRulePath(entry.candidate.target)) {
+        optionalRuleAbsentCount += 1;
+      } else {
+        missingCount += 1;
+      }
+      continue;
+    }
+    if (entry.probe.status === "unavailable") {
+      unavailableCount += 1;
+      continue;
+    }
+    if (entry.probe.version !== entry.candidate.version) {
+      changedCount += 1;
       continue;
     }
     input.signal?.throwIfAborted();
@@ -174,7 +250,14 @@ export async function admitReverifiedSessionSources(input: {
     });
     admittedCount += 1;
   }
-  return { admittedCount, skippedStaleCount };
+  return {
+    admittedCount,
+    skippedStaleCount: missingCount + changedCount,
+    missingCount,
+    changedCount,
+    unavailableCount,
+    optionalRuleAbsentCount,
+  };
 }
 
 export async function carryOverPriorSessionSources(input: {
@@ -186,7 +269,7 @@ export async function carryOverPriorSessionSources(input: {
   readonly sourceTurnId?: string;
   readonly sessionEpoch?: string;
   readonly signal?: AbortSignal;
-  readonly readFileVersion?: (target: string, workspaceKey: string) => Promise<string | null>;
+  readonly readFileVersion?: ReadSessionSourceVersion;
   readonly recordObservation: (evidence: {
     readonly id: string;
     readonly kind: "source";
@@ -195,7 +278,7 @@ export async function carryOverPriorSessionSources(input: {
   }) => Promise<unknown>;
   readonly nextEvidenceId: () => string;
   readonly logStoreEvent?: (event: string, data?: Record<string, unknown>) => void;
-}): Promise<{ readonly admittedCount: number; readonly skippedStaleCount: number }> {
+}): Promise<AdmitReverifiedSessionSourcesResult> {
   const candidates = collectPriorSessionVersionedSources({
     state: input.state,
     sessionKey: input.sessionKey,
@@ -205,7 +288,7 @@ export async function carryOverPriorSessionSources(input: {
     sessionEpoch: input.sessionEpoch,
     ...(input.sourceTurnId ? { maxFiles: 12 } : {}),
   });
-  if (candidates.length === 0) return { admittedCount: 0, skippedStaleCount: 0 };
+  if (candidates.length === 0) return EMPTY_CARRYOVER_RESULT;
   const result = await admitReverifiedSessionSources({
     candidates,
     workspaceKey: input.workspaceKey,
@@ -218,8 +301,7 @@ export async function carryOverPriorSessionSources(input: {
     turnId: input.turnId,
     runId: input.runId,
     candidateCount: candidates.length,
-    admittedCount: result.admittedCount,
-    skippedStaleCount: result.skippedStaleCount,
+    ...result,
   });
   return result;
 }
@@ -243,13 +325,13 @@ export async function admitExecuteSessionSourceCarryover(input: {
     readonly version: string;
   }) => Promise<unknown>;
   readonly logStoreEvent?: (event: string, data?: Record<string, unknown>) => void;
-}): Promise<{ readonly admittedCount: number; readonly skippedStaleCount: number }> {
+}): Promise<AdmitReverifiedSessionSourcesResult> {
   if (
     !input.workspaceKey ||
     input.capabilityRestrictions?.includes("workspace_read") ||
     input.approvalRequiredCapabilities?.includes("workspace_read")
   ) {
-    return { admittedCount: 0, skippedStaleCount: 0 };
+    return EMPTY_CARRYOVER_RESULT;
   }
   return carryOverPriorSessionSources({
     state: input.state,

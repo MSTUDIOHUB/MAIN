@@ -138,6 +138,7 @@ export type RuntimeV2Event =
     })
   | (RuntimeV2EventBase & {
       readonly type: "tool.completed";
+      readonly executionContractReceipt?: import("./executionContract").RuntimeV2ExecutionContractReceipt;
       /** Exact bounded model-facing receipt; replay restores the paired transcript. */
       readonly modelContent?: string;
       readonly run: RuntimeV2RunIdentity;

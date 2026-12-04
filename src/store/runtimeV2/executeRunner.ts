@@ -25,6 +25,8 @@ import {
   type RuntimeV2ProviderRecoveryStallLease,
 } from "../../lib/runtime-v2";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
+import { runtimeV2DirectExecuteContractCoverage } from "../../lib/runtime-v2";
+import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { approvedPlanExecutionRepair, retryableUnityEditorCheck, unresolvedUnityEditorCheck } from "../../lib/runtime-v2/unityCompilation";
 import { runtimeV2UnityPlayModeUnavailable } from "../../lib/runtime-v2/unityPlayMode";
 import { normalizeNetworkRead } from "../../lib/networkRead";
@@ -46,6 +48,7 @@ import {
   runtimeV2ExecuteAcceptanceEvidenceRequirements,
 } from "./executionAcceptance";
 import {
+  isPostAlternativeRepetitionStall,
   runtimeV2ExecuteTerminalDecision,
   runtimeV2PhaseTransitionMessage,
   recoverRuntimeV2Validation,
@@ -501,9 +504,9 @@ export async function runSubmitRuntimeV2Execute(
       }, nextId)) continue;
       if (
         providerRecoveryPressure &&
-        runtimeV2ProviderRecoveryStallExpired(
-          providerRecoveryLease,
-          Date.now(),
+        (
+          runtimeV2ProviderRecoveryStallExpired(providerRecoveryLease, Date.now()) ||
+          isPostAlternativeRepetitionStall(before, providerRecoveryPressure)
         )
       ) {
         input.logStoreEvent(
@@ -596,6 +599,9 @@ export async function runSubmitRuntimeV2Execute(
     const finalAggregate = controller.snapshot().aggregate!;
     const planCoverage =
       deriveRuntimeV2PlanExecutionCoverage(finalAggregate);
+    const contractCoverage = !planCoverage && deriveRuntimeV2ExecutionContract(finalAggregate)
+      ? runtimeV2DirectExecuteContractCoverage(finalAggregate)
+      : null;
     const reviewLedger = deriveRuntimeV2ReviewDispositionLedger(finalAggregate);
     const concludeModelCalls = finalAggregate.events.filter(
       (event) =>
@@ -604,47 +610,25 @@ export async function runSubmitRuntimeV2Execute(
         event.command.payload.mode === "conclude",
     ).length;
     input.logStoreEvent("runtime_v2_execute_terminal", {
-      turnId: identity.turn.turnId,
-      runId: identity.run.runId,
-      resultKind: outcome.resultKind,
-      reason: outcome.reason,
-      evidenceCount: countDistinctRuntimeV2EvidenceFacts(
-        controller.snapshot().aggregate?.evidence || [],
-      ),
-      mutations: executionEvidence.mutationCount,
-      passedValidations: executionEvidence.passedValidationCount,
-      acceptanceValidation:
-        runtimeV2DirectExecuteReadyForConclusion(finalAggregate),
-      failedValidations: executionEvidence.failedValidationCount,
-      stalledValidations: executionEvidence.stalledValidationCount,
-      failedOperations: executionEvidence.failedOperationCount,
-      failedProviderRequests:
-        executionEvidence.failedProviderRequestCount,
-      childRuns: controller.snapshot().aggregate?.subagents.length || 0,
-      concludeModelCalls,
+      turnId: identity.turn.turnId, runId: identity.run.runId, resultKind: outcome.resultKind, reason: outcome.reason,
+      evidenceCount: countDistinctRuntimeV2EvidenceFacts(controller.snapshot().aggregate?.evidence || []),
+      mutations: executionEvidence.mutationCount, passedValidations: executionEvidence.passedValidationCount,
+      acceptanceValidation: runtimeV2DirectExecuteReadyForConclusion(finalAggregate),
+      failedValidations: executionEvidence.failedValidationCount, stalledValidations: executionEvidence.stalledValidationCount,
+      failedOperations: executionEvidence.failedOperationCount, failedProviderRequests: executionEvidence.failedProviderRequestCount,
+      childRuns: controller.snapshot().aggregate?.subagents.length || 0, concludeModelCalls,
       zeroModelConclude: concludeModelCalls === 0 && canFinalizeApprovedWorkPlanWithoutModel(finalAggregate),
-      reviewDeliveredCount: reviewLedger.reviewDeliveredCount,
-      reviewAdoptedCount: reviewLedger.reviewAdoptedCount,
-      reviewRepairedCount: reviewLedger.repairedFindings.length,
-      reviewFalsifiedCount: reviewLedger.falsifiedFindings.length,
+      reviewDeliveredCount: reviewLedger.reviewDeliveredCount, reviewAdoptedCount: reviewLedger.reviewAdoptedCount,
+      reviewRepairedCount: reviewLedger.repairedFindings.length, reviewFalsifiedCount: reviewLedger.falsifiedFindings.length,
       reviewUnresolvedCount: reviewLedger.unresolvedFindings.length,
       executionAuthorityKind: planCoverage ? "work_plan" : "direct_execute",
-      executionAuthorityId:
-        finalAggregate.sealedWorkPlan?.id || finalAggregate.turn.turnId,
+      executionAuthorityId: finalAggregate.sealedWorkPlan?.id || finalAggregate.turn.turnId,
       verificationComplete: !unresolvedUnityEditorCheck(finalAggregate) && (planCoverage
-        ? planCoverage.allMutationTargetsCovered &&
-          planCoverage.allRequiredValidationsPassed
-        : executionEvidence.mutationCount > 0 &&
-          runtimeV2DirectExecuteReadyForConclusion(finalAggregate) &&
-          executionEvidence.failedValidationCount === 0),
-      missingMutationTargets:
-        planCoverage?.missingMutationTargets ||
-        [],
-      missingValidationIds:
-        planCoverage?.missingRequiredValidationIndexes.map(
-          (index) => `work-plan-validation-${index + 1}`,
-        ) ||
-        [],
+        ? planCoverage.allMutationTargetsCovered && planCoverage.allRequiredValidationsPassed
+        : executionEvidence.mutationCount > 0 && runtimeV2DirectExecuteReadyForConclusion(finalAggregate) && executionEvidence.failedValidationCount === 0),
+      missingMutationTargets: planCoverage?.missingMutationTargets || contractCoverage?.pendingTargets || [],
+      missingValidationIds: planCoverage?.missingRequiredValidationIndexes.map((index) => `work-plan-validation-${index + 1}`) ||
+        contractCoverage?.missingValidationIndexes.map((index) => `execution-contract-validation-${index + 1}`) || [],
     });
     return createRuntimeV2RunnerSettlement(
       input.context,

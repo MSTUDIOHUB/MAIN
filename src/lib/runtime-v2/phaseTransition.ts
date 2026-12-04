@@ -6,7 +6,11 @@ import type {
   RuntimeV2AcceptanceEvidenceRequirementSlot,
 } from "./contracts";
 import type { RuntimeV2Event } from "./events";
-import { deriveRuntimeV2ExecutionContractCoverage, runtimeV2ContractValidationAttempts } from "./executionContractCoverage";
+import {
+  deriveRuntimeV2ExecutionContractCoverage,
+  deriveRuntimeV2ExecutionContractMutationCoverage,
+  runtimeV2ContractValidationAttempts,
+} from "./executionContractCoverage";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { analyzeValidationCommand, unityValidationInvocations } from "../validationContract";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
@@ -35,7 +39,17 @@ export interface RuntimeV2ExecutePhaseTransition {
     | "unvalidated_mutation_pending"
     | "validation_failed"
     | "delegated_mutation_active"
-    | "delegated_mutation_committed";
+    | "delegated_mutation_committed"
+    | "contract_targets_pending";
+}
+
+export function hasPendingDirectExecutionContractTargets(
+  state: TurnAggregateV1,
+): boolean {
+  return state.strategy === "execute" &&
+    !state.workPlan &&
+    Boolean(deriveRuntimeV2ExecutionContract(state)) &&
+    deriveRuntimeV2ExecutionContractMutationCoverage(state).pendingTargets.length > 0;
 }
 
 export interface RuntimeV2ExecutePhaseTransitionInput {
@@ -469,6 +483,7 @@ export function decideRuntimeV2ExecutePhaseTransition(
     ? deriveRuntimeV2PlanExecutionCoverage(state)
     : null;
   if (state.strategy === "plan" && !approvedPlanCoverage) return null;
+  const contractTargetsPending = hasPendingDirectExecutionContractTargets(state);
 
   const pendingMutation = state.pendingToolCalls.some((call) =>
     input.isMutationToolName(call.name)
@@ -489,6 +504,7 @@ export function decideRuntimeV2ExecutePhaseTransition(
   if (
     pendingValidation &&
     state.phase !== "validating" &&
+    !contractTargetsPending &&
     (
       state.strategy !== "plan" ||
       approvedPlanCoverage?.allMutationTargetsCovered
@@ -502,6 +518,13 @@ export function decideRuntimeV2ExecutePhaseTransition(
   }
 
   if (state.pendingToolCalls.length > 0) return null;
+  if (state.phase === "validating" && contractTargetsPending) {
+    return {
+      from: "validating",
+      to: "acting",
+      reason: "contract_targets_pending",
+    };
+  }
   const activeWriteChild = Boolean(
     state.run &&
     (state.subagents || []).some((job) =>
@@ -539,6 +562,7 @@ export function decideRuntimeV2ExecutePhaseTransition(
     );
     if (
       latestMutationSequence > latestValidationSequence &&
+      !contractTargetsPending &&
       (
         state.strategy !== "plan" ||
         approvedPlanCoverage?.allMutationTargetsCovered
@@ -550,6 +574,13 @@ export function decideRuntimeV2ExecutePhaseTransition(
         reason: latestPhaseMutationSequence >= 0
           ? "mutation_committed"
           : "unvalidated_mutation_pending",
+      };
+    }
+    if (state.phase === "observing" && committedMutation && contractTargetsPending) {
+      return {
+        from: "observing",
+        to: "acting",
+        reason: "contract_targets_pending",
       };
     }
     if (state.phase === "observing" && committedMutation && state.strategy === "plan" && !approvedPlanCoverage?.allMutationTargetsCovered) {

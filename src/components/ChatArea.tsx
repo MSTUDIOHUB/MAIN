@@ -4,6 +4,10 @@ import { runtimeV2GuidanceDelivery } from "../lib/runtime-v2/guidance";
 import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { IconAt, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconColumns, IconFile, IconFileText, IconFolder, IconImageIcon, IconLogoM, IconSettings, IconStop, IconSubagent, IconSubagentClosed, IconTerminal, IconZap } from "./Icons";
+import StudioHexCheckbox from "./StudioHexCheckbox";
+import TurnTaskProgressCard from "./TurnTaskProgressCard";
+import { renderCompactMarkdownInline, renderCompactMarkdownText } from "./compactMarkdown";
+import type { ExplicitTurnTaskInput } from "../lib/chat/turnTaskProgressModel";
 import ActionCard from "./ActionCard";
 import Composer from "./Composer";
 import JobListCard from "./JobListCard";
@@ -30,7 +34,7 @@ import { deriveTurnProgressItems } from "../lib/turnProgress";
 import { useAppStore } from "../store/useAppStore";
 import { useEffectiveThemeMode } from "./useThemePalette";
 import { resolveRuntimeV2PlanReviewFromAggregate } from "../store/runtimeV2/workPlanAdapter";
-import { isRuntimeV2ValidationAttempt, normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2";
+import { deriveRuntimeV2TurnTasks, isRuntimeV2ValidationAttempt, normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2";
 import { buildInterimCommentaryHistory, trimRepeatedInterimCommentary } from "../lib/runtime-v2/interimCommentary";
 import {
   deriveTurnElapsedSeconds,
@@ -1793,59 +1797,6 @@ function ArchiveStepIcon({ step }: { step: TurnArchiveStep }) {
   return <IconCheck className={`${className} text-[#10b981]`} />;
 }
 
-function renderCompactMarkdownInline(text: string, keyPrefix: string): React.ReactNode[] {
-  const nodes: React.ReactNode[] = [];
-  const tokenRe = /(\*\*[^*\n]+?\*\*|`[^`\n]+?`)/g;
-  let cursor = 0;
-  let match: RegExpExecArray | null;
-  let index = 0;
-
-  while ((match = tokenRe.exec(text)) !== null) {
-    if (match.index > cursor) nodes.push(text.slice(cursor, match.index));
-    const token = match[0] || "";
-    if (token.startsWith("**") && token.endsWith("**")) {
-      nodes.push(
-        <strong key={`${keyPrefix}-strong-${index}`} className="font-semibold text-[var(--surface-text)]">
-          {token.slice(2, -2)}
-        </strong>,
-      );
-    } else if (token.startsWith("`") && token.endsWith("`")) {
-      nodes.push(
-        <code key={`${keyPrefix}-code-${index}`} className="chat-inline-code whitespace-normal font-mono">
-          {token.slice(1, -1)}
-        </code>,
-      );
-    }
-    cursor = match.index + token.length;
-    index += 1;
-  }
-
-  if (cursor < text.length) nodes.push(text.slice(cursor));
-  return nodes.length > 0 ? nodes : [text];
-}
-
-function renderCompactMarkdownText(text: string): React.ReactNode {
-  return String(text || "").replace(/\r\n/g, "\n").split("\n").map((line, lineIndex) => {
-    const headerMatch = line.match(/^(#{1,6})\s+(.+)$/);
-    if (headerMatch) {
-      const level = headerMatch[1].length;
-      const content = headerMatch[2];
-      const sizeClass = level === 1 ? "text-lg font-bold" : level === 2 ? "text-base font-semibold" : "text-sm font-semibold";
-      return (
-        <span key={`compact-md-line-${lineIndex}`} className={`block ${sizeClass} text-[var(--surface-text-strong)] my-1`}>
-          {renderCompactMarkdownInline(content, `compact-md-${lineIndex}`)}
-        </span>
-      );
-    }
-    return (
-      <React.Fragment key={`compact-md-line-${lineIndex}`}>
-        {lineIndex > 0 && <br />}
-        {renderCompactMarkdownInline(line, `compact-md-${lineIndex}`)}
-      </React.Fragment>
-    );
-  });
-}
-
 function TurnArchiveStepCard({
   step,
   language,
@@ -1907,7 +1858,7 @@ function TurnArchiveStepCard({
         <span data-testid="turn-archive-step-intent" className="mt-1 block whitespace-pre-wrap break-words text-[12.5px] font-medium leading-5 text-[var(--surface-text)]">
           {renderCompactMarkdownText(primaryText)}
         </span>
-        {(isLive || step.status === "failed" || step.status === "blocked" || step.status === "not_executed") && summaryText && summaryText !== primaryText && (
+        {!(step.kind === "message" && canExpandDetails && expanded) && (isLive || step.status === "failed" || step.status === "blocked" || step.status === "not_executed") && summaryText && summaryText !== primaryText && (
           <span className="mt-0.5 block whitespace-pre-wrap break-words text-[11px] leading-4 text-[var(--surface-text-muted)]">
             {renderCompactMarkdownText(summaryText)}
           </span>
@@ -1985,7 +1936,7 @@ function TurnActivityDisclosure({
   const isLive = variant === "live";
   const relevantSteps = model.steps.filter((step) => step.kind !== "thinking");
   const currentStep = isLive
-    ? [...relevantSteps].reverse().find((step) => step.status === "running") ?? relevantSteps.at(-1)
+    ? [...relevantSteps].reverse().find((step) => step.status === "running") ?? relevantSteps[relevantSteps.length - 1]
     : null;
   const summary = (currentStep?.activity?.title || currentStep?.intent)?.replace(/\s+/g, " ").trim();
   const failedCount = relevantSteps.filter((step) => step.status === "failed").length;
@@ -2166,12 +2117,19 @@ function AgentContentBlock({
       .trim(),
     [segments],
   );
+  const isArchivedAfterChoice = block.archivedAfterChoice && !block.streaming;
+  const isAssistantUpdate = block.visibility === "assistant_update";
+  const blockTestId =
+    block.visibility === "assistant_final"
+      ? "assistant-final"
+      : isAssistantUpdate
+        ? "assistant-update"
+        : undefined;
 
   if (!hasVisibleContent) return null;
 
   const previewCharCount = Math.min(displaySourceContent.length, previewLimit).toLocaleString();
   const totalCharCount = displaySourceContent.length.toLocaleString();
-  const isArchivedAfterChoice = block.archivedAfterChoice && !block.streaming;
   const isArchivedProposal = !!block.archivedProposal;
   const archivedTitle = isArchivedProposal
     ? language === "zh" ? "已批准方案" : "Approved Proposal"
@@ -2219,17 +2177,151 @@ function AgentContentBlock({
     );
   }
 
-  const isAssistantUpdate = block.visibility === "assistant_update";
+  const innerBody = (
+    <>
+      {isArchivedAfterChoice && (
+        <div data-testid="archived-choice-feedback-expanded" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#27272a] bg-[#050507] px-3 py-2">
+          <div className="min-w-0 flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-medium text-[#d4d4d8]">{archivedTitle}</span>
+            {selectedOptionText && (
+              <span className="max-w-full truncate rounded-full border border-[rgba(52,211,153,0.22)] bg-[rgba(52,211,153,0.08)] px-2 py-0.5 text-[10px] text-[#86efac]">
+                {language === "zh" ? `已选择：${selectedOptionText}` : `Selected: ${selectedOptionText}`}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            data-testid="archived-choice-feedback-toggle"
+            onClick={() => setIsArchivedExpanded(false)}
+            className="rounded-full border border-[#34343b] bg-[#09090b] px-3 py-1 text-[11px] text-[#d4d4d8] transition-colors hover:border-[var(--accent)] hover:text-white"
+          >
+            {archivedCollapse}
+          </button>
+        </div>
+      )}
+      {isEscalating && (
+        <div className="mb-3 flex items-center gap-2 rounded-lg border border-[#eab308]/20 bg-[#eab308]/5 px-3 py-2 text-[11.5px] text-[#f59e0b]">
+          <svg className="animate-spin h-3.5 w-3.5 text-current shrink-0" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+          </svg>
+          <span>
+            {block.escalationReason === "escalation"
+              ? (language === "zh" ? `已达单次生成上限，正在进行第 ${(block.failedAttempts?.length || 0) + 1} 次扩容重新生成...` : `Output limit reached, escalating and regenerating (Attempt ${(block.failedAttempts?.length || 0) + 1})...`)
+              : block.escalationReason === "language_mismatch"
+              ? (language === "zh" ? "🔄 检测到输出语言不符，正在自动重试..." : "🔄 Output language mismatch detected, retrying...")
+              : block.escalationReason === "missing_tool"
+              ? (language === "zh" ? "🔄 模型未返回工具指令，正在重新引导重试..." : "🔄 No tool instructions returned, retrying...")
+              : (language === "zh" ? "🔄 正在自动重试并修正输出..." : "🔄 Retrying and correcting output...")
+            }
+          </span>
+        </div>
+      )}
+      <div className={isDisplayingEscalationSnapshot ? "opacity-45 select-none pointer-events-none" : ""}>
+        {block.streaming ? (
+          <div className="whitespace-pre-wrap break-words leading-relaxed text-[#e4e4e7]">
+            {streamingText}
+          </div>
+        ) : (
+          segments.map((seg, segIdx) => {
+            if (seg.type === "thought") {
+              return null;
+            }
+            if (seg.type === "plan") {
+              return <JobListCard key={`${block.id}-plan-${segIdx}`} jobs={seg.jobs} />;
+            }
+            const cleanText = sanitizeVisibleAssistantText(seg.content);
+            if (!cleanText) return null;
+            return (
+              <MarkdownRenderer
+                key={`${block.id}-text-${segIdx}`}
+                content={cleanText}
+                baseFontSize={chatFontSize}
+                sourceId={`agent-${block.id}-${segIdx}`}
+                presentation={block.visibility === "assistant_update" ? "assistant_update" : "document"}
+              />
+            );
+          })
+        )}
+      </div>
+      {isLongContent && !isDisplayingEscalationSnapshot && (
+        <div className="mt-4 rounded-md border border-[#27272a] bg-[#050507] px-3 py-2 text-[12px] leading-5 text-[#a1a1aa]">
+          <div>
+            {language === "zh"
+              ? showFullLongContent && !block.streaming
+                ? `已展开完整长内容，约 ${totalCharCount} 个字符。`
+                : `这条回复很长，聊天区先显示前 ${previewCharCount} 个字符；完整内容已保留，可在输出结束后展开查看，整轮也可以从标题处折叠收起。`
+              : showFullLongContent && !block.streaming
+              ? `Showing the full long reply, about ${totalCharCount} characters.`
+              : `This reply is long, so the chat view is showing the first ${previewCharCount} characters. The full content is kept and can be expanded after streaming finishes; the whole turn can also be collapsed from its header.`}
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowFullLongContent((value) => !value)}
+            disabled={block.streaming}
+            className="mt-2 rounded-full border border-[#34343b] bg-[#09090b] px-3 py-1 text-[11px] text-[#d4d4d8] transition-colors hover:border-[var(--accent)] hover:text-white disabled:cursor-not-allowed disabled:opacity-55"
+          >
+            {language === "zh"
+              ? block.streaming
+                ? "输出结束后可展开"
+                : showFullLongContent
+                ? "收起为预览"
+                : "展开完整内容"
+              : block.streaming
+              ? "Available after streaming"
+              : showFullLongContent
+              ? "Collapse to preview"
+              : "Expand full content"}
+          </button>
+        </div>
+      )}
+      {block.streaming && <StreamingCursor />}
+      {showReasoningDebug && block.failedAttempts && block.failedAttempts.length > 0 && (
+        <div className="mt-4 space-y-2 border-t border-[#1f1f23] pt-3">
+          <div className="text-[10px] font-mono text-[#71717a] uppercase tracking-wider">
+            {language === "zh" ? "历史尝试记录" : "Failed Attempts History"} ({block.failedAttempts.length})
+          </div>
+          {block.failedAttempts.map((attempt: any, attIdx: number) => {
+            const attemptTitle = attempt.reason === "escalation"
+              ? (language === "zh" ? `尝试 ${attIdx + 1} (长度超限扩容)` : `Attempt ${attIdx + 1} (Escalated)`)
+              : attempt.reason === "language_mismatch"
+              ? (language === "zh" ? `尝试 ${attIdx + 1} (语言不符纠错)` : `Attempt ${attIdx + 1} (Language Mismatch)`)
+              : attempt.reason === "missing_tool"
+              ? (language === "zh" ? `尝试 ${attIdx + 1} (缺失工具纠错)` : `Attempt ${attIdx + 1} (Missing Tool)`)
+              : (language === "zh" ? `尝试 ${attIdx + 1} (${attempt.reason})` : `Attempt ${attIdx + 1} (${attempt.reason})`);
+
+            return (
+              <details key={attIdx} className="group rounded-xl border border-[#27272a]/50 bg-[#07070a] px-3 py-2">
+                <summary className="flex cursor-pointer items-center justify-between font-mono text-[10.5px] text-[#a1a1aa] hover:text-[#e4e4e7]">
+                  <span>{attemptTitle}</span>
+                  <span className="text-[10px] text-[#71717a] group-open:hidden">{language === "zh" ? "展开" : "Expand"}</span>
+                  <span className="text-[10px] text-[#71717a] hidden group-open:inline">{language === "zh" ? "收起" : "Collapse"}</span>
+                </summary>
+                <div className="mt-2 text-xs text-[#71717a] leading-relaxed max-h-[300px] overflow-y-auto pr-1 space-y-2">
+                  {attempt.reasoning && (
+                    <div className="rounded border border-[#1f1f23] bg-[#050507] p-2">
+                      <div className="mb-1 font-semibold text-[9.5px] text-amber-500/80 uppercase">{language === "zh" ? "思考过程：" : "Thinking Process:"}</div>
+                      <pre className="whitespace-pre-wrap break-all text-[10.5px] font-mono text-[#a1a1aa] leading-normal">{attempt.reasoning}</pre>
+                    </div>
+                  )}
+                  {attempt.content && (
+                    <div className="rounded border border-[#1f1f23] bg-[#050507] p-2">
+                      <div className="mb-1 font-semibold text-[9.5px] text-blue-400/80 uppercase">{language === "zh" ? "输出文本：" : "Output Content:"}</div>
+                      <pre className="whitespace-pre-wrap break-all text-[11px] font-mono text-[#e4e4e7] leading-normal">{attempt.content}</pre>
+                    </div>
+                  )}
+                </div>
+              </details>
+            );
+          })}
+        </div>
+      )}
+    </>
+  );
 
   return (
     <div
-      data-testid={
-        block.visibility === "assistant_final"
-          ? "assistant-final"
-          : isAssistantUpdate
-            ? "assistant-update"
-            : undefined
-      }
+      data-testid={blockTestId}
       data-turn-id={block.turnId || undefined}
       className={`${isAssistantUpdate ? "mt-3" : "mt-4"} flex w-full min-w-0 items-start justify-start gap-3`}
     >
@@ -2250,143 +2342,7 @@ function AgentContentBlock({
         }`}
         style={{ fontSize: `${chatFontSize}px` }}
       >
-        {isArchivedAfterChoice && (
-          <div data-testid="archived-choice-feedback-expanded" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#27272a] bg-[#050507] px-3 py-2">
-            <div className="min-w-0 flex flex-wrap items-center gap-2">
-              <span className="text-[11px] font-medium text-[#d4d4d8]">{archivedTitle}</span>
-              {selectedOptionText && (
-                <span className="max-w-full truncate rounded-full border border-[rgba(52,211,153,0.22)] bg-[rgba(52,211,153,0.08)] px-2 py-0.5 text-[10px] text-[#86efac]">
-                  {language === "zh" ? `已选择：${selectedOptionText}` : `Selected: ${selectedOptionText}`}
-                </span>
-              )}
-            </div>
-            <button
-              type="button"
-              data-testid="archived-choice-feedback-toggle"
-              onClick={() => setIsArchivedExpanded(false)}
-              className="rounded-full border border-[#34343b] bg-[#09090b] px-3 py-1 text-[11px] text-[#d4d4d8] transition-colors hover:border-[var(--accent)] hover:text-white"
-            >
-              {archivedCollapse}
-            </button>
-          </div>
-        )}
-        {isEscalating && (
-          <div className="mb-3 flex items-center gap-2 rounded-lg border border-[#eab308]/20 bg-[#eab308]/5 px-3 py-2 text-[11.5px] text-[#f59e0b]">
-            <svg className="animate-spin h-3.5 w-3.5 text-current shrink-0" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-            </svg>
-            <span>
-              {block.escalationReason === "escalation"
-                ? (language === "zh" ? `已达单次生成上限，正在进行第 ${(block.failedAttempts?.length || 0) + 1} 次扩容重新生成...` : `Output limit reached, escalating and regenerating (Attempt ${(block.failedAttempts?.length || 0) + 1})...`)
-                : block.escalationReason === "language_mismatch"
-                ? (language === "zh" ? "🔄 检测到输出语言不符，正在自动重试..." : "🔄 Output language mismatch detected, retrying...")
-                : block.escalationReason === "missing_tool"
-                ? (language === "zh" ? "🔄 模型未返回工具指令，正在重新引导重试..." : "🔄 No tool instructions returned, retrying...")
-                : (language === "zh" ? "🔄 正在自动重试并修正输出..." : "🔄 Retrying and correcting output...")
-              }
-            </span>
-          </div>
-        )}
-        <div className={isDisplayingEscalationSnapshot ? "opacity-45 select-none pointer-events-none" : ""}>
-          {block.streaming ? (
-            <div className="whitespace-pre-wrap break-words leading-relaxed text-[#e4e4e7]">
-              {streamingText}
-            </div>
-          ) : (
-            segments.map((seg, segIdx) => {
-              if (seg.type === "thought") {
-                return null;
-              }
-              if (seg.type === "plan") {
-                return <JobListCard key={`${block.id}-plan-${segIdx}`} jobs={seg.jobs} />;
-              }
-              const cleanText = sanitizeVisibleAssistantText(seg.content);
-              if (!cleanText) return null;
-              return (
-                <MarkdownRenderer
-                  key={`${block.id}-text-${segIdx}`}
-                  content={cleanText}
-                  baseFontSize={chatFontSize}
-                  sourceId={`agent-${block.id}-${segIdx}`}
-                  presentation={block.visibility === "assistant_update" ? "assistant_update" : "document"}
-                />
-              );
-            })
-          )}
-        </div>
-        {isLongContent && !isDisplayingEscalationSnapshot && (
-          <div className="mt-4 rounded-md border border-[#27272a] bg-[#050507] px-3 py-2 text-[12px] leading-5 text-[#a1a1aa]">
-            <div>
-              {language === "zh"
-                ? showFullLongContent && !block.streaming
-                  ? `已展开完整长内容，约 ${totalCharCount} 个字符。`
-                  : `这条回复很长，聊天区先显示前 ${previewCharCount} 个字符；完整内容已保留，可在输出结束后展开查看，整轮也可以从标题处折叠收起。`
-                : showFullLongContent && !block.streaming
-                ? `Showing the full long reply, about ${totalCharCount} characters.`
-                : `This reply is long, so the chat view is showing the first ${previewCharCount} characters. The full content is kept and can be expanded after streaming finishes; the whole turn can also be collapsed from its header.`}
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowFullLongContent((value) => !value)}
-              disabled={block.streaming}
-              className="mt-2 rounded-full border border-[#34343b] bg-[#09090b] px-3 py-1 text-[11px] text-[#d4d4d8] transition-colors hover:border-[var(--accent)] hover:text-white disabled:cursor-not-allowed disabled:opacity-55"
-            >
-              {language === "zh"
-                ? block.streaming
-                  ? "输出结束后可展开"
-                  : showFullLongContent
-                  ? "收起为预览"
-                  : "展开完整内容"
-                : block.streaming
-                ? "Available after streaming"
-                : showFullLongContent
-                ? "Collapse to preview"
-                : "Expand full content"}
-            </button>
-          </div>
-        )}
-        {block.streaming && <StreamingCursor />}
-        {showReasoningDebug && block.failedAttempts && block.failedAttempts.length > 0 && (
-          <div className="mt-4 space-y-2 border-t border-[#1f1f23] pt-3">
-            <div className="text-[10px] font-mono text-[#71717a] uppercase tracking-wider">
-              {language === "zh" ? "历史尝试记录" : "Failed Attempts History"} ({block.failedAttempts.length})
-            </div>
-            {block.failedAttempts.map((attempt: any, attIdx: number) => {
-              const attemptTitle = attempt.reason === "escalation"
-                ? (language === "zh" ? `尝试 ${attIdx + 1} (长度超限扩容)` : `Attempt ${attIdx + 1} (Escalated)`)
-                : attempt.reason === "language_mismatch"
-                ? (language === "zh" ? `尝试 ${attIdx + 1} (语言不符纠错)` : `Attempt ${attIdx + 1} (Language Mismatch)`)
-                : attempt.reason === "missing_tool"
-                ? (language === "zh" ? `尝试 ${attIdx + 1} (缺失工具纠错)` : `Attempt ${attIdx + 1} (Missing Tool)`)
-                : (language === "zh" ? `尝试 ${attIdx + 1} (${attempt.reason})` : `Attempt ${attIdx + 1} (${attempt.reason})`);
-
-              return (
-                <details key={attIdx} className="group rounded-xl border border-[#27272a]/50 bg-[#07070a] px-3 py-2">
-                  <summary className="flex cursor-pointer items-center justify-between font-mono text-[10.5px] text-[#a1a1aa] hover:text-[#e4e4e7]">
-                    <span>{attemptTitle}</span>
-                    <span className="text-[10px] text-[#71717a] group-open:hidden">{language === "zh" ? "展开" : "Expand"}</span>
-                    <span className="text-[10px] text-[#71717a] hidden group-open:inline">{language === "zh" ? "收起" : "Collapse"}</span>
-                  </summary>
-                  <div className="mt-2 text-xs text-[#71717a] leading-relaxed max-h-[300px] overflow-y-auto pr-1 space-y-2">
-                    {attempt.reasoning && (
-                      <div className="rounded border border-[#1f1f23] bg-[#050507] p-2">
-                        <div className="mb-1 font-semibold text-[9.5px] text-amber-500/80 uppercase">{language === "zh" ? "思考过程：" : "Thinking Process:"}</div>
-                        <pre className="whitespace-pre-wrap break-all text-[10.5px] font-mono text-[#a1a1aa] leading-normal">{attempt.reasoning}</pre>
-                      </div>
-                    )}
-                    {attempt.content && (
-                      <div className="rounded border border-[#1f1f23] bg-[#050507] p-2">
-                        <div className="mb-1 font-semibold text-[9.5px] text-blue-400/80 uppercase">{language === "zh" ? "输出文本：" : "Output Content:"}</div>
-                        <pre className="whitespace-pre-wrap break-all text-[11px] font-mono text-[#e4e4e7] leading-normal">{attempt.content}</pre>
-                      </div>
-                    )}
-                  </div>
-                </details>
-              );
-            })}
-          </div>
-        )}
+        {innerBody}
       </div>
     </div>
   );
@@ -3138,8 +3094,17 @@ export default function ChatArea({
   const capsuleControlExecutionSteps = useMemo(() => {
     if (!capsuleControlTurn) return [];
     if (isPlanConversationTurn(capsuleControlTurn)) return [];
+    const runtimeAggregate = normalizeRuntimeV2Checkpoint(runtimeV2Checkpoints[capsuleControlTurn.id])?.aggregate;
+    const runtimeTasks = deriveRuntimeV2TurnTasks(runtimeAggregate, language);
+    if (runtimeTasks.length > 0) {
+      return runtimeTasks.map((task) => ({
+        id: task.id,
+        text: task.title,
+        status: task.status === "skipped" ? "completed" as const : task.status,
+      }));
+    }
     return deriveTurnProgressItems(capsuleControlTurnBlocks, language);
-  }, [language, capsuleControlTurn, capsuleControlTurnBlocks]);
+  }, [language, capsuleControlTurn, capsuleControlTurnBlocks, runtimeV2Checkpoints]);
   const capsuleProgressMode = shouldShowPinnedPlanTasks ? "plan" : "execution";
   const auditedPlanTasks = useMemo(() => buildPlanTaskEvidenceAudit({ tasks: planTasks, evidenceLedger: planExecutionEvidenceLedger }).tasks, [planTasks, planExecutionEvidenceLedger]);
   const capsuleProgressItems = useMemo(() => {
@@ -3160,10 +3125,10 @@ export default function ChatArea({
         }));
     }
     return (capsuleControlExecutionSteps || []).map((step, idx) => ({
-      id: String(idx),
+      id: String(step.id || idx),
       text: step.text,
-      complete: step.complete,
-      status: step.complete ? "completed" : "in_progress",
+      complete: step.status === "completed",
+      status: step.status || "pending",
       validationStatus: "none" as const,
     }));
   }, [capsuleProgressMode, auditedPlanTasks, planExecutionEvidenceLedger, capsuleControlExecutionSteps]);
@@ -3670,7 +3635,7 @@ export default function ChatArea({
         ? resolvePlanDraftFromAggregate(checkpointAggregate)
         : null;
       return (
-          <AgentContentBlock
+        <AgentContentBlock
           key={`${block.id}-${index}`}
           block={finalDraft ? { ...block, content: formatSavedPlanDraftForDisplay(block.content, finalDraft) } : block}
           language={language}
@@ -3864,15 +3829,16 @@ export default function ChatArea({
         block.visibility === "assistant_update" &&
         substantiveIntermediateAgentBlockIds.has(block.id)
       );
-    const publicTurnUpdates = [
-      ...publicAssistantUpdates,
-      ...blocks.flatMap((block, blockIndex) => block.type === "system" && block.variant === "unity_game_view_capture"
-        ? [{ block, blockIndex }]
-        : []),
-    ].sort((left, right) => left.blockIndex - right.blockIndex);
-    const hasFoldableProcessBlocks = blocks.some((block) => {
+    const hasFoldableProcessBlocks = blocks.some((block, blockIdx) => {
       if (!block || block.type === "user" || block.type === "thought") return false;
-      if (block.type === "agent") return block.hiddenProcess === true;
+      if (block.type === "agent") {
+        if (block.hiddenProcess === true) return true;
+        return (
+          blockIdx !== finalVisibleAgentIndex &&
+          explicitFinalAgentIndex >= 0 &&
+          (block.visibility === "assistant_update" || block.visibility === "stage_summary")
+        );
+      }
       if (block.type === "progress" || block.type === "jobList") return true;
       if (block.type === "system") {
         return block.variant !== "context_compression" &&
@@ -3893,6 +3859,18 @@ export default function ChatArea({
     // label; pure chat without tool/progress blocks remains unaffected.
     // Non-workspace (global) sessions should not display workspace steps cards.
     const shouldRenderLiveProcessTimeline = hasFoldableProcessBlocks && !isGlobalChat;
+    const hasSubstantiveFinalConclusion =
+      explicitFinalAgentIndex >= 0 ||
+      (!!finalVisibleAgentBlock && !isTransparentToolNarrationBlock(finalVisibleAgentBlock));
+    const shouldFoldAssistantUpdates =
+      shouldRenderLiveProcessTimeline &&
+      (!isFinishedTurn || hasSubstantiveFinalConclusion);
+    const publicTurnUpdates = [
+      ...(shouldFoldAssistantUpdates ? [] : publicAssistantUpdates),
+      ...blocks.flatMap((block, blockIndex) => block.type === "system" && block.variant === "unity_game_view_capture"
+        ? [{ block, blockIndex }]
+        : []),
+    ].sort((left, right) => left.blockIndex - right.blockIndex);
     const shouldRenderCompletedProcessArchive = shouldRenderLiveProcessTimeline;
     const shouldKeepContinuousProcessTimeline =
       !turnPresentation.showStateAnchor &&
@@ -3901,7 +3879,6 @@ export default function ChatArea({
       shouldRenderCompletedProcessArchive &&
       isFinishedTurn &&
       finalVisibleAgentIndex >= 0 &&
-      substantiveIntermediateAgentBlockIds.size === publicAssistantUpdates.length &&
       !shouldKeepContinuousProcessTimeline;
     let processArchive = null;
     if (shouldArchiveCompletedProcess) {
@@ -4012,6 +3989,40 @@ export default function ChatArea({
     const isTurnCompletedOrStopped =
       turnPresentation.lifecycle !== "active" ||
       isPausedWithFinalConclusion;
+    const turnTasks: ExplicitTurnTaskInput[] = (() => {
+      if (isPlanTurn && (isPlanExecutionVisible || (pinnedPlanTurn?.id === turn.id && shouldShowPinnedPlanTasks)) && auditedPlanTasks.length > 0) {
+        return auditedPlanTasks.map((task) => ({
+          id: task.id,
+          text: task.text,
+          status: task.status,
+          validationStatus: task.status === "completed"
+            ? "none"
+            : isPlanTaskAwaitingBrowserValidation(task, planExecutionEvidenceLedger)
+              ? "browser"
+              : isPlanTaskAwaitingExternalValidation(task, planExecutionEvidenceLedger)
+                ? "user"
+                : "none",
+        }));
+      }
+      const runtimeTasks = deriveRuntimeV2TurnTasks(turnCheckpointAggregate, language);
+      if (runtimeTasks.length > 0) {
+        return runtimeTasks.map((task) => ({
+          id: task.id,
+          text: task.title,
+          status: task.status,
+          validationStatus: "none",
+        }));
+      }
+      if (!isPlanTurn) {
+        return deriveTurnProgressItems(blocks, language).map((step, stepIndex) => ({
+          id: String(step.id || stepIndex + 1),
+          text: step.text,
+          status: step.status,
+          validationStatus: "none",
+        }));
+      }
+      return [];
+    })();
 
 
     const renderedQuestionCardIds = new Set<string>();
@@ -4049,13 +4060,25 @@ export default function ChatArea({
         // capsule; repeating the prose in ChatArea creates a false checkpoint.
         if (item.block?.type === "agent" && item.block.visibility === "user_progress") return null;
         if (item.block?.type === "agent" && item.block.visibility === "assistant_update") {
-          return substantiveIntermediateAgentBlockIds.has(item.block.id) ? renderBlockItem(item) : null;
+          if (shouldFoldAssistantUpdates) return null;
+          return substantiveIntermediateAgentBlockIds.has(item.block.id)
+            ? renderBlockItem(item)
+            : null;
         }
         // A completed turn's exact final assistant answer is canonical visible
         // context. Never let process-narration heuristics consume it merely
         // because it mentions the tool result that immediately preceded it.
         if (item.index === finalVisibleAgentIndex && item.block?.type === "agent") {
           return renderBlockItem(item);
+        }
+        if (
+          shouldRenderLiveProcessTimeline &&
+          item.block?.type === "agent" &&
+          item.index !== finalVisibleAgentIndex &&
+          !item.block.archivedProposal &&
+          !(Array.isArray(item.block.options) && item.block.options.length > 0)
+        ) {
+          return null;
         }
         if (isActiveRunningTurn) {
           // Active running turn routes intermediate explanations into the capsule.
@@ -4380,6 +4403,17 @@ export default function ChatArea({
                 turnStatus={turnPresentation.status}
               />
             </React.Fragment>
+          )}
+          {turnTasks.length > 0 && !isGlobalChat && (
+            <TurnTaskProgressCard
+              key="turn-task-progress-card"
+              tasks={turnTasks}
+              currentPlanTaskId={pinnedPlanTurn?.id === turn.id ? currentPlanTaskId : null}
+              language={language}
+              processFontStyle={getTurnProcessFontStyle(resolvedTurnProcessFontSize)}
+              turnStatus={turnPresentation.status}
+              isLive={isActiveRunningTurn}
+            />
           )}
           {!isTurnExpanded ? (
             <React.Fragment key="collapsed-process-visible-messages">
@@ -5120,23 +5154,11 @@ export default function ChatArea({
                             isCurrentPlanTask ? currentTaskRowClass : taskRowClass
                           }`}
                         >
-                          <span
-                            className={`mt-1 h-3.5 w-3.5 shrink-0 rounded-full border flex items-center justify-center ${
-                              task.complete
-                                ? "border-[#34d399] bg-[#34d399] text-[#050507]"
-                              : task.status === "in_progress"
-                              ? "border-[#60a5fa] bg-[#60a5fa]"
-                              : task.status === "failed"
-                              ? "border-[#f87171] bg-[#f87171]"
-                              : "border-[#3f3f46] bg-transparent"
-                            }`}
-                          >
-                            {task.complete && (
-                              <svg className="h-2 w-2" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                                <path d="M2.5 6L5 8.5L9.5 3.5" />
-                              </svg>
-                            )}
-                          </span>
+                          <StudioHexCheckbox
+                            status={task.complete ? "completed" : task.status}
+                            size="sm"
+                            className="mt-1"
+                          />
                           <div className={`min-w-0 text-[12px] leading-6 ${isLightThemeMode ? "text-[#18181b]" : "text-[#f5f5f5]"}`}>
                             <div className="flex items-start gap-2">
                               <span className="mt-[2px] shrink-0 text-[12px] font-medium">{index + 1}.</span>

@@ -1,0 +1,235 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createTsModuleLoader } from "./tsModuleLoader.mjs";
+
+const load = createTsModuleLoader();
+const runtime = load("src/lib/runtime-v2/index.ts");
+const outcome = load("src/store/runtimeV2/executionOutcome.ts");
+const compiler = load("src/lib/runtime-v2/unityCompilation.ts");
+const controllerRecovery = load("src/lib/runtime-v2/controllerRecovery.ts");
+const providerErrors = load("src/store/runtimeV2/executionProviderErrorClassification.ts");
+
+const turn = { workspaceKey: "/fixture", sessionKey: "session", sessionEpoch: "epoch", turnId: "turn", clientSubmissionId: "submit" };
+const run = { sessionKey: turn.sessionKey, sessionEpoch: turn.sessionEpoch, turnId: turn.turnId, runId: "run", attemptId: "attempt", parentRunId: null };
+const target = "Assets/Pool.cs";
+const validator = "npm test";
+const version = (digit) => `sha256-${digit.repeat(64)}`;
+
+function fixture() {
+  let state = null;
+  function append(type, fields = {}) {
+    const sequence = state?.nextSequence ?? 0;
+    state = runtime.transition(state, {
+      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, type, sequence,
+      at: 1_000 + sequence, eventId: `event-${sequence}`, run, ...fields,
+    });
+  }
+  append("turn.admitted", {
+    turn, strategy: "execute", objective: "Repair the source", constraints: [],
+    completionRequirement: { kind: "workspace_change" },
+    acceptanceCriteria: ["Repair is verified"], acceptanceCriterionIds: ["verified"],
+  });
+  append("run.started", { phase: "acting" });
+  const schedule = (options) => {
+    const [command] = runtime.decideNextCommands(state, options);
+    assert.ok(command);
+    append("command.scheduled", { command });
+    return command;
+  };
+  const respond = (result) => {
+    const command = schedule();
+    assert.equal(command.kind, "request_model");
+    append("provider.responded", {
+      idempotencyKey: command.idempotencyKey, result: { toolCalls: [], diagnostics: [], ...result },
+    });
+    return command;
+  };
+  function submitTool(name, args) {
+    respond({ toolCalls: [{ id: `call-${state.nextSequence}`, name, arguments: args }] });
+    return schedule();
+  }
+  function declareContract(validations = [{ kind: "finite_command", command: validator, expected_outcome: "Tests pass" }]) {
+    append("observation.recorded", { evidence: { id: "source", kind: "source", target, version: version("0") } });
+    const command = submitTool("record_execution_contract", {
+      summary: "Create a repair", root_causes: ["A repair is absent"],
+      changes: [{ operation: "modify", targets: [target], change: "Implement a repair", expected_outcome: "Repair works" }],
+      validations,
+    });
+    append("tool.completed", { idempotencyKey: command.idempotencyKey, status: "succeeded", evidence: [] });
+  }
+  function commitEdit(digit, prior) {
+    const command = submitTool("replace_in_file", { path: target });
+    append("tool.completed", { idempotencyKey: command.idempotencyKey, status: "succeeded", effectKind: "workspace_change",
+      evidence: [{ id: `edit-${digit}`, kind: "mutation", target, version: version(digit), previousVersion: version(prior ?? "0") }],
+    });
+  }
+  function observeFragment() {
+    const command = schedule({ checkUnityCompilation: true });
+    assert.equal(command.payload.toolName, "unity_compile_project");
+    append("tool.completed", { idempotencyKey: command.idempotencyKey, status: "blocked", evidence: [],
+      modelContent: JSON.stringify({ status: "project_fragment", kind: "csharp", projectRoot: "." }),
+    });
+  }
+  const terminal = () => outcome.runtimeV2ExecuteTerminalDecision({ aggregate: state, signal: new AbortController().signal, language: "en" });
+  function changePhase(expected) {
+    const phase = runtime.decideRuntimeV2ExecutePhaseTransition(state, { isMutationToolName: (name) => name === "write_file" || name === "replace_in_file" });
+    assert.equal(phase?.to, expected);
+    append("phase.changed", { phase: phase.to, reason: phase.reason });
+  }
+  function finishValidation(command, passed, authorityOverrides) {
+    assert.equal(command.kind, "execute_validation");
+    assert.equal(command.payload.arguments.command, validator);
+    const authority = { ...command.payload.validationAuthority, ...authorityOverrides };
+    append("validation.completed", {
+      idempotencyKey: command.idempotencyKey, passed, authority,
+      ...runtime.deriveRuntimeV2ValidationBoundary(state, authority.targetPaths),
+      ...(passed ? {} : { failureKind: "assertion_failed" }),
+      evidence: [{ id: `check-${state.nextSequence}`, kind: "validation", target: validator, version: passed ? "passed" : "failed" }],
+      presentation: { toolName: "run_command", target: validator },
+    });
+  }
+  function stall() {
+    return outcome.isPostAlternativeRepetitionStall(state, runtime.deriveRuntimeV2ProviderRecoveryPressure(state));
+  }
+  return { append, schedule, respond, submitTool, declareContract, commitEdit, observeFragment, terminal, changePhase, finishValidation, stall,
+    get state() { return state; },
+  };
+}
+
+test("a Unity fragment observed before the phase change permits the finite check and its correction", () => {
+  const f = fixture();
+  f.declareContract();
+  f.commitEdit("a");
+  f.observeFragment();
+  assert.equal(f.state.phase, "acting", "the production loop probes Unity before considering the next phase");
+  assert.equal(f.terminal(), null, "the missing Editor cannot skip an unexecuted finite validator");
+  f.changePhase("validating");
+  assert.equal(f.terminal(), null);
+  f.finishValidation(f.schedule(), false);
+  assert.equal(f.terminal(), null, "a failing assertion has a real correction path");
+  f.changePhase("acting");
+  f.commitEdit("b", "a");
+  assert.equal(f.terminal(), null);
+  f.changePhase("validating");
+  f.finishValidation(f.schedule(), true);
+  assert.equal(f.terminal()?.resultKind, "partial");
+  assert.match(f.terminal()?.resultReason, /compilation evidence/);
+  assert.notEqual(runtime.decideNextCommands(f.state)[0]?.payload.mode, "conclude");
+});
+
+test("a fragment with only the exact root Editor check unavailable settles without fabricating a check", () => {
+  const f = fixture();
+  f.declareContract([{ kind: "unity_playmode", command: "unity test . --mode PlayMode --filter PoolTests",
+    expected_test_case_names: ["PoolTests.Check"], test_source_paths: ["Assets/Tests.cs"], expected_outcome: "PlayMode passes" }]);
+  f.commitEdit("a");
+  f.observeFragment();
+  assert.equal(f.terminal(), null);
+  f.changePhase("validating");
+  assert.equal(f.terminal()?.resultKind, "partial");
+  assert.equal(f.state.events.some((e) => e.type === "validation.completed"), false);
+});
+
+test("an ordinary Execute fragment retains its existing natural completion after a finite check", () => {
+  const f = fixture();
+  f.commitEdit("a");
+  f.observeFragment();
+  assert.equal(compiler.unresolvedUnityEditorCheck(f.state), null, "the fragment is reported without making an undeclared Editor check mandatory");
+  f.changePhase("validating");
+  f.finishValidation(f.submitTool("run_command", { command: validator }), true);
+  f.respond({ visibleText: "Repair was saved and verified by the test." });
+  assert.equal(f.terminal()?.resultKind, "success");
+});
+
+test("the first cancellation projection explains why a ready contract validator did not run", () => {
+  const f = fixture();
+  f.declareContract();
+  f.commitEdit("a");
+  f.observeFragment();
+  f.changePhase("validating");
+  f.append("run.aborted", { reason: "user_cancelled" });
+  const projection = runtime.buildRuntimeV2FinalProjection(f.state, "final", "canceled", "user_cancelled", undefined, "en");
+  assert.match(projection.markdown, /0\/1 required completed; reason: canceled by user before validation ran/);
+  assert.equal(f.state.terminalOutcome, null, "the markdown is built before run.completed");
+});
+
+test("a stale validation authority digest cannot improve the terminal contract coverage ratio", () => {
+  const f = fixture();
+  f.declareContract();
+  f.commitEdit("a");
+  f.observeFragment();
+  f.changePhase("validating");
+  f.finishValidation(f.schedule(), true, { digest: "stale-authority" });
+  assert.deepEqual(runtime.runtimeV2DirectExecuteContractCoverage(f.state).missingValidationIndexes, [0]);
+  const facts = runtime.deriveRuntimeV2TerminalAcceptanceFacts(f.state);
+  assert.equal(facts.automatedValidations.requiredCount, 1);
+  assert.equal(facts.automatedValidations.passedRequiredCount, 0);
+  assert.equal(facts.automatedValidations.missingRequiredCount, 1);
+  assert.equal(facts.allDeliveredAndVerified, false);
+});
+
+function rejectedReceipt(identity, reasonCode = "already_rejected", name = "replace_in_file", priorFeedbackObserved = true) {
+  return { call: { id: `rejected-${identity}`, name, arguments: { path: target } }, actionIdentity: identity,
+    status: "rejected", reasonCode, feedback: "ACTION_NOT_EXECUTED", priorFeedbackObserved };
+}
+
+function reject(fixture, ...actionReceipts) {
+  return fixture.respond({ actionReceipts, diagnostics: [{ code: "repeated_action_rejected", message: "No effects executed", retryable: true }] });
+}
+
+test("only an identical rejected action that repeats an actual alternative request can pause early", () => {
+  const f = fixture();
+  for (let i = 0; i < 6; i += 1) reject(f, rejectedReceipt(`different-${i}`));
+  assert.equal(f.stall(), false);
+  const issue = rejectedReceipt("closed-action");
+  reject(f, issue);
+  assert.equal(f.stall(), false, "different preceding action cannot confirm a cycle");
+  const executedAlternative = reject(f, issue);
+  assert.equal(executedAlternative.payload.recoveryPressure?.stage, "alternative");
+  assert.equal(f.stall(), true);
+});
+
+test("source visibility, mixed rejections and unobserved corrective feedback cannot pause early", () => {
+  const visible = rejectedReceipt("same-reread", "source_already_visible", "read_file");
+  const legacyVisible = rejectedReceipt("legacy-reread", "already_rejected", "read_file");
+  const issue = rejectedReceipt("same-edit");
+  for (const batch of [[visible], [legacyVisible], [issue, visible], [rejectedReceipt("unknown", "already_rejected", "replace_in_file", false)]]) {
+    const f = fixture();
+    for (let i = 0; i < 7; i += 1) reject(f, ...batch);
+    assert.equal(f.stall(), false);
+  }
+});
+
+test("only consecutive durable stream repetition can pause early, never unrelated failures or a stale prompt marker", async () => {
+  const f = fixture();
+  const live = { messages: [] };
+  const settle = (failureReasonCode) => {
+    const command = f.schedule();
+    f.append("command.completed", { idempotencyKey: command.idempotencyKey, status: "failed", failureReasonCode });
+  };
+  const command = f.schedule();
+  const repetition = Object.assign(new Error("Repeated response"), { code: "STREAM_VISIBLE_TEXT_REPETITION" });
+  const error = providerErrors.classifyAndRecordRuntimeV2ProviderAttemptError({
+    error: repetition, textEnvelope: false, attemptVariant: "native_auto", command, live, logStoreEvent() {},
+  }).lastError;
+  let durableCode;
+  await controllerRecovery.applyRuntimeV2CommandFailure({
+    command, error, state: () => f.state,
+    settle: async (status, failureReasonCode) => {
+      durableCode = failureReasonCode;
+      f.append("command.completed", { idempotencyKey: command.idempotencyKey, status, failureReasonCode });
+    },
+    commit: async () => {}, signal: async () => {}, publish: async () => {},
+  });
+  assert.equal(durableCode, "provider_visible_stream_repetition");
+  assert.match(JSON.stringify(live.messages), /visible_stream_repetition/);
+  const unrelated = new Error("Upstream rejected the request mentioning STREAM_VISIBLE_TEXT_REPETITION.");
+  assert.equal(providerErrors.classifyAndRecordRuntimeV2ProviderAttemptError({
+    error: unrelated, textEnvelope: false, attemptVariant: "native_auto", command, live, logStoreEvent() {},
+  }).lastError, unrelated, "provider prose cannot become a durable stream repetition fact");
+  for (let i = 0; i < 5; i += 1) settle("provider_request_transient");
+  assert.equal(f.stall(), false);
+  settle(durableCode);
+  assert.equal(f.stall(), false);
+  settle(durableCode);
+  assert.equal(f.stall(), true);
+});

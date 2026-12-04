@@ -68,14 +68,16 @@ export function boundReadOnlyHistory(messages: readonly AgentMessage[], input: {
   contextLimit: number; reservedOutputTokens: number; tools?: readonly unknown[];
   preserveUserMessages?: boolean;
   compactSkillGuidance?: boolean;
+  measureMessages?: (messages: AgentMessage[]) => number;
 }): AgentMessage[] {
   const budget = Math.max(0, input.contextLimit - input.reservedOutputTokens - estimateTokens(JSON.stringify(input.tools || [])));
+  const measureMessages = input.measureMessages || estimateMessagesTokens;
   let result = messages.map((message) => ({ ...message }));
   const projection = () => {
     const receipts = referenceDuplicateWebReceipts(result);
     return input.compactSkillGuidance ? projectPlanSkillGuidance(receipts) : receipts;
   };
-  const fits = () => estimateMessagesTokens(projection()) <= budget;
+  const fits = () => measureMessages(projection()) <= budget;
   if (fits()) return projection();
   const groups: AgentMessage[][] = [];
   for (let i = 0; i < result.length; i += 1) {

@@ -22,6 +22,7 @@ import { isAllowedBySessionAutoApprove } from "../../lib/runtimeTools";
 import {
   approvedRuntimeV2PlanContinuation,
   RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
+  UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
   type RuntimeV2Command,
 } from "../../lib/runtime-v2";
 import {
@@ -42,7 +43,6 @@ import { validateRuntimeV2MutationLease } from "./correctiveMutationPolicy";
 import { runtimeV2MutationLeaseRejectionReason } from "./executionMutationRejection";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
-  validateRuntimeV2ExecutionContractSubmission,
   deriveRuntimeV2ExecutionContract,
 } from "./executionContract";
 import {
@@ -61,8 +61,10 @@ import {
 import { desktopControlPreapprovalRejection } from "./executionDesktopValidation";
 import {
   requiresApprovedPlanRepairLease,
+  validateRecordExecutionContractToolAuthorization,
   validateResolveReviewFindingToolAuthorization,
   validateToolAgainstApprovedPlan,
+  validateUpdateTurnTasksToolAuthorization,
   type RuntimeV2PlanToolAuthorizationResult,
 } from "./executionPlanAuthorization";
 
@@ -149,21 +151,11 @@ export function validateToolAgainstPhaseAndPlan(input: {
   if (input.toolName === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME) {
     return validateResolveReviewFindingToolAuthorization(aggregate, input.args);
   }
-  if (
-    input.toolName === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME
-  ) {
-    const validation = validateRuntimeV2ExecutionContractSubmission({
-      aggregate,
-      args: input.args,
-    });
-    return validation.allowed
-      ? { allowed: true, reason: null, failureKind: null, reasonCode: null }
-      : {
-          allowed: false,
-          reason: validation.reason,
-          failureKind: "protocol_invalid",
-          reasonCode: "execution_contract_invalid",
-        };
+  if (input.toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
+    return validateUpdateTurnTasksToolAuthorization(input.args);
+  }
+  if (input.toolName === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) {
+    return validateRecordExecutionContractToolAuthorization(aggregate, input.args);
   }
   if (
     input.command.kind === "execute_validation" &&

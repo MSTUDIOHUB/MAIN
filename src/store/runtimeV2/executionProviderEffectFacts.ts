@@ -185,7 +185,11 @@ export function deriveRuntimeV2ProviderEffectFacts(
         // A repeated-rejection reflection carries no independent denial.
         // Reconstruct authority from its original receipt, including after
         // restoring a checkpoint written by the old unexecuted-action bug.
-        if (receipt.status === "rejected" && receipt.reasonCode !== "already_rejected") {
+        if (
+          receipt.status === "rejected" &&
+          receipt.reasonCode !== "already_rejected" &&
+          receipt.reasonCode !== "source_already_visible"
+        ) {
           rejectedActionIdentities.add(receipt.actionIdentity);
           sourcePrerequisites.delete(receipt.actionIdentity);
           sourceReadProtectedIdentities.add(receipt.actionIdentity);

@@ -5,7 +5,13 @@ import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import { buildCapsuleModelActivityContext } from "../../lib/capsuleModelContext";
 import { runtimeV2TranscriptSkillGuidanceWindows } from "./executionProviderSkillTranscript";
 import { runtimeV2MainProviderContextAudit, runtimeV2ProviderTimingLogger } from "./providerContextAudit";
-import { computeContextBudgets, estimateMessagesTokens, estimateTokens, type TrimMessage } from "../../lib/contextTrim";
+import { computeContextBudgets, estimateMessagesTokens, estimateTokens } from "../../lib/contextTrim";
+import {
+  ensureOmlxOutboundCacheCompatibility,
+  estimateOmlxOutboundMessageTokens,
+  hasNonLeadingMainDynamicSystemMessage,
+  projectOmlxOutboundMessages,
+} from "../../lib/omlxOutboundCacheCompatibility";
 import {
   deriveBudgetedStreamSettings,
   deriveProviderAdapterCapabilities,
@@ -34,7 +40,6 @@ import {
   appendRuntimeV2ProviderFeedbackHistory,
   aggregateForCurrentTurn,
   compactTextEnvelopeCatalog,
-  boundRuntimeV2ProviderConversation,
   containsProviderTextEnvelopePrompt,
   deriveRuntimeV2ProviderEffectFacts,
   materializedRuntimeV2SourceCoverage,
@@ -48,6 +53,10 @@ import {
 import {
   prioritizeRuntimeV2ProviderToolDefinitions,
 } from "./executionProviderTools";
+import {
+  collectOutboundRejectedActionIdentities,
+  shouldPruneAlternativeRecoveryExamples,
+} from "./executionProviderFeedback";
 import { projectFiniteValidationCommands, projectValidationRecoveryReceipt } from "./executionProviderContext";
 import {
   deriveRuntimeV2ExecutionContract,
@@ -82,6 +91,7 @@ import {
   retryRuntimeV2ProviderLanguageMismatch,
   suppressMismatchedToolCommentary,
 } from "./executionProviderLanguageRetry";
+import { createRuntimeV2ExecuteRequestAssembler } from "./executionProviderRequestContext";
 
 export * from "./executionProviderRequestPolicy";
 
@@ -260,6 +270,7 @@ async function performRuntimeV2ProviderRequest(
       };
   const decisionInstructionFor = (coverage: typeof input.live.latestProviderRequestSourceCoverage) => ({
     role: "system" as const,
+    runtimeSystemOrigin: "main_runtime_v2" as const,
     content: [
       approvedPlan?.frontierInstruction || "",
       editorGuidance.instruction,
@@ -322,12 +333,14 @@ async function performRuntimeV2ProviderRequest(
   const textEnvelopeInstructions = input.textEnvelope
     ? [{
         role: "system" as const,
+        runtimeSystemOrigin: "main_runtime_v2" as const,
         content: containsProviderTextEnvelopePrompt(
           input.ports.context.phaseLanguage,
           structuredActionRequired,
         ),
       }, {
         role: "system" as const,
+        runtimeSystemOrigin: "main_runtime_v2" as const,
         content: compactTextEnvelopeCatalog(providerTools),
       }]
     : [];
@@ -342,39 +355,39 @@ async function performRuntimeV2ProviderRequest(
   const needsConcludePrompt = toolsClosed && requestMode !== "chat";
   const directChat = requestMode === "chat" && providerTools.length === 0 && !recoveryPressure;
   const concludeInstructions = needsConcludePrompt ? [{ role: "user" as const, content: concludePrompt }] : [];
+  const projectRuntimeNotes = (!directChat || hasNonLeadingMainDynamicSystemMessage(canonicalDecisionConversation)) &&
+    await ensureOmlxOutboundCacheCompatibility(requestSettings, { signal: input.signal });
+  input.signal.throwIfAborted();
+  const measureMessages = projectRuntimeNotes ? estimateOmlxOutboundMessageTokens : estimateMessagesTokens;
+  const projectMessages = projectRuntimeNotes ? projectOmlxOutboundMessages : undefined;
   const initialCoverage = input.live.latestProviderRequestSourceCoverage;
   const inputBudget = budget ? budget.inputBudget ?? computeContextBudgets(budget.contextLimit, maxOutputTokens).inputBudget : null;
   const toolSchemaTokens = estimateTokens(JSON.stringify(input.textEnvelope ? [] : providerTools));
-  const assembleExecuteRequest = (conversation: typeof canonicalDecisionConversation) => {
-    const sourceCoverage = materializedRuntimeV2SourceCoverage(
-      conversation, input.ports.context.runWorkspace || "", providerEffectFacts,
-    );
-    // Reserve both guidance shapes before pressure eviction. The empty-source
-    // branch may be longer than a short source anchor.
-    const fixedTokens = Math.max(...[sourceCoverage, []].map((coverage) =>
-      estimateMessagesTokens([decisionInstructionFor(coverage), ...textEnvelopeInstructions, ...concludeInstructions, ...gameView.messages] as TrimMessage[])
-    ));
-    const standard = budget && inputBudget !== null
-      ? boundRuntimeV2ProviderConversation(conversation, {
-          contextLimit: budget.contextLimit, reservedOutputTokens: maxOutputTokens,
-          inputBudget: inputBudget - toolSchemaTokens - fixedTokens,
-          preferWorkset: !!compilerDecision && (reuseReasoningFallback || compilerDecision.repeated || recoveryPressure?.stage === "reframe"),
-        }, providerEffectFacts)
-      : conversation;
-    const coverage = materializedRuntimeV2SourceCoverage(
-      standard, input.ports.context.runWorkspace || "", providerEffectFacts,
-    );
-    // Recovery changes the frontier guidance, never the roles or bytes of
-    // surviving canonical assistant/tool groups. Source authority derives
-    // only from those exact receipts in the request being sent.
-    const assembled = [...projectHistory([...standard, decisionInstructionFor(coverage), ...textEnvelopeInstructions, ...concludeInstructions]), ...gameView.messages];
-    const tokens = estimateMessagesTokens(assembled as TrimMessage[]) + toolSchemaTokens;
-    if (inputBudget !== null && tokens > inputBudget) {
-      input.live.latestProviderRequestSourceCoverage = [];
-      throw new Error("RUNTIME_CONTEXT_BUDGET_EXCEEDED: complete provider request exceeds the Run input budget");
-    }
-    return { standard, messages: assembled, coverage, tokens };
-  };
+  const pruneStaleExamplesForAlternativeRecovery = shouldPruneAlternativeRecoveryExamples({
+    recoveryStage,
+    aggregate,
+    recoveringFromRejectedAction,
+    trailingRepetitionFeedback,
+    recoveryReason: recoveryPressure?.reason,
+    liveMessages: input.live.messages,
+  });
+  const assembleExecuteRequest = createRuntimeV2ExecuteRequestAssembler({
+    workspace: input.ports.context.runWorkspace || "",
+    contextLimit: budget?.contextLimit,
+    inputBudget,
+    maxOutputTokens,
+    toolSchemaTokens,
+    providerEffectFacts,
+    preferWorkset: Boolean(compilerDecision && (reuseReasoningFallback || compilerDecision.repeated || recoveryPressure?.stage === "reframe")),
+    pruneStaleExamplesForAlternativeRecovery,
+    decisionInstructionFor,
+    protocolInstructions: [...textEnvelopeInstructions, ...concludeInstructions],
+    visualMessages: gameView.messages,
+    projectHistory,
+    measureMessages,
+    projectMessages,
+    clearCoverage: () => { input.live.latestProviderRequestSourceCoverage = []; },
+  });
   const executeRequest = readOnly ? null : assembleExecuteRequest(canonicalDecisionConversation);
   const standardConversation = executeRequest?.standard || canonicalDecisionConversation;
   const decisionInstruction = projectHistory(decisionInstructionFor(initialCoverage));
@@ -391,68 +404,49 @@ async function performRuntimeV2ProviderRequest(
     contextLimit: budget.contextLimit,
     reservedOutputTokens: maxOutputTokens + (needsConcludePrompt ? 40 : 0),
     tools: providerTools,
+    measureMessages,
     preserveUserMessages: unboundedMessages.some(message => "runtimeGuidanceId" in message && !!message.runtimeGuidanceId),
   }) : unboundedMessages;
-  const messages = executeRequest?.messages || (
+  const preparedMessages = executeRequest?.preparedMessages || (
     needsConcludePrompt && boundedMessages[boundedMessages.length - 1]?.content !== concludePrompt
       ? [...boundedMessages, { role: "user" as const, content: concludePrompt }]
       : boundedMessages);
+  const messages = executeRequest?.messages || projectMessages?.(preparedMessages) || preparedMessages;
   input.live.latestProviderRequestSourceCoverage = executeRequest?.coverage || materializedRuntimeV2SourceCoverage(
       messages, input.ports.context.runWorkspace || "", providerEffectFacts,
     );
   input.live.latestProviderRequestSkillGuidanceWindows = runtimeV2TranscriptSkillGuidanceWindows(messages)
     .map(({ documentKey, version, returnedRange, readTarget }) => ({ documentKey, version, returnedRange, readTarget }));
   sourceOnlyFrontier = effectPressure?.reason === "source_only_frontier" && input.live.latestProviderRequestSourceCoverage.length > 0;
-  const estimatedInputTokens = estimateMessagesTokens(messages as TrimMessage[]) + toolSchemaTokens;
-  input.live.latestProviderRequestRejectedIdentities = new Set(
-    [...providerEffectFacts.rejectedActionIdentities].filter(identity => JSON.stringify(messages).includes(identity)),
+  const estimatedInputTokens = executeRequest?.tokens || measureMessages(preparedMessages) + toolSchemaTokens;
+  input.live.latestProviderRequestRejectedIdentities = collectOutboundRejectedActionIdentities(
+    messages,
+    aggregate,
   );
   const removedDecisionMessages = Math.max(
     0,
     readOnly ? unboundedMessages.length - messages.length : history.messages.length - standardConversation.length,
   );
   input.ports.logStoreEvent("runtime_v2_context_prepared", {
-    turnId: input.command.run.turnId,
-    runId: input.command.run.runId,
-    commandKey: input.command.idempotencyKey,
-    sessionKey: input.command.run.sessionKey,
+    turnId: input.command.run.turnId, runId: input.command.run.runId, commandKey: input.command.idempotencyKey, sessionKey: input.command.run.sessionKey,
     guidanceIds: messages.flatMap(message => "runtimeGuidanceId" in message && message.runtimeGuidanceId ? [message.runtimeGuidanceId] : []),
-    phase: input.command.phase,
-    mode: String(input.command.payload.mode || ""),
+    phase: input.command.phase, mode: String(input.command.payload.mode || ""),
     sourceReadAvailable: toolNames.has("read_file"),
     sourceEvidenceCount: (aggregate?.evidence || []).filter((entry) => entry.kind === "source" && Boolean(entry.version)).length,
     mutationToolAvailable: hasMutationTool,
-    conversationHistoryMessages: standardConversation.length,
-    unboundedConversationHistoryMessages: history.historyMessages,
-    priorConversationTurns: history.priorTurns,
-    approximateMessageChars: messages.reduce(
-      (total, message) => total + providerMessageChars(message),
-      0,
-    ),
-    approximateToolSchemaChars: JSON.stringify(providerTools).length,
-    preferredValidationAvailable: !!preferredValidation,
-    allowedToolCount: providerTools.length,
-    nativeToolCount: input.textEnvelope ? 0 : providerTools.length,
+    conversationHistoryMessages: standardConversation.length, unboundedConversationHistoryMessages: history.historyMessages, priorConversationTurns: history.priorTurns,
+    approximateMessageChars: messages.reduce((total, message) => total + providerMessageChars(message), 0),
+    approximateToolSchemaChars: JSON.stringify(providerTools).length, preferredValidationAvailable: !!preferredValidation,
+    allowedToolCount: providerTools.length, nativeToolCount: input.textEnvelope ? 0 : providerTools.length,
     allowedToolNames: providerTools.map((tool) => tool.function.name),
     editorObservationTools: [...toolNames].filter(name => RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(name)),
-    projectBaselineFingerprint: input.ports.context.projectBaselineContext?.fingerprints.overall || null,
-    toolChoice: effectiveToolChoice || null,
-    collaborationAllowed:
-      input.command.payload.collaborationAllowed === true,
-    collaborationPreferred:
-      input.command.payload.collaborationPreferred === true,
-    spawnSubagentAvailable: toolNames.has("spawn_subagent"),
-    proactiveCollaborationSkipReason: latestRuntimeV2ProactiveSkipReason(aggregate) ?? null,
+    projectBaselineFingerprint: input.ports.context.projectBaselineContext?.fingerprints.overall || null, toolChoice: effectiveToolChoice || null,
+    collaborationAllowed: input.command.payload.collaborationAllowed === true, collaborationPreferred: input.command.payload.collaborationPreferred === true,
+    spawnSubagentAvailable: toolNames.has("spawn_subagent"), proactiveCollaborationSkipReason: latestRuntimeV2ProactiveSkipReason(aggregate) ?? null,
     proactiveCollaborationCandidateCount: Array.isArray(input.command.payload.delegationHints) ? input.command.payload.delegationHints.length : 0,
     proactiveCollaborationSourceTargetCount: Array.isArray(input.command.payload.delegationSourceTargets) ? input.command.payload.delegationSourceTargets.length : 0,
-    collaborationRequestMode:
-      String(input.command.payload.collaborationRequestMode || "serialized"),
-    remainingSubagentCapacity: Math.max(
-      0,
-      Math.floor(
-        Number(input.command.payload.remainingSubagentCapacity) || 0,
-      ),
-    ),
+    collaborationRequestMode: String(input.command.payload.collaborationRequestMode || "serialized"),
+    remainingSubagentCapacity: Math.max(0, Math.floor(Number(input.command.payload.remainingSubagentCapacity) || 0)),
     sourceOnlyFrontier,
     providerActionWindow: actionWindow,
     executionContractRevision: executionContract?.revision || null,
@@ -511,7 +505,7 @@ async function performRuntimeV2ProviderRequest(
   const logRequestTiming = runtimeV2ProviderTimingLogger(input.command, input.textEnvelope, input.ports.logStoreEvent);
   activity.setContext(buildCapsuleModelActivityContext({
     aggregate,
-    messages,
+    messages: preparedMessages,
     mode: String(input.command.payload.mode || ""),
     estimatedInputTokens,
     objectiveText: aggregate?.objective.text,
@@ -541,7 +535,7 @@ async function performRuntimeV2ProviderRequest(
   const rebuildRetryMessages = createRuntimeV2RetryMessageRebuilder({
     live: input.live,
     ports: input.ports,
-    initialMessages: messages,
+    initialMessages: preparedMessages,
     canonicalDecisionConversation,
     initialLiveMessageCount: input.live.messages.length,
     readOnly,
@@ -550,6 +544,8 @@ async function performRuntimeV2ProviderRequest(
     providerTools,
     providerEffectFacts,
     assembleExecuteRequest,
+    projectMessages,
+    measureMessages,
   });
   const wireCallbacks = createRuntimeV2WireCallbacks({
     lane,

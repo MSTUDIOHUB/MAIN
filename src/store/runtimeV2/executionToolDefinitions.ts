@@ -14,7 +14,7 @@ import {
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL,
 } from "./executionContract";
-import { RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME } from "../../lib/runtime-v2";
+import { RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "../../lib/runtime-v2";
 import { UNITY_GAME_VIEW_DEFINITION } from "./executionUnityGameView";
 
 const RESOLVE_REVIEW_FINDING_TOOL: ToolDefinition = {
@@ -64,6 +64,38 @@ const RESOLVE_REVIEW_FINDING_TOOL: ToolDefinition = {
   },
 };
 
+const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
+  type: "function",
+  function: {
+    name: UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
+    description:
+      "Summarize upcoming multi-step implementation or repair work as 2-6 concise user-facing tasks and update their progress status (pending, in_progress, completed, skipped, failed). Call alongside your first concrete tool call on complex multi-step work; skip for daily chat or simple single-step operations.",
+    parameters: {
+      type: "object",
+      properties: {
+        tasks: {
+          type: "array",
+          minItems: 1,
+          maxItems: 10,
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "Stable task ID such as task-1." },
+              title: { type: "string", description: "Short imperative task title (2-8 words) in the user's language." },
+              status: {
+                type: "string",
+                enum: ["pending", "in_progress", "completed", "skipped", "failed"],
+              },
+            },
+            required: ["title", "status"],
+          },
+        },
+      },
+      required: ["tasks"],
+    },
+  },
+};
+
 const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
   "list_directory",
   "glob_search",
@@ -91,6 +123,7 @@ const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
   "wait_subagents",
   "record_execution_contract",
   RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
+  UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
   "load_skill",
   "tool_search",
   UNITY_CREATE_SCENE_TOOL,
@@ -138,6 +171,7 @@ export function runtimeV2ToolDefinitions(
     UNITY_SCENE_DEFINITION,
     RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL,
     RESOLVE_REVIEW_FINDING_TOOL,
+    UPDATE_TURN_TASKS_TOOL,
     ...(loadSkillDefinition ? [loadSkillDefinition] : []),
   ].filter((definition) => {
     const name = definition.function.name;

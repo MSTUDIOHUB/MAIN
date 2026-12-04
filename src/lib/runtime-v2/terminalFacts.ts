@@ -2,6 +2,14 @@ import { workspacePathsReferToSameFile } from "../workspacePaths";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2ResultKind } from "./contracts";
 import type { RuntimeV2Event } from "./events";
+import {
+  deriveRuntimeV2ExecutionContract,
+  runtimeV2ExecutionContractMutationTargets,
+} from "./executionContract";
+import {
+  runtimeV2DirectExecuteContractCoverage,
+  runtimeV2DirectExecuteReadyForConclusion,
+} from "./phaseTransition";
 import { approvedRuntimeV2PlanContinuation } from "./planContinuationBaseline";
 import { deriveRuntimeV2PlanExecutionCoverage } from "./planExecution";
 import {
@@ -37,6 +45,7 @@ export interface RuntimeV2TerminalManualCheckFact {
 
 export interface RuntimeV2TerminalAcceptanceFacts {
   readonly hasApprovedWorkPlan: boolean;
+  readonly hasExecutionContract: boolean;
   readonly isManualVerification: boolean;
   readonly deliveredFiles: readonly string[];
   readonly plannedTargets: readonly string[];
@@ -53,6 +62,7 @@ export interface RuntimeV2TerminalAcceptanceFacts {
     readonly allRequiredPassed: boolean;
     readonly passedTargets: readonly string[];
     readonly failedTargets: readonly string[];
+    readonly unexecutedReasons: readonly string[];
   };
   readonly unityChecks: readonly RuntimeV2TerminalUnityCheckFact[];
   readonly manualChecklist: readonly RuntimeV2TerminalManualCheckFact[];
@@ -116,6 +126,13 @@ export function deriveRuntimeV2TerminalAcceptanceFacts(
   const coverage = hasApprovedWorkPlan
     ? deriveRuntimeV2PlanExecutionCoverage(aggregate)
     : null;
+  const executionContract = !hasApprovedWorkPlan && aggregate.strategy === "execute"
+    ? deriveRuntimeV2ExecutionContract(aggregate)
+    : null;
+  const hasExecutionContract = Boolean(executionContract);
+  const contractCoverage = executionContract
+    ? runtimeV2DirectExecuteContractCoverage(aggregate)
+    : null;
 
   const rawMutationReceipts = runtimeV2WorkspaceChangeReceipts(aggregate);
   const relevantMutations = hasApprovedWorkPlan && approvedSeq >= 0
@@ -137,12 +154,24 @@ export function deriveRuntimeV2TerminalAcceptanceFacts(
     ? coverage.plannedMutationTargets.map((target) =>
         workspaceRelativeTarget(target, aggregate.turn.workspaceKey),
       )
-    : [];
+    : executionContract
+      ? uniqueOrderedPaths(
+          runtimeV2ExecutionContractMutationTargets(executionContract).map((target) =>
+            workspaceRelativeTarget(target, aggregate.turn.workspaceKey),
+          ),
+        )
+      : [];
   const missingTargets = coverage
     ? coverage.missingMutationTargets.map((target) =>
         workspaceRelativeTarget(target, aggregate.turn.workspaceKey),
       )
-    : [];
+    : contractCoverage
+      ? uniqueOrderedPaths(
+          contractCoverage.pendingTargets.map((target) =>
+            workspaceRelativeTarget(target, aggregate.turn.workspaceKey),
+          ),
+        )
+      : [];
 
   const executableSteps = hasApprovedWorkPlan && plan
     ? plan.draft.steps.filter((step) => step.operation !== "preserve")
@@ -203,7 +232,25 @@ export function deriveRuntimeV2TerminalAcceptanceFacts(
         }))
     : [];
 
-  const requiredCount = coverage ? coverage.requiredValidationIndexes.length : 0;
+  const requiredCount = coverage?.requiredValidationIndexes.length ?? executionContract?.validations.length ?? 0;
+  const missingRequiredCount = coverage?.missingRequiredValidationIndexes.length ?? contractCoverage?.missingValidationIndexes.length ?? 0;
+  const passedRequiredCount = coverage?.passedRequiredValidationIndexes.length ?? requiredCount - missingRequiredCount;
+  const allRequiredPassed = coverage
+    ? coverage.allRequiredValidationsPassed
+    : requiredCount > 0
+      ? missingRequiredCount === 0 && currentFailed.length === 0
+      : currentFailed.length === 0;
+  const unexecutedReasons: string[] = [];
+  if ((hasApprovedWorkPlan || hasExecutionContract) && requiredCount > 0 && passedRequiredCount < requiredCount && allValidationAttempts.length === 0) {
+    if (missingTargets.length > 0) {
+      unexecutedReasons.push("pending_contract_targets");
+    } else if (aggregate.terminalOutcome?.resultKind === "canceled" ||
+               aggregate.events.some(event => event.type === "run.aborted" && event.run.runId === aggregate.run?.identity.runId)) {
+      unexecutedReasons.push("canceled_before_validation");
+    } else {
+      unexecutedReasons.push("validation_not_run");
+    }
+  }
   const isManualVerification =
     hasApprovedWorkPlan &&
     requiredCount === 0 &&
@@ -229,15 +276,24 @@ export function deriveRuntimeV2TerminalAcceptanceFacts(
           reviewLedger.pendingBlockingCount === 0 &&
           !reviewLedger.breaksAcceptance,
       )
-    : deliveredFiles.length > 0 &&
-      currentFailed.length === 0 &&
-      !hasUnresolvedUnity &&
-      !hasActiveSubagent &&
-      reviewLedger.pendingBlockingCount === 0 &&
-      !reviewLedger.breaksAcceptance;
+    : hasExecutionContract
+      ? runtimeV2DirectExecuteReadyForConclusion(aggregate) &&
+        deliveredFiles.length > 0 &&
+        currentFailed.length === 0 &&
+        !hasUnresolvedUnity &&
+        !hasActiveSubagent &&
+        reviewLedger.pendingBlockingCount === 0 &&
+        !reviewLedger.breaksAcceptance
+      : deliveredFiles.length > 0 &&
+        currentFailed.length === 0 &&
+        !hasUnresolvedUnity &&
+        !hasActiveSubagent &&
+        reviewLedger.pendingBlockingCount === 0 &&
+        !reviewLedger.breaksAcceptance;
 
   const facts: RuntimeV2TerminalAcceptanceFacts = {
     hasApprovedWorkPlan,
+    hasExecutionContract,
     isManualVerification,
     deliveredFiles,
     plannedTargets,
@@ -249,11 +305,12 @@ export function deriveRuntimeV2TerminalAcceptanceFacts(
       currentPassedCount: currentPassed.length,
       currentFailedCount: currentFailed.length,
       requiredCount,
-      passedRequiredCount: coverage ? coverage.passedRequiredValidationIndexes.length : 0,
-      missingRequiredCount: coverage ? coverage.missingRequiredValidationIndexes.length : 0,
-      allRequiredPassed: coverage ? coverage.allRequiredValidationsPassed : currentFailed.length === 0,
+      passedRequiredCount,
+      missingRequiredCount,
+      allRequiredPassed,
       passedTargets,
       failedTargets,
+      unexecutedReasons,
     },
     unityChecks,
     manualChecklist,
@@ -348,14 +405,26 @@ export function renderRuntimeV2AcceptanceSection(
 
   if (facts.missingTargets.length > 0) {
     const missingList = facts.missingTargets.map(markdownCode).filter(Boolean).join(zh ? "、" : ", ");
+    const contractMissing = facts.hasExecutionContract && !facts.hasApprovedWorkPlan;
     lines.push(
       zh
-        ? `- 尚未交付的计划目标（${facts.missingTargets.length} 个）：${missingList}`
-        : `- Missing planned targets (${facts.missingTargets.length}): ${missingList}`,
+        ? `- ${contractMissing ? "尚未交付的契约目标" : "尚未交付的计划目标"}（${facts.missingTargets.length} 个）：${missingList}`
+        : `- ${contractMissing ? "Remaining contract targets" : "Missing planned targets"} (${facts.missingTargets.length}): ${missingList}`,
     );
   }
 
   const auto = facts.automatedValidations;
+  const formatUnexecutedReason = (code: string) => {
+    if (code === "pending_contract_targets") {
+      return zh
+        ? `仍有 ${facts.missingTargets.length} 个契约目标未完成，在进入自动验收前已结束/取消`
+        : `${facts.missingTargets.length} contract target(s) remained pending before automatic validation`;
+    }
+    if (code === "canceled_before_validation") {
+      return zh ? "用户已在验收执行前取消" : "canceled by user before validation ran";
+    }
+    return zh ? "必需验收未执行" : "required validation did not run";
+  };
   if (auto.totalCount > 0) {
     if (auto.requiredCount > 0) {
       lines.push(
@@ -376,11 +445,12 @@ export function renderRuntimeV2AcceptanceSection(
         ? "- 自动测试：未运行（最新修改后的自动验证 0 次通过；已确认采用人工 / 外部验证，文件交付完成，人工验收待办）。"
         : "- Automated checks after latest change: 0 passed (manual / external verification confirmed; file delivery complete, manual acceptance pending).",
     );
-  } else if (facts.hasApprovedWorkPlan && auto.requiredCount > 0) {
+  } else if ((facts.hasApprovedWorkPlan || facts.hasExecutionContract) && auto.requiredCount > 0) {
+    const reasonText = auto.unexecutedReasons.map(formatUnexecutedReason).filter(Boolean).join(zh ? "；" : "; ");
     lines.push(
       zh
-        ? `- 最新修改后的自动验证：0 次通过（必选检查 0/${auto.requiredCount} 完成）。`
-        : `- Automated checks after latest change: 0 passed (0/${auto.requiredCount} required completed).`,
+        ? `- 最新修改后的自动验证：0 次通过（必选检查 0/${auto.requiredCount} 完成${reasonText ? `；未运行原因：${reasonText}` : ""}）。`
+        : `- Automated checks after latest change: 0 passed (0/${auto.requiredCount} required completed${reasonText ? `; reason: ${reasonText}` : ""}).`,
     );
   } else {
     lines.push(

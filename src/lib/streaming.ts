@@ -76,6 +76,11 @@ import {
   type VisualTransportRequestBinding,
   type VisualTransportReceipt,
 } from "./visualContext";
+import {
+  ensureOmlxOutboundCacheCompatibility,
+  hasNonLeadingMainDynamicSystemMessage,
+  projectOmlxOutboundMessages,
+} from "./omlxOutboundCacheCompatibility";
 
 function emitStreamingConsole(
   source: "streaming" | "streamViaRustProxy",
@@ -132,6 +137,7 @@ interface ChatMessage {
   reasoning?: string;
   providerAssistantReplay?: OpenAiChatAssistantReplay;
   providerToolCallId?: string;
+  runtimeSystemOrigin?: string;
 }
 
 /** Flat connection params derived from AppConfig.local or AppConfig.cloud */
@@ -2702,6 +2708,15 @@ export async function streamChatCompletion(
   signal?: AbortSignal, tools?: ToolDefinition[], maxTokensOverride?: number,
   options: StreamRequestOptions = {},
 ): Promise<StreamResult> {
+  // Caller-owned context is measured and projected before dispatch. Project
+  // adapter-owned messages before native normalization reshapes the history.
+  if (
+    options.contextOwnership !== "caller" && isOmlxProvider(settings) &&
+    hasNonLeadingMainDynamicSystemMessage(messages) &&
+    await ensureOmlxOutboundCacheCompatibility(settings, { signal })
+  ) {
+    messages = projectOmlxOutboundMessages(messages);
+  }
   const requestAttempt = (attemptCallbacks: StreamCallbacks) => {
     return streamChatCompletionWithUsage(messages, settings, attemptCallbacks, signal, tools, maxTokensOverride, options);
   };

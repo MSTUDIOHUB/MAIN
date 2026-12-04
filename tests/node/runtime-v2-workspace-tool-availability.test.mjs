@@ -81,7 +81,7 @@ test("global web-off does not add network tools even after an old unlock", () =>
 
 test("real project scope preserves the existing core tool order and discovery", () => {
   const f = fixture("/fixture", { mutableWorkspace: "" });
-  assert.deepEqual(f.selected(), ["glob_search", "grep_search", "read_file", "replace_in_file", "write_file", "run_command", "tool_search", "record_execution_contract"]);
+  assert.deepEqual(f.selected(), ["glob_search", "grep_search", "read_file", "replace_in_file", "write_file", "run_command", "tool_search", "record_execution_contract", "update_tasks"]);
   assert.equal(f.authorization().toolCatalog.lookup("get_project_skeleton").status, "resolved");
   discovery.executeToolSearch({ query: "get_project_skeleton" }, { sessionKey: f.sessionKey, toolCatalog: f.authorization().toolCatalog });
   assert.ok(f.selected().includes("get_project_skeleton"));

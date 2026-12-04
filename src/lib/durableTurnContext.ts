@@ -218,6 +218,7 @@ export function serializeDurableTurnContextForModel(
   if (!hasStructuredExecution) return "";
   return [
     "[durable_turn_context]",
+    "grounding: historical_clues_only_reverify_with_read_file_before_patching",
     `turnId: ${context.turnId}`,
     `decisions: ${JSON.stringify(execution.decisions)}`,
     `modifiedFiles: ${JSON.stringify(execution.modifiedFiles)}`,

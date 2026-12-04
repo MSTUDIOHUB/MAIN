@@ -7,6 +7,9 @@ import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAtt
 import { finiteValidationCommandRejection } from "./executionValidationCommand";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
+  RUNTIME_V2_CONTRACT_LIMITS,
+  RUNTIME_V2_EXECUTION_CONTRACT_RECEIPT_SCHEMA_VERSION,
+  collectRuntimeV2ExecutionContractRawIssues,
   deriveRuntimeV2ExecutionContract,
   parseRuntimeV2ExecutionContractArguments,
   runtimeV2ExecutionContractMutationTargets,
@@ -17,19 +20,22 @@ import {
 } from "../../lib/runtime-v2/executionContract";
 
 const validationInvocationProperties = {
-  cwd: { type: "string", description: "Workspace-relative directory for a finite command, default ." },
-  url: { type: "string", description: "Local page URL for browser validation." },
-  app_name: { type: "string", description: "Application name for explicitly requested desktop validation." },
-  actions: { type: "string", description: "Exact action DSL for the specified browser or desktop validator." },
-  checks: { type: "string", description: "Exact post-action assertion DSL for the specified validator." },
-  expected_test_case_names: { type: "array", items: { type: "string" }, description: "Full names for the designated Unity PlayMode cases." },
-  test_source_paths: { type: "array", items: { type: "string" }, description: "Workspace-relative C# sources implementing the Unity test cases." },
+  cwd: { type: "string", maxLength: RUNTIME_V2_CONTRACT_LIMITS.validationCwdMaxChars, description: "Workspace-relative directory for a finite command, default ." },
+  url: { type: "string", maxLength: RUNTIME_V2_CONTRACT_LIMITS.validationUrlMaxChars, description: "Local page URL for browser validation." },
+  app_name: { type: "string", maxLength: RUNTIME_V2_CONTRACT_LIMITS.validationAppNameMaxChars, description: "Application name for explicitly requested desktop validation." },
+  actions: { type: "string", maxLength: RUNTIME_V2_CONTRACT_LIMITS.validationActionsMaxChars, description: "Exact action DSL for the specified browser or desktop validator." },
+  checks: { type: "string", maxLength: RUNTIME_V2_CONTRACT_LIMITS.validationChecksMaxChars, description: "Exact post-action assertion DSL for the specified validator." },
+  expected_test_case_names: { type: "array", maxItems: RUNTIME_V2_CONTRACT_LIMITS.validationTestCaseNamesMaxItems, items: { type: "string", maxLength: RUNTIME_V2_CONTRACT_LIMITS.validationTestCaseNameMaxChars }, description: "Full names for the designated Unity PlayMode cases." },
+  test_source_paths: { type: "array", maxItems: RUNTIME_V2_CONTRACT_LIMITS.validationTestSourcePathsMaxItems, items: { type: "string", maxLength: RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars }, description: "Workspace-relative C# sources implementing the Unity test cases." },
 };
 export {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
+  RUNTIME_V2_CONTRACT_LIMITS,
+  RUNTIME_V2_EXECUTION_CONTRACT_RECEIPT_SCHEMA_VERSION,
   deriveRuntimeV2ExecutionContract,
   parseRuntimeV2ExecutionContractArguments,
   runtimeV2ExecutionContractMutationTargets,
+  serializeRuntimeV2ExecutionContractReceipt,
   type RuntimeV2ExecutionContract,
   type RuntimeV2ExecutionContractOperation,
   type RuntimeV2ExecutionContractChange,
@@ -41,27 +47,30 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
   function: {
     name: RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
     description:
-      "Record or revise the parent Execute implementation contract after reading exact source. This does not modify files. It binds proved causes, exact operations/targets, preserved boundaries, and finite acceptance checks so later parent or child mutations cannot drift outside the evidence-backed solution.",
+      `Record or revise the parent Execute implementation contract after reading exact source. This does not modify files. Supports up to ${RUNTIME_V2_CONTRACT_LIMITS.changesMaxItems} changes, ${RUNTIME_V2_CONTRACT_LIMITS.rootCausesMaxItems} root causes, ${RUNTIME_V2_CONTRACT_LIMITS.validationsMaxItems} validations plus one distinct behavioral check, and ${RUNTIME_V2_CONTRACT_LIMITS.validationCommandMaxChars} UTF-16 code units per command. Submissions exceeding any limit or containing an invalid target are rejected atomically.`,
     parameters: {
       type: "object",
       properties: {
         summary: {
           type: "string",
+          maxLength: RUNTIME_V2_CONTRACT_LIMITS.summaryMaxChars,
           description:
-            "Concise complete solution connecting every user-visible symptom to the proved cause and intended repair.",
+            `Concise complete solution connecting every user-visible symptom to the proved cause and intended repair (max ${RUNTIME_V2_CONTRACT_LIMITS.summaryMaxChars} chars).`,
         },
         root_causes: {
           type: "array",
           minItems: 1,
-          items: { type: "string" },
+          maxItems: RUNTIME_V2_CONTRACT_LIMITS.rootCausesMaxItems,
+          items: { type: "string", maxLength: RUNTIME_V2_CONTRACT_LIMITS.rootCauseMaxChars },
           description:
-            "Evidence-backed causal findings. Do not list guesses or restate symptoms.",
+            `Evidence-backed causal findings (1-${RUNTIME_V2_CONTRACT_LIMITS.rootCausesMaxItems} items, max ${RUNTIME_V2_CONTRACT_LIMITS.rootCauseMaxChars} chars each). Do not list guesses or restate symptoms.`,
         },
         changes: {
           type: "array",
           minItems: 1,
+          maxItems: RUNTIME_V2_CONTRACT_LIMITS.changesMaxItems,
           description:
-            "Every modify, delete, or preserve target must already have versioned source evidence from this turn or carried over unchanged from an earlier turn in this session. Use operation=\"create\" for new files.",
+            `Up to ${RUNTIME_V2_CONTRACT_LIMITS.changesMaxItems} planned change entries. Every modify, delete, or preserve target must already have versioned source evidence from this turn or carried over unchanged from an earlier turn in this session. Use operation="create" for new files.`,
           items: {
             type: "object",
             properties: {
@@ -72,16 +81,22 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
               targets: {
                 type: "array",
                 minItems: 1,
-                items: { type: "string" },
+                maxItems: RUNTIME_V2_CONTRACT_LIMITS.changeTargetsMaxItems,
+                items: { type: "string", maxLength: RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars },
                 description:
-                  "Every exact workspace-relative file owned by this change (each existing file must already have versioned source evidence). Use preserve for an investigated owner that must remain unchanged.",
+                  `1-${RUNTIME_V2_CONTRACT_LIMITS.changeTargetsMaxItems} exact workspace-relative files owned by this change (each max ${RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars} chars; existing files must already have versioned source evidence). Use preserve for an investigated owner that must remain unchanged.`,
               },
               change: {
                 type: "string",
+                maxLength: RUNTIME_V2_CONTRACT_LIMITS.changeDescriptionMaxChars,
                 description:
-                  "Concrete symbol/API/behavior change and the unrelated behavior it must preserve.",
+                  `Concrete symbol/API/behavior change and the unrelated behavior it must preserve (max ${RUNTIME_V2_CONTRACT_LIMITS.changeDescriptionMaxChars} chars).`,
               },
-              expected_outcome: { type: "string" },
+              expected_outcome: {
+                type: "string",
+                maxLength: RUNTIME_V2_CONTRACT_LIMITS.expectedOutcomeMaxChars,
+                description: `Expected outcome after this change (max ${RUNTIME_V2_CONTRACT_LIMITS.expectedOutcomeMaxChars} chars).`,
+              },
             },
             required: ["operation", "targets", "change", "expected_outcome"],
           },
@@ -89,8 +104,9 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
         validations: {
           type: "array",
           minItems: 1,
+          maxItems: RUNTIME_V2_CONTRACT_LIMITS.validationsMaxItems,
           description:
-            "Use unity_playmode for Unity game interactions, browser for Web UI, or a finite test. Use desktop only when the user explicitly requests real desktop validation.",
+            `1-${RUNTIME_V2_CONTRACT_LIMITS.validationsMaxItems} checks. Use unity_playmode for Unity game interactions, browser for Web UI, or a finite test. Use desktop only when the user explicitly requests real desktop validation.`,
           items: {
             type: "object",
             properties: {
@@ -101,12 +117,14 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
               ...validationInvocationProperties,
               command: {
                 type: "string",
+                maxLength: RUNTIME_V2_CONTRACT_LIMITS.validationCommandMaxChars,
                 description:
-                  "For unity_playmode use exactly unity test . --mode PlayMode --filter <suite> and include expected_test_case_names and test_source_paths. For finite_command use one bounded build, test, lint, typecheck, check, or inline assertion with a reliable exit code.",
+                  `For unity_playmode use exactly unity test . --mode PlayMode --filter <suite> and include expected_test_case_names and test_source_paths. For finite_command use one bounded build, test, lint, typecheck, check, or inline assertion with a reliable exit code (max ${RUNTIME_V2_CONTRACT_LIMITS.validationCommandMaxChars} UTF-16 code units).`,
               },
               expected_outcome: {
                 type: "string",
-                description: "Observable pass condition tied to the user objective.",
+                maxLength: RUNTIME_V2_CONTRACT_LIMITS.expectedOutcomeMaxChars,
+                description: `Observable pass condition tied to the user objective (max ${RUNTIME_V2_CONTRACT_LIMITS.expectedOutcomeMaxChars} chars).`,
               },
             },
             required: ["kind", "expected_outcome"],
@@ -122,11 +140,13 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
               ...validationInvocationProperties,
               command: {
                 type: "string",
+                maxLength: RUNTIME_V2_CONTRACT_LIMITS.validationCommandMaxChars,
                 description:
-                  "One finite test or inline assertion. Build, lint, typecheck, source inspection, services, and watchers are not behavioral evidence.",
+                  `One finite test or inline assertion (max ${RUNTIME_V2_CONTRACT_LIMITS.validationCommandMaxChars} UTF-16 code units). Build, lint, typecheck, source inspection, services, and watchers are not behavioral evidence.`,
               },
               expected_outcome: {
                 type: "string",
+                maxLength: RUNTIME_V2_CONTRACT_LIMITS.expectedOutcomeMaxChars,
                 description:
                   "The observable assertion tied to the user's reported behavior.",
               },
@@ -139,6 +159,7 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
               ...validationInvocationProperties,
               expected_outcome: {
                 type: "string",
+                maxLength: RUNTIME_V2_CONTRACT_LIMITS.expectedOutcomeMaxChars,
                 description:
                   "The observable post-action result that proves the user's scenario.",
               },
@@ -148,8 +169,9 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
         },
         revision_reason: {
           type: "string",
+          maxLength: RUNTIME_V2_CONTRACT_LIMITS.revisionReasonMaxChars,
           description:
-            "Required when replacing an existing contract: name the new source or failed validation evidence that changes the solution or scope.",
+            `Required when replacing an existing contract (max ${RUNTIME_V2_CONTRACT_LIMITS.revisionReasonMaxChars} chars): name the new source or failed validation evidence that changes the solution or scope.`,
         },
       },
       required: ["summary", "root_causes", "changes", "validations"],
@@ -168,17 +190,20 @@ export function validateRuntimeV2ExecutionContractSubmission(input: {
       reason: "EXECUTION_CONTRACT_REJECTED: only a direct Execute Run may record this contract.",
     };
   }
+  const rawIssues = collectRuntimeV2ExecutionContractRawIssues(input.args);
   const parsed = parseRuntimeV2ExecutionContractArguments(input.args);
-  const issues: string[] = [];
-  if (!parsed.summary || parsed.rootCauses.length === 0) {
-    issues.push(
-      "provide a concise complete summary and at least one evidence-backed root cause.",
-    );
-  }
-  if (parsed.changes.length === 0 || parsed.validations.length === 0) {
-    issues.push(
-      "provide at least one concrete change/preserve entry and one finite or observable validation.",
-    );
+  const issues: string[] = rawIssues.map((issue) => issue.message);
+  if (rawIssues.length === 0) {
+    if (!parsed.summary || parsed.rootCauses.length === 0) {
+      issues.push(
+        "provide a concise complete summary and at least one evidence-backed root cause.",
+      );
+    }
+    if (parsed.changes.length === 0 || parsed.validations.length === 0) {
+      issues.push(
+        "provide at least one concrete change/preserve entry and one finite or observable validation.",
+      );
+    }
   }
   for (const validation of parsed.validations) {
     if (validation.kind === "desktop" && !input.aggregate.objective.desktopValidationRequested) {
@@ -203,7 +228,9 @@ export function validateRuntimeV2ExecutionContractSubmission(input: {
     if (normalizeValidationWorkspaceCwd(validation.cwd, input.aggregate.turn?.workspaceKey) === null) {
       issues.push("Finite validators must run in the workspace.");
     }
-    const rejection = finiteValidationCommandRejection(validation.command);
+    const rejection = rawIssues.some((issue) => issue.field.startsWith("validations[") && issue.field.endsWith(".command"))
+      ? null
+      : finiteValidationCommandRejection(validation.command);
     if (!rejection) continue;
     issues.push(
       [
@@ -323,6 +350,22 @@ export function validateRuntimeV2ExecutionContractSubmission(input: {
     };
   }
   return { allowed: true, contract: parsed };
+}
+
+/** Called after the scheduled contract passed admission. The ledger stores the
+ * full accepted scope; the provider only needs confirmation of that revision. */
+export function recordAdmittedRuntimeV2Contract(aggregate: TurnAggregateV1 | null, args: Record<string, unknown>) {
+  const revision = (deriveRuntimeV2ExecutionContract(aggregate)?.revision ?? 0) + 1;
+  const contract = parseRuntimeV2ExecutionContractArguments(args);
+  return {
+    receipt: { schemaVersion: RUNTIME_V2_EXECUTION_CONTRACT_RECEIPT_SCHEMA_VERSION, revision, contract },
+    modelContent: JSON.stringify({
+      status: "execution_contract_recorded", revision,
+      changeCount: contract.changes.length, validationCount: contract.validations.length,
+      effect: "no_workspace_change",
+      next: "Advance a listed change or validation. Revise the contract if evidence changes its scope.",
+    }),
+  };
 }
 
 export function runtimeV2ExecutionContractAllowsTargets(input: {

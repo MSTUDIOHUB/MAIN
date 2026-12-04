@@ -35,6 +35,8 @@ export interface ProviderTransportAttempt {
   readonly textEnvelope: boolean;
 }
 
+export const RUNTIME_V2_PROVIDER_VISIBLE_STREAM_REPETITION = "provider_visible_stream_repetition";
+
 export class RuntimeV2ProviderProtocolError extends Error {
   readonly runtimeV2FailureKind = "provider_protocol";
 
@@ -48,6 +50,7 @@ export class RuntimeV2ProviderProtocolError extends Error {
       | "repeated_action_rejected"
       | "provider_response_rejected",
     message: string,
+    readonly failureReasonCode?: string,
   ) {
     super(message);
     this.name = "RuntimeV2ProviderProtocolError";

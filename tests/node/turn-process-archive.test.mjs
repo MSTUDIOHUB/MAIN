@@ -63,7 +63,7 @@ const {
   buildCodexActivityGroups,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/turnProcessArchive.ts"));
 
-test("public assistant updates stay in the conversation instead of the process archive", () => {
+test("intermediate assistant updates fold into the process archive while final conclusion stays outside", () => {
   const blocks = [
     { id: 1, type: "user", content: "Check the save flow" },
     { id: 2, type: "agent", visibility: "assistant_update", content: "I found the save entry point." },
@@ -71,7 +71,7 @@ test("public assistant updates stay in the conversation instead of the process a
     { id: 4, type: "agent", visibility: "assistant_final", content: "Here are the findings." },
   ];
   const archive = buildTurnProcessArchiveModel({ blocks, finalVisibleAgentIndex: 3, language: "en" });
-  assert.deepEqual(archive.blocks.map(({ id }) => id), [3]);
+  assert.deepEqual(archive.blocks.map(({ id }) => id), [2, 3]);
 });
 
 test("concrete context actions are not overwritten by a generic scope phase", () => {

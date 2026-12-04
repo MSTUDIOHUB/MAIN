@@ -16,6 +16,7 @@ import { createAsyncRuntimeV2CheckpointAppender } from "../../lib/runtime-v2/che
 import { persistSubmitRuntimeProjection } from "../persistSubmitRuntimeProjection";
 import type { ProjectSessionSaveOptions } from "../../lib/projectSessionMutationCoordinator";
 import { createKeyedAsyncQueue } from "../../lib/keyedAsyncQueue";
+import { runtimeV2ExecutionContractLogFields } from "./executionContractAdvance";
 import { RUNTIME_V2_SLOW_CHECKPOINT_MS } from "../../lib/storeLogLevel";
 
 type StoreGet = () => any;
@@ -305,6 +306,12 @@ export function createRuntimeV2CheckpointPort(
                 reportSubmitted: !!event.report,
               }
             : {}),
+          ...((event.type === "tool.completed" && event.status === "succeeded" &&
+                (event.executionContractReceipt || event.observedWorkspaceRemovals?.length ||
+                 event.evidence.some(item => item.kind === "mutation" || item.kind === "source"))) ||
+              (event.type === "observation.recorded" && event.evidence.kind === "source") ||
+              event.type === "validation.completed" || event.type === "subagent.completed"
+            ? runtimeV2ExecutionContractLogFields(appended.checkpoint.aggregate) : {}),
           rebasedConcurrentRuntime:
             storeRevisionBeforePersist !== expectedStoreRevision,
         });

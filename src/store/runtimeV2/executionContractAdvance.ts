@@ -1,4 +1,7 @@
 import type { TurnAggregateV1 } from "../../lib/runtime-v2";
+import { runtimeV2DirectExecuteContractCoverage } from "../../lib/runtime-v2/phaseTransition";
+import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractMutationTargets } from "../../lib/runtime-v2/executionContract";
+import { latestRuntimeV2WorkspaceChange } from "../../lib/runtime-v2/validationReceipt";
 import { deriveRuntimeV2ExecutionContractMutationCoverage } from "../../lib/runtime-v2/executionContractCoverage";
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
 
@@ -80,5 +83,22 @@ export function deriveRuntimeV2ExecutionContractAdvance(
       sourceReviewReceiptCount === 0,
     sourceReviewTargets,
     sourceReviewReceiptCount,
+  };
+}
+
+/** Scalar coverage survives debug-log compaction. The sequence also orders
+ * cancellation snapshots against delayed or duplicated context logs. */
+export function runtimeV2ExecutionContractLogFields(state: TurnAggregateV1) {
+  const contract = state.strategy === "execute" ? deriveRuntimeV2ExecutionContract(state) : null;
+  if (!contract) return {};
+  const coverage = runtimeV2DirectExecuteContractCoverage(state);
+  return {
+    executionContractRevision: contract.revision,
+    executionContractCoverageSequence: state.nextSequence - 1,
+    executionContractMutationBoundary: latestRuntimeV2WorkspaceChange(state)?.sequence ?? null,
+    executionContractCommittedTargetCount: runtimeV2ExecutionContractMutationTargets(contract).length - coverage.pendingTargets.length,
+    executionContractPendingTargetCount: coverage.pendingTargets.length,
+    requiredValidationCount: contract.validations.length,
+    passedRequiredValidationCount: contract.validations.length - coverage.missingValidationIndexes.length,
   };
 }

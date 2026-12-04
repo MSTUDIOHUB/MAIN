@@ -4,6 +4,7 @@ import type { ToolCapabilityRegistry } from "../../lib/toolCapabilities";
 import { isWorkspaceMutationToolName, UNITY_CREATE_SCENE_TOOL } from "../../lib/workspaceMutationTools";
 import {
   RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
+  UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
   runtimeV2CanAdvertiseSubagentSpawn,
   type RuntimeV2Command,
 } from "../../lib/runtime-v2";
@@ -186,7 +187,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     if (name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) return mode === "execute";
     if (name === UNITY_CREATE_SCENE_TOOL) return unitySceneApproved === true;
     if (name === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME) return hasCompletedReviewSubagent;
-    if (name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) {
+    if (name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME || name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
       return aggregate?.strategy === "execute";
     }
     return RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES.has(name) ||
@@ -204,7 +205,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const selected = filterToCoreAndUnlockedTools(executeCandidates, {
     sessionKey,
     prompt: objectiveText,
-    alwaysInclude: new Set([...collaboration, ...(aggregate?.strategy === "execute" ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
+    alwaysInclude: new Set([...collaboration, ...(aggregate?.strategy === "execute" ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME] : []),
       ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
       ...globalNetworkTools, ...activeKnowledgeTools,
       ...visibleObservations, ...executeCandidates.map(tool => tool.function.name).filter(isMcpEffect),

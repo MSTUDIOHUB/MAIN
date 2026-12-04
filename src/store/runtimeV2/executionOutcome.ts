@@ -1,4 +1,5 @@
 import {
+  RUNTIME_V2_PROVIDER_VISIBLE_STREAM_REPETITION,
   RuntimeV2Controller,
   canFinalizeApprovedWorkPlanWithoutModel,
   countDistinctRuntimeV2EvidenceFacts,
@@ -23,6 +24,7 @@ import { deriveRuntimeV2ReviewDispositionLedger } from "../../lib/runtime-v2/rev
 import { runtimeV2DeliveredWorkspacePaths } from "../../lib/runtime-v2/validationReceipt";
 import { describeWorkspaceToolFailure } from "../../lib/workspaceToolFailure";
 import { executionRecoveryOptions } from "./executionBlocker";
+import { deriveRuntimeV2ValidationCorrectionWindow } from "./executionValidationCorrection";
 
 export function runtimeV2ExecuteTerminalDecision(input: {
   aggregate: ReturnType<RuntimeV2Controller["snapshot"]>["aggregate"];
@@ -37,6 +39,8 @@ export function runtimeV2ExecuteTerminalDecision(input: {
   if (!aggregate) return null;
   const deferred = !signal.aborted && deferredContractValidation(aggregate, input.language);
   if (deferred) return deferred;
+  const deferredFragment = !signal.aborted && deferredProjectFragmentContractSettlement(aggregate, input.language);
+  if (deferredFragment) return deferredFragment;
   const evidence = summarizeRuntimeV2ExecuteEvidence(aggregate, {
     isMutationToolName: isWorkspaceMutationToolName,
   });
@@ -56,14 +60,57 @@ export function runtimeV2ExecuteTerminalDecision(input: {
   if (!decision) return null;
   const compilation = unresolvedUnityEditorCheck(aggregate);
   if (compilation && decision.resultKind === "success") {
+    const english = input.language === "en";
     const checkLabel = compilation.result.kind === "shader_import" ? "Shader 导入" : "引擎编译";
-    const reason = compilation.result.status === "failed" ? `${checkLabel}仍有错误，修改已保留。`
-      : `未取得${checkLabel}结果，修改已保留。`;
+    const reason = compilation.result.status === "failed"
+      ? `${checkLabel}仍有错误，修改已保留。`
+      : compilation.result.status === "project_fragment"
+        ? english
+          ? "Workspace contains Unity source without a full Unity project; compiler check did not run, so edits remain partial."
+          : "当前目录仅包含 Unity 源码且缺少完整 Unity 工程，编译器检查未执行，修改已保留为部分完成。"
+        : `未取得${checkLabel}结果，修改已保留。`;
     return { resultKind: "partial", resultReason: reason, finalMarkdown: [reason, unityCompilationMessage(compilation.result)].filter(Boolean).join("\n\n") };
   }
   return {
     ...decision,
     ...(finalMarkdown ? { finalMarkdown } : {}),
+  };
+}
+
+function deferredProjectFragmentContractSettlement(aggregate: TurnAggregateV1, language: "en" | "zh" = "zh") {
+  if (aggregate.strategy !== "execute" || aggregate.workPlan || aggregate.phase !== "validating" ||
+      aggregate.run?.status !== "running" || aggregate.pendingToolCalls.length || aggregate.scheduledCommands.length ||
+      runtimeV2PendingGuidance(aggregate) || aggregate.subagents.some(job => job.status === "queued" || job.status === "running") ||
+      deriveRuntimeV2ReviewDispositionLedger(aggregate).pendingBlockingCount > 0) return;
+  const contract = deriveRuntimeV2ExecutionContract(aggregate);
+  if (!contract) return;
+  const compilation = unresolvedUnityEditorCheck(aggregate);
+  if (compilation?.result.status !== "project_fragment" || deriveRuntimeV2ValidationCorrectionWindow(aggregate).active) return;
+  const coverage = runtimeV2DirectExecuteContractCoverage(aggregate);
+  if (coverage.pendingTargets.length > 0) return;
+  if (coverage.missingValidationIndexes.length > 0) {
+    const attempts = runtimeV2ContractValidationAttempts(aggregate, contract);
+    const missing = runtimeV2ExecutionContractSlots(contract).filter(({ index }) => coverage.missingValidationIndexes.includes(index));
+    // Only the root-bound Editor check is known to be unavailable here. Leave
+    // unrun finite checks and actual failures on the normal execution path.
+    if ((compilation.result.projectRoot ?? ".") !== "." ||
+        missing.some(({ check, slotId }) => check.kind !== "unity_playmode" || attempts.has(slotId))) return;
+  } else if (!runtimeV2DirectExecuteReadyForConclusion(aggregate)) return;
+  const delivered = runtimeV2DeliveredWorkspacePaths(aggregate);
+  const english = language === "en";
+  if (delivered.length > 0) {
+    return {
+      resultKind: "partial" as const,
+      resultReason: english
+        ? "Workspace edits were saved. This Unity source fragment has no full project, so required Unity compilation evidence could not be obtained."
+        : "修改已保存。当前目录缺少完整 Unity 工程，无法获取必需的 Unity 编译证据（project_fragment）。",
+    };
+  }
+  return {
+    resultKind: "blocked" as const,
+    resultReason: english
+      ? "The directory is a Unity source fragment without a full Unity project; no deliverables were committed and required compilation prerequisites are missing."
+      : "当前目录缺少完整 Unity 工程（project_fragment），尚未产生可交付修改且缺少必需编译前提。",
   };
 }
 
@@ -247,6 +294,51 @@ export function truthfulRuntimeV2RecoveryStallDecision(input: {
   };
 }
 
+export function isPostAlternativeRepetitionStall(
+  before: TurnAggregateV1,
+  providerRecoveryPressure: ReturnType<typeof deriveRuntimeV2ProviderRecoveryPressure>,
+): boolean {
+  const runId = before.run?.identity.runId;
+  if (providerRecoveryPressure?.stage !== "alternative" || before.run?.status !== "running" ||
+      before.pendingToolCalls.length || before.scheduledCommands.length || runtimeV2PendingGuidance(before) ||
+      before.subagents.some(job => job.status === "queued" || job.status === "running")) return false;
+  const requests = new Map(before.events.flatMap(event =>
+    event.type === "command.scheduled" && event.run.runId === runId && event.command.kind === "request_model"
+      ? [[event.command.idempotencyKey, event.command] as const] : [],
+  ));
+  // An actual alternative request must confirm the same closed action or
+  // stream failure. Unrelated failures and repeated reads still use the
+  // ordinary progress-based recovery lease.
+  let latestKey: string | undefined;
+  for (let index = before.events.length - 1; index >= 0; index -= 1) {
+    const event = before.events[index]!;
+    if (!("run" in event) || event.run.runId !== runId) continue;
+    if (event.type === "run.started" || event.type === "run.resumed" || event.type === "phase.changed" ||
+        event.type === "tool.completed" || event.type === "validation.completed" || event.type === "observation.recorded" ||
+        event.type === "subagent.completed" || event.type === "guidance.admitted") return false;
+    if (event.type !== "command.completed" && event.type !== "provider.responded") continue;
+    const request = requests.get(event.idempotencyKey);
+    if (!request) continue;
+    let key: string;
+    if (event.type === "command.completed") {
+      if (event.status !== "failed" || event.failureReasonCode !== RUNTIME_V2_PROVIDER_VISIBLE_STREAM_REPETITION) return false;
+      key = RUNTIME_V2_PROVIDER_VISIBLE_STREAM_REPETITION;
+    } else {
+      const receipts = event.result.actionReceipts;
+      if (event.result.toolCalls.length || !receipts?.length || receipts.some(receipt =>
+        receipt.status !== "rejected" || receipt.reasonCode !== "already_rejected" || receipt.call.name === "read_file" ||
+        (!latestKey && receipt.priorFeedbackObserved !== true),
+      )) return false;
+      key = JSON.stringify(receipts.map(receipt => receipt.actionIdentity).sort());
+    }
+    if (latestKey) return latestKey === key;
+    const pressure = request.payload.recoveryPressure as ReturnType<typeof deriveRuntimeV2ProviderRecoveryPressure>;
+    if (pressure?.stage !== "alternative") return false;
+    latestKey = key;
+  }
+  return false;
+}
+
 export function runtimeV2PhaseTransitionMessage(
   reason: RuntimeV2ExecutePhaseTransition["reason"],
 ): string {
@@ -259,6 +351,7 @@ export function runtimeV2PhaseTransitionMessage(
     validation_failed: "有限验证未通过；返回修改阶段，根据失败证据进行一次针对性修复。",
     delegated_mutation_active: "已向实现子任务委派写操作，进入实施阶段。",
     delegated_mutation_committed: "实现子任务修改已提交；继续完成其余计划目标。",
+    contract_targets_pending: "执行契约仍有待实施目标；继续完成剩余修改。",
   } as const;
   return messages[reason];
 }

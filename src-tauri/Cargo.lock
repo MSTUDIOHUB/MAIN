@@ -4529,7 +4529,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-app"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "base64 0.22.1",
  "futures-util",

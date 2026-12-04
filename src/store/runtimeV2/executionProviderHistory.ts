@@ -451,7 +451,7 @@ export function appendRuntimeV2ProviderFeedbackHistory(
         live.messages.splice(index, 1);
       }
     }
-    live.messages.push({ role: "system", content: correction });
+    live.messages.push({ role: "system", runtimeSystemOrigin: "main_runtime_v2", content: correction });
     return;
   }
   if (
@@ -475,6 +475,7 @@ export function appendRuntimeV2ProviderFeedbackHistory(
   }
   live.messages.push({
     role: "system",
+    runtimeSystemOrigin: "main_runtime_v2",
     content: correction,
   });
 }
@@ -483,6 +484,7 @@ export {
   boundRuntimeV2ProviderConversation,
   buildRuntimeV2DecisionView,
 } from "./executionProviderDecisionView";
+export { pruneAlternativeRecoveryStaleExamplesAndFeedback } from "./executionProviderFeedback";
 export { materializedRuntimeV2SourceCoverage } from "./executionProviderSourceCoverage";
 
 function systemInstruction(input: RuntimeV2ExecutionPortsInput): string {
@@ -613,6 +615,7 @@ function currentTurnUserMessage(
   state: any,
   turnId: string,
   fallback: string,
+  markExecutionTurn: boolean,
 ): AgentMessage {
   const agentMessages = Array.isArray(state?.agentMessages)
     ? state.agentMessages as AgentMessage[]
@@ -628,16 +631,10 @@ function currentTurnUserMessage(
     (message) => message.role === "user",
   );
   const selected = exact || latestUser;
-  if (!selected) {
-    return {
-      role: "user",
-      content: conversationText(fallback) || "请处理当前任务。",
-    };
-  }
   return {
     role: "user",
-    content: conversationContent(selected.content),
-    ...(exact?.runtimeTurnId ? { runtimeTurnId: exact.runtimeTurnId } : {}),
+    content: selected ? conversationContent(selected.content) : conversationText(fallback) || "请处理当前任务。",
+    ...(exact?.runtimeTurnId || markExecutionTurn ? { runtimeTurnId: turnId } : {}),
   };
 }
 
@@ -686,10 +683,18 @@ function baseProviderHistory(
         ? [{ role: "assistant" as const, content: assistant }]
         : []),
       ...(durableExecution
-        ? [{ role: "system" as const, content: durableExecution }]
+        ? [{ role: "system" as const, runtimeSystemOrigin: "main_runtime_v2" as const, content: durableExecution }]
         : []),
     ];
     history.push(...pair);
+  }
+  if (priorTurns.length > 0 && !chat) {
+    history.push({
+      role: "system",
+      runtimeSystemOrigin: "main_runtime_v2",
+      content:
+        "[runtime-v2 cross-turn grounding] Prior-turn answers and findings above are historical clues to reverify; example code or snippets from earlier turns never authorize or anchor replace_in_file search_text without reading the live file.",
+    });
   }
   const legacyChatHistory = chat && !priorTurns.length && input.context.requiredCapabilities === undefined && !input.context.runWorkspace;
   if ((!chat || legacyChatHistory) && isReadOnlyContext(input) && Array.isArray(state.agentMessages)) {
@@ -707,6 +712,7 @@ function baseProviderHistory(
       state,
       input.context.turnId,
       String(turn?.userPrompt || ""),
+      !isReadOnlyContext(input),
     ),
     ...(continuation ? approvedContinuationSkillHistory(continuation, state.runtimeV2Checkpoints || {}, preloadedContext) : []),
     ...preloadedContext,

@@ -189,7 +189,7 @@ function computeUnityEditorCheck(aggregate: TurnAggregateV1, kind: UnityEditorCh
       return [target];
     });
     if (affected.length) {
-      const pendingPaths = consoleRepair || kind === "shader_import" && receipt?.result.status !== "passed" ? targets : [];
+      const pendingPaths = consoleRepair || receipt?.result.status !== "passed" ? targets : [];
       sequence = event.sequence;
       targets = [...new Set([...pendingPaths, ...affected])];
     }
@@ -386,13 +386,18 @@ export function runtimeV2RequiresUnityCompilerEvidence(aggregate: TurnAggregateV
     check.kind === "finite_command" && unityValidationInvocations(check.command || "").length > 0);
 }
 
+function unityFragmentBlocksAcceptance(aggregate: TurnAggregateV1): boolean {
+  return runtimeV2RequiresUnityCompilerEvidence(aggregate) ||
+    (aggregate.strategy === "execute" && !aggregate.workPlan && Boolean(deriveRuntimeV2ExecutionContract(aggregate)));
+}
+
 /** A verified project-scoped compiler or Editor test can settle the compiler
  * operation after the same edit boundary. Generic shell success cannot. */
 export function unresolvedUnityCompilation(aggregate: TurnAggregateV1 | null) {
   const compilation = deriveUnityCompilation(aggregate);
   const receipt = compilation?.receipt;
   if (aggregate && receipt?.result.status === "project_fragment") {
-    return runtimeV2RequiresUnityCompilerEvidence(aggregate) ? receipt : null;
+    return unityFragmentBlocksAcceptance(aggregate) ? receipt : null;
   }
   if (!aggregate || !compilation || !receipt ||
       (receipt.result.status !== "failed" && receipt.result.status !== "unavailable")) return null;
@@ -418,7 +423,7 @@ export function unresolvedUnityCompilation(aggregate: TurnAggregateV1 | null) {
 export function unresolvedUnityShaderImport(aggregate: TurnAggregateV1 | null) {
   const receipt = deriveUnityShaderImport(aggregate)?.receipt;
   if (aggregate && receipt?.result.status === "project_fragment") {
-    return runtimeV2RequiresUnityCompilerEvidence(aggregate) ? receipt : null;
+    return unityFragmentBlocksAcceptance(aggregate) ? receipt : null;
   }
   return receipt && ["failed", "unavailable", "deferred_closed"].includes(receipt.result.status) ? receipt : null;
 }

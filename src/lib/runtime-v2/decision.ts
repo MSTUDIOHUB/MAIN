@@ -20,7 +20,7 @@ import { directContractValidationAuthority, nextDirectContractValidation } from 
 import { resolveRuntimeV2SubagentReferences, runtimeV2SubagentModelHandle } from "./subagents";
 import { deriveRuntimeV2PlanExecutionCoverage, resolveRuntimeV2PlanValidationScope, runtimeV2PlanValidationAuthority } from "./planExecution";
 import { deriveRuntimeV2ReviewDispositionLedger } from "./reviewFindings";
-import { isRuntimeV2ValidationToolCall, runtimeV2DirectExecuteReadyForConclusion } from "./phaseTransition";
+import { hasPendingDirectExecutionContractTargets, isRuntimeV2ValidationToolCall, runtimeV2DirectExecuteReadyForConclusion } from "./phaseTransition";
 import { deriveRuntimeV2ValidationBoundary, latestRuntimeV2WorkspaceChange, resolveRuntimeV2DirectExecuteValidationAuthority } from "./validationReceipt";
 import { PROVIDER_REQUEST_REJECTED } from "../providerRequestFailure";
 
@@ -507,9 +507,12 @@ function executeModelRequest(
   input: RuntimeV2DecisionInput,
 ): RuntimeV2Command {
   const compilation = unresolvedUnityEditorCheck(state);
+  const pendingContractTargets = hasPendingDirectExecutionContractTargets(state);
+  const contractedFragment = compilation?.result.status === "project_fragment" &&
+    state.strategy === "execute" && !state.workPlan && Boolean(deriveRuntimeV2ExecutionContract(state));
   // A missing Editor verdict stays pending in the terminal result.
   // Only an observed failure keeps this request in correction mode.
-  const ready = compilation?.result.status !== "failed" &&
+  const ready = !pendingContractTargets && !contractedFragment && compilation?.result.status !== "failed" &&
     !runtimeV2PendingGuidance(state) && executeReadyForConclusion(state);
   const mode = ready
     ? "conclude"

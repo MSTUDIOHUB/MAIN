@@ -166,7 +166,6 @@ function isProcessArchiveCandidate(block: any, finalVisibleAgentIndex: number, b
   if (!block || block.type === "user") return false;
   if (isQuestionnaireAnchorBlock(block)) return false;
   if (isFinalConclusionBlock(block, finalVisibleAgentIndex, blockIndex)) return false;
-  if (block.type === "agent" && block.visibility === "assistant_update") return false;
   if (isPlanGenerationFailureBlock(block)) return false;
   if (isPlanCandidateBlock(block) && !isReviewablePlanBlock(block)) return false;
   if (block.type === "agent" && block.archivedProposal) return false;
@@ -185,8 +184,14 @@ function isLiveProcessCandidate(block: any): boolean {
   if (isQuestionnaireAnchorBlock(block)) return false;
   if (isPlanGenerationFailureBlock(block)) return false;
   if (block.type === "agent") {
-    return block.hiddenProcess === true &&
-      (!isPlanCandidateBlock(block) || isReviewablePlanBlock(block));
+    if (block.streaming || block.archivedProposal) return false;
+    if (isPlanCandidateBlock(block) && !isReviewablePlanBlock(block)) return false;
+    return (
+      block.hiddenProcess === true ||
+      block.visibility === "assistant_update" ||
+      block.visibility === "stage_summary" ||
+      block.visibility === "user_progress"
+    );
   }
   if (block.type === "progress") return true;
   if (block.type === "system") {

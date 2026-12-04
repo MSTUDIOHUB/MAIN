@@ -11,7 +11,11 @@ import type { ProgressTaskBlock, TaskBlock } from "../../lib/taskTypes";
 import {
   deriveTurnRuntimePhaseForTool,
 } from "../../lib/turnPhase";
-import { isRuntimeV2FileVersion, runtimeV2StructuredActionMarkdown } from "../../lib/runtime-v2";
+import {
+  isRuntimeV2FileVersion,
+  runtimeV2StructuredActionMarkdown,
+  UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
+} from "../../lib/runtime-v2";
 import type {
   ProjectionPort,
   RuntimeV2Command,
@@ -20,6 +24,7 @@ import type {
   RuntimeV2ResultKind,
   TurnAggregateV1,
 } from "../../lib/runtime-v2";
+import { runtimeV2ExecutionContractLogFields } from "./executionContractAdvance";
 import { reconcileRuntimeV2SubagentEvents } from "./subagentProjection";
 import { reconcileRuntimeV2TimelineBlocks } from "./projectionTimeline";
 import type { runtimeV2UnityGameViewAttachment } from "./executionUnityGameView";
@@ -121,6 +126,7 @@ function isInternalTimelineCommand(command: RuntimeV2Command | undefined): boole
     command.kind === "finalize_turn" ||
     command.kind === "publish_projection" ||
     command.payload.runtimeControlPlane === true ||
+    commandTool(command) === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME ||
     isRuntimeOwnedPlanArtifactCommand(command);
 }
 
@@ -725,6 +731,7 @@ export function createRuntimeV2ProjectionPort(
           runId: run.runId,
           storeDisposition,
           projectionKind: projection.kind,
+          ...(audience === "final" ? runtimeV2ExecutionContractLogFields(aggregate) : {}),
           ...(aggregate.terminalOutcome ? { resultKind: aggregate.terminalOutcome.resultKind, reason: aggregate.terminalOutcome.reason, finalProjectionId: aggregate.terminalOutcome.finalProjectionId } : {}),
           dedupeKey: projection.dedupeKey.slice(0, 240),
           dedupeKeyChars: projection.dedupeKey.length,
