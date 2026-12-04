@@ -4,6 +4,12 @@ import {
   sanitizeTaskBlocksForPersist,
   useAppStore,
 } from "../store/useAppStore";
+import {
+  CLASSIC_ACCENT_SWATCHES,
+  normalizeThemeConfigFields,
+  resolveMatchingPresetId,
+  type ClassicAccentKey,
+} from "./themePresets";
 import { syncPlanArtifactAfterToolSuccess } from "./planArtifactSync";
 import {
   extractPlanTasks,
@@ -67,8 +73,16 @@ import {
 import { createTurnRuntimeCheckpoint } from "./turnRuntimeCheckpoint";
 import { buildAssistantStageCheckpoint } from "./assistantProgressPresentation";
 import {
+  RUNTIME_V2_EVENT_SCHEMA_VERSION,
+  UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
+  createRuntimeV2Checkpoint,
   deriveRuntimeV2PlanExecutionFrontier,
+  executeUpdateTurnTasksReceiptJson,
   normalizeRuntimeV2Checkpoint,
+  transition,
+  type RuntimeV2Event,
+  type RuntimeV2EventDraft,
+  type TurnAggregateV1,
 } from "./runtime-v2";
 
 const PLAN_FLOW_SCENARIO = "plan-flow";
@@ -129,6 +143,7 @@ const CAPSULE_PHASE_FALLBACK_SCENARIO = "capsule-phase-fallback";
 const SIDEBAR_REMOVE_LAST_WORKSPACE_SCENARIO = "sidebar-remove-last-workspace";
 const USER_CONTEXT_PILLS_SCENARIO = "user-context-pills";
 const SUBAGENTS_PANEL_SCENARIO = "subagents-panel";
+const CHAT_TASK_HEXAGON_SUMMARY_SCENARIO = "chat-task-hexagon-summary";
 const E2E_SEED_COUNT_PREFIX = "__CODELY_E2E_SEED_COUNT__:";
 
 function getScenarioName(): string | null {
@@ -512,6 +527,14 @@ function bindBridgeSnapshot(scenario: string) {
         .map((block) => block.selectedOption)
         .filter(Boolean),
       themeMode: state.config.themeMode,
+      effectiveThemeMode:
+        state.config.themeMode === "system"
+          ? (typeof window !== "undefined" &&
+              typeof window.matchMedia === "function" &&
+              window.matchMedia("(prefers-color-scheme: light)").matches
+              ? "light"
+              : "dark")
+          : state.config.themeMode,
 
 
       activeActionRequestKind: state.activeActionRequest?.kind ?? null,
@@ -523,17 +546,49 @@ function bindBridgeSnapshot(scenario: string) {
       seedCount: readSeedCount(scenario),
     };
   };
-  bridge.setThemeMode = (mode: "light" | "dark" | "black") => {
+  bridge.setThemeMode = (mode: "system" | "light" | "dark" | "black") => {
     useAppStore.getState().setConfig((prev) => ({
       ...prev,
       themeMode: mode,
     }));
   };
   bridge.setTheme = (theme: string) => {
-    useAppStore.getState().setConfig((prev) => ({
-      ...prev,
-      theme: theme as any,
-    }));
+    useAppStore.getState().setConfig((prev) => {
+      const swatch =
+        theme in CLASSIC_ACCENT_SWATCHES
+          ? CLASSIC_ACCENT_SWATCHES[theme as ClassicAccentKey]
+          : null;
+      if (!swatch) {
+        return {
+          ...prev,
+          theme: theme as any,
+        };
+      }
+      const normalized = normalizeThemeConfigFields(prev as any, theme);
+      const nextLight = {
+        ...normalized.lightTheme,
+        accent: swatch.accent,
+      };
+      const nextDark = {
+        ...normalized.darkTheme,
+        accent: swatch.accent,
+      };
+      return {
+        ...prev,
+        theme: theme as any,
+        lightTheme: {
+          ...nextLight,
+          preset: resolveMatchingPresetId("light", nextLight),
+        },
+        darkTheme: {
+          ...nextDark,
+          preset: resolveMatchingPresetId("dark", nextDark),
+        },
+        blackTheme: {
+          accent: swatch.accent,
+        },
+      };
+    });
   };
   bindCloudServerBridgeControls();
 }
@@ -4778,6 +4833,347 @@ function seedStageConclusionPreservedScenario() {
   return cleanup;
 }
 
+function seedChatTaskHexagonSummaryScenario() {
+  const bridge = getBridge();
+  if (!bridge) return undefined;
+
+  bridge.events = [{ type: "boot" }];
+  bridge.savedDocuments = [];
+  bridge.completed = true;
+
+  const workspace = "/tmp/e2e-chat-task-hexagon-summary";
+  const sessionId = 999091;
+  const sessionKey = `${workspace}:${sessionId}`;
+  const now = Date.now();
+  const t1 = "e2e-hex-turn-1";
+  const t2 = "e2e-hex-turn-2";
+  const t3 = "e2e-hex-turn-3";
+  const nextId = () => useAppStore.getState()._nextTaskId();
+
+  // Turn 1: Simple 1-step inspection turn (process folded, no high-level Task card).
+  const t1User = nextId();
+  const t1Update = nextId();
+  const t1Read = nextId();
+  const t1Final = nextId();
+
+  // Turn 2: Pure daily Q&A (no process archive, no Task card).
+  const t2User = nextId();
+  const t2Final = nextId();
+
+  // Turn 3: Complex multi-step repair with update_tasks + folded intermediate feedback + full conclusion.
+  const t3User = nextId();
+  const t3Update1 = nextId();
+  const t3Read = nextId();
+  const t3Update2 = nextId();
+  const t3Edit = nextId();
+  const t3Cmd = nextId();
+  const t3Final = nextId();
+
+  const t3Identity = {
+    workspaceKey: workspace,
+    sessionKey,
+    sessionEpoch: "epoch-hex-e2e",
+    turnId: t3,
+    clientSubmissionId: "sub-hex-t3",
+  };
+  const t3Run = {
+    ...t3Identity,
+    runId: "run-hex-t3",
+    parentRunId: null,
+    attemptId: "attempt-hex-t3",
+  };
+  let t3Ordinal = 0;
+  let t3Aggregate: TurnAggregateV1 | null = null;
+  const appendT3Event = (draft: RuntimeV2EventDraft) => {
+    t3Aggregate = transition(t3Aggregate, {
+      ...draft,
+      schemaVersion: RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence: t3Aggregate?.nextSequence || 0,
+      eventId: `evt-hex-${++t3Ordinal}`,
+      at: now - 5000 + t3Ordinal * 100,
+    } as RuntimeV2Event);
+  };
+
+  const t3TaskPayload = {
+    tasks: [
+      { id: "task-1", title: "提取 M STUDIO 官网顶部导航栏六边形图标与高亮色样式", status: "completed" },
+      { id: "task-2", title: "折叠中间模型反馈与工具执行步骤至本轮活动栏", status: "completed" },
+      { id: "task-3", title: "通过 update_tasks 总结修复任务并保留在结论上方", status: "in_progress" },
+      { id: "task-4", title: "运行 TypeScript 类型检查与 Playwright 回归验证", status: "pending" },
+    ],
+  };
+
+  appendT3Event({
+    type: "turn.admitted",
+    turn: t3Identity,
+    strategy: "execute",
+    objective: "重构 ChatArea 的过程折叠与六边形 Task 清单显示逻辑",
+    constraints: [],
+    acceptanceCriteria: [],
+  });
+  appendT3Event({ type: "run.started", run: t3Run, phase: "acting" });
+  appendT3Event({
+    type: "command.scheduled",
+    run: t3Run,
+    command: {
+      kind: "execute_tool",
+      phase: "acting",
+      run: t3Run,
+      idempotencyKey: "cmd-hex-tasks-1",
+      payload: {
+        toolName: UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
+        toolCallId: "call-hex-tasks-1",
+        arguments: t3TaskPayload,
+      },
+    },
+  });
+  appendT3Event({
+    type: "tool.completed",
+    run: t3Run,
+    idempotencyKey: "cmd-hex-tasks-1",
+    status: "succeeded",
+    effectKind: "observation",
+    modelContent: executeUpdateTurnTasksReceiptJson(t3TaskPayload),
+    evidence: [],
+  });
+  appendT3Event({
+    type: "phase.changed",
+    run: t3Run,
+    phase: "finalizing",
+    reason: "Completed all tasks",
+  });
+  const t3Outcome = {
+    resultKind: "success" as const,
+    reason: "Completed",
+    completedAt: now,
+    finalProjectionId: "proj-hex-final-t3",
+  };
+  appendT3Event({
+    type: "run.completed",
+    run: t3Run,
+    outcome: t3Outcome,
+  });
+  appendT3Event({
+    type: "projection.published",
+    run: t3Run,
+    audience: "final",
+    projectionId: "proj-hex-final-t3",
+    projection: {
+      id: "proj-hex-final-t3",
+      audience: "final",
+      markdown: "Done",
+      kind: "final",
+      dedupeKey: "hex-final-t3",
+    },
+  });
+  appendT3Event({
+    type: "turn.completed",
+    turn: t3Identity,
+    runId: t3Run.runId,
+    outcome: t3Outcome,
+  });
+
+  const t3Checkpoint = createRuntimeV2Checkpoint({
+    revision: 1,
+    aggregate: t3Aggregate!,
+    updatedAt: now,
+  });
+
+  const longSummaryThree = [
+    "## 已完成 ChatArea 过程折叠与六边形 Task 清单重构",
+    "",
+    "已按照确认后的交互规则完成改造，重点如下：",
+    "- **中间过程全量折叠**：所有工具调用与阶段性模型反馈均收敛在上方折叠栏，需要时可展开查看详情，执行步骤保持常规图标",
+    "- **高阶 Task 清单保留展示**：通过 `update_tasks` 总结的修复任务使用 M STUDIO 官网同款纵向尖顶六边形与当前主题高亮色，并在完成后继续保留于结论上方",
+    "- **最终结论完整直出**：最终回答不再额外裁剪或加遮罩，同时日常纯聊天与简单单步操作保持轻量显示、不生成多余 Task 卡片",
+  ].join("\n");
+
+  const taskFlow: any[] = [
+    { id: t1User, turnId: t1, type: "user", content: "帮我看下 Icons.tsx 里的图标导出方式" },
+    {
+      id: t1Update,
+      turnId: t1,
+      type: "agent",
+      content: "正在读取 Icons.tsx 检查导出结构。",
+      streaming: false,
+      visibility: "assistant_update",
+    },
+    {
+      id: t1Read,
+      turnId: t1,
+      type: "tool",
+      toolName: "read_file",
+      target: "src/components/Icons.tsx",
+      status: "done",
+      toolStatus: "executed",
+      message: "OK",
+    },
+    {
+      id: t1Final,
+      turnId: t1,
+      type: "agent",
+      content: "Icons.tsx 采用具名组件导出（如 `IconLogoM`、`IconCheck`），可直接按需引入。",
+      streaming: false,
+      visibility: "assistant_final",
+    },
+
+    { id: t2User, turnId: t2, type: "user", content: "顺便问一下官网导航栏六边形图标的比例是多少？" },
+    {
+      id: t2Final,
+      turnId: t2,
+      type: "agent",
+      content: "官网顶部导航栏六边形图标为 15px × 18px（约 5:6 纵向尖顶比例），并会随当前主题的高亮色自动切换。",
+      streaming: false,
+      visibility: "assistant_final",
+    },
+
+    { id: t3User, turnId: t3, type: "user", content: "重构 ChatArea 的过程折叠与六边形 Task 清单显示逻辑" },
+    {
+      id: t3Update1,
+      turnId: t3,
+      type: "agent",
+      content: "我将先梳理 ChatArea 里的过程归档逻辑，再接入 update_tasks 六边形任务清单。",
+      streaming: false,
+      visibility: "assistant_update",
+    },
+    {
+      id: t3Read,
+      turnId: t3,
+      type: "tool",
+      toolName: "read_file",
+      target: "src/components/ChatArea.tsx",
+      status: "done",
+      toolStatus: "executed",
+      message: "OK",
+    },
+    {
+      id: t3Update2,
+      turnId: t3,
+      type: "agent",
+      content: "已完成任务模型与折叠逻辑更新，正在执行类型检查验证。",
+      streaming: false,
+      visibility: "assistant_update",
+    },
+    {
+      id: t3Edit,
+      turnId: t3,
+      type: "tool",
+      toolName: "replace_in_file",
+      target: "src/components/ChatArea.tsx",
+      status: "done",
+      toolStatus: "executed",
+      message: "Updated ChatArea.tsx",
+      diff: {
+        path: "src/components/ChatArea.tsx",
+        old: "const showTasks = false;\n",
+        new: "const showTasks = turnTasks.length > 0;\n",
+        existed: true,
+        fullFile: true,
+      },
+    },
+    {
+      id: t3Cmd,
+      turnId: t3,
+      type: "tool",
+      toolName: "run_command",
+      target: "npm run lint",
+      status: "done",
+      toolStatus: "executed",
+      message: "0 errors",
+    },
+    {
+      id: t3Final,
+      turnId: t3,
+      type: "agent",
+      content: longSummaryThree,
+      streaming: false,
+      visibility: "assistant_final",
+    },
+  ];
+
+  useAppStore.setState((state) => ({
+    ...state,
+    config: {
+      ...state.config,
+      language: "zh",
+      workflowMode: "edit",
+    },
+    currentWorkspace: workspace,
+    sessionsByWorkspace: {
+      [workspace]: [
+        {
+          id: sessionId,
+          title: "ChatArea Antigravity Redesign",
+          date: new Date(now).toISOString(),
+          active: true,
+          messages: [],
+        },
+      ],
+    },
+    currentSessionId: sessionId,
+    taskFlow,
+    runtimeV2Checkpoints: {
+      [t3]: t3Checkpoint,
+    },
+    conversationTurns: [
+      {
+        id: t1,
+        userPrompt: "帮我看下 Icons.tsx 里的图标导出方式",
+        title: "查看 Icons.tsx 导出方式",
+        mode: "edit",
+        intent: "execute",
+        status: "done",
+        summary: "Icons.tsx 采用具名组件导出。",
+        blockIds: [t1User, t1Update, t1Read, t1Final],
+        collapsed: false,
+        elapsedTime: 4,
+        createdAt: now - 60000,
+      },
+      {
+        id: t2,
+        userPrompt: "顺便问一下官网导航栏六边形图标的比例是多少？",
+        title: "六边形比例问答",
+        mode: "chat",
+        intent: "respond",
+        status: "done",
+        summary: "15px × 18px 纵向尖顶比例。",
+        blockIds: [t2User, t2Final],
+        collapsed: false,
+        elapsedTime: 2,
+        createdAt: now - 30000,
+      },
+      {
+        id: t3,
+        userPrompt: "重构 ChatArea 的过程折叠与六边形 Task 清单显示逻辑",
+        title: "重构过程折叠与六边形 Task 清单",
+        mode: "edit",
+        intent: "execute",
+        status: "completed_with_changes",
+        summary: "已完成 ChatArea 过程折叠与六边形 Task 清单重构",
+        blockIds: [t3User, t3Update1, t3Read, t3Update2, t3Edit, t3Cmd, t3Final],
+        collapsed: false,
+        elapsedTime: 18,
+        createdAt: now,
+      },
+    ],
+    currentTurnId: t3,
+    showPlanPanel: false,
+    showDiff: false,
+    showTerminal: false,
+    showFilePanel: false,
+    selectedDiffTaskId: null,
+    agentStatus: "idle",
+    isGenerating: false,
+  }));
+
+  bindBridgeSnapshot(CHAT_TASK_HEXAGON_SUMMARY_SCENARIO);
+  const cleanup = () => {
+    bridge.initialized = false;
+  };
+  bridge.cleanup = cleanup;
+  return cleanup;
+}
+
 function seedPlanReplaceRefreshScenario() {
   const bridge = getBridge();
   if (!bridge) return undefined;
@@ -7944,9 +8340,15 @@ function seedComposerMainShortcutsScenario() {
     });
   };
 
-  bridge.setThemeMode = (mode: "light" | "dark" | "black") => {
+  bridge.setThemeMode = (mode: "system" | "light" | "dark" | "black") => {
     useAppStore.setState((state) => ({
       config: { ...state.config, themeMode: mode },
+    }));
+  };
+
+  bridge.setActiveProfile = (profile: "local" | "cloud") => {
+    useAppStore.setState((state) => ({
+      config: { ...state.config, activeProfile: profile },
     }));
   };
 
@@ -8749,8 +9151,8 @@ function seedRealOmlxPlanFlowScenario() {
     useAppStore.setState((state) => ({ config: {
       ...state.config, local: { ...state.config.local, toolProtocol },
     } }));
-  bridge.setRealMcpFixture = async (url: string, allowFixtureEditorChecks = false) => {
-    const servers = [{ name: "fixture", type: "http" as const, url, enabled: true }];
+  bridge.setRealMcpFixture = async (url: string, allowFixtureEditorChecks = false, enabled = true) => {
+    const servers = [{ name: "fixture", type: "http" as const, url, enabled }];
     useAppStore.getState().setMcpServers(servers);
     const { discoverAllMcpTools } = await import("./mcpClient");
     const discovered = await discoverAllMcpTools(servers, { forceRefresh: true });
@@ -8761,7 +9163,7 @@ function seedRealOmlxPlanFlowScenario() {
   bridge.rejectPendingTool = () => useAppStore.getState().resolveReview("reject");
   bridge.structuredChoiceSnapshot = () => JSON.parse(JSON.stringify(useAppStore.getState().activeActionRequest || null));
   bridge.sendRealMessage = (text: string, options: any = {}) => useAppStore.getState().sendMessage(text, undefined, options);
-  bridge.setThemeMode = (mode: "light" | "dark" | "black") =>
+  bridge.setThemeMode = (mode: "system" | "light" | "dark" | "black") =>
     useAppStore.getState().setConfig({ themeMode: mode });
   bridge.prepareReadOnlyChat = (web: boolean, provider: "duckduckgo" | "bing" | "baidu" = "bing") => {
     applyRealOmlxWorkspaceFixture();
@@ -9908,9 +10310,15 @@ function seedCloudToolProtocolScenario(scenario: string) {
     selectedDiffTaskId: null,
   }));
 
-  bridge.setThemeMode = (mode: "light" | "dark" | "black") => {
+  bridge.setThemeMode = (mode: "system" | "light" | "dark" | "black") => {
     useAppStore.setState((state) => ({
       config: { ...state.config, themeMode: mode },
+    }));
+  };
+
+  bridge.setActiveProfile = (profile: "local" | "cloud") => {
+    useAppStore.setState((state) => ({
+      config: { ...state.config, activeProfile: profile },
     }));
   };
 
@@ -11125,6 +11533,10 @@ export function initializeE2EScenarios(): (() => void) | undefined {
 
   if (scenario === STAGE_CONCLUSION_PRESERVED_SCENARIO) {
     return seedStageConclusionPreservedScenario();
+  }
+
+  if (scenario === CHAT_TASK_HEXAGON_SUMMARY_SCENARIO) {
+    return seedChatTaskHexagonSummaryScenario();
   }
 
   if (scenario === PLAN_REPLACE_REFRESH_SCENARIO) {

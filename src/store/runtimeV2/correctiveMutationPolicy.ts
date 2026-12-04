@@ -32,6 +32,7 @@ export interface RuntimeV2MutationRecoveryExcerpt {
   readonly version: string;
   readonly startLine: number;
   readonly endLine: number;
+  readonly diffHints?: readonly string[];
   /** Exact current-source bytes only. Provider-authored replacement content
    * is deliberately never copied into this recovery receipt. */
   readonly content: string;
@@ -235,51 +236,178 @@ function bestSearchPrefixAlignment(
   return best;
 }
 
+function describeLeadingWhitespace(indent: string): string {
+  if (!indent) return "0 spaces";
+  const spaces = (indent.match(/ /g) || []).length;
+  const tabs = (indent.match(/\t/g) || []).length;
+  if (tabs > 0 && spaces === 0) return `${tabs} tab${tabs === 1 ? "" : "s"}`;
+  if (spaces > 0 && tabs === 0) return `${spaces} space${spaces === 1 ? "" : "s"}`;
+  return `${spaces} spaces + ${tabs} tabs`;
+}
+
+function findTrimmedLineAlignment(
+  source: string,
+  searchText: string,
+): {
+  readonly startLineOffset: number;
+  readonly endLineOffset: number;
+  readonly focusLineOffset: number;
+  readonly score: number;
+} | null {
+  const sourceLines = source.split("\n");
+  const searchLines = searchText.split("\n");
+  const firstNonEmptyIdx = searchLines.findIndex((line) => line.trim().length >= 4);
+  if (firstNonEmptyIdx < 0) return null;
+  const anchorTrimmed = searchLines[firstNonEmptyIdx]!.trim();
+  let best: {
+    startLineOffset: number;
+    endLineOffset: number;
+    focusLineOffset: number;
+    score: number;
+  } | null = null;
+  for (let i = 0; i < sourceLines.length; i += 1) {
+    if (sourceLines[i]!.trim() !== anchorTrimmed) continue;
+    const blockStart = Math.max(0, i - firstNonEmptyIdx);
+    let score = 0;
+    let firstDiffLine = i;
+    let sawDiff = false;
+    let sIdx = blockStart;
+    for (let k = 0; k < searchLines.length && sIdx < sourceLines.length; k += 1) {
+      const sTrim = searchLines[k]!.trim();
+      if (sourceLines[sIdx]!.trim() === sTrim) {
+        score += sTrim.length > 0 ? 2 : 1;
+        if (sourceLines[sIdx] !== searchLines[k] && !sawDiff) {
+          firstDiffLine = sIdx;
+          sawDiff = true;
+        }
+        sIdx += 1;
+      } else if (sourceLines[sIdx]!.trim() === "" && sTrim !== "" && sIdx + 1 < sourceLines.length && sourceLines[sIdx + 1]!.trim() === sTrim) {
+        if (!sawDiff) {
+          firstDiffLine = sIdx;
+          sawDiff = true;
+        }
+        sIdx += 2;
+        score += 1;
+      } else {
+        if (!sawDiff) {
+          firstDiffLine = sIdx;
+          sawDiff = true;
+        }
+        sIdx += 1;
+      }
+    }
+    const blockEnd = Math.min(sourceLines.length - 1, Math.max(i, sIdx - 1));
+    if (!best || score > best.score) {
+      best = {
+        startLineOffset: blockStart,
+        endLineOffset: blockEnd,
+        focusLineOffset: firstDiffLine,
+        score,
+      };
+    }
+  }
+  return best && best.score >= 2 ? best : null;
+}
+
+function buildWhitespaceAndBlankLineDiffHints(input: {
+  readonly searchText: string;
+  readonly snippetLines: readonly string[];
+  readonly snippetStartLine: number;
+  readonly alignedStartOffset: number;
+  readonly alignedEndOffset: number;
+}): string[] {
+  const hints: string[] = [];
+  const searchLines = input.searchText.split("\n");
+  const alignedFileLines = input.snippetLines.slice(
+    input.alignedStartOffset,
+    Math.min(input.snippetLines.length, input.alignedEndOffset + 1),
+  );
+  const nonEmptySearch = searchLines.filter((line) => line.trim().length > 0);
+  const nonEmptyFile = alignedFileLines.filter((line) => line.trim().length > 0);
+  for (const sLine of nonEmptySearch) {
+    const fLine = nonEmptyFile.find((candidate) => candidate.trim() === sLine.trim());
+    if (fLine && sLine !== fLine) {
+      const sIndent = (/^[ \t]*/.exec(sLine)?.[0]) || "";
+      const fIndent = (/^[ \t]*/.exec(fLine)?.[0]) || "";
+      if (sIndent !== fIndent) {
+        hints.push(
+          `Indentation difference near ${fLine.trim().slice(0, 48)}: search_text uses ${describeLeadingWhitespace(sIndent)}, current file uses ${describeLeadingWhitespace(fIndent)}.`,
+        );
+        break;
+      }
+    }
+  }
+  const searchBlankCount = searchLines.filter((line) => line.trim() === "").length;
+  const fileBlankIndices = alignedFileLines
+    .map((line, index) => (line.trim() === "" ? input.snippetStartLine + input.alignedStartOffset + index : -1))
+    .filter((lineNumber) => lineNumber > 0);
+  if (searchBlankCount !== fileBlankIndices.length) {
+    hints.push(
+      `Blank-line difference: search_text has ${searchBlankCount} blank line(s), while the current file block has ${fileBlankIndices.length}${fileBlankIndices.length > 0 ? ` (lines ${fileBlankIndices.slice(0, 4).join(", ")})` : ""}.`,
+    );
+  }
+  return hints;
+}
+
 function buildReplaceMismatchRecoveryExcerpt(
   lease: RuntimeV2MutationLease,
   searchText: string,
 ): RuntimeV2MutationRecoveryExcerpt | null {
   let best: {
     readonly source: ReturnType<typeof joinedVisibleSourceWindows>[number];
-    readonly sourceStart: number;
-    readonly matched: number;
-    readonly focusIndex: number;
+    readonly startOffset: number;
+    readonly endOffset: number;
+    readonly centerLineOffset: number;
+    readonly score: number;
   } | null = null;
   for (const source of joinedVisibleSourceWindows(lease)) {
+    const trimmedMatch = findTrimmedLineAlignment(source.content, searchText);
     const alignment = bestSearchPrefixAlignment(
       source.content,
       searchText,
     );
-    if (
-      alignment &&
-      (!best || alignment.matched > best.matched)
-    ) {
-      best = { source, ...alignment };
+    const lines = source.content.split("\n");
+    if (trimmedMatch && (!alignment || alignment.matched < Math.min(searchText.length, 48))) {
+      const startOffset = Math.max(0, trimmedMatch.startLineOffset - 2);
+      const endOffset = Math.min(lines.length - 1, trimmedMatch.endLineOffset + 2);
+      const candidate = {
+        source,
+        startOffset,
+        endOffset,
+        centerLineOffset: trimmedMatch.focusLineOffset,
+        score: trimmedMatch.score * 100,
+      };
+      if (!best || candidate.score > best.score) best = candidate;
+    } else if (alignment) {
+      const mismatchIndex = Math.min(source.content.length, alignment.focusIndex);
+      const centerLineOffset = source.content.slice(0, mismatchIndex).split("\n").length - 1;
+      const startLineOffset = Math.max(0, source.content.slice(0, alignment.sourceStart).split("\n").length - 1);
+      const searchLineSpan = Math.max(1, searchText.split("\n").length);
+      const startOffset = Math.max(0, Math.min(startLineOffset, centerLineOffset) - 3);
+      const endOffset = Math.min(lines.length - 1, Math.max(centerLineOffset + 6, startLineOffset + searchLineSpan + 2));
+      const candidate = {
+        source,
+        startOffset,
+        endOffset,
+        centerLineOffset,
+        score: alignment.matched,
+      };
+      if (!best || candidate.score > best.score) best = candidate;
     }
   }
   if (!best) return null;
 
   const sourceLines = best.source.content.split("\n");
-  const mismatchIndex = Math.min(
-    best.source.content.length,
-    best.focusIndex,
-  );
-  const centerLineOffset = best.source.content
-    .slice(0, mismatchIndex)
-    .split("\n").length - 1;
-  let startOffset = Math.max(0, centerLineOffset - 8);
-  let endOffset = Math.min(
-    sourceLines.length - 1,
-    centerLineOffset + 12,
-  );
+  let startOffset = best.startOffset;
+  let endOffset = best.endOffset;
   let content = sourceLines.slice(startOffset, endOffset + 1).join("\n");
   while (
     content.length > 6_000 &&
-    (startOffset < centerLineOffset || endOffset > centerLineOffset)
+    (startOffset < best.centerLineOffset || endOffset > best.centerLineOffset)
   ) {
     if (
-      centerLineOffset - startOffset >=
-      endOffset - centerLineOffset
+      best.centerLineOffset - startOffset >=
+      endOffset - best.centerLineOffset
     ) {
       startOffset += 1;
     } else {
@@ -288,11 +416,20 @@ function buildReplaceMismatchRecoveryExcerpt(
     content = sourceLines.slice(startOffset, endOffset + 1).join("\n");
   }
   if (!content) return null;
+  const snippetLines = sourceLines.slice(startOffset, endOffset + 1);
+  const diffHints = buildWhitespaceAndBlankLineDiffHints({
+    searchText,
+    snippetLines,
+    snippetStartLine: best.source.startLine + startOffset,
+    alignedStartOffset: 0,
+    alignedEndOffset: snippetLines.length - 1,
+  });
   return {
     target: lease.target,
     version: lease.version,
     startLine: best.source.startLine + startOffset,
     endLine: best.source.startLine + endOffset,
+    ...(diffHints.length > 0 ? { diffHints } : {}),
     content: content.slice(0, 6_000),
   };
 }

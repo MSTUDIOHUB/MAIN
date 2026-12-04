@@ -146,6 +146,7 @@ export type TaskBlock =
       streaming?: boolean;
       hiddenProcess?: boolean;
       visibility?: AssistantTextVisibility;
+      runtimeProjectionKey?: string;
       /** Explicit provenance for safe Capsule public-progress projection. */
       publicProgress?: PublicAssistantProgressIdentity;
       archivedAfterChoice?: boolean;
@@ -168,7 +169,9 @@ export type TaskBlock =
         | "plan_execution_progress"
         | "plan_execution_checkpoint"
         | "execution_checkpoint"
+        | "unity_game_view_capture"
         | "game_studio_local_markdown";
+      image?: UserContextItem;
       planExecutionProgress?: PlanExecutionProgressSnapshot;
       contextCompression?: {
         reason: "proactive" | "reactive" | "execute_recovery";

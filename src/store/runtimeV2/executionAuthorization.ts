@@ -22,9 +22,11 @@ import { isAllowedBySessionAutoApprove } from "../../lib/runtimeTools";
 import {
   approvedRuntimeV2PlanContinuation,
   RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
+  UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
   type RuntimeV2Command,
 } from "../../lib/runtime-v2";
 import {
+  ENABLE_UNITY_OFFICIAL_MCP_TOOL,
   isRuntimeV2ReadOnlyToolName,
 } from "../../lib/runtime-v2/workspaceReadPolicy";
 import {
@@ -35,12 +37,12 @@ import {
   activeRuntimeV2SubagentJobWriteConflict,
 } from "./executionSubagentWriteScope";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
+import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
 import { finiteValidationCommandRejection } from "./executionValidationCommand";
 import { validateRuntimeV2MutationLease } from "./correctiveMutationPolicy";
 import { runtimeV2MutationLeaseRejectionReason } from "./executionMutationRejection";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
-  validateRuntimeV2ExecutionContractSubmission,
   deriveRuntimeV2ExecutionContract,
 } from "./executionContract";
 import {
@@ -56,10 +58,13 @@ import {
   runtimeV2ToolRiskForCall,
   type RuntimeV2ToolAuthorizationResult,
 } from "./executionAuthorizationContext";
+import { desktopControlPreapprovalRejection } from "./executionDesktopValidation";
 import {
   requiresApprovedPlanRepairLease,
+  validateRecordExecutionContractToolAuthorization,
   validateResolveReviewFindingToolAuthorization,
   validateToolAgainstApprovedPlan,
+  validateUpdateTurnTasksToolAuthorization,
   type RuntimeV2PlanToolAuthorizationResult,
 } from "./executionPlanAuthorization";
 
@@ -92,6 +97,10 @@ export function validateToolAgainstPhaseAndPlan(input: {
   readonly writeFileTarget?: WorkspaceWriteFileTargetFact;
 }): RuntimeV2PlanToolAuthorizationResult {
   const aggregate = aggregateForCurrentTurn(input.ports);
+  if (input.toolName === "computer_use") {
+    const rejection = desktopControlPreapprovalRejection(input);
+    if (rejection) return rejection;
+  }
   const durableChildWritePending = (aggregate?.subagents || []).some(
     (job) =>
       (job.status === "queued" || job.status === "running") &&
@@ -112,7 +121,7 @@ export function validateToolAgainstPhaseAndPlan(input: {
     input.args,
     {
       workspace: input.ports.context.runWorkspace,
-      workspaceMcpSnapshot: input.ports.context.workspaceMcpSnapshot,
+      workspaceMcpSnapshot: runtimeV2WorkspaceMcpSnapshot(input.ports),
       approvedLocalFileReadPaths:
         input.ports.get()?.approvedLocalFileReadPaths,
     },
@@ -142,21 +151,11 @@ export function validateToolAgainstPhaseAndPlan(input: {
   if (input.toolName === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME) {
     return validateResolveReviewFindingToolAuthorization(aggregate, input.args);
   }
-  if (
-    input.toolName === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME
-  ) {
-    const validation = validateRuntimeV2ExecutionContractSubmission({
-      aggregate,
-      args: input.args,
-    });
-    return validation.allowed
-      ? { allowed: true, reason: null, failureKind: null, reasonCode: null }
-      : {
-          allowed: false,
-          reason: validation.reason,
-          failureKind: "protocol_invalid",
-          reasonCode: "execution_contract_invalid",
-        };
+  if (input.toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
+    return validateUpdateTurnTasksToolAuthorization(input.args);
+  }
+  if (input.toolName === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) {
+    return validateRecordExecutionContractToolAuthorization(aggregate, input.args);
   }
   if (
     input.command.kind === "execute_validation" &&
@@ -364,6 +363,10 @@ export async function authorizeToolForCurrentTurn(
     };
   }
   const exposedName = catalogResolution.entry.exposedName;
+  if (exposedName === "computer_use") {
+    const rejection = desktopControlPreapprovalRejection({ ports: input, command: scopedCall?.command, args });
+    if (rejection) return { allowed: false, reason: rejection.reason, allowExternalLocalRead: false };
+  }
   const restriction = runtimeV2ToolCapabilityRestriction(input, exposedName, args);
   if (restriction) return {
     allowed: false,
@@ -387,7 +390,7 @@ export async function authorizeToolForCurrentTurn(
         args,
         {
           workspace: input.context.runWorkspace,
-          workspaceMcpSnapshot: input.context.workspaceMcpSnapshot,
+          workspaceMcpSnapshot: runtimeV2WorkspaceMcpSnapshot(input),
           approvedLocalFileReadPaths: state.approvedLocalFileReadPaths,
         },
       );
@@ -403,7 +406,11 @@ export async function authorizeToolForCurrentTurn(
       allowExternalLocalRead: false,
     };
   }
-  const approvalRequiredCapability = runtimeV2ToolApprovalCapability(input, exposedName, args);
+  if (exposedName === ENABLE_UNITY_OFFICIAL_MCP_TOOL && Object.keys(args).length) {
+    return { allowed: false, reason: "The Unity Official MCP setting takes no arguments.", allowExternalLocalRead: false };
+  }
+  const approvalRequiredCapability = exposedName === ENABLE_UNITY_OFFICIAL_MCP_TOOL
+    ? "external_interaction" : runtimeV2ToolApprovalCapability(input, exposedName, args);
   const manualReview = approvalRequiredCapability ? {
     allowed: false as const,
     reason: "This Turn requires separate human approval for this action.",

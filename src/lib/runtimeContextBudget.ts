@@ -360,9 +360,14 @@ export function boundRuntimeMessagesToContext(
 export function boundRuntimeMessageGroupsToInputBudget(
   messages: readonly AgentMessage[],
   inputBudget: number,
-  options: { readonly priorityToolCallIds?: ReadonlySet<string> } = {},
+  options: {
+    readonly priorityToolCallIds?: ReadonlySet<string>;
+    readonly priorityMessages?: ReadonlySet<AgentMessage>;
+    readonly measureMessages?: (messages: AgentMessage[]) => number;
+  } = {},
 ): AgentMessage[] {
   const budget = Math.max(0, Math.floor(inputBudget));
+  const measureMessages = options.measureMessages || estimateMessagesTokens;
   const receiptIndices = new Map<string, number[]>();
   messages.forEach((message, index) => {
     if (message.role !== "tool" || !message.tool_call_id) return;
@@ -396,19 +401,21 @@ export function boundRuntimeMessageGroupsToInputBudget(
   const latestContentGroup = [...groups].reverse().find((group) => group[0]?.role !== "system");
   if (latestContentGroup) protectedGroups.add(latestContentGroup);
   let result = [...messages];
-  // Read guidance remains useful across ordinary tool observations. Prefer
-  // evicting other historical groups first; the same hard token bound still
-  // applies, and callers must disclose any guidance that cannot fit.
-  const evictionOrder = [...groups].sort((left, right) =>
-    Number(left[0]?.tool_calls?.some((call) => options.priorityToolCallIds?.has(call.id)) || false) -
-    Number(right[0]?.tool_calls?.some((call) => options.priorityToolCallIds?.has(call.id)) || false));
+  // The selected narrative is still evictable and cannot displace exact
+  // source or Skill receipt pairs under the same hard token bound.
+  const groupPriority = (group: AgentMessage[]): number => {
+    const first = group[0]!;
+    if (first.tool_calls?.some(call => options.priorityToolCallIds?.has(call.id))) return 2;
+    return options.priorityMessages?.has(first) ? 1 : 0;
+  };
+  const evictionOrder = [...groups].sort((left, right) => groupPriority(left) - groupPriority(right));
   for (const group of evictionOrder) {
-    if (estimateMessagesTokens(result as TrimMessage[]) <= budget) return result;
+    if (measureMessages(result) <= budget) return result;
     if (protectedGroups.has(group)) continue;
     const removed = new Set(group);
     result = result.filter((message) => !removed.has(message));
   }
-  if (estimateMessagesTokens(result as TrimMessage[]) > budget) {
+  if (measureMessages(result) > budget) {
     throw new Error("RUNTIME_CONTEXT_BUDGET_EXCEEDED: current objective, evidence and authority do not fit the Run input budget");
   }
   return result;
@@ -663,7 +670,6 @@ export async function resolveRuntimeContextBudget(
         loaded: null,
         preserveAssistantReasoning: null,
       };
-
   return computeRuntimeContextBudget({
     configuredContextLimit,
     providerContextLimit: modelCapability.providerContextLimit,

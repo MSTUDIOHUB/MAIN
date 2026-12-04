@@ -28,6 +28,9 @@ export interface TrimMessage {
   tool_call_id?: string;
   reasoning_content?: string;
   reasoning?: string;
+  providerAssistantReplay?: {
+    readonly reasoningContent?: string;
+  };
 }
 
 export interface TrimTextPart {
@@ -134,6 +137,14 @@ function estimateMessageTokens(msg: TrimMessage): number {
     if (typeof msg.reasoning === "string" && msg.reasoning) {
       tokens += estimateTokens(msg.reasoning);
     }
+    if (
+      !msg.reasoning_content &&
+      !msg.reasoning &&
+      typeof msg.providerAssistantReplay?.reasoningContent === "string" &&
+      msg.providerAssistantReplay.reasoningContent
+    ) {
+      tokens += estimateTokens(msg.providerAssistantReplay.reasoningContent);
+    }
   }
   return tokens;
 }
@@ -201,6 +212,14 @@ export function computeContextTokenBreakdown(messages: TrimMessage[]): ContextTo
       }
       if (typeof message.reasoning === "string" && message.reasoning) {
         breakdown.assistantVisible += estimateTokens(message.reasoning);
+      }
+      if (
+        !message.reasoning_content &&
+        !message.reasoning &&
+        typeof message.providerAssistantReplay?.reasoningContent === "string" &&
+        message.providerAssistantReplay.reasoningContent
+      ) {
+        breakdown.assistantVisible += estimateTokens(message.providerAssistantReplay.reasoningContent);
       }
     } else if (isContextCompressionMarker(message)) {
       breakdown.compressionMarker += text + overhead;

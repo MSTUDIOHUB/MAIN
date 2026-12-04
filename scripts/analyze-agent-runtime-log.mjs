@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { analyzeProviderContextAudit } from "./provider-context-audit.mjs";
 
 export const READ_FILE_TOOL_NAMES = new Set([
   "read_file",
@@ -145,6 +146,19 @@ function createRun(event, runIndex) {
     readFileCalls: 0,
     mutationToolCalls: 0,
     committedMutations: 0,
+    committedMutationFiles: [],
+    committedMutationFileCount: 0,
+    replayedReadFileCalls: 0,
+    repetitionAborts: 0,
+    executionContractRevision: null,
+    executionContractCommittedTargetCount: 0,
+    executionContractPendingTargetCount: 0,
+    requiredValidationCount: 0,
+    passedRequiredValidationCount: 0,
+    validationPassRatio: "0/0",
+    unityCompilationExecuted: false,
+    unityCompilationStatus: "not_executed",
+    finalProjectionCount: 0,
     validationToolCalls: 0,
     firstMutationIteration: null,
     noActionStops: 0,
@@ -256,6 +270,52 @@ function recordToolName(run, name, iteration, commandKind = null) {
 }
 
 const publishedFinalProjectionIds = new WeakMap();
+const committedWriteCommandKeys = new WeakMap();
+const committedMutationFileSets = new WeakMap();
+const completedValidationCommands = new WeakMap();
+
+function debugArrayCount(value) {
+  if (Array.isArray(value)) return value.length;
+  return Number.isSafeInteger(value?.count) && value.count >= 0 ? value.count : undefined;
+}
+
+function recordContractCoverage(run, payload) {
+  const revision = payload.executionContractRevision;
+  if (!Number.isInteger(revision) || revision <= 0 || revision < (run.executionContractRevision ?? 0)) return;
+  const sequence = payload.executionContractCoverageSequence;
+  if (revision === run.executionContractRevision && run.executionContractCoverageSequence != null &&
+      (!Number.isInteger(sequence) || sequence < run.executionContractCoverageSequence)) return;
+  if (revision !== run.executionContractRevision) {
+    run.executionContractRevision = revision;
+    run.executionContractCoverageSequence = null;
+    run.executionContractCommittedTargetCount = null;
+    run.executionContractPendingTargetCount = null;
+    run.requiredValidationCount = null;
+    run.passedRequiredValidationCount = null;
+  }
+  if (Number.isInteger(sequence)) {
+    run.executionContractCoverageSequence = sequence;
+    run.executionContractMutationBoundary = payload.executionContractMutationBoundary ?? null;
+  }
+  for (const [field, value] of [
+    ["executionContractCommittedTargetCount", payload.executionContractCommittedTargetCount ?? debugArrayCount(payload.executionContractCommittedTargets)],
+    ["executionContractPendingTargetCount", payload.executionContractPendingTargetCount ?? debugArrayCount(payload.executionContractPendingTargets)],
+    ["requiredValidationCount", payload.requiredValidationCount],
+    ["passedRequiredValidationCount", payload.passedRequiredValidationCount],
+  ]) {
+    if (Number.isSafeInteger(value) && value >= 0) run[field] = value;
+  }
+}
+
+function validationRatio(passed, required) {
+  return `${passed ?? "?"}/${required ?? "?"}`;
+}
+
+function normalizeCommittedTarget(value) {
+  const raw = asString(value);
+  if (!raw) return null;
+  return raw.replace(/\\/g, "/").replace(/^\.\//, "");
+}
 function applyEventToRun(run, event) {
   const { payload } = event;
   run.endedAt = event.timestamp;
@@ -285,6 +345,12 @@ function applyEventToRun(run, event) {
   }
   if (event.event === "store.runtime_v2_provider_protocol_failed") {
     run.providerProtocolFailures += 1;
+    if (
+      payload.repetitionAborted === true ||
+      /STREAM_VISIBLE_TEXT_REPETITION/.test(String(payload.error || ""))
+    ) {
+      run.repetitionAborts += 1;
+    }
     if (payload.protocolCode === "tool_arguments_rejected") {
       run.invalidValidationAttempts += 1;
     }
@@ -294,6 +360,9 @@ function applyEventToRun(run, event) {
     ) {
       run.semanticProtocolFallbacks += 1;
     }
+  }
+  if (event.event === "store.runtime_v2_source_receipt_replayed") {
+    run.replayedReadFileCalls += 1;
   }
   if (event.event === "store.runtime_v2_provider_transport_failed") {
     run.providerTransportFailures += 1;
@@ -319,6 +388,10 @@ function applyEventToRun(run, event) {
   }
   if (event.event === "store.runtime_v2_provider_action_rejected") {
     run.providerActionRejections += 1;
+  }
+  if (["store.runtime_v2_ledger_committed", "store.runtime_v2_context_prepared", "store.runtime_v2_tool_execution_completed",
+    "store.runtime_v2_projection_published"].includes(event.event)) {
+    recordContractCoverage(run, payload);
   }
   if (event.event === "store.runtime_v2_context_prepared") {
     if (payload.sourceOnlyFrontier === true) {
@@ -406,12 +479,59 @@ function applyEventToRun(run, event) {
       asString(payload.commandKind) || "execute_tool",
     );
   }
+  if (event.event === "store.runtime_v2_unity_compilation_completed" && (payload.checkKind ?? "csharp") === "csharp") {
+    run.unityCompilationStatus = asString(payload.status);
+    run.unityCompilationExecuted ||= payload.status === "passed" || payload.status === "failed";
+  }
+  if (event.event === "store.runtime_v2_tool_execution_completed") {
+    if (payload.toolName === "unity_compile_project" && payload.unityCompileStatus) {
+      run.unityCompilationStatus = asString(payload.unityCompileStatus);
+      run.unityCompilationExecuted ||= ["passed", "failed"].includes(payload.unityCompileStatus);
+    }
+    if (payload.mutationCommitted === true) {
+      const writeKeys = committedWriteCommandKeys.get(run) || new Set();
+      const writeKey = asString(payload.commandKey) ||
+        `${event.timestamp || ""}:${asString(payload.toolName) || ""}:${asString(payload.target) || ""}:${run.eventCount}`;
+      if (!writeKeys.has(writeKey)) {
+        writeKeys.add(writeKey);
+        committedWriteCommandKeys.set(run, writeKeys);
+      }
+      const fileSet = committedMutationFileSets.get(run) || new Set();
+      const evVersions = Array.isArray(payload.evidenceVersions) ? payload.evidenceVersions : [];
+      let addedFromEvidence = false;
+      for (const entry of evVersions) {
+        if (entry?.kind === "mutation") {
+          const normalized = normalizeCommittedTarget(entry.target);
+          if (normalized) {
+            fileSet.add(normalized);
+            addedFromEvidence = true;
+          }
+        }
+      }
+      if (!addedFromEvidence) {
+        const fallbackTarget = normalizeCommittedTarget(payload.target);
+        if (fallbackTarget) fileSet.add(fallbackTarget);
+      }
+      committedMutationFileSets.set(run, fileSet);
+      run.committedMutations = Math.max(run.committedMutations, writeKeys.size);
+      run.committedMutationFiles = [...fileSet];
+      run.committedMutationFileCount = fileSet.size;
+    }
+  }
   if (
     event.event === "store.runtime_v2_tool_execution_completed" &&
     payload.commandKind === "execute_validation"
   ) {
-    if (payload.validationPassed === true) run.validationPasses += 1;
-    else if (payload.validationPassed === false) run.validationFailures += 1;
+    const key = asString(payload.commandKey);
+    const completed = completedValidationCommands.get(run) || new Set();
+    if (!key || !completed.has(key)) {
+      if (payload.validationPassed === true) run.validationPasses += 1;
+      else if (payload.validationPassed === false) run.validationFailures += 1;
+      if (key) {
+        completed.add(key);
+        completedValidationCommands.set(run, completed);
+      }
+    }
   }
   if (
     event.event === "store.runtime_v2_tool_execution_blocked" &&
@@ -540,15 +660,19 @@ function applyEventToRun(run, event) {
     );
   }
   if (event.event === "store.runtime_v2_projection_published") {
-    if (payload.audience === "final" && payload.finalProjectionId) {
+    const finalId = payload.finalProjectionId || payload.projectionId;
+    if (payload.audience === "final" && finalId) {
       const ids = publishedFinalProjectionIds.get(run) || new Set();
-      if (ids.has(payload.finalProjectionId)) return;
-      ids.add(payload.finalProjectionId);
+      if (ids.has(finalId)) return;
+      ids.add(finalId);
       publishedFinalProjectionIds.set(run, ids);
     }
     if (payload.audience === "final" && payload.resultKind) {
       run.terminalResultKind = asString(payload.resultKind);
       run.terminalReason = asString(payload.reason);
+    }
+    if (payload.audience === "final" && payload.storeDisposition === "projected") {
+      run.finalProjectionCount += 1;
     }
     incrementCounter(
       run.projections,
@@ -558,7 +682,7 @@ function applyEventToRun(run, event) {
   if (["store.runtime_v2_execute_terminal", "store.runtime_v2_chat_terminal", "store.runtime_v2_workspace_read_terminal"].includes(event.event)) {
     run.terminalResultKind = asString(payload.resultKind);
     run.terminalReason = asString(payload.reason);
-    run.committedMutations = asNonNegativeInteger(payload.mutations);
+    run.committedMutations = Math.max(run.committedMutations, asNonNegativeInteger(payload.mutations));
     run.staticOnlyBehavioralCriterionIds =
       Array.isArray(payload.staticOnlyBehavioralCriterionIds)
         ? payload.staticOnlyBehavioralCriterionIds
@@ -678,6 +802,12 @@ function finalizeRunWarnings(run) {
   ) {
     warnings.push("source_only_frontier_ended_without_effect");
   }
+  // Legacy logs may report attempts but omit both slot identity and the
+  // number of required checks. Only zero observed passes is unambiguous.
+  if (run.executionContractRevision && run.passedRequiredValidationCount === null && !run.validationPasses) {
+    run.passedRequiredValidationCount = 0;
+  }
+  run.validationPassRatio = validationRatio(run.passedRequiredValidationCount, run.requiredValidationCount);
   run.warnings = warnings;
 }
 
@@ -691,6 +821,19 @@ function buildAggregate(runs) {
     readFileCalls: 0,
     mutationToolCalls: 0,
     committedMutations: 0,
+    committedMutationFiles: [],
+    committedMutationFileCount: 0,
+    replayedReadFileCalls: 0,
+    repetitionAborts: 0,
+    executionContractRevision: null,
+    executionContractCommittedTargetCount: 0,
+    executionContractPendingTargetCount: 0,
+    requiredValidationCount: 0,
+    passedRequiredValidationCount: 0,
+    validationPassRatio: "0/0",
+    unityCompilationExecuted: false,
+    unityCompilationStatus: "not_executed",
+    finalProjectionCount: 0,
     validationToolCalls: 0,
     firstMutationIteration: null,
     runsWithMutation: 0,
@@ -773,6 +916,10 @@ function buildAggregate(runs) {
       "readFileCalls",
       "mutationToolCalls",
       "committedMutations",
+      "committedMutationFileCount",
+      "replayedReadFileCalls",
+      "repetitionAborts",
+      "finalProjectionCount",
       "validationToolCalls",
       "noActionStops",
       "providerCompatibilityRetries",
@@ -873,10 +1020,21 @@ function buildAggregate(runs) {
     }
   }
 
+  for (const field of ["requiredValidationCount", "passedRequiredValidationCount", "executionContractCommittedTargetCount", "executionContractPendingTargetCount"]) {
+    aggregate[field] = runs.some(run => run[field] === null) ? null : runs.reduce((sum, run) => sum + run[field], 0);
+  }
+  // File and revision identities are scoped to their run. Keep per-run file
+  // lists in dispatch order rather than merging unrelated workspaces by path.
+  aggregate.committedMutationFiles = runs.flatMap(run => run.committedMutationFiles);
+  aggregate.executionContractRevision = runs.length === 1 ? runs[0].executionContractRevision : null;
+  aggregate.unityCompilationExecuted = runs.some(run => run.unityCompilationExecuted);
+  const compilerStatuses = new Set(runs.map(run => run.unityCompilationStatus));
+  aggregate.unityCompilationStatus = compilerStatuses.size > 1 ? "mixed" : runs[0]?.unityCompilationStatus ?? "not_executed";
+  aggregate.validationPassRatio = validationRatio(aggregate.passedRequiredValidationCount, aggregate.requiredValidationCount);
   return aggregate;
 }
 
-export function analyzeAgentRuntimeEvents(events) {
+export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
   const runs = [];
   let currentRun = null;
   const runtimeV2Runs = new Map();
@@ -923,12 +1081,17 @@ export function analyzeAgentRuntimeEvents(events) {
     const targetRun = runtimeV2RunId
       ? runtimeV2Runs.get(runtimeV2RunId)
       : currentRun;
-    if (targetRun && isRuntimeMetricEvent(event)) {
+    if (targetRun && isRuntimeMetricEvent(event) && !event.event.startsWith("store.runtime_v2_provider_context_audit")) {
       applyEventToRun(targetRun, event);
     }
   }
 
-  for (const run of runs) finalizeRunWarnings(run);
+  const contextAudit = analyzeProviderContextAudit(events, logText);
+  for (const run of runs) {
+    finalizeRunWarnings(run);
+    const audit = contextAudit.get(run.runId);
+    if (audit) run.contextAudit = audit;
+  }
 
   return {
     schemaVersion: 2,
@@ -938,7 +1101,7 @@ export function analyzeAgentRuntimeEvents(events) {
 }
 
 export function analyzeAgentRuntimeLog(logText) {
-  return analyzeAgentRuntimeEvents(parseAgentRuntimeLog(logText));
+  return analyzeAgentRuntimeEvents(parseAgentRuntimeLog(logText), { logText: String(logText) });
 }
 
 function resolveLogPath(inputPath) {

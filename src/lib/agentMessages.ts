@@ -1,3 +1,5 @@
+import type { OpenAiChatAssistantReplay } from "./openAiChatReplay";
+
 /** A tool call in the assistant message (OpenAI format). */
 export interface ToolCallInMessage {
   id: string;
@@ -35,4 +37,9 @@ export interface AgentMessage {
   tool_call_id?: string;
   reasoning_content?: string;
   reasoning?: string;
+  /** Native provider continuation. Never used as display text or tool authority. */
+  providerAssistantReplay?: OpenAiChatAssistantReplay;
+  providerToolCallId?: string;
+  /** Optional runtime provenance tag for dynamic non-leading system notes. */
+  runtimeSystemOrigin?: "main_runtime_v2";
 }

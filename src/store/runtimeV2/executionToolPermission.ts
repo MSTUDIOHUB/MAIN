@@ -3,6 +3,8 @@ import {
   capturePlanExecutionRunProvenance,
 } from "../../lib/planExecutionProvenance";
 import { buildToolPermissionActionRequest } from "../../lib/pendingToolReview";
+import { ENABLE_UNITY_OFFICIAL_MCP_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { getToolPresentationLabel } from "../../lib/toolPresentation";
 import { reduceRunTransition } from "../../lib/runTransitionReducer";
 import type { ToolReviewDecision } from "../../lib/toolReviewDecision";
 import {
@@ -73,6 +75,7 @@ export async function requestRuntimeV2ToolPermission(input: {
   readonly shellPermissionDecision?: ShellPermissionDecision;
   readonly signal?: AbortSignal;
 }): Promise<ToolReviewDecision> {
+  if (input.signal?.aborted) return { action: "error", error: "RUNTIME_V2_PERMISSION_REQUEST_CANCELED" };
   const set = input.ports.set;
   const externalRead = input.risk === "local_file_read";
   const normalizedTarget = externalRead
@@ -132,7 +135,9 @@ export async function requestRuntimeV2ToolPermission(input: {
     turnId: input.command.run.turnId,
     runId: input.command.run.runId,
     parentRunId: input.command.run.parentRunId,
-    title: String(turn?.title || turn?.userPrompt || input.toolName),
+    title: input.toolName === ENABLE_UNITY_OFFICIAL_MCP_TOOL
+      ? getToolPresentationLabel(input.toolName, input.ports.context.phaseLanguage)
+      : String(turn?.title || turn?.userPrompt || input.toolName),
     taskId,
     toolCall: permissionToolCall,
     ...(planExecution ? { planExecution } : {}),
@@ -278,10 +283,14 @@ export async function requestRuntimeV2ToolPermission(input: {
   if (input.signal?.aborted) abort();
   else input.signal?.addEventListener("abort", abort, { once: true });
 
-  await input.ports.recordUserWait?.(input.command.idempotencyKey, request.requestId, true);
-  const resolved = await decision;
-  if (!input.signal?.aborted) await input.ports.recordUserWait?.(input.command.idempotencyKey, request.requestId, false);
-  input.signal?.removeEventListener("abort", abort);
+  let resolved: ToolReviewDecision;
+  try {
+    if (!input.signal?.aborted) await input.ports.recordUserWait?.(input.command.idempotencyKey, request.requestId, true);
+    resolved = await decision;
+    if (!input.signal?.aborted) await input.ports.recordUserWait?.(input.command.idempotencyKey, request.requestId, false);
+  } finally {
+    input.signal?.removeEventListener("abort", abort);
+  }
   if (resolved.action === "accept" && (
     input.signal?.aborted ||
     !ownsRuntimeV2PermissionRun(input.ports.get(), input.command) ||

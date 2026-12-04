@@ -60,7 +60,10 @@ export function getRegisteredPersistedImageThumbnail(sourceDataUrl: string): str
 }
 
 /** Build a small, hard-capped preview for session history; never returns the source image. */
-export function createPersistedImageThumbnail(dataUrl: string): Promise<string | null> {
+export function createPersistedImageThumbnail(
+  dataUrl: string,
+  dimensions: readonly number[] = PERSISTED_THUMBNAIL_DIMENSIONS,
+): Promise<string | null> {
   return new Promise((resolve) => {
     const source = String(dataUrl || "");
     if (!source.startsWith("data:image/") || typeof Image === "undefined") {
@@ -69,26 +72,30 @@ export function createPersistedImageThumbnail(dataUrl: string): Promise<string |
     }
     const img = new Image();
     img.onload = () => {
-      for (let index = 0; index < PERSISTED_THUMBNAIL_DIMENSIONS.length; index += 1) {
-        const maxDimension = PERSISTED_THUMBNAIL_DIMENSIONS[index];
-        const ratio = Math.min(1, maxDimension / Math.max(img.width || 1, img.height || 1));
-        const width = Math.max(1, Math.round((img.width || 1) * ratio));
-        const height = Math.max(1, Math.round((img.height || 1) * ratio));
-        const canvas = document.createElement("canvas");
-        canvas.width = width;
-        canvas.height = height;
-        const context = canvas.getContext("2d");
-        if (!context) continue;
-        context.drawImage(img, 0, 0, width, height);
-        const thumbnail = canvas.toDataURL("image/jpeg", PERSISTED_THUMBNAIL_QUALITIES[index]);
-        if (
-          thumbnail !== source &&
-          thumbnail.startsWith("data:image/") &&
-          thumbnail.length <= MAX_PERSISTED_IMAGE_THUMBNAIL_CHARS
-        ) {
-          resolve(thumbnail);
-          return;
+      try {
+        for (const [index, maxDimension] of dimensions.entries()) {
+          const ratio = Math.min(1, maxDimension / Math.max(img.width || 1, img.height || 1));
+          const width = Math.max(1, Math.round((img.width || 1) * ratio));
+          const height = Math.max(1, Math.round((img.height || 1) * ratio));
+          const canvas = document.createElement("canvas");
+          canvas.width = width;
+          canvas.height = height;
+          const context = canvas.getContext("2d");
+          if (!context) continue;
+          context.drawImage(img, 0, 0, width, height);
+          const quality = PERSISTED_THUMBNAIL_QUALITIES[Math.min(index, PERSISTED_THUMBNAIL_QUALITIES.length - 1)];
+          const thumbnail = canvas.toDataURL("image/jpeg", quality);
+          if (
+            thumbnail !== source &&
+            thumbnail.startsWith("data:image/") &&
+            thumbnail.length <= MAX_PERSISTED_IMAGE_THUMBNAIL_CHARS
+          ) {
+            resolve(thumbnail);
+            return;
+          }
         }
+      } catch {
+        // Preview encoding is optional. Keep the original available in memory.
       }
       resolve(null);
     };

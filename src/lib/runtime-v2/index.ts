@@ -30,6 +30,7 @@ export * from "./subagentReport";
 export * from "./subagentHandoff";
 export * from "./terminal";
 export * from "./terminalFacts";
+export * from "./turnTasks";
 export * from "./validationReceipt";
 export * from "./validationAttempt";
 export * from "./workPlan";

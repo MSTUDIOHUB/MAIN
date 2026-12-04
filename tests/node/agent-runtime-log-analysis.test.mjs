@@ -6,8 +6,76 @@ import path from "node:path";
 
 import {
   analyzeAgentRuntimeEvents,
+  analyzeAgentRuntimeLog,
   parseAgentRuntimeLog,
 } from "../../scripts/analyze-agent-runtime-log.mjs";
+
+test("context audit joins physical attempts in dispatch order and handles cache cliffs, changes, and missing usage", () => {
+  const owner = { schemaVersion: 1, processId: "fixture-process", turnId: "turn", runId: "parent", lane: "main" };
+  const event = (suffix, payload) => ({ event: `store.runtime_v2_${suffix}`, timestamp: "1796009980.000", payload });
+  const dispatch = (sequence, prefixChanges = [], ownerOverrides = {}) => event("provider_context_audit", {
+    ...owner, commandKey: `command-${sequence}`, dispatchSequence: sequence, dispatchedAt: 10000 + sequence,
+    previousDispatchSequence: sequence > 1 ? sequence - 1 : null, prefixChanges, estimatedInputTokens: 10000,
+    estimates: { workspaceRules: 300, skillCatalog: 1600, skillBody: 400, mcpSchema: 1100 }, ...ownerOverrides,
+  });
+  const settle = (sequence, inputTokens, cachedInputTokens, ownerOverrides = {}) => event("provider_context_audit_settled", {
+    ...owner, dispatchSequence: sequence, inputTokens, cachedInputTokens, outputTokens: 12,
+    mcpSchemasWithoutCall: 1, estimatedMcpTokensWithoutCall: 300, ...ownerOverrides,
+  });
+  const second = dispatch(2, ["tool_order", "message_history"]);
+  const report = analyzeAgentRuntimeEvents([
+    dispatch(1), second, second, dispatch(3), dispatch(4, ["model", "protocol"]), dispatch(5, ["compaction"]),
+    dispatch(6, [], { runId: "child", lane: "child", parentRunId: "parent" }),
+    dispatch(7, [], { runId: "plan", lane: "plan" }),
+    settle(2, 22000, 0), settle(1, 12000, 11000), settle(3, 23000, 20000), settle(4, 24000, 0),
+    settle(6, 4000, null, { runId: "child" }), settle(7, 5000, 0, { runId: "plan" }),
+    event("provider_wire_shape", { ...owner, runId: "parent", commandKey: "command-2", inputTokens: 22000, cachedInputTokens: 0 }),
+  ]);
+  const { contextAudit: audit } = report.runs.find(run => run.runId === "parent");
+  assert.equal(audit.requests, 5, "deduplicate dispatch and ignore its old logical response shape");
+  assert.equal(audit.reportedInputRequests, 4);
+  assert.equal(audit.cachedInputTokens, 31000);
+  assert.equal(audit.uncachedInputTokens, 50000);
+  assert.deepEqual(audit.peak, { step: 4, inputTokens: 24000 });
+  assert.equal(audit.topInputSpikes[0].inputDelta, 10000);
+  assert.deepEqual(audit.cacheCliffs, [{ step: 2, lostTokens: 11000, ratioDrop: 11000 / 12000, changes: ["tool_order", "message_history"] }]);
+  assert.deepEqual(audit.configurationChanges, [{ step: 4, changes: ["model", "protocol"] }]);
+  assert.equal(audit.steps[4].settled, false);
+  assert.equal(audit.steps[4].inputTokens, null);
+  assert.equal(audit.sections.skillCatalog.estimatedInputShare, 0.16);
+  assert.equal(audit.mcpSchemasWithoutCall, 4);
+  assert.equal(report.runs.find(run => run.runId === "child").contextAudit.parentRunId, "parent");
+  assert.equal(report.runs.find(run => run.runId === "child").contextAudit.cachedInputTokens, null);
+  assert.equal(report.runs.find(run => run.runId === "plan").contextAudit.steps[0].lane, "plan");
+});
+
+test("legacy review baseline detects the true cold-cache step without inferring a schema change", () => {
+  const samples = [[4853, 0, 90], [5213, 4096, 189], [9395, 4254, 229], [16278, 8192, 355], [25789, 14336, 134],
+    [27892, 24576, 65], [28211, 26624, 91], [30488, 27784, 91], [32801, 28672, 140], [33712, 30720, 140],
+    [34695, 32768, 140], [35643, 33604, 140], [36590, 34816, 140], [37537, 0, 140], [38484, 36864, 3752]];
+  const log = samples.flatMap(([inputTokens, cachedInputTokens, outputTokens], index) => {
+    const identity = { runId: "baseline", turnId: "review", commandKey: `command-${index}` };
+    const streamId = `step-${index}`;
+    const at = 1796009980 + index;
+    return [
+      `[${at}.000] [info] [store.runtime_v2_context_prepared] ${JSON.stringify({ ...identity, allowedToolNames: ["read_file", "grep_search"], approximateToolSchemaChars: 4816, removedDecisionMessages: 0 })}`,
+      `[${at}.100] [info] [start_chat_stream] stream_id=${streamId} method=POST url=http://localhost/v1/chat/completions phase_timeout_ms=600000 model=private-model messages_len=2 stream=true`,
+      `[${at}.200] [info] [store.runtime_v2_provider_request_timing] ${JSON.stringify({ ...identity, stage: "first_chunk", streamId })}`,
+      `[${at}.900] [info] [store.runtime_v2_provider_wire_shape] ${JSON.stringify({ ...identity, inputTokens, cachedInputTokens, outputTokens })}`,
+    ];
+  }).join("\n");
+  const { contextAudit: audit } = analyzeAgentRuntimeLog(log).runs[0];
+  assert.equal(audit.requests, 15);
+  assert.equal(audit.inputTokens, 397581);
+  assert.equal(audit.cachedInputTokens, 307306);
+  assert.equal(audit.uncachedInputTokens, 90275);
+  assert.deepEqual(audit.peak, { step: 15, inputTokens: 38484 });
+  assert.deepEqual(audit.topInputSpikes.map(step => step.inputDelta), [9511, 6883, 4182, 2313, 2277]);
+  assert.deepEqual(audit.cacheCliffs, [{ step: 14, lostTokens: 34816, ratioDrop: 34816 / 36590, changes: [] }]);
+  assert.ok(audit.steps[14].cacheHitRatio > 0.95);
+  assert.equal(audit.sections.skillBody.estimatedInputShare, null);
+  assert.doesNotMatch(JSON.stringify(audit), /private-model|localhost/u);
+});
 
 test("v2 validation counts require a typed validation command and cancellation comes from one final fact", () => {
   const entries = [
@@ -326,4 +394,76 @@ test("Chat and analyze terminal logs retain real context removal metrics", () =>
     assert.equal(report.runs[0].maxAvailableContextEntries, 36);
     assert.equal(report.runs[0].maxDroppedContextEntries, 29);
   }
+});
+
+test("canceled contracted runs count deduplicated committed writes, unique files, contract state, replayed reads, repetition aborts, and single final projection", () => {
+  const turnId = "turn-canceled-contract";
+  const runId = "run-canceled-contract";
+  const files = [
+    "Assets/A.cs", "Assets/B.cs", "Assets/C.cs", "Assets/D.cs",
+    "Assets/E.cs", "Assets/F.cs", "Assets/G.cs", "Assets/H.cs", "Assets/A.cs",
+  ];
+  const lines = [
+    `[1796091426.000] [info] [store.runtime_v2_execute_admitted] {"turnId":"${turnId}","runId":"${runId}","strategy":"execute"}`,
+    `[1796091430.000] [info] [store.runtime_v2_source_receipt_replayed] {"turnId":"${turnId}","runId":"${runId}","toolName":"read_file","target":"Assets/A.cs"}`,
+    `[1796091431.000] [info] [store.runtime_v2_provider_protocol_failed] {"turnId":"${turnId}","runId":"${runId}","error":"STREAM_VISIBLE_TEXT_REPETITION: loop","repetitionAborted":true}`,
+    ...files.flatMap((file, idx) => {
+      const cmdKey = `${runId}:acting:execute_tool:attempt-${idx + 1}:k${idx}`;
+      const line = `[179609144${idx}.000] [info] [store.runtime_v2_tool_execution_completed] {"turnId":"${turnId}","runId":"${runId}","commandKind":"execute_tool","toolName":"replace_in_file","commandKey":"${cmdKey}","target":"${file}","status":"succeeded","effectKind":"workspace_change","mutationCommitted":true,"evidenceVersions":[{"kind":"mutation","target":"${file}","version":"sha256-${String(idx).repeat(64).slice(0, 64)}"}]}`;
+      // Simulate duplicate log replay for write 0 with same commandKey
+      return idx === 0 ? [line, line] : [line];
+    }),
+    `[1796096626.000] [info] [store.runtime_v2_context_prepared] {"turnId":"${turnId}","runId":"${runId}","mode":"validate","preferredValidationAvailable":true,"executionContractRevision":1,"executionContractCommittedTargets":["Assets/A.cs","Assets/B.cs","Assets/C.cs","Assets/D.cs","Assets/E.cs","Assets/F.cs","Assets/G.cs","Assets/H.cs"],"executionContractPendingTargets":{"count":9}}`,
+    `[1796096676.000] [info] [store.runtime_v2_projection_published] {"audience":"final","projectionId":"final-1","turnId":"${turnId}","runId":"${runId}","storeDisposition":"projected","projectionKind":"final","resultKind":"canceled","reason":"user_cancelled"}`,
+    `[1796096676.100] [warn] [store.runtime_v2_projection_skipped] {"audience":"final","projectionId":"final-1","turnId":"${turnId}","runId":"${runId}","storeDisposition":"deduped","projectionKind":"final","resultKind":"canceled","reason":"user_cancelled"}`,
+  ];
+  const report = analyzeAgentRuntimeEvents(parseAgentRuntimeLog(lines.join("\n")));
+  const run = report.runs[0];
+  assert.equal(run.committedMutations, 9);
+  assert.equal(run.committedMutationFileCount, 8);
+  assert.equal(run.replayedReadFileCalls, 1);
+  assert.equal(run.repetitionAborts, 1);
+  assert.equal(run.executionContractPendingTargetCount, 9);
+  assert.equal(run.validationPassRatio, "0/?", "this legacy run did not log its admitted slot count");
+  assert.equal(run.unityCompilationExecuted, false);
+  assert.equal(run.unityCompilationStatus, "not_executed");
+  assert.equal(run.finalProjectionCount, 1);
+});
+
+test("contract coverage follows the current revision and mutation boundary through compact logs and a canceled final", () => {
+  const ev = (name, payload) => ({ event: "store.runtime_v2_" + name, timestamp: "100", payload: { turnId: "t", runId: "r", ...payload } });
+  const legacy = ev("context_prepared", { executionContractRevision: 1,
+    executionContractCommittedTargets: { count: 10, head: ["a"], tail: ["z"] }, executionContractPendingTargets: ["x", "y"] });
+  const snapshot = (seq, revision, boundary, passed) => ({
+    executionContractRevision: revision, executionContractCoverageSequence: seq,
+    executionContractMutationBoundary: boundary, executionContractCommittedTargetCount: 10,
+    executionContractPendingTargetCount: 2, requiredValidationCount: 3, passedRequiredValidationCount: passed,
+  });
+  const check = ev("tool_execution_completed", { commandKind: "execute_validation", validationPassed: true, commandKey: "old-check" });
+  const old = ev("context_prepared", snapshot(12, 1, 8, 2));
+  const newer = ev("ledger_committed", { eventType: "tool.completed", ...snapshot(16, 2, 16, 0) });
+  const final = ev("projection_published", { audience: "final", projectionId: "final", storeDisposition: "projected", resultKind: "canceled", ...snapshot(20, 2, 16, 1) });
+  const { runs: [legacyOnly] } = analyzeAgentRuntimeEvents([legacy, check, check]);
+  assert.equal(legacyOnly.executionContractCommittedTargetCount, 10);
+  assert.equal(legacyOnly.executionContractPendingTargetCount, 2);
+  assert.equal(legacyOnly.validationPassRatio, "?/?");
+  assert.equal(legacyOnly.validationPasses, 1, "duplicate command logs count as a single attempt");
+  const { runs: [current], aggregate } = analyzeAgentRuntimeEvents([legacy, check, check, old, newer, final, old, final]);
+  assert.equal(current.executionContractRevision, 2);
+  assert.equal(current.validationPassRatio, "1/3");
+  assert.equal(aggregate.validationPassRatio, "1/3");
+  assert.equal(current.finalProjectionCount, 1);
+});
+
+test("a fragment and a shader check do not count as a C# compiler run", () => {
+  const events = ["project_fragment", "passed", "failed"].map((status, index) => ({
+    event: "store.runtime_v2_unity_compilation_completed", timestamp: "100",
+    payload: { turnId: "t", runId: "r", checkKind: index === 1 ? "shader_import" : "csharp", status, mutationSequence: index + 1 },
+  }));
+  const fragment = analyzeAgentRuntimeEvents(events.slice(0, 2)).runs[0];
+  assert.equal(fragment.unityCompilationExecuted, false);
+  assert.equal(fragment.unityCompilationStatus, "project_fragment");
+  const compiled = analyzeAgentRuntimeEvents(events).runs[0];
+  assert.equal(compiled.unityCompilationExecuted, true);
+  assert.equal(compiled.unityCompilationStatus, "failed");
 });

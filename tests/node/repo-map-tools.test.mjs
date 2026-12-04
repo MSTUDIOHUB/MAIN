@@ -42,6 +42,10 @@ function loadRepoMapToolsWithMock() {
     if (specifier === "./ipc") {
       return {
         buildRepositoryIndex: async () => fixtureIndex,
+        readSourceNavigation: async ({ path, symbol }) => symbol === "useCsvParser" ? {
+          kind: "navigation", path, reason: "file_outline", contentVersion: `sha256-${"c".repeat(64)}`,
+          symbols: [{ name: symbol, qualifiedName: symbol, selector: `${symbol}@8:1`, signature: "function useCsvParser()", startLine: 8, endLine: 17 }],
+        } : null,
       };
     }
     return localRequire(specifier);
@@ -70,7 +74,13 @@ test("repo_map_status reports built-in local index storage", async () => {
 test("repo_map_search and context locate symbols without returning full source", async () => {
   const search = JSON.parse(await repoMapSearch({ query: "useCsvParser" }, "/tmp/main-repo-map"));
   assert.equal(search.matches[0].file, "src/hooks/useCsvParser.ts");
-  assert.equal(search.matches[0].line, 4);
+  assert.equal(search.matches[0].line, 8);
+  assert.equal(search.matches[0].endLine, 17);
+  assert.equal(search.matches[0].selector, "useCsvParser@8:1");
+  assert.match(search.matches[0].contentVersion, /^sha256-/);
+  const stale = JSON.parse(await repoMapSearch({ query: "DashboardStore" }, "/tmp/main-repo-map")).matches[0];
+  assert.equal(stale.line, 10);
+  assert.equal(stale.endLine, undefined);
 
   const context = JSON.parse(await repoMapContext({ task: "fix csv parser dashboard flow" }, "/tmp/main-repo-map"));
   assert.ok(context.files.includes("src/hooks/useCsvParser.ts"));

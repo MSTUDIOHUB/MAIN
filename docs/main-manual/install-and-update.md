@@ -21,7 +21,7 @@ MAIN 的公开安装包通过 GitHub Releases 分发，应用内也提供手动�
 ## 前置条件
 
 - 访问 MAIN 的公开下载页面或官网入口。
-- macOS 用户需要允许安装来自开发者或下载来源的应用。
+- macOS 需要 Apple Silicon 芯片，并允许安装来自开发者或下载来源的应用。
 - Windows 用户建议下载面向 Windows 11 x64 的安装包或便携包。
 
 ## 步骤

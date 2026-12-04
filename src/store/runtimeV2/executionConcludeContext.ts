@@ -71,7 +71,7 @@ export function buildCompactRuntimeV2ConcludeConversation(input: {
         }
         return call;
       });
-      return changed ? { ...message, tool_calls: toolCalls } : message;
+      return changed ? { ...message, tool_calls: toolCalls, providerAssistantReplay: undefined } : message;
     }
     return message;
   });

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { mkdir, readdir, unlink } from "node:fs/promises";
+import { stat, mkdir, readdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -134,7 +134,7 @@ function normalizeUrlForBrowser(rawUrl, workspace) {
     throw new Error("browser_evaluate only supports http(s) localhost URLs or workspace file:// URLs.");
   }
 
-  const hostname = parsed.hostname.toLowerCase();
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   const localHosts = new Set(["localhost", "127.0.0.1", "::1", "0.0.0.0"]);
   if (!localHosts.has(hostname) && !hostname.endsWith(".localhost")) {
     throw new Error("browser_evaluate is local-only; use localhost, 127.0.0.1, [::1], or file:// workspace URLs.");
@@ -155,11 +155,21 @@ function resolveWorkspaceFile(value, workspace) {
 }
 
 async function loadChromium() {
+  const runtime = fileURLToPath(new URL("../browser-runtime/runtime/", import.meta.url));
+  if ((await stat(path.join(runtime, "manifest.json")).catch(() => null))?.isFile()) {
+    const module = await import(pathToFileURL(path.join(runtime, "playwright-core", "index.mjs")).href);
+    const name = process.platform === "win32" ? "chrome-headless-shell.exe" : "chrome-headless-shell";
+    const executablePath = path.join(runtime, `${process.platform}-${process.arch}`, "chromium", name);
+    if (!(await stat(executablePath).catch(() => null))?.isFile()) {
+      throw new Error(`Packaged Chromium headless shell is missing for ${process.platform}-${process.arch}.`);
+    }
+    return { chromium: module.chromium, executablePath };
+  }
   const errors = [];
   for (const specifier of ["playwright", "@playwright/test"]) {
     try {
       const mod = await import(specifier);
-      if (mod.chromium) return mod.chromium;
+      if (mod.chromium) return { chromium: mod.chromium };
     } catch (error) {
       errors.push(`${specifier}: ${error?.message || String(error)}`);
     }
@@ -378,7 +388,7 @@ function finalizeValidationOutcome(result, failOnConsoleError) {
       `${result.validationSpecError.code}: ${result.validationSpecError.message}`,
     );
   } else if (result.error) {
-    addFailure("runtime_error", result.error);
+    addFailure(result.prerequisiteFailure || "runtime_error", result.error);
   }
   if (typeof result.status === "number" && (result.status < 200 || result.status >= 400)) {
     addFailure("http_status", `navigation returned HTTP ${result.status}`);
@@ -907,13 +917,15 @@ async function main() {
     durationMs: 0,
     error: null,
     navigationCompleted: false,
+    prerequisiteFailure: null,
   };
 
   let browser;
   let page;
+  let startingRuntime = true;
   try {
-    const chromium = await loadChromium();
-    browser = await chromium.launch({ headless: true });
+    const { chromium, executablePath } = await loadChromium();
+    browser = await chromium.launch({ headless: true, executablePath });
     const context = await browser.newContext({
       ignoreHTTPSErrors: true,
       viewport: {
@@ -922,6 +934,7 @@ async function main() {
       },
     });
     page = await context.newPage();
+    startingRuntime = false;
 
     page.on("console", (message) => {
       const item = { type: message.type(), text: message.text() };
@@ -994,6 +1007,12 @@ async function main() {
   } catch (error) {
     result.error = error?.message || String(error);
     result.validationSpecError = error?.validationSpecError || null;
+    if (startingRuntime) {
+      result.prerequisiteFailure = "browser_runtime_unavailable";
+    } else if (!result.navigationCompleted && /^https?:/i.test(normalizedUrl) &&
+      /(?:ERR_CONNECTION_REFUSED|ECONNREFUSED|ERR_CONNECTION_TIMED_OUT|ETIMEDOUT|ERR_ADDRESS_UNREACHABLE)/.test(result.error)) {
+      result.prerequisiteFailure = "browser_service_not_ready";
+    }
   } finally {
     if (page) {
       try {
@@ -1001,7 +1020,7 @@ async function main() {
       } catch {
         // Preserve the original navigation or action failure.
       }
-      if (shouldCaptureScreenshot) {
+      if (shouldCaptureScreenshot && !result.prerequisiteFailure) {
         try {
           await captureScreenshot(page, result, workspace);
         } catch (error) {

@@ -6,6 +6,7 @@ import type { SkillCatalogSnapshot } from "../../lib/agentSkills";
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
 import type { ProjectBaselineContext } from "../../lib/projectBaseline";
 import type { TurnInputContextSignals } from "../../lib/turnIntake";
+import type { RuntimeV2PreparedChatAnswer, RuntimeV2PreparedWorkspaceRead } from "../../lib/submissionRuntimeContracts";
 import type {
 } from "../../lib/submit/turnSubmission";
 
@@ -37,6 +38,11 @@ export interface RuntimeV2SubmissionContext {
   readonly effectiveRunIntent: ResolvedRunIntent;
   readonly runtimeRunIntent: ResolvedRunIntent;
   readonly requiredCapabilities?: readonly TurnCapability[];
+  readonly preparedChatAnswer?: RuntimeV2PreparedChatAnswer;
+  readonly preparedWorkspaceRead?: RuntimeV2PreparedWorkspaceRead;
+  readonly sourceInvestigationTurnId?: string;
+  /** Frozen by the read-only runner from the exact Turn checkpoint on restore. */
+  readonly readOnlyStrategy?: "chat" | "analyze";
   readonly semanticWorkType?: SemanticTaskIntent["workType"];
   readonly effectiveCommandDirective?: CommandDirective | null;
   readonly intentClarification?: import("../../lib/turnClarification").TurnClarification;
@@ -82,6 +88,7 @@ export interface RuntimeV2SubmissionContext {
 export interface RuntimeV2ObjectiveAdmission {
   readonly objective: string;
   readonly completionRequirement?: RuntimeV2CompletionRequirement;
+  readonly desktopValidationRequested?: true;
   readonly capabilityRestrictions?: readonly TurnCapability[];
   readonly approvalRequiredCapabilities?: readonly TurnCapability[];
   readonly constraints: readonly string[];
@@ -90,6 +97,22 @@ export interface RuntimeV2ObjectiveAdmission {
     readonly text: string;
     readonly evidenceRequirement?: "static" | "behavioral" | "interaction";
   }[];
+}
+
+const DESKTOP_VALIDATION_SURFACE = /(?:\bcomputer_use\b|\b(?:desktop|os|system)[- ]level\b|\bdesktop\s+(?:control|input|automation|interaction|validation|mouse|keyboard)\b|\b(?:real|actual|system)\s+(?:[\w-]+\s+){0,3}(?:desktop|window|mouse|keyboard)\b|桌面(?:级|窗口|控制|输入|鼠标|键盘|操作|自动化|验证)|真实(?:的)?(?:桌面|系统|鼠标|窗口|键盘|按键)|系统(?:级|鼠标|键盘|窗口|辅助功能))/i;
+const DESKTOP_OPERATION_REQUEST = /(?:\b(?:use|run|perform|test|verify|validate|check|drive|control|click|press|type|send|open|activate|inspect|take|capture)\b|使用|用|通过|执行|验证|验收|操作|点击|按下|发送|打开|切换|控制|检查|截取)/i;
+const DESKTOP_OPERATION_EXCLUSION = /(?:^\s*(?:(?:why|whether|if|when|example|what|how|explain|discuss|describe)\b|为什么|是否|如果|假设|比如|例如|说明|解释)|\b(?:do not|don['’]t|must not|never|without|avoid|instead of|no|forbid|disable)\b|不要|不用|不使用|不得|禁止|避免|无需|不需要|仅限|只允许)/i;
+
+/** Opt in only from the current user's words at admission. In-game mouse or
+ * keyboard behavior alone does not request OS-level control. */
+export function explicitlyRequestsDesktopControl(request: string): boolean {
+  const prose = request
+    .replace(/```[\s\S]*?(?:```|$)/g, " ")
+    .replace(/^\s*>.*$/gm, " ")
+    .replace(/“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"\n]*"/g, " ");
+  const clauses = prose.split(/[。！？.!?；;\n]+/).filter(clause => DESKTOP_VALIDATION_SURFACE.test(clause));
+  if (clauses.some(clause => DESKTOP_OPERATION_EXCLUSION.test(clause))) return false;
+  return clauses.some(clause => DESKTOP_OPERATION_REQUEST.test(clause));
 }
 
 function executeCompletionRequirement(context: RuntimeV2SubmissionContext, request: string): RuntimeV2CompletionRequirement | undefined {
@@ -137,12 +160,15 @@ export function resolveRuntimeV2ObjectiveAdmission(
   const review = context.approvalRequiredCapabilities === undefined ? {} : {
     approvalRequiredCapabilities: normalizeTurnApprovalCapabilities(context.approvalRequiredCapabilities),
   };
+  const desktop = context.runtimeRunIntent === "execute" && explicitlyRequestsDesktopControl(fallbackObjective)
+    ? { desktopValidationRequested: true as const } : {};
   if (supplied?.acceptanceCriteria.length) {
     return {
       objective: String(supplied.objective || fallbackObjective).trim(),
       ...(completionRequirement ? { completionRequirement } : {}),
       ...restrictions,
       ...review,
+      ...desktop,
       constraints: [...(supplied.constraints || [])],
       acceptanceCriteria: supplied.acceptanceCriteria.map((criterion) => ({
         ...criterion,
@@ -155,6 +181,7 @@ export function resolveRuntimeV2ObjectiveAdmission(
     ...(completionRequirement ? { completionRequirement } : {}),
     ...restrictions,
     ...review,
+    ...desktop,
     constraints: [],
     acceptanceCriteria: [{
       id: "criterion-user-objective",

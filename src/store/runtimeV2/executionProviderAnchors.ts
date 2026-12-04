@@ -27,7 +27,7 @@ export function upsertRuntimeV2ContextAnchor(
     typeof message.content === "string" &&
     message.content.startsWith(prefix)
   );
-  const message: AgentMessage = { role: "system", content };
+  const message: AgentMessage = { role: "system", runtimeSystemOrigin: "main_runtime_v2", content };
   if (existing >= 0) live.messages.splice(existing, 1);
   live.messages.push(message);
 }

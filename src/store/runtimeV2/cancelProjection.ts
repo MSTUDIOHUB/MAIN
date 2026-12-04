@@ -206,7 +206,19 @@ export async function projectRuntimeV2CanceledTurn<
     if (existingEmergency) throw new Error("RUNTIME_V2_EXISTING_EMERGENCY_TERMINAL");
     if (!hadRun) await controller.startRun(run);
     await controller.finishTerminal("canceled", input.reason, input.message);
-    await controller.resumeTerminalProjection();
+    const snapshotAggregate = controller.snapshot().aggregate;
+    const publishedFinal = Boolean(
+      snapshotAggregate?.events.some(
+        (event) => event.type === "projection.published" && event.audience === "final",
+      ) &&
+      Array.isArray(projected.taskFlow) &&
+      projected.taskFlow.some(
+        (block: any) => block.turnId === input.turnId && block.type === "agent" && block.visibility === "assistant_final",
+      ),
+    );
+    if (!publishedFinal) {
+      await controller.resumeTerminalProjection();
+    }
     outcome = controller.snapshot().aggregate?.terminalOutcome || null;
   } catch (error) {
     const reasonCode = existingEmergency?.reasonCode || runtimeV2CheckpointWriteFailureReason(error);

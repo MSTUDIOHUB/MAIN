@@ -8,6 +8,11 @@ import { useAppStore } from "../store/useAppStore";
 import { allowImplicitFromConfig, parseSkillDocument } from "../lib/agentSkills";
 import { normalizeExternalSkillSelections, resolveExternalSkillMode } from "../lib/externalSkillSelections";
 import { isExternalSkillSourceEnabled, normalizeExternalSkillSources } from "../lib/externalSkillSources";
+import {
+  listBuiltinEngineeringSkillSpecs,
+  normalizeBuiltinEngineeringSkillModes,
+  type BuiltinEngineeringSkillMode,
+} from "../lib/builtinEngineeringSkills";
 import { isSafeProtocolPackagePath } from "../lib/protocolPackages";
 import { discoverPersonalAgentSkills, extractGlobalSkillPackage, fetchAndInstallGithubSkillPackage, loadGlobalSkillPackageCatalog } from "../lib/ipc";
 import type { Skill } from "../lib/appTypes";
@@ -102,6 +107,10 @@ const SKILLS_COPY = {
     addExternal: "添加到 MAIN", externalScope: "作用范围", externalMode: "使用方式", externalProject: "当前项目", externalGlobal: "全局 · 所有项目",
     externalUnadded: "未添加", externalAuto: "自动匹配", externalManual: "仅手动调用", externalDisabled: "已停用", externalStatus: "MAIN 当前状态：",
     externalScopeHint: "项目设置优先于全局；切换范围可分别设置。", externalSourceManual: "来源规则要求仅手动调用。",
+    builtinEngineeringTitle: "内置工程技能",
+    builtinEngineeringHint: "随 MAIN 内置，默认支持 $技能名 显式调用，也可按需开启模型自动匹配或停用。",
+    viewInstructions: "查看说明",
+    hideInstructions: "收起说明",
     foundSkills: (count: number) => `发现 ${count} 个技能`,
     containsSkills: (count: number) => `包含 ${count} 个技能`,
     previewUnavailable: "部分技能说明无法完整解析或读取；请检查 SKILL.md 格式和文件访问权限后重试导入。",
@@ -163,6 +172,10 @@ const SKILLS_COPY = {
     addExternal: "Add to MAIN", externalScope: "Scope", externalMode: "Invocation", externalProject: "Current project", externalGlobal: "Global · All projects",
     externalUnadded: "Not added", externalAuto: "Automatic matching", externalManual: "Manual invocation only", externalDisabled: "Disabled", externalStatus: "Current MAIN status:",
     externalScopeHint: "Project settings override global settings. Switch scope to configure each.", externalSourceManual: "The source Skill requires manual invocation.",
+    builtinEngineeringTitle: "Built-in Engineering Skills",
+    builtinEngineeringHint: "Bundled with MAIN. Available via $skill out of the box, or switch each skill to Auto or Disabled.",
+    viewInstructions: "View instructions",
+    hideInstructions: "Hide instructions",
     foundSkills: (count: number) => `Found ${count} Skills`,
     containsSkills: (count: number) => `Contains ${count} Skills`,
     previewUnavailable: "Some Skill documents could not be fully parsed or read. Check the SKILL.md format and file access, then import again.",
@@ -260,8 +273,11 @@ export default function SkillsModal({
   const setExternalSkillSelection = useAppStore((s) => s.setExternalSkillSelection);
   const externalSkillSources = useAppStore((s) => s.externalSkillSources);
   const setExternalSkillSource = useAppStore((s) => s.setExternalSkillSource);
+  const builtinEngineeringSkillModes = useAppStore((s) => s.builtinEngineeringSkillModes);
+  const setBuiltinEngineeringSkillMode = useAppStore((s) => s.setBuiltinEngineeringSkillMode);
   const applyGithubSkillUpdate = useAppStore((s) => s.applyGithubSkillUpdate);
   const copy = SKILLS_COPY[language];
+  const [expandedBuiltinSkillId, setExpandedBuiltinSkillId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [formType, setFormType] = useState<"instruction" | "package">("instruction");
   const [formName, setFormName] = useState("");
@@ -699,6 +715,96 @@ export default function SkillsModal({
                     </div>
                   </div>
                 ))}
+              </div>
+              <div className="mt-6 border-t pt-5" style={{ borderColor: "var(--surface-border)" }}>
+                <div className="mb-3">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-[#e4e4e7]">
+                    {copy.builtinEngineeringTitle}
+                  </h3>
+                  <p className="mt-1 text-[11px] text-[#a1a1aa]">{copy.builtinEngineeringHint}</p>
+                </div>
+                <div className="space-y-3">
+                  {(() => {
+                    const normalizedModes = normalizeBuiltinEngineeringSkillModes(
+                      builtinEngineeringSkillModes,
+                    );
+                    const controlStyle = {
+                      background: "var(--surface-0)",
+                      borderColor: "var(--surface-border)",
+                      color: "var(--surface-text)",
+                    };
+                    return listBuiltinEngineeringSkillSpecs().map((spec) => {
+                      const currentMode = normalizedModes[spec.skillId];
+                      const isExpanded = expandedBuiltinSkillId === spec.id;
+                      const isEnabled = currentMode !== "disabled";
+                      return (
+                        <div
+                          key={spec.id}
+                          className={`rounded-lg border p-4 transition-colors shadow-sm ${
+                            isEnabled ? "theme-subtle-bg theme-border" : "bg-[#000000] border-[#27272a]"
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  className={`text-[13px] font-bold truncate ${
+                                    isEnabled ? "text-white" : "text-[#e4e4e7]"
+                                  }`}
+                                >
+                                  {spec.name}
+                                </span>
+                                <IconShield className="w-3 h-3 text-[#71717a] shrink-0" title={copy.builtIn} />
+                              </div>
+                              <p className="mt-1.5 text-[11px] text-[#a1a1aa] leading-relaxed">
+                                {spec.description}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <select
+                                aria-label={`${spec.name}: ${copy.externalMode}`}
+                                value={currentMode}
+                                onChange={(event) =>
+                                  setBuiltinEngineeringSkillMode(
+                                    spec.skillId,
+                                    event.target.value as BuiltinEngineeringSkillMode,
+                                  )
+                                }
+                                className="rounded-md border px-2 py-1.5 text-[11px] theme-ring"
+                                style={controlStyle}
+                              >
+                                <option value="auto">{copy.externalAuto}</option>
+                                <option value="manual">{copy.externalManual}</option>
+                                <option value="disabled">{copy.externalDisabled}</option>
+                              </select>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedBuiltinSkillId(isExpanded ? null : spec.id)
+                                }
+                                className="rounded-md border px-2.5 py-1.5 text-[11px] font-medium transition-colors"
+                                style={controlStyle}
+                              >
+                                {isExpanded ? copy.hideInstructions : copy.viewInstructions}
+                              </button>
+                            </div>
+                          </div>
+                          {isExpanded && (
+                            <div
+                              className="mt-3 max-h-60 overflow-y-auto rounded-md border p-3 text-xs"
+                              style={{
+                                borderColor: "var(--surface-border)",
+                                background: "var(--surface-0)",
+                              }}
+                            >
+                              <MarkdownRenderer content={spec.content} />
+                            </div>
+                          )}
+                        </div>
+                      );
+                    });
+                  })()}
+                </div>
               </div>
             </>
           ) : (

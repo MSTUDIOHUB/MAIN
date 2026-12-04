@@ -1,13 +1,14 @@
 // @ts-nocheck
 import { isQueuedWorkspaceGuidanceEligible } from "../store/workspaceGuidance";
-import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
-import { IconAt, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconChevronUp as IconChevronUpIcon, IconImageIcon, IconRefresh, IconSearch, IconSettings, IconStop, IconZap, IconGlobe, IconShield, IconSubagent } from "./Icons";
+import React, { useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
+import { IconAt, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconChevronUp as IconChevronUpIcon, IconImageIcon, IconRefresh, IconSearch, IconSettings, IconStop, IconZap, IconGlobe, IconShield, IconSubagent, IconGauge } from "./Icons";
 import MainOnboardingPanel from "./MainOnboardingPanel";
 import ProjectInitReviewModal from "./ProjectInitReviewModal";
 import KnowledgePicker from "./KnowledgePicker";
 import { getKnowledgePickerSession, applyKnowledgePickerSelection } from "../lib/knowledgePicker";
 import { knowledgeReferenceIdentity, type KnowledgeReference } from "../lib/knowledgeReferences";
-import { resolveSessionWorkspaceKey } from "../lib/sessionTypes";
+import { resolveSessionRuntimeKey, resolveSessionWorkspaceKey } from "../lib/sessionTypes";
+import { getLiveTurnProviderUsage, subscribeTurnProviderUsage, summarizeTurnProviderUsage } from "../lib/providerTokenUsage";
 import ToggleSwitch from "./ToggleSwitch";
 import type { ProjectInitReviewPhase } from "./ProjectInitReviewModal";
 import { getAllWorkspaceFiles, fuzzyFilterFiles } from "../utils/fsUtils";
@@ -15,6 +16,7 @@ import { compressImage, getImageFilesFromClipboard, processImageFile } from "../
 import { estimateTokens } from "../lib/contextTrim";
 import { ingestAttachmentBytes } from "../lib/ipc";
 import { useAppStore } from "../store/useAppStore";
+import { useEffectiveThemeMode } from "./useThemePalette";
 import type { AgentMessage, ContentPart } from "../lib/agentMessages";
 import { createWorkspaceFileIndexController } from "../lib/workspaceFileIndex";
 import { getIntentPolicy, getMainIntentShortcuts, getRunIntentCategoryLabel, getRunIntentLabel, parseMainDebugShortcut, parseMainIntentShortcutForMode, resolveComposerIntentSuggestion } from "../lib/runIntent";
@@ -259,6 +261,10 @@ export default function Composer({
     documentRef?: import("../lib/planDocuments").PlanDocumentRef;
   } | null>(null);
   const [showWebSearchPanel, setShowWebSearchPanel] = useState(false);
+  const [isCloudUsageHovered, setIsCloudUsageHovered] = useState(false);
+  const [isCloudUsageFocused, setIsCloudUsageFocused] = useState(false);
+  const [isCloudUsagePinned, setIsCloudUsagePinned] = useState(false);
+  const [cloudUsageDismissed, setCloudUsageDismissed] = useState(false);
   const [allFiles, setAllFiles] = useState<string[]>([]);
   const [isFilesLoading, setIsFilesLoading] = useState(false);
   const [isSubmitPending, setIsSubmitPending] = useState(false);
@@ -274,6 +280,7 @@ export default function Composer({
   const skillLoadRequestIdRef = useRef(0);
   const skillLoadOwnerRef = useRef(null);
   const webSearchPanelRef = useRef<HTMLDivElement>(null);
+  const cloudUsageRef = useRef<HTMLDivElement>(null);
   const composerShellRef = useRef<HTMLDivElement>(null);
   const helpButtonRef = useRef<HTMLButtonElement>(null);
   const slashAnchorRef = useRef(-1);
@@ -292,9 +299,27 @@ export default function Composer({
   // ── Context usage estimation ──
   const agentMessages = useAppStore((s) => s.agentMessages);
   const activeProfile = useAppStore((s) => s.config.activeProfile);
-  const themeMode = useAppStore((s) => s.config.themeMode);
+  const themeMode = useEffectiveThemeMode();
   const contextLimit = useAppStore((s) => s.config.local.contextLimit);
   const language = useAppStore((s) => s.config.language);
+  const usageSessionKey = useAppStore((s) => resolveSessionRuntimeKey(s.currentWorkspace, s.currentSessionId));
+  const usageTurnId = useAppStore((s) => {
+    if (s.currentTurnId && s.conversationTurns.some((turn) => turn.id === s.currentTurnId && turn.uiVisibility !== "internal")) {
+      return s.currentTurnId;
+    }
+    for (let index = s.conversationTurns.length - 1; index >= 0; index--) {
+      const turn = s.conversationTurns[index];
+      if (turn.uiVisibility !== "internal") return turn.id;
+    }
+    return null;
+  });
+  const usageCheckpoint = useAppStore((s) => usageTurnId ? s.runtimeV2Checkpoints[usageTurnId] : undefined);
+  const usageOwner = useMemo(() => usageSessionKey && usageTurnId
+    ? { sessionKey: usageSessionKey, turnId: usageTurnId } : null, [usageSessionKey, usageTurnId]);
+  const getUsageSnapshot = useCallback(() => getLiveTurnProviderUsage(usageOwner), [usageOwner]);
+  const liveUsage = useSyncExternalStore(subscribeTurnProviderUsage, getUsageSnapshot);
+  const apiUsage = useMemo(() => summarizeTurnProviderUsage(usageOwner, liveUsage, usageCheckpoint),
+    [usageOwner, liveUsage, usageCheckpoint]);
   const storeInput = useAppStore((s) => s.input);
   const setStoreInput = useAppStore((s) => s.setInput);
   const workspaceContentVersion = useAppStore((s) => s.workspaceContentVersion);
@@ -303,6 +328,7 @@ export default function Composer({
   const skills = useAppStore((s) => s.skills);
   const externalSkillSelections = useAppStore((s) => s.externalSkillSelections);
   const externalSkillSources = useAppStore((s) => s.externalSkillSources);
+  const builtinEngineeringSkillModes = useAppStore((s) => s.builtinEngineeringSkillModes);
   const isPlanApproved = useAppStore((s) => s.isPlanApproved);
   const planTasks = useAppStore((s) => s.planTasks);
   const planStage = useAppStore((s) => s.planStage);
@@ -358,11 +384,11 @@ export default function Composer({
     ? "Queue as a durable next turn. It will start in FIFO order after the current run. Enter queues by default."
     : "排队为持久化的新回合；当前执行结束后按 FIFO 顺序开始。回车默认排队。";
   const autoReviewTitle = language === "en"
-    ? "Auto Review: approve non-destructive tool requests in this session, including file changes, commands, local file reads, MCP actions, and browser validation."
-    : "自动审查：本会话内自动批准非破坏性工具请求，包括文件修改、终端命令、本地文件读取、MCP 动作和浏览器验证。";
+    ? "Auto Review approves eligible actions within this session’s allowed scopes. Desktop control and destructive actions require approval each time."
+    : "自动审查会批准本会话授权范围内的操作。桌面控制和破坏性操作每次单独审批。";
   const autoReviewLockedTitle = language === "en"
-    ? "Auto Review is active for this run and can be changed after the run stops."
-    : "自动审查已在本轮执行中启用，执行停止后才能关闭。";
+    ? "Auto Review is active for this run and can be changed after it stops. Desktop control and destructive actions require approval each time."
+    : "自动审查已在本轮启用，可在本轮结束后修改。桌面控制和破坏性操作每次单独审批。";
   const subagentPreferenceTitle = language === "en"
     ? preferSubagents
       ? "Proactive collaboration is on. MAIN launches subagents for independent work when the model lane allows it. The parent keeps progressing, and simple or linear work stays direct."
@@ -548,12 +574,78 @@ export default function Composer({
     return historyTokens + inputTokens + imageTokens;
   }, [agentMessages, debouncedInput, pendingImages]);
 
+  const showCloudUsageTooltip =
+    activeProfile === "cloud" &&
+    !cloudUsageDismissed &&
+    (isCloudUsageHovered || isCloudUsageFocused || isCloudUsagePinned);
+
+  useEffect(() => {
+    if (activeProfile === "cloud") return;
+    setIsCloudUsageHovered(false);
+    setIsCloudUsageFocused(false);
+    setIsCloudUsagePinned(false);
+    setCloudUsageDismissed(false);
+  }, [activeProfile]);
+
+  useEffect(() => {
+    if (!showCloudUsageTooltip) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setCloudUsageDismissed(true);
+        setIsCloudUsagePinned(false);
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [showCloudUsageTooltip]);
+
+  useEffect(() => {
+    if (!isCloudUsagePinned) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (cloudUsageRef.current && !cloudUsageRef.current.contains(event.target as Node)) {
+        setIsCloudUsagePinned(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    return () => document.removeEventListener("mousedown", handlePointerDown);
+  }, [isCloudUsagePinned]);
+
   const rawUsagePercent = contextLimit > 0 ? (currentTokens / contextLimit) * 100 : 0;
   const usagePercent = Math.min(100, Math.round(rawUsagePercent * 10) / 10);
-  const cloudTokenLabel = language === "en" ? `~${currentTokens} tok` : `~${currentTokens} tokens`;
-  const cloudTokenTitle = language === "en"
-    ? "Cloud mode does not use the local context compression limit"
-    : "云端模式不使用本地上下文压缩阈值";
+  const usageEnglish = language === "en";
+  const tokenNumber = (count: number) => count.toLocaleString(usageEnglish ? "en-US" : "zh-CN");
+  const cloudUsageTriggerLabel = usageEnglish ? "Cloud token usage" : "云端 Token 用量";
+  const contextLabel = usageEnglish ? "Estimated context" : "预估上下文消耗";
+  const cloudContextEstimate = `~${tokenNumber(currentTokens)} tokens`;
+  const contextTitle = usageEnglish
+    ? "Estimated tokens for the current conversation history, draft and pending images"
+    : "估算当前会话历史、草稿和待发送图片所占用的 Token";
+  const localContextTitle = `${contextTitle}\n${tokenNumber(currentTokens)} / ${tokenNumber(contextLimit)} tokens`;
+  const apiLabel = usageEnglish ? "Turn API reported" : "本轮 API 已回报";
+  const usageWaiting = usageEnglish ? "waiting for usage" : "等待回报";
+  const usageMissing = usageEnglish ? "unavailable" : "未提供";
+  const usagePartial = usageEnglish ? " (partial)" : "（部分）";
+  const apiUsageValue = apiUsage.reported
+    ? `${tokenNumber(apiUsage.totalTokens)} tokens${apiUsage.unreported || apiUsage.restored ? usagePartial : ""}`
+    : apiUsage.pending ? usageWaiting : usageOwner ? usageMissing : "—";
+  const apiDetails = apiUsage.reported ? [
+    usageEnglish
+      ? `Input ${tokenNumber(apiUsage.inputTokens)} · Output ${tokenNumber(apiUsage.outputTokens)}`
+      : `输入 ${tokenNumber(apiUsage.inputTokens)} · 输出 ${tokenNumber(apiUsage.outputTokens)}`,
+    ...(apiUsage.cacheReports ? [usageEnglish
+      ? `Cached input ${tokenNumber(apiUsage.cachedInputTokens)}${apiUsage.cacheReports !== apiUsage.reported ? usagePartial : ""}`
+      : `缓存命中输入 ${tokenNumber(apiUsage.cachedInputTokens)}${apiUsage.cacheReports !== apiUsage.reported ? usagePartial : ""}`] : []),
+    ...(apiUsage.cacheReports === apiUsage.reported ? [usageEnglish
+      ? `Uncached input ${tokenNumber(apiUsage.inputTokens - apiUsage.cachedInputTokens)}`
+      : `缓存未命中输入 ${tokenNumber(apiUsage.inputTokens - apiUsage.cachedInputTokens)}`] : []),
+  ] : [];
+  const apiExtraLines = [
+    ...apiDetails,
+    ...(apiUsage.pending ? [usageEnglish ? `${apiUsage.pending} requests pending` : `${apiUsage.pending} 次请求等待回报`] : []),
+    ...(apiUsage.unreported ? [usageEnglish ? `${apiUsage.unreported} requests without usage` : `${apiUsage.unreported} 次请求未回报用量`] : []),
+    ...(apiUsage.restored ? [usageEnglish ? "Restored usage covers saved model responses" : "恢复的用量覆盖已保存的模型响应"] : []),
+  ];
 
   const ensureWorkspaceFilesLoaded = useCallback(async (options?: { forceRefresh?: boolean }) => {
     if (!currentWorkspace) {
@@ -755,7 +847,9 @@ export default function Composer({
     const state = useAppStore.getState();
     return owner && String(state.currentWorkspace || "").trim() === owner.workspace &&
       state.currentSessionId === owner.sessionId && state.skills === owner.skills &&
-      state.externalSkillSelections === owner.externalSkillSelections && state.externalSkillSources === owner.externalSkillSources;
+      state.externalSkillSelections === owner.externalSkillSelections &&
+      state.externalSkillSources === owner.externalSkillSources &&
+      state.builtinEngineeringSkillModes === owner.builtinEngineeringSkillModes;
   }, []);
   useEffect(() => {
     if (!showSkillMenu || !skillMenuOpenRef.current) return;
@@ -763,7 +857,7 @@ export default function Composer({
     const owner = {
       workspace: String(currentWorkspace || "").trim(),
       sessionId: useAppStore.getState().currentSessionId,
-      skills, externalSkillSelections, externalSkillSources,
+      skills, externalSkillSelections, externalSkillSources, builtinEngineeringSkillModes,
     };
     skillLoadOwnerRef.current = owner;
     setSkillCandidates([]);
@@ -781,7 +875,7 @@ export default function Composer({
       setIsSkillsLoading(false);
     });
     return () => { if (skillLoadRequestIdRef.current === requestId) skillLoadRequestIdRef.current += 1; };
-  }, [showSkillMenu, currentWorkspace, skills, externalSkillSelections, externalSkillSources, isCurrentSkillOwner]);
+  }, [showSkillMenu, currentWorkspace, skills, externalSkillSelections, externalSkillSources, builtinEngineeringSkillModes, isCurrentSkillOwner]);
 
   const visibleSkillItems = useMemo(() => filterSkillPickerCandidates(skillCandidates, skillSession?.query || ""), [skillCandidates, skillSession?.query]);
   useEffect(() => { setHighlightedSkillIndex(0); }, [skillSession?.query, skillCandidates]);
@@ -1045,6 +1139,7 @@ export default function Composer({
     closeMentionMenu();
     closeSlashMenu();
     setShowWebSearchPanel(false);
+    setIsCloudUsagePinned(false);
     setShowMainOnboarding(true);
   }, [closeMentionMenu, closeSlashMenu, dismissMainOnboarding,  showMainOnboarding]);
 
@@ -1187,8 +1282,8 @@ export default function Composer({
     if (nextValue) {
       const confirmed = await safeConfirmAsync(
         language === "en"
-          ? "Turn on Auto Review for this session? MAIN will automatically approve non-destructive file changes, terminal commands, local file reads, MCP actions, and browser validation while the session is active."
-          : "要为本会话开启自动审查吗？开启后 MAIN 会自动批准非破坏性文件修改、终端命令、本地文件读取、MCP 动作和浏览器验证。",
+          ? "Turn on Auto Review for this session? MAIN will approve eligible file changes, commands, local file reads, MCP actions, and browser validation. Desktop control and destructive actions require approval each time."
+          : "要为本会话开启自动审查吗？MAIN 会自动批准授权范围内的文件修改、命令、本地读取、MCP 动作和浏览器验证。桌面控制和破坏性操作每次单独审批。",
         { source: "Composer", action: "toggle_auto_review" },
       );
       if (!confirmed) return;
@@ -1204,6 +1299,7 @@ export default function Composer({
   const handleToggleWebSearch = useCallback(() => {
     const nextValue = !webSearchEnabled;
     setWebSearchEnabled(nextValue);
+    setIsCloudUsagePinned(false);
     setShowWebSearchPanel(true);
   }, [setWebSearchEnabled, webSearchEnabled]);
 
@@ -2139,20 +2235,116 @@ export default function Composer({
           <div className="flex items-center justify-between gap-3 px-3 py-2.5 bg-[#09090b] rounded-b-xl border-t border-[#27272a]">
             <div className="relative flex min-w-0 flex-wrap items-center gap-2">
 
-              {/* Context Usage Indicator */}
-              <div className="flex items-center gap-1.5 text-[#71717a] font-mono text-[11px] font-semibold select-none">
-                {activeProfile === "cloud" ? (
-                                                    <div className="flex items-center gap-1.5 ml-0.5" title={cloudTokenTitle}>
-                                                      <span className="inline-block h-1.5 w-1.5 rounded-full bg-[#60a5fa]" />
-                                                      <span>{cloudTokenLabel}</span>
-                                                    </div>
-                                                  ) : (
-                                                    <div className="flex items-center gap-1.5 ml-0.5" title={`${currentTokens} / ${contextLimit} Tokens`}>
-                                                      <ContextRing percentage={usagePercent} themeMode={themeMode} />
-                                                      <span>{usagePercent.toFixed(1)}%</span>
-                                                    </div>
-                                                  )}
-              </div>
+              {activeProfile === "cloud" ? (
+                <div
+                  ref={cloudUsageRef}
+                  className="relative flex items-center"
+                  onMouseEnter={() => {
+                    setIsCloudUsageHovered(true);
+                    setCloudUsageDismissed(false);
+                  }}
+                  onMouseLeave={() => {
+                    setIsCloudUsageHovered(false);
+                    if (!isCloudUsageFocused) setCloudUsageDismissed(false);
+                  }}
+                  onBlur={(event) => {
+                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                      setIsCloudUsageFocused(false);
+                      setIsCloudUsagePinned(false);
+                      if (!isCloudUsageHovered) setCloudUsageDismissed(false);
+                    }
+                  }}
+                >
+                  <button
+                    type="button"
+                    data-testid="composer-cloud-usage-trigger"
+                    aria-label={cloudUsageTriggerLabel}
+                    aria-expanded={showCloudUsageTooltip}
+                    onFocus={() => {
+                      setIsCloudUsageFocused(true);
+                      setCloudUsageDismissed(false);
+                    }}
+                    onClick={() => {
+                      setShowWebSearchPanel(false);
+                      setShowMainOnboarding(false);
+                      if (cloudUsageDismissed) {
+                        setCloudUsageDismissed(false);
+                        setIsCloudUsagePinned(true);
+                      } else if (isCloudUsagePinned) {
+                        setIsCloudUsagePinned(false);
+                        setCloudUsageDismissed(true);
+                      } else {
+                        setIsCloudUsagePinned(true);
+                      }
+                    }}
+                    className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150 ${showCloudUsageTooltip ? "is-active" : ""}`}
+                  >
+                    <IconGauge className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                  {showCloudUsageTooltip && (
+                    <div
+                      id="composer-cloud-usage-tooltip"
+                      role="tooltip"
+                      data-testid="composer-cloud-usage-tooltip"
+                      className="absolute bottom-full left-0 z-50 pb-2 select-text"
+                    >
+                      <div
+                        className={`w-max min-w-[236px] max-w-[320px] rounded-xl border px-3 py-2.5 text-[11px] shadow-2xl ${
+                          isLightTheme
+                            ? "border-[#d4d4d8] bg-white text-[#18181b] shadow-[0_16px_40px_rgba(15,23,42,0.16)]"
+                            : "border-[#27272a] bg-[#18181b] text-[#f4f4f5] shadow-[0_16px_40px_rgba(0,0,0,0.45)]"
+                        }`}
+                      >
+                        <div
+                          data-testid="composer-context-estimate"
+                          className="flex items-baseline justify-between gap-4"
+                        >
+                          <span className={isLightTheme ? "text-[#52525b]" : "text-[#a1a1aa]"}>
+                            {contextLabel}
+                          </span>
+                          <span className="font-mono font-semibold">
+                            {cloudContextEstimate}
+                          </span>
+                        </div>
+                        <div className={`mt-1.5 border-t pt-1.5 ${isLightTheme ? "border-[#e4e4e7]" : "border-[#27272a]"}`}>
+                          <div
+                            data-testid="composer-turn-api-usage"
+                            className="flex items-baseline justify-between gap-4"
+                          >
+                            <span className={isLightTheme ? "text-[#52525b]" : "text-[#a1a1aa]"}>
+                              {apiLabel}
+                            </span>
+                            <span className="font-mono font-semibold">
+                              {apiUsageValue}
+                            </span>
+                          </div>
+                          {apiExtraLines.length > 0 && (
+                            <div
+                              data-testid="composer-turn-api-usage-details"
+                              className={`mt-1 space-y-0.5 font-mono text-[10px] leading-relaxed ${
+                                isLightTheme ? "text-[#52525b]" : "text-[#a1a1aa]"
+                              }`}
+                            >
+                              {apiExtraLines.map((line) => (
+                                <div key={line}>{line}</div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div
+                  data-testid="composer-local-context-usage"
+                  className="flex items-center gap-1.5 ml-0.5 text-[var(--surface-text-muted)] font-mono text-[11px] font-semibold select-none"
+                  title={localContextTitle}
+                >
+                  <ContextRing percentage={usagePercent} themeMode={themeMode} />
+                  <span>{usagePercent.toFixed(1)}%</span>
+                </div>
+              )}
 
               <div className="composer-toolbar-divider h-4 w-px mx-1"></div>
 

@@ -190,6 +190,14 @@ test("Plan exposes only bounded read-only collaboration tools from live capacity
     remainingSubagentCapacity: 1,
     activeSubagentCount: 0,
   });
+  const withoutProposalScope = protocol.selectPlanModelTools({
+    submissionStage: false,
+    collaborationAllowed: true,
+    spawnAllowed: false,
+    remainingSubagentCapacity: 1,
+    activeSubagentCount: 0,
+  });
+  assert.ok(withoutProposalScope.every(tool => !/subagent/.test(tool.function.name)));
   const spawn = withCapacity.find((tool) =>
     tool.function.name === "spawn_subagent"
   );
@@ -542,4 +550,37 @@ test("typed Plan ingress requires exact admitted criterion mappings", () => {
   assert.deepEqual(compiled.draft.validations[0].criterionIds, [
     "criterion-user-objective",
   ]);
+});
+
+test("WorkPlan prompts and submission schema enforce file-structure boundaries, right-sized steps, and pass/fail checks", () => {
+  const messages = protocol.providerPlanMessages({
+    turn: { userPrompt: "Split the feature into modular files with clear interfaces and tests." },
+    context: {
+      phaseLanguage: "en",
+      runWorkspace: "/tmp/project",
+      turnInputContextSignals: {},
+    },
+    overview: "src/index.ts",
+  });
+  const planSystem = String(messages[0]?.content || "");
+  assert.match(planSystem, /file-structure map/i);
+  assert.match(planSystem, /Right-size each step in changes\[\]/);
+  assert.match(planSystem, /pass\/fail outcome/i);
+
+  const synthesis = protocol.synthesisPlanTranscript({
+    messages,
+    evidence: [],
+    evidenceContents: new Map(),
+    submissionRepairPending: false,
+    compactRecovery: false,
+    transport: "native_tool",
+    phaseLanguage: "en",
+  });
+  assert.match(String(synthesis.at(-1)?.content || ""), /file-responsibility boundary/);
+
+  const props = protocol.SUBMIT_WORK_PLAN_TOOL.function.parameters.properties;
+  assert.match(props.planMarkdown.description, /File Structure/);
+  assert.match(props.changes.items.properties.targets.description, /单一职责/);
+  assert.match(props.changes.items.properties.change.description, /符号\/接口签名/);
+  assert.match(props.validations.items.properties.expectedOutcome.description, /失败判据/);
 });

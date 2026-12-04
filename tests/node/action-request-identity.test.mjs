@@ -581,6 +581,19 @@ test("database review preserves the final risk and shows a bounded redacted SQL 
   assert.match(disclosure.detail, /\[redacted\]/);
 });
 
+test("desktop review shows the complete action and check sequence with typed values redacted", () => {
+  const disclosure = pendingToolReview.derivePendingReviewArgumentDisclosure("computer_use", {
+    app_name: "Unity", launch: true, app_path: "Build/TestCli.app", screenshot: true,
+    actions: "activate\ninspect\nfill: Password => secret-data\npress: Enter",
+    checks: "dialog: hidden",
+  });
+  assert.equal(disclosure.summaryTruncated, true);
+  assert.match(disclosure.detail, /app_path: Build\/TestCli\.app/);
+  assert.match(disclosure.detail, /fill: Password => \[redacted\]/);
+  assert.match(disclosure.detail, /press: Enter\nchecks\ndialog: hidden\nscreenshot: true/);
+  assert.doesNotMatch(disclosure.detail, /secret-data/);
+});
+
 function planExecutionProvenance(overrides = {}) {
   return {
     schemaVersion: 1,

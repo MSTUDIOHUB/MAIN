@@ -1,4 +1,32 @@
 import type { RuntimeV2MutationRecoveryExcerpt } from "./correctiveMutationPolicy";
+import type { RecoveryReadLease } from "../../lib/executeRecoveryTools";
+
+export const MUTATION_SOURCE_CHANGED_REASON = "mutation_source_changed";
+
+export function runtimeV2MutationSourceRefreshInstruction(input: {
+  target: string;
+  requestedRange?: RecoveryReadLease["requestedRange"];
+}): string {
+  const start = input.requestedRange?.startLine;
+  const end = input.requestedRange?.endLine;
+  const bounded = start && end && end >= start
+    ? { path: input.target, start_line: start, end_line: Math.min(end, start + 79) }
+    : null;
+  return bounded
+    ? `Refresh the exact source with read_file(${JSON.stringify(bounded)}). Use its current version and bytes to propose a smaller edit.`
+    : `Locate the relevant symbol in ${JSON.stringify(input.target)} and use read_file on the smallest relevant line range. Use its current version and bytes before proposing a new edit.`;
+}
+
+export function formatRuntimeV2PostWriteVersionReminder(
+  toolName: string,
+  evidence: readonly { readonly kind: string; readonly target: string; readonly version: string | null }[],
+): string {
+  if (toolName !== "replace_in_file" && toolName !== "write_file") return "";
+  return evidence
+    .filter((entry) => entry.kind === "mutation" && entry.version)
+    .map((entry) => `[updated_version ${entry.target}: ${entry.version}] Prior source leases for ${entry.target} are superseded; use read_file on updated lines before any follow-up edit to ${entry.target}.`)
+    .join("\n");
+}
 
 export function runtimeV2MutationLeaseRejectionReason(input: {
   readonly toolName: string;
@@ -25,6 +53,9 @@ export function runtimeV2MutationLeaseRejectionReason(input: {
       source
         ? [
             `CURRENT_VERSIONED_SOURCE target=${JSON.stringify(source.target)} version=${JSON.stringify(source.version)} lines=${source.startLine}-${source.endLine}`,
+            ...(source.diffHints && source.diffHints.length > 0
+              ? source.diffHints.map((hint) => `DIFF_HINT: ${hint}`)
+              : []),
             "---CURRENT SOURCE START---",
             source.content,
             "---CURRENT SOURCE END---",

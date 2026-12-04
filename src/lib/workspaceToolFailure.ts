@@ -4,9 +4,12 @@ export type WorkspaceToolFailureCode =
   | "target_is_directory"
   | "target_inaccessible"
   | "read_failed"
+  | "browser_runtime_unavailable"
+  | "browser_service_not_ready"
   | "subagent_path_limit_exceeded"
   | "subagent_path_invalid"
   | "subagent_duplicate_or_overlap"
+  | "subagent_optional_proposal_rejected"
   | "subagent_capacity_unavailable"
   | "subagent_insufficient_runway"
   | "subagent_write_unauthorized"
@@ -88,6 +91,16 @@ export function describeWorkspaceToolFailure(
   if (!normalized) return undefined;
   const zh = language === "zh";
   switch (normalized) {
+    case "browser_runtime_unavailable":
+      return {
+        cardMessage: zh ? "无头浏览器运行时不可用，验证未执行。" : "Browser validation did not run because the headless runtime is unavailable.",
+        modelHint: "Check the app's browser runtime before retrying; no page assertions ran.",
+      };
+    case "browser_service_not_ready":
+      return {
+        cardMessage: zh ? "本地页面服务尚未就绪，浏览器验证未执行。" : "Browser validation did not run because the local service was unreachable.",
+        modelHint: "Check the approved local service and port readiness without changing the assertion.",
+      };
     case "path_out_of_workspace":
       return {
         cardMessage: zh ? "路径越界，禁止访问当前工作区之外的路径。" : "Path escapes the workspace boundary and cannot be accessed.",
@@ -127,6 +140,11 @@ export function describeWorkspaceToolFailure(
       return {
         cardMessage: zh ? "子智能体任务与现有子任务重复或写入范围重叠。" : "Subagent duplicates an existing task or overlaps an active write scope.",
         modelHint: "Delegate a genuinely distinct task/scope or continue parent work.",
+      };
+    case "subagent_optional_proposal_rejected":
+      return {
+        cardMessage: zh ? "本次可选子任务未派发，主线程继续处理。" : "The optional child was skipped; parent work continues.",
+        modelHint: "Continue in the parent, or propose a separate deliverable supported by current primary evidence.",
       };
     case "subagent_capacity_unavailable":
       return {
