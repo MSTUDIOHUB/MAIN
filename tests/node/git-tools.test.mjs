@@ -1,48 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs/promises";
-import path from "node:path";
-import { createRequire } from "node:module";
-
-import ts from "typescript";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
-
-const require = createRequire(import.meta.url);
-const workspaceRoot = process.cwd();
-
-async function loadCommonJs(relativePath, dependencies = {}) {
-  const sourcePath = path.join(workspaceRoot, relativePath);
-  const source = await fs.readFile(sourcePath, "utf8");
-  const transpiled = ts.transpileModule(source, {
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2020,
-    },
-    fileName: sourcePath,
-  }).outputText;
-  const module = { exports: {} };
-  const localRequire = (id) => Object.hasOwn(dependencies, id) ? dependencies[id] : require(id);
-  const factory = new Function("exports", "module", "require", transpiled);
-  factory(module.exports, module, localRequire);
-  return module.exports;
-}
 
 const invokeState = {
   payload: null,
   calls: [],
 };
 
-const keyedAsyncQueue = await loadCommonJs("src/lib/keyedAsyncQueue.ts");
-const projectSessionMutationCoordinator = await loadCommonJs(
-  "src/lib/projectSessionMutationCoordinator.ts",
-  { "./keyedAsyncQueue": keyedAsyncQueue },
-);
-
-const loadTs = createTsModuleLoader();
-const ipc = await loadCommonJs("src/lib/ipc.ts", {
-  "./runtime-v2/checkpoint": loadTs("src/lib/runtime-v2/checkpoint.ts"),
-  "./runtime-v2/checkpointMerge": loadTs("src/lib/runtime-v2/checkpointMerge.ts"),
-  "./terminalCredentials": loadTs("src/lib/terminalCredentials.ts"),
+const loadTs = createTsModuleLoader({
   "@tauri-apps/api/core": {
     invoke: async (command, args) => {
       invokeState.calls.push({ command, args });
@@ -52,13 +17,9 @@ const ipc = await loadCommonJs("src/lib/ipc.ts", {
   "@tauri-apps/api/event": {
     listen: async () => () => {},
   },
-  "./projectSessionMutationCoordinator": projectSessionMutationCoordinator,
 });
-const diff = await loadCommonJs("src/lib/diff.ts");
-const gitTools = await loadCommonJs("src/lib/gitTools.ts", {
-  "./diff": diff,
-  "./ipc": ipc,
-});
+const ipc = loadTs("src/lib/ipc.ts");
+const gitTools = loadTs("src/lib/gitTools.ts");
 
 test("Git diff IPC normalizes a null empty payload for every consumer", async () => {
   invokeState.payload = null;
