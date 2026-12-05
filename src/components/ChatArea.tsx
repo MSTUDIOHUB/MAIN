@@ -4,6 +4,10 @@ import { runtimeV2GuidanceDelivery } from "../lib/runtime-v2/guidance";
 import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { IconAt, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconColumns, IconFile, IconFileText, IconFolder, IconImageIcon, IconLogoM, IconSettings, IconStop, IconSubagent, IconSubagentClosed, IconTerminal, IconZap } from "./Icons";
+import StudioHexCheckbox from "./StudioHexCheckbox";
+import TurnTaskProgressCard from "./TurnTaskProgressCard";
+import { renderCompactMarkdownInline, renderCompactMarkdownText } from "./compactMarkdown";
+import type { ExplicitTurnTaskInput } from "../lib/chat/turnTaskProgressModel";
 import ActionCard from "./ActionCard";
 import Composer from "./Composer";
 import JobListCard from "./JobListCard";
@@ -28,8 +32,12 @@ import {
 } from "../lib/thoughtDisplay";
 import { deriveTurnProgressItems } from "../lib/turnProgress";
 import { useAppStore } from "../store/useAppStore";
+import { useEffectiveThemeMode } from "./useThemePalette";
 import { resolveRuntimeV2PlanReviewFromAggregate } from "../store/runtimeV2/workPlanAdapter";
-import { isRuntimeV2ValidationAttempt, normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2";
+import { deriveRuntimeV2TurnTasks, isRuntimeV2ValidationAttempt, normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2";
+import { buildInterimCommentaryHistory, trimRepeatedInterimCommentary } from "../lib/runtime-v2/interimCommentary";
+import { hasRuntimeV2UnityProjectFragment } from "../lib/runtime-v2/unityCompilation";
+import { runtimeV2CompletedTurnElapsedSeconds } from "../lib/runtime-v2/terminal";
 import {
   deriveTurnElapsedSeconds,
   resolveTurnRunTimeWindow,
@@ -119,12 +127,17 @@ import {
 import { buildTypedPlanApprovalIdentity } from "../lib/planApprovalIdentity";
 import { isSubagentActiveStatus, projectSubagentRuns } from "../lib/subagents";
 import { getHarnessActionRunId } from "../lib/harnessCrashTelemetry";
-import { selectCapsuleLiveGuidance } from "../lib/capsuleCommentary";
 import { getCapsuleLiveActivitySnapshot, subscribeCapsuleLiveActivity } from "../lib/capsuleLiveActivity";
 import { formatCapsuleModelDetailWithProgress } from "../lib/capsuleModelContext";
-import { buildCapsuleActivityHistory } from "../lib/capsuleActivityHistory";
+import {
+  buildCapsuleDisplayProjection,
+  collectTurnModelFeedbackHistory,
+  isTurnInterimFeedbackBlock,
+  shouldStreamCommentaryInCapsule,
+  type CapsuleActivityLine,
+} from "../lib/capsuleModelFeedback";
 import { describeCapsuleToolActivity } from "../lib/capsuleToolActivity";
-import CapsuleActivityPopover, { CapsuleActivityText, type CapsuleActivityLine } from "./CapsuleActivityPopover";
+import CapsuleActivityPopover, { CapsuleActivityText } from "./CapsuleActivityPopover";
 import { resolveSessionWorkspaceKey } from "../lib/sessionTypes";
 import UserQuestionAnswerHistory, { UserQuestionAnswerCard } from "./UserQuestionAnswerHistory";
 import { buildUserQuestionHistory, collectPausedQuestionnaireRequestIds } from "../lib/userQuestionHistory";
@@ -498,7 +511,7 @@ function TurnSummaryCard({
 
 function ContextCompressionNotice({ block, language }: { block: any; language: "zh" | "en" }) {
   const [isExpanded, setIsExpanded] = useState(false);
-  const themeMode = useAppStore((s) => s.config.themeMode);
+  const themeMode = useEffectiveThemeMode();
   const isLightTheme = themeMode === "light";
   const isBlackTheme = themeMode === "black";
   const stats = block.contextCompression || {};
@@ -1791,59 +1804,6 @@ function ArchiveStepIcon({ step }: { step: TurnArchiveStep }) {
   return <IconCheck className={`${className} text-[#10b981]`} />;
 }
 
-function renderCompactMarkdownInline(text: string, keyPrefix: string): React.ReactNode[] {
-  const nodes: React.ReactNode[] = [];
-  const tokenRe = /(\*\*[^*\n]+?\*\*|`[^`\n]+?`)/g;
-  let cursor = 0;
-  let match: RegExpExecArray | null;
-  let index = 0;
-
-  while ((match = tokenRe.exec(text)) !== null) {
-    if (match.index > cursor) nodes.push(text.slice(cursor, match.index));
-    const token = match[0] || "";
-    if (token.startsWith("**") && token.endsWith("**")) {
-      nodes.push(
-        <strong key={`${keyPrefix}-strong-${index}`} className="font-semibold text-[var(--surface-text)]">
-          {token.slice(2, -2)}
-        </strong>,
-      );
-    } else if (token.startsWith("`") && token.endsWith("`")) {
-      nodes.push(
-        <code key={`${keyPrefix}-code-${index}`} className="max-w-full whitespace-normal break-all rounded border border-[var(--surface-border-soft)] bg-[color-mix(in_srgb,var(--accent)_10%,transparent)] px-1 py-[1px] font-mono text-[0.92em] text-[var(--surface-text)]">
-          {token.slice(1, -1)}
-        </code>,
-      );
-    }
-    cursor = match.index + token.length;
-    index += 1;
-  }
-
-  if (cursor < text.length) nodes.push(text.slice(cursor));
-  return nodes.length > 0 ? nodes : [text];
-}
-
-function renderCompactMarkdownText(text: string): React.ReactNode {
-  return String(text || "").replace(/\r\n/g, "\n").split("\n").map((line, lineIndex) => {
-    const headerMatch = line.match(/^(#{1,6})\s+(.+)$/);
-    if (headerMatch) {
-      const level = headerMatch[1].length;
-      const content = headerMatch[2];
-      const sizeClass = level === 1 ? "text-lg font-bold" : level === 2 ? "text-base font-semibold" : "text-sm font-semibold";
-      return (
-        <span key={`compact-md-line-${lineIndex}`} className={`block ${sizeClass} text-[var(--surface-text-strong)] my-1`}>
-          {renderCompactMarkdownInline(content, `compact-md-${lineIndex}`)}
-        </span>
-      );
-    }
-    return (
-      <React.Fragment key={`compact-md-line-${lineIndex}`}>
-        {lineIndex > 0 && <br />}
-        {renderCompactMarkdownInline(line, `compact-md-${lineIndex}`)}
-      </React.Fragment>
-    );
-  });
-}
-
 function TurnArchiveStepCard({
   step,
   language,
@@ -1905,7 +1865,7 @@ function TurnArchiveStepCard({
         <span data-testid="turn-archive-step-intent" className="mt-1 block whitespace-pre-wrap break-words text-[12.5px] font-medium leading-5 text-[var(--surface-text)]">
           {renderCompactMarkdownText(primaryText)}
         </span>
-        {(isLive || step.status === "failed" || step.status === "blocked" || step.status === "not_executed") && summaryText && summaryText !== primaryText && (
+        {!(step.kind === "message" && canExpandDetails && expanded) && (isLive || step.status === "failed" || step.status === "blocked" || step.status === "not_executed") && summaryText && summaryText !== primaryText && (
           <span className="mt-0.5 block whitespace-pre-wrap break-words text-[11px] leading-4 text-[var(--surface-text-muted)]">
             {renderCompactMarkdownText(summaryText)}
           </span>
@@ -1983,7 +1943,7 @@ function TurnActivityDisclosure({
   const isLive = variant === "live";
   const relevantSteps = model.steps.filter((step) => step.kind !== "thinking");
   const currentStep = isLive
-    ? [...relevantSteps].reverse().find((step) => step.status === "running") ?? relevantSteps.at(-1)
+    ? [...relevantSteps].reverse().find((step) => step.status === "running") ?? relevantSteps[relevantSteps.length - 1]
     : null;
   const summary = (currentStep?.activity?.title || currentStep?.intent)?.replace(/\s+/g, " ").trim();
   const failedCount = relevantSteps.filter((step) => step.status === "failed").length;
@@ -2164,12 +2124,19 @@ function AgentContentBlock({
       .trim(),
     [segments],
   );
+  const isArchivedAfterChoice = block.archivedAfterChoice && !block.streaming;
+  const isAssistantUpdate = block.visibility === "assistant_update";
+  const blockTestId =
+    block.visibility === "assistant_final"
+      ? "assistant-final"
+      : isAssistantUpdate
+        ? "assistant-update"
+        : undefined;
 
   if (!hasVisibleContent) return null;
 
   const previewCharCount = Math.min(displaySourceContent.length, previewLimit).toLocaleString();
   const totalCharCount = displaySourceContent.length.toLocaleString();
-  const isArchivedAfterChoice = block.archivedAfterChoice && !block.streaming;
   const isArchivedProposal = !!block.archivedProposal;
   const archivedTitle = isArchivedProposal
     ? language === "zh" ? "已批准方案" : "Approved Proposal"
@@ -2217,17 +2184,151 @@ function AgentContentBlock({
     );
   }
 
-  const isAssistantUpdate = block.visibility === "assistant_update";
+  const innerBody = (
+    <>
+      {isArchivedAfterChoice && (
+        <div data-testid="archived-choice-feedback-expanded" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#27272a] bg-[#050507] px-3 py-2">
+          <div className="min-w-0 flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-medium text-[#d4d4d8]">{archivedTitle}</span>
+            {selectedOptionText && (
+              <span className="max-w-full truncate rounded-full border border-[rgba(52,211,153,0.22)] bg-[rgba(52,211,153,0.08)] px-2 py-0.5 text-[10px] text-[#86efac]">
+                {language === "zh" ? `已选择：${selectedOptionText}` : `Selected: ${selectedOptionText}`}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            data-testid="archived-choice-feedback-toggle"
+            onClick={() => setIsArchivedExpanded(false)}
+            className="rounded-full border border-[#34343b] bg-[#09090b] px-3 py-1 text-[11px] text-[#d4d4d8] transition-colors hover:border-[var(--accent)] hover:text-white"
+          >
+            {archivedCollapse}
+          </button>
+        </div>
+      )}
+      {isEscalating && (
+        <div className="mb-3 flex items-center gap-2 rounded-lg border border-[#eab308]/20 bg-[#eab308]/5 px-3 py-2 text-[11.5px] text-[#f59e0b]">
+          <svg className="animate-spin h-3.5 w-3.5 text-current shrink-0" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+          </svg>
+          <span>
+            {block.escalationReason === "escalation"
+              ? (language === "zh" ? `已达单次生成上限，正在进行第 ${(block.failedAttempts?.length || 0) + 1} 次扩容重新生成...` : `Output limit reached, escalating and regenerating (Attempt ${(block.failedAttempts?.length || 0) + 1})...`)
+              : block.escalationReason === "language_mismatch"
+              ? (language === "zh" ? "🔄 检测到输出语言不符，正在自动重试..." : "🔄 Output language mismatch detected, retrying...")
+              : block.escalationReason === "missing_tool"
+              ? (language === "zh" ? "🔄 模型未返回工具指令，正在重新引导重试..." : "🔄 No tool instructions returned, retrying...")
+              : (language === "zh" ? "🔄 正在自动重试并修正输出..." : "🔄 Retrying and correcting output...")
+            }
+          </span>
+        </div>
+      )}
+      <div className={isDisplayingEscalationSnapshot ? "opacity-45 select-none pointer-events-none" : ""}>
+        {block.streaming ? (
+          <div className="whitespace-pre-wrap break-words leading-relaxed text-[#e4e4e7]">
+            {streamingText}
+          </div>
+        ) : (
+          segments.map((seg, segIdx) => {
+            if (seg.type === "thought") {
+              return null;
+            }
+            if (seg.type === "plan") {
+              return <JobListCard key={`${block.id}-plan-${segIdx}`} jobs={seg.jobs} />;
+            }
+            const cleanText = sanitizeVisibleAssistantText(seg.content);
+            if (!cleanText) return null;
+            return (
+              <MarkdownRenderer
+                key={`${block.id}-text-${segIdx}`}
+                content={cleanText}
+                baseFontSize={chatFontSize}
+                sourceId={`agent-${block.id}-${segIdx}`}
+                presentation={block.visibility === "assistant_update" ? "assistant_update" : "document"}
+              />
+            );
+          })
+        )}
+      </div>
+      {isLongContent && !isDisplayingEscalationSnapshot && (
+        <div className="mt-4 rounded-md border border-[#27272a] bg-[#050507] px-3 py-2 text-[12px] leading-5 text-[#a1a1aa]">
+          <div>
+            {language === "zh"
+              ? showFullLongContent && !block.streaming
+                ? `已展开完整长内容，约 ${totalCharCount} 个字符。`
+                : `这条回复很长，聊天区先显示前 ${previewCharCount} 个字符；完整内容已保留，可在输出结束后展开查看，整轮也可以从标题处折叠收起。`
+              : showFullLongContent && !block.streaming
+              ? `Showing the full long reply, about ${totalCharCount} characters.`
+              : `This reply is long, so the chat view is showing the first ${previewCharCount} characters. The full content is kept and can be expanded after streaming finishes; the whole turn can also be collapsed from its header.`}
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowFullLongContent((value) => !value)}
+            disabled={block.streaming}
+            className="mt-2 rounded-full border border-[#34343b] bg-[#09090b] px-3 py-1 text-[11px] text-[#d4d4d8] transition-colors hover:border-[var(--accent)] hover:text-white disabled:cursor-not-allowed disabled:opacity-55"
+          >
+            {language === "zh"
+              ? block.streaming
+                ? "输出结束后可展开"
+                : showFullLongContent
+                ? "收起为预览"
+                : "展开完整内容"
+              : block.streaming
+              ? "Available after streaming"
+              : showFullLongContent
+              ? "Collapse to preview"
+              : "Expand full content"}
+          </button>
+        </div>
+      )}
+      {block.streaming && <StreamingCursor />}
+      {showReasoningDebug && block.failedAttempts && block.failedAttempts.length > 0 && (
+        <div className="mt-4 space-y-2 border-t border-[#1f1f23] pt-3">
+          <div className="text-[10px] font-mono text-[#71717a] uppercase tracking-wider">
+            {language === "zh" ? "历史尝试记录" : "Failed Attempts History"} ({block.failedAttempts.length})
+          </div>
+          {block.failedAttempts.map((attempt: any, attIdx: number) => {
+            const attemptTitle = attempt.reason === "escalation"
+              ? (language === "zh" ? `尝试 ${attIdx + 1} (长度超限扩容)` : `Attempt ${attIdx + 1} (Escalated)`)
+              : attempt.reason === "language_mismatch"
+              ? (language === "zh" ? `尝试 ${attIdx + 1} (语言不符纠错)` : `Attempt ${attIdx + 1} (Language Mismatch)`)
+              : attempt.reason === "missing_tool"
+              ? (language === "zh" ? `尝试 ${attIdx + 1} (缺失工具纠错)` : `Attempt ${attIdx + 1} (Missing Tool)`)
+              : (language === "zh" ? `尝试 ${attIdx + 1} (${attempt.reason})` : `Attempt ${attIdx + 1} (${attempt.reason})`);
+
+            return (
+              <details key={attIdx} className="group rounded-xl border border-[#27272a]/50 bg-[#07070a] px-3 py-2">
+                <summary className="flex cursor-pointer items-center justify-between font-mono text-[10.5px] text-[#a1a1aa] hover:text-[#e4e4e7]">
+                  <span>{attemptTitle}</span>
+                  <span className="text-[10px] text-[#71717a] group-open:hidden">{language === "zh" ? "展开" : "Expand"}</span>
+                  <span className="text-[10px] text-[#71717a] hidden group-open:inline">{language === "zh" ? "收起" : "Collapse"}</span>
+                </summary>
+                <div className="mt-2 text-xs text-[#71717a] leading-relaxed max-h-[300px] overflow-y-auto pr-1 space-y-2">
+                  {attempt.reasoning && (
+                    <div className="rounded border border-[#1f1f23] bg-[#050507] p-2">
+                      <div className="mb-1 font-semibold text-[9.5px] text-amber-500/80 uppercase">{language === "zh" ? "思考过程：" : "Thinking Process:"}</div>
+                      <pre className="whitespace-pre-wrap break-all text-[10.5px] font-mono text-[#a1a1aa] leading-normal">{attempt.reasoning}</pre>
+                    </div>
+                  )}
+                  {attempt.content && (
+                    <div className="rounded border border-[#1f1f23] bg-[#050507] p-2">
+                      <div className="mb-1 font-semibold text-[9.5px] text-blue-400/80 uppercase">{language === "zh" ? "输出文本：" : "Output Content:"}</div>
+                      <pre className="whitespace-pre-wrap break-all text-[11px] font-mono text-[#e4e4e7] leading-normal">{attempt.content}</pre>
+                    </div>
+                  )}
+                </div>
+              </details>
+            );
+          })}
+        </div>
+      )}
+    </>
+  );
 
   return (
     <div
-      data-testid={
-        block.visibility === "assistant_final"
-          ? "assistant-final"
-          : isAssistantUpdate
-            ? "assistant-update"
-            : undefined
-      }
+      data-testid={blockTestId}
       data-turn-id={block.turnId || undefined}
       className={`${isAssistantUpdate ? "mt-3" : "mt-4"} flex w-full min-w-0 items-start justify-start gap-3`}
     >
@@ -2248,143 +2349,7 @@ function AgentContentBlock({
         }`}
         style={{ fontSize: `${chatFontSize}px` }}
       >
-        {isArchivedAfterChoice && (
-          <div data-testid="archived-choice-feedback-expanded" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#27272a] bg-[#050507] px-3 py-2">
-            <div className="min-w-0 flex flex-wrap items-center gap-2">
-              <span className="text-[11px] font-medium text-[#d4d4d8]">{archivedTitle}</span>
-              {selectedOptionText && (
-                <span className="max-w-full truncate rounded-full border border-[rgba(52,211,153,0.22)] bg-[rgba(52,211,153,0.08)] px-2 py-0.5 text-[10px] text-[#86efac]">
-                  {language === "zh" ? `已选择：${selectedOptionText}` : `Selected: ${selectedOptionText}`}
-                </span>
-              )}
-            </div>
-            <button
-              type="button"
-              data-testid="archived-choice-feedback-toggle"
-              onClick={() => setIsArchivedExpanded(false)}
-              className="rounded-full border border-[#34343b] bg-[#09090b] px-3 py-1 text-[11px] text-[#d4d4d8] transition-colors hover:border-[var(--accent)] hover:text-white"
-            >
-              {archivedCollapse}
-            </button>
-          </div>
-        )}
-        {isEscalating && (
-          <div className="mb-3 flex items-center gap-2 rounded-lg border border-[#eab308]/20 bg-[#eab308]/5 px-3 py-2 text-[11.5px] text-[#f59e0b]">
-            <svg className="animate-spin h-3.5 w-3.5 text-current shrink-0" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-            </svg>
-            <span>
-              {block.escalationReason === "escalation"
-                ? (language === "zh" ? `已达单次生成上限，正在进行第 ${(block.failedAttempts?.length || 0) + 1} 次扩容重新生成...` : `Output limit reached, escalating and regenerating (Attempt ${(block.failedAttempts?.length || 0) + 1})...`)
-                : block.escalationReason === "language_mismatch"
-                ? (language === "zh" ? "🔄 检测到输出语言不符，正在自动重试..." : "🔄 Output language mismatch detected, retrying...")
-                : block.escalationReason === "missing_tool"
-                ? (language === "zh" ? "🔄 模型未返回工具指令，正在重新引导重试..." : "🔄 No tool instructions returned, retrying...")
-                : (language === "zh" ? "🔄 正在自动重试并修正输出..." : "🔄 Retrying and correcting output...")
-              }
-            </span>
-          </div>
-        )}
-        <div className={isDisplayingEscalationSnapshot ? "opacity-45 select-none pointer-events-none" : ""}>
-          {block.streaming ? (
-            <div className="whitespace-pre-wrap break-words leading-relaxed text-[#e4e4e7]">
-              {streamingText}
-            </div>
-          ) : (
-            segments.map((seg, segIdx) => {
-              if (seg.type === "thought") {
-                return null;
-              }
-              if (seg.type === "plan") {
-                return <JobListCard key={`${block.id}-plan-${segIdx}`} jobs={seg.jobs} />;
-              }
-              const cleanText = sanitizeVisibleAssistantText(seg.content);
-              if (!cleanText) return null;
-              return (
-                <MarkdownRenderer
-                  key={`${block.id}-text-${segIdx}`}
-                  content={cleanText}
-                  baseFontSize={chatFontSize}
-                  sourceId={`agent-${block.id}-${segIdx}`}
-                  presentation={block.visibility === "assistant_update" ? "assistant_update" : "document"}
-                />
-              );
-            })
-          )}
-        </div>
-        {isLongContent && !isDisplayingEscalationSnapshot && (
-          <div className="mt-4 rounded-md border border-[#27272a] bg-[#050507] px-3 py-2 text-[12px] leading-5 text-[#a1a1aa]">
-            <div>
-              {language === "zh"
-                ? showFullLongContent && !block.streaming
-                  ? `已展开完整长内容，约 ${totalCharCount} 个字符。`
-                  : `这条回复很长，聊天区先显示前 ${previewCharCount} 个字符；完整内容已保留，可在输出结束后展开查看，整轮也可以从标题处折叠收起。`
-                : showFullLongContent && !block.streaming
-                ? `Showing the full long reply, about ${totalCharCount} characters.`
-                : `This reply is long, so the chat view is showing the first ${previewCharCount} characters. The full content is kept and can be expanded after streaming finishes; the whole turn can also be collapsed from its header.`}
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowFullLongContent((value) => !value)}
-              disabled={block.streaming}
-              className="mt-2 rounded-full border border-[#34343b] bg-[#09090b] px-3 py-1 text-[11px] text-[#d4d4d8] transition-colors hover:border-[var(--accent)] hover:text-white disabled:cursor-not-allowed disabled:opacity-55"
-            >
-              {language === "zh"
-                ? block.streaming
-                  ? "输出结束后可展开"
-                  : showFullLongContent
-                  ? "收起为预览"
-                  : "展开完整内容"
-                : block.streaming
-                ? "Available after streaming"
-                : showFullLongContent
-                ? "Collapse to preview"
-                : "Expand full content"}
-            </button>
-          </div>
-        )}
-        {block.streaming && <StreamingCursor />}
-        {showReasoningDebug && block.failedAttempts && block.failedAttempts.length > 0 && (
-          <div className="mt-4 space-y-2 border-t border-[#1f1f23] pt-3">
-            <div className="text-[10px] font-mono text-[#71717a] uppercase tracking-wider">
-              {language === "zh" ? "历史尝试记录" : "Failed Attempts History"} ({block.failedAttempts.length})
-            </div>
-            {block.failedAttempts.map((attempt: any, attIdx: number) => {
-              const attemptTitle = attempt.reason === "escalation"
-                ? (language === "zh" ? `尝试 ${attIdx + 1} (长度超限扩容)` : `Attempt ${attIdx + 1} (Escalated)`)
-                : attempt.reason === "language_mismatch"
-                ? (language === "zh" ? `尝试 ${attIdx + 1} (语言不符纠错)` : `Attempt ${attIdx + 1} (Language Mismatch)`)
-                : attempt.reason === "missing_tool"
-                ? (language === "zh" ? `尝试 ${attIdx + 1} (缺失工具纠错)` : `Attempt ${attIdx + 1} (Missing Tool)`)
-                : (language === "zh" ? `尝试 ${attIdx + 1} (${attempt.reason})` : `Attempt ${attIdx + 1} (${attempt.reason})`);
-
-              return (
-                <details key={attIdx} className="group rounded-xl border border-[#27272a]/50 bg-[#07070a] px-3 py-2">
-                  <summary className="flex cursor-pointer items-center justify-between font-mono text-[10.5px] text-[#a1a1aa] hover:text-[#e4e4e7]">
-                    <span>{attemptTitle}</span>
-                    <span className="text-[10px] text-[#71717a] group-open:hidden">{language === "zh" ? "展开" : "Expand"}</span>
-                    <span className="text-[10px] text-[#71717a] hidden group-open:inline">{language === "zh" ? "收起" : "Collapse"}</span>
-                  </summary>
-                  <div className="mt-2 text-xs text-[#71717a] leading-relaxed max-h-[300px] overflow-y-auto pr-1 space-y-2">
-                    {attempt.reasoning && (
-                      <div className="rounded border border-[#1f1f23] bg-[#050507] p-2">
-                        <div className="mb-1 font-semibold text-[9.5px] text-amber-500/80 uppercase">{language === "zh" ? "思考过程：" : "Thinking Process:"}</div>
-                        <pre className="whitespace-pre-wrap break-all text-[10.5px] font-mono text-[#a1a1aa] leading-normal">{attempt.reasoning}</pre>
-                      </div>
-                    )}
-                    {attempt.content && (
-                      <div className="rounded border border-[#1f1f23] bg-[#050507] p-2">
-                        <div className="mb-1 font-semibold text-[9.5px] text-blue-400/80 uppercase">{language === "zh" ? "输出文本：" : "Output Content:"}</div>
-                        <pre className="whitespace-pre-wrap break-all text-[11px] font-mono text-[#e4e4e7] leading-normal">{attempt.content}</pre>
-                      </div>
-                    )}
-                  </div>
-                </details>
-              );
-            })}
-          </div>
-        )}
+        {innerBody}
       </div>
     </div>
   );
@@ -2564,8 +2529,9 @@ export default function ChatArea({
   onQuickReply,
 }) {
   const language = config.language === "en" ? "en" : "zh";
-  const isLightThemeMode = config.themeMode === "light";
-  const isBlackThemeMode = config.themeMode === "black";
+  const effectiveThemeMode = useEffectiveThemeMode();
+  const isLightThemeMode = effectiveThemeMode === "light";
+  const isBlackThemeMode = effectiveThemeMode === "black";
   const resolvedChatFontSize = Math.min(20, Math.max(10, Number(config.chatFontSize) || 13));
   const resolvedTurnProcessFontSize = resolveTurnProcessFontSize(resolvedChatFontSize);
   const copy = useMemo(() => ({
@@ -2828,8 +2794,10 @@ export default function ChatArea({
     if (!container || !area) return;
     let height = 0;
     const resizeObserver = new ResizeObserver(([entry]) => {
-      if (!entry || entry.contentRect.height === height) return;
-      height = entry.contentRect.height;
+      if (!entry) return;
+      const scrollAreaHeight = entry.borderBoxSize[0]?.blockSize ?? container.offsetHeight;
+      if (scrollAreaHeight === height) return;
+      height = scrollAreaHeight;
       if (height > 0) area.style.setProperty("--chat-visible-height", `${height}px`);
       else area.style.removeProperty("--chat-visible-height");
     });
@@ -2892,6 +2860,7 @@ export default function ChatArea({
     previousFirstTurnIdRef.current = firstTurnId;
     if (!sessionChanged && !replacedHistory) return;
 
+    setPreviewImageItem(null);
     setIsAutoScroll(true);
     setActiveVisibleTurnId(visibleConversationTurns[visibleConversationTurns.length - 1]?.id ?? null);
     const rafId = window.requestAnimationFrame(() => {
@@ -2909,6 +2878,15 @@ export default function ChatArea({
   const pinnedTurn = useMemo(() => {
     return resolvePinnedConversationTurn(visibleConversationTurns, currentTurnId);
   }, [visibleConversationTurns, currentTurnId]);
+  const pinnedPlanTurn = pinnedTurn && isPlanConversationTurn(pinnedTurn) ? pinnedTurn : null;
+  const capsulePlanExecutionSnapshot =
+    pinnedPlanTurn &&
+    !isConversationTurnRuntimeClosed(pinnedPlanTurn.runtimeOutcome) &&
+    planExecutionProgressSnapshot?.turnId === pinnedPlanTurn.id &&
+    isPlanApproved &&
+    planStage !== "completed"
+      ? planExecutionProgressSnapshot
+      : null;
   const composerHasLiveTurnOwner = Boolean(
     pinnedTurn &&
     activeSessionKey &&
@@ -2939,7 +2917,7 @@ export default function ChatArea({
   const composerTurnIngress = useMemo(() => selectTurnIngressAvailability({
     checkpoint: pinnedTurn ? turnRuntimeCheckpoints?.[pinnedTurn.id] : null,
     runtimeV2Checkpoint: pinnedTurn ? runtimeV2Checkpoints[pinnedTurn.id] : null,
-    expectedOwner: pinnedTurn && activeSessionKey && activeSessionEpoch
+    expectedOwner: pinnedTurn && !isConversationTurnRuntimeClosed(pinnedTurn.runtimeOutcome) && activeSessionKey && activeSessionEpoch
       ? {
           workspaceKey: resolveSessionWorkspaceKey(currentWorkspace),
           sessionKey: activeSessionKey,
@@ -2967,7 +2945,8 @@ export default function ChatArea({
       pinnedTurn.status === "awaiting_approval" ||
       agentStatus === "pending_review" ||
       agentStatus === "running" ||
-      isStreaming
+      isStreaming ||
+      capsulePlanExecutionSnapshot
     );
   const capsuleControlTurn = shouldKeepExecutionCapsuleResident ? pinnedTurn : activeTurn;
   const capsuleControlTurnEntry = useMemo(() => {
@@ -2975,9 +2954,6 @@ export default function ChatArea({
     return groupedTurns.find((entry) => entry.turn?.id === capsuleControlTurn.id) || null;
   }, [groupedTurns, capsuleControlTurn]);
   const capsuleControlTurnBlocks = capsuleControlTurnEntry?.blocks || EMPTY_CHAT_BLOCKS;
-  const pinnedPlanTurn = pinnedTurn && isPlanConversationTurn(pinnedTurn)
-    ? pinnedTurn
-    : null;
   const harnessActionRunId = getHarnessActionRunId(harnessRunMarker);
   const planReviewOwnerTurn = activeActionRequest?.kind === "plan_review"
     ? conversationTurns.find((turn) => turn.id === activeActionRequest.turnId) || null
@@ -3134,8 +3110,17 @@ export default function ChatArea({
   const capsuleControlExecutionSteps = useMemo(() => {
     if (!capsuleControlTurn) return [];
     if (isPlanConversationTurn(capsuleControlTurn)) return [];
+    const runtimeAggregate = normalizeRuntimeV2Checkpoint(runtimeV2Checkpoints[capsuleControlTurn.id])?.aggregate;
+    const runtimeTasks = deriveRuntimeV2TurnTasks(runtimeAggregate, language);
+    if (runtimeTasks.length > 0) {
+      return runtimeTasks.map((task) => ({
+        id: task.id,
+        text: task.title,
+        status: task.status === "skipped" ? "completed" as const : task.status,
+      }));
+    }
     return deriveTurnProgressItems(capsuleControlTurnBlocks, language);
-  }, [language, capsuleControlTurn, capsuleControlTurnBlocks]);
+  }, [language, capsuleControlTurn, capsuleControlTurnBlocks, runtimeV2Checkpoints]);
   const capsuleProgressMode = shouldShowPinnedPlanTasks ? "plan" : "execution";
   const auditedPlanTasks = useMemo(() => buildPlanTaskEvidenceAudit({ tasks: planTasks, evidenceLedger: planExecutionEvidenceLedger }).tasks, [planTasks, planExecutionEvidenceLedger]);
   const capsuleProgressItems = useMemo(() => {
@@ -3156,23 +3141,15 @@ export default function ChatArea({
         }));
     }
     return (capsuleControlExecutionSteps || []).map((step, idx) => ({
-      id: String(idx),
+      id: String(step.id || idx),
       text: step.text,
-      complete: step.complete,
-      status: step.complete ? "completed" : "in_progress",
+      complete: step.status === "completed",
+      status: step.status || "pending",
       validationStatus: "none" as const,
     }));
   }, [capsuleProgressMode, auditedPlanTasks, planExecutionEvidenceLedger, capsuleControlExecutionSteps]);
   const capsuleHasTasks = capsuleProgressItems.length > 0;
 
-  const capsulePlanExecutionSnapshot =
-    pinnedPlanTurn &&
-    !isConversationTurnRuntimeClosed(pinnedPlanTurn.runtimeOutcome) &&
-    planExecutionProgressSnapshot?.turnId === pinnedPlanTurn.id &&
-    isPlanApproved &&
-    planStage !== "completed"
-      ? planExecutionProgressSnapshot
-      : null;
   const planExecutionCapsuleProjection = useMemo(
     () => buildPlanExecutionCapsuleProjection({
       snapshot: capsulePlanExecutionSnapshot,
@@ -3188,12 +3165,14 @@ export default function ChatArea({
   const capsuleCompletedCount = capsuleProgressItems.filter((item) => item.complete).length;
   const capsuleProgress = capsuleProgressItems.length > 0 ? Math.round((capsuleCompletedCount / capsuleProgressItems.length) * 100) : 0;
   const composerPaddingBottom = composerHeight + 32;
+  const capsuleBottom = `calc(env(safe-area-inset-bottom, 0px) + 1.5rem + ${composerHeight + 12}px)`;
   const capsuleTurn = capsuleControlTurn || activeTurn;
   const capsuleTurnBlocks = capsuleTurn
     ? blocksByTurnId.byTurnId.get(capsuleTurn.id) || EMPTY_CHAT_BLOCKS
     : EMPTY_CHAT_BLOCKS;
   const capsuleIsRunActive =
     !!capsuleTurn &&
+    !isConversationTurnRuntimeClosed(capsuleTurn.runtimeOutcome) &&
     (
       isStreaming ||
       agentStatus === "running" ||
@@ -3321,6 +3300,15 @@ export default function ChatArea({
     capsuleControlTurn.id === permissionResolutionIdentity?.turnId &&
     !!pendingToolReviewForExecutionCapsule &&
     (capsuleControlHasChoiceContext || shouldShowExecutionCapsuleNormally);
+  const hasPlanReviewCapsule = Boolean(planReviewActionRequest && (!planReviewActionRequest.documentRef || openApprovalDialog));
+  const hasUserChoiceCapsule = Boolean(userChoiceActionRequest && userChoiceOwnerTurn);
+  const hasExecutionCapsule = Boolean(shouldShowExecutionCapsule && capsuleControlTurn);
+  const shouldShowMainCapsule =
+    capsuleIsRunActive ||
+    hasExecutionCapsule ||
+    hasPlanReviewCapsule ||
+    hasUserChoiceCapsule ||
+    !!planExecutionCapsuleProjection;
 
   const handleScroll = useCallback(() => {
     const el = chatContainerRef.current;
@@ -3350,22 +3338,6 @@ export default function ChatArea({
     }
     setActiveVisibleTurnId(visibleConversationTurns.at(-1)?.id || null);
   }, [visibleConversationTurns]);
-
-  useEffect(() => {
-    if (!isAutoScroll) return;
-
-    const el = chatContainerRef.current;
-    if (!el) return;
-
-    const rafId = window.requestAnimationFrame(() => {
-      el.scrollTo({ top: el.scrollHeight, behavior: isStreaming ? "auto" : "smooth" });
-      lastScrollTopRef.current = el.scrollTop;
-    });
-
-    return () => {
-      window.cancelAnimationFrame(rafId);
-    };
-  }, [taskFlow, isAutoScroll, isStreaming]);
 
   const togglePanelTab = useCallback((tab: "plan" | "diff" | "terminal" | "subagents" | "file") => {
     const isCurrentlyOpen =
@@ -3501,6 +3473,29 @@ export default function ChatArea({
     }
 
     if (block.type === "system") {
+      if (block.variant === "unity_game_view_capture") {
+        const image = block.image;
+        const fullImage = typeof image?.previewDataUrl === "string" && image.previewDataUrl.startsWith("data:image/png;base64,")
+          ? image.previewDataUrl : undefined;
+        const thumbnail = typeof image?.thumbnailDataUrl === "string" && image.thumbnailDataUrl.startsWith("data:image/jpeg;base64,")
+          ? image.thumbnailDataUrl : undefined;
+        const preview = fullImage || thumbnail;
+        if (!preview) return null;
+        const label = language === "zh" ? "Unity 游戏画面" : "Unity Game View";
+        return (
+          <figure key={block.id} data-testid="unity-game-view-capture" className="w-fit max-w-full">
+            <button
+              type="button"
+              aria-label={language === "zh" ? "预览 Unity 游戏画面" : "Preview Unity Game View"}
+              className="theme-subtle-border block max-w-full overflow-hidden rounded-lg border focus-visible:outline-2 focus-visible:outline-offset-2"
+              onClick={() => setPreviewImageItem({ ...image, label, previewDataUrl: preview })}
+            >
+              <img alt={label} src={thumbnail || preview} loading="lazy" className="block h-auto max-h-64 max-w-full object-contain" />
+            </button>
+            <figcaption className="mt-1 text-xs text-[var(--surface-text-muted)]">{label}</figcaption>
+          </figure>
+        );
+      }
       if (block.variant === "context_compression") {
         return <ContextCompressionNotice key={`${block.id}-${index}`} block={block} language={language} />;
       }
@@ -3659,7 +3654,7 @@ export default function ChatArea({
         ? resolvePlanDraftFromAggregate(checkpointAggregate)
         : null;
       return (
-          <AgentContentBlock
+        <AgentContentBlock
           key={`${block.id}-${index}`}
           block={finalDraft ? { ...block, content: formatSavedPlanDraftForDisplay(block.content, finalDraft) } : block}
           language={language}
@@ -3803,6 +3798,7 @@ export default function ChatArea({
         !isQuestionnaireAnchor(block) &&
         !block.hiddenProcess &&
         block.visibility !== "user_progress" &&
+        block.visibility !== "assistant_update" &&
         hasRenderableAgentBlock(block)
       )?.idx ?? -1;
     // New completed turns carry an explicit semantic final. The legacy
@@ -3852,15 +3848,23 @@ export default function ChatArea({
         block.visibility === "assistant_update" &&
         substantiveIntermediateAgentBlockIds.has(block.id)
       );
-    const hasFoldableProcessBlocks = blocks.some((block) => {
+    const hasFoldableProcessBlocks = blocks.some((block, blockIdx) => {
       if (!block || block.type === "user" || block.type === "thought") return false;
-      if (block.type === "agent") return block.hiddenProcess === true;
+      if (block.type === "agent") {
+        if (block.hiddenProcess === true) return true;
+        return (
+          blockIdx !== finalVisibleAgentIndex &&
+          explicitFinalAgentIndex >= 0 &&
+          (block.visibility === "assistant_update" || block.visibility === "stage_summary")
+        );
+      }
       if (block.type === "progress" || block.type === "jobList") return true;
       if (block.type === "system") {
         return block.variant !== "context_compression" &&
           block.variant !== "plan_quality_gate" &&
           block.variant !== "plan_execution_checkpoint" &&
           block.variant !== "execution_checkpoint" &&
+          block.variant !== "unity_game_view_capture" &&
           block.variant !== "game_studio_local_markdown";
       }
       if (block.type === "tool") {
@@ -3874,16 +3878,28 @@ export default function ChatArea({
     // label; pure chat without tool/progress blocks remains unaffected.
     // Non-workspace (global) sessions should not display workspace steps cards.
     const shouldRenderLiveProcessTimeline = hasFoldableProcessBlocks && !isGlobalChat;
-    const shouldRenderCompletedProcessArchive = shouldRenderLiveProcessTimeline;
+    const hasSubstantiveFinalConclusion =
+      explicitFinalAgentIndex >= 0 ||
+      (!!finalVisibleAgentBlock && !isTransparentToolNarrationBlock(finalVisibleAgentBlock));
+    const isActiveRunningTurn = capsuleTurn?.id === turn.id && capsuleIsRunActive;
+    const isCapsuleActiveForTurn = capsuleTurn?.id === turn.id && shouldShowMainCapsule;
     const shouldKeepContinuousProcessTimeline =
       !turnPresentation.showStateAnchor &&
       !hasSubstantiveIntermediateAgentText;
     const shouldArchiveCompletedProcess =
-      shouldRenderCompletedProcessArchive &&
       isFinishedTurn &&
-      finalVisibleAgentIndex >= 0 &&
-      !hasSubstantiveIntermediateAgentText &&
-      !shouldKeepContinuousProcessTimeline;
+      hasSubstantiveFinalConclusion &&
+      !shouldKeepContinuousProcessTimeline &&
+      (shouldRenderLiveProcessTimeline || publicAssistantUpdates.some(({ block }) => isTurnInterimFeedbackBlock(block)));
+    const shouldFoldAssistantUpdates = isCapsuleActiveForTurn || shouldArchiveCompletedProcess;
+    const publicTurnUpdates = [
+      ...(shouldFoldAssistantUpdates
+        ? publicAssistantUpdates.filter(({ block }) => !isTurnInterimFeedbackBlock(block))
+        : publicAssistantUpdates),
+      ...blocks.flatMap((block, blockIndex) => block.type === "system" && block.variant === "unity_game_view_capture"
+        ? [{ block, blockIndex }]
+        : []),
+    ].sort((left, right) => left.blockIndex - right.blockIndex);
     let processArchive = null;
     if (shouldArchiveCompletedProcess) {
       const key = `archive:${language}:${finalVisibleAgentIndex}`;
@@ -3943,7 +3959,12 @@ export default function ChatArea({
       const key = `live:${language}:${showReasoningDebug}`;
       liveProcessTimeline = activity.models.get(key);
       if (!liveProcessTimeline) {
-        liveProcessTimeline = buildLiveTurnProcessTimelineModel({ blocks, language, includeThoughts: showReasoningDebug });
+        liveProcessTimeline = buildLiveTurnProcessTimelineModel({
+          blocks,
+          language,
+          includeThoughts: showReasoningDebug,
+          includeModelFeedback: false,
+        });
         activity.models.set(key, liveProcessTimeline);
       }
     }
@@ -3980,10 +4001,8 @@ export default function ChatArea({
           })()
         : "";
     const isBottomThoughtStreaming = !!latestThoughtBlock?.isStreaming;
-    const isActiveRunningTurn = capsuleTurn?.id === turn.id && capsuleIsRunActive;
-    // Active runtime metadata already has durable homes in the process
-    // timeline and Run Status popover. Keep it out of both the public
-    // assistant-update channel and the high-level Capsule status line.
+    // The active runtime already projects its status and tool activity into
+    // the Capsule and process timeline.
     const shouldSuppressActiveRuntimeNotice = isActiveRunningTurn;
     const shouldShowTurnActivityNotice =
       turnPresentation.lifecycle !== "error" &&
@@ -3993,6 +4012,40 @@ export default function ChatArea({
     const isTurnCompletedOrStopped =
       turnPresentation.lifecycle !== "active" ||
       isPausedWithFinalConclusion;
+    const turnTasks: ExplicitTurnTaskInput[] = (() => {
+      if (isPlanTurn && (isPlanExecutionVisible || (pinnedPlanTurn?.id === turn.id && shouldShowPinnedPlanTasks)) && auditedPlanTasks.length > 0) {
+        return auditedPlanTasks.map((task) => ({
+          id: task.id,
+          text: task.text,
+          status: task.status,
+          validationStatus: task.status === "completed"
+            ? "none"
+            : isPlanTaskAwaitingBrowserValidation(task, planExecutionEvidenceLedger)
+              ? "browser"
+              : isPlanTaskAwaitingExternalValidation(task, planExecutionEvidenceLedger)
+                ? "user"
+                : "none",
+        }));
+      }
+      const runtimeTasks = deriveRuntimeV2TurnTasks(turnCheckpointAggregate, language);
+      if (runtimeTasks.length > 0) {
+        return runtimeTasks.map((task) => ({
+          id: task.id,
+          text: task.title,
+          status: task.status,
+          validationStatus: "none",
+        }));
+      }
+      if (!isPlanTurn) {
+        return deriveTurnProgressItems(blocks, language).map((step, stepIndex) => ({
+          id: String(step.id || stepIndex + 1),
+          text: step.text,
+          status: step.status,
+          validationStatus: "none",
+        }));
+      }
+      return [];
+    })();
 
 
     const renderedQuestionCardIds = new Set<string>();
@@ -4029,11 +4082,26 @@ export default function ChatArea({
         // Its structured tool evidence is rendered by the process timeline and
         // capsule; repeating the prose in ChatArea creates a false checkpoint.
         if (item.block?.type === "agent" && item.block.visibility === "user_progress") return null;
+        if (item.block?.type === "agent" && item.block.visibility === "assistant_update") {
+          if (shouldFoldAssistantUpdates && isTurnInterimFeedbackBlock(item.block)) return null;
+          return substantiveIntermediateAgentBlockIds.has(item.block.id)
+            ? renderBlockItem(item)
+            : null;
+        }
         // A completed turn's exact final assistant answer is canonical visible
         // context. Never let process-narration heuristics consume it merely
         // because it mentions the tool result that immediately preceded it.
         if (item.index === finalVisibleAgentIndex && item.block?.type === "agent") {
           return renderBlockItem(item);
+        }
+        if (
+          shouldRenderLiveProcessTimeline &&
+          item.block?.type === "agent" &&
+          item.index !== finalVisibleAgentIndex &&
+          !item.block.archivedProposal &&
+          !(Array.isArray(item.block.options) && item.block.options.length > 0)
+        ) {
+          return null;
         }
         if (isActiveRunningTurn) {
           // Active running turn routes intermediate explanations into the capsule.
@@ -4115,6 +4183,7 @@ export default function ChatArea({
           block.variant !== "plan_quality_gate" &&
           block.variant !== "plan_execution_checkpoint" &&
           block.variant !== "execution_checkpoint" &&
+          block.variant !== "unity_game_view_capture" &&
           block.variant !== "game_studio_local_markdown");
     };
     const phaseLabels = {
@@ -4171,7 +4240,7 @@ export default function ChatArea({
     const proposalCheckpointBlock = hasProposalCheckpoint ? blocks[proposalBlockIndex] : null;
     const proposalApprovalBlock = approvalBlockIndex >= 0 ? blocks[approvalBlockIndex] : null;
     const displayTurnTitle = turnPresentation.title;
-    const isLightThemeMode = config.themeMode === "light";
+    const isLightThemeMode = effectiveThemeMode === "light";
     const processItemCount = Math.max(0, collapsedProcessCount);
     const canToggleProcess = processItemCount > 0;
     const turnHeaderClass = "turn-state-anchor flex w-full items-center justify-between gap-4 rounded-xl border px-3 py-2 text-left transition-colors";
@@ -4228,7 +4297,7 @@ export default function ChatArea({
       events: Array.isArray(runtimeEvents) ? runtimeEvents : [],
       turnId: turn.id,
     });
-    const turnElapsedSeconds = deriveTurnElapsedSeconds({
+    const turnElapsedSeconds = runtimeV2CompletedTurnElapsedSeconds(turnCheckpointAggregate) ?? deriveTurnElapsedSeconds({
       window: turnRunWindow,
       nowMs: Date.now(),
       isActive: turn.id === currentTurnId && (isStreaming || turn.status === "executing" || turn.status === "planning"),
@@ -4358,25 +4427,21 @@ export default function ChatArea({
               />
             </React.Fragment>
           )}
-          {isTurnExpanded &&
-            isActiveRunningTurn &&
-            requestStage &&
-            !blocks.some((block) => block.type === "agent" && block.isStreaming && String(block.content || "").trim().length > 0) && (
-            <div
-              data-testid="chat-area-live-model-progress"
-              className="ml-9 flex min-w-0 max-w-[calc(100%-2.25rem)] items-start gap-2 rounded-xl border border-[var(--surface-border-soft)] bg-[var(--surface-1)] px-3 py-2 text-[12px] text-[var(--surface-text)]"
-            >
-              <span aria-hidden="true" className="mt-1.5 h-2 w-2 shrink-0 animate-pulse rounded-full bg-[var(--accent)]" />
-              <div className="min-w-0 flex-1">
-                <CapsuleActivityText line={capsuleActivityLine} language={language} />
-              </div>
-            </div>
+          {turnTasks.length > 0 && !isGlobalChat && (
+            <TurnTaskProgressCard
+              key="turn-task-progress-card"
+              tasks={turnTasks}
+              currentPlanTaskId={pinnedPlanTurn?.id === turn.id ? currentPlanTaskId : null}
+              language={language}
+              processFontStyle={getTurnProcessFontStyle(resolvedTurnProcessFontSize)}
+              turnStatus={turnPresentation.status}
+              isLive={isActiveRunningTurn}
+            />
           )}
-
           {!isTurnExpanded ? (
             <React.Fragment key="collapsed-process-visible-messages">
               {additionalVisibleUserBlocks.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
-              {publicAssistantUpdates.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
+              {publicTurnUpdates.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
               {questionHistoryEntries.length > 0 && (
                 <UserQuestionAnswerHistory
                   entries={questionHistoryEntries}
@@ -4390,6 +4455,7 @@ export default function ChatArea({
             </React.Fragment>
           ) : shouldArchiveCompletedProcess ? (
             <>
+              {publicTurnUpdates.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
               {questionHistoryEntries.length > 0 && (
                 <UserQuestionAnswerHistory
                   entries={questionHistoryEntries}
@@ -4445,6 +4511,23 @@ export default function ChatArea({
             return nodes;
           })()}
 
+          {isActiveRunningTurn && streamedChatReply &&
+            !blocks.some((block) => block.type === "agent" && block.streaming && String(block.content || "").trim()) && (
+              <div data-testid="assistant-live-output">
+                <AgentContentBlock
+                  key={currentModelRequest?.key}
+                  block={{
+                    id: `live-output-${currentModelRequest?.key}`,
+                    turnId: turn.id,
+                    content: streamedChatReply,
+                    streaming: true,
+                  }}
+                  language={language}
+                  chatFontSize={resolvedChatFontSize}
+                />
+              </div>
+          )}
+
           {shouldShowTurnChanges && (
             <TurnChangesCard
               key="turn-changes-card"
@@ -4492,7 +4575,7 @@ export default function ChatArea({
                 status={turnPresentation.statusLabel}
                 statusToneClass={getTurnStatusTone(turnPresentation.status)}
                 language={language}
-                themeMode={config.themeMode}
+                themeMode={effectiveThemeMode}
                 chatFontSize={resolvedChatFontSize}
                 planTasks={[]}
                 planStage="idle"
@@ -4576,6 +4659,8 @@ export default function ChatArea({
     agentStatus,
     isRunActive: capsuleIsRunActive,
   });
+  const hasBlockingCapsuleAction = Boolean(capsuleActionKind) ||
+    ["awaiting_approval", "awaiting_choice", "awaiting_permission"].includes(capsuleStatusProjection.kind);
   const capsuleRequest = planReviewActionRequest || userChoiceActionRequest ||
     (shouldShowExecutionCapsule ? permissionActionRequest : null);
   const capsuleActivityTurnId = capsuleRequest?.turnId || capsuleActiveLogicalTurnId || capsuleTurn?.id;
@@ -4593,12 +4678,13 @@ export default function ChatArea({
     : undefined, [rawCapsuleCheckpoint, activeSessionKey, activeSessionEpoch, capsuleActivityTurnId]);
   const runtimeRun = capsuleAggregate?.run;
   const activityOwner = runtimeRun && runtimeRun.identity.runId === capsuleActivityRunId ? runtimeRun.identity : null;
+  const showUnityFragmentNotice = capsuleIsRunActive && !!activityOwner && hasRuntimeV2UnityProjectFragment(capsuleAggregate);
   const capsuleActivityParentRunId = activityOwner ? activityOwner.parentRunId
     : capsuleRequest ? capsuleRequest.parentRunId
     : harnessRunMarker?.activeRunId === capsuleActivityRunId ? harnessRunMarker?.activeParentRunId ?? null
     : harnessRunMarker?.parentRunId ?? null;
   const capsuleActivities = useSyncExternalStore(subscribeCapsuleLiveActivity, getCapsuleLiveActivitySnapshot, getCapsuleLiveActivitySnapshot);
-  const currentActivities = capsuleIsRunActive && !capsuleActionKind && activityOwner && runtimeRun?.status === "running"
+  const currentActivities = capsuleIsRunActive && !hasBlockingCapsuleAction && activityOwner && runtimeRun?.status === "running"
     ? capsuleActivities.filter(({ run }) =>
         run.sessionKey === activityOwner.sessionKey && run.sessionEpoch === activityOwner.sessionEpoch &&
         run.turnId === activityOwner.turnId && run.runId === activityOwner.runId &&
@@ -4610,26 +4696,60 @@ export default function ChatArea({
   const currentTool = runningTools[runningTools.length - 1];
   const currentModelRequest = currentActivities.find(activity => activity.kind === "model");
   const requestStage = currentModelRequest?.stage;
+  const modelRun = currentModelRequest?.run;
+  const modelCommandKey = currentModelRequest?.commandKey;
+  const commentaryPresentation = useMemo(() => {
+    if (!modelRun || !modelCommandKey) return null;
+    const events = capsuleAggregate?.events || [];
+    const request = events.find((event) => event.type === "command.scheduled" &&
+      event.command.idempotencyKey === modelCommandKey && event.command.kind === "request_model");
+    const payload = request?.command.payload;
+    const mode = typeof payload?.mode === "string" ? payload.mode : undefined;
+    const conclusionKind = typeof payload?.conclusionKind === "string" ? payload.conclusionKind : undefined;
+    const allowedToolNames = Array.isArray(payload?.allowedToolNames)
+      ? payload.allowedToolNames.filter((item): item is string => typeof item === "string")
+      : undefined;
+    return { history: buildInterimCommentaryHistory(events, modelRun, modelCommandKey), mode, conclusionKind, allowedToolNames };
+  }, [capsuleAggregate?.events, modelRun, modelCommandKey]);
+  const publicCommentary = currentModelRequest?.publicCommentary;
+  const streamCommentaryInCapsule = shouldStreamCommentaryInCapsule({
+    strategy: capsuleAggregate?.strategy,
+    mode: commentaryPresentation?.mode,
+    conclusionKind: commentaryPresentation?.conclusionKind,
+    canCallTools: currentModelRequest?.canCallTools,
+    canConcludeWithProse: currentModelRequest?.canConcludeWithProse,
+    allowedToolNames: commentaryPresentation?.allowedToolNames,
+    text: publicCommentary,
+  });
+  const liveAssistantCommentary = publicCommentary && streamCommentaryInCapsule && commentaryPresentation
+    ? trimRepeatedInterimCommentary(publicCommentary, commentaryPresentation.history, true)
+    : commentaryPresentation?.history.publishedCurrent ? undefined : publicCommentary;
+  const streamedChatReply = streamCommentaryInCapsule ? undefined : liveAssistantCommentary;
 
-  const legacyTool = !rawCapsuleCheckpoint && capsuleIsRunActive && !capsuleActionKind && capsuleActivityRunId
+  useEffect(() => {
+    if (!isAutoScroll) return;
+    const el = chatContainerRef.current;
+    if (!el) return;
+    const rafId = window.requestAnimationFrame(() => {
+      el.scrollTo({ top: el.scrollHeight, behavior: isStreaming ? "auto" : "smooth" });
+      lastScrollTopRef.current = el.scrollTop;
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [taskFlow, streamedChatReply, isAutoScroll, isStreaming]);
+
+  const legacyTool = !rawCapsuleCheckpoint && capsuleIsRunActive && !hasBlockingCapsuleAction && capsuleActivityRunId
     ? [...capsuleTurnBlocks].reverse().find(block => block.type === "tool" && block.audience !== "internal" &&
         block.toolStatus === "running" && block.runId === capsuleActivityRunId &&
         (block.parentRunId ?? null) === capsuleActivityParentRunId)
     : null;
-  const legacyGuidance = !rawCapsuleCheckpoint && capsuleIsRunActive && !capsuleActionKind && activeSessionKey &&
-    capsuleActivityTurnId && capsuleActivityRunId && capsuleTurn?.id
-    ? selectCapsuleLiveGuidance({
-        blocks: capsuleTurnBlocks,
-        sessionKey: activeSessionKey,
-        logicalTurnId: capsuleActivityTurnId,
-        displayTurnId: capsuleTurn.id,
-        runId: capsuleActivityRunId,
-        language,
-      })
-    : "";
-  const capsuleActivityKind = capsuleActionKind ? "action"
+  const capsuleActivityKind = hasBlockingCapsuleAction ? "action"
     : currentTool || legacyTool ? "tool"
-    : requestStage || (legacyGuidance ? "model" : capsuleIsRunActive ? "phase" : "status");
+    : requestStage || (capsuleIsRunActive ? "phase" : "status");
+  const modelDetail = currentModelRequest
+    ? formatCapsuleModelDetailWithProgress(currentModelRequest.context, currentModelRequest.promptProgress, language)
+    : undefined;
+  const isProcessingContext = requestStage === "waiting" && Boolean(currentModelRequest?.promptProgress);
+  const modelStartedAt = currentModelRequest?.startedAt;
   let capsuleActivityLine: CapsuleActivityLine = { title: capsuleStatusProjection.label };
   if (currentTool || legacyTool) {
     capsuleActivityLine = {
@@ -4642,7 +4762,6 @@ export default function ChatArea({
         live: true,
       }),
       count: runningTools.length,
-      live: true,
     };
   } else if (requestStage) {
     const modelStatus = {
@@ -4651,49 +4770,60 @@ export default function ChatArea({
       waiting: { zh: "等待模型响应", en: "Waiting for the model" },
       receiving: { zh: "正在接收模型输出", en: "Receiving model output" },
     };
-    const modelContext = currentModelRequest?.kind === "model" ? currentModelRequest.context : undefined;
-    const modelPromptProgress = currentModelRequest?.kind === "model" ? currentModelRequest.promptProgress : undefined;
-    const modelDetail = modelContext
-      ? formatCapsuleModelDetailWithProgress(modelContext, modelPromptProgress, language)
-      : undefined;
     capsuleActivityLine = {
-      title: modelStatus[requestStage][language],
+      title: isProcessingContext
+        ? (language === "zh" ? "正在处理上下文" : "Processing context")
+        : modelStatus[requestStage][language],
       ...(modelDetail ? { detail: modelDetail } : {}),
-      live: true,
-      waitingSince: requestStage === "waiting" ? currentModelRequest?.startedAt : undefined,
+      waitingSince: requestStage === "waiting" ? modelStartedAt : undefined,
     };
-  } else if (legacyGuidance) {
-    capsuleActivityLine = { title: legacyGuidance.replace(/\*\*([^*]+)\*\*|\x60([^\x60]+)\x60/g, "$1$2"), live: true };
   }
   const capsuleGuidanceSource = currentTool || requestStage ? "runtime_v2"
-    : legacyTool ? "runtime" : legacyGuidance ? "model" : capsuleActivityKind;
-  const capsuleHistory = useMemo(() =>
-    showProgressPopover && activeSessionKey && capsuleActivityTurnId && capsuleActivityRunId
-      ? buildCapsuleActivityHistory({
-          aggregate: capsuleAggregate,
-          sessionKey: activeSessionKey,
-          sessionEpoch: activeSessionEpoch,
-          turnId: capsuleActivityTurnId,
-          runId: capsuleActivityRunId,
-          parentRunId: capsuleActivityParentRunId,
-          legacyEvents: runtimeEvents,
-          legacyBlocks: capsuleTurnBlocks,
-          workspaceKey: capsuleAggregate?.turn.workspaceKey || currentWorkspace,
-          language,
-        })
-      : [],
-  [showProgressPopover, activeSessionKey, activeSessionEpoch, capsuleActivityTurnId, capsuleActivityRunId,
-    capsuleAggregate, capsuleActivityParentRunId, runtimeEvents, capsuleTurnBlocks, currentWorkspace, language]);
+    : legacyTool ? "runtime" : capsuleActivityKind;
+  const capsuleFeedbackHistory = useMemo(
+    () =>
+      collectTurnModelFeedbackHistory({
+        blocks: capsuleTurnBlocks,
+        displayTurnId: capsuleTurn?.id,
+        logicalTurnId: capsuleActivityTurnId,
+        sessionKey: activeSessionKey,
+        aggregate: capsuleAggregate,
+        liveCommentary: streamCommentaryInCapsule ? liveAssistantCommentary : undefined,
+        liveCommandKey: modelCommandKey,
+        liveStartedAt: modelStartedAt,
+        liveKey: currentModelRequest?.key,
+      }),
+    [
+      capsuleTurnBlocks,
+      capsuleTurn?.id,
+      capsuleActivityTurnId,
+      activeSessionKey,
+      capsuleAggregate,
+      streamCommentaryInCapsule,
+      liveAssistantCommentary,
+      modelCommandKey,
+      modelStartedAt,
+      currentModelRequest?.key,
+    ],
+  );
+  const capsuleDisplay = buildCapsuleDisplayProjection({
+    feedbackHistory: capsuleFeedbackHistory,
+    hasActionKind: hasBlockingCapsuleAction,
+    hasRunningTool: Boolean(currentTool || legacyTool),
+    baseActivityLine: capsuleActivityLine,
+    statusLabel: capsuleStatusProjection.label,
+  });
 
   useEffect(() => {
     setIsCapsuleCollapsed(false);
+    setCapsulePopover(null);
   }, [capsuleTurn?.id]);
 
-  const planReviewCapsuleControls = planReviewActionRequest && (!planReviewActionRequest.documentRef || openApprovalDialog) ? (
+  const planReviewCapsuleControls = hasPlanReviewCapsule && planReviewActionRequest ? (
     <PlanReviewCapsule
       request={planReviewActionRequest}
       language={language}
-      themeMode={config.themeMode}
+      themeMode={effectiveThemeMode}
       onOpenPlan={() => openRightPanelTab("plan")}
       opensApprovalDialog={Boolean(openApprovalDialog)}
       onApprove={openApprovalDialog || (() => approvePlan(undefined, planReviewActionRequest))}
@@ -4722,7 +4852,7 @@ export default function ChatArea({
       status={copy.turnStatusLabels.awaiting_input || (language === "zh" ? "待选择" : "Awaiting choice")}
       statusToneClass={getTurnStatusTone("awaiting_input")}
       language={language}
-      themeMode={config.themeMode}
+      themeMode={effectiveThemeMode}
       chatFontSize={resolvedChatFontSize}
       planTasks={[]}
       planStage="idle"
@@ -4760,13 +4890,14 @@ export default function ChatArea({
       permissionIdentity={permissionResolutionIdentity || undefined}
       permissionRisk={permissionActionRequest?.risk}
       permissionApprovalRequiredCapability={permissionActionRequest?.approvalRequiredCapability}
+      permissionShellReviewReason={pendingToolReviewForExecutionCapsule?.shellPermissionDecision?.reviewReason}
       permissionToolName={permissionActionRequest?.toolName}
       permissionTarget={permissionActionRequest?.target}
       permissionArgumentDisclosure={pendingToolArgumentDisclosure}
       status={capsuleStatusLabel}
       statusToneClass={getTurnStatusTone(capsuleControlTurnStatusKey || "awaiting_input")}
       language={language}
-      themeMode={config.themeMode}
+      themeMode={effectiveThemeMode}
       chatFontSize={resolvedChatFontSize}
       planTasks={shouldShowPinnedPlanTasks ? planTasks : []}
       planExecutionEvidenceLedger={shouldShowPinnedPlanTasks ? planExecutionEvidenceLedger : []}
@@ -4802,7 +4933,7 @@ export default function ChatArea({
         status={language === "zh" ? "待选择" : "Awaiting choice"}
         statusToneClass={getTurnStatusTone("awaiting_input")}
         language={language}
-        themeMode={config.themeMode}
+        themeMode={effectiveThemeMode}
         chatFontSize={resolvedChatFontSize}
         planTasks={[]}
         planStage="idle"
@@ -4823,13 +4954,6 @@ export default function ChatArea({
     </div>
   ) : null;
   const hasExecutionCapsuleControls = !!executionCapsuleControls;
-  const shouldShowMainCapsule =
-    capsuleIsRunActive ||
-    hasExecutionCapsuleControls ||
-    !!planReviewCapsuleControls ||
-    !!userChoiceCapsuleControls ||
-    !!planExecutionCapsuleProjection ||
-    false;
 
   return (
     <div ref={chatAreaRef} className="relative flex min-w-0 flex-1 flex-col bg-[#000000]">
@@ -4920,7 +5044,7 @@ export default function ChatArea({
         ref={chatContainerRef}
         onScroll={handleScroll}
         data-testid="chat-scroll-container"
-        className="flex-1 overflow-y-auto px-5 pt-5 transition-[padding-bottom] duration-250 ease-out"
+        className="chat-transcript flex-1 overflow-y-auto px-5 pt-5 transition-[padding-bottom] duration-250 ease-out"
         style={{ paddingBottom: `max(50vh, ${composerPaddingBottom}px)` }}
       >
 
@@ -4980,7 +5104,7 @@ export default function ChatArea({
       {intentDecisionControls && (
         <div
           className="absolute left-6 right-6 z-40 flex justify-center"
-          style={{ bottom: `calc(env(safe-area-inset-bottom, 0px) + 1.5rem + ${composerHeight}px + 12px)` }}
+          style={{ bottom: capsuleBottom }}
         >
           {intentDecisionControls}
         </div>
@@ -4989,11 +5113,13 @@ export default function ChatArea({
         <div
           className="absolute left-6 right-6 z-30 pointer-events-none flex flex-col transition-all duration-300 ease-out"
           style={{
-            bottom: `calc(env(safe-area-inset-bottom, 0px) + 1.5rem + ${composerHeight}px + 12px)`,
+            bottom: capsuleBottom,
+            "--capsule-available-height": `max(0px, calc(var(--chat-visible-height, 100dvh) - ${capsuleBottom} - 12px))`,
+            maxHeight: "var(--capsule-available-height)",
             opacity: shouldShowMainCapsule ? 1 : 0,
             transform: shouldShowMainCapsule ? "translateY(0)" : "translateY(8px)",
             alignItems: isCapsuleCollapsed ? "flex-start" : "center",
-          }}
+          } as React.CSSProperties}
         >
           {showProgressPopover && !isCapsuleCollapsed && (
             <CapsuleActivityPopover
@@ -5001,8 +5127,7 @@ export default function ChatArea({
               closeRef={runStatusCloseButtonRef}
               onClose={() => setCapsulePopover(null)}
               language={language}
-              current={capsuleActivityLine}
-              history={capsuleHistory}
+              history={capsuleFeedbackHistory}
             />
           )}
           {showTasksPopover && !isCapsuleCollapsed && (
@@ -5066,23 +5191,11 @@ export default function ChatArea({
                             isCurrentPlanTask ? currentTaskRowClass : taskRowClass
                           }`}
                         >
-                          <span
-                            className={`mt-1 h-3.5 w-3.5 shrink-0 rounded-full border flex items-center justify-center ${
-                              task.complete
-                                ? "border-[#34d399] bg-[#34d399] text-[#050507]"
-                              : task.status === "in_progress"
-                              ? "border-[#60a5fa] bg-[#60a5fa]"
-                              : task.status === "failed"
-                              ? "border-[#f87171] bg-[#f87171]"
-                              : "border-[#3f3f46] bg-transparent"
-                            }`}
-                          >
-                            {task.complete && (
-                              <svg className="h-2 w-2" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                                <path d="M2.5 6L5 8.5L9.5 3.5" />
-                              </svg>
-                            )}
-                          </span>
+                          <StudioHexCheckbox
+                            status={task.complete ? "completed" : task.status}
+                            size="sm"
+                            className="mt-1"
+                          />
                           <div className={`min-w-0 text-[12px] leading-6 ${isLightThemeMode ? "text-[#18181b]" : "text-[#f5f5f5]"}`}>
                             <div className="flex items-start gap-2">
                               <span className="mt-[2px] shrink-0 text-[12px] font-medium">{index + 1}.</span>
@@ -5123,13 +5236,10 @@ export default function ChatArea({
                 data-request-id={planReviewActionRequest?.requestId || userChoiceActionRequest?.requestId || permissionActionRequest?.requestId || undefined}
                 data-plan-revision={planReviewActionRequest ? String(planReviewActionRequest.planRevision) : undefined}
                 data-artifact-hash={planReviewActionRequest?.artifactHash || undefined}
-                className={`agent-explanation-capsule ${isCapsuleCollapsed ? "collapsed-ring cursor-pointer" : `w-full max-w-3xl flex flex-col !items-start !justify-start !rounded-2xl ${hasTypedCapsuleControls ? "!p-4" : "!p-5"}`}`}
+                className={`agent-explanation-capsule ${isCapsuleCollapsed ? "collapsed-ring cursor-pointer" : `w-full min-h-0 max-w-3xl flex flex-col !items-start !justify-start !rounded-2xl ${hasTypedCapsuleControls ? "!p-4" : "!p-5"}`}`}
                 style={{
                   fontSize: `${Math.max(11, resolvedChatFontSize - 1)}px`,
                   lineHeight: `${Math.max(16, Math.round((resolvedChatFontSize - 1) * 1.5))}px`,
-                  maxHeight: !isCapsuleCollapsed
-                    ? `calc(var(--chat-visible-height, 100vh) * ${hasTypedCapsuleControls ? 1 : 0.58})`
-                    : undefined,
                   // The inner scroll container is the sole overflow owner.
                   // Keeping a second scrollbar on the Capsule shell produced
                   // the thick right-side rail even for a one-line status.
@@ -5164,16 +5274,24 @@ export default function ChatArea({
                             aria-expanded={showProgressPopover}
                             aria-haspopup="dialog"
                             aria-controls="run-status-popover"
-                            className="mt-0.5 shrink-0 mr-2.5 flex items-center justify-center h-6 w-6 rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] group hover:bg-[var(--accent)] hover:border-transparent hover:scale-105 active:scale-95 transition-all cursor-pointer"
-                            title={language === "zh" ? "查看本轮活动" : "View turn activity"}
+                            aria-label={language === "zh" ? "查看模型反馈历史" : "View model feedback history"}
+                            className="mt-0.5 shrink-0 mr-2.5 flex items-center justify-center h-6 w-6 rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] group hover:bg-[var(--accent)] hover:border-transparent active:scale-95 transition-all cursor-pointer"
+                            title={language === "zh" ? "查看模型反馈历史" : "View model feedback history"}
                           >
                             <IconLogoM className="h-3.5 w-3.5 text-[var(--accent-light)] group-hover:text-[var(--accent-contrast)] pointer-events-none transition-colors" />
                           </button>
                           <div className="min-w-0 flex-1 text-left">
-                            <div data-testid={["action", "status"].includes(capsuleActivityKind) ? "capsule-status-label" : "capsule-guidance-label"}
+                            <div data-testid={!capsuleDisplay.primaryFeedback && ["action", "status"].includes(capsuleActivityKind) ? "capsule-status-label" : "capsule-guidance-label"}
                               className="min-w-0 text-[var(--surface-text-strong)]">
-                              <CapsuleActivityText line={capsuleActivityLine} language={language} announce />
+                              <CapsuleActivityText line={capsuleDisplay.activityLine} feedback={capsuleDisplay.primaryFeedback} language={language} announce />
                             </div>
+                            {showUnityFragmentNotice && (
+                              <p role="status" data-testid="capsule-unity-fragment" className="mt-1 text-[11px] text-[var(--surface-text-muted)]">
+                                {language === "zh"
+                                  ? "缺少完整 Unity 工程，无法运行 Unity 编译。"
+                                  : "Unity compilation is unavailable because this workspace lacks a complete Unity project."}
+                              </p>
+                            )}
                           </div>
                         </div>
 

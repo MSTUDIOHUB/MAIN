@@ -136,6 +136,7 @@ export function runtimeV2EvictedSkillGuidanceNotice(
   }
   return {
     role: "system",
+    runtimeSystemOrigin: "main_runtime_v2",
     content: [
       "[runtime-v2 skill guidance visibility]",
       "These previously read Skill windows are not visible in this request because of the Run input budget. This is visibility metadata, not instruction content or evidence.",

@@ -1,10 +1,9 @@
 import type { TurnAggregateV1 } from "../../lib/runtime-v2";
-import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
+import { runtimeV2DirectExecuteContractCoverage } from "../../lib/runtime-v2/phaseTransition";
+import { deriveRuntimeV2ExecutionContract } from "../../lib/runtime-v2/executionContract";
+import { latestRuntimeV2WorkspaceChange } from "../../lib/runtime-v2/validationReceipt";
+import { deriveRuntimeV2ExecutionContractMutationCoverage } from "../../lib/runtime-v2/executionContractCoverage";
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
-import {
-  deriveRuntimeV2ExecutionContract,
-  runtimeV2ExecutionContractMutationTargets,
-} from "./executionContract";
 
 export interface RuntimeV2ExecutionContractAdvance {
   readonly required: boolean;
@@ -30,8 +29,7 @@ export interface RuntimeV2ExecutionContractAdvance {
 export function deriveRuntimeV2ExecutionContractAdvance(
   aggregate: TurnAggregateV1 | null,
 ): RuntimeV2ExecutionContractAdvance {
-  const contract = deriveRuntimeV2ExecutionContract(aggregate);
-  if (!aggregate || !contract) {
+  if (!aggregate) {
     return {
       required: false,
       latestMutationSequence: null,
@@ -42,35 +40,8 @@ export function deriveRuntimeV2ExecutionContractAdvance(
       sourceReviewReceiptCount: 0,
     };
   }
-  const mutationEvents = aggregate.events.filter(
-    (event): event is Extract<
-      TurnAggregateV1["events"][number],
-      { type: "tool.completed" }
-    > =>
-      event.sequence > contract.recordedAtSequence &&
-      event.type === "tool.completed" &&
-      event.status === "succeeded" &&
-      event.evidence.some((evidence) => evidence.kind === "mutation"),
-  );
-  const latestMutationSequence = mutationEvents.reduce(
-    (latest, event) => Math.max(latest, event.sequence),
-    0,
-  ) || null;
-  const committedTargets: string[] = [];
-  for (const evidence of mutationEvents.flatMap((event) => event.evidence)) {
-    if (
-      evidence.kind === "mutation" &&
-      !committedTargets.some((candidate) =>
-        workspacePathsReferToSameFile(candidate, evidence.target)
-      )
-    ) {
-      committedTargets.push(evidence.target);
-    }
-  }
-  const pendingTargets = runtimeV2ExecutionContractMutationTargets(contract)
-    .filter((target) => !committedTargets.some((candidate) =>
-      workspacePathsReferToSameFile(candidate, target)
-    ));
+  const { latestMutationSequence, committedTargets, pendingTargets, latestMutationTargets: sourceReviewTargets } =
+    deriveRuntimeV2ExecutionContractMutationCoverage(aggregate);
   const latestValidation = latestMutationSequence === null
     ? null
     : [...aggregate.events].reverse().find(
@@ -92,17 +63,6 @@ export function deriveRuntimeV2ExecutionContractAdvance(
       latestValidation === null ||
       (!latestValidation.passed && !suppliesCorrectionEvidence)
     );
-  const latestMutation = latestMutationSequence === null
-    ? null
-    : mutationEvents.find((event) =>
-        event.sequence === latestMutationSequence
-      ) || null;
-  const sourceReviewTargets = latestMutation
-    ? [...new Set(latestMutation.evidence
-        .filter((evidence) => evidence.kind === "mutation")
-        .map((evidence) => evidence.target)
-        .filter(Boolean))]
-    : [];
   const sourceReviewReceiptCount = latestMutationSequence === null
     ? 0
     : aggregate.events.filter((event) =>
@@ -123,5 +83,24 @@ export function deriveRuntimeV2ExecutionContractAdvance(
       sourceReviewReceiptCount === 0,
     sourceReviewTargets,
     sourceReviewReceiptCount,
+  };
+}
+
+/** Scalar coverage survives debug-log compaction. The sequence also orders
+ * cancellation snapshots against delayed or duplicated context logs. */
+export function runtimeV2ExecutionContractLogFields(state: TurnAggregateV1) {
+  const contract = state.strategy === "execute" ? deriveRuntimeV2ExecutionContract(state) : null;
+  if (!contract) return {};
+  const coverage = runtimeV2DirectExecuteContractCoverage(state);
+  const mutationCoverage = deriveRuntimeV2ExecutionContractMutationCoverage(state);
+  return {
+    executionContractRevision: contract.revision,
+    executionContractCoverageSequence: state.nextSequence - 1,
+    executionContractMutationBoundary: latestRuntimeV2WorkspaceChange(state)?.sequence ?? null,
+    executionContractCommittedTargetCount: mutationCoverage.committedTargets.length,
+    executionContractAlreadyAbsentTargetCount: mutationCoverage.satisfiedAbsentTargets.length,
+    executionContractPendingTargetCount: coverage.pendingTargets.length,
+    requiredValidationCount: contract.validations.length,
+    passedRequiredValidationCount: contract.validations.length - coverage.missingValidationIndexes.length,
   };
 }

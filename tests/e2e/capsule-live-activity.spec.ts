@@ -3,6 +3,11 @@ import { createHash } from "node:crypto";
 
 const scenePath = "Assets/Scenes/SampleScene.unity";
 const privateOutput = "PRIVATE_STREAM_CONTENT_MUST_STAY_OUT_OF_ACTIVITY";
+const privateReasoning = "PRIVATE_REASONING_MUST_STAY_OUT_OF_CHAT";
+const visibleCommentary = "我会先核对场景，再安排验证步骤。\n\n接下来会确认场景配置与测试范围。";
+const nextFinding = "场景输入来自 `InputController.cs:42`。";
+const findingDetails = Array.from({ length: 12 }, (_, index) => `场景检查步骤 ${index + 1}。`).join("\n");
+const findingTail = "最后核对测试记录。";
 const sceneContent = `sceneName: SampleScene\ncomment: ${privateOutput}\n`;
 const contentVersion = `sha256-${createHash("sha256").update(sceneContent).digest("hex")}`;
 
@@ -38,6 +43,9 @@ async function mountPlanTransport(page: Page, fromComposer = false) {
       chunk,
       releaseRead: () => releaseRead?.(),
       finishOneShot: (answer: string) => finishOneShot?.(answer),
+      delta: (stream: number, delta: object) => {
+        chunk(stream, `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`);
+      },
       finishText: (stream: number, content: string) => {
         chunk(stream, `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
         emit("chat-stream-done", { stream_id: streams[stream].streamId, status: "ok" });
@@ -100,12 +108,14 @@ async function mountPlanTransport(page: Page, fromComposer = false) {
         if (["list_all_session_snapshots", "list_legacy_session_files", "list_project_sessions", "rebuild_project_sessions_index", "discover_personal_agent_skills", "list_directory", "glob_search"].includes(command)) return [];
         if (command === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
         if (command === "get_project_skeleton") return `.\n- ${scenePath}`;
-        if (command === "read_file_window" && args.path.endsWith(scenePath)) {
+        if ((command === "read_file_window" || command === "read_source_navigation") && args.path.endsWith(scenePath)) {
           reads.push(args.path);
           await new Promise<void>((resolve) => { releaseRead = resolve; });
-          return { path: args.path, content: sceneContent, contentVersion, startLine: 1, endLine: 2, totalLines: 2, totalChars: sceneContent.length, returnedChars: sceneContent.length, truncated: false, nextStartLine: null };
+          const result = { path: args.path, content: sceneContent, contentVersion, startLine: 1, endLine: 2, totalLines: 2, totalChars: sceneContent.length, returnedChars: sceneContent.length, truncated: false, nextStartLine: null };
+          return command === "read_source_navigation" ? { kind: "source", window: result } : result;
         }
-        if (command === "read_file" || command === "read_file_window") throw new Error("ENOENT");
+        if (command === "read_file" && args.path.endsWith(scenePath)) return sceneContent;
+        if (["read_file", "read_file_window", "read_source_navigation"].includes(command)) throw new Error("ENOENT");
         if (command === "proxy_request" || command === "proxy_request_detailed") {
           let body: string;
           if (args.body) {
@@ -154,25 +164,33 @@ async function expectStreams(page: Page, count: number) {
   await expect.poll(() => page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams.length)).toBe(count);
 }
 
-test("Plan Capsule follows model and tool boundaries and M shows only recorded activity", async ({ page }, testInfo) => {
+test("Plan Capsule keeps full model feedback across tool boundaries and M follows the latest entry", async ({ page }, testInfo) => {
   await mountPlanTransport(page);
   const capsule = page.getByTestId("agent-explanation-capsule");
   const guidance = capsule.getByTestId("capsule-guidance-label");
   const activity = page.getByTestId("effective-progress-popover");
-  const trigger = page.getByRole("button", { name: "查看本轮活动", exact: true });
-  const rows = activity.getByTestId("turn-activity-row");
+  const trigger = page.getByRole("button", { name: "查看模型反馈历史", exact: true });
+  const history = activity.getByTestId("capsule-feedback-history");
+  const rows = activity.getByTestId("capsule-feedback-row");
 
   await expectStreams(page, 1);
   await expect(capsule).toHaveAttribute("data-activity-kind", "waiting");
   await expect(guidance).toContainText("等待模型响应");
+  await expect(page.getByTestId("chat-area-live-model-progress")).toHaveCount(0);
+  const liveOutput = page.getByTestId("assistant-live-output");
+  await expect(liveOutput).toHaveCount(0);
   await expect(capsule).not.toContainText("整理成可审核的修复计划");
   await trigger.click();
   await expect(activity).toBeVisible();
-  await expect(activity.getByTestId("run-status-current-activity")).toContainText("等待模型响应");
-  await expect(activity.getByTestId("turn-activity-empty")).toBeVisible();
+  await expect(activity.getByRole("heading", { name: "模型反馈历史", exact: true })).toBeVisible();
+  await expect(activity.getByTestId("capsule-feedback-empty")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(activity).toBeHidden();
   await expect(trigger).toBeFocused();
+  await trigger.click();
+  await expect(activity).toBeVisible();
+  await page.getByTestId("composer-textarea").click();
+  await expect(activity).toBeHidden();
 
   // The transport receives bytes twice without any model output. Deliver the
   // semantic tool delta separately so the test can inspect each boundary.
@@ -183,25 +201,82 @@ test("Plan Capsule follows model and tool boundaries and M shows only recorded a
     await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
   });
   await expect(capsule).toHaveAttribute("data-activity-kind", "waiting");
+  await page.evaluate(() => {
+    const fixture = (window as any).__CAPSULE_PLAN_IO__;
+    fixture.chunk(0, 'data: {"prompt_progress":{"total":30000,"cache":10000,"processed":20000,"time_ms":900},"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n');
+  });
+  await expect(guidance).toContainText("正在处理上下文");
+  await expect(guidance.getByTestId("capsule-secondary-activity")).toContainText("20k / 30k tok");
+  await expect(liveOutput).toHaveCount(0);
+  await page.evaluate((reasoning) => {
+    (window as any).__CAPSULE_PLAN_IO__.delta(0, { reasoning_content: reasoning });
+  }, privateReasoning);
+  await expect(capsule).toHaveAttribute("data-activity-kind", "receiving");
+  await expect(liveOutput).toHaveCount(0);
+  await page.evaluate((content) => {
+    (window as any).__CAPSULE_PLAN_IO__.delta(0, { content });
+  }, visibleCommentary);
+  await expect(liveOutput).toHaveCount(0);
+  await expect(guidance.getByTestId("capsule-primary-feedback")).toHaveText(visibleCommentary, { useInnerText: true });
+  await expect(guidance.getByTestId("capsule-secondary-activity")).toContainText(/正在结合上下文分析|正在分析|正在接收模型输出/);
+  await expect(capsule).not.toContainText(privateReasoning);
   await page.evaluate((path) => {
     (window as any).__CAPSULE_PLAN_IO__.tool(0, "read_file", { path });
   }, scenePath);
   await expect(capsule).toHaveAttribute("data-activity-kind", "receiving");
-  await expect(guidance).toContainText("正在接收模型输出");
+  await expect(guidance.getByTestId("capsule-secondary-activity")).toContainText(/正在结合上下文分析|正在分析|正在接收模型输出/);
   await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finish(0));
   await expect.poll(() => page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.reads.length)).toBe(1);
   await expect(capsule).toHaveAttribute("data-activity-kind", "tool");
-  await expect(guidance).toContainText("SampleScene.unity");
-  await expect(guidance).toContainText("正在读取");
+  await expect(guidance.getByTestId("capsule-primary-feedback")).toHaveText(visibleCommentary, { useInnerText: true });
+  await expect(guidance.getByTestId("capsule-secondary-activity")).toContainText("SampleScene.unity");
+  await expect(guidance.getByTestId("capsule-secondary-activity")).toContainText("正在读取");
 
   await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.releaseRead());
   await expectStreams(page, 2);
   await expect(capsule).toHaveAttribute("data-activity-kind", "waiting");
+  await expect(liveOutput).toHaveCount(0);
+  await expect(page.getByTestId("assistant-update")).toHaveCount(0);
+  await expect(guidance.getByTestId("capsule-primary-feedback")).toHaveText(visibleCommentary, { useInnerText: true });
+  await expect(guidance.getByTestId("capsule-secondary-activity")).toContainText(/正在分析|正在结合上下文分析|等待模型响应/);
+  const openingSplit = 8;
+  await page.evaluate((content) => {
+    (window as any).__CAPSULE_PLAN_IO__.delta(1, { content });
+  }, visibleCommentary.slice(0, openingSplit));
+  await expect(capsule).toHaveAttribute("data-activity-kind", "receiving");
+  await expect(liveOutput).toHaveCount(0);
+  await page.evaluate((content) => {
+    (window as any).__CAPSULE_PLAN_IO__.delta(1, { content });
+  }, visibleCommentary.slice(openingSplit));
+  await expect(liveOutput).toHaveCount(0);
+  await page.evaluate((content) => {
+    (window as any).__CAPSULE_PLAN_IO__.delta(1, { content });
+  }, `${nextFinding}\n${findingDetails}`);
+  await expect(liveOutput).toHaveCount(0);
+  const primaryFeedback = guidance.getByTestId("capsule-primary-feedback");
+  await expect(primaryFeedback.locator("code")).toHaveText("InputController.cs:42");
+  await expect(primaryFeedback).toHaveText(`${nextFinding.replaceAll("`", "")}\n${findingDetails}`, { useInnerText: true });
+  await expect(primaryFeedback).toBeInViewport({ ratio: 1 });
+  await expect(guidance.getByTestId("capsule-secondary-activity")).toBeInViewport({ ratio: 1 });
   await trigger.click();
-  await expect(activity.getByRole("heading", { name: "本轮活动", exact: true })).toBeVisible();
-  await expect(rows.filter({ hasText: "SampleScene.unity" })).toHaveCount(1);
-  await expect(rows.filter({ hasText: "SampleScene.unity" })).toHaveAttribute("data-outcome", "succeeded");
+  await expect(activity.getByRole("heading", { name: "模型反馈历史", exact: true })).toBeVisible();
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toContainText(visibleCommentary, { useInnerText: true });
+  await expect(rows.nth(1)).toContainText("InputController.cs:42");
+  await expect(rows.nth(1)).toHaveAttribute("data-streaming", "true");
+  await expect(rows.nth(0).locator("time")).toHaveAttribute("datetime", /^\d{4}-\d{2}-\d{2}T/);
+  const atHistoryBottom = () => history.evaluate((list) => (
+    list.scrollTop > 0 && list.scrollHeight - list.clientHeight - list.scrollTop < 2
+  ));
+  await expect.poll(atHistoryBottom).toBe(true);
+  await history.evaluate((list) => { list.scrollTop = 0; });
+  await page.evaluate((content) => {
+    (window as any).__CAPSULE_PLAN_IO__.delta(1, { content });
+  }, `\n${findingTail}`);
+  await expect(rows.nth(1)).toContainText(findingTail);
+  await expect.poll(atHistoryBottom).toBe(true);
   await expect(activity).not.toContainText(privateOutput);
+  await expect(activity).not.toContainText(privateReasoning);
   await expect(activity).not.toContainText("正在形成计划");
   await expect(activity).not.toContainText("最近里程碑");
 
@@ -209,7 +284,8 @@ test("Plan Capsule follows model and tool boundaries and M shows only recorded a
     await page.evaluate((mode) => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     await expect(activity).toBeVisible();
-    await activity.screenshot({ path: testInfo.outputPath(`turn-activity-${theme}.png`), animations: "disabled" });
+    await activity.screenshot({ path: testInfo.outputPath(`model-feedback-history-${theme}.png`), animations: "disabled" });
+    await capsule.screenshot({ path: testInfo.outputPath(`capsule-feedback-${theme}.png`), animations: "disabled" });
   }
   await page.setViewportSize({ width: 420, height: 720 });
   expect(await activity.evaluate(element => {
@@ -235,19 +311,22 @@ test("Plan Capsule follows model and tool boundaries and M shows only recorded a
     fixture.finish(1);
   });
   await expect(capsule.getByTestId("structured-user-questionnaire")).toBeVisible();
+  await expect(page.getByTestId("assistant-update")).toHaveCount(0);
   await expect(capsule).toHaveAttribute("data-activity-kind", "action");
+  await expect(capsule.getByTestId("capsule-status-label")).toContainText("等待选择");
+  await expect(capsule.getByTestId("capsule-primary-feedback")).toHaveCount(0);
   await expect(capsule).not.toContainText(privateOutput);
   await trigger.click();
-  await expect(rows.first()).toContainText(/等待|暂停/);
-  await expect(rows.filter({ hasText: "SampleScene.unity" })).toHaveCount(1);
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toContainText(visibleCommentary, { useInnerText: true });
+  await expect(rows.nth(1)).toContainText("InputController.cs:42");
+  await expect(rows.nth(1)).toContainText(findingTail);
+  await expect(rows.nth(1)).not.toHaveAttribute("data-streaming", "true");
   await expect(activity).not.toContainText("ask_plan_questions");
   const runId = await capsule.getAttribute("data-run-id");
   await page.keyboard.press("Escape");
   const form = capsule.getByTestId("structured-user-questionnaire");
   await form.getByRole("radio", { name: "键盘", exact: true }).check();
-  await expect(form.getByRole("button", { name: "确认并继续", exact: true })).toHaveCount(0);
-  await form.getByRole("button", { name: "下一题 →", exact: true }).click();
-  await form.getByRole("radio", { name: "形成并保存计划文档", exact: true }).check();
   await form.getByRole("button", { name: "确认并继续", exact: true }).click();
   await expect(page.getByText("确认场景测试方式\n\n确认场景测试方式")).toHaveCount(0);
   await expectStreams(page, 3);
@@ -256,10 +335,28 @@ test("Plan Capsule follows model and tool boundaries and M shows only recorded a
   const confirmed = page.getByTestId("user-question-answer-history");
   await expect(confirmed).toContainText("测试时使用键盘还是手柄？");
   await expect(confirmed).toContainText("键盘");
+  await expect(guidance.getByTestId("capsule-primary-feedback")).toContainText("InputController.cs:42");
+  await expect(guidance.getByTestId("capsule-secondary-activity")).toContainText(/正在分析|正在结合上下文分析|等待模型响应/);
   await trigger.click();
-  await expect(rows.first()).toHaveAttribute("data-outcome", "resumed");
-  await expect(rows.filter({ hasText: "SampleScene.unity" })).toHaveCount(1);
+  await expect(rows).toHaveCount(2);
   await expect(activity).not.toContainText("测试时使用键盘还是手柄？");
+
+  await page.keyboard.press("Escape");
+  await page.getByTestId("composer-stop-button").click();
+  await expect(capsule).toBeHidden();
+  const chat = page.getByTestId("chat-scroll-container");
+  const archive = chat.getByTestId("turn-activity-archive");
+  const archiveToggle = archive.getByTestId("turn-process-archive-toggle");
+  await expect(archiveToggle).toHaveAttribute("aria-expanded", "false");
+  await expect(chat).not.toContainText(findingTail);
+  await archiveToggle.click();
+  const messages = archive.locator('[data-testid="turn-archive-step"][data-kind="message"]');
+  await expect(messages.first()).toBeVisible();
+  for (const message of await messages.all()) {
+    await message.getByTestId("turn-archive-step-toggle").click();
+  }
+  await expect(archive).toContainText(visibleCommentary, { useInnerText: true });
+  await expect(archive).toContainText(findingTail);
 });
 
 test("Plan from the composer reuses a confirmed answer and reaches a single review", async ({ page }) => {
@@ -278,9 +375,6 @@ test("Plan from the composer reuses a confirmed answer and reaches a single revi
   await expect(form).toBeVisible();
   const runId = await capsule.getAttribute("data-run-id");
   await form.getByRole("radio", { name: "键盘", exact: true }).check();
-  await expect(form.getByRole("button", { name: "确认并继续", exact: true })).toHaveCount(0);
-  await form.getByRole("button", { name: "下一题 →", exact: true }).click();
-  await form.getByRole("radio", { name: /形成可审核的实施计划/ }).check();
   await form.getByRole("button", { name: "确认并继续", exact: true }).click();
   await expectStreams(page, 2);
 
@@ -337,7 +431,7 @@ test("Plan from the composer reuses a confirmed answer and reaches a single revi
   expect(events.filter((event: any) => event.type === "work_plan.approved")).toHaveLength(0);
 });
 
-test("Canceled Plan callbacks cannot update a new chat and a one-shot retry returns to waiting", async ({ page }) => {
+test("Canceled Plan callbacks cannot update a new chat and streamed chat conclusions stay in ChatArea", async ({ page }) => {
   await mountPlanTransport(page);
   const capsule = page.getByTestId("agent-explanation-capsule");
   await expectStreams(page, 1);
@@ -385,4 +479,22 @@ test("Canceled Plan callbacks cannot update a new chat and a one-shot retry retu
   await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishOneShot("测试消息已收到。"));
   await expect(page.getByTestId("chat-scroll-container")).toContainText("测试消息已收到。");
   await expect(capsule).toBeHidden();
+
+  await page.evaluate(() => {
+    if (!(window as any).__CODELY_E2E__.sendReadOnlyMessage("请再回复一句。")) throw new Error("Chat was not admitted");
+  });
+  await expectStreams(page, 3);
+  const finalOpening = "这是直接给用户的结论。";
+  const finalTail = "场景验证结果已记录。";
+  await page.evaluate((content) => (window as any).__CAPSULE_PLAN_IO__.delta(2, { content }), finalOpening);
+  const chat = page.getByTestId("chat-scroll-container");
+  await expect(chat.getByTestId("assistant-live-output")).toContainText(finalOpening);
+  await expect(capsule).not.toContainText(finalOpening);
+  await page.getByRole("button", { name: "查看模型反馈历史" }).click();
+  await expect(page.getByTestId("capsule-feedback-empty")).toBeVisible();
+  await page.evaluate((content) => (window as any).__CAPSULE_PLAN_IO__.finishText(2, content), `\n\n${finalTail}`);
+  await expect(chat.getByTestId("assistant-live-output")).toHaveCount(0);
+  const finalReply = chat.getByTestId("assistant-final").filter({ hasText: finalTail });
+  await expect(finalReply).toHaveCount(1);
+  await expect(finalReply).toContainText(finalOpening);
 });

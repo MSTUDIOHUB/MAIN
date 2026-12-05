@@ -11,6 +11,20 @@ import type { RuntimeV2Event, RuntimeV2EventDraft } from "./events";
 import type { CheckpointPort, ProjectionPort } from "./ports";
 import { buildRuntimeV2FinalProjection } from "./projection";
 
+/** Use the committed outcome time across publication retries and cold restore. */
+export function runtimeV2CompletedTurnElapsedSeconds(state: TurnAggregateV1 | null | undefined): number | undefined {
+  const completedAt = state?.terminalOutcome?.completedAt;
+  if (!state?.run || completedAt === undefined) return;
+  const admission = state.events.find(event =>
+    event.type === "turn.admitted" && event.turn.turnId === state.turn.turnId &&
+    event.turn.sessionKey === state.turn.sessionKey && event.turn.sessionEpoch === state.turn.sessionEpoch &&
+    event.turn.workspaceKey === state.turn.workspaceKey &&
+    event.turn.clientSubmissionId === state.turn.clientSubmissionId);
+  if (admission && Number.isFinite(completedAt) && Number.isFinite(admission.at) && completedAt >= admission.at) {
+    return Math.floor((completedAt - admission.at) / 1_000);
+  }
+}
+
 export function runtimeV2TerminalProjection(state: TurnAggregateV1) {
   const outcome = state.terminalOutcome;
   if (!outcome) return null;
@@ -60,6 +74,23 @@ export interface RuntimeV2TerminalCheckpointInput {
   readonly finalMarkdown?: string;
   readonly now: () => number;
   readonly nextId: (scope: string) => string;
+}
+
+/** Reserve the longest normal conclusion, including a possible cancellation. */
+export function runtimeV2TerminalEventReserve(aggregate: TurnAggregateV1): number {
+  if (aggregate.terminalOutcome) {
+    return Number(aggregate.finalProjectionId !== aggregate.terminalOutcome.finalProjectionId) +
+      Number(!aggregate.events.some(event => event.type === "turn.completed"));
+  }
+  const hasFinalizeIntent = aggregate.events.some(event =>
+    event.type === "command.scheduled" && event.command.kind === "finalize_turn" &&
+    event.command.payload.runtimeControlPlane === true,
+  );
+  const hasAbort = aggregate.events.some(event => event.type === "run.aborted");
+  // Pending receipts, finalize intent/result, abort, phase change, and the
+  // run.completed → final projection → turn.completed sequence.
+  return aggregate.scheduledCommands.length + (hasFinalizeIntent ? 0 : 2) +
+    Number(!hasAbort) + Number(aggregate.phase !== "finalizing") + 3;
 }
 
 /**

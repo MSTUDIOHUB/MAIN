@@ -3,7 +3,8 @@ import { expect, test, type Page } from "@playwright/test";
 type SidebarActiveScenario =
   | "global-active"
   | "global-switch-gap"
-  | "project-with-background-global-pending";
+  | "project-with-background-global-pending"
+  | "parallel-project-runs";
 
 async function seedStaleSelectedWorkspace(
   page: Page,
@@ -27,6 +28,9 @@ async function seedStaleSelectedWorkspace(
       recordingDisabled: true,
       messages: [],
     };
+    const projectSessions = seedScenario === "parallel-project-runs"
+      ? [projectSession, { ...projectSession, id: 9102, title: "Background Project Session", active: false }]
+      : [projectSession];
     const globalSession = {
       id: 9201,
       title: "Global Chat Session",
@@ -38,10 +42,10 @@ async function seedStaleSelectedWorkspace(
       recordingDisabled: true,
       messages: [],
     };
-    const currentWorkspace = seedScenario === "project-with-background-global-pending" ? workspace : "";
-    const currentSessionId = seedScenario === "global-switch-gap" ? projectSession.id : (
-      seedScenario === "project-with-background-global-pending" ? projectSession.id : globalSession.id
-    );
+    const currentWorkspace = seedScenario === "project-with-background-global-pending" || seedScenario === "parallel-project-runs"
+      ? workspace
+      : "";
+    const currentSessionId = currentWorkspace || seedScenario === "global-switch-gap" ? projectSession.id : globalSession.id;
     const backgroundGlobalRuntime = {
       taskFlow: [
         { id: 10, turnId: "global-pending-turn", type: "user", content: "Global background action" },
@@ -106,7 +110,7 @@ async function seedStaleSelectedWorkspace(
         workspaces: [{ path: workspace, name: "DataFiles", addedAt: Date.now() - 2_000, lastActiveAt: Date.now() - 2_000 }],
         activeSessionByWorkspace: { [workspace]: projectSession.id, [globalKey]: globalSession.id },
         sessionsByWorkspace: {
-          [workspace]: [projectSession],
+          [workspace]: projectSessions,
           [globalKey]: [globalSession],
         },
         taskFlow: [
@@ -155,11 +159,13 @@ async function seedStaleSelectedWorkspace(
     internals.invoke = async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "plugin:event|listen") return callbackId++;
       if (cmd === "plugin:event|unlisten") return null;
+      if (cmd === "list_all_session_snapshots" || cmd === "list_legacy_session_files") return [];
+      if (cmd === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
       if (cmd === "get_system_memory") return { total_gb: 32, available_gb: 24 };
       if (cmd === "get_workspace_root") return "";
       if (cmd === "set_workspace_root" || cmd === "canonicalize_workspace_path") return String(args?.path ?? workspace);
       if (cmd === "list_project_sessions" || cmd === "rebuild_project_sessions_index") {
-        return String(args?.workspace ?? "") === workspace ? [projectSession] : [globalSession];
+        return String(args?.workspace ?? "") === workspace ? projectSessions : [globalSession];
       }
       if (cmd === "save_project_session") return args?.session ?? {};
       if (cmd === "load_project_session_meta") return globalSession;
@@ -183,6 +189,31 @@ async function seedStaleSelectedWorkspace(
       return null;
     };
   }, { seedThemeMode: themeMode, seedScenario: scenario });
+}
+
+async function setProjectRuntimeStatuses(
+  page: Page,
+  selected: "running" | "streaming" | "idle",
+  background: "running" | "streaming" | "pending_review",
+) {
+  await page.evaluate(async ([selectedStatus, backgroundStatus]) => {
+    const storeUrl = performance.getEntriesByType("resource")
+      .find((entry) => new URL(entry.name).pathname === "/src/store/useAppStore.ts")?.name;
+    if (!storeUrl) throw new Error("Missing app store module");
+    const { useAppStore } = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
+    const state = useAppStore.getState();
+    if (selectedStatus === "idle") {
+      state.updateRuntimeForSession(`${state.currentWorkspace}:9101`, { agentStatus: "running", isGenerating: true });
+    }
+    state.updateRuntimeForSession(`${state.currentWorkspace}:9102`, {
+      agentStatus: backgroundStatus === "streaming" ? "idle" : backgroundStatus,
+      isGenerating: backgroundStatus !== "pending_review",
+    });
+    useAppStore.setState({
+      agentStatus: selectedStatus === "streaming" ? "idle" : selectedStatus,
+      isGenerating: selectedStatus !== "idle",
+    });
+  }, [selected, background] as const);
 }
 
 for (const themeMode of ["dark", "light", "black"] as const) {
@@ -209,6 +240,52 @@ for (const themeMode of ["dark", "light", "black"] as const) {
     const projectSessionRowClasses = (await projectSessionRow.getAttribute("class"))?.split(/\s+/) ?? [];
     expect(workspaceRowClasses).not.toContain("bg-[#18181b]");
     expect(projectSessionRowClasses).not.toContain("bg-[#18181b]");
+  });
+
+  test(`parallel project sessions display running hexagons independently (${themeMode})`, async ({ page }, testInfo) => {
+    await seedStaleSelectedWorkspace(page, themeMode, "parallel-project-runs");
+    await page.goto("/");
+    await expect(page.locator("html")).toHaveAttribute("data-theme", themeMode);
+
+    const selected = page.getByTestId("session-item-9101");
+    const background = page.getByTestId("session-item-9102");
+    const selectedBackground = /(?:^|\s)bg-\[#18181b\](?:\s|$)/;
+    await expect(selected).toHaveClass(selectedBackground);
+    await expect(background).toBeVisible();
+    await expect(background).not.toHaveClass(selectedBackground);
+    await setProjectRuntimeStatuses(page, "running", "running");
+    const selectedIndicator = selected.getByTestId("sidebar-session-running-icon");
+    const backgroundIndicator = background.getByTestId("sidebar-session-running-icon");
+    for (const indicator of [selectedIndicator, backgroundIndicator]) {
+      await expect(indicator).toBeVisible();
+      await expect(indicator).not.toHaveAccessibleName("");
+      const hexagon = indicator.getByTestId("studio-hex-checkbox");
+      await expect(hexagon).toHaveAttribute("data-hex-status", "in_progress");
+      await expect(hexagon.locator(":scope > path")).toHaveCount(0);
+      await expect(indicator.getByTestId("studio-hex-rotating-highlight")).toHaveCSS("animation-name", "spin");
+    }
+    await expect(selected.getByTestId("sidebar-session-chat-icon")).toHaveCount(0);
+    await expect(background.getByTestId("sidebar-session-chat-icon")).toHaveCount(0);
+    const backgroundRotor = backgroundIndicator.getByTestId("studio-hex-rotating-highlight");
+    const initialRotation = await backgroundRotor.evaluate(element => getComputedStyle(element).transform);
+    await expect.poll(() => backgroundRotor.evaluate(element => getComputedStyle(element).transform)).not.toBe(initialRotation);
+    await page.getByTestId("workspace-sidebar").screenshot({ path: testInfo.outputPath(`running-sessions-${themeMode}.png`) });
+
+    await setProjectRuntimeStatuses(page, "streaming", "streaming");
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect(selectedIndicator.getByTestId("studio-hex-rotating-highlight")).toHaveCSS("animation-name", "none");
+    await expect(backgroundRotor).toHaveCSS("animation-name", "none");
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+
+    await setProjectRuntimeStatuses(page, "streaming", "pending_review");
+    await expect(backgroundIndicator).toHaveCount(0);
+    await expect(background.getByTitle("pending_review")).toBeVisible();
+    await expect(background.getByTestId("sidebar-session-chat-icon")).toBeVisible();
+    await expect(selectedIndicator.getByTestId("studio-hex-rotating-highlight")).toHaveCSS("animation-name", "spin");
+
+    await setProjectRuntimeStatuses(page, "idle", "pending_review");
+    await expect(selectedIndicator).toHaveCount(0);
+    await expect(selected.getByTestId("sidebar-session-chat-icon")).toBeVisible();
   });
 }
 

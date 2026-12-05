@@ -3,7 +3,6 @@ import { normalizeTurnApprovalCapabilities, normalizeTurnCapabilityRestrictions 
 import { normalizeUserQuestionnaire, validateUserChoiceAnswer } from "../userQuestions";
 import {
   RUNTIME_V2_EVENT_SCHEMA_VERSION,
-  type RuntimeV2Command, type RuntimeV2CommandReceipt,
   type RuntimeV2Phase,
   type RuntimeV2RunIdentity, type RuntimeV2TerminalOutcome,
   type RuntimeV2TurnIdentity, type RuntimeV2WorkPlanReference,
@@ -15,9 +14,9 @@ import {
   canRecordRuntimeV2Recovery,
   emptyRuntimeV2RecoveryBudget, exhaustRuntimeV2Recovery,
   recordRuntimeV2Recovery,
-  runtimeV2ActionFingerprint,
 } from "./recovery";
-import { applyRuntimeV2SubagentTelemetry } from "./subagents";
+import { appendCommandReceipt, commandReceipt, completedCommandState } from "./reducerCommandReceipts";
+import { applyRuntimeV2SubagentTelemetry, runtimeV2JobMatchesSchedule } from "./subagents";
 import {
   isValidRuntimeV2SubagentHandoffApplication,
   isValidRuntimeV2SubagentHandoffDelivery,
@@ -189,6 +188,7 @@ function createInitialAggregate(event: Extract<RuntimeV2Event, { type: "turn.adm
       : {}),
     objective: {
       text: event.objective,
+      ...(event.desktopValidationRequested === true ? { desktopValidationRequested: true } : {}),
       ...(event.completionRequirement ? { completionRequirement: event.completionRequirement } : {}),
       ...(event.capabilityRestrictions !== undefined ? {
         capabilityRestrictions: normalizeTurnCapabilityRestrictions(event.capabilityRestrictions),
@@ -251,31 +251,6 @@ function removeScheduledCommand(
     command,
     scheduledCommands: state.scheduledCommands.filter((candidate) => candidate.idempotencyKey !== idempotencyKey),
   };
-}
-
-function commandReceipt(
-  command: RuntimeV2Command,
-  status: RuntimeV2CommandReceipt["status"],
-  completedAt: number,
-): RuntimeV2CommandReceipt {
-  return {
-    idempotencyKey: command.idempotencyKey,
-    kind: command.kind,
-    actionFingerprint: runtimeV2ActionFingerprint(command),
-    status,
-    completedAt,
-  };
-}
-
-function appendCommandReceipt(
-  current: readonly RuntimeV2CommandReceipt[],
-  receipt: RuntimeV2CommandReceipt,
-): readonly RuntimeV2CommandReceipt[] {
-  if (current.some((item) => item.idempotencyKey === receipt.idempotencyKey)) return current;
-  // Checkpoints retain enough receipts to distinguish a previously started
-  // effect from a cold-recovery replay, without turning a long session into an
-  // unbounded event cache.
-  return [...current, receipt].slice(-256);
 }
 
 function resolveCommandCompletion(
@@ -468,22 +443,9 @@ export function tryTransition(
     case "command.completed": {
       const completion = resolveCommandCompletion(state, event);
       if (isTransitionResult(completion)) return completion;
-      const toolCallId =
-        typeof completion.command.payload.toolCallId === "string"
-          ? completion.command.payload.toolCallId
-          : "";
       return {
         disposition: "applied",
-        state: append(state, event, {
-          scheduledCommands: completion.scheduledCommands,
-          completedCommands: appendCommandReceipt(
-            state.completedCommands,
-            commandReceipt(completion.command, event.status, event.at),
-          ),
-          pendingToolCalls: toolCallId
-            ? state.pendingToolCalls.filter((call) => call.id !== toolCallId)
-            : state.pendingToolCalls,
-        }),
+        state: append(state, event, completedCommandState(state, event, completion)),
       };
     }
     case "provider.responded": {
@@ -649,7 +611,7 @@ export function tryTransition(
         event.jobs.some((job) =>
           !isValidRuntimeV2SubagentJob(job, event.run) ||
           (job.proactiveKey && !state.scheduledCommands.some(command =>
-            command.kind === "schedule_subagents" && command.payload.proactiveKey === job.proactiveKey))
+            command.kind === "schedule_subagents" && runtimeV2JobMatchesSchedule(job, command)))
         )
       ) {
         return rejection(state, "subagent_invalid");
@@ -675,7 +637,9 @@ export function tryTransition(
       const index = state.subagents.findIndex((job) => job.id === event.jobId);
       if (index < 0) return rejection(state, "subagent_not_found");
       const current = state.subagents[index]!;
-      if (current.status !== "running" || current.closedAt === null) {
+      const canceledBeforeStart = current.status === "queued" && event.status === "canceled" &&
+        event.evidence.length === 0 && !event.inheritedEvidence?.length && !event.report;
+      if (!canceledBeforeStart && (current.status !== "running" || current.closedAt === null)) {
         return rejection(state, "subagent_telemetry_invalid");
       }
       if (
@@ -691,6 +655,7 @@ export function tryTransition(
       subagents[index] = {
         ...current,
         status: event.status,
+        ...(canceledBeforeStart ? { closedAt: event.at } : {}),
         summary: event.summary.trim() || null,
         report: event.report || null,
       };

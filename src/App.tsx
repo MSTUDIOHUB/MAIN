@@ -1,5 +1,6 @@
-import { shareSessionStartupMigration, mergeCommittedStartupSessions, type CommittedStartupSession } from "./lib/retiredFeatureMigration";
-import { ensureRetiredFeatureMigration } from "./lib/retiredFeatureMigrationIpc";
+import { shareSessionStartupMigration, mergeCommittedStartupSessions } from "./lib/retiredFeatureMigration";
+import { ensureRetiredFeatureMigration, importLocalStartupSession } from "./lib/retiredFeatureMigrationIpc";
+import { createTerminalCredentialProjection } from "./lib/terminalCredentialHistory";
 import { resolveSessionModeAffinity, type SessionModeAffinityLike, type SessionModeAffinity } from "./lib/mainModes";
 import { useRef, useEffect, useCallback, useMemo, useState } from "react";
 import { open } from '@tauri-apps/plugin-dialog';
@@ -42,6 +43,7 @@ import { getE2EQuickReplyHandler, initializeE2EScenarios } from "./lib/e2e";
 import {
   deleteChatSessionTempFiles,
   deleteProjectSession,
+  filterReturnedWorkspaceTranscript,
   listProjectSessions,
   loadProjectSession,
   loadProjectSessionMeta,
@@ -724,7 +726,7 @@ export default function App() {
   const lastSessionRuntimeSignatureRef = useRef<string>("");
   const sessionRestoreTokenRef = useRef(0);
   const autosaveSuspendedForSessionRef = useRef<string>("");
-  const sessionStartupMigrationRef = useRef<Promise<CommittedStartupSession<any>[]> | null>(null);
+  const sessionStartupMigrationRef = useRef<Promise<void> | null>(null);
   const [sessionMigrationReady, setSessionMigrationReady] = useState(false);
   const [sessionMigrationError, setSessionMigrationError] = useState<string | null>(null);
   const [sessionMigrationAttempt, setSessionMigrationAttempt] = useState(0);
@@ -840,17 +842,18 @@ export default function App() {
     ].join(":");
   }, [activeSessionRecord]);
   const sidebarWorkspace = selectedWorkspace || currentWorkspace;
+  const activeSessionStatus = agentStatus === "idle" && isStreaming ? "running" : agentStatus;
   const sessionStatuses = useMemo(() => {
     const statuses: Record<string, string> = {};
-    Object.entries(runtimeBySessionKey || {}).forEach(([sessionKey, runtime]: any) => {
-      const status = runtime?.agentStatus || (runtime?.isGenerating ? "running" : "idle");
-      if (status && status !== "idle") statuses[sessionKey] = status;
-    });
-    if (activeSessionKey && (agentStatus !== "idle" || isStreaming)) {
-      statuses[activeSessionKey] = agentStatus || (isStreaming ? "running" : "idle");
+    for (const [sessionKey, runtime] of Object.entries(runtimeBySessionKey || {})) {
+      if (sessionKey === activeSessionKey) continue;
+      const status = runtime?.agentStatus || "idle";
+      if (status !== "idle") statuses[sessionKey] = status;
+      else if (runtime?.isGenerating) statuses[sessionKey] = "running";
     }
+    if (activeSessionKey && activeSessionStatus !== "idle") statuses[activeSessionKey] = activeSessionStatus;
     return statuses;
-  }, [activeSessionKey, agentStatus, isStreaming, runtimeBySessionKey]);
+  }, [activeSessionKey, activeSessionStatus, runtimeBySessionKey]);
   const workspaceStatuses = useMemo(() => {
     const rank: Record<string, number> = { error: 4, pending_review: 3, running: 2, idle: 1 };
     const next: Record<string, string> = {};
@@ -870,11 +873,9 @@ export default function App() {
         if (sessionKey.startsWith(prefix)) promote(workspace.path, status);
       });
     });
-    if (currentWorkspace && (agentStatus !== "idle" || isStreaming)) {
-      promote(currentWorkspace, agentStatus || "running");
-    }
+    promote(currentWorkspace, activeSessionStatus);
     return next;
-  }, [activeSessionByWorkspace, agentStatus, currentWorkspace, isStreaming, sessionStatuses, workspaces]);
+  }, [activeSessionByWorkspace, activeSessionStatus, currentWorkspace, sessionStatuses, workspaces]);
   const modelRuntimeLock: ModelRuntimeLock = useMemo(() => {
     const hasActiveRun =
       isStreaming ||
@@ -1013,6 +1014,7 @@ export default function App() {
   }, []);
 
   const persistCurrentSessionInBackground = useCallback(() => {
+    if (!sessionMigrationReady) return;
     const state = useAppStore.getState();
     if (!state.currentSessionId) return;
     const scopeKey = resolveSessionWorkspaceKey(state.currentWorkspace);
@@ -1093,7 +1095,7 @@ export default function App() {
           error: error instanceof Error ? error.message : String(error),
         });
       });
-  }, [cacheSessionTranscript]);
+  }, [cacheSessionTranscript, sessionMigrationReady]);
 
   // ── Skills ────────────────────────────────────────────────────────────
   const skills = useAppStore((s) => s.skills);
@@ -1137,19 +1139,30 @@ export default function App() {
     setSessionMigrationError(null);
     const migration = shareSessionStartupMigration(sessionStartupMigrationRef, async () => {
       const state = useAppStore.getState();
-      const imports: CommittedStartupSession<any>[] = [];
       // Local imports and native CAS/cleanup form one shared transaction chain.
-      // StrictMode resubscription cannot race another local save against it.
-      for (const [scopeKey, sessions] of Object.entries(state.sessionsByWorkspace || {})) {
-        for (const session of sessions as any[]) {
-          const hasDetails = (Array.isArray(session.messages) && session.messages.length > 0) ||
-            (Array.isArray(session.runtimeSnapshot?.taskFlow) && session.runtimeSnapshot.taskFlow.length > 0) ||
-            (Array.isArray(session.runtimeSnapshot?.conversationTurns) && session.runtimeSnapshot.conversationTurns.length > 0);
-          if (session.recordingDisabled || session.storageStatus === "temporary" || !hasDetails) continue;
-          const { _retirementMigrationPending: _pending, ...record } = session;
-          const saved = await saveProjectSession(scopeKey, record);
-          imports.push({ workspace: scopeKey, original: session, saved: { ...record, ...saved } });
-        }
+      const pending = Object.entries(state.sessionsByWorkspace).flatMap(([workspace, sessions]) => sessions
+        .filter(session => session._retirementMigrationPending === true && !session.recordingDisabled && session.storageStatus !== "temporary")
+        .map(session => ({ workspace, session })));
+      if (pending.length > 0) {
+        // Persist normalized owner identities before writing SQLite. A restart
+        // between native commit and browser adoption must use the same epoch.
+        useAppStore.setState({ sessionsByWorkspace: state.sessionsByWorkspace });
+      }
+      for (const { workspace, session } of pending) {
+        const { _retirementMigrationPending: _pending, ...record } = session;
+        const snapshot = {
+          ...record,
+          messages: record.messages?.length ? record.messages : record.runtimeSnapshot?.taskFlow || [],
+        };
+        const saved = await importLocalStartupSession(workspace, snapshot);
+        if (!saved) continue;
+        // Adopt each durable revision so a later failure can retry from the
+        // remaining browser records without re-saving an earlier owner.
+        useAppStore.setState(latest => ({
+          sessionsByWorkspace: mergeCommittedStartupSessions(latest.sessionsByWorkspace, [{
+            workspace, original: session, saved: { ...snapshot, ...saved },
+          }]),
+        }));
       }
       await ensureRetiredFeatureMigration([...new Set([
         ...Object.keys(state.sessionsByWorkspace || {}),
@@ -1157,13 +1170,9 @@ export default function App() {
         ...(state.currentWorkspace ? [state.currentWorkspace] : []),
       ])]);
       try { window.localStorage.setItem("main.sessions.appDataMigrated.v4", "1"); } catch {}
-      return imports;
     });
-    void migration.then((imports) => {
+    void migration.then(() => {
       if (cancelled) return;
-      if (imports.length > 0) useAppStore.setState(latest => ({
-        sessionsByWorkspace: mergeCommittedStartupSessions(latest.sessionsByWorkspace, imports),
-      }));
       setSessionMigrationReady(true);
     }, (error) => {
       if (cancelled) return;
@@ -1198,7 +1207,7 @@ export default function App() {
   }, [currentWorkspace]);
 
   useEffect(() => {
-    if (!currentSessionId) return;
+    if (!sessionMigrationReady || !currentSessionId) return;
     const autosaveSessionKey = resolveSessionRuntimeKey(activeSessionScope, currentSessionId);
     if (autosaveSessionKey && autosaveSuspendedForSessionRef.current === autosaveSessionKey) {
       return;
@@ -1276,10 +1285,8 @@ export default function App() {
       return;
     }
 
-    const activeSessionHasTranscript = hasRecoverableSessionTranscript(activeSessionRecord);
-    const activeSessionHasOnlyDetailPointer =
-      hasStoredSessionDetailPointer(activeSessionRecord) && !activeSessionHasTranscript;
-    if (messages.length === 0 && conversationTurns.length === 0 && activeSessionHasOnlyDetailPointer) {
+    if (messages.length === 0 && conversationTurns.length === 0 &&
+        (hasStoredSessionDetailPointer(activeSessionRecord) || hasRecoverableSessionTranscript(activeSessionRecord))) {
       return;
     }
 
@@ -1411,6 +1418,7 @@ export default function App() {
     planStage,
     planTasks,
     rightPanelTab,
+    sessionMigrationReady,
     selectedMainModeKey,
     selectedDiffTaskId,
     showDiff,
@@ -1483,6 +1491,7 @@ export default function App() {
   // ── Send Message: delegates to store's sendMessage ─────────────────────
   // This replaces the old inline handleSendMessage + runAgentLoop +
   // executeToolCall + parseFullText + SSE parsing monolith.
+  const pendingChatReplays = useRef(new Map<string, Promise<boolean>>());
   const handleSendMessage = useCallback(async (
     text: string,
     images?: string[],
@@ -1531,15 +1540,16 @@ export default function App() {
       });
       return acceptance.accepted;
     }
+    const visibleSessionKey = resolveSessionRuntimeKey(resolveSessionWorkspaceKey(state.currentWorkspace), state.currentSessionId) || "";
     const queuedReplay = submitOptions?.queuedUserMessageId
       ? state.queuedUserMessage?.id === submitOptions.queuedUserMessageId &&
+        state.queuedUserMessage.sessionKey === visibleSessionKey &&
         state.queuedUserMessage.text === text
         ? state.queuedUserMessage
         : null
       : null;
     if (submitOptions?.queuedUserMessageId && !queuedReplay) return false;
-    const submissionOriginSessionKey = queuedReplay?.sessionKey ||
-      (resolveSessionRuntimeKey(resolveSessionWorkspaceKey(state.currentWorkspace), state.currentSessionId) || "");
+    const submissionOriginSessionKey = visibleSessionKey;
     const contextMentionsSnapshot = queuedReplay
       ? [...(queuedReplay.contextMentions || [])]
       : [...state.contextMentions];
@@ -1570,15 +1580,15 @@ export default function App() {
         agentStatus: state.agentStatus,
         isGenerating: state.isGenerating,
       });
-      if (queuedReplay) return true;
-      state.queueUserMessage(text, images, {
+      if (queuedReplay) return false;
+      return !!state.queueUserMessage(text, images, {
+        afterTurnId: state.currentTurnId || undefined,
         contextMentions: contextMentionsSnapshot,
         attachedFiles: attachedFilesSnapshot,
         knowledgeReferences: knowledgeReferencesSnapshot,
         ...(explicitComposerIntent ? { runtimeIntentOverride: explicitComposerIntent } : {}),
 
       });
-      return true;
     }
 
     appendDebugLog("info", "ui.sendMessage", {
@@ -1592,9 +1602,9 @@ export default function App() {
       agentMessages: state.agentMessages.length,
     });
 
-    scheduleRuntimeTask(() => {
+    const dispatch = (onQueuedReplayPreflight?: (settled: Promise<unknown>) => void) => {
       const latest = useAppStore.getState();
-      const started = latest.sendMessage(text, images, {
+      return latest.sendMessage(text, images, {
         contextMentionsSnapshot,
         attachedFilesSnapshot,
         knowledgeReferencesSnapshot,
@@ -1605,22 +1615,29 @@ export default function App() {
         ...(queuedReplay
           ? {
               queuedUserMessageId: queuedReplay.id,
-              runtimeIntentOverride: queuedReplay.runtimeIntentOverride
+              runtimeIntentOverride: queuedReplay.runtimeIntentOverride,
+              onQueuedReplayPreflight,
             }
           : {}),
       });
-      if (
-        started &&
-        queuedReplay &&
-        useAppStore.getState().queuedUserMessage?.id === queuedReplay.id
-      ) {
-        useAppStore.getState().clearQueuedUserMessage({
-          expectedId: queuedReplay.id,
-          disposition: "consumed",
-          reason: "replay_run_lease_acquired",
-        });
-      }
-    });
+    };
+    if (queuedReplay) {
+      const replays = pendingChatReplays.current;
+      const existing = replays.get(queuedReplay.id);
+      if (existing) return existing;
+      const replay = Promise.resolve().then(async () => {
+        const latest = useAppStore.getState();
+        if (latest.queuedUserMessage !== queuedReplay || latest.getCurrentSessionKey() !== visibleSessionKey ||
+          latest.isGenerating || !["idle", "error"].includes(latest.agentStatus)) return false;
+        let preflight: Promise<unknown> | undefined;
+        if (!dispatch(settled => { preflight = settled; })) return false;
+        await preflight;
+        return useAppStore.getState().queuedUserMessage !== queuedReplay;
+      }).finally(() => { replays.delete(queuedReplay.id); });
+      replays.set(queuedReplay.id, replay);
+      return replay;
+    }
+    scheduleRuntimeTask(() => dispatch());
 
     return true;
   }, []);
@@ -1905,11 +1922,22 @@ export default function App() {
     ) {
       return;
     }
-    const merged = mergeSessionPage(entry, page);
+    const hasReturnedDrafts = latestState.workspaceInstructionLedger.some(item => item.returnedToComposer);
+    const olderRows = hasReturnedDrafts ? filterReturnedWorkspaceTranscript({
+      conversationTurns: page.turns || [],
+      taskFlow: page.messages || [],
+      ledger: latestState.workspaceInstructionLedger,
+      sessionKey,
+      sessionEpoch: expectedSessionEpoch,
+    }) : null;
+    const merged = mergeSessionPage(olderRows ? latestState : entry, olderRows ? {
+      ...page, turns: olderRows.conversationTurns, messages: olderRows.taskFlow,
+    } : page);
     const nextEntry = {
       ...entry,
       taskFlow: merged.taskFlow,
       conversationTurns: merged.conversationTurns,
+      ...(hasReturnedDrafts ? { runtimeSnapshot: buildSessionRuntimeSnapshotFromStoreState(latestState) } : {}),
       hasMore: page.hasMore,
       nextBeforeTurnIndex: page.nextBeforeTurnIndex ?? null,
       totalTurns: page.totalTurns,
@@ -1927,6 +1955,7 @@ export default function App() {
 
   // --- Workspace & Session Management ---
   const restoreSessionState = async (target: any, id: number, scopeKey = activeSessionScope) => {
+    if (!sessionMigrationReady) return;
     const restoreToken = ++sessionRestoreTokenRef.current;
     const expectedSessionKey = resolveSessionRuntimeKey(scopeKey, id);
     if (!expectedSessionKey) return;
@@ -2132,7 +2161,12 @@ export default function App() {
           loadProjectSessionPage(scopeKey, id, null, SESSION_INITIAL_PAGE_TURNS),
         ]);
         if (!canPublishRestore("paged_load")) return;
-        const merged = mergeSessionPage(null, page);
+        const merged = filterReturnedWorkspaceTranscript({
+          ...mergeSessionPage(null, page),
+          ledger: meta.runtimeSnapshot?.workspaceInstructionLedger,
+          sessionKey: expectedSessionKey,
+          sessionEpoch: expectedSessionEpoch,
+        });
         const transcriptMetadata = resolveSessionTranscriptPageMetadata({
           loadedTurns: merged.conversationTurns.length,
           totalTurns: page.totalTurns,
@@ -2317,28 +2351,31 @@ export default function App() {
 
     if (target?.messages?.length) {
       if (!canPublishRestore("legacy_messages")) return;
-      syncTaskIdCounterFromBlocks(target.messages);
+      const projectHistory = createTerminalCredentialProjection(target);
+      const messages = projectHistory(target.messages as TaskBlock[]);
+      const storedTitle = projectHistory(String(target.title || ""));
+      syncTaskIdCounterFromBlocks(messages);
       const turnId = `loaded-${id}-${Date.now()}`;
       const restoredMainMode = resolveSessionModeAffinity(target as SessionModeAffinityLike, "main_mode");
       const restoredTitle = normalizeConversationDisplayTitle(
-        target.title || "",
+        storedTitle,
         48,
         useAppStore.getState().config.language === "en" ? "New task" : "新的任务",
       );
       useAppStore.setState({
-        taskFlow: target.messages,
+        taskFlow: messages,
         selectedMainModeKey: restoredMainMode,
         selectedDiffTaskId: null,
         planExecutionEvidenceLedger: [],
         planExecutionEvidenceCount: 0,
         conversationTurns: [{
           id: turnId,
-          userPrompt: target.title || '',
+          userPrompt: storedTitle,
           title: restoredTitle,
           mode: scopeKey === GLOBAL_CHAT_KEY ? 'chat' as const : 'edit' as const,
           status: 'done' as const,
           summary: restoredTitle,
-          blockIds: target.messages.map((m: any) => m.id),
+          blockIds: messages.map(message => message.id),
           collapsed: true,
           createdAt: Date.now(),
         }],
@@ -3359,7 +3396,7 @@ export default function App() {
     }
 
     if (command.kind === "stop") {
-      state.stopGeneration();
+      state.stopGeneration({ returnQueuedMessages: false });
       void sendFeishuText(message, state.config.language === "en" ? "Stopped the current generation. Admitted Turns remain in the durable queue." : "已停止当前生成；已接纳的回合仍保留在持久化队列中。");
       return;
     }
@@ -3379,6 +3416,7 @@ export default function App() {
   }, [patchFeishuApprovalCard, runFeishuRemoteMessage, sendFeishuText, updateFeishuPairingConfig]);
 
   useEffect(() => {
+    if (!sessionMigrationReady) return;
     const feishuConfig = normalizeImAdaptersConfig(config.imAdapters).feishu;
     if (!feishuConfig.enabled) {
       void invoke("stop_feishu_adapter").catch(() => {});
@@ -3425,10 +3463,13 @@ export default function App() {
     config.imAdapters?.feishu?.domain,
     config.imAdapters?.feishu?.enabled,
     config.language,
+    sessionMigrationReady,
   ]);
 
   useEffect(() => {
+    if (!sessionMigrationReady) return;
     let unlisten: (() => void) | null = null;
+    let disposed = false;
     void listen<FeishuAdapterEvent>("feishu-adapter-event", (event) => {
       const payload = event.payload;
       if (payload.type === "status" || payload.type === "error") {
@@ -3455,12 +3496,14 @@ export default function App() {
         handleFeishuInboundMessage(payload);
       }
     }).then((dispose) => {
-      unlisten = dispose;
+      if (disposed) dispose();
+      else unlisten = dispose;
     });
     return () => {
+      disposed = true;
       unlisten?.();
     };
-  }, [handleFeishuCardAction, handleFeishuInboundMessage]);
+  }, [handleFeishuCardAction, handleFeishuInboundMessage, sessionMigrationReady]);
 
   const startPanelResize = useCallback((event: React.MouseEvent, panel: "sidebar" | "files" | "right") => {
     if (event.button !== 0) return;
@@ -3782,7 +3825,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!currentSessionId || taskFlow.length > 0) return;
+    if (!sessionMigrationReady || !currentSessionId || taskFlow.length > 0) return;
     const target = activeSessionRecord || (useAppStore.getState().sessionsByWorkspace[activeSessionScope] || []).find((s: any) => s.id === currentSessionId);
     if (!target) return;
     const hasTargetDetails =
@@ -3800,9 +3843,10 @@ export default function App() {
       sessionRecoveryAttemptRef.current = attemptKey;
       void restoreSessionState(target, currentSessionId, activeSessionScope);
     }
-  }, [activeSessionRecoveryKey, activeSessionScope, conversationTurns.length, currentSessionId, taskFlow.length]);
+  }, [activeSessionRecoveryKey, activeSessionScope, conversationTurns.length, currentSessionId, sessionMigrationReady, taskFlow.length]);
 
   useEffect(() => {
+    if (!sessionMigrationReady) return;
     let unlisten: (() => void | Promise<void>) | null = null;
     let disposed = false;
     const safelyDispose = (dispose: (() => void | Promise<void>) | null) => {
@@ -3878,7 +3922,7 @@ export default function App() {
       disposed = true;
       safelyDispose(unlisten);
     };
-  }, [addWorkspaceEntry, refreshSessionsForScope]);
+  }, [addWorkspaceEntry, refreshSessionsForScope, sessionMigrationReady]);
 
   if (!sessionMigrationReady) return (
     <div className="flex h-screen items-center justify-center bg-[var(--bg-primary)] p-8 text-[var(--text-primary)]">

@@ -13,18 +13,65 @@ import {
 } from "../../lib/runtime-v2";
 import type {
   RuntimeV2ExecutionPortsInput,
+  RuntimeV2LiveExecutionState,
   RuntimeV2ProviderActionWindow,
 } from "./executionTypes";
 
 export const RUNTIME_V2_EXECUTION_PROVIDER_MAX_OUTPUT_TOKENS = 8_192;
 export const RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS = 8_192;
+export const RUNTIME_V2_EXECUTION_REASONING_MAX_OUTPUT_TOKENS = 12_288;
 export const RUNTIME_V2_EXECUTION_RECOVERY_MAX_OUTPUT_TOKENS = 4_096;
 export const RUNTIME_V2_EXECUTION_VALIDATION_MAX_OUTPUT_TOKENS = 4_096;
 export const RUNTIME_V2_EXECUTION_CONCLUSION_MAX_OUTPUT_TOKENS = 4_096;
 export const RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT = 32_000;
 export const RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS = 60_000;
+
+export function runtimeV2ProviderWireShape(result: StreamResult, protocolContent: string, reasoningFallbackApplied: boolean) {
+  return {
+    finishReason: result.finishReason || null, clientStopReason: result.clientStopReason || null,
+    rawContentChars: result.content.length,
+    actionableContentChars: result.actionableContent?.length || 0,
+    semanticContentChars: result.semanticContent?.length || 0,
+    reasoningChars: result.reasoningContent?.length || 0,
+    mirrorKind: result.streamDiagnostics?.mirrorKind || null,
+    nativeToolCalls: result.toolCalls.length,
+    envelopeOpenMarkers: protocolContent.match(/<runtime-v2-tools>/g)?.length || 0,
+    envelopeCloseMarkers: protocolContent.match(/<\/runtime-v2-tools>/g)?.length || 0,
+    protocolViolation: result.protocolViolation || null,
+    reasoningFallbackApplied,
+    inputTokens: result.usage?.inputTokens ?? null,
+    outputTokens: result.usage?.outputTokens ?? null,
+    cachedInputTokens: result.usage?.cachedInputTokens ?? null,
+    uncachedInputTokens: result.usage?.cachedInputTokens === undefined ? null : result.usage.inputTokens - result.usage.cachedInputTokens,
+    firstSemanticVisibleElapsedMs: result.streamDiagnostics?.firstSemanticVisibleElapsedMs ?? null,
+    firstToolElapsedMs: result.streamDiagnostics?.firstToolElapsedMs ?? null,
+  };
+}
 export const RUNTIME_V2_EXECUTION_ACTIONLESS_CHAR_LIMIT = 16_000;
 export const RUNTIME_V2_EXECUTION_REQUIRED_ACTIONLESS_CHAR_LIMIT = 12_000;
+
+export function beginRuntimeV2ActionReasoningScope(input: {
+  live: RuntimeV2LiveExecutionState;
+  run: RuntimeV2Command["run"];
+  mode: string;
+  approvalKey?: string;
+  compilerKey?: string;
+  settings: StreamSettings;
+  textEnvelope: boolean;
+  eligible: boolean;
+}) {
+  const { live, run, mode, approvalKey, compilerKey, settings, eligible, textEnvelope } = input;
+  const boundary = approvalKey ? ["approved-plan", approvalKey, mode] : compilerKey ? ["compiler", compilerKey] : undefined;
+  const reasoningActionScope = boundary && eligible && settings.reasoningRequest === "auto" &&
+    (mode === "execute" || mode === "validate") ? JSON.stringify([
+      run.runId, run.attemptId, boundary, settings.provider, settings.baseUrl, settings.model, settings.toolProtocol, textEnvelope,
+    ]) : undefined;
+  const reuseReasoningFallback = !!reasoningActionScope && live.actionReasoningScope === reasoningActionScope;
+  // Only the compiler's observed verdict can retain a direct Execute's
+  // decoding preference across equivalent results or rejected actions.
+  if (!compilerKey || !reuseReasoningFallback) delete live.actionReasoningScope;
+  return { reasoningActionScope, reuseReasoningFallback };
+}
 
 export function runtimeV2CurrentToolSurfaceInstruction(
   tools: readonly ToolDefinition[],
@@ -112,6 +159,9 @@ export function providerMessageChars(
     }[];
     readonly reasoning_content?: string;
     readonly reasoning?: string;
+    readonly providerAssistantReplay?: {
+      readonly reasoningContent?: string;
+    };
   },
 ): number {
   const contentChars = typeof message.content === "string"
@@ -122,7 +172,12 @@ export function providerMessageChars(
         0,
       );
   return contentChars +
-    String(message.reasoning_content || message.reasoning || "").length;
+    String(
+      message.reasoning_content ||
+        message.reasoning ||
+        message.providerAssistantReplay?.reasoningContent ||
+        "",
+    ).length;
 }
 
 export function runtimeV2ExecutionProviderOutputTokenLimit(
@@ -130,6 +185,7 @@ export function runtimeV2ExecutionProviderOutputTokenLimit(
   _textEnvelope: boolean,
   budget?: Pick<RuntimeContextBudget, "outputBudget"> | null,
   actionWindow?: RuntimeV2ProviderActionWindow | null,
+  options?: { readonly reasoningActive?: boolean },
 ): number {
   const mode = String(command.payload.mode || "").trim();
   const recoveryPressure = command.payload.recoveryPressure;
@@ -142,7 +198,7 @@ export function runtimeV2ExecutionProviderOutputTokenLimit(
   // parent-request ceiling as an ordinary observation. An action recovery
   // cap must not consume the answer budget merely because prior output was
   // truncated. The smaller conclusion value is only a no-budget fallback.
-  const modeLimit = answering
+  const baseModeLimit = answering
     ? mode === "conclude" && !budget
       ? RUNTIME_V2_EXECUTION_CONCLUSION_MAX_OUTPUT_TOKENS
       : RUNTIME_V2_EXECUTION_PROVIDER_MAX_OUTPUT_TOKENS
@@ -153,6 +209,15 @@ export function runtimeV2ExecutionProviderOutputTokenLimit(
       : mode === "execute"
         ? RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS
         : RUNTIME_V2_EXECUTION_PROVIDER_MAX_OUTPUT_TOKENS;
+  const modeLimit =
+    options?.reasoningActive &&
+    !answering &&
+    !actionWindow &&
+    !recovering &&
+    (mode === "execute" || mode === "validate") &&
+    (budget?.outputBudget ?? 0) > baseModeLimit
+      ? RUNTIME_V2_EXECUTION_REASONING_MAX_OUTPUT_TOKENS
+      : baseModeLimit;
   return Math.max(
     1,
     Math.min(
@@ -174,9 +239,17 @@ export function runtimeV2ExecutionReasoningRequest(input: {
   readonly recoveringFromRejectedAction?: boolean;
   readonly recoveryStage?: string;
   readonly actionWindow?: RuntimeV2ProviderActionWindow | null;
+  readonly consecutiveReasoningTruncations?: number;
 }): StreamSettings["reasoningRequest"] {
   // Semantic rejection is not evidence of a reasoning/decoder failure. Only
   // the request-local, output-limited retry below may disable reasoning.
+  if (
+    (input.consecutiveReasoningTruncations ?? 0) >= 2 &&
+    input.providerSupportsReasoningToggle &&
+    input.configured !== "off"
+  ) {
+    return "off";
+  }
   if (
     input.actionWindow &&
     input.providerSupportsReasoningToggle &&

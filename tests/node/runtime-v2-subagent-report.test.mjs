@@ -67,7 +67,8 @@ function loadTs(relativePath, mocks = {}) {
 }
 
 const reportApi = loadTs("src/lib/runtime-v2/subagentReport.ts");
-const handoffApi = loadTs("src/lib/runtime-v2/subagentHandoff.ts", { "./subagentReport": reportApi });
+const contractsApi = loadTs("src/lib/runtime-v2/contracts.ts");
+const handoffApi = loadTs("src/lib/runtime-v2/subagentHandoff.ts", { "./subagentReport": reportApi, "./contracts": contractsApi });
 const subagentApi = loadTs("src/lib/runtime-v2/subagents.ts");
 const evidence = Array.from({ length: 35 }, (_, index) => ({
   id: `child:source:E${index + 1}`,
@@ -511,6 +512,66 @@ test("executionSubagentRunner performs 1-shot report repair after multi-chunk re
     );
   } finally {
     f.childProvider.requestRuntimeV2ChildStep = originalRequest;
+    f.executor.executeTool = originalExecute;
+  }
+});
+
+test("Cloud thinking child preserves provider tool IDs, handles tool-free final report without orphaned tool calls, and stops after a rejected continuation", async () => {
+  const f = createRunnerFixture();
+  const model = "deepseek-v4-pro";
+  f.ports.get().config = { activeProfile: "cloud", cloudServers: [], cloud: { provider: "OpenAI", endpoint: "https://api.deepseek.com/v1", model, apiKey: "fixture" } };
+  const streaming = loadWorkspaceTs(path.join(workspaceRoot, "src/lib/streaming.ts"));
+  const { projectOpenAiChatHistory, resolveOpenAiChatConnectionIdentity } = loadWorkspaceTs(path.join(workspaceRoot, "src/lib/openAiChatReplay.ts"));
+  const originalStream = streaming.streamChatCompletion;
+  const originalExecute = f.executor.executeTool;
+  const connectionIdentity = resolveOpenAiChatConnectionIdentity({
+    baseUrl: "https://api.deepseek.com/v1", apiKey: "fixture", apiProtocol: "openai", apiFormat: "chat_completions", provider: "OpenAI",
+  });
+  const replay = {
+    connectionIdentity,
+    model,
+    content: null,
+    reasoningContent: "Keep  whitespace between fragments.\n",
+    toolCalls: [{ id: "provider-call", name: "read_file", arguments: '{ "path": "src/main.js" }' }],
+  };
+  let calls = 0;
+  let reads = 0;
+  streaming.streamChatCompletion = async (messages, settings, _callbacks, _signal, offeredTools) => {
+    assert.equal(settings.model, model);
+    if (++calls === 1) return { content: "", toolCalls: replay.toolCalls, providerAssistantReplay: replay, protocolViolation: null };
+    const result = messages.find(message => message.role === "tool");
+    assert.notEqual(result.tool_call_id, "provider-call", "local call IDs stay scoped to the child");
+    assert.equal(result.providerToolCallId, "provider-call");
+    const wire = projectOpenAiChatHistory(messages, {
+      connectionIdentity, model, nativeTools: offeredTools.length > 0, includeReasoning: true, mapMessage: message => ({ role: message.role, content: message.content }),
+    });
+    const assistant = wire.findIndex(message => message.reasoning_content === replay.reasoningContent);
+    assert.equal(wire[assistant].content, null);
+    assert.equal(wire[assistant].tool_calls[0].function.arguments, replay.toolCalls[0].arguments);
+    assert.equal(wire[assistant + 1].tool_call_id, "provider-call");
+    assert.match(wire[assistant + 1].content, /retained source/);
+    const toolFreeWire = projectOpenAiChatHistory(messages, {
+      connectionIdentity, model, nativeTools: false, includeReasoning: true, mapMessage: message => ({ role: message.role, content: message.content }),
+    });
+    assert.equal(toolFreeWire.some(message => message.role === "tool" || Boolean(message.tool_calls)), false);
+    assert.match(toolFreeWire.find(message => message.role === "user" && String(message.content).includes("retained source")).content, /\[Historical read_file tool observation\./);
+    throw new Error('HTTP 400: {"error":{"code":"invalid_request_error"}}');
+  };
+  f.executor.executeTool = async name => {
+    assert.equal(name, "read_file");
+    reads++;
+    return "retained source";
+  };
+  try {
+    const result = await f.startRuntimeV2Child(f.ports, f.job, new AbortController().signal);
+    assert.equal(calls, 2, JSON.stringify(f.events));
+    assert.equal(reads, 1);
+    assert.equal(result.status, "degraded");
+    assert.equal(result.evidence.length, 1);
+    assert.equal(JSON.stringify(result).includes(replay.reasoningContent.trim()), false);
+    assert.equal(f.events.filter(event => event.type === "runtime_v2_subagent_provider_request_rejected").length, 1);
+  } finally {
+    streaming.streamChatCompletion = originalStream;
     f.executor.executeTool = originalExecute;
   }
 });

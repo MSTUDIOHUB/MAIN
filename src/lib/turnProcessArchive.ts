@@ -6,6 +6,7 @@ import {
   type ToolPresentationLanguage,
 } from "./toolPresentation";
 import type { ProgressNarrationPhase } from "./progressNarration";
+import { isTurnInterimFeedbackBlock, isWorkPlanMilestoneBlock } from "./capsuleModelFeedback";
 import { isInternalRuntimeProgressBlock } from "./runtimeProgressVisibility";
 import { normalizeTurnRuntimePhase, type TurnRuntimePhase } from "./turnPhase";
 import { deriveThoughtDisplay } from "./thoughtDisplay";
@@ -165,6 +166,7 @@ function isQuestionnaireAnchorBlock(block: any): boolean {
 function isProcessArchiveCandidate(block: any, finalVisibleAgentIndex: number, blockIndex: number): boolean {
   if (!block || block.type === "user") return false;
   if (isQuestionnaireAnchorBlock(block)) return false;
+  if (isWorkPlanMilestoneBlock(block)) return false;
   if (isFinalConclusionBlock(block, finalVisibleAgentIndex, blockIndex)) return false;
   if (isPlanGenerationFailureBlock(block)) return false;
   if (isPlanCandidateBlock(block) && !isReviewablePlanBlock(block)) return false;
@@ -173,6 +175,7 @@ function isProcessArchiveCandidate(block: any, finalVisibleAgentIndex: number, b
     return block.variant !== "context_compression" &&
       block.variant !== "plan_quality_gate" &&
       block.variant !== "plan_execution_checkpoint" &&
+      block.variant !== "unity_game_view_capture" &&
       block.variant !== "execution_checkpoint";
   }
   return block.type === "tool" || block.type === "progress" || block.type === "thought" || block.type === "jobList" || block.type === "agent" || block.type === "system";
@@ -181,16 +184,24 @@ function isProcessArchiveCandidate(block: any, finalVisibleAgentIndex: number, b
 function isLiveProcessCandidate(block: any): boolean {
   if (!block || block.type === "user" || block.type === "thought") return false;
   if (isQuestionnaireAnchorBlock(block)) return false;
+  if (isWorkPlanMilestoneBlock(block)) return false;
   if (isPlanGenerationFailureBlock(block)) return false;
   if (block.type === "agent") {
-    return block.hiddenProcess === true &&
-      (!isPlanCandidateBlock(block) || isReviewablePlanBlock(block));
+    if (block.streaming || block.archivedProposal) return false;
+    if (isPlanCandidateBlock(block) && !isReviewablePlanBlock(block)) return false;
+    return (
+      block.hiddenProcess === true ||
+      block.visibility === "assistant_update" ||
+      block.visibility === "stage_summary" ||
+      block.visibility === "user_progress"
+    );
   }
   if (block.type === "progress") return true;
   if (block.type === "system") {
     return block.variant !== "context_compression" &&
       block.variant !== "plan_quality_gate" &&
       block.variant !== "plan_execution_checkpoint" &&
+      block.variant !== "unity_game_view_capture" &&
       block.variant !== "execution_checkpoint";
   }
   if (block.type === "tool") {
@@ -2101,6 +2112,7 @@ export function buildLiveTurnProcessTimelineModel(input: {
   blocks: any[];
   language?: ToolPresentationLanguage;
   includeThoughts?: boolean;
+  includeModelFeedback?: boolean;
 }): TurnProcessArchiveModel {
   const language = normalizeLanguage(input.language);
   const includeThoughts = input.includeThoughts !== false;
@@ -2115,6 +2127,7 @@ export function buildLiveTurnProcessTimelineModel(input: {
     if (!isLiveProcessCandidate(block)) {
       return;
     }
+    if (input.includeModelFeedback === false && isTurnInterimFeedbackBlock(block)) return;
 
     liveBlocks.push(block);
     const next = makeStep({ block, index, language });

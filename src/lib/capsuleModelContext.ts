@@ -1,3 +1,4 @@
+import { parseGrillMeCommand } from "./grillMe";
 import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
 
 export interface CapsulePromptProgress {
@@ -39,8 +40,11 @@ function uniqueConciseTargets(targets: readonly string[], maxCount = 2): string[
 }
 
 function summarizeObjectiveSnippet(text: string | undefined, maxChars = 22): string {
-  const stripped = String(text || "")
-    .replace(/^\s*\/(?:计划|plan|grill-me|grill|追问|深度追问|访谈|规则|rules|init|mdebug)(?=$|\s)\s*/i, "")
+  const objective = text || "";
+  const interview = parseGrillMeCommand(objective);
+  const stripped = (interview
+    ? interview.request || ""
+    : objective.replace(/^\s*\/(?:计划|plan|规则|rules|init|mdebug)(?=$|\s)\s*/i, ""))
     .replace(/\s+/g, " ")
     .trim();
   if (!stripped) return "";
@@ -102,7 +106,7 @@ export function formatCapsuleModelDetailWithProgress(
   progress: CapsulePromptProgress | undefined,
   language: "zh" | "en",
 ): string | undefined {
-  if (!context) return undefined;
+  if (!context) return formatPromptProgressSuffix(progress, undefined, language) || undefined;
   const base = (language === "zh" ? context.detailZh : context.detailEn).replace(/(?:（[^）]*tok）|\s*\([^)]*tok\))$/, "").trim();
   const suffix = formatPromptProgressSuffix(progress, context.estimatedInputTokens, language);
   return suffix
@@ -270,7 +274,7 @@ export function buildCapsuleModelActivityContext(input: {
     if (event.type === "tool.completed" && event.status === "succeeded") {
       const cmd = commandMap.get(event.idempotencyKey);
       const toolName = String(event.presentation?.toolName || cmd?.payload.toolName || "");
-      if (toolName === "save_plan_document" || toolName === "submit_runtime_v2_work_plan") continue;
+      if (toolName === "tool_search" || toolName === "save_plan_document" || toolName === "submit_runtime_v2_work_plan") continue;
       const toolCallId = typeof cmd?.payload.toolCallId === "string"
         ? cmd.payload.toolCallId
         : event.idempotencyKey;

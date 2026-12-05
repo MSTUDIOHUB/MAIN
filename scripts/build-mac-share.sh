@@ -2,11 +2,18 @@
 
 set -euo pipefail
 
+if [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 ]]; then
+  printf 'The macOS share package requires an Apple Silicon Mac.\n' >&2
+  exit 1
+fi
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="MAIN"
 APP_VERSION="$(node -e "process.stdout.write(require('$ROOT_DIR/package.json').version)")"
-APP_PATH="$ROOT_DIR/src-tauri/target/release/bundle/macos/${APP_NAME}.app"
-ZIP_PATH="$ROOT_DIR/src-tauri/target/release/bundle/macos/${APP_NAME}-${APP_VERSION}-macOS-unsigned-share.zip"
+TARGET="aarch64-apple-darwin"
+BUNDLE_DIR="$ROOT_DIR/src-tauri/target/$TARGET/release/bundle/macos"
+APP_PATH="$BUNDLE_DIR/${APP_NAME}.app"
+ZIP_PATH="$BUNDLE_DIR/${APP_NAME}-${APP_VERSION}-macOS-apple-silicon-unsigned-share.zip"
 
 clean_xattrs() {
   for path in "$@"; do
@@ -24,8 +31,8 @@ clean_xattrs \
   "$ROOT_DIR/src-tauri/icons"
 
 npm run icon:app
-cargo clean -p tauri-app --manifest-path "$ROOT_DIR/src-tauri/Cargo.toml"
-npm run tauri build -- --bundles app --no-sign
+cargo clean -p tauri-app --target "$TARGET" --manifest-path "$ROOT_DIR/src-tauri/Cargo.toml"
+npm run tauri build -- --target "$TARGET" --bundles app --no-sign
 
 BUNDLE_EXECUTABLE_NAME="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP_PATH/Contents/Info.plist")"
 BUNDLE_EXECUTABLE_PATH="$APP_PATH/Contents/MacOS/$BUNDLE_EXECUTABLE_NAME"
@@ -44,6 +51,10 @@ if [[ "${#bundled_bins[@]}" -ne 1 ]]; then
 fi
 
 BUNDLED_EXECUTABLE_PATH="${bundled_bins[0]}"
+if [[ "$(lipo -archs "$BUNDLED_EXECUTABLE_PATH")" != arm64 ]]; then
+  printf 'Expected an arm64-only executable in %s\n' "$APP_PATH" >&2
+  exit 1
+fi
 BUNDLED_EXECUTABLE_NAME="$(basename "$BUNDLED_EXECUTABLE_PATH")"
 if [[ "$BUNDLED_EXECUTABLE_NAME" != "$BUNDLE_EXECUTABLE_NAME" ]]; then
   TEMP_EXECUTABLE_PATH="$APP_PATH/Contents/MacOS/.${BUNDLE_EXECUTABLE_NAME}.rename-tmp"

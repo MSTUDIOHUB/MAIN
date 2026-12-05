@@ -1,17 +1,25 @@
 import type { TurnAggregateV1 } from "./aggregate";
 import { unresolvedUnityEditorCheck, verifiedUnityConsoleRepair } from "./unityCompilation";
 import { isRuntimeV2EditorDiagnosticRepair } from "./editorConsoleEvidence";
+import { runtimeV2UnityPlayModeCovered } from "./unityPlayMode";
 import type {
   RuntimeV2AcceptanceEvidenceRequirementSlot,
 } from "./contracts";
 import type { RuntimeV2Event } from "./events";
-import { deriveRuntimeV2ExecutionContractCoverage } from "./executionContractCoverage";
-import { deriveRuntimeV2ExecutionContract } from "./executionContract";
+import {
+  deriveRuntimeV2ExecutionContractCoverage,
+  deriveRuntimeV2ExecutionContractMutationCoverage,
+  runtimeV2ContractValidationAttempts,
+} from "./executionContractCoverage";
+import { deriveRuntimeV2ExecutionContract, RUNTIME_V2_FILE_ASSERTION_TOOL_NAME } from "./executionContract";
 import { analyzeValidationCommand, unityValidationInvocations } from "../validationContract";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
+import { isRuntimeV2UnexecutedToolReceipt } from "./toolReceipt";
+import { hasPendingRuntimeV2ImplementationTasks } from "./turnTasks";
 import { deriveRuntimeV2PlanExecutionCoverage } from "./planExecution";
 import { approvedRuntimeV2PlanContinuation } from "./planContinuationBaseline";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
+import { canonicalJson } from "../canonicalJson";
 import {
   deriveRuntimeV2ValidationBoundary,
   isRuntimeV2FileVersion,
@@ -33,7 +41,21 @@ export interface RuntimeV2ExecutePhaseTransition {
     | "unvalidated_mutation_pending"
     | "validation_failed"
     | "delegated_mutation_active"
-    | "delegated_mutation_committed";
+    | "delegated_mutation_committed"
+    | "contract_targets_pending";
+}
+
+export function hasPendingDirectExecutionContractTargets(
+  state: TurnAggregateV1,
+): boolean {
+  return state.strategy === "execute" &&
+    !state.workPlan &&
+    Boolean(deriveRuntimeV2ExecutionContract(state)) &&
+    deriveRuntimeV2ExecutionContractMutationCoverage(state).pendingTargets.length > 0;
+}
+
+export function hasPendingDirectExecutionWork(state: TurnAggregateV1): boolean {
+  return hasPendingDirectExecutionContractTargets(state) || hasPendingRuntimeV2ImplementationTasks(state);
 }
 
 export interface RuntimeV2ExecutePhaseTransitionInput {
@@ -130,8 +152,11 @@ function validationSupportsRequirement(
 ): boolean {
   if (!event.passed) return false;
   const toolName = event.presentation?.toolName || "";
+  if (toolName === RUNTIME_V2_FILE_ASSERTION_TOOL_NAME) return !requirement || requirement === "static";
   const interaction =
-    toolName === "browser_evaluate" || toolName === "computer_use";
+    toolName === "browser_evaluate" || toolName === "computer_use" ||
+    (event.authority?.kind === "direct_execute" && !!event.authority.contractSlot &&
+      event.authority.useProjectEditor === true && !!event.authority.expectedTestCaseNames?.length);
   const finite = toolName === "run_command"
     ? analyzeValidationCommand(event.presentation?.target || "").spec
     : null;
@@ -189,6 +214,10 @@ function validationAuthorityWasAdmitted(
     value.revision === authority.revision &&
     value.digest === authority.digest &&
     value.validationId === authority.validationId &&
+    canonicalJson(value.contractSlot ?? null) === canonicalJson(authority.contractSlot ?? null) &&
+    canonicalJson(value.expectedTestCaseNames ?? null) === canonicalJson(authority.expectedTestCaseNames ?? null) &&
+    value.expectedTestCases === authority.expectedTestCases &&
+    value.useProjectEditor === authority.useProjectEditor &&
     admittedCriterionIds.length === authority.criterionIds.length &&
     authority.criterionIds.every((id) =>
       admittedCriterionIds.includes(id)
@@ -246,7 +275,7 @@ function currentDirectExecuteValidationPasses(
         validatedMutationVersions: event.validatedMutationVersions,
       });
   });
-  if (validPasses.length === 0) return [];
+  if (validPasses.length === 0 || deriveRuntimeV2ExecutionContract(state)) return validPasses;
   const latestPassSequence = Math.max(
     ...validPasses.map((event) => event.sequence),
   );
@@ -273,13 +302,17 @@ export function latestRuntimeV2DirectExecuteValidationSequence(state: TurnAggreg
 
 export function runtimeV2DirectExecuteReadyForConclusion(state: TurnAggregateV1): boolean {
   const requirements = state.objective.acceptanceEvidenceRequirements || [];
+  const contract = deriveRuntimeV2ExecutionContract(state);
   const editorRepair = isRuntimeV2EditorDiagnosticRepair(state);
   const editor = editorRepair ? verifiedUnityConsoleRepair(state) : null;
   if (editorRepair && !editor) return false;
+  if (editor && !runtimeV2UnityPlayModeCovered(state)) return false;
   if (editor && !editor.requiresBehavioralValidation && !requirements.some(item => item === "behavioral" || item === "interaction") &&
-      !deriveRuntimeV2ExecutionContract(state)) return true;
-  const validPasses = currentDirectExecuteValidationPasses(state).filter(event => !editor?.requiresBehavioralValidation ||
-    validationSupportsRequirement(event, "behavioral") && unityValidationInvocations(event.presentation?.target || "").length > 0);
+      !contract) return true;
+  const passes = currentDirectExecuteValidationPasses(state);
+  const currentSlots = contract ? new Set(runtimeV2ContractValidationAttempts(state, contract).values()) : null;
+  const validPasses = passes.filter(event => (!currentSlots || currentSlots.has(event)) && (!editor?.requiresBehavioralValidation ||
+    validationSupportsRequirement(event, "behavioral") && unityValidationInvocations(event.presentation?.target || "").length > 0));
   if (!validPasses.length) return false;
   const criterionIds = runtimeV2DirectExecuteCriterionIds(state.objective);
   const mutationTargets = runtimeV2DirectExecuteMutationTargets(state);
@@ -404,7 +437,7 @@ export function summarizeRuntimeV2ExecuteEvidence(
     failedValidationCount: failedValidations.total,
     stalledValidationCount: failedValidations.stalled,
     failedOperationCount: state.events.filter((event) =>
-      (event.type === "tool.completed" && event.status !== "succeeded") ||
+      (event.type === "tool.completed" && event.status !== "succeeded" && !isRuntimeV2UnexecutedToolReceipt(event)) ||
       (isRuntimeV2ValidationAttempt(event) && !event.passed)
     ).length,
     failedProviderRequestCount: failedProviderDecisionKeys.size,
@@ -457,6 +490,9 @@ export function decideRuntimeV2ExecutePhaseTransition(
     ? deriveRuntimeV2PlanExecutionCoverage(state)
     : null;
   if (state.strategy === "plan" && !approvedPlanCoverage) return null;
+  const contractTargetsPending = hasPendingDirectExecutionContractTargets(state);
+  const turnTasksPending = hasPendingRuntimeV2ImplementationTasks(state);
+  const implementationPending = contractTargetsPending || turnTasksPending;
 
   const pendingMutation = state.pendingToolCalls.some((call) =>
     input.isMutationToolName(call.name)
@@ -477,6 +513,7 @@ export function decideRuntimeV2ExecutePhaseTransition(
   if (
     pendingValidation &&
     state.phase !== "validating" &&
+    !implementationPending &&
     (
       state.strategy !== "plan" ||
       approvedPlanCoverage?.allMutationTargetsCovered
@@ -490,6 +527,13 @@ export function decideRuntimeV2ExecutePhaseTransition(
   }
 
   if (state.pendingToolCalls.length > 0) return null;
+  if (state.phase === "validating" && implementationPending) {
+    return {
+      from: "validating",
+      to: "acting",
+      reason: "contract_targets_pending",
+    };
+  }
   const activeWriteChild = Boolean(
     state.run &&
     (state.subagents || []).some((job) =>
@@ -527,6 +571,7 @@ export function decideRuntimeV2ExecutePhaseTransition(
     );
     if (
       latestMutationSequence > latestValidationSequence &&
+      !implementationPending &&
       (
         state.strategy !== "plan" ||
         approvedPlanCoverage?.allMutationTargetsCovered
@@ -540,6 +585,13 @@ export function decideRuntimeV2ExecutePhaseTransition(
           : "unvalidated_mutation_pending",
       };
     }
+    if (state.phase === "observing" && committedMutation && implementationPending) {
+      return {
+        from: "observing",
+        to: "acting",
+        reason: "contract_targets_pending",
+      };
+    }
     if (state.phase === "observing" && committedMutation && state.strategy === "plan" && !approvedPlanCoverage?.allMutationTargetsCovered) {
       return {
         from: "observing",
@@ -551,7 +603,8 @@ export function decideRuntimeV2ExecutePhaseTransition(
 
   if (state.phase === "validating") {
     const validation = latestValidation(phaseEvents);
-    if (validation && !validation.passed) {
+    if (validation && !validation.passed &&
+        (validation.failureKind !== "not_executed" || !deriveRuntimeV2ExecutionContract(state))) {
       return {
         from: "validating",
         to: "acting",

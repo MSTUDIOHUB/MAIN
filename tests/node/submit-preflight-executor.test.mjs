@@ -280,6 +280,44 @@ test("submit blocking preflight starter derives origin activity from latest stat
   assert.equal(events[0].data.sessionKey, "workspace-a:42");
 });
 
+test("queued Chat preflight resumes only the waiting message for its completed Turn", async () => {
+  const sessionKey = "__MAIN_GLOBAL_CHAT__:7";
+  const effect = createEffect({
+    originalOptions: { queuedUserMessageId: "waiting-message" },
+    sendOriginSessionKey: sessionKey,
+  });
+  const queuedUserMessage = { id: "waiting-message", sessionKey, afterTurnId: "completed-turn" };
+  const resume = [];
+  const run = (queue, currentTurnId) => startSubmitBlockingPreflightEffect({
+    effect,
+    runIntentPreflight: async () => ({
+      intent: "respond",
+      confidence: 0.97,
+      requiresApproval: false,
+      commandDirective: commandDirective({ source: "preflight" }),
+    }),
+    getState: () => ({
+      input: "另一条未提交的计划草稿",
+      selectedMainModeKey: "main_mode",
+      lockedComposerIntent: "plan",
+      currentTurnId,
+      queuedUserMessage: queue,
+    }),
+    isSessionRuntimeActive: () => true,
+    applyPreRunSessionPatch: () => assert.fail("expected a replay or an ownership rejection"),
+    resumeSubmission: (text, _images, options) => {
+      resume.push({ text, id: options.queuedUserMessageId });
+      return true;
+    },
+    logStoreEvent() {},
+  });
+
+  assert.equal((await run(queuedUserMessage, "completed-turn")).kind, "resume");
+  assert.equal((await run({ ...queuedUserMessage, id: "new-message" }, "completed-turn")).kind, "skip_inactive_session");
+  assert.equal((await run(queuedUserMessage, "different-turn")).kind, "skip_inactive_session");
+  assert.deepEqual(resume, [{ text: effect.originalText, id: "waiting-message" }]);
+});
+
 test("submit blocking preflight starter applies pending decisions through pre-run patcher", async () => {
   const effect = createEffect();
   const patches = [];

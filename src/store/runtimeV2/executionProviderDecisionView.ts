@@ -1,9 +1,11 @@
 import type { AgentMessage } from "../../lib/agentMessages";
 import { boundRuntimeMessageGroupsToInputBudget } from "../../lib/runtimeContextBudget";
-import { computeContextBudgets, estimateMessagesTokens, type TrimMessage } from "../../lib/contextTrim";
+import { computeContextBudgets, estimateMessagesTokens } from "../../lib/contextTrim";
 import type { RuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
+import { pruneAlternativeRecoveryStaleExamplesAndFeedback, runtimeV2CurrentObjectiveIndex } from "./executionProviderFeedback";
 import {
-  RUNTIME_V2_CONTEXT_ANCHOR_PREFIX,
+  runtimeDecisionAnchorIndices,
+  type RuntimeV2DecisionViewAnchorOptions,
 } from "./executionProviderAnchors";
 import {
   collectTranscriptToolGroups,
@@ -21,9 +23,12 @@ import {
   activeRuntimeV2SkillGuidanceWindows,
   runtimeV2EvictedSkillGuidanceNotice,
 } from "./executionProviderSkillTranscript";
-
-const RUNTIME_V2_PROVIDER_FEEDBACK_PREFIX =
-  "[runtime-v2 provider feedback:";
+import {
+  UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
+} from "../../lib/runtime-v2";
+import {
+  RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
+} from "../../lib/runtime-v2/executionContract";
 
 function messageText(message: AgentMessage): string {
   if (typeof message.content === "string") return message.content;
@@ -61,9 +66,19 @@ function runtimeDecisionMessageCopy(
       message.role === "system" &&
       typeof message.content === "string" &&
       /^\[runtime-v2 provider feedback: [^\]\r\n]+\](?:\n|$)/.test(message.content) &&
-      Object.keys(message).every((key) => key === "role" || key === "content")
+      Object.keys(message).every((key) => key === "role" || key === "content" || key === "runtimeSystemOrigin")
     ) {
-      if (feedbackSeen.has(message.content)) continue;
+      if (feedbackSeen.has(message.content)) {
+        const previous = messages[index - 1];
+        if (message.content.startsWith("[runtime-v2 provider feedback: non_actionable_response]") &&
+            previous?.role === "assistant" && typeof previous.content === "string" &&
+            Object.keys(previous).every((key) => key === "role" || key === "content")) {
+          // Keep the most recent draft with its corrective feedback. The
+          // repeated summaries still belong to the canonical transcript.
+          index -= 1;
+        }
+        continue;
+      }
       feedbackSeen.add(message.content);
     }
     selected.push(message);
@@ -403,6 +418,12 @@ function transcriptToolGroupMessages(
     delete assistant.reasoning_content;
     delete assistant.reasoning;
   }
+  if (
+    calls.length !== (group.assistant.tool_calls?.length || 0) ||
+    calls.some((call) => compactCorrectiveFailureCallIds.has(call.id))
+  ) {
+    delete assistant.providerAssistantReplay;
+  }
   return [{
     ...assistant,
     tool_calls: historyCalls,
@@ -411,6 +432,15 @@ function transcriptToolGroupMessages(
     if (!result) return [];
     const compactSource = compactSourceByCallId.get(call.id);
     if (!compactSource) return [result];
+    if (call.function.name === "replace_in_file" && typeof result.content === "string") {
+      const markerIdx = result.content.indexOf("\nREAD_FILE_RESULT\n");
+      if (markerIdx >= 0) {
+        return [{
+          ...result,
+          content: result.content.slice(0, markerIdx),
+        }];
+      }
+    }
     return [{
       ...result,
       content: [
@@ -425,102 +455,7 @@ function transcriptToolGroupMessages(
   })];
 }
 
-function runtimeDecisionAnchorIndices(
-  messages: readonly AgentMessage[],
-): Set<number> {
-  const selected = new Set<number>();
-  const runtimeSystemIndex = messages.findIndex((message) =>
-    message.role === "system" &&
-    messageText(message).includes("[MAIN RUNTIME V2]")
-  );
-  if (runtimeSystemIndex >= 0) selected.add(runtimeSystemIndex);
-  const latestGuidance = messages.map(message => !!message.runtimeGuidanceId).lastIndexOf(true);
-  if (latestGuidance >= 0) selected.add(latestGuidance);
-
-  let currentUserIndex = -1;
-  let latestFeedbackSelected = false;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]!;
-    if (
-      message.role === "user" &&
-      message.runtimeTurnId
-    ) {
-      currentUserIndex = index;
-      break;
-    }
-  }
-  if (currentUserIndex < 0) {
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-      const message = messages[index]!;
-      if (message.role === "user" && !message.runtimeGuidanceId) {
-        currentUserIndex = index;
-        break;
-      }
-    }
-  }
-  if (currentUserIndex >= 0) {
-    selected.add(currentUserIndex);
-    let priorAssistantIndex = -1;
-    for (let index = currentUserIndex - 1; index >= 0; index -= 1) {
-      const message = messages[index]!;
-      if (
-        message.role === "assistant" &&
-        (!message.tool_calls || message.tool_calls.length === 0)
-      ) {
-        priorAssistantIndex = index;
-        selected.add(index);
-        break;
-      }
-    }
-    if (priorAssistantIndex >= 0) {
-      for (let index = priorAssistantIndex - 1; index >= 0; index -= 1) {
-        const message = messages[index]!;
-        if (message.role === "user") {
-          selected.add(index);
-          break;
-        }
-      }
-    }
-    for (let index = currentUserIndex - 1; index >= 0; index -= 1) {
-      const message = messages[index]!;
-      if (
-        message.role === "system" &&
-        messageText(message).startsWith("[durable_turn_context]")
-      ) {
-        selected.add(index);
-        break;
-      }
-    }
-  }
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]!;
-    if (
-      message.role === "system" &&
-      messageText(message).startsWith(
-        RUNTIME_V2_PROVIDER_FEEDBACK_PREFIX,
-      )
-    ) {
-      selected.add(index);
-      if (!latestFeedbackSelected) {
-        const draft = messages[index - 1];
-        if (draft?.role === "assistant" && !draft.tool_calls?.length) {
-          selected.add(index - 1);
-        }
-      }
-      latestFeedbackSelected = true;
-    }
-  }
-  for (let index = 0; index < messages.length; index += 1) {
-    const message = messages[index]!;
-    if (
-      message.role === "system" &&
-      messageText(message).startsWith(RUNTIME_V2_CONTEXT_ANCHOR_PREFIX)
-    ) {
-      selected.add(index);
-    }
-  }
-  return selected;
-}
+export type RuntimeV2DecisionViewOptions = RuntimeV2DecisionViewAnchorOptions;
 
 /**
  * Project the live protocol transcript into a causal decision workset.
@@ -534,6 +469,7 @@ function runtimeDecisionAnchorIndices(
 export function buildRuntimeV2DecisionView(
   messages: readonly AgentMessage[],
   effects?: RuntimeV2ProviderEffectFacts,
+  options: RuntimeV2DecisionViewOptions = {},
 ): AgentMessage[] {
   messages = runtimeDecisionMessageCopy(messages);
   const groups = collectTranscriptToolGroups(messages);
@@ -564,8 +500,22 @@ export function buildRuntimeV2DecisionView(
     readonly callId: string;
     readonly order: number;
   }>();
+  let latestUpdateTasksCallId: string | null = null;
+  let latestExecutionContractCallId: string | null = null;
   for (const group of groups) {
     for (const call of group.calls) {
+      if (
+        call.function.name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME &&
+        !effects?.failedToolCallIds?.has(call.id)
+      ) {
+        latestUpdateTasksCallId = call.id;
+      }
+      if (
+        call.function.name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME &&
+        !effects?.failedToolCallIds?.has(call.id)
+      ) {
+        latestExecutionContractCallId = call.id;
+      }
       for (
         const target of
           effects?.committedMutationTargetsByToolCallId.get(call.id) || []
@@ -625,17 +575,20 @@ export function buildRuntimeV2DecisionView(
     const diagnostic = result ? messageText(result).trim() : "";
     if (!call || !diagnostic) return null;
     const args = parsedToolArguments(call.function.arguments);
+    const rejection = effects?.correctiveMutationRequirementsByToolCallId?.get(call.id);
     const target = boundedCorrectiveFailureTarget(
-      args.path ?? args.file_path ?? args.target,
+      rejection?.target || args.path || args.file_path || args.target,
     );
     return {
       role: "system" as const,
+      runtimeSystemOrigin: "main_runtime_v2" as const,
       content: [
         "[runtime-v2 corrective mutation feedback]",
         "ACTION_NOT_EXECUTED: the latest workspace mutation was rejected and changed no files.",
         target ? `target: ${target}` : "",
         "effect: none",
-        "Keep this exact diagnostic active across recovery reads. Derive a materially different, smaller mutation from the visible current source; do not reconstruct the rejected patch.",
+        "Keep this exact diagnostic active across recovery reads. Propose a focused mutation using the exact current source visible in this decision.",
+        "If a later read_file result already supplies the relevant current window, use that result directly.",
         diagnostic.slice(0, 6_000),
       ].filter(Boolean).join("\n"),
     };
@@ -643,6 +596,8 @@ export function buildRuntimeV2DecisionView(
   const selectedCallIds = new Set([
     ...activeSourceCallIds,
     ...activeRuntimeV2SkillGuidanceWindows(messages).map((window) => window.callId),
+    ...(latestUpdateTasksCallId ? [latestUpdateTasksCallId] : []),
+    ...(latestExecutionContractCallId ? [latestExecutionContractCallId] : []),
     ...[...latestCommittedCallIdByTarget.values()]
       .map((entry) => entry.callId),
     ...(latestFailedValidation
@@ -664,7 +619,7 @@ export function buildRuntimeV2DecisionView(
       )
       .map((source) => [source.callId, source]),
   );
-  const anchors = runtimeDecisionAnchorIndices(messages);
+  const anchors = runtimeDecisionAnchorIndices(messages, options);
   const orderedParts: Array<{
     readonly order: number;
     readonly messages: AgentMessage[];
@@ -702,30 +657,46 @@ export function buildRuntimeV2DecisionView(
   return orderedParts.flatMap((part) => part.messages);
 }
 
-/**
- * Canonical history remains verbatim while it fits, including the latest
- * redacted rejected assistant/tool exchange. Empty UI reply boundaries are
- * omitted, and identical Runtime feedback keeps its latest position. Under
- * real input pressure, select the semantic workset and evict complete groups
- * without cropping bytes.
- */
 export function boundRuntimeV2ProviderConversation(
   messages: readonly AgentMessage[],
   options: {
     readonly contextLimit: number;
     readonly reservedOutputTokens: number;
     readonly inputBudget?: number;
+    readonly preferWorkset?: boolean;
+    readonly pruneStaleExamplesForAlternativeRecovery?: boolean;
+    readonly measureMessages?: (messages: AgentMessage[]) => number;
   },
   effects?: RuntimeV2ProviderEffectFacts,
 ): AgentMessage[] {
   messages = runtimeDecisionMessageCopy(messages);
+  if (options.pruneStaleExamplesForAlternativeRecovery) {
+    messages = pruneAlternativeRecoveryStaleExamplesAndFeedback(messages);
+  }
   const inputBudget = options.inputBudget ?? computeContextBudgets(
     options.contextLimit, options.reservedOutputTokens,
   ).inputBudget;
-  if (estimateMessagesTokens(messages as TrimMessage[]) <= inputBudget) return [...messages];
-  const decision = buildRuntimeV2DecisionView(messages, effects);
+  const measureMessages = options.measureMessages || estimateMessagesTokens;
+  if (!options.preferWorkset && measureMessages([...messages]) <= inputBudget) return [...messages];
+  const decision = buildRuntimeV2DecisionView(messages, effects, {
+    pruneStaleExamplesForAlternativeRecovery: options.pruneStaleExamplesForAlternativeRecovery,
+  });
   const guidance = activeRuntimeV2SkillGuidanceWindows(decision);
   const priorityToolCallIds = new Set(guidance.map((window) => window.callId));
+  const priorityMessages = new Set<AgentMessage>();
+  if (options.pruneStaleExamplesForAlternativeRecovery) {
+    const objectiveIndex = runtimeV2CurrentObjectiveIndex(decision);
+    if (objectiveIndex > 0) {
+      for (const message of decision.slice(0, objectiveIndex)) {
+        if (message.role === "assistant" && !message.tool_calls?.length) priorityMessages.add(message);
+      }
+    }
+    for (const group of collectTranscriptToolGroups(decision)) {
+      for (const call of group.calls) {
+        if (transcriptSourceWindow(group, call, effects)) priorityToolCallIds.add(call.id);
+      }
+    }
+  }
   const evictedIds = new Set<string>();
   // A notice consumes input tokens too. Recompute from the same canonical
   // projection until every newly evicted window is represented. The set grows
@@ -734,7 +705,7 @@ export function boundRuntimeV2ProviderConversation(
     const evicted = guidance.filter((window) => evictedIds.has(window.callId));
     const candidates = evicted.length
       ? [...decision, runtimeV2EvictedSkillGuidanceNotice(evicted)] : decision;
-    const bounded = boundRuntimeMessageGroupsToInputBudget(candidates, inputBudget, { priorityToolCallIds });
+    const bounded = boundRuntimeMessageGroupsToInputBudget(candidates, inputBudget, { priorityToolCallIds, priorityMessages, measureMessages });
     const visibleIds = new Set(bounded.flatMap((message) => message.tool_calls?.map((call) => call.id) || []));
     const newlyEvicted = guidance.filter((window) => !visibleIds.has(window.callId) && !evictedIds.has(window.callId));
     if (!newlyEvicted.length) return bounded;

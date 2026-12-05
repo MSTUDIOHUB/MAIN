@@ -5,9 +5,11 @@ import { withProjectInitManagedBlock } from "../../lib/projectInit";
 import { planDocumentDisplayTitle, type PlanDocumentRef } from "../../lib/planDocuments";
 import { resolvePlanDocumentFromAggregate } from "../../lib/planDocumentRecords";
 import type { RuntimeV2RunIdentity, RuntimeV2TurnIdentity, WorkPlanRuntimeEvidence } from "../../lib/runtime-v2";
-import { isRuntimeV2ProviderTransportsUnavailableError } from "../../lib/runtime-v2";
+import { isRuntimeV2ProviderTransportsUnavailableError, runtimeV2CheckpointWriteFailureReason } from "../../lib/runtime-v2";
 import { deriveReadOnlyRecoveryWindow } from "../../lib/runtime-v2/readOnlyProgress";
 import { runtimeV2ProviderRecoveryStallExpired } from "../../lib/runtime-v2/lifecycle";
+import { classifyProviderRequestFailure, PROVIDER_REQUEST_REJECTED } from "../../lib/providerRequestFailure";
+import { runtimeV2ProviderRetryState } from "../../lib/runtime-v2/controllerRecovery";
 import { runtimeV2ParallelReadCount } from "./executionText";
 import { createRuntimeV2RunnerSettlement } from "./executionRunnerIdentity";
 import { ASK_PLAN_QUESTIONS, SUBMIT_PLAN_DOCUMENT, planDocumentMessages, planDocumentTools } from "./planDocumentProtocol";
@@ -19,7 +21,8 @@ import { priorPlanConversationMessages } from "./planConversationHistory";
 import { DOCUMENT_SAVE_BLOCKER, planDocumentSaveInput, resolvePlanDocumentSaveRecovery, schedulePlanDocumentSave, writePlanDocumentOrPause, pausePlanDocumentSave } from "./planDocumentSavePort";
 import { recoverPlanDocumentInvocations } from "./planDocumentRecovery";
 import { resolveRuntimeV2PlanSubmissionLifecycle } from "./planSubmissionRepair";
-import { restorePlanHistory } from "./planHistory";
+import { appendPlanToolResult, restorePlanHistory } from "./planHistory";
+import { latestPlanProviderRequestRejected, PLAN_PROVIDER_RECOVERY_STALLED, waitForPlanProviderRetry } from "./planProviderFailure";
 import { handlePlanQuestionTool } from "./planQuestionControl";
 import type { RuntimeV2PlanRunnerInput } from "./planRunnerTypes";
 import type { PlanLedger } from "./planLedger";
@@ -70,10 +73,14 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
     const result = await writePlanDocumentOrPause({ runner: input, ledger, run, command, saveInput: saveRecovery.saveInput });
     return "settlement" in result ? result.settlement : complete(result.documentRef, result.markdown);
   }
-  await collaboration.restoreProactive();
+  if (!latestPlanProviderRequestRejected(ledger.snapshot(), run)) await collaboration.restoreProactive();
   let recoveryCalls = await recoverPlanDocumentInvocations(ledger, run);
   while (true) {
     if (input.context.abortCtrl.signal.aborted) throw new Error("PLAN_DOCUMENT_CANCELED");
+    if (latestPlanProviderRequestRejected(ledger.snapshot(), run)) {
+      await collaboration.abortAndDrain("plan_provider_request_rejected");
+      throw new Error(PROVIDER_REQUEST_REJECTED);
+    }
     if (Date.now() >= deadlineAt) throw new Error("PLAN_DOCUMENT_CALLER_DEADLINE");
     if (!recoveryCalls && await collaboration.advanceProactive()) continue;
     const collaborationPayload = collaboration.current().payload;
@@ -98,6 +105,10 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
     }
     const recovery = deriveReadOnlyRecoveryWindow(ledger.snapshot()!, { finalTextIsProgress: false });
     if (recovery && runtimeV2ProviderRecoveryStallExpired({ startedAt: recovery.startedAt, reason: recovery.pressure.reason, latestOccurrence: recovery.pressure.occurrence }, Date.now())) {
+      if (runtimeV2ProviderRetryState(ledger.snapshot()!)) {
+        await collaboration.abortAndDrain("plan_provider_recovery_stalled");
+        throw new Error(PLAN_PROVIDER_RECOVERY_STALLED);
+      }
       // Stalled exploration changes guidance, never the truth of the Turn.
       const content = "Retained evidence has not yielded a saved plan. Name one missing fact, ask one consequential user question, or submit the current reviewable document. Do not repeat an unchanged action.";
       const index = messages.findIndex(message => message.role === "system" && message.content === content);
@@ -112,13 +123,18 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
       ? narrowedPlanSubmissionTools(baseDocumentTools, { submissionRepairPending: false })
           .filter(tool => tool.function.name !== SUBMIT_PLAN_DOCUMENT || !requiresInterviewConfirmation || hasConfirmedDecision)
       : baseDocumentTools;
-    let response: { visibleText?: string; toolCalls: import("../../lib/runtime-v2").RuntimeV2NormalizedProviderResult["toolCalls"]; rejectedAdmission?: boolean; unexpectedToolNames?: readonly string[] };
+    let response: { visibleText?: string; toolCalls: import("../../lib/runtime-v2").RuntimeV2NormalizedProviderResult["toolCalls"]; rejectedAdmission?: boolean; advertisedToolNames?: readonly string[] };
     try {
+      if (!recovered && !await waitForPlanProviderRetry({ aggregate: ledger.snapshot()!, deadlineAt,
+        recoveryStartedAt: recovery?.startedAt, signal: input.context.abortCtrl.signal })) continue;
       response = recovered ? { visibleText: "", toolCalls: recovered.calls } : await requestPlanModel({ get: input.get, context: input.context, ledger, run, messages, deadlineAt,
         stage: narrowRejectionSynthesis ? "synthesis" : "discovery", compactRecovery: narrowRejectionSynthesis, evidence, evidenceContents, collaboration: collaborationPayload,
         submissionRepairPending: false, customTools: documentCustomTools.length > 0 ? documentCustomTools : baseDocumentTools, logStoreEvent: input.logStoreEvent });
     } catch (error) {
-      if (isRuntimeV2ProviderTransportsUnavailableError(error) || input.context.abortCtrl.signal.aborted) throw error;
+      if (runtimeV2CheckpointWriteFailureReason(error) ||
+        isRuntimeV2ProviderTransportsUnavailableError(error) || input.context.abortCtrl.signal.aborted) throw error;
+      if (latestPlanProviderRequestRejected(ledger.snapshot(), run)) continue;
+      if (classifyProviderRequestFailure(error)?.kind === "transient" && runtimeV2ProviderRetryState(ledger.snapshot()!)) continue;
       await ledger.recordSoftSignal(run, "protocol_drift");
       messages.push({ role: "system", content: "The last provider request failed. Continue the same plan from retained receipts; no save or approval occurred." });
       continue;
@@ -136,7 +152,7 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
     for (const call of response.toolCalls) {
       const feedback = async (content: string) => {
         await settlePlanTool({ ledger, run, call, status: "failed", evidence: [], modelContent: content, failureKind: "protocol_invalid" });
-        messages.push({ role: "tool", tool_call_id: call.id, content });
+        appendPlanToolResult(messages, call.id, content);
       };
       if ([ASK_PLAN_QUESTIONS, SUBMIT_PLAN_DOCUMENT].includes(call.name) && response.toolCalls.length !== 1) {
         await feedback("A user question or document submission must be a single control call, after other tool results have settled."); continue;
@@ -184,6 +200,8 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
         continue;
       }
       await executeReadOnlyPlanTool({ context: input.context, ledger, run, call, messages, evidence, evidenceContents,
+        isUnityOfficialMcpEnabled: () => input.get().config.unityOfficialMcpEnabled === true,
+        advertisedToolNames: response.advertisedToolNames,
         logStoreEvent: input.logStoreEvent, parallelReadCount: runtimeV2ParallelReadCount(response.toolCalls) });
     }
   }

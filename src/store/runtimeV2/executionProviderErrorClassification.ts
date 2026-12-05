@@ -1,6 +1,8 @@
 import { isNativeToolCompatibilityErrorMessage } from "../../lib/providerCompatibility";
+import { classifyProviderRequestFailure } from "../../lib/providerRequestFailure";
 import {
   isRuntimeV2ProviderProtocolError,
+  RUNTIME_V2_PROVIDER_VISIBLE_STREAM_REPETITION,
   RuntimeV2ProviderProtocolError,
   runtimeV2ProviderProtocolErrorAllowsTransportFallback,
   type RuntimeV2Command,
@@ -13,20 +15,13 @@ import type { RuntimeV2LiveExecutionState } from "./executionTypes";
 const VISIBLE_REPETITION_FEEDBACK_PREFIX =
   "[runtime-v2 provider feedback: visible_stream_repetition]";
 
-function isVisibleStreamRepetitionError(error: unknown, errorMessage: string): boolean {
-  return (
-    /STREAM_VISIBLE_TEXT_REPETITION/i.test(errorMessage) ||
-    (error instanceof Error &&
-      (error as Error & { code?: string }).code === "STREAM_VISIBLE_TEXT_REPETITION")
-  );
-}
-
 /**
  * Normalize one failed provider attempt into a durable protocol or transport
  * error and record causal feedback before retry decisions run.
  */
 export function classifyAndRecordRuntimeV2ProviderAttemptError(input: {
   readonly error: unknown;
+  readonly signal?: AbortSignal;
   readonly textEnvelope: boolean;
   readonly attemptVariant: RuntimeV2TransportVariant;
   readonly command: RuntimeV2Command;
@@ -36,14 +31,23 @@ export function classifyAndRecordRuntimeV2ProviderAttemptError(input: {
   readonly lastError: unknown;
   readonly protocolFallbackAllowed: boolean;
 } {
+  if (input.signal?.aborted) {
+    input.logStoreEvent("runtime_v2_provider_attempt_canceled", {
+      turnId: input.command.run.turnId,
+      runId: input.command.run.runId,
+      commandKey: input.command.idempotencyKey,
+      transport: input.attemptVariant,
+    });
+    input.signal.throwIfAborted();
+  }
   const requestTimedOut = isRuntimeV2ExecutionProviderTimeout(input.error);
   const errorMessage = input.error instanceof Error
     ? input.error.message
     : String(input.error);
-  const visibleRepetition = isVisibleStreamRepetitionError(
-    input.error,
-    errorMessage,
-  );
+  const visibleRepetition = input.error instanceof Error &&
+    (input.error as Error & { code?: string }).code === "STREAM_VISIBLE_TEXT_REPETITION";
+
+  const requestFailure = classifyProviderRequestFailure(input.error);
 
   let normalizedError: unknown;
   if (requestTimedOut) {
@@ -66,8 +70,9 @@ export function classifyAndRecordRuntimeV2ProviderAttemptError(input: {
     normalizedError = new RuntimeV2ProviderProtocolError(
       "provider_response_rejected",
       errorMessage,
+      RUNTIME_V2_PROVIDER_VISIBLE_STREAM_REPETITION,
     );
-  } else if (!input.textEnvelope && isNativeToolCompatibilityErrorMessage(errorMessage)) {
+  } else if (requestFailure?.kind !== "transient" && !input.textEnvelope && isNativeToolCompatibilityErrorMessage(errorMessage)) {
     normalizedError = new RuntimeV2ProviderProtocolError(
       "native_tools_unsupported",
       errorMessage,
@@ -84,8 +89,12 @@ export function classifyAndRecordRuntimeV2ProviderAttemptError(input: {
           true,
     },
   );
+  const requestRejected = requestFailure?.kind === "rejected" && !protocolFallbackAllowed && !visibleRepetition;
+  if (requestRejected) normalizedError = input.error;
   input.logStoreEvent(
-    isRuntimeV2ProviderProtocolError(normalizedError)
+    requestRejected
+      ? "runtime_v2_provider_request_rejected"
+      : isRuntimeV2ProviderProtocolError(normalizedError)
       ? "runtime_v2_provider_protocol_failed"
       : "runtime_v2_provider_transport_failed",
     {
@@ -97,6 +106,7 @@ export function classifyAndRecordRuntimeV2ProviderAttemptError(input: {
         ? normalizedError.message
         : String(normalizedError),
       ...(visibleRepetition ? { repetitionAborted: true } : {}),
+      ...(requestFailure ? { httpStatus: requestFailure.status, providerCode: requestFailure.code } : {}),
       ...(isRuntimeV2ProviderProtocolError(normalizedError)
         ? {
             protocolCode: normalizedError.code,

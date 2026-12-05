@@ -6,6 +6,7 @@ import {
   resolveRuntimeV2PlanMutationScope,
   resolveRuntimeV2PlanValidationScope,
   validateResolveReviewFindingCall,
+  validateRuntimeV2TurnTasksSubmission,
 } from "../../lib/runtime-v2";
 import { getShellToolCwd } from "../../lib/toolExecutionContract";
 import { normalizeValidationWorkspaceCwd, unityValidationInvocations } from "../../lib/validationContract";
@@ -16,6 +17,7 @@ import type {
   TurnAggregateV1,
 } from "../../lib/runtime-v2";
 import { approvedPlanForCurrentTurn } from "./executionAggregate";
+import { validateRuntimeV2ExecutionContractSubmission } from "./executionContract";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import { deriveUnityCompilation, deriveUnityShaderImport, unityCompilationTarget, unityShaderImportTarget } from "../../lib/runtime-v2/unityCompilation";
 
@@ -198,6 +200,38 @@ export function validateResolveReviewFindingToolAuthorization(
         reason: validation.message,
         failureKind: "protocol_invalid",
         reasonCode: "review_finding_disposition_invalid",
+      };
+}
+
+export function validateUpdateTurnTasksToolAuthorization(
+  args: Readonly<Record<string, unknown>>,
+): RuntimeV2PlanToolAuthorizationResult {
+  const validation = validateRuntimeV2TurnTasksSubmission(args);
+  return validation.ok
+    ? { allowed: true, reason: null, failureKind: null, reasonCode: null }
+    : {
+        allowed: false,
+        reason: validation.message,
+        failureKind: "protocol_invalid",
+        reasonCode: "turn_tasks_invalid",
+      };
+}
+
+export function validateRecordExecutionContractToolAuthorization(
+  aggregate: TurnAggregateV1 | null,
+  args: Readonly<Record<string, unknown>>,
+): RuntimeV2PlanToolAuthorizationResult {
+  const validation = validateRuntimeV2ExecutionContractSubmission({
+    aggregate,
+    args,
+  });
+  return validation.allowed
+    ? { allowed: true, reason: null, failureKind: null, reasonCode: null }
+    : {
+        allowed: false,
+        reason: validation.reason,
+        failureKind: "protocol_invalid",
+        reasonCode: "execution_contract_invalid",
       };
 }
 

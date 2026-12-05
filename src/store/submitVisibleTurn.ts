@@ -46,6 +46,7 @@ export interface ApplySubmitVisibleTurnInput {
   effectiveCommandDirective: CommandDirective | null;
   effectiveWorkflowMode: LegacyWorkflowMode;
   preserveComposerMode?: boolean;
+  preserveComposerDraft?: boolean;
   initialTurnStatus: ConversationTurnStatus;
   operationProposalChoiceAction?: unknown;
   turnTitle: string;
@@ -179,6 +180,7 @@ export function applySubmitVisibleTurn(
       currentNormalizedStreamState: s.normalizedStreamState,
       effectiveWorkflowMode: input.effectiveWorkflowMode,
       preserveComposerMode: input.preserveComposerMode,
+      preserveComposerDraft: input.preserveComposerDraft,
       preservePlanState: input.preservePlanState,
       shouldGrantExecutionConsentForTurn: input.shouldGrantExecutionConsentForTurn,
       requiresPlanExecutionAdmission: input.requiresPlanExecutionAdmission,

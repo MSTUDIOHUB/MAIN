@@ -24,14 +24,18 @@ const instruction = loadTs(path.join(root, 'src/store/runtimeV2/executionProvide
 const { resolveRuntimeV2ObjectiveAdmission } = loadTs(path.join(root, 'src/store/runtimeV2/submissionContext.ts'));
 const streaming = loadTs(path.join(root, 'src/lib/streaming.ts'));
 const ipc = loadTs(path.join(root, 'src/lib/ipc.ts'));
+const { formatSourceNavigationForModel } = loadTs(path.join(root, 'src/lib/sourceNavigation.ts'));
+const { providerToolDefinitionsForCommand } = loadTs(path.join(root, 'src/store/runtimeV2/executionAuthorizationContext.ts'));
+const { deriveRuntimeV2ExecutionContractMutationCoverage } = loadTs(path.join(root, 'src/lib/runtime-v2/executionContractCoverage.ts'));
+const { buildToolResultPresentation } = loadTs(path.join(root, 'src/lib/toolResultPresentation.ts'));
 
-function fixture({ strategy = 'execute', objective = 'Create src/new-controller.ts and verify the requested behavior.', unreadableTarget = null, unknownProbeTarget = null, raceOnCreate = false } = {}) {
+function fixture({ strategy = 'execute', objective = 'Create src/new-controller.ts and verify the requested behavior.', unreadableTarget = null, unknownProbeTarget = null, raceOnCreate = false, sourceNavigation } = {}) {
   let ordinal = 0; let aggregate = null;
   const files = new Map([['config/version.txt', 'version: 1\n'], ['src/existing-controller.ts', 'export const value = 1;\n']]);
-  const writes = []; const shellCalls = []; const wires = [];
+  const writes = []; const deletions = []; const shellCalls = []; const wires = [];
   const state = { config: { activeProfile: 'local', local: { provider: 'ollama', endpoint: 'http://fixture.invalid', model: 'fixture', toolProtocol: 'native', contextLimit: 64000 } },
     currentTurnExecutionConsent: { turnId: 'turn', granted: true }, autoApproveTools: false, autoApproveToolScopes: [], approvedShellPermissionRules: [], approvedLocalFileReadPaths: [],
-    conversationTurns: [{ id: 'turn', userPrompt: objective }], agentMessages: [], runtimeV2Checkpoints: {}, taskFlow: [], runtimeEvents: [], _nextTaskId: () => ++ordinal,
+    conversationTurns: [{ id: 'turn', userPrompt: objective, blockIds: [] }], agentMessages: [], runtimeV2Checkpoints: {}, taskFlow: [], runtimeEvents: [], _nextTaskId: () => ++ordinal,
     harnessRunMarker: { sessionKey: '/fixture:1', turnId: 'turn', runId: 'run', status: 'running' },
   };
   const live = types.createRuntimeV2LiveExecutionState(); const run = { sessionKey: '/fixture:1', sessionEpoch: 'epoch', turnId: 'turn', runId: 'run', parentRunId: null, attemptId: 'attempt' };
@@ -51,8 +55,18 @@ function fixture({ strategy = 'execute', objective = 'Create src/new-controller.
   stub(ipc, 'readFile', async target => { if (target === unreadableTarget) throw Object.assign(new Error('read denied'), { code: 'EACCES' }); if (!files.has(target)) throw Object.assign(new Error('not found'), { code: 'ENOENT' }); return files.get(target); });
   stub(ipc, 'getFileMetadata', async target => { if (target === unknownProbeTarget) throw new Error('FILE_METADATA_UNAVAILABLE: probe failed'); if (!files.has(target)) throw new Error('FILE_METADATA_NOT_FOUND: absent'); return { path: `/fixture/${target}`, sizeBytes: files.get(target).length, modifiedMs: 1 }; });
   stub(ipc, 'readFileWindow', async target => { const content = await ipc.readFile(target); return { content, contentVersion: runtime.runtimeV2EvidenceVersion(content), startLine: 1, endLine: 1, totalLines: 1, totalChars: content.length, returnedChars: content.length, truncated: false }; });
+  stub(ipc, 'readSourceNavigation', async (args) => sourceNavigation?.(args) ?? { kind: 'source', window: await ipc.readFileWindow(args.path) });
   stub(ipc, 'writeFile', async (target, content) => { writes.push(target); files.set(target, content); });
   stub(ipc, 'writeFileCreateNew', async (target, content) => { if (raceOnCreate) files.set(target, 'concurrent file'); if (files.has(target)) throw new Error('CREATE_NEW_TARGET_EXISTS'); writes.push(target); files.set(target, content); });
+  stub(ipc, 'observeWorktreeAbsence', async (_workspace, paths) => paths.filter((target) => !files.has(target)));
+  stub(ipc, 'deleteWorkspacePath', async (target, workspace, expectedVersion) => {
+    deletions.push({ target, workspace, expectedVersion });
+    if (!files.has(target)) return { changed: false, previousVersion: 'deleted' };
+    const previousVersion = runtime.runtimeV2EvidenceVersion(files.get(target));
+    if (expectedVersion !== previousVersion) throw new Error('WORKSPACE_DELETE_SOURCE_CHANGED: file version differs');
+    files.delete(target);
+    return { changed: true, previousVersion };
+  });
   stub(ipc, 'checkSourceSyntax', async target => ({ path: target, language: 'typescript', applicable: true, hasErrors: false, errorCount: 0 }));
   stub(ipc, 'shellPermissionPreflight', async command => ({ command, decision: 'allow', requiresApproval: false, segmentDecisions: [], suggestedRules: [], riskLevel: 'low' }));
   stub(ipc, 'runCommand', async command => { shellCalls.push(command); return { command, stdout: '/fixture\n', stderr: '', exitCode: 0, success: true, durationMs: 1, timedOut: false }; });
@@ -70,7 +84,7 @@ function fixture({ strategy = 'execute', objective = 'Create src/new-controller.
     append({ type: 'command.scheduled', run, command: cmd });
     const result = await provider.createRuntimeV2ProviderPort(ports).request({ command: cmd, signal }); append({ type: 'provider.responded', run, idempotencyKey: cmd.idempotencyKey, result }); return result;
   };
-  return { state, ports, live, files, writes, shellCalls, wires, execute, request, append, run, command, aggregate: () => aggregate, action: action => { nextAction = action; },
+  return { state, ports, live, files, writes, deletions, shellCalls, wires, execute, request, append, run, command, aggregate: () => aggregate, action: action => { nextAction = action; },
     approvePlan(operation, target) {
       const adapter = loadTs(path.join(root, 'src/store/runtimeV2/workPlanAdapter.ts'));
       const plan = runtime.sealWorkPlanV1({ id: 'write-file-plan', revision: 1, createdAt: 1,
@@ -91,6 +105,63 @@ function fixture({ strategy = 'execute', objective = 'Create src/new-controller.
     restore() { for (const [name, [object, value]] of originals) object[name] = value; },
   };
 }
+
+test('Analyze routes original file intent to native navigation, then records only the requested symbol bytes as evidence', async () => {
+  const path = 'src/existing-controller.ts';
+  const content = 'export const value = 1;\n';
+  const version = runtime.runtimeV2EvidenceVersion(content);
+  const native = [];
+  const f = fixture({ strategy: 'analyze', objective: `Inspect ${path}.`, sourceNavigation(args) {
+    native.push(args);
+    return args.autoOutline ? {
+      kind: 'navigation', path, contentVersion: version, totalLines: 801, reason: 'large_file', truncated: false,
+      symbols: [{ name: 'value', qualifiedName: 'value', selector: 'value@801:1', signature: 'const value', startLine: 801, endLine: 801 }],
+    } : {
+      kind: 'source', window: { path, content, contentVersion: version, startLine: 801, endLine: 801,
+        totalLines: 801, totalChars: 10000, returnedChars: content.length, truncated: true },
+    };
+  } });
+  try {
+    f.action({ name: 'read_file', arguments: { path } });
+    const overview = await f.execute((await f.request()).toolCalls[0]);
+    assert.equal(JSON.parse(overview.modelContent).type, 'workspace.source_navigation');
+    assert.deepEqual(overview.evidence, []);
+    assert.equal(native[0].autoOutline, true);
+    assert.equal(native[0].maxChars, 24_000);
+
+    f.action({ name: 'read_file', arguments: { path, symbol: 'value@801:1', expected_version: version } });
+    const slice = await f.execute((await f.request()).toolCalls[0]);
+    assert.match(slice.modelContent, /returnedLines: 801-801/);
+    assert.equal(slice.evidence[0]?.version, version);
+    assert.equal(native[1].symbol, 'value@801:1');
+    assert.equal(native[1].expectedVersion, version);
+
+    f.action({ name: 'read_file', arguments: { path, start_line: 1, end_line: 1 } });
+    const explicit = (await f.request()).toolCalls[0];
+    assert.equal(explicit.arguments.start_line, 1);
+    const initialLines = await f.execute(explicit);
+    assert.match(initialLines.modelContent, /returnedLines: 1-1/);
+    assert.equal(native.length, 2);
+
+    const replayCall = { id: 'cached-outline', name: 'read_file', arguments: { path } };
+    f.live.messages.push({ role: 'assistant', content: '', tool_calls: [{ id: replayCall.id, type: 'function',
+      function: { name: replayCall.name, arguments: JSON.stringify(replayCall.arguments) } }] });
+    f.live.coveredReadToolResults.set(replayCall.id, formatSourceNavigationForModel({
+      type: 'workspace.source_navigation', path, reason: 'large_file', contentVersion: version,
+      symbols: Array.from({ length: 40 }, (_, i) => ({ name: `f${i}`, qualifiedName: `f${i}`,
+        signature: `function f${i}()`, startLine: i * 20 + 1, endLine: i * 20 + 2 })),
+    }, 8_000));
+    f.live.parallelReadCountByToolCallId.set(replayCall.id, 24);
+    const replay = await f.execute(replayCall);
+    assert.equal(replay.receiptOrigin, 'replayed');
+    assert.equal(JSON.parse(replay.modelContent).truncated, true);
+    assert.ok(replay.modelContent.length <= 1_000);
+    assert.deepEqual(replay.evidence, []);
+    assert.equal(native.length, 2);
+  } finally {
+    f.restore();
+  }
+});
 
 test('real Execute request describes authorized new creation consistently with real ToolPort policy despite unrelated visible metadata', async () => {
   const f = fixture();
@@ -252,6 +323,88 @@ test('write_file modification uses actual existence and a complete current provi
       }
     } finally { f.restore(); }
   }
+});
+
+test('a contracted delete is exposed for its exact target and writes only the reviewed version', async () => {
+  const target = 'src/existing-controller.ts';
+  for (const change of ['unchanged', 'edited-while-waiting', 'removed-while-waiting']) {
+    const f = fixture({ objective: 'Continue the agreed repair.' });
+    try {
+      f.state.autoApproveTools = true;
+      f.state.autoApproveToolScopes = ['shell', 'workspace_write'];
+      const source = await f.readTarget(target);
+      const expectedVersion = source.evidence[0].version;
+      assert.equal((await f.recordContract('delete', target)).status, 'succeeded');
+      const definitions = providerToolDefinitionsForCommand(f.ports, f.command('request_model', { mode: 'execute' }));
+      const deletionTool = definitions.find((definition) => definition.function.name === 'delete_workspace_path');
+      assert.deepEqual(deletionTool.function.parameters.properties.path.enum, [target]);
+      f.action({ name: 'delete_workspace_path', arguments: { path: target } });
+      const call = (await f.request()).toolCalls[0];
+      assert.match(f.wires.at(-1).at(-1).content, /Use delete_workspace_path for each pending contracted deletion/);
+      let settled;
+      const completion = f.execute(call).then((receipt) => { settled = receipt; return receipt; });
+      for (let attempt = 0; attempt < 20 && !f.state.pendingReviewResolve && !settled; attempt++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      assert.equal(f.state.activeActionRequest?.risk, 'destructive', settled?.modelContent);
+      assert.equal(f.state.activeActionRequest?.target, target);
+      assert.deepEqual(f.deletions, []);
+
+      if (change === 'edited-while-waiting') f.files.set(target, 'export const concurrentlyChanged = true;');
+      if (change === 'removed-while-waiting') f.files.delete(target);
+      f.state.pendingReviewResolve({ action: 'accept' });
+      const receipt = await completion;
+      assert.deepEqual(f.deletions, [{ target, workspace: '/fixture', expectedVersion }]);
+      assert.deepEqual(f.shellCalls, []);
+      if (change === 'unchanged') {
+        assert.equal(receipt.effectKind, 'workspace_change');
+        assert.ok(receipt.evidence.some((item) => item.kind === 'mutation' && item.target === target &&
+          item.version === 'deleted' && item.previousVersion === expectedVersion));
+        assert.deepEqual(deriveRuntimeV2ExecutionContractMutationCoverage(f.aggregate()).committedTargets, [target]);
+        f.files.set(target, 'export const recreated = true;');
+        assert.equal((await f.readTarget(target)).status, 'succeeded');
+        const drifted = deriveRuntimeV2ExecutionContractMutationCoverage(f.aggregate());
+        assert.deepEqual(drifted.committedTargets, []);
+        assert.deepEqual(drifted.pendingTargets, [target]);
+        assert.deepEqual(runtime.runtimeV2DirectExecuteMutationTargets(f.aggregate()), []);
+      } else if (change === 'edited-while-waiting') {
+        assert.equal(receipt.status, 'failed');
+        assert.equal(receipt.failureReasonCode, 'mutation_source_changed');
+        assert.equal(f.files.get(target), 'export const concurrentlyChanged = true;');
+      } else {
+        assert.equal(receipt.effectKind, 'observation');
+        assert.equal(receipt.observedAbsentDeleteTarget, target);
+        assert.deepEqual(deriveRuntimeV2ExecutionContractMutationCoverage(f.aggregate()).satisfiedAbsentTargets, [target]);
+      }
+    } finally { f.restore(); }
+  }
+});
+
+test('an exact contracted path already absent settles without approval or mutation after checkpoint replay', async () => {
+  const target = 'src/existing-controller.ts';
+  const f = fixture({ objective: 'Continue the agreed repair.' });
+  try {
+    await f.readTarget(target);
+    assert.equal((await f.recordContract('delete', target)).status, 'succeeded');
+    f.files.delete(target);
+    for (const id of ['first-delete', 'repeat-delete']) {
+      const receipt = await f.execute({ id, name: 'delete_workspace_path', arguments: { path: target } });
+      assert.equal(receipt.observedAbsentDeleteTarget, target);
+      assert.equal(receipt.effectKind, 'observation');
+      assert.deepEqual(receipt.evidence, []);
+      assert.equal(buildToolResultPresentation({ toolName: 'delete_workspace_path', message: receipt.modelContent, language: 'zh' }).statusLabel, '已不存在');
+    }
+    assert.equal(f.state.pendingReviewResolve, undefined);
+    assert.deepEqual(f.deletions, []);
+    const restored = runtime.normalizeRuntimeV2Checkpoint(JSON.parse(JSON.stringify(f.state.runtimeV2Checkpoints.turn))).aggregate;
+    const coverage = deriveRuntimeV2ExecutionContractMutationCoverage(restored);
+    assert.deepEqual(coverage.satisfiedAbsentTargets, [target]);
+    assert.deepEqual(coverage.pendingTargets, []);
+    assert.deepEqual(coverage.committedTargets, []);
+    f.files.set(target, 'export const restored = true;');
+    await f.readTarget(target);
+    assert.deepEqual(deriveRuntimeV2ExecutionContractMutationCoverage(f.aggregate()).pendingTargets, [target]);
+  } finally { f.restore(); }
 });
 
 test('write_file requires proved absence and create_new preserves a file appearing after preflight', async () => {

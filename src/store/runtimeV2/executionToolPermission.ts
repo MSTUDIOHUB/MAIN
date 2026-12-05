@@ -3,6 +3,8 @@ import {
   capturePlanExecutionRunProvenance,
 } from "../../lib/planExecutionProvenance";
 import { buildToolPermissionActionRequest } from "../../lib/pendingToolReview";
+import { ENABLE_UNITY_OFFICIAL_MCP_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { getToolPresentationLabel } from "../../lib/toolPresentation";
 import { reduceRunTransition } from "../../lib/runTransitionReducer";
 import type { ToolReviewDecision } from "../../lib/toolReviewDecision";
 import {
@@ -73,6 +75,7 @@ export async function requestRuntimeV2ToolPermission(input: {
   readonly shellPermissionDecision?: ShellPermissionDecision;
   readonly signal?: AbortSignal;
 }): Promise<ToolReviewDecision> {
+  if (input.signal?.aborted) return { action: "error", error: "RUNTIME_V2_PERMISSION_REQUEST_CANCELED" };
   const set = input.ports.set;
   const externalRead = input.risk === "local_file_read";
   const normalizedTarget = externalRead
@@ -132,7 +135,9 @@ export async function requestRuntimeV2ToolPermission(input: {
     turnId: input.command.run.turnId,
     runId: input.command.run.runId,
     parentRunId: input.command.run.parentRunId,
-    title: String(turn?.title || turn?.userPrompt || input.toolName),
+    title: input.toolName === ENABLE_UNITY_OFFICIAL_MCP_TOOL
+      ? getToolPresentationLabel(input.toolName, input.ports.context.phaseLanguage)
+      : String(turn?.title || turn?.userPrompt || input.toolName),
     taskId,
     toolCall: permissionToolCall,
     ...(planExecution ? { planExecution } : {}),
@@ -187,6 +192,7 @@ export async function requestRuntimeV2ToolPermission(input: {
       status: "pending_review",
       toolStatus: "pending",
       message: pendingMessage(input.ports.context.phaseLanguage),
+      ...(input.shellPermissionDecision ? { shellPermissionDecision: input.shellPermissionDecision } : {}),
     };
     const taskFlow = currentBlock
       ? (state.taskFlow || []).map((block: TaskBlock) =>
@@ -256,6 +262,11 @@ export async function requestRuntimeV2ToolPermission(input: {
     toolName: input.toolName,
     target: normalizedTarget,
     risk: input.risk,
+    autoReviewEnabled: initial.autoApproveTools === true,
+    autoReviewScopes: initial.autoApproveToolScopes || [],
+    approvalRequiredCapability: input.approvalRequiredCapability || null,
+    shellPolicyDecision: input.shellPermissionDecision?.decision || null,
+    shellReviewReason: input.shellPermissionDecision?.reviewReason || null,
   });
 
   const abort = () => {
@@ -278,10 +289,14 @@ export async function requestRuntimeV2ToolPermission(input: {
   if (input.signal?.aborted) abort();
   else input.signal?.addEventListener("abort", abort, { once: true });
 
-  await input.ports.recordUserWait?.(input.command.idempotencyKey, request.requestId, true);
-  const resolved = await decision;
-  if (!input.signal?.aborted) await input.ports.recordUserWait?.(input.command.idempotencyKey, request.requestId, false);
-  input.signal?.removeEventListener("abort", abort);
+  let resolved: ToolReviewDecision;
+  try {
+    if (!input.signal?.aborted) await input.ports.recordUserWait?.(input.command.idempotencyKey, request.requestId, true);
+    resolved = await decision;
+    if (!input.signal?.aborted) await input.ports.recordUserWait?.(input.command.idempotencyKey, request.requestId, false);
+  } finally {
+    input.signal?.removeEventListener("abort", abort);
+  }
   if (resolved.action === "accept" && (
     input.signal?.aborted ||
     !ownsRuntimeV2PermissionRun(input.ports.get(), input.command) ||

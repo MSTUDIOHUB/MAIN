@@ -9,12 +9,13 @@ import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
 } from "./executionContract";
 import { RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME } from "./reviewFindings";
+import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "./turnTasks";
 import { latestRuntimeV2DirectExecuteValidationSequence, runtimeV2DirectExecuteReadyForConclusion, summarizeRuntimeV2ExecuteEvidence } from "./phaseTransition";
 import { isWorkspaceMutationToolName } from "../workspaceMutationTools";
 import { isRuntimeV2ReadOnlyToolName, RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES } from "./workspaceReadPolicy";
 import { analyzeValidationCommand } from "../validationContract";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
-import { runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
+import { runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
 import { effectiveRuntimeV2CompletionRequirement } from "./completionRequirement";
 import { normalizedEvidenceUrl } from "./readOnlyProgress";
 
@@ -129,6 +130,7 @@ function completedRuntimeV2ActionFacts(
       operation: succeeded && matchesEffect && hasEffect &&
         command.name !== RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME &&
         command.name !== RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME &&
+        command.name !== UPDATE_RUNTIME_V2_TASKS_TOOL_NAME &&
         (!readOnly || requirement?.channel === "command" || requirement?.channel === "network")
         ? matchedRequestedOperation(requirement, command.name, command.args, event.type === "tool.completed" ? event.operationName : undefined) : null,
     });
@@ -195,7 +197,7 @@ export function exhaustedRuntimeV2ResultKind(
       aggregate.workPlan?.status === "approved"
     );
   if (mutationRequired) {
-    return runtimeV2WorkspaceChangeReceipts(aggregate).length > 0
+    return runtimeV2DeliveredWorkspacePaths(aggregate).length > 0
       ? "partial"
       : "error";
   }
@@ -240,7 +242,7 @@ export function decideRuntimeV2TerminalOutcome(
     const hasVerifiedEffect =
       facts.mutationCount > 0 &&
       facts.hasAcceptanceValidation &&
-      facts.failedValidationCount === 0;
+      (facts.failedValidationCount === 0 || !!deriveRuntimeV2ExecutionContract(aggregate));
     if (!facts.hasProviderConclusion) return null;
     if (hasVerifiedEffect) {
       if (reviewLedger.breaksAcceptance) {

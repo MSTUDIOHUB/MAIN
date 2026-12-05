@@ -16,6 +16,7 @@ import {
 import { useAppStore } from "../store/useAppStore";
 import ToggleSwitch from "./ToggleSwitch";
 import {
+  perCallToolPermissionExplanation,
   requiresPerCallToolPermissionApproval,
   type ToolPermissionActionRequest,
 } from "../lib/actionRequest";
@@ -42,6 +43,7 @@ const TOOL_LABELS: Record<string, { verb: { zh: string; en: string }; icon: Reac
   replace_in_file:  { verb: { zh: "修改文件", en: "edit file" }, icon: IconCode },
   write_file:       { verb: { zh: "写入文件", en: "write file" }, icon: IconCode },
   apply_patch:      { verb: { zh: "应用补丁", en: "apply patch" }, icon: IconCode },
+  delete_workspace_path: { verb: { zh: "删除文件", en: "delete file" }, icon: IconFile },
   execute_command:  { verb: { zh: "执行命令", en: "run command" }, icon: IconTerminal },
   send_pty_input:   { verb: { zh: "发送终端输入", en: "send terminal input" }, icon: IconTerminal },
   run_command:      { verb: { zh: "运行命令并等待", en: "run command and wait" }, icon: IconTerminal },
@@ -84,7 +86,7 @@ interface ActionCardProps {
   diagnosticDetails?: string;
   message?: string;
   diff?: { old: string; new: string; path?: string };
-  shellPermissionDecision?: { requiresApproval?: boolean };
+  shellPermissionDecision?: { requiresApproval?: boolean; reviewReason?: string | null };
   permissionRisk?: ToolPermissionActionRequest["risk"];
   permissionApprovalRequiredCapability?: ToolPermissionActionRequest["approvalRequiredCapability"];
   intentSummary?: string;
@@ -160,9 +162,10 @@ export default function ActionCard({ blockId, toolName, target, toolStatus, tool
   const uiLanguage = language === "en" ? "en" : "zh";
   const localizedVerb = getToolPresentationLabel(toolName, uiLanguage);
   const feedbackStatus = normalizeChatFeedbackStatus(toolStatus);
+  const resultPresentation = useMemo(() => buildToolResultPresentation({ toolName, message, language: uiLanguage }), [toolName, message, uiLanguage]);
   const outcomeLabel = toolOutcome === "not_executed" ? uiLanguage === "zh" ? "未执行" : "Not executed"
     : toolOutcome === "blocked" ? uiLanguage === "zh" ? "被阻止" : "Blocked"
-    : toolOutcome === "failed" ? uiLanguage === "zh" ? "执行失败" : "Execution failed" : null;
+    : toolOutcome === "failed" ? uiLanguage === "zh" ? "执行失败" : "Execution failed" : resultPresentation.statusLabel;
   const feedbackCopy = outcomeLabel ? { label: outcomeLabel, shortLabel: outcomeLabel }
     : getChatFeedbackStatusCopy(feedbackStatus, uiLanguage);
   const IconComponent = info.icon;
@@ -173,10 +176,11 @@ export default function ActionCard({ blockId, toolName, target, toolStatus, tool
   const isFailed = toolStatus === "failed";
   const isDone = isExecuted || isRejected || isFailed;
   const isSystemErrorCard = toolName === "Error";
-  const resultPresentation = useMemo(() => buildToolResultPresentation({ toolName, message, language: uiLanguage }), [toolName, message, uiLanguage]);
   const rawDiagnosticDetails = diagnosticDetails || (resultPresentation.kind === "text" && resultPresentation.parsed ? message : undefined);
   const isShellApprovalGated = !!shellPermissionDecision?.requiresApproval;
   const requiresPerCallApproval = requiresPerCallToolPermissionApproval(permissionRisk, permissionApprovalRequiredCapability);
+  const reviewExplanation = perCallToolPermissionExplanation(permissionRisk, permissionApprovalRequiredCapability, uiLanguage) ||
+    shellPermissionDecision?.reviewReason;
 
   // ── Collapsible state: expanded while pending/running, collapsed when done ──
   const [expanded, setExpanded] = useState(!isDone);
@@ -373,12 +377,12 @@ export default function ActionCard({ blockId, toolName, target, toolStatus, tool
         {/* Top row: icon + intent label + status badge + collapse toggle */}
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+            <div data-testid={isPending ? "action-card-pending-icon" : undefined} className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
               isExecuted ? "bg-[#059669]/15 text-[#10b981]" :
               isFailed ? "bg-[#f97316]/15 text-[#fb923c]" :
               isRejected ? "bg-[#e11d48]/15 text-[#fb7185]" :
               isRunning  ? "bg-amber-500/15 text-amber-400 animate-pulse" :
-              "bg-[#27272a] text-[#a1a1aa]"
+              "bg-[var(--surface-3)] text-[var(--surface-text-muted)]"
             }`}>
               <IconComponent className="w-4 h-4" />
             </div>
@@ -455,7 +459,9 @@ export default function ActionCard({ blockId, toolName, target, toolStatus, tool
                   onClick={onAllow}
                   className="px-3 py-1.5 text-[11px] font-medium rounded-md theme-bg text-white hover:opacity-90 transition-opacity shadow-sm"
                 >
-                  {isShellApprovalGated
+                  {requiresPerCallApproval
+                    ? language === "zh" ? "仅批准这次操作" : "Approve This Action Only"
+                    : isShellApprovalGated
                     ? language === "zh" ? "允许一次" : "Allow Once"
                     : language === "zh" ? "允许执行" : "Allow & Run"}
                 </button>
@@ -567,24 +573,24 @@ export default function ActionCard({ blockId, toolName, target, toolStatus, tool
           </div>
         )}
 
-        {isPending && permissionApprovalRequiredCapability && (
-          <p className="mt-2 text-[11px] text-[var(--text-secondary)]">
-            {language === "zh" ? "本轮要求这类操作逐次单独批准；自动审查不能代替此次批准。" : "This Turn requires separate approval for each matching action; Auto Review cannot replace it."}
+        {isPending && reviewExplanation && (
+          <p data-testid="action-card-review-reason" className="mt-2 text-[11px] text-[var(--surface-text-muted)]">
+            {reviewExplanation}
           </p>
         )}
         {/* Auto-approve toggle — only when pending */}
-        {isPending && onToggleAutoApprove && !isShellApprovalGated && !requiresPerCallApproval && (
+        {isPending && onAllowForSession && !isShellApprovalGated && !requiresPerCallApproval && (
           <div data-testid="action-card-auto-approve" className="mt-2.5 pt-2.5 border-t border-[#27272a] flex items-center gap-2">
             <label className="flex items-center gap-2 cursor-pointer select-none group">
               <ToggleSwitch
                 checked={!!autoApproveTools}
-                onCheckedChange={onToggleAutoApprove}
+                onCheckedChange={(enabled) => enabled ? onAllowForSession() : onToggleAutoApprove?.(false)}
                 aria-label={language === "zh" ? "开启自动审查并批准当前请求" : "Turn on Auto Review and approve this request"}
               />
                 <span className="text-[11px] text-[#71717a] group-hover:text-[#a1a1aa] transition-colors">
                   {language === "zh"
-                    ? "开启自动审查并批准当前请求；本会话后续非破坏性工具会自动继续"
-                    : "Turn on Auto Review and approve this request; later non-destructive tools continue automatically"}
+                    ? "开启自动审查并批准当前请求。后续操作按本会话授权范围自动批准。"
+                    : "Turn on Auto Review and approve this request. Future eligible actions use this session’s allowed scopes."}
                 </span>
               </label>
             </div>

@@ -67,6 +67,7 @@ export type RuntimeV2Event =
     })
   | (RuntimeV2EventBase & {
       readonly type: "turn.admitted";
+      readonly desktopValidationRequested?: true;
       readonly planPurpose?: "plan" | "rules";
       /** Exact prior saved draft selected for a new completion Turn; data only. */
       readonly sourcePlanDraft?: import("../planDrafts").PlanDraftRecord;
@@ -101,6 +102,8 @@ export type RuntimeV2Event =
   | (RuntimeV2EventBase & {
       readonly type: "observation.recorded";
       readonly modelContent?: string;
+      /** The trusted workspace layout probe confirmed Unity sources and a missing project descriptor. */
+      readonly unityProjectFragment?: true;
       /** Runtime receipt after validating the admitted draft and its saved bytes. */
       readonly sourcePlanDraft?: import("../planDrafts").PlanDraftRecord;
       readonly run: RuntimeV2RunIdentity;
@@ -126,6 +129,8 @@ export type RuntimeV2Event =
        * rather than transient logs or provider prose, owns bounded recovery
        * decisions across process restarts. */
       readonly failureReasonCode?: string;
+      /** Earliest dispatch time for the next model request after a transient failure. */
+      readonly providerRetryAt?: number;
     })
   | (RuntimeV2EventBase & {
       readonly type: "provider.responded";
@@ -135,6 +140,7 @@ export type RuntimeV2Event =
     })
   | (RuntimeV2EventBase & {
       readonly type: "tool.completed";
+      readonly executionContractReceipt?: import("./executionContract").RuntimeV2ExecutionContractReceipt;
       /** Exact bounded model-facing receipt; replay restores the paired transcript. */
       readonly modelContent?: string;
       readonly run: RuntimeV2RunIdentity;
@@ -152,6 +158,13 @@ export type RuntimeV2Event =
         readonly target: string;
         readonly operation: "create" | "modify" | "delete";
       }[];
+      /** Native post-command absence observations for Run-created paths. */
+      readonly observedWorkspaceRemovals?: readonly {
+        readonly target: string;
+        readonly priorMutationVersion: string;
+      }[];
+      /** A contracted delete confirmed the exact entry was already absent. */
+      readonly observedAbsentDeleteTarget?: string;
       /** A replay closes the provider tool pair with an already committed
        * same-version receipt. It is not a new observation or progress
        * boundary and therefore carries no new evidence. */
@@ -177,10 +190,13 @@ export type RuntimeV2Event =
       readonly evidence: readonly RuntimeV2EvidenceReference[];
       readonly passed: boolean;
       readonly presentation?: RuntimeV2ToolPresentation;
+      /** Transport settlement referencing a matching earlier pass. No new execution or evidence. */
+      readonly reusedValidationEventId?: string;
       readonly approvedPlanRepair?: import("./unityCompilation").ApprovedPlanExecutionRepair;
       /** Exact authority and criterion linkage used when this validation was
        * admitted. A receipt without it cannot prove Execute completion. */
       readonly authority?: RuntimeV2ExecutionValidationAuthority;
+      readonly postPlayModeConsole?: import("./editorConsoleEvidence").RuntimeV2PipelineConsoleSample;
       /** Exact mutation boundary observed by the validator. Any later
        * mutation makes this receipt stale. */
       readonly mutationBoundarySequence?: number;

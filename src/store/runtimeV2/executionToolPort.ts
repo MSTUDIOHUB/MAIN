@@ -12,16 +12,19 @@ import {
   extractReadFileWindowMetadata,
 } from "../../lib/readFileWindow";
 import { executeTool, type ToolExecutionOptions } from "../../lib/toolExecutor";
-import { runUnityEditorOperation } from "../../lib/ipc";
+import { isSourceNavigationResult, parseSourceNavigationReceipt, sourceReadIntent } from "../../lib/sourceNavigation";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
 import {
+  executeUpdateTurnTasksReceiptJson,
   isRuntimeV2LifecycleDeadlineError,
   RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
+  UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
   type RuntimeV2ExecutionValidationAuthority,
   type ToolPort,
 } from "../../lib/runtime-v2";
 import { executeResolveReviewFindingReceiptJson } from "./executionPlanAuthorization";
-import { RUNTIME_V2_SOURCE_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, RUNTIME_V2_SOURCE_READ_TOOL_NAMES, UNITY_CLI_CONSOLE_TOOL, UNITY_GAME_VIEW_TOOL, UNITY_MCP_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { enableRuntimeV2UnityOfficialMcp, recoverRuntimeV2UnityConsole, runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
 import {
   RUNTIME_V2_VALIDATION_TOOL_NAMES,
   aggregateForCurrentTurn,
@@ -33,7 +36,6 @@ import {
   stringValue,
   toolCompletionFor,
   toolDefinitionExists,
-  validateToolAgainstPhaseAndPlan,
   type RuntimeV2ExecutionPortsInput,
 } from "./executionContext";
 import { resolveRuntimeV2SourceEvidenceVersion } from "./sourceEvidenceVersion";
@@ -41,36 +43,39 @@ import {
   executeRuntimeV2ToolWithDeadline,
   logRuntimeV2ToolDeadline,
 } from "./executionToolDeadline";
-import { prepareRuntimeV2Mutation } from "./executionMutationPreflight";
 import { collectRuntimeV2WorkspaceObservation } from "./executionObservation";
 import {
   runtimeV2ProviderToolCallIdentity,
 } from "./providerToolSurface";
 import { runtimeV2MutationFailureContextTarget } from "./correctiveMutationPolicy";
-import { resolveRuntimeV2ToolAuthorization } from "./executionExternalLocalRead";
+import { applyRuntimeV2PostWriteSourceReceipt, MUTATION_SOURCE_CHANGED_REASON, runtimeV2MutationSourceRefreshInstruction } from "./executionMutationRejection";
+import { WorkspaceMutationSourceMismatch } from "../../lib/workspaceMutationPreflight";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
-  deriveRuntimeV2ExecutionContract,
-  parseRuntimeV2ExecutionContractArguments,
+  recordAdmittedRuntimeV2Contract,
 } from "./executionContract";
 import { logRuntimeV2SkillLoad } from "./executionToolDefinitions";
-import { boundUnityWorkspaceWriteVersions, recordRuntimeV2CommittedToolEffect } from "./executionEffectEvidence";
-import { continuedPlanDriftReceipt, projectValidationManifestDriftReceipt, runtimeV2ToolPreExecutionReceipt, runtimeV2ToolAuthorizationRejectionReceipt, unityPlayModePreExecutionReceipt } from "./executionToolGateReceipt";
+import { boundUnityWorkspaceWriteVersions, observeRuntimeV2CreatedPathRemovals, recordRuntimeV2CommittedToolEffect } from "./executionEffectEvidence";
+import { continuedPlanDriftReceipt, prepareRuntimeV2AuthorizedMutation, projectValidationManifestDriftReceipt, resolveRuntimeV2ToolEffectGate, runtimeV2ToolAuthorizationRejectionReceipt, runtimeV2ToolPreExecutionReceipt } from "./executionToolGateReceipt";
 import { runtimeV2StructuredToolOutcome, unityValidationToolTimeoutMs } from "./executionToolOutcome";
-import { runtimeV2BoundEditorObservation, runtimeV2CatalogToolSource, runtimeV2ToolCapabilityRestriction } from "./executionAuthorizationContext";
+import { runtimeV2BoundEditorObservation, runtimeV2CatalogToolSource, runtimeV2ToolVisibleToProvider } from "./executionAuthorizationContext";
 import { parseResultRecord } from "./executionEvidence";
-import { executeUnityCompilation } from "./executionUnityCompilation";
-import { UNITY_COMPILE_PROJECT_TOOL } from "../../lib/runtime-v2/unityCompilation";
-import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorConsoleEvidence } from "../../lib/runtime-v2/editorConsoleEvidence";
+import { executeRuntimeV2UnityTool } from "./executionUnityRepair";
+import { boundRuntimeV2UnityPlayMode, executeManagedUnityPlayMode, rejectedUnityPlayModeBinding, unityPlayModeConsoleFailure, unityPlayModePrerequisiteFailureReason } from "./executionUnityPlayMode";
+import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorConsoleDebugSummary, runtimeV2EditorConsoleEvidence, type RuntimeV2PipelineConsoleSample } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { UNITY_MCP_CONSOLE_ARGS, UNITY_MCP_REPAIR_CONSOLE_ARGS } from "../../lib/workspaceMcp";
+import { runtimeV2CollaborationDiscoveryToolNames } from "./executionProviderTools";
+import { captureRuntimeV2UnityGameView } from "./executionUnityGameView";
+import { RUNTIME_V2_FILE_ASSERTION_TOOL_NAME } from "../../lib/runtime-v2/executionContract";
+import { executeRuntimeV2FileAssertions } from "./executionFileAssertions";
+import { isTrustedValidationPreflightRejection, preflightRuntimeV2ContractValidators, TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE, TRUSTED_VALIDATION_PREFLIGHT_REASON } from "./executionValidationCommand";
 
 export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): ToolPort {
   return withRuntimeV2ModelReceipt(input, {
     async execute({ command, signal }) {
-      if (command.kind === "execute_tool" && command.payload.toolName === UNITY_COMPILE_PROJECT_TOOL &&
-          command.payload.runtimeOwnedUnityCompile === true) {
-        return executeUnityCompilation(input, command, signal);
-      }
+      signal.throwIfAborted();
+      const editorCheck = executeRuntimeV2UnityTool(input, command, signal);
+      if (editorCheck) return editorCheck;
       const activity = (toolName: string, target: string) => ({
         run: command.run,
         commandKey: command.idempotencyKey,
@@ -93,20 +98,15 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
       const toolCallId = String(command.payload.toolCallId || "");
       const parallelReadCount = input.live.parallelReadCountByToolCallId.get(toolCallId) || 1;
       input.live.parallelReadCountByToolCallId.delete(toolCallId);
-      // Keep authorization bound to the provider's actual arguments. For
-      // recovery correlation only, attribute a target-less failed editor to
-      // the active mutation lease. Otherwise an empty native tool payload is
-      // recorded against the literal tool name and the same broken editor
-      // remains eligible forever on the leased source version.
-      const failureContextTarget =
-        runtimeV2MutationFailureContextTarget({
-          ports: input,
-          toolCallId,
-          toolName,
-          requestedTarget: target,
-        });
-      const blockedReceipt = runtimeV2ToolPreExecutionReceipt({ ports: input, command, toolName, args, target });
+      // Attribute a target-less failed edit to its lease for recovery without changing the authorized arguments.
+      const failureContextTarget = runtimeV2MutationFailureContextTarget({
+        ports: input, toolCallId, toolName, requestedTarget: target,
+      });
+      const playMode = boundRuntimeV2UnityPlayMode(input, command);
+      const blockedReceipt = runtimeV2ToolPreExecutionReceipt({ ports: input, command, toolName, args, target }) ??
+        rejectedUnityPlayModeBinding(input, command, args, target, playMode);
       if (blockedReceipt) return blockedReceipt;
+      if (toolName === RUNTIME_V2_FILE_ASSERTION_TOOL_NAME) return executeRuntimeV2FileAssertions(input, command, signal);
       const hasCoveredSourceReceipt =
         !!toolCallId &&
         input.live.coveredReadToolResults.has(toolCallId);
@@ -172,39 +172,21 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           "protocol_invalid",
         );
       }
-      const phaseAndPlanRejection = (rejection: ReturnType<typeof validateToolAgainstPhaseAndPlan>) =>
-        runtimeV2ToolAuthorizationRejectionReceipt({ ports: input, command, toolName, args, target, failureContextTarget, rejection });
-      const phaseAndPlan = validateToolAgainstPhaseAndPlan({ ports: input, command, toolName, args, target });
-      if (!phaseAndPlan.allowed) return phaseAndPlanRejection(phaseAndPlan);
-      const unityBlocked = unityPlayModePreExecutionReceipt({ ports: input, command, toolName, args, target });
-      if (unityBlocked) return unityBlocked;
-      const authorizationResolution =
-        await resolveRuntimeV2ToolAuthorization({
-          ports: input,
-          command,
-          toolName,
-          args,
-          target,
-          failureContextTarget,
-          signal,
-        });
-      if (!authorizationResolution.allowed) {
-        return authorizationResolution.completion;
-      }
-      const authorization = authorizationResolution.authorization;
+      const effectInput = { ports: input, command, toolName, args, target, failureContextTarget, signal };
+      const effectGate = await resolveRuntimeV2ToolEffectGate(effectInput);
+      if ("completion" in effectGate) return effectGate.completion;
+      const { authorization, preparedDelete } = effectGate;
       if (cachedSourceReceipt) {
-        const replayedActionIdentity =
-          runtimeV2ProviderToolCallIdentity({
-            name: toolName,
-            arguments: args,
-          });
+        const replayedActionIdentity = runtimeV2ProviderToolCallIdentity({ name: toolName, arguments: args });
+        const navigation = parseSourceNavigationReceipt(cachedSourceReceipt);
+        const replayed = navigation ? runtimeV2ToolModelContent(input, toolName, navigation, { parallelReadCount }) : cachedSourceReceipt;
         recordToolResultHistory({
           ports: input,
           command,
           toolName,
           target,
           status: "succeeded",
-          content: cachedSourceReceipt,
+          content: replayed,
         });
         input.logStoreEvent("runtime_v2_source_receipt_replayed", {
           turnId: command.run.turnId,
@@ -222,7 +204,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           toolName,
           args,
           target,
-          cachedSourceReceipt,
+          navigation ?? replayed,
           "succeeded",
           undefined,
           extractReadFileWindowMetadata(cachedSourceReceipt)
@@ -237,18 +219,21 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           : replayCompletion;
       }
       try {
-        let diffPreview;
+        const discoverableCollaboration = toolName === "tool_search" ? runtimeV2CollaborationDiscoveryToolNames(input, command.run.runId) : undefined;
         const toolExecutionOptions: ToolExecutionOptions = {
           networkRead: readOnlyNetworkPolicy(input),
           toolCatalog: authorizationFor(input).toolCatalog,
           ...(toolName === "tool_search" ? { availableToolNames: new Set(
             Object.values(authorizationFor(input).capabilityRegistry.tools)
-              .filter(tool => tool.enabled && !runtimeV2ToolCapabilityRestriction(input, tool.name) &&
+              .filter(tool => tool.enabled && runtimeV2ToolVisibleToProvider(input, tool.name) &&
+                (tool.name !== "spawn_subagent" && tool.name !== "wait_subagents" || discoverableCollaboration?.has(tool.name)) &&
                 (!isReadOnlyContext(input) || !["workspace_write", "external_write", "shell", "desktop_control", "browser_control", "destructive"].includes(tool.risk)))
               .map(tool => tool.name),
           ) } : {}),
-          workspaceMcpSnapshot: input.context.workspaceMcpSnapshot,
-          ...(toolName === "unity_mcp_console" && isRuntimeV2EditorDiagnosticRepair(aggregateForCurrentTurn(input)) ? { unityConsoleRepairScope: true } : {}),
+          workspaceMcpSnapshot: runtimeV2WorkspaceMcpSnapshot(input),
+          ...(toolName === UNITY_MCP_CONSOLE_TOOL && isRuntimeV2EditorDiagnosticRepair(aggregateForCurrentTurn(input)) ? { unityConsoleRepairScope: true } : {}),
+          unityConsoleSignal: signal,
+          isUnityOfficialMcpEnabled: () => input.get().config.unityOfficialMcpEnabled === true,
           skillCatalog: input.context.skillCatalog,
           knowledgeReferences: input.context.knowledgeContext?.references || [],
           ...(toolName === "knowledge_search" ? {
@@ -261,32 +246,17 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
             },
           } : {}),
           allowExternalLocalRead: authorization.allowExternalLocalRead,
+          ...(preparedDelete ? { workspaceDeleteTarget: preparedDelete } : {}),
+          ...(toolName === "read_file" ? { sourceReadIntent: sourceReadIntent(args) } : {}),
           ...(toolName === "unity_create_scene" ? { unitySceneAuthority: { signal, lifecycleDeadlineAt: input.lifecycleDeadlineAt } } : {}),
           ...(authorization.shellPermissionApproval
             ? { shellPermissionApproval: authorization.shellPermissionApproval }
             : {}),
         };
-        if (isWorkspaceMutationToolName(toolName)) {
-          const preparation = await prepareRuntimeV2Mutation({
-            ports: input,
-            command,
-            toolName,
-            args,
-            target,
-            failureContextTarget,
-            toolExecutionOptions,
-          });
-          if (!preparation.allowed) return preparation.completion;
-          if (preparation.writeFileTarget) {
-            const actualOperationAuthorization = validateToolAgainstPhaseAndPlan({
-              ports: input, command, toolName, args, target,
-              writeFileTarget: preparation.writeFileTarget,
-            });
-            if (!actualOperationAuthorization.allowed) return phaseAndPlanRejection(actualOperationAuthorization);
-            toolExecutionOptions.writeFileTarget = preparation.writeFileTarget;
-          }
-          diffPreview = preparation.diffPreview;
-        }
+        const preparation = isWorkspaceMutationToolName(toolName)
+          ? await prepareRuntimeV2AuthorizedMutation({ ...effectInput, toolExecutionOptions }) : undefined;
+        if (preparation && !preparation.allowed) return preparation.completion;
+        const diffPreview = preparation?.diffPreview;
         const drift = await continuedPlanDriftReceipt({ ports: input, command, toolName, args, target, signal });
         if (drift) return drift;
         if (command.payload.projectValidationManifestVersion) {
@@ -294,35 +264,36 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           if (manifestDrift) return manifestDrift;
         }
         const unityTimeout = unityValidationToolTimeoutMs(toolName, args);
-        const managedEditorTest = command.kind === "execute_validation" &&
-          (command.payload.validationAuthority as RuntimeV2ExecutionValidationAuthority | undefined)?.useProjectEditor === true;
+        const approval = command.payload.validationAuthority as RuntimeV2ExecutionValidationAuthority | undefined;
+        const managedEditorTest = command.kind === "execute_validation" && approval?.useProjectEditor === true;
         const executionArgs = runtimeV2ContextBoundToolArguments(
           toolName,
           unityTimeout ? { ...args, timeout_ms: unityTimeout } : args,
           input.context.runtimeContextBudget,
           { parallelReadCount },
         );
-        const priorExecutionContract =
-          toolName === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME
-            ? deriveRuntimeV2ExecutionContract(
-                aggregateForCurrentTurn(input),
-              )
-            : null;
+        const recordedContract = toolName === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME
+          ? recordAdmittedRuntimeV2Contract(aggregateForCurrentTurn(input), executionArgs)
+          : undefined;
+        if (recordedContract) {
+          const { changes, validations } = recordedContract.receipt.contract;
+          const plannedNewTargets = changes.filter(change => change.operation === "create").flatMap(change => change.targets);
+          const rejection = await preflightRuntimeV2ContractValidators(validations, input.context.runWorkspace || "", signal, plannedNewTargets);
+          if (rejection) return runtimeV2ToolAuthorizationRejectionReceipt({ ...effectInput, rejection: {
+            allowed: false, reason: rejection, failureKind: "protocol_invalid", reasonCode: "execution_contract_validator_unavailable",
+          } });
+        }
         const ioStartedAt = input.now();
-        let verifiedMcpWriteVersions: readonly { target: string; version: string }[] = [];
+        let verifiedMcpWriteVersions: readonly { target: string; version: string; previousVersion: string }[] = [];
+        let postPlayModeConsole: RuntimeV2PipelineConsoleSample | undefined;
         const rawOutput =
-          toolName === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME
-            ? JSON.stringify({
-                status: "execution_contract_recorded",
-                revision: (priorExecutionContract?.revision || 0) + 1,
-                ...parseRuntimeV2ExecutionContractArguments(executionArgs),
-                effect: "no_workspace_change",
-                next:
-                  "Advance only a listed exact change or validation; revise explicitly if new evidence changes scope.",
-              })
+          recordedContract
+            ? recordedContract.modelContent
             : toolName === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME
               ? executeResolveReviewFindingReceiptJson(aggregateForCurrentTurn(input), executionArgs)
-              : await executeRuntimeV2ToolWithDeadline({
+              : toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME
+                ? executeUpdateTurnTasksReceiptJson(executionArgs)
+                : await executeRuntimeV2ToolWithDeadline({
                 toolName,
                 toolTimeoutMs: unityTimeout ? unityTimeout + 3_000 : undefined,
                 activity: activity(toolName, target),
@@ -338,11 +309,15 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
                     boundary,
                   }),
                 task: async () => {
-                  if (managedEditorTest) return runUnityEditorOperation("unity_test_project", {
-                    workspace: input.context.runWorkspace || "",
-                    approvedCommand: String(executionArgs.command || ""),
-                    permissionApproval: authorization.shellPermissionApproval,
-                  }, signal, Math.min(Date.now() + 300_000, input.lifecycleDeadlineAt ?? Infinity));
+                  if (toolName === UNITY_GAME_VIEW_TOOL && runtimeV2CatalogToolSource(authorizationFor(input), toolName) === "built_in")
+                    return captureRuntimeV2UnityGameView(input, command, executionArgs, signal);
+                  if (toolName === ENABLE_UNITY_OFFICIAL_MCP_TOOL)
+                    return enableRuntimeV2UnityOfficialMcp(input, executionArgs, signal);
+                  if (managedEditorTest) {
+                    const checked = await executeManagedUnityPlayMode(input, command, executionArgs, authorization.shellPermissionApproval, signal, playMode);
+                    postPlayModeConsole = checked.console;
+                    return checked.result;
+                  }
                   const verifyWrite = await boundUnityWorkspaceWriteVersions(input, toolName, executionArgs, target);
                   signal.throwIfAborted();
                   const result = await executeTool(toolName, executionArgs, input.context.runWorkspace || "", input.context.runSessionKey, toolExecutionOptions);
@@ -357,7 +332,8 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
             commandKey: command.idempotencyKey, ...trace,
           });
         }
-        const sourceVersion = RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(toolName)
+        const navigation = isSourceNavigationResult(rawOutput);
+        const sourceVersion = RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(toolName) && !navigation
           ? await resolveRuntimeV2SourceEvidenceVersion({
               toolName,
               args,
@@ -367,15 +343,9 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
                 activity: activity("read_file", target),
                 lifecycleDeadlineAt: input.lifecycleDeadlineAt,
                 now: input.now,
-                onTimeout: (timeoutMs, boundary) =>
-                  logRuntimeV2ToolDeadline({
-                    ports: input,
-                    command,
-                    toolName: "read_file",
-                    target: target || null,
-                    timeoutMs,
-                    boundary,
-                  }),
+                onTimeout: (timeoutMs, boundary) => logRuntimeV2ToolDeadline({
+                  ports: input, command, toolName: "read_file", target: target || null, timeoutMs, boundary,
+                }),
                 task: () => executeTool(
                   "read_file",
                   { ...args, __raw: true },
@@ -386,7 +356,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
               }),
             })
           : undefined;
-        const receiptOutput = toolName === "read_file"
+        const receiptOutput = toolName === "read_file" && !navigation
           ? ensureVersionedReadFileResultForModel(
               String(args.path || target || ""),
               rawOutput,
@@ -394,36 +364,58 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
             )
           : rawOutput;
         const editorObservation = runtimeV2BoundEditorObservation(input, toolName, args);
-        const mcp = runtimeV2CatalogToolSource(authorizationFor(input), toolName) === "mcp" || !!editorObservation;
-        const mcpResult = mcp ? parseResultRecord(rawOutput) : null;
-        const outcome = mcp && (mcpResult?.success === false || !String(rawOutput || "").trim() || String(rawOutput).trim() === "{}")
-          ? { status: "failed" as const, failureKind: "execution_failed" as const, failureReasonCode: "mcp_result_unverified" }
+        const connectorTool = runtimeV2CatalogToolSource(authorizationFor(input), toolName) === "mcp" || !!editorObservation;
+        const connectorResult = connectorTool ? parseResultRecord(rawOutput) : null;
+        const unityConsoleSnapshot = toolName === UNITY_CLI_CONSOLE_TOOL || toolName === UNITY_OFFICIAL_MCP_CONSOLE_TOOL;
+        const unverified = unityConsoleSnapshot ? connectorResult?.success !== true
+          : connectorTool && (connectorResult?.success === false || !String(rawOutput || "").trim() || String(rawOutput).trim() === "{}");
+        const toolOutcome = unverified
+          ? { status: "failed" as const, failureKind: "execution_failed" as const,
+              failureReasonCode: unityConsoleSnapshot ? "unity_console_result_unverified" : "mcp_result_unverified" }
           : runtimeV2StructuredToolOutcome(toolName, rawOutput, args, command.payload.validationAuthority);
-        const content = runtimeV2ToolModelContent(input, toolName, receiptOutput, { parallelReadCount });
-        const output = outcome.failureReasonCode === "unity_validation_verdict_unverified"
-          ? `The project Editor did not return a verified compilation or test result.\n${content}` : content;
+        const consoleVerification = playMode && playMode.kind !== "direct_execute" && toolOutcome.status === "succeeded" ? unityPlayModeConsoleFailure(postPlayModeConsole) : undefined;
+        const outcome = consoleVerification ? { status: "failed" as const, failureKind: consoleVerification.kind,
+          failureReasonCode: consoleVerification.reason } : toolOutcome;
+        const consoleFallback = unverified && unityConsoleSnapshot
+          ? await recoverRuntimeV2UnityConsole(input, toolName, String(connectorResult?.message || ""), signal) : undefined;
+        if (unverified && unityConsoleSnapshot) signal.throwIfAborted();
+        const consoleReceipt = consoleFallback ? `${receiptOutput}\nThe Editor Console is available through ${consoleFallback}.` : receiptOutput;
+        const content = runtimeV2ToolModelContent(input, toolName, consoleReceipt, { parallelReadCount });
+        const output = consoleVerification?.message ?? (outcome.failureReasonCode === "unity_validation_verdict_unverified"
+          ? `The project Editor did not return a verified compilation or test result.\n${content}` : content);
         let completion = toolCompletionFor(
           input,
           command,
           toolName,
           args,
           target,
-          outcome.failureReasonCode === "unity_validation_verdict_unverified" ? output : receiptOutput,
+          consoleVerification || outcome.failureReasonCode === "unity_validation_verdict_unverified" ? output : consoleReceipt,
           outcome.status,
           outcome.failureKind,
           sourceVersion,
           diffPreview,
           outcome.failureReasonCode,
         );
+        if (recordedContract && completion.type === "tool.completed" && completion.status === "succeeded") {
+          completion = { ...completion, executionContractReceipt: recordedContract.receipt };
+        }
+        if (preparedDelete && completion.type === "tool.completed" && completion.status === "succeeded" &&
+            parseResultRecord(rawOutput)?.noOp === true) {
+          completion = { ...completion, observedAbsentDeleteTarget: preparedDelete.path, modelContent: String(rawOutput) };
+        }
         if (completion.type === "tool.completed" && completion.status === "succeeded" && verifiedMcpWriteVersions.length > 0) {
           completion = { ...completion, effectKind: "workspace_change", evidence: verifiedMcpWriteVersions.map(item => ({
             id: nextEvidenceId(input.live), kind: "mutation", ...item,
           })) };
         }
+        if (toolName === "run_command" && completion.type === "tool.completed" && completion.status === "succeeded") {
+          const observedWorkspaceRemovals = await observeRuntimeV2CreatedPathRemovals(input);
+          if (observedWorkspaceRemovals.length) completion = { ...completion, observedWorkspaceRemovals };
+        }
         if (completion.type === "tool.completed" && completion.status === "succeeded" && editorObservation?.kind === "console") {
           const editorConsole = runtimeV2EditorConsoleEvidence({ workspace: input.context.runWorkspace || "",
-            binding: editorObservation.binding, args: toolName === "unity_mcp_console"
-              ? toolExecutionOptions.unityConsoleRepairScope ? UNITY_MCP_REPAIR_CONSOLE_ARGS : UNITY_MCP_CONSOLE_ARGS : args, result: mcpResult });
+            binding: editorObservation.binding, args: toolName === UNITY_MCP_CONSOLE_TOOL
+              ? toolExecutionOptions.unityConsoleRepairScope ? UNITY_MCP_REPAIR_CONSOLE_ARGS : UNITY_MCP_CONSOLE_ARGS : args, result: connectorResult });
           if (editorConsole) completion = { ...completion, editorConsole };
         }
         if (completion.type === "tool.completed" && completion.effectKind === "workspace_change" &&
@@ -442,9 +434,19 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           ports: input,
           effectKind,
           status: semanticStatus,
+          mutatedTargets: completion.type === "tool.completed" ? completion.evidence.filter((e) => e.kind === "mutation").map((e) => e.target) : [],
         });
+        const postWrite = applyRuntimeV2PostWriteSourceReceipt({
+          toolName, completion, diffPreview,
+          replaceText: typeof args.replace_text === "string" ? args.replace_text : typeof args.new_text === "string" ? args.new_text : "",
+          maxChars: input.context.runtimeContextBudget?.readWindowChars ?? 64_000, consoleReceipt: String(consoleReceipt ?? ""), output,
+        });
+        completion = postWrite.completion;
+        const modelReceiptText = completion.type === "tool.completed" && completion.observedAbsentDeleteTarget
+          ? completion.modelContent || postWrite.modelReceiptText : postWrite.modelReceiptText;
         if (completion.type === "validation.completed") {
           input.live.correctiveValidationCommand = null;
+          if (postPlayModeConsole) completion = { ...completion, postPlayModeConsole };
         }
         recordToolResultHistory({
           ports: input,
@@ -452,7 +454,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           toolName,
           target,
           status: semanticStatus,
-          content: output,
+          content: modelReceiptText,
         });
         input.logStoreEvent("runtime_v2_tool_execution_completed", {
           turnId: command.run.turnId,
@@ -465,14 +467,12 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           status: semanticStatus,
           ioElapsedMs: input.now() - ioStartedAt,
           effectKind: effectKind ?? null,
-          editorDiagnosticCount: completion.type === "tool.completed" ? completion.editorConsole?.diagnostics.length ?? null : null,
+          ...runtimeV2EditorConsoleDebugSummary(completion.type === "tool.completed" ? completion.editorConsole : undefined),
           mutationCommitted: effectCommitted && effectKind === "workspace_change",
           effectCommitted,
           validationPassed: completion.type === "validation.completed" ? completion.passed : null,
-          executionContractRevision:
-            toolName === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME
-              ? (priorExecutionContract?.revision || 0) + 1
-              : null,
+          executionContractRevision: recordedContract?.receipt.revision ?? null,
+          ...(recordedContract ? { requiredValidationCount: recordedContract.receipt.contract.validations.length } : {}),
           evidenceVersions: completion.type === "tool.completed"
             ? completion.evidence.map((entry) => ({
                 kind: entry.kind,
@@ -480,6 +480,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
                 version: entry.version,
               }))
             : [],
+          ...(navigation ? { navigationReason: rawOutput.reason, symbolCount: rawOutput.symbols?.length ?? 0, resultChars: content.length } : {}),
         });
         logRuntimeV2SkillLoad({
           toolName,
@@ -493,21 +494,35 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
         });
         return completion;
       } catch (error) {
+        signal.throwIfAborted();
         if (isRuntimeV2LifecycleDeadlineError(error)) throw error;
         const rawErr = error instanceof Error ? error.message : String(error);
+        const rejectedBeforeValidation = command.kind === "execute_validation" && toolName === "run_command" && isTrustedValidationPreflightRejection(rawErr);
+        const consoleFallback = (toolName === UNITY_OFFICIAL_MCP_CONSOLE_TOOL || toolName === UNITY_CLI_CONSOLE_TOOL) && !Object.keys(args).length
+          ? await recoverRuntimeV2UnityConsole(input, toolName, rawErr, signal) : undefined;
+        signal.throwIfAborted();
+        const sourceMismatch = error instanceof WorkspaceMutationSourceMismatch ? error : null;
         const isReadTool = RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(toolName) || /^(?:list_directory|glob_search|grep_search|get_file_outline|get_project_skeleton)$/.test(toolName);
         const classified = isReadTool ? classifyWorkspaceReadFailure(rawErr) : undefined;
         const described = classified ? describeWorkspaceToolFailure(classified.code, input.context.phaseLanguage) : undefined;
-        const failureContent = classified ? `TOOL_ERROR: [code=${classified.code}] ${rawErr}${described?.modelHint ? ` (${described.modelHint})` : ""}` : `TOOL_ERROR: ${rawErr}`;
-        recordToolResultHistory({ ports: input, command, toolName, target: failureContextTarget, status: "failed", content: failureContent });
+        const failureTarget = sourceMismatch?.target || failureContextTarget;
+        const playModeUnavailable = playMode && unityPlayModePrerequisiteFailureReason(rawErr);
+        const failureReasonCode = rejectedBeforeValidation ? TRUSTED_VALIDATION_PREFLIGHT_REASON
+          : playModeUnavailable ? playMode.kind === "direct_execute" ? playModeUnavailable : "unity_playmode_prerequisite_unavailable"
+          : sourceMismatch ? MUTATION_SOURCE_CHANGED_REASON : classified?.code;
+        const failureContent = rejectedBeforeValidation ? `TOOL_NOT_EXECUTED: ${TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE}` : sourceMismatch
+          ? `MUTATION_SOURCE_CHANGED: ${rawErr} The edit was rejected before writing.\n${runtimeV2MutationSourceRefreshInstruction(sourceMismatch)}`
+          : classified ? `TOOL_ERROR: [code=${classified.code}] ${rawErr}${described?.modelHint ? ` (${described.modelHint})` : ""}`
+            : `TOOL_ERROR: ${rawErr}${consoleFallback ? `\nThe Editor Console is available through ${consoleFallback}.` : ""}`;
+        recordToolResultHistory({ ports: input, command, toolName, target: failureTarget, status: "failed", content: failureContent });
         input.logStoreEvent("runtime_v2_tool_execution_failed", {
           turnId: command.run.turnId, runId: command.run.runId, commandKind: command.kind, toolName, commandKey: command.idempotencyKey,
           sessionKey: command.run.sessionKey, target: /^(?:run_command|knowledge_search|web_search|web_fetch)$/.test(toolName) ? null : target || null,
-          errorType: error instanceof Error ? error.name : typeof error, errorMessage: compactDebugString(rawErr, 320), ...(classified ? { failureReasonCode: classified.code } : {}),
+          errorType: error instanceof Error ? error.name : typeof error, errorMessage: compactDebugString(rawErr, 320), ...(failureReasonCode ? { failureReasonCode } : {}),
         });
         return toolCompletionFor(
-          input, command, toolName, args, failureContextTarget, failureContent,
-          "failed", classified?.failureKind || "execution_failed", undefined, undefined, classified?.code,
+          input, command, toolName, args, failureTarget, failureContent,
+          rejectedBeforeValidation ? "blocked" : "failed", rejectedBeforeValidation || playModeUnavailable ? "not_executed" : sourceMismatch ? "source_mismatch" : classified?.failureKind || "execution_failed", undefined, undefined, failureReasonCode,
         );
       }
     },

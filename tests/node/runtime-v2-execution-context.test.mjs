@@ -133,6 +133,38 @@ const executionText = loadTs(path.join(
   workspaceRoot,
   "src/store/runtimeV2/executionText.ts",
 ));
+const sourceNavigation = loadTs(path.join(workspaceRoot, "src/lib/sourceNavigation.ts"));
+
+test("workspace navigation remains budgeted discovery even when read_file has an exact file version", () => {
+  const path = "src/large.ts";
+  const contentVersion = `sha256-${"a".repeat(64)}`;
+  const args = { path };
+  const navigation = {
+    type: "workspace.source_navigation", path, reason: "large_file", contentVersion,
+    totalLines: 1000,
+    symbols: Array.from({ length: 20 }, (_, i) => ({ name: `fn${i}`, qualifiedName: `fn${i}`,
+      signature: `function fn${i}()`, startLine: i * 50 + 1, endLine: i * 50 + 4 })),
+  };
+  const live = executionTypes.createRuntimeV2LiveExecutionState();
+  const command = { idempotencyKey: "navigate", kind: "execute_tool", phase: "observing", run: {}, payload: {} };
+  const input = { live, context: { runtimeContextBudget: { readWindowChars: 1200 } } };
+  const modelContent = executionText.boundedRuntimeV2ToolContent("read_file", navigation,
+    input.context.runtimeContextBudget, { parallelReadCount: 2 });
+  assert.ok(modelContent.length <= 600);
+  assert.equal(JSON.parse(modelContent).truncated, true);
+  assert.ok(JSON.parse(modelContent).symbols.length > 0);
+  assert.doesNotMatch(modelContent, /READ_FILE_RESULT/);
+  const event = evidence.toolCompletionFor(input, command, "read_file", args, path, navigation, "succeeded");
+  assert.equal(event.status, "succeeded");
+  assert.deepEqual(event.evidence, []);
+  assert.equal(sourceNavigation.sourceReadIntent(args), "auto");
+  assert.equal(sourceNavigation.sourceReadIntent({ path, start_line: 1 }), "source");
+  assert.equal(sourceNavigation.sourceReadIntent({ path, start_char: 0 }), "source");
+  assert.equal(sourceNavigation.sourceReadIntent({ path, max_chars: 900 }), "source");
+  assert.equal(sourceNavigation.sourceReadIntent({ path, symbol: "fn19" }), "symbol");
+  assert.equal(sourceNavigation.sourceReadIntent({ path, symbol: "fn19", start_line: 952, expected_version: contentVersion }), "symbol");
+  assert.equal(sourceNavigation.sourceReadIntent({ path, symbol: "fn19", start_line: 1, end_line: 3, expected_version: contentVersion }), "source");
+});
 const modelToolReceipt = loadTs(path.join(
   workspaceRoot,
   "src/store/runtimeV2/readOnlyToolReceipt.ts",
@@ -258,18 +290,19 @@ function collaborationSurfaceFixture(mode, payload = {}, options = {}) {
   return selected.map((tool) => tool.function.name);
 }
 
-test("admitted collaboration keeps a stable tool surface without prompt keywords", () => {
+test("optional collaboration advertises only tools actionable in this request", () => {
   for (const mode of ["execute", "validate", "analyze"]) {
-    const selected = collaborationSurfaceFixture(mode);
-    assert.ok(selected.includes("spawn_subagent"), `${mode} must retain the admitted child capability`);
-    assert.ok(selected.includes("wait_subagents"), `${mode} stabilizes wait_subagents in the workspace tool schema for KV cache stability`);
+    const hint = { primaryEvidence: [{ id: "E1", path: "src/branch.ts" }] };
+    const selected = collaborationSurfaceFixture(mode, { delegationHints: [hint] });
+    assert.ok(selected.includes("spawn_subagent"), `${mode} exposes the evidenced proposal`);
+    assert.ok(!selected.includes("wait_subagents"), `${mode} has no task to join`);
     assert.ok(!selected.includes("browser_evaluate"), "ordinary extensions still require discovery");
     assert.ok(selected.includes("read_file"));
     assert.equal(selected.includes("write_file"), mode !== "analyze", "analysis remains read-only");
   }
 });
 
-test("compact collaboration tools keep stable workspace schema while retaining forbidden, conclude, and no-workspace boundaries", () => {
+test("compact collaboration tools honor eligible scope, active children, and workspace boundaries", () => {
   for (const mode of ["execute", "validate", "analyze"]) {
     const baseline = collaborationSurfaceFixture(mode);
     const forbidden = collaborationSurfaceFixture(mode, { collaborationAllowed: false });
@@ -279,18 +312,12 @@ test("compact collaboration tools keep stable workspace schema while retaining f
     assert.ok(!omitted.includes("spawn_subagent"), `${mode} does not inject spawn_subagent when collaborationAllowed is omitted`);
     assert.ok(!omitted.includes("wait_subagents"), `${mode} does not inject wait_subagents when collaborationAllowed is omitted`);
 
-    for (const [payload, options] of [
-      [{ remainingSubagentCapacity: 0 }, {}],
-      [{}, { deadlineAt: 120_000 }],
-      [{ remainingSubagentCapacity: 0, activeSubagents: [{ id: "active-child" }] }, {}],
-    ]) {
-      const stabilized = collaborationSurfaceFixture(mode, payload, options);
-      assert.deepEqual(
-        stabilized,
-        baseline,
-        `${mode} keeps identical tool definitions across capacity, active-child, and runway transitions: ${JSON.stringify({ payload, options })}`,
-      );
-    }
+    assert.ok(!baseline.includes("spawn_subagent"));
+    assert.ok(!baseline.includes("wait_subagents"));
+    assert.deepEqual(collaborationSurfaceFixture(mode, { collaborationPreferred: false, collaborationRequiresProposal: true }), baseline,
+      "allowed optional collaboration still needs a proposal scope");
+    assert.deepEqual(collaborationSurfaceFixture(mode, { activeSubagents: [{ id: "active-child" }] }).filter(name => /subagent/.test(name)), ["wait_subagents"]);
+    assert.deepEqual(collaborationSurfaceFixture(mode, { collaborationRequired: true }).filter(name => /subagent/.test(name)), ["spawn_subagent"]);
   }
   for (const [mode, options] of [
     ["chat", { workspace: "" }],
@@ -1673,6 +1700,110 @@ test("a structured missing-source mutation failure survives restart as correctiv
   );
 });
 
+test("a changed patch source invalidates only that file's older read and replay before normal recovery", async () => {
+  const target = "src/controller.js";
+  const unaffected = "src/other.js";
+  const older = `${"// filler\n".repeat(118)}export const controlSpeed = 1;\n`;
+  const current = older.replace("controlSpeed = 1", "controlSpeed = 3");
+  const loaded = loadTs(path.join(workspaceRoot, "src/lib/readFileWindow.ts"));
+  const { sha256Hex } = loadTs(path.join(workspaceRoot, "src/lib/sha256.ts"));
+  const oldVersion = `sha256-${sha256Hex(older)}`;
+  const currentVersion = `sha256-${sha256Hex(current)}`;
+  const candidate = { id: "refresh", name: "read_file", arguments: { path: target, start_line: 118, end_line: 119 } };
+  const patch = ["*** Begin Patch", `*** Update File: ${target}`, "@@", "-export const controlSpeed = 1;", "+export const controlSpeed = 2;", "*** End Patch"].join("\n");
+  const live = executionTypes.createRuntimeV2LiveExecutionState();
+  const versionedWindow = (path, contents, args) => loaded.ensureVersionedReadFileResultForModel(
+    path, loaded.formatReadFileWindowForModel(path, contents, args), `sha256-${sha256Hex(contents)}`,
+  );
+  const oldReceipt = versionedWindow(target, older, candidate.arguments);
+  const otherReceipt = versionedWindow(unaffected, "export const other = 1;\n", {});
+  function tool(callId, name, args) {
+    return { ...command("acting"), kind: "execute_tool", idempotencyKey: callId, payload: { toolCallId: callId, toolName: name, arguments: args } };
+  }
+  function addPair(cmd, receipt) {
+    live.messages.push({ role: "assistant", content: "", tool_calls: [{ id: cmd.payload.toolCallId, type: "function", function: {
+      name: cmd.payload.toolName, arguments: JSON.stringify(cmd.payload.arguments),
+    } }] });
+    if (receipt) live.messages.push({ role: "tool", tool_call_id: cmd.payload.toolCallId, content: receipt });
+  }
+  const firstRead = tool("old-read", "read_file", candidate.arguments);
+  const replay = tool("old-replay", "read_file", candidate.arguments);
+  const unrelatedRead = tool("other-read", "read_file", { path: unaffected });
+  const rejectedPatch = tool("proposed-patch", "apply_patch", { patch });
+  addPair(firstRead, oldReceipt);
+  addPair(replay, oldReceipt);
+  addPair(unrelatedRead, otherReceipt);
+  addPair(rejectedPatch);
+  const scheduled = (command) => ({ type: "command.scheduled", command });
+  const completed = (cmd, target, version) => ({ type: "tool.completed", idempotencyKey: cmd.idempotencyKey, status: "succeeded",
+    evidence: [{ kind: "source", target, version }] });
+  const events = [scheduled(firstRead), completed(firstRead, target, oldVersion), scheduled(replay),
+    { type: "tool.completed", idempotencyKey: replay.idempotencyKey, status: "succeeded", evidence: [], receiptOrigin: "replayed" },
+    scheduled(unrelatedRead), completed(unrelatedRead, unaffected, loaded.extractReadFileWindowMetadata(otherReceipt).contentVersion), scheduled(rejectedPatch)];
+  const unresolved = providerEffectFacts.deriveRuntimeV2ProviderEffectFacts({ events: [...events, {
+    type: "tool.completed", idempotencyKey: rejectedPatch.idempotencyKey, status: "blocked", evidence: [],
+    failureKind: "protocol_invalid", failureReasonCode: "mutation_source_lease_missing", presentation: { target },
+  }] });
+  assert.ok(providerToolSurface.runtimeV2ProviderCoveredReadReceipt(candidate, live.messages, unresolved), "an evicted request lease can replay known unchanged source");
+
+  live.mutationSourceCoverageByToolCallId.set(rejectedPatch.idempotencyKey, [{
+    target, version: oldVersion, complete: false, totalLines: 119,
+    windows: [{ startLine: 119, endLine: 119, content: "export const controlSpeed = 1;\n" }],
+  }]);
+  const ports = { live, get: () => ({}), context: { turnId: "turn", runWorkspace: "/fixture", runSessionKey: "session", phaseLanguage: "en" }, now: () => 100, nextId: (scope) => scope, logStoreEvent() {} };
+  const executor = loadTs(path.join(workspaceRoot, "src/lib/toolExecutor.ts"));
+  const originalExecute = executor.executeTool;
+  const originalAuthorize = authorization.authorizeToolForCurrentTurn;
+  const executions = [];
+  const approvals = [];
+  executor.executeTool = async (name, args) => {
+    executions.push(name);
+    assert.equal(name, "read_file", "recovery never applies the rejected patch");
+    return args.__raw ? current : versionedWindow(args.path, current, args);
+  };
+  authorization.authorizeToolForCurrentTurn = async (_ports, name, args) => {
+    approvals.push({ name, path: args.path });
+    return { allowed: true, reason: null };
+  };
+  try {
+    const prepared = await executionMutationPreflight.prepareRuntimeV2Mutation({
+      ports, command: rejectedPatch, toolName: "apply_patch", target, failureContextTarget: target,
+      args: { patch }, toolExecutionOptions: {},
+    });
+    assert.equal(prepared.allowed, false);
+    assert.equal(prepared.completion.failureReasonCode, "mutation_source_changed");
+    assert.deepEqual(prepared.completion.evidence, []);
+    const feedback = live.messages.at(-1).content;
+    assert.match(feedback, /read_file\(\{"path":"src\/controller\.js","start_line":\d+,"end_line":119\}\)/);
+    assert.doesNotMatch(feedback, /controlSpeed = [123]/, "preflight's private raw read is not shown to the model");
+    events.push(prepared.completion);
+    const effects = providerEffectFacts.deriveRuntimeV2ProviderEffectFacts({ events });
+    assert.deepEqual([...effects.invalidatedSourceReadToolCallIds], ["old-read", "old-replay"]);
+    const patchIdentity = providerToolSurface.runtimeV2ProviderToolCallIdentity({ name: "apply_patch", arguments: { patch } });
+    assert.ok(effects.rejectedActionIdentities.has(patchIdentity), "the rejected patch stays closed until fresh source arrives");
+    assert.equal(providerToolSurface.runtimeV2ProviderCoveredReadReceipt(candidate, live.messages, effects), null);
+    assert.equal(providerToolSurface.completedRuntimeV2ProviderToolCallIdentities(live.messages, effects).has(
+      providerToolSurface.runtimeV2ProviderToolCallIdentity(candidate)), false);
+    const recoveryCommand = tool(candidate.id, candidate.name, candidate.arguments);
+    addPair(recoveryCommand);
+    const recovery = await executionToolPort.createRuntimeV2ToolPort(ports).execute({ command: recoveryCommand, signal: new AbortController().signal });
+    assert.deepEqual(approvals, [{ name: "read_file", path: target }]);
+    assert.deepEqual(executions, ["read_file", "read_file"]);
+    assert.equal(recovery.evidence[0].version, currentVersion);
+    const source = live.messages.at(-1).content;
+    assert.match(source, /controlSpeed = 3/);
+    assert.doesNotMatch(source, /controlSpeed = 1/);
+    const finalFacts = providerEffectFacts.deriveRuntimeV2ProviderEffectFacts({ events: [...events, scheduled(recoveryCommand), recovery] });
+    assert.equal(finalFacts.rejectedActionIdentities.has(patchIdentity), false, "the model may make a new proposal after a fresh source receipt, subject to normal anchor and lease checks");
+    const view = providerHistory.buildRuntimeV2DecisionView(live.messages, finalFacts);
+    assert.ok(view.some(message => String(message.content).includes("controlSpeed = 3")));
+    assert.ok(view.every(message => !String(message.content).includes("controlSpeed = 1")));
+  } finally {
+    executor.executeTool = originalExecute;
+    authorization.authorizeToolForCurrentTurn = originalAuthorize;
+  }
+});
+
 test("the durable ledger retains every rejected action until a committed mutation", () => {
   const rejectedCalls = Array.from({ length: 13 }, (_, index) => ({
     name: "replace_in_file",
@@ -1797,6 +1928,7 @@ test("one cached replay preserves source then closes covered ranges on that sour
     logStoreEvent() {},
   });
   const completion = await port.execute({
+    signal: new AbortController().signal,
     command: {
       idempotencyKey: "read-toolbar-command",
       kind: "execute_tool",
@@ -1865,6 +1997,7 @@ test("a thrown tool error is visible to both the model and structured presentati
   });
 
   const completion = await port.execute({
+    signal: new AbortController().signal,
     command: {
       idempotencyKey: "missing-read-command",
       kind: "execute_tool",
@@ -6834,15 +6967,25 @@ test("preferred collaboration keeps the user's deliverable authoritative instead
     hasWaitSubagents: false,
   });
 
-  assert.match(prompt, /explicitly prefers collaboration/i);
-  assert.match(prompt, /current child-request capacity is 2/i);
-  assert.match(prompt, /independent tasks may queue/i);
-  assert.match(prompt, /requested deliverable and depth/i);
-  assert.match(prompt, /independent result.*benefit/i);
+  assert.match(prompt, /2 free child request slots/i);
+  assert.match(prompt, /distinct, actionable deliverable only/i);
+  assert.match(prompt, /required_paths, success_criteria, evidence_refs.*independent parent_work/i);
   assert.doesNotMatch(prompt, /prioritize issuing|up to 2 spawn_subagent calls|as many/i);
-  assert.match(prompt, /continue non-dependent parent work in parallel/i);
-  assert.match(prompt, /not a mandatory lifecycle stage/i);
-  assert.match(prompt, /simple or linear task, proceed directly/i);
+  assert.match(prompt, /keep known versions, a single diagnostic chain, and already delivered findings in the parent/i);
+  assert.match(prompt, /continue directly when the work is sequential or capacity is busy/i);
+});
+
+test("a single available child slot runs in parallel with the parent", () => {
+  const command = { payload: { mode: "execute", collaborationPreferred: true, remainingSubagentCapacity: 1,
+    collaborationRequestMode: "parallel" } };
+  const surface = { hasReadFile: true, hasMutation: true, hasSpawnSubagent: true, hasWaitSubagents: true };
+  const available = providerRequest.providerModeInstruction(command, "", surface);
+  assert.match(available, /1 free child request slots/i);
+  assert.doesNotMatch(available, /sequentially rather than concurrently/i);
+  const occupied = providerRequest.providerModeInstruction({ payload: { ...command.payload,
+    activeSubagents: [{ id: "source-review", objective: "Check an independent component" }],
+  } }, "", surface);
+  assert.match(occupied, /0 free child request slots/i);
 });
 
 test("execution prompt stops asking for the same source after versioned evidence exists", () => {
@@ -8885,6 +9028,10 @@ test("decision view keeps only the current non-source frontier", () => {
   }];
 
   const view = providerHistory.buildRuntimeV2DecisionView(messages);
+  const spacious = { contextLimit: 32_768, reservedOutputTokens: 4_096 };
+  assert.deepEqual(providerHistory.boundRuntimeV2ProviderConversation(messages, spacious), messages);
+  assert.deepEqual(providerHistory.boundRuntimeV2ProviderConversation(messages, { ...spacious, preferWorkset: true }), view,
+    "recovery can select the same exact semantic workset when the full transcript fits");
   assert.equal(
     messages.some((message) =>
       message.role === "tool" &&
@@ -10257,6 +10404,9 @@ test("one-Turn consent reaches browser execution while desktop control still req
     true,
     "desktop control is discoverable, with independent per-call approval",
   );
+  const request = "Use the actual desktop keyboard in MAIN and verify the dialog opens.";
+  const turn = { workspaceKey: "/tmp/runtime-v2-browser-authorization", sessionKey: "desktop-permission",
+    sessionEpoch: "epoch", clientSubmissionId: "submission", turnId: "turn" };
   const state = {
     config: {},
     currentTurnExecutionConsent: {
@@ -10270,6 +10420,7 @@ test("one-Turn consent reaches browser execution while desktop control still req
     get: () => state,
     context: {
       turnId: "turn",
+      runSessionKey: turn.sessionKey,
       runWorkspace: "/tmp/runtime-v2-browser-authorization",
     },
     live: {
@@ -10292,8 +10443,19 @@ test("one-Turn consent reaches browser execution while desktop control still req
     { app_name: "MAIN" },
   );
   assert.equal(desktop.allowed, false);
-  assert.equal(desktop.approvalRequired, true);
-  assert.match(desktop.reason || "", /审批|approval/i);
+  assert.equal(desktop.approvalRequired, undefined);
+  const aggregate = runtime.transition(null, {
+    schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: 0, eventId: "admitted-desktop", at: 1,
+    type: "turn.admitted", strategy: "execute", turn, objective: request, desktopValidationRequested: true,
+    constraints: [], acceptanceCriteria: [request],
+  });
+  state.runtimeV2Checkpoints = { turn: runtime.createRuntimeV2Checkpoint({ revision: 1, aggregate, updatedAt: 1 }) };
+  const allowedOnce = await authorization.authorizeToolForCurrentTurn(ports, "computer_use", {
+    app_name: "MAIN", actions: "press: Enter", checks: "dialog: visible",
+  });
+  assert.equal(allowedOnce.allowed, false);
+  assert.equal(allowedOnce.approvalRequired, true);
+  assert.match(allowedOnce.reason || "", /审批|approval/i);
 });
 
 test("external local read approval preserves the execution boundary flag", async () => {
@@ -11488,7 +11650,8 @@ test("providerModeInstruction gates collaboration hints on live activeSubagents,
     hasWaitSubagents: true,
   });
   assert.match(activeInstruction, /Reviewer A \(review-a\) \[paths: src\/a\.ts, src\/b\.ts\]: Inspect module A/);
-  assert.match(activeInstruction, /Do not reread files already assigned to active children/i);
+  assert.match(activeInstruction, /continue independent parent work/i);
+  assert.match(activeInstruction, /name the child handle and describe that blocked action in dependency/i);
   assert.match(activeInstruction, /Child-request capacity is currently 0/i);
   assert.doesNotMatch(activeInstruction, /explicitly prefers collaboration/i);
   assert.doesNotMatch(activeInstruction, /All spawned subagents have finished/i);
@@ -11510,7 +11673,7 @@ test("providerModeInstruction gates collaboration hints on live activeSubagents,
   assert.doesNotMatch(settledInstruction, /Child work is active/i, "stabilized wait_subagents schema alone must not claim child work is active");
   assert.match(settledInstruction, /All spawned subagents have finished and settled; no active subagents remain/i);
   assert.match(settledInstruction, /Do NOT call wait_subagents again/i);
-  assert.match(settledInstruction, /explicitly prefers collaboration; current child-request capacity is 2/i);
+  assert.match(settledInstruction, /2 free child request slots/i);
 });
 
 test("executionSchedulerPort logs rejected spawns in catch, returns empty on wait with no active children, and writes batch-settled anchor on finalJoin", async () => {
@@ -11668,4 +11831,152 @@ test("executionSchedulerPort logs rejected spawns in catch, returns empty on wai
   assert.match(String(batchAnchor.content), /review-a \[src\/a\.ts\]: completed/);
   assert.match(String(batchAnchor.content), /review-b \[src\/b\.ts\]: degraded/);
   assert.match(String(batchAnchor.content), /No active subagents remain/i);
+});
+
+test("buildRuntimeV2DecisionView preserves prior substantive audit across canceled stubs and retains latest update_tasks", () => {
+  const messages = [
+    { role: "system", content: "[MAIN RUNTIME V2]\nWorkspace: /unity" },
+    { role: "user", content: "检查评估当前的unity开发框架代码" },
+    { role: "assistant", content: "评估结论：1. ObjectPoolManager 空壳；2. AddressableLoader 忙等；3. DataConfigManager 忙等。" },
+    { role: "system", runtimeSystemOrigin: "main_runtime_v2", content: "[runtime-v2 cross-turn grounding] Prior-turn answers are historical clues." },
+    { role: "user", content: "修复全部问题" },
+    { role: "assistant", content: "用户已取消，本回合已完成收口。" },
+    { role: "user", content: "继续完成修复", runtimeTurnId: "turn-4" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        {
+          id: "call-tasks",
+          type: "function",
+          function: {
+            name: "update_tasks",
+            arguments: JSON.stringify({ tasks: [{ id: "task-1", title: "修复 DataConfigManager", status: "in_progress" }] }),
+          },
+        },
+        {
+          id: "call-read",
+          type: "function",
+          function: { name: "read_file", arguments: JSON.stringify({ path: "Assets/A.cs" }) },
+        },
+      ],
+    },
+    { role: "tool", tool_call_id: "call-tasks", content: '{"status":"tasks_updated"}' },
+    {
+      role: "tool",
+      tool_call_id: "call-read",
+      content: [
+        "READ_FILE_RESULT",
+        "path: Assets/A.cs",
+        "contentVersion: sha-a-1",
+        "truncated: false",
+        "totalLines: 1",
+        "totalChars: 12",
+        "returnedLines: 1-1",
+        "returnedChars: 12",
+        "---CONTENT START---",
+        "class A {}",
+        "---CONTENT END---",
+      ].join("\n"),
+    },
+  ];
+  const view = providerHistory.buildRuntimeV2DecisionView(messages, {
+    committedMutationTargetsByToolCallId: new Map(),
+    replayedToolCallIds: new Set(),
+    sourceReadVersionsByToolCallId: new Map([["call-read", { target: "Assets/A.cs", version: "sha-a-1" }]]),
+    invalidatedSourceReadToolCallIds: new Set(),
+    rejectedActionIdentities: new Set(),
+  });
+  const rendered = view.map((m) => String(m.content || "")).join("\n");
+  assert.match(rendered, /DataConfigManager 忙等/);
+  assert.match(rendered, /cross-turn grounding/);
+  assert.ok(view.some((m) => m.tool_call_id === "call-tasks"), "latest update_tasks receipt must survive decision projection");
+});
+
+test("post-write replace_in_file window grants follow-up lease on same target and preserves sibling file leases", () => {
+  const { buildPostMutationReadFileWindowForModel } = loadTs(path.join(workspaceRoot, "src/lib/readFileWindow.ts"));
+  const { recordRuntimeV2CommittedToolEffect } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionEffectEvidence.ts"));
+  const { deriveRuntimeV2ProviderEffectFacts } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderEffectFacts.ts"));
+
+  const version1 = `sha256-${"1".repeat(64)}`;
+  const version2 = `sha256-${"2".repeat(64)}`;
+  const live = executionTypes.createRuntimeV2LiveExecutionState();
+  live.latestProviderRequestSourceCoverage = [
+    { target: "Assets/A.cs", version: version1, totalLines: 2, complete: true, windows: [{ startLine: 1, endLine: 2, content: "class A {}\nvoid Old() {}" }] },
+    { target: "Assets/B.cs", version: version1, totalLines: 1, complete: true, windows: [{ startLine: 1, endLine: 1, content: "class B {}" }] },
+  ];
+  live.mutationSourceCoverageByToolCallId.set("call-edit-b", live.latestProviderRequestSourceCoverage);
+  const ports = {
+    get: () => ({ config: { language: "zh" }, currentTurnExecutionConsent: { turnId: "t1", granted: true } }),
+    context: { turnId: "t1", runWorkspace: "/workspace", phaseLanguage: "zh" },
+    live,
+    nextId: (p) => `${p}-1`,
+    now: () => 1000,
+    logStoreEvent() {},
+  };
+
+  recordRuntimeV2CommittedToolEffect({
+    ports,
+    effectKind: "workspace_change",
+    status: "succeeded",
+    mutatedTargets: ["Assets/A.cs"],
+  });
+  const remainingB = live.mutationSourceCoverageByToolCallId.get("call-edit-b");
+  assert.equal(remainingB?.length, 1);
+  assert.equal(remainingB?.[0].target, "Assets/B.cs");
+
+  const updatedSource = "class A {}\nvoid NewMethod() {}";
+  const postWindow = buildPostMutationReadFileWindowForModel({
+    path: "Assets/A.cs",
+    newContent: updatedSource,
+    contentVersion: version2,
+    replaceText: "void NewMethod() {}",
+  });
+  assert.match(postWindow, /READ_FILE_RESULT/);
+
+  const turn = { workspaceKey: "/workspace", sessionKey: "/workspace:1", sessionEpoch: "e1", turnId: "t1", clientSubmissionId: "s1" };
+  const run = { ...turn, runId: "r1", parentRunId: null, attemptId: "a1" };
+  const aggregate = {
+    turn,
+    run: { identity: run, status: "running" },
+    strategy: "execute",
+    phase: "acting",
+    events: [
+      {
+        type: "command.scheduled",
+        sequence: 1,
+        run,
+        command: { idempotencyKey: "k-edit-a", kind: "execute_tool", phase: "acting", run, payload: { toolCallId: "call-edit-a", toolName: "replace_in_file", arguments: { path: "Assets/A.cs" } } },
+      },
+      {
+        type: "tool.completed",
+        sequence: 2,
+        run,
+        idempotencyKey: "k-edit-a",
+        status: "succeeded",
+        effectKind: "workspace_change",
+        modelContent: `REPLACE_IN_FILE_RESULT: ok\n${postWindow}`,
+        evidence: [{ id: "M1", kind: "mutation", target: "Assets/A.cs", version: version2, previousVersion: version1 }],
+      },
+    ],
+  };
+  const effects = deriveRuntimeV2ProviderEffectFacts(aggregate);
+  assert.equal(effects.sourceReadVersionsByToolCallId.get("call-edit-a")?.version, version2);
+
+  const messages = [
+    { role: "system", content: "[MAIN RUNTIME V2]\nWorkspace: /workspace" },
+    { role: "user", content: "Fix A.cs", runtimeTurnId: "t1" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "call-edit-a", type: "function", function: { name: "replace_in_file", arguments: '{"path":"Assets/A.cs"}' } }],
+    },
+    { role: "tool", tool_call_id: "call-edit-a", content: `REPLACE_IN_FILE_RESULT: ok\n${postWindow}` },
+  ];
+  const view = providerHistory.buildRuntimeV2DecisionView(messages, effects);
+  const coverage = providerHistory.materializedRuntimeV2SourceCoverage(view, "/workspace", effects);
+  assert.equal(coverage.length, 1);
+  assert.equal(coverage[0].target, "Assets/A.cs");
+  assert.equal(coverage[0].version, version2);
+  assert.equal(coverage[0].complete, true);
 });

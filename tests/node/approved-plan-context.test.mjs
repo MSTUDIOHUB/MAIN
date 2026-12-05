@@ -161,6 +161,8 @@ for (const cold of [false, true]) test(`validated canonical approval reaches the
   assert.match(anchor, /interview.*not execution approval/i);
   assert.match(anchor, /independent.*approval.*effective/i);
   assert.match(anchor, /changed plans.*high-risk.*approval/i);
+  assert.match(anchor, /Execute continuously without pausing for routine confirmation between steps/i);
+  assert.match(anchor, /destructive\/irreversible actions, security-sensitive changes, out-of-scope edits/i);
   const payload = JSON.parse(anchor.slice(anchor.indexOf('{'), anchor.lastIndexOf('}') + 1));
   assert.equal(payload.status, 'approved_for_execution');
   assert.deepEqual(payload.approvalReceipt, { eventType: 'work_plan.approved', eventId: 'canonical-approval',

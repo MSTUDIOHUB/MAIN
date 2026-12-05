@@ -55,6 +55,27 @@ export function requiresPerCallToolPermissionApproval(
   return approvalRequiredCapability !== undefined || isPerCallOnlyToolRisk(risk);
 }
 
+export function perCallToolPermissionExplanation(
+  risk: ToolPermissionActionRequest["risk"],
+  approvalRequiredCapability: ToolPermissionActionRequest["approvalRequiredCapability"],
+  language: "zh" | "en",
+): string | null {
+  if (risk === "destructive") {
+    return language === "zh"
+      ? "这次操作可能删除或覆盖数据，需要单独批准。"
+      : "This action can delete or overwrite data and requires separate approval.";
+  }
+  if (risk === "desktop_control") {
+    return language === "zh"
+      ? "这次操作会控制真实桌面应用，需要单独批准。"
+      : "This action controls a real desktop app and requires separate approval.";
+  }
+  if (!approvalRequiredCapability) return null;
+  return language === "zh"
+    ? "本轮要求这类操作逐次单独批准；自动审查不能代替此次批准。"
+    : "This Turn requires separate approval for each matching action. Auto Review cannot replace it.";
+}
+
 export type ToolPermissionPlanExecutionIdentity = PlanExecutionRunProvenance;
 
 export interface PendingPlanToolPermissionInvalidation {
@@ -87,6 +108,11 @@ export interface PlanReviewActionRequest extends ActionRequestBase {
 export interface UserChoiceActionRequest extends ActionRequestBase {
   kind: "user_choice";
   readonly questionnaire?: UserQuestionnaire;
+  readonly verification?: {
+    readonly verified: string;
+    readonly pending: string;
+    readonly next: string;
+  };
   executionBlocker?: { readonly sessionEpoch: string };
   optionValues: string[];
   allowCustomReply: boolean;
@@ -554,10 +580,17 @@ export function normalizeActionRequest(value: unknown): ActionRequest | null {
   if (kind === "user_choice") {
     const questionnaire = record.questionnaire === undefined ? undefined : normalizeUserQuestionnaire(record.questionnaire);
     if (record.questionnaire !== undefined && !questionnaire) return null;
+    const verificationRecord = record.verification && typeof record.verification === "object"
+      ? record.verification as Record<string, unknown>
+      : null;
+    const verified = normalizeNonEmptyString(verificationRecord?.verified);
+    const pending = normalizeNonEmptyString(verificationRecord?.pending);
+    const next = normalizeNonEmptyString(verificationRecord?.next);
     return {
       ...base,
       kind,
       ...(questionnaire ? { questionnaire } : {}),
+      ...(verified && pending && next ? { verification: { verified, pending, next } } : {}),
       ...(record.executionBlocker && typeof record.executionBlocker === "object" && typeof (record.executionBlocker as any).sessionEpoch === "string"
         ? { executionBlocker: { sessionEpoch: (record.executionBlocker as any).sessionEpoch } } : {}),
       optionValues: Array.isArray(record.optionValues)

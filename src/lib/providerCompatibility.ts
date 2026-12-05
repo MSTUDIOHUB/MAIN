@@ -74,6 +74,22 @@ export interface ProviderCompatibilityModeOptions {
   replacementPlanAuthoringContract?: string;
 }
 
+function hasNonCompatibilityHttpStatus(normalized: string): boolean {
+  const match = normalized.trim().match(/^http\s+(\d{3})\b/);
+  if (!match) return false;
+  const status = Number(match[1]);
+  return (
+    status === 401 ||
+    status === 402 ||
+    status === 403 ||
+    status === 408 ||
+    status === 409 ||
+    status === 425 ||
+    status === 429 ||
+    (status >= 500 && status !== 501)
+  );
+}
+
 /**
  * Some OpenAI-compatible reasoning endpoints accept native tools but reject
  * only the `tool_choice=required` request constraint. Treat that as a narrow
@@ -82,20 +98,22 @@ export interface ProviderCompatibilityModeOptions {
  */
 export function isRequiredToolChoiceCompatibilityErrorMessage(message: string): boolean {
   const normalized = String(message || "").toLowerCase();
+  if (hasNonCompatibilityHttpStatus(normalized)) return false;
   const namesToolChoice =
     normalized.includes("tool_choice") ||
     normalized.includes("tool choice");
-  const namesRequired =
-    /(?:^|[^a-z])required(?:[^a-z]|$)/.test(normalized);
+  const namesConstraint =
+    /(?:^|[^a-z])(?:required|object|function|specified|forced|thinking|reasoning)(?:[^a-z]|$)/.test(normalized);
   const rejectsValue =
-    /(?:not supported|unsupported|does not support|doesn't support|not allowed|invalid|unknown|unrecognized|must be|only supports?|supported values?)/.test(
+    /(?:not supported|unsupported|does not support|doesn't support|not allowed|invalid|unknown|unrecognized|must be|only supports?|supported values?|cannot|conflict|incompatible)/.test(
       normalized,
     );
-  return namesToolChoice && namesRequired && rejectsValue;
+  return namesToolChoice && namesConstraint && rejectsValue;
 }
 
 export function isProviderCompatibilityErrorMessage(message: string): boolean {
   const normalized = String(message || "").toLowerCase();
+  if (hasNonCompatibilityHttpStatus(normalized)) return false;
   return (
     normalized.includes("unsupported content type") ||
     normalized.includes("unsupported responses") ||
@@ -110,7 +128,6 @@ export function isProviderCompatibilityErrorMessage(message: string): boolean {
     normalized.includes('invalid "messages"') ||
     normalized.includes("invalid messages") ||
     normalized.includes("messages[") ||
-    normalized.includes("reasoning_content") ||
     normalized.includes("tool_calls") ||
     normalized.includes("\"tools\"") ||
     normalized.includes("'tools'") ||
@@ -162,6 +179,7 @@ export type CompatibilityImageHandling = "preserve" | "omit_unsupported";
  */
 export function isProviderImageContentCompatibilityErrorMessage(message: string): boolean {
   const normalized = String(message || "").toLowerCase();
+  if (hasNonCompatibilityHttpStatus(normalized)) return false;
   if (
     /\b(?:image_url|input_image|image|vision|multimodal)\b/.test(normalized) &&
     /(?:unsupported|not supported|invalid|reject|cannot|can't|does not accept)/.test(normalized)

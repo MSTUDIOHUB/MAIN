@@ -5,13 +5,7 @@ import type {
 import type { RuntimeV2EventDraft } from "./events";
 import type { SchedulerPort } from "./ports";
 import type { TurnAggregateV1 } from "./aggregate";
-
-export function runtimeV2JobMatchesSchedule(job: RuntimeV2SubagentJob, command: RuntimeV2Command): boolean {
-  if (job.parentRunId !== command.run.runId) return false;
-  if (typeof command.payload.proactiveKey === "string") return job.proactiveKey === command.payload.proactiveKey;
-  const callId = command.payload.toolCallId;
-  return typeof callId === "string" && callId ? job.sourceToolCallId === callId : !job.proactiveKey;
-}
+import { runtimeV2JobMatchesSchedule } from "./subagents";
 
 /** A resumed owner may reopen its existing read-only job with the original identity. */
 export function runtimeV2ProactiveSchedulesToRestore(state: TurnAggregateV1): RuntimeV2Command[] {

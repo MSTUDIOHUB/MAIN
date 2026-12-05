@@ -87,7 +87,8 @@ function fixtureChildReportTool(evidenceIds) {
   };
 }
 
-async function runChildFixture({ finalKind = "cited", readSource = true, sourceToolName = "read_file", sourceFails = false } = {}) {
+async function runChildFixture({ finalKind = "cited", readSource = true, sourceToolName = "read_file", sourceFails = false,
+  scheduledJob, schedulerLive, readResult, onFirstRequest, parentSignal } = {}) {
   const runtime = loadTsWithMocks(
     path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"),
     new Map(),
@@ -120,6 +121,7 @@ async function runChildFixture({ finalKind = "cited", readSource = true, sourceT
       chunkCount: 1,
       byteCount: 1,
     });
+    if (providerRound === 1) await onFirstRequest?.();
     if (
       maxOutputTokens <
         reasoningTokensBeforeAction + minimumActionAndReportTokens
@@ -217,7 +219,7 @@ async function runChildFixture({ finalKind = "cited", readSource = true, sourceT
       executeTool: async () => {
         executedTools += 1;
         if (sourceFails) throw new Error("source read failed");
-        return "export const saveReady = true;";
+        return readResult ?? "export const saveReady = true;";
       },
     }],
     ["../../lib/toolTarget", {
@@ -277,7 +279,7 @@ async function runChildFixture({ finalKind = "cited", readSource = true, sourceT
     mocks,
   );
   let nextId = 0;
-  const live = {
+  const live = schedulerLive ?? {
     childAbortControllers: new Map(),
     childTelemetry: new Map([[
       "child-qwen",
@@ -309,7 +311,7 @@ async function runChildFixture({ finalKind = "cited", readSource = true, sourceT
     now: () => Date.now(),
     lifecycleDeadlineAt: Date.now() + 30_000,
     logStoreEvent: (eventName, data) => logs.push({ eventName, data }),
-  }, {
+  }, scheduledJob ?? {
     id: "child-qwen",
     run: {
       sessionKey: "session",
@@ -333,7 +335,7 @@ async function runChildFixture({ finalKind = "cited", readSource = true, sourceT
     firstTokenAt: null,
     closedAt: null,
     summary: null,
-  }, new AbortController().signal);
+  }, parentSignal ?? new AbortController().signal);
 
   return { result, requestedOutputBudgets, requestedTools, requestedMessages, executedTools, logs, modelProgressMarks, reportedEvidenceId, reasoningTokensBeforeAction, minimumActionAndReportTokens };
 }
@@ -1267,7 +1269,7 @@ test("a child provider request hard-stops when the transport ignores abort", asy
   assert.equal(released, 1);
 });
 
-for (const strategy of ["plan", "revision", "execute"]) test(`preferred ${strategy} commits and starts a scoped job without a provider spawn call`, async () => {
+for (const strategy of ["plan", "revision", "execute"]) test(`preferred ${strategy} retains model proposals during discovery`, async () => {
   const revision = strategy === "revision";
   const direct = strategy === "execute";
   const owner = {
@@ -1280,22 +1282,32 @@ for (const strategy of ["plan", "revision", "execute"]) test(`preferred ${strate
   };
   const runtime = loadTsWithMocks("src/lib/runtime-v2/index.ts", new Map());
   const { deriveProactiveCollaboration } = loadTsWithMocks("src/store/runtimeV2/proactiveSubagents.ts", new Map());
+  const { ensureVersionedReadFileResultForModel } = loadTsWithMocks("src/lib/readFileWindow.ts", new Map());
   let state = null;
   const apply = (draft) => {
     const sequence = state?.nextSequence ?? 0;
     state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
       sequence, eventId: `event-${sequence}`, at: sequence + 1, ...draft });
   };
-  apply({ type: "turn.admitted", turn: owner, strategy: direct ? "execute" : "plan", objective: "Build a new scene and verify it",
+  apply({ type: "turn.admitted", turn: owner, strategy: direct ? "execute" : "plan", objective: direct ? "修复console窗口里的报错" : "Build a new scene and verify it",
+    ...(direct ? { completionRequirement: { kind: "workspace_change", editorDiagnostics: true } } : {}),
     constraints: [], acceptanceCriteria: ["Run behavior checks"], ...(revision ? {} : { acceptanceEvidenceRequirements: ["behavioral"] }) });
   apply({ type: "run.started", run, phase: direct ? "observing" : "planning" });
   const target = revision ? "Assets/Scripts/Breakout/Ball.cs" : "Packages/manifest.json";
   const versionPath = "ProjectSettings/ProjectVersion.txt";
   const lockPath = "Packages/packages-lock.json";
-  const reads = revision ? [target] : direct ? ["Assets/Scripts/Breakout/Ball.cs"] : [target, "Assets/Scenes/Existing.unity"];
-  const delegated = direct ? [lockPath, versionPath] : [target];
+  const reads = revision ? [target] : direct ? ["Assets/Scripts/Breakout/Ball.cs", target, lockPath, versionPath] : [target, "Assets/Scenes/Existing.unity"];
+  const delegated = [target];
+  const receipt = (toolName, path, id, version, modelContent) => {
+    apply({ type: "command.scheduled", run, command: { idempotencyKey: id, run, kind: "execute_tool", phase: state.phase,
+      payload: { toolName, arguments: { path } } } });
+    apply({ type: "tool.completed", run, idempotencyKey: id, status: "succeeded", modelContent,
+      evidence: [{ id: `${id}-evidence`, kind: "source", target: path, version }] });
+  };
   for (const [index, path] of reads.entries()) {
-    apply({ type: "observation.recorded", run, evidence: { id: `E${index + 1}`, kind: "source", target: path, version: `v${index + 1}` } });
+    const version = `sha256-${String(index + 1).repeat(64)}`;
+    receipt("read_file", path, `read-${index}`, version,
+      ensureVersionedReadFileResultForModel(path, `// ${index}`, version));
   }
   const baseline = revision ? null : { kind: "project_baseline_context", workspace: { canonicalPath: "/fixture" },
     anchors: direct ? [
@@ -1310,9 +1322,10 @@ for (const strategy of ["plan", "revision", "execute"]) test(`preferred ${strate
     ...(revision ? { revisionTargetPaths: [target, "Assets/Scripts/Breakout/Missing.cs"] } : {}) };
   assert.equal(deriveProactiveCollaboration({ ...facts, preference: "unspecified" }), undefined);
   assert.deepEqual(deriveProactiveCollaboration({ ...facts, requestMode: "serialized" }), { reason: "no_parallel_capacity" });
-  assert.deepEqual(deriveProactiveCollaboration({ ...facts, revisionTargetPaths: [], state: { ...state, evidence: state.evidence.slice(0, direct ? 0 : 1) } }), { reason: "no_independent_scope" });
+  const noReadReceipts = { ...state, events: state.events.filter(event => event.type !== "tool.completed") };
+  assert.deepEqual(deriveProactiveCollaboration({ ...facts, state: noReadReceipts }), { reason: "no_independent_scope" });
   if (direct) assert.deepEqual(deriveProactiveCollaboration({ ...facts, baseline: { ...baseline, workspace: { canonicalPath: "/foreign" } } }), { reason: "no_independent_scope" });
-  if (revision) assert.deepEqual(deriveProactiveCollaboration({ ...facts, state: { ...state, evidence: [] } }), { reason: "no_independent_scope" });
+  if (revision) assert.deepEqual(deriveProactiveCollaboration({ ...facts, revisionTargetPaths: [] }), { reason: "no_independent_scope" });
   assert.deepEqual(deriveProactiveCollaboration({ ...facts, lifecycleDeadlineAt: 1000 }), { reason: "insufficient_runway" });
   for (const key of ["capabilityRestrictions", "approvalRequiredCapabilities"]) {
     const restricted = { ...state, objective: { ...state.objective, [key]: ["workspace_read"] } };
@@ -1321,12 +1334,29 @@ for (const strategy of ["plan", "revision", "execute"]) test(`preferred ${strate
   assert.equal(deriveProactiveCollaboration({ ...facts, state: { ...state, run: { ...state.run, status: "completed" } } }), undefined);
   const decision = { subagentPreference: "preferred", subagentCapacity: 1, subagentRequestMode: "parallel",
     proactiveCollaboration: deriveProactiveCollaboration(facts) };
+  const [request] = runtime.decideNextCommands(state, decision);
+  assert.equal(request.kind, "request_model", "discovery evidence alone does not dispatch a child automatically");
+  if (direct) {
+    for (const [index, result] of ["Tests.csproj matches", ""].entries()) {
+      receipt("grep_search", versionPath, `query-${index}`, `sha256-${String(index + 5).repeat(64)}`, result);
+      assert.deepEqual(deriveProactiveCollaboration({ ...facts, state }), { reason: "no_independent_scope" });
+    }
+    return;
+  }
+  const hint = decision.proactiveCollaboration.candidate;
+  assert.deepEqual(request.payload.delegationHints[0].primaryEvidence.map(item => item.path), delegated);
+  apply({ type: "command.scheduled", run, command: request });
+  apply({ type: "provider.responded", run, idempotencyKey: request.idempotencyKey,
+    result: { visibleText: "", diagnostics: [], toolCalls: [{ id: "provider-spawn", name: "spawn_subagent", arguments: {
+      task_kind: hint.taskKind, objective: hint.objective, required_paths: target, evidence_refs: hint.primaryEvidence[0].id,
+      success_criteria: "Return the verified entry point or compatibility concern with exact evidence.", parent_work: "Continue drafting the remaining change and acceptance checks.",
+    } }] } });
   const [command] = runtime.decideNextCommands(state, decision);
   assert.equal(command.kind, "schedule_subagents");
-  assert.equal(command.payload.toolCallId, undefined);
-  assert.equal(command.payload.arguments.allowed_paths, delegated.join("\n"));
+  assert.equal(command.payload.toolCallId, "provider-spawn");
+  assert.equal(command.payload.arguments.required_paths, delegated.join("\n"));
   assert.equal(command.payload.arguments.task_kind, revision ? "review" : "explore");
-  assert.equal(command.payload.arguments.access_mode, "read");
+  assert.equal(command.payload.proactiveKey, hint.proactiveKey);
 
   const started = [];
   const { createRuntimeV2SchedulerPort } = loadTsWithMocks("src/store/runtimeV2/executionSchedulerPort.ts", new Map([
@@ -1347,7 +1377,7 @@ for (const strategy of ["plan", "revision", "execute"]) test(`preferred ${strate
   events.forEach(apply);
   assert.deepEqual(started, ["child"]);
   assert.deepEqual(state.subagents[0].allowedPaths, delegated);
-  assert.equal(state.subagents[0].sourceToolCallId, undefined);
+  assert.equal(state.subagents[0].sourceToolCallId, "provider-spawn");
   assert.equal(state.subagents[0].proactiveKey, command.payload.proactiveKey);
   const checkpoint = runtime.createRuntimeV2Checkpoint({ aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt });
   const persisted = JSON.parse(JSON.stringify(runtime.serializeRuntimeV2CheckpointMap({ [owner.turnId]: checkpoint })));
@@ -1362,6 +1392,526 @@ for (const strategy of ["plan", "revision", "execute"]) test(`preferred ${strate
   assert.equal(parent.payload.proactiveSkipReason, "slots_in_use");
   const completed = { ...state, subagents: state.subagents.map(job => ({ ...job, status: "completed" })) };
   assert.deepEqual(deriveProactiveCollaboration({ ...facts, state: completed }), { reason: "no_independent_scope" });
+});
+
+test("preferred Execute and Analyze admit model-chosen review scopes over exact source evidence", async () => {
+  const runtime = loadTsWithMocks("src/lib/runtime-v2/index.ts", new Map());
+  const { deriveProactiveCollaboration } = loadTsWithMocks("src/store/runtimeV2/proactiveSubagents.ts", new Map());
+  const { ensureVersionedReadFileResultForModel, formatReadFileWindowPayloadForModel } = loadTsWithMocks("src/lib/readFileWindow.ts", new Map());
+  const { sha256Hex } = loadTsWithMocks("src/lib/sha256.ts", new Map());
+  const owner = { workspaceKey: "/fixture", sessionKey: "session", sessionEpoch: "epoch", clientSubmissionId: "submit", turnId: "turn" };
+  const run = { sessionKey: owner.sessionKey, sessionEpoch: owner.sessionEpoch, turnId: owner.turnId, runId: "run", parentRunId: null, attemptId: "attempt" };
+  const files = [
+    ["Audio.cs", "namespace Mixer.Audio; class Audio { Mixer mixer; }"],
+    ["Renderer.cs", "namespace Mixer.Renderer;\nclass Renderer { Mixer mixer; }"],
+    ["Mixer.cs", "namespace Mixer.Core; class Mixer {}"],
+    ["Input.gd", "extends Node\nfunc _ready():\n\tpass"],
+    ["Storage.cs", "class Storage {}"],
+    ["Clock.h", "class GAME_API GameClock {};"],
+    ["Utility.cs", "class Utility {}"],
+  ];
+  for (const strategy of ["execute", "analyze"]) {
+    let state = null;
+    const apply = (draft) => {
+      const sequence = state?.nextSequence ?? 0;
+      state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+        sequence, eventId: `source-event-${sequence}`, at: sequence + 1, ...draft });
+    };
+    apply({ type: "turn.admitted", turn: owner, strategy, objective: "Review the current source.",
+      constraints: [], acceptanceCriteria: ["Check each requested source component."] });
+    apply({ type: "run.started", run, phase: "observing" });
+    const request = runtime.decideNextCommands(state)[0];
+    apply({ type: "command.scheduled", run, command: request });
+    apply({ type: "provider.responded", run, idempotencyKey: request.idempotencyKey,
+      result: { visibleText: "", diagnostics: [], toolCalls: files.map(([file]) => ({ id: file, name: "read_file", arguments: {
+        path: `scripts/${file}`, ...(file === "Renderer.cs" ? { symbol: "Renderer" } : {}),
+      } })) } });
+    for (const [file, source] of files) {
+      const path = `scripts/${file}`;
+      const command = runtime.decideNextCommands(state)[0];
+      assert.equal(command.kind, "execute_tool");
+      assert.equal(command.payload.toolCallId, file);
+      const version = `sha256-${sha256Hex(source)}`;
+      apply({ type: "command.scheduled", run, command });
+      apply({ type: "tool.completed", run, idempotencyKey: command.idempotencyKey, status: "succeeded",
+        modelContent: file === "Renderer.cs" ? formatReadFileWindowPayloadForModel(path, {
+          content: "class Renderer { Mixer mixer; }", contentVersion: version,
+          startLine: 2, endLine: 2, totalLines: 2, totalChars: source.length, truncated: true,
+        }) : ensureVersionedReadFileResultForModel(path, source, version),
+        evidence: [{ id: `source:${file}`, target: path, kind: "source", version }] });
+    }
+    const policy = { preference: "preferred", requestMode: "parallel", workspace: owner.workspaceKey, now: 100 };
+    assert.deepEqual(deriveProactiveCollaboration({ ...policy, state, capacity: 0 }), { reason: "no_parallel_capacity" });
+    const noSourceProof = { ...state, events: state.events.filter(event => event.type !== "tool.completed") };
+    assert.deepEqual(deriveProactiveCollaboration({ ...policy, state: noSourceProof, capacity: 3 }), { reason: "no_independent_scope" });
+    const noSourceReads = { ...state, events: state.events.map(event => event.type === "command.scheduled" && event.command.kind === "execute_tool"
+      ? { ...event, command: { ...event.command, payload: { ...event.command.payload, toolName: "code_ast_query" } } }
+      : event) };
+    assert.deepEqual(deriveProactiveCollaboration({ ...policy, state: noSourceReads, capacity: 3 }), { reason: "no_independent_scope" }, "navigation cannot stand in for source reads");
+    const opportunity = deriveProactiveCollaboration({ ...policy, state, capacity: 3 });
+    assert.deepEqual(opportunity.sourceTargets.map(({ path }) => path), files.map(([file]) => `scripts/${file}`));
+
+    const rendererScope = {
+      task_kind: "review", objective: "Review the renderer lifecycle and how it consumes the mixer.",
+      required_paths: "scripts/Renderer.cs", allowed_paths: "scripts/Renderer.cs,scripts/Mixer.cs",
+      evidence_refs: "source:Renderer.cs", parent_paths: "scripts/Audio.cs,scripts/Mixer.cs",
+      parent_work: "Review audio ownership and the shared mixer API.",
+      success_criteria: "Return a concrete issue or confirmed behavior with an exact source reference.",
+    };
+    const propose = (overrides) => runtime.runtimeV2OptionalDelegationProposal({
+      state, collaboration: opportunity, arguments: { ...rendererScope, ...overrides },
+    });
+    for (const [overrides, reason] of [
+      [{ parent_paths: "" }, "incomplete_proposal"],
+      [{ parent_paths: "scripts/Renderer.cs" }, "overlapping_parent_scope"],
+      [{ parent_paths: "scripts/not-observed.cs" }, "source_evidence_mismatch"],
+      [{ evidence_refs: "source:Audio.cs" }, "source_evidence_mismatch"],
+      [{ allowed_paths: "scripts/Renderer.cs,scripts/pending.cs" }, "source_evidence_mismatch"],
+      [{ access_mode: "write" }, "optional_requires_read_scope"],
+    ]) assert.equal(propose(overrides).optionalDelegationRejected, reason);
+    assert.ok(propose({}).proactiveKey, "shared read-only support does not make distinct review questions sequential");
+
+    const beforePendingProposal = state;
+    const { parent_paths: _parentPaths, ...oldArgs } = rendererScope;
+    for (const oldRequest of [true, false]) {
+      const decision = { subagentPreference: "preferred", subagentRequestMode: "parallel", subagentCapacity: 3,
+        proactiveCollaboration: opportunity };
+      const request = runtime.decideNextCommands(state, oldRequest ? { ...decision, proactiveCollaboration: { candidate: {
+        taskKind: "review", objective: "Review renderer", primaryEvidence: [{ path: "scripts/Renderer.cs", id: "source:Renderer.cs" }],
+        allowedPaths: ["scripts/Renderer.cs", "scripts/Mixer.cs"], parentPaths: ["scripts/Audio.cs"],
+      } } } : decision)[0];
+      apply({ type: "command.scheduled", run, command: request });
+      apply({ type: "provider.responded", run, idempotencyKey: request.idempotencyKey,
+        result: { visibleText: "", diagnostics: [], toolCalls: [{ id: "pending-spawn", name: "spawn_subagent", arguments: {
+          ...oldArgs, evidence_refs: "scripts/Renderer.cs", parent_work: "Review scripts/Audio.cs directly.",
+        } }] } });
+      const restoredCheckpoint = runtime.createRuntimeV2Checkpoint({ aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt });
+      const restored = runtime.normalizeRuntimeV2Checkpoint(JSON.parse(JSON.stringify(restoredCheckpoint)), owner).aggregate;
+      const pending = runtime.decideNextCommands(restored, decision)[0];
+      assert.equal(pending.kind, "schedule_subagents");
+      if (oldRequest) {
+        assert.equal(pending.payload.arguments.parent_paths, "scripts/Audio.cs");
+        assert.equal(pending.payload.arguments.evidence_refs, "source:Renderer.cs");
+        assert.equal(pending.payload.optionalSourceVersions.length, 3);
+      } else {
+        assert.equal(pending.payload.optionalDelegationRejected, "incomplete_proposal");
+      }
+      state = beforePendingProposal;
+    }
+
+    const sourceJobIds = [];
+    const scopedFiles = ["Renderer.cs", "Input.gd", "Storage.cs"];
+    for (const [index, file] of scopedFiles.entries()) {
+      const capacity = index + 1;
+      const collaboration = deriveProactiveCollaboration({ ...policy, state, capacity });
+      assert.ok(collaboration?.sourceTargets.some(target => target.path === `scripts/${file}`));
+      const decision = { subagentPreference: "preferred", subagentRequestMode: "parallel", subagentCapacity: capacity, proactiveCollaboration: collaboration };
+      const nextRequest = runtime.decideNextCommands(state, decision)[0];
+      assert.equal(nextRequest.kind, "request_model");
+      assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(nextRequest.payload), true);
+      apply({ type: "command.scheduled", run, command: nextRequest });
+      const spawnId = `spawn-${capacity}`;
+      const args = index === 0 ? rendererScope : {
+        task_kind: "review", objective: `Review ${file} behavior.`,
+        required_paths: `scripts/${file}`, evidence_refs: `source:${file}`,
+        success_criteria: "Find line-level evidence for remaining lifecycle concerns.",
+        parent_paths: "scripts/Audio.cs", parent_work: "Review audio ownership.",
+      };
+      apply({ type: "provider.responded", run, idempotencyKey: nextRequest.idempotencyKey,
+        result: { visibleText: "", diagnostics: [], toolCalls: [{ id: spawnId, name: "spawn_subagent", arguments: args }] } });
+      const command = runtime.decideNextCommands(state, decision)[0];
+      assert.equal(command.kind, "schedule_subagents");
+      assert.equal(command.payload.toolCallId, spawnId);
+      assert.match(command.payload.proactiveKey, /^[a-f0-9]{64}$/);
+      assert.equal(command.payload.optionalSourceVersions.length, index === 0 ? 3 : 2);
+      assert.equal(command.payload.maxActiveSubagents, capacity);
+      apply({ type: "command.scheduled", run, command });
+      let readCurrentVersions = false;
+      let staleFile = index === 0 ? "scripts/Audio.cs" : null;
+      const log = [];
+      const mocks = new Map([
+        ["./executionAggregate", { aggregateForCurrentTurn: () => state }],
+        ["./executionSubagentRunner", { startRuntimeV2Child: () => assert.fail("do not launch while the scope is stale") }],
+        ["./sessionSourceCarryover", { async defaultReadWorkspaceFileVersion(target) {
+          readCurrentVersions = true;
+          if (target === staleFile) return `sha256-${"0".repeat(64)}`;
+          return command.payload.optionalSourceVersions.find(entry => entry.path === target)?.version;
+        } }],
+      ]);
+      const { createRuntimeV2SchedulerPort } = loadTsWithMocks("src/store/runtimeV2/executionSchedulerPort.ts", mocks);
+      const ports = { live: { messages: [], childRuns: new Map(), childTelemetry: new Map() },
+        nextId: () => `child-${capacity}`, now: () => state.updatedAt, logStoreEvent: (...event) => log.push(event) };
+      const scheduler = createRuntimeV2SchedulerPort(ports);
+      if (staleFile) {
+        await assert.rejects(scheduler.prepareSchedule({ command }), /current primary evidence/);
+        assert.equal(log.at(-1)[1].reason, "stale_source_evidence");
+        staleFile = null;
+      }
+      const scheduled = await scheduler.prepareSchedule({ command });
+      assert.equal(readCurrentVersions, true);
+      sourceJobIds.push(scheduled.jobs[0].id);
+      apply(scheduled);
+      apply({ type: "command.completed", run, idempotencyKey: command.idempotencyKey, status: "succeeded" });
+      if (index === 0) {
+        const restoredScheduler = createRuntimeV2SchedulerPort(ports);
+        staleFile = "scripts/Mixer.cs";
+        const checkpoint = runtime.createRuntimeV2Checkpoint({ aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt });
+        const restored = runtime.normalizeRuntimeV2Checkpoint(JSON.parse(JSON.stringify(checkpoint)), owner).aggregate;
+        const restoredCommand = runtime.runtimeV2ProactiveSchedulesToRestore(restored)[0];
+        const rejected = await restoredScheduler.execute({ command: restoredCommand, run, scheduledSubagents: restored.subagents, signal: new AbortController().signal });
+        assert.equal(rejected[0].status, "canceled", "restored work rechecks the exact scope before a provider child can launch");
+      }
+      const disposition = deriveProactiveCollaboration({ ...policy, state, capacity });
+      assert.deepEqual(disposition, { reason: "slots_in_use" });
+      const parent = runtime.decideNextCommands(state, { ...decision, proactiveCollaboration: disposition })[0];
+      assert.equal(parent.kind, "request_model");
+      assert.equal(parent.payload.proactiveSkipReason, "slots_in_use");
+      assert.equal(runtime.latestRuntimeV2ProactiveSkipReason(state), undefined, "a fresh scheduled child clears obsolete skip text");
+      if (capacity === 3) {
+        const staleDecision = runtime.decideNextCommands(state, decision)[0];
+        assert.equal(staleDecision.kind, "request_model", "a stale candidate cannot exceed occupied slots");
+      }
+    }
+    assert.deepEqual(state.subagents.map(job => job.allowedPaths), [["scripts/Renderer.cs", "scripts/Mixer.cs"], ["scripts/Input.gd"], ["scripts/Storage.cs"]]);
+    const restored = JSON.parse(JSON.stringify(runtime.createRuntimeV2Checkpoint({ aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt })));
+    assert.deepEqual(runtime.runtimeV2ProactiveSchedulesToRestore(runtime.normalizeRuntimeV2Checkpoint(restored, owner).aggregate).map(command =>
+      state.subagents.find(job => job.proactiveKey === command.payload.proactiveKey).id), sourceJobIds);
+    const reopened = { ...state, subagents: state.subagents.map(job => ({ ...job, status: "completed" })) };
+    const unassigned = deriveProactiveCollaboration({ ...policy, state: reopened, capacity: 3 });
+    assert.deepEqual(unassigned.sourceTargets.filter(target => target.parentOnly).map(target => target.path).sort(),
+      scopedFiles.map(file => `scripts/${file}`).sort(), "completed primary scopes cannot be leased again at the same version");
+  }
+});
+
+test("Unity compiler collaboration needs disjoint transitive assembly evidence and exact source versions", async () => {
+  const runtime = loadTsWithMocks("src/lib/runtime-v2/index.ts", new Map());
+  const { deriveProactiveCollaboration } = loadTsWithMocks("src/store/runtimeV2/proactiveSubagents.ts", new Map());
+  const { ensureVersionedReadFileResultForModel } = loadTsWithMocks("src/lib/readFileWindow.ts", new Map());
+  const { sha256Hex } = loadTsWithMocks("src/lib/sha256.ts", new Map());
+  const owner = { workspaceKey: "/fixture", sessionKey: "session", sessionEpoch: "epoch", clientSubmissionId: "submit", turnId: "compiler-turn" };
+  const run = { sessionKey: owner.sessionKey, sessionEpoch: owner.sessionEpoch, turnId: owner.turnId, runId: "compiler-run", parentRunId: null, attemptId: "attempt" };
+  const binding = { editorPid: 42, editorVersion: "6000.6.5f1" };
+  const hash = text => `sha256-${sha256Hex(text)}`;
+  const files = ["Movement", "Lighting", "Audio"].map((name, index) => ({
+    name, path: `Assets/${name}/Logic.cs`, asmdef: `Assets/${name}/${name}.asmdef`, content: `class ${name} {}`, message: `The name 'Member${index}' does not exist.`,
+  }));
+  const policy = { preference: "preferred", requestMode: "parallel", workspace: owner.workspaceKey, capacity: 2, now: 100 };
+  let state = null;
+  const apply = draft => {
+    const sequence = state?.nextSequence ?? 0;
+    state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence, eventId: `compiler-${sequence}`, at: sequence + 1, ...draft });
+  };
+  const observe = (toolName, path, facts) => {
+    const idempotencyKey = `${toolName}-${state.nextSequence}`;
+    apply({ type: "command.scheduled", run, command: { idempotencyKey, run, phase: state.phase, kind: "execute_tool",
+      payload: { toolName, arguments: { path } } } });
+    apply({ type: "tool.completed", run, idempotencyKey, status: "succeeded", evidence: [], ...facts });
+  };
+  const settle = (command, data) => {
+    apply({ type: "command.scheduled", run, command });
+    apply({ type: "tool.completed", run, idempotencyKey: command.idempotencyKey, status: "succeeded", modelContent: JSON.stringify(data), evidence: [] });
+  };
+  const read = (path, content) => observe("read_file", path, { modelContent: ensureVersionedReadFileResultForModel(path, content, hash(content)),
+    evidence: [{ id: `read:${path}`, target: path, version: hash(content), kind: "source" }] });
+  const derive = () => deriveProactiveCollaboration({ ...policy, state });
+  const skip = { reason: "no_independent_scope" };
+
+  apply({ type: "turn.admitted", turn: owner, strategy: "execute", objective: "Repair the editor diagnostics.", constraints: [], acceptanceCriteria: [],
+    completionRequirement: { kind: "workspace_change", editorDiagnostics: true } });
+  apply({ type: "run.started", run, phase: "observing" });
+  observe("unity_official_mcp_console", "Console", { editorConsole: {
+    ...binding, instanceId: "editor-binding", complete: false, diagnostics: [], retainedDiagnostics: [],
+    pipeline: { retainedWindowComplete: false, live: { ageMs: 10, sampledAt: 100, compiling: false, compilationFailed: true, errors: files.length, warnings: 0 } },
+  } });
+  const baseline = runtime.decideNextCommands(state, { checkUnityCompilation: true })[0];
+  assert.equal(baseline.payload.runtimeOwnedUnityBaselineCompile, true);
+  const compiler = { ...binding, kind: "csharp", status: "failed", projectRoot: ".", editor: "connected", targets: [], errorCount: files.length,
+    diagnostics: files.map(({ path, message }) => ({ file: path, line: 2, column: 1, code: "CS0103", message })) };
+  settle(baseline, compiler);
+  const inspection = runtime.decideNextCommands(state, { checkUnityCompilation: true })[0];
+  assert.equal(inspection.payload.runtimeOwnedUnityAssemblyDiagnosis, true);
+  assert.deepEqual(inspection.payload.sourcePaths, files.map(file => file.path).sort());
+  for (const { path, content } of files) read(path, content);
+  assert.deepEqual(derive(), skip, "versioned reads alone do not prove assembly separation");
+
+  const report = { complete: true, sources: files.map(({ name, path, asmdef, content }) => ({ path, sourceVersion: hash(content),
+    assembly: { name, path: asmdef, version: hash(asmdef), predefined: false, references: [], dependencyClosure: [{ path: asmdef, version: hash(asmdef) }] } })) };
+  const beforeReport = state;
+  settle(inspection, report);
+  const independentlyProved = state;
+  const available = derive();
+  assert.deepEqual([available.candidate, ...available.alternatives].map(branch => branch.primaryEvidence[0].path), [files[1].path, files[2].path]);
+  assert.deepEqual(available.candidate.allowedPaths, [files[1].path, files[1].asmdef].sort());
+  assert.ok(available.candidate.parentPaths.includes(files[0].path));
+  const collaboration = () => ({ subagentPreference: "preferred", subagentRequestMode: "parallel",
+    subagentCapacity: 2, proactiveCollaboration: derive() });
+  const request = runtime.decideNextCommands(state, collaboration())[0];
+  assert.equal(request.kind, "request_model");
+  assert.equal(request.payload.delegationHints.length, 2, "the parent gets choices and still owns dispatch proposals");
+
+  const started = [];
+  const { createRuntimeV2SchedulerPort } = loadTsWithMocks("src/store/runtimeV2/executionSchedulerPort.ts", new Map([
+    ["./executionAggregate", { aggregateForCurrentTurn: () => state }],
+    ["./executionSubagentRunner", { startRuntimeV2Child(_ports, job) {
+      assert.ok(state.subagents.some(entry => entry.id === job.id));
+      started.push(job.id);
+      return new Promise(() => {});
+    } }],
+  ]));
+  const live = { messages: [], childRuns: new Map(), childTelemetry: new Map() };
+  let child = 0;
+  const scheduler = createRuntimeV2SchedulerPort({ live, nextId: () => `compiler-child-${++child}`, now: () => 100, logStoreEvent() {} });
+  const { signal } = new AbortController();
+  apply({ type: "command.scheduled", run, command: request });
+  const proposals = [available.candidate, ...available.alternatives].map((branch, index) => ({ id: `proposal-${index}`,
+    name: "spawn_subagent", arguments: { task_kind: branch.taskKind, objective: branch.objective,
+      allowed_paths: branch.allowedPaths.join(","), required_paths: branch.primaryEvidence.map(item => item.path).join(","),
+      evidence_refs: branch.primaryEvidence.map(item => item.id).join(","),
+      success_criteria: "Report the cause with exact source evidence.", parent_work: `Investigate ${branch.parentPaths[0]}.` },
+  }));
+  apply({ type: "provider.responded", run, idempotencyKey: request.idempotencyKey,
+    result: { visibleText: "", diagnostics: [], toolCalls: proposals } });
+  for (const proposal of proposals) {
+    const [command] = runtime.decideNextCommands(state, collaboration());
+    assert.equal(command.kind, "schedule_subagents");
+    assert.equal(command.payload.toolCallId, proposal.id);
+    apply({ type: "command.scheduled", run, command });
+    const events = await runtime.executeRuntimeV2SchedulerLifecycle({ command, scheduler, signal,
+      getScheduledSubagents: () => state.subagents, commitPrepared: async draft => apply(draft) });
+    events.forEach(apply);
+  }
+  assert.equal(started.length, 2);
+  const [parentWhileChildrenRun] = runtime.decideNextCommands(state, collaboration());
+  assert.equal(parentWhileChildrenRun.kind, "request_model");
+  assert.equal(parentWhileChildrenRun.payload.activeSubagents.length, 2);
+
+  const shared = { path: "Assets/Common/Common.asmdef", version: hash("common") };
+  state = beforeReport;
+  const connectedReport = { ...report, sources: report.sources.map((source, index) => index === 2 ? source :
+    { ...source, assembly: { ...source.assembly, dependencyClosure: [...source.assembly.dependencyClosure, shared] } }) };
+  settle(inspection, connectedReport);
+  assert.deepEqual(derive().candidate.primaryEvidence.map(item => item.path), [files[2].path]);
+
+  for (const incomplete of [
+    { ...report, complete: false },
+    { ...report, sources: report.sources.slice(0, 1) },
+    { ...report, sources: report.sources.map((source, index) => index ? source : { ...source, sourceVersion: hash("stale") }) },
+  ]) {
+    state = beforeReport;
+    settle(inspection, incomplete);
+    assert.deepEqual(derive(), skip);
+  }
+  state = independentlyProved;
+  read(files[2].path, `${files[2].content}\n// newer bytes`);
+  assert.deepEqual(derive(), skip, "a new version without a current ownership proof keeps compiler faults together");
+});
+
+test("preferred Direct Execute automatically reviews a committed version while the parent advances another contract item", async () => {
+  const runtime = loadTsWithMocks("src/lib/runtime-v2/index.ts", new Map());
+  const { ensureVersionedReadFileResultForModel } = loadTsWithMocks("src/lib/readFileWindow.ts", new Map());
+  const { sha256Hex } = loadTsWithMocks("src/lib/sha256.ts", new Map());
+  const owner = { workspaceKey: "/fixture", sessionKey: "session", sessionEpoch: "epoch", clientSubmissionId: "submit", turnId: "turn" };
+  const run = { sessionKey: owner.sessionKey, sessionEpoch: owner.sessionEpoch, turnId: owner.turnId, runId: "run", parentRunId: null, attemptId: "attempt" };
+  const decision = { subagentPreference: "preferred", subagentCapacity: 1, subagentRequestMode: "parallel" };
+  const reviewed = "src/main.js";
+  const remaining = "src/settings.js";
+  const source = "export const saveReady = true;";
+  const version = `sha256-${sha256Hex(source)}`;
+  const beforeVersion = `sha256-${"a".repeat(64)}`;
+  const signal = new AbortController().signal;
+  let state = null;
+  const apply = (draft) => {
+    const sequence = state?.nextSequence ?? 0;
+    state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence, eventId: `direct-review-${sequence}`, at: Date.now(), ...draft });
+  };
+  const persist = () => JSON.parse(JSON.stringify(runtime.createRuntimeV2Checkpoint({
+    aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt,
+  })));
+  const restore = (checkpoint) => { state = runtime.normalizeRuntimeV2Checkpoint(checkpoint, owner).aggregate; };
+  apply({ type: "turn.admitted", turn: owner, strategy: "execute", objective: "Repair save and settings independently",
+    constraints: [], acceptanceCriteria: ["The changed modules pass the project test."] });
+  apply({ type: "run.started", run, phase: "acting" });
+  const record = { idempotencyKey: "record-contract", run, kind: "execute_tool", phase: "acting", payload: {
+    toolName: "record_execution_contract", arguments: {},
+  } };
+  apply({ type: "command.scheduled", run, command: record });
+  apply({ type: "tool.completed", run, idempotencyKey: record.idempotencyKey, status: "succeeded", evidence: [], executionContractReceipt: {
+    schemaVersion: "runtime-v2-execution-contract-receipt.v2", revision: 1, contract: {
+      summary: "Repair save and settings", rootCauses: [], revisionReason: null,
+      changes: [
+        { operation: "modify", targets: [reviewed], change: "Make save ready", expectedOutcome: "Exports a true saveReady flag" },
+        { operation: "modify", targets: [remaining], change: "Remove redundant settings", expectedOutcome: "Exports final settings" },
+      ],
+      validations: [{ kind: "finite_command", command: "npm test", expectedOutcome: "All tests pass" }],
+    },
+  } });
+  assert.equal(runtime.decideNextCommands(state, decision)[0].kind, "request_model", "a contract alone cannot manufacture a review");
+  const firstWrite = { idempotencyKey: "first-write", run, kind: "execute_tool", phase: "acting", payload: {
+    toolName: "replace_in_file", arguments: { path: reviewed },
+  } };
+  apply({ type: "command.scheduled", run, command: firstWrite });
+  apply({ type: "tool.completed", run, idempotencyKey: firstWrite.idempotencyKey, status: "succeeded", effectKind: "workspace_change",
+    evidence: [{ id: "committed-save", kind: "mutation", target: reviewed, version, previousVersion: beforeVersion }] });
+
+  const [schedule] = runtime.decideNextCommands(state, decision);
+  assert.equal(schedule.kind, "schedule_subagents");
+  assert.equal(schedule.payload.scheduleOrigin, runtime.RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN);
+  assert.equal(schedule.payload.toolCallId, undefined);
+  assert.deepEqual(schedule.payload.directContractReview, {
+    contractRevision: 1, target: reviewed, version, evidenceId: "committed-save", parentTarget: remaining,
+  });
+  for (const policy of [{ subagentPreference: "forbidden" }, { subagentRequestMode: "serialized" }, { subagentCapacity: 0 }]) {
+    assert.equal(runtime.decideNextCommands(state, { ...decision, ...policy })[0].kind, "request_model");
+  }
+  const restricted = { ...state, objective: { ...state.objective, capabilityRestrictions: ["workspace_read"] } };
+  assert.equal(runtime.decideNextCommands(restricted, decision)[0].kind, "request_model");
+  const pending = { ...state, pendingToolCalls: [{ name: "read_file", id: "parent-read", arguments: { path: remaining } }] };
+  assert.equal(runtime.decideNextCommands(pending, decision)[0].payload.toolCallId, "parent-read");
+
+  const newLive = () => ({ messages: [], childRuns: new Map(), childTelemetry: new Map(), childAbortControllers: new Map(),
+    childWriteScopes: new Map(), provenStructuredToolTransports: new Set() });
+  const live = newLive();
+  const trace = [];
+  const started = [];
+  let finishRequest;
+  let startRequest;
+  const firstRequest = new Promise(resolve => { startRequest = resolve; });
+  const allowReply = new Promise(resolve => { finishRequest = resolve; });
+  let currentVersion = version;
+  let nextId = 0;
+  let checkedChild;
+  const { createRuntimeV2SchedulerPort } = loadTsWithMocks("src/store/runtimeV2/executionSchedulerPort.ts", new Map([
+    ["./executionAggregate", { aggregateForCurrentTurn: () => state }],
+    ["./sessionSourceCarryover", { defaultReadWorkspaceFileVersion: async path => path === reviewed ? currentVersion : null }],
+    ["../../lib/subagents", { resolveSubagentCapacityPolicy: () => ({ maxActiveRequests: 1, modelRequestMode: "parallel" }) }],
+    ["./executionSubagentRunner", {
+      startRuntimeV2Child(ports, job, parentSignal) {
+        assert.ok(state.subagents.some(entry => entry.id === job.id), "child identity is durable before provider dispatch");
+        started.push(job.id);
+        checkedChild = runChildFixture({ scheduledJob: job, schedulerLive: ports.live, parentSignal,
+          readResult: ensureVersionedReadFileResultForModel(reviewed, source, version),
+          async onFirstRequest() { startRequest(); await allowReply; },
+        });
+        return checkedChild.then(fixture => fixture.result);
+      },
+    }],
+  ]));
+  const schedulerFor = state => createRuntimeV2SchedulerPort({
+    live: state, get: () => ({ config: {} }), now: Date.now, nextId: () => `reviewer-${++nextId}`,
+    context: { runWorkspace: owner.workspaceKey, turnInputContextSignals: { subagentPreference: "preferred" } },
+    logStoreEvent: (name, data) => trace.push({ name, data }),
+  });
+  const scheduler = schedulerFor(live);
+  apply({ type: "command.scheduled", run, command: schedule });
+  restore(persist());
+  const prepared = await scheduler.prepareSchedule({ command: schedule, run, signal });
+  assert.ok(prepared);
+  apply(prepared);
+  const beforeDispatch = persist();
+  const driveScheduler = async (command, port = scheduler) => {
+    const events = await runtime.executeRuntimeV2SchedulerLifecycle({ command, scheduler: port, signal,
+      getScheduledSubagents: () => state.subagents, commitPrepared: async draft => apply(draft) });
+    events.forEach(apply);
+  };
+  currentVersion = beforeVersion;
+  await driveScheduler(schedule);
+  assert.equal(state.subagents[0].status, "canceled");
+  assert.deepEqual(started, [], "a changed file cannot open a child provider request");
+  assert.equal(runtime.decideNextCommands(state, decision)[0].kind, "request_model");
+
+  currentVersion = version;
+  restore(beforeDispatch);
+  await driveScheduler(schedule);
+  const child = state.subagents[0];
+  assert.equal(child.id, prepared.jobs[0].id, "cold dispatch uses the saved identity");
+  assert.equal(nextId, 1);
+  assert.deepEqual(child.allowedPaths, [reviewed]);
+  assert.equal(child.accessMode, "read");
+  const savedRunning = persist();
+  assert.equal(runtime.runtimeV2ProactiveSchedulesToRestore(state)[0].idempotencyKey, schedule.idempotencyKey);
+  await scheduler.execute({ command: schedule, run, signal, scheduledSubagents: state.subagents });
+  assert.deepEqual(started, [child.id], "replay under the same live owner cannot dispatch a second request");
+  assert.ok(savedRunning.events.some(event => event.type === "subagent.telemetry"));
+
+  await Promise.race([firstRequest, checkedChild.then(fixture => {
+    assert.fail(`child finished without reaching the provider: ${fixture.result.summary}`);
+  })]);
+  try {
+    const [parent] = runtime.decideNextCommands(state, decision);
+    assert.equal(parent.kind, "request_model");
+    apply({ type: "command.scheduled", run, command: parent });
+    apply({ type: "provider.responded", run, idempotencyKey: parent.idempotencyKey, result: { visibleText: "", diagnostics: [], toolCalls: [
+      { id: "parent-write", name: "replace_in_file", arguments: { path: remaining } },
+    ] } });
+    const [parentWrite] = runtime.decideNextCommands(state, decision);
+    apply({ type: "command.scheduled", run, command: parentWrite });
+    assert.equal(live.childTelemetry.get(child.id).closedAt, null, "the child request remains in flight while the parent writes");
+    await new Promise(resolve => setTimeout(resolve, 5));
+    apply({ type: "tool.completed", run, idempotencyKey: parentWrite.idempotencyKey, status: "succeeded", effectKind: "workspace_change",
+      evidence: [{ id: "committed-settings", kind: "mutation", target: remaining, version: `sha256-${"c".repeat(64)}`, previousVersion: beforeVersion }] });
+  } finally {
+    finishRequest();
+  }
+  const checked = await checkedChild;
+  assert.equal(checked.modelProgressMarks, 2);
+  assert.equal(checked.result.evidence[0].version, version);
+  const [join] = runtime.decideNextCommands(state, { ...decision, settledProactiveJobIds: [child.id] });
+  assert.equal(join.kind, "join_subagents");
+  apply({ type: "command.scheduled", run, command: join });
+  await driveScheduler(join);
+  assert.equal(state.subagents[0].status, "completed");
+  assert.ok(state.events.some(event => event.type === "subagent.handoff_delivered" && event.jobId === child.id));
+  assert.ok(trace.some(entry => entry.name === "runtime_v2_subagent_batch_joined" && entry.data.parentEvidenceProgressOverlap));
+  assert.equal(runtime.deriveRuntimeV2ReviewDispositionLedger(state).pendingBlockingCount, 0);
+  apply({ type: "phase.changed", run, phase: "validating", reason: "Parent changes are committed." });
+  assert.equal(runtime.decideNextCommands(state, decision)[0].kind, "execute_validation");
+
+  restore(savedRunning);
+  const resumedScheduler = schedulerFor(newLive());
+  await runtime.restoreRuntimeV2ProactiveSchedules({ state, scheduler: resumedScheduler, signal, commit: async draft => apply(draft) });
+  await checkedChild;
+  assert.deepEqual(started, [child.id, child.id], "a cold restart reopens the same read-only identity");
+  assert.equal(nextId, 1);
+  currentVersion = beforeVersion;
+  const [resumedJoin] = runtime.decideNextCommands(state, { ...decision, settledProactiveJobIds: [child.id] });
+  apply({ type: "command.scheduled", run, command: resumedJoin });
+  await driveScheduler(resumedJoin, resumedScheduler);
+  assert.equal(state.subagents[0].status, "canceled");
+  assert.ok(!state.events.some(event => event.type === "subagent.handoff_delivered"));
+});
+
+test("restore cancels an old automatic queued job without opening a provider request", async () => {
+  const runtime = loadTsWithMocks("src/lib/runtime-v2/index.ts", new Map());
+  const owner = { workspaceKey: "/fixture", sessionKey: "session", sessionEpoch: "epoch", clientSubmissionId: "submit", turnId: "turn" };
+  const run = { sessionKey: owner.sessionKey, sessionEpoch: owner.sessionEpoch, turnId: owner.turnId, runId: "run", parentRunId: null, attemptId: "attempt" };
+  let state = null;
+  const apply = (draft) => {
+    const sequence = state?.nextSequence ?? 0;
+    state = runtime.transition(state, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence, eventId: `retired-event-${sequence}`, at: sequence + 1, ...draft });
+  };
+  apply({ type: "turn.admitted", turn: owner, strategy: "execute", objective: "Repair Console errors", constraints: [], acceptanceCriteria: [] });
+  apply({ type: "run.started", run, phase: "observing" });
+  const proactiveKey = "a".repeat(64);
+  const command = { idempotencyKey: "old-schedule", run, kind: "schedule_subagents", phase: "observing", payload: { proactiveKey } };
+  apply({ type: "command.scheduled", run, command });
+  const { jobs } = runtime.scheduleRuntimeV2Subagents({ parentRun: run, maxActiveJobs: 1, requestedAt: 2, nextId: () => "old-job",
+    candidates: [{ scopeKey: "proactive:explore:old-scope", proactiveKey, taskKind: "explore", accessMode: "read",
+      objective: "Confirm known package versions", allowedPaths: ["Packages/manifest.json"] }] });
+  apply({ type: "subagents.scheduled", run, maxActiveSubagents: 1, jobs });
+  apply({ type: "command.completed", run, idempotencyKey: command.idempotencyKey, status: "succeeded" });
+  const { createRuntimeV2SchedulerPort } = loadTsWithMocks("src/store/runtimeV2/executionSchedulerPort.ts", new Map([
+    ["./executionSubagentRunner", { startRuntimeV2Child() { assert.fail("legacy automatic job must not start"); } }],
+  ]));
+  const live = { messages: [], childRuns: new Map(), childAbortControllers: new Map() };
+  const scheduler = createRuntimeV2SchedulerPort({ live, now: () => 7, logStoreEvent() {} });
+  await runtime.restoreRuntimeV2ProactiveSchedules({ state, scheduler, signal: new AbortController().signal, commit: async draft => apply(draft) });
+  assert.equal(state.subagents[0].status, "canceled");
+  assert.equal(state.events.filter(event => event.type === "subagent.telemetry").length, 0);
+  assert.equal(runtime.deriveRuntimeV2SubagentConcurrency(state.subagents).peakInFlight, 0);
+  assert.equal(runtime.runtimeV2ProactiveSchedulesToRestore(state).length, 0);
 });
 
 test("resolveSubagentCapacityPolicy scales up to 7 subagents on high memory and responds to configSlice override clearing", async () => {

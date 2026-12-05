@@ -1,5 +1,6 @@
 import { isRuntimeV2LifecycleDeadlineError, type RuntimeV2Command, type RuntimeV2EventDraft } from "../../lib/runtime-v2";
 import { executeTool } from "../../lib/toolExecutor";
+import { formatSourceNavigationForModel, isSourceNavigationResult } from "../../lib/sourceNavigation";
 import { authorizationFor, boundedToolContent, nextEvidenceId, upsertRuntimeV2ContextAnchor, type RuntimeV2ExecutionPortsInput } from "./executionContext";
 import { executeRuntimeV2ToolWithDeadline, logRuntimeV2ToolDeadline } from "./executionToolDeadline";
 import { runtimeV2AutomaticObservationDeferredReceipt } from "./executionToolGateReceipt";
@@ -20,8 +21,7 @@ export async function collectRuntimeV2WorkspaceObservation(
     target: input.context.runWorkspace || "workspace",
   });
   try {
-    const overview = boundedToolContent(
-      await executeRuntimeV2ToolWithDeadline({
+    const result = await executeRuntimeV2ToolWithDeadline({
         toolName: "get_project_skeleton",
         activity: {
           run: command.run,
@@ -51,9 +51,9 @@ export async function collectRuntimeV2WorkspaceObservation(
             skillCatalog: input.context.skillCatalog,
           },
         ),
-      }),
-      12_000,
-    );
+    });
+    const navigation = isSourceNavigationResult(result);
+    const overview = navigation ? formatSourceNavigationForModel(result, 8_000) : boundedToolContent(result, 12_000);
     const evidenceId = nextEvidenceId(input.live);
     upsertRuntimeV2ContextAnchor(input.live, {
       key: "workspace-overview",
@@ -73,7 +73,7 @@ export async function collectRuntimeV2WorkspaceObservation(
       run: command.run,
       evidence: {
         id: evidenceId,
-        kind: "source",
+        kind: navigation ? "tool" : "source",
         target: input.context.runWorkspace || "workspace",
         version: null,
       },

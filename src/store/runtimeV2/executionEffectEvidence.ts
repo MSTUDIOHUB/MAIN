@@ -2,12 +2,14 @@ import {
   BUILTIN_WORKSPACE_MUTATION_TOOL_NAMES,
   resolveWorkspaceMutationTargets,
 } from "../../lib/workspaceMutationTools";
-import { getFileMetadata, readFileWindow } from "../../lib/ipc";
+import { getFileMetadata, observeWorktreeAbsence, readFileWindow } from "../../lib/ipc";
 import { getMcpToolOrigin } from "../../lib/mcpClient";
 import { normalizeMcpWorkspace } from "../../lib/workspaceMcp";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
+import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
 import type { RuntimeV2ToolEffectKind } from "../../lib/runtime-v2";
-import { RUNTIME_V2_SOURCE_READ_TOOL_NAMES, isRuntimeV2ReadOnlyToolName } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { deriveRuntimeV2WorkspaceNetChanges } from "../../lib/runtime-v2/validationReceipt";
+import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, RUNTIME_V2_SOURCE_READ_TOOL_NAMES, isRuntimeV2ReadOnlyToolName } from "../../lib/runtime-v2/workspaceReadPolicy";
 import {
   authorizationFor,
   isRuntimeV2ObservationRisk,
@@ -19,6 +21,24 @@ import {
   runtimeV2ToolRiskForCall,
 } from "./executionAuthorizationContext";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
+import { aggregateForCurrentTurn } from "./executionAggregate";
+
+export async function observeRuntimeV2CreatedPathRemovals(ports: RuntimeV2ExecutionPortsInput) {
+  const workspace = ports.context.runWorkspace;
+  const aggregate = aggregateForCurrentTurn(ports);
+  if (!workspace || !aggregate || runtimeV2ToolCapabilityRestriction(ports, "read_file") ||
+      runtimeV2ToolApprovalCapability(ports, "read_file")) return [];
+  const candidates = deriveRuntimeV2WorkspaceNetChanges(aggregate)
+    .filter(change => change.status === "created" && change.version).slice(0, 32);
+  if (!candidates.length) return [];
+  try {
+    const absent = new Set(await observeWorktreeAbsence(workspace, candidates.map(change => change.target)));
+    return candidates.flatMap(({ target, version }) => absent.has(target) && version
+      ? [{ target, priorMutationVersion: version }] : []);
+  } catch {
+    return [];
+  }
+}
 
 export async function boundUnityWorkspaceWriteVersions(ports: RuntimeV2ExecutionPortsInput, name: string, args: Record<string, unknown>, target: string) {
   const entry = authorizationFor(ports).toolCatalog.lookup(name);
@@ -47,7 +67,8 @@ export async function boundUnityWorkspaceWriteVersions(ports: RuntimeV2Execution
     const current = await Promise.all(paths.map(sample));
     return paths.flatMap((path, index) => {
       const version = current[index];
-      return version && previous[index] && version !== previous[index] ? [{ target: path, version }] : [];
+      const previousVersion = previous[index];
+      return version && previousVersion && version !== previousVersion ? [{ target: path, version, previousVersion }] : [];
     });
   };
 }
@@ -59,23 +80,29 @@ export function runtimeV2ToolEvidenceProjection(input: {
   readonly target: string;
   readonly result: Record<string, unknown> | null;
 }): {
-  readonly targets: readonly { target: string; version?: string }[];
+  readonly targets: readonly { target: string; version?: string; previousVersion?: string | null }[];
   readonly kind: "source" | "mutation" | "tool";
   readonly effectKind?: RuntimeV2ToolEffectKind;
   readonly operationName?: string;
 } {
+  if (input.toolName === ENABLE_UNITY_OFFICIAL_MCP_TOOL && input.result?.enabled === true) {
+    return { targets: [{ target: input.target }], kind: "tool", effectKind: "external_operation", operationName: input.toolName };
+  }
   const authorization = authorizationFor(input.ports);
   const tool = authorization.toolCatalog.lookup(input.toolName);
   const builtIn = tool.status === "resolved" && tool.entry.source === "built_in";
   if (builtIn && BUILTIN_WORKSPACE_MUTATION_TOOL_NAMES.has(tool.entry.executionName) && input.result?.success === true) {
     const entries = tool.entry.executionName === "unity_create_scene"
-      ? [{ path: input.result.path || input.target, version: input.result.version }]
+      ? [{ path: input.result.path || input.target, version: input.result.version, previousVersion: "deleted" }]
       : input.result.mutationVersions;
     const targets = Array.isArray(entries) ? entries.flatMap(entry => {
       const target = normalizeValidationWorkspaceCwd(entry?.path, input.ports.context.runWorkspace);
       const version = entry?.version;
+      const previousVersion = entry?.previousVersion;
       return target && target !== "." && typeof version === "string" && /^(?:sha256-[a-f0-9]{64}|deleted)$/.test(version)
-        ? [{ target, version }] : [];
+        ? [{ target, version, ...(previousVersion === null || typeof previousVersion === "string" &&
+            /^(?:sha256-[a-f0-9]{64}|deleted|present)$/.test(previousVersion) ? { previousVersion } : {}) }]
+        : [];
     }) : [];
     return targets.length ? { targets, kind: "mutation", effectKind: "workspace_change" }
       : { targets: [], kind: "tool", effectKind: "observation" };
@@ -100,13 +127,32 @@ export function recordRuntimeV2CommittedToolEffect(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
   readonly effectKind: RuntimeV2ToolEffectKind | undefined;
   readonly status: "succeeded" | "failed" | "blocked";
+  readonly mutatedTargets?: readonly string[];
 }): boolean {
   if (input.status !== "succeeded" || !input.effectKind || input.effectKind === "observation") return false;
   if (input.effectKind !== "workspace_change") return true;
   input.ports.live.hasExecutedMutationEffect = true;
   input.ports.live.correctiveValidationCommand = null;
-  input.ports.live.mutationSourceCoverageByToolCallId.clear();
-  input.ports.live.latestProviderRequestSourceCoverage = [];
+  const targets = (input.mutatedTargets || []).map((target) => String(target || "").trim()).filter(Boolean);
+  if (targets.length === 0) {
+    input.ports.live.mutationSourceCoverageByToolCallId.clear();
+    input.ports.live.latestProviderRequestSourceCoverage = [];
+    return true;
+  }
+  const overlapsMutated = (candidate: string) =>
+    targets.some((target) => workspacePathsReferToSameFile(target, candidate));
+  for (const [callId, coverages] of [...input.ports.live.mutationSourceCoverageByToolCallId.entries()]) {
+    const retained = coverages.filter((entry) => !overlapsMutated(entry.target));
+    if (retained.length === 0) {
+      input.ports.live.mutationSourceCoverageByToolCallId.delete(callId);
+    } else if (retained.length !== coverages.length) {
+      input.ports.live.mutationSourceCoverageByToolCallId.set(callId, retained);
+    }
+  }
+  input.ports.live.latestProviderRequestSourceCoverage =
+    input.ports.live.latestProviderRequestSourceCoverage.filter(
+      (entry) => !overlapsMutated(entry.target),
+    );
   return true;
 }
 

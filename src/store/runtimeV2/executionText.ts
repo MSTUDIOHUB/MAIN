@@ -1,5 +1,6 @@
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
 import { skillCatalogContextCharBudget } from "../../lib/agentSkills";
+import { formatSourceNavigationForModel, isSourceNavigationResult } from "../../lib/sourceNavigation";
 
 export function stringValue(value: unknown, max = 24_000): string {
   return typeof value === "string" ? value.trim().slice(0, max) : "";
@@ -38,6 +39,11 @@ export function boundedRuntimeV2ToolContent(
   budget?: RuntimeContextBudget | null,
   options: { readonly parallelReadCount?: number } = {},
 ): string {
+  if (isSourceNavigationResult(value)) {
+    const count = Math.max(1, Math.floor(Number(options.parallelReadCount) || 1));
+    const share = Math.max(1, Math.floor((budget?.readWindowChars ?? 12_000) / count));
+    return formatSourceNavigationForModel(value, Math.min(share, 8_000));
+  }
   if (toolName === "read_file" || toolName === "load_skill") return runtimeV2SourceToolContent(value);
   if (toolName !== "run_command") return boundedToolContent(value);
   const admitted = Math.floor(Number(budget?.readWindowChars));
@@ -102,7 +108,7 @@ export function runtimeV2ContextBoundToolArguments(
     };
   }
   if (
-    toolName !== "read_file" ||
+    !["read_file", "get_project_skeleton", "get_file_outline"].includes(toolName) ||
     args.__raw === true ||
     !budget
   ) {
@@ -131,6 +137,6 @@ export function runtimeV2ParallelReadCount(
 ): number {
   return Math.max(
     1,
-    calls.filter((call) => ["read_file", "load_skill", "run_command", "knowledge_search", "knowledge_get_excerpt"].includes(call.name)).length,
+    calls.filter((call) => ["read_file", "get_project_skeleton", "get_file_outline", "load_skill", "run_command", "knowledge_search", "knowledge_get_excerpt"].includes(call.name)).length,
   );
 }

@@ -1,13 +1,14 @@
 // @ts-nocheck
-import { isQueuedWorkspaceGuidanceEligible } from "../store/workspaceGuidance";
-import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
-import { IconAt, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconChevronUp as IconChevronUpIcon, IconImageIcon, IconRefresh, IconSearch, IconSettings, IconStop, IconZap, IconGlobe, IconShield, IconSubagent } from "./Icons";
+import { isQueuedChatGuidanceEligible, isQueuedWorkspaceGuidanceEligible } from "../store/workspaceGuidance";
+import React, { useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
+import { IconAt, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconChevronUp as IconChevronUpIcon, IconImageIcon, IconRefresh, IconSearch, IconSettings, IconStop, IconZap, IconGlobe, IconShield, IconSubagent, IconGauge } from "./Icons";
 import MainOnboardingPanel from "./MainOnboardingPanel";
 import ProjectInitReviewModal from "./ProjectInitReviewModal";
 import KnowledgePicker from "./KnowledgePicker";
 import { getKnowledgePickerSession, applyKnowledgePickerSelection } from "../lib/knowledgePicker";
 import { knowledgeReferenceIdentity, type KnowledgeReference } from "../lib/knowledgeReferences";
-import { resolveSessionWorkspaceKey } from "../lib/sessionTypes";
+import { GLOBAL_CHAT_KEY, resolveSessionRuntimeKey, resolveSessionWorkspaceKey } from "../lib/sessionTypes";
+import { getLiveTurnProviderUsage, subscribeTurnProviderUsage, summarizeTurnProviderUsage } from "../lib/providerTokenUsage";
 import ToggleSwitch from "./ToggleSwitch";
 import type { ProjectInitReviewPhase } from "./ProjectInitReviewModal";
 import { getAllWorkspaceFiles, fuzzyFilterFiles } from "../utils/fsUtils";
@@ -15,6 +16,8 @@ import { compressImage, getImageFilesFromClipboard, processImageFile } from "../
 import { estimateTokens } from "../lib/contextTrim";
 import { ingestAttachmentBytes } from "../lib/ipc";
 import { useAppStore } from "../store/useAppStore";
+import { getPendingSessionCancellation } from "../store/sessionCancellationBarrier";
+import { useEffectiveThemeMode } from "./useThemePalette";
 import type { AgentMessage, ContentPart } from "../lib/agentMessages";
 import { createWorkspaceFileIndexController } from "../lib/workspaceFileIndex";
 import { getIntentPolicy, getMainIntentShortcuts, getRunIntentCategoryLabel, getRunIntentLabel, parseMainDebugShortcut, parseMainIntentShortcutForMode, resolveComposerIntentSuggestion } from "../lib/runIntent";
@@ -36,7 +39,7 @@ import {
   buildProjectRulesPreview,
   updateProjectRulesPreview,
 } from "../lib/projectInit";
-import { parseGrillMeCommand } from "../lib/grillMe";
+import { GRILL_ME_COMMAND, GRILL_ME_COMMAND_ALIASES, parseGrillMeCommand } from "../lib/grillMe";
 import type { ProjectInitPreview } from "../lib/projectInit";
 import { projectInitIpcIo } from "../lib/projectInitIpc";
 import {
@@ -259,6 +262,10 @@ export default function Composer({
     documentRef?: import("../lib/planDocuments").PlanDocumentRef;
   } | null>(null);
   const [showWebSearchPanel, setShowWebSearchPanel] = useState(false);
+  const [isCloudUsageHovered, setIsCloudUsageHovered] = useState(false);
+  const [isCloudUsageFocused, setIsCloudUsageFocused] = useState(false);
+  const [isCloudUsagePinned, setIsCloudUsagePinned] = useState(false);
+  const [cloudUsageDismissed, setCloudUsageDismissed] = useState(false);
   const [allFiles, setAllFiles] = useState<string[]>([]);
   const [isFilesLoading, setIsFilesLoading] = useState(false);
   const [isSubmitPending, setIsSubmitPending] = useState(false);
@@ -274,6 +281,7 @@ export default function Composer({
   const skillLoadRequestIdRef = useRef(0);
   const skillLoadOwnerRef = useRef(null);
   const webSearchPanelRef = useRef<HTMLDivElement>(null);
+  const cloudUsageRef = useRef<HTMLDivElement>(null);
   const composerShellRef = useRef<HTMLDivElement>(null);
   const helpButtonRef = useRef<HTMLButtonElement>(null);
   const slashAnchorRef = useRef(-1);
@@ -292,9 +300,27 @@ export default function Composer({
   // ── Context usage estimation ──
   const agentMessages = useAppStore((s) => s.agentMessages);
   const activeProfile = useAppStore((s) => s.config.activeProfile);
-  const themeMode = useAppStore((s) => s.config.themeMode);
+  const themeMode = useEffectiveThemeMode();
   const contextLimit = useAppStore((s) => s.config.local.contextLimit);
   const language = useAppStore((s) => s.config.language);
+  const usageSessionKey = useAppStore((s) => resolveSessionRuntimeKey(s.currentWorkspace, s.currentSessionId));
+  const usageTurnId = useAppStore((s) => {
+    if (s.currentTurnId && s.conversationTurns.some((turn) => turn.id === s.currentTurnId && turn.uiVisibility !== "internal")) {
+      return s.currentTurnId;
+    }
+    for (let index = s.conversationTurns.length - 1; index >= 0; index--) {
+      const turn = s.conversationTurns[index];
+      if (turn.uiVisibility !== "internal") return turn.id;
+    }
+    return null;
+  });
+  const usageCheckpoint = useAppStore((s) => usageTurnId ? s.runtimeV2Checkpoints[usageTurnId] : undefined);
+  const usageOwner = useMemo(() => usageSessionKey && usageTurnId
+    ? { sessionKey: usageSessionKey, turnId: usageTurnId } : null, [usageSessionKey, usageTurnId]);
+  const getUsageSnapshot = useCallback(() => getLiveTurnProviderUsage(usageOwner), [usageOwner]);
+  const liveUsage = useSyncExternalStore(subscribeTurnProviderUsage, getUsageSnapshot);
+  const apiUsage = useMemo(() => summarizeTurnProviderUsage(usageOwner, liveUsage, usageCheckpoint),
+    [usageOwner, liveUsage, usageCheckpoint]);
   const storeInput = useAppStore((s) => s.input);
   const setStoreInput = useAppStore((s) => s.setInput);
   const workspaceContentVersion = useAppStore((s) => s.workspaceContentVersion);
@@ -303,6 +329,7 @@ export default function Composer({
   const skills = useAppStore((s) => s.skills);
   const externalSkillSelections = useAppStore((s) => s.externalSkillSelections);
   const externalSkillSources = useAppStore((s) => s.externalSkillSources);
+  const builtinEngineeringSkillModes = useAppStore((s) => s.builtinEngineeringSkillModes);
   const isPlanApproved = useAppStore((s) => s.isPlanApproved);
   const planTasks = useAppStore((s) => s.planTasks);
   const planStage = useAppStore((s) => s.planStage);
@@ -318,12 +345,15 @@ export default function Composer({
   const setWebSearchEnabled = useAppStore((s) => s.setWebSearchEnabled);
   const setWebSearchProvider = useAppStore((s) => s.setWebSearchProvider);
   const [draftInput, setDraftInput] = useState(storeInput);
+  const [draftOwnerKey, setDraftOwnerKey] = useState(knowledgeOwnerKey);
+  const lastSyncedStoreInput = useRef(storeInput);
   const [debouncedInput, setDebouncedInput] = useState(storeInput);
   const mainIntentShortcuts = useMemo(
     () => getMainIntentShortcuts(language === "en" ? "en" : "zh", { mainModeKey: "main_mode" }),
     [language],
   );
   const isLightTheme = themeMode === "light";
+  const isChatComposer = resolveSessionWorkspaceKey(currentWorkspace) === GLOBAL_CHAT_KEY;
   const composerCanStop = typeof isRunActive === "boolean" ? isRunActive : isStreaming;
   const resolvedTurnIngressMode: TurnIngressMode = turnIngressMode || (
     composerCanStop ? "guidance_or_queue" : "submit"
@@ -354,15 +384,19 @@ export default function Composer({
   const mentionHintUpDown = language === "en" ? "↑↓ Navigate" : "↑↓ 导航";
   const mentionHintEnter = language === "en" ? "↵ Select" : "↵ 选择";
   const mentionHintEsc = language === "en" ? "Esc Close" : "Esc 关闭";
-  const concurrentSubmitButtonTitle = language === "en"
-    ? "Queue as a durable next turn. It will start in FIFO order after the current run. Enter queues by default."
-    : "排队为持久化的新回合；当前执行结束后按 FIFO 顺序开始。回车默认排队。";
+  const concurrentSubmitButtonTitle = isChatComposer
+    ? (language === "en"
+      ? "Enter queues this message for after the current turn. Chat keeps the most recent queued message."
+      : "回车默认排队，当前回合正常结束后发送。聊天队列保留最近一条消息。")
+    : (language === "en"
+      ? "Enter queues this message. Queued messages start in order after normal completion and return to the composer when you stop the current turn."
+      : "回车默认排队。当前回合正常结束后按顺序发送，手动停止时退回输入框。");
   const autoReviewTitle = language === "en"
-    ? "Auto Review: approve non-destructive tool requests in this session, including file changes, commands, local file reads, MCP actions, and browser validation."
-    : "自动审查：本会话内自动批准非破坏性工具请求，包括文件修改、终端命令、本地文件读取、MCP 动作和浏览器验证。";
+    ? "Auto Review approves eligible actions within this session’s allowed scopes. Desktop control and destructive actions require approval each time."
+    : "自动审查会批准本会话授权范围内的操作。桌面控制和破坏性操作每次单独审批。";
   const autoReviewLockedTitle = language === "en"
-    ? "Auto Review is active for this run and can be changed after the run stops."
-    : "自动审查已在本轮执行中启用，执行停止后才能关闭。";
+    ? "Auto Review is active for this run and can be changed after it stops. Desktop control and destructive actions require approval each time."
+    : "自动审查已在本轮启用，可在本轮结束后修改。桌面控制和破坏性操作每次单独审批。";
   const subagentPreferenceTitle = language === "en"
     ? preferSubagents
       ? "Proactive collaboration is on. MAIN launches subagents for independent work when the model lane allows it. The parent keeps progressing, and simple or linear work stays direct."
@@ -382,22 +416,31 @@ export default function Composer({
   const workspaceQueueEntries = workspaceTurnQueue?.sessionKey === activeSessionKey
     ? workspaceTurnQueue?.entries || []
     : [];
+  const workspaceDraftsReady = workspaceTurnQueue?.sessionKey === activeSessionKey &&
+    Boolean(workspaceTurnQueue?.returnedDrafts?.length);
   // The idle head passes through durable admission before it starts. Only
   // entries waiting behind another turn belong in the visible queue.
   const queuedWorkspaceEntries = workspaceQueueEntries.filter((entry, index) =>
     (entry.status === "persisting" || entry.status === "queued") &&
     (index > 0 || composerRunActive)
   );
-  const workspaceComposer = Boolean(String(currentWorkspace || "").trim());
-  const visibleLegacyQueuedMessage = workspaceComposer ? null : queuedUserMessage;
-  const queuedTurnCount = queuedWorkspaceEntries.length + (visibleLegacyQueuedMessage ? 1 : 0);
+  const queuedChatMessage = isChatComposer && activeSessionKey &&
+    (!queuedUserMessage?.sessionKey || queuedUserMessage.sessionKey === activeSessionKey)
+    ? queuedUserMessage : null;
+  const queuedTurnCount = queuedWorkspaceEntries.length + (queuedChatMessage ? 1 : 0);
   const queuedGuidanceAvailable = composerGuidanceAvailable && runtimeV2Guidance && !guidancePending && !activeGuidance;
   const queuedRows = queuedWorkspaceEntries.map(entry => ({
     id: entry.receipt.receiptId,
     text: entry.instruction.payload.text,
-    guide: isQueuedWorkspaceGuidanceEligible(entry),
+    guidanceSource: isQueuedWorkspaceGuidanceEligible(entry) ? { receiptId: entry.receipt.receiptId } : null,
   }));
-  if (visibleLegacyQueuedMessage) queuedRows.push({ id: visibleLegacyQueuedMessage.id, text: visibleLegacyQueuedMessage.text, guide: false });
+  if (queuedChatMessage) queuedRows.push({
+    id: queuedChatMessage.id,
+    text: queuedChatMessage.text,
+    guidanceSource: queuedChatMessage.sessionKey === activeSessionKey &&
+      (!queuedChatMessage.afterTurnId || queuedChatMessage.afterTurnId === guidanceTarget?.turnId) &&
+      isQueuedChatGuidanceEligible(queuedChatMessage) ? { queuedMessageId: queuedChatMessage.id } : null,
+  });
   const activeGuidancePreview = String(activeGuidance?.text || "").trim();
   const hasGuidanceUnsupportedPayload =
     contextMentions.length > 0 || attachedFiles.length > 0 || pendingImages.length > 0;
@@ -509,10 +552,80 @@ export default function Composer({
     return () => clearTimeout(timer);
   }, [draftInput]);
 
+  const mergeRestoredDraftContext = useCallback(({ images, knowledgeReferences: references }) => {
+    if (images?.length) setPendingImages(current => [...new Set([...current, ...images])]);
+    if (references?.length) setKnowledgeReferences(current => [...new Map(
+      [...current, ...references].map(reference => [knowledgeReferenceIdentity(reference), reference]),
+    ).values()]);
+  }, []);
+
   useEffect(() => {
-    if (composerRunActive) return;
+    const ownerChanged = draftOwnerKey !== knowledgeOwnerKey;
+    if (ownerChanged) {
+      setDraftOwnerKey(knowledgeOwnerKey);
+      setPendingImages([]);
+    } else {
+      if (composerRunActive || queuedChatMessage || workspaceDraftsReady) return;
+      if (isChatComposer && lastSyncedStoreInput.current === storeInput) return;
+    }
+    lastSyncedStoreInput.current = storeInput;
     setDraftInput(storeInput || "");
-  }, [composerRunActive, storeInput]);
+  }, [composerRunActive, draftOwnerKey, isChatComposer, knowledgeOwnerKey, queuedChatMessage, storeInput, workspaceDraftsReady]);
+
+  useEffect(() => {
+    if (!workspaceDraftsReady || !workspaceTurnQueue || isSubmitPending || draftOwnerKey !== knowledgeOwnerKey) return;
+    const restored = useAppStore.getState().restoreReturnedWorkspaceDrafts(workspaceTurnQueue, draftInput, hasDraftPayload);
+    if (!restored) return;
+    setDraftInput(restored.text);
+    mergeRestoredDraftContext(restored);
+  }, [draftInput, draftOwnerKey, hasDraftPayload, isSubmitPending, knowledgeOwnerKey, mergeRestoredDraftContext,
+    workspaceDraftsReady, workspaceTurnQueue]);
+
+  useEffect(() => {
+    if (composerRunActive || !queuedChatMessage || !activeSessionKey || draftOwnerKey !== knowledgeOwnerKey) return;
+    let active = true;
+    const readOwnedQueue = () => {
+      const state = useAppStore.getState();
+      return active && state.getCurrentSessionKey() === activeSessionKey && state.queuedUserMessage === queuedChatMessage
+        ? state : null;
+    };
+    const settleQueuedChatMessage = async () => {
+      const cancellation = getPendingSessionCancellation(activeSessionKey);
+      if (cancellation) await cancellation.promise.catch(() => {});
+      const state = readOwnedQueue();
+      if (!state || state.isGenerating || !["idle", "error"].includes(state.agentStatus)) return;
+      const outcome = state.conversationTurns.find(turn => turn.id === queuedChatMessage.afterTurnId)?.runtimeOutcome;
+      const canReplay = queuedChatMessage.sessionKey === activeSessionKey && queuedChatMessage.afterTurnId === state.currentTurnId &&
+        outcome?.status === "completed" && outcome.resultKind && outcome.resultKind !== "canceled";
+      if (canReplay) {
+        try {
+          const replayed = await onSendMessage(queuedChatMessage.text, queuedChatMessage.images, {
+            queuedUserMessageId: queuedChatMessage.id,
+          });
+          if (replayed) return;
+        } catch (error) {
+          console.error("Failed to dispatch queued Chat message:", error);
+        }
+      }
+
+      const latest = readOwnedQueue();
+      if (!latest || latest.isGenerating || !["idle", "error"].includes(latest.agentStatus)) return;
+      if (!latest.clearQueuedUserMessage({ expectedId: queuedChatMessage.id, disposition: "restored" })) return;
+      const { text, contextMentions: mentions, attachedFiles: files } = queuedChatMessage;
+      const restoredDraft = [draftInput, text].filter(Boolean).join("\n\n");
+      setDraftInput(restoredDraft);
+      setStoreInput(restoredDraft, { preserveLockedComposerIntent: true });
+      if (!draftInput.trim() && !latest.lockedComposerIntent && queuedChatMessage.runtimeIntentOverride === "plan") {
+        setLockedComposerIntent("plan");
+      }
+      if (mentions?.length) setContextMentions([...new Set([...latest.contextMentions, ...mentions])]);
+      if (files?.length) setAttachedFiles(mergeAttachedFiles(latest.attachedFiles, files));
+      mergeRestoredDraftContext(queuedChatMessage);
+    };
+    void settleQueuedChatMessage();
+    return () => { active = false; };
+  }, [activeSessionKey, composerRunActive, draftInput, draftOwnerKey, knowledgeOwnerKey, mergeRestoredDraftContext,
+    onSendMessage, queuedChatMessage, setAttachedFiles, setContextMentions, setLockedComposerIntent, setStoreInput]);
 
   useEffect(() => {
     if (!restoreDraftRef) return;
@@ -548,12 +661,78 @@ export default function Composer({
     return historyTokens + inputTokens + imageTokens;
   }, [agentMessages, debouncedInput, pendingImages]);
 
+  const showCloudUsageTooltip =
+    activeProfile === "cloud" &&
+    !cloudUsageDismissed &&
+    (isCloudUsageHovered || isCloudUsageFocused || isCloudUsagePinned);
+
+  useEffect(() => {
+    if (activeProfile === "cloud") return;
+    setIsCloudUsageHovered(false);
+    setIsCloudUsageFocused(false);
+    setIsCloudUsagePinned(false);
+    setCloudUsageDismissed(false);
+  }, [activeProfile]);
+
+  useEffect(() => {
+    if (!showCloudUsageTooltip) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setCloudUsageDismissed(true);
+        setIsCloudUsagePinned(false);
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [showCloudUsageTooltip]);
+
+  useEffect(() => {
+    if (!isCloudUsagePinned) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (cloudUsageRef.current && !cloudUsageRef.current.contains(event.target as Node)) {
+        setIsCloudUsagePinned(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    return () => document.removeEventListener("mousedown", handlePointerDown);
+  }, [isCloudUsagePinned]);
+
   const rawUsagePercent = contextLimit > 0 ? (currentTokens / contextLimit) * 100 : 0;
   const usagePercent = Math.min(100, Math.round(rawUsagePercent * 10) / 10);
-  const cloudTokenLabel = language === "en" ? `~${currentTokens} tok` : `~${currentTokens} tokens`;
-  const cloudTokenTitle = language === "en"
-    ? "Cloud mode does not use the local context compression limit"
-    : "云端模式不使用本地上下文压缩阈值";
+  const usageEnglish = language === "en";
+  const tokenNumber = (count: number) => count.toLocaleString(usageEnglish ? "en-US" : "zh-CN");
+  const cloudUsageTriggerLabel = usageEnglish ? "Cloud token usage" : "云端 Token 用量";
+  const contextLabel = usageEnglish ? "Estimated context" : "预估上下文消耗";
+  const cloudContextEstimate = `~${tokenNumber(currentTokens)} tokens`;
+  const contextTitle = usageEnglish
+    ? "Estimated tokens for the current conversation history, draft and pending images"
+    : "估算当前会话历史、草稿和待发送图片所占用的 Token";
+  const localContextTitle = `${contextTitle}\n${tokenNumber(currentTokens)} / ${tokenNumber(contextLimit)} tokens`;
+  const apiLabel = usageEnglish ? "Turn API reported" : "本轮 API 已回报";
+  const usageWaiting = usageEnglish ? "waiting for usage" : "等待回报";
+  const usageMissing = usageEnglish ? "unavailable" : "未提供";
+  const usagePartial = usageEnglish ? " (partial)" : "（部分）";
+  const apiUsageValue = apiUsage.reported
+    ? `${tokenNumber(apiUsage.totalTokens)} tokens${apiUsage.unreported || apiUsage.restored ? usagePartial : ""}`
+    : apiUsage.pending ? usageWaiting : usageOwner ? usageMissing : "—";
+  const apiDetails = apiUsage.reported ? [
+    usageEnglish
+      ? `Input ${tokenNumber(apiUsage.inputTokens)} · Output ${tokenNumber(apiUsage.outputTokens)}`
+      : `输入 ${tokenNumber(apiUsage.inputTokens)} · 输出 ${tokenNumber(apiUsage.outputTokens)}`,
+    ...(apiUsage.cacheReports ? [usageEnglish
+      ? `Cached input ${tokenNumber(apiUsage.cachedInputTokens)}${apiUsage.cacheReports !== apiUsage.reported ? usagePartial : ""}`
+      : `缓存命中输入 ${tokenNumber(apiUsage.cachedInputTokens)}${apiUsage.cacheReports !== apiUsage.reported ? usagePartial : ""}`] : []),
+    ...(apiUsage.cacheReports === apiUsage.reported ? [usageEnglish
+      ? `Uncached input ${tokenNumber(apiUsage.inputTokens - apiUsage.cachedInputTokens)}`
+      : `缓存未命中输入 ${tokenNumber(apiUsage.inputTokens - apiUsage.cachedInputTokens)}`] : []),
+  ] : [];
+  const apiExtraLines = [
+    ...apiDetails,
+    ...(apiUsage.pending ? [usageEnglish ? `${apiUsage.pending} requests pending` : `${apiUsage.pending} 次请求等待回报`] : []),
+    ...(apiUsage.unreported ? [usageEnglish ? `${apiUsage.unreported} requests without usage` : `${apiUsage.unreported} 次请求未回报用量`] : []),
+    ...(apiUsage.restored ? [usageEnglish ? "Restored usage covers saved model responses" : "恢复的用量覆盖已保存的模型响应"] : []),
+  ];
 
   const ensureWorkspaceFilesLoaded = useCallback(async (options?: { forceRefresh?: boolean }) => {
     if (!currentWorkspace) {
@@ -627,14 +806,14 @@ export default function Composer({
         kind: "workspace_command" as const,
         key: "workspace:grill-me",
         optionId: "grill-me",
-        command: "/grill-me",
-        label: language === "en" ? "Grill-Me Plan Interview" : "追问式规划访谈",
+        command: GRILL_ME_COMMAND[language === "en" ? "en" : "zh"],
+        label: language === "en" ? "Grill-Me Plan Interview" : "先澄清需求",
         description: composerRunActive
           ? (language === "en" ? "Available after the current run stops." : "当前执行结束后可用。")
           : (language === "en"
             ? "Interview me on design tradeoffs and edge cases before finalizing the plan."
-            : "先围绕设计取舍与边界问题向我追问，对齐后再生成方案。"),
-        aliases: ["grill-me", "grill", "追问", "深度追问", "访谈", "interview"],
+            : "通过提问确认目标、范围和关键取舍，再生成方案。"),
+        aliases: [...GRILL_ME_COMMAND_ALIASES, "interview"],
         disabled: composerRunActive,
       },
       {
@@ -755,7 +934,9 @@ export default function Composer({
     const state = useAppStore.getState();
     return owner && String(state.currentWorkspace || "").trim() === owner.workspace &&
       state.currentSessionId === owner.sessionId && state.skills === owner.skills &&
-      state.externalSkillSelections === owner.externalSkillSelections && state.externalSkillSources === owner.externalSkillSources;
+      state.externalSkillSelections === owner.externalSkillSelections &&
+      state.externalSkillSources === owner.externalSkillSources &&
+      state.builtinEngineeringSkillModes === owner.builtinEngineeringSkillModes;
   }, []);
   useEffect(() => {
     if (!showSkillMenu || !skillMenuOpenRef.current) return;
@@ -763,7 +944,7 @@ export default function Composer({
     const owner = {
       workspace: String(currentWorkspace || "").trim(),
       sessionId: useAppStore.getState().currentSessionId,
-      skills, externalSkillSelections, externalSkillSources,
+      skills, externalSkillSelections, externalSkillSources, builtinEngineeringSkillModes,
     };
     skillLoadOwnerRef.current = owner;
     setSkillCandidates([]);
@@ -781,7 +962,7 @@ export default function Composer({
       setIsSkillsLoading(false);
     });
     return () => { if (skillLoadRequestIdRef.current === requestId) skillLoadRequestIdRef.current += 1; };
-  }, [showSkillMenu, currentWorkspace, skills, externalSkillSelections, externalSkillSources, isCurrentSkillOwner]);
+  }, [showSkillMenu, currentWorkspace, skills, externalSkillSelections, externalSkillSources, builtinEngineeringSkillModes, isCurrentSkillOwner]);
 
   const visibleSkillItems = useMemo(() => filterSkillPickerCandidates(skillCandidates, skillSession?.query || ""), [skillCandidates, skillSession?.query]);
   useEffect(() => { setHighlightedSkillIndex(0); }, [skillSession?.query, skillCandidates]);
@@ -1045,6 +1226,7 @@ export default function Composer({
     closeMentionMenu();
     closeSlashMenu();
     setShowWebSearchPanel(false);
+    setIsCloudUsagePinned(false);
     setShowMainOnboarding(true);
   }, [closeMentionMenu, closeSlashMenu, dismissMainOnboarding,  showMainOnboarding]);
 
@@ -1187,8 +1369,8 @@ export default function Composer({
     if (nextValue) {
       const confirmed = await safeConfirmAsync(
         language === "en"
-          ? "Turn on Auto Review for this session? MAIN will automatically approve non-destructive file changes, terminal commands, local file reads, MCP actions, and browser validation while the session is active."
-          : "要为本会话开启自动审查吗？开启后 MAIN 会自动批准非破坏性文件修改、终端命令、本地文件读取、MCP 动作和浏览器验证。",
+          ? "Turn on Auto Review for this session? MAIN will approve eligible file changes, commands, local file reads, MCP actions, and browser validation. Desktop control and destructive actions require approval each time."
+          : "要为本会话开启自动审查吗？MAIN 会自动批准授权范围内的文件修改、命令、本地读取、MCP 动作和浏览器验证。桌面控制和破坏性操作每次单独审批。",
         { source: "Composer", action: "toggle_auto_review" },
       );
       if (!confirmed) return;
@@ -1204,6 +1386,7 @@ export default function Composer({
   const handleToggleWebSearch = useCallback(() => {
     const nextValue = !webSearchEnabled;
     setWebSearchEnabled(nextValue);
+    setIsCloudUsagePinned(false);
     setShowWebSearchPanel(true);
   }, [setWebSearchEnabled, webSearchEnabled]);
 
@@ -1215,6 +1398,7 @@ export default function Composer({
 
   const handleSubmitComposerMessage = useCallback(async () => {
     const textToSend = draftInput;
+    const storeInputAtSubmit = useAppStore.getState().input;
     const imagesToSend = [...pendingImages];
     const contextMentionsToSend = [...contextMentions];
     const attachedFilesToSend = attachedFiles.map((file) => normalizeAttachedFile(file));
@@ -1259,6 +1443,10 @@ export default function Composer({
         JSON.stringify(current) === JSON.stringify(knowledgeToSend) ? [] : current);
 
       const latestState = useAppStore.getState();
+      if (knowledgeOwnerRef.current === knowledgeOwnerToSend &&
+        storeInputAtSubmit && latestState.input === storeInputAtSubmit) {
+        setStoreInput("", { preserveLockedComposerIntent: true });
+      }
       // A locked intent is a one-shot capability owned by this exact accepted
       // submission. Clear it with a value CAS even if a busy Run kept or
       // changed the Store input while durable admission was pending.
@@ -2080,13 +2268,13 @@ export default function Composer({
                           <div className="min-w-0 flex-1 truncate text-[12px] leading-snug">
                             {row.text.trim() || (language === "en" ? "Turn with attachments or images" : "包含附件或图片的回合")}
                           </div>
-                          {queuedGuidanceAvailable && row.guide && (
+                          {queuedGuidanceAvailable && row.guidanceSource && (
                             <button
                               type="button"
                               data-testid="composer-guide-queued-message"
                               onClick={async () => {
                                 if (guidanceTarget && !await useAppStore.getState().guideWorkspaceRun({
-                                  receiptId: row.id, target: guidanceTarget,
+                                  ...row.guidanceSource, target: guidanceTarget,
                                 })) {
                                   setAttachmentNotice(language === "en" ? "Guidance could not be confirmed. Check the current turn and queue." : "引导未能确认，请查看当前回合和队列。");
                                 }
@@ -2139,20 +2327,116 @@ export default function Composer({
           <div className="flex items-center justify-between gap-3 px-3 py-2.5 bg-[#09090b] rounded-b-xl border-t border-[#27272a]">
             <div className="relative flex min-w-0 flex-wrap items-center gap-2">
 
-              {/* Context Usage Indicator */}
-              <div className="flex items-center gap-1.5 text-[#71717a] font-mono text-[11px] font-semibold select-none">
-                {activeProfile === "cloud" ? (
-                                                    <div className="flex items-center gap-1.5 ml-0.5" title={cloudTokenTitle}>
-                                                      <span className="inline-block h-1.5 w-1.5 rounded-full bg-[#60a5fa]" />
-                                                      <span>{cloudTokenLabel}</span>
-                                                    </div>
-                                                  ) : (
-                                                    <div className="flex items-center gap-1.5 ml-0.5" title={`${currentTokens} / ${contextLimit} Tokens`}>
-                                                      <ContextRing percentage={usagePercent} themeMode={themeMode} />
-                                                      <span>{usagePercent.toFixed(1)}%</span>
-                                                    </div>
-                                                  )}
-              </div>
+              {activeProfile === "cloud" ? (
+                <div
+                  ref={cloudUsageRef}
+                  className="relative flex items-center"
+                  onMouseEnter={() => {
+                    setIsCloudUsageHovered(true);
+                    setCloudUsageDismissed(false);
+                  }}
+                  onMouseLeave={() => {
+                    setIsCloudUsageHovered(false);
+                    if (!isCloudUsageFocused) setCloudUsageDismissed(false);
+                  }}
+                  onBlur={(event) => {
+                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                      setIsCloudUsageFocused(false);
+                      setIsCloudUsagePinned(false);
+                      if (!isCloudUsageHovered) setCloudUsageDismissed(false);
+                    }
+                  }}
+                >
+                  <button
+                    type="button"
+                    data-testid="composer-cloud-usage-trigger"
+                    aria-label={cloudUsageTriggerLabel}
+                    aria-expanded={showCloudUsageTooltip}
+                    onFocus={() => {
+                      setIsCloudUsageFocused(true);
+                      setCloudUsageDismissed(false);
+                    }}
+                    onClick={() => {
+                      setShowWebSearchPanel(false);
+                      setShowMainOnboarding(false);
+                      if (cloudUsageDismissed) {
+                        setCloudUsageDismissed(false);
+                        setIsCloudUsagePinned(true);
+                      } else if (isCloudUsagePinned) {
+                        setIsCloudUsagePinned(false);
+                        setCloudUsageDismissed(true);
+                      } else {
+                        setIsCloudUsagePinned(true);
+                      }
+                    }}
+                    className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150 ${showCloudUsageTooltip ? "is-active" : ""}`}
+                  >
+                    <IconGauge className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                  {showCloudUsageTooltip && (
+                    <div
+                      id="composer-cloud-usage-tooltip"
+                      role="tooltip"
+                      data-testid="composer-cloud-usage-tooltip"
+                      className="absolute bottom-full left-0 z-50 pb-2 select-text"
+                    >
+                      <div
+                        className={`w-max min-w-[236px] max-w-[320px] rounded-xl border px-3 py-2.5 text-[11px] shadow-2xl ${
+                          isLightTheme
+                            ? "border-[#d4d4d8] bg-white text-[#18181b] shadow-[0_16px_40px_rgba(15,23,42,0.16)]"
+                            : "border-[#27272a] bg-[#18181b] text-[#f4f4f5] shadow-[0_16px_40px_rgba(0,0,0,0.45)]"
+                        }`}
+                      >
+                        <div
+                          data-testid="composer-context-estimate"
+                          className="flex items-baseline justify-between gap-4"
+                        >
+                          <span className={isLightTheme ? "text-[#52525b]" : "text-[#a1a1aa]"}>
+                            {contextLabel}
+                          </span>
+                          <span className="font-mono font-semibold">
+                            {cloudContextEstimate}
+                          </span>
+                        </div>
+                        <div className={`mt-1.5 border-t pt-1.5 ${isLightTheme ? "border-[#e4e4e7]" : "border-[#27272a]"}`}>
+                          <div
+                            data-testid="composer-turn-api-usage"
+                            className="flex items-baseline justify-between gap-4"
+                          >
+                            <span className={isLightTheme ? "text-[#52525b]" : "text-[#a1a1aa]"}>
+                              {apiLabel}
+                            </span>
+                            <span className="font-mono font-semibold">
+                              {apiUsageValue}
+                            </span>
+                          </div>
+                          {apiExtraLines.length > 0 && (
+                            <div
+                              data-testid="composer-turn-api-usage-details"
+                              className={`mt-1 space-y-0.5 font-mono text-[10px] leading-relaxed ${
+                                isLightTheme ? "text-[#52525b]" : "text-[#a1a1aa]"
+                              }`}
+                            >
+                              {apiExtraLines.map((line) => (
+                                <div key={line}>{line}</div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div
+                  data-testid="composer-local-context-usage"
+                  className="flex items-center gap-1.5 ml-0.5 text-[var(--surface-text-muted)] font-mono text-[11px] font-semibold select-none"
+                  title={localContextTitle}
+                >
+                  <ContextRing percentage={usagePercent} themeMode={themeMode} />
+                  <span>{usagePercent.toFixed(1)}%</span>
+                </div>
+              )}
 
               <div className="composer-toolbar-divider h-4 w-px mx-1"></div>
 
@@ -2373,7 +2657,7 @@ export default function Composer({
                 ) : (
                   <button
                     data-testid="composer-send-button"
-                    disabled={isComposerSubmitting || (!draftInput.trim() && contextMentions.length === 0 && attachedFiles.length === 0 && pendingImages.length === 0)}
+                    disabled={isComposerSubmitting || !hasDraftPayload}
                     onClick={handleSubmitComposerMessage}
                     className="bg-[#09090b] border border-[#27272a] text-[#a1a1aa] hover:bg-white hover:text-black w-8 h-8 flex items-center justify-center rounded-md transition-colors disabled:opacity-50 shadow-sm"
                   >

@@ -98,11 +98,17 @@ export function materializedRuntimeV2SourceCoverage(
         )
         .map((boundary) => boundary.order),
     );
+    const isPostMutationSelfSource = effects?.committedMutationTargetsByToolCallId
+      .get(source.callId)
+      ?.some((target) => sourceTargetsOverlap(target, source.path)) === true;
+    const staleByLaterMutation = isPostMutationSelfSource
+      ? source.order < latestTargetMutationOrder
+      : source.order <= latestTargetMutationOrder;
     if (
       effects &&
       (
         source.replayed ||
-        source.order <= latestTargetMutationOrder ||
+        staleByLaterMutation ||
         !effects.sourceReadVersionsByToolCallId.has(source.callId)
       )
     ) {

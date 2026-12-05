@@ -178,7 +178,7 @@ test("MAIN shortcut order, keyboard selection, and labels stay aligned", async (
   const shortcutIds = await page
     .locator("[data-testid^='main-shortcut-item-']")
     .evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-testid")));
-  expect(shortcutIds).toEqual(["main-shortcut-item-plan", "main-shortcut-item-rules"]);
+  expect(shortcutIds).toEqual(["main-shortcut-item-plan", "main-shortcut-item-grill-me", "main-shortcut-item-rules"]);
 
   await page.keyboard.press("Enter");
 
@@ -189,6 +189,56 @@ test("MAIN shortcut order, keyboard selection, and labels stay aligned", async (
     .toBe("plan");
   await expect(textarea).toHaveValue("");
 });
+
+for (const { language, query, command, alias, request } of [
+  { language: "zh", query: "/问", command: "/问我", alias: "/追问", request: "梳理缓存设计的取舍" },
+  { language: "en", query: "/gri", command: "/grill-me", alias: "/问我", request: "Clarify the cache design tradeoffs" },
+] as const) {
+  test(`the ${language} menu selects ${command} and typed aliases admit the same Plan interview`, async ({ page }, testInfo) => {
+    await page.goto("/?e2eScenario=composer-main-shortcuts");
+    await expect.poll(() => page.evaluate(() => (window as any).__CODELY_E2E__?.getSnapshot?.().seedCount ?? 0)).toBeGreaterThan(0);
+    if (language === "en") {
+      await page.getByRole("button", { name: "系统设置", exact: true }).click();
+      await page.getByTestId("settings-tab-general").click();
+      await page.locator("select").filter({ has: page.locator('option[value="en"]') }).selectOption("en");
+      await page.getByRole("button", { name: "Done", exact: true }).click();
+    }
+
+    const textarea = page.getByTestId("composer-textarea");
+    const option = page.getByTestId("main-shortcut-item-grill-me");
+    await textarea.fill(alias);
+    await expect(option.getByText(command, { exact: true })).toBeVisible();
+    await textarea.fill(query);
+    await expect(option.getByText(command, { exact: true })).toBeVisible();
+    await expect(option).toBeEnabled();
+    await expect(option).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("main-shortcut-item-rules")).toHaveCount(0);
+    if (language === "zh") {
+      for (const theme of ["light", "dark", "black"] as const) {
+        await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+        await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+        await expect(option.getByText(command, { exact: true })).toBeVisible();
+        await option.screenshot({ path: testInfo.outputPath(`plan-interview-${theme}.png`) });
+      }
+    }
+    await textarea.press("Enter");
+    await expect(textarea).toHaveValue(`${command} `);
+    await expect(option).toHaveCount(0);
+
+    for (const prefix of [command, alias]) {
+      const prompt = `${prefix} ${request}`;
+      await textarea.fill(prompt);
+      await textarea.press("Enter");
+      await expect(textarea).not.toHaveValue(prompt);
+      await expect.poll(() => page.evaluate(text => {
+        const sessions = (window as any).__WORKSPACE_ADMISSION_E2E__.savedSessions;
+        const entry = [...sessions].reverse().flatMap(session => session?.runtimeSnapshot?.workspaceTurnQueue?.entries || [])
+          .find(candidate => candidate.instruction.payload.text === text);
+        return entry?.instruction.payload.dispatchHints;
+      }, prompt)).toMatchObject({ explicitIntent: "plan", planPurpose: "plan", planInterviewMode: "grill" });
+    }
+  });
+}
 
 test("Shift+Tab toggles plan intent mode in the MAIN composer", async ({ page }) => {
   await page.goto("/?e2eScenario=composer-main-shortcuts");

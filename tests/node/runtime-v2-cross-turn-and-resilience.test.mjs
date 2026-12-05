@@ -234,7 +234,7 @@ test("multi-violation contract diagnostics aggregate all issues, provide fix hin
 
   const grepOnly = validationCommand.finiteValidationCommandRejection("grep -rn Foo src/");
   assert.equal(grepOnly?.rejectionReason, "unbounded_command_segment");
-  assert.match(grepOnly?.message || "", /inline_assertion|python3 -c/);
+  assert.match(grepOnly?.message || "", /file_assertions/);
 
   const multiAggregate = buildExecuteAggregate(() => []);
   const rejected = executionContract.validateRuntimeV2ExecutionContractSubmission({
@@ -421,6 +421,58 @@ test("language retry skips incomplete execute/validate modes, rolls back ephemer
   assert.equal(eventsLogged[0]?.data?.repetitionAborted, true);
 });
 
+test("a rebuilt provider retry observes only rejected actions still present in its outbound pairs", () => {
+  const surface = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/providerToolSurface.ts"));
+  const feedback = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderFeedback.ts"));
+  const call = (id, path) => ({ id, name: "read_file", arguments: { path } });
+  const receipts = [call("older-read", "Old.cs"), call("recent-read", "Recent.cs")].map((toolCall) => ({
+    call: toolCall,
+    actionIdentity: surface.runtimeV2ProviderToolCallIdentity(toolCall),
+    status: "rejected",
+    reasonCode: "already_rejected",
+    feedback: "Use current source before proposing a different action.",
+  }));
+  const checkpoint = buildExecuteCheckpoint((run) => [
+    { type: "command.scheduled", run, command: { kind: "request_model", run, phase: "observing",
+      idempotencyKey: "earlier-request", payload: { mode: "execute" } } },
+    { type: "provider.responded", run, idempotencyKey: "earlier-request",
+      result: { toolCalls: [], diagnostics: [], actionReceipts: receipts } },
+  ]);
+  const objective = { role: "user", content: "Continue fixing all issues" };
+  const pairs = receipts.map(({ call: toolCall, actionIdentity, feedback: receiptText }) => [
+    { role: "assistant", content: "", tool_calls: [{ id: toolCall.id, type: "function",
+      function: { name: toolCall.name, arguments: JSON.stringify(toolCall.arguments) } }] },
+    { role: "tool", tool_call_id: toolCall.id, content: `[runtime-v2 rejected action: ${actionIdentity}]\n${receiptText}` },
+  ]);
+  const initialMessages = [objective, ...pairs.flat()];
+  const recoveryNote = { role: "system", content: "[runtime-v2 provider feedback: language_mismatch]\nRespond in Chinese." };
+  const live = {
+    messages: [...initialMessages, recoveryNote],
+    latestProviderRequestRejectedIdentities: feedback.collectOutboundRejectedActionIdentities(initialMessages, checkpoint.aggregate),
+  };
+  assert.deepEqual([...live.latestProviderRequestRejectedIdentities], receipts.map(({ actionIdentity }) => actionIdentity));
+  const rebuild = languageRetry.createRuntimeV2RetryMessageRebuilder({
+    live,
+    ports: {
+      context: { runWorkspace: "/repo", turnId: checkpoint.owner.turnId },
+      get: () => ({ runtimeV2Checkpoints: { [checkpoint.owner.turnId]: checkpoint } }),
+    },
+    initialMessages,
+    canonicalDecisionConversation: initialMessages,
+    initialLiveMessageCount: initialMessages.length,
+    readOnly: false,
+    budget: null,
+    maxOutputTokens: 256,
+    providerTools: [],
+    assembleExecuteRequest: (conversation) => ({
+      messages: conversation.filter((message) => !pairs[0].includes(message)),
+      coverage: [],
+    }),
+  });
+  assert.deepEqual(rebuild(initialMessages.length), [objective, ...pairs[1], recoveryNote]);
+  assert.deepEqual([...live.latestProviderRequestRejectedIdentities], [receipts[1].actionIdentity]);
+});
+
 test("single-owner cancellation barrier prevents controller checkpoint race and recognizes multi-run canceled projections", async () => {
   const { turn, run } = makeTurnAndRun("turn-cancel", "run-cancel");
   let checkpoint = null;
@@ -470,6 +522,27 @@ test("single-owner cancellation barrier prevents controller checkpoint race and 
     }),
     true,
   );
+});
+
+test("an aborted Run does not report provider transport failure or negotiate another transport", () => {
+  const { run } = makeTurnAndRun("turn-abort-provider", "run-abort-provider");
+  const cancellation = new AbortController();
+  const reason = new DOMException("User stopped the Run", "AbortError");
+  const events = [];
+  const input = {
+    error: new Error("Aborted"),
+    signal: cancellation.signal,
+    textEnvelope: false,
+    attemptVariant: "native_tools",
+    command: { kind: "request_model", run, phase: "acting", idempotencyKey: "provider-attempt", payload: {} },
+    live: { messages: [], provenStructuredToolTransports: new Set() },
+    logStoreEvent: (event) => events.push(event),
+  };
+  errorClassifier.classifyAndRecordRuntimeV2ProviderAttemptError(input);
+  assert.deepEqual(events, ["runtime_v2_provider_transport_failed"]);
+  cancellation.abort(reason);
+  assert.throws(() => errorClassifier.classifyAndRecordRuntimeV2ProviderAttemptError(input), (error) => error === reason);
+  assert.deepEqual(events, ["runtime_v2_provider_transport_failed", "runtime_v2_provider_attempt_canceled"]);
 });
 
 test("semantic log levels, blocked tool causal details, root-filtered baseline probes, and stream_options HTTP 400 fallback", async () => {

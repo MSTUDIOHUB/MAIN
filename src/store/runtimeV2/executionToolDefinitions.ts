@@ -1,5 +1,5 @@
 import { TOOL_DEFINITIONS, type ToolDefinition } from "../../lib/toolSchemas";
-import { unityMcpObservationTools, UNITY_MCP_OBSERVATION_NAMES } from "../../lib/workspaceMcp";
+import { workspaceEditorObservationTools } from "../../lib/workspaceMcp";
 import { UNITY_CREATE_SCENE_TOOL } from "../../lib/workspaceMutationTools";
 import {
   buildLoadSkillToolDefinition,
@@ -7,19 +7,22 @@ import {
   type SkillCatalogSnapshot,
 } from "../../lib/agentSkills";
 import {
+  ENABLE_UNITY_OFFICIAL_MCP_TOOL,
+  RUNTIME_V2_EDITOR_READ_TOOL_NAMES,
   RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES,
 } from "../../lib/runtime-v2/workspaceReadPolicy";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL,
 } from "./executionContract";
-import { RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME } from "../../lib/runtime-v2";
+import { RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "../../lib/runtime-v2";
+import { UNITY_GAME_VIEW_DEFINITION } from "./executionUnityGameView";
 
 const RESOLVE_REVIEW_FINDING_TOOL: ToolDefinition = {
   type: "function",
   function: {
     name: RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
     description:
-      "Record the parent's verified disposition for a review subagent finding. Use 'repaired' only after committed post-finding workspace mutation evidence fixes the defect; 'falsified' only with current-hash source or passing validation evidence refuting it; 'deferred_unresolved' with explicit breaks_acceptance boolean when leaving it unresolved.",
+      "Record the parent's verified disposition for a review subagent finding. Evaluate every finding technically against actual code and tests rather than agreeing performatively. Use 'repaired' only after committed post-finding workspace mutation evidence fixes a confirmed defect; 'falsified' with current-hash source or passing validation evidence when the finding is a false positive; 'deferred_unresolved' with explicit breaks_acceptance boolean when leaving it unresolved.",
     parameters: {
       type: "object",
       properties: {
@@ -61,6 +64,38 @@ const RESOLVE_REVIEW_FINDING_TOOL: ToolDefinition = {
   },
 };
 
+const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
+  type: "function",
+  function: {
+    name: UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
+    description:
+      "Summarize upcoming multi-step implementation or repair work as 2-6 concise user-facing tasks and update their progress status (pending, in_progress, completed, skipped, failed). Call alongside your first concrete tool call on complex multi-step work; skip for daily chat or simple single-step operations.",
+    parameters: {
+      type: "object",
+      properties: {
+        tasks: {
+          type: "array",
+          minItems: 1,
+          maxItems: 10,
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "Stable task ID such as task-1." },
+              title: { type: "string", description: "Short imperative task title (2-8 words) in the user's language." },
+              status: {
+                type: "string",
+                enum: ["pending", "in_progress", "completed", "skipped", "failed"],
+              },
+            },
+            required: ["title", "status"],
+          },
+        },
+      },
+      required: ["tasks"],
+    },
+  },
+};
+
 const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
   "list_directory",
   "glob_search",
@@ -88,10 +123,21 @@ const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
   "wait_subagents",
   "record_execution_contract",
   RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
+  UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
   "load_skill",
   "tool_search",
   UNITY_CREATE_SCENE_TOOL,
+  ENABLE_UNITY_OFFICIAL_MCP_TOOL,
 ]);
+
+const ENABLE_UNITY_OFFICIAL_MCP_DEFINITION: ToolDefinition = {
+  type: "function",
+  function: {
+    name: ENABLE_UNITY_OFFICIAL_MCP_TOOL,
+    description: "Request the user's approval to turn on Unity Official MCP in System Settings and discover its tools for this Unity 6 workspace. Use when the task needs an official Unity MCP capability.",
+    parameters: { type: "object", properties: {}, required: [] },
+  },
+};
 
 const UNITY_SCENE_DEFINITION: ToolDefinition = {
   type: "function",
@@ -119,14 +165,17 @@ export function runtimeV2ToolDefinitions(
   const loadSkillDefinition = buildLoadSkillToolDefinition(skillCatalog);
   const builtIns = [
     ...TOOL_DEFINITIONS,
-    ...unityMcpObservationTools(state),
+    ...workspaceEditorObservationTools(state),
+    ...(state?.unityGameViewSupported ? [UNITY_GAME_VIEW_DEFINITION] : []),
+    ...(state?.unityOfficialMcpOfferVersion && !state.config?.unityOfficialMcpEnabled ? [ENABLE_UNITY_OFFICIAL_MCP_DEFINITION] : []),
     UNITY_SCENE_DEFINITION,
     RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL,
     RESOLVE_REVIEW_FINDING_TOOL,
+    UPDATE_TURN_TASKS_TOOL,
     ...(loadSkillDefinition ? [loadSkillDefinition] : []),
   ].filter((definition) => {
     const name = definition.function.name;
-    return RUNTIME_V2_CORE_TOOL_NAMES.has(name) || UNITY_MCP_OBSERVATION_NAMES.has(name) ||
+    return RUNTIME_V2_CORE_TOOL_NAMES.has(name) || RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(name) ||
       (!!knowledgeContext?.references.length && knowledgeContext.state !== "stale" && knowledgeContext.state !== "error" && ["knowledge_search", "knowledge_get_excerpt"].includes(name)) ||
       (includeNetwork && RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(name));
   }).map((definition) => {

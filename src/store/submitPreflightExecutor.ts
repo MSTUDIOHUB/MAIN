@@ -1,5 +1,6 @@
 import type { IntentPreflightResult, MainIntentShortcut, PendingRunDecision } from "../lib/runIntent";
 import type { MainModeKey } from "../lib/mainModes";
+import type { QueuedUserMessage } from "../lib/sessionTypes";
 import { isWorkspaceInstructionDispatchClaimCurrent } from "./workspaceTurnQueue";
 import { beginSubmitWorkspacePreflight, isSubmitWorkspacePreflightLive, settleSubmitWorkspacePreflight,
   type SubmitWorkspacePreflightStore } from "./submitWorkspacePreflight";
@@ -25,6 +26,8 @@ export interface SubmitBlockingPreflightStarterState extends SubmitWorkspacePref
   lockedComposerIntent?: MainIntentShortcut | null;
   currentWorkspace?: string | null;
   currentSessionId?: number | null;
+  currentTurnId?: string | null;
+  queuedUserMessage?: QueuedUserMessage | null;
 }
 
 export interface SubmitBlockingPreflightExecutorInput<
@@ -66,6 +69,7 @@ export async function executeSubmitBlockingPreflight<
     isOriginSessionActive: latestSnapshot.isOriginSessionActive,
     isOriginOwnerCurrent: latestSnapshot.isOriginOwnerCurrent,
   });
+  if (action.kind !== "resume") preflight?.preparedChatAnswer?.dispose?.();
 
   if (action.kind === "stale_discard") {
     input.logStoreEvent("intent_preflight_stale_discarded", {
@@ -104,6 +108,7 @@ export async function executeSubmitBlockingPreflight<
   }
 
   if (input.claimResume && !input.claimResume()) {
+    preflight?.preparedChatAnswer?.dispose?.();
     return { kind: "skip_inactive_session", phase: "intent_preflight", sessionKey: input.effect.sendOriginSessionKey || "" };
   }
   input.resumeSubmission(action.text, action.images, action.options);
@@ -157,11 +162,16 @@ export function startSubmitBlockingPreflightEffect<
     getLatestSnapshot: (effect) => {
       const latestState = input.getState();
       const claim = effect.originalOptions?.workspaceInstructionClaim;
-      const isOriginOwnerCurrent = !effect.request.hasWorkspace || (
+      const queuedId = effect.originalOptions?.queuedUserMessageId;
+      const queuedMessage = latestState.queuedUserMessage;
+      const isOriginOwnerCurrent = effect.request.hasWorkspace ? (
         isWorkspaceInstructionDispatchClaimCurrent(latestState.workspaceTurnQueue, effect.originalOptions) &&
         !!claim &&
         latestState.abortController === controller && isSubmitWorkspacePreflightLive(latestState)
-      );
+      ) : (!queuedId || (
+        queuedMessage?.id === queuedId && queuedMessage.sessionKey === effect.sendOriginSessionKey &&
+        (!queuedMessage.afterTurnId || queuedMessage.afterTurnId === latestState.currentTurnId)
+      ));
       return {
         input: latestState.input,
         selectedMainModeKey: latestState.selectedMainModeKey,
@@ -179,6 +189,7 @@ export function startSubmitBlockingPreflightEffect<
     concludeWithoutExecution: input.concludeWithoutExecution,
     resumeSubmission: (text, images, options) => {
       const accepted = input.resumeSubmission(text, images, options);
+      if (!accepted) options.preparedChatAnswer?.dispose?.();
       // Reuse the dispatcher's synchronous adoption handoff before any queued
       // UI drain can mistake an asynchronous bootstrap for a stale executor.
       if (workspace && !(accepted && input.onWorkspaceResumeAccepted?.(options))) {

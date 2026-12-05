@@ -65,6 +65,7 @@ export function providerModeInstruction(
   preferredValidationCommand = "",
   toolSurface: {
     readonly hasReadFile: boolean;
+    readonly hasProjectSkeleton?: boolean;
     readonly hasMutation: boolean;
     readonly hasCreateFile?: boolean;
     readonly hasSpawnSubagent: boolean;
@@ -92,6 +93,8 @@ export function providerModeInstruction(
     readonly validationCommandUnavailable?: boolean;
     readonly failedValidationCommand?: string | null;
     readonly replacementValidationExhausted?: boolean;
+    readonly turnTasksAnchor?: string;
+    readonly unityProjectFragment?: boolean;
     readonly responseLanguage?: "zh" | "en";
   } = {
     hasReadFile: false,
@@ -156,29 +159,39 @@ export function providerModeInstruction(
   const allSubagentsSettled =
     command.payload.allSubagentsSettled === true &&
     activeSubagents.length === 0;
+  const delegationSourceTargets = command.payload.delegationSourceTargets;
   const collaborationGuidance = [
     failedSubagents.length > 0
       ? `Previous child work did not complete (${failedSubagents.join("; ")}). Continue the objective directly; child failure is never a blocker.`
       : "",
     activeSubagents.length > 0
-      ? `Child work is active (${activeSubagents.join("; ")}). Do not reread files already assigned to active children; continue independent non-overlapping parent work and call wait_subagents only when a child result or staged mutation becomes a dependency.`
+      ? `Child work is active (${activeSubagents.join("; ")}). Continue independent parent work. Use wait_subagents only for a result or staged mutation required by your next action. Name the child handle and describe that blocked action in dependency.`
       : "",
     allSubagentsSettled
       ? "All spawned subagents have finished and settled; no active subagents remain. Do NOT call wait_subagents again; continue directly from the delivered results or conclude."
+      : "",
+    toolSurface.hasSpawnSubagent && Array.isArray(command.payload.delegationHints) && command.payload.delegationHints.length
+      ? `Independent work candidates backed by the Run ledger: ${JSON.stringify(command.payload.delegationHints.slice(0, 4))}. Use primaryEvidence references for the child and name the path you can work on in parent_work.`
+      : "",
+    toolSurface.hasSpawnSubagent && Array.isArray(delegationSourceTargets) && delegationSourceTargets.length > 1
+      ? `Observed files for a read-only review proposal: ${JSON.stringify(delegationSourceTargets)}. Delegate only if two distinct pieces of work can advance now. Set task_kind=review, access_mode=read, required_paths to exact child targets, evidence_refs to their evidence IDs, and parent_paths to different observed files with independent parent_work. A parentOnly file cannot be a primary child target. Use allowed_paths only to include those child targets and observed supporting files. Include a concrete objective and success_criteria. Shared dependencies can be read on both sides when the deliverables can progress independently.`
       : "",
     toolSurface.hasSpawnSubagent && remainingSubagentCapacity > 0
       ? (() => {
           const requestMode = typeof command.payload.collaborationRequestMode === "string"
             ? command.payload.collaborationRequestMode
             : "";
-          const serializedLane = remainingSubagentCapacity <= 1 || requestMode === "serialized";
+          // Capacity counts child requests after the lane reserves the parent.
+          // A single child slot can still run concurrently with that parent.
+          const serializedLane = requestMode === "serialized";
+          const freeSlots = Math.max(0, remainingSubagentCapacity - activeSubagents.length);
           return [
             command.payload.collaborationPreferred === true
               ? serializedLane
-                ? `The user explicitly prefers collaboration; current child-request capacity is ${remainingSubagentCapacity} (${requestMode || "serialized"}, sequential model lane), so child requests run sequentially rather than concurrently. Keep each child objective and success criteria within the user's requested deliverable and depth. Prefer one focused child or direct parent execution unless bounded context isolation justifies queuing.`
-                : `The user explicitly prefers collaboration; current child-request capacity is ${remainingSubagentCapacity}, and independent tasks may queue. Keep each child objective and success criteria within the user's requested deliverable and depth. Delegate an independent result only when its benefit justifies coordination, and continue non-dependent parent work in parallel. This preference applies at inspect, edit, or verify; it is not a mandatory lifecycle stage. For a simple or linear task, proceed directly without explaining why no child was used.`
+                ? "The user prefers collaboration. The current lane runs requests sequentially rather than concurrently. Continue the parent task directly while parallel capacity is unavailable."
+                : `The user prefers collaboration. There are ${freeSlots} free child request slots. Propose a distinct, actionable deliverable only. Provide primary required_paths, success_criteria, evidence_refs (ledger IDs or exact evidence paths), and concrete independent parent_work. Keep known versions, a single diagnostic chain, and already delivered findings in the parent. Continue directly when the work is sequential or capacity is busy.`
               : serializedLane
-                ? `Delegation is optional. Current child-request capacity is ${remainingSubagentCapacity} (${requestMode || "serialized"}, sequential model lane), so child requests run sequentially rather than concurrently; prefer direct parent execution unless bounded context isolation justifies queuing.`
+                ? "Delegation is optional. The current lane runs requests sequentially rather than concurrently. Continue the parent task directly while parallel capacity is unavailable."
                 : "Delegation is optional.",
             "Use read-only children for parallel investigation. Use implement/write only under an approved WorkPlan ready frontier (even during initial observing) or a recorded parent execution contract: provide an explicit operation, implementation_plan, success criteria, and exact non-overlapping file targets; never grant a directory and let the child choose writes. The child stages coherent write transactions within its exclusive targets and Runtime atomically validates and commits them at join; the parent still owns cross-file integration, dependency order, and final validation. Never delegate merely because a parent action failed or because the next action is difficult.",
           ].join(" ");
@@ -225,6 +238,9 @@ export function providerModeInstruction(
       mode === "chat"
         ? "Answer the user directly, using available read/search tools only when needed."
         : "Inspect the relevant files or sources with read-only tools, then provide a complete Markdown answer.",
+      mode === "analyze" && toolSurface.hasProjectSkeleton
+        ? "For a broad review, use get_project_skeleton with detail:symbols to locate modules, then read the relevant symbols or line ranges to substantiate findings."
+        : "",
       recoveryGuidance,
       mode === "analyze" ? collaborationGuidance : "",
       responseLanguageHint,
@@ -262,6 +278,7 @@ export function providerModeInstruction(
       ? "Source evidence alone does not make its files mandatory edit targets. Safe reads remain available for a specific missing fact that blocks the next authorized action."
       : "",
     "Commands and external operations use their own authorization and result evidence, without an unrelated file-source lease or write obligation. For a command or external-operation task, a complete final report is appropriate when actual successful receipts cover the user's full request. A successful intermediate action does not require you to stop; file mutations still require subsequent matching validation.",
+    "When carrying out a multi-step repair or implementation (3+ actions or multiple files), call update_tasks alongside your first concrete tool call with 2-6 concise user-facing tasks (marking the active task in_progress) and update statuses to completed as you progress (and record_execution_contract may also be used after reading target sources to lock exact change targets); skip update_tasks for simple single-step operations, and never call update_tasks alone repeatedly without advancing the work.",
   ].filter(Boolean).join(" ");
   const validationGuidance = [
     toolSurface.validationCorrectionActive
@@ -271,19 +288,46 @@ export function providerModeInstruction(
       ? `The previous validation command is unavailable${toolSurface.failedValidationCommand ? `: ${JSON.stringify(toolSurface.failedValidationCommand)}` : ""}. Choose an available finite validator that tests the same required behavior; do not repeat the unavailable command.`
       : "",
   ].filter(Boolean).join(" ");
-  const contractGuidance = toolSurface.executionContract
-    ? `[execution_contract_v1] ${JSON.stringify(toolSurface.executionContract)} Follow the recorded exact operations and do not broaden into cleanup or redesign; revise it from new evidence when the solution changes. Safe reads and finite checks remain available; early checks cannot discharge pending contract targets or newer mutation debt.`
+  const compactContract = toolSurface.executionContract &&
+      toolSurface.executionContractAdvanceRequired &&
+      (toolSurface.executionContractPendingTargets?.length || 0) > 0
+    ? {
+        revision: toolSurface.executionContract.revision,
+        summary: toolSurface.executionContract.summary,
+        pendingTargets: toolSurface.executionContractPendingTargets,
+        changes: toolSurface.executionContract.changes.filter((change) =>
+          change.targets.some((target) =>
+            toolSurface.executionContractPendingTargets!.includes(target)
+          )
+        ),
+      }
+    : toolSurface.executionContract;
+  const contractGuidance = compactContract
+    ? [
+        `[execution_contract_v1] ${JSON.stringify(compactContract)} Follow the recorded exact operations and do not broaden into cleanup or redesign; revise it from new evidence when the solution changes. Safe reads and finite checks remain available; early checks cannot discharge pending contract targets or newer mutation debt.`,
+        compactContract.changes.some(change => change.operation === "delete")
+          ? "Use delete_workspace_path for each pending contracted deletion. An already-absent receipt settles its target."
+          : "",
+      ].filter(Boolean).join(" ")
+    : "";
+  const turnTasksGuidance = String(toolSurface.turnTasksAnchor || "").trim();
+  const projectFragmentGuidance = toolSurface.unityProjectFragment
+    ? "[project_fragment_notice] This workspace contains Unity source files without a bound full Unity project (no ProjectSettings/.csproj), so Unity Editor compilation cannot run here. Do NOT use run_command to probe mcs/csc/dotnet compilers or copy files to /tmp. Ensure all requested file repairs and [turn_tasks_v1] items are completed and cross-checked against exact read_file sources, update update_tasks statuses, then provide a complete Markdown summary noting compilation was skipped due to project_fragment."
     : "";
   if (mode === "validate") {
     return [
       recoveryGuidance,
       toolSurface.editorDiagnosticRepair
         ? "Use the current Editor compiler and Shader import receipts to settle static Console diagnostics. Runtime exceptions require a reproduction or test in the project. Continue any remaining fixes or report the verified outcome."
-        : "Verify the latest committed mutation by running a finite validation tool (such as run_command for build/test/lint/typecheck, or browser_evaluate/computer_use for UI verification) before returning your final summary; read_file or prose alone does not satisfy validation. Still-needed authorized external actions remain available. Ordinary shell actions produce tool results and do not discharge file validation debt attached to the newest committed mutation. If verification reveals an issue, fix the code and re-verify.",
+        : toolSurface.unityProjectFragment && !preferredValidationCommand
+          ? "Verify that all requested code changes are complete and consistent across referenced symbols; if any implementation task or compile defect in visible source remains, fix it first. Finite workspace checks remain available only when a real project validator exists."
+          : "Verify the latest committed mutation with a finite validation tool from the project's native test or interaction workflow for the affected behavior. A build, test, or inline assertion may use run_command; browser_evaluate is for browser UI. An explicitly requested or plan-approved OS-level desktop validation requires an observable post-action check and separate approval. read_file or prose alone does not satisfy validation. Still-needed authorized external actions remain available. Ordinary shell actions produce tool results and do not discharge file validation debt attached to the newest committed mutation. If verification reveals an issue, fix the code and re-verify.",
       sourceGuidance,
       creationGuidance,
       validationGuidance,
       contractGuidance,
+      turnTasksGuidance,
+      projectFragmentGuidance,
       preferredValidationCommand
         ? `Preferred validation command: ${JSON.stringify(preferredValidationCommand)}.`
         : "",
@@ -298,6 +342,7 @@ export function providerModeInstruction(
     creationGuidance,
     validationGuidance,
     contractGuidance,
+    turnTasksGuidance,
     preferredValidationCommand
       ? `Preferred validation command: ${JSON.stringify(preferredValidationCommand)}.`
       : "",

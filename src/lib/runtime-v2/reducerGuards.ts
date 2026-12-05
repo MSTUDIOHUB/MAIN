@@ -1,8 +1,9 @@
 import type { TurnAggregateV1 } from "./aggregate";
-import type {
-  RuntimeV2EvidenceReference,
-  RuntimeV2RunIdentity,
-  RuntimeV2SubagentJob,
+import {
+  RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN,
+  type RuntimeV2EvidenceReference,
+  type RuntimeV2RunIdentity,
+  type RuntimeV2SubagentJob,
 } from "./contracts";
 import type { RuntimeV2Event } from "./events";
 import { validateRuntimeV2SubagentReport } from "./subagentReport";
@@ -109,7 +110,9 @@ export function isValidRuntimeV2SubagentJob(
     !!job.scopeKey &&
     !!job.objective &&
     job.allowedPaths.length > 0 &&
-    (!job.proactiveKey || (!job.sourceToolCallId && job.accessMode === "read" && job.taskKind !== "implement")) &&
+    (!job.scheduleOrigin || (job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN && !!job.proactiveKey &&
+      !job.sourceToolCallId && job.taskKind === "review" && job.allowedPaths.length === 1)) &&
+    (!job.proactiveKey || (job.accessMode === "read" && job.taskKind !== "implement")) &&
     (
       job.taskKind === "implement"
         ? job.accessMode === "write" &&

@@ -36,6 +36,8 @@ export interface ProviderPort {
     readonly run: RuntimeV2RunIdentity;
     readonly command: RuntimeV2Command;
     readonly signal: AbortSignal;
+    /** Keep transient presentation visible until this command's projections settle. */
+    readonly deferPresentationCleanup?: (cleanup: () => void) => void;
   }): Promise<RuntimeV2NormalizedProviderResult>;
 }
 

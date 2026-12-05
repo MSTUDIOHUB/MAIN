@@ -1,6 +1,7 @@
 export const RUNTIME_V2_ENGINE_VERSION = "v2" as const;
 export const RUNTIME_V2_EVENT_SCHEMA_VERSION = "runtime-v2-event.v1" as const;
 export const RUNTIME_V2_CHECKPOINT_SCHEMA_VERSION = "turn-runtime-checkpoint.v5" as const;
+export const RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN = "runtime_direct_contract_review" as const;
 
 export type RuntimeEngineVersion = "legacy" | typeof RUNTIME_V2_ENGINE_VERSION;
 
@@ -112,6 +113,8 @@ export type RuntimeV2CompletionRequirement =
 export type RuntimeV2ToolEffectKind = "observation" | "workspace_change" | "external_operation";
 
 export interface RuntimeV2Objective {
+  /** Explicit current-user opt-in to OS-level desktop control. Per-call authorization still applies. */
+  readonly desktopValidationRequested?: true;
   readonly text: string;
   readonly completionRequirement?: RuntimeV2CompletionRequirement;
   /** Immutable current-request restrictions; never tool approval or scope. */
@@ -134,6 +137,8 @@ export interface RuntimeV2EvidenceReference {
   readonly kind: "source" | "tool" | "mutation" | "validation" | "subagent" | "user";
   readonly target: string;
   readonly version: string | null;
+  /** Mutation baseline captured at the write boundary; 'deleted' means absent. */
+  readonly previousVersion?: string | null;
 }
 
 /** The evidence id and sequence identify the exact write covered by a validator. */
@@ -150,9 +155,11 @@ export interface RuntimeV2ExecutionValidationAuthority {
   readonly revision: number;
   readonly digest: string;
   readonly validationId: string;
+  readonly contractSlot?: { readonly revision: number; readonly slotId: string };
   readonly criterionIds: readonly string[];
   readonly targetPaths: readonly string[];
   readonly expectedTestCases?: number;
+  readonly expectedTestCaseNames?: readonly string[];
   readonly useProjectEditor?: true;
 }
 
@@ -236,6 +243,7 @@ export interface RuntimeV2CommandReceipt {
   readonly actionFingerprint: string;
   readonly status: "succeeded" | "failed" | "canceled";
   readonly completedAt: number;
+  readonly providerRetryAt?: number;
 }
 
 export interface RuntimeV2TerminalOutcome {
@@ -280,6 +288,9 @@ export interface RuntimeV2NormalizedProviderResult {
   readonly commentary?: string;
   readonly toolCalls: readonly RuntimeV2NormalizedToolCall[];
   readonly diagnostics: readonly RuntimeV2ProviderDiagnostic[];
+  /** Provider-only continuation for this response's existing event owner. */
+  readonly providerAssistantReplay?: import("../openAiChatReplay").OpenAiChatAssistantReplay;
+  readonly providerToolCallIds?: Readonly<Record<string, string>>;
   /** Settled without execution at admission. These close every original
    * tool pair and survive restart without entering the effect scheduler. */
   readonly actionReceipts?: readonly {
@@ -322,7 +333,9 @@ export interface RuntimeV2SubagentJob {
   readonly parentRunId: string;
   /** Exact provider tool call that created this one-shot job. */
   readonly sourceToolCallId?: string;
-  /** Exact runtime-owned dispatch identity; never a provider tool call. */
+  /** Optional Runtime-owned source, distinct from a provider call or legacy dispatch. */
+  readonly scheduleOrigin?: typeof RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN;
+  /** Runtime-owned identity for an optional job or a legacy dispatch. */
   readonly proactiveKey?: string;
   readonly scopeKey: string;
   readonly taskKind?: "explore" | "review" | "validate" | "implement";

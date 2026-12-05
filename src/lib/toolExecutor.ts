@@ -35,6 +35,7 @@ import {
   ingestAttachmentFile,
   readFile,
   readFileWindow,
+  readSourceNavigation,
   readDocument,
   webFetch,
   webSearch,
@@ -47,7 +48,9 @@ import {
 import { isChatAttachmentPath } from "./attachments";
 import { invoke } from "@tauri-apps/api/core";
 import { isMcpTool, executeMcpTool, getMcpServerUrl, getMcpToolOrigin } from "./mcpClient";
-import { executeUnityMcpObservation, normalizeMcpWorkspace } from "./workspaceMcp";
+import { executeUnityMcpObservation, normalizeMcpWorkspace, workspaceUnityCliConsoleBinding, workspaceUnityOfficialConsoleBinding } from "./workspaceMcp";
+import { executeUnityOfficialMcp, executeUnityOfficialMcpConsole } from "./unityOfficialMcp";
+import { UNITY_CLI_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "./runtime-v2/workspaceReadPolicy";
 import { isBuiltInToolName, type ToolCatalog } from "./toolCatalog";
 import {
   classifyBuiltInTool,
@@ -60,7 +63,9 @@ import { UNITY_CREATE_SCENE_TOOL } from "./workspaceMutationTools";
 import { formatDirectoryNodesForTool } from "./workspacePaths";
 import { builtInToolRequiresWorkspace } from "./workspaceToolScope";
 import { formatReadFileWindowForModel, formatReadFileWindowPayloadForModel } from "./readFileWindow";
+import { sourceReadIntent, type SourceReadIntent, type SourceNavigationResult } from "./sourceNavigation";
 import { applyWorkspacePatch, summarizeApplyPatchTarget } from "./applyPatchTool";
+import { inferMutationRecoveryRange, WorkspaceMutationSourceMismatch } from "./workspaceMutationPreflight";
 import { sha256Hex } from "./sha256";
 import { repoMapContext, repoMapFiles, repoMapImpact, repoMapSearch, repoMapStatus } from "./repoMapTools";
 import { sanitizePtyOutput } from "./ptyOutputSanitizer";
@@ -203,9 +208,9 @@ function assertWorkspaceAvailableForTool(
   );
 }
 
-function isMissingReadFileWindowCommand(error: unknown): boolean {
+function isMissingReadCommand(error: unknown, command: "read_file_window" | "read_source_navigation"): boolean {
   const message = error instanceof Error ? error.message : String(error || "");
-  return /read_file_window/i.test(message) && /(unknown|not found|unhandled|not implemented|command)/i.test(message);
+  return message.toLowerCase().includes(command) && /(unknown|not found|unhandled|not implemented)/i.test(message);
 }
 
 async function resolveWorkspaceForReadPath(
@@ -235,13 +240,20 @@ function buildChatTempSuccessMessage(
 export interface ToolExecutionOptions {
   /** Internal Runtime preparation fact; model arguments never supply this. */
   writeFileTarget?: import("./workspaceMutationPreflight").WorkspaceWriteFileTargetFact;
+  /** Exact current source version attached to the Runtime's delete review. */
+  workspaceDeleteTarget?: { path: string; expectedVersion: string };
   unitySceneAuthority?: { signal: AbortSignal; lifecycleDeadlineAt?: number };
   unityConsoleRepairScope?: true;
+  unityConsoleSignal?: AbortSignal;
+  isUnityOfficialMcpEnabled?: () => boolean;
   networkRead?: import("./networkRead").NetworkReadPolicy;
   allowExternalLocalRead?: boolean;
+  /** Classification of the provider call before Runtime supplied a read budget. */
+  sourceReadIntent?: SourceReadIntent;
   shellPermissionApproval?: ShellPermissionApproval;
   toolCatalog?: ToolCatalog;
   availableToolNames?: ReadonlySet<string>;
+  advertisedToolNames?: ReadonlySet<string>;
   workspaceMcpSnapshot?: import("./workspaceMcp").WorkspaceMcpSnapshot | null;
   skillCatalog?: SkillCatalogSnapshot | null;
   /** Captured message scope; model-supplied kb/source ids cannot widen it. */
@@ -320,6 +332,13 @@ export async function executeTool(
       }
       const binding = options.workspaceMcpSnapshot?.unityBindings?.[resolution.entry.serverUrl];
       const origin = resolution.entry.mcpTool && getMcpToolOrigin(resolution.entry.mcpTool);
+      if (origin?.connector === "unity_official") {
+        const official = options.workspaceMcpSnapshot?.unityOfficialMcp;
+        if (!official || official.workspace !== normalizeMcpWorkspace(workspace)) throw new Error("UNITY_OFFICIAL_MCP_SCOPE_MISMATCH");
+        if (options.isUnityOfficialMcpEnabled?.() === false) throw new Error("UNITY_OFFICIAL_MCP_DISABLED");
+        return executeUnityOfficialMcp(official, origin.remoteName, args,
+          options.unityConsoleSignal ?? new AbortController().signal);
+      }
       if (origin?.connector === "unity" && (!binding || options.workspaceMcpSnapshot?.workspace !== normalizeMcpWorkspace(workspace))) {
         throw new Error("MCP_UNITY_OBSERVATION_SCOPE_MISMATCH");
       }
@@ -360,6 +379,21 @@ export async function executeTool(
   if (executionName === "unity_mcp_scene" || executionName === "unity_mcp_console") {
     return executeUnityMcpObservation({ snapshot: options.workspaceMcpSnapshot, workspace, name: executionName, args, repairScope: options.unityConsoleRepairScope });
   }
+  if (executionName === UNITY_OFFICIAL_MCP_CONSOLE_TOOL) {
+    const binding = workspaceUnityOfficialConsoleBinding(options.workspaceMcpSnapshot);
+    if (!binding || binding.workspace !== normalizeMcpWorkspace(workspace) || Object.keys(args).length) {
+      throw new Error("UNITY_OFFICIAL_MCP_SCOPE_MISMATCH");
+    }
+    if (options.isUnityOfficialMcpEnabled?.() === false) throw new Error("UNITY_OFFICIAL_MCP_DISABLED");
+    return executeUnityOfficialMcpConsole(binding, options.unityConsoleSignal ?? new AbortController().signal);
+  }
+  if (executionName === UNITY_CLI_CONSOLE_TOOL) {
+    const binding = workspaceUnityCliConsoleBinding(options.workspaceMcpSnapshot, workspace, args);
+    if (!binding) throw new Error("UNITY_CONSOLE_SCOPE_MISMATCH");
+    return JSON.stringify(await runUnityEditorOperation(UNITY_CLI_CONSOLE_TOOL, {
+      workspace, editorVersion: binding.editorVersion, expectedPid: binding.editorPid,
+    }, options.unityConsoleSignal ?? new AbortController().signal, Date.now() + 12_000));
+  }
 
   // Runtime-owned Skill loading must win over the legacy process-wide MCP
   // name map. The Turn catalog already resolved this exact call as built-in.
@@ -371,6 +405,7 @@ export async function executeTool(
       sessionKey,
       toolCatalog: options.toolCatalog,
       availableToolNames: options.availableToolNames,
+      advertisedToolNames: options.advertisedToolNames,
     });
   }
   if (executionName === UNITY_CREATE_SCENE_TOOL) {
@@ -421,6 +456,8 @@ export async function executeTool(
       const maxLines = parseWindowLineArg(args, "max_lines");
       const maxChars = parseWindowLineArg(args, "max_chars");
       const startChar = parseWindowCharArg(args, "start_char");
+      const intent = options.sourceReadIntent ?? sourceReadIntent(args);
+      const expectedVersion = parseOptionalString(args.expected_version)?.trim();
       let content: string;
       if (shouldReturnRawReadFile(args)) {
         if (readWorkspace !== workspace) {
@@ -433,7 +470,26 @@ export async function executeTool(
         return content;
       }
 
+      const workspaceSource = !!workspace && readWorkspace === workspace && !prepared.externalLocalReadIngested && !isChatAttachmentPath(rawPath);
+      if (!workspaceSource && (intent === "symbol" || expectedVersion)) {
+        throw new Error("Symbol reads and version checks require a file in the active workspace.");
+      }
       if (readWorkspace !== workspace || !shouldUseChatTempStorage(workspace, sessionKey)) {
+        if (workspaceSource && (intent !== "source" || expectedVersion)) {
+          try {
+            const result = await readSourceNavigation({
+              path: rawPath, workspace, startLine, endLine, maxLines, maxChars, startChar, expectedVersion,
+              autoOutline: intent === "auto" && !expectedVersion,
+              ...(intent === "symbol" ? { symbol: parseOptionalString(args.symbol)?.trim() } : {}),
+            });
+            if (result.kind === "source") return formatReadFileWindowPayloadForModel(rawPath, result.window,
+              intent === "symbol" ? { symbol: args.symbol } : {});
+            const { kind: _kind, ...navigation } = result;
+            return { type: "workspace.source_navigation", ...navigation } satisfies SourceNavigationResult;
+          } catch (error) {
+            if (intent !== "auto" || expectedVersion || !isMissingReadCommand(error, "read_source_navigation")) throw error;
+          }
+        }
         try {
           const payload = await readFileWindow(
             rawPath,
@@ -446,7 +502,7 @@ export async function executeTool(
           );
           return formatReadFileWindowPayloadForModel(rawPath, payload, args);
         } catch (error) {
-          if (!isMissingReadFileWindowCommand(error)) throw error;
+          if (!isMissingReadCommand(error, "read_file_window")) throw error;
           content = await readFile(rawPath, readWorkspace);
           return formatReadFileWindowForModel(rawPath, content, args);
         }
@@ -513,7 +569,7 @@ export async function executeTool(
     // ── Custom Tauri IPC commands ─────────────────────────────
 
     case "glob_search":
-      return await globSearch(args.pattern as string, workspace);
+      return await globSearch(args.pattern as string, workspace, true);
 
     case "grep_search": {
       const query = args.query as string;
@@ -880,12 +936,33 @@ export async function executeTool(
 
     case "get_project_skeleton": {
       const depth = typeof args.depth === "string" ? parseInt(args.depth, 10) : args.depth;
-      return await invoke<string>("get_project_skeleton", { depth, workspace });
+      const path = parseOptionalString(args.path)?.trim();
+      const detail = parseOptionalString(args.detail) ?? (path ? "symbols" : undefined);
+      const overview = await invoke<string>("get_project_skeleton", {
+        depth, workspace, path, detail, maxChars: parseWindowLineArg(args, "max_chars"),
+      });
+      return {
+        type: "workspace.source_navigation", reason: "directory_outline", path: path ?? ".", overview,
+        truncated: overview.includes("[more entries omitted;") || overview.includes("outline omitted by subtree read budget"),
+      } satisfies SourceNavigationResult;
     }
 
     case "get_file_outline": {
       const outlinePath = (args.path as string) || "";
-      return await getFileOutline(outlinePath, workspace);
+      if (workspace && outlinePath) {
+        try {
+          const result = await readSourceNavigation({ path: outlinePath, workspace, outlineOnly: true,
+            maxChars: Math.min(parseWindowLineArg(args, "max_chars") ?? 8_000, 8_000) });
+          if (result.kind === "navigation") {
+            const { kind: _kind, ...navigation } = result;
+            return { type: "workspace.source_navigation", ...navigation } satisfies SourceNavigationResult;
+          }
+        } catch (error) {
+          if (!isMissingReadCommand(error, "read_source_navigation")) throw error;
+        }
+      }
+      const overview = await getFileOutline(outlinePath, workspace);
+      return { type: "workspace.source_navigation", reason: "file_outline", path: outlinePath, overview } satisfies SourceNavigationResult;
     }
 
     case "index_workspace_documents": {
@@ -930,7 +1007,9 @@ export async function executeTool(
         ? await readChatTempFile(sessionKey!, replacePath)
         : await readFile(replacePath, workspace);
       if (!original.includes(searchText)) {
-        throw new Error("search_text mismatch. The file content has likely changed. Please use the read_file tool or grep_search to view the current file content before attempting to edit again.");
+        throw new WorkspaceMutationSourceMismatch(
+          replacePath, inferMutationRecoveryRange(original, searchText), "search_text no longer matches the file.",
+        );
       }
       const firstMatch = original.indexOf(searchText);
       if (original.indexOf(searchText, firstMatch + 1) >= 0) {
@@ -950,7 +1029,7 @@ export async function executeTool(
       return JSON.stringify({
         success: true,
         changedPaths: [replacePath],
-        mutationVersions: [{ path: replacePath, version: `sha256-${sha256Hex(updated)}` }],
+        mutationVersions: [{ path: replacePath, version: `sha256-${sha256Hex(updated)}`, previousVersion: `sha256-${sha256Hex(original)}` }],
         message: `File ${replacePath} updated successfully.`,
       });
     }
@@ -979,7 +1058,8 @@ export async function executeTool(
         return temporaryPath
           ? buildChatTempSuccessMessage("written", writePath, temporaryPath)
           : JSON.stringify({ success: true, changedPaths: [writePath],
-              mutationVersions: [{ path: writePath, version: `sha256-${sha256Hex(writeContent)}` }],
+              mutationVersions: [{ path: writePath, version: `sha256-${sha256Hex(writeContent)}`,
+                previousVersion: reviewed.exists ? `sha256-${sha256Hex(reviewed.content)}` : "deleted" }],
               message: `File ${writePath} written successfully.` });
       }
       if (shouldUseChatTempStorage(workspace, sessionKey)) {
@@ -994,19 +1074,21 @@ export async function executeTool(
         const temporaryPath = await writeChatTempFile(sessionKey!, writePath, writeContent);
         return buildChatTempSuccessMessage("written", writePath, temporaryPath);
       }
+      let previousVersion: string | null = null;
       try {
         const original = await readFile(writePath, workspace);
         if (original === writeContent) {
           return JSON.stringify({ success: true, noOp: true, message: `File ${writePath} already matched requested content.` });
         }
-      } catch {
-        // Missing file is fine; the write below will create it.
+        previousVersion = `sha256-${sha256Hex(original)}`;
+      } catch (error) {
+        if (String(error instanceof Error ? error.message : error).startsWith("READ_TARGET_NOT_FOUND:")) previousVersion = "deleted";
       }
       await writeFile(writePath, writeContent, workspace);
       return JSON.stringify({
         success: true,
         changedPaths: [writePath],
-        mutationVersions: [{ path: writePath, version: `sha256-${sha256Hex(writeContent)}` }],
+        mutationVersions: [{ path: writePath, version: `sha256-${sha256Hex(writeContent)}`, previousVersion }],
         message: `File ${writePath} written successfully.`,
       });
     }
@@ -1070,6 +1152,10 @@ export async function executeTool(
         probePath: probePatchPath,
       });
       if (!result.ok) {
+        if (result.sourceMismatch) {
+          const { target, oldText, currentContent } = result.sourceMismatch;
+          throw new WorkspaceMutationSourceMismatch(target, inferMutationRecoveryRange(currentContent, oldText), result.error || "Patch anchor no longer matches.");
+        }
         throw new Error(result.error || "apply_patch failed.");
       }
       const versions = new Map<string, { before: string | null; after: string | null }>();
@@ -1086,12 +1172,13 @@ export async function executeTool(
         changedFiles: result.changes.map((change) => change.path),
         mutationVersions: [...versions].flatMap(([path, { before, after }]) => before === after ? [] : [{
           path, version: after === null ? "deleted" : `sha256-${sha256Hex(after)}`,
+          previousVersion: before === null ? "deleted" : `sha256-${sha256Hex(before)}`,
         }]),
       });
     }
 
     case "delete_workspace_path": {
-      const targetPath = (args.path as string) || "";
+      const targetPath = options.workspaceDeleteTarget?.path || (args.path as string) || "";
       if (!targetPath) throw new Error("Missing required parameter 'path'.");
       if (shouldUseChatTempStorage(workspace, sessionKey)) {
         await deleteChatTempPath(sessionKey!, targetPath);
@@ -1100,11 +1187,19 @@ export async function executeTool(
           message: `Temporary chat path ${targetPath} deleted successfully.`,
         });
       }
-      await deleteWorkspacePath(targetPath, workspace);
+      const deletion = await deleteWorkspacePath(targetPath, workspace, options.workspaceDeleteTarget?.expectedVersion).catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.startsWith("WORKSPACE_DELETE_SOURCE_CHANGED:")) {
+          throw new WorkspaceMutationSourceMismatch(targetPath, null, message.slice("WORKSPACE_DELETE_SOURCE_CHANGED: ".length));
+        }
+        throw error;
+      });
       return JSON.stringify({
         success: true,
-        mutationVersions: [{ path: targetPath, version: "deleted" }],
-        message: `Path ${targetPath} deleted successfully.`,
+        ...(deletion?.changed === false ? { noOp: true } : {
+          mutationVersions: [{ path: targetPath, version: "deleted", previousVersion: deletion?.previousVersion }],
+        }),
+        message: deletion?.changed === false ? `Path ${targetPath} is already absent.` : `Path ${targetPath} deleted successfully.`,
       });
     }
 

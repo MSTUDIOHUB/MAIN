@@ -20,6 +20,10 @@ import {
   isSafeProtocolPackagePath,
 } from "./protocolPackages";
 import { getBuiltinEngineNavigatorSkills } from "./engineManualSkills";
+import {
+  getBuiltinEngineeringSkills,
+  type BuiltinEngineeringSkillModes,
+} from "./builtinEngineeringSkills";
 
 export type SkillCatalogSource = "panel" | "personal" | "workspace" | "package";
 export type SkillPlatformSource = "codex" | "claude" | "gemini" | "custom";
@@ -29,6 +33,7 @@ export interface SkillCatalogEntry {
   readonly name: string;
   readonly description: string;
   readonly source: SkillCatalogSource;
+  readonly isBuiltIn?: boolean;
   readonly content: string;
   readonly entryPath: string | null;
   readonly basePath: string | null;
@@ -430,6 +435,11 @@ function explicitSkillReferences(prompt: string): Set<string> {
   return references;
 }
 
+/** A possible explicit invocation requests catalog lookup, but grants no Skill. */
+export function hasExplicitSkillInvocation(prompt: string): boolean {
+  return explicitSkillReferences(prompt).size > 0 || /(?:^|\s)[$@]\p{L}[\p{L}\p{N}_-]*(?=$|[\s.,;:!?，。；：！？])/u.test(prompt);
+}
+
 async function supportingFilesFor(basePath: string, entryPath: string, workspace: string): Promise<string[]> {
   if (!basePath || !workspace) return [];
   const candidates = await globSearch(`${basePath}/**/*`, workspace).catch(() => []);
@@ -492,6 +502,7 @@ export async function loadSkillCatalog(input: {
   readonly externalSkillSelections?: readonly ExternalSkillSelection[];
   readonly externalSkillSources?: ExternalSkillSources;
   readonly activeEnginePresetIds?: readonly string[];
+  readonly builtinEngineeringSkillModes?: BuiltinEngineeringSkillModes;
 }): Promise<SkillCatalogSnapshot> {
   const workspace = String(input.workspace || "").trim();
   const entries: SkillCatalogEntry[] = [];
@@ -736,6 +747,15 @@ export async function loadSkillCatalog(input: {
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index]!;
     if (priority(entry) > preferred.get(entry.name.toLocaleLowerCase())!) entries.splice(index, 1);
+  }
+  if (input.builtinEngineeringSkillModes !== undefined) {
+    const existingNames = new Set(entries.map((entry) => entry.name.toLocaleLowerCase()));
+    for (const builtinEntry of getBuiltinEngineeringSkills(input.builtinEngineeringSkillModes)) {
+      const key = builtinEntry.name.toLocaleLowerCase();
+      if (existingNames.has(key)) continue;
+      existingNames.add(key);
+      entries.push(freezeEntry(builtinEntry));
+    }
   }
   const prompt = String(input.userPrompt || "");
   const requestedReferences = explicitSkillReferences(prompt);

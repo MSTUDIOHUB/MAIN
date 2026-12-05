@@ -11,13 +11,15 @@ import type { ApprovedWorkPlanContinuationReference } from "../lib/runtime-v2/co
 import type { RuntimeV2PlanAuthority } from "../lib/runtime-v2/workPlan";
 import { normalizeKnowledgeReferences } from "../lib/knowledgeReferences";
 import { retireRemovedFeatures } from "../lib/retiredFeatureMigration";
+import { createTerminalCredentialProjection } from "../lib/terminalCredentialHistory";
 import { resolveSessionModeAffinity, normalizeSessionModeAffinity, buildStandardSessionDefaultTitle, type SessionModeAffinity, type SessionModeAffinityLike } from "../lib/mainModes";
 import { captureNetworkRead, DEFAULT_WEB_SEARCH_PROVIDER, normalizeWebSearchProvider, type WebSearchProvider } from "../lib/networkRead";
 import { createRuntimeV2ExecutionBlockerView, resolveRuntimeV2ExecutionBlocker, resolveRuntimeV2StructuredUserChoice } from "./runtimeV2/executionBlocker";
 import { installRuntimeV2ExecutionDecisionReplay } from "./runtimeV2/executionDecisionReplay";
 import { reconcileRuntimeV2TimelineBlocks } from "./runtimeV2/projectionTimeline";
 import { deriveStreamSettings } from "../lib/providerLaneSettings";
-import { buildOpenAiCompatibleReasoningRequestExtras } from "../lib/streaming";
+import { buildOpenAiCompatibleReasoningRequestExtras, extractProviderTokenUsage } from "../lib/streaming";
+import { beginProviderUsageAttempt, type ProviderUsageOwner } from "../lib/providerTokenUsage";
 // store/useAppStore.ts
 // Zustand global state for Local Agent IDE
 // All state that was previously scattered as useState in the monolith lives here.
@@ -36,6 +38,7 @@ import {
   deleteChatTempPath,
   deletePlanFiles,
   deleteWorkspacePath,
+  filterReturnedWorkspaceTranscript,
   getProjectSkeleton,
   ingestAttachmentFile,
   listDirectory,
@@ -62,6 +65,7 @@ import {
   closeHarnessRunMarkerForSessionDeletion,
   getHarnessActionRunId,
   getCurrentHarnessInstanceId,
+  matchesHarnessTerminalNotice,
   normalizeHarnessRunMarker,
   persistHarnessRunMarkerIfOwned,
   readHarnessRunMarker,
@@ -74,7 +78,7 @@ import { inspectGlobalSkillPackage, promoteLegacySkillPackage } from "../lib/ipc
 import { globalSkillPackageId, migrateLegacySkillRegistrations, upsertGlobalSkillRegistration } from "../lib/globalSkillPackages";
 import { applyGithubSkillPackageCandidate, type GithubSkillUpdateCandidate, type GithubSkillUpdateResult } from "../lib/githubSkillUpdates";
 import { normalizeGithubSkillSource } from "../lib/githubSkillSource";
-import { bindWorkspaceUnityMcpView, resolveWorkspaceMcpView } from "../lib/workspaceMcp";
+import { bindWorkspaceUnityCliConsole, bindWorkspaceUnityMcpView, bindWorkspaceUnityOfficialMcp, resolveWorkspaceMcpView } from "../lib/workspaceMcp";
 import { sanitizePlanArtifactContent } from "../lib/sanitize";
 import { stripVisualObservationProtocolComments } from "../lib/sanitize";
 import {
@@ -158,9 +162,9 @@ import {
 } from "../lib/runtime-v2/emergencyTerminal";
 import { createRuntimeV2CheckpointPort } from "./runtimeV2/checkpointPort";
 import { RUNTIME_V2_EVENT_SCHEMA_VERSION } from "../lib/runtime-v2/contracts";
-import { recoverRuntimeV2TerminalCheckpoint, runtimeV2TerminalProjection } from "../lib/runtime-v2/terminal";
+import { recoverRuntimeV2TerminalCheckpoint, runtimeV2CompletedTurnElapsedSeconds, runtimeV2TerminalProjection } from "../lib/runtime-v2/terminal";
 import { localizedRuntimeV2FinalProjection } from "./runtimeV2/projectionTerminal";
-import { isQueuedWorkspaceGuidanceEligible, isWorkspaceGuidanceText } from "./workspaceGuidance";
+import { isQueuedChatGuidanceEligible, isQueuedWorkspaceGuidanceEligible, isWorkspaceGuidanceText } from "./workspaceGuidance";
 import { createRuntimeV2ProjectionPort } from "./runtimeV2/projectionPort";
 import {
   approveAndDispatchRuntimeV2Plan,
@@ -191,7 +195,8 @@ import {
   extractOpenAiResponsesInstructions,
   extractGeminiResponseText,
   extractOpenAiResponseText,
-  parseOpenAiResponsesSseText,
+  parseOpenAiResponsesSsePayload,
+  resolveOpenAiResponsesTerminalState,
   buildCloudHeaders,
   buildCloudMessagesApiUrl,
   extractAnthropicResponseText,
@@ -254,6 +259,7 @@ import {
 } from "../lib/planExecutionDispatchClaim";
 import {
   type AttachedFile,
+  mergeAttachedFiles,
   normalizeAttachedFile,
 } from "../lib/attachments";
 import {
@@ -296,6 +302,12 @@ import {
 import { getFilePreviewStrategy } from "../lib/filePreviewStrategy";
 import { normalizeExternalSkillSelections, type ExternalSkillSelection } from "../lib/externalSkillSelections";
 import { normalizeExternalSkillSources, type ExternalSkillSource, type ExternalSkillSources } from "../lib/externalSkillSources";
+import {
+  normalizeBuiltinEngineeringSkillModes,
+  type BuiltinEngineeringSkillId,
+  type BuiltinEngineeringSkillMode,
+  type BuiltinEngineeringSkillModes,
+} from "../lib/builtinEngineeringSkills";
 import {
   sanitizeUserContextItemsForPersist,
 } from "../lib/userContextItems";
@@ -417,6 +429,8 @@ import {
   normalizeApprovedPlanTaskStatuses,
 } from "./submitApprovedPlanExecution";
 import { runIntentPreflight } from "../lib/intentPreflight";
+import { runIntentFirstResponse, supportsOmlxFirstResponse } from "../lib/intentFirstResponse";
+import { hasExplicitSkillInvocation } from "../lib/agentSkills";
 import { scheduleRuntimeTask } from "../lib/runtimeScheduling";
 import {
   cancelSubagentRun,
@@ -445,6 +459,12 @@ import {
   normalizeToolPermissionPolicy,
   isRiskAutoExecutable,
 } from "../lib/toolCapabilities";
+import {
+  CLASSIC_ACCENT_SWATCHES,
+  deriveThemePalette,
+  normalizeThemeConfigFields,
+  resolveEffectiveThemeMode,
+} from "../lib/themePresets";
 import type {
   AppConfig,
   Lang,
@@ -463,6 +483,7 @@ import {
   type WorkspaceInstruction,
   type WorkspaceInstructionDispatchClaim,
   type WorkspaceInstructionLedgerEntry,
+  type WorkspaceInstructionPayload,
   type WorkspaceInstructionReceipt,
   type WorkspaceInstructionSource,
   type WorkspaceJsonObject,
@@ -689,9 +710,21 @@ export const translations = {
     chatFontSize: "Chat Font Size",
     chatFontSizeDesc: "Adjust the text size in the chat area (10–20 px).",
     themeMode: "Appearance",
+    themeModeSystem: "System",
     themeModeDark: "Dark",
     themeModeBlack: "Black",
     themeModeLight: "Light",
+    lightThemeCard: "Light Theme",
+    darkThemeCard: "Dark Theme",
+    blackThemeCard: "Black Theme",
+    themePreset: "Preset",
+    themeBackground: "Background",
+    themeForeground: "Foreground",
+    themeAccent: "Accent",
+    themeCodePreview: "Code Preview",
+    themeCustomPreset: "Custom",
+    themeActiveBadge: "Active",
+    themeResetPreset: "Reset",
     switchPersona: "Switch Persona",
     runMode: "Run Mode",
     main_mode: "MAIN",
@@ -702,19 +735,17 @@ export const translations = {
     mcpServers: "MCP Servers",
     mcpScanTools: "Scan Tools",
     mcpScanning: "Scanning...",
-    mcpDescription: "Configure MCP (Model Context Protocol) servers so MAIN can connect to external tools or engines. HTTP transport is supported.",
-    mcpNoServersConfigured: "No MCP servers configured",
-    mcpNoServersHint: "Use Add Server below to connect an external engine",
+    mcpNoServersConfigured: "No HTTP MCP servers",
+    mcpNoServersHint: "Use the plus button to add a server",
     mcpRemoveServer: "Remove",
-    mcpAddServer: "Add Server",
+    mcpAddServer: "Add HTTP MCP Server",
     mcpServerNamePlaceholder: "Name (for example unityMCP)",
     mcpAdd: "Add",
     mcpDiscoveredTools: "Discovered Tools",
-    mcpDiscoveredMessage: "Discovered {toolCount} tool(s) from {serverCount} server(s)",
-    mcpNoServers: "No MCP servers configured",
-    mcpNoTools: "No tools found. Check whether the servers are online.",
-    mcpDiscoveryFailedMessage: "Discovery failed: {message}",
-    mcpTip: "Start the MCP server and make sure it is listening on the configured port, then click Scan Tools. Discovered tools become available to the AI automatically. Unity MCP defaults to",
+    mcpDiscoveredMessage: "Discovered {toolCount} tool(s) from {serverCount} HTTP MCP server(s)",
+    mcpNoServers: "Enable an MCP service before scanning.",
+    mcpNoTools: "No HTTP MCP tools found. Check whether the enabled servers are online.",
+    mcpDiscoveryFailedMessage: "HTTP MCP scan failed ({message})",
     instructionsHooks: "Instructions & Hooks",
     about: "About",
     currentVersion: "Current Version",
@@ -793,9 +824,21 @@ export const translations = {
     chatFontSize: "聊天区域文字大小",
     chatFontSizeDesc: "调整聊天区域的文字显示大小（10–20 px）。",
     themeMode: "外观模式",
+    themeModeSystem: "跟随系统",
     themeModeDark: "深色",
     themeModeBlack: "黑色",
     themeModeLight: "浅色",
+    lightThemeCard: "浅色主题",
+    darkThemeCard: "深色主题",
+    blackThemeCard: "黑色主题",
+    themePreset: "预设配色",
+    themeBackground: "背景色",
+    themeForeground: "前景色",
+    themeAccent: "强调色",
+    themeCodePreview: "代码预览",
+    themeCustomPreset: "自定义",
+    themeActiveBadge: "当前生效",
+    themeResetPreset: "重置",
     switchPersona: "切换执行角色",
     runMode: "工作方式",
     main_mode: "MAIN",
@@ -806,19 +849,17 @@ export const translations = {
     mcpServers: "MCP 服务器",
     mcpScanTools: "扫描工具",
     mcpScanning: "扫描中...",
-    mcpDescription: "配置 MCP (Model Context Protocol) 服务器，让 MAIN 可以连接外部工具或引擎。支持 HTTP 传输协议。",
-    mcpNoServersConfigured: "暂无 MCP 服务器配置",
-    mcpNoServersHint: "点击下方「添加服务器」连接外部引擎",
+    mcpNoServersConfigured: "暂无 HTTP MCP 服务器",
+    mcpNoServersHint: "点击右上角的＋添加服务器",
     mcpRemoveServer: "移除",
-    mcpAddServer: "添加服务器",
+    mcpAddServer: "添加 HTTP MCP 服务器",
     mcpServerNamePlaceholder: "名称 (如 unityMCP)",
     mcpAdd: "添加",
     mcpDiscoveredTools: "已发现的工具",
-    mcpDiscoveredMessage: "已发现 {toolCount} 个工具（来自 {serverCount} 个服务器）",
-    mcpNoServers: "尚未配置 MCP 服务器",
-    mcpNoTools: "未发现任何工具，请检查服务器是否在线",
-    mcpDiscoveryFailedMessage: "发现失败：{message}",
-    mcpTip: "MCP 服务器需先启动并监听指定端口，然后点击「扫描工具」发现可用工具。发现后的工具会在对话中自动供 AI 调用。Unity MCP 服务器默认地址为",
+    mcpDiscoveredMessage: "从 {serverCount} 个 HTTP MCP 服务器发现 {toolCount} 个工具",
+    mcpNoServers: "请先启用要扫描的 MCP 服务。",
+    mcpNoTools: "HTTP MCP 未发现工具。请检查已启用的服务器是否在线。",
+    mcpDiscoveryFailedMessage: "HTTP MCP 扫描失败（{message}）",
     instructionsHooks: "指令与 Hooks",
     about: "关于",
     currentVersion: "当前版本",
@@ -884,20 +925,14 @@ export const translations = {
 export type TranslationKey = keyof typeof translations.en;
 
 export function normalizeThemeMode(value: unknown): ThemeMode {
-  return value === "light" || value === "dark" || value === "black" ? value : "dark";
+  return value === "system" || value === "light" || value === "dark" || value === "black"
+    ? value
+    : "dark";
 }
 
 // ── Themes ───────────────────────────────────────────────────────────
 
-export const THEMES = {
-  blue:   { accent: '#007acc', hover: '#005f9e', light: '#3b82f6', subtle: 'rgba(0,122,204,0.15)',   subtleBorder: 'rgba(0,122,204,0.3)',   contrast: '#ffffff', name: 'VS Code Blue' },
-  purple: { accent: '#9333ea', hover: '#7e22ce', light: '#a855f7', subtle: 'rgba(147,51,234,0.15)',  subtleBorder: 'rgba(147,51,234,0.3)',  contrast: '#ffffff', name: 'Amethyst' },
-  green:  { accent: '#059669', hover: '#047857', light: '#10b981', subtle: 'rgba(5,150,105,0.15)',   subtleBorder: 'rgba(5,150,105,0.3)',   contrast: '#ffffff', name: 'Matrix Green' },
-  yellow: { accent: '#ca8a04', hover: '#a16207', light: '#eab308', subtle: 'rgba(202,138,4,0.15)',   subtleBorder: 'rgba(202,138,4,0.3)',   contrast: '#111827', name: 'Sublime Gold' },
-  rose:   { accent: '#e11d48', hover: '#be123c', light: '#fb7185', subtle: 'rgba(225,29,72,0.15)',   subtleBorder: 'rgba(225,29,72,0.3)',   contrast: '#ffffff', name: 'Ruby Red' },
-  hermesOrange: { accent: '#F37021', hover: '#D85F16', light: '#FB923C', subtle: 'rgba(243,112,33,0.15)', subtleBorder: 'rgba(243,112,33,0.32)', contrast: '#111827', name: 'Hermes Orange' },
-  tiffanyBlue: { accent: '#81D8D0', hover: '#5EC7BD', light: '#A8EEE8', subtle: 'rgba(129,216,208,0.16)', subtleBorder: 'rgba(129,216,208,0.34)', contrast: '#063433', name: 'Tiffany Blue' },
-} as const;
+export const THEMES = CLASSIC_ACCENT_SWATCHES;
 
 // ── Domain Types ─────────────────────────────────────────────────────
 
@@ -1090,6 +1125,8 @@ export interface Session {
   runtimeSnapshot?: SessionRuntimeSnapshot;
   /** SQLite-owned CAS revision returned by Project Session persistence. */
   storageRevision?: number;
+  /** Retains legacy browser details until their exact native import commits. */
+  _retirementMigrationPending?: boolean;
   storageStatus?: "ok" | "missing" | "temporary";
   transcriptPartial?: boolean;
   transcriptLoadedTurns?: number;
@@ -1203,8 +1240,8 @@ export interface AppState {
   updateMessage: (id: string, patch: Partial<Message>) => void;
   clearMessages: () => void;
   setGenerating: (value: boolean, ctrl?: AbortController | null) => void;
-  closeTurnAsCanceled: (turnId: string, options?: { reason?: string; message?: string }) => boolean;
-  stopGeneration: () => void;
+  closeTurnAsCanceled: (turnId: string, options?: { reason?: string; message?: string; returnQueuedMessages?: boolean }) => boolean;
+  stopGeneration: (options?: { returnQueuedMessages?: boolean }) => void;
 
   // Layout panels
   showDiff: boolean;
@@ -1350,7 +1387,9 @@ export interface AppState {
   skills: Skill[];
   externalSkillSelections: ExternalSkillSelection[];
   externalSkillSources: ExternalSkillSources;
+  builtinEngineeringSkillModes: BuiltinEngineeringSkillModes;
   setExternalSkillSource: (source: ExternalSkillSource, enabled: boolean) => void;
+  setBuiltinEngineeringSkillMode: (id: BuiltinEngineeringSkillId, mode: BuiltinEngineeringSkillMode) => void;
   setExternalSkillSelection: (selection: ExternalSkillSelection) => void;
   setSkills: (v: Skill[]) => void;
   toggleSkill: (id: string) => void;
@@ -1540,6 +1579,7 @@ export interface AppState {
     text: string,
     images?: string[],
     options?: {
+      afterTurnId?: string;
       contextMentions?: string[];
       attachedFiles?: AttachedFile[];
       knowledgeReferences?: readonly import("../lib/knowledgeReferences").KnowledgeReference[];
@@ -1558,11 +1598,11 @@ export interface AppState {
   ) => QueuedUserMessage | null;
   clearQueuedUserMessage: (options?: {
     expectedId?: string;
-    disposition?: "consumed" | "discarded";
+    disposition?: "consumed" | "discarded" | "restored";
     reason?: string;
   }) => boolean;
   setActiveGuidance: (text: string, target: CanonicalRunIdentity) => boolean;
-  guideWorkspaceRun: (input: { text?: string; receiptId?: string; target: CanonicalRunIdentity }) => Promise<boolean>;
+  guideWorkspaceRun: (input: { text?: string; receiptId?: string; queuedMessageId?: string; target: CanonicalRunIdentity }) => Promise<boolean>;
   clearActiveGuidance: () => void;
   consumeActiveGuidance: (target: CanonicalRunIdentity) => ActiveGuidance | null;
   acceptWorkspaceInstruction: (
@@ -1570,6 +1610,8 @@ export interface AppState {
   ) => Promise<WorkspaceInstructionAcceptance>;
   /** Reconcile a terminal head and claim at most one exact FIFO entry. */
   dispatchNextWorkspaceInstruction: (expectedSessionKey?: string) => boolean;
+  restoreReturnedWorkspaceDrafts: (expectedQueue: WorkspaceTurnQueueState, draftText: string, hasDraftPayload: boolean) =>
+    Pick<WorkspaceInstructionPayload, "text" | "images" | "knowledgeReferences"> | null;
   setAgentStatus: (s: AgentStatus) => void;
   resolveReview: (action: "accept" | "reject") => void;
   allowToolAction: (taskId: number, identity?: ToolPermissionResolutionIdentity) => void;
@@ -1594,6 +1636,9 @@ export interface AppState {
       resolvedIntent?: ResolvedUserIntent;
       explicitIntent?: ResolvedUserIntent;
       semanticIntent?: SemanticTaskIntent;
+      preparedChatAnswer?: import("../lib/submissionRuntimeContracts").RuntimeV2PreparedChatAnswer;
+      preparedWorkspaceRead?: import("../lib/submissionRuntimeContracts").RuntimeV2PreparedWorkspaceRead;
+      sourceInvestigationTurnId?: string;
       runtimeIntentOverride?: ResolvedUserIntent;
       forceExecuteRecoveryMode?: ExecuteRecoveryMode;
       forceExecuteRecoveryState?: ForcedExecuteRecoveryRuntimeState;
@@ -2165,6 +2210,78 @@ function workspaceInstructionEnvelopeIdentity(
   entry: WorkspaceTurnQueueEntry,
 ): string {
   return buildWorkspaceTurnQueueEntryIdentity(entry);
+}
+
+function projectWorkspaceQueueReturn(
+  state: AppState,
+  stoppedTurnId: string,
+  captured: WorkspaceTurnQueueState,
+): AppState {
+  const queue = state.workspaceTurnQueue;
+  if (queue?.sessionKey !== captured.sessionKey || queue.sessionEpoch !== captured.sessionEpoch ||
+    !state.runtimeEvents.some(event => event.type === "turn.completed" && event.threadId === queue.sessionKey &&
+      event.turnId === stoppedTurnId && event.resultKind === "canceled")) return state;
+
+  const startedTurns = new Set(state.runtimeEvents.flatMap(event => event.threadId === queue.sessionKey &&
+    (event.type === "run.started" || event.type === "turn.completed") ? [event.turnId] : []));
+  for (const turn of state.conversationTurns) {
+    if (turn.runtimeOutcome) startedTurns.add(turn.id);
+  }
+  const capturedByReceipt = new Map(captured.entries.map(entry => [entry.receipt.receiptId, entry]));
+  const ledgerBySubmission = new Map(state.workspaceInstructionLedger.map(entry => [entry.clientSubmissionId, entry]));
+  const receiptIds = queue.entries.flatMap(entry => {
+    const original = capturedByReceipt.get(entry.receipt.receiptId);
+    const recorded = ledgerBySubmission.get(entry.receipt.clientSubmissionId);
+    return original && entry.receipt.turnId !== stoppedTurnId &&
+      (!recorded || recorded.receipt.receiptId === entry.receipt.receiptId) &&
+      !startedTurns.has(entry.receipt.turnId) && !state.runtimeV2Checkpoints?.[entry.receipt.turnId] &&
+      !state.turnRuntimeCheckpoints?.[entry.receipt.turnId]?.canonical.run &&
+      ((entry.instruction === original.instruction && entry.receipt === original.receipt) ||
+        workspaceInstructionEnvelopeIdentity(entry) === workspaceInstructionEnvelopeIdentity(original))
+      ? [entry.receipt.receiptId] : [];
+  });
+  const transition = reduceWorkspaceTurnQueue(queue, {
+    type: "return_to_composer", expectedVersion: queue.version, at: Math.max(Date.now(), queue.updatedAt),
+    sessionKey: queue.sessionKey, sessionEpoch: queue.sessionEpoch, receiptIds,
+  });
+  if (!transition.returnedEntries?.length) return state;
+  for (const { receipt, instruction } of transition.returnedEntries) {
+    const { clientSubmissionId } = receipt;
+    const { text, images, contextMentions, attachedFiles, knowledgeReferences } = instruction.payload;
+    const { remoteFeishu, ...dispatchHints } = instruction.payload.dispatchHints || {};
+    const payloadIdentity = ledgerBySubmission.get(clientSubmissionId)?.payloadIdentity ??
+      buildWorkspaceInstructionPayloadIdentity({
+        text,
+        images: [...(images || [])],
+        contextMentions: [...(contextMentions || [])],
+        attachedFiles: [...(attachedFiles || [])],
+        knowledgeReferences,
+        source: instruction.source,
+        dispatchHints: Object.keys(dispatchHints).length ? dispatchHints : undefined,
+        remoteContext: remoteFeishu,
+      });
+    ledgerBySubmission.set(clientSubmissionId, { clientSubmissionId, payloadIdentity, receipt, returnedToComposer: true });
+  }
+  const ledger = [...ledgerBySubmission.values()];
+  const { conversationTurns, taskFlow } = filterReturnedWorkspaceTranscript({
+    conversationTurns: state.conversationTurns,
+    taskFlow: state.taskFlow,
+    ledger,
+    sessionKey: queue.sessionKey,
+    sessionEpoch: queue.sessionEpoch,
+  });
+  return {
+    ...state,
+    workspaceTurnQueue: transition.state,
+    workspaceInstructionLedger: ledger,
+    taskFlow,
+    conversationTurns,
+    ...resolveSessionTranscriptPageMetadata({
+      loadedTurns: conversationTurns.length,
+      totalTurns: state.transcriptTotalTurns - transition.returnedEntries.length,
+      hasMore: state.transcriptPartial,
+    }),
+  };
 }
 
 /** Synchronous submit acceptance transfers the exact FIFO claim to its Turn. */
@@ -3609,6 +3726,7 @@ export function normalizeSessionRuntimeSnapshot(
     workspacePath?: string | null;
     expectedSessionKey?: string | null;
     expectedSessionEpoch?: string | null;
+    language?: "zh" | "en";
     /** True only while hydrating a persisted snapshot after process loss. */
     coldRestore?: boolean;
   },
@@ -3616,6 +3734,21 @@ export function normalizeSessionRuntimeSnapshot(
   if (!snapshot) return undefined;
   snapshot = retireRemovedFeatures(snapshot);
   const expectedContainerSessionKey = String(options?.expectedSessionKey || "").trim();
+  const expectedContainerEpoch = String(options?.expectedSessionEpoch || "").trim();
+  if (expectedContainerSessionKey && expectedContainerEpoch &&
+    Array.isArray(snapshot.workspaceInstructionLedger) &&
+    snapshot.workspaceInstructionLedger.some(entry => entry?.returnedToComposer)) {
+    snapshot = {
+      ...snapshot,
+      ...filterReturnedWorkspaceTranscript({
+        conversationTurns: snapshot.conversationTurns || [],
+        taskFlow: snapshot.taskFlow || [],
+        ledger: snapshot.workspaceInstructionLedger,
+        sessionKey: expectedContainerSessionKey,
+        sessionEpoch: expectedContainerEpoch,
+      }),
+    };
+  }
   const hasWorkspaceContainer = expectedContainerSessionKey
     ? !expectedContainerSessionKey.startsWith(`${GLOBAL_CHAT_KEY}:`)
     : resolveSessionWorkspaceKey(options?.workspacePath || "") !== GLOBAL_CHAT_KEY;
@@ -3872,7 +4005,7 @@ export function normalizeSessionRuntimeSnapshot(
       executionCheckpoint.owner.sessionKey === restoredLifecycleSessionKey &&
       executionCheckpoint.aggregate.run?.identity.runId === restoredHarnessRunMarker?.runId &&
       !executionCheckpoint.aggregate.run?.blocker?.decision
-    ? createRuntimeV2ExecutionBlockerView(executionCheckpoint.aggregate, "zh", Math.max(0, ...rawTaskFlow.map(block => block.id)) + 1)
+    ? createRuntimeV2ExecutionBlockerView(executionCheckpoint.aggregate, options?.language ?? "zh", Math.max(0, ...rawTaskFlow.map(block => block.id)) + 1)
     : null;
   if (executionChoice) {
     const { request } = executionChoice;
@@ -3888,7 +4021,7 @@ export function normalizeSessionRuntimeSnapshot(
       (block.choiceRequest.parentRunId ?? null) === (request.parentRunId ?? null));
     if (persistedIndex >= 0) {
       rawTaskFlow = rawTaskFlow.map((block, index) => index === persistedIndex && block.type === "agent"
-        ? { ...block, options: executionChoice.block.options, choiceRequest: request }
+        ? { ...block, content: executionChoice.block.content, options: executionChoice.block.options, choiceRequest: request }
         : block);
     } else {
       rawTaskFlow = [...rawTaskFlow, executionChoice.block];
@@ -5173,8 +5306,10 @@ export function normalizeSessionRuntimeSnapshot(
       const draft = resolvePlanDraftFromAggregate(aggregate);
       const source = normalizePlanDraftRecord(turn.sourcePlanDraft);
       const canonicalSource = source ? resolvePlanDraftFromAggregate(restoredRuntimeV2Checkpoints[source.documentRef.owner.turnId]?.aggregate) : null;
+      const elapsedTime = runtimeV2CompletedTurnElapsedSeconds(aggregate);
       return {
         ...turn,
+        ...(elapsedTime === undefined ? {} : { elapsedTime }),
         ...(document ? { planDocument: document.documentRef } : {}),
         planDraft: draft || undefined,
         sourcePlanDraft: canonicalSource && JSON.stringify(canonicalSource) === JSON.stringify(source) ? canonicalSource : undefined,
@@ -5379,6 +5514,9 @@ export function normalizeQueuedUserMessage(value: unknown): QueuedUserMessage | 
     ...(typeof record.sessionKey === "string" && record.sessionKey.trim()
       ? { sessionKey: record.sessionKey.trim() }
       : {}),
+    ...(typeof record.afterTurnId === "string" && record.afterTurnId.trim()
+      ? { afterTurnId: record.afterTurnId.trim() }
+      : {}),
     text,
     ...(images.length > 0 ? { images } : {}),
     ...(contextMentions.length > 0 ? { contextMentions } : {}),
@@ -5415,6 +5553,7 @@ function selectCurrentTurnIngress(state: AppState) {
   const ownerTurn = turnId
     ? state.conversationTurns.find((turn) => turn.id === turnId)
     : null;
+  const currentTurnClosed = isConversationTurnRuntimeClosed(ownerTurn?.runtimeOutcome);
   const runtimeOwnerObserved = !!(
     state.isGenerating ||
     state.agentStatus === "running" ||
@@ -5431,8 +5570,8 @@ function selectCurrentTurnIngress(state: AppState) {
     )
   );
   return selectTurnIngressAvailability({
-    checkpoint: turnId ? state.turnRuntimeCheckpoints?.[turnId] : null,
-    runtimeV2Checkpoint: turnId ? state.runtimeV2Checkpoints?.[turnId] : null,
+    checkpoint: turnId && !currentTurnClosed ? state.turnRuntimeCheckpoints?.[turnId] : null,
+    runtimeV2Checkpoint: turnId && !currentTurnClosed ? state.runtimeV2Checkpoints?.[turnId] : null,
     expectedOwner,
     strategy: resolveTurnStrategyFromIntent(ownerTurn?.intent, ownerTurn?.mode),
     runtimeOwnerObserved,
@@ -5770,10 +5909,7 @@ function settleCanceledTurnHarnessProjection(
   if (
     latestMarker.status !== "running" &&
     latestMarker.status !== "paused" &&
-    (
-      latestMarker.status !== projectedMarker.status ||
-      latestMarker.closeReason !== projectedMarker.closeReason
-    )
+    !matchesHarnessTerminalNotice(latestMarker, projectedMarker)
   ) {
     logStoreEvent("canceled_turn_harness_terminal_conflict", {
       expected: exactOwner,
@@ -5905,6 +6041,7 @@ async function reconcileCanceledTurnWithLatestRuntime(input: {
   message: string;
   controlPlaneFence: CanceledTurnControlPlaneFence;
   nextTaskId: () => number;
+  projectQueueAfterCancellation?: (state: AppState) => AppState;
 }): Promise<SessionCancellationSettlement> {
   let sessionDeleted = false;
   let targetWasActive = false;
@@ -6029,7 +6166,7 @@ async function reconcileCanceledTurnWithLatestRuntime(input: {
         scopedState.harnessRunMarker || null,
       );
     }
-    projectedRuntime = createSessionRuntimeFromState(projectedState);
+    projectedRuntime = createSessionRuntimeFromState(input.projectQueueAfterCancellation?.(projectedState) ?? projectedState);
     return {
       runtimeBySessionKey: {
         ...latest.runtimeBySessionKey,
@@ -6224,10 +6361,13 @@ function getClosedSessionPanelPatch(): Partial<AppState> {
 function getSessionRuntimeUiPatch(
   runtime: SessionRuntimeState,
   options: { resetPanels?: boolean; requireTranscript?: boolean } = {},
+  projectHistory = createTerminalCredentialProjection(runtime),
 ): Partial<AppState> {
   const normalizedRuntime = {
     ...runtime,
-    taskFlow: archiveConsumedReplyOptionsFromTaskFlow(runtime.taskFlow || []),
+    taskFlow: projectHistory(archiveConsumedReplyOptionsFromTaskFlow(runtime.taskFlow || [])),
+    conversationTurns: projectHistory(runtime.conversationTurns),
+    agentMessages: projectHistory(runtime.agentMessages),
   };
   return options.resetPanels
     ? { ...normalizedRuntime, ...getClosedSessionPanelPatch() }
@@ -6259,6 +6399,7 @@ export function buildRestoredSessionRuntimePatch(input: {
     workspacePath: input.workspacePath ?? input.fallbackState.currentWorkspace,
     expectedSessionKey: input.expectedSessionKey,
     expectedSessionEpoch: input.expectedSessionEpoch,
+    language: input.fallbackState.config?.language === "en" ? "en" : "zh",
   });
   if (!normalized) return {};
   let taskFlow = normalized.taskFlow || [];
@@ -6320,7 +6461,7 @@ export function buildRestoredSessionRuntimePatch(input: {
   });
   return getSessionRuntimeUiPatch(runtime, {
     resetPanels: input.resetPanels === true,
-  });
+  }, createTerminalCredentialProjection(mergedSnapshot));
 }
 
 function hasSessionRuntimeTranscript(runtime: Partial<SessionRuntimeState> | null | undefined): boolean {
@@ -6882,7 +7023,10 @@ export function sanitizeTaskBlocksForPersist(blocks: TaskBlock[]): TaskBlock[] {
           ...(b.revertStatus ? { revertStatus: b.revertStatus } : {}),
           ...(b.revertMessage ? { revertMessage: String(b.revertMessage) } : {}),
         };
-      case "system":
+      case "system": {
+        const [image] = b.variant === "unity_game_view_capture" && b.image?.kind === "image"
+          ? sanitizeUserContextItemsForPersist([b.image]) || []
+          : [];
         return {
           id: b.id,
           turnId: b.turnId,
@@ -6891,6 +7035,7 @@ export function sanitizeTaskBlocksForPersist(blocks: TaskBlock[]): TaskBlock[] {
           content: String(b.content),
           ...(b.icon ? { icon: String(b.icon) } : {}),
           ...(b.variant ? { variant: b.variant } : {}),
+          ...(image?.thumbnailDataUrl?.startsWith("data:image/jpeg;base64,") ? { image } : {}),
           ...(b.planExecutionProgress
             ? { planExecutionProgress: normalizeStoredPlanExecutionProgressSnapshot(b.planExecutionProgress) || undefined }
             : {}),
@@ -6934,6 +7079,7 @@ export function sanitizeTaskBlocksForPersist(blocks: TaskBlock[]): TaskBlock[] {
               })()
             : {}),
         };
+      }
       default:
         return b;
     }
@@ -7996,11 +8142,13 @@ async function hydrateExistingPlanArtifactsForWorkspace(
       const fileName = path.split("/").pop()?.toLowerCase() || "";
       return fileNames.has(fileName);
     });
-    if (availablePaths.length === 0) {
+  } catch {
+    try {
+      await listDirectory("", workspace || undefined);
+      availablePaths = [];
+    } catch {
       availablePaths = [...PLAN_ARTIFACT_PATHS];
     }
-  } catch {
-    availablePaths = [...PLAN_ARTIFACT_PATHS];
   }
 
   return hydratePlanArtifactsFromReader(
@@ -8254,6 +8402,13 @@ export const useAppStore = create<AppState>()(
       turnId,
       runId: ownerRunId,
     });
+    const capturedQueue = options?.returnQueuedMessages && scopeKey !== GLOBAL_CHAT_KEY &&
+      current.workspaceTurnQueue?.sessionKey === sessionKey && current.workspaceTurnQueue.entries.length
+      ? current.workspaceTurnQueue : null;
+    const pendingAdmissions = capturedQueue ? workspaceInstructionAdmissionPipelines.get(sessionKey) : undefined;
+    const projectQueueAfterCancellation = capturedQueue
+      ? (state: AppState) => projectWorkspaceQueueReturn(state, turnId, capturedQueue)
+      : undefined;
     const {
       sessionGet,
       sessionSet,
@@ -8274,6 +8429,7 @@ export const useAppStore = create<AppState>()(
     });
 
     const cancellationStart = beginSessionCancellation(sessionKey, turnId, async () => {
+      if (pendingAdmissions) await pendingAdmissions;
       const result = await commitCanceledTurn({
         sessionKey,
         scopeKey,
@@ -8288,6 +8444,7 @@ export const useAppStore = create<AppState>()(
         sessionGet,
         getSessionRevisionToken,
         isCurrent: hasSessionRuntimeOwnership,
+        projectQueueAfterCancellation,
         persistProjection: (projectedState, options) => persistSubmitRuntimeProjection({
           state: projectedState,
           scopeKey,
@@ -8360,6 +8517,7 @@ export const useAppStore = create<AppState>()(
           message,
           controlPlaneFence,
           nextTaskId: () => get()._nextTaskId(),
+          projectQueueAfterCancellation,
         });
       },
     });
@@ -8369,6 +8527,7 @@ export const useAppStore = create<AppState>()(
     // capability. Keep the Turn visibly running/paused until commitCanceledTurn
     // has durably persisted (or explicitly selected memory fallback) and the
     // owner-scoped terminal projection publishes idle with the conclusion.
+    if (current.currentTurnId === turnId) current.abortController?.abort();
     sessionSet((state) => {
       const action = state.activeActionRequest;
       const ownsAction = !!action &&
@@ -8393,11 +8552,8 @@ export const useAppStore = create<AppState>()(
     });
     return true;
   },
-  stopGeneration: () => {
-    const currentTurnId = get().currentTurnId;
-
-    get().abortController?.abort();
-    const currentStatus = get().agentStatus;
+  stopGeneration: (options) => {
+    const { currentTurnId, agentStatus, abortController } = get();
     const clearCurrentTurnOptions = () => {
       if (!currentTurnId) return;
       set((s) => ({
@@ -8410,10 +8566,13 @@ export const useAppStore = create<AppState>()(
     };
     clearCurrentTurnOptions();
     if (currentTurnId) {
-      get().closeTurnAsCanceled(currentTurnId, {
-        reason: currentStatus === "pending_review" ? "review_cancelled" : "user_cancelled",
+      const fenced = get().closeTurnAsCanceled(currentTurnId, {
+        reason: agentStatus === "pending_review" ? "review_cancelled" : "user_cancelled",
+        returnQueuedMessages: options?.returnQueuedMessages !== false,
       });
+      if (!fenced) abortController?.abort();
     } else {
+      abortController?.abort();
       set({
         isGenerating: false,
         abortController: null,
@@ -9259,8 +9418,15 @@ export const useAppStore = create<AppState>()(
   skills: defaultSkills,
   externalSkillSelections: [],
   externalSkillSources: normalizeExternalSkillSources(undefined),
+  builtinEngineeringSkillModes: normalizeBuiltinEngineeringSkillModes(undefined),
   setExternalSkillSource: (source, enabled) => set((state) => ({
     externalSkillSources: normalizeExternalSkillSources({ ...state.externalSkillSources, [source]: enabled }),
+  })),
+  setBuiltinEngineeringSkillMode: (id, mode) => set((state) => ({
+    builtinEngineeringSkillModes: normalizeBuiltinEngineeringSkillModes({
+      ...state.builtinEngineeringSkillModes,
+      [id]: mode,
+    }),
   })),
   setExternalSkillSelection: (selection) => set((state) => ({
     externalSkillSelections: normalizeExternalSkillSelections([...state.externalSkillSelections, selection]),
@@ -9408,6 +9574,7 @@ export const useAppStore = create<AppState>()(
         undefined,
         state.externalSkillSelections,
         state.externalSkillSources,
+        state.builtinEngineeringSkillModes,
       );
       if (
         workspaceInstructionProjectionOwner.canCommit(
@@ -9435,6 +9602,7 @@ export const useAppStore = create<AppState>()(
         options.instructionIo,
         state.externalSkillSelections,
         state.externalSkillSources,
+        state.builtinEngineeringSkillModes,
       ),
       loadHooksConfig(requestedWorkspace),
     ]);
@@ -9732,7 +9900,6 @@ export const useAppStore = create<AppState>()(
           },
         }));
         invalidateWorkspaceTreeCache();
-        void get().refreshMcpDiscovery();
         return get().refreshManagedProjectRules(stablePath)
           .then(() => get().refreshInstructionAndHookState())
           .finally(() => {
@@ -10988,6 +11155,7 @@ export const useAppStore = create<AppState>()(
       skills: defaultSkills,
       externalSkillSelections: [],
       externalSkillSources: normalizeExternalSkillSources(undefined),
+      builtinEngineeringSkillModes: normalizeBuiltinEngineeringSkillModes(undefined),
       knowledgeBases: defaultKnowledgeBases,
       mcpServers: DEFAULT_MCP_SERVERS,
       mcpDiscoveredTools: [],
@@ -12393,17 +12561,19 @@ export const useAppStore = create<AppState>()(
         return false;
       }
     }
-    state.abortController?.abort();
     const canceledTurnId = state.activeActionRequest?.kind === "plan_review"
       ? state.activeActionRequest.turnId
       : state.currentTurnId;
     if (canceledTurnId) {
-      get().closeTurnAsCanceled(canceledTurnId, {
+      const fenced = get().closeTurnAsCanceled(canceledTurnId, {
         reason: "plan_rejected",
         message: state.config.language === "en"
           ? "The plan was rejected by the user; this turn is now closed."
           : "用户已拒绝计划，本回合已完成收口。",
       });
+      if (!fenced) state.abortController?.abort();
+    } else {
+      state.abortController?.abort();
     }
     const rejectionSessionKey = resolveSessionRuntimeKey(
       resolveSessionWorkspaceKey(state.currentWorkspace),
@@ -12493,19 +12663,6 @@ export const useAppStore = create<AppState>()(
       autoApproveTools: v,
       autoApproveToolScopes: v ? buildSessionAutoApproveScopes(true) : [],
     });
-
-    if (v && state.agentStatus === "pending_review" && state.pendingReviewResolve && state.pendingReviewTaskId != null) {
-      logStoreEvent("auto_review_enabled_pending_review_approved", {
-        taskId: state.pendingReviewTaskId,
-        toolName: state.pendingToolCall?.name || null,
-      });
-      scheduleRuntimeTask(() => {
-        const latest = get();
-        if (latest.pendingReviewResolve && latest.pendingReviewTaskId === state.pendingReviewTaskId) {
-          latest.allowToolAction(state.pendingReviewTaskId!);
-        }
-      });
-    }
   },
   setPreferSubagents: (v) => {
     const state = get();
@@ -12542,7 +12699,7 @@ export const useAppStore = create<AppState>()(
           runIdOverride: identity.runId, executionResumeRequestId: requestId, resolvedIntent: intent, runtimeIntentOverride: intent,
           skipIntentResolution: true, submissionOriginSessionKey: identity.sessionKey });
       },
-      stop: turnId => { get().closeTurnAsCanceled(turnId, { reason: "user_cancelled", message: "用户停止了暂停的任务。" }); },
+      stop: turnId => { get().closeTurnAsCanceled(turnId, { reason: "user_cancelled", message: "用户停止了暂停的任务。", returnQueuedMessages: true }); },
     });
   },
   queueUserMessage: (text, images, options) => {
@@ -12558,6 +12715,7 @@ export const useAppStore = create<AppState>()(
     const queued = normalizeQueuedUserMessage({
       id: `queued-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       sessionKey,
+      afterTurnId: options?.afterTurnId,
       text,
       images,
       contextMentions: options?.contextMentions,
@@ -12653,7 +12811,7 @@ export const useAppStore = create<AppState>()(
     });
     return true;
   },
-  guideWorkspaceRun: async ({ text, receiptId, target }) => {
+  guideWorkspaceRun: async ({ text, receiptId, queuedMessageId, target }) => {
     const initial = get();
     const scopeKey = resolveSessionWorkspaceKey(initial.currentWorkspace);
     const sessionId = initial.currentSessionId;
@@ -12670,7 +12828,12 @@ export const useAppStore = create<AppState>()(
     const queue = initial.workspaceTurnQueue;
     const entry = receiptId ? queue?.entries.find(candidate => candidate.receipt.receiptId === receiptId) : null;
     if (receiptId && (!entry || !isQueuedWorkspaceGuidanceEligible(entry))) return false;
-    const guidanceText = entry?.instruction.payload.text || text;
+    const chatMessage = queuedMessageId ? initial.queuedUserMessage : null;
+    if (queuedMessageId && (receiptId || scopeKey !== GLOBAL_CHAT_KEY ||
+      chatMessage?.id !== queuedMessageId || chatMessage.sessionKey !== sessionKey ||
+      (chatMessage.afterTurnId && chatMessage.afterTurnId !== target.turnId) ||
+      !isQueuedChatGuidanceEligible(chatMessage))) return false;
+    const guidanceText = entry?.instruction.payload.text || chatMessage?.text || text;
     if (!guidanceText || !isWorkspaceGuidanceText(guidanceText)) return false;
     const eventId = createWorkspaceRuntimeIdentity("guidance");
     const blockId = entry?.receipt.userBlockId ?? initial._nextTaskId();
@@ -12691,6 +12854,8 @@ export const useAppStore = create<AppState>()(
             getPendingSessionCancellation(sessionKey)))) return null;
         const owner = candidate.conversationTurns.find(turn => turn.id === target.turnId);
         if (!owner || (stage === "persist" && owner.runtimeOutcome?.status === "completed")) return null;
+        const ownsChatMessage = !!chatMessage && candidate.queuedUserMessage === chatMessage;
+        if (chatMessage && stage === "persist" && !ownsChatMessage) return null;
         const currentQueue = candidate.workspaceTurnQueue;
         if (stage === "persist" && currentQueue?.version !== queue?.version) return null;
         const currentEntry = entry && currentQueue?.entries.find(item => item.receipt.receiptId === entry.receipt.receiptId);
@@ -12713,6 +12878,8 @@ export const useAppStore = create<AppState>()(
           .map(turn => turn.id === target.turnId ? { ...turn, blockIds: [...turn.blockIds, blockId] } : turn);
         return {
           ...(promoted ? { workspaceTurnQueue: promoted.state } : {}),
+          // A newer Chat submission may replace the slot while storage commits.
+          ...(ownsChatMessage ? { queuedUserMessage: null } : {}),
           taskFlow: [...candidate.taskFlow.filter(block => block.turnId !== sourceTurnId || !sourceTurnId), guidanceBlock],
           conversationTurns,
           ...resolveSessionTranscriptPageMetadata({
@@ -12730,7 +12897,8 @@ export const useAppStore = create<AppState>()(
         event: {
           schemaVersion: RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "guidance.admitted",
           sequence: checkpoint.aggregate.nextSequence, at: Math.max(Date.now(), checkpoint.aggregate.updatedAt),
-          eventId, run: target, text: guidanceText, ...(receiptId ? { sourceReceiptId: receiptId } : {}),
+          eventId, run: target, text: guidanceText,
+          ...(receiptId || queuedMessageId ? { sourceReceiptId: receiptId || queuedMessageId } : {}),
         },
       }));
       if (result.disposition === "conflict") {
@@ -12801,6 +12969,36 @@ export const useAppStore = create<AppState>()(
       chars: consumed.text.length,
     });
     return consumed;
+  },
+  restoreReturnedWorkspaceDrafts: (expectedQueue, draftText, hasDraftPayload) => {
+    const state = get();
+    const queue = state.workspaceTurnQueue;
+    const drafts = queue?.returnedDrafts;
+    if (queue !== expectedQueue || !drafts?.length || !isSessionRuntimeActive(state, queue.sessionKey) ||
+      resolveActiveSessionPlanLifecycleEpoch(state, queue.sessionKey) !== queue.sessionEpoch) return null;
+    const consumed = reduceWorkspaceTurnQueue(queue, {
+      type: "consume_returned_drafts", expectedVersion: queue.version, at: Math.max(Date.now(), queue.updatedAt),
+      sessionKey: queue.sessionKey, sessionEpoch: queue.sessionEpoch,
+    });
+    if (consumed.disposition !== "applied") return null;
+
+    const text = [draftText, ...drafts.map(draft => draft.text)].filter(Boolean).join("\n\n");
+    const contextMentions = [...new Set([...state.contextMentions, ...drafts.flatMap(draft => draft.contextMentions ?? [])])];
+    const attachedFiles = mergeAttachedFiles(state.attachedFiles, drafts.flatMap(draft => draft.attachedFiles ?? []));
+    const restorePlan = !hasDraftPayload && !state.lockedComposerIntent &&
+      drafts.length === 1 && drafts[0].dispatchHints?.explicitIntent === "plan";
+    set({
+      workspaceTurnQueue: consumed.state,
+      input: text,
+      contextMentions,
+      attachedFiles,
+      ...(restorePlan ? { lockedComposerIntent: "plan" } : {}),
+    });
+    return {
+      text,
+      images: drafts.flatMap(draft => draft.images ?? []),
+      knowledgeReferences: drafts.flatMap(draft => draft.knowledgeReferences ?? []),
+    };
   },
   acceptWorkspaceInstruction: async (input) => {
     let initial = get();
@@ -15035,6 +15233,9 @@ export const useAppStore = create<AppState>()(
     resolvedIntent?: ResolvedRunIntent;
     explicitIntent?: ResolvedUserIntent;
     semanticIntent?: SemanticTaskIntent;
+    preparedChatAnswer?: import("../lib/submissionRuntimeContracts").RuntimeV2PreparedChatAnswer;
+    preparedWorkspaceRead?: import("../lib/submissionRuntimeContracts").RuntimeV2PreparedWorkspaceRead;
+    sourceInvestigationTurnId?: string;
     runtimeIntentOverride?: ResolvedRunIntent;
     forceExecuteRecoveryMode?: ExecuteRecoveryMode;
     forceExecuteRecoveryState?: ForcedExecuteRecoveryRuntimeState;
@@ -15072,6 +15273,7 @@ export const useAppStore = create<AppState>()(
 
 
     queuedUserMessageId?: string;
+    onQueuedReplayPreflight?: (settled: Promise<unknown>) => void;
     submissionOriginSessionKey?: string;
     workspaceInstructionClaim?: WorkspaceInstructionDispatchClaim;
     adoptExistingTurn?: boolean;
@@ -15108,7 +15310,7 @@ export const useAppStore = create<AppState>()(
             runIdOverride: executionChoice.runId, executionResumeRequestId: requestId, resolvedIntent: intent, runtimeIntentOverride: intent,
             skipIntentResolution: true, submissionOriginSessionKey: executionChoice.sessionKey });
         },
-        stop: turnId => { get().closeTurnAsCanceled(turnId, { reason: "user_cancelled", message: "用户停止了暂停的任务。" }); },
+        stop: turnId => { get().closeTurnAsCanceled(turnId, { reason: "user_cancelled", message: "用户停止了暂停的任务。", returnQueuedMessages: true }); },
       }).catch(error => logStoreEvent("runtime_v2_blocker_resolution_failed", { requestId: executionChoice.requestId, error: String(error) }));
       return true;
     }
@@ -15915,16 +16117,48 @@ export const useAppStore = create<AppState>()(
         });
       },
       startBlockingPreflight: (blockingPreflightEffect) => {
-        void startSubmitBlockingPreflightEffect({
+        const preflight = startSubmitBlockingPreflightEffect({
           effect: blockingPreflightEffect,
-          runIntentPreflight: (request) => runIntentPreflight({
-            ...request,
-            onDiagnostic: (diagnostic) => logStoreEvent("intent_preflight_rejected", {
+          runIntentPreflight: async (request) => {
+            const usageOwner = blockingPreflightEffect.originalOptions?.workspaceInstructionClaim;
+            const turnId = usageOwner?.turnId ?? null;
+            const onDiagnostic: NonNullable<Parameters<typeof runIntentPreflight>[0]["onDiagnostic"]> = (diagnostic) => logStoreEvent("intent_preflight_rejected", {
               sessionKey: blockingPreflightEffect.sendOriginSessionKey,
-              turnId: blockingPreflightEffect.originalOptions?.workspaceInstructionClaim?.turnId ?? null,
+              turnId,
               ...diagnostic,
-            }),
-          }),
+            });
+            const turnNetworkRead = state.conversationTurns.find((turn) => turn.id === turnId)?.networkRead;
+            const preceding = state.conversationTurns.slice().reverse().find((turn) => turn.id !== turnId && turn.uiVisibility !== "internal");
+            const findings = preceding?.durableContext?.finalAssistantAnswer || preceding?.summary;
+            const previousInvestigation = preceding && findings && ["success", "done"].includes(preceding.status) &&
+              resolveConversationTurnIntent(preceding) === "analyze"
+              ? { turnId: preceding.id, request: preceding.userPrompt, findings } : undefined;
+            if (supportsOmlxFirstResponse(request.config) && !request.explicitIntent && !remoteFeishu &&
+                !images?.length && !attachedFilesSnapshot.length &&
+                !options?.knowledgeReferencesSnapshot?.length &&
+                !hasExplicitSkillInvocation(request.input) &&
+                !(turnNetworkRead?.enabled ?? state.webSearchEnabled)) {
+              const recentConversation = state.conversationTurns.filter((turn) =>
+                turn.id !== turnId && turn.uiVisibility !== "internal" &&
+                (turn.durableContext?.finalAssistantAnswer || ["success", "done", "completed_with_changes"].includes(turn.status))
+              ).slice(-2).flatMap((turn) => [
+                { role: "user" as const, content: turn.userPrompt.slice(0, 1500) },
+                { role: "assistant" as const, content: (turn.durableContext?.finalAssistantAnswer || turn.summary || "").slice(0, 1500) },
+              ].filter(({ content }) => !!content.trim()));
+              const first = await runIntentFirstResponse({
+                ...request,
+                usageOwner,
+                previousInvestigation,
+                recentConversation,
+                mentionedPaths: mentionSnapshot,
+                offerWorkspaceReads: !!mentionSnapshot.length || blockingPreflightEffect.resolution.intent === "analyze",
+                replyLanguage: preferredLanguage,
+                onOutcome: (outcome) => logStoreEvent("intent_first_response", { turnId, outcome }),
+              });
+              if (first || request.signal?.aborted) return first;
+            }
+            return runIntentPreflight({ ...request, usageOwner, previousInvestigation, onDiagnostic });
+          },
           getState: get,
           setState: set,
           isSessionRuntimeActive,
@@ -16065,6 +16299,7 @@ export const useAppStore = create<AppState>()(
           },
           logStoreEvent,
         });
+        options?.onQueuedReplayPreflight?.(preflight);
       },
       logStoreEvent,
     });
@@ -16290,6 +16525,7 @@ export const useAppStore = create<AppState>()(
       turnTitle,
       preferredLanguage,
       preservePlanState,
+      preserveComposerDraft: !!options?.queuedUserMessageId,
       preserveComposerMode: (!!options?.approvedPlanContinuation &&
         sessionGet().workspaceTurnQueue?.entries[0]?.instruction.source === "plan_adjustment") ||
         (isHidden && reuseCurrentTurn && !!existingTurn?.approvedPlanContinuation),
@@ -16300,6 +16536,13 @@ export const useAppStore = create<AppState>()(
     });
     if (visibleTurnSubmission.adoptionDecision.kind === "rejected") {
       return false;
+    }
+    if (options?.queuedUserMessageId) {
+      get().clearQueuedUserMessage({
+        expectedId: options.queuedUserMessageId,
+        disposition: "consumed",
+        reason: "replay_run_lease_acquired",
+      });
     }
     const selectedChoiceText = visibleTurnSubmission.selectedChoiceText;
     const markUserContextItemFailed = visibleTurnSubmission.markUserContextItemFailed;
@@ -16352,7 +16595,10 @@ export const useAppStore = create<AppState>()(
     });
     void startSubmitSemanticMetadataEffect({
       decision: semanticMetadataDecision,
-      requestSemanticTurnMetadata,
+      requestSemanticTurnMetadata: (request) => requestSemanticTurnMetadata({
+        ...request,
+        usageOwner: { sessionKey: runSessionKey, turnId },
+      }),
       getLatestSnapshot: () => {
         const latestState = sessionGet();
         return {
@@ -16400,6 +16646,9 @@ export const useAppStore = create<AppState>()(
       preferredLanguage: preferredLanguage === "en" ? "en" : "zh",
       effectiveRunIntent,
       semanticIntent: options?.semanticIntent,
+      preparedChatAnswer: options?.preparedChatAnswer,
+      preparedWorkspaceRead: options?.preparedWorkspaceRead,
+      sourceInvestigationTurnId: options?.sourceInvestigationTurnId,
       runtimeRunIntent,
 
 
@@ -16447,7 +16696,7 @@ export const useAppStore = create<AppState>()(
       getWorkspaceTree,
       refreshWorkspaceAdmission: async (workspace, userPrompt, options) => {
         if (workspace) await get().refreshManagedProjectRules(workspace);
-        const discovery = get().refreshMcpDiscovery();
+        const discovery = options?.includeMcp !== false ? get().refreshMcpDiscovery() : null;
         const admissionState = get();
         const freezeMcp = () => resolveWorkspaceMcpView({
           workspace,
@@ -16468,7 +16717,7 @@ export const useAppStore = create<AppState>()(
               { workspace, projectToUi: false, userPrompt },
             ),
             baseline: null,
-            mcpSnapshot: await bindWorkspaceUnityMcpView(freezeMcp(), undefined),
+            mcpSnapshot: discovery ? await bindWorkspaceUnityMcpView(freezeMcp(), undefined) : null,
             warnings: [],
           };
         }
@@ -16477,11 +16726,18 @@ export const useAppStore = create<AppState>()(
           skills: admissionState.skills,
           externalSkillSelections: admissionState.externalSkillSelections,
           externalSkillSources: admissionState.externalSkillSources,
+          builtinEngineeringSkillModes: admissionState.builtinEngineeringSkillModes,
           associatedPaths,
           userPrompt,
           includeProjectBaseline: options?.includeProjectBaseline,
           io: workspaceAdmissionIpcIo,
         });
+        if (!discovery) return {
+          instructions: snapshot.instructions,
+          baseline: snapshot.baseline,
+          mcpSnapshot: { workspace, mcpServers: [], mcpDiscoveredTools: [], mcpToolServerMap: {} },
+          warnings: snapshot.warnings.map((warning) => `${warning.code}: ${warning.message}`),
+        };
         await Promise.race([discovery, new Promise<void>(resolve => setTimeout(resolve, 800))]);
         const refreshedMetadata = options?.includeProjectBaseline === false
           ? await buildProjectBaselineContext({ workspace, io: projectBaselineIpcIo, metadataOnly: true }).catch(() => null)
@@ -16489,16 +16745,36 @@ export const useAppStore = create<AppState>()(
         const baseline = snapshot.baseline || (refreshedMetadata?.anchors.length ? refreshedMetadata : null);
         const editorVersion = baseline?.facts.runtimes.find(fact => fact.name === "unity")?.version;
         const mcpView = freezeMcp();
-        const mcpSnapshot = await Promise.race([
+        const boundMcp = await Promise.race([
           bindWorkspaceUnityMcpView(mcpView, editorVersion),
           new Promise<null>(resolve => setTimeout(() => resolve(null), 800)),
         ]) || await bindWorkspaceUnityMcpView(mcpView, undefined);
+        const officialVersion = editorVersion?.startsWith("6000.") &&
+          !baseline?.facts.runtimes.some(fact => fact.name === "tuanjie") ? editorVersion : undefined;
+        let officialMcpView = boundMcp;
+        if (officialVersion) {
+          if (get().config.unityOfficialMcpEnabled) {
+            try {
+              const official = await bindWorkspaceUnityOfficialMcp(boundMcp, officialVersion, AbortSignal.timeout(10_000));
+              if (get().config.unityOfficialMcpEnabled) officialMcpView = official;
+            } catch (error) {
+              logStoreEvent("workspace_unity_official_mcp_unavailable", { workspace, reason: String(error) });
+            }
+          } else {
+            officialMcpView = Object.freeze({ ...boundMcp, unityOfficialMcpOfferVersion: officialVersion });
+          }
+        }
+        const mcpSnapshot = await bindWorkspaceUnityCliConsole(officialVersion
+          ? Object.freeze({ ...officialMcpView, unityGameViewSupported: true })
+          : officialMcpView, editorVersion);
         logStoreEvent("workspace_mcp_admitted", {
           workspace,
           configured: mcpView.mcpServers.length,
           discovered: mcpView.mcpDiscoveredTools.length,
           admitted: mcpSnapshot.mcpDiscoveredTools.length,
           boundEditors: Object.keys(mcpSnapshot.unityBindings || {}).length,
+          unityOfficialMcp: !!mcpSnapshot.unityOfficialMcp,
+          unityCliConsole: !!mcpSnapshot.unityCliConsole,
         });
         return {
           instructions: snapshot.instructions,
@@ -16768,6 +17044,9 @@ export const useAppStore = create<AppState>()(
         skills: normalizePersistedSkills(persistedState.skills ?? current.skills),
         externalSkillSelections: normalizeExternalSkillSelections(persistedState.externalSkillSelections),
         externalSkillSources: normalizeExternalSkillSources(persistedState.externalSkillSources),
+        builtinEngineeringSkillModes: normalizeBuiltinEngineeringSkillModes(
+          persistedState.builtinEngineeringSkillModes,
+        ),
         config: {
           ...current.config,
           ...(persistedConfig as any),
@@ -16782,11 +17061,17 @@ export const useAppStore = create<AppState>()(
               ? (persistedConfig as any).promptLanguageStrategy
               : current.config.promptLanguageStrategy,
           themeMode: normalizeThemeMode((persistedConfig as any).themeMode),
+          ...normalizeThemeConfigFields(
+            persistedConfig as Record<string, unknown>,
+            (persistedConfig as any).theme,
+          ),
           appIconVariant: normalizeAppIconVariant((persistedConfig as any).appIconVariant),
           toolPermissionPolicy: normalizeToolPermissionPolicy((persistedConfig as any).toolPermissionPolicy),
           mcpRouting: normalizeMcpRoutingConfig((persistedConfig as any).mcpRouting),
+          unityOfficialMcpEnabled: persistedConfig.unityOfficialMcpEnabled === true,
           sessionRecordingEnabled: (persistedConfig as any).sessionRecordingEnabled ?? current.config.sessionRecordingEnabled,
           debugRecordFullTurnProcess: (persistedConfig as any).debugRecordFullTurnProcess === true,
+          experimentalOmlxFirstResponse: persistedConfig.experimentalOmlxFirstResponse === true,
           eventStreamMode: normalizeEventStreamMode(
             (persistedConfig as any).eventStreamMode,
             current.config.eventStreamMode,
@@ -16898,6 +17183,7 @@ async function requestSemanticTurnMetadata(params: {
   intent: ResolvedRunIntent;
   language: "zh" | "en";
   config: AppConfig;
+  usageOwner: ProviderUsageOwner;
   contextSignals?: TurnInputContextSignals;
   priorTurnContext?: {
     userPrompt: string;
@@ -16905,6 +17191,7 @@ async function requestSemanticTurnMetadata(params: {
     summary: string;
   };
 }): Promise<SemanticTurnMetadata | null> {
+  let settleUsage: ReturnType<typeof beginProviderUsageAttempt> | undefined;
   try {
     const isCloud = params.config.activeProfile === "cloud";
     const ac = isCloud ? params.config.cloud : params.config.local;
@@ -17022,6 +17309,7 @@ async function requestSemanticTurnMetadata(params: {
 
     let j: any;
     if (isCloud) {
+      settleUsage = beginProviderUsageAttempt(params.usageOwner);
       const result = await invoke<string>("proxy_request", {
         url,
         method: "POST",
@@ -17031,9 +17319,15 @@ async function requestSemanticTurnMetadata(params: {
         tokenRef: cloudTokenRef,
       });
       const contentType = (result.match(/^__CONTENT_TYPE__:(.*)\n/) || [])[1]?.trim() || "";
-      j = contentType.includes("text/event-stream")
-        ? { output_text: parseOpenAiResponsesSseText(result.replace(/^__CONTENT_TYPE__:.*\n/, "")) }
-        : JSON.parse(result);
+      if (contentType.includes("text/event-stream")) {
+        j = parseOpenAiResponsesSsePayload(result.replace(/^__CONTENT_TYPE__:.*\n/, ""));
+        settleUsage(extractProviderTokenUsage(j));
+        const { status } = resolveOpenAiResponsesTerminalState(j);
+        if (status === "failed" || status === "incomplete" || status === "in_progress") return null;
+      } else {
+        j = JSON.parse(result);
+        settleUsage(extractProviderTokenUsage(j));
+      }
     } else {
       const r = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
       if (!r.ok) return null;
@@ -17091,6 +17385,8 @@ async function requestSemanticTurnMetadata(params: {
     });
   } catch {
     return null;
+  } finally {
+    settleUsage?.();
   }
 }
 
@@ -17129,8 +17425,22 @@ export const useT = () => {
 };
 
 export const useTheme = () => {
+  const themeMode = useAppStore((s) => s.config.themeMode);
+  const lightTheme = useAppStore((s) => s.config.lightTheme);
+  const darkTheme = useAppStore((s) => s.config.darkTheme);
+  const blackTheme = useAppStore((s) => s.config.blackTheme);
   const themeKey = useAppStore((s) => s.config.theme);
-  return THEMES[themeKey] ?? THEMES.purple;
+  const systemPrefersLight =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: light)").matches;
+  return deriveThemePalette({
+    effectiveMode: resolveEffectiveThemeMode(themeMode, systemPrefersLight),
+    lightTheme,
+    darkTheme,
+    blackTheme,
+    legacyThemeKey: themeKey,
+  }).accentTokens;
 };
 
 export {

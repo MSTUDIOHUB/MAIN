@@ -1,7 +1,9 @@
 import type { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
+import type { AgentMessage } from "../../lib/agentMessages";
 import { compactDebugString } from "../../lib/debugLog";
+import { buildCommentaryLanguageAnchor, shouldPublishPublicCommentary } from "../../lib/languageContract";
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
-import type { RuntimeV2Command } from "../../lib/runtime-v2";
+import { hasRuntimeV2ToolMarkup, type RuntimeV2Command } from "../../lib/runtime-v2";
 import {
   streamChatCompletion,
   type OpenAiToolChoice,
@@ -13,9 +15,11 @@ import {
   aggregateForCurrentTurn,
   appendRuntimeV2ProviderFeedbackHistory,
   materializedRuntimeV2SourceCoverage,
+  upsertRuntimeV2ContextAnchor,
   type RuntimeV2ExecutionPortsInput,
   type RuntimeV2LiveExecutionState,
 } from "./executionContext";
+import { collectOutboundRejectedActionIdentities } from "./executionProviderFeedback";
 import {
   buildRuntimeV2LanguageRetryFeedback,
   canRuntimeV2RequestConcludeWithProse,
@@ -24,12 +28,17 @@ import {
 } from "./executionProviderRequestPolicy";
 import { runtimeV2TranscriptSkillGuidanceWindows } from "./executionProviderSkillTranscript";
 import { boundReadOnlyHistory } from "./readOnlyHistory";
+import type { VisualTransportRequestBinding } from "../../lib/visualContext";
+import type { ProviderContextAudit } from "../../lib/providerContextAudit";
 
 export function createRuntimeV2WireCallbacks(input: {
   lane: { markFirstToken: () => void };
   activity: ReturnType<typeof beginCapsuleModelActivity>;
   logRequestTiming: (stage: string, data?: Record<string, unknown>) => void;
   appendStreamedText: (token: string) => void;
+  contextAudit?: ProviderContextAudit;
+  allowPublicText?: boolean;
+  phaseLanguage?: "zh" | "en";
 }) {
   return (
     attempt: "initial" | "reasoning_retry" | "language_retry",
@@ -37,6 +46,7 @@ export function createRuntimeV2WireCallbacks(input: {
     let dispatchAt = 0;
     let dispatchCount = 0;
     let modelProgressSeen = false;
+    let publicTextSeen = false;
     const onModelProgress = () => {
       input.lane.markFirstToken();
       if (modelProgressSeen) return;
@@ -48,16 +58,36 @@ export function createRuntimeV2WireCallbacks(input: {
       });
     };
     return {
+      contextAudit: input.contextAudit,
       onToken: (token) => {
         onModelProgress();
         input.appendStreamedText(token);
       },
+      ...(input.allowPublicText
+        ? {
+            onPublicText: (text: string) => {
+              const publicText = !hasRuntimeV2ToolMarkup(text) &&
+                (!input.phaseLanguage || shouldPublishPublicCommentary(text, input.phaseLanguage).allow)
+                ? text : "";
+              input.activity.reportPublicCommentary(publicText);
+              if (!publicTextSeen && publicText.trim()) {
+                publicTextSeen = true;
+                input.logRequestTiming("first_public_text", {
+                  attempt,
+                  dispatchCount,
+                  elapsedMs: dispatchAt ? Date.now() - dispatchAt : null,
+                });
+              }
+            },
+          }
+        : {}),
       onDone: () => undefined,
       onError: () => undefined,
       onRequestDispatched() {
         dispatchAt = Date.now();
         dispatchCount += 1;
         modelProgressSeen = false;
+        publicTextSeen = false;
         input.logRequestTiming("dispatched", { attempt, dispatchCount });
         return input.activity.requestDispatched();
       },
@@ -96,6 +126,8 @@ export function createRuntimeV2RetryMessageRebuilder(input: {
   providerTools: ToolDefinition[];
   providerEffectFacts: ReturnType<typeof import("./executionContext").deriveRuntimeV2ProviderEffectFacts>;
   assembleExecuteRequest: (conversation: any[]) => { messages: any[]; coverage: any } | null;
+  projectMessages?: (messages: AgentMessage[]) => AgentMessage[];
+  measureMessages?: (messages: AgentMessage[]) => number;
 }) {
   let currentRequestMessages = input.initialMessages;
   return (retryHistoryStart: number) => {
@@ -109,19 +141,19 @@ export function createRuntimeV2RetryMessageRebuilder(input: {
           ...input.canonicalDecisionConversation,
           ...input.live.messages.slice(input.initialLiveMessageCount),
         ]);
-    const recoveryMessages =
-      recoveredExecuteRequest?.messages ||
-      (input.budget
+    const preparedMessages = recoveredExecuteRequest?.messages || (input.budget
         ? boundReadOnlyHistory(unboundedRecoveryMessages, {
             contextLimit: input.budget.contextLimit,
             reservedOutputTokens: input.maxOutputTokens,
             tools: input.providerTools,
+            measureMessages: input.measureMessages,
             preserveUserMessages: unboundedRecoveryMessages.some(
               (message) => "runtimeGuidanceId" in message && !!message.runtimeGuidanceId,
             ),
           })
         : unboundedRecoveryMessages);
-    currentRequestMessages = recoveryMessages;
+    const recoveryMessages = recoveredExecuteRequest ? preparedMessages : input.projectMessages?.(preparedMessages) || preparedMessages;
+    currentRequestMessages = preparedMessages;
     input.live.latestProviderRequestSourceCoverage =
       recoveredExecuteRequest?.coverage ||
       materializedRuntimeV2SourceCoverage(
@@ -138,6 +170,10 @@ export function createRuntimeV2RetryMessageRebuilder(input: {
           readTarget,
         }),
       );
+    input.live.latestProviderRequestRejectedIdentities = collectOutboundRejectedActionIdentities(
+      recoveryMessages,
+      aggregateForCurrentTurn(input.ports),
+    );
     return recoveryMessages;
   };
 }
@@ -161,6 +197,7 @@ export async function retryRuntimeV2ProviderLanguageMismatch(input: {
   actionOnlyCharLimit?: number;
   activity: ReturnType<typeof beginCapsuleModelActivity>;
   rebuildRetryMessages: (retryHistoryStart: number) => any[];
+  visualTransportBinding?: VisualTransportRequestBinding;
   wireCallbacks: (
     attempt: "initial" | "reasoning_retry" | "language_retry",
   ) => Parameters<typeof streamChatCompletion>[2];
@@ -223,7 +260,9 @@ export async function retryRuntimeV2ProviderLanguageMismatch(input: {
       input.textEnvelope ? [] : input.providerTools,
       input.maxOutputTokens,
       {
+        usageOwner: input.command.run,
         ...(input.effectiveToolChoice ? { toolChoice: input.effectiveToolChoice } : {}),
+        ...(input.visualTransportBinding ? { visualTransportBinding: input.visualTransportBinding } : {}),
         timeoutMs: input.timeoutMs,
         contextOwnership: "caller",
         reasoningOnlyCharLimit: input.reasoningOnlyCharLimit,
@@ -233,4 +272,42 @@ export async function retryRuntimeV2ProviderLanguageMismatch(input: {
   } finally {
     input.live.messages.splice(languageRetryHistoryStart);
   }
+}
+
+export function suppressMismatchedToolCommentary(input: {
+  readonly visibleText: string;
+  readonly toolCallCount: number;
+  readonly targetLanguage: "zh" | "en";
+  readonly live: RuntimeV2LiveExecutionState;
+  readonly ports: RuntimeV2ExecutionPortsInput;
+  readonly command: RuntimeV2Command;
+  readonly mode: string;
+}): string {
+  if (input.toolCallCount === 0 || !input.visibleText.trim()) {
+    return input.visibleText;
+  }
+  const check = shouldPublishPublicCommentary(
+    input.visibleText,
+    input.targetLanguage,
+  );
+  if (check.allow || check.reason !== "language_mismatch") {
+    return input.visibleText;
+  }
+  input.ports.logStoreEvent("runtime_v2_commentary_language_suppressed", {
+    turnId: input.command.run.turnId,
+    runId: input.command.run.runId,
+    commandKey: input.command.idempotencyKey,
+    phase: input.command.phase,
+    mode: input.mode,
+    targetLanguage: input.targetLanguage,
+    detectedLanguage: check.detectedLanguage,
+    hanCount: check.hanCount,
+    latinWords: check.latinWords,
+    toolCount: input.toolCallCount,
+  });
+  upsertRuntimeV2ContextAnchor(input.live, {
+    key: "language-contract",
+    content: buildCommentaryLanguageAnchor(input.targetLanguage),
+  });
+  return input.visibleText;
 }

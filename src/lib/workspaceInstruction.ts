@@ -89,6 +89,7 @@ export interface WorkspaceInstructionLedgerEntry {
   readonly clientSubmissionId: string;
   readonly payloadIdentity: string;
   readonly receipt: WorkspaceInstructionReceipt;
+  readonly returnedToComposer?: true;
 }
 
 export type WorkspaceTurnQueueStatus =
@@ -135,6 +136,7 @@ export interface WorkspaceTurnQueueState {
   readonly sessionKey: string;
   readonly sessionEpoch: string;
   readonly entries: readonly WorkspaceTurnQueueEntry[];
+  readonly returnedDrafts?: readonly WorkspaceInstructionPayload[];
   readonly updatedAt: number;
 }
 
