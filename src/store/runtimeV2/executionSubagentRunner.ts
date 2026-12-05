@@ -9,6 +9,7 @@ import {
   skillCatalogContextCharBudget,
 } from "../../lib/agentSkills";
 import { isProjectBaselineForWorkspace, renderProjectBaselineContext } from "../../lib/workspaceAdmission";
+import { extractExactReadFileWindow } from "../../lib/readFileWindow";
 import { executeTool } from "../../lib/toolExecutor";
 import { isSourceNavigationResult, sourceReadIntent } from "../../lib/sourceNavigation";
 import { getToolTarget } from "../../lib/toolTarget";
@@ -16,6 +17,7 @@ import {
   advanceRuntimeV2ChildRecoveryStallLease,
   buildRuntimeV2SubagentReportRepairPrompt,
   compileRuntimeV2SubagentTextReport,
+  RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN,
   runtimeV2ChildRecoveryStallExpired,
   runtimeV2ChildEvidenceId,
   runtimeV2EvidenceVersion,
@@ -303,7 +305,9 @@ async function runRuntimeV2Child(input: {
         : input.job.taskKind === "review"
           ? "This child is read-only. Never request or simulate file changes. Verify actual source files rather than trusting summaries, in two stages: (1) Spec compliance—check for missing requirements, behavior drift, or out-of-scope edits against the objective and acceptance criteria; (2) Code quality—check compile/type/interface/inheritance contracts, edge cases, error handling, and whether tests verify real behavior instead of mocks or weak assertions. Format each distinct finding on its own line starting with [BLOCKING] for spec-breaking, compile/type/contract, or acceptance-breaking defects, or [ADVISORY] for clean confirmations and minor notes, citing exact file paths, symbols, or evidence ids."
           : "This child is read-only. Never request or simulate file changes.",
-      "Use the parent context as current context; do not reread an unchanged fact merely to reconstruct the task.",
+      input.job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN
+        ? "Read the assigned source file yourself before drawing a conclusion and cite its source receipt. Keep findings advisory and scoped to the exact file."
+        : "Use the parent context as current context; do not reread an unchanged fact merely to reconstruct the task.",
       input.job.taskKind === "validate" && !input.job.proactiveKey
         ? "You may use the provided finite validation tools. Your result is advisory until the parent validates the final mutation."
         : input.job.taskKind === "implement"
@@ -596,9 +600,13 @@ async function runRuntimeV2Child(input: {
           const passed = isValidation
             ? isRuntimeV2ValidationPassed(call.name, rawOutput)
             : true;
+          const readWindow = input.job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN && call.name === "read_file"
+            ? extractExactReadFileWindow(output) : null;
+          const sourceVersion = readWindow && normalizedRuntimeV2SubagentPath(readWindow.metadata.path) === normalizedRuntimeV2SubagentPath(target)
+            ? readWindow.metadata.contentVersion : null;
           const version = isValidation
             ? runtimeV2ValidationEvidenceVersion(rawOutput)
-            : runtimeV2EvidenceVersion(output);
+            : sourceVersion || runtimeV2EvidenceVersion(output);
           const fingerprint =
             `subagent:${target}:${version || "unversioned"}`;
           if (call.name === "read_file") {
@@ -622,7 +630,7 @@ async function runRuntimeV2Child(input: {
                     input.job,
                     ++ordinal,
                   ),
-                  kind: "subagent",
+                  kind: sourceVersion ? "source" : "subagent",
                   target,
                   version,
                 }

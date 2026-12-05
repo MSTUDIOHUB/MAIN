@@ -1,5 +1,6 @@
 import type { IntentPreflightResult, MainIntentShortcut, PendingRunDecision } from "../lib/runIntent";
 import type { MainModeKey } from "../lib/mainModes";
+import type { QueuedUserMessage } from "../lib/sessionTypes";
 import { isWorkspaceInstructionDispatchClaimCurrent } from "./workspaceTurnQueue";
 import { beginSubmitWorkspacePreflight, isSubmitWorkspacePreflightLive, settleSubmitWorkspacePreflight,
   type SubmitWorkspacePreflightStore } from "./submitWorkspacePreflight";
@@ -25,6 +26,8 @@ export interface SubmitBlockingPreflightStarterState extends SubmitWorkspacePref
   lockedComposerIntent?: MainIntentShortcut | null;
   currentWorkspace?: string | null;
   currentSessionId?: number | null;
+  currentTurnId?: string | null;
+  queuedUserMessage?: QueuedUserMessage | null;
 }
 
 export interface SubmitBlockingPreflightExecutorInput<
@@ -159,11 +162,16 @@ export function startSubmitBlockingPreflightEffect<
     getLatestSnapshot: (effect) => {
       const latestState = input.getState();
       const claim = effect.originalOptions?.workspaceInstructionClaim;
-      const isOriginOwnerCurrent = !effect.request.hasWorkspace || (
+      const queuedId = effect.originalOptions?.queuedUserMessageId;
+      const queuedMessage = latestState.queuedUserMessage;
+      const isOriginOwnerCurrent = effect.request.hasWorkspace ? (
         isWorkspaceInstructionDispatchClaimCurrent(latestState.workspaceTurnQueue, effect.originalOptions) &&
         !!claim &&
         latestState.abortController === controller && isSubmitWorkspacePreflightLive(latestState)
-      );
+      ) : (!queuedId || (
+        queuedMessage?.id === queuedId && queuedMessage.sessionKey === effect.sendOriginSessionKey &&
+        (!queuedMessage.afterTurnId || queuedMessage.afterTurnId === latestState.currentTurnId)
+      ));
       return {
         input: latestState.input,
         selectedMainModeKey: latestState.selectedMainModeKey,

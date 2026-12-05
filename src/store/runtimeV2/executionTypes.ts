@@ -133,6 +133,8 @@ export interface RuntimeV2LiveExecutionState {
   } | null;
   /** Request-adapter decoding preference for this action scope only. */
   actionReasoningScope?: string;
+  /** Consecutive reasoning-only output truncations observed in this run. */
+  consecutiveReasoningTruncations: number;
   /** Process-local truth used only if persisting the mutation completion
    * itself fails. The normal completion event remains the durable authority. */
   hasExecutedMutationEffect: boolean;
@@ -184,6 +186,7 @@ export function createRuntimeV2LiveExecutionState(): RuntimeV2LiveExecutionState
     latestProviderResult: null,
     latestVisibleText: "",
     latestProviderAssistantReasoning: null,
+    consecutiveReasoningTruncations: 0,
     hasExecutedMutationEffect: false,
     providerLaneProfile: null,
     provenStructuredToolTransports: new Set(),

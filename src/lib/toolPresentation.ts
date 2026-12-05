@@ -31,8 +31,10 @@ const TOOL_VERB_LABELS: Record<string, { zh: string; en: string }> = {
   replace_in_file: { zh: "修改文件", en: "Edit file" },
   write_file: { zh: "写入文件", en: "Write file" },
   apply_patch: { zh: "应用补丁", en: "Apply patch" },
+  delete_workspace_path: { zh: "删除文件", en: "Delete file" },
   execute_command: { zh: "执行命令", en: "Run command" },
   run_command: { zh: "运行命令", en: "Run command" },
+  assert_workspace_files: { zh: "检查文件断言", en: "Check file assertions" },
   unity_compile_project: { zh: "检查引擎编译", en: "Check Editor compilation" },
   capture_unity_game_view: { zh: "截取 Unity 游戏画面", en: "Capture Unity Game View" },
   [ENABLE_UNITY_OFFICIAL_MCP_TOOL]: { zh: "启用 Unity 官方 MCP", en: "Enable Unity Official MCP" },
@@ -85,7 +87,7 @@ const INSPECTION_TOOLS = new Set([
   "execute_code",
 ]);
 
-const EDIT_TOOLS = new Set(["replace_in_file", "write_file", "apply_patch"]);
+const EDIT_TOOLS = new Set(["replace_in_file", "write_file", "apply_patch", "delete_workspace_path"]);
 const COMMAND_TOOLS = new Set([
   "execute_command",
   "run_command",
@@ -175,7 +177,8 @@ export function deriveToolPhase(input: {
   if (DISCOVERY_TOOLS.has(toolName)) return "discover";
   if (INSPECTION_TOOLS.has(toolName)) return "inspect";
   if (EDIT_TOOLS.has(toolName)) return "edit";
-  if (toolName === "browser_evaluate" || toolName === "computer_use" || toolName === "unity_compile_project" || toolName === "unity_import_shader") return "verify";
+  if (toolName === "browser_evaluate" || toolName === "computer_use" || toolName === "unity_compile_project" ||
+      toolName === "unity_import_shader" || toolName === "assert_workspace_files") return "verify";
   if (COMMAND_TOOLS.has(toolName)) {
     const target = String(input.target || "");
     return VERIFY_COMMAND_RE.test(target) ? "verify" : "command";

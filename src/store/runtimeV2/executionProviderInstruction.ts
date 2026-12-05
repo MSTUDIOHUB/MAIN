@@ -93,6 +93,8 @@ export function providerModeInstruction(
     readonly validationCommandUnavailable?: boolean;
     readonly failedValidationCommand?: string | null;
     readonly replacementValidationExhausted?: boolean;
+    readonly turnTasksAnchor?: string;
+    readonly unityProjectFragment?: boolean;
     readonly responseLanguage?: "zh" | "en";
   } = {
     hasReadFile: false,
@@ -276,7 +278,7 @@ export function providerModeInstruction(
       ? "Source evidence alone does not make its files mandatory edit targets. Safe reads remain available for a specific missing fact that blocks the next authorized action."
       : "",
     "Commands and external operations use their own authorization and result evidence, without an unrelated file-source lease or write obligation. For a command or external-operation task, a complete final report is appropriate when actual successful receipts cover the user's full request. A successful intermediate action does not require you to stop; file mutations still require subsequent matching validation.",
-    "When carrying out a multi-step repair or implementation (3+ actions or multiple files), call update_tasks alongside your first concrete tool call with 2-6 concise user-facing tasks (marking the active task in_progress) and update statuses to completed as you progress; skip update_tasks for simple single-step operations, and never call update_tasks alone repeatedly without advancing the work.",
+    "When carrying out a multi-step repair or implementation (3+ actions or multiple files), call update_tasks alongside your first concrete tool call with 2-6 concise user-facing tasks (marking the active task in_progress) and update statuses to completed as you progress (and record_execution_contract may also be used after reading target sources to lock exact change targets); skip update_tasks for simple single-step operations, and never call update_tasks alone repeatedly without advancing the work.",
   ].filter(Boolean).join(" ");
   const validationGuidance = [
     toolSurface.validationCorrectionActive
@@ -301,18 +303,31 @@ export function providerModeInstruction(
       }
     : toolSurface.executionContract;
   const contractGuidance = compactContract
-    ? `[execution_contract_v1] ${JSON.stringify(compactContract)} Follow the recorded exact operations and do not broaden into cleanup or redesign; revise it from new evidence when the solution changes. Safe reads and finite checks remain available; early checks cannot discharge pending contract targets or newer mutation debt.`
+    ? [
+        `[execution_contract_v1] ${JSON.stringify(compactContract)} Follow the recorded exact operations and do not broaden into cleanup or redesign; revise it from new evidence when the solution changes. Safe reads and finite checks remain available; early checks cannot discharge pending contract targets or newer mutation debt.`,
+        compactContract.changes.some(change => change.operation === "delete")
+          ? "Use delete_workspace_path for each pending contracted deletion. An already-absent receipt settles its target."
+          : "",
+      ].filter(Boolean).join(" ")
+    : "";
+  const turnTasksGuidance = String(toolSurface.turnTasksAnchor || "").trim();
+  const projectFragmentGuidance = toolSurface.unityProjectFragment
+    ? "[project_fragment_notice] This workspace contains Unity source files without a bound full Unity project (no ProjectSettings/.csproj), so Unity Editor compilation cannot run here. Do NOT use run_command to probe mcs/csc/dotnet compilers or copy files to /tmp. Ensure all requested file repairs and [turn_tasks_v1] items are completed and cross-checked against exact read_file sources, update update_tasks statuses, then provide a complete Markdown summary noting compilation was skipped due to project_fragment."
     : "";
   if (mode === "validate") {
     return [
       recoveryGuidance,
       toolSurface.editorDiagnosticRepair
         ? "Use the current Editor compiler and Shader import receipts to settle static Console diagnostics. Runtime exceptions require a reproduction or test in the project. Continue any remaining fixes or report the verified outcome."
-        : "Verify the latest committed mutation with a finite validation tool from the project's native test or interaction workflow for the affected behavior. A build, test, or inline assertion may use run_command; browser_evaluate is for browser UI. An explicitly requested or plan-approved OS-level desktop validation requires an observable post-action check and separate approval. read_file or prose alone does not satisfy validation. Still-needed authorized external actions remain available. Ordinary shell actions produce tool results and do not discharge file validation debt attached to the newest committed mutation. If verification reveals an issue, fix the code and re-verify.",
+        : toolSurface.unityProjectFragment && !preferredValidationCommand
+          ? "Verify that all requested code changes are complete and consistent across referenced symbols; if any implementation task or compile defect in visible source remains, fix it first. Finite workspace checks remain available only when a real project validator exists."
+          : "Verify the latest committed mutation with a finite validation tool from the project's native test or interaction workflow for the affected behavior. A build, test, or inline assertion may use run_command; browser_evaluate is for browser UI. An explicitly requested or plan-approved OS-level desktop validation requires an observable post-action check and separate approval. read_file or prose alone does not satisfy validation. Still-needed authorized external actions remain available. Ordinary shell actions produce tool results and do not discharge file validation debt attached to the newest committed mutation. If verification reveals an issue, fix the code and re-verify.",
       sourceGuidance,
       creationGuidance,
       validationGuidance,
       contractGuidance,
+      turnTasksGuidance,
+      projectFragmentGuidance,
       preferredValidationCommand
         ? `Preferred validation command: ${JSON.stringify(preferredValidationCommand)}.`
         : "",
@@ -327,6 +342,7 @@ export function providerModeInstruction(
     creationGuidance,
     validationGuidance,
     contractGuidance,
+    turnTasksGuidance,
     preferredValidationCommand
       ? `Preferred validation command: ${JSON.stringify(preferredValidationCommand)}.`
       : "",

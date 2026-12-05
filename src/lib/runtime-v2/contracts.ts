@@ -1,6 +1,7 @@
 export const RUNTIME_V2_ENGINE_VERSION = "v2" as const;
 export const RUNTIME_V2_EVENT_SCHEMA_VERSION = "runtime-v2-event.v1" as const;
 export const RUNTIME_V2_CHECKPOINT_SCHEMA_VERSION = "turn-runtime-checkpoint.v5" as const;
+export const RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN = "runtime_direct_contract_review" as const;
 
 export type RuntimeEngineVersion = "legacy" | typeof RUNTIME_V2_ENGINE_VERSION;
 
@@ -332,7 +333,9 @@ export interface RuntimeV2SubagentJob {
   readonly parentRunId: string;
   /** Exact provider tool call that created this one-shot job. */
   readonly sourceToolCallId?: string;
-  /** Runtime-owned identity for a bound optional proposal or a legacy dispatch. */
+  /** Optional Runtime-owned source, distinct from a provider call or legacy dispatch. */
+  readonly scheduleOrigin?: typeof RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN;
+  /** Runtime-owned identity for an optional job or a legacy dispatch. */
   readonly proactiveKey?: string;
   readonly scopeKey: string;
   readonly taskKind?: "explore" | "review" | "validate" | "implement";

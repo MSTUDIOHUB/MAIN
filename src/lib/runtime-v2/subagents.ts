@@ -1,8 +1,18 @@
 import type {
+  RuntimeV2Command,
   RuntimeV2RunIdentity,
   RuntimeV2SubagentJob,
   RuntimeV2SubagentTelemetry,
 } from "./contracts";
+
+export function runtimeV2JobMatchesSchedule(job: RuntimeV2SubagentJob, command: RuntimeV2Command): boolean {
+  if (job.parentRunId !== command.run.runId) return false;
+  if (typeof command.payload.proactiveKey === "string") return job.proactiveKey === command.payload.proactiveKey &&
+    job.sourceToolCallId === (command.payload.toolCallId || undefined) && job.scheduleOrigin === command.payload.scheduleOrigin;
+  if (job.proactiveKey || job.scheduleOrigin) return false;
+  const callId = command.payload.toolCallId;
+  return typeof callId === "string" && callId ? job.sourceToolCallId === callId : true;
+}
 
 export const RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS = 6;
 
@@ -24,6 +34,7 @@ export function runtimeV2SubagentStartHasRunway(input: {
 export interface RuntimeV2SubagentScopeCandidate {
   readonly scopeKey: string;
   readonly proactiveKey?: string;
+  readonly scheduleOrigin?: RuntimeV2SubagentJob["scheduleOrigin"];
   readonly taskKind?: "explore" | "review" | "validate" | "implement";
   readonly accessMode?: "read" | "write";
   readonly implementationOperation?: "create" | "modify" | "delete";
@@ -183,8 +194,7 @@ export function areRuntimeV2SubagentWriteScopesDisjoint(
 }
 
 /**
- * Materialize frozen jobs from provider-authored spawn_subagent calls when
- * the provider lane admits children. Jobs wait in the existing model-lane
+ * Materialize frozen jobs from admitted collaboration commands. Jobs wait in the existing model-lane
  * dispatcher; its active-request capacity is not a total task quota.
  * Write jobs require an explicit implementation contract and exclusive path
  * ownership against every active or newly admitted write job.
@@ -278,6 +288,7 @@ export function scheduleRuntimeV2Subagents(input: {
       },
       parentRunId: input.parentRun.runId,
       ...(candidate.proactiveKey ? { proactiveKey: candidate.proactiveKey } : {}),
+      ...(candidate.scheduleOrigin ? { scheduleOrigin: candidate.scheduleOrigin } : {}),
       ...(text(candidate.sourceToolCallId, 256)
         ? { sourceToolCallId: text(candidate.sourceToolCallId, 256) }
         : {}),

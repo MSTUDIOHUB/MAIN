@@ -102,6 +102,8 @@ export type RuntimeV2Event =
   | (RuntimeV2EventBase & {
       readonly type: "observation.recorded";
       readonly modelContent?: string;
+      /** The trusted workspace layout probe confirmed Unity sources and a missing project descriptor. */
+      readonly unityProjectFragment?: true;
       /** Runtime receipt after validating the admitted draft and its saved bytes. */
       readonly sourcePlanDraft?: import("../planDrafts").PlanDraftRecord;
       readonly run: RuntimeV2RunIdentity;
@@ -161,6 +163,8 @@ export type RuntimeV2Event =
         readonly target: string;
         readonly priorMutationVersion: string;
       }[];
+      /** A contracted delete confirmed the exact entry was already absent. */
+      readonly observedAbsentDeleteTarget?: string;
       /** A replay closes the provider tool pair with an already committed
        * same-version receipt. It is not a new observation or progress
        * boundary and therefore carries no new evidence. */
@@ -186,6 +190,8 @@ export type RuntimeV2Event =
       readonly evidence: readonly RuntimeV2EvidenceReference[];
       readonly passed: boolean;
       readonly presentation?: RuntimeV2ToolPresentation;
+      /** Transport settlement referencing a matching earlier pass. No new execution or evidence. */
+      readonly reusedValidationEventId?: string;
       readonly approvedPlanRepair?: import("./unityCompilation").ApprovedPlanExecutionRepair;
       /** Exact authority and criterion linkage used when this validation was
        * admitted. A receipt without it cannot prove Execute completion. */

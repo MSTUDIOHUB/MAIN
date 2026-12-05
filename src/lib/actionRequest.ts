@@ -55,6 +55,27 @@ export function requiresPerCallToolPermissionApproval(
   return approvalRequiredCapability !== undefined || isPerCallOnlyToolRisk(risk);
 }
 
+export function perCallToolPermissionExplanation(
+  risk: ToolPermissionActionRequest["risk"],
+  approvalRequiredCapability: ToolPermissionActionRequest["approvalRequiredCapability"],
+  language: "zh" | "en",
+): string | null {
+  if (risk === "destructive") {
+    return language === "zh"
+      ? "这次操作可能删除或覆盖数据，需要单独批准。"
+      : "This action can delete or overwrite data and requires separate approval.";
+  }
+  if (risk === "desktop_control") {
+    return language === "zh"
+      ? "这次操作会控制真实桌面应用，需要单独批准。"
+      : "This action controls a real desktop app and requires separate approval.";
+  }
+  if (!approvalRequiredCapability) return null;
+  return language === "zh"
+    ? "本轮要求这类操作逐次单独批准；自动审查不能代替此次批准。"
+    : "This Turn requires separate approval for each matching action. Auto Review cannot replace it.";
+}
+
 export type ToolPermissionPlanExecutionIdentity = PlanExecutionRunProvenance;
 
 export interface PendingPlanToolPermissionInvalidation {

@@ -15,6 +15,7 @@ import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import { getShellPermissionCommandForTool } from "../../lib/shellAutoApproval";
 import { ENABLE_UNITY_OFFICIAL_MCP_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { dismissRuntimeV2UnityOfficialMcpOffer } from "./executionUnityOfficialMcp";
+import { isTrustedValidationPreflightRejection, TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE, TRUSTED_VALIDATION_PREFLIGHT_REASON } from "./executionValidationCommand";
 
 const shellDenialRecovery = new Map([
   ["trusted_execution::PathnameExpansion", {
@@ -31,6 +32,11 @@ const shellDenialRecovery = new Map([
     code: "shell_workspace_path_escape",
     en: "Search the exact workspace-relative directory already identified. For project dependencies, reuse the resolved package path inside the workspace. Submit independent observations as separate tool calls.",
     zh: "在已确定的工作区相对目录内查询。调查项目依赖时复用工作区内实际解析的包路径。各项独立读取分别提交工具调用。",
+  }],
+  ["trusted_execution::VariableExpansion", {
+    code: "shell_variable_expansion",
+    en: "Avoid shell variables or exit-code expansion (such as $VAR or $?). Use literal arguments and check tool exitCode directly.",
+    zh: "不要使用 Shell 变量或退出码展开（如 $VAR 或 $?），请传入字面量参数并直接读取工具返回的 exitCode。",
   }],
 ]);
 
@@ -197,9 +203,15 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
   }
 
   const correction = shellDenialRecovery.get(authorization.shellPermissionDecision?.matchedRule || "");
+  const shellValidation = input.command.kind === "execute_validation" && input.toolName === "run_command";
+  const rejectedBeforeValidation = shellValidation && isTrustedValidationPreflightRejection(authorization.reason || "");
+  const deniedBeforeValidation = shellValidation && authorization.shellPermissionDecision?.decision === "deny";
+  const reasonCode = rejectedBeforeValidation ? TRUSTED_VALIDATION_PREFLIGHT_REASON : correction?.code ||
+    (deniedBeforeValidation ? "shell_validation_policy_denied" : undefined);
   const content = [
-    `TOOL_BLOCKED: ${authorization.reason || `${input.toolName} is not authorized for this Turn.`}`,
-    correction?.[input.ports.context.phaseLanguage],
+    rejectedBeforeValidation ? `TOOL_NOT_EXECUTED: ${TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE}`
+      : `TOOL_BLOCKED: ${authorization.reason || `${input.toolName} is not authorized for this Turn.`}`,
+    rejectedBeforeValidation ? undefined : correction?.[input.ports.context.phaseLanguage],
   ].filter(Boolean).join("\n");
   recordToolResultHistory({
     ports: input.ports,
@@ -216,7 +228,7 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
     toolName: input.toolName,
     target: input.target || null,
     reason: authorization.reason || "authorization_required",
-    ...(correction ? { reasonCode: correction.code } : {}),
+    ...(reasonCode ? { reasonCode } : {}),
   });
   return {
     allowed: false,
@@ -228,10 +240,10 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
       input.failureContextTarget,
       content,
       "blocked",
-      "not_authorized",
+      rejectedBeforeValidation || deniedBeforeValidation ? "not_executed" : "not_authorized",
       undefined,
       undefined,
-      correction?.code,
+      reasonCode,
     ),
   };
 }

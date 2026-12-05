@@ -567,7 +567,7 @@ impl ProjectEditor {
                     .to_string(),
             );
         }
-        let file = fs::File::open(trusted.path())
+        let file = super::open_regular_workspace_file("ProjectSettings/ProjectVersion.txt", project)
             .map_err(|_| "UNITY_PROJECT_VERSION_UNAVAILABLE".to_string())?;
         let mut text = String::new();
         file.take(4096)
@@ -1472,6 +1472,64 @@ fn unity_fragment_source(project: &Path, targets: &[String]) -> bool {
         }
         unity_source.is_match(&source)
     })
+}
+
+/// Inspect root project structure without starting Unity or creating compiler evidence.
+pub fn probe_unity_source_fragment(workspace: &Path) -> Result<bool, String> {
+    let canonical = crate::trusted_execution::canonical_workspace_root(workspace)
+        .map_err(|error| error.to_string())?;
+    let project = canonical.as_path();
+    let descriptor = project.join("ProjectSettings/ProjectVersion.txt");
+    let trusted = resolve_workspace_path(project, &descriptor, WorkspacePathMode::AllowMissing)
+        .map_err(|error| error.to_string())?;
+    if trusted.path() != descriptor {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(descriptor) {
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    let mut candidates = Vec::new();
+    for folder in ["Assets", "Packages"] {
+        let directory = project.join(folder);
+        let Ok(trusted) = resolve_workspace_path(project, &directory, WorkspacePathMode::Existing)
+        else {
+            continue;
+        };
+        if trusted.path() != directory || !directory.is_dir() {
+            continue;
+        }
+        for entry in walkdir::WalkDir::new(directory)
+            .follow_root_links(false)
+            .max_depth(5)
+            .into_iter()
+            .take(256)
+            .flatten()
+        {
+            if !entry.file_type().is_file()
+                || !matches!(entry.path().extension().and_then(|ext| ext.to_str()), Some("cs" | "asmdef" | "asmref" | "shader"))
+            {
+                continue;
+            }
+            if let Some(path) = entry.path().strip_prefix(project).ok().and_then(super::portable_relative_path) {
+                candidates.push(path);
+                if candidates.len() == 32 {
+                    break;
+                }
+            }
+        }
+        if unity_fragment_source(project, &candidates) {
+            return Ok(true);
+        }
+        candidates.clear();
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+pub async fn inspect_unity_source_fragment(workspace: String) -> Result<bool, String> {
+    super::run_file_read_io(move || probe_unity_source_fragment(Path::new(&workspace))).await
 }
 
 fn csharp_target_project(workspace: &Path, target: &str) -> Result<PathBuf, String> {
@@ -2720,14 +2778,39 @@ mod tests {
         fs::create_dir_all(root.join("Assets")).unwrap();
         let source = "Assets/ServiceBase.cs".to_string();
         fs::write(root.join(&source), "namespace Fixture { class ServiceBase : MonoBehaviour {} }").unwrap();
+        assert!(probe_unity_source_fragment(&root).unwrap());
         let canceled = AtomicBool::new(false);
         let result = run_editor_check(&root, false, "csharp", std::slice::from_ref(&source), &HashMap::new(), None, u64::MAX, &canceled).unwrap();
         assert_eq!(result["status"], "project_fragment");
         assert!(result.get("editor").is_none());
         assert!(result.get("errorCount").is_none());
         fs::write(root.join(&source), "namespace Fixture { class ServiceBase {} }").unwrap();
+        assert!(!probe_unity_source_fragment(&root).unwrap());
         let ordinary = run_editor_check(&root, false, "csharp", &[source], &HashMap::new(), None, u64::MAX, &canceled).unwrap();
         assert_eq!(ordinary["status"], "not_unity_project");
+    }
+
+    #[test]
+    fn unity_fragment_probe_distinguishes_a_complete_project_before_running_editor() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        fs::create_dir(root.join("Assets")).unwrap();
+        fs::write(root.join("Assets/Fixture.cs"), "using UnityEngine;\npublic class Fixture : MonoBehaviour {}").unwrap();
+        fs::create_dir(root.join("ProjectSettings")).unwrap();
+        fs::write(root.join("ProjectSettings/ProjectVersion.txt"), "m_EditorVersion: 6000.6.5f1\n").unwrap();
+        assert!(!probe_unity_source_fragment(root).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unity_layout_probe_does_not_open_a_special_project_descriptor() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(fixture.path()).unwrap();
+        fs::create_dir(root.join("ProjectSettings")).unwrap();
+        let path = root.join("ProjectSettings/ProjectVersion.txt");
+        assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
+        assert!(!probe_unity_source_fragment(&root).unwrap());
+        assert!(ProjectEditor::read(&root).is_err());
     }
 
     #[test]

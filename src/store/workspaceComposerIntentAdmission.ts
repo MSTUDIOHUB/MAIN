@@ -80,7 +80,7 @@ export function buildWorkspaceComposerIntentDispatchHints(
   if (grillMeCommand) {
     const label = grillMeCommand.request
       ? buildLocalTurnTitle(grillMeCommand.request, "plan", input.language)
-      : input.language === "en" ? "Grill-Me Plan" : "深度追问规划";
+      : input.language === "en" ? "Grill-Me Plan" : "需求澄清";
     return {
       subagentPreference,
       explicitIntent: "plan",
@@ -93,7 +93,7 @@ export function buildWorkspaceComposerIntentDispatchHints(
         language: input.language,
         reason: input.language === "en"
           ? "The user explicitly requested a structured /grill-me design interview before finalizing the plan."
-          : "用户明确要求通过 /grill-me 先进行设计取舍追问，再形成规划。",
+          : "用户明确要求通过 /问我 先澄清需求和关键取舍，再形成方案。",
       }),
     };
   }

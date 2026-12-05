@@ -1,12 +1,18 @@
 import {
+  areRuntimeV2SubagentWriteScopesDisjoint,
   authorizeRuntimeV2WriteDelegation,
+  comparableMutationVersion,
   deriveRuntimeV2SubagentConcurrency,
+  RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN,
   RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS,
+  runtimeV2DirectContractReviews,
   runtimeV2SubagentModelHandle,
+  runtimeV2SubagentStartHasRunway,
   runtimeV2JobMatchesSchedule,
   scheduleRuntimeV2Subagents,
   type RuntimeV2EventDraft,
   type RuntimeV2Command,
+  type RuntimeV2DirectContractReviewProof,
   type RuntimeV2SubagentJob,
   type SchedulerPort,
 } from "../../lib/runtime-v2";
@@ -30,6 +36,8 @@ import { runtimeV2ParentOverlapDiagnostics } from "./executionSubagentOverlap";
 import { directExecuteScopeForSubagent } from "./executionSubagentStaging";
 import type { RuntimeV2ChildResult } from "./executionTypes";
 import { promoteModelLaneSubagentDependency } from "../../lib/modelLaneCoordinator";
+import { canonicalJson } from "../../lib/canonicalJson";
+import { resolveSubagentCapacityPolicy } from "../../lib/subagents";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import { defaultReadWorkspaceFileVersion } from "./sessionSourceCarryover";
 
@@ -44,6 +52,58 @@ function fallbackScheduleScopeKey(command: Parameters<NonNullable<SchedulerPort[
 
 export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput): SchedulerPort {
   const checkedSourceScopes = new Set<string>();
+  const automaticReviewAdmission = (command: RuntimeV2Command) => {
+    const state = aggregateForCurrentTurn(input);
+    if (!state || input.context.turnInputContextSignals?.subagentPreference !== "preferred" ||
+      command.payload.toolCallId || canonicalJson(state.run?.identity ?? null) !== canonicalJson(command.run) ||
+      state.turn.workspaceKey !== input.context.runWorkspace ||
+      !runtimeV2SubagentStartHasRunway({ now: input.now(), lifecycleDeadlineAt: input.lifecycleDeadlineAt })) return;
+
+    const review = runtimeV2DirectContractReviews(state).find(({ proof, candidate }) =>
+      candidate.proactiveKey === command.payload.proactiveKey && canonicalJson(proof) === canonicalJson(command.payload.directContractReview));
+    if (!review) return;
+    const policy = resolveSubagentCapacityPolicy(input.get().config);
+    const capacity = Math.min(policy.maxActiveRequests, runtimeV2SubagentCapacityFromCommand(command));
+    const active = state.subagents.filter(job => job.parentRunId === command.run.runId &&
+      (job.status === "queued" || job.status === "running") && !runtimeV2JobMatchesSchedule(job, command));
+    if (policy.modelRequestMode !== "parallel" || active.length >= capacity || active.some(job =>
+      !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, [review.proof.target, review.proof.parentTarget]))) return;
+    return { ...review, capacity, workspace: state.turn.workspaceKey };
+  };
+
+  const cancelUnopenedJobs = (command: RuntimeV2Command, jobs: readonly RuntimeV2SubagentJob[], summary: string): RuntimeV2EventDraft[] =>
+    jobs.flatMap(job => [
+      ...(job.status === "running" && job.closedAt === null
+        ? [{ type: "subagent.telemetry" as const, run: command.run, telemetry: { jobId: job.id, phase: "closed" as const, at: input.now() } }]
+        : []),
+      { type: "subagent.completed" as const, run: command.run, jobId: job.id, status: "canceled" as const, summary, evidence: [] },
+    ]);
+
+  const verifyAutomaticReviewResult = async (result: RuntimeV2ChildResult): Promise<RuntimeV2ChildResult> => {
+    if (result.job.scheduleOrigin !== RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN || result.status !== "completed") return result;
+    const state = aggregateForCurrentTurn(input);
+    const schedule = state?.events.find(event => event.type === "command.scheduled" &&
+      event.command.kind === "schedule_subagents" && runtimeV2JobMatchesSchedule(result.job, event.command));
+    const proof = schedule?.type === "command.scheduled" ? schedule.command.payload.directContractReview as RuntimeV2DirectContractReviewProof : undefined;
+    const workspace = state?.turn.workspaceKey;
+    const reads = new Set(result.evidence.filter(evidence => evidence.kind === "source" &&
+      normalizeValidationWorkspaceCwd(evidence.target, workspace) === proof?.target &&
+      comparableMutationVersion(evidence.version) === proof?.version).map(evidence => evidence.id));
+    const report = result.report;
+    const findings = report?.findings.flatMap(finding => {
+      const evidenceIds = finding.evidenceIds.filter(id => reads.has(id));
+      return evidenceIds.length ? [{ ...finding, evidenceIds }] : [];
+    });
+    if (proof && workspace && report && findings?.length &&
+      await defaultReadWorkspaceFileVersion(proof.target, workspace) === proof.version) {
+      return { ...result, report: { ...report, findings } };
+    }
+    input.logStoreEvent("runtime_v2_subagent_review_discarded", {
+      turnId: result.job.run.turnId, runId: result.job.parentRunId, jobId: result.job.id,
+      scheduleOrigin: result.job.scheduleOrigin, reason: reads.size ? "source_version_unconfirmed" : "current_child_citation_missing",
+    });
+    return { ...result, status: "canceled", summary: "只读审查缺少当前版本的源码证据，父任务继续处理。", report: null, inheritedEvidence: [], evidence: [] };
+  };
   const sourceScopeCurrent = async (command: RuntimeV2Command): Promise<boolean> => {
     const scope = command.payload.optionalSourceVersions;
     const aggregate = aggregateForCurrentTurn(input);
@@ -80,13 +140,16 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
   return {
     async prepareSchedule({ command }) {
       if (command.kind !== "schedule_subagents") return null;
-      if (command.payload.proactiveKey && !command.payload.toolCallId) return null;
+      const automaticReview = command.payload.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN;
+      if (!automaticReview && command.payload.proactiveKey && !command.payload.toolCallId) return null;
       if (typeof command.payload.optionalDelegationRejected === "string") rejectOptional(command, command.payload.optionalDelegationRejected);
       assertRuntimeV2SubagentScheduleRunway(input, command);
+      const automatic = automaticReview ? automaticReviewAdmission(command) : undefined;
+      if (automaticReview && !automatic) rejectOptional(command, "automatic_review_unavailable");
       const existingJobs = (aggregateForCurrentTurn(input)?.subagents || []).filter((job) =>
         job.parentRunId === command.run.runId
       );
-      const requestCapacity = runtimeV2SubagentCapacityFromCommand(command);
+      const requestCapacity = automatic?.capacity ?? runtimeV2SubagentCapacityFromCommand(command);
       if (command.payload.proactiveKey && existingJobs.filter(job => job.status === "queued" || job.status === "running").length >= requestCapacity) {
         rejectOptional(command, "slots_in_use");
       }
@@ -104,7 +167,7 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
       let candidateScopeKey = fallbackScheduleScopeKey(command);
       let decision;
       try {
-        const candidate = runtimeV2ModelSelectedSubagentCandidate(command);
+        const candidate = automatic?.candidate ?? runtimeV2ModelSelectedSubagentCandidate(command);
         candidateScopeKey = candidate.scopeKey;
         const aggregate = aggregateForCurrentTurn(input);
         const writeAuth = authorizeRuntimeV2WriteDelegation({
@@ -160,32 +223,28 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
       return {
         type: "subagents.scheduled",
         run: command.run,
-        maxActiveSubagents: runtimeV2SubagentCapacityFromCommand(command),
+        maxActiveSubagents: requestCapacity,
         jobs: decision.jobs,
       };
     },
     async execute({ command, signal, scheduledSubagents }) {
       const runSubagents = (scheduledSubagents || []).filter((job) => job.parentRunId === command.run.runId);
       if (command.kind === "schedule_subagents") {
+        const automaticReview = command.payload.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN;
         const jobs = runSubagents.filter((job) =>
           (job.status === "queued" || job.status === "running") && runtimeV2JobMatchesSchedule(job, command)
         );
-        if (command.payload.proactiveKey && !command.payload.toolCallId) {
+        if (!automaticReview && command.payload.proactiveKey && !command.payload.toolCallId) {
           // Reconcile jobs created by the retired automatic scheduler without
           // reopening a provider stream or creating another child identity.
-          return jobs.flatMap((job): RuntimeV2EventDraft[] => {
+          for (const job of jobs) {
             input.live.childAbortControllers.get(job.id)?.abort("automatic_delegation_retired");
             input.live.childRuns.delete(job.id);
             input.logStoreEvent("runtime_v2_subagent_schedule_rejected", {
               turnId: command.run.turnId, runId: command.run.runId, jobId: job.id, reason: "automatic_delegation_retired",
             });
-            return [
-              ...(job.status === "running" && job.closedAt === null
-                ? [{ type: "subagent.telemetry" as const, run: command.run, telemetry: { jobId: job.id, phase: "closed" as const, at: input.now() } }]
-                : []),
-              { type: "subagent.completed", run: command.run, jobId: job.id, status: "canceled", summary: "自动派发的旧子任务已结束。", evidence: [] },
-            ];
-          });
+          }
+          return cancelUnopenedJobs(command, jobs, "自动派发的旧子任务已结束。");
         }
         if (jobs.length === 0) {
           closeCollaborationToolCall(
@@ -197,23 +256,31 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
         }
         const checkedSourceScope = checkedSourceScopes.delete(command.idempotencyKey);
         const unopenedJobs = jobs.filter(job => !input.live.childRuns.has(job.id));
+        if (automaticReview && unopenedJobs.length) {
+          const automatic = automaticReviewAdmission(command);
+          const reason = !automatic ? "automatic_review_unavailable" :
+            await defaultReadWorkspaceFileVersion(automatic.proof.target, automatic.workspace) !== automatic.proof.version ? "stale_source_evidence" : null;
+          if (reason || signal.aborted) {
+            input.logStoreEvent("runtime_v2_subagent_schedule_rejected", {
+              turnId: command.run.turnId, runId: command.run.runId, commandKey: command.idempotencyKey,
+              scheduleOrigin: command.payload.scheduleOrigin, reason: signal.aborted ? "parent_canceled" : reason,
+            });
+            return cancelUnopenedJobs(command, unopenedJobs, "只读审查启动条件已变化，父任务继续处理。");
+          }
+        }
         if (command.payload.optionalSourceVersions !== undefined && !checkedSourceScope &&
             unopenedJobs.length && !await sourceScopeCurrent(command)) {
           closeCollaborationToolCall(input, command, "SUBAGENT_SCHEDULE_REJECTED [code=subagent_optional_proposal_rejected] [reason=stale_source_evidence]: The scoped files changed before dispatch. Continue with the current source.");
           input.logStoreEvent("runtime_v2_subagent_schedule_rejected", {
             turnId: command.run.turnId, runId: command.run.runId, reason: "stale_source_evidence", reasonCode: "subagent_optional_proposal_rejected",
           });
-          return unopenedJobs.flatMap((job): RuntimeV2EventDraft[] => [
-            ...(job.status === "running" && job.closedAt === null
-              ? [{ type: "subagent.telemetry" as const, run: command.run, telemetry: { jobId: job.id, phase: "closed" as const, at: input.now() } }]
-              : []),
-            { type: "subagent.completed", run: command.run, jobId: job.id, status: "canceled", summary: "工作范围内的源码在启动前已变化。", evidence: [] },
-          ]);
+          return cancelUnopenedJobs(command, unopenedJobs, "工作范围内的源码在启动前已变化。");
         }
         const events: RuntimeV2EventDraft[] = [];
         input.logStoreEvent("runtime_v2_subagent_batch_starting", {
           turnId: command.run.turnId, runId: command.run.runId,
           sessionKey: command.run.sessionKey, commandKey: command.idempotencyKey,
+          scheduleOrigin: command.payload.scheduleOrigin || "provider",
           jobCount: jobs.length,
           modelRequestMode: String(command.payload.collaborationRequestMode || "serialized"),
           scopes: jobs.map((job) => job.scopeKey),
@@ -233,6 +300,7 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
             input.logStoreEvent("runtime_v2_subagent_request_opened", {
               turnId: command.run.turnId, runId: command.run.runId,
               jobId: job.id, scopeKey: job.scopeKey, allowedPaths: job.allowedPaths,
+              scheduleOrigin: job.scheduleOrigin || "provider",
               taskKind: job.taskKind || "explore", accessMode: job.accessMode || "read",
               implementationOperation: job.implementationOperation || null, startedInPhase: command.phase,
             });
@@ -324,7 +392,8 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
         for (const result of rawResults) {
           if (!result) { results.push(null); continue; }
           try {
-            results.push(await commitCompletedRuntimeV2ChildTransaction({ ports: input, command, result, signal }));
+            const verified = await verifyAutomaticReviewResult(result);
+            results.push(await commitCompletedRuntimeV2ChildTransaction({ ports: input, command, result: verified, signal }));
           } finally {
             input.live.childWriteScopes.delete(result.job.id);
           }

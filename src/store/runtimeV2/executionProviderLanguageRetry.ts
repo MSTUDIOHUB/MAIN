@@ -3,7 +3,7 @@ import type { AgentMessage } from "../../lib/agentMessages";
 import { compactDebugString } from "../../lib/debugLog";
 import { buildCommentaryLanguageAnchor, shouldPublishPublicCommentary } from "../../lib/languageContract";
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
-import type { RuntimeV2Command } from "../../lib/runtime-v2";
+import { hasRuntimeV2ToolMarkup, type RuntimeV2Command } from "../../lib/runtime-v2";
 import {
   streamChatCompletion,
   type OpenAiToolChoice,
@@ -66,16 +66,17 @@ export function createRuntimeV2WireCallbacks(input: {
       ...(input.allowPublicText
         ? {
             onPublicText: (text: string) => {
-              if (!input.phaseLanguage || shouldPublishPublicCommentary(text, input.phaseLanguage).allow) {
-                input.activity.reportPublicCommentary(text);
-                if (!publicTextSeen && text.trim()) {
-                  publicTextSeen = true;
-                  input.logRequestTiming("first_public_text", {
-                    attempt,
-                    dispatchCount,
-                    elapsedMs: dispatchAt ? Date.now() - dispatchAt : null,
-                  });
-                }
+              const publicText = !hasRuntimeV2ToolMarkup(text) &&
+                (!input.phaseLanguage || shouldPublishPublicCommentary(text, input.phaseLanguage).allow)
+                ? text : "";
+              input.activity.reportPublicCommentary(publicText);
+              if (!publicTextSeen && publicText.trim()) {
+                publicTextSeen = true;
+                input.logRequestTiming("first_public_text", {
+                  attempt,
+                  dispatchCount,
+                  elapsedMs: dispatchAt ? Date.now() - dispatchAt : null,
+                });
               }
             },
           }

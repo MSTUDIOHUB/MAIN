@@ -4,7 +4,8 @@ import { computeContextBudgets, estimateMessagesTokens } from "../../lib/context
 import type { RuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
 import { pruneAlternativeRecoveryStaleExamplesAndFeedback, runtimeV2CurrentObjectiveIndex } from "./executionProviderFeedback";
 import {
-  RUNTIME_V2_CONTEXT_ANCHOR_PREFIX,
+  runtimeDecisionAnchorIndices,
+  type RuntimeV2DecisionViewAnchorOptions,
 } from "./executionProviderAnchors";
 import {
   collectTranscriptToolGroups,
@@ -22,9 +23,12 @@ import {
   activeRuntimeV2SkillGuidanceWindows,
   runtimeV2EvictedSkillGuidanceNotice,
 } from "./executionProviderSkillTranscript";
-
-const RUNTIME_V2_PROVIDER_FEEDBACK_PREFIX =
-  "[runtime-v2 provider feedback:";
+import {
+  UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
+} from "../../lib/runtime-v2";
+import {
+  RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
+} from "../../lib/runtime-v2/executionContract";
 
 function messageText(message: AgentMessage): string {
   if (typeof message.content === "string") return message.content;
@@ -428,6 +432,15 @@ function transcriptToolGroupMessages(
     if (!result) return [];
     const compactSource = compactSourceByCallId.get(call.id);
     if (!compactSource) return [result];
+    if (call.function.name === "replace_in_file" && typeof result.content === "string") {
+      const markerIdx = result.content.indexOf("\nREAD_FILE_RESULT\n");
+      if (markerIdx >= 0) {
+        return [{
+          ...result,
+          content: result.content.slice(0, markerIdx),
+        }];
+      }
+    }
     return [{
       ...result,
       content: [
@@ -442,102 +455,7 @@ function transcriptToolGroupMessages(
   })];
 }
 
-export interface RuntimeV2DecisionViewOptions {
-  readonly pruneStaleExamplesForAlternativeRecovery?: boolean;
-}
-
-function runtimeDecisionAnchorIndices(
-  messages: readonly AgentMessage[],
-  options: RuntimeV2DecisionViewOptions = {},
-): Set<number> {
-  const selected = new Set<number>();
-  const runtimeSystemIndex = messages.findIndex((message) =>
-    message.role === "system" &&
-    messageText(message).includes("[MAIN RUNTIME V2]")
-  );
-  if (runtimeSystemIndex >= 0) selected.add(runtimeSystemIndex);
-  const latestGuidance = messages.map(message => !!message.runtimeGuidanceId).lastIndexOf(true);
-  if (latestGuidance >= 0) selected.add(latestGuidance);
-
-  const currentUserIndex = runtimeV2CurrentObjectiveIndex(messages);
-  let latestFeedbackSelected = false;
-  if (currentUserIndex >= 0) {
-    selected.add(currentUserIndex);
-    if (options.pruneStaleExamplesForAlternativeRecovery) {
-      // The nearest answer can be a cancellation. Keep the actual earlier
-      // findings for follow-ups such as "continue, fix all the issues."
-      for (let index = 0; index < currentUserIndex; index += 1) {
-        const message = messages[index]!;
-        if ((message.role === "user" && !message.runtimeGuidanceId) ||
-            (message.role === "assistant" && !message.tool_calls?.length) ||
-            (message.role === "system" && messageText(message).startsWith("[runtime-v2 cross-turn grounding]"))) {
-          selected.add(index);
-        }
-      }
-    } else {
-      let priorAssistantIndex = -1;
-      for (let index = currentUserIndex - 1; index >= 0; index -= 1) {
-        const message = messages[index]!;
-        if (
-          message.role === "assistant" &&
-          (!message.tool_calls || message.tool_calls.length === 0)
-        ) {
-          priorAssistantIndex = index;
-          selected.add(index);
-          break;
-        }
-      }
-      if (priorAssistantIndex >= 0) {
-        for (let index = priorAssistantIndex - 1; index >= 0; index -= 1) {
-          const message = messages[index]!;
-          if (message.role === "user") {
-            selected.add(index);
-            break;
-          }
-        }
-      }
-    }
-    for (let index = currentUserIndex - 1; index >= 0; index -= 1) {
-      const message = messages[index]!;
-      if (
-        message.role === "system" &&
-        messageText(message).startsWith("[durable_turn_context]")
-      ) {
-        selected.add(index);
-        break;
-      }
-    }
-  }
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]!;
-    if (
-      message.role === "system" &&
-      messageText(message).startsWith(
-        RUNTIME_V2_PROVIDER_FEEDBACK_PREFIX,
-      )
-    ) {
-      selected.add(index);
-      if (!latestFeedbackSelected) {
-        const draft = messages[index - 1];
-        if (draft?.role === "assistant" && !draft.tool_calls?.length) {
-          selected.add(index - 1);
-        }
-      }
-      latestFeedbackSelected = true;
-      if (options.pruneStaleExamplesForAlternativeRecovery) break;
-    }
-  }
-  for (let index = 0; index < messages.length; index += 1) {
-    const message = messages[index]!;
-    if (
-      message.role === "system" &&
-      messageText(message).startsWith(RUNTIME_V2_CONTEXT_ANCHOR_PREFIX)
-    ) {
-      selected.add(index);
-    }
-  }
-  return selected;
-}
+export type RuntimeV2DecisionViewOptions = RuntimeV2DecisionViewAnchorOptions;
 
 /**
  * Project the live protocol transcript into a causal decision workset.
@@ -582,8 +500,22 @@ export function buildRuntimeV2DecisionView(
     readonly callId: string;
     readonly order: number;
   }>();
+  let latestUpdateTasksCallId: string | null = null;
+  let latestExecutionContractCallId: string | null = null;
   for (const group of groups) {
     for (const call of group.calls) {
+      if (
+        call.function.name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME &&
+        !effects?.failedToolCallIds?.has(call.id)
+      ) {
+        latestUpdateTasksCallId = call.id;
+      }
+      if (
+        call.function.name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME &&
+        !effects?.failedToolCallIds?.has(call.id)
+      ) {
+        latestExecutionContractCallId = call.id;
+      }
       for (
         const target of
           effects?.committedMutationTargetsByToolCallId.get(call.id) || []
@@ -664,6 +596,8 @@ export function buildRuntimeV2DecisionView(
   const selectedCallIds = new Set([
     ...activeSourceCallIds,
     ...activeRuntimeV2SkillGuidanceWindows(messages).map((window) => window.callId),
+    ...(latestUpdateTasksCallId ? [latestUpdateTasksCallId] : []),
+    ...(latestExecutionContractCallId ? [latestExecutionContractCallId] : []),
     ...[...latestCommittedCallIdByTarget.values()]
       .map((entry) => entry.callId),
     ...(latestFailedValidation

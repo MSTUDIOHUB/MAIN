@@ -17,6 +17,11 @@ test("Capsule model activity builds prompt-digest context and preserves it throu
     objectiveText: "/计划 完善架构设计",
   });
   assert.match(initialCtx.detailZh, /正在结合上下文分析「完善架构设计」（约 21\.1k tok）/);
+  const interviewCtx = buildCapsuleModelActivityContext({
+    aggregate: { turn, events: [], subagents: [], evidence: [] },
+    objectiveText: "/问我 明确架构设计目标",
+  });
+  assert.match(interviewCtx.detailZh, /「明确架构设计目标」/);
 
   const readCtx = buildCapsuleModelActivityContext({
     aggregate: {
@@ -130,21 +135,24 @@ test("Failed card presentation avoids duplicate 执行失败 badge, explains mis
   assert.match(spawnTool.function.parameters.properties.allowed_paths.description, /最多 6 个/);
 });
 
-test("/grill-me and explicit questions enforce interview while ordinary workspace /plan bypasses mandatory interview and allows voluntary questions", async () => {
+test("/问我 and /grill-me enforce interview while ordinary workspace /plan allows voluntary questions", async () => {
   const { parseGrillMeCommand, requestsExplicitPlanInterview } = load("src/lib/grillMe.ts");
   const { planModelTools } = load("src/store/runtimeV2/planModelProtocol.ts");
   const { buildWorkspaceComposerIntentDispatchHints } = load("src/store/workspaceComposerIntentAdmission.ts");
   const { runRuntimeV2PlanInterview } = load("src/store/runtimeV2/planInterview.ts");
 
   assert.deepEqual(parseGrillMeCommand("/grill-me 设计缓存方案"), { kind: "grill_me", command: "/grill-me", request: "设计缓存方案" });
+  assert.deepEqual(parseGrillMeCommand("/问我\n设计缓存方案"), { kind: "grill_me", command: "/问我", request: "设计缓存方案" });
+  assert.deepEqual(parseGrillMeCommand("/问我"), { kind: "grill_me", command: "/问我" });
   assert.deepEqual(parseGrillMeCommand("/追问 架构选型"), { kind: "grill_me", command: "/追问", request: "架构选型" });
   assert.equal(parseGrillMeCommand("/grill-more foo"), null);
+  assert.equal(parseGrillMeCommand("/问我一下"), null);
 
   assert.equal(requestsExplicitPlanInterview("先向我提问不清楚的地方再出方案"), true);
   assert.equal(requestsExplicitPlanInterview("不要问我，直接给方案"), false);
 
   const hints = buildWorkspaceComposerIntentDispatchHints({
-    text: "/grill-me 设计缓存方案",
+    text: "/问我 设计缓存方案",
     language: "zh",
     snapshot: { mainModeKey: "main_mode", lockedComposerIntent: null, subagentPreference: "unspecified" },
   });
@@ -236,7 +244,7 @@ test("/grill-me and explicit questions enforce interview while ordinary workspac
   assert.equal(voluntaryResumeBypass, null);
 });
 
-test("explicit /计划 and /grill-me trigger semantic preflight to extract read restrictions before bootstrap", () => {
+test("explicit /计划 and /问我 trigger semantic preflight to extract read restrictions before bootstrap", () => {
   const { resolveAndApplySubmitIntentRouting } = load("src/store/submitIntentRouting.ts");
   const { inferExplicitWorkspaceReadGuardsFromText } = load("src/lib/turnCapabilities.ts");
   assert.deepEqual(inferExplicitWorkspaceReadGuardsFromText("/计划 不要读取任何工作区文件"), {
@@ -309,8 +317,7 @@ test("explicit /计划 and /grill-me trigger semantic preflight to extract read 
 
   const grillRes = resolveAndApplySubmitIntentRouting({
     ...base,
-    text: "/grill-me 梳理需求",
-    options: { explicitIntent: "plan", planPurpose: "plan", planInterviewMode: "grill" },
+    text: "/问我 梳理需求",
   });
   assert.equal(grillRes.handled, true);
   assert.equal(preflights.length, 3);

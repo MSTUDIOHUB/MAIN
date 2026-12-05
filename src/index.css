@@ -980,13 +980,3 @@ html[data-theme="black"] .agent-explanation-capsule {
 .agent-explanation-capsule.collapsed-ring .animate-pulse {
   animation: none;
 }
-
-@keyframes session-pulse {
-  0% { transform: scale(0.85); opacity: 0.6; }
-  50% { transform: scale(1.2); opacity: 1; box-shadow: 0 0 8px var(--accent); }
-  100% { transform: scale(0.85); opacity: 0.6; }
-}
-
-.session-status-running {
-  animation: session-pulse 2s infinite ease-in-out;
-}

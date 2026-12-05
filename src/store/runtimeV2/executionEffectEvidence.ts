@@ -6,6 +6,7 @@ import { getFileMetadata, observeWorktreeAbsence, readFileWindow } from "../../l
 import { getMcpToolOrigin } from "../../lib/mcpClient";
 import { normalizeMcpWorkspace } from "../../lib/workspaceMcp";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
+import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
 import type { RuntimeV2ToolEffectKind } from "../../lib/runtime-v2";
 import { deriveRuntimeV2WorkspaceNetChanges } from "../../lib/runtime-v2/validationReceipt";
 import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, RUNTIME_V2_SOURCE_READ_TOOL_NAMES, isRuntimeV2ReadOnlyToolName } from "../../lib/runtime-v2/workspaceReadPolicy";
@@ -126,13 +127,32 @@ export function recordRuntimeV2CommittedToolEffect(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
   readonly effectKind: RuntimeV2ToolEffectKind | undefined;
   readonly status: "succeeded" | "failed" | "blocked";
+  readonly mutatedTargets?: readonly string[];
 }): boolean {
   if (input.status !== "succeeded" || !input.effectKind || input.effectKind === "observation") return false;
   if (input.effectKind !== "workspace_change") return true;
   input.ports.live.hasExecutedMutationEffect = true;
   input.ports.live.correctiveValidationCommand = null;
-  input.ports.live.mutationSourceCoverageByToolCallId.clear();
-  input.ports.live.latestProviderRequestSourceCoverage = [];
+  const targets = (input.mutatedTargets || []).map((target) => String(target || "").trim()).filter(Boolean);
+  if (targets.length === 0) {
+    input.ports.live.mutationSourceCoverageByToolCallId.clear();
+    input.ports.live.latestProviderRequestSourceCoverage = [];
+    return true;
+  }
+  const overlapsMutated = (candidate: string) =>
+    targets.some((target) => workspacePathsReferToSameFile(target, candidate));
+  for (const [callId, coverages] of [...input.ports.live.mutationSourceCoverageByToolCallId.entries()]) {
+    const retained = coverages.filter((entry) => !overlapsMutated(entry.target));
+    if (retained.length === 0) {
+      input.ports.live.mutationSourceCoverageByToolCallId.delete(callId);
+    } else if (retained.length !== coverages.length) {
+      input.ports.live.mutationSourceCoverageByToolCallId.set(callId, retained);
+    }
+  }
+  input.ports.live.latestProviderRequestSourceCoverage =
+    input.ports.live.latestProviderRequestSourceCoverage.filter(
+      (entry) => !overlapsMutated(entry.target),
+    );
   return true;
 }
 

@@ -74,6 +74,8 @@ test("/grill-me interview enforces high-leverage option comparison, scope splitt
     turnInputContextSignals: { subagentPreference: "unspecified", subagentRequirement: "optional" },
   };
   const [system] = planDocumentMessages(context, "Design a multi-module caching and sync feature.");
+  assert.match(system.content, /too unclear to identify what is relevant, use ask_plan_questions first/);
+  assert.match(system.content, /relevant project evidence, inspect the facts that can narrow the question/);
   assert.match(system.content, /1-3 highest-leverage decisions/);
   assert.match(system.content, /2-3 concrete options with concise tradeoffs/);
   assert.match(system.content, /multiple independent subsystems.*propose splitting/i);

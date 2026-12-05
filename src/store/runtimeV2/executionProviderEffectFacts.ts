@@ -429,6 +429,20 @@ export function deriveRuntimeV2ProviderEffectFacts(
       targets.length > 0
     ) {
       committedMutationTargetsByToolCallId.set(toolCallId, targets);
+      if (
+        toolName === "replace_in_file" &&
+        targets.length === 1 &&
+        typeof event.modelContent === "string" &&
+        (event.modelContent.startsWith("READ_FILE_RESULT\n") || event.modelContent.includes("\nREAD_FILE_RESULT\n"))
+      ) {
+        const mut = event.evidence.find((evidence) => evidence.kind === "mutation");
+        if (mut?.target && mut.version && /^sha256-[a-f0-9]{64}$/.test(mut.version)) {
+          sourceReadVersionsByToolCallId.set(toolCallId, {
+            target: String(mut.target).trim(),
+            version: String(mut.version).trim(),
+          });
+        }
+      }
       correctiveMutationFailureToolCallIds.clear();
       correctiveMutationRequirementsByToolCallId.clear();
       rejectedActionIdentities.clear();

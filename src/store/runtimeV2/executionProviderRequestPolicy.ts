@@ -19,6 +19,7 @@ import type {
 
 export const RUNTIME_V2_EXECUTION_PROVIDER_MAX_OUTPUT_TOKENS = 8_192;
 export const RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS = 8_192;
+export const RUNTIME_V2_EXECUTION_REASONING_MAX_OUTPUT_TOKENS = 12_288;
 export const RUNTIME_V2_EXECUTION_RECOVERY_MAX_OUTPUT_TOKENS = 4_096;
 export const RUNTIME_V2_EXECUTION_VALIDATION_MAX_OUTPUT_TOKENS = 4_096;
 export const RUNTIME_V2_EXECUTION_CONCLUSION_MAX_OUTPUT_TOKENS = 4_096;
@@ -184,6 +185,7 @@ export function runtimeV2ExecutionProviderOutputTokenLimit(
   _textEnvelope: boolean,
   budget?: Pick<RuntimeContextBudget, "outputBudget"> | null,
   actionWindow?: RuntimeV2ProviderActionWindow | null,
+  options?: { readonly reasoningActive?: boolean },
 ): number {
   const mode = String(command.payload.mode || "").trim();
   const recoveryPressure = command.payload.recoveryPressure;
@@ -196,7 +198,7 @@ export function runtimeV2ExecutionProviderOutputTokenLimit(
   // parent-request ceiling as an ordinary observation. An action recovery
   // cap must not consume the answer budget merely because prior output was
   // truncated. The smaller conclusion value is only a no-budget fallback.
-  const modeLimit = answering
+  const baseModeLimit = answering
     ? mode === "conclude" && !budget
       ? RUNTIME_V2_EXECUTION_CONCLUSION_MAX_OUTPUT_TOKENS
       : RUNTIME_V2_EXECUTION_PROVIDER_MAX_OUTPUT_TOKENS
@@ -207,6 +209,15 @@ export function runtimeV2ExecutionProviderOutputTokenLimit(
       : mode === "execute"
         ? RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS
         : RUNTIME_V2_EXECUTION_PROVIDER_MAX_OUTPUT_TOKENS;
+  const modeLimit =
+    options?.reasoningActive &&
+    !answering &&
+    !actionWindow &&
+    !recovering &&
+    (mode === "execute" || mode === "validate") &&
+    (budget?.outputBudget ?? 0) > baseModeLimit
+      ? RUNTIME_V2_EXECUTION_REASONING_MAX_OUTPUT_TOKENS
+      : baseModeLimit;
   return Math.max(
     1,
     Math.min(
@@ -228,9 +239,17 @@ export function runtimeV2ExecutionReasoningRequest(input: {
   readonly recoveringFromRejectedAction?: boolean;
   readonly recoveryStage?: string;
   readonly actionWindow?: RuntimeV2ProviderActionWindow | null;
+  readonly consecutiveReasoningTruncations?: number;
 }): StreamSettings["reasoningRequest"] {
   // Semantic rejection is not evidence of a reasoning/decoder failure. Only
   // the request-local, output-limited retry below may disable reasoning.
+  if (
+    (input.consecutiveReasoningTruncations ?? 0) >= 2 &&
+    input.providerSupportsReasoningToggle &&
+    input.configured !== "off"
+  ) {
+    return "off";
+  }
   if (
     input.actionWindow &&
     input.providerSupportsReasoningToggle &&

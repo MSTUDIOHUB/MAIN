@@ -6,6 +6,8 @@ import {
   decideRuntimeV2TerminalOutcome,
   deriveRuntimeV2PlanExecutionCoverage,
   deriveRuntimeV2ProviderRecoveryPressure,
+  hasPendingRuntimeV2ImplementationTasks,
+  latestRuntimeV2Answer,
   latestRuntimeV2ProviderConclusionText,
   runtimeV2DirectExecuteReadyForConclusion,
   summarizeRuntimeV2ExecuteEvidence,
@@ -22,7 +24,6 @@ import { runtimeV2DirectExecuteContractCoverage } from "../../lib/runtime-v2/pha
 import { runtimeV2PendingGuidance } from "../../lib/runtime-v2/guidance";
 import { deriveRuntimeV2ReviewDispositionLedger } from "../../lib/runtime-v2/reviewFindings";
 import { runtimeV2DeliveredWorkspacePaths } from "../../lib/runtime-v2/validationReceipt";
-import { describeWorkspaceToolFailure } from "../../lib/workspaceToolFailure";
 import { executionRecoveryOptions } from "./executionBlocker";
 import { deriveRuntimeV2ValidationCorrectionWindow } from "./executionValidationCorrection";
 
@@ -135,22 +136,14 @@ function deferredContractValidation(aggregate: TurnAggregateV1, language: "en" |
   const english = language === "en";
   const resultKind = runtimeV2DeliveredWorkspacePaths(aggregate).length > 0 ? "partial" as const : "blocked" as const;
   const resultReason = english ? "Required validation is incomplete." : "部分必需验收尚未通过。";
-  const details = missing.map(({ check, slotId }) => {
-    const attempt = attempts.get(slotId);
-    const reason = check.kind === "desktop" && !aggregate.objective.desktopValidationRequested
-      ? (english ? "Real desktop validation was not requested." : "本轮未要求真实桌面验证。")
-      : describeWorkspaceToolFailure(attempt?.failureReasonCode, language)?.cardMessage ||
-        attempt?.presentation?.observationSummary || (english ? "No passing result was obtained." : "未取得通过回执。");
-    return `- ${check.expectedOutcome} · ${reason.slice(0, 400)}`;
-  });
-  return { resultKind, resultReason, finalMarkdown: [resultReason, "", ...details].join("\n") };
+  return { resultKind, resultReason };
 }
 
 export function runtimeV2ValidationRecoveryDecision(input: {
   aggregate: NonNullable<ReturnType<RuntimeV2Controller["snapshot"]>["aggregate"]>;
   language?: "en" | "zh";
   hasProjectValidation: boolean;
-}): { resultKind: "partial" | "blocked"; resultReason: string }
+}): { resultKind: "partial" | "blocked"; resultReason: string; finalMarkdown?: string }
   | { pauseMessage: string; evidenceSequence: number }
   | null {
   const { aggregate } = input;
@@ -172,10 +165,20 @@ export function runtimeV2ValidationRecoveryDecision(input: {
   // is only the signal to assess it; it cannot discharge validation.
   if (compilation?.result.status === "project_fragment" && !input.hasProjectValidation &&
       aggregate.strategy === "execute" && !aggregate.workPlan && !deriveRuntimeV2ExecutionContract(aggregate)) {
+    if (hasPendingRuntimeV2ImplementationTasks(aggregate) && pressure.stage !== "alternative") {
+      return null;
+    }
     const reason = english
       ? "Unity compilation and tests require a complete project. This workspace contains Unity source without a bound project."
       : "当前工作区只有 Unity 源码，缺少已绑定的完整工程，无法运行 Unity 编译和测试。";
-    return { resultKind: runtimeV2DeliveredWorkspacePaths(aggregate).length > 0 ? "partial" : "blocked", resultReason: reason };
+    const finalMarkdown = sanitizeAssistantDisplayContent(
+      latestRuntimeV2Answer(aggregate),
+    ).trim().slice(0, 24_000);
+    return {
+      resultKind: runtimeV2DeliveredWorkspacePaths(aggregate).length > 0 ? "partial" : "blocked",
+      resultReason: reason,
+      ...(finalMarkdown ? { finalMarkdown } : {}),
+    };
   }
   const previousPressure = request.command.payload.recoveryPressure as typeof pressure | undefined;
   if (previousPressure?.reason !== "non_actionable_response" || previousPressure.stage !== "alternative" ||

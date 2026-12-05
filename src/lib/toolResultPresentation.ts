@@ -19,6 +19,7 @@ export interface ToolResultPresentation {
   text: string;
   parsed: boolean;
   displayTarget?: string;
+  statusLabel?: string;
 }
 
 const TERMINAL_TOOL_NAMES = new Set([
@@ -315,6 +316,14 @@ export function buildToolResultPresentation(input: {
 
   if (isTerminalToolName(input.toolName)) {
     return buildTerminalPresentation(input.toolName, message, language);
+  }
+  if (input.toolName === "delete_workspace_path") {
+    const result = parseJsonObject(unwrapToolFeedbackEnvelope(message));
+    if (result?.success === true && result.noOp === true) {
+      const statusLabel = language === "zh" ? "已不存在" : "Already absent";
+      const text = language === "zh" ? "目标文件已不存在，无需删除。" : "The target file is already absent.";
+      return { kind: "text", sections: [{ label: "", text }], meta: [text], text, parsed: true, statusLabel };
+    }
   }
 
   const read = presentToolReadResult(input.toolName, message, language);

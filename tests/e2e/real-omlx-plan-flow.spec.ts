@@ -2477,7 +2477,7 @@ test.beforeEach(async ({ page }, testInfo) => {
       if (planOnly && ["run_command", "write_file", "write_file_atomic", "write_file_create_new", "replace_in_file", "spawn_pty", "write_pty"].includes(cmd)) {
         throw new Error(`PLAN_ONLY_UNEXPECTED_EFFECT: ${cmd}`);
       }
-      if (productionTools && ["shell_permission_preflight", "run_command", "get_system_memory", "inspect_global_skill_package", "read_global_skill_package_file", "save_project_session", "load_project_session", "load_project_session_meta", "list_project_sessions"].includes(cmd)) {
+      if (productionTools && ["shell_permission_preflight", "run_command", "inspect_unity_source_fragment", "assert_workspace_files", "get_system_memory", "inspect_global_skill_package", "read_global_skill_package_file", "save_project_session", "load_project_session", "load_project_session_meta", "list_project_sessions"].includes(cmd)) {
         return await (window as any).__MAIN_E2E_NATIVE_TOOL(cmd, args || {});
       }
       if (productionTools && ["browser_evaluate", "spawn_pty", "write_pty"].includes(cmd)) throw new Error(`PRODUCTION_TEST_CAPABILITY_UNAVAILABLE: ${cmd}`);
@@ -3256,7 +3256,7 @@ async function expectRealWorkspaceTerminal(page: Page, testInfo: TestInfo, label
           (typeof approveTools === "function" ? approveTools(snapshot.activeActionRequest) : approveTools)) {
         await page.evaluate(() => (window as any).__CODELY_E2E__.approvePendingTool());
       }
-      return !!snapshot.runtimeV2?.terminalOutcome && !snapshot.isGenerating;
+      return snapshot.runtimeV2?.terminal?.exactlyOnce === true && !snapshot.isGenerating;
     }, { timeout, intervals: [500] }).toBe(true);
   } finally {
     snapshot = await page.evaluate(() => (window as any).__CODELY_E2E__.getSnapshot());
@@ -3290,6 +3290,119 @@ test.afterEach(async ({ page }, testInfo) => {
 });
 
 
+
+for (const completeProject of [false, true]) {
+  const fixtureName = completeProject ? "complete project" : "source fragment";
+  test("deterministic native Unity acceptance for " + fixtureName, async ({ page }, testInfo) => {
+    test.skip(process.env.MAIN_DETERMINISTIC_PAUSE_E2E !== "1" || realOmlxFixture !== "unity");
+    test.skip(!!process.env.REAL_OMLX_WORKSPACE, "This regression owns its temporary Editor fixture.");
+    test.setTimeout(225_000);
+    const workspace = (page as any).__realOmlxWorkspace as string;
+    const sourcePath = "Assets/Fixture.cs";
+    await fs.mkdir(path.join(workspace, "Assets"));
+    await fs.writeFile(path.join(workspace, sourcePath), "using UnityEngine;\npublic class Fixture : MonoBehaviour { public int Value => 41; }\n");
+    if (completeProject) {
+      await fs.mkdir(path.join(workspace, "ProjectSettings"));
+      await fs.mkdir(path.join(workspace, "Packages"));
+      await fs.writeFile(path.join(workspace, "ProjectSettings/ProjectVersion.txt"), "m_EditorVersion: 6000.6.5f1\n");
+      await fs.writeFile(path.join(workspace, "Packages/manifest.json"), '{"dependencies":{}}\n');
+    }
+    await page.goto("/?e2eScenario=real-omlx-plan-flow&workspaceConversation=1&model=" + encodeURIComponent(models[0]));
+    await page.evaluate(({ sourcePath, completeProject }) => {
+      const host = window as any;
+      const baseInvoke = host.__TAURI_INTERNALS__.invoke;
+      const native: any[] = host.__UNITY_ACCEPTANCE_NATIVE__ = [];
+      host.__TAURI_INTERNALS__.invoke = async (cmd: string, args: unknown) => {
+        const nativeCommand = ["read_source_navigation", "unity_compile_project"].includes(cmd);
+        const result = nativeCommand ? await host.__MAIN_E2E_NATIVE_TOOL(cmd, args) : await baseInvoke(cmd, args);
+        if (["inspect_unity_source_fragment", "assert_workspace_files", "unity_compile_project"].includes(cmd)) native.push({ cmd, result });
+        return result;
+      };
+      let decisions = 0;
+      const actions = [
+        { name: "read_file", arguments: { path: sourcePath } },
+        { name: "record_execution_contract", arguments: {
+          summary: "修正组件返回值", root_causes: ["组件返回值偏小"],
+          changes: [{ operation: "modify", targets: [sourcePath], change: "将返回值改为 42", expected_outcome: "组件返回 42" }],
+          validations: [{ kind: "assertion", expected_outcome: "组件返回值已改为 42",
+            file_assertions: [{ path: sourcePath, operator: "contains", text: "Value => 42;" }] }],
+        } },
+        { name: "replace_in_file", arguments: { path: sourcePath, search_text: "Value => 41;", replace_text: "Value => 42;" } },
+      ];
+      const streams = new Map<string, string>();
+      host.__MAIN_E2E_CHAT_STREAM_OPEN = async (args: any) => {
+        const body = JSON.parse(args.body);
+        const preflight = !(body.tools || []).length && body.messages[0]?.content.includes("Interpret MAIN");
+        if (!preflight && !completeProject && decisions === 0) {
+          await new Promise(resolve => setTimeout(resolve, 750));
+        }
+        const action = preflight ? null : actions[decisions++];
+        const delta = action
+          ? { tool_calls: [{ index: 0, id: "fixture-" + decisions, type: "function",
+            function: { name: action.name, arguments: JSON.stringify(action.arguments) } }] }
+          : { content: preflight ? JSON.stringify({ semantic: {
+              objective: "将 Unity 组件的返回值从 41 改成 42 并验证",
+              workType: "implement", answerFormat: "report", requiredCapabilities: ["workspace_read", "workspace_write"],
+              forbiddenCapabilities: [], approvalRequiredCapabilities: [],
+            } }) : "组件返回值已修改为 42。" };
+        const frame = (value: unknown, reason: string | null) => "data: " + JSON.stringify({ choices: [{ index: 0, delta: value, finish_reason: reason }] }) + "\n\n";
+        streams.set(args.streamId, frame(delta, null) + frame({}, action ? "tool_calls" : "stop") + "data: [DONE]\n\n");
+        return { status: 200 };
+      };
+      host.__MAIN_E2E_CHAT_STREAM_READ = async (id: string) => {
+        const chunk = streams.get(id);
+        streams.delete(id);
+        return { chunk: chunk || "", done: !chunk };
+      };
+      void host.__CODELY_E2E__.sendDirectEditMessage("直接修改 Assets/Fixture.cs，把 Unity 组件返回值从 41 改为 42，然后验证。");
+    }, { sourcePath, completeProject });
+    if (!completeProject) await expect(page.getByTestId("capsule-unity-fragment")).toContainText("缺少完整 Unity 工程");
+    const final = await expectRealWorkspaceTerminal(page, testInfo, "unity-acceptance", false, 178_000);
+    expect(final.runtimeV2.terminalOutcome.resultKind).toBe(completeProject ? "success" : "partial");
+    expect(await fs.readFile(path.join(workspace, sourcePath), "utf8")).toContain("Value => 42;");
+    const ledger = await page.evaluate(() => (window as any).__CODELY_E2E__.readOnlySnapshot().aggregate);
+    const admission = ledger.events.find((event: any) => event.type === "turn.admitted");
+    const completion = ledger.events.find((event: any) => event.type === "run.completed");
+    const checks = ledger.events.filter((event: any) => event.type === "validation.completed");
+    expect(checks.filter((event: any) => event.passed)).toHaveLength(1);
+    const result = await page.evaluate(() => (window as any).__UNITY_ACCEPTANCE_NATIVE__);
+    const metrics = {
+      modelRequests: ledger.events.filter((event: any) => event.type === "command.scheduled" && event.command.kind === "request_model").length,
+      approvalRequests: ledger.events.filter((event: any) => event.type === "run.wait_started").length,
+      fileAssertionInvocations: result.filter((call: any) => call.cmd === "assert_workspace_files").length,
+      shellInvocations: ledger.events.filter((event: any) => event.type === "command.scheduled" && event.command.payload.toolName === "run_command").length,
+    };
+    expect(metrics).toEqual({ modelRequests: completeProject ? 4 : 3, approvalRequests: 0, fileAssertionInvocations: 1, shellInvocations: 0 });
+    const persisted = await invokeRuntimeToolBridge(workspace, "load_project_session", { sessionId: final.currentSessionId });
+    const expectedElapsed = Math.floor((completion.outcome.completedAt - admission.at) / 1_000);
+    expect(persisted.runtimeSnapshot.conversationTurns.find((turn: any) => turn.id === admission.turn.turnId)?.elapsedTime).toBe(expectedElapsed);
+    const restoredElapsed = await page.evaluate(async ({ snapshot, owner }) => {
+      const storeUrl = performance.getEntriesByType("resource")
+        .map(entry => entry.name).find(url => new URL(url).pathname === "/src/store/useAppStore.ts");
+      const { useAppStore, buildRestoredSessionRuntimePatch } = await import(storeUrl || "/src/store/useAppStore.ts");
+      const turns = snapshot.conversationTurns.map((turn: any) => turn.id === owner.turnId ? { ...turn, elapsedTime: 0 } : turn);
+      const restored = buildRestoredSessionRuntimePatch({
+        snapshot: { ...snapshot, conversationTurns: turns },
+        fallbackState: useAppStore.getState(), workspacePath: owner.workspaceKey,
+        expectedSessionKey: owner.sessionKey, expectedSessionEpoch: owner.sessionEpoch,
+      });
+      return restored.conversationTurns?.find((turn: any) => turn.id === owner.turnId)?.elapsedTime;
+    }, { snapshot: persisted.runtimeSnapshot, owner: admission.turn });
+    expect(restoredElapsed).toBe(expectedElapsed);
+    const compilation = result.filter((call: any) => call.cmd === "unity_compile_project").at(-1)?.result;
+    expect(compilation?.status, JSON.stringify(compilation)).toBe(completeProject ? "passed" : "project_fragment");
+    if (completeProject) {
+      const hash = createHash("sha256").update(await fs.readFile(path.join(workspace, sourcePath))).digest("hex");
+      expect(compilation.targets).toContainEqual({ path: sourcePath, version: "sha256-" + hash });
+    } else {
+      expect(result.find((call: any) => call.cmd === "inspect_unity_source_fragment")?.result).toBe(true);
+      const markdown = completion.finalProjection.markdown;
+      expect(markdown).toContain("组件返回值已改为 42 · 通过");
+      expect(markdown).toContain("编译未执行");
+    }
+    await testInfo.attach("native-unity-acceptance", { body: JSON.stringify({ metrics, result }), contentType: "application/json" });
+  });
+}
 
 for (const model of models) {
   test(`real OMLX source navigation benchmark with ${model}`, async ({ page }, testInfo) => {

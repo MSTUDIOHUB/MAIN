@@ -3,7 +3,7 @@ import { installCapsuleFixtureStartup } from "./capsuleFixtureStartup";
 
 test.beforeEach(({ page }) => installCapsuleFixtureStartup(page));
 
-test("ChatArea checkpoints stay durable while Capsule shows only live guidance", async ({ page }) => {
+test("Active model feedback remains in Capsule and its history when the ChatArea timeline is expanded", async ({ page }) => {
   await page.goto("/?e2eScenario=capsule-model-explanation");
 
   const capsule = page.getByTestId("agent-explanation-capsule");
@@ -11,7 +11,11 @@ test("ChatArea checkpoints stay durable while Capsule shows only live guidance",
   await expect(capsule.getByTestId("capsule-status-label")).toHaveCount(0);
   await expect(capsule.getByTestId("capsule-activity-label")).toHaveCount(0);
   await expect(capsule).toHaveAttribute("data-activity-kind", "tool");
-  await expect(guidance).toHaveText("正在搜索内容");
+  await expect(guidance.getByTestId("capsule-primary-feedback")).toHaveText(
+    "已确认重复展示来自同一工具前言被同时投影；Capsule 只保留精简判断。",
+  );
+  await expect(guidance.getByTestId("capsule-secondary-activity")).toHaveText("· 正在搜索内容");
+  await expect(capsule).not.toContainText("**");
   await expect(capsule).not.toContainText("让我继续查看");
   await expect(capsule).not.toContainText("保留这条模型说明");
   await expect(capsule).not.toContainText("read_file");
@@ -32,10 +36,9 @@ test("ChatArea checkpoints stay durable while Capsule shows only live guidance",
     innerOverflowY: "auto",
     innerScrollbarWidth: "none",
   });
-  const firstUpdate = page.getByText("已确认阶段性结论应留在 ChatArea，实时动作应进入 Capsule。");
-  const secondUpdate = page.getByText("已确认重复展示来自同一工具前言被同时投影；Capsule 只保留精简判断。");
   const chat = page.locator('[data-testid="chat-scroll-container"]');
-  // Intermediate model feedback is folded into the process timeline while collapsed.
+  const firstUpdate = chat.getByText("已确认阶段性结论应留在 ChatArea，实时动作应进入 Capsule。");
+  const secondUpdate = chat.getByText("已确认重复展示来自同一工具前言被同时投影；Capsule 只保留精简判断。");
   await expect(firstUpdate).toHaveCount(0);
   await expect(secondUpdate).toHaveCount(0);
   await expect(chat).not.toContainText("阶段结论：");
@@ -45,7 +48,7 @@ test("ChatArea checkpoints stay durable while Capsule shows only live guidance",
   await expect(page.getByTestId("turn-activity-notice")).toHaveCount(0);
   await expect(page.getByTestId("effective-progress-ledger")).toHaveCount(0);
 
-  const runStatusTrigger = page.getByTitle("查看本轮活动");
+  const runStatusTrigger = page.getByTitle("查看模型反馈历史");
   await runStatusTrigger.hover();
   await expect(runStatusTrigger).toHaveCSS("border-top-color", "rgba(0, 0, 0, 0)");
   const hoverFitsScrollContainer = await runStatusTrigger.evaluate((button) => {
@@ -57,15 +60,14 @@ test("ChatArea checkpoints stay durable while Capsule shows only live guidance",
   await runStatusTrigger.click();
   const progressPopover = page.getByTestId("effective-progress-popover");
   await expect(progressPopover).toBeVisible();
-  await expect(page.getByRole("button", { name: "关闭本轮活动" })).toBeFocused();
-  await expect(progressPopover.getByRole("heading", { name: "本轮活动" })).toBeVisible();
-  await expect(progressPopover.getByTestId("run-status-current-activity")).toContainText("正在搜索内容");
-  const history = progressPopover.getByTestId("turn-activity-row");
-  await expect(history).toHaveCount(3);
-  await expect(history.filter({ hasText: "ChatArea.tsx" })).toHaveCount(1);
-  await expect(history.filter({ hasText: "运行命令" })).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "关闭模型反馈历史" })).toBeFocused();
+  await expect(progressPopover.getByRole("heading", { name: "模型反馈历史" })).toBeVisible();
+  const history = progressPopover.getByTestId("capsule-feedback-row");
+  await expect(history).toHaveCount(2);
+  await expect(history.nth(0)).toContainText("已确认阶段性结论应留在 ChatArea，实时动作应进入 Capsule。");
+  await expect(history.nth(1)).toContainText("已确认重复展示来自同一工具前言被同时投影；Capsule 只保留精简判断。");
   await expect(progressPopover).not.toContainText("npm run test:workflow-assets");
-  await expect(progressPopover).not.toContainText("已确认阶段性结论");
+  await expect(progressPopover).not.toContainText("ChatArea.tsx");
 
   for (const mode of ["light", "dark", "black"] as const) {
     await page.evaluate((themeMode) => (window as any).__CODELY_E2E__?.setThemeMode?.(themeMode), mode);
@@ -73,7 +75,10 @@ test("ChatArea checkpoints stay durable while Capsule shows only live guidance",
       page.evaluate(() => (window as any).__CODELY_E2E__?.getSnapshot?.().themeMode ?? null)
     )).toBe(mode);
     await expect(progressPopover).toBeVisible();
-    await expect(guidance).toHaveText("正在搜索内容");
+    await expect(guidance.getByTestId("capsule-primary-feedback")).toHaveText(
+      "已确认重复展示来自同一工具前言被同时投影；Capsule 只保留精简判断。",
+    );
+    await expect(guidance.getByTestId("capsule-secondary-activity")).toHaveText("· 正在搜索内容");
     const capsuleSurface = await capsule.evaluate((element) => {
       const capsuleStyle = getComputedStyle(element);
       const guidance = element.querySelector<HTMLElement>('[data-testid="capsule-guidance-label"]');
@@ -113,7 +118,10 @@ test("ChatArea checkpoints stay durable while Capsule shows only live guidance",
   await expect(timeline).toBeVisible();
   await expect(page.getByTestId("live-turn-process-details")).toHaveCount(0);
   await expect(capsule.getByTestId("capsule-status-label")).toHaveCount(0);
-  await expect(guidance).toHaveText("正在搜索内容");
+  await expect(guidance.getByTestId("capsule-primary-feedback")).toHaveText(
+    "已确认重复展示来自同一工具前言被同时投影；Capsule 只保留精简判断。",
+  );
+  await expect(guidance.getByTestId("capsule-secondary-activity")).toHaveText("· 正在搜索内容");
   await expect(firstUpdate).toHaveCount(0);
   await expect(secondUpdate).toHaveCount(0);
 
@@ -126,17 +134,9 @@ test("ChatArea checkpoints stay durable while Capsule shows only live guidance",
   await expect(page.getByTestId("chat-operation-summary")).toHaveCount(0);
   await expect(page.getByTestId("completed-tool-group-summary")).toHaveCount(0);
 
-  await expect(page.getByTestId("live-turn-step")).toHaveCount(5);
-  const firstUpdateStep = page.getByTestId("live-turn-step").filter({
-    hasText: "已确认阶段性结论应留在 ChatArea",
-  });
-  await firstUpdateStep.getByTestId("turn-archive-step-toggle").click();
-  await expect(firstUpdate).toHaveCount(1);
-  const secondUpdateStep = page.getByTestId("live-turn-step").filter({
-    hasText: "已确认重复展示来自同一工具前言被同时投影",
-  });
-  await secondUpdateStep.getByTestId("turn-archive-step-toggle").click();
-  await expect(secondUpdate).toHaveCount(1);
+  await expect(timeline.getByTestId("live-turn-step")).toHaveCount(3);
+  await expect(firstUpdate).toHaveCount(0);
+  await expect(secondUpdate).toHaveCount(0);
   const completedCommandStep = page.getByTestId("live-turn-step").filter({
     hasText: "npm run test:workflow-assets",
   });
@@ -161,22 +161,28 @@ test("ChatArea checkpoints stay durable while Capsule shows only live guidance",
   );
 
   await page.reload();
-  await expect(page.locator('[data-testid="chat-scroll-container"]')).not.toContainText("阶段结论：");
+  const reloadedChat = page.locator('[data-testid="chat-scroll-container"]');
+  await expect(reloadedChat).not.toContainText("阶段结论：");
   await expect(page.getByTestId("live-turn-process-toggle")).toHaveAttribute("aria-expanded", "false");
-  await expect(page.getByText("已确认阶段性结论应留在 ChatArea，实时动作应进入 Capsule。")).toHaveCount(0);
-  await expect(page.getByText("已确认重复展示来自同一工具前言被同时投影；Capsule 只保留精简判断。")).toHaveCount(0);
+  await expect(reloadedChat.getByText("已确认阶段性结论应留在 ChatArea，实时动作应进入 Capsule。")).toHaveCount(0);
+  await expect(reloadedChat.getByText("已确认重复展示来自同一工具前言被同时投影；Capsule 只保留精简判断。")).toHaveCount(0);
   await expect(page.getByTestId("agent-explanation-capsule")).not.toContainText("保留这条模型说明");
-  await expect(page.getByTestId("capsule-guidance-label")).toHaveText("正在搜索内容");
+  await expect(page.getByTestId("capsule-primary-feedback")).toHaveText(
+    "已确认重复展示来自同一工具前言被同时投影；Capsule 只保留精简判断。",
+  );
+  await expect(page.getByTestId("capsule-secondary-activity")).toHaveText("· 正在搜索内容");
   await expect(page.getByTestId("capsule-activity-label")).toHaveCount(0);
 });
 
-test("Capsule uses a concise action for a structured running tool", async ({ page }) => {
+test("Capsule shows runtime status above the active tool when model feedback is absent", async ({ page }) => {
   await page.goto("/?e2eScenario=capsule-progress-only");
 
   const capsule = page.getByTestId("agent-explanation-capsule");
   await expect(capsule).toBeVisible();
   await expect(capsule.getByTestId("capsule-status-label")).toHaveCount(0);
-  await expect(capsule.getByTestId("capsule-guidance-label")).toHaveText("正在搜索内容");
+  const guidance = capsule.getByTestId("capsule-guidance-label");
+  await expect(guidance.getByTestId("capsule-primary-status")).toHaveText("正在执行");
+  await expect(guidance.getByTestId("capsule-secondary-activity")).toHaveText("· 正在搜索内容");
   await expect(capsule.getByTestId("capsule-activity-label")).toHaveCount(0);
   await expect(capsule).not.toContainText("grep_search");
   await expect(page.getByTestId("turn-activity-notice")).toHaveCount(0);
@@ -201,7 +207,10 @@ test("turn process timeline stays inside its frame in a narrow viewport", async 
   await expect(page.getByTestId("capsule-status-label")).toHaveCount(0);
   await expect(page.getByTestId("capsule-activity-label")).toHaveCount(0);
   const guidance = page.getByTestId("capsule-guidance-label");
-  await expect(guidance).toHaveText("正在搜索内容");
+  await expect(guidance.getByTestId("capsule-primary-feedback")).toHaveText(
+    "已确认重复展示来自同一工具前言被同时投影；Capsule 只保留精简判断。",
+  );
+  await expect(guidance.getByTestId("capsule-secondary-activity")).toHaveText("· 正在搜索内容");
   const statusMetrics = await guidance.evaluate((element) => {
     const status = element.querySelector<HTMLElement>("[aria-live]");
     const style = status ? getComputedStyle(status) : null;
@@ -223,7 +232,7 @@ test("turn process timeline stays inside its frame in a narrow viewport", async 
   const timeline = page.getByTestId("live-turn-process-timeline");
   await expect(timeline).toBeVisible();
   await page.getByTestId("live-turn-process-toggle").click();
-  await expect(page.getByTestId("live-turn-step")).toHaveCount(5);
+  await expect(page.getByTestId("live-turn-step")).toHaveCount(3);
 
   const overflowing = await page.evaluate(() => {
     const selector = [

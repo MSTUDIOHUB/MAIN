@@ -220,6 +220,84 @@ test("read-only Chat publishes one final and never reaches effect ports", async 
   assert.equal(milestones.length, 0);
 });
 
+test("Chat and Analyze deliver in-flight guidance on a second request in the same Turn", async (t) => {
+  const { createRuntimeV2CheckpointPort } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/checkpointPort.ts"));
+  const { createRuntimeV2ProviderPort } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderPort.ts"));
+  const { createRuntimeV2LiveExecutionState } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionTypes.ts"));
+  const streaming = loadTs(path.join(workspaceRoot, "src/lib/streaming.ts"));
+
+  for (const strategy of ["chat", "analyze"]) {
+    await t.test(strategy, async () => {
+      const workspace = strategy === "chat" ? "" : "/fixture";
+      const owner = strategy === "chat"
+        ? { ...turn, workspaceKey: "__MAIN_GLOBAL_CHAT__", sessionKey: "__MAIN_GLOBAL_CHAT__:42" }
+        : turn;
+      const activeRun = { ...run, sessionKey: owner.sessionKey };
+      const objective = "Explain the current behavior.";
+      const guidance = "Focus the answer on what happens after cancellation.";
+      const finalAnswer = "After cancellation, the active run reaches a terminal state.";
+      const testHarness = harness([]);
+      let state = {
+        config: { activeProfile: "local", sessionRecordingEnabled: false,
+          local: { provider: "omlx", endpoint: "http://fixture.invalid", model: "fixture", toolProtocol: "native" } },
+        conversationTurns: [{ id: owner.turnId, userPrompt: objective }],
+      };
+      const checkpoint = createRuntimeV2CheckpointPort({
+        get: () => state, set() {}, scopeKey: owner.workspaceKey, sessionId: null,
+        getSessionRevisionToken: () => state, sanitizeTaskBlocksForPersist: blocks => blocks,
+        buildSessionRuntimeSnapshot: () => null, persistSessionRecord: async () => {},
+        publishOwnerScopedRuntimeProjection({ projectedState }) {
+          state = projectedState;
+          return { published: true };
+        },
+        logStoreEvent() {},
+      });
+      testHarness.ports.checkpoint = checkpoint;
+      testHarness.ports.provider = createRuntimeV2ProviderPort({
+        get: () => state, live: createRuntimeV2LiveExecutionState(),
+        now: testHarness.now, nextId: testHarness.ports.clockId.nextId, logStoreEvent() {},
+        context: { runtimeRunIntent: strategy === "chat" ? "respond" : "analyze", readOnlyStrategy: strategy,
+          runWorkspace: workspace, phaseLanguage: "en", turnId: owner.turnId },
+      });
+
+      const guidanceCounts = [];
+      let admission;
+      const originalStream = streaming.streamChatCompletion;
+      streaming.streamChatCompletion = async (messages) => {
+        guidanceCounts.push(messages.filter(message => message.role === "user" && message.content === guidance).length);
+        if (guidanceCounts.length === 1) {
+          const current = await checkpoint.load({ owner });
+          admission = await checkpoint.append({ owner, expectedRevision: current.revision, event: {
+            schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "guidance.admitted",
+            eventId: "guide-current-run", sequence: current.aggregate.nextSequence, at: testHarness.now(),
+            run: activeRun, text: guidance,
+          } });
+        }
+        const content = guidanceCounts.length === 1 ? "This draft answers the original question." : finalAnswer;
+        return { content, semanticContent: content, toolCalls: [], finishReason: "stop" };
+      };
+      try {
+        const result = await runRuntimeV2ChatLoop({
+          ports: testHarness.ports, strategy, turn: owner, run: activeRun,
+          objective, signal: testHarness.abort.signal, now: testHarness.now,
+        });
+        assert.equal(admission?.disposition, "committed");
+        assert.deepEqual(guidanceCounts, [0, 1]);
+        const events = result.aggregate.events;
+        assert.deepEqual(events.filter(event => event.type === "command.scheduled" && event.command.kind === "request_model")
+          .map(event => event.run), [activeRun, activeRun]);
+        assert.equal(events.filter(event => event.type === "turn.admitted").length, 1);
+        assert.equal(events.filter(event => event.type === "turn.completed").length, 1);
+        assert.equal(result.resultKind, "success");
+        assert.deepEqual(testHarness.projections.filter(entry => entry.audience === "final")
+          .map(entry => entry.projection.markdown), [finalAnswer]);
+      } finally {
+        streaming.streamChatCompletion = originalStream;
+      }
+    });
+  }
+});
+
 test("a hallucinated tool call concludes error without invoking the tool", async () => {
   const testHarness = harness([{
     visibleText: "准备修改。",

@@ -43,6 +43,7 @@ import { getE2EQuickReplyHandler, initializeE2EScenarios } from "./lib/e2e";
 import {
   deleteChatSessionTempFiles,
   deleteProjectSession,
+  filterReturnedWorkspaceTranscript,
   listProjectSessions,
   loadProjectSession,
   loadProjectSessionMeta,
@@ -841,17 +842,18 @@ export default function App() {
     ].join(":");
   }, [activeSessionRecord]);
   const sidebarWorkspace = selectedWorkspace || currentWorkspace;
+  const activeSessionStatus = agentStatus === "idle" && isStreaming ? "running" : agentStatus;
   const sessionStatuses = useMemo(() => {
     const statuses: Record<string, string> = {};
-    Object.entries(runtimeBySessionKey || {}).forEach(([sessionKey, runtime]: any) => {
-      const status = runtime?.agentStatus || (runtime?.isGenerating ? "running" : "idle");
-      if (status && status !== "idle") statuses[sessionKey] = status;
-    });
-    if (activeSessionKey && (agentStatus !== "idle" || isStreaming)) {
-      statuses[activeSessionKey] = agentStatus || (isStreaming ? "running" : "idle");
+    for (const [sessionKey, runtime] of Object.entries(runtimeBySessionKey || {})) {
+      if (sessionKey === activeSessionKey) continue;
+      const status = runtime?.agentStatus || "idle";
+      if (status !== "idle") statuses[sessionKey] = status;
+      else if (runtime?.isGenerating) statuses[sessionKey] = "running";
     }
+    if (activeSessionKey && activeSessionStatus !== "idle") statuses[activeSessionKey] = activeSessionStatus;
     return statuses;
-  }, [activeSessionKey, agentStatus, isStreaming, runtimeBySessionKey]);
+  }, [activeSessionKey, activeSessionStatus, runtimeBySessionKey]);
   const workspaceStatuses = useMemo(() => {
     const rank: Record<string, number> = { error: 4, pending_review: 3, running: 2, idle: 1 };
     const next: Record<string, string> = {};
@@ -871,11 +873,9 @@ export default function App() {
         if (sessionKey.startsWith(prefix)) promote(workspace.path, status);
       });
     });
-    if (currentWorkspace && (agentStatus !== "idle" || isStreaming)) {
-      promote(currentWorkspace, agentStatus || "running");
-    }
+    promote(currentWorkspace, activeSessionStatus);
     return next;
-  }, [activeSessionByWorkspace, agentStatus, currentWorkspace, isStreaming, sessionStatuses, workspaces]);
+  }, [activeSessionByWorkspace, activeSessionStatus, currentWorkspace, sessionStatuses, workspaces]);
   const modelRuntimeLock: ModelRuntimeLock = useMemo(() => {
     const hasActiveRun =
       isStreaming ||
@@ -1491,6 +1491,7 @@ export default function App() {
   // ── Send Message: delegates to store's sendMessage ─────────────────────
   // This replaces the old inline handleSendMessage + runAgentLoop +
   // executeToolCall + parseFullText + SSE parsing monolith.
+  const pendingChatReplays = useRef(new Map<string, Promise<boolean>>());
   const handleSendMessage = useCallback(async (
     text: string,
     images?: string[],
@@ -1539,15 +1540,16 @@ export default function App() {
       });
       return acceptance.accepted;
     }
+    const visibleSessionKey = resolveSessionRuntimeKey(resolveSessionWorkspaceKey(state.currentWorkspace), state.currentSessionId) || "";
     const queuedReplay = submitOptions?.queuedUserMessageId
       ? state.queuedUserMessage?.id === submitOptions.queuedUserMessageId &&
+        state.queuedUserMessage.sessionKey === visibleSessionKey &&
         state.queuedUserMessage.text === text
         ? state.queuedUserMessage
         : null
       : null;
     if (submitOptions?.queuedUserMessageId && !queuedReplay) return false;
-    const submissionOriginSessionKey = queuedReplay?.sessionKey ||
-      (resolveSessionRuntimeKey(resolveSessionWorkspaceKey(state.currentWorkspace), state.currentSessionId) || "");
+    const submissionOriginSessionKey = visibleSessionKey;
     const contextMentionsSnapshot = queuedReplay
       ? [...(queuedReplay.contextMentions || [])]
       : [...state.contextMentions];
@@ -1578,15 +1580,15 @@ export default function App() {
         agentStatus: state.agentStatus,
         isGenerating: state.isGenerating,
       });
-      if (queuedReplay) return true;
-      state.queueUserMessage(text, images, {
+      if (queuedReplay) return false;
+      return !!state.queueUserMessage(text, images, {
+        afterTurnId: state.currentTurnId || undefined,
         contextMentions: contextMentionsSnapshot,
         attachedFiles: attachedFilesSnapshot,
         knowledgeReferences: knowledgeReferencesSnapshot,
         ...(explicitComposerIntent ? { runtimeIntentOverride: explicitComposerIntent } : {}),
 
       });
-      return true;
     }
 
     appendDebugLog("info", "ui.sendMessage", {
@@ -1600,9 +1602,9 @@ export default function App() {
       agentMessages: state.agentMessages.length,
     });
 
-    scheduleRuntimeTask(() => {
+    const dispatch = (onQueuedReplayPreflight?: (settled: Promise<unknown>) => void) => {
       const latest = useAppStore.getState();
-      const started = latest.sendMessage(text, images, {
+      return latest.sendMessage(text, images, {
         contextMentionsSnapshot,
         attachedFilesSnapshot,
         knowledgeReferencesSnapshot,
@@ -1613,22 +1615,29 @@ export default function App() {
         ...(queuedReplay
           ? {
               queuedUserMessageId: queuedReplay.id,
-              runtimeIntentOverride: queuedReplay.runtimeIntentOverride
+              runtimeIntentOverride: queuedReplay.runtimeIntentOverride,
+              onQueuedReplayPreflight,
             }
           : {}),
       });
-      if (
-        started &&
-        queuedReplay &&
-        useAppStore.getState().queuedUserMessage?.id === queuedReplay.id
-      ) {
-        useAppStore.getState().clearQueuedUserMessage({
-          expectedId: queuedReplay.id,
-          disposition: "consumed",
-          reason: "replay_run_lease_acquired",
-        });
-      }
-    });
+    };
+    if (queuedReplay) {
+      const replays = pendingChatReplays.current;
+      const existing = replays.get(queuedReplay.id);
+      if (existing) return existing;
+      const replay = Promise.resolve().then(async () => {
+        const latest = useAppStore.getState();
+        if (latest.queuedUserMessage !== queuedReplay || latest.getCurrentSessionKey() !== visibleSessionKey ||
+          latest.isGenerating || !["idle", "error"].includes(latest.agentStatus)) return false;
+        let preflight: Promise<unknown> | undefined;
+        if (!dispatch(settled => { preflight = settled; })) return false;
+        await preflight;
+        return useAppStore.getState().queuedUserMessage !== queuedReplay;
+      }).finally(() => { replays.delete(queuedReplay.id); });
+      replays.set(queuedReplay.id, replay);
+      return replay;
+    }
+    scheduleRuntimeTask(() => dispatch());
 
     return true;
   }, []);
@@ -1913,11 +1922,22 @@ export default function App() {
     ) {
       return;
     }
-    const merged = mergeSessionPage(entry, page);
+    const hasReturnedDrafts = latestState.workspaceInstructionLedger.some(item => item.returnedToComposer);
+    const olderRows = hasReturnedDrafts ? filterReturnedWorkspaceTranscript({
+      conversationTurns: page.turns || [],
+      taskFlow: page.messages || [],
+      ledger: latestState.workspaceInstructionLedger,
+      sessionKey,
+      sessionEpoch: expectedSessionEpoch,
+    }) : null;
+    const merged = mergeSessionPage(olderRows ? latestState : entry, olderRows ? {
+      ...page, turns: olderRows.conversationTurns, messages: olderRows.taskFlow,
+    } : page);
     const nextEntry = {
       ...entry,
       taskFlow: merged.taskFlow,
       conversationTurns: merged.conversationTurns,
+      ...(hasReturnedDrafts ? { runtimeSnapshot: buildSessionRuntimeSnapshotFromStoreState(latestState) } : {}),
       hasMore: page.hasMore,
       nextBeforeTurnIndex: page.nextBeforeTurnIndex ?? null,
       totalTurns: page.totalTurns,
@@ -2141,7 +2161,12 @@ export default function App() {
           loadProjectSessionPage(scopeKey, id, null, SESSION_INITIAL_PAGE_TURNS),
         ]);
         if (!canPublishRestore("paged_load")) return;
-        const merged = mergeSessionPage(null, page);
+        const merged = filterReturnedWorkspaceTranscript({
+          ...mergeSessionPage(null, page),
+          ledger: meta.runtimeSnapshot?.workspaceInstructionLedger,
+          sessionKey: expectedSessionKey,
+          sessionEpoch: expectedSessionEpoch,
+        });
         const transcriptMetadata = resolveSessionTranscriptPageMetadata({
           loadedTurns: merged.conversationTurns.length,
           totalTurns: page.totalTurns,
@@ -3371,7 +3396,7 @@ export default function App() {
     }
 
     if (command.kind === "stop") {
-      state.stopGeneration();
+      state.stopGeneration({ returnQueuedMessages: false });
       void sendFeishuText(message, state.config.language === "en" ? "Stopped the current generation. Admitted Turns remain in the durable queue." : "已停止当前生成；已接纳的回合仍保留在持久化队列中。");
       return;
     }

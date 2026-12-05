@@ -74,6 +74,10 @@ const {
   path.join(workspaceRoot, "src/lib/runtime-v2/projection.ts"),
 );
 
+const { normalizeProviderResponseV1 } = loadTranspiledModuleSync(
+  path.join(workspaceRoot, "src/lib/runtime-v2/providerLane.ts"),
+);
+
 const {
   runtimeV2ClarificationMessage,
 } = loadTranspiledModuleSync(
@@ -259,7 +263,7 @@ test("buildRuntimeV2FinalProjection omits mechanical boilerplate when finalMarkd
   assert.doesNotMatch(emptyEnFallback.markdown, /已保留/);
 });
 
-test("buildRuntimeV2MilestoneProjection preserves medium-length stage commentary up to 420 chars", () => {
+test("buildRuntimeV2MilestoneProjection preserves full stage commentary and Markdown", () => {
   const aggregate = {
     strategy: "execute",
     turn: { workspaceKey: "/tmp/ws", sessionKey: "/tmp/ws:1", turnId: "t1", clientSubmissionId: "c1" },
@@ -294,9 +298,10 @@ test("buildRuntimeV2MilestoneProjection preserves medium-length stage commentary
     "第五阶段还会继续校验全部桌面端交互与回归测试，确保中英文输出行为和所有现有自动化检查都保持稳定通过。",
     "第六阶段将在最终构建和全量测试通过后完成验收总结，明确列出所有修改文件、验证命令以及真实运行结果，确保每一步都可追溯。",
     "第七阶段会复查浅色和深色主题下的视觉层次与边框对比度，保证过程摘要条与底部变更文件收口条在不同主题下都清晰易读。",
-  ].join("");
+    "```ts\nconst title = formatStatus(turn.status);\n```",
+  ].join("\n\n");
   assert.ok(longCommentary.length > 420);
-  const boundedMilestone = buildRuntimeV2MilestoneProjection(
+  const longMilestone = buildRuntimeV2MilestoneProjection(
     aggregate,
     {
       type: "provider.responded",
@@ -309,24 +314,52 @@ test("buildRuntimeV2MilestoneProjection preserves medium-length stage commentary
     },
     "m3",
   );
-  assert.ok(boundedMilestone);
-  assert.ok(boundedMilestone.markdown.length > 180 && boundedMilestone.markdown.length <= 420);
-  assert.match(boundedMilestone.markdown, /[。！？]$/);
+  assert.equal(longMilestone?.markdown, longCommentary);
+});
 
-  const protocolOnly = buildRuntimeV2MilestoneProjection(
-    aggregate,
-    {
+test("buildRuntimeV2MilestoneProjection keeps runtime tool envelopes out of public feedback", () => {
+  const aggregate = { turn: { turnId: "t1" } };
+  const payload = JSON.stringify({ toolCalls: [{ name: "read_file", arguments: { path: "src/main.ts" } }] });
+
+  for (const content of [
+    `<runtime-v2-tools>${payload}</runtime-v2-tools>`,
+    payload,
+    `\`\`\`json\n${payload}\n\`\`\``,
+    `<tool_call>${payload}</tool_call>`,
+  ]) {
+    const result = normalizeProviderResponseV1({ content });
+    assert.equal(result.toolCalls.length, 1);
+    assert.equal(buildRuntimeV2MilestoneProjection(aggregate, {
       type: "provider.responded",
-      idempotencyKey: "k2",
-      result: {
-        commentary: "<runtime-v2-tools>{}</runtime-v2-tools>",
-        visibleText: "",
-        toolCalls: [{ id: "tc2", name: "read_file", arguments: {} }],
-      },
-    },
-    "m2",
-  );
-  assert.equal(protocolOnly, null);
+      idempotencyKey: "action",
+      result,
+    }, "milestone"), null);
+  }
+});
+
+test("Plan milestones recover the longer display copy when it extends normalized commentary", () => {
+  const aggregate = { turn: { turnId: "t1" } };
+  const commentary = `${"已读取现有实现，并确认状态投影的入口。\n\n".repeat(520)}最后一段反馈也应完整显示。`;
+  const toolCalls = [{ id: "read", name: "read_file", arguments: { path: "src/main.ts" } }];
+  const build = (visibleText) => buildRuntimeV2MilestoneProjection(aggregate, {
+    type: "provider.responded",
+    idempotencyKey: "action",
+    result: normalizeProviderResponseV1({ visibleText, commentary, toolCalls }),
+  }, "milestone");
+  const normalized = normalizeProviderResponseV1({ commentary, toolCalls }).commentary.trim();
+
+  assert.ok(commentary.length > normalized.length);
+  assert.equal(build(commentary)?.markdown, commentary);
+  assert.equal(build(`${commentary}<runtime-v2-tools>{}</runtime-v2-tools>`)?.markdown, normalized);
+  assert.equal(build(`内部记录与展示内容不同。\n\n${commentary}`)?.markdown, normalized);
+
+  const publicText = "正在读取 **入口文件**。";
+  const unfilteredText = `<analysis>内部推理</analysis>\n\n${publicText}`;
+  assert.equal(buildRuntimeV2MilestoneProjection(aggregate, {
+    type: "provider.responded",
+    idempotencyKey: "action-without-commentary",
+    result: normalizeProviderResponseV1({ visibleText: unfilteredText, toolCalls }),
+  }, "milestone")?.markdown, publicText);
 });
 
 test("Plan commentary keeps changed words and verified sites without replaying the 13:04 opening", () => {
@@ -348,13 +381,13 @@ test("Plan commentary keeps changed words and verified sites without replaying t
     return projection?.markdown;
   };
 
-  assert.equal(settle("initial", first), first.replace("\n", " "));
+  assert.equal(settle("initial", first), first);
   assert.equal(settle("reworded", second), changedSentence);
   assert.equal(settle("exact", second.replace("\n", "\n\n")), undefined);
   assert.equal(settle("with-evidence", `${second}\n${finding}`), finding);
   assert.equal(settle("changed-location", `${second}\n${finding.replace(":39", ":40")}`), finding.replace(":39", ":40"));
   assert.equal(settle("changed-decision", first.replace("它缺少", "它不缺少")), changedSentence.replace("确认再提交", "验证再提交").replace("它缺少", "它不缺少"));
-  assert.equal(settle("new-attempt", first, { ...run, attemptId: "a2" }), first.replace("\n", " "));
+  assert.equal(settle("new-attempt", first, { ...run, attemptId: "a2" }), first);
 });
 
 test("runtimeV2ClarificationMessage avoids injecting English prose prefix", () => {

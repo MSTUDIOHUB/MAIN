@@ -70,13 +70,16 @@ pub use unity_assembly_dependencies::inspect_unity_assembly_dependencies;
 pub use unity_cli_update::{apply_unity_cli_update, check_unity_cli_updates};
 #[doc(hidden)]
 pub use unity_editor::{
-    run_scoped_unity_test_project, run_unity_cli_console, run_unity_compile_project, run_unity_official_mcp,
+    probe_unity_source_fragment, run_scoped_unity_test_project, run_unity_cli_console, run_unity_compile_project, run_unity_official_mcp,
     run_unity_test_project, UnityConsoleCheckBinding, UnityPlayModeExpectation,
 };
 #[doc(hidden)]
 pub use unity_editor::run_unity_game_view_capture;
 pub mod web_search;
 mod workspace_engine;
+mod workspace_file_assertions;
+#[doc(hidden)]
+pub use workspace_file_assertions::{check_workspace_files, FileAssertion, FileAssertionResult};
 
 // region: 全局常量与状态
 
@@ -1496,6 +1499,14 @@ impl DeletedWorkspaceEntry {
 }
 
 fn delete_path_within_workspace(raw_path: &Path, workspace: &Path) -> Result<DeletedWorkspaceEntry, String> {
+    delete_path_within_workspace_if_current(raw_path, workspace, None)
+}
+
+fn delete_path_within_workspace_if_current(
+    raw_path: &Path,
+    workspace: &Path,
+    expected_version: Option<&str>,
+) -> Result<DeletedWorkspaceEntry, String> {
     if raw_path == workspace {
         return Err("禁止删除工作区根目录".to_string());
     }
@@ -1544,6 +1555,9 @@ fn delete_path_within_workspace(raw_path: &Path, workspace: &Path) -> Result<Del
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(DeletedWorkspaceEntry::absent()),
         Err(error) => return Err(format!("删除前无法访问目标路径: {error}")),
     };
+    if expected_version.is_some() && !metadata.is_file() {
+        return Err("WORKSPACE_DELETE_SOURCE_CHANGED: the reviewed path is no longer a regular file".into());
+    }
     if metadata.file_type().is_symlink() {
         remove_workspace_symlink(&delete_path)?;
         return Ok(DeletedWorkspaceEntry { changed: true, previous_version: "present".into() });
@@ -1557,7 +1571,26 @@ fn delete_path_within_workspace(raw_path: &Path, workspace: &Path) -> Result<Del
         return Err("禁止删除工作区根目录".to_string());
     }
 
-    let previous_version = if metadata.is_file() && metadata.len() <= 1024 * 1024 {
+    let previous_version = if let Some(expected_version) = expected_version {
+        let source = open_regular_workspace_file(&canonical_target.to_string_lossy(), workspace)
+            .map_err(|error| format!("WORKSPACE_DELETE_SOURCE_CHANGED: {error}"))?;
+        let mut reader = BufReader::new(source);
+        let mut hasher = Sha256::new();
+        loop {
+            let bytes = reader.fill_buf().map_err(|error| format!("WORKSPACE_DELETE_SOURCE_CHANGED: {error}"))?;
+            if bytes.is_empty() {
+                break;
+            }
+            hasher.update(bytes);
+            let length = bytes.len();
+            reader.consume(length);
+        }
+        let current_version = format!("sha256-{:x}", hasher.finalize());
+        if current_version != expected_version {
+            return Err("WORKSPACE_DELETE_SOURCE_CHANGED: the file changed after review".into());
+        }
+        current_version
+    } else if metadata.is_file() && metadata.len() <= 1024 * 1024 {
         File::open(&canonical_target).ok().and_then(|file| {
             let mut bytes = Vec::new();
             file.take(1024 * 1024 + 1).read_to_end(&mut bytes).ok()?;
@@ -7408,15 +7441,33 @@ fn shell_permission_preflight(
     state: State<WorkspaceState>,
     command: String,
     workspace: Option<String>,
+    working_directory: Option<String>,
+    validate_execution: Option<bool>,
 ) -> Result<harness::permissions::PermissionDecision, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
+    inspect_workspace_shell_permission(&workspace, &command, working_directory.as_deref(), validate_execution == Some(true))
+}
+
+#[doc(hidden)]
+pub fn inspect_workspace_shell_permission(
+    workspace: &Path,
+    command: &str,
+    working_directory: Option<&str>,
+    validate_execution: bool,
+) -> Result<harness::permissions::PermissionDecision, String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err("命令不能为空".to_string());
     }
-    harness::permissions::PermissionGuard::from_workspace(&workspace)
+    let decision = harness::permissions::PermissionGuard::from_workspace(workspace)
         .map(|guard| guard.inspect(trimmed))
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    if validate_execution && decision.decision != harness::permissions::PermissionDecisionKind::Deny {
+        let cwd = resolve_command_working_directory(workspace, working_directory)?;
+        trusted_execution::prepare_trusted_shell_execution(workspace, &cwd, trimmed)
+            .map_err(|error| terminal_credentials::redact(&format!("TRUSTED_EXECUTION_REJECTED: {error}")).into_owned())?;
+    }
+    Ok(decision)
 }
 
 #[tauri::command]
@@ -13229,6 +13280,7 @@ fn delete_workspace_path(
     state: State<WorkspaceState>,
     path: String,
     workspace: Option<String>,
+    expected_version: Option<String>,
 ) -> Result<DeletedWorkspaceEntry, String> {
     let _lock = get_workspace_write_lock().lock().unwrap();
     let workspace = resolve_workspace_root(&state, workspace)?;
@@ -13237,7 +13289,7 @@ fn delete_workspace_path(
     } else {
         workspace.join(&path)
     };
-    delete_path_within_workspace(&raw_path, &workspace)
+    delete_path_within_workspace_if_current(&raw_path, &workspace, expected_version.as_deref())
 }
 
 #[tauri::command]
@@ -14060,6 +14112,7 @@ pub fn run() {
             read_file_window,
             source_navigation::read_source_navigation,
             get_file_metadata,
+            workspace_file_assertions::assert_workspace_files,
             observe_worktree_absence,
             inspect_project_init_target,
             commit_project_init,
@@ -14083,6 +14136,7 @@ pub fn run() {
             get_pty_status,
             run_command,
             unity_editor::unity_create_scene,
+            unity_editor::inspect_unity_source_fragment,
             unity_editor::unity_compile_project,
             unity_assembly_dependencies::unity_inspect_assemblies,
             unity_editor::unity_probe_editor,
@@ -15253,6 +15307,38 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
         delete_path_within_workspace(&target, &workspace).unwrap();
 
         assert!(!target.exists());
+        fs::remove_dir_all(&workspace).unwrap();
+    }
+
+    #[test]
+    fn workspace_delete_checks_reviewed_version_under_the_write_lock() {
+        use sha2::{Digest, Sha256};
+
+        let workspace = make_temp_workspace("delete-reviewed-version");
+        let target = workspace.join("reviewed.txt");
+        let reviewed = b"reviewed file\r\n";
+        let expected_version = format!("sha256-{:x}", Sha256::digest(reviewed));
+        let _lock = super::get_workspace_write_lock().lock().unwrap();
+
+        fs::write(&target, b"changed after approval").unwrap();
+        let stale = super::delete_path_within_workspace_if_current(&target, &workspace, Some(&expected_version)).unwrap_err();
+        assert!(stale.starts_with("WORKSPACE_DELETE_SOURCE_CHANGED:"));
+        assert_eq!(fs::read(&target).unwrap(), b"changed after approval");
+
+        fs::remove_file(&target).unwrap();
+        fs::create_dir(&target).unwrap();
+        let changed_type = super::delete_path_within_workspace_if_current(&target, &workspace, Some(&expected_version)).unwrap_err();
+        assert!(changed_type.starts_with("WORKSPACE_DELETE_SOURCE_CHANGED:"));
+        assert!(target.is_dir());
+
+        fs::remove_dir(&target).unwrap();
+        fs::write(&target, reviewed).unwrap();
+        let deletion = super::delete_path_within_workspace_if_current(&target, &workspace, Some(&expected_version)).unwrap();
+        assert!(deletion.changed);
+        assert_eq!(deletion.previous_version, expected_version);
+        let absent = super::delete_path_within_workspace_if_current(&target, &workspace, Some(&expected_version)).unwrap();
+        assert!(!absent.changed);
+        assert_eq!(absent.previous_version, "deleted");
         fs::remove_dir_all(&workspace).unwrap();
     }
 

@@ -3,6 +3,7 @@ import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAtt
 import { isRuntimeV2ReadOnlyToolCall, RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { isReadOnlyShellInspectionToolCall } from "../../lib/repetitionGuard";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
+import { reusableRuntimeV2ContractValidation } from "../../lib/runtime-v2/executionContractCoverage";
 
 const independentRead = new Set(["knowledge_search", "knowledge_get_excerpt", "load_skill"]);
 
@@ -54,6 +55,7 @@ export function runtimeV2SequentialShellBatchInterruption(
   }
   if (batchIndex < 0) return null;
   const predecessorIds = new Set(predecessors.map(call => call.id));
+  const callsById = new Map(predecessors.map(call => [call.id, call]));
   const commandCalls = new Map<string, string>();
   const succeeded = new Map<string, boolean>();
   const shellDeniedBeforeDispatch = new Set<string>();
@@ -65,8 +67,13 @@ export function runtimeV2SequentialShellBatchInterruption(
     } else if (event.type === "tool.completed" || event.type === "validation.completed") {
       const id = commandCalls.get(event.idempotencyKey);
       if (!id) continue;
+      const predecessor = callsById.get(id);
+      const reused = event.type === "validation.completed" && event.reusedValidationEventId && predecessor
+        ? reusableRuntimeV2ContractValidation(aggregate, predecessor.name, predecessor.arguments) : undefined;
       succeeded.set(id, event.type === "validation.completed"
-        ? isRuntimeV2ValidationAttempt(event) && event.passed : event.status === "succeeded");
+        ? (isRuntimeV2ValidationAttempt(event) && event.passed) ||
+          (!!reused && reused.sequence < event.sequence && reused.eventId === event.reusedValidationEventId)
+        : event.status === "succeeded");
       if (event.type === "tool.completed" && event.status === "blocked" &&
           event.failureReasonCode === "shell_workspace_path_escape") shellDeniedBeforeDispatch.add(id);
     }

@@ -1,4 +1,6 @@
 import {
+  RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN,
+  runtimeV2SubagentHandoffRequiresChildCitations,
   runtimeV2SubagentModelHandle,
   type RuntimeV2Command,
   type RuntimeV2SubagentJob,
@@ -40,7 +42,8 @@ export function recordRuntimeV2JoinedChildAnchor(
   readonly delivered: boolean;
 } {
   const contextEntryId = `child:${result.job.id}`;
-  const proposed = !!(result.job.proactiveKey && result.job.sourceToolCallId);
+  const proposed = runtimeV2SubagentHandoffRequiresChildCitations(result.job);
+  const automaticReview = result.job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN;
   const findings = proposed ? optionalChildFindings(result) : result.report?.findings || [];
   const citedEvidence = new Set(findings.flatMap(finding => finding.evidenceIds));
   const evidenceIds = [...new Set(result.evidence.map(evidence => evidence.id).filter(id => !proposed || citedEvidence.has(id)))];
@@ -49,7 +52,8 @@ export function recordRuntimeV2JoinedChildAnchor(
     ? findings.map(finding => {
         const index = result.report?.findings.indexOf(finding) ?? 0;
         const findingId = finding.id?.trim() || `${result.job.id}:f${index + 1}`;
-        const severity = finding.severity || (/\[BLOCKING\]/i.test(finding.statement) ? "blocking" : "advisory");
+        const severity = automaticReview ? "advisory" :
+          finding.severity || (/\[BLOCKING\]/i.test(finding.statement) ? "blocking" : "advisory");
         const refs = proposed ? ` (evidence: ${finding.evidenceIds.filter(id => evidenceIds.includes(id)).join(", ")})` : "";
         return `- finding_id=${findingId} [${severity.toUpperCase()}]: ${finding.statement}${refs}`;
       })
@@ -65,7 +69,7 @@ export function recordRuntimeV2JoinedChildAnchor(
       : "No child evidence id is available for parent adoption; continue the objective directly.",
     reportOnly && reviewFindingLines.length > 0
       ? "Use the available read-only tools to verify material findings as needed. Report confirmed issues with their severity, exact locations, and evidence in the final review. Describe possible changes as recommendations and identify any findings that remain uncertain."
-      : reviewFindingLines.some((line) => line.includes("[BLOCKING]"))
+      : !automaticReview && reviewFindingLines.some((line) => line.includes("[BLOCKING]"))
       ? "Action required: independently verify each [BLOCKING] finding against current source/validation rather than agreeing blindly; repair confirmed defects within authorized scope (repaired), or refute false positives with concrete evidence (falsified), and settle every blocking finding with resolve_review_finding."
       : "",
   ].filter(Boolean).join("\n");
@@ -120,7 +124,7 @@ export function formatRuntimeV2SubagentJoinResults(
     "SUBAGENT_RESULTS",
     ...results.flatMap((result) => {
       if (!result) return [];
-      const proposed = result.job.proactiveKey && result.job.sourceToolCallId;
+      const proposed = runtimeV2SubagentHandoffRequiresChildCitations(result.job);
       const findings = proposed ? optionalChildFindings(result) : [];
       const citedEvidence = new Set(findings.flatMap(finding => finding.evidenceIds));
       const evidenceIds = result.evidence.map(evidence => evidence.id).filter(id => !proposed || citedEvidence.has(id));

@@ -65,11 +65,27 @@ export function buildTurnTaskProgressModel(input: {
     isLive = false,
   } = input;
 
+  const normalizedTurnStatus = String(turnStatus || "").toLowerCase();
+  const isTerminalTurnStatus =
+    !isLive &&
+    (normalizedTurnStatus === "done" ||
+      normalizedTurnStatus === "completed" ||
+      normalizedTurnStatus === "partial" ||
+      normalizedTurnStatus === "canceled" ||
+      normalizedTurnStatus === "blocked" ||
+      normalizedTurnStatus === "error" ||
+      normalizedTurnStatus === "failed");
+
   const items: TurnTaskChecklistItem[] = tasks
     .map((task, idx) => {
       let status = normalizeExplicitTaskStatus(task.status);
       if (status !== "completed" && currentPlanTaskId && task.id === currentPlanTaskId) {
         status = "in_progress";
+      }
+      if (isTerminalTurnStatus && status === "in_progress") {
+        status = normalizedTurnStatus === "error" || normalizedTurnStatus === "failed"
+          ? "failed"
+          : "pending";
       }
       return {
         id: String(task.id || idx + 1),
@@ -88,11 +104,14 @@ export function buildTurnTaskProgressModel(input: {
   const progressPercent = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
 
   let overallStatus: TurnTaskChecklistStatus = "pending";
-  const normalizedTurnStatus = String(turnStatus || "").toLowerCase();
   if (
-    inProgressCount > 0 ||
-    (isLive && (normalizedTurnStatus === "executing" || normalizedTurnStatus === "planning"))
+    isLive &&
+    (inProgressCount > 0 ||
+      normalizedTurnStatus === "executing" ||
+      normalizedTurnStatus === "planning")
   ) {
+    overallStatus = "in_progress";
+  } else if (!isTerminalTurnStatus && inProgressCount > 0) {
     overallStatus = "in_progress";
   } else if (failedCount > 0 || normalizedTurnStatus === "error" || normalizedTurnStatus === "failed") {
     overallStatus = "failed";

@@ -9,6 +9,9 @@ import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
   RUNTIME_V2_CONTRACT_LIMITS,
   RUNTIME_V2_EXECUTION_CONTRACT_RECEIPT_SCHEMA_VERSION,
+  RUNTIME_V2_FILE_ASSERTION_MAX_ITEMS,
+  RUNTIME_V2_FILE_ASSERTION_MAX_TEXT_CHARS,
+  RUNTIME_V2_FILE_ASSERTION_OPERATORS,
   collectRuntimeV2ExecutionContractRawIssues,
   deriveRuntimeV2ExecutionContract,
   parseRuntimeV2ExecutionContractArguments,
@@ -106,7 +109,7 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
           minItems: 1,
           maxItems: RUNTIME_V2_CONTRACT_LIMITS.validationsMaxItems,
           description:
-            `1-${RUNTIME_V2_CONTRACT_LIMITS.validationsMaxItems} checks. Use unity_playmode for Unity game interactions, browser for Web UI, or a finite test. Use desktop only when the user explicitly requests real desktop validation.`,
+            `1-${RUNTIME_V2_CONTRACT_LIMITS.validationsMaxItems} checks. Use assertion with file_assertions for static source checks, unity_playmode for Unity game interactions, browser for Web UI, or a finite test. Use desktop only when explicitly requested.`,
           items: {
             type: "object",
             properties: {
@@ -115,6 +118,21 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
                 enum: ["finite_command", "browser", "desktop", "unity_playmode", "assertion"],
               },
               ...validationInvocationProperties,
+              file_assertions: {
+                type: "array",
+                minItems: 1,
+                maxItems: RUNTIME_V2_FILE_ASSERTION_MAX_ITEMS,
+                description: "Use with kind assertion and no command or cwd. All checks must pass. These checks are static only.",
+                items: {
+                  type: "object",
+                  properties: {
+                    path: { type: "string", maxLength: RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars, description: "One exact workspace-relative file, with no glob or parent segments." },
+                    operator: { type: "string", enum: [...RUNTIME_V2_FILE_ASSERTION_OPERATORS] },
+                    text: { type: "string", maxLength: RUNTIME_V2_FILE_ASSERTION_MAX_TEXT_CHARS, description: "Nonempty exact case-sensitive text, required only for contains and not_contains." },
+                  },
+                  required: ["path", "operator"],
+                },
+              },
               command: {
                 type: "string",
                 maxLength: RUNTIME_V2_CONTRACT_LIMITS.validationCommandMaxChars,

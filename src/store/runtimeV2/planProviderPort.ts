@@ -20,6 +20,7 @@ import { projectPlanSkillGuidance } from "./planSkillGuidance";
 import { isStreamOutputLimited } from "../../lib/streaming";
 import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import {
+  hasRuntimeV2ToolMarkup,
   normalizeProviderResponseV1,
   type RuntimeV2NormalizedProviderResult,
   type RuntimeV2RunIdentity,
@@ -330,9 +331,10 @@ export async function requestPlanModel(input: {
       transport,
       allowPublicText: !structuredResponse && !textEnvelope && !input.submissionRepairPending,
       onPublicText: (text) => {
-        if (shouldPublishPublicCommentary(text, input.context.phaseLanguage).allow) {
-          activity.reportPublicCommentary(text);
-        }
+        const publicText = !hasRuntimeV2ToolMarkup(text) &&
+          shouldPublishPublicCommentary(text, input.context.phaseLanguage).allow
+          ? text : "";
+        activity.reportPublicCommentary(publicText);
       },
       logStoreEvent: input.logStoreEvent,
     });

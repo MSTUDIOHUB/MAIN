@@ -1,5 +1,11 @@
 import type { TurnAggregateV1 } from "./aggregate";
 import { sha256Hex } from "../sha256";
+import { normalizeValidationWorkspaceCwd } from "../validationContract";
+import { RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN, type RuntimeV2EvidenceReference } from "./contracts";
+import { deriveRuntimeV2ExecutionContractRevisions } from "./executionContract";
+import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
+import { runtimeV2PendingGuidance } from "./guidance";
+import { comparableMutationVersion, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
 import {
   areRuntimeV2SubagentWriteScopesDisjoint,
   RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS,
@@ -26,6 +32,107 @@ export type RuntimeV2ProactiveCollaboration =
   | { readonly candidate: RuntimeV2OptionalDelegationScope; readonly alternatives?: readonly RuntimeV2OptionalDelegationScope[] }
   | { readonly sourceTargets: readonly RuntimeV2DelegationSourceTarget[] }
   | { readonly reason: RuntimeV2ProactiveSkipReason };
+
+export interface RuntimeV2DirectContractReviewProof {
+  readonly contractRevision: number;
+  readonly target: string;
+  readonly version: string;
+  readonly evidenceId: string;
+  readonly parentTarget: string;
+}
+
+type RuntimeV2DirectContractReview = {
+  readonly proof: RuntimeV2DirectContractReviewProof;
+  readonly candidate: RuntimeV2SubagentScopeCandidate & {
+    readonly proactiveKey: string;
+    readonly taskKind: "review";
+    readonly accessMode: "read";
+  };
+};
+
+/** An automatic review concerns one completed, versioned change. Pending work
+ * in another contract item gives the parent room to advance independently. */
+export function runtimeV2DirectContractReviews(state: TurnAggregateV1): readonly RuntimeV2DirectContractReview[] {
+  const runId = state.run?.identity.runId;
+  if (!runId || state.run?.status !== "running" || state.strategy !== "execute" || state.workPlan ||
+    state.subagentRequirement === "required" ||
+    state.objective.capabilityRestrictions?.includes("workspace_read") ||
+    state.objective.approvalRequiredCapabilities?.includes("workspace_read")) return [];
+
+  const revisions = deriveRuntimeV2ExecutionContractRevisions(state);
+  const contract = revisions[revisions.length - 1];
+  if (!contract) return [];
+  const { committedTargets, pendingTargets } = deriveRuntimeV2ExecutionContractMutationCoverage(state, revisions);
+  if (!committedTargets.length || !pendingTargets.length) return [];
+
+  const workspace = state.turn.workspaceKey;
+  const latest = new Map<string, RuntimeV2EvidenceReference>();
+  for (const receipt of runtimeV2WorkspaceChangeReceipts(state)) {
+    if (receipt.run.runId !== runId) continue;
+    for (const evidence of receipt.evidence) {
+      if (evidence.kind !== "mutation") continue;
+      const target = normalizeValidationWorkspaceCwd(evidence.target, workspace);
+      if (target) latest.set(target, evidence);
+    }
+  }
+
+  return contract.changes.flatMap(change => {
+    const [target] = change.targets;
+    if (!target || change.targets.length !== 1 || (change.operation !== "modify" && change.operation !== "create") ||
+      !committedTargets.includes(target) || normalizeValidationWorkspaceCwd(target, workspace) !== target || /[,\r\n`'"]/.test(target)) return [];
+    const parentTarget = pendingTargets.find(path => areRuntimeV2SubagentWriteScopesDisjoint([target], [path]));
+    const evidence = latest.get(target);
+    const version = comparableMutationVersion(evidence?.version);
+    if (!parentTarget || !evidence || !version || !/^sha256-[a-f0-9]{64}$/.test(version)) return [];
+
+    const scopeKey = `direct-contract-review:${sha256Hex(JSON.stringify([target, version]))}`;
+    const proactiveKey = sha256Hex(JSON.stringify([runId, scopeKey]));
+    return [{
+      proof: { contractRevision: contract.revision, target, version, evidenceId: evidence.id, parentTarget },
+      candidate: {
+        scheduleOrigin: RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN,
+        taskKind: "review",
+        accessMode: "read",
+        scopeKey,
+        proactiveKey,
+        name: target.split("/").pop(),
+        role: "reviewer",
+        allowedPaths: [target],
+        objective: `Review the committed change in ${target} against this contract item: ${change.change}\nExpected outcome: ${change.expectedOutcome}`,
+        successCriteria: "Read the exact assigned file and return advisory findings with current source citations. Limit conclusions to this file and do not run acceptance checks.",
+      },
+    }];
+  });
+}
+
+export function runtimeV2DirectContractReviewPayload(state: TurnAggregateV1, policy: {
+  readonly subagentPreference?: string;
+  readonly subagentCapacity?: number;
+  readonly subagentRequestMode?: "parallel" | "serialized";
+  readonly proactiveCollaboration?: RuntimeV2ProactiveCollaboration;
+}) {
+  const capacity = Math.floor(policy.subagentCapacity || 0);
+  const opportunity = policy.proactiveCollaboration;
+  if (policy.subagentPreference !== "preferred" || policy.subagentRequestMode !== "parallel" || capacity <= 0 ||
+    (state.phase !== "observing" && state.phase !== "acting") || runtimeV2PendingGuidance(state) ||
+    (opportunity && "reason" in opportunity && opportunity.reason === "insufficient_runway")) return;
+  const runId = state.run?.identity.runId;
+  const active = state.subagents.filter(job => job.parentRunId === runId && (job.status === "queued" || job.status === "running"));
+  if (active.length >= capacity) return;
+  const reviews = runtimeV2DirectContractReviews(state);
+  if (!reviews.length) return;
+  const attempted = new Set(state.events.flatMap(event => event.type === "command.scheduled" &&
+    event.command.kind === "schedule_subagents" && event.run.runId === runId ? [event.command.payload.proactiveKey] : []));
+  const review = reviews.find(({ proof, candidate }) => !attempted.has(candidate.proactiveKey) &&
+    !active.some(job => !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, [proof.target, proof.parentTarget])));
+  if (review) return {
+    scheduleOrigin: review.candidate.scheduleOrigin,
+    proactiveKey: review.candidate.proactiveKey,
+    directContractReview: review.proof,
+    maxActiveSubagents: capacity,
+    collaborationRequestMode: policy.subagentRequestMode,
+  };
+}
 
 function delegationScopes(value?: RuntimeV2ProactiveCollaboration): readonly RuntimeV2OptionalDelegationScope[] {
   return value && "candidate" in value ? [value.candidate, ...value.alternatives || []] : [];

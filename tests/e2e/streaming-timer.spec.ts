@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
@@ -70,6 +70,157 @@ test("stopping a running Turn atomically projects one canceled conclusion and re
     turnConclusions: 1,
     visibleFinals: 1,
   });
+});
+
+test("stopping a workspace Turn restores all queued messages to the current draft in FIFO order", async ({ page }) => {
+  await page.goto("/?e2eScenario=composer-running-guidance");
+
+  const stop = page.getByTestId("composer-stop-button");
+  const queue = page.getByTestId("composer-queued-message");
+  const textarea = page.getByTestId("composer-textarea");
+  const turnHeaders = page.getByTestId("turn-state-anchor");
+  const first = "请再检查恢复后的输入焦点。";
+  const second = "请补充错误提示的验证结果。";
+  const draft = "我还没写完这条草稿。";
+  await expect(stop).toBeVisible();
+  for (const prompt of [first, second]) {
+    await textarea.fill(prompt);
+    await textarea.press("Enter");
+    await expect(textarea).toHaveValue("");
+    await expect(queue).toContainText(prompt);
+    await expect(turnHeaders.filter({ hasText: prompt })).toContainText("已排队");
+  }
+  const queuedTurnIds = await page.evaluate(() => (window as any).__CODELY_E2E__.getSnapshot()
+    .workspaceTurnQueueEntries.map((entry: { turnId: string }) => entry.turnId));
+  expect(queuedTurnIds).toHaveLength(2);
+
+  await textarea.fill(draft);
+  await stop.click();
+  await expect(turnHeaders).toHaveCount(1);
+  await expect(turnHeaders.filter({ hasText: "运行中输入体验" })).toContainText("已取消");
+  await expect(queue).toHaveCount(0);
+  for (const theme of ["light", "dark", "black"] as const) {
+    await page.evaluate(nextTheme => (window as any).__CODELY_E2E__.setThemeMode(nextTheme), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(textarea).toBeVisible();
+    await expect(textarea).toHaveValue([draft, first, second].join("\n\n"));
+    await expect(page.getByTestId("composer-send-button")).toBeEnabled();
+  }
+  await expect(page.getByTestId("user-message-content")).toHaveText(["请检查运行中输入体验。"]);
+
+  await expect.poll(() => page.evaluate(async (queuedTurnIds: string[]) => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    const state = useAppStore.getState();
+    return {
+      retainedProvisionalTurns: state.conversationTurns.filter(turn => queuedTurnIds.includes(turn.id)).length,
+      dispatchedTurns: state.runtimeEvents.filter(event => event.type === "run.started" && queuedTurnIds.includes(event.turnId)).length,
+      queueCount: state.workspaceTurnQueue?.entries.length ?? 0,
+    };
+  }, queuedTurnIds)).toEqual({ retainedProvisionalTurns: 0, dispatchedTurns: 0, queueCount: 0 });
+});
+
+test("workspace Stop restores a message whose queue admission is still saving", async ({ page }) => {
+  await page.goto("/?e2eScenario=composer-running-guidance");
+  const prompt = "等保存排队记录后再检查结果。";
+  const textarea = page.getByTestId("composer-textarea");
+  const stop = page.getByTestId("composer-stop-button");
+  const queue = page.getByTestId("composer-queued-message");
+  await expect(stop).toBeVisible();
+  await page.evaluate(text => {
+    const internals = (window as any).__TAURI_INTERNALS__;
+    const nativeInvoke = internals.invoke;
+    const probe = (window as any).__PENDING_WORKSPACE_ADMISSION__ = { release: null, turnId: null };
+    internals.invoke = async (command: string, args: any) => {
+      const pending = command === "save_project_session" && args?.session?.runtimeSnapshot?.workspaceTurnQueue?.entries
+        .find((entry: any) => entry.status === "persisting" && entry.instruction.payload.text === text);
+      if (pending && !probe.release) {
+        probe.turnId = pending.receipt.turnId;
+        await new Promise<void>(release => { probe.release = release; });
+      }
+      return nativeInvoke(command, args);
+    };
+  }, prompt);
+
+  await textarea.fill(prompt);
+  await textarea.press("Enter");
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__PENDING_WORKSPACE_ADMISSION__.release)).toBe("function");
+  try {
+    await expect(queue).toContainText(prompt);
+    await stop.click();
+  } finally {
+    await page.evaluate(() => (window as any).__PENDING_WORKSPACE_ADMISSION__.release());
+  }
+
+  await expect(queue).toHaveCount(0);
+  await expect(textarea).toHaveValue(prompt);
+  await expect(page.getByTestId("composer-send-button")).toBeEnabled();
+  await expect(page.getByTestId("turn-state-anchor")).toHaveCount(1);
+  await expect(page.getByTestId("turn-state-anchor")).toContainText("已取消");
+  expect(await page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    const turnId = (window as any).__PENDING_WORKSPACE_ADMISSION__.turnId;
+    return useAppStore.getState().runtimeEvents.some(event => event.type === "run.started" && event.turnId === turnId);
+  })).toBe(false);
+});
+
+async function openWorkspaceWithHeldModel(page: Page) {
+  await page.goto("/?e2eScenario=cloud-tool-fallback");
+  await page.evaluate(() => {
+    const internals = (window as any).__TAURI_INTERNALS__;
+    const nativeInvoke = internals.invoke;
+    const requests: Array<{ body: string; finish: (text: string) => void }> = [];
+    (window as any).__WORKSPACE_FIFO_PROVIDER__ = requests;
+    internals.invoke = async (command: string, args: Record<string, unknown> = {}) => {
+      if (command !== "proxy_request" && command !== "proxy_request_detailed") return nativeInvoke(command, args);
+      const body = String(args.body || "");
+      let answer: string;
+      if (body.includes("Interpret MAIN's current user request.")) {
+        answer = JSON.stringify({
+          title: "回应测试",
+          semantic: {
+            objective: "按用户要求给出简短问候", workType: "answer", answerFormat: "answer",
+            requiredCapabilities: [], forbiddenCapabilities: [], approvalRequiredCapabilities: [],
+          },
+          confidence: 0.95, needsUserChoice: false,
+        });
+      } else if (body.includes("hidden semantic title generator")) {
+        answer = JSON.stringify({ title: "回应测试", summary: "给出简短问候" });
+      } else {
+        answer = await new Promise<string>(finish => requests.push({ body, finish }));
+      }
+      const response = JSON.stringify({ output_text: answer });
+      return command === "proxy_request_detailed" ? { status: 200, body: response } : response;
+    };
+  });
+}
+
+test("natural workspace completion still dispatches queued Turns in FIFO order", async ({ page }) => {
+  await openWorkspaceWithHeldModel(page);
+  const textarea = page.getByTestId("composer-textarea");
+  const queue = page.getByTestId("composer-queued-message");
+  const prompts = ["请给我一句早晨问候。", "请给我一句午后问候。", "请给我一句晚间问候。"];
+  const results = ["早上好！", "下午好！", "晚上好！"];
+  const providerRequests = () => page.evaluate(() => (window as any).__WORKSPACE_FIFO_PROVIDER__.map((request: { body: string }) => {
+    const input = JSON.parse(request.body).input as Array<{ role: string; content: unknown }>;
+    return JSON.stringify(input.findLast(message => message.role === "user")?.content);
+  }));
+
+  await textarea.fill(prompts[0]);
+  await page.getByTestId("composer-send-button").click();
+  await expect.poll(providerRequests).toEqual([expect.stringContaining(prompts[0])]);
+  for (const prompt of prompts.slice(1)) {
+    await textarea.fill(prompt);
+    await textarea.press("Enter");
+    await expect(textarea).toHaveValue("");
+    await expect(queue).toContainText(prompt);
+  }
+  await expect(page.getByTestId("user-message-content")).toHaveText(prompts);
+  for (const [index, result] of results.entries()) {
+    await expect.poll(providerRequests).toEqual(prompts.slice(0, index + 1).map(prompt => expect.stringContaining(prompt)));
+    await page.evaluate(({ index, result }) => (window as any).__WORKSPACE_FIFO_PROVIDER__[index].finish(result), { index, result });
+    await expect(page.getByTestId("assistant-final").filter({ hasText: result })).toHaveCount(1);
+  }
+  await expect(queue).toHaveCount(0);
 });
 
 test("composer explicitly queues additional durable Turns while a run is active and Enter defaults to Queue", async ({ page }) => {
@@ -333,32 +484,12 @@ test("chat history remains scrollable during rapid streaming updates", async ({ 
 });
 
 test("queued plain text is shown as waiting and can guide the exact v2 Turn", async ({ page }, testInfo) => {
-  await page.goto("/?e2eScenario=composer-running-guidance");
-  await expect(page.getByTestId("composer-stop-button")).toBeVisible();
-  await page.evaluate(async () => {
-    const { useAppStore } = await import("/src/store/useAppStore.ts");
-    const runtime = await import("/src/lib/runtime-v2/index.ts");
-    const state = useAppStore.getState();
-    const canonical = state.turnRuntimeCheckpoints[state.currentTurnId!].canonical;
-    const turn = canonical.turn.identity;
-    const run = canonical.run!.identity;
-    const now = Date.now();
-    const admitted = runtime.transition(null, {
-      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: 0, eventId: "v2-admission", at: now,
-      type: "turn.admitted", turn, strategy: "execute", objective: "检查运行中输入体验", constraints: [], acceptanceCriteria: [],
-    });
-    const aggregate = runtime.transition(admitted, {
-      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: 1, eventId: "v2-run-start", at: now + 1,
-      type: "run.started", run, phase: "observing",
-    });
-    useAppStore.setState({
-      turnRuntimeCheckpoints: {},
-      runtimeV2Checkpoints: {
-        [turn.turnId]: runtime.createRuntimeV2Checkpoint({ aggregate, revision: 2, updatedAt: now + 1 }),
-      },
-    });
-  });
+  await openWorkspaceWithHeldModel(page);
   const textarea = page.getByTestId("composer-textarea");
+  await textarea.fill("请给我一句简短问候。");
+  await page.getByTestId("composer-send-button").click();
+  await expect.poll(() => page.evaluate(() => (window as any).__WORKSPACE_FIFO_PROVIDER__.length)).toBe(1);
+  await expect(page.getByTestId("composer-stop-button")).toBeVisible();
   const text = "留意 Console 窗口的报错";
   await textarea.fill(text);
   await textarea.press("Enter");
@@ -381,25 +512,14 @@ test("queued plain text is shown as waiting and can guide the exact v2 Turn", as
     const records = JSON.parse(localStorage.getItem("main.debugLog.v1") || "[]");
     return {
       queued: !!document.querySelector('[data-testid="composer-queued-message"]'),
+      admitted: records.filter((entry: { source?: string }) => entry.source === "store.runtime_v2_guidance_admitted").length,
       rejected: records.filter((entry: { source?: string }) => entry.source === "store.active_guidance_rejected")
         .map((entry: { message?: string }) => JSON.parse(entry.message || "{}").reason),
     };
-  })).toEqual({ queued: false, rejected: [] });
+  })).toEqual({ queued: false, admitted: 1, rejected: [] });
   await expect(page.getByTestId("turn-state-anchor")).toHaveCount(1);
   await expect(page.getByTestId("runtime-guidance-record")).toContainText("等待引导本回合");
   await expect(page.getByTestId("user-message-content").filter({ hasText: text })).toHaveCount(1);
-  await expect.poll(() => page.evaluate(async () => {
-    const { useAppStore } = await import("/src/store/useAppStore.ts");
-    const runtime = await import("/src/lib/runtime-v2/index.ts");
-    const state = useAppStore.getState();
-    const active = runtime.normalizeRuntimeV2Checkpoint(state.runtimeV2Checkpoints[state.currentTurnId!]);
-    return {
-      queued: state.workspaceTurnQueue?.entries.length ?? 0,
-      turns: state.conversationTurns.length,
-      guidance: active?.events.filter(event => event.type === "guidance.admitted").length,
-    };
-  })).toEqual({ queued: 0, turns: 1, guidance: 1 });
-
   await page.getByTestId("composer-stop-button").click();
   const record = page.getByTestId("runtime-guidance-record");
   await expect(record).toContainText("引导未应用");

@@ -1,5 +1,8 @@
 import type { RuntimeV2MutationRecoveryExcerpt } from "./correctiveMutationPolicy";
 import type { RecoveryReadLease } from "../../lib/executeRecoveryTools";
+import { buildPostMutationReadFileWindowForModel } from "../../lib/readFileWindow";
+import type { RuntimeV2EventDraft } from "../../lib/runtime-v2";
+import type { ToolDiffPreview } from "../../lib/toolDiff";
 
 export const MUTATION_SOURCE_CHANGED_REASON = "mutation_source_changed";
 
@@ -26,6 +29,57 @@ export function formatRuntimeV2PostWriteVersionReminder(
     .filter((entry) => entry.kind === "mutation" && entry.version)
     .map((entry) => `[updated_version ${entry.target}: ${entry.version}] Prior source leases for ${entry.target} are superseded; use read_file on updated lines before any follow-up edit to ${entry.target}.`)
     .join("\n");
+}
+
+export function applyRuntimeV2PostWriteSourceReceipt(input: {
+  readonly toolName: string;
+  readonly completion: RuntimeV2EventDraft;
+  readonly diffPreview?: ToolDiffPreview;
+  readonly replaceText: string;
+  readonly maxChars?: number;
+  readonly consoleReceipt: string;
+  readonly output: string;
+}): {
+  readonly completion: RuntimeV2EventDraft;
+  readonly modelReceiptText: string;
+} {
+  const { toolName, completion, diffPreview, replaceText, maxChars, consoleReceipt, output } = input;
+  if (
+    completion.type !== "tool.completed" ||
+    completion.effectKind !== "workspace_change" ||
+    completion.status !== "succeeded"
+  ) {
+    return { completion, modelReceiptText: output };
+  }
+  const mutationEvidence = completion.evidence.filter((entry) => entry.kind === "mutation");
+  const postWriteSourceWindow =
+    toolName === "replace_in_file" &&
+    mutationEvidence.length === 1 &&
+    typeof diffPreview?.new === "string" &&
+    mutationEvidence[0]?.version &&
+    /^sha256-[a-f0-9]{64}$/.test(mutationEvidence[0].version)
+      ? buildPostMutationReadFileWindowForModel({
+          path: mutationEvidence[0].target,
+          newContent: diffPreview.new,
+          contentVersion: mutationEvidence[0].version,
+          replaceText,
+          maxChars,
+        })
+      : "";
+  if (postWriteSourceWindow) {
+    return {
+      completion: {
+        ...completion,
+        modelContent: `${completion.modelContent || consoleReceipt}\n${postWriteSourceWindow}`,
+      },
+      modelReceiptText: `${output}\n${postWriteSourceWindow}`,
+    };
+  }
+  const postWriteReminder = formatRuntimeV2PostWriteVersionReminder(toolName, completion.evidence);
+  return {
+    completion,
+    modelReceiptText: postWriteReminder ? `${output}\n${postWriteReminder}` : output,
+  };
 }
 
 export function runtimeV2MutationLeaseRejectionReason(input: {

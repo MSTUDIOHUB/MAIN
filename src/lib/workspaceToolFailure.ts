@@ -14,7 +14,15 @@ export type WorkspaceToolFailureCode =
   | "subagent_insufficient_runway"
   | "subagent_write_unauthorized"
   | "subagent_wait_handle_not_found"
-  | "subagent_schedule_failed";
+  | "subagent_schedule_failed"
+  | "unity_project_fragment"
+  | "shell_workspace_path_escape"
+  | "shell_pathname_expansion"
+  | "shell_variable_expansion"
+  | "shell_working_directory_change"
+  | "mutation_target_lease_mismatch"
+  | "mutation_source_lease_missing"
+  | "mutation_source_text_mismatch";
 
 export interface ClassifiedWorkspaceToolFailure {
   readonly code: WorkspaceToolFailureCode;
@@ -101,6 +109,26 @@ export function describeWorkspaceToolFailure(
         cardMessage: zh ? "本地页面服务尚未就绪，浏览器验证未执行。" : "Browser validation did not run because the local service was unreachable.",
         modelHint: "Check the approved local service and port readiness without changing the assertion.",
       };
+    case "trusted_execution_rejected":
+      return {
+        cardMessage: zh ? "命令未通过运行前检查，验证未执行。" : "The command failed preflight. Validation did not run.",
+        modelHint: "Use a bounded project check or a structured file assertion for static checks.",
+      };
+    case "shell_validation_policy_denied":
+      return {
+        cardMessage: zh ? "命令被工作区权限规则拒绝，验证未执行。" : "Workspace permissions denied the command. Validation did not run.",
+        modelHint: "Use an authorized project check or a structured file assertion for static checks.",
+      };
+    case "contract_validation_reused":
+      return {
+        cardMessage: zh ? "已复用当前版本的通过回执。" : "Reused a passing receipt for this workspace version.",
+        modelHint: "Continue from the existing pass.",
+      };
+    case "workspace_file_assertion_unavailable":
+      return {
+        cardMessage: zh ? "部分文件无法检查，静态验证未完成。" : "Some files could not be checked. Static validation is incomplete.",
+        modelHint: "Check the exact path, file type, and workspace permissions before retrying.",
+      };
     case "path_out_of_workspace":
       return {
         cardMessage: zh ? "路径越界，禁止访问当前工作区之外的路径。" : "Path escapes the workspace boundary and cannot be accessed.",
@@ -170,6 +198,42 @@ export function describeWorkspaceToolFailure(
       return {
         cardMessage: zh ? "派发子智能体未能通过运行时校验，请调整范围或由主线程继续。" : "Subagent scheduling failed validation; adjust scope or continue in parent.",
         modelHint: "Adjust the task scope or continue directly in the parent.",
+      };
+    case "unity_project_fragment":
+      return {
+        cardMessage: zh ? "当前目录仅包含 Unity 源码片段（缺少完整工程），自动编译检查未执行。" : "Workspace contains a Unity source fragment without a full project; compiler check was not run.",
+        modelHint: "Do not probe external compilers; verify edits against read_file sources.",
+      };
+    case "shell_workspace_path_escape":
+      return {
+        cardMessage: zh ? "命令引用了当前工作区外部路径（如 /tmp），未执行。请仅使用工作区内相对路径。" : "Command references a path outside the canonical workspace and was not executed.",
+        modelHint: "Use only workspace-relative paths inside the project root.",
+      };
+    case "shell_pathname_expansion":
+      return {
+        cardMessage: zh ? "受限 Shell 不支持未加引号的通配符路径展开，请改用 glob_search 或为 find -name 模式加引号。" : "Unquoted shell glob expansion is not permitted; use glob_search or quote find -name patterns.",
+        modelHint: "Use glob_search or quote patterns in find -name.",
+      };
+    case "shell_variable_expansion":
+      return {
+        cardMessage: zh ? "受限 Shell 不支持变量或退出码展开（如 $? / $VAR），请使用字面量参数。" : "Shell variable expansion is not permitted; use literal arguments.",
+        modelHint: "Avoid shell variable expansion and pass literal arguments.",
+      };
+    case "shell_working_directory_change":
+      return {
+        cardMessage: zh ? "受限 Shell 不允许直接 cd 切换目录，请通过 cwd 参数指定工作区相对目录。" : "Direct cd is not permitted; set the cwd parameter to a workspace-relative directory.",
+        modelHint: "Set run_command cwd instead of using cd.",
+      };
+    case "mutation_target_lease_mismatch":
+    case "mutation_source_lease_missing":
+      return {
+        cardMessage: zh ? "当前请求缺少目标文件的最新版本源码上下文，需先读取最新片段后再修改。" : "Target file's current-version source is not visible in this request; read the target before editing.",
+        modelHint: "Read the target file's current version before proposing an edit.",
+      };
+    case "mutation_source_text_mismatch":
+      return {
+        cardMessage: zh ? "search_text 与当前可见源码不完全匹配，未写入修改。" : "search_text did not match the visible versioned source; no changes were written.",
+        modelHint: "Copy exact current lines from the latest visible source before retrying.",
       };
     default:
       return undefined;

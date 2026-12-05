@@ -16,6 +16,7 @@ import {
 import { decideNextCommands, type RuntimeV2DecisionInput } from "./decision";
 import type { RuntimeV2Event, RuntimeV2EventDraft } from "./events";
 import { RuntimeV2GuidancePendingError, runtimeV2PendingGuidance } from "./guidance";
+import { bindRuntimeV2Cleanup } from "./lifecycle";
 import type { RuntimeV2Ports } from "./ports";
 import {
   buildRuntimeV2CapsuleProjection,
@@ -224,13 +225,14 @@ export class RuntimeV2Controller {
     return this.apply(asEvent({ ...this.eventBase(), type: "run.resumed", run: this.requireAggregate().run!.identity, requestId }));
   }
 
-  async recordObservation(input: { id: string; kind: "source" | "tool" | "validation" | "subagent" | "user"; target: string; version?: string | null }): Promise<TurnAggregateV1> {
+  async recordObservation(input: { id: string; kind: "source" | "tool" | "validation" | "subagent" | "user"; target: string; version?: string | null; unityProjectFragment?: true }): Promise<TurnAggregateV1> {
     const state = this.requireAggregate();
     if (!state.run) throw new Error("Runtime v2 Run is not active.");
     const next = await this.apply(asEvent({
       ...this.eventBase(),
       type: "observation.recorded",
       run: state.run.identity,
+      ...(input.unityProjectFragment ? { unityProjectFragment: true } : {}),
       evidence: {
         id: input.id,
         kind: input.kind,
@@ -386,11 +388,20 @@ export class RuntimeV2Controller {
   }
 
   private async execute(command: RuntimeV2Command): Promise<void> {
+    let cleanupProviderPresentation: (() => void) | undefined;
     try {
       const signal = this.abortSignal || new AbortController().signal;
       switch (command.kind) {
       case "request_model": {
-        const result = await this.ports.provider.request({ run: command.run, command, signal });
+        const result = await this.ports.provider.request({
+          run: command.run,
+          command,
+          signal,
+          deferPresentationCleanup(cleanup) {
+            cleanupProviderPresentation?.();
+            cleanupProviderPresentation = bindRuntimeV2Cleanup(signal, cleanup);
+          },
+        });
         const providerEvent = asEvent({
           ...this.eventBase(),
           type: "provider.responded",
@@ -515,6 +526,8 @@ export class RuntimeV2Controller {
         return;
       }
       await this.handleCommandFailure(command, error);
+    } finally {
+      cleanupProviderPresentation?.();
     }
   }
 

@@ -117,7 +117,8 @@ export function transcriptSourceWindow(
   call: RuntimeV2TranscriptToolGroup["calls"][number],
   effects?: RuntimeV2ProviderEffectFacts,
 ): RuntimeV2TranscriptSourceWindow | null {
-  if (call.function.name !== "read_file") return null;
+  const isReplace = call.function.name === "replace_in_file";
+  if (call.function.name !== "read_file" && !isReplace) return null;
   if (effects?.invalidatedSourceReadToolCallIds?.has(call.id)) return null;
   const result = group.resultsByCallId.get(call.id);
   if (!result || typeof result.content !== "string") return null;
@@ -125,7 +126,18 @@ export function transcriptSourceWindow(
   const replayed = effects?.replayedToolCallIds.has(call.id) === true;
   if (effects && !fact && !replayed) return null;
 
-  const exact = extractExactReadFileWindow(result.content);
+  const markerLine = `${READ_FILE_RESULT_MARKER}\n`;
+  let exactContentInput = result.content;
+  if (isReplace) {
+    if (result.content.startsWith(markerLine)) {
+      exactContentInput = result.content;
+    } else {
+      const embeddedIdx = result.content.indexOf(`\n${markerLine}`);
+      if (embeddedIdx < 0) return null;
+      exactContentInput = result.content.slice(embeddedIdx + 1);
+    }
+  }
+  const exact = extractExactReadFileWindow(exactContentInput);
   if (exact) {
     const path = normalizedTranscriptPath(
       fact?.target || exact.metadata.path,
@@ -159,7 +171,7 @@ export function transcriptSourceWindow(
     };
   }
 
-  if (result.content.startsWith(READ_FILE_RESULT_MARKER)) return null;
+  if (isReplace || result.content.startsWith(READ_FILE_RESULT_MARKER)) return null;
   const args = parsedTranscriptToolArguments(call.function.arguments);
   if (!fact || hasExplicitReadWindow(args)) return null;
   const content = result.content;

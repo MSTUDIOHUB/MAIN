@@ -89,11 +89,11 @@ test("idle Enter admits one workspace Turn without showing it as backlog", async
   await expect(page.getByTestId("composer-queued-message")).toHaveCount(0);
 });
 
-test("only Plan and Rules are public shortcuts; Rules is disabled outside a project", async ({ page }) => {
+test("public shortcuts include the Plan interview; Rules is disabled outside a project", async ({ page }) => {
   await page.goto("/?e2eScenario=composer-main-shortcuts");
   const textarea = page.getByTestId("composer-textarea");
   await textarea.fill("/");
-  expect(await page.locator("[data-testid^='main-shortcut-item-']").evaluateAll(nodes => nodes.map(node => node.getAttribute("data-testid")))).toEqual(["main-shortcut-item-plan", "main-shortcut-item-rules"]);
+  expect(await page.locator("[data-testid^='main-shortcut-item-']").evaluateAll(nodes => nodes.map(node => node.getAttribute("data-testid")))).toEqual(["main-shortcut-item-plan", "main-shortcut-item-grill-me", "main-shortcut-item-rules"]);
   const rules = page.getByTestId("main-shortcut-item-rules");
   await expect(rules).toBeEnabled();
   await expect(rules).toContainText("/规则");

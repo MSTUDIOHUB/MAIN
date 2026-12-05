@@ -23,6 +23,8 @@ export type CapsuleLiveActivity = CapsuleActivityBase & (
       readonly context?: CapsuleModelActivityContext;
       readonly promptProgress?: CapsulePromptProgress;
       readonly publicCommentary?: string;
+      readonly canCallTools?: boolean;
+      readonly canConcludeWithProse?: boolean;
     }
   | { readonly kind: "tool"; readonly toolName: string; readonly target: string; readonly validation: boolean }
 );
@@ -108,6 +110,11 @@ export function beginCapsuleModelActivity(run: RuntimeV2RunIdentity, commandKey:
     setContext(context: CapsuleModelActivityContext | undefined): void {
       entry.update((current) =>
         current.kind !== "model" ? current : { ...current, context }
+      );
+    },
+    setResponseCapabilities(capabilities: { canCallTools: boolean; canConcludeWithProse: boolean }): void {
+      entry.update((current) =>
+        current.kind !== "model" ? current : { ...current, ...capabilities }
       );
     },
     reportPromptProgress(promptProgress: CapsulePromptProgress): void {

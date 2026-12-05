@@ -118,28 +118,38 @@ export function executeUpdateTurnTasksReceiptJson(
   });
 }
 
-function finalizeTaskStatusesOnSuccess(
+function finalizeTaskStatusesOnTerminal(
   tasks: readonly RuntimeV2TurnTaskItem[],
   aggregate: TurnAggregateV1,
 ): RuntimeV2TurnTaskItem[] {
-  const succeeded =
-    aggregate.run?.status === "completed" &&
-    aggregate.terminalOutcome?.resultKind === "success";
-  if (!succeeded) return [...tasks];
-  return tasks.map((task) =>
-    task.status === "in_progress" || task.status === "pending"
-      ? { ...task, status: "completed" }
-      : task,
-  );
+  if (aggregate.run?.status !== "completed" || !aggregate.terminalOutcome) {
+    return [...tasks];
+  }
+  const kind = aggregate.terminalOutcome.resultKind;
+  if (kind === "success") {
+    return tasks.map((task) =>
+      task.status === "in_progress" || task.status === "pending"
+        ? { ...task, status: "completed" }
+        : task,
+    );
+  }
+  if (kind === "error") {
+    return tasks.map((task) =>
+      task.status === "in_progress" ? { ...task, status: "failed" } : task,
+    );
+  }
+  if (kind === "partial" || kind === "blocked" || kind === "canceled") {
+    return tasks.map((task) =>
+      task.status === "in_progress" ? { ...task, status: "pending" } : task,
+    );
+  }
+  return [...tasks];
 }
 
-export function deriveRuntimeV2TurnTasks(
+export function deriveExplicitRuntimeV2TurnTasks(
   aggregate: TurnAggregateV1 | null | undefined,
-  language: "zh" | "en" = "zh",
-): RuntimeV2TurnTaskItem[] {
-  if (!aggregate) return [];
-
-  // Source A: Latest succeeded `update_tasks` receipt in aggregate.events
+): RuntimeV2TurnTaskItem[] | null {
+  if (!aggregate) return null;
   const commands = scheduledCommandsByKey(aggregate);
   for (let idx = aggregate.events.length - 1; idx >= 0; idx -= 1) {
     const event = aggregate.events[idx];
@@ -169,9 +179,83 @@ export function deriveRuntimeV2TurnTasks(
     if (candidateArgs) {
       const validated = validateRuntimeV2TurnTasksSubmission(candidateArgs);
       if (validated.ok && validated.tasks.length > 0) {
-        return finalizeTaskStatusesOnSuccess(validated.tasks, aggregate);
+        return validated.tasks;
       }
     }
+  }
+  return null;
+}
+
+export function isPureVerificationTurnTaskTitle(title: string): boolean {
+  const clean = stripTaskMarkdown(title);
+  if (!clean) return false;
+  if (
+    /修复|修改|实现|重构|补充|移除|删除|新增|更新.*(?:组件|代码|逻辑|模块|接口|管理|池|配置)|fix|implement|refactor|update\s+\w+\.(?:ts|tsx|js|cs|rs|py)/i.test(
+      clean,
+    )
+  ) {
+    return false;
+  }
+  return (
+    /^(?:运行|执行|跑)?\s*(?:回归|单元|自动|编译|构建|语法|最终)?\s*(?:测试|验证|检查|校验|编译|构建)/i.test(clean) ||
+    /^(?:run|execute|verify|validate)\b.*\b(?:tests?|checks?|build|compil|verif|validat)/i.test(clean)
+  );
+}
+
+export function hasPendingRuntimeV2ImplementationTasks(
+  aggregate: TurnAggregateV1 | null | undefined,
+): boolean {
+  if (
+    !aggregate ||
+    (aggregate.strategy !== "execute" &&
+      !(aggregate.strategy === "plan" && aggregate.workPlan?.status === "approved")) ||
+    aggregate.run?.status !== "running"
+  ) {
+    return false;
+  }
+  if (deriveRuntimeV2ExecutionContract(aggregate)) {
+    return false;
+  }
+  const explicit = deriveExplicitRuntimeV2TurnTasks(aggregate);
+  if (!explicit || explicit.length === 0) return false;
+
+  const activeRunId = aggregate.run.identity.runId;
+  for (let idx = aggregate.events.length - 1; idx >= 0; idx -= 1) {
+    const event = aggregate.events[idx];
+    if (event.type === "provider.responded" && event.run.runId === activeRunId) {
+      if (event.result.toolCalls.length === 0) return false;
+      break;
+    }
+  }
+
+  return explicit.some(
+    (task) =>
+      (task.status === "in_progress" || task.status === "pending") &&
+      !isPureVerificationTurnTaskTitle(task.title),
+  );
+}
+
+export function formatRuntimeV2TurnTasksAnchor(
+  aggregate: TurnAggregateV1 | null | undefined,
+): string {
+  const explicit = deriveExplicitRuntimeV2TurnTasks(aggregate);
+  if (!explicit || explicit.length === 0) return "";
+  const completedCount = explicit.filter(
+    (task) => task.status === "completed" || task.status === "skipped",
+  ).length;
+  return `[turn_tasks_v1] Active task checklist (${completedCount}/${explicit.length} done): ${JSON.stringify(explicit)}. Complete all remaining implementation tasks before concluding, and call update_tasks alongside your progress to mark finished tasks completed.`;
+}
+
+export function deriveRuntimeV2TurnTasks(
+  aggregate: TurnAggregateV1 | null | undefined,
+  language: "zh" | "en" = "zh",
+): RuntimeV2TurnTaskItem[] {
+  if (!aggregate) return [];
+
+  // Source A: Latest succeeded `update_tasks` receipt in aggregate.events
+  const explicit = deriveExplicitRuntimeV2TurnTasks(aggregate);
+  if (explicit && explicit.length > 0) {
+    return finalizeTaskStatusesOnTerminal(explicit, aggregate);
   }
 
   // Source B: Derive concise repair/verification tasks from RuntimeV2ExecutionContract when present
@@ -179,7 +263,7 @@ export function deriveRuntimeV2TurnTasks(
     const contract = deriveRuntimeV2ExecutionContract(aggregate);
     if (contract) {
       const mutationCoverage = deriveRuntimeV2ExecutionContractMutationCoverage(aggregate);
-      const committedTargets = mutationCoverage.committedTargets;
+      const settledTargets = [...mutationCoverage.committedTargets, ...mutationCoverage.satisfiedAbsentTargets];
       const isRunning = aggregate.run?.status === "running";
       const contractTasks: RuntimeV2TurnTaskItem[] = [];
       let markedActive = false;
@@ -187,7 +271,7 @@ export function deriveRuntimeV2TurnTasks(
       const activeChanges = contract.changes.filter((change) => change.operation !== "preserve");
       activeChanges.forEach((change, idx) => {
         const allCommitted = change.targets.length > 0 && change.targets.every((target) =>
-          committedTargets.some((committed) => workspacePathsReferToSameFile(committed, target)),
+          settledTargets.some((settled) => workspacePathsReferToSameFile(settled, target)),
         );
         let status: RuntimeV2TurnTaskStatus = "pending";
         if (allCommitted) {
@@ -232,7 +316,7 @@ export function deriveRuntimeV2TurnTasks(
       }
 
       if (contractTasks.length >= 2) {
-        return finalizeTaskStatusesOnSuccess(contractTasks, aggregate);
+        return finalizeTaskStatusesOnTerminal(contractTasks, aggregate);
       }
     }
   }

@@ -294,6 +294,37 @@ test("confirmation cannot be skipped, stale identities fail and further intervie
   assert.equal(h.saves.length, 1);
 });
 
+test("/问我 stays in the Plan interview and carries the early clarification into its first model request", async () => {
+  const h = harness({ workspace: "/fixture" });
+  const prompt = "/问我 帮我把系统做得更好";
+  const answer = "先解决桌面端启动慢的问题";
+  h.set({ conversationTurns: [{ ...h.get().conversationTurns[0], userPrompt: prompt }] });
+  h.context.planInterviewMode = "grill";
+  h.context.intentClarification = {
+    kind: "missing_input", field: "goal", evidence: "把系统做得更好",
+    question: "你希望优先改进什么？",
+  };
+  const { handleRuntimeV2IntentClarification } = h.load("src/store/runtimeV2/intentClarification.ts");
+  assert.equal((await handleRuntimeV2IntentClarification(h.input, "plan")).outcome.status, "paused");
+  const paused = h.get().runtimeV2Checkpoints[h.context.turnId].aggregate;
+  assert.equal(paused.planPurpose, "plan");
+  assert.deepEqual(h.calls, []);
+  assert.deepEqual(h.effects, []);
+  assert.equal((await h.decide(answer)).ok, true);
+  assert.equal(await handleRuntimeV2IntentClarification(h.input, "plan"), null);
+  h.context.planPurpose = undefined;
+
+  assert.equal((await h.run()).outcome.status, "paused");
+  assert.equal(h.get().activeActionRequest.questionnaire.purpose, "plan_confirmation");
+  assert.deepEqual(h.get().runtimeV2Checkpoints[h.context.turnId].aggregate.run.identity, paused.run.identity);
+  assert.ok(h.calls[0][0].some(message => message.role === "user" && message.content === answer));
+  assert.deepEqual(h.effects, []);
+  assert.deepEqual(h.saves, []);
+  assert.equal((await h.answer()).ok, true);
+  assert.equal((await h.run()).outcome.resultKind, "success");
+  assert.equal(h.saves.length, 1);
+});
+
 test("rules drafts capture the original AGENTS version and do not publish it before editable CAS review", async () => {
   const h = harness({ workspace: "/fixture", purpose: "rules" });
   assert.equal((await h.run()).outcome.status, "paused");

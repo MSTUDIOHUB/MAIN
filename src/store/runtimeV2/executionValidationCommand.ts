@@ -1,10 +1,47 @@
 import { compactDebugString } from "../../lib/debugLog";
-import { analyzeValidationCommand } from "../../lib/validationContract";
+import { analyzeValidationCommand, normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
+import { shellPermissionPreflight } from "../../lib/ipc";
+import type { RuntimeV2ExecutionContractValidation } from "../../lib/runtime-v2/executionContract";
 
 export interface RuntimeV2FiniteValidationRejection {
   readonly reasonCode: "finite_validation_contract_required";
   readonly rejectionReason: string;
   readonly message: string;
+}
+
+export function isTrustedValidationPreflightRejection(message: string): boolean {
+  return /^(?:TRUSTED_EXECUTION_REJECTED|WORKING_DIRECTORY_REJECTED):/.test(message);
+}
+
+export const TRUSTED_VALIDATION_PREFLIGHT_REASON = "trusted_execution_rejected";
+
+export const TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE =
+  "No validator started. Use a bounded project test/build command or record kind assertion with file_assertions for literal static source checks.";
+
+export async function preflightRuntimeV2ContractValidators(
+  validations: readonly RuntimeV2ExecutionContractValidation[],
+  workspace: string,
+  signal: AbortSignal,
+  plannedNewTargets: readonly string[] = [],
+): Promise<string | undefined> {
+  for (const [index, check] of validations.entries()) {
+    if (!check.command || (check.kind !== "finite_command" && check.kind !== "assertion")) continue;
+    signal.throwIfAborted();
+    try {
+      const decision = await shellPermissionPreflight(check.command, workspace, { cwd: check.cwd });
+      signal.throwIfAborted();
+      if (decision?.decision !== "deny") continue;
+      return `Validation ${index + 1} is denied by the workspace shell policy. ${TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE}`;
+    } catch (error) {
+      signal.throwIfAborted();
+      const message = error instanceof Error ? error.message : String(error);
+      if (!isTrustedValidationPreflightRejection(message)) throw error;
+      const cwd = normalizeValidationWorkspaceCwd(check.cwd, workspace);
+      if (message.startsWith("WORKING_DIRECTORY_REJECTED: workspace path is missing:") && cwd && cwd !== "." &&
+          plannedNewTargets.some(target => target.startsWith(`${cwd}/`))) continue;
+      return `Validation ${index + 1} was rejected by native command preflight. ${TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE}`;
+    }
+  }
 }
 
 /** Validation execution requires a finite acceptance contract. Ordinary
@@ -18,7 +55,7 @@ function validationCommandFixHint(rejectionReason: string): string {
       return "修复建议：不要使用 ; 或 || 连接多段命令，请拆分为单条命令或仅用 && 串联以确保 fail-fast。";
     case "unbounded_command_segment":
     case "no_validation_segment":
-      return "修复建议：当前命令缺少有限验证入口。若工作区无独立测试/构建清单，请改用带明确失败断言的 inline_assertion（例如 python3 -c \"...; assert ...\" 或 node -e \"...; assert.ok(...)\"），切勿仅用 cat/grep/ls/wc 充当验收。";
+      return "修复建议：当前命令缺少有限验证入口。静态文件检查请使用 kind=assertion 和 file_assertions，行为检查请使用有限测试或带明确失败断言的命令。";
     case "inline_assertion_missing_failure_semantics":
       return "修复建议：inline_assertion（python3 -c / node -e）必须在断言失败时返回非零退出码（显式包含 assert、sys.exit(1)、process.exit(1) 或 throw）。";
     default:

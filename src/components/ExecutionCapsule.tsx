@@ -13,6 +13,7 @@ import { UserQuestionnaireForm } from "./UserQuestionnaireForm";
 import type { UserChoiceAnswer } from "../lib/userQuestions";
 import { toUserChoiceResolutionIdentity, type UserChoiceActionRequest, type UserChoiceResolutionIdentity } from "../lib/actionRequest";
 import {
+  perCallToolPermissionExplanation,
   requiresPerCallToolPermissionApproval,
   type ToolPermissionActionRequest,
   type ToolPermissionResolutionIdentity,
@@ -28,6 +29,7 @@ interface ExecutionCapsuleProps {
   permissionIdentity?: ToolPermissionResolutionIdentity;
   permissionRisk?: ToolPermissionActionRequest["risk"];
   permissionApprovalRequiredCapability?: ToolPermissionActionRequest["approvalRequiredCapability"];
+  permissionShellReviewReason?: string | null;
   permissionToolName?: string;
   permissionTarget?: string;
   permissionArgumentDisclosure?: {
@@ -154,6 +156,7 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
   permissionIdentity,
   permissionRisk,
   permissionApprovalRequiredCapability,
+  permissionShellReviewReason,
   permissionToolName,
   permissionTarget,
   permissionArgumentDisclosure,
@@ -343,6 +346,8 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
     : null;
   const hasPendingToolReview = !!activeReviewTask;
   const requiresPerCallApproval = requiresPerCallToolPermissionApproval(permissionRisk, permissionApprovalRequiredCapability);
+  const reviewExplanation = perCallToolPermissionExplanation(permissionRisk, permissionApprovalRequiredCapability, language) ||
+    permissionShellReviewReason;
   const reviewTarget = String(permissionTarget || activeReviewTask?.target || "").trim();
   const reviewToolName = String(permissionToolName || activeReviewTask?.toolName || "").trim();
   const reviewRiskLabel = getToolPermissionRiskLabel(permissionRisk, language);
@@ -418,12 +423,6 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
       ? language === "zh"
         ? "本轮要求逐次单独审批"
         : "This Turn requires separate approval for each call"
-      : permissionRisk === "desktop_control"
-      ? language === "zh" ? "这次操作会控制真实桌面应用，需要单独批准。" : "This action controls a real desktop app and requires separate approval."
-      : requiresPerCallApproval
-      ? language === "zh"
-        ? "此风险级别每次只能单独审批"
-        : "This risk level requires approval for every call"
       : language === "zh" ? "请选择审批方式" : "Choose an approval option",
     choiceHint: language === "zh"
       ? "模型已经识别出关键分叉并暂停。请先在聊天区点击一个选项，再继续当前回合。"
@@ -1042,14 +1041,16 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
                     <div className="flex min-w-0 items-start justify-between gap-3">
                       <div className="min-w-0 flex-1">
                         <div className={`text-[12px] font-medium ${primaryText}`}>{copy.pendingReview}</div>
-                        <div className={`mt-1 text-[11px] ${secondaryText}`}>{copy.chooseApproval}</div>
+                        {!reviewExplanation || permissionApprovalRequiredCapability ? (
+                          <div className={`mt-1 text-[11px] ${secondaryText}`}>{copy.chooseApproval}</div>
+                        ) : null}
                         <div className="mt-2 grid gap-1 text-[11px]">
                           <div data-testid="execution-capsule-tool-review-risk" className={permissionRisk === "destructive" ? "text-[#f87171]" : secondaryText}>
                             {language === "zh" ? "风险" : "Risk"}：{reviewRiskLabel}
                           </div>
-                          {permissionApprovalRequiredCapability && (
-                            <div data-testid="execution-capsule-required-human-review" className={secondaryText}>
-                              {language === "zh" ? "本轮要求这类操作逐次单独批准；自动审查不能代替此次批准。" : "This Turn requires separate approval for each matching action; Auto Review cannot replace it."}
+                          {reviewExplanation && (
+                            <div data-testid={permissionApprovalRequiredCapability ? "execution-capsule-required-human-review" : "execution-capsule-tool-review-reason"} className={secondaryText}>
+                              {reviewExplanation}
                             </div>
                           )}
                           {reviewToolName && (

@@ -192,6 +192,7 @@ export async function requestRuntimeV2ToolPermission(input: {
       status: "pending_review",
       toolStatus: "pending",
       message: pendingMessage(input.ports.context.phaseLanguage),
+      ...(input.shellPermissionDecision ? { shellPermissionDecision: input.shellPermissionDecision } : {}),
     };
     const taskFlow = currentBlock
       ? (state.taskFlow || []).map((block: TaskBlock) =>
@@ -261,6 +262,11 @@ export async function requestRuntimeV2ToolPermission(input: {
     toolName: input.toolName,
     target: normalizedTarget,
     risk: input.risk,
+    autoReviewEnabled: initial.autoApproveTools === true,
+    autoReviewScopes: initial.autoApproveToolScopes || [],
+    approvalRequiredCapability: input.approvalRequiredCapability || null,
+    shellPolicyDecision: input.shellPermissionDecision?.decision || null,
+    shellReviewReason: input.shellPermissionDecision?.reviewReason || null,
   });
 
   const abort = () => {

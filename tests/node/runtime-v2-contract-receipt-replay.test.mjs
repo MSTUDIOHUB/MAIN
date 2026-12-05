@@ -2,7 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
-const load = createTsModuleLoader();
+const preflightCalls = [];
+const load = createTsModuleLoader({
+  "../../lib/ipc": {
+    async shellPermissionPreflight(command, workspace, execution) {
+      preflightCalls.push({ command, workspace, execution });
+      return { decision: "allow" };
+    },
+  },
+});
 const rt = load("src/lib/runtime-v2/index.ts");
 const { createRuntimeV2ToolPort } = load("src/store/runtimeV2/executionToolPort.ts");
 const { createRuntimeV2LiveExecutionState } = load("src/store/runtimeV2/executionTypes.ts");
@@ -53,6 +61,9 @@ test("a large admitted contract survives bounded tool history, checkpoint serial
     now: () => 200, nextId: scope => scope, logStoreEvent() {} };
   const receipt = await createRuntimeV2ToolPort(ports).execute({ command, signal: new AbortController().signal });
   assert.equal(receipt.status, "succeeded", receipt.modelContent?.slice(0, 300));
+  assert.deepEqual(preflightCalls, [...args.validations, args.behavioral_validation].map(validation => ({
+    command: validation.command, workspace: turn.workspaceKey, execution: { cwd: undefined },
+  })));
   assert.ok(receipt.modelContent.length < 262144);
   const saved = rt.serializeRuntimeV2CheckpointMap({ turn: checkpoint(append(state, receipt)) });
   const restored = rt.normalizeRuntimeV2Checkpoint(JSON.parse(JSON.stringify(saved.turn)));

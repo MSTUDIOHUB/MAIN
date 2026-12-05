@@ -191,7 +191,7 @@ test("ExecutionCapsule does not invent execution step progress from plain tool a
   await expect(page.getByTestId("execution-capsule-execution-progress")).toHaveCount(0);
 });
 
-test("newer structured editing activity replaces settled ChatArea commentary in Capsule", async ({ page }) => {
+test("live editing activity appears below the latest model feedback in Capsule", async ({ page }) => {
   await page.goto("/?e2eScenario=execution-capsule-execution-progress");
 
   const capsule = page.getByTestId("agent-explanation-capsule");
@@ -199,40 +199,42 @@ test("newer structured editing activity replaces settled ChatArea commentary in 
   await expect(capsule.getByTestId("capsule-status-label")).toHaveCount(0);
   const guidance = capsule.getByTestId("capsule-guidance-label");
   await expect(capsule).toHaveAttribute("data-activity-kind", "tool");
-  await expect(guidance).toHaveText("正在修改 src/components/ExecutionCapsule.tsx");
+  await expect(guidance.getByTestId("capsule-primary-feedback")).toHaveText(
+    "当前判断：已确认展示层入口，正在核对活动状态与运行身份。",
+  );
+  await expect(guidance.getByTestId("capsule-secondary-activity")).toHaveText(
+    "· 正在修改 src/components/ExecutionCapsule.tsx",
+  );
   await expect(guidance).not.toContainText("正在更新当前运行的展示状态");
-  await expect(capsule).not.toContainText("当前判断");
   const chatScroll = page.locator('[data-testid="chat-scroll-container"]');
   await expect(chatScroll).not.toContainText(
     "当前判断：已确认展示层入口，正在核对活动状态与运行身份。",
   );
   const liveTimeline = page.getByTestId("live-turn-process-timeline");
   await page.getByTestId("live-turn-process-toggle").click();
-  await liveTimeline.getByTestId("turn-archive-step-toggle").first().click();
-  await expect(liveTimeline).toContainText(
+  await expect(liveTimeline.getByTestId("live-turn-process-details")).toBeVisible();
+  await expect(liveTimeline).not.toContainText(
     "当前判断：已确认展示层入口，正在核对活动状态与运行身份。",
   );
   await expect(capsule.getByTestId("capsule-activity-label")).toHaveCount(0);
   await expect(capsule).not.toContainText("**");
 });
 
-test("M ignores repeated planning snapshots and retains the actual tool receipt", async ({ page }) => {
+test("M ignores repeated planning snapshots and retains the actual model feedback", async ({ page }) => {
   await page.goto("/?e2eScenario=execution-capsule-execution-progress");
   await expect(page.getByTestId("agent-explanation-capsule")).toBeVisible();
   const duplicateText = "正在形成计划";
 
   await page.evaluate((text) => (window as any).__CODELY_E2E__.appendCapsulePhaseSnapshots(text), duplicateText);
 
-  await page.getByTitle("查看本轮活动").click();
+  await page.getByTitle("查看模型反馈历史").click();
   const progressPopover = page.getByTestId("effective-progress-popover");
-  const currentActivity = page.getByTestId("run-status-current-activity");
   await expect(progressPopover).toBeVisible();
-  await expect(currentActivity).toContainText("正在修改");
+  await expect(progressPopover.getByRole("heading", { name: "模型反馈历史" })).toBeVisible();
   await expect(progressPopover).not.toContainText(duplicateText);
-  const rows = progressPopover.getByTestId("turn-activity-row");
+  const rows = progressPopover.getByTestId("capsule-feedback-row");
   await expect(rows).toHaveCount(1);
-  await expect(rows.first()).toContainText("ExecutionCapsule.tsx");
-  await expect(rows.first()).toHaveAttribute("data-outcome", "succeeded");
+  await expect(rows.first()).toContainText("当前判断：已确认展示层入口，正在核对活动状态与运行身份。");
 });
 
 test("pure plan execution keeps the runtime checkpoint in the main Capsule without duplicating its task tracker", async ({ page }) => {
@@ -243,7 +245,9 @@ test("pure plan execution keeps the runtime checkpoint in the main Capsule witho
   const capsule = page.getByTestId("agent-explanation-capsule");
   await expect(capsule).toBeVisible();
   await expect(capsule.getByTestId("capsule-status-label")).toHaveCount(0);
-  await expect(capsule.getByTestId("capsule-guidance-label")).toHaveText("正在修改 src/task-9.ts");
+  const guidance = capsule.getByTestId("capsule-guidance-label");
+  await expect(guidance.getByTestId("capsule-primary-status")).toHaveText("正在执行");
+  await expect(guidance.getByTestId("capsule-secondary-activity")).toHaveText("· 正在修改 src/task-9.ts");
   await expect(capsule.getByTestId("capsule-activity-label")).toHaveCount(0);
   await expect(capsule).not.toContainText("apply_patch");
   await expect.poll(async () => capsule.evaluate(
@@ -267,11 +271,10 @@ test("pure plan execution keeps the runtime checkpoint in the main Capsule witho
 test("approved child-run activity excludes its parent review pause", async ({ page }) => {
   await page.goto("/?e2eScenario=execution-capsule-plan-task-progress");
 
-  await page.getByTitle("查看本轮活动").click();
+  await page.getByTitle("查看模型反馈历史").click();
   const progressPopover = page.getByTestId("effective-progress-popover");
   await expect(progressPopover).toBeVisible();
-  await expect(progressPopover.getByTestId("run-status-current-activity")).toContainText("正在修改 src/task-9.ts");
-  await expect(progressPopover.getByTestId("turn-activity-empty")).toBeVisible();
+  await expect(progressPopover.getByTestId("capsule-feedback-empty")).toBeVisible();
   await expect(progressPopover).not.toContainText("apply_patch");
   await expect(progressPopover).not.toContainText("等待审核");
   await expect(progressPopover).not.toContainText("计划产物已物化");
@@ -293,8 +296,8 @@ test("preapproval Plan recovery keeps internal phases and heartbeats out of user
   await expect(page.locator("[data-plan-runtime-phase]")).toHaveCount(0);
   await expect(page.getByTestId("plan-review-capsule")).toHaveCount(0);
   await expect(page.getByTestId("plan-execution-runtime-progress")).toHaveCount(0);
-  await page.getByTitle("查看本轮活动").click();
-  await expect(page.getByTestId("turn-activity-empty")).toBeVisible();
+  await page.getByTitle("查看模型反馈历史").click();
+  await expect(page.getByTestId("capsule-feedback-empty")).toBeVisible();
   await expect(page.locator("body")).not.toContainText(/Needs rewrite|Drafting|草稿结构不完整|65 秒|隐藏推理正文不会展示|SECRET MODEL REASONING/);
 });
 
@@ -596,6 +599,98 @@ test("explicit manual command approval suppresses session automation and keeps o
     const events = bridge.events.filter((event: any) => event.type === "pending_tool_review_resolved");
     return { autoReview: bridge.getSnapshot().autoApproveTools, actions: events.map((event: any) => event.decision?.action) };
   })).toEqual({ autoReview: false, actions: ["accept"] });
+});
+
+for (const risk of ["destructive", "explicit-command"] as const) {
+  test(`Composer Auto Review leaves the pending ${risk} command for explicit approval`, async ({ page }) => {
+    await page.goto("/?e2eScenario=execution-capsule-pending-tool-review");
+    await page.evaluate(async (review) => {
+      (window as any).__CODELY_E2E__.showPendingToolReviewPrompt();
+      const { useAppStore } = await import("/src/store/useAppStore.ts");
+      const state = useAppStore.getState();
+      const override = review === "destructive"
+        ? { risk: "destructive" as const }
+        : { risk: "shell" as const, approvalRequiredCapability: "command" as const };
+      useAppStore.setState({
+        activeActionRequest: { ...state.activeActionRequest, ...override },
+        pendingToolCall: { ...state.pendingToolCall, ...override },
+      });
+      const tauri = (window as any).__TAURI_INTERNALS__;
+      const invoke = tauri.invoke;
+      tauri.invoke = (command: string, ...args: unknown[]) => command === "plugin:dialog|ask" || command === "plugin:dialog|message"
+        ? Promise.resolve(true)
+        : invoke.call(tauri, command, ...args);
+    }, risk);
+    page.once("dialog", (dialog) => dialog.accept());
+
+    const toggle = page.getByTestId("composer-auto-review-toggle");
+    const card = page.getByTestId("execution-capsule-tool-review");
+    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await expect(card).toBeVisible();
+    if (risk === "destructive") {
+      await expect(card.getByTestId("execution-capsule-tool-review-reason")).toContainText("需要单独批准");
+      await expect(page.getByTestId("action-card-review-reason")).toContainText("需要单独批准");
+    }
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(card).toBeVisible();
+    await expect(page.getByTestId("execution-capsule-tool-approve-session")).toHaveCount(0);
+
+    const results = () => page.evaluate(() => (window as any).__CODELY_E2E__.events
+      .filter((event: any) => event.type === "pending_tool_review_resolved")
+      .map((event: any) => event.decision?.action));
+    expect(await results()).toEqual([]);
+    await page.getByTestId("execution-capsule-tool-approve-once").click();
+    await expect.poll(results).toEqual(["accept"]);
+  });
+}
+
+test("an eligible action-card toggle explicitly approves its own pending request", async ({ page }) => {
+  await showExactPendingToolReview(page);
+  await page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    const state = useAppStore.getState();
+    const toolName = "browser_evaluate";
+    const target = "https://fixture.invalid";
+    useAppStore.setState({
+      activeActionRequest: { ...state.activeActionRequest, toolName, target, risk: "browser_control" },
+      pendingToolCall: { ...state.pendingToolCall, name: toolName, arguments: { url: target }, risk: "browser_control", shellPermissionDecision: undefined },
+      taskFlow: state.taskFlow.map((block: any) => block.id === state.pendingReviewTaskId
+        ? { ...block, toolName, target, shellPermissionDecision: undefined } : block),
+    });
+  });
+  await page.getByTestId("action-card-auto-approve").getByRole("switch").click();
+  await expect(page.getByTestId("composer-auto-review-toggle")).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(() => page.evaluate(() => (window as any).__CODELY_E2E__.events
+    .filter((event: any) => event.type === "pending_tool_review_resolved")
+    .map((event: any) => event.decision?.action))).toEqual(["accept"]);
+});
+
+test("pending run_command badge uses theme colors and keeps an accessible icon contrast", async ({ page }) => {
+  await showExactPendingToolReview(page);
+  const badge = page.getByTestId("action-card-pending-icon");
+  await expect(badge).toBeVisible();
+  for (const mode of ["light", "dark", "black"] as const) {
+    await page.evaluate((themeMode) => (window as any).__CODELY_E2E__.setThemeMode(themeMode), mode);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", mode);
+    const contrast = await badge.evaluate((element) => {
+      const svg = element.querySelector("svg");
+      if (!svg) throw new Error("Missing command icon");
+      const luminance = (color: string) => {
+        const channels = color.match(/\d+/g)?.map((value) => Number(value) / 255);
+        if (channels?.length !== 3) throw new Error(`Expected an opaque RGB color, received ${color}`);
+        const [red, green, blue] = channels.map((channel) => channel <= 0.04045
+          ? channel / 12.92
+          : ((channel + 0.055) / 1.055) ** 2.4);
+        return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+      };
+      const badgeStyle = getComputedStyle(element);
+      const background = luminance(badgeStyle.backgroundColor);
+      const foreground = luminance(getComputedStyle(svg).stroke);
+      return (Math.max(background, foreground) + 0.05) / (Math.min(background, foreground) + 0.05);
+    });
+    expect(contrast, mode).toBeGreaterThanOrEqual(3);
+  }
 });
 
 type PermissionIdentity = {

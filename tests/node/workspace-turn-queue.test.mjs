@@ -50,6 +50,7 @@ const {
   createWorkspaceTurnQueueState,
   isWorkspaceInstructionDispatchClaimCurrent,
   normalizeWorkspaceInstruction,
+  normalizeWorkspaceInstructionLedger,
   reconcileWorkspaceTurnQueueOnRestore,
   reduceWorkspaceTurnQueue,
 } = loadTranspiledModuleSync(
@@ -235,6 +236,77 @@ test("strict FIFO dispatch removes only the terminal head before advancing", () 
   assert.equal(state.entries.length, 1);
   assert.equal(state.entries[0].receipt.turnId, "turn-b");
   assert.equal(state.entries[0].claim.claimId, "claim-b");
+});
+
+test("manual stop returns exact unsent receipts in FIFO order and preserves draft payload after restore", () => {
+  let state = createWorkspaceTurnQueueState({ sessionKey, sessionEpoch });
+  state = append(state, "running", 10);
+  state = commit(state, "running", 11);
+  state = apply(state, { type: "claim", expectedVersion: state.version, at: 12, sessionKey, sessionEpoch, claimId: "active" });
+
+  const planPayload = {
+    text: "  Draft a plan with these sources.  ",
+    images: ["data:image/png;base64,ABCD"],
+    contextMentions: ["src/menu.ts"],
+    attachedFiles: [{ id: "draft-file", path: "/repo/notes.md", displayName: "notes.md", kind: "text" }],
+    knowledgeReferences: [{ kind: "source", kbId: "book", sourceId: "notes", sourceRevision: "v1" }],
+    dispatchHints: { explicitIntent: "plan" },
+  };
+  state = apply(state, {
+    type: "append", expectedVersion: state.version, at: 13, receipt: receipt("plan", 13),
+    instruction: instruction("plan", 13, { payload: {
+      ...planPayload, dispatchHints: { ...planPayload.dispatchHints, approvedPlanContinuation: { runId: "stale" } },
+    } }),
+  });
+  state = commit(state, "plan", 14);
+  state = apply(state, {
+    type: "append", expectedVersion: state.version, at: 15, receipt: receipt("remote", 15),
+    instruction: instruction("remote", 15, { source: "im_adapter", payload: {
+      text: "Remote task", dispatchHints: { explicitIntent: "plan", remoteFeishu: { messageId: "fixture" } },
+    } }),
+  });
+  state = commit(state, "remote", 16);
+  state = append(state, "persisting", 17);
+  state = append(state, "after-stop", 18);
+  state = commit(state, "after-stop", 19);
+
+  const stop = { type: "return_to_composer", expectedVersion: state.version, at: 20, sessionKey, sessionEpoch,
+    receiptIds: ["receipt-remote", "receipt-running", "receipt-plan", "receipt-plan", "receipt-persisting"] };
+  assert.equal(reduceWorkspaceTurnQueue(state, { ...stop, sessionEpoch: "other" }).reason, "queue_owner_mismatch");
+  assert.equal(reduceWorkspaceTurnQueue(state, { ...stop, expectedVersion: stop.expectedVersion - 1 }).reason, "version_conflict");
+  const returned = reduceWorkspaceTurnQueue(state, stop);
+  assert.equal(returned.disposition, "applied");
+  assert.deepEqual(returned.returnedEntries.map(entry => entry.receipt.receiptId), ["receipt-plan", "receipt-remote"]);
+  assert.deepEqual(returned.state.entries.map(entry => entry.receipt.receiptId), ["receipt-running", "receipt-persisting", "receipt-after-stop"]);
+  assert.deepEqual(returned.state.returnedDrafts, [planPayload, { text: "Remote task" }]);
+  assert.equal(reduceWorkspaceTurnQueue(returned.state, {
+    ...stop, expectedVersion: returned.state.version, receiptIds: ["receipt-plan", "receipt-remote"],
+  }).disposition, "idempotent");
+
+  const recorded = JSON.parse(JSON.stringify(commit(returned.state, "persisting", 21)));
+  recorded.returnedDrafts[0].dispatchHints.remoteFeishu = { messageId: "untrusted" };
+  const restored = reconcileWorkspaceTurnQueueOnRestore({ snapshot: recorded, sessionKey, sessionEpoch, at: 22 });
+  assert.deepEqual(restored.returnedDrafts, [planPayload, { text: "Remote task" }]);
+  assert.ok(Object.isFrozen(restored.returnedDrafts));
+  assert.ok(Object.isFrozen(restored.returnedDrafts[0].attachedFiles[0]));
+  assert.equal(reconcileWorkspaceTurnQueueOnRestore({
+    snapshot: recorded, sessionKey, sessionEpoch: "replacement", at: 22,
+  }).returnedDrafts, undefined);
+
+  const consume = { type: "consume_returned_drafts", expectedVersion: restored.version, at: 23, sessionKey, sessionEpoch };
+  const consumed = apply(restored, consume);
+  assert.equal(consumed.returnedDrafts, undefined);
+  assert.deepEqual(consumed.entries, restored.entries);
+  assert.equal(reduceWorkspaceTurnQueue(consumed, { ...consume, expectedVersion: consumed.version }).disposition, "idempotent");
+});
+
+test("returned Composer receipt keeps its idempotency tombstone for the exact Session epoch", () => {
+  const ledgerEntry = { clientSubmissionId: "plan", payloadIdentity: "immutable-payload", receipt: receipt("plan", 10), returnedToComposer: true };
+  const snapshot = JSON.parse(JSON.stringify([ledgerEntry]));
+  assert.deepEqual(normalizeWorkspaceInstructionLedger(snapshot, sessionKey, sessionEpoch), [ledgerEntry]);
+  assert.deepEqual(normalizeWorkspaceInstructionLedger(snapshot, sessionKey, "replacement"), []);
+  delete snapshot[0].returnedToComposer;
+  assert.deepEqual(normalizeWorkspaceInstructionLedger(snapshot, sessionKey, sessionEpoch), snapshot);
 });
 
 test("pending review keeps durable A/B queued, then dispatches each exactly once in FIFO order", () => {

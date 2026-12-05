@@ -101,7 +101,7 @@ function toolResultEvent(
   };
 }
 
-function validationResultEvent(
+export function validationResultEvent(
   input: RuntimeV2ExecutionPortsInput,
   command: RuntimeV2Command,
   passed: boolean,
@@ -497,7 +497,7 @@ export function toolResultStatusForCompletion(
   completion: RuntimeV2EventDraft,
 ): "succeeded" | "failed" | "blocked" {
   if (completion.type === "validation.completed") {
-    return completion.passed ? "succeeded" : "failed";
+    return completion.passed || completion.reusedValidationEventId ? "succeeded" : "failed";
   }
   if (completion.type === "tool.completed") return completion.status;
   return "succeeded";

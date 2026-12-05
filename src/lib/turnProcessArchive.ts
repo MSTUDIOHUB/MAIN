@@ -6,6 +6,7 @@ import {
   type ToolPresentationLanguage,
 } from "./toolPresentation";
 import type { ProgressNarrationPhase } from "./progressNarration";
+import { isTurnInterimFeedbackBlock, isWorkPlanMilestoneBlock } from "./capsuleModelFeedback";
 import { isInternalRuntimeProgressBlock } from "./runtimeProgressVisibility";
 import { normalizeTurnRuntimePhase, type TurnRuntimePhase } from "./turnPhase";
 import { deriveThoughtDisplay } from "./thoughtDisplay";
@@ -165,6 +166,7 @@ function isQuestionnaireAnchorBlock(block: any): boolean {
 function isProcessArchiveCandidate(block: any, finalVisibleAgentIndex: number, blockIndex: number): boolean {
   if (!block || block.type === "user") return false;
   if (isQuestionnaireAnchorBlock(block)) return false;
+  if (isWorkPlanMilestoneBlock(block)) return false;
   if (isFinalConclusionBlock(block, finalVisibleAgentIndex, blockIndex)) return false;
   if (isPlanGenerationFailureBlock(block)) return false;
   if (isPlanCandidateBlock(block) && !isReviewablePlanBlock(block)) return false;
@@ -182,6 +184,7 @@ function isProcessArchiveCandidate(block: any, finalVisibleAgentIndex: number, b
 function isLiveProcessCandidate(block: any): boolean {
   if (!block || block.type === "user" || block.type === "thought") return false;
   if (isQuestionnaireAnchorBlock(block)) return false;
+  if (isWorkPlanMilestoneBlock(block)) return false;
   if (isPlanGenerationFailureBlock(block)) return false;
   if (block.type === "agent") {
     if (block.streaming || block.archivedProposal) return false;
@@ -2109,6 +2112,7 @@ export function buildLiveTurnProcessTimelineModel(input: {
   blocks: any[];
   language?: ToolPresentationLanguage;
   includeThoughts?: boolean;
+  includeModelFeedback?: boolean;
 }): TurnProcessArchiveModel {
   const language = normalizeLanguage(input.language);
   const includeThoughts = input.includeThoughts !== false;
@@ -2123,6 +2127,7 @@ export function buildLiveTurnProcessTimelineModel(input: {
     if (!isLiveProcessCandidate(block)) {
       return;
     }
+    if (input.includeModelFeedback === false && isTurnInterimFeedbackBlock(block)) return;
 
     liveBlocks.push(block);
     const next = makeStep({ block, index, language });

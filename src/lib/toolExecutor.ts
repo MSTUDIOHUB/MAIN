@@ -240,6 +240,8 @@ function buildChatTempSuccessMessage(
 export interface ToolExecutionOptions {
   /** Internal Runtime preparation fact; model arguments never supply this. */
   writeFileTarget?: import("./workspaceMutationPreflight").WorkspaceWriteFileTargetFact;
+  /** Exact current source version attached to the Runtime's delete review. */
+  workspaceDeleteTarget?: { path: string; expectedVersion: string };
   unitySceneAuthority?: { signal: AbortSignal; lifecycleDeadlineAt?: number };
   unityConsoleRepairScope?: true;
   unityConsoleSignal?: AbortSignal;
@@ -1176,7 +1178,7 @@ export async function executeTool(
     }
 
     case "delete_workspace_path": {
-      const targetPath = (args.path as string) || "";
+      const targetPath = options.workspaceDeleteTarget?.path || (args.path as string) || "";
       if (!targetPath) throw new Error("Missing required parameter 'path'.");
       if (shouldUseChatTempStorage(workspace, sessionKey)) {
         await deleteChatTempPath(sessionKey!, targetPath);
@@ -1185,13 +1187,19 @@ export async function executeTool(
           message: `Temporary chat path ${targetPath} deleted successfully.`,
         });
       }
-      const deletion = await deleteWorkspacePath(targetPath, workspace);
+      const deletion = await deleteWorkspacePath(targetPath, workspace, options.workspaceDeleteTarget?.expectedVersion).catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.startsWith("WORKSPACE_DELETE_SOURCE_CHANGED:")) {
+          throw new WorkspaceMutationSourceMismatch(targetPath, null, message.slice("WORKSPACE_DELETE_SOURCE_CHANGED: ".length));
+        }
+        throw error;
+      });
       return JSON.stringify({
         success: true,
         ...(deletion?.changed === false ? { noOp: true } : {
           mutationVersions: [{ path: targetPath, version: "deleted", previousVersion: deletion?.previousVersion }],
         }),
-        message: `Path ${targetPath} deleted successfully.`,
+        message: deletion?.changed === false ? `Path ${targetPath} is already absent.` : `Path ${targetPath} deleted successfully.`,
       });
     }
 

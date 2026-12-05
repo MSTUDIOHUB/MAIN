@@ -73,7 +73,7 @@ export function createRuntimeV2ProviderPort(
   let preparedChatAnswer = input.context.preparedChatAnswer;
   let preparedWorkspaceRead = input.context.preparedWorkspaceRead;
   return {
-    async request({ command, signal }) {
+    async request({ command, signal, deferPresentationCleanup }) {
       signal.throwIfAborted();
       input.logStoreEvent("runtime_v2_provider_request_timing", {
         turnId: command.run.turnId,
@@ -194,6 +194,7 @@ export function createRuntimeV2ProviderPort(
                 toolChoice: attempt.toolChoice,
                 signal: request.signal,
                 timeoutMs: request.timeoutMs,
+                deferPresentationCleanup,
               });
             },
           });

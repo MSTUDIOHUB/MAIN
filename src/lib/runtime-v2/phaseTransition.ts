@@ -11,9 +11,11 @@ import {
   deriveRuntimeV2ExecutionContractMutationCoverage,
   runtimeV2ContractValidationAttempts,
 } from "./executionContractCoverage";
-import { deriveRuntimeV2ExecutionContract } from "./executionContract";
+import { deriveRuntimeV2ExecutionContract, RUNTIME_V2_FILE_ASSERTION_TOOL_NAME } from "./executionContract";
 import { analyzeValidationCommand, unityValidationInvocations } from "../validationContract";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
+import { isRuntimeV2UnexecutedToolReceipt } from "./toolReceipt";
+import { hasPendingRuntimeV2ImplementationTasks } from "./turnTasks";
 import { deriveRuntimeV2PlanExecutionCoverage } from "./planExecution";
 import { approvedRuntimeV2PlanContinuation } from "./planContinuationBaseline";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
@@ -50,6 +52,10 @@ export function hasPendingDirectExecutionContractTargets(
     !state.workPlan &&
     Boolean(deriveRuntimeV2ExecutionContract(state)) &&
     deriveRuntimeV2ExecutionContractMutationCoverage(state).pendingTargets.length > 0;
+}
+
+export function hasPendingDirectExecutionWork(state: TurnAggregateV1): boolean {
+  return hasPendingDirectExecutionContractTargets(state) || hasPendingRuntimeV2ImplementationTasks(state);
 }
 
 export interface RuntimeV2ExecutePhaseTransitionInput {
@@ -146,6 +152,7 @@ function validationSupportsRequirement(
 ): boolean {
   if (!event.passed) return false;
   const toolName = event.presentation?.toolName || "";
+  if (toolName === RUNTIME_V2_FILE_ASSERTION_TOOL_NAME) return !requirement || requirement === "static";
   const interaction =
     toolName === "browser_evaluate" || toolName === "computer_use" ||
     (event.authority?.kind === "direct_execute" && !!event.authority.contractSlot &&
@@ -430,7 +437,7 @@ export function summarizeRuntimeV2ExecuteEvidence(
     failedValidationCount: failedValidations.total,
     stalledValidationCount: failedValidations.stalled,
     failedOperationCount: state.events.filter((event) =>
-      (event.type === "tool.completed" && event.status !== "succeeded") ||
+      (event.type === "tool.completed" && event.status !== "succeeded" && !isRuntimeV2UnexecutedToolReceipt(event)) ||
       (isRuntimeV2ValidationAttempt(event) && !event.passed)
     ).length,
     failedProviderRequestCount: failedProviderDecisionKeys.size,
@@ -484,6 +491,8 @@ export function decideRuntimeV2ExecutePhaseTransition(
     : null;
   if (state.strategy === "plan" && !approvedPlanCoverage) return null;
   const contractTargetsPending = hasPendingDirectExecutionContractTargets(state);
+  const turnTasksPending = hasPendingRuntimeV2ImplementationTasks(state);
+  const implementationPending = contractTargetsPending || turnTasksPending;
 
   const pendingMutation = state.pendingToolCalls.some((call) =>
     input.isMutationToolName(call.name)
@@ -504,7 +513,7 @@ export function decideRuntimeV2ExecutePhaseTransition(
   if (
     pendingValidation &&
     state.phase !== "validating" &&
-    !contractTargetsPending &&
+    !implementationPending &&
     (
       state.strategy !== "plan" ||
       approvedPlanCoverage?.allMutationTargetsCovered
@@ -518,7 +527,7 @@ export function decideRuntimeV2ExecutePhaseTransition(
   }
 
   if (state.pendingToolCalls.length > 0) return null;
-  if (state.phase === "validating" && contractTargetsPending) {
+  if (state.phase === "validating" && implementationPending) {
     return {
       from: "validating",
       to: "acting",
@@ -562,7 +571,7 @@ export function decideRuntimeV2ExecutePhaseTransition(
     );
     if (
       latestMutationSequence > latestValidationSequence &&
-      !contractTargetsPending &&
+      !implementationPending &&
       (
         state.strategy !== "plan" ||
         approvedPlanCoverage?.allMutationTargetsCovered
@@ -576,7 +585,7 @@ export function decideRuntimeV2ExecutePhaseTransition(
           : "unvalidated_mutation_pending",
       };
     }
-    if (state.phase === "observing" && committedMutation && contractTargetsPending) {
+    if (state.phase === "observing" && committedMutation && implementationPending) {
       return {
         from: "observing",
         to: "acting",

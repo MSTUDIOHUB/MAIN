@@ -14,7 +14,49 @@ import { commandContainsShellExecutable, unityValidationInvocations } from "../.
 import { isRuntimeV2EditorDiagnosticRepair } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { readFileWindow } from "../../lib/ipc";
 import { deriveRuntimeV2ExecutionContract } from "../../lib/runtime-v2/executionContract";
-import { runtimeV2ContractSlotForCall, runtimeV2ContractValidationAttempts } from "../../lib/runtime-v2/executionContractCoverage";
+import { reusableRuntimeV2ContractValidation, runtimeV2ContractSlotForCall, runtimeV2ContractValidationAttempts } from "../../lib/runtime-v2/executionContractCoverage";
+import { validateToolAgainstPhaseAndPlan } from "./executionAuthorization";
+import { resolveRuntimeV2ToolAuthorization } from "./executionExternalLocalRead";
+import { prepareRuntimeV2DirectDelete, prepareRuntimeV2Mutation } from "./executionMutationPreflight";
+
+/** Resolve effect permissions in order. An exact delete can establish that
+ * its target is already absent before requesting approval for a write. */
+export async function resolveRuntimeV2ToolEffectGate(input: Parameters<typeof resolveRuntimeV2ToolAuthorization>[0] & {
+  readonly signal: AbortSignal;
+}) {
+  const { ports, command, toolName } = input;
+  const directDelete = command.kind === "execute_tool" && toolName === "delete_workspace_path" &&
+    aggregateForCurrentTurn(ports)?.strategy === "execute";
+  const scope = validateToolAgainstPhaseAndPlan({ ...input, deferDirectDeleteSourceLease: directDelete });
+  if (!scope.allowed) return { completion: runtimeV2ToolAuthorizationRejectionReceipt({ ...input, rejection: scope }) };
+
+  const preparedDelete = directDelete ? await prepareRuntimeV2DirectDelete(input) : undefined;
+  if (preparedDelete && "completion" in preparedDelete) return preparedDelete;
+  const unityBlocked = unityPlayModePreExecutionReceipt(input);
+  if (unityBlocked) return { completion: unityBlocked };
+
+  const permission = await resolveRuntimeV2ToolAuthorization(input);
+  if (!permission.allowed) return { completion: permission.completion };
+  if (preparedDelete) {
+    const currentScope = validateToolAgainstPhaseAndPlan(input);
+    if (!currentScope.allowed) {
+      return { completion: runtimeV2ToolAuthorizationRejectionReceipt({ ...input, rejection: currentScope }) };
+    }
+  }
+  return { authorization: permission.authorization, preparedDelete };
+}
+
+/** The actual create or overwrite operation is only known after preflight. */
+export async function prepareRuntimeV2AuthorizedMutation(input: Parameters<typeof prepareRuntimeV2Mutation>[0]) {
+  const preparation = await prepareRuntimeV2Mutation(input);
+  if (!preparation.allowed || !preparation.writeFileTarget) return preparation;
+  const rejection = validateToolAgainstPhaseAndPlan({ ...input, writeFileTarget: preparation.writeFileTarget });
+  if (!rejection.allowed) {
+    return { allowed: false as const, completion: runtimeV2ToolAuthorizationRejectionReceipt({ ...input, rejection }) };
+  }
+  input.toolExecutionOptions.writeFileTarget = preparation.writeFileTarget;
+  return preparation;
+}
 
 export async function projectValidationManifestDriftReceipt(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
@@ -95,13 +137,17 @@ export function runtimeV2ToolPreExecutionReceipt(input: {
     const alreadyAttempted = !!slot && slot.check.kind !== "unity_playmode" &&
       runtimeV2ContractValidationAttempts(aggregate, contract).has(slot.slotId);
     if (managedUnity || alreadyAttempted) {
-      const reason = managedUnity ? "contract_unity_managed_validation_required" : "contract_validation_already_attempted";
-      const content = managedUnity
+      const reused = alreadyAttempted ? reusableRuntimeV2ContractValidation(aggregate, toolName, args) : undefined;
+      const reason = reused ? "contract_validation_reused" : managedUnity
+        ? "contract_unity_managed_validation_required" : "contract_validation_already_attempted";
+      const content = reused
+        ? `VALIDATION_REUSED: the current contract and workspace version already passed this check. Receipt: ${reused.eventId}. No command ran again.`
+        : managedUnity
         ? "Runtime runs this PlayMode check using the bound project Editor once compilation and the declared test files are ready."
         : "This validation already has a receipt for the current contract and workspace version. Use that receipt to finish or correct the underlying issue.";
-      recordToolResultHistory({ ports, command, toolName, target, status: "blocked", content });
+      recordToolResultHistory({ ports, command, toolName, target, status: reused ? "succeeded" : "blocked", content });
       const receipt = toolCompletionFor(ports, command, toolName, args, target, content, "blocked", "not_executed", undefined, undefined, reason);
-      return receipt.type === "validation.completed" ? { ...receipt, evidence: [] } : receipt;
+      return receipt.type === "validation.completed" && reused ? { ...receipt, reusedValidationEventId: reused.eventId } : receipt;
     }
   }
   const shell = toolName === "run_command" && typeof args.command === "string" ? args.command : "";

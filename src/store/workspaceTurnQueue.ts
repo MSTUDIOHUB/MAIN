@@ -73,6 +73,13 @@ export type WorkspaceTurnQueueCommand =
   | (WorkspaceTurnQueueCommandBase & WorkspaceTurnQueueEntryIdentity & {
       readonly type: "promote_to_guidance";
     })
+  | (WorkspaceTurnQueueCommandBase & Pick<WorkspaceTurnQueueEntryIdentity, "sessionKey" | "sessionEpoch"> & {
+      readonly type: "return_to_composer";
+      readonly receiptIds: readonly string[];
+    })
+  | (WorkspaceTurnQueueCommandBase & Pick<WorkspaceTurnQueueEntryIdentity, "sessionKey" | "sessionEpoch"> & {
+      readonly type: "consume_returned_drafts";
+    })
   | (WorkspaceTurnQueueCommandBase & WorkspaceTurnQueueEntryIdentity & {
       /** Persistence failed; discard only the exact still-persisting entry. */
       readonly type: "rollback";
@@ -106,6 +113,7 @@ export interface WorkspaceTurnQueueTransitionResult {
   readonly reason?: WorkspaceTurnQueueTransitionRejection;
   /** Entry observed or changed by the transition; removed entries are returned here too. */
   readonly entry?: WorkspaceTurnQueueEntry;
+  readonly returnedEntries?: readonly WorkspaceTurnQueueEntry[];
 }
 
 export interface CreateWorkspaceTurnQueueStateInput {
@@ -270,6 +278,14 @@ function normalizeInstructionPayload(value: unknown): WorkspaceInstructionPayloa
   });
 }
 
+function normalizeReturnedDraft(value: unknown, preservePlanIntent: boolean): WorkspaceInstructionPayload | null {
+  if (!isRecord(value)) return null;
+  const dispatchHints = preservePlanIntent && isRecord(value.dispatchHints) && value.dispatchHints.explicitIntent === "plan"
+    ? { explicitIntent: "plan" }
+    : undefined;
+  return normalizeInstructionPayload({ ...value, dispatchHints });
+}
+
 export function normalizeWorkspaceInstruction(value: unknown): WorkspaceInstruction | null {
   if (!isRecord(value)) return null;
   const payload = normalizeInstructionPayload(value.payload);
@@ -351,6 +367,7 @@ export function normalizeWorkspaceInstructionLedger(
       clientSubmissionId: receipt.clientSubmissionId,
       payloadIdentity: raw.payloadIdentity,
       receipt,
+      ...(raw.returnedToComposer === true ? { returnedToComposer: true as const } : {}),
     }));
   }
   return Object.freeze(normalized);
@@ -396,7 +413,11 @@ function freezeEntry(entry: WorkspaceTurnQueueEntry): WorkspaceTurnQueueEntry {
 }
 
 function freezeState(state: WorkspaceTurnQueueState): WorkspaceTurnQueueState {
-  return Object.freeze({ ...state, entries: Object.freeze([...state.entries]) });
+  return Object.freeze({
+    ...state,
+    entries: Object.freeze([...state.entries]),
+    ...(state.returnedDrafts ? { returnedDrafts: Object.freeze([...state.returnedDrafts]) } : {}),
+  });
 }
 
 export function createWorkspaceTurnQueueState(
@@ -665,6 +686,32 @@ export function reduceWorkspaceTurnQueue(
       ) return rejected(state, "terminal_owner_mismatch", head);
       return applied(state, command.at, Object.freeze(state.entries.slice(1)), head);
     }
+    case "return_to_composer": {
+      const receiptIds = new Set(command.receiptIds);
+      const entries: WorkspaceTurnQueueEntry[] = [];
+      const returnedEntries: WorkspaceTurnQueueEntry[] = [];
+      const returnedDrafts = [...(state.returnedDrafts || [])];
+      for (const entry of state.entries) {
+        const draft = entry.status === "queued" && !entry.claim && receiptIds.has(entry.receipt.receiptId)
+          ? normalizeReturnedDraft(entry.instruction.payload, entry.instruction.source === "composer")
+          : null;
+        if (draft) {
+          returnedEntries.push(entry);
+          returnedDrafts.push(draft);
+        } else {
+          entries.push(entry);
+        }
+      }
+      if (returnedEntries.length === 0) return idempotent(state);
+      return Object.freeze({
+        ...applied({ ...state, returnedDrafts }, command.at, entries),
+        returnedEntries: Object.freeze(returnedEntries),
+      });
+    }
+    case "consume_returned_drafts": {
+      const { returnedDrafts, ...remaining } = state;
+      return returnedDrafts?.length ? applied(remaining, command.at, state.entries) : idempotent(state);
+    }
     case "promote_to_guidance":
     case "rollback": {
       const index = state.entries.findIndex((entry) => entryIdentityMatches(entry, command));
@@ -810,6 +857,9 @@ export function reconcileWorkspaceTurnQueueOnRestore(
   const adoptedOwners = normalizeOwners(input.adoptedOwners);
   const recoveryOwners = normalizeOwners(input.recoveryOwners);
   const entries: WorkspaceTurnQueueEntry[] = [];
+  const returnedDrafts = Array.isArray(input.snapshot.returnedDrafts)
+    ? input.snapshot.returnedDrafts.map(value => normalizeReturnedDraft(value, true)).filter(draft => draft !== null)
+    : [];
   const seenSubmissionIds = new Set<string>();
   let changed = false;
 
@@ -854,6 +904,7 @@ export function reconcileWorkspaceTurnQueueOnRestore(
     sessionKey: input.sessionKey,
     sessionEpoch: input.sessionEpoch,
     entries: Object.freeze(entries),
+    ...(returnedDrafts.length ? { returnedDrafts } : {}),
     updatedAt: changed ? Math.max(snapshotUpdatedAt, at) : snapshotUpdatedAt,
   });
 }

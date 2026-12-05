@@ -202,6 +202,10 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       collaboration.has(name);
   });
 
+  const contract = deriveRuntimeV2ExecutionContract(aggregate);
+  const contractDeleteTargets = contract
+    ? [...new Set(contract.changes.filter(change => change.operation === "delete").flatMap(change => change.targets))]
+    : [];
   const selected = filterToCoreAndUnlockedTools(executeCandidates, {
     sessionKey,
     prompt: objectiveText,
@@ -209,24 +213,27 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
       ...globalNetworkTools, ...activeKnowledgeTools,
       ...visibleObservations, ...executeCandidates.map(tool => tool.function.name).filter(isMcpEffect),
+      ...(contractDeleteTargets.length > 0 ? ["delete_workspace_path"] : []),
       ...(executeCandidates.some(tool => tool.function.name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) ? [ENABLE_UNITY_OFFICIAL_MCP_TOOL] : []),
       ...(unitySceneApproved ? [UNITY_CREATE_SCENE_TOOL] : [])]),
   });
-  const contract = deriveRuntimeV2ExecutionContract(aggregate);
   const contractMutationTargets = runtimeV2ExecutionContractMutationTargets(contract);
-  return selected.filter(definition =>
-    !contract || contractMutationTargets.length > 0 || !isWorkspaceMutationToolName(definition.function.name)
-  ).map((definition) => {
+  return selected.filter(definition => !contract || (
+    definition.function.name === "delete_workspace_path" ? contractDeleteTargets.length > 0
+      : contractMutationTargets.length > 0 || !isWorkspaceMutationToolName(definition.function.name)
+  )).map((definition) => {
     if (contract && isWorkspaceMutationToolName(definition.function.name) && definition.function.parameters.properties?.path) {
+      const contractedDelete = definition.function.name === "delete_workspace_path";
       return {
         ...definition,
         function: {
           ...definition.function,
+          ...(contractedDelete ? { description: "Delete one exact file listed for deletion in the current contract. Use this tool for contracted deletes. MAIN confirms the current file version with the user before deleting it. An already absent target settles without a write." } : {}),
           parameters: {
             ...definition.function.parameters,
             properties: {
               ...definition.function.parameters.properties,
-              path: { ...definition.function.parameters.properties.path, enum: contractMutationTargets },
+              path: { ...definition.function.parameters.properties.path, enum: contractedDelete ? contractDeleteTargets : contractMutationTargets },
             },
           },
         },

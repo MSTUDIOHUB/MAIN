@@ -40,6 +40,7 @@ const actionWindows = loadTs("src/store/runtimeV2/executionProviderActionWindow.
 const requestPolicy = loadTs("src/store/runtimeV2/executionProviderRequestPolicy.ts");
 const admission = loadTs("src/store/runtimeV2/executionProviderSurfaceRejection.ts");
 const outcome = loadTs("src/store/runtimeV2/executionOutcome.ts");
+const { getCapsuleLiveActivitySnapshot } = loadTs("src/lib/capsuleLiveActivity.ts");
 
 test("a failed shell predecessor cannot be filtered away to release a later command", () => {
   const p = ports(); let id = 0; p.nextId = prefix => `${prefix}-${++id}`;
@@ -168,11 +169,13 @@ async function withStreamFixture(provider, responseFactory, task) {
 const truncatedStream = () => ({ content: "##", semanticContent: "##", finishReason: "length", toolCalls: [], reasoningContent: "r".repeat(8097), usage: null });
 const completedStream = () => ({ content: "A complete answer from SOURCE_RECEIPT.", semanticContent: "A complete answer from SOURCE_RECEIPT.", finishReason: "stop", toolCalls: [], usage: null });
 
-test("action drafts stay internal while chat and formal conclusions can stream", async () => {
+test("requests without an action or conclusion surface keep drafts internal", async () => {
   for (const mode of ["execute", "validate", "chat", "conclude"]) {
     const canStream = mode === "chat" || mode === "conclude";
     await withStreamFixture("omlx", (_attempt, callbacks) => {
       callbacks.onRequestDispatched?.();
+      assert.equal(getCapsuleLiveActivitySnapshot()[0]?.canCallTools, false, mode);
+      assert.equal(getCapsuleLiveActivitySnapshot()[0]?.canConcludeWithProse, canStream, mode);
       assert.equal(typeof callbacks.onPublicText === "function", canStream, mode);
       callbacks.onPublicText?.("A complete answer from the source receipt.");
       return completedStream();
@@ -187,6 +190,51 @@ test("action drafts stay internal while chat and formal conclusions can stream",
       assert.equal(result.visibleText, completedStream().content, "durable intent and action handling still receive the provider response");
     });
   }
+});
+
+test("native tool commentary survives transport completion until the command settles", async () => {
+  const commentary = "I will inspect the entry point before making changes.";
+  await withStreamFixture("omlx", (_attempt, callbacks) => {
+    callbacks.onRequestDispatched?.()?.();
+    callbacks.onPublicText?.("<runtime-v2-tools");
+    assert.equal(getCapsuleLiveActivitySnapshot()[0]?.publicCommentary, undefined);
+    callbacks.onPublicText?.(commentary);
+    assert.equal(getCapsuleLiveActivitySnapshot()[0]?.canCallTools, true);
+    assert.equal(getCapsuleLiveActivitySnapshot()[0]?.canConcludeWithProse, false);
+    assert.equal(getCapsuleLiveActivitySnapshot()[0]?.publicCommentary, commentary);
+    callbacks.onPublicText?.("");
+    assert.equal(getCapsuleLiveActivitySnapshot()[0]?.publicCommentary, "");
+    callbacks.onPublicText?.(commentary);
+    return {
+      content: commentary,
+      semanticContent: commentary,
+      finishReason: "tool_calls",
+      toolCalls: [{ id: "read", name: "read_file", arguments: '{"path":"src/main.ts"}' }],
+      usage: null,
+    };
+  }, async (fixture) => {
+    let cleanup;
+    const controller = new AbortController();
+    try {
+      const result = await request.requestRuntimeV2ProviderOnce({
+        live: fixture.live,
+        ports: fixture,
+        command: { ...command("execute"), idempotencyKey: "native-action" },
+        tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object" } } }],
+        textEnvelope: false,
+        toolChoice: null,
+        signal: controller.signal,
+        deferPresentationCleanup: (finish) => { cleanup = finish; },
+      });
+      assert.equal(result.toolCalls[0]?.name, "read_file");
+      assert.equal(getCapsuleLiveActivitySnapshot()[0]?.publicCommentary, commentary);
+      assert.equal(typeof cleanup, "function");
+      cleanup();
+      assert.deepEqual(getCapsuleLiveActivitySnapshot(), []);
+    } finally {
+      controller.abort();
+    }
+  });
 });
 
 function assertOutboundRecoveryPair(messages, draft) {
@@ -292,7 +340,7 @@ test("Execute action recovery still submits an advertised tool after a reasoning
     assert.equal(calls[0].options.reasoningOnlyCharLimit, null);
     assert.equal(calls[1].options.reasoningOnlyCharLimit, null, "the same ordinary request recovery must also bypass the adapter default character guard");
     const { feedback, authority } = assertOutboundRecoveryPair(calls[1].messages, "##");
-    assert.match(feedback.content, /Submit exactly one.*structured tool action/);
+    assert.match(feedback.content, /Submit the next required structured tool call\(s\) now/);
     assert.equal(calls[1].messages.at(-1), authority, "the actual tool surface is the final phase instruction");
     assert.match(authority.content, /CURRENT_TOOL_SURFACE: this decision exposes exactly 1 tool: read_file/);
     assert.equal(calls[1].maxOutputTokens, requestPolicy.RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS);
@@ -390,7 +438,7 @@ test("visible required-action recovery preserves settings for an adapter without
     assert.equal(calls.length, 2);
     assert.equal(calls[1].settings.reasoningRequest, "auto");
     const { feedback, authority } = assertOutboundRecoveryPair(calls[1].messages, "visible incomplete action draft");
-    assert.match(feedback.content, /Submit exactly one/);
+    assert.match(feedback.content, /Submit the next required structured tool call\(s\) now/);
     assert.equal(calls[1].messages.at(-1), authority, "required-action authority follows the causal draft/feedback pair");
     assert.match(authority.content, /requires exactly one structured action, and it must be read_file/);
     assert.equal(calls[1].maxOutputTokens, requestPolicy.RUNTIME_V2_EXECUTION_RECOVERY_MAX_OUTPUT_TOKENS);
@@ -536,7 +584,8 @@ test(`complete ${mode} replies retain causal feedback on the actual wire without
     await request.requestRuntimeV2ProviderOnce({ live: fixture.live, ports: fixture, command: command(mode, { recoveryPressure: { schemaVersion: "runtime-v2-provider-recovery.v1", reason: "non_actionable_response", occurrence: 1, stage: "reconsider" }, effectPressure: { reason: "source_only_frontier" } }), tools, textEnvelope: false, toolChoice: null, signal: new AbortController().signal });
     assert.equal(calls.length, 1);
     assert.equal(calls[0].options.toolChoice, undefined, "a complete no-action reply is a soft strategy signal");
-    assert.equal(calls[0].maxOutputTokens, mode === "execute" ? requestPolicy.RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS : requestPolicy.RUNTIME_V2_EXECUTION_VALIDATION_MAX_OUTPUT_TOKENS);
+    assert.equal(calls[0].maxOutputTokens, requestPolicy.RUNTIME_V2_EXECUTION_ACTION_MAX_OUTPUT_TOKENS);
+    assert.equal(requestPolicy.runtimeV2ExecutionProviderOutputTokenLimit(command("validate"), false), requestPolicy.RUNTIME_V2_EXECUTION_VALIDATION_MAX_OUTPUT_TOKENS);
     assert.deepEqual(new Set(calls[0].tools.map((tool) => tool.function.name)), new Set(["read_file", "apply_patch"]));
     const feedbackIndex = calls[0].messages.findIndex((message) => message.role === "system" && message.content.startsWith("[runtime-v2 provider feedback: non_actionable_response]"));
     assert.ok(feedbackIndex > 0);
@@ -775,4 +824,75 @@ test("the final validation recovery hands off a verified source-only project onc
   assert.match(outcome.runtimeV2ValidationRecoveryDecision({ aggregate: state, hasProjectValidation: true }).pauseMessage, /可核验/);
   append("observation.recorded", { evidence: { id: "new-source", kind: "source", target, version } });
   assert.equal(outcome.runtimeV2ValidationRecoveryDecision({ aggregate: state, hasProjectValidation: true }), null);
+});
+
+test("project_fragment validation recovery preserves model finalMarkdown and renders acceptance facts", () => {
+  const version = `sha256-${"3".repeat(64)}`;
+  const target = "Assets/MFramework/Pool/ObjectPoolManager.cs";
+  let state = executeReplyAggregate({
+    toolCalls: [{ id: "edit", name: "replace_in_file", arguments: { path: target } }],
+  }, "acting");
+  const run = state.run.identity;
+  const append = (type, fields) => {
+    state = runtime.transition(state, {
+      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence: state.nextSequence, eventId: `pf-${state.nextSequence}`,
+      at: state.updatedAt + 1, run, type, ...fields,
+    });
+  };
+  const edit = runtime.decideNextCommands(state)[0];
+  append("command.scheduled", { command: edit });
+  append("tool.completed", {
+    idempotencyKey: edit.idempotencyKey, status: "succeeded", effectKind: "workspace_change",
+    evidence: [{ id: "edit-pf", kind: "mutation", target, version, previousVersion: "absent" }],
+  });
+  append("phase.changed", { phase: "validating", reason: "mutation_committed" });
+  const compile = runtime.decideNextCommands(state, { checkUnityCompilation: true })[0];
+  append("command.scheduled", { command: compile });
+  append("tool.completed", {
+    idempotencyKey: compile.idempotencyKey, status: "blocked", failureKind: "target_invalid", failureReasonCode: "unity_project_fragment",
+    modelContent: JSON.stringify({ status: "project_fragment", kind: "csharp" }), evidence: [],
+  });
+  const req = runtime.decideNextCommands(state)[0];
+  append("command.scheduled", { command: req });
+  append("provider.responded", {
+    idempotencyKey: req.idempotencyKey,
+    result: { visibleText: "## 修复总结\n已完成 ObjectPoolManager 修复，源码核对一致。", toolCalls: [], diagnostics: [] },
+  });
+  const decision = outcome.runtimeV2ValidationRecoveryDecision({ aggregate: state, hasProjectValidation: false, language: "zh" });
+  assert.equal(decision.resultKind, "partial");
+  assert.match(decision.finalMarkdown || "", /已完成 ObjectPoolManager 修复/);
+  const projectionMod = loadTs("src/lib/runtime-v2/projection.ts");
+  const finalProj = projectionMod.buildRuntimeV2FinalProjection(state, "final-pf", decision.resultKind, decision.resultReason, decision.finalMarkdown, "zh");
+  assert.match(finalProj.markdown, /已完成 ObjectPoolManager 修复/);
+  assert.match(finalProj.markdown, /验收与交付事实/);
+});
+
+test("consecutive reasoning_without_action truncations auto-downgrade reasoning and raise output limit within budget", () => {
+  assert.equal(
+    requestPolicy.runtimeV2ExecutionProviderOutputTokenLimit(
+      command("validate"),
+      false,
+      { outputBudget: 16_384 },
+      null,
+      { reasoningActive: true },
+    ),
+    requestPolicy.RUNTIME_V2_EXECUTION_REASONING_MAX_OUTPUT_TOKENS,
+  );
+  assert.equal(
+    requestPolicy.runtimeV2ExecutionReasoningRequest({
+      configured: "auto",
+      providerSupportsReasoningToggle: true,
+      consecutiveReasoningTruncations: 1,
+    }),
+    "auto",
+  );
+  assert.equal(
+    requestPolicy.runtimeV2ExecutionReasoningRequest({
+      configured: "auto",
+      providerSupportsReasoningToggle: true,
+      consecutiveReasoningTruncations: 2,
+    }),
+    "off",
+  );
 });

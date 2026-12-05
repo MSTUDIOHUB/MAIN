@@ -23,8 +23,8 @@ async function loadCommonJs(relativePath, dependencies = {}) {
   const module = { exports: {} };
   const loadTs = createTsModuleLoader();
   const localRequire = (id) => Object.hasOwn(dependencies, id) ? dependencies[id]
-    : ["./runtime-v2/checkpoint", "./runtime-v2/checkpointMerge", "./terminalCredentials"].includes(id)
-      ? loadTs("src/lib/" + id.slice(2) + ".ts")
+    : id.startsWith(".")
+      ? loadTs(path.relative(workspaceRoot, path.resolve(path.dirname(sourcePath), `${id}.ts`)))
       : require(id);
   const factory = new Function("exports", "module", "require", transpiled);
   factory(module.exports, module, localRequire);
@@ -161,6 +161,98 @@ test("partial Project Session saves merge transcript rows by id at the TypeScrip
   assert.deepEqual(persisted.runtimeSnapshot.taskFlow, persisted.messages);
   assert.equal(persisted.messageCount, 4);
   assert.equal(persisted.turnCount, 3);
+});
+
+test("returning a queued workspace Turn survives partial saves and already-enqueued stale snapshots", async () => {
+  const workspace = "/workspace/returned-instruction";
+  const sessionId = 34;
+  const sessionEpoch = "epoch-34";
+  const receipt = {
+    schemaVersion: 1, kind: "workspace_turn_receipt", receiptId: "receipt-queued",
+    clientSubmissionId: "submission-queued", sessionKey: `${workspace}:${sessionId}`, sessionEpoch,
+    turnId: "turn-queued", userBlockId: 2, acceptedAt: 9,
+  };
+  const entry = { clientSubmissionId: receipt.clientSubmissionId, payloadIdentity: "payload-queued", receipt };
+  const oldTurn = { id: "turn-old" };
+  const queuedTurn = { id: receipt.turnId, clientSubmissionId: receipt.clientSubmissionId, workspaceInstructionReceiptId: receipt.receiptId };
+  const newTurn = { id: "turn-new" };
+  const oldBlock = { id: 1, type: "user", turnId: oldTurn.id };
+  const queuedBlock = { id: receipt.userBlockId, type: "user", turnId: receipt.turnId };
+  const newBlock = { id: 3, type: "user", turnId: newTurn.id };
+  const queueOwner = { sessionKey: receipt.sessionKey, sessionEpoch };
+  let durable = {
+    id: sessionId, planLifecycleEpoch: sessionEpoch, storageRevision: 8,
+    messages: [oldBlock, queuedBlock],
+    runtimeSnapshot: {
+      conversationTurns: [oldTurn, queuedTurn], workspaceInstructionLedger: [entry],
+      workspaceTurnQueue: { ...queueOwner, version: 1, entries: [{ receipt }] },
+    },
+  };
+  const firstSaveStarted = deferred();
+  const releaseFirstSave = deferred();
+  const saves = [];
+  const ipc = await loadIpcWithInvoke(async (command, args) => {
+    if (command === "load_project_session") return durable;
+    if (command !== "save_project_session") throw new Error(`Unexpected IPC command: ${command}`);
+    saves.push(args.session);
+    if (saves.length === 1) {
+      firstSaveStarted.resolve();
+      await releaseFirstSave.promise;
+    }
+    durable = { ...args.session, storageRevision: args.session.storageRevision + 1 };
+    return durable;
+  });
+
+  const staleSnapshot = {
+    ...durable,
+    messages: [...durable.messages, newBlock],
+    runtimeSnapshot: { ...durable.runtimeSnapshot, conversationTurns: [oldTurn, queuedTurn, newTurn] },
+  };
+  const returned = ipc.saveProjectSession(workspace, {
+    ...durable,
+    messages: [newBlock],
+    runtimeSnapshot: {
+      transcriptPartial: true, conversationTurns: [newTurn],
+      workspaceInstructionLedger: [{ ...entry, returnedToComposer: true }],
+      workspaceTurnQueue: { ...queueOwner, version: 2, entries: [], returnedDrafts: [{ text: "unsent draft" }] },
+    },
+  });
+  await firstSaveStarted.promise;
+  const stale = ipc.saveProjectSession(workspace, staleSnapshot);
+  releaseFirstSave.resolve();
+  await Promise.all([returned, stale]);
+
+  assert.deepEqual(saves.map(session => session.storageRevision), [8, 9]);
+  for (const session of saves) {
+    assert.deepEqual(session.messages, [oldBlock, newBlock]);
+    assert.deepEqual(session.runtimeSnapshot.taskFlow, session.messages);
+    assert.deepEqual(session.runtimeSnapshot.conversationTurns, [oldTurn, newTurn]);
+    assert.deepEqual(session.runtimeSnapshot.workspaceInstructionLedger, [{ ...entry, returnedToComposer: true }]);
+    assert.deepEqual(session.runtimeSnapshot.workspaceTurnQueue.entries, []);
+    assert.deepEqual(session.runtimeSnapshot.workspaceTurnQueue.returnedDrafts, [{ text: "unsent draft" }]);
+    assert.equal(session.turnCount, 2);
+    assert.equal(session.messageCount, 2);
+  }
+
+  const stalePage = { conversationTurns: [queuedTurn], taskFlow: [queuedBlock], ledger: durable.runtimeSnapshot.workspaceInstructionLedger };
+  assert.deepEqual(ipc.filterReturnedWorkspaceTranscript({ ...stalePage, sessionKey: receipt.sessionKey, sessionEpoch }), {
+    conversationTurns: [], taskFlow: [],
+  });
+  assert.deepEqual(ipc.filterReturnedWorkspaceTranscript({ ...stalePage, sessionKey: receipt.sessionKey, sessionEpoch: "replacement-epoch" }), {
+    conversationTurns: [queuedTurn], taskFlow: [queuedBlock],
+  });
+  const replacementTurn = { ...queuedTurn, workspaceInstructionReceiptId: "replacement-receipt" };
+  assert.deepEqual(ipc.filterReturnedWorkspaceTranscript({
+    ...stalePage, conversationTurns: [replacementTurn], sessionKey: receipt.sessionKey, sessionEpoch,
+  }), { conversationTurns: [replacementTurn], taskFlow: [queuedBlock] });
+
+  const staleDraft = durable;
+  const consumed = ipc.saveProjectSession(workspace, {
+    ...durable,
+    runtimeSnapshot: { ...durable.runtimeSnapshot, workspaceTurnQueue: { ...queueOwner, version: 3, entries: [] } },
+  });
+  await Promise.all([consumed, ipc.saveProjectSession(workspace, staleDraft)]);
+  assert.deepEqual(durable.runtimeSnapshot.workspaceTurnQueue, { ...queueOwner, version: 3, entries: [] });
 });
 
 test("full Project Session saves replace the transcript without loading an old snapshot", async () => {

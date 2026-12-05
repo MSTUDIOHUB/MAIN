@@ -11832,3 +11832,151 @@ test("executionSchedulerPort logs rejected spawns in catch, returns empty on wai
   assert.match(String(batchAnchor.content), /review-b \[src\/b\.ts\]: degraded/);
   assert.match(String(batchAnchor.content), /No active subagents remain/i);
 });
+
+test("buildRuntimeV2DecisionView preserves prior substantive audit across canceled stubs and retains latest update_tasks", () => {
+  const messages = [
+    { role: "system", content: "[MAIN RUNTIME V2]\nWorkspace: /unity" },
+    { role: "user", content: "检查评估当前的unity开发框架代码" },
+    { role: "assistant", content: "评估结论：1. ObjectPoolManager 空壳；2. AddressableLoader 忙等；3. DataConfigManager 忙等。" },
+    { role: "system", runtimeSystemOrigin: "main_runtime_v2", content: "[runtime-v2 cross-turn grounding] Prior-turn answers are historical clues." },
+    { role: "user", content: "修复全部问题" },
+    { role: "assistant", content: "用户已取消，本回合已完成收口。" },
+    { role: "user", content: "继续完成修复", runtimeTurnId: "turn-4" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        {
+          id: "call-tasks",
+          type: "function",
+          function: {
+            name: "update_tasks",
+            arguments: JSON.stringify({ tasks: [{ id: "task-1", title: "修复 DataConfigManager", status: "in_progress" }] }),
+          },
+        },
+        {
+          id: "call-read",
+          type: "function",
+          function: { name: "read_file", arguments: JSON.stringify({ path: "Assets/A.cs" }) },
+        },
+      ],
+    },
+    { role: "tool", tool_call_id: "call-tasks", content: '{"status":"tasks_updated"}' },
+    {
+      role: "tool",
+      tool_call_id: "call-read",
+      content: [
+        "READ_FILE_RESULT",
+        "path: Assets/A.cs",
+        "contentVersion: sha-a-1",
+        "truncated: false",
+        "totalLines: 1",
+        "totalChars: 12",
+        "returnedLines: 1-1",
+        "returnedChars: 12",
+        "---CONTENT START---",
+        "class A {}",
+        "---CONTENT END---",
+      ].join("\n"),
+    },
+  ];
+  const view = providerHistory.buildRuntimeV2DecisionView(messages, {
+    committedMutationTargetsByToolCallId: new Map(),
+    replayedToolCallIds: new Set(),
+    sourceReadVersionsByToolCallId: new Map([["call-read", { target: "Assets/A.cs", version: "sha-a-1" }]]),
+    invalidatedSourceReadToolCallIds: new Set(),
+    rejectedActionIdentities: new Set(),
+  });
+  const rendered = view.map((m) => String(m.content || "")).join("\n");
+  assert.match(rendered, /DataConfigManager 忙等/);
+  assert.match(rendered, /cross-turn grounding/);
+  assert.ok(view.some((m) => m.tool_call_id === "call-tasks"), "latest update_tasks receipt must survive decision projection");
+});
+
+test("post-write replace_in_file window grants follow-up lease on same target and preserves sibling file leases", () => {
+  const { buildPostMutationReadFileWindowForModel } = loadTs(path.join(workspaceRoot, "src/lib/readFileWindow.ts"));
+  const { recordRuntimeV2CommittedToolEffect } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionEffectEvidence.ts"));
+  const { deriveRuntimeV2ProviderEffectFacts } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderEffectFacts.ts"));
+
+  const version1 = `sha256-${"1".repeat(64)}`;
+  const version2 = `sha256-${"2".repeat(64)}`;
+  const live = executionTypes.createRuntimeV2LiveExecutionState();
+  live.latestProviderRequestSourceCoverage = [
+    { target: "Assets/A.cs", version: version1, totalLines: 2, complete: true, windows: [{ startLine: 1, endLine: 2, content: "class A {}\nvoid Old() {}" }] },
+    { target: "Assets/B.cs", version: version1, totalLines: 1, complete: true, windows: [{ startLine: 1, endLine: 1, content: "class B {}" }] },
+  ];
+  live.mutationSourceCoverageByToolCallId.set("call-edit-b", live.latestProviderRequestSourceCoverage);
+  const ports = {
+    get: () => ({ config: { language: "zh" }, currentTurnExecutionConsent: { turnId: "t1", granted: true } }),
+    context: { turnId: "t1", runWorkspace: "/workspace", phaseLanguage: "zh" },
+    live,
+    nextId: (p) => `${p}-1`,
+    now: () => 1000,
+    logStoreEvent() {},
+  };
+
+  recordRuntimeV2CommittedToolEffect({
+    ports,
+    effectKind: "workspace_change",
+    status: "succeeded",
+    mutatedTargets: ["Assets/A.cs"],
+  });
+  const remainingB = live.mutationSourceCoverageByToolCallId.get("call-edit-b");
+  assert.equal(remainingB?.length, 1);
+  assert.equal(remainingB?.[0].target, "Assets/B.cs");
+
+  const updatedSource = "class A {}\nvoid NewMethod() {}";
+  const postWindow = buildPostMutationReadFileWindowForModel({
+    path: "Assets/A.cs",
+    newContent: updatedSource,
+    contentVersion: version2,
+    replaceText: "void NewMethod() {}",
+  });
+  assert.match(postWindow, /READ_FILE_RESULT/);
+
+  const turn = { workspaceKey: "/workspace", sessionKey: "/workspace:1", sessionEpoch: "e1", turnId: "t1", clientSubmissionId: "s1" };
+  const run = { ...turn, runId: "r1", parentRunId: null, attemptId: "a1" };
+  const aggregate = {
+    turn,
+    run: { identity: run, status: "running" },
+    strategy: "execute",
+    phase: "acting",
+    events: [
+      {
+        type: "command.scheduled",
+        sequence: 1,
+        run,
+        command: { idempotencyKey: "k-edit-a", kind: "execute_tool", phase: "acting", run, payload: { toolCallId: "call-edit-a", toolName: "replace_in_file", arguments: { path: "Assets/A.cs" } } },
+      },
+      {
+        type: "tool.completed",
+        sequence: 2,
+        run,
+        idempotencyKey: "k-edit-a",
+        status: "succeeded",
+        effectKind: "workspace_change",
+        modelContent: `REPLACE_IN_FILE_RESULT: ok\n${postWindow}`,
+        evidence: [{ id: "M1", kind: "mutation", target: "Assets/A.cs", version: version2, previousVersion: version1 }],
+      },
+    ],
+  };
+  const effects = deriveRuntimeV2ProviderEffectFacts(aggregate);
+  assert.equal(effects.sourceReadVersionsByToolCallId.get("call-edit-a")?.version, version2);
+
+  const messages = [
+    { role: "system", content: "[MAIN RUNTIME V2]\nWorkspace: /workspace" },
+    { role: "user", content: "Fix A.cs", runtimeTurnId: "t1" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "call-edit-a", type: "function", function: { name: "replace_in_file", arguments: '{"path":"Assets/A.cs"}' } }],
+    },
+    { role: "tool", tool_call_id: "call-edit-a", content: `REPLACE_IN_FILE_RESULT: ok\n${postWindow}` },
+  ];
+  const view = providerHistory.buildRuntimeV2DecisionView(messages, effects);
+  const coverage = providerHistory.materializedRuntimeV2SourceCoverage(view, "/workspace", effects);
+  assert.equal(coverage.length, 1);
+  assert.equal(coverage[0].target, "Assets/A.cs");
+  assert.equal(coverage[0].version, version2);
+  assert.equal(coverage[0].complete, true);
+});

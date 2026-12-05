@@ -1,4 +1,5 @@
 import { latestRuntimeV2Answer } from "../../lib/runtime-v2/providerAnswer";
+import { inspectUnitySourceFragment } from "../../lib/ipc";
 import {
   abortedAgentLoopOutcome,
 } from "../../lib/runOutcome";
@@ -257,6 +258,24 @@ export async function runSubmitRuntimeV2Execute(
         initialPhase: continuationReference ? "planning" : isProjectBaselineForWorkspace(input.context.projectBaselineContext, input.context.runWorkspace || "") || admission.capabilityRestrictions?.includes("workspace_read") || admission.approvalRequiredCapabilities?.includes("workspace_read") ? "observing" : "preparing",
       });
       await admitExecuteSessionSourceCarryover({ state: input.get(), sessionKey: identity.turn.sessionKey, workspaceKey: identity.turn.workspaceKey, turnId: identity.turn.turnId, runId: identity.run.runId, sourceTurnId: input.context.sourceInvestigationTurnId, sessionEpoch: identity.turn.sessionEpoch, capabilityRestrictions: admission.capabilityRestrictions, approvalRequiredCapabilities: admission.approvalRequiredCapabilities, live, signal: input.context.abortCtrl.signal, recordObservation: (evidence) => controller.recordObservation(evidence), logStoreEvent: input.logStoreEvent });
+      const { runWorkspace, projectBaselineContext } = input.context;
+      if (!continuationReference && runWorkspace &&
+          !admission.capabilityRestrictions?.includes("workspace_read") &&
+          !admission.approvalRequiredCapabilities?.includes("workspace_read") &&
+          isProjectBaselineForWorkspace(projectBaselineContext, runWorkspace) &&
+          projectBaselineContext.topology.some(entry => entry.kind === "directory" && /^(Assets|Packages)$/.test(entry.path)) &&
+          !projectBaselineContext.anchors.some(anchor => anchor.path === "ProjectSettings/ProjectVersion.txt")) {
+        const fragment = await inspectUnitySourceFragment(runWorkspace).catch(() => false);
+        signal.throwIfAborted();
+        if (fragment) {
+          await controller.recordObservation({
+            id: nextId("unity-project-layout"), kind: "tool", target: "ProjectSettings/ProjectVersion.txt", unityProjectFragment: true,
+          });
+          input.logStoreEvent("runtime_v2_unity_project_fragment_observed", {
+            turnId: identity.turn.turnId, runId: identity.run.runId, projectRoot: ".",
+          });
+        }
+      }
     } else if (existing.aggregate.terminalOutcome) {
       const terminal = existing.aggregate.terminalOutcome;
       await controller.resumeTerminalProjection();

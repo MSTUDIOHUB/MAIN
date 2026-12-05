@@ -1,9 +1,11 @@
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2Event } from "./events";
 import type { RuntimeV2EventDraft } from "./events";
-import type {
-  RuntimeV2RunIdentity,
-  RuntimeV2SubagentHandoffApplicationSource,
+import {
+  RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN,
+  type RuntimeV2RunIdentity,
+  type RuntimeV2SubagentHandoffApplicationSource,
+  type RuntimeV2SubagentJob,
 } from "./contracts";
 import { explicitlyReferencesEvidenceId } from "./subagentReport";
 
@@ -15,6 +17,10 @@ type HandoffAppliedEvent = Extract<
   RuntimeV2Event,
   { type: "subagent.handoff_applied" }
 >;
+
+export function runtimeV2SubagentHandoffRequiresChildCitations(job: RuntimeV2SubagentJob): boolean {
+  return !!job.proactiveKey && (!!job.sourceToolCallId || job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN);
+}
 
 function boundedEvidenceIds(
   values: readonly string[],
@@ -221,7 +227,7 @@ export function isValidRuntimeV2SubagentHandoffDelivery(input: {
     completion &&
     evidenceIds &&
     event.contextEntryId === `child:${event.jobId}` &&
-    (job.proactiveKey && job.sourceToolCallId
+    (runtimeV2SubagentHandoffRequiresChildCitations(job)
       ? evidenceIds.length > 0 && evidenceIds.every(id => completionEvidenceIds.includes(id) && citedEvidenceIds.includes(id))
       : sameEvidenceIdSet(evidenceIds, completionEvidenceIds)) &&
     !state.events.some((candidate) =>

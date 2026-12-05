@@ -8,6 +8,14 @@ const outcome = load("src/store/runtimeV2/executionOutcome.ts");
 const compiler = load("src/lib/runtime-v2/unityCompilation.ts");
 const controllerRecovery = load("src/lib/runtime-v2/controllerRecovery.ts");
 const providerErrors = load("src/store/runtimeV2/executionProviderErrorClassification.ts");
+const contractRules = load("src/store/runtimeV2/executionContract.ts");
+const validationCommands = load("src/store/runtimeV2/executionValidationCommand.ts");
+const ipc = load("src/lib/ipc.ts");
+const assertionsPort = load("src/store/runtimeV2/executionFileAssertions.ts");
+const gates = load("src/store/runtimeV2/executionToolGateReceipt.ts");
+const shellBatch = load("src/store/runtimeV2/executionSequentialShellBatch.ts");
+const contractCoverage = load("src/lib/runtime-v2/executionContractCoverage.ts");
+const { createRuntimeV2LiveExecutionState } = load("src/store/runtimeV2/executionTypes.ts");
 
 const turn = { workspaceKey: "/fixture", sessionKey: "session", sessionEpoch: "epoch", turnId: "turn", clientSubmissionId: "submit" };
 const run = { sessionKey: turn.sessionKey, sessionEpoch: turn.sessionEpoch, turnId: turn.turnId, runId: "run", attemptId: "attempt", parentRunId: null };
@@ -15,7 +23,7 @@ const target = "Assets/Pool.cs";
 const validator = "npm test";
 const version = (digit) => `sha256-${digit.repeat(64)}`;
 
-function fixture() {
+function fixture(requirements) {
   let state = null;
   function append(type, fields = {}) {
     const sequence = state?.nextSequence ?? 0;
@@ -28,6 +36,7 @@ function fixture() {
     turn, strategy: "execute", objective: "Repair the source", constraints: [],
     completionRequirement: { kind: "workspace_change" },
     acceptanceCriteria: ["Repair is verified"], acceptanceCriterionIds: ["verified"],
+    ...(requirements ? { acceptanceEvidenceRequirements: requirements } : {}),
   });
   append("run.started", { phase: "acting" });
   const schedule = (options) => {
@@ -91,10 +100,103 @@ function fixture() {
   function stall() {
     return outcome.isPostAlternativeRepetitionStall(state, runtime.deriveRuntimeV2ProviderRecoveryPressure(state));
   }
-  return { append, schedule, respond, submitTool, declareContract, commitEdit, observeFragment, terminal, changePhase, finishValidation, stall,
+  const ports = {
+    context: { turnId: turn.turnId, runWorkspace: turn.workspaceKey, runSessionKey: run.sessionKey, phaseLanguage: "en" },
+    get: () => ({ runtimeV2Checkpoints: { turn: runtime.createRuntimeV2Checkpoint({ revision: state.nextSequence, aggregate: state, updatedAt: state.updatedAt }) } }),
+    live: createRuntimeV2LiveExecutionState(), now: () => 100, logStoreEvent() {},
+  };
+  return { append, schedule, respond, submitTool, declareContract, commitEdit, observeFragment, terminal, changePhase, finishValidation, stall, ports,
     get state() { return state; },
   };
 }
+
+test("contract preflight identifies a native pre-launch rejection and offers static file assertions", async () => {
+  const original = ipc.shellPermissionPreflight;
+  const calls = [];
+  ipc.shellPermissionPreflight = async (...args) => {
+    calls.push(args);
+    throw new Error("TRUSTED_EXECUTION_REJECTED: File name too long");
+  };
+  try {
+    const statement = "python3 -c \"files=['Assets/Pool.cs']; assert files\"";
+    const result = await validationCommands.preflightRuntimeV2ContractValidators([
+      { kind: "assertion", fileAssertions: [{ path: target, operator: "exists" }] },
+      { kind: "finite_command", command: statement, cwd: "Tools" },
+    ], turn.workspaceKey, new AbortController().signal);
+    assert.deepEqual(calls, [[statement, turn.workspaceKey, { cwd: "Tools" }]]);
+    assert.match(result, /Validation 2 was rejected.*No validator started.*file_assertions/);
+    assert.doesNotMatch(result, /File name too long/);
+    ipc.shellPermissionPreflight = async () => { throw new Error("WORKING_DIRECTORY_REJECTED: workspace path is missing: /fixture/Tools"); };
+    const futureCheck = [{ kind: "finite_command", command: "npm test", cwd: "Tools" }];
+    assert.match(await validationCommands.preflightRuntimeV2ContractValidators(futureCheck, turn.workspaceKey, new AbortController().signal), /rejected by native/);
+    assert.equal(await validationCommands.preflightRuntimeV2ContractValidators(futureCheck, turn.workspaceKey, new AbortController().signal, ["Tools/package.json"]), undefined);
+  } finally {
+    ipc.shellPermissionPreflight = original;
+  }
+});
+
+test("structured workspace file assertions schedule without shell and only prove static criteria", async () => {
+  const original = ipc.assertWorkspaceFiles;
+  const assertions = [{ path: target, operator: "contains", text: "\n  exact text" }];
+  const check = { kind: "assertion", file_assertions: assertions, expected_outcome: "Pool code is present" };
+  ipc.assertWorkspaceFiles = async (workspace, checks) => {
+    assert.equal(workspace, turn.workspaceKey);
+    assert.deepEqual(checks, assertions);
+    return [{ path: target, operator: "contains", status: "passed", version: version("a") }];
+  };
+  try {
+    for (const requirement of ["static", "behavioral", "interaction"]) {
+      const f = fixture([requirement]);
+      f.declareContract([check]);
+      f.commitEdit("a");
+      f.changePhase("validating");
+      const command = f.schedule();
+      assert.equal(command.payload.toolName, "assert_workspace_files");
+      const result = await assertionsPort.executeRuntimeV2FileAssertions(f.ports, command, new AbortController().signal);
+      assert.equal(result.passed, true);
+      assert.equal(result.evidence[0].kind, "validation");
+      const { type, ...fields } = result;
+      f.append(type, fields);
+      assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), requirement === "static");
+    }
+    const admitted = fixture(["behavioral"]);
+    admitted.append("observation.recorded", { evidence: { id: "source", kind: "source", target, version: version("0") } });
+    const args = { summary: "Repair", root_causes: ["Broken pool"],
+      changes: [{ operation: "modify", change: "Repair pool", targets: [target], expected_outcome: "Pool works" }], validations: [check] };
+    assert.match(contractRules.validateRuntimeV2ExecutionContractSubmission({ aggregate: admitted.state, args }).reason, /behavioral acceptance floor/);
+    assert.match(contractRules.validateRuntimeV2ExecutionContractSubmission({ aggregate: admitted.state, args: {
+      ...args, behavioral_validation: check,
+    } }).reason, /File assertions cannot prove behavior/);
+  } finally {
+    ipc.assertWorkspaceFiles = original;
+  }
+});
+
+test("an exact passing validation reused by a shell batch keeps its independent successor eligible", () => {
+  const f = fixture();
+  f.declareContract();
+  f.commitEdit("a");
+  f.changePhase("validating");
+  f.finishValidation(f.schedule(), true);
+  const prior = f.state.events.findLast(event => event.type === "validation.completed");
+  assert.equal(contractCoverage.reusableRuntimeV2ContractValidation(f.state, "run_command", { command: validator, cwd: "Tests" }), undefined);
+  const model = { kind: "request_model", phase: "validating", run, idempotencyKey: "repeat-checks", payload: { mode: "validate" } };
+  f.append("command.scheduled", { command: model });
+  f.append("provider.responded", { idempotencyKey: model.idempotencyKey, result: { visibleText: "", diagnostics: [], toolCalls: [
+    { id: "repeat", name: "run_command", arguments: { command: validator } },
+    { id: "next", name: "run_command", arguments: { command: "npm run lint" } },
+  ] } });
+  const repeat = f.schedule();
+  const receipt = gates.runtimeV2ToolPreExecutionReceipt({ ports: f.ports, command: repeat, toolName: "run_command", args: repeat.payload.arguments, target: validator });
+  assert.equal(receipt.failureKind, "not_executed");
+  assert.equal(receipt.reusedValidationEventId, prior.eventId);
+  assert.deepEqual(receipt.evidence, []);
+  const { type, ...fields } = receipt;
+  f.append(type, fields);
+  const next = f.schedule();
+  assert.equal(next.payload.toolCallId, "next");
+  assert.equal(shellBatch.runtimeV2SequentialShellBatchInterruption(f.state, next), null);
+});
 
 test("a Unity fragment observed before the phase change permits the finite check and its correction", () => {
   const f = fixture();
@@ -114,7 +216,45 @@ test("a Unity fragment observed before the phase change permits the finite check
   f.finishValidation(f.schedule(), true);
   assert.equal(f.terminal()?.resultKind, "partial");
   assert.match(f.terminal()?.resultReason, /compilation evidence/);
+  const final = runtime.buildRuntimeV2FinalProjection(f.state, "final", "partial", "compilation evidence unavailable", undefined, "en");
+  assert.match(final.markdown, /Delivered files \(1\).*Assets\/Pool.cs/);
+  assert.match(final.markdown, /Tests pass · Passed/);
+  assert.match(final.markdown, /Compilation did not run/);
   assert.notEqual(runtime.decideNextCommands(f.state)[0]?.payload.mode, "conclude");
+});
+
+test("the scoped structure observation appears before compile scheduling and expires if ProjectVersion is observed", () => {
+  const f = fixture();
+  const path = "ProjectSettings/ProjectVersion.txt";
+  f.append("observation.recorded", { unityProjectFragment: true, evidence: { id: "layout", kind: "tool", target: path, version: null } });
+  assert.equal(compiler.hasRuntimeV2UnityProjectFragment(f.state), true);
+  assert.equal(compiler.deriveUnityCompilation(f.state), null);
+  f.append("observation.recorded", { evidence: { id: "descriptor", kind: "source", target: path, version: version("b") } });
+  assert.equal(compiler.hasRuntimeV2UnityProjectFragment(f.state), false);
+});
+
+test("creating ProjectVersion during Execute invalidates a prior fragment receipt and schedules fresh compilation", () => {
+  const f = fixture();
+  f.commitEdit("a");
+  f.observeFragment();
+  assert.equal(compiler.hasRuntimeV2UnityProjectFragment(f.state), true);
+  const unrelated = "other/ProjectSettings/ProjectVersion.txt";
+  const other = f.submitTool("write_file", { path: unrelated, content: "m_EditorVersion: 6000.6.5f1" });
+  f.append("tool.completed", { idempotencyKey: other.idempotencyKey, status: "succeeded", effectKind: "workspace_change",
+    evidence: [{ id: "other-descriptor", kind: "mutation", target: unrelated, version: version("b"), previousVersion: "deleted" }] });
+  assert.equal(compiler.hasRuntimeV2UnityProjectFragment(f.state), true);
+  const path = "ProjectSettings/ProjectVersion.txt";
+  const descriptor = f.submitTool("write_file", { path, content: "m_EditorVersion: 6000.6.5f1" });
+  f.append("tool.completed", { idempotencyKey: descriptor.idempotencyKey, status: "succeeded", effectKind: "workspace_change",
+    evidence: [{ id: "descriptor-write", kind: "mutation", target: path, version: version("b"), previousVersion: "deleted" }] });
+  const boundary = f.state.events.at(-1).sequence;
+  assert.equal(compiler.hasRuntimeV2UnityProjectFragment(f.state), false);
+  assert.equal(compiler.deriveUnityCompilation(f.state).sequence, boundary);
+  assert.equal(compiler.deriveUnityCompilation(f.state).receipt, undefined);
+  const check = f.schedule({ checkUnityCompilation: true });
+  assert.equal(check.payload.toolName, "unity_compile_project");
+  assert.equal(check.payload.mutationSequence, boundary);
+  assert.deepEqual(compiler.deriveUnityCompilation(f.state).expectedVersions, { [target]: version("a") });
 });
 
 test("a fragment with only the exact root Editor check unavailable settles without fabricating a check", () => {
@@ -127,6 +267,8 @@ test("a fragment with only the exact root Editor check unavailable settles witho
   f.changePhase("validating");
   assert.equal(f.terminal()?.resultKind, "partial");
   assert.equal(f.state.events.some((e) => e.type === "validation.completed"), false);
+  const final = runtime.buildRuntimeV2FinalProjection(f.state, "final", "partial", "missing editor", undefined, "en");
+  assert.match(final.markdown, /PlayMode passes · Not run/);
 });
 
 test("an ordinary Execute fragment retains its existing natural completion after a finite check", () => {

@@ -8,6 +8,7 @@ import {
   type MainThreadEvent,
 } from "../../lib/turnEvents";
 import type { ProgressTaskBlock, TaskBlock } from "../../lib/taskTypes";
+import { runtimeV2CompletedTurnElapsedSeconds } from "../../lib/runtime-v2/terminal";
 import {
   deriveTurnRuntimePhaseForTool,
 } from "../../lib/turnPhase";
@@ -546,6 +547,11 @@ export function createRuntimeV2ProjectionPort(
           const turnCompleted = runtimeEvents.some((event: MainThreadEvent) =>
             event.type === "turn.completed" && event.threadId === run.sessionKey && event.turnId === run.turnId,
           );
+          const elapsedTime = runtimeV2CompletedTurnElapsedSeconds(aggregate);
+          if (elapsedTime !== undefined) {
+            conversationTurns = conversationTurns.map((turn: any) =>
+              turn.id === run.turnId && turn.elapsedTime !== elapsedTime ? { ...turn, elapsedTime } : turn);
+          }
           if (alreadyVisible && runCompleted && turnCompleted) {
             storeDisposition = "deduped";
             return { runtimeEvents, taskFlow, conversationTurns };

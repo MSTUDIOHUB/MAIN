@@ -38,6 +38,7 @@ import {
   deleteChatTempPath,
   deletePlanFiles,
   deleteWorkspacePath,
+  filterReturnedWorkspaceTranscript,
   getProjectSkeleton,
   ingestAttachmentFile,
   listDirectory,
@@ -161,9 +162,9 @@ import {
 } from "../lib/runtime-v2/emergencyTerminal";
 import { createRuntimeV2CheckpointPort } from "./runtimeV2/checkpointPort";
 import { RUNTIME_V2_EVENT_SCHEMA_VERSION } from "../lib/runtime-v2/contracts";
-import { recoverRuntimeV2TerminalCheckpoint, runtimeV2TerminalProjection } from "../lib/runtime-v2/terminal";
+import { recoverRuntimeV2TerminalCheckpoint, runtimeV2CompletedTurnElapsedSeconds, runtimeV2TerminalProjection } from "../lib/runtime-v2/terminal";
 import { localizedRuntimeV2FinalProjection } from "./runtimeV2/projectionTerminal";
-import { isQueuedWorkspaceGuidanceEligible, isWorkspaceGuidanceText } from "./workspaceGuidance";
+import { isQueuedChatGuidanceEligible, isQueuedWorkspaceGuidanceEligible, isWorkspaceGuidanceText } from "./workspaceGuidance";
 import { createRuntimeV2ProjectionPort } from "./runtimeV2/projectionPort";
 import {
   approveAndDispatchRuntimeV2Plan,
@@ -258,6 +259,7 @@ import {
 } from "../lib/planExecutionDispatchClaim";
 import {
   type AttachedFile,
+  mergeAttachedFiles,
   normalizeAttachedFile,
 } from "../lib/attachments";
 import {
@@ -481,6 +483,7 @@ import {
   type WorkspaceInstruction,
   type WorkspaceInstructionDispatchClaim,
   type WorkspaceInstructionLedgerEntry,
+  type WorkspaceInstructionPayload,
   type WorkspaceInstructionReceipt,
   type WorkspaceInstructionSource,
   type WorkspaceJsonObject,
@@ -1237,8 +1240,8 @@ export interface AppState {
   updateMessage: (id: string, patch: Partial<Message>) => void;
   clearMessages: () => void;
   setGenerating: (value: boolean, ctrl?: AbortController | null) => void;
-  closeTurnAsCanceled: (turnId: string, options?: { reason?: string; message?: string }) => boolean;
-  stopGeneration: () => void;
+  closeTurnAsCanceled: (turnId: string, options?: { reason?: string; message?: string; returnQueuedMessages?: boolean }) => boolean;
+  stopGeneration: (options?: { returnQueuedMessages?: boolean }) => void;
 
   // Layout panels
   showDiff: boolean;
@@ -1576,6 +1579,7 @@ export interface AppState {
     text: string,
     images?: string[],
     options?: {
+      afterTurnId?: string;
       contextMentions?: string[];
       attachedFiles?: AttachedFile[];
       knowledgeReferences?: readonly import("../lib/knowledgeReferences").KnowledgeReference[];
@@ -1594,11 +1598,11 @@ export interface AppState {
   ) => QueuedUserMessage | null;
   clearQueuedUserMessage: (options?: {
     expectedId?: string;
-    disposition?: "consumed" | "discarded";
+    disposition?: "consumed" | "discarded" | "restored";
     reason?: string;
   }) => boolean;
   setActiveGuidance: (text: string, target: CanonicalRunIdentity) => boolean;
-  guideWorkspaceRun: (input: { text?: string; receiptId?: string; target: CanonicalRunIdentity }) => Promise<boolean>;
+  guideWorkspaceRun: (input: { text?: string; receiptId?: string; queuedMessageId?: string; target: CanonicalRunIdentity }) => Promise<boolean>;
   clearActiveGuidance: () => void;
   consumeActiveGuidance: (target: CanonicalRunIdentity) => ActiveGuidance | null;
   acceptWorkspaceInstruction: (
@@ -1606,6 +1610,8 @@ export interface AppState {
   ) => Promise<WorkspaceInstructionAcceptance>;
   /** Reconcile a terminal head and claim at most one exact FIFO entry. */
   dispatchNextWorkspaceInstruction: (expectedSessionKey?: string) => boolean;
+  restoreReturnedWorkspaceDrafts: (expectedQueue: WorkspaceTurnQueueState, draftText: string, hasDraftPayload: boolean) =>
+    Pick<WorkspaceInstructionPayload, "text" | "images" | "knowledgeReferences"> | null;
   setAgentStatus: (s: AgentStatus) => void;
   resolveReview: (action: "accept" | "reject") => void;
   allowToolAction: (taskId: number, identity?: ToolPermissionResolutionIdentity) => void;
@@ -2204,6 +2210,78 @@ function workspaceInstructionEnvelopeIdentity(
   entry: WorkspaceTurnQueueEntry,
 ): string {
   return buildWorkspaceTurnQueueEntryIdentity(entry);
+}
+
+function projectWorkspaceQueueReturn(
+  state: AppState,
+  stoppedTurnId: string,
+  captured: WorkspaceTurnQueueState,
+): AppState {
+  const queue = state.workspaceTurnQueue;
+  if (queue?.sessionKey !== captured.sessionKey || queue.sessionEpoch !== captured.sessionEpoch ||
+    !state.runtimeEvents.some(event => event.type === "turn.completed" && event.threadId === queue.sessionKey &&
+      event.turnId === stoppedTurnId && event.resultKind === "canceled")) return state;
+
+  const startedTurns = new Set(state.runtimeEvents.flatMap(event => event.threadId === queue.sessionKey &&
+    (event.type === "run.started" || event.type === "turn.completed") ? [event.turnId] : []));
+  for (const turn of state.conversationTurns) {
+    if (turn.runtimeOutcome) startedTurns.add(turn.id);
+  }
+  const capturedByReceipt = new Map(captured.entries.map(entry => [entry.receipt.receiptId, entry]));
+  const ledgerBySubmission = new Map(state.workspaceInstructionLedger.map(entry => [entry.clientSubmissionId, entry]));
+  const receiptIds = queue.entries.flatMap(entry => {
+    const original = capturedByReceipt.get(entry.receipt.receiptId);
+    const recorded = ledgerBySubmission.get(entry.receipt.clientSubmissionId);
+    return original && entry.receipt.turnId !== stoppedTurnId &&
+      (!recorded || recorded.receipt.receiptId === entry.receipt.receiptId) &&
+      !startedTurns.has(entry.receipt.turnId) && !state.runtimeV2Checkpoints?.[entry.receipt.turnId] &&
+      !state.turnRuntimeCheckpoints?.[entry.receipt.turnId]?.canonical.run &&
+      ((entry.instruction === original.instruction && entry.receipt === original.receipt) ||
+        workspaceInstructionEnvelopeIdentity(entry) === workspaceInstructionEnvelopeIdentity(original))
+      ? [entry.receipt.receiptId] : [];
+  });
+  const transition = reduceWorkspaceTurnQueue(queue, {
+    type: "return_to_composer", expectedVersion: queue.version, at: Math.max(Date.now(), queue.updatedAt),
+    sessionKey: queue.sessionKey, sessionEpoch: queue.sessionEpoch, receiptIds,
+  });
+  if (!transition.returnedEntries?.length) return state;
+  for (const { receipt, instruction } of transition.returnedEntries) {
+    const { clientSubmissionId } = receipt;
+    const { text, images, contextMentions, attachedFiles, knowledgeReferences } = instruction.payload;
+    const { remoteFeishu, ...dispatchHints } = instruction.payload.dispatchHints || {};
+    const payloadIdentity = ledgerBySubmission.get(clientSubmissionId)?.payloadIdentity ??
+      buildWorkspaceInstructionPayloadIdentity({
+        text,
+        images: [...(images || [])],
+        contextMentions: [...(contextMentions || [])],
+        attachedFiles: [...(attachedFiles || [])],
+        knowledgeReferences,
+        source: instruction.source,
+        dispatchHints: Object.keys(dispatchHints).length ? dispatchHints : undefined,
+        remoteContext: remoteFeishu,
+      });
+    ledgerBySubmission.set(clientSubmissionId, { clientSubmissionId, payloadIdentity, receipt, returnedToComposer: true });
+  }
+  const ledger = [...ledgerBySubmission.values()];
+  const { conversationTurns, taskFlow } = filterReturnedWorkspaceTranscript({
+    conversationTurns: state.conversationTurns,
+    taskFlow: state.taskFlow,
+    ledger,
+    sessionKey: queue.sessionKey,
+    sessionEpoch: queue.sessionEpoch,
+  });
+  return {
+    ...state,
+    workspaceTurnQueue: transition.state,
+    workspaceInstructionLedger: ledger,
+    taskFlow,
+    conversationTurns,
+    ...resolveSessionTranscriptPageMetadata({
+      loadedTurns: conversationTurns.length,
+      totalTurns: state.transcriptTotalTurns - transition.returnedEntries.length,
+      hasMore: state.transcriptPartial,
+    }),
+  };
 }
 
 /** Synchronous submit acceptance transfers the exact FIFO claim to its Turn. */
@@ -3656,6 +3734,21 @@ export function normalizeSessionRuntimeSnapshot(
   if (!snapshot) return undefined;
   snapshot = retireRemovedFeatures(snapshot);
   const expectedContainerSessionKey = String(options?.expectedSessionKey || "").trim();
+  const expectedContainerEpoch = String(options?.expectedSessionEpoch || "").trim();
+  if (expectedContainerSessionKey && expectedContainerEpoch &&
+    Array.isArray(snapshot.workspaceInstructionLedger) &&
+    snapshot.workspaceInstructionLedger.some(entry => entry?.returnedToComposer)) {
+    snapshot = {
+      ...snapshot,
+      ...filterReturnedWorkspaceTranscript({
+        conversationTurns: snapshot.conversationTurns || [],
+        taskFlow: snapshot.taskFlow || [],
+        ledger: snapshot.workspaceInstructionLedger,
+        sessionKey: expectedContainerSessionKey,
+        sessionEpoch: expectedContainerEpoch,
+      }),
+    };
+  }
   const hasWorkspaceContainer = expectedContainerSessionKey
     ? !expectedContainerSessionKey.startsWith(`${GLOBAL_CHAT_KEY}:`)
     : resolveSessionWorkspaceKey(options?.workspacePath || "") !== GLOBAL_CHAT_KEY;
@@ -5213,8 +5306,10 @@ export function normalizeSessionRuntimeSnapshot(
       const draft = resolvePlanDraftFromAggregate(aggregate);
       const source = normalizePlanDraftRecord(turn.sourcePlanDraft);
       const canonicalSource = source ? resolvePlanDraftFromAggregate(restoredRuntimeV2Checkpoints[source.documentRef.owner.turnId]?.aggregate) : null;
+      const elapsedTime = runtimeV2CompletedTurnElapsedSeconds(aggregate);
       return {
         ...turn,
+        ...(elapsedTime === undefined ? {} : { elapsedTime }),
         ...(document ? { planDocument: document.documentRef } : {}),
         planDraft: draft || undefined,
         sourcePlanDraft: canonicalSource && JSON.stringify(canonicalSource) === JSON.stringify(source) ? canonicalSource : undefined,
@@ -5419,6 +5514,9 @@ export function normalizeQueuedUserMessage(value: unknown): QueuedUserMessage | 
     ...(typeof record.sessionKey === "string" && record.sessionKey.trim()
       ? { sessionKey: record.sessionKey.trim() }
       : {}),
+    ...(typeof record.afterTurnId === "string" && record.afterTurnId.trim()
+      ? { afterTurnId: record.afterTurnId.trim() }
+      : {}),
     text,
     ...(images.length > 0 ? { images } : {}),
     ...(contextMentions.length > 0 ? { contextMentions } : {}),
@@ -5455,6 +5553,7 @@ function selectCurrentTurnIngress(state: AppState) {
   const ownerTurn = turnId
     ? state.conversationTurns.find((turn) => turn.id === turnId)
     : null;
+  const currentTurnClosed = isConversationTurnRuntimeClosed(ownerTurn?.runtimeOutcome);
   const runtimeOwnerObserved = !!(
     state.isGenerating ||
     state.agentStatus === "running" ||
@@ -5471,8 +5570,8 @@ function selectCurrentTurnIngress(state: AppState) {
     )
   );
   return selectTurnIngressAvailability({
-    checkpoint: turnId ? state.turnRuntimeCheckpoints?.[turnId] : null,
-    runtimeV2Checkpoint: turnId ? state.runtimeV2Checkpoints?.[turnId] : null,
+    checkpoint: turnId && !currentTurnClosed ? state.turnRuntimeCheckpoints?.[turnId] : null,
+    runtimeV2Checkpoint: turnId && !currentTurnClosed ? state.runtimeV2Checkpoints?.[turnId] : null,
     expectedOwner,
     strategy: resolveTurnStrategyFromIntent(ownerTurn?.intent, ownerTurn?.mode),
     runtimeOwnerObserved,
@@ -5942,6 +6041,7 @@ async function reconcileCanceledTurnWithLatestRuntime(input: {
   message: string;
   controlPlaneFence: CanceledTurnControlPlaneFence;
   nextTaskId: () => number;
+  projectQueueAfterCancellation?: (state: AppState) => AppState;
 }): Promise<SessionCancellationSettlement> {
   let sessionDeleted = false;
   let targetWasActive = false;
@@ -6066,7 +6166,7 @@ async function reconcileCanceledTurnWithLatestRuntime(input: {
         scopedState.harnessRunMarker || null,
       );
     }
-    projectedRuntime = createSessionRuntimeFromState(projectedState);
+    projectedRuntime = createSessionRuntimeFromState(input.projectQueueAfterCancellation?.(projectedState) ?? projectedState);
     return {
       runtimeBySessionKey: {
         ...latest.runtimeBySessionKey,
@@ -8302,6 +8402,13 @@ export const useAppStore = create<AppState>()(
       turnId,
       runId: ownerRunId,
     });
+    const capturedQueue = options?.returnQueuedMessages && scopeKey !== GLOBAL_CHAT_KEY &&
+      current.workspaceTurnQueue?.sessionKey === sessionKey && current.workspaceTurnQueue.entries.length
+      ? current.workspaceTurnQueue : null;
+    const pendingAdmissions = capturedQueue ? workspaceInstructionAdmissionPipelines.get(sessionKey) : undefined;
+    const projectQueueAfterCancellation = capturedQueue
+      ? (state: AppState) => projectWorkspaceQueueReturn(state, turnId, capturedQueue)
+      : undefined;
     const {
       sessionGet,
       sessionSet,
@@ -8322,6 +8429,7 @@ export const useAppStore = create<AppState>()(
     });
 
     const cancellationStart = beginSessionCancellation(sessionKey, turnId, async () => {
+      if (pendingAdmissions) await pendingAdmissions;
       const result = await commitCanceledTurn({
         sessionKey,
         scopeKey,
@@ -8336,6 +8444,7 @@ export const useAppStore = create<AppState>()(
         sessionGet,
         getSessionRevisionToken,
         isCurrent: hasSessionRuntimeOwnership,
+        projectQueueAfterCancellation,
         persistProjection: (projectedState, options) => persistSubmitRuntimeProjection({
           state: projectedState,
           scopeKey,
@@ -8408,6 +8517,7 @@ export const useAppStore = create<AppState>()(
           message,
           controlPlaneFence,
           nextTaskId: () => get()._nextTaskId(),
+          projectQueueAfterCancellation,
         });
       },
     });
@@ -8442,7 +8552,7 @@ export const useAppStore = create<AppState>()(
     });
     return true;
   },
-  stopGeneration: () => {
+  stopGeneration: (options) => {
     const { currentTurnId, agentStatus, abortController } = get();
     const clearCurrentTurnOptions = () => {
       if (!currentTurnId) return;
@@ -8458,6 +8568,7 @@ export const useAppStore = create<AppState>()(
     if (currentTurnId) {
       const fenced = get().closeTurnAsCanceled(currentTurnId, {
         reason: agentStatus === "pending_review" ? "review_cancelled" : "user_cancelled",
+        returnQueuedMessages: options?.returnQueuedMessages !== false,
       });
       if (!fenced) abortController?.abort();
     } else {
@@ -12552,19 +12663,6 @@ export const useAppStore = create<AppState>()(
       autoApproveTools: v,
       autoApproveToolScopes: v ? buildSessionAutoApproveScopes(true) : [],
     });
-
-    if (v && state.agentStatus === "pending_review" && state.pendingReviewResolve && state.pendingReviewTaskId != null) {
-      logStoreEvent("auto_review_enabled_pending_review_approved", {
-        taskId: state.pendingReviewTaskId,
-        toolName: state.pendingToolCall?.name || null,
-      });
-      scheduleRuntimeTask(() => {
-        const latest = get();
-        if (latest.pendingReviewResolve && latest.pendingReviewTaskId === state.pendingReviewTaskId) {
-          latest.allowToolAction(state.pendingReviewTaskId!);
-        }
-      });
-    }
   },
   setPreferSubagents: (v) => {
     const state = get();
@@ -12601,7 +12699,7 @@ export const useAppStore = create<AppState>()(
           runIdOverride: identity.runId, executionResumeRequestId: requestId, resolvedIntent: intent, runtimeIntentOverride: intent,
           skipIntentResolution: true, submissionOriginSessionKey: identity.sessionKey });
       },
-      stop: turnId => { get().closeTurnAsCanceled(turnId, { reason: "user_cancelled", message: "用户停止了暂停的任务。" }); },
+      stop: turnId => { get().closeTurnAsCanceled(turnId, { reason: "user_cancelled", message: "用户停止了暂停的任务。", returnQueuedMessages: true }); },
     });
   },
   queueUserMessage: (text, images, options) => {
@@ -12617,6 +12715,7 @@ export const useAppStore = create<AppState>()(
     const queued = normalizeQueuedUserMessage({
       id: `queued-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       sessionKey,
+      afterTurnId: options?.afterTurnId,
       text,
       images,
       contextMentions: options?.contextMentions,
@@ -12712,7 +12811,7 @@ export const useAppStore = create<AppState>()(
     });
     return true;
   },
-  guideWorkspaceRun: async ({ text, receiptId, target }) => {
+  guideWorkspaceRun: async ({ text, receiptId, queuedMessageId, target }) => {
     const initial = get();
     const scopeKey = resolveSessionWorkspaceKey(initial.currentWorkspace);
     const sessionId = initial.currentSessionId;
@@ -12729,7 +12828,12 @@ export const useAppStore = create<AppState>()(
     const queue = initial.workspaceTurnQueue;
     const entry = receiptId ? queue?.entries.find(candidate => candidate.receipt.receiptId === receiptId) : null;
     if (receiptId && (!entry || !isQueuedWorkspaceGuidanceEligible(entry))) return false;
-    const guidanceText = entry?.instruction.payload.text || text;
+    const chatMessage = queuedMessageId ? initial.queuedUserMessage : null;
+    if (queuedMessageId && (receiptId || scopeKey !== GLOBAL_CHAT_KEY ||
+      chatMessage?.id !== queuedMessageId || chatMessage.sessionKey !== sessionKey ||
+      (chatMessage.afterTurnId && chatMessage.afterTurnId !== target.turnId) ||
+      !isQueuedChatGuidanceEligible(chatMessage))) return false;
+    const guidanceText = entry?.instruction.payload.text || chatMessage?.text || text;
     if (!guidanceText || !isWorkspaceGuidanceText(guidanceText)) return false;
     const eventId = createWorkspaceRuntimeIdentity("guidance");
     const blockId = entry?.receipt.userBlockId ?? initial._nextTaskId();
@@ -12750,6 +12854,8 @@ export const useAppStore = create<AppState>()(
             getPendingSessionCancellation(sessionKey)))) return null;
         const owner = candidate.conversationTurns.find(turn => turn.id === target.turnId);
         if (!owner || (stage === "persist" && owner.runtimeOutcome?.status === "completed")) return null;
+        const ownsChatMessage = !!chatMessage && candidate.queuedUserMessage === chatMessage;
+        if (chatMessage && stage === "persist" && !ownsChatMessage) return null;
         const currentQueue = candidate.workspaceTurnQueue;
         if (stage === "persist" && currentQueue?.version !== queue?.version) return null;
         const currentEntry = entry && currentQueue?.entries.find(item => item.receipt.receiptId === entry.receipt.receiptId);
@@ -12772,6 +12878,8 @@ export const useAppStore = create<AppState>()(
           .map(turn => turn.id === target.turnId ? { ...turn, blockIds: [...turn.blockIds, blockId] } : turn);
         return {
           ...(promoted ? { workspaceTurnQueue: promoted.state } : {}),
+          // A newer Chat submission may replace the slot while storage commits.
+          ...(ownsChatMessage ? { queuedUserMessage: null } : {}),
           taskFlow: [...candidate.taskFlow.filter(block => block.turnId !== sourceTurnId || !sourceTurnId), guidanceBlock],
           conversationTurns,
           ...resolveSessionTranscriptPageMetadata({
@@ -12789,7 +12897,8 @@ export const useAppStore = create<AppState>()(
         event: {
           schemaVersion: RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "guidance.admitted",
           sequence: checkpoint.aggregate.nextSequence, at: Math.max(Date.now(), checkpoint.aggregate.updatedAt),
-          eventId, run: target, text: guidanceText, ...(receiptId ? { sourceReceiptId: receiptId } : {}),
+          eventId, run: target, text: guidanceText,
+          ...(receiptId || queuedMessageId ? { sourceReceiptId: receiptId || queuedMessageId } : {}),
         },
       }));
       if (result.disposition === "conflict") {
@@ -12860,6 +12969,36 @@ export const useAppStore = create<AppState>()(
       chars: consumed.text.length,
     });
     return consumed;
+  },
+  restoreReturnedWorkspaceDrafts: (expectedQueue, draftText, hasDraftPayload) => {
+    const state = get();
+    const queue = state.workspaceTurnQueue;
+    const drafts = queue?.returnedDrafts;
+    if (queue !== expectedQueue || !drafts?.length || !isSessionRuntimeActive(state, queue.sessionKey) ||
+      resolveActiveSessionPlanLifecycleEpoch(state, queue.sessionKey) !== queue.sessionEpoch) return null;
+    const consumed = reduceWorkspaceTurnQueue(queue, {
+      type: "consume_returned_drafts", expectedVersion: queue.version, at: Math.max(Date.now(), queue.updatedAt),
+      sessionKey: queue.sessionKey, sessionEpoch: queue.sessionEpoch,
+    });
+    if (consumed.disposition !== "applied") return null;
+
+    const text = [draftText, ...drafts.map(draft => draft.text)].filter(Boolean).join("\n\n");
+    const contextMentions = [...new Set([...state.contextMentions, ...drafts.flatMap(draft => draft.contextMentions ?? [])])];
+    const attachedFiles = mergeAttachedFiles(state.attachedFiles, drafts.flatMap(draft => draft.attachedFiles ?? []));
+    const restorePlan = !hasDraftPayload && !state.lockedComposerIntent &&
+      drafts.length === 1 && drafts[0].dispatchHints?.explicitIntent === "plan";
+    set({
+      workspaceTurnQueue: consumed.state,
+      input: text,
+      contextMentions,
+      attachedFiles,
+      ...(restorePlan ? { lockedComposerIntent: "plan" } : {}),
+    });
+    return {
+      text,
+      images: drafts.flatMap(draft => draft.images ?? []),
+      knowledgeReferences: drafts.flatMap(draft => draft.knowledgeReferences ?? []),
+    };
   },
   acceptWorkspaceInstruction: async (input) => {
     let initial = get();
@@ -15134,6 +15273,7 @@ export const useAppStore = create<AppState>()(
 
 
     queuedUserMessageId?: string;
+    onQueuedReplayPreflight?: (settled: Promise<unknown>) => void;
     submissionOriginSessionKey?: string;
     workspaceInstructionClaim?: WorkspaceInstructionDispatchClaim;
     adoptExistingTurn?: boolean;
@@ -15170,7 +15310,7 @@ export const useAppStore = create<AppState>()(
             runIdOverride: executionChoice.runId, executionResumeRequestId: requestId, resolvedIntent: intent, runtimeIntentOverride: intent,
             skipIntentResolution: true, submissionOriginSessionKey: executionChoice.sessionKey });
         },
-        stop: turnId => { get().closeTurnAsCanceled(turnId, { reason: "user_cancelled", message: "用户停止了暂停的任务。" }); },
+        stop: turnId => { get().closeTurnAsCanceled(turnId, { reason: "user_cancelled", message: "用户停止了暂停的任务。", returnQueuedMessages: true }); },
       }).catch(error => logStoreEvent("runtime_v2_blocker_resolution_failed", { requestId: executionChoice.requestId, error: String(error) }));
       return true;
     }
@@ -15977,7 +16117,7 @@ export const useAppStore = create<AppState>()(
         });
       },
       startBlockingPreflight: (blockingPreflightEffect) => {
-        void startSubmitBlockingPreflightEffect({
+        const preflight = startSubmitBlockingPreflightEffect({
           effect: blockingPreflightEffect,
           runIntentPreflight: async (request) => {
             const usageOwner = blockingPreflightEffect.originalOptions?.workspaceInstructionClaim;
@@ -16159,6 +16299,7 @@ export const useAppStore = create<AppState>()(
           },
           logStoreEvent,
         });
+        options?.onQueuedReplayPreflight?.(preflight);
       },
       logStoreEvent,
     });
@@ -16384,6 +16525,7 @@ export const useAppStore = create<AppState>()(
       turnTitle,
       preferredLanguage,
       preservePlanState,
+      preserveComposerDraft: !!options?.queuedUserMessageId,
       preserveComposerMode: (!!options?.approvedPlanContinuation &&
         sessionGet().workspaceTurnQueue?.entries[0]?.instruction.source === "plan_adjustment") ||
         (isHidden && reuseCurrentTurn && !!existingTurn?.approvedPlanContinuation),
@@ -16394,6 +16536,13 @@ export const useAppStore = create<AppState>()(
     });
     if (visibleTurnSubmission.adoptionDecision.kind === "rejected") {
       return false;
+    }
+    if (options?.queuedUserMessageId) {
+      get().clearQueuedUserMessage({
+        expectedId: options.queuedUserMessageId,
+        disposition: "consumed",
+        reason: "replay_run_lease_acquired",
+      });
     }
     const selectedChoiceText = visibleTurnSubmission.selectedChoiceText;
     const markUserContextItemFailed = visibleTurnSubmission.markUserContextItemFailed;

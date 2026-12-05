@@ -1,11 +1,14 @@
 import { workspacePathsReferToSameFile } from "../workspacePaths";
+import { describeWorkspaceToolFailure } from "../workspaceToolFailure";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2ResultKind } from "./contracts";
 import type { RuntimeV2Event } from "./events";
 import {
   deriveRuntimeV2ExecutionContract,
   runtimeV2ExecutionContractMutationTargets,
+  runtimeV2ExecutionContractSlots,
 } from "./executionContract";
+import { runtimeV2ContractValidationAttempts } from "./executionContractCoverage";
 import {
   runtimeV2DirectExecuteContractCoverage,
   runtimeV2DirectExecuteReadyForConclusion,
@@ -43,6 +46,13 @@ export interface RuntimeV2TerminalManualCheckFact {
   readonly expectedOutcome: string;
 }
 
+interface RuntimeV2TerminalContractCheckFact {
+  readonly expectedOutcome: string;
+  readonly status: "passed" | "failed" | "not_executed" | "unverified";
+  readonly reasonCode?: string;
+  readonly detail?: string;
+}
+
 export interface RuntimeV2TerminalAcceptanceFacts {
   readonly hasApprovedWorkPlan: boolean;
   readonly hasExecutionContract: boolean;
@@ -65,6 +75,7 @@ export interface RuntimeV2TerminalAcceptanceFacts {
     readonly unexecutedReasons: readonly string[];
   };
   readonly unityChecks: readonly RuntimeV2TerminalUnityCheckFact[];
+  readonly contractChecks: readonly RuntimeV2TerminalContractCheckFact[];
   readonly manualChecklist: readonly RuntimeV2TerminalManualCheckFact[];
   readonly reviewLedger: RuntimeV2ReviewDispositionLedger;
   readonly hasPostApprovalGuidance: boolean;
@@ -197,15 +208,33 @@ export function deriveRuntimeV2TerminalAcceptanceFacts(
     }),
   );
   const currentPassed = currentValidations.filter((event) => event.passed);
-  const currentFailed = allValidationAttempts.filter(
-    (event) => !event.passed && event.sequence > latestMutationSequence,
-  );
+  const currentFailed = currentValidations.filter((event) => !event.passed);
   const passedTargets = [...new Set(
     currentPassed.map((event) => event.presentation?.target?.trim() || "").filter(Boolean),
   )];
   const failedTargets = [...new Set(
     currentFailed.map((event) => event.presentation?.target?.trim() || "").filter(Boolean),
   )];
+
+  const attempts = executionContract ? runtimeV2ContractValidationAttempts(aggregate, executionContract) : undefined;
+  const contractChecks = executionContract && contractCoverage
+    ? runtimeV2ExecutionContractSlots(executionContract).map(({ index, check, slotId }): RuntimeV2TerminalContractCheckFact => {
+        const attempt = attempts?.get(slotId);
+        const desktopNotRequested = check.kind === "desktop" && !aggregate.objective.desktopValidationRequested;
+        const status = desktopNotRequested ? "not_executed"
+          : !contractCoverage.missingValidationIndexes.includes(index) ? "passed"
+          : attempt && isRuntimeV2ValidationAttempt(attempt) ? (attempt.passed ? "unverified" : "failed")
+          : "not_executed";
+        return {
+          expectedOutcome: check.expectedOutcome,
+          status,
+          ...(status !== "passed" && {
+            reasonCode: desktopNotRequested ? "desktop_validation_not_requested" : attempt?.failureReasonCode,
+            detail: attempt?.passed ? undefined : attempt?.presentation?.observationSummary,
+          }),
+        };
+      })
+    : [];
 
   const unityChecks: RuntimeV2TerminalUnityCheckFact[] = [];
   for (const check of [deriveUnityCompilation(aggregate), deriveUnityShaderImport(aggregate)]) {
@@ -313,6 +342,7 @@ export function deriveRuntimeV2TerminalAcceptanceFacts(
       unexecutedReasons,
     },
     unityChecks,
+    contractChecks,
     manualChecklist,
     reviewLedger,
     hasPostApprovalGuidance,
@@ -458,6 +488,20 @@ export function renderRuntimeV2AcceptanceSection(
         ? "- 最新修改后的自动验证：0 次通过。"
         : "- Automated checks after latest change: 0 passed.",
     );
+  }
+
+  if (facts.contractChecks.length) {
+    const statuses = zh
+      ? { passed: "通过", failed: "执行失败", not_executed: "未执行", unverified: "缺少当前版本的有效回执" }
+      : { passed: "Passed", failed: "Failed", not_executed: "Not run", unverified: "Missing a valid current receipt" };
+    const checks = facts.contractChecks.map(check => {
+      const reason = check.reasonCode === "desktop_validation_not_requested"
+        ? (zh ? "本轮未要求真实桌面验证" : "Real desktop validation was not requested")
+        : describeWorkspaceToolFailure(check.reasonCode, language)?.cardMessage || check.detail;
+      const detail = reason?.trim().replace(/\s+/g, " ").slice(0, 400);
+      return `  - ${check.expectedOutcome.replace(/\s+/g, " ")} · ${statuses[check.status]}${detail ? ` · ${detail}` : ""}`;
+    });
+    lines.push(`${zh ? "- 当前契约验收清单" : "- Current contract checks"}\n${checks.join("\n")}`);
   }
 
   for (const unity of facts.unityChecks) {

@@ -91,19 +91,30 @@ export function deriveRuntimeV2WorkspaceNetChanges(
   const changes = new Map<string, {
     beforeVersion: string | null | undefined;
     version: string | null;
+    sequence: number;
     discontinuous: boolean;
   }>();
+  const presentObservations = new Map<string, { version: string; sequence: number }>();
   const key = (target: string) => normalizeValidationWorkspaceCwd(target, workspaceKey);
   const writes = new Set(runtimeV2WorkspaceChangeReceipts(aggregate));
   for (const receipt of aggregate.events) {
     if (receipt.sequence <= afterSequence) continue;
+    const observations = receipt.type === "observation.recorded" ? [receipt.evidence]
+      : receipt.type === "tool.completed" && receipt.status === "succeeded" && receipt.receiptOrigin !== "replayed"
+        ? receipt.evidence : [];
+    for (const observation of observations) {
+      if (observation.kind !== "source" || !isRuntimeV2FileVersion(observation.version)) continue;
+      const path = key(observation.target);
+      const version = comparableMutationVersion(observation.version);
+      if (path && version && version !== "deleted") presentObservations.set(path, { version, sequence: receipt.sequence });
+    }
     if (receipt.type === "tool.completed" && receipt.presentation?.toolName === "run_command") {
       for (const observed of receipt.observedWorkspaceRemovals || []) {
         const path = key(observed.target);
         if (!path) continue;
         const prior = changes.get(path);
         if (prior && prior.beforeVersion === "deleted" && prior.version === comparableMutationVersion(observed.priorMutationVersion)) {
-          changes.set(path, { ...prior, version: "deleted" });
+          changes.set(path, { ...prior, version: "deleted", sequence: receipt.sequence });
         }
       }
     }
@@ -118,22 +129,29 @@ export function deriveRuntimeV2WorkspaceNetChanges(
       const previous = comparableMutationVersion(evidence.previousVersion ?? (created ? "deleted" : evidence.previousVersion));
       const version = comparableMutationVersion(evidence.version) ?? null;
       const prior = changes.get(path);
+      const observed = presentObservations.get(path);
+      const priorVersion = prior?.version === "deleted" && observed && observed.sequence > prior.sequence
+        ? observed.version : prior?.version;
       changes.set(path, {
         beforeVersion: prior ? prior.beforeVersion : previous,
         version,
+        sequence: receipt.sequence,
         discontinuous: Boolean(prior?.discontinuous || prior && previous &&
-          previous !== prior.version && !(previous === "present" && prior.version !== "deleted")),
+          previous !== priorVersion && !(previous === "present" && priorVersion !== "deleted")),
       });
     }
   }
-  const net: RuntimeV2WorkspaceNetChange[] = [...changes].map(([target, { beforeVersion, version, discontinuous }]) => ({
-    target, beforeVersion, version,
-    status: discontinuous || beforeVersion === null || version === null ? "unverified"
-      : beforeVersion === version ? "unchanged"
-      : version === "deleted" ? "deleted"
-      : beforeVersion === "deleted" ? "created"
-      : "modified",
-  }));
+  const net: RuntimeV2WorkspaceNetChange[] = [...changes].map(([target, { beforeVersion, version, sequence, discontinuous }]) => {
+    const observed = presentObservations.get(target);
+    const recreated = version === "deleted" && observed && observed.sequence > sequence;
+    return {
+      target, beforeVersion, version: recreated ? observed.version : version,
+      status: recreated || discontinuous || beforeVersion === null || version === null ? "unverified"
+        : beforeVersion === version ? "unchanged"
+        : version === "deleted" ? "deleted"
+        : beforeVersion === "deleted" ? "created" : "modified",
+    };
+  });
   if (afterSequence === -1) workspaceNetChangesByLedger.set(aggregate.events, { workspaceKey, changes: net });
   return net;
 }

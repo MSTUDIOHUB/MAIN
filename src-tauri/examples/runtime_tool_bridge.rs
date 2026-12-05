@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 use tauri_app_lib::{
-    harness::permissions::{PermissionGuard, ShellPermissionApproval},
+    harness::permissions::ShellPermissionApproval,
     session_store::{CompareAndSwapSessionSnapshotRequest, SessionKey, SessionStore},
     skill_packages, trusted_execution,
 };
@@ -296,6 +296,7 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
                 .map_err(|error| error.to_string())?;
             tauri_app_lib::inspect_unity_assembly_dependencies(&root, &sources)
         }
+        "inspect_unity_source_fragment" => tauri_app_lib::probe_unity_source_fragment(&root).map(|fragment| json!(fragment)),
         "unity_compile_project" => {
             let targets: Vec<String> = serde_json::from_value(args["targets"].clone())
                 .map_err(|error| error.to_string())?;
@@ -333,8 +334,15 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
             serde_json::to_value(result).map_err(|error| error.to_string())
         }
         "shell_permission_preflight" => {
-            let guard = PermissionGuard::from_workspace(&root).map_err(|e| e.to_string())?;
-            serde_json::to_value(guard.inspect(command)).map_err(|e| e.to_string())
+            let decision = tauri_app_lib::inspect_workspace_shell_permission(
+                &root, command, args["workingDirectory"].as_str(), args["validateExecution"].as_bool().unwrap_or(false),
+            )?;
+            serde_json::to_value(decision).map_err(|e| e.to_string())
+        }
+        "assert_workspace_files" => {
+            let assertions = serde_json::from_value(args["assertions"].clone()).map_err(|e| e.to_string())?;
+            let result = tauri_app_lib::check_workspace_files(&root, assertions)?;
+            serde_json::to_value(result).map_err(|e| e.to_string())
         }
         "run_command" => {
             let approval: Option<ShellPermissionApproval> = args

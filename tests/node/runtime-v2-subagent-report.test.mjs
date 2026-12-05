@@ -67,7 +67,8 @@ function loadTs(relativePath, mocks = {}) {
 }
 
 const reportApi = loadTs("src/lib/runtime-v2/subagentReport.ts");
-const handoffApi = loadTs("src/lib/runtime-v2/subagentHandoff.ts", { "./subagentReport": reportApi });
+const contractsApi = loadTs("src/lib/runtime-v2/contracts.ts");
+const handoffApi = loadTs("src/lib/runtime-v2/subagentHandoff.ts", { "./subagentReport": reportApi, "./contracts": contractsApi });
 const subagentApi = loadTs("src/lib/runtime-v2/subagents.ts");
 const evidence = Array.from({ length: 35 }, (_, index) => ({
   id: `child:source:E${index + 1}`,

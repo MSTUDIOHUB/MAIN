@@ -866,3 +866,75 @@ test("oMLX outbound cache compatibility preserves >=90% shared prefix when tail 
     omlxCompat.resetOmlxOutboundCacheCompatibilityForTest();
   }
 });
+
+test("unity_project_fragment receipt is classified as not_executed and excluded from failedOperationCount", () => {
+  const { runtimeV2ToolOutcomePresentation } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/toolOutcomePresentation.ts"));
+  const { isRuntimeV2UnexecutedToolReceipt } = loadTs(path.join(workspaceRoot, "src/lib/runtime-v2/toolReceipt.ts"));
+  const { turn, run } = makeIdentity("turn-frag-unexec", "run-frag-unexec");
+  let state = runtimeV2.transition(null, {
+    schemaVersion: runtimeV2.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+    sequence: 0,
+    eventId: "fu-0",
+    at: 1000,
+    type: "turn.admitted",
+    turn,
+    strategy: "execute",
+    objective: "Fix Unity script",
+    constraints: [],
+    acceptanceCriteria: [],
+    acceptanceCriterionIds: ["c1"],
+  });
+  state = runtimeV2.transition(state, {
+    schemaVersion: runtimeV2.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+    sequence: 1,
+    eventId: "fu-1",
+    at: 1001,
+    run,
+    type: "run.started",
+    phase: "validating",
+  });
+  const compileCmd = {
+    idempotencyKey: "compile-frag-key",
+    kind: "execute_tool",
+    phase: "validating",
+    run,
+    payload: {
+      toolName: "unity_compile_project",
+      runtimeOwnedUnityCompile: true,
+      editorCheckKind: "csharp",
+      mutationSequence: 1,
+      target: "Assets/A.cs",
+    },
+  };
+  state = runtimeV2.transition(state, {
+    schemaVersion: runtimeV2.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+    sequence: 2,
+    eventId: "fu-2",
+    at: 1002,
+    run,
+    type: "command.scheduled",
+    command: compileCmd,
+  });
+  const compileEvent = {
+    schemaVersion: runtimeV2.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+    sequence: 3,
+    eventId: "fu-3",
+    at: 1003,
+    run,
+    type: "tool.completed",
+    idempotencyKey: "compile-frag-key",
+    status: "blocked",
+    failureKind: "target_invalid",
+    failureReasonCode: "unity_project_fragment",
+    modelContent: JSON.stringify({ status: "project_fragment", kind: "csharp" }),
+    evidence: [],
+  };
+  state = runtimeV2.transition(state, compileEvent);
+
+  assert.equal(isRuntimeV2UnexecutedToolReceipt(compileEvent), true);
+  const presented = runtimeV2ToolOutcomePresentation(compileEvent, "zh");
+  assert.equal(presented.toolOutcome, "not_executed");
+  assert.match(presented.message, /Unity 源码片段/);
+  const evidence = runtimeV2.summarizeRuntimeV2ExecuteEvidence(state, { isMutationToolName: () => false });
+  assert.equal(evidence.failedOperationCount, 0);
+});

@@ -1218,7 +1218,8 @@ test("an unrequested legacy desktop check cannot erase static passes or keep an 
   assert.deepEqual(coverage(state).missingValidationIndexes, [2]);
   const terminal = end({ aggregate: state, signal: new AbortController().signal, language: "en" });
   assert.equal(terminal.resultKind, "partial");
-  assert.match(terminal.finalMarkdown, /desktop restart remains unverified/);
+  const final = runtime.buildRuntimeV2FinalProjection(state, "final", terminal.resultKind, terminal.resultReason, terminal.finalMarkdown, "en");
+  assert.match(final.markdown, /desktop restart remains unverified · Not run · Real desktop validation was not requested/);
   assert.equal(runtime.decideNextCommands(state, terminal)[0].kind, "finalize_turn");
   await assertSingleAcceptanceConclusion(state, terminal);
 });
@@ -3354,6 +3355,37 @@ function providerRecoveryFixture(request, options, aggregate = executeAggregate(
     projections,
   };
 }
+
+test("provider presentation cleanup waits for the matching durable tool commentary", async () => {
+  const commentary = "I will inspect the entry point before making changes.";
+  let cleanupCount = 0;
+  const fixture = providerRecoveryFixture(async ({ deferPresentationCleanup }) => {
+    deferPresentationCleanup(() => {
+      assert.equal(fixture.projections.find(entry => entry.audience === "chat_milestone")?.projection.markdown, commentary);
+      cleanupCount += 1;
+    });
+    return {
+      visibleText: commentary,
+      toolCalls: [{ id: "read", name: "read_file", arguments: { path: "src/main.ts" } }],
+      diagnostics: [],
+    };
+  });
+  await fixture.controller.driveOnce();
+  assert.equal(cleanupCount, 1);
+});
+
+test("cancelling a model request immediately releases retained provider presentation", async () => {
+  const controller = new AbortController();
+  let cleanupCount = 0;
+  const fixture = providerRecoveryFixture(async ({ deferPresentationCleanup }) => {
+    deferPresentationCleanup(() => { cleanupCount += 1; });
+    controller.abort();
+    assert.equal(cleanupCount, 1);
+    controller.signal.throwIfAborted();
+  }, { abortSignal: controller.signal });
+  await fixture.controller.driveOnce();
+  assert.equal(cleanupCount, 1);
+});
 
 test("deterministic provider rejection persists its terminal boundary in the failed request receipt", async () => {
   const { PROVIDER_REQUEST_REJECTED } = loadTs("src/lib/providerRequestFailure.ts");

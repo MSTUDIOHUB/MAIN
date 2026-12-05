@@ -739,6 +739,30 @@ test("an identical milestone never suppresses the terminal Turn projection", asy
   assert.equal(state.conversationTurns[0].runtimeOutcome?.resultKind, "success");
 });
 
+test("final publication and duplicate after cold restore persist the exact elapsed Turn time", async () => {
+  const harness = createHarness();
+  harness.setState({ conversationTurns: [
+    { id: "turn-a", blockIds: [1], elapsedTime: 0 },
+    { id: "another-turn", blockIds: [], elapsedTime: 9 },
+  ] });
+  const starting = aggregate();
+  const terminalOutcome = { resultKind: "partial", reason: "missing_project", completedAt: 9001, finalProjectionId: "fragment-final" };
+  const closed = aggregate({
+    events: [{ type: "turn.admitted", turn: starting.turn, at: 1000 }],
+    run: { ...starting.run, status: "completed", terminalOutcome },
+    phase: "completed",
+    terminalOutcome,
+  });
+  const final = { audience: "final", kind: "final", id: "fragment-final", dedupeKey: "turn-a:final", markdown: "Partially completed" };
+  await harness.port.publish({ aggregate: closed, audience: "final", projection: final });
+  assert.deepEqual(harness.getState().conversationTurns.map(turn => turn.elapsedTime), [8, 9]);
+  harness.setState({ conversationTurns: harness.getState().conversationTurns.map(turn =>
+    turn.id === "turn-a" ? { ...turn, elapsedTime: 0 } : turn) });
+  await harness.port.publish({ aggregate: closed, audience: "final", projection: final });
+  assert.deepEqual(harness.getState().conversationTurns.map(turn => turn.elapsedTime), [8, 9]);
+  assert.equal(harness.getState().taskFlow.filter(block => block.visibility === "assistant_final").length, 1);
+});
+
 test("V2 child ledger reconciles into ChatArea and Subagents panel lifecycle records", async () => {
   const harness = createHarness();
   const childRun = (suffix) => ({

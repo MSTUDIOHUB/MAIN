@@ -1,5 +1,5 @@
 // @ts-nocheck
-import { isQueuedWorkspaceGuidanceEligible } from "../store/workspaceGuidance";
+import { isQueuedChatGuidanceEligible, isQueuedWorkspaceGuidanceEligible } from "../store/workspaceGuidance";
 import React, { useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
 import { IconAt, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconChevronUp as IconChevronUpIcon, IconImageIcon, IconRefresh, IconSearch, IconSettings, IconStop, IconZap, IconGlobe, IconShield, IconSubagent, IconGauge } from "./Icons";
 import MainOnboardingPanel from "./MainOnboardingPanel";
@@ -7,7 +7,7 @@ import ProjectInitReviewModal from "./ProjectInitReviewModal";
 import KnowledgePicker from "./KnowledgePicker";
 import { getKnowledgePickerSession, applyKnowledgePickerSelection } from "../lib/knowledgePicker";
 import { knowledgeReferenceIdentity, type KnowledgeReference } from "../lib/knowledgeReferences";
-import { resolveSessionRuntimeKey, resolveSessionWorkspaceKey } from "../lib/sessionTypes";
+import { GLOBAL_CHAT_KEY, resolveSessionRuntimeKey, resolveSessionWorkspaceKey } from "../lib/sessionTypes";
 import { getLiveTurnProviderUsage, subscribeTurnProviderUsage, summarizeTurnProviderUsage } from "../lib/providerTokenUsage";
 import ToggleSwitch from "./ToggleSwitch";
 import type { ProjectInitReviewPhase } from "./ProjectInitReviewModal";
@@ -16,6 +16,7 @@ import { compressImage, getImageFilesFromClipboard, processImageFile } from "../
 import { estimateTokens } from "../lib/contextTrim";
 import { ingestAttachmentBytes } from "../lib/ipc";
 import { useAppStore } from "../store/useAppStore";
+import { getPendingSessionCancellation } from "../store/sessionCancellationBarrier";
 import { useEffectiveThemeMode } from "./useThemePalette";
 import type { AgentMessage, ContentPart } from "../lib/agentMessages";
 import { createWorkspaceFileIndexController } from "../lib/workspaceFileIndex";
@@ -38,7 +39,7 @@ import {
   buildProjectRulesPreview,
   updateProjectRulesPreview,
 } from "../lib/projectInit";
-import { parseGrillMeCommand } from "../lib/grillMe";
+import { GRILL_ME_COMMAND, GRILL_ME_COMMAND_ALIASES, parseGrillMeCommand } from "../lib/grillMe";
 import type { ProjectInitPreview } from "../lib/projectInit";
 import { projectInitIpcIo } from "../lib/projectInitIpc";
 import {
@@ -344,12 +345,15 @@ export default function Composer({
   const setWebSearchEnabled = useAppStore((s) => s.setWebSearchEnabled);
   const setWebSearchProvider = useAppStore((s) => s.setWebSearchProvider);
   const [draftInput, setDraftInput] = useState(storeInput);
+  const [draftOwnerKey, setDraftOwnerKey] = useState(knowledgeOwnerKey);
+  const lastSyncedStoreInput = useRef(storeInput);
   const [debouncedInput, setDebouncedInput] = useState(storeInput);
   const mainIntentShortcuts = useMemo(
     () => getMainIntentShortcuts(language === "en" ? "en" : "zh", { mainModeKey: "main_mode" }),
     [language],
   );
   const isLightTheme = themeMode === "light";
+  const isChatComposer = resolveSessionWorkspaceKey(currentWorkspace) === GLOBAL_CHAT_KEY;
   const composerCanStop = typeof isRunActive === "boolean" ? isRunActive : isStreaming;
   const resolvedTurnIngressMode: TurnIngressMode = turnIngressMode || (
     composerCanStop ? "guidance_or_queue" : "submit"
@@ -380,9 +384,13 @@ export default function Composer({
   const mentionHintUpDown = language === "en" ? "↑↓ Navigate" : "↑↓ 导航";
   const mentionHintEnter = language === "en" ? "↵ Select" : "↵ 选择";
   const mentionHintEsc = language === "en" ? "Esc Close" : "Esc 关闭";
-  const concurrentSubmitButtonTitle = language === "en"
-    ? "Queue as a durable next turn. It will start in FIFO order after the current run. Enter queues by default."
-    : "排队为持久化的新回合；当前执行结束后按 FIFO 顺序开始。回车默认排队。";
+  const concurrentSubmitButtonTitle = isChatComposer
+    ? (language === "en"
+      ? "Enter queues this message for after the current turn. Chat keeps the most recent queued message."
+      : "回车默认排队，当前回合正常结束后发送。聊天队列保留最近一条消息。")
+    : (language === "en"
+      ? "Enter queues this message. Queued messages start in order after normal completion and return to the composer when you stop the current turn."
+      : "回车默认排队。当前回合正常结束后按顺序发送，手动停止时退回输入框。");
   const autoReviewTitle = language === "en"
     ? "Auto Review approves eligible actions within this session’s allowed scopes. Desktop control and destructive actions require approval each time."
     : "自动审查会批准本会话授权范围内的操作。桌面控制和破坏性操作每次单独审批。";
@@ -408,22 +416,31 @@ export default function Composer({
   const workspaceQueueEntries = workspaceTurnQueue?.sessionKey === activeSessionKey
     ? workspaceTurnQueue?.entries || []
     : [];
+  const workspaceDraftsReady = workspaceTurnQueue?.sessionKey === activeSessionKey &&
+    Boolean(workspaceTurnQueue?.returnedDrafts?.length);
   // The idle head passes through durable admission before it starts. Only
   // entries waiting behind another turn belong in the visible queue.
   const queuedWorkspaceEntries = workspaceQueueEntries.filter((entry, index) =>
     (entry.status === "persisting" || entry.status === "queued") &&
     (index > 0 || composerRunActive)
   );
-  const workspaceComposer = Boolean(String(currentWorkspace || "").trim());
-  const visibleLegacyQueuedMessage = workspaceComposer ? null : queuedUserMessage;
-  const queuedTurnCount = queuedWorkspaceEntries.length + (visibleLegacyQueuedMessage ? 1 : 0);
+  const queuedChatMessage = isChatComposer && activeSessionKey &&
+    (!queuedUserMessage?.sessionKey || queuedUserMessage.sessionKey === activeSessionKey)
+    ? queuedUserMessage : null;
+  const queuedTurnCount = queuedWorkspaceEntries.length + (queuedChatMessage ? 1 : 0);
   const queuedGuidanceAvailable = composerGuidanceAvailable && runtimeV2Guidance && !guidancePending && !activeGuidance;
   const queuedRows = queuedWorkspaceEntries.map(entry => ({
     id: entry.receipt.receiptId,
     text: entry.instruction.payload.text,
-    guide: isQueuedWorkspaceGuidanceEligible(entry),
+    guidanceSource: isQueuedWorkspaceGuidanceEligible(entry) ? { receiptId: entry.receipt.receiptId } : null,
   }));
-  if (visibleLegacyQueuedMessage) queuedRows.push({ id: visibleLegacyQueuedMessage.id, text: visibleLegacyQueuedMessage.text, guide: false });
+  if (queuedChatMessage) queuedRows.push({
+    id: queuedChatMessage.id,
+    text: queuedChatMessage.text,
+    guidanceSource: queuedChatMessage.sessionKey === activeSessionKey &&
+      (!queuedChatMessage.afterTurnId || queuedChatMessage.afterTurnId === guidanceTarget?.turnId) &&
+      isQueuedChatGuidanceEligible(queuedChatMessage) ? { queuedMessageId: queuedChatMessage.id } : null,
+  });
   const activeGuidancePreview = String(activeGuidance?.text || "").trim();
   const hasGuidanceUnsupportedPayload =
     contextMentions.length > 0 || attachedFiles.length > 0 || pendingImages.length > 0;
@@ -535,10 +552,80 @@ export default function Composer({
     return () => clearTimeout(timer);
   }, [draftInput]);
 
+  const mergeRestoredDraftContext = useCallback(({ images, knowledgeReferences: references }) => {
+    if (images?.length) setPendingImages(current => [...new Set([...current, ...images])]);
+    if (references?.length) setKnowledgeReferences(current => [...new Map(
+      [...current, ...references].map(reference => [knowledgeReferenceIdentity(reference), reference]),
+    ).values()]);
+  }, []);
+
   useEffect(() => {
-    if (composerRunActive) return;
+    const ownerChanged = draftOwnerKey !== knowledgeOwnerKey;
+    if (ownerChanged) {
+      setDraftOwnerKey(knowledgeOwnerKey);
+      setPendingImages([]);
+    } else {
+      if (composerRunActive || queuedChatMessage || workspaceDraftsReady) return;
+      if (isChatComposer && lastSyncedStoreInput.current === storeInput) return;
+    }
+    lastSyncedStoreInput.current = storeInput;
     setDraftInput(storeInput || "");
-  }, [composerRunActive, storeInput]);
+  }, [composerRunActive, draftOwnerKey, isChatComposer, knowledgeOwnerKey, queuedChatMessage, storeInput, workspaceDraftsReady]);
+
+  useEffect(() => {
+    if (!workspaceDraftsReady || !workspaceTurnQueue || isSubmitPending || draftOwnerKey !== knowledgeOwnerKey) return;
+    const restored = useAppStore.getState().restoreReturnedWorkspaceDrafts(workspaceTurnQueue, draftInput, hasDraftPayload);
+    if (!restored) return;
+    setDraftInput(restored.text);
+    mergeRestoredDraftContext(restored);
+  }, [draftInput, draftOwnerKey, hasDraftPayload, isSubmitPending, knowledgeOwnerKey, mergeRestoredDraftContext,
+    workspaceDraftsReady, workspaceTurnQueue]);
+
+  useEffect(() => {
+    if (composerRunActive || !queuedChatMessage || !activeSessionKey || draftOwnerKey !== knowledgeOwnerKey) return;
+    let active = true;
+    const readOwnedQueue = () => {
+      const state = useAppStore.getState();
+      return active && state.getCurrentSessionKey() === activeSessionKey && state.queuedUserMessage === queuedChatMessage
+        ? state : null;
+    };
+    const settleQueuedChatMessage = async () => {
+      const cancellation = getPendingSessionCancellation(activeSessionKey);
+      if (cancellation) await cancellation.promise.catch(() => {});
+      const state = readOwnedQueue();
+      if (!state || state.isGenerating || !["idle", "error"].includes(state.agentStatus)) return;
+      const outcome = state.conversationTurns.find(turn => turn.id === queuedChatMessage.afterTurnId)?.runtimeOutcome;
+      const canReplay = queuedChatMessage.sessionKey === activeSessionKey && queuedChatMessage.afterTurnId === state.currentTurnId &&
+        outcome?.status === "completed" && outcome.resultKind && outcome.resultKind !== "canceled";
+      if (canReplay) {
+        try {
+          const replayed = await onSendMessage(queuedChatMessage.text, queuedChatMessage.images, {
+            queuedUserMessageId: queuedChatMessage.id,
+          });
+          if (replayed) return;
+        } catch (error) {
+          console.error("Failed to dispatch queued Chat message:", error);
+        }
+      }
+
+      const latest = readOwnedQueue();
+      if (!latest || latest.isGenerating || !["idle", "error"].includes(latest.agentStatus)) return;
+      if (!latest.clearQueuedUserMessage({ expectedId: queuedChatMessage.id, disposition: "restored" })) return;
+      const { text, contextMentions: mentions, attachedFiles: files } = queuedChatMessage;
+      const restoredDraft = [draftInput, text].filter(Boolean).join("\n\n");
+      setDraftInput(restoredDraft);
+      setStoreInput(restoredDraft, { preserveLockedComposerIntent: true });
+      if (!draftInput.trim() && !latest.lockedComposerIntent && queuedChatMessage.runtimeIntentOverride === "plan") {
+        setLockedComposerIntent("plan");
+      }
+      if (mentions?.length) setContextMentions([...new Set([...latest.contextMentions, ...mentions])]);
+      if (files?.length) setAttachedFiles(mergeAttachedFiles(latest.attachedFiles, files));
+      mergeRestoredDraftContext(queuedChatMessage);
+    };
+    void settleQueuedChatMessage();
+    return () => { active = false; };
+  }, [activeSessionKey, composerRunActive, draftInput, draftOwnerKey, knowledgeOwnerKey, mergeRestoredDraftContext,
+    onSendMessage, queuedChatMessage, setAttachedFiles, setContextMentions, setLockedComposerIntent, setStoreInput]);
 
   useEffect(() => {
     if (!restoreDraftRef) return;
@@ -719,14 +806,14 @@ export default function Composer({
         kind: "workspace_command" as const,
         key: "workspace:grill-me",
         optionId: "grill-me",
-        command: "/grill-me",
-        label: language === "en" ? "Grill-Me Plan Interview" : "追问式规划访谈",
+        command: GRILL_ME_COMMAND[language === "en" ? "en" : "zh"],
+        label: language === "en" ? "Grill-Me Plan Interview" : "先澄清需求",
         description: composerRunActive
           ? (language === "en" ? "Available after the current run stops." : "当前执行结束后可用。")
           : (language === "en"
             ? "Interview me on design tradeoffs and edge cases before finalizing the plan."
-            : "先围绕设计取舍与边界问题向我追问，对齐后再生成方案。"),
-        aliases: ["grill-me", "grill", "追问", "深度追问", "访谈", "interview"],
+            : "通过提问确认目标、范围和关键取舍，再生成方案。"),
+        aliases: [...GRILL_ME_COMMAND_ALIASES, "interview"],
         disabled: composerRunActive,
       },
       {
@@ -1311,6 +1398,7 @@ export default function Composer({
 
   const handleSubmitComposerMessage = useCallback(async () => {
     const textToSend = draftInput;
+    const storeInputAtSubmit = useAppStore.getState().input;
     const imagesToSend = [...pendingImages];
     const contextMentionsToSend = [...contextMentions];
     const attachedFilesToSend = attachedFiles.map((file) => normalizeAttachedFile(file));
@@ -1355,6 +1443,10 @@ export default function Composer({
         JSON.stringify(current) === JSON.stringify(knowledgeToSend) ? [] : current);
 
       const latestState = useAppStore.getState();
+      if (knowledgeOwnerRef.current === knowledgeOwnerToSend &&
+        storeInputAtSubmit && latestState.input === storeInputAtSubmit) {
+        setStoreInput("", { preserveLockedComposerIntent: true });
+      }
       // A locked intent is a one-shot capability owned by this exact accepted
       // submission. Clear it with a value CAS even if a busy Run kept or
       // changed the Store input while durable admission was pending.
@@ -2176,13 +2268,13 @@ export default function Composer({
                           <div className="min-w-0 flex-1 truncate text-[12px] leading-snug">
                             {row.text.trim() || (language === "en" ? "Turn with attachments or images" : "包含附件或图片的回合")}
                           </div>
-                          {queuedGuidanceAvailable && row.guide && (
+                          {queuedGuidanceAvailable && row.guidanceSource && (
                             <button
                               type="button"
                               data-testid="composer-guide-queued-message"
                               onClick={async () => {
                                 if (guidanceTarget && !await useAppStore.getState().guideWorkspaceRun({
-                                  receiptId: row.id, target: guidanceTarget,
+                                  ...row.guidanceSource, target: guidanceTarget,
                                 })) {
                                   setAttachmentNotice(language === "en" ? "Guidance could not be confirmed. Check the current turn and queue." : "引导未能确认，请查看当前回合和队列。");
                                 }
@@ -2565,7 +2657,7 @@ export default function Composer({
                 ) : (
                   <button
                     data-testid="composer-send-button"
-                    disabled={isComposerSubmitting || (!draftInput.trim() && contextMentions.length === 0 && attachedFiles.length === 0 && pendingImages.length === 0)}
+                    disabled={isComposerSubmitting || !hasDraftPayload}
                     onClick={handleSubmitComposerMessage}
                     className="bg-[#09090b] border border-[#27272a] text-[#a1a1aa] hover:bg-white hover:text-black w-8 h-8 flex items-center justify-center rounded-md transition-colors disabled:opacity-50 shadow-sm"
                   >

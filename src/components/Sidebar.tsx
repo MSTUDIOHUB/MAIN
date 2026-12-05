@@ -16,6 +16,7 @@ import {
   IconZap,
 } from "./Icons";
 import { createPortal } from "react-dom";
+import StudioHexCheckbox from "./StudioHexCheckbox";
 import { GLOBAL_CHAT_KEY, resolveSessionWorkspaceKey, useAppStore, type WorkspaceEntry } from "../store/useAppStore";
 import { useEffectiveThemeMode } from "./useThemePalette";
 import { looksLikeReasoningLeakTitle, normalizeConversationDisplayTitle } from "../lib/workflowModels";
@@ -733,7 +734,8 @@ export default function Sidebar({
   const renderSession = (scopeKey: string, session: any, activeSessionId: number | null) => {
     const isActive = activeScopeKey === scopeKey && session.id === activeSessionId;
     const sessionStatus = sessionStatuses[`${scopeKey}:${session.id}`] || "idle";
-    const showSessionStatus = sessionStatus && sessionStatus !== "idle";
+    const isRunning = sessionStatus === "running";
+    const runningLabel = isRunning ? (config.language === "en" ? "Running" : "正在运行") : undefined;
     return (
       <div
         key={session.id}
@@ -743,16 +745,30 @@ export default function Sidebar({
           isActive ? "bg-[#18181b] text-[#ffffff] shadow-sm" : "text-[#e4e4e7] hover:bg-[#18181b]"
         }`}
       >
-        <IconChat className={isActive ? "h-3.5 w-3.5 shrink-0 theme-text" : "h-3.5 w-3.5 shrink-0 text-[#71717a]"} />
-        {showSessionStatus && (
+        <span
+          className="flex h-[18px] w-4 shrink-0 items-center justify-center"
+          data-testid={isRunning ? "sidebar-session-running-icon" : undefined}
+          role={isRunning ? "img" : undefined}
+          aria-label={runningLabel}
+          title={runningLabel}
+        >
+          {isRunning ? (
+            <StudioHexCheckbox status="running" runningAnimation="rotate" />
+          ) : (
+            <IconChat
+              aria-hidden="true"
+              data-testid="sidebar-session-chat-icon"
+              className={isActive ? "h-3.5 w-3.5 shrink-0 theme-text" : "h-3.5 w-3.5 shrink-0 text-[#71717a]"}
+            />
+          )}
+        </span>
+        {!isRunning && sessionStatus !== "idle" && (
           <span
             className={`h-1.5 w-1.5 shrink-0 rounded-full ${
               sessionStatus === "error"
                 ? "bg-[#f87171]"
                 : sessionStatus === "pending_review"
                 ? "bg-[#facc15]"
-                : sessionStatus === "running"
-                ? "session-status-running"
                 : "bg-[var(--accent)]"
             }`}
             title={sessionStatus}

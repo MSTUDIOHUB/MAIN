@@ -619,6 +619,7 @@ export interface SubmitRunStatePatchInput<TConfig extends object> {
   currentNormalizedStreamState: NormalizedStreamState;
   effectiveWorkflowMode: LegacyWorkflowMode;
   preserveComposerMode?: boolean;
+  preserveComposerDraft?: boolean;
   preservePlanState: boolean;
   shouldGrantExecutionConsentForTurn: boolean;
   /** Plan execution authority is consumed only after Harness admission. */
@@ -1730,7 +1731,8 @@ export function resolveSubmitPreflightEffectAction<
     originalExplicitIntent: params.effect.request.explicitIntent,
   });
 
-  if (staleness.stale) {
+  const isQueuedReplay = !!params.effect.originalOptions?.queuedUserMessageId;
+  if (staleness.stale && !isQueuedReplay) {
     return {
       kind: "stale_discard",
       log: {
@@ -1745,7 +1747,7 @@ export function resolveSubmitPreflightEffectAction<
 
   if (
     (params.effect.sendOriginSessionKey && !params.isOriginSessionActive) ||
-    (params.effect.request.hasWorkspace && params.isOriginOwnerCurrent !== true)
+    ((params.effect.request.hasWorkspace || isQueuedReplay) && params.isOriginOwnerCurrent !== true)
   ) {
     return {
       kind: "skip_inactive_session",
@@ -2276,7 +2278,7 @@ export function buildSubmitRunStatePatch<TConfig extends object>(
     params.requiresPlanExecutionAdmission !== true;
   return {
     currentTurnId: params.turnId,
-    input: params.isHidden ? params.currentInput : "",
+    input: params.isHidden || params.preserveComposerDraft ? params.currentInput : "",
     preferredResponseLanguage: params.preferredLanguage,
     ...(params.shouldArchiveChoiceFeedback
       ? {
@@ -2288,7 +2290,7 @@ export function buildSubmitRunStatePatch<TConfig extends object>(
         }
       : {}),
     ...(params.preserveComposerMode ? {} : {
-      lockedComposerIntent: null,
+      ...(params.preserveComposerDraft ? {} : { lockedComposerIntent: null }),
       config: { ...params.currentConfig, workflowMode: params.effectiveWorkflowMode },
     }),
     pendingRunDecision: null,
@@ -2744,7 +2746,7 @@ export function resolveSubmitShortcutDecision(input: {
     ? mainIntentShortcut.rest.trimStart()
     : textAfterDebug;
   const modeScopedLockedComposerIntent =
-    input.lockedComposerIntent && isMainIntentShortcutAllowedInMainMode(input.lockedComposerIntent, input.currentMainModeKey)
+    !input.isQueuedReplay && input.lockedComposerIntent && isMainIntentShortcutAllowedInMainMode(input.lockedComposerIntent, input.currentMainModeKey)
       ? input.lockedComposerIntent
       : null;
   const directLockedComposerIntent = !input.isHidden && !mainDebugShortcut

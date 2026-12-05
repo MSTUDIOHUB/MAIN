@@ -11,6 +11,9 @@ import type { WebSearchProvider } from "./networkRead";
 import { serializeRuntimeV2CheckpointMap } from "./runtime-v2/checkpoint";
 import { mergeRuntimeV2CheckpointMaps } from "./runtime-v2/checkpointMerge";
 import { redactTerminalCredentials } from "./terminalCredentials";
+import { resolveSessionWorkspaceKey } from "./sessionTypes";
+import type { WorkspaceInstructionReceipt } from "./workspaceInstruction";
+import { normalizeWorkspaceInstructionLedger } from "../store/workspaceTurnQueue";
 import {
   createProjectSessionMutationCoordinator,
   isProjectSessionAdmissionProjectionOwned,
@@ -19,7 +22,12 @@ import {
 
 const projectSessionMutations = createProjectSessionMutationCoordinator();
 const projectSessionRevisionByOwner = new Map<string, number>();
-const projectSessionLedgerByOwner = new Map<string, { revision: number; checkpoints: unknown }>();
+const projectSessionLedgerByOwner = new Map<string, {
+  revision: number;
+  checkpoints: unknown;
+  returnedInstructions: unknown[];
+  workspaceTurnQueue?: unknown;
+}>();
 
 function projectSessionOwnerKey(workspace: string, sessionId: number | string): string {
   return `${workspace}\u0000${String(sessionId)}`;
@@ -49,8 +57,15 @@ function rememberProjectSessionLedger(ownerKey: string, session: any): void {
   const revision = normalizeProjectSessionStorageRevision(session?.storageRevision);
   if (revision === null || revision !== projectSessionRevisionByOwner.get(ownerKey) ||
       !isProjectSessionObject(session?.runtimeSnapshot)) return;
+  const returnedInstructions = projectSessionTranscriptRows(session.runtimeSnapshot.workspaceInstructionLedger)
+    .filter(entry => entry?.returnedToComposer === true);
   projectSessionLedgerByOwner.delete(ownerKey);
-  projectSessionLedgerByOwner.set(ownerKey, { revision, checkpoints: session.runtimeSnapshot.runtimeV2Checkpoints });
+  projectSessionLedgerByOwner.set(ownerKey, {
+    revision,
+    checkpoints: session.runtimeSnapshot.runtimeV2Checkpoints,
+    returnedInstructions,
+    workspaceTurnQueue: returnedInstructions.length > 0 ? session.runtimeSnapshot.workspaceTurnQueue : undefined,
+  });
   if (projectSessionLedgerByOwner.size > 8) {
     const oldest = projectSessionLedgerByOwner.keys().next().value;
     if (oldest !== undefined) projectSessionLedgerByOwner.delete(oldest);
@@ -97,6 +112,51 @@ function projectSessionTranscriptRowId(value: unknown): string | null {
   return normalized || null;
 }
 
+function returnedWorkspaceInstructions(ledger: unknown, sessionKey: string, sessionEpoch: string) {
+  const returned = projectSessionTranscriptRows(ledger).filter(entry => entry?.returnedToComposer === true);
+  return normalizeWorkspaceInstructionLedger(returned, sessionKey, sessionEpoch);
+}
+
+export function filterReturnedWorkspaceTranscript<TTurn, TBlock>(input: {
+  conversationTurns: readonly TTurn[];
+  taskFlow: readonly TBlock[];
+  ledger: unknown;
+  sessionKey: string;
+  sessionEpoch: string;
+}): { conversationTurns: TTurn[]; taskFlow: TBlock[] } {
+  const receiptsByTurn = new Map(returnedWorkspaceInstructions(input.ledger, input.sessionKey, input.sessionEpoch)
+    .map(({ receipt }) => [receipt.turnId, receipt]));
+  const replacementTurns = new Set<string>();
+  const conversationTurns = input.conversationTurns.filter(turn => {
+    if (!isProjectSessionObject(turn)) return true;
+    const receipt = receiptsByTurn.get(turn.id);
+    if (!receipt) return true;
+    if (turn.workspaceInstructionReceiptId === receipt.receiptId &&
+      turn.clientSubmissionId === receipt.clientSubmissionId) return false;
+    replacementTurns.add(receipt.turnId);
+    return true;
+  });
+  const taskFlow = input.taskFlow.filter(block => {
+    if (!isProjectSessionObject(block) || block.type !== "user") return true;
+    const receipt = receiptsByTurn.get(block.turnId);
+    return !receipt || replacementTurns.has(receipt.turnId) ||
+      projectSessionTranscriptRowId(block) !== String(receipt.userBlockId);
+  });
+  return { conversationTurns, taskFlow };
+}
+
+function isSameWorkspaceInstructionReceipt(value: unknown, receipt: WorkspaceInstructionReceipt): boolean {
+  return isProjectSessionObject(value) &&
+    value.receiptId === receipt.receiptId && value.clientSubmissionId === receipt.clientSubmissionId &&
+    value.sessionKey === receipt.sessionKey && value.sessionEpoch === receipt.sessionEpoch &&
+    value.turnId === receipt.turnId && value.userBlockId === receipt.userBlockId;
+}
+
+function isWorkspaceQueueOwner(queue: unknown, sessionKey: string, sessionEpoch: string): queue is Record<string, any> {
+  return isProjectSessionObject(queue) && queue.sessionKey === sessionKey && queue.sessionEpoch === sessionEpoch &&
+    Number.isSafeInteger(queue.version) && Array.isArray(queue.entries);
+}
+
 function mergeProjectSessionTranscriptRows(existing: readonly any[], incoming: readonly any[]): any[] {
   const rows = [...existing];
   const positions = new Map<string, number>();
@@ -135,7 +195,7 @@ function projectSessionSaveNeedsTranscriptBase(session: unknown): boolean {
     projectSessionTranscriptRows(runtime?.conversationTurns).length === 0;
 }
 
-export function prepareProjectSessionSnapshotForSave(session: any, existing: unknown): any {
+export function prepareProjectSessionSnapshotForSave(session: any, existing: unknown, workspace?: string): any {
   const incoming = isProjectSessionObject(session) ? session : {};
   const current = isProjectSessionObject(existing) ? existing : {};
   const incomingRuntime = isProjectSessionObject(incoming.runtimeSnapshot)
@@ -163,12 +223,52 @@ export function prepareProjectSessionSnapshotForSave(session: any, existing: unk
     turns = [...existingTurns];
   }
 
-  const runtimeSnapshot = {
+  const runtimeSnapshot: Record<string, any> = {
     ...(currentRuntime || {}),
     ...(incomingRuntime || {}),
     taskFlow: messages,
     conversationTurns: turns,
   };
+  const scope = workspace ?? incoming.workspaceRoot ?? current.workspaceRoot;
+  const sessionId = projectSessionTranscriptRowId(incoming);
+  const sessionKey = typeof scope === "string" && sessionId
+    ? `${resolveSessionWorkspaceKey(scope)}:${sessionId}`
+    : incomingRuntime?.planLifecycle?.sessionKey;
+  const sessionEpoch = incoming.planLifecycleEpoch ?? incomingRuntime?.planLifecycle?.sessionEpoch;
+  if (typeof sessionKey === "string" && typeof sessionEpoch === "string") {
+    const returned = [
+      ...returnedWorkspaceInstructions(currentRuntime?.workspaceInstructionLedger, sessionKey, sessionEpoch),
+      ...returnedWorkspaceInstructions(incomingRuntime?.workspaceInstructionLedger, sessionKey, sessionEpoch),
+    ];
+    if (returned.length > 0) {
+      const ledger = [...projectSessionTranscriptRows(runtimeSnapshot.workspaceInstructionLedger)];
+      for (const entry of returned) {
+        const index = ledger.findIndex(candidate => isSameWorkspaceInstructionReceipt(candidate?.receipt, entry.receipt));
+        if (index === -1) ledger.push(entry);
+        else ledger[index] = entry;
+      }
+      runtimeSnapshot.workspaceInstructionLedger = ledger;
+      const filtered = filterReturnedWorkspaceTranscript({
+        conversationTurns: turns, taskFlow: messages, ledger, sessionKey, sessionEpoch,
+      });
+      messages = runtimeSnapshot.taskFlow = filtered.taskFlow;
+      turns = runtimeSnapshot.conversationTurns = filtered.conversationTurns;
+      const previousQueue = currentRuntime?.workspaceTurnQueue;
+      const incomingQueue = runtimeSnapshot.workspaceTurnQueue;
+      // A rebased save may carry the queue version from before the Stop or
+      // from before the Composer consumed the returned draft payload.
+      const queue = isWorkspaceQueueOwner(previousQueue, sessionKey, sessionEpoch) &&
+        isWorkspaceQueueOwner(incomingQueue, sessionKey, sessionEpoch) && previousQueue.version > incomingQueue.version
+        ? previousQueue : incomingQueue;
+      if (isProjectSessionObject(queue) && Array.isArray(queue.entries)) {
+        runtimeSnapshot.workspaceTurnQueue = {
+          ...queue,
+          entries: queue.entries.filter(candidate => !returned.some(entry =>
+            isSameWorkspaceInstructionReceipt(candidate?.receipt, entry.receipt))),
+        };
+      }
+    }
+  }
   if ("runtimeV2Checkpoints" in runtimeSnapshot) {
     runtimeSnapshot.runtimeV2Checkpoints = serializeRuntimeV2CheckpointMap(mergeRuntimeV2CheckpointMaps(
       currentRuntime?.runtimeV2Checkpoints, incomingRuntime?.runtimeV2Checkpoints,
@@ -1211,6 +1311,10 @@ export function inspectWorkspaceEngineProfile(
   return invoke("inspect_workspace_engine_profile", { workspace, contextPaths, projectRootHint });
 }
 
+export function inspectUnitySourceFragment(workspace: string): Promise<boolean> {
+  return invoke("inspect_unity_source_fragment", { workspace });
+}
+
 export function writeFile(path: string, content: string, workspace?: string): Promise<void> {
   return invoke<void>("write_file", { path, content, workspace });
 }
@@ -1324,8 +1428,8 @@ export function listPlanDocuments(scope: PlanDocumentScope): Promise<PlanDocumen
   return invoke<PlanDocumentRef[]>("list_plan_documents", { scope });
 }
 
-export function deleteWorkspacePath(path: string, workspace?: string): Promise<{ changed: boolean; previousVersion: string }> {
-  return invoke("delete_workspace_path", { path, workspace });
+export function deleteWorkspacePath(path: string, workspace?: string, expectedVersion?: string): Promise<{ changed: boolean; previousVersion: string }> {
+  return invoke("delete_workspace_path", { path, workspace, ...(expectedVersion ? { expectedVersion } : {}) });
 }
 
 export function deleteChatTempPath(sessionKey: string, path: string): Promise<void> {
@@ -1384,7 +1488,8 @@ export function saveProjectSession(
       const cachedLedger = projectSessionLedgerByOwner.get(ownerKey);
       const knownRevision = projectSessionRevisionByOwner.get(ownerKey) ?? capturedStorageRevision;
       const ledgerMayBePresent = isProjectSessionObject(session?.runtimeSnapshot) &&
-        "runtimeV2Checkpoints" in session.runtimeSnapshot || cachedLedger?.checkpoints !== undefined;
+        ("runtimeV2Checkpoints" in session.runtimeSnapshot || "workspaceInstructionLedger" in session.runtimeSnapshot) ||
+        cachedLedger?.checkpoints !== undefined || !!cachedLedger?.returnedInstructions.length;
       if (projectSessionSaveNeedsTranscriptBase(session)) {
         existingSession = await invoke<any>("load_project_session", {
           workspace,
@@ -1412,8 +1517,12 @@ export function saveProjectSession(
         reconciledStorageRevision = normalizeProjectSessionStorageRevision(
           meta?.storageRevision,
         ) ?? 0;
-      } else if (cachedLedger?.revision === knownRevision && cachedLedger.checkpoints !== undefined) {
-        existingSession = { runtimeSnapshot: { runtimeV2Checkpoints: cachedLedger.checkpoints } };
+      } else if (cachedLedger?.revision === knownRevision) {
+        existingSession = { runtimeSnapshot: {
+          ...(cachedLedger.checkpoints !== undefined ? { runtimeV2Checkpoints: cachedLedger.checkpoints } : {}),
+          ...(cachedLedger.returnedInstructions.length > 0 ? { workspaceInstructionLedger: cachedLedger.returnedInstructions } : {}),
+          ...(cachedLedger.workspaceTurnQueue !== undefined ? { workspaceTurnQueue: cachedLedger.workspaceTurnQueue } : {}),
+        } };
       }
       const storageRevision = mayAdvanceQueuedRevision
         ? reconciledStorageRevision ??
@@ -1421,7 +1530,7 @@ export function saveProjectSession(
           capturedStorageRevision
         : capturedStorageRevision;
       const queuedSession = {
-        ...prepareProjectSessionSnapshotForSave(session, existingSession),
+        ...prepareProjectSessionSnapshotForSave(session, existingSession, workspace),
         storageRevision,
       };
       const saved = await invoke<any>("save_project_session", {
@@ -1806,11 +1915,20 @@ export function computerUse(
 export function shellPermissionPreflight(
   command: string,
   workspace?: string,
+  execution?: { readonly cwd?: string },
 ): Promise<ShellPermissionDecision> {
   return invoke<ShellPermissionDecision>("shell_permission_preflight", {
     command,
     workspace,
+    ...(execution ? { workingDirectory: execution.cwd, validateExecution: true } : {}),
   });
+}
+
+export function assertWorkspaceFiles(
+  workspace: string,
+  assertions: readonly import("./runtime-v2/executionContract").RuntimeV2FileAssertion[],
+): Promise<readonly { readonly path: string; readonly operator: string; readonly status: "passed" | "failed" | "unavailable"; readonly version?: string }[]> {
+  return invoke("assert_workspace_files", { workspace, assertions });
 }
 
 export function buildRepositoryIndex(workspace?: string): Promise<RepositoryIndex> {

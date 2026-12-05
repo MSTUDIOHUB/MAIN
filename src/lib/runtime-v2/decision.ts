@@ -2,7 +2,7 @@ import { runtimeV2PendingGuidance } from "./guidance";
 import type { RuntimeV2ProviderRecoveryPressure, RuntimeV2ProviderRecoveryWindow } from "./providerRecovery";
 export type { RuntimeV2ProviderRecoveryPressure, RuntimeV2ProviderRecoveryWindow } from "./providerRecovery";
 import type { TurnAggregateV1 } from "./aggregate";
-import { runtimeV2DelegationHints, runtimeV2DelegationRequiresProposal, runtimeV2OptionalDelegationProposal, type RuntimeV2ProactiveCollaboration } from "./collaborationDecision";
+import { runtimeV2DelegationHints, runtimeV2DelegationRequiresProposal, runtimeV2DirectContractReviewPayload, runtimeV2OptionalDelegationProposal, type RuntimeV2ProactiveCollaboration } from "./collaborationDecision";
 import { deriveUnityCompilation, deriveUnityShaderImport, nextUnityEditorCheck, unresolvedUnityEditorCheck, UNITY_COMPILE_PROJECT_TOOL } from "./unityCompilation";
 import { nextRuntimeV2UnityRepairStep } from "./unityRepairLoop";
 import { nextRuntimeV2UnityPlayModeValidation } from "./unityPlayMode";
@@ -20,7 +20,7 @@ import { directContractValidationAuthority, nextDirectContractValidation } from 
 import { resolveRuntimeV2SubagentReferences, runtimeV2SubagentModelHandle } from "./subagents";
 import { deriveRuntimeV2PlanExecutionCoverage, resolveRuntimeV2PlanValidationScope, runtimeV2PlanValidationAuthority } from "./planExecution";
 import { deriveRuntimeV2ReviewDispositionLedger } from "./reviewFindings";
-import { hasPendingDirectExecutionContractTargets, isRuntimeV2ValidationToolCall, runtimeV2DirectExecuteReadyForConclusion } from "./phaseTransition";
+import { hasPendingDirectExecutionWork, isRuntimeV2ValidationToolCall, runtimeV2DirectExecuteReadyForConclusion } from "./phaseTransition";
 import { deriveRuntimeV2ValidationBoundary, latestRuntimeV2WorkspaceChange, resolveRuntimeV2DirectExecuteValidationAuthority } from "./validationReceipt";
 import { PROVIDER_REQUEST_REJECTED } from "../providerRequestFailure";
 
@@ -507,7 +507,7 @@ function executeModelRequest(
   input: RuntimeV2DecisionInput,
 ): RuntimeV2Command {
   const compilation = unresolvedUnityEditorCheck(state);
-  const pendingContractTargets = hasPendingDirectExecutionContractTargets(state);
+  const pendingContractTargets = hasPendingDirectExecutionWork(state);
   const contractedFragment = compilation?.result.status === "project_fragment" &&
     state.strategy === "execute" && !state.workPlan && Boolean(deriveRuntimeV2ExecutionContract(state));
   // A missing Editor verdict stays pending in the terminal result.
@@ -752,6 +752,8 @@ export function decideNextCommands(
     const remainingJoin = finalJoinActiveSubagentsCommand(state);
     if (remainingJoin) return [remainingJoin];
   }
+  const automaticReview = runtimeV2DirectContractReviewPayload(state, input);
+  if (automaticReview) return [boundedCommand(state, "schedule_subagents", automaticReview)];
   switch (state.phase) {
     case "preparing":
       return [boundedCommand(state, "collect_observation", {

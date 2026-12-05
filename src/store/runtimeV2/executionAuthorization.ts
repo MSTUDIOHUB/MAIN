@@ -5,6 +5,7 @@ import {
   isPerCallOnlyToolRisk,
 } from "../../lib/toolCapabilities";
 import { shellPermissionPreflight } from "../../lib/ipc";
+import { getShellToolCwd } from "../../lib/toolExecutionContract";
 import {
   canApplyShellAutoReview,
   getShellPermissionCommandForTool,
@@ -95,6 +96,7 @@ export function validateToolAgainstPhaseAndPlan(input: {
   readonly args: Record<string, unknown>;
   readonly target: string;
   readonly writeFileTarget?: WorkspaceWriteFileTargetFact;
+  readonly deferDirectDeleteSourceLease?: boolean;
 }): RuntimeV2PlanToolAuthorizationResult {
   const aggregate = aggregateForCurrentTurn(input.ports);
   if (input.toolName === "computer_use") {
@@ -323,7 +325,8 @@ export function validateToolAgainstPhaseAndPlan(input: {
           reasonCode: "execution_contract_mutation_scope",
         };
       }
-      const rejected = leaseRejection();
+      const deferredDelete = aggregate?.strategy === "execute" && input.toolName === "delete_workspace_path" && input.deferDirectDeleteSourceLease;
+      const rejected = deferredDelete ? null : leaseRejection();
       if (rejected) return rejected;
     }
     return { allowed: true, reason: null, failureKind: null, reasonCode: null };
@@ -473,7 +476,11 @@ export async function authorizeToolForCurrentTurn(
       toolName: exposedName,
       args,
       workspace: input.context.runWorkspace || "",
-      preflight: shellPermissionPreflight,
+      preflight: scopedCall?.command.kind === "execute_validation"
+        ? (command, workspace) => shellPermissionPreflight(command, workspace, {
+          cwd: getShellToolCwd(args),
+        })
+        : shellPermissionPreflight,
     });
     if (shell.error || shell.decision?.decision === "deny") {
       return {

@@ -11,6 +11,20 @@ import type { RuntimeV2Event, RuntimeV2EventDraft } from "./events";
 import type { CheckpointPort, ProjectionPort } from "./ports";
 import { buildRuntimeV2FinalProjection } from "./projection";
 
+/** Use the committed outcome time across publication retries and cold restore. */
+export function runtimeV2CompletedTurnElapsedSeconds(state: TurnAggregateV1 | null | undefined): number | undefined {
+  const completedAt = state?.terminalOutcome?.completedAt;
+  if (!state?.run || completedAt === undefined) return;
+  const admission = state.events.find(event =>
+    event.type === "turn.admitted" && event.turn.turnId === state.turn.turnId &&
+    event.turn.sessionKey === state.turn.sessionKey && event.turn.sessionEpoch === state.turn.sessionEpoch &&
+    event.turn.workspaceKey === state.turn.workspaceKey &&
+    event.turn.clientSubmissionId === state.turn.clientSubmissionId);
+  if (admission && Number.isFinite(completedAt) && Number.isFinite(admission.at) && completedAt >= admission.at) {
+    return Math.floor((completedAt - admission.at) / 1_000);
+  }
+}
+
 export function runtimeV2TerminalProjection(state: TurnAggregateV1) {
   const outcome = state.terminalOutcome;
   if (!outcome) return null;

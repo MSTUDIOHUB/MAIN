@@ -2,7 +2,7 @@ import { normalizeValidationWorkspaceCwd, unityValidationInvocations } from "../
 import type { TurnAggregateV1 } from "./aggregate";
 import { approvedRuntimeV2PlanContinuation } from "./planContinuationBaseline";
 import { freshRuntimeV2PipelineConsoleSample, runtimeV2EditorDiagnosticScope, isRuntimeV2EditorDiagnosticRepair, sameRuntimeV2ConsoleEditor, type RuntimeV2PipelineConsoleSample } from "./editorConsoleEvidence";
-import { runtimeV2DirectExecuteMutationTargets, runtimeV2ValidationBoundaryMatchesCurrent, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
+import { isRuntimeV2FileVersion, runtimeV2DirectExecuteMutationTargets, runtimeV2ValidationBoundaryMatchesCurrent, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
 import { extractExactReadFileWindow } from "../readFileWindow";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 
@@ -148,6 +148,12 @@ function shaderImportsCoveringTargets(state: TurnAggregateV1, targets: readonly 
   return targets.every(path => shaders.includes(path) || versions.get(path) && includes.has(path)) ? shaders : undefined;
 }
 
+function unityDescriptorRoot(path: string, workspace: string): string | undefined {
+  const relative = normalizeValidationWorkspaceCwd(path, workspace);
+  const suffix = /(?:^|\/)projectsettings\/projectversion\.txt$/i;
+  if (relative && suffix.test(relative)) return relative.replace(suffix, "") || ".";
+}
+
 function computeUnityEditorCheck(aggregate: TurnAggregateV1, kind: UnityEditorCheckKind) {
   const run = aggregate?.run;
   if (!run || (aggregate.strategy !== "execute" &&
@@ -169,13 +175,20 @@ function computeUnityEditorCheck(aggregate: TurnAggregateV1, kind: UnityEditorCh
       ? event.evidence.filter(item => item.kind === "mutation")
       : event.type === "work_plan.approved" && event.sequence === continuation?.sequence
         ? continuation.continuation.carriedTargets.map(item => ({ target: item.target, version: item.version ?? "deleted" })) : [];
-    if (
-      changed.some((item) => {
-        const relative = normalizeValidationWorkspaceCwd(item.target, workspace);
-        return !!relative && /(?:^|\/)projectsettings\/projectversion\.txt$/i.test(relative);
-      })
-    ) {
-      notUnityProjectReceipt = undefined;
+    const descriptorChanges = changed.map(item => unityDescriptorRoot(item.target, workspace)).filter(root => root !== undefined);
+    const negativeRoot = notUnityProjectReceipt?.result.projectRoot ?? ".";
+    const observedSources = event.type === "observation.recorded" ? [event.evidence]
+      : event.type === "tool.completed" && event.status === "succeeded" ? event.evidence : [];
+    const discoveredDescriptor = notUnityProjectReceipt && observedSources.some(item =>
+      item.kind === "source" && isRuntimeV2FileVersion(item.version) && !item.version?.startsWith("deleted") &&
+      unityDescriptorRoot(item.target, workspace) === negativeRoot);
+    if (discoveredDescriptor || descriptorChanges.includes(negativeRoot)) notUnityProjectReceipt = undefined;
+    if (descriptorChanges.some(root => receipt
+      ? (receipt.result.projectRoot ?? ".") === root
+      : targets.some(target => unityCheckTargetInProject(target, root))) ||
+      discoveredDescriptor && (receipt?.result.projectRoot ?? ".") === negativeRoot) {
+      receipt = undefined;
+      if (targets.length) sequence = event.sequence;
     }
     const resolveTarget = kind === "csharp" ? unityCompilationTarget : unityShaderImportTarget;
     const affected = changed.flatMap(item => {
@@ -277,6 +290,27 @@ export function deriveUnityCompilation(aggregate: TurnAggregateV1 | null) {
 
 export function deriveUnityShaderImport(aggregate: TurnAggregateV1 | null) {
   return deriveUnityEditorChecks(aggregate)[1];
+}
+
+/** A structure observation informs the UI. Only an Editor receipt can settle compilation. */
+export function hasRuntimeV2UnityProjectFragment(aggregate: TurnAggregateV1 | null | undefined): boolean {
+  if (!aggregate?.run) return false;
+  const checks = deriveUnityEditorChecks(aggregate);
+  if (checks.some(check => check?.receipt?.result.status === "project_fragment")) return true;
+  if (checks.some(check => check?.receipt && check.receipt.result.status !== "unavailable" &&
+      (check.receipt.result.projectRoot ?? ".") === ".")) return false;
+  const { runId } = aggregate.run.identity;
+  for (let index = aggregate.events.length - 1; index >= 0; index--) {
+    const event = aggregate.events[index]!;
+    if (!("run" in event) || event.run.runId !== runId) continue;
+    if (event.type === "observation.recorded" && event.unityProjectFragment) return true;
+    const evidence = event.type === "tool.completed" || event.type === "subagent.completed" ? event.evidence
+      : event.type === "observation.recorded" ? [event.evidence] : [];
+    if (evidence.some(item => (item.kind === "mutation" || item.kind === "source") && isRuntimeV2FileVersion(item.version) &&
+        !item.version?.startsWith("deleted") &&
+        unityDescriptorRoot(item.target, aggregate.turn.workspaceKey) === ".")) return false;
+  }
+  return false;
 }
 
 export function nextUnityEditorCheck(aggregate: TurnAggregateV1 | null) {

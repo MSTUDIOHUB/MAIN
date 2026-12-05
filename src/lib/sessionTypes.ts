@@ -63,6 +63,8 @@ export interface QueuedUserMessage {
   id: string;
   /** Session owner captured when the queue entry is created. */
   sessionKey?: string;
+  /** Composer messages can be dispatched after this specific Turn concludes. */
+  afterTurnId?: string;
   text: string;
   images?: string[];
   contextMentions?: string[];

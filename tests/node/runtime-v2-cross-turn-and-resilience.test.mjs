@@ -234,7 +234,7 @@ test("multi-violation contract diagnostics aggregate all issues, provide fix hin
 
   const grepOnly = validationCommand.finiteValidationCommandRejection("grep -rn Foo src/");
   assert.equal(grepOnly?.rejectionReason, "unbounded_command_segment");
-  assert.match(grepOnly?.message || "", /inline_assertion|python3 -c/);
+  assert.match(grepOnly?.message || "", /file_assertions/);
 
   const multiAggregate = buildExecuteAggregate(() => []);
   const rejected = executionContract.validateRuntimeV2ExecutionContractSubmission({

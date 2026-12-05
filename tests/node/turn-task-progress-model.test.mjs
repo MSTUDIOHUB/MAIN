@@ -242,3 +242,244 @@ test("deriveRuntimeV2TurnTasks returns empty array for plain chat or simple turn
   assert.deepEqual(deriveRuntimeV2TurnTasks(aggregate, "zh"), []);
   assert.deepEqual(deriveRuntimeV2TurnTasks(null, "zh"), []);
 });
+
+test("hasPendingRuntimeV2ImplementationTasks holds phase in acting until explicit update_tasks implementation items finish and releases on no_tool_call", () => {
+  const {
+    hasPendingRuntimeV2ImplementationTasks,
+    decideRuntimeV2ExecutePhaseTransition,
+    decideNextCommands,
+  } = runtime;
+  let ordinal = 0;
+  let aggregate = null;
+  const turn = {
+    workspaceKey: "/fixture",
+    sessionKey: "/fixture:1",
+    sessionEpoch: "epoch-1",
+    turnId: "exec-turn-tasks",
+    clientSubmissionId: "sub-tasks",
+  };
+  const run = { ...turn, runId: "exec-run-tasks", parentRunId: null, attemptId: "attempt-1" };
+  const append = (draft) => {
+    aggregate = runtime.transition(aggregate, {
+      schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence: aggregate?.nextSequence || 0,
+      eventId: `evt-t-${++ordinal}`,
+      at: 2000 + ordinal,
+      ...draft,
+    });
+  };
+  append({
+    type: "turn.admitted",
+    turn,
+    strategy: "execute",
+    objective: "修复全部 8 个问题",
+    constraints: [],
+    acceptanceCriteria: [],
+  });
+  append({ type: "run.started", run, phase: "acting" });
+
+  const initialTasks = {
+    tasks: [
+      { id: "task-1", title: "核对 8 个已修改文件的当前状态", status: "completed" },
+      { id: "task-2", title: "修复 ObjectPoolManager 的 ObjectPoolBase 空壳问题", status: "in_progress" },
+      { id: "task-3", title: "修复 AddressableLoader 的忙等死循环", status: "pending" },
+      { id: "task-4", title: "运行回归测试", status: "pending" },
+    ],
+  };
+  append({
+    type: "command.scheduled",
+    run,
+    command: {
+      kind: "execute_tool",
+      phase: "acting",
+      run,
+      idempotencyKey: "cmd-tasks-init",
+      payload: { toolName: UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, toolCallId: "call-tasks-init", arguments: initialTasks },
+    },
+  });
+  append({
+    type: "tool.completed",
+    run,
+    idempotencyKey: "cmd-tasks-init",
+    status: "succeeded",
+    effectKind: "observation",
+    modelContent: executeUpdateTurnTasksReceiptJson(initialTasks),
+    evidence: [],
+  });
+
+  // Commit first edit -> must stay in acting/execute because task-2 and task-3 are not completed
+  append({
+    type: "command.scheduled",
+    run,
+    command: {
+      kind: "execute_tool",
+      phase: "acting",
+      run,
+      idempotencyKey: "cmd-edit-1",
+      payload: { toolName: "replace_in_file", toolCallId: "call-edit-1", arguments: { path: "Assets/A.cs" } },
+    },
+  });
+  append({
+    type: "tool.completed",
+    run,
+    idempotencyKey: "cmd-edit-1",
+    status: "succeeded",
+    effectKind: "workspace_change",
+    evidence: [{ id: "M1", kind: "mutation", target: "Assets/A.cs", version: `sha256-${"a".repeat(64)}`, previousVersion: `sha256-${"0".repeat(64)}` }],
+  });
+
+  assert.equal(hasPendingRuntimeV2ImplementationTasks(aggregate), true);
+  assert.equal(
+    decideRuntimeV2ExecutePhaseTransition(aggregate, { isMutationToolName: (name) => name === "replace_in_file" }),
+    null,
+  );
+  assert.equal(decideNextCommands(aggregate)[0].payload.mode, "execute");
+
+  // Mark all implementation tasks completed, leaving only verification task-4 pending -> transitions to validating!
+  const doneImplTasks = {
+    tasks: [
+      { id: "task-1", title: "核对 8 个已修改文件的当前状态", status: "completed" },
+      { id: "task-2", title: "修复 ObjectPoolManager 的 ObjectPoolBase 空壳问题", status: "completed" },
+      { id: "task-3", title: "修复 AddressableLoader 的忙等死循环", status: "completed" },
+      { id: "task-4", title: "运行回归测试", status: "pending" },
+    ],
+  };
+  append({
+    type: "command.scheduled",
+    run,
+    command: {
+      kind: "execute_tool",
+      phase: "acting",
+      run,
+      idempotencyKey: "cmd-tasks-done",
+      payload: { toolName: UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, toolCallId: "call-tasks-done", arguments: doneImplTasks },
+    },
+  });
+  append({
+    type: "tool.completed",
+    run,
+    idempotencyKey: "cmd-tasks-done",
+    status: "succeeded",
+    effectKind: "observation",
+    modelContent: executeUpdateTurnTasksReceiptJson(doneImplTasks),
+    evidence: [],
+  });
+
+  assert.equal(hasPendingRuntimeV2ImplementationTasks(aggregate), false);
+  assert.deepEqual(
+    decideRuntimeV2ExecutePhaseTransition(aggregate, { isMutationToolName: (name) => name === "replace_in_file" }),
+    { from: "acting", to: "validating", reason: "mutation_committed" },
+  );
+
+  // Re-open task-3 as in_progress, then simulate no_tool_call -> safety escape releases hold
+  append({
+    type: "command.scheduled",
+    run,
+    command: {
+      kind: "execute_tool",
+      phase: "acting",
+      run,
+      idempotencyKey: "cmd-tasks-reopen",
+      payload: { toolName: UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, toolCallId: "call-tasks-reopen", arguments: initialTasks },
+    },
+  });
+  append({
+    type: "tool.completed",
+    run,
+    idempotencyKey: "cmd-tasks-reopen",
+    status: "succeeded",
+    effectKind: "observation",
+    modelContent: executeUpdateTurnTasksReceiptJson(initialTasks),
+    evidence: [],
+  });
+  const noToolReq = decideNextCommands(aggregate)[0];
+  append({ type: "command.scheduled", run, command: noToolReq });
+  append({
+    type: "provider.responded",
+    run,
+    idempotencyKey: noToolReq.idempotencyKey,
+    result: { visibleText: "已完成可执行的修复。", toolCalls: [], diagnostics: [] },
+  });
+  assert.equal(hasPendingRuntimeV2ImplementationTasks(aggregate), false);
+});
+
+test("deriveRuntimeV2TurnTasks and buildTurnTaskProgressModel settle lingering in_progress tasks on partial, canceled, and error turns", () => {
+  for (const [resultKind, expectedActiveStatus] of [["partial", "pending"], ["canceled", "pending"], ["error", "failed"]]) {
+    let ordinal = 0;
+    let aggregate = null;
+    const turn = {
+      workspaceKey: "/fixture",
+      sessionKey: "/fixture:1",
+      sessionEpoch: "epoch-1",
+      turnId: `term-${resultKind}`,
+      clientSubmissionId: `sub-${resultKind}`,
+    };
+    const run = { ...turn, runId: `run-${resultKind}`, parentRunId: null, attemptId: "attempt-1" };
+    const append = (draft) => {
+      aggregate = runtime.transition(aggregate, {
+        schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+        sequence: aggregate?.nextSequence || 0,
+        eventId: `evt-${resultKind}-${++ordinal}`,
+        at: 3000 + ordinal,
+        ...draft,
+      });
+    };
+    append({ type: "turn.admitted", turn, strategy: "execute", objective: "Fix", constraints: [], acceptanceCriteria: [] });
+    append({ type: "run.started", run, phase: "acting" });
+    const tasksPayload = {
+      tasks: [
+        { id: "task-1", title: "Step 1", status: "completed" },
+        { id: "task-2", title: "Step 2", status: "in_progress" },
+      ],
+    };
+    append({
+      type: "command.scheduled",
+      run,
+      command: {
+        kind: "execute_tool",
+        phase: "acting",
+        run,
+        idempotencyKey: "cmd-t",
+        payload: { toolName: UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, toolCallId: "call-t", arguments: tasksPayload },
+      },
+    });
+    append({
+      type: "tool.completed",
+      run,
+      idempotencyKey: "cmd-t",
+      status: "succeeded",
+      effectKind: "observation",
+      modelContent: executeUpdateTurnTasksReceiptJson(tasksPayload),
+      evidence: [],
+    });
+    if (resultKind === "canceled") {
+      append({ type: "run.aborted", run, reason: "user_cancelled" });
+    } else {
+      append({ type: "phase.changed", run, phase: "finalizing", reason: "done" });
+    }
+    const outcome = { resultKind, reason: resultKind, completedAt: 3100, finalProjectionId: `final-${resultKind}` };
+    append({ type: "run.completed", run, outcome });
+    append({
+      type: "projection.published",
+      run,
+      audience: "final",
+      projectionId: `final-${resultKind}`,
+      projection: { id: `final-${resultKind}`, audience: "final", markdown: resultKind, kind: "final", dedupeKey: `final-${resultKind}` },
+    });
+    append({ type: "turn.completed", turn, runId: run.runId, outcome });
+
+    const settled = deriveRuntimeV2TurnTasks(aggregate, "zh");
+    assert.deepEqual(settled.map((item) => item.status), ["completed", expectedActiveStatus]);
+  }
+
+  const cardModel = buildTurnTaskProgressModel({
+    tasks: [
+      { id: "task-1", text: "Step 1", status: "completed" },
+      { id: "task-2", text: "Step 2", status: "in_progress" },
+    ],
+    turnStatus: "done",
+    isLive: false,
+  });
+  assert.notEqual(cardModel.overallStatus, "in_progress");
+  assert.equal(cardModel.items[1].status, "pending");
+});

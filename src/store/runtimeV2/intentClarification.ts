@@ -44,6 +44,7 @@ export async function handleRuntimeV2IntentClarification(input: RuntimeV2Execute
     const strategy = kind === "workspace_read" ? "analyze" : kind === "chat" ? "chat" : kind === "plan" ? "plan" : "execute";
     const readOnly = strategy === "analyze" || strategy === "chat";
     await ledger.append({ type: "turn.admitted", turn: identity.turn, strategy, objective: admission.objective,
+      ...(strategy === "plan" && context.planPurpose ? { planPurpose: context.planPurpose } : {}),
       ...(strategy === "execute" && admission.completionRequirement ? { completionRequirement: admission.completionRequirement } : {}),
       capabilityRestrictions: admission.capabilityRestrictions, approvalRequiredCapabilities: admission.approvalRequiredCapabilities,
       networkRead: context.networkRead,

@@ -1,0 +1,292 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fsSync from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+import ts from "typescript";
+
+const workspaceRoot = process.cwd();
+const moduleCache = new Map();
+
+function loadTranspiledModuleSync(sourcePath) {
+  const normalizedPath = path.resolve(sourcePath);
+  if (moduleCache.has(normalizedPath)) return moduleCache.get(normalizedPath);
+  const source = fsSync.readFileSync(normalizedPath, "utf8");
+  const transpiled = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    fileName: normalizedPath,
+  }).outputText;
+  const module = { exports: {} };
+  moduleCache.set(normalizedPath, module.exports);
+  const localRequire = createRequire(normalizedPath);
+  const runtimeRequire = (specifier) => {
+    if (specifier.startsWith(".")) {
+      const basePath = path.resolve(path.dirname(normalizedPath), specifier);
+      for (const candidate of [basePath, `${basePath}.ts`, `${basePath}.tsx`, path.join(basePath, "index.ts")]) {
+        if (!fsSync.existsSync(candidate)) continue;
+        if (candidate.endsWith(".ts") || candidate.endsWith(".tsx")) return loadTranspiledModuleSync(candidate);
+      }
+    }
+    return localRequire(specifier);
+  };
+  new Function("exports", "module", "require", transpiled)(module.exports, module, runtimeRequire);
+  moduleCache.set(normalizedPath, module.exports);
+  return module.exports;
+}
+
+const {
+  isWorkPlanMilestoneBlock,
+  isTurnInterimFeedbackBlock,
+  normalizeCapsuleFeedbackMarkdown,
+  shouldStreamCommentaryInCapsule,
+  collectTurnModelFeedbackHistory,
+  buildCapsuleDisplayProjection,
+} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/capsuleModelFeedback.ts"));
+
+test("identifies work-plan milestones separately from interim model feedback blocks", () => {
+  const workPlanBlock = {
+    id: 1,
+    turnId: "turn-1",
+    type: "agent",
+    visibility: "assistant_update",
+    runtimeProjectionKey: "work-plan:plan-1:1:abc:def",
+    content: "### 实施计划已准备好",
+  };
+  const turnScopedWorkPlan = {
+    ...workPlanBlock,
+    id: 2,
+    runtimeProjectionKey: "turn-1:work-plan:plan-1:1",
+  };
+  const legacyHeadingWorkPlan = {
+    id: 5,
+    turnId: "turn-1",
+    type: "agent",
+    visibility: "assistant_update",
+    content: "### 实施计划已准备好\n\n已绑定可信证据。",
+  };
+  const legacyEnglishWorkPlan = {
+    id: 6,
+    turnId: "turn-1",
+    type: "agent",
+    visibility: "assistant_update",
+    content: "### Implementation Plan Ready\n\nEvidence bound.",
+  };
+  const interimFeedback = {
+    id: 3,
+    turnId: "turn-1",
+    type: "agent",
+    visibility: "assistant_update",
+    runtimeProjectionKey: "turn-1:provider-commentary:cmd-1",
+    content: "我要先读取一下文件搜集现有问题。",
+  };
+  const questionBlock = {
+    ...interimFeedback,
+    id: 4,
+    options: [{ label: "继续", value: "continue" }],
+    choiceRequest: { requestId: "req-1" },
+  };
+
+  assert.equal(isWorkPlanMilestoneBlock(workPlanBlock), true);
+  assert.equal(isWorkPlanMilestoneBlock(turnScopedWorkPlan), true);
+  assert.equal(isWorkPlanMilestoneBlock(legacyHeadingWorkPlan), true);
+  assert.equal(isWorkPlanMilestoneBlock(legacyEnglishWorkPlan), true);
+  assert.equal(isWorkPlanMilestoneBlock(interimFeedback), false);
+
+  assert.equal(isTurnInterimFeedbackBlock(workPlanBlock, "turn-1"), false);
+  assert.equal(isTurnInterimFeedbackBlock(turnScopedWorkPlan, "turn-1"), false);
+  assert.equal(isTurnInterimFeedbackBlock(legacyHeadingWorkPlan, "turn-1"), false);
+  assert.equal(isTurnInterimFeedbackBlock(legacyEnglishWorkPlan, "turn-1"), false);
+  assert.equal(isTurnInterimFeedbackBlock(questionBlock, "turn-1"), false);
+  assert.equal(isTurnInterimFeedbackBlock({ ...interimFeedback, hiddenProcess: true }, "turn-1"), false);
+  assert.equal(isTurnInterimFeedbackBlock({ ...interimFeedback, archivedProposal: true }, "turn-1"), false);
+  assert.equal(isTurnInterimFeedbackBlock({ ...interimFeedback, audience: "internal" }, "turn-1"), false);
+  assert.equal(isTurnInterimFeedbackBlock(interimFeedback, "turn-2"), false);
+  assert.equal(isTurnInterimFeedbackBlock(interimFeedback, "turn-1"), true);
+});
+
+test("normalizes legacy single-bullet checkpoint lines while preserving multi-line markdown", () => {
+  assert.equal(
+    normalizeCapsuleFeedbackMarkdown("- 已确认问题所在，继续排查 **ChatArea.tsx**。", true),
+    "已确认问题所在，继续排查 **ChatArea.tsx**。",
+  );
+  assert.equal(
+    normalizeCapsuleFeedbackMarkdown("- 保留本轮模型输出的 Markdown 列表"),
+    "- 保留本轮模型输出的 Markdown 列表",
+  );
+  assert.equal(
+    normalizeCapsuleFeedbackMarkdown("- 第一条发现\n- 第二条发现"),
+    "- 第一条发现\n- 第二条发现",
+  );
+});
+
+test("collects chronological current-turn model feedback with aggregate timestamps and seamless live dedupe", () => {
+  const aggregate = {
+    events: [
+      {
+        type: "projection.published",
+        audience: "chat_milestone",
+        at: 1000,
+        projection: { dedupeKey: "turn-1:provider-commentary:cmd-1" },
+      },
+      {
+        type: "projection.published",
+        audience: "chat_milestone",
+        at: 2000,
+        projection: { dedupeKey: "turn-1:provider-commentary:cmd-2" },
+      },
+    ],
+  };
+
+  const blocks = [
+    {
+      id: 1,
+      turnId: "turn-0",
+      type: "agent",
+      visibility: "assistant_update",
+      content: "上一轮的反馈不应出现。",
+    },
+    {
+      id: 2,
+      turnId: "turn-1",
+      type: "agent",
+      visibility: "assistant_update",
+      runtimeProjectionKey: "turn-1:provider-commentary:cmd-1",
+      content: "我要先读取一下文件搜集现有问题。",
+    },
+    {
+      id: 3,
+      turnId: "turn-1",
+      type: "agent",
+      visibility: "assistant_update",
+      runtimeProjectionKey: "work-plan:plan-1:1",
+      content: "### 实施计划已准备好",
+    },
+    {
+      id: 4,
+      turnId: "turn-1",
+      type: "agent",
+      visibility: "assistant_update",
+      runtimeProjectionKey: "turn-1:provider-commentary:cmd-2",
+      content: "已读取入口文件，接下来继续分析状态更新链路。",
+    },
+  ];
+
+  // When live commentary matches already-settled cmd-2, it is deduplicated cleanly.
+  const settledHistory = collectTurnModelFeedbackHistory({
+    blocks,
+    displayTurnId: "turn-1",
+    logicalTurnId: "turn-1",
+    aggregate,
+    liveCommentary: "已读取入口文件，接下来继续分析状态更新链路。",
+    liveCommandKey: "cmd-2",
+    liveStartedAt: 2500,
+  });
+  assert.deepEqual(settledHistory, [
+    {
+      key: "projection:turn-1:provider-commentary:cmd-1",
+      at: 1000,
+      content: "我要先读取一下文件搜集现有问题。",
+    },
+    {
+      key: "projection:turn-1:provider-commentary:cmd-2",
+      at: 2000,
+      content: "已读取入口文件，接下来继续分析状态更新链路。",
+    },
+  ]);
+
+  // When a new streaming command cmd-3 arrives, it is appended at the tail with streaming: true.
+  const liveHistory = collectTurnModelFeedbackHistory({
+    blocks,
+    displayTurnId: "turn-1",
+    logicalTurnId: "turn-1",
+    aggregate,
+    liveCommentary: "正在整理修复步骤。",
+    liveCommandKey: "cmd-3",
+    liveStartedAt: 3000,
+  });
+  assert.deepEqual(liveHistory.map((item) => ({ content: item.content, at: item.at, streaming: !!item.streaming })), [
+    { content: "我要先读取一下文件搜集现有问题。", at: 1000, streaming: false },
+    { content: "已读取入口文件，接下来继续分析状态更新链路。", at: 2000, streaming: false },
+    { content: "正在整理修复步骤。", at: 3000, streaming: true },
+  ]);
+  const publishingHistory = collectTurnModelFeedbackHistory({
+    blocks: blocks.slice(0, -1),
+    displayTurnId: "turn-1",
+    logicalTurnId: "turn-1",
+    aggregate,
+    liveCommentary: blocks[3].content,
+    liveCommandKey: "cmd-2",
+  });
+  assert.equal(publishingHistory[1].streaming, true);
+  assert.equal(publishingHistory[1].key, settledHistory[1].key);
+});
+
+test("routes interim streaming commentary to Capsule while keeping final answers in ChatArea", () => {
+  assert.equal(shouldStreamCommentaryInCapsule({ strategy: "plan", text: "我要先读取一下文件。" }), true);
+  assert.equal(shouldStreamCommentaryInCapsule({ strategy: "plan", mode: "conclude", text: "最终计划。" }), false);
+  assert.equal(shouldStreamCommentaryInCapsule({ strategy: "execute", mode: "conclude", text: "已完成所有修改。" }), false);
+  assert.equal(shouldStreamCommentaryInCapsule({ strategy: "analyze", conclusionKind: "read_only", text: "分析结论如下" }), false);
+  assert.equal(shouldStreamCommentaryInCapsule({ strategy: "analyze", mode: "analyze", allowedToolNames: [], text: "直接回答" }), false);
+  assert.equal(shouldStreamCommentaryInCapsule({ strategy: "analyze", mode: "analyze", canCallTools: false, text: "直接回答" }), false);
+  assert.equal(shouldStreamCommentaryInCapsule({ strategy: "analyze", mode: "analyze", text: "我先查看相关文件。" }), true);
+  assert.equal(shouldStreamCommentaryInCapsule({ strategy: "analyze", mode: "analyze", text: "# 完整分析报告\n\n细节如下" }), false);
+  assert.equal(shouldStreamCommentaryInCapsule({ strategy: "execute", mode: "execute", canConcludeWithProse: true, text: "# 验证结果\n\n细节如下" }), false);
+});
+
+test("projects primary feedback row above live file/progress secondary row", () => {
+  const feedbackHistory = [
+    { key: "1", at: 100, content: "我要先读取一下文件搜集现有问题。" },
+  ];
+
+  // Tool running: Row 1 is model feedback, Row 2 is tool activity.
+  const toolDisplay = buildCapsuleDisplayProjection({
+    feedbackHistory,
+    hasActionKind: false,
+    hasRunningTool: true,
+    baseActivityLine: { title: "正在读取", target: "AudioManager.cs", count: 1 },
+    statusLabel: "执行中",
+  });
+  assert.equal(toolDisplay.primaryFeedback?.content, "我要先读取一下文件搜集现有问题。");
+  assert.deepEqual(toolDisplay.activityLine, { title: "正在读取", target: "AudioManager.cs", count: 1 });
+
+  // Model waiting with context evidence: Row 1 is model feedback, Row 2 is context/token progress.
+  const modelDisplay = buildCapsuleDisplayProjection({
+    feedbackHistory,
+    hasActionKind: false,
+    hasRunningTool: false,
+    baseActivityLine: {
+      title: "正在接收模型输出",
+      detail: "正在分析 AudioManager.cs、SaveManager.cs 等 8 项代码证据（约 48.8k tok）",
+    },
+    statusLabel: "执行中",
+  });
+  assert.equal(modelDisplay.primaryFeedback?.content, "我要先读取一下文件搜集现有问题。");
+  assert.deepEqual(modelDisplay.activityLine, {
+    title: "正在分析 AudioManager.cs、SaveManager.cs 等 8 项代码证据（约 48.8k tok）",
+  });
+
+  // Action required or no feedback: falls back to baseActivityLine without primaryFeedback.
+  const actionDisplay = buildCapsuleDisplayProjection({
+    feedbackHistory,
+    hasActionKind: true,
+    hasRunningTool: false,
+    baseActivityLine: { title: "等待确认" },
+    statusLabel: "等待确认",
+  });
+  assert.equal(actionDisplay.primaryFeedback, undefined);
+  assert.deepEqual(actionDisplay.activityLine, { title: "等待确认" });
+
+  const toolBeforeFeedback = buildCapsuleDisplayProjection({
+    feedbackHistory: [],
+    hasActionKind: false,
+    hasRunningTool: true,
+    baseActivityLine: { title: "正在读取", target: "AudioManager.cs" },
+    statusLabel: "正在执行",
+  });
+  assert.equal(toolBeforeFeedback.primaryFeedback, undefined);
+  assert.deepEqual(toolBeforeFeedback.activityLine, {
+    statusTitle: "正在执行",
+    title: "正在读取",
+    target: "AudioManager.cs",
+  });
+});

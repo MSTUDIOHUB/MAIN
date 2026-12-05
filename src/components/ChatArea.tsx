@@ -36,6 +36,8 @@ import { useEffectiveThemeMode } from "./useThemePalette";
 import { resolveRuntimeV2PlanReviewFromAggregate } from "../store/runtimeV2/workPlanAdapter";
 import { deriveRuntimeV2TurnTasks, isRuntimeV2ValidationAttempt, normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2";
 import { buildInterimCommentaryHistory, trimRepeatedInterimCommentary } from "../lib/runtime-v2/interimCommentary";
+import { hasRuntimeV2UnityProjectFragment } from "../lib/runtime-v2/unityCompilation";
+import { runtimeV2CompletedTurnElapsedSeconds } from "../lib/runtime-v2/terminal";
 import {
   deriveTurnElapsedSeconds,
   resolveTurnRunTimeWindow,
@@ -125,12 +127,17 @@ import {
 import { buildTypedPlanApprovalIdentity } from "../lib/planApprovalIdentity";
 import { isSubagentActiveStatus, projectSubagentRuns } from "../lib/subagents";
 import { getHarnessActionRunId } from "../lib/harnessCrashTelemetry";
-import { selectCapsuleLiveGuidance } from "../lib/capsuleCommentary";
 import { getCapsuleLiveActivitySnapshot, subscribeCapsuleLiveActivity } from "../lib/capsuleLiveActivity";
 import { formatCapsuleModelDetailWithProgress } from "../lib/capsuleModelContext";
-import { buildCapsuleActivityHistory } from "../lib/capsuleActivityHistory";
+import {
+  buildCapsuleDisplayProjection,
+  collectTurnModelFeedbackHistory,
+  isTurnInterimFeedbackBlock,
+  shouldStreamCommentaryInCapsule,
+  type CapsuleActivityLine,
+} from "../lib/capsuleModelFeedback";
 import { describeCapsuleToolActivity } from "../lib/capsuleToolActivity";
-import CapsuleActivityPopover, { CapsuleActivityText, type CapsuleActivityLine } from "./CapsuleActivityPopover";
+import CapsuleActivityPopover, { CapsuleActivityText } from "./CapsuleActivityPopover";
 import { resolveSessionWorkspaceKey } from "../lib/sessionTypes";
 import UserQuestionAnswerHistory, { UserQuestionAnswerCard } from "./UserQuestionAnswerHistory";
 import { buildUserQuestionHistory, collectPausedQuestionnaireRequestIds } from "../lib/userQuestionHistory";
@@ -2787,8 +2794,10 @@ export default function ChatArea({
     if (!container || !area) return;
     let height = 0;
     const resizeObserver = new ResizeObserver(([entry]) => {
-      if (!entry || entry.contentRect.height === height) return;
-      height = entry.contentRect.height;
+      if (!entry) return;
+      const scrollAreaHeight = entry.borderBoxSize[0]?.blockSize ?? container.offsetHeight;
+      if (scrollAreaHeight === height) return;
+      height = scrollAreaHeight;
       if (height > 0) area.style.setProperty("--chat-visible-height", `${height}px`);
       else area.style.removeProperty("--chat-visible-height");
     });
@@ -2869,6 +2878,15 @@ export default function ChatArea({
   const pinnedTurn = useMemo(() => {
     return resolvePinnedConversationTurn(visibleConversationTurns, currentTurnId);
   }, [visibleConversationTurns, currentTurnId]);
+  const pinnedPlanTurn = pinnedTurn && isPlanConversationTurn(pinnedTurn) ? pinnedTurn : null;
+  const capsulePlanExecutionSnapshot =
+    pinnedPlanTurn &&
+    !isConversationTurnRuntimeClosed(pinnedPlanTurn.runtimeOutcome) &&
+    planExecutionProgressSnapshot?.turnId === pinnedPlanTurn.id &&
+    isPlanApproved &&
+    planStage !== "completed"
+      ? planExecutionProgressSnapshot
+      : null;
   const composerHasLiveTurnOwner = Boolean(
     pinnedTurn &&
     activeSessionKey &&
@@ -2899,7 +2917,7 @@ export default function ChatArea({
   const composerTurnIngress = useMemo(() => selectTurnIngressAvailability({
     checkpoint: pinnedTurn ? turnRuntimeCheckpoints?.[pinnedTurn.id] : null,
     runtimeV2Checkpoint: pinnedTurn ? runtimeV2Checkpoints[pinnedTurn.id] : null,
-    expectedOwner: pinnedTurn && activeSessionKey && activeSessionEpoch
+    expectedOwner: pinnedTurn && !isConversationTurnRuntimeClosed(pinnedTurn.runtimeOutcome) && activeSessionKey && activeSessionEpoch
       ? {
           workspaceKey: resolveSessionWorkspaceKey(currentWorkspace),
           sessionKey: activeSessionKey,
@@ -2927,7 +2945,8 @@ export default function ChatArea({
       pinnedTurn.status === "awaiting_approval" ||
       agentStatus === "pending_review" ||
       agentStatus === "running" ||
-      isStreaming
+      isStreaming ||
+      capsulePlanExecutionSnapshot
     );
   const capsuleControlTurn = shouldKeepExecutionCapsuleResident ? pinnedTurn : activeTurn;
   const capsuleControlTurnEntry = useMemo(() => {
@@ -2935,9 +2954,6 @@ export default function ChatArea({
     return groupedTurns.find((entry) => entry.turn?.id === capsuleControlTurn.id) || null;
   }, [groupedTurns, capsuleControlTurn]);
   const capsuleControlTurnBlocks = capsuleControlTurnEntry?.blocks || EMPTY_CHAT_BLOCKS;
-  const pinnedPlanTurn = pinnedTurn && isPlanConversationTurn(pinnedTurn)
-    ? pinnedTurn
-    : null;
   const harnessActionRunId = getHarnessActionRunId(harnessRunMarker);
   const planReviewOwnerTurn = activeActionRequest?.kind === "plan_review"
     ? conversationTurns.find((turn) => turn.id === activeActionRequest.turnId) || null
@@ -3134,14 +3150,6 @@ export default function ChatArea({
   }, [capsuleProgressMode, auditedPlanTasks, planExecutionEvidenceLedger, capsuleControlExecutionSteps]);
   const capsuleHasTasks = capsuleProgressItems.length > 0;
 
-  const capsulePlanExecutionSnapshot =
-    pinnedPlanTurn &&
-    !isConversationTurnRuntimeClosed(pinnedPlanTurn.runtimeOutcome) &&
-    planExecutionProgressSnapshot?.turnId === pinnedPlanTurn.id &&
-    isPlanApproved &&
-    planStage !== "completed"
-      ? planExecutionProgressSnapshot
-      : null;
   const planExecutionCapsuleProjection = useMemo(
     () => buildPlanExecutionCapsuleProjection({
       snapshot: capsulePlanExecutionSnapshot,
@@ -3157,12 +3165,14 @@ export default function ChatArea({
   const capsuleCompletedCount = capsuleProgressItems.filter((item) => item.complete).length;
   const capsuleProgress = capsuleProgressItems.length > 0 ? Math.round((capsuleCompletedCount / capsuleProgressItems.length) * 100) : 0;
   const composerPaddingBottom = composerHeight + 32;
+  const capsuleBottom = `calc(env(safe-area-inset-bottom, 0px) + 1.5rem + ${composerHeight + 12}px)`;
   const capsuleTurn = capsuleControlTurn || activeTurn;
   const capsuleTurnBlocks = capsuleTurn
     ? blocksByTurnId.byTurnId.get(capsuleTurn.id) || EMPTY_CHAT_BLOCKS
     : EMPTY_CHAT_BLOCKS;
   const capsuleIsRunActive =
     !!capsuleTurn &&
+    !isConversationTurnRuntimeClosed(capsuleTurn.runtimeOutcome) &&
     (
       isStreaming ||
       agentStatus === "running" ||
@@ -3290,6 +3300,15 @@ export default function ChatArea({
     capsuleControlTurn.id === permissionResolutionIdentity?.turnId &&
     !!pendingToolReviewForExecutionCapsule &&
     (capsuleControlHasChoiceContext || shouldShowExecutionCapsuleNormally);
+  const hasPlanReviewCapsule = Boolean(planReviewActionRequest && (!planReviewActionRequest.documentRef || openApprovalDialog));
+  const hasUserChoiceCapsule = Boolean(userChoiceActionRequest && userChoiceOwnerTurn);
+  const hasExecutionCapsule = Boolean(shouldShowExecutionCapsule && capsuleControlTurn);
+  const shouldShowMainCapsule =
+    capsuleIsRunActive ||
+    hasExecutionCapsule ||
+    hasPlanReviewCapsule ||
+    hasUserChoiceCapsule ||
+    !!planExecutionCapsuleProjection;
 
   const handleScroll = useCallback(() => {
     const el = chatContainerRef.current;
@@ -3862,24 +3881,25 @@ export default function ChatArea({
     const hasSubstantiveFinalConclusion =
       explicitFinalAgentIndex >= 0 ||
       (!!finalVisibleAgentBlock && !isTransparentToolNarrationBlock(finalVisibleAgentBlock));
-    const shouldFoldAssistantUpdates =
-      shouldRenderLiveProcessTimeline &&
-      (!isFinishedTurn || hasSubstantiveFinalConclusion);
-    const publicTurnUpdates = [
-      ...(shouldFoldAssistantUpdates ? [] : publicAssistantUpdates),
-      ...blocks.flatMap((block, blockIndex) => block.type === "system" && block.variant === "unity_game_view_capture"
-        ? [{ block, blockIndex }]
-        : []),
-    ].sort((left, right) => left.blockIndex - right.blockIndex);
-    const shouldRenderCompletedProcessArchive = shouldRenderLiveProcessTimeline;
+    const isActiveRunningTurn = capsuleTurn?.id === turn.id && capsuleIsRunActive;
+    const isCapsuleActiveForTurn = capsuleTurn?.id === turn.id && shouldShowMainCapsule;
     const shouldKeepContinuousProcessTimeline =
       !turnPresentation.showStateAnchor &&
       !hasSubstantiveIntermediateAgentText;
     const shouldArchiveCompletedProcess =
-      shouldRenderCompletedProcessArchive &&
       isFinishedTurn &&
-      finalVisibleAgentIndex >= 0 &&
-      !shouldKeepContinuousProcessTimeline;
+      hasSubstantiveFinalConclusion &&
+      !shouldKeepContinuousProcessTimeline &&
+      (shouldRenderLiveProcessTimeline || publicAssistantUpdates.some(({ block }) => isTurnInterimFeedbackBlock(block)));
+    const shouldFoldAssistantUpdates = isCapsuleActiveForTurn || shouldArchiveCompletedProcess;
+    const publicTurnUpdates = [
+      ...(shouldFoldAssistantUpdates
+        ? publicAssistantUpdates.filter(({ block }) => !isTurnInterimFeedbackBlock(block))
+        : publicAssistantUpdates),
+      ...blocks.flatMap((block, blockIndex) => block.type === "system" && block.variant === "unity_game_view_capture"
+        ? [{ block, blockIndex }]
+        : []),
+    ].sort((left, right) => left.blockIndex - right.blockIndex);
     let processArchive = null;
     if (shouldArchiveCompletedProcess) {
       const key = `archive:${language}:${finalVisibleAgentIndex}`;
@@ -3939,7 +3959,12 @@ export default function ChatArea({
       const key = `live:${language}:${showReasoningDebug}`;
       liveProcessTimeline = activity.models.get(key);
       if (!liveProcessTimeline) {
-        liveProcessTimeline = buildLiveTurnProcessTimelineModel({ blocks, language, includeThoughts: showReasoningDebug });
+        liveProcessTimeline = buildLiveTurnProcessTimelineModel({
+          blocks,
+          language,
+          includeThoughts: showReasoningDebug,
+          includeModelFeedback: false,
+        });
         activity.models.set(key, liveProcessTimeline);
       }
     }
@@ -3976,10 +4001,8 @@ export default function ChatArea({
           })()
         : "";
     const isBottomThoughtStreaming = !!latestThoughtBlock?.isStreaming;
-    const isActiveRunningTurn = capsuleTurn?.id === turn.id && capsuleIsRunActive;
-    // Active runtime metadata already has durable homes in the process
-    // timeline and Run Status popover. Keep it out of both the public
-    // assistant-update channel and the high-level Capsule status line.
+    // The active runtime already projects its status and tool activity into
+    // the Capsule and process timeline.
     const shouldSuppressActiveRuntimeNotice = isActiveRunningTurn;
     const shouldShowTurnActivityNotice =
       turnPresentation.lifecycle !== "error" &&
@@ -4060,7 +4083,7 @@ export default function ChatArea({
         // capsule; repeating the prose in ChatArea creates a false checkpoint.
         if (item.block?.type === "agent" && item.block.visibility === "user_progress") return null;
         if (item.block?.type === "agent" && item.block.visibility === "assistant_update") {
-          if (shouldFoldAssistantUpdates) return null;
+          if (shouldFoldAssistantUpdates && isTurnInterimFeedbackBlock(item.block)) return null;
           return substantiveIntermediateAgentBlockIds.has(item.block.id)
             ? renderBlockItem(item)
             : null;
@@ -4274,7 +4297,7 @@ export default function ChatArea({
       events: Array.isArray(runtimeEvents) ? runtimeEvents : [],
       turnId: turn.id,
     });
-    const turnElapsedSeconds = deriveTurnElapsedSeconds({
+    const turnElapsedSeconds = runtimeV2CompletedTurnElapsedSeconds(turnCheckpointAggregate) ?? deriveTurnElapsedSeconds({
       window: turnRunWindow,
       nowMs: Date.now(),
       isActive: turn.id === currentTurnId && (isStreaming || turn.status === "executing" || turn.status === "planning"),
@@ -4488,7 +4511,7 @@ export default function ChatArea({
             return nodes;
           })()}
 
-          {isActiveRunningTurn && liveAssistantCommentary &&
+          {isActiveRunningTurn && streamedChatReply &&
             !blocks.some((block) => block.type === "agent" && block.streaming && String(block.content || "").trim()) && (
               <div data-testid="assistant-live-output">
                 <AgentContentBlock
@@ -4496,7 +4519,7 @@ export default function ChatArea({
                   block={{
                     id: `live-output-${currentModelRequest?.key}`,
                     turnId: turn.id,
-                    content: liveAssistantCommentary,
+                    content: streamedChatReply,
                     streaming: true,
                   }}
                   language={language}
@@ -4636,6 +4659,8 @@ export default function ChatArea({
     agentStatus,
     isRunActive: capsuleIsRunActive,
   });
+  const hasBlockingCapsuleAction = Boolean(capsuleActionKind) ||
+    ["awaiting_approval", "awaiting_choice", "awaiting_permission"].includes(capsuleStatusProjection.kind);
   const capsuleRequest = planReviewActionRequest || userChoiceActionRequest ||
     (shouldShowExecutionCapsule ? permissionActionRequest : null);
   const capsuleActivityTurnId = capsuleRequest?.turnId || capsuleActiveLogicalTurnId || capsuleTurn?.id;
@@ -4653,12 +4678,13 @@ export default function ChatArea({
     : undefined, [rawCapsuleCheckpoint, activeSessionKey, activeSessionEpoch, capsuleActivityTurnId]);
   const runtimeRun = capsuleAggregate?.run;
   const activityOwner = runtimeRun && runtimeRun.identity.runId === capsuleActivityRunId ? runtimeRun.identity : null;
+  const showUnityFragmentNotice = capsuleIsRunActive && !!activityOwner && hasRuntimeV2UnityProjectFragment(capsuleAggregate);
   const capsuleActivityParentRunId = activityOwner ? activityOwner.parentRunId
     : capsuleRequest ? capsuleRequest.parentRunId
     : harnessRunMarker?.activeRunId === capsuleActivityRunId ? harnessRunMarker?.activeParentRunId ?? null
     : harnessRunMarker?.parentRunId ?? null;
   const capsuleActivities = useSyncExternalStore(subscribeCapsuleLiveActivity, getCapsuleLiveActivitySnapshot, getCapsuleLiveActivitySnapshot);
-  const currentActivities = capsuleIsRunActive && !capsuleActionKind && activityOwner && runtimeRun?.status === "running"
+  const currentActivities = capsuleIsRunActive && !hasBlockingCapsuleAction && activityOwner && runtimeRun?.status === "running"
     ? capsuleActivities.filter(({ run }) =>
         run.sessionKey === activityOwner.sessionKey && run.sessionEpoch === activityOwner.sessionEpoch &&
         run.turnId === activityOwner.turnId && run.runId === activityOwner.runId &&
@@ -4677,15 +4703,28 @@ export default function ChatArea({
     const events = capsuleAggregate?.events || [];
     const request = events.find((event) => event.type === "command.scheduled" &&
       event.command.idempotencyKey === modelCommandKey && event.command.kind === "request_model");
-    return {
-      history: buildInterimCommentaryHistory(events, modelRun, modelCommandKey),
-      concludes: request?.command.payload.mode === "conclude" || request?.command.payload.conclusionKind === "read_only",
-    };
+    const payload = request?.command.payload;
+    const mode = typeof payload?.mode === "string" ? payload.mode : undefined;
+    const conclusionKind = typeof payload?.conclusionKind === "string" ? payload.conclusionKind : undefined;
+    const allowedToolNames = Array.isArray(payload?.allowedToolNames)
+      ? payload.allowedToolNames.filter((item): item is string => typeof item === "string")
+      : undefined;
+    return { history: buildInterimCommentaryHistory(events, modelRun, modelCommandKey), mode, conclusionKind, allowedToolNames };
   }, [capsuleAggregate?.events, modelRun, modelCommandKey]);
-  const publicCommentary = commentaryPresentation?.history.publishedCurrent ? undefined : currentModelRequest?.publicCommentary;
-  const liveAssistantCommentary = publicCommentary && commentaryPresentation && !commentaryPresentation.concludes
+  const publicCommentary = currentModelRequest?.publicCommentary;
+  const streamCommentaryInCapsule = shouldStreamCommentaryInCapsule({
+    strategy: capsuleAggregate?.strategy,
+    mode: commentaryPresentation?.mode,
+    conclusionKind: commentaryPresentation?.conclusionKind,
+    canCallTools: currentModelRequest?.canCallTools,
+    canConcludeWithProse: currentModelRequest?.canConcludeWithProse,
+    allowedToolNames: commentaryPresentation?.allowedToolNames,
+    text: publicCommentary,
+  });
+  const liveAssistantCommentary = publicCommentary && streamCommentaryInCapsule && commentaryPresentation
     ? trimRepeatedInterimCommentary(publicCommentary, commentaryPresentation.history, true)
-    : publicCommentary;
+    : commentaryPresentation?.history.publishedCurrent ? undefined : publicCommentary;
+  const streamedChatReply = streamCommentaryInCapsule ? undefined : liveAssistantCommentary;
 
   useEffect(() => {
     if (!isAutoScroll) return;
@@ -4696,27 +4735,21 @@ export default function ChatArea({
       lastScrollTopRef.current = el.scrollTop;
     });
     return () => window.cancelAnimationFrame(rafId);
-  }, [taskFlow, liveAssistantCommentary, isAutoScroll, isStreaming]);
+  }, [taskFlow, streamedChatReply, isAutoScroll, isStreaming]);
 
-  const legacyTool = !rawCapsuleCheckpoint && capsuleIsRunActive && !capsuleActionKind && capsuleActivityRunId
+  const legacyTool = !rawCapsuleCheckpoint && capsuleIsRunActive && !hasBlockingCapsuleAction && capsuleActivityRunId
     ? [...capsuleTurnBlocks].reverse().find(block => block.type === "tool" && block.audience !== "internal" &&
         block.toolStatus === "running" && block.runId === capsuleActivityRunId &&
         (block.parentRunId ?? null) === capsuleActivityParentRunId)
     : null;
-  const legacyGuidance = !rawCapsuleCheckpoint && capsuleIsRunActive && !capsuleActionKind && activeSessionKey &&
-    capsuleActivityTurnId && capsuleActivityRunId && capsuleTurn?.id
-    ? selectCapsuleLiveGuidance({
-        blocks: capsuleTurnBlocks,
-        sessionKey: activeSessionKey,
-        logicalTurnId: capsuleActivityTurnId,
-        displayTurnId: capsuleTurn.id,
-        runId: capsuleActivityRunId,
-        language,
-      })
-    : "";
-  const capsuleActivityKind = capsuleActionKind ? "action"
+  const capsuleActivityKind = hasBlockingCapsuleAction ? "action"
     : currentTool || legacyTool ? "tool"
-    : requestStage || (legacyGuidance ? "model" : capsuleIsRunActive ? "phase" : "status");
+    : requestStage || (capsuleIsRunActive ? "phase" : "status");
+  const modelDetail = currentModelRequest
+    ? formatCapsuleModelDetailWithProgress(currentModelRequest.context, currentModelRequest.promptProgress, language)
+    : undefined;
+  const isProcessingContext = requestStage === "waiting" && Boolean(currentModelRequest?.promptProgress);
+  const modelStartedAt = currentModelRequest?.startedAt;
   let capsuleActivityLine: CapsuleActivityLine = { title: capsuleStatusProjection.label };
   if (currentTool || legacyTool) {
     capsuleActivityLine = {
@@ -4729,7 +4762,6 @@ export default function ChatArea({
         live: true,
       }),
       count: runningTools.length,
-      live: true,
     };
   } else if (requestStage) {
     const modelStatus = {
@@ -4738,46 +4770,56 @@ export default function ChatArea({
       waiting: { zh: "等待模型响应", en: "Waiting for the model" },
       receiving: { zh: "正在接收模型输出", en: "Receiving model output" },
     };
-    const modelContext = currentModelRequest?.kind === "model" ? currentModelRequest.context : undefined;
-    const modelPromptProgress = currentModelRequest?.kind === "model" ? currentModelRequest.promptProgress : undefined;
-    const modelDetail = formatCapsuleModelDetailWithProgress(modelContext, modelPromptProgress, language);
-    const isProcessingContext = requestStage === "waiting" && !!modelPromptProgress;
     capsuleActivityLine = {
       title: isProcessingContext
         ? (language === "zh" ? "正在处理上下文" : "Processing context")
         : modelStatus[requestStage][language],
       ...(modelDetail ? { detail: modelDetail } : {}),
-      live: true,
-      waitingSince: requestStage === "waiting" ? currentModelRequest?.startedAt : undefined,
+      waitingSince: requestStage === "waiting" ? modelStartedAt : undefined,
     };
-  } else if (legacyGuidance) {
-    capsuleActivityLine = { title: legacyGuidance.replace(/\*\*([^*]+)\*\*|\x60([^\x60]+)\x60/g, "$1$2"), live: true };
   }
   const capsuleGuidanceSource = currentTool || requestStage ? "runtime_v2"
-    : legacyTool ? "runtime" : legacyGuidance ? "model" : capsuleActivityKind;
-  const capsuleHistory = useMemo(() =>
-    showProgressPopover && activeSessionKey && capsuleActivityTurnId && capsuleActivityRunId
-      ? buildCapsuleActivityHistory({
-          aggregate: capsuleAggregate,
-          sessionKey: activeSessionKey,
-          sessionEpoch: activeSessionEpoch,
-          turnId: capsuleActivityTurnId,
-          runId: capsuleActivityRunId,
-          parentRunId: capsuleActivityParentRunId,
-          legacyEvents: runtimeEvents,
-          legacyBlocks: capsuleTurnBlocks,
-          workspaceKey: capsuleAggregate?.turn.workspaceKey || currentWorkspace,
-          language,
-        })
-      : [],
-  [showProgressPopover, activeSessionKey, activeSessionEpoch, capsuleActivityTurnId, capsuleActivityRunId,
-    capsuleAggregate, capsuleActivityParentRunId, runtimeEvents, capsuleTurnBlocks, currentWorkspace, language]);
+    : legacyTool ? "runtime" : capsuleActivityKind;
+  const capsuleFeedbackHistory = useMemo(
+    () =>
+      collectTurnModelFeedbackHistory({
+        blocks: capsuleTurnBlocks,
+        displayTurnId: capsuleTurn?.id,
+        logicalTurnId: capsuleActivityTurnId,
+        sessionKey: activeSessionKey,
+        aggregate: capsuleAggregate,
+        liveCommentary: streamCommentaryInCapsule ? liveAssistantCommentary : undefined,
+        liveCommandKey: modelCommandKey,
+        liveStartedAt: modelStartedAt,
+        liveKey: currentModelRequest?.key,
+      }),
+    [
+      capsuleTurnBlocks,
+      capsuleTurn?.id,
+      capsuleActivityTurnId,
+      activeSessionKey,
+      capsuleAggregate,
+      streamCommentaryInCapsule,
+      liveAssistantCommentary,
+      modelCommandKey,
+      modelStartedAt,
+      currentModelRequest?.key,
+    ],
+  );
+  const capsuleDisplay = buildCapsuleDisplayProjection({
+    feedbackHistory: capsuleFeedbackHistory,
+    hasActionKind: hasBlockingCapsuleAction,
+    hasRunningTool: Boolean(currentTool || legacyTool),
+    baseActivityLine: capsuleActivityLine,
+    statusLabel: capsuleStatusProjection.label,
+  });
 
   useEffect(() => {
     setIsCapsuleCollapsed(false);
+    setCapsulePopover(null);
   }, [capsuleTurn?.id]);
 
-  const planReviewCapsuleControls = planReviewActionRequest && (!planReviewActionRequest.documentRef || openApprovalDialog) ? (
+  const planReviewCapsuleControls = hasPlanReviewCapsule && planReviewActionRequest ? (
     <PlanReviewCapsule
       request={planReviewActionRequest}
       language={language}
@@ -4848,6 +4890,7 @@ export default function ChatArea({
       permissionIdentity={permissionResolutionIdentity || undefined}
       permissionRisk={permissionActionRequest?.risk}
       permissionApprovalRequiredCapability={permissionActionRequest?.approvalRequiredCapability}
+      permissionShellReviewReason={pendingToolReviewForExecutionCapsule?.shellPermissionDecision?.reviewReason}
       permissionToolName={permissionActionRequest?.toolName}
       permissionTarget={permissionActionRequest?.target}
       permissionArgumentDisclosure={pendingToolArgumentDisclosure}
@@ -4911,13 +4954,6 @@ export default function ChatArea({
     </div>
   ) : null;
   const hasExecutionCapsuleControls = !!executionCapsuleControls;
-  const shouldShowMainCapsule =
-    capsuleIsRunActive ||
-    hasExecutionCapsuleControls ||
-    !!planReviewCapsuleControls ||
-    !!userChoiceCapsuleControls ||
-    !!planExecutionCapsuleProjection ||
-    false;
 
   return (
     <div ref={chatAreaRef} className="relative flex min-w-0 flex-1 flex-col bg-[#000000]">
@@ -5068,7 +5104,7 @@ export default function ChatArea({
       {intentDecisionControls && (
         <div
           className="absolute left-6 right-6 z-40 flex justify-center"
-          style={{ bottom: `calc(env(safe-area-inset-bottom, 0px) + 1.5rem + ${composerHeight}px + 12px)` }}
+          style={{ bottom: capsuleBottom }}
         >
           {intentDecisionControls}
         </div>
@@ -5077,11 +5113,13 @@ export default function ChatArea({
         <div
           className="absolute left-6 right-6 z-30 pointer-events-none flex flex-col transition-all duration-300 ease-out"
           style={{
-            bottom: `calc(env(safe-area-inset-bottom, 0px) + 1.5rem + ${composerHeight}px + 12px)`,
+            bottom: capsuleBottom,
+            "--capsule-available-height": `max(0px, calc(var(--chat-visible-height, 100dvh) - ${capsuleBottom} - 12px))`,
+            maxHeight: "var(--capsule-available-height)",
             opacity: shouldShowMainCapsule ? 1 : 0,
             transform: shouldShowMainCapsule ? "translateY(0)" : "translateY(8px)",
             alignItems: isCapsuleCollapsed ? "flex-start" : "center",
-          }}
+          } as React.CSSProperties}
         >
           {showProgressPopover && !isCapsuleCollapsed && (
             <CapsuleActivityPopover
@@ -5089,8 +5127,7 @@ export default function ChatArea({
               closeRef={runStatusCloseButtonRef}
               onClose={() => setCapsulePopover(null)}
               language={language}
-              current={capsuleActivityLine}
-              history={capsuleHistory}
+              history={capsuleFeedbackHistory}
             />
           )}
           {showTasksPopover && !isCapsuleCollapsed && (
@@ -5199,13 +5236,10 @@ export default function ChatArea({
                 data-request-id={planReviewActionRequest?.requestId || userChoiceActionRequest?.requestId || permissionActionRequest?.requestId || undefined}
                 data-plan-revision={planReviewActionRequest ? String(planReviewActionRequest.planRevision) : undefined}
                 data-artifact-hash={planReviewActionRequest?.artifactHash || undefined}
-                className={`agent-explanation-capsule ${isCapsuleCollapsed ? "collapsed-ring cursor-pointer" : `w-full max-w-3xl flex flex-col !items-start !justify-start !rounded-2xl ${hasTypedCapsuleControls ? "!p-4" : "!p-5"}`}`}
+                className={`agent-explanation-capsule ${isCapsuleCollapsed ? "collapsed-ring cursor-pointer" : `w-full min-h-0 max-w-3xl flex flex-col !items-start !justify-start !rounded-2xl ${hasTypedCapsuleControls ? "!p-4" : "!p-5"}`}`}
                 style={{
                   fontSize: `${Math.max(11, resolvedChatFontSize - 1)}px`,
                   lineHeight: `${Math.max(16, Math.round((resolvedChatFontSize - 1) * 1.5))}px`,
-                  maxHeight: !isCapsuleCollapsed
-                    ? `calc(var(--chat-visible-height, 100vh) * ${hasTypedCapsuleControls ? 1 : 0.58})`
-                    : undefined,
                   // The inner scroll container is the sole overflow owner.
                   // Keeping a second scrollbar on the Capsule shell produced
                   // the thick right-side rail even for a one-line status.
@@ -5240,16 +5274,24 @@ export default function ChatArea({
                             aria-expanded={showProgressPopover}
                             aria-haspopup="dialog"
                             aria-controls="run-status-popover"
+                            aria-label={language === "zh" ? "查看模型反馈历史" : "View model feedback history"}
                             className="mt-0.5 shrink-0 mr-2.5 flex items-center justify-center h-6 w-6 rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] group hover:bg-[var(--accent)] hover:border-transparent active:scale-95 transition-all cursor-pointer"
-                            title={language === "zh" ? "查看本轮活动" : "View turn activity"}
+                            title={language === "zh" ? "查看模型反馈历史" : "View model feedback history"}
                           >
                             <IconLogoM className="h-3.5 w-3.5 text-[var(--accent-light)] group-hover:text-[var(--accent-contrast)] pointer-events-none transition-colors" />
                           </button>
                           <div className="min-w-0 flex-1 text-left">
-                            <div data-testid={["action", "status"].includes(capsuleActivityKind) ? "capsule-status-label" : "capsule-guidance-label"}
+                            <div data-testid={!capsuleDisplay.primaryFeedback && ["action", "status"].includes(capsuleActivityKind) ? "capsule-status-label" : "capsule-guidance-label"}
                               className="min-w-0 text-[var(--surface-text-strong)]">
-                              <CapsuleActivityText line={capsuleActivityLine} language={language} announce />
+                              <CapsuleActivityText line={capsuleDisplay.activityLine} feedback={capsuleDisplay.primaryFeedback} language={language} announce />
                             </div>
+                            {showUnityFragmentNotice && (
+                              <p role="status" data-testid="capsule-unity-fragment" className="mt-1 text-[11px] text-[var(--surface-text-muted)]">
+                                {language === "zh"
+                                  ? "缺少完整 Unity 工程，无法运行 Unity 编译。"
+                                  : "Unity compilation is unavailable because this workspace lacks a complete Unity project."}
+                              </p>
+                            )}
                           </div>
                         </div>
 

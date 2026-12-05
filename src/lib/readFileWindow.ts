@@ -773,6 +773,45 @@ export function ensureVersionedReadFileResultForModel(
   });
 }
 
+export function buildPostMutationReadFileWindowForModel(input: {
+  readonly path: string;
+  readonly newContent: string;
+  readonly contentVersion: string;
+  readonly replaceText?: string;
+  readonly maxChars?: number;
+}): string {
+  const { path, newContent, contentVersion, replaceText = "", maxChars = 64_000 } = input;
+  if (!path || !contentVersion || !/^sha256-[a-f0-9]{64}$/.test(contentVersion)) return "";
+  const lines = exactSourceLineRecords(newContent);
+  const totalLines = lines.length;
+  const totalChars = Array.from(newContent).length;
+  const safeMaxChars = Math.max(2_000, Math.min(maxChars, 64_000));
+  if (totalLines <= 400 && totalChars <= safeMaxChars) {
+    const formatted = ensureVersionedReadFileResultForModel(path, newContent, contentVersion);
+    return extractExactReadFileWindow(formatted) ? formatted : "";
+  }
+  let focusStartLine = 1;
+  let focusEndLine = Math.min(totalLines, 160);
+  if (replaceText) {
+    const matchIndex = newContent.indexOf(replaceText);
+    if (matchIndex >= 0) {
+      const beforeLines = exactSourceLineRecords(newContent.slice(0, matchIndex)).length;
+      const spanLines = Math.max(1, exactSourceLineRecords(replaceText).length);
+      const editStartLine = Math.max(1, beforeLines === 0 ? 1 : beforeLines);
+      const editEndLine = Math.min(totalLines, editStartLine + spanLines - 1);
+      focusStartLine = Math.max(1, editStartLine - 50);
+      focusEndLine = Math.min(totalLines, editEndLine + 50);
+    }
+  }
+  const windowed = formatReadFileWindowForModel(path, newContent, {
+    start_line: focusStartLine,
+    end_line: focusEndLine,
+    max_chars: safeMaxChars,
+  });
+  const versioned = ensureVersionedReadFileResultForModel(path, windowed, contentVersion);
+  return extractExactReadFileWindow(versioned) ? versioned : "";
+}
+
 export function buildReadFileWindowContinuationGuidance(content: string): string | null {
   const metadata = extractReadFileWindowMetadata(content);
   if (!metadata?.truncated) return null;

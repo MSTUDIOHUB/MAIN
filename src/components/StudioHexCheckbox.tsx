@@ -1,3 +1,5 @@
+import { useId } from "react";
+
 export type StudioHexCheckboxStatus =
   | "completed"
   | "done"
@@ -56,6 +58,38 @@ export interface StudioHexCheckboxProps {
   status: StudioHexCheckboxStatus | string | undefined;
   size?: "xs" | "sm" | "md";
   className?: string;
+  runningAnimation?: "pulse" | "rotate";
+}
+
+function RotatingHexOutline() {
+  const id = useId();
+  const clipId = `${id}-outline`;
+  const gradientId = `${id}-highlight`;
+  return (
+    <>
+      <defs>
+        <clipPath id={clipId}>
+          <path d={STUDIO_HEX_OUTLINE_PATH} clipRule="evenodd" />
+        </clipPath>
+        <linearGradient id={gradientId} gradientUnits="userSpaceOnUse" x1="109" y1="259" x2="409" y2="259">
+          <stop offset="35%" stopColor="currentColor" />
+          <stop offset="65%" stopColor="var(--accent)" />
+          <stop offset="100%" stopColor="color-mix(in srgb, var(--accent), var(--surface-text-strong) 60%)" />
+        </linearGradient>
+      </defs>
+      <g clipPath={`url(#${clipId})`}>
+        <rect
+          data-testid="studio-hex-rotating-highlight"
+          x="-20"
+          y="-20"
+          width="558"
+          height="558"
+          fill={`url(#${gradientId})`}
+          className="origin-center [transform-box:view-box] motion-safe:animate-[spin_2.4s_linear_infinite]"
+        />
+      </g>
+    </>
+  );
 }
 
 /**
@@ -66,6 +100,7 @@ export default function StudioHexCheckbox({
   status,
   size = "sm",
   className = "",
+  runningAnimation = "pulse",
 }: StudioHexCheckboxProps) {
   const normalizedStatus = normalizeStudioHexStatus(status);
   const sizeClass = SIZE_CLASSES[size];
@@ -102,13 +137,19 @@ export default function StudioHexCheckbox({
         data-hex-status="in_progress"
         className={`shrink-0 theme-text drop-shadow-[0_0_6px_var(--accent-subtle)] ${sizeClass} ${className}`.trim()}
       >
-        <path d={STUDIO_HEX_OUTLINE_PATH} fill="currentColor" />
-        <path
-          d={STUDIO_HEX_INNER_CORE_PATH}
-          fill="currentColor"
-          transform="translate(259 259) scale(0.5) translate(-259 -259)"
-          className="animate-pulse motion-reduce:animate-none"
-        />
+        {runningAnimation === "rotate" ? (
+          <RotatingHexOutline />
+        ) : (
+          <>
+            <path d={STUDIO_HEX_OUTLINE_PATH} fill="currentColor" />
+            <path
+              d={STUDIO_HEX_INNER_CORE_PATH}
+              fill="currentColor"
+              transform="translate(259 259) scale(0.5) translate(-259 -259)"
+              className="animate-pulse motion-reduce:animate-none"
+            />
+          </>
+        )}
       </svg>
     );
   }

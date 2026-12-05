@@ -16,7 +16,7 @@ import {
   recordRuntimeV2Recovery,
 } from "./recovery";
 import { appendCommandReceipt, commandReceipt, completedCommandState } from "./reducerCommandReceipts";
-import { applyRuntimeV2SubagentTelemetry } from "./subagents";
+import { applyRuntimeV2SubagentTelemetry, runtimeV2JobMatchesSchedule } from "./subagents";
 import {
   isValidRuntimeV2SubagentHandoffApplication,
   isValidRuntimeV2SubagentHandoffDelivery,
@@ -611,8 +611,7 @@ export function tryTransition(
         event.jobs.some((job) =>
           !isValidRuntimeV2SubagentJob(job, event.run) ||
           (job.proactiveKey && !state.scheduledCommands.some(command =>
-            command.kind === "schedule_subagents" && command.payload.proactiveKey === job.proactiveKey &&
-            (command.payload.toolCallId || undefined) === job.sourceToolCallId))
+            command.kind === "schedule_subagents" && runtimeV2JobMatchesSchedule(job, command)))
         )
       ) {
         return rejection(state, "subagent_invalid");

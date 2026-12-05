@@ -28,6 +28,7 @@ export interface CommitCanceledTurnInput<
   sessionGet: () => TState;
   getSessionRevisionToken: () => unknown;
   isCurrent?: () => boolean;
+  projectQueueAfterCancellation?: (state: TState) => TState;
   persistProjection: (state: TState, options?: ProjectSessionSaveOptions) => Promise<TState>;
   publishProjection: (
     input: SubmitOwnerScopedRuntimeProjectionInput<TState>,
@@ -106,12 +107,15 @@ export async function commitCanceledTurn<TState extends CanceledTurnProjectionSt
       controlPlaneFence,
     });
     if (legacy.disposition === "ownership_lost") return legacy;
-    return await projectRuntimeV2CanceledTurn({
+    const projection = await projectRuntimeV2CanceledTurn({
       state, sessionKey: input.sessionKey, turnId: input.turnId,
       runId: legacy.cancellationRunId, parentRunId: input.parentRunId,
       reason: input.reason, message: input.message, nextTaskId: input.nextTaskId,
       nowMs: input.nowMs || Date.now, log: input.log,
     }) || legacy;
+    return input.projectQueueAfterCancellation && projection.disposition !== "ownership_lost"
+      ? { ...projection, state: input.projectQueueAfterCancellation(projection.state) }
+      : projection;
   };
   const persistenceFence = (base: TState): ProjectSessionSaveOptions => {
     const checkpoint = (base as Record<string, any>).runtimeV2Checkpoints?.[input.turnId];

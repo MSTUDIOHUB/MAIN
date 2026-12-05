@@ -1,3 +1,4 @@
+import { parseGrillMeCommand } from "./grillMe";
 import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
 
 export interface CapsulePromptProgress {
@@ -39,8 +40,11 @@ function uniqueConciseTargets(targets: readonly string[], maxCount = 2): string[
 }
 
 function summarizeObjectiveSnippet(text: string | undefined, maxChars = 22): string {
-  const stripped = String(text || "")
-    .replace(/^\s*\/(?:计划|plan|grill-me|grill|追问|深度追问|访谈|规则|rules|init|mdebug)(?=$|\s)\s*/i, "")
+  const objective = text || "";
+  const interview = parseGrillMeCommand(objective);
+  const stripped = (interview
+    ? interview.request || ""
+    : objective.replace(/^\s*\/(?:计划|plan|规则|rules|init|mdebug)(?=$|\s)\s*/i, ""))
     .replace(/\s+/g, " ")
     .trim();
   if (!stripped) return "";

@@ -2,6 +2,7 @@ import {
   checkSourceSyntax,
   findSymbolReferences,
   getFileMetadata,
+  observeWorktreeAbsence,
 } from "../../lib/ipc";
 import {
   executeTool,
@@ -20,6 +21,7 @@ import { parseApplyPatch } from "../../lib/applyPatchTool";
 import { sha256Hex } from "../../lib/sha256";
 import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
 import { isWorkspaceUnityProject } from "../../lib/unityAssemblyReferences";
+import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import {
   executeRuntimeV2ToolWithDeadline,
   type RuntimeV2ToolDeadlineBoundary,
@@ -32,8 +34,9 @@ import {
   runtimeV2ProviderToolCallIdentity,
 } from "./providerToolSurface";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
-import { runtimeV2MutationLeases } from "./correctiveMutationPolicy";
-import { MUTATION_SOURCE_CHANGED_REASON, runtimeV2MutationSourceRefreshInstruction } from "./executionMutationRejection";
+import { runtimeV2MutationLeases, validateRuntimeV2MutationLease } from "./correctiveMutationPolicy";
+import { runtimeV2ToolApprovalCapability, runtimeV2ToolCapabilityRestriction } from "./executionAuthorizationContext";
+import { MUTATION_SOURCE_CHANGED_REASON, runtimeV2MutationLeaseRejectionReason, runtimeV2MutationSourceRefreshInstruction } from "./executionMutationRejection";
 
 type RuntimeV2MutationPreparation =
   | {
@@ -51,6 +54,48 @@ type RuntimeV2MutationPreflightFailureKind =
   | "target_invalid"
   | "mutation_rejected"
   | "protocol_invalid";
+
+export async function prepareRuntimeV2DirectDelete(input: {
+  readonly ports: RuntimeV2ExecutionPortsInput;
+  readonly command: RuntimeV2Command;
+  readonly args: Record<string, unknown>;
+  readonly target: string;
+  readonly signal: AbortSignal;
+}): Promise<{ readonly path: string; readonly expectedVersion: string } | { readonly completion: RuntimeV2EventDraft }> {
+  const { ports, command, args, signal } = input;
+  const workspace = ports.context.runWorkspace || "";
+  const target = workspace && normalizeValidationWorkspaceCwd(args.path, workspace);
+  const finish = (content: string, status: "succeeded" | "blocked", reasonCode?: string) => {
+    const observedTarget = target || input.target;
+    recordToolResultHistory({ ports, command, toolName: "delete_workspace_path", target: observedTarget, status, content });
+    const completion = toolCompletionFor(ports, command, "delete_workspace_path", args, observedTarget, content,
+      status, reasonCode ? "protocol_invalid" : undefined, undefined, undefined, reasonCode);
+    return completion.type === "tool.completed" && status === "succeeded"
+      ? { ...completion, observedAbsentDeleteTarget: observedTarget, modelContent: content }
+      : completion;
+  };
+  if (!target || target === ".") {
+    return { completion: finish("Use the exact workspace-relative file listed in the delete contract.", "blocked", "invalid_delete_target") };
+  }
+  const readArgs = { path: target };
+  if (!runtimeV2ToolCapabilityRestriction(ports, "read_file", readArgs) && !runtimeV2ToolApprovalCapability(ports, "read_file", readArgs)) {
+    const absent = await observeWorktreeAbsence(workspace, [target]).then(paths => Array.isArray(paths) && paths.includes(target), () => false);
+    signal.throwIfAborted();
+    if (absent) {
+      return { completion: finish(JSON.stringify({ success: true, noOp: true, path: target, message: "The target is already absent." }), "succeeded") };
+    }
+  }
+  const lease = validateRuntimeV2MutationLease({
+    ports, toolCallId: String(command.payload.toolCallId || ""), toolName: "delete_workspace_path", args, target: input.target,
+  });
+  const expectedVersion = lease?.allowed && lease.lease?.version;
+  if (expectedVersion && /^sha256-[a-f0-9]{64}$/.test(expectedVersion)) return { path: target, expectedVersion };
+  const content = runtimeV2MutationLeaseRejectionReason({
+    toolName: "delete_workspace_path", unexpectedTargets: lease?.unexpectedTargets.length ? lease.unexpectedTargets : [target],
+    leaseTargets: lease?.leases.map(entry => entry.target) || [],
+  });
+  return { completion: finish(content, "blocked", lease?.reasonCode || "mutation_source_lease_missing") };
+}
 
 /** Build the single canonical rejection receipt consumed by provider history,
  * the durable effect ledger, projections, and terminal diagnostics. */

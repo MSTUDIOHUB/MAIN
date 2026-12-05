@@ -1,3 +1,4 @@
+import { sanitizeAssistantDisplayContent } from "../sanitize";
 import type { TurnAggregateV1 } from "./aggregate";
 import type {
   RuntimeV2Command,
@@ -7,6 +8,7 @@ import type {
 } from "./contracts";
 import type { RuntimeV2Event } from "./events";
 import { buildInterimCommentaryHistory, trimRepeatedInterimCommentary } from "./interimCommentary";
+import { parseExplicitTextToolEnvelope } from "./providerLane";
 import {
   buildRuntimeV2DeterministicPlanSummary,
   deriveRuntimeV2TerminalAcceptanceFacts,
@@ -88,37 +90,29 @@ export function runtimeV2PublicProgressCommentary(
   >["result"],
 ): string {
   if (result.toolCalls.length === 0) return "";
-  const commentary = String(
-    result.commentary || result.visibleText || "",
-  ).trim();
-  // A text-envelope transport is an implementation detail, not user-facing
-  // commentary. It may schedule the command, but its JSON must never leak into
-  // Capsule.
-  if (
-    !commentary ||
-    /^<runtime-v2-tools>[\s\S]*<\/runtime-v2-tools>$/i.test(commentary)
-  ) {
-    return "";
+  const commentary = result.commentary?.trim() || "";
+  const visibleText = result.visibleText?.trim() || "";
+
+  // Plan's separately bounded commentary can have a longer copy in the
+  // pre-sanitized visible text. Use the display form when it extends that
+  // exact commentary, or when visible text is the only public source.
+  if (visibleText.length > commentary.length && !isToolEnvelopeText(visibleText)) {
+    const publicCopy = sanitizeAssistantDisplayContent(visibleText);
+    if (publicCopy.startsWith(commentary) && (publicCopy === visibleText || !isToolEnvelopeText(publicCopy))) {
+      return publicCopy;
+    }
   }
-  if (/```|<tool(?:_use)?>|<runtime-v2-tools>/i.test(commentary)) return "";
-  return commentary;
+  return isToolEnvelopeText(commentary) ? "" : commentary;
 }
 
-function boundVisibleProviderCommentary(commentary: string): string {
-  const compact = commentary.replace(/\s+/g, " ").trim();
-  if (compact.length <= 420) return compact;
-  const completeSentences =
-    compact.match(/(?:[^。！？!?.]|\.(?=\S))+(?:[。！？!?]+|\.(?=\s|$))/g) || [];
-  let selected = "";
-  for (const sentence of completeSentences) {
-    if (`${selected}${sentence}`.length > 420) break;
-    selected += sentence;
-    if (selected.length >= 260) break;
-  }
-  // Never cut a provider sentence in half or append synthetic ellipses. When
-  // no concise complete public sentence exists, the structured action below
-  // is more truthful than a clipped fragment.
-  return selected.trim();
+export function hasRuntimeV2ToolMarkup(text: string): boolean {
+  return /<\/?(?:runtime-v2-tools|tool|tool_call|tool_use|tool_code|function_call)(?![\w-])|<\|\/?tool_call\b/i.test(text);
+}
+
+function isToolEnvelopeText(text: string): boolean {
+  // Ordinary Markdown code is public. Raw text-tool actions are transport
+  // payloads, including when a compatibility provider puts the JSON in a fence.
+  return hasRuntimeV2ToolMarkup(text) || parseExplicitTextToolEnvelope(text).length > 0;
 }
 
 function phaseTitle(phase: TurnAggregateV1["phase"]): string {
@@ -167,7 +161,7 @@ function projection(
 }
 
 /** Durable phase projection for older consumers. The live UI reads the
- * actual request and tool activity, while public commentary goes to ChatArea. */
+ * actual request and tool activity independently of public commentary. */
 export function buildRuntimeV2CapsuleProjection(
   aggregate: TurnAggregateV1,
   id: string,
@@ -187,7 +181,7 @@ export function buildRuntimeV2CapsuleProjection(
 }
 
 /**
- * Durable ChatArea update sourced only from provider-authored public
+ * Durable process update sourced only from provider-authored public
  * commentary attached to a real structured action. Phase changes, child
  * scheduling and evidence counts remain structured UI state; Runtime must not
  * impersonate the model with prewritten assistant messages.
@@ -202,7 +196,7 @@ export function buildRuntimeV2MilestoneProjection(
   if (!publicCommentary) return null;
   const history = buildInterimCommentaryHistory(aggregate.events || [], event.run, event.idempotencyKey);
   if (history.publishedCurrent) return null;
-  const commentary = boundVisibleProviderCommentary(trimRepeatedInterimCommentary(publicCommentary, history));
+  const commentary = trimRepeatedInterimCommentary(publicCommentary, history);
   if (!commentary) return null;
   return projection(
     aggregate,

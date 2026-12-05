@@ -6,6 +6,16 @@ import { sha256Hex } from "../sha256";
 
 export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME =
   "record_execution_contract";
+export const RUNTIME_V2_FILE_ASSERTION_TOOL_NAME = "assert_workspace_files";
+export const RUNTIME_V2_FILE_ASSERTION_MAX_ITEMS = 16;
+export const RUNTIME_V2_FILE_ASSERTION_MAX_TEXT_CHARS = 2_000;
+export const RUNTIME_V2_FILE_ASSERTION_OPERATORS = ["exists", "absent", "contains", "not_contains"] as const;
+
+export interface RuntimeV2FileAssertion {
+  readonly path: string;
+  readonly operator: typeof RUNTIME_V2_FILE_ASSERTION_OPERATORS[number];
+  readonly text?: string;
+}
 
 export const RUNTIME_V2_EXECUTION_CONTRACT_RECEIPT_SCHEMA_VERSION =
   "runtime-v2-execution-contract-receipt.v2" as const;
@@ -86,6 +96,7 @@ export interface RuntimeV2ExecutionContractValidation {
   readonly checks?: string;
   readonly expectedTestCaseNames?: readonly string[];
   readonly testSourcePaths?: readonly string[];
+  readonly fileAssertions?: readonly RuntimeV2FileAssertion[];
   readonly expectedOutcome: string;
 }
 
@@ -209,6 +220,8 @@ function normalizeValidations(
     const testSourcePaths = Array.isArray(declaredTestPaths) && declaredTestPaths.length <= limits.validationTestSourcePathsMaxItems &&
       declaredTestPaths.every(path => typeof path === "string" && path.length <= limits.targetMaxChars && normalizeTarget(path, limits.targetMaxChars))
       ? [...new Set(declaredTestPaths.map((path) => normalizeTarget(path, limits.targetMaxChars)))].sort() : [];
+    const fileAssertions = kind === "assertion" && !command && !cwd
+      ? normalizeFileAssertions(record.file_assertions ?? record.fileAssertions) : null;
     validations.push({
       kind: kind as RuntimeV2ExecutionContractValidation["kind"],
       ...(command ? { command } : {}),
@@ -218,10 +231,28 @@ function normalizeValidations(
       ...((kind === "browser" || kind === "desktop") && actions ? { actions } : {}),
       ...((kind === "browser" || kind === "desktop") && checks ? { checks } : {}),
       ...(kind === "unity_playmode" ? { expectedTestCaseNames, testSourcePaths } : {}),
+      ...(fileAssertions ? { fileAssertions } : {}),
       expectedOutcome,
     });
   }
   return validations;
+}
+
+export function normalizeFileAssertions(value: unknown): readonly RuntimeV2FileAssertion[] | null {
+  if (!Array.isArray(value) || !value.length || value.length > RUNTIME_V2_FILE_ASSERTION_MAX_ITEMS) return null;
+  const assertions: RuntimeV2FileAssertion[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+    const { path, operator, text } = entry as Record<string, unknown>;
+    if (typeof path !== "string" || path.length > RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars || /[~*?\[\]{}:]/.test(path) ||
+        !RUNTIME_V2_FILE_ASSERTION_OPERATORS.some(candidate => candidate === operator)) return null;
+    const target = normalizeTarget(path);
+    if (!target) return null;
+    const contentCheck = operator === "contains" || operator === "not_contains";
+    if (contentCheck ? typeof text !== "string" || !text.length || text.length > RUNTIME_V2_FILE_ASSERTION_MAX_TEXT_CHARS : text !== undefined) return null;
+    assertions.push({ path: target, operator: operator as RuntimeV2FileAssertion["operator"], ...(contentCheck ? { text: text as string } : {}) });
+  }
+  return assertions;
 }
 
 export function parseRuntimeV2ExecutionContractArguments(
@@ -352,6 +383,11 @@ export function collectRuntimeV2ExecutionContractRawIssues(
       issues.push({ field: `${fieldPrefix}.kind`, message: `Field \`${fieldPrefix}.kind\` must be a valid validation kind.` });
     }
     const commandRaw = typeof record.command === "string" ? record.command.trim() : "";
+    const fileAssertions = record.file_assertions ?? record.fileAssertions;
+    if (fileAssertions !== undefined && (kind !== "assertion" || commandRaw || record.cwd !== undefined ||
+        fieldPrefix === "behavioral_validation" || !normalizeFileAssertions(fileAssertions))) {
+      issues.push({ field: `${fieldPrefix}.file_assertions`, message: `Field \`${fieldPrefix}.file_assertions\` requires kind assertion, 1–${RUNTIME_V2_FILE_ASSERTION_MAX_ITEMS} exact workspace paths, and no shell command or cwd. contains and not_contains require literal text. File assertions cannot prove behavior.` });
+    }
     if ((kind === "finite_command" || kind === "unity_playmode") && (typeof record.command !== "string" || !commandRaw)) {
       issues.push({ field: `${fieldPrefix}.command`, message: `Field \`${fieldPrefix}.command\` must be a non-empty string for ${kind}.` });
     } else if (typeof record.command === "string" && commandRaw.length > limits.validationCommandMaxChars) {
@@ -489,7 +525,7 @@ function restoreHistoricalContract(
 
 function validationIdentity(check: RuntimeV2ExecutionContractValidation): string {
   const { expectedOutcome, ...invocation } = check;
-  return canonicalJson(check.command || check.url || check.appName
+  return canonicalJson(check.command || check.url || check.appName || check.fileAssertions
     ? { ...invocation, ...(check.command ? { cwd: check.cwd || "." } : {}) }
     : { ...invocation, expectedOutcome });
 }

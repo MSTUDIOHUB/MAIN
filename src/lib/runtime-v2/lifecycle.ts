@@ -94,3 +94,17 @@ export function isRuntimeV2LifecycleDeadlineError(
   return candidate.code === RUNTIME_V2_LIFECYCLE_DEADLINE_CODE ||
     candidate.name === "RuntimeV2LifecycleDeadlineError";
 }
+
+/** Release an effect once, at successful settlement or on cancellation. */
+export function bindRuntimeV2Cleanup(signal: AbortSignal, cleanup: () => void): () => void {
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    signal.removeEventListener("abort", release);
+    cleanup();
+  };
+  if (signal.aborted) release();
+  else signal.addEventListener("abort", release, { once: true });
+  return release;
+}
