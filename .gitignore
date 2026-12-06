@@ -55,9 +55,4 @@ __pycache__/
 **/.MAIN/plans/
 
 # Local MAIN runtime state (never commit personal sessions or traces)
-.MAIN/index/*
-!.MAIN/index/.gitkeep
-.MAIN/memory/*
-!.MAIN/memory/.gitkeep
-.MAIN/traces/*
-!.MAIN/traces/.gitkeep
+.MAIN/

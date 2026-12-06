@@ -10,25 +10,6 @@ import {
 
 const workspaceRoot = process.cwd();
 
-test("plan templates and workflow assets exist", async () => {
-  const requiredFiles = [
-    ".MAIN/hooks.json",
-    ".MAIN/templates/intent/intent_analysis.md",
-    ".MAIN/templates/plan/requirements.md",
-    ".MAIN/templates/plan/design.md",
-    ".MAIN/templates/plan/tasks.md",
-    ".MAIN/templates/plan/bugfix.md",
-  ];
-
-  await Promise.all(
-    requiredFiles.map(async (relativePath) => {
-      const absolutePath = path.join(workspaceRoot, relativePath);
-      const content = await fs.readFile(absolutePath, "utf8");
-      assert.ok(content.trim().length > 0, `${relativePath} should not be empty`);
-    }),
-  );
-});
-
 test("runtime foundation validation assets are wired", async () => {
   const packageJson = JSON.parse(await fs.readFile(path.join(workspaceRoot, "package.json"), "utf8"));
   assert.equal(packageJson.scripts?.lint, "tsc --noEmit");
@@ -59,33 +40,6 @@ test("runtime foundation validation assets are wired", async () => {
       }
     }),
   );
-});
-
-test("plan templates explicitly support data-analysis planning semantics", async () => {
-  const requirements = await fs.readFile(path.join(workspaceRoot, ".MAIN/templates/plan/requirements.md"), "utf8");
-  const design = await fs.readFile(path.join(workspaceRoot, ".MAIN/templates/plan/design.md"), "utf8");
-  const tasks = await fs.readFile(path.join(workspaceRoot, ".MAIN/templates/plan/tasks.md"), "utf8");
-
-  assert.match(requirements, /数据分析/);
-  assert.match(requirements, /指标口径/);
-  assert.match(design, /分析方法/);
-  assert.match(design, /报表结构/);
-  assert.match(tasks, /查询/);
-  assert.match(tasks, /Markdown 报告/);
-});
-
-test("plan templates include alternative tradeoffs, scope check, file structure, and systematic debugging guardrails", async () => {
-  const design = await fs.readFile(path.join(workspaceRoot, ".MAIN/templates/plan/design.md"), "utf8");
-  const tasks = await fs.readFile(path.join(workspaceRoot, ".MAIN/templates/plan/tasks.md"), "utf8");
-  const bugfix = await fs.readFile(path.join(workspaceRoot, ".MAIN/templates/plan/bugfix.md"), "utf8");
-
-  assert.match(design, /备选方案与取舍/);
-  assert.match(design, /Scope Check/);
-  assert.match(design, /File Structure/);
-  assert.match(tasks, /显式前置依赖/);
-  assert.match(tasks, /验证：/);
-  assert.match(bugfix, /根因假设与证据链/);
-  assert.match(bugfix, /三振熔断约定/);
 });
 
 test("parsePlanTasks extracts checkbox tasks", () => {
