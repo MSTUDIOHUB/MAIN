@@ -4,7 +4,7 @@ import {
   resolveRunIntentFromLegacyWorkflowMode,
 } from "./runIntent";
 import { workspacePathsReferToSameFile } from "./workspacePaths";
-import type { AgentLoopOutcomeStatus, AgentLoopPauseKind, AgentLoopResultKind } from "./runOutcome";
+import type { AgentLoopPauseKind, AgentLoopResultKind } from "./runOutcome";
 import type { PlanCandidateV2 } from "./planContract";
 import type { RuntimeEngineVersion } from "./runtime-v2/contracts";
 import {
@@ -294,16 +294,6 @@ export type PlanExecutionProgressPhase =
   | "auto_resume"
   | "paused"
   | "completed";
-
-export type PlanRuntimePhase =
-  | "explore_structure"
-  | "grounding"
-  | "synthesis"
-  | "drafting"
-  | "needs_evidence"
-  | "needs_rewrite"
-  | "review_ready"
-  | "blocked";
 
 export type PlanArtifactRecoveryAction =
   | "rewrite"
@@ -643,13 +633,6 @@ export interface ConversationTurnRuntimeOutcome {
   updatedAt: number;
 }
 
-/** Project an internal Run stop into the logical Turn's UI lifecycle. */
-export function projectAgentLoopStatusToConversationTurnRuntimeStatus(
-  status: AgentLoopOutcomeStatus,
-): "completed" | "paused" {
-  return status === "paused" ? "paused" : "completed";
-}
-
 export function deriveRuntimeOutcomeVisibleStatus(
   runtimeOutcome: ConversationTurnRuntimeOutcome | null | undefined,
   fallbackStatus: ConversationTurnStatus,
@@ -741,14 +724,6 @@ export interface ConversationTurn {
   collapsed: boolean;
   createdAt: number;
   elapsedTime?: number;
-}
-
-export function shouldPlanShortcutReplaceTurn(input: {
-  isPlanTurn: boolean;
-  hasCompletePlan: boolean;
-  isPlanExecutionVisible: boolean;
-}): boolean {
-  return input.isPlanTurn && input.hasCompletePlan && !input.isPlanExecutionVisible;
 }
 
 export interface NormalizedToolCall {
@@ -2491,94 +2466,6 @@ function planTaskEvidenceItemSatisfied(
       );
 }
 
-function ptyObservationContinuesPlanCommand(
-  evidence: PlanTaskEvidence,
-  taskEvidenceLedger: PlanExecutionEvidenceEntry[],
-  record: PlanExecutionEvidenceEntry,
-): boolean {
-  if (
-    evidence.kind !== "cmd" ||
-    !requiresPtyObservationForPlanCommand(evidence.value) ||
-    !PTY_OBSERVATION_TOOL_NAMES.has(record.sourceTool)
-  ) return false;
-
-  const launch = [...taskEvidenceLedger].reverse().find((candidate) =>
-    candidate.sourceTool === "execute_command" && evidenceMatchesRecord(evidence, candidate)
-  );
-  if (!launch) return false;
-  return typeof launch.foregroundGeneration !== "number" ||
-    typeof record.foregroundGeneration !== "number" ||
-    launch.foregroundGeneration === record.foregroundGeneration;
-}
-
-function planTaskEvidenceItemAcceptsRecord(
-  evidence: PlanTaskEvidence,
-  taskEvidenceLedger: PlanExecutionEvidenceEntry[],
-  record: PlanExecutionEvidenceEntry,
-): boolean {
-  return evidenceMatchesRecord(evidence, record) ||
-    ptyObservationContinuesPlanCommand(evidence, taskEvidenceLedger, record);
-}
-
-export interface PlanExecutionEvidenceIdentity {
-  planTaskId: string;
-  requirementRef: string;
-}
-
-/**
- * Attribute a tool result to the concrete unsatisfied Plan obligation it can
- * advance. A recovery checkpoint is only a preference: once the tool result
- * no longer matches that task (for example browser evidence after a dev-server
- * task became ready), ownership advances to the first matching pending task.
- */
-export function resolvePlanExecutionEvidenceIdentity(input: {
-  tasks: PlanTask[];
-  evidenceLedger?: PlanExecutionEvidenceEntry[];
-  record: PlanExecutionEvidenceEntry;
-  preferredPlanTaskId?: string | null;
-  preferredRequirementRef?: string | null;
-}): PlanExecutionEvidenceIdentity | null {
-  const tasks = Array.isArray(input.tasks) ? input.tasks : [];
-  const evidenceLedger = Array.isArray(input.evidenceLedger) ? input.evidenceLedger : [];
-  const preferredTaskId = String(input.preferredPlanTaskId || "").trim();
-  const preferredRequirementRef = String(input.preferredRequirementRef || "").trim();
-
-  const taskAcceptsRecord = (task: PlanTask): boolean => {
-    const taskLedger = planTaskScopedEvidenceLedger(task, evidenceLedger);
-    return planTaskEvidenceItems(task).some((evidence) =>
-      !planTaskEvidenceItemSatisfied(evidence, taskLedger) &&
-      planTaskEvidenceItemAcceptsRecord(evidence, taskLedger, input.record)
-    );
-  };
-  const toIdentity = (task: PlanTask): PlanExecutionEvidenceIdentity | null => {
-    const planTaskId = String(task.id || "").trim();
-    if (!planTaskId) return null;
-    return {
-      planTaskId,
-      requirementRef: String(task.requirementRef || planTaskId).trim(),
-    };
-  };
-
-  const preferredTask = tasks.find((task) =>
-    (preferredTaskId && String(task.id || "").trim() === preferredTaskId) ||
-    (
-      !preferredTaskId &&
-      preferredRequirementRef &&
-      String(task.requirementRef || "").trim() === preferredRequirementRef
-    )
-  );
-  if (preferredTask && taskAcceptsRecord(preferredTask)) {
-    return toIdentity(preferredTask);
-  }
-
-  for (const task of tasks) {
-    if (!taskAcceptsRecord(task)) continue;
-    const identity = toIdentity(task);
-    if (identity) return identity;
-  }
-  return null;
-}
-
 export function findUnsatisfiedPlanTaskEvidence(
   task: Pick<PlanTask, "id" | "requirementRef" | "text" | "commands" | "evidence">,
   evidenceLedger: PlanExecutionEvidenceEntry[] = [],
@@ -3187,36 +3074,6 @@ export function buildPlanTaskEvidenceAudit(input: {
     pendingUserValidationReasons,
     acceptedCompletion: automationComplete,
   };
-}
-
-export function syncPlanTaskCheckboxesFromTrustedTasks(
-  markdown: string,
-  trustedTasks: PlanTask[],
-): string {
-  if (!String(markdown || "").trim() || trustedTasks.length === 0) return markdown;
-
-  const tasksById = new Map(trustedTasks.map((task) => [task.id, task]));
-  const tasksByIdentity = new Map(trustedTasks.map((task) => [getPlanTaskIdentity(task), task]));
-  let changed = false;
-  const nextLines = markdown.split(/\r?\n/).map((line) => {
-    const matched = line.match(/^(\s*[-*]\s+\[)([ xX])(\]\s+.+)$/);
-    if (!matched) return line;
-
-    const parsedTask = extractPlanTasks(line)[0];
-    if (!parsedTask) return line;
-
-    const trusted =
-      tasksById.get(parsedTask.id) ||
-      tasksByIdentity.get(getPlanTaskIdentity(parsedTask));
-    if (!trusted) return line;
-
-    const nextMark = isPlanTaskTrustedComplete(trusted) ? "x" : " ";
-    if ((matched[2] || " ").toLowerCase() === nextMark) return line;
-    changed = true;
-    return `${matched[1]}${nextMark}${matched[3]}`;
-  });
-
-  return changed ? nextLines.join("\n") : markdown;
 }
 
 export function getPendingPlanTaskCommandFocus(
@@ -4926,133 +4783,6 @@ export function classifyPlanArtifactQualityResult(
     recoveryAction: "rewrite",
     canAutoRepair: false,
   };
-}
-
-function detectPlanLanguage(content: string): "zh" | "en" {
-  return /[\u4e00-\u9fff]/.test(String(content || "")) ? "zh" : "en";
-}
-
-function insertPlanSectionAfterTitle(content: string, section: string): string {
-  const raw = String(content || "").trim();
-  const lines = raw.split(/\r?\n/);
-  const firstHeadingIndex = lines.findIndex((line) => /^#{1,2}\s+\S/.test(line.trim()));
-  if (firstHeadingIndex < 0) return `${section.trim()}\n\n${raw}`.trim();
-  const before = lines.slice(0, firstHeadingIndex + 1).join("\n").trimEnd();
-  const after = lines.slice(firstHeadingIndex + 1).join("\n").trimStart();
-  return `${before}\n\n${section.trim()}${after ? `\n\n${after}` : ""}`.trim();
-}
-
-function extractReusablePlanImplementationBody(content: string): string {
-  const body: string[] = [];
-  let inSection = false;
-  let sectionLevel = 0;
-  for (const line of String(content || "").split(/\r?\n/)) {
-    const heading = line.trim().match(/^(#{1,6})\s+(.+?)\s*$/);
-    if (heading) {
-      const level = heading[1]?.length || 0;
-      if (inSection && level <= sectionLevel) break;
-      if (!inSection && /^(?:实施步骤|执行步骤|修复步骤|拟定方案|落地方案|Implementation Steps|Execution Steps|Plan of Work|Implementation Plan|Approach)$/i.test(heading[2] || "")) {
-        inSection = true;
-        sectionLevel = level;
-        continue;
-      }
-    }
-    if (inSection) body.push(line);
-  }
-  return body.join("\n").trim();
-}
-
-export function repairActionablePlanArtifactContent(input: {
-  content: string;
-  userGoal?: string;
-  quality?: PlanArtifactQualityResult | PlanArtifactValidationResult;
-  language?: "zh" | "en";
-}): { content: string; repairedSections: string[] } {
-  const quality = input.quality
-    ? classifyPlanArtifactQualityResult(input.quality)
-    : validateActionablePlanArtifact(input.content);
-  if (quality.ok || !quality.canAutoRepair) {
-    return { content: input.content, repairedSections: [] };
-  }
-
-  const missingSections = quality.missingSections || [];
-  const allowed = new Set([
-    "user_goal",
-    "execution_steps",
-    "affected_files",
-    "validation",
-    "test_plan",
-    "key_changes",
-    "public_interfaces"
-  ]);
-  if (!missingSections.every((section) => allowed.has(section))) {
-    return { content: input.content, repairedSections: [] };
-  }
-  if (missingSections.some((section) => section === "validation" || section === "test_plan")) {
-    // Unlike headings copied from the user goal, an executable validation
-    // contract cannot be inferred from document structure alone. Require the
-    // revised candidate to name a finite command or a concrete causal
-    // action/assertion scenario instead of appending generic "run tests" text.
-    return { content: input.content, repairedSections: [] };
-  }
-
-  const language = input.language || detectPlanLanguage(input.content);
-  const goal = String(input.userGoal || "").replace(/\s+/g, " ").trim();
-  let repaired = String(input.content || "").trim();
-  const repairedSections: string[] = [];
-
-  if (missingSections.includes("key_changes")) {
-    const reusableImplementation = extractReusablePlanImplementationBody(repaired);
-    const verificationOnly =
-      !reusableImplementation &&
-      /(?:关键验证步骤|仅验证现有逻辑|旨在.{0,80}验证|verification[- ]only|verify the existing)/i.test(repaired);
-    const keyChangesBody = reusableImplementation || (verificationOnly
-      ? language === "en"
-        ? "- Do not modify application source; execute the named verification steps and test plan, and record their results."
-        : "- 不修改业务源码；执行计划中列出的验证步骤和测试方案，并记录结果。"
-      : language === "en"
-        ? "- Implement the smallest targeted change described by the affected files and execution steps, preserving existing behavior outside that scope."
-        : "- 按影响文件和执行步骤实施最小必要改动，保持范围外现有行为不变。");
-    const section = language === "en"
-      ? `## Key Changes\n${keyChangesBody}`
-      : `## 关键改动\n${keyChangesBody}`;
-    repaired = insertPlanSectionAfterTitle(repaired, section);
-    repairedSections.push("key_changes");
-  }
-
-  if (missingSections.includes("public_interfaces")) {
-    const section = language === "en"
-      ? "## Public APIs / Interfaces / Types\n- No public API, interface, or type change is planned; preserve existing definitions."
-      : "## 公共 API / 接口 / 类型\n- 无公共 API/接口/类型变化；保持现有定义不变。";
-    repaired = `${repaired}\n\n${section}`.trim();
-    repairedSections.push("public_interfaces");
-  }
-
-  if (missingSections.includes("affected_files")) {
-    const section = language === "en"
-      ? "## Affected Files\n- No files affected yet; the plan will identify specific targets during implementation."
-      : "## 影响文件\n- 暂不影响具体文件；实施过程中将识别具体目标。";
-    repaired = `${repaired}\n\n${section}`.trim();
-    repairedSections.push("affected_files");
-  }
-
-  if (missingSections.includes("execution_steps")) {
-    const step = language === "en"
-      ? "## Execution Steps\n- 1. Implement the specific change identified by the plan.\n- 2. Validate with targeted tests and verify the fix resolves the user goal."
-      : "## 执行步骤\n- 1. 按计划实施具体变更。\n- 2. 用针对性测试验证，确认变更解决了用户目标。";
-    repaired = `${repaired}\n\n${step}`.trim();
-    repairedSections.push("execution_steps");
-  }
-
-  if (missingSections.includes("user_goal") && goal) {
-    const section = language === "en"
-      ? `## User Goal\n- ${goal}`
-      : `## 用户目标\n- ${goal}`;
-    repaired = insertPlanSectionAfterTitle(repaired, section);
-    repairedSections.push("user_goal");
-  }
-
-  return { content: repaired, repairedSections };
 }
 
 function hasGoalLikePlanTitle(content: string): boolean {

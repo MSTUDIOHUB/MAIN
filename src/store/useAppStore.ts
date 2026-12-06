@@ -457,12 +457,7 @@ import {
   normalizeToolPermissionPolicy,
   isRiskAutoExecutable,
 } from "../lib/toolCapabilities";
-import {
-  CLASSIC_ACCENT_SWATCHES,
-  deriveThemePalette,
-  normalizeThemeConfigFields,
-  resolveEffectiveThemeMode,
-} from "../lib/themePresets";
+import { CLASSIC_ACCENT_SWATCHES, normalizeThemeConfigFields } from "../lib/themePresets";
 import type {
   AppConfig,
   Lang,
@@ -587,8 +582,6 @@ function nowMs() {
   return typeof performance !== "undefined" ? performance.now() : Date.now();
 }
 
-
-
 function summarizePlanWorkspaceStateForLog(state: Pick<AppState,
   "planArtifacts" |
   "planTasks" |
@@ -610,8 +603,6 @@ function summarizePlanWorkspaceStateForLog(state: Pick<AppState,
     buttonVisible: artifactCount > 0 || taskCount > 0 || stage !== "idle",
   };
 }
-
-
 
 const SESSION_AUTO_APPROVE_SCOPE_SET = new Set<SessionAutoApproveScope>([
   "workspace_write",
@@ -659,8 +650,6 @@ function buildEffectiveSessionAutoApproveScopes(
   }
   return scopes;
 }
-
-
 
 function commandMatchesPermissionRule(command: string, rule: string): boolean {
   const cleanCommand = String(command || "").trim();
@@ -920,8 +909,6 @@ export const translations = {
   },
 } as const;
 
-export type TranslationKey = keyof typeof translations.en;
-
 export function normalizeThemeMode(value: unknown): ThemeMode {
   return value === "system" || value === "light" || value === "dark" || value === "black"
     ? value
@@ -1035,11 +1022,6 @@ export interface SessionRuntimeSnapshot {
   workspaceTurnQueue?: WorkspaceTurnQueueState | null;
   /** Retry tombstones remain available when older Turns are paged out. */
   workspaceInstructionLedger?: readonly WorkspaceInstructionLedgerEntry[];
-
-
-
-
-
 
 }
 
@@ -1302,7 +1284,6 @@ export interface AppState {
   setIsAddingSkill: (v: boolean) => void;
   setShowFilePicker: (v: boolean) => void;
 
-
   // Composer / context
   input: string;
   preferredResponseLanguage: Lang;
@@ -1322,8 +1303,6 @@ export interface AppState {
   setAttachedFiles: (v: Array<AttachedFile | string>) => void;
   setSelectedMainModeKey: (key: MainModeKey) => void;
 
-
-
   setLockedComposerIntent: (intent: MainIntentShortcut | null) => void;
   dismissPendingRunDecision: () => void;
   resolvePendingRunDecision: (
@@ -1334,11 +1313,6 @@ export interface AppState {
       | "approve_thread"
       | "cancel",
   ) => void;
-
-
-
-
-
 
   // MCP (Model Context Protocol) servers & discovered tools
   mcpServers: MCPServer[];
@@ -1353,7 +1327,6 @@ export interface AppState {
   managedProjectRulesReviewNeeded: Record<string, boolean>;
   setManagedProjectRulesPreference: (workspace: string, preference: ManagedProjectRulesPreference | null) => void;
   refreshManagedProjectRules: (workspace: string) => Promise<void>;
-
 
   // IM Adapters
   feishuAdapterStatus: FeishuAdapterRuntimeStatus;
@@ -1514,19 +1487,6 @@ export interface AppState {
   showWorkflowMenu: boolean;
   setShowWorkflowMenu: (v: boolean) => void;
 
-
-
-
-
-
-
-
-
-
-
-
-
-
   // Elapsed time tracking
   elapsedTime: number;
 
@@ -1572,7 +1532,6 @@ export interface AppState {
   setReadOnlyAutoApproveForSession: (v: boolean) => void;
   resolveStructuredUserChoice: (answer: import("../lib/userQuestions").UserChoiceAnswer, identity: UserChoiceResolutionIdentity) => Promise<boolean>;
 
-
   queueUserMessage: (
     text: string,
     images?: string[],
@@ -1586,8 +1545,6 @@ export interface AppState {
       /** Opaque one-shot capability captured by the visible composer submit. */
 
       /** Internal: already validated by the submit pipeline before send-gate queueing. */
-
-
 
       replyOptionRequestIdentity?: UserChoiceResolutionIdentity;
       replyOptionIsCustom?: boolean;
@@ -1659,14 +1616,12 @@ export interface AppState {
 
       /** Opaque one-shot capability captured before visible UI state is cleared. */
 
-
       queuedUserMessageId?: string;
       submissionOriginSessionKey?: string;
       remoteFeishu?: FeishuRemoteContext;
       skipAutoPlanHydration?: boolean;
       parentRunIdOverride?: string;
       /** @deprecated Ignored without a valid goalContinuationEnvelope. */
-
 
       /** Reserved child run identity for an approved Plan handoff. */
       runIdOverride?: string;
@@ -1808,18 +1763,6 @@ function invalidateStalePendingPlanToolPermission(input: {
   return true;
 }
 
-// ── Mock Local Model Provider Map ─────────────────────────────────────
-
-export const MOCK_LOCAL_MODELS: Record<string, string[]> = {
-  "LM Studio": ["Qwen-2.5-32B-Instruct", "Gemma-2-27b-it", "Llama-3-8B-Instruct"],
-  "Ollama":    ["qwen2.5:32b", "gemma2:27b", "llama3:8b", "phi3:mini"],
-  "OMLX":      ["mlx-community/Qwen2.5-32B-Instruct", "mlx-community/Meta-Llama-3-8B-Instruct", "mlx-community/Phi-3-mini"],
-};
-
-
-
-
-
 function normalizeProviderCompatibilityRuntimeLaneState(
   value: unknown,
 ): ProviderCompatibilityRuntimeLaneState | null {
@@ -1869,8 +1812,6 @@ const DEFAULT_MCP_SERVERS: MCPServer[] = [
 function normalizeAppIconVariant(value: unknown): AppConfig["appIconVariant"] {
   return value === "light" ? "light" : "dark";
 }
-
-
 
 function normalizeMcpServers(servers: unknown): MCPServer[] {
   if (!Array.isArray(servers)) return DEFAULT_MCP_SERVERS;
@@ -5387,10 +5328,6 @@ export function normalizeSessionRuntimeSnapshot(
     workspaceTurnQueue: restoredWorkspaceTurnQueue,
     workspaceInstructionLedger: restoredWorkspaceInstructionLedger,
 
-
-
-
-
   };
 }
 
@@ -5522,9 +5459,6 @@ export function normalizeQueuedUserMessage(value: unknown): QueuedUserMessage | 
     ...(knowledgeReferences.length > 0 ? { knowledgeReferences } : {}),
     ...(runtimeIntentOverride ? { runtimeIntentOverride } : {}),
 
-
-
-
     createdAt: Number.isFinite(Number(record.createdAt)) ? Number(record.createdAt) : Date.now(),
     status: "queued",
   };
@@ -5652,10 +5586,6 @@ const sessionRuntimeKeys = [
   "fileViewerWindow",
   "fileViewerError",
   "fileViewerLoading",
-
-
-
-
 
 ] as const;
 
@@ -5861,10 +5791,6 @@ function createSessionRuntimeFromState(state: Partial<AppState>): SessionRuntime
     fileViewerWindow: state.fileViewerWindow || null,
     fileViewerError: state.fileViewerError || "",
     fileViewerLoading: state.fileViewerLoading === true,
-
-
-
-
 
   };
 }
@@ -6266,8 +6192,6 @@ function buildHistoryClearRevokedRuntime(
     if (discovery.disposition !== "rejected") revokedPlanLifecycle = discovery.state;
   }
 
-
-
   return {
     ...runtime,
     currentTurnState: createDefaultCurrentTurnState(),
@@ -6291,9 +6215,6 @@ function buildHistoryClearRevokedRuntime(
     activeGuidance: null,
     currentTurnExecutionConsent: { turnId: null, granted: false },
     normalizedStreamState: defaultNormalizedStreamState,
-
-
-
 
   };
 }
@@ -6511,7 +6432,6 @@ function normalizeSessionsByWorkspace(
 // ── Task ID counter ───────────────────────────────────────────────────
 
 let taskIdCounter = 100; // Start high to avoid collision with mock data
-
 
 export function syncTaskIdCounterFromBlocks(blocks: TaskBlock[]): void {
   const maxId = blocks.reduce((highest, block) => Math.max(highest, Number(block.id) || 0), 0);
@@ -6848,20 +6768,6 @@ function persistedTurnPhase(block: TaskBlock): {
       ? { audience: block.audience }
       : {}),
   };
-}
-
-/** JSON.stringify wrapper that never throws — returns fallback on failure. */
-export function safeJsonStringify(value: unknown, fallback = "{}"): string {
-  try {
-    return JSON.stringify(value, (_key, val) => {
-      // Strip functions, Symbols, and React elements (have $$typeof)
-      if (typeof val === "function" || typeof val === "symbol") return undefined;
-      if (val !== null && typeof val === "object" && typeof (val as any).$$typeof === "symbol") return undefined;
-      return val;
-    });
-  } catch {
-    return fallback;
-  }
 }
 
 export function sanitizeTaskBlocksForPersist(blocks: TaskBlock[]): TaskBlock[] {
@@ -7218,10 +7124,6 @@ export function buildSessionRuntimeSnapshotFromStoreState(state: any): SessionRu
       ? state.workspaceInstructionLedger
       : [],
 
-
-
-
-
   };
 }
 
@@ -7310,10 +7212,6 @@ export function buildEmptySessionRuntimeSnapshot(
           updatedAt: owner.createdAt,
         }),
     workspaceInstructionLedger: [],
-
-
-
-
 
   } satisfies Required<SessionRuntimeSnapshot>;
   return snapshot;
@@ -8218,8 +8116,6 @@ const sessionSyncMiddleware =
 // Transient capability broker: envelopes never enter persisted Zustand state.
 // They bridge the synchronous visible submit event to a next-paint Store call.
 
-
-
 // Admission persistence is serialized per exact Session. This prevents a
 // later A/B/C snapshot from overtaking an earlier one while still allowing
 // unrelated Sessions to persist independently.
@@ -9012,7 +8908,6 @@ export const useAppStore = create<AppState>()(
   toggleWorkspaceTreePanel: () => set((s) => ({ showWorkspaceTreePanel: !s.showWorkspaceTreePanel })),
   setWorkspaceTreePanelWidth: (w) => set({ workspaceTreePanelWidth: Math.max(220, Math.min(520, w)) }),
 
-
   // Modals
   isSettingsOpen: false,
   settingsTab: "local",
@@ -9025,7 +8920,6 @@ export const useAppStore = create<AppState>()(
   setIsSkillsOpen: (v) => set({ isSkillsOpen: v }),
   setIsAddingSkill: (v) => set({ isAddingSkill: v }),
   setShowFilePicker: (v) => set({ showFilePicker: v }),
-
 
       // Composer / workspace state
       ...createWorkspaceSlice(set),
@@ -9100,7 +8994,6 @@ export const useAppStore = create<AppState>()(
       return;
     }
 
-
     if (choice === "cancel") {
       set({ pendingRunDecision: null });
       return;
@@ -9131,13 +9024,6 @@ export const useAppStore = create<AppState>()(
       });
     });
   },
-
-
-
-
-
-
-
 
   // ── Turn Management for Deduplication ────────────────────────────
   currentTurnId: null,
@@ -11042,10 +10928,6 @@ export const useAppStore = create<AppState>()(
         hookLastLoadedAt: null,
         sessionHookCache: [],
 
-
-
-
-
         currentSessionId: null,
         sessionsByWorkspace,
         activeSessionByWorkspace,
@@ -11222,10 +11104,6 @@ export const useAppStore = create<AppState>()(
       instructionLastLoadedAt: null,
       hookLastLoadedAt: null,
       sessionHookCache: [],
-
-
-
-
 
       planArtifacts: [],
       planTasks: [],
@@ -12606,19 +12484,6 @@ export const useAppStore = create<AppState>()(
   showWorkflowMenu: false,
   setShowWorkflowMenu: (v) => set({ showWorkflowMenu: v }),
 
-
-
-
-
-
-
-
-
-
-
-
-
-
   // ── Agent Orchestrator ──────────────────────────────────────────────
 
   agentStatus: "idle",
@@ -12678,7 +12543,6 @@ export const useAppStore = create<AppState>()(
   setWebSearchProvider: (provider) => set({ webSearchProvider: normalizeWebSearchProvider(provider) }),
   setReadOnlyAutoApproveForSession: (v) => set({ readOnlyAutoApproveForSession: v }),
 
-
   resolveStructuredUserChoice: async (answer, identity) => {
     const state = get();
     const scopeKey = resolveSessionWorkspaceKey(state.currentWorkspace);
@@ -12721,9 +12585,6 @@ export const useAppStore = create<AppState>()(
       knowledgeReferences: options?.knowledgeReferences,
       runtimeIntentOverride: options?.runtimeIntentOverride,
 
-
-
-
       createdAt: Date.now(),
       status: "queued",
     });
@@ -12739,10 +12600,6 @@ export const useAppStore = create<AppState>()(
       contextMentions: queued.contextMentions?.length || 0,
       attachedFiles: queued.attachedFiles?.length || 0,
       runtimeIntentOverride: queued.runtimeIntentOverride || null,
-
-
-
-
 
     });
     return queued;
@@ -13465,7 +13322,6 @@ export const useAppStore = create<AppState>()(
     try {
       dispatchHints = JSON.parse(JSON.stringify({
         ...(input.dispatchHints || {}),
-
 
         ...(input.remoteFeishu ? { remoteFeishu: input.remoteFeishu } : {}),
       })) as WorkspaceJsonObject;
@@ -14689,7 +14545,6 @@ export const useAppStore = create<AppState>()(
           : {}),
         ...(hints.preservePlanState === true ? { preservePlanState: true } : {}),
 
-
         ...(remoteFeishu ? { remoteFeishu } : {}),
       },
     );
@@ -15267,9 +15122,6 @@ export const useAppStore = create<AppState>()(
     planExecutionLeaseId?: string;
     planExecutionInstructionHash?: string;
 
-
-
-
     queuedUserMessageId?: string;
     onQueuedReplayPreflight?: (settled: Promise<unknown>) => void;
     submissionOriginSessionKey?: string;
@@ -15491,9 +15343,6 @@ export const useAppStore = create<AppState>()(
     type CancellationQueueContext = {
       runtimeIntentOverride?: ResolvedRunIntent;
 
-
-
-
     };
     type CancellationSubmissionGate =
       | "none"
@@ -15533,9 +15382,6 @@ export const useAppStore = create<AppState>()(
           ...(queuedRunContext.runtimeIntentOverride || replayOptions?.runtimeIntentOverride
             ? { resolvedIntent: queuedRunContext.runtimeIntentOverride || replayOptions?.runtimeIntentOverride }
             : {}),
-
-
-
 
         })) as WorkspaceJsonObject;
         void get().acceptWorkspaceInstruction({
@@ -15586,10 +15432,6 @@ export const useAppStore = create<AppState>()(
           runtimeIntentOverride:
             queuedRunContext.runtimeIntentOverride ||
             replayOptions?.runtimeIntentOverride,
-
-
-
-
 
           replyOptionRequestIdentity: replayOptions?.replyOptionRequestIdentity,
           replyOptionIsCustom: replayOptions?.replyOptionIsCustom,
@@ -15643,9 +15485,6 @@ export const useAppStore = create<AppState>()(
             attachedFilesSnapshot: latestQueued!.attachedFiles || [],
             knowledgeReferencesSnapshot: latestQueued!.knowledgeReferences || [],
             runtimeIntentOverride: latestQueued!.runtimeIntentOverride,
-
-
-
 
             queuedUserMessageId: latestQueued!.id,
             submissionOriginSessionKey,
@@ -15772,7 +15611,6 @@ export const useAppStore = create<AppState>()(
       images,
       options,
 
-
       preferredLanguage: preferredLanguage === "en" ? "en" : "zh",
       snapshot: {
         agentStatus: state.agentStatus,
@@ -15820,9 +15658,6 @@ export const useAppStore = create<AppState>()(
       queuedRunContext?: {
         runtimeIntentOverride?: ResolvedRunIntent;
 
-
-
-
       },
     ) => applySubmitSendGateEffects({
       // A busy visible /goal submission must retain the explicit shortcut so
@@ -15852,9 +15687,6 @@ export const useAppStore = create<AppState>()(
             ...(queuedOptions?.runtimeIntentOverride
               ? { resolvedIntent: queuedOptions.runtimeIntentOverride }
               : {}),
-
-
-
 
           })) as WorkspaceJsonObject;
           void latest.acceptWorkspaceInstruction({
@@ -15888,7 +15720,6 @@ export const useAppStore = create<AppState>()(
       if (!getPendingSessionCancellation(submissionOriginSessionKey)) return "none";
       return deferCurrentSubmissionForCancellation(options, {
         ...queuedRunContext,
-
 
       });
     };
@@ -15951,8 +15782,6 @@ export const useAppStore = create<AppState>()(
             ...nextOptions,
             submissionOriginSessionKey,
 
-
-
           });
         },
         logStoreEvent,
@@ -16012,7 +15841,6 @@ export const useAppStore = create<AppState>()(
       mainDebugShortcut,
       mainIntentShortcut,
       lockedComposerIntent,
-
 
       currentTurn,
       currentTurnIntent,
@@ -16336,7 +16164,6 @@ export const useAppStore = create<AppState>()(
       shouldExecuteOnceFromReplyOption,
       preservePlanState,
 
-
       requiresPlanExecutionAdmission,
     });
     const effectiveWorkflowMode = resolveWorkspaceAwareWorkflowMode(
@@ -16648,8 +16475,6 @@ export const useAppStore = create<AppState>()(
       preparedWorkspaceRead: options?.preparedWorkspaceRead,
       sourceInvestigationTurnId: options?.sourceInvestigationTurnId,
       runtimeRunIntent,
-
-
 
       effectiveWorkflowMode,
       effectiveCommandDirective,
@@ -17001,8 +16826,6 @@ export const useAppStore = create<AppState>()(
         ? normalizeSessionRuntimeSnapshot({
             ...persistedState,
 
-
-
           }, {
 
             coldRestore: true,
@@ -17133,10 +16956,6 @@ export const useAppStore = create<AppState>()(
         planExecutionProgressSnapshot: normalizedHydratedRuntime?.planExecutionProgressSnapshot || null,
         planStage: normalizedHydratedRuntime?.planStage || "idle",
         isPlanApproved: normalizedHydratedRuntime?.isPlanApproved === true,
-
-
-
-
 
         pendingPlanApprovalHandoff: null,
         showPlanPanel: hasHydratedCurrentSession ? persistedState.showPlanPanel === true : false,
@@ -17390,8 +17209,6 @@ async function requestSemanticTurnMetadata(params: {
 
 // ── Selector Helpers ──────────────────────────────────────────────────
 
-
-
 export function buildFeishuApprovalStatusCard(
   language: "zh" | "en",
   approval: FeishuPendingApproval,
@@ -17414,32 +17231,6 @@ export function buildFeishuApprovalStatusCard(
     resolvedAt: Date.now(),
   });
 }
-
-
-
-export const useT = () => {
-  const lang = useAppStore((s) => s.config.language);
-  return translations[lang] ?? translations.en;
-};
-
-export const useTheme = () => {
-  const themeMode = useAppStore((s) => s.config.themeMode);
-  const lightTheme = useAppStore((s) => s.config.lightTheme);
-  const darkTheme = useAppStore((s) => s.config.darkTheme);
-  const blackTheme = useAppStore((s) => s.config.blackTheme);
-  const themeKey = useAppStore((s) => s.config.theme);
-  const systemPrefersLight =
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-color-scheme: light)").matches;
-  return deriveThemePalette({
-    effectiveMode: resolveEffectiveThemeMode(themeMode, systemPrefersLight),
-    lightTheme,
-    darkTheme,
-    blackTheme,
-    legacyThemeKey: themeKey,
-  }).accentTokens;
-};
 
 export {
   resolveRuntimeLaneKey,

@@ -209,8 +209,3 @@ export function resolveWorkspaceMutationCreationTargets(
   }
   return [];
 }
-
-export function hasResolvedWorkspaceMutationTarget(name: string, target: string): boolean {
-  const normalizedTarget = normalizeMutationPath(target);
-  return Boolean(normalizedTarget && normalizedTarget.toLowerCase() !== String(name || "").toLowerCase());
-}

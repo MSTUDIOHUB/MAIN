@@ -3,7 +3,6 @@ import type {
   FileReadObservationIdentity,
   FileReadWindowIdentity,
 } from "./fileReadObservation";
-import type { MainThreadProgressUpdate } from "./turnEvents";
 import { type ForcedExecuteRecoveryRuntimeState } from "./executeRecoveryTools";import type { PlanStructuredEvidenceFact } from "./planStructuredEvidence";
 import type { PlanSourceObservation } from "./planSourceObservation";
 import type {
@@ -493,83 +492,6 @@ export function resolveRestoredPlanExecutionTaskIdentity(input: {
   return eligible.length === 1
     ? { currentTaskId: eligible[0].id, ambiguous: false }
     : { ambiguous: true };
-}
-
-/**
- * Convert the plan-specific checkpoint into the canonical runtime event shape.
- * The checkpoint intentionally retains richer plan fields for the task UI;
- * consumers of runtimeEvents must not receive that incompatible object.
- */
-function parsePlanExecutionToolIdentity(value: unknown): {
-  tool: string;
-  canonicalTarget: string;
-} {
-  const parts = String(value || "")
-    .split(/\s*[·|]\s*/)
-    .map((part) => part.trim())
-    .filter(Boolean);
-  const tool = parts[0] && /^[a-z][a-z0-9_-]*$/i.test(parts[0]) ? parts[0] : "";
-  return {
-    tool,
-    canonicalTarget: tool ? parts.slice(1).join(" · ") : "",
-  };
-}
-
-export function toPlanExecutionRuntimeProgressUpdate(input: {
-  snapshot: PlanExecutionProgressSnapshot;
-  language: "zh" | "en";
-  dedupeKey?: string;
-}): MainThreadProgressUpdate {
-  const { snapshot, language } = input;
-  const failed = snapshot.phase === "tool_error";
-  const paused = snapshot.phase === "paused" || snapshot.phase === "waiting_review";
-  const completed = snapshot.phase === "completed";
-  const status = failed
-    ? "failed"
-    : paused
-    ? "paused"
-    : completed
-    ? "completed"
-    : snapshot.phase === "tool_done"
-    ? "done"
-    : "running";
-  const title = language === "zh"
-    ? failed
-      ? "计划执行工具失败"
-      : paused
-      ? "计划执行已暂停"
-      : completed
-      ? "计划执行已完成"
-      : "正在执行已批准计划"
-    : failed
-    ? "Plan execution tool failed"
-    : paused
-    ? "Plan execution paused"
-    : completed
-    ? "Plan execution completed"
-    : "Executing approved plan";
-  const summary = [
-    snapshot.currentTask,
-    snapshot.currentTool,
-    snapshot.latestEvidence,
-    snapshot.nextStep,
-  ]
-    .map((value) => compactLine(value, 180))
-    .filter(Boolean)
-    .join(" · ");
-  const toolIdentity = parsePlanExecutionToolIdentity(snapshot.currentTool);
-
-  return {
-    phase: `plan_execution:${snapshot.phase}`,
-    title,
-    status,
-    summary,
-    ...(toolIdentity.tool ? { tool: toolIdentity.tool } : {}),
-    ...(toolIdentity.canonicalTarget
-      ? { canonicalTarget: toolIdentity.canonicalTarget }
-      : {}),
-    ...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}),
-  };
 }
 
 export function summarizePlanExecutionProgressSnapshot(

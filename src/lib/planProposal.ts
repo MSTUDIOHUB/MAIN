@@ -242,12 +242,3 @@ export function hasExplicitPlanProposal(text: string): boolean {
     proposal.kind === "tier2_proposed_plan"
   );
 }
-
-/**
- * @deprecated Hidden provider reasoning is diagnostic history only and can
- * never be a Plan materialization channel. Kept as a fail-closed compatibility
- * export for persisted callers while they migrate to visible/native ingress.
- */
-export function extractExplicitPlanProtocolFromReasoning(_text: string): null {
-  return null;
-}

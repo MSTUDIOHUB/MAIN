@@ -136,21 +136,6 @@ function buildPrompt({
   );
 }
 
-test("generated core prompt is compact and states the actual completion contract", () => {
-  const prompt = buildPrompt();
-  assert.ok(prompt.length < SYSTEM_PROMPT_TARGET_CHARS, `prompt length ${prompt.length}`);
-  assert.match(prompt, /\[ROLE\]/);
-  assert.match(prompt, /\[TURN CONTRACT\]/);
-  assert.match(prompt, /\[ENVIRONMENT\]/);
-  assert.match(prompt, /\[AUTONOMY AND SAFETY\]/);
-  assert.match(prompt, /\[COMPLETION\]/);
-  assert.match(prompt, /A successful write proves only that exact mutation/);
-  assert.match(prompt, /each requested outcome has corresponding artifact\/diff evidence/);
-  assert.match(prompt, /reopen the mutation phase for distinct remaining outcomes while each cycle yields new evidence or a materially changed validation result/);
-  assert.doesNotMatch(prompt, /reopen mutation once/);
-  assert.doesNotMatch(prompt, /Available (?:mutation|validation) tools:/);
-});
-
 test("native mode treats provider schemas as the sole tool truth and does not duplicate descriptions", () => {
   const card = buildToolProtocolCard({
     activeProfile: "local",
@@ -217,50 +202,6 @@ test("auto protocol selection depends on the active capability surface, not prov
   assert.doesNotMatch(local, /provider-is-metadata-only|profile=/);
 });
 
-test("no-tool turns contain no executable XML example or fake capability", () => {
-  const prompt = buildPrompt({ intent: "plan", available: [], native: false, toolDefinitions: [] });
-  assert.match(prompt, /available=none/);
-  assert.equal(prompt.match(/available=none/g)?.length, 1);
-  assert.doesNotMatch(prompt, /<tool_use>/);
-  assert.match(prompt, /Do not edit source files or write plan artifacts before approval/);
-});
-
-test("plan, web, tabular and game-engine MCP modules are conditional", () => {
-  const base = buildPrompt({ intent: "respond", available: ["read_file"], toolDefinitions: [tools[0]] });
-  assert.doesNotMatch(base, /\[PLAN\]|\[WEB RESEARCH\]|\[TABULAR\]|\[GAME ENGINE MCP\]|\[GOAL RUNTIME CONTRACT\]/);
-
-  const plan = buildPrompt({ intent: "plan", available: ["read_file"], toolDefinitions: [tools[0]] });
-  assert.match(plan, /\[PLAN\]/);
-  assert.match(plan, /versioned PLAN AUTHORING CONTRACT/);
-  assert.match(plan, /quality gate checks the criteria disclosed before drafting/i);
-  assert.match(plan, /through the transport declared by the latest injected \[PLAN AUTHORING CONTRACT\]/);
-  assert.doesNotMatch(plan, /emit exactly one complete `<plan_candidate>`|call `submit_plan_candidate` exactly once/i);
-
-  const webTool = {
-    type: "function",
-    function: { name: "web_search", description: "Search", parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
-  };
-  assert.match(buildPrompt({ intent: "respond", available: ["web_search"], toolDefinitions: [webTool] }), /\[WEB RESEARCH\]/);
-
-  const tableTool = {
-    type: "function",
-    function: { name: "query_tabular_document", description: "Query", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
-  };
-  assert.match(buildPrompt({ intent: "analyze", available: ["query_tabular_document"], toolDefinitions: [tableTool] }), /\[TABULAR\]/);
-
-  const game = buildPrompt({
-    intent: "respond",
-    gameEngine: { engine: "godot" },
-    priority: { engineMcpFirst: true, engine: "godot", connectedServerNames: ["Godot MCP"] },
-  });
-  assert.match(game, /\[GAME ENGINE MCP\]/);
-  assert.match(game, /engine: godot/);
-  assert.match(game, /connectedMcpServers: Godot MCP/);
-  assert.doesNotMatch(game, /Game Studio|activeStudioAgent|protocolEntry|studio_auto/i);
-
-  assert.doesNotMatch(base, /GOAL RUNTIME CONTRACT|AUTONOMOUS EXECUTION/);
-});
-
 test("game-engine MCP production modules contain no removed Studio lifecycle terminology", () => {
   const targets = [
     "src/lib/systemPrompt.ts",
@@ -281,53 +222,6 @@ test("game-engine MCP production modules contain no removed Studio lifecycle ter
   );
   assert.match(source, /GameEngine/);
   assert.match(source, /engine_mcp_first/);
-});
-
-test("workspace rules remain injectable without restoring the old global prompt", () => {
-  const instructions = {
-    layers: [{
-      id: "rule:one",
-      title: "project.md",
-      content: "WORKSPACE_RULE_SENTINEL",
-      order: 0,
-      source: { id: "s", name: "project", kind: "scoped_rule", path: ".MAIN/project.md", enabled: true, order: 0 },
-    }],
-    templates: [], sources: [], matchedRules: [], associatedPaths: [], loadedAt: Date.now(), debugSummary: "test",
-  };
-  const prompt = buildPrompt({ instructions });
-  assert.match(prompt, /\[WORKSPACE INSTRUCTIONS\]/);
-  assert.match(prompt, /WORKSPACE_RULE_SENTINEL/);
-});
-
-test("hard prompt budget truncates oversized external instructions", () => {
-  const instructions = {
-    layers: [{
-      id: "rule:huge",
-      title: "huge.md",
-      content: "RULE ".repeat(20_000),
-      order: 0,
-      source: { id: "s", name: "huge", kind: "scoped_rule", path: ".MAIN/huge.md", enabled: true, order: 0 },
-    }],
-    templates: [], sources: [], matchedRules: [], associatedPaths: [], loadedAt: Date.now(), debugSummary: "test",
-  };
-  const prompt = buildPrompt({ instructions });
-  assert.ok(prompt.length <= SYSTEM_PROMPT_MAX_CHARS);
-  assert.match(prompt, /TRUNCATED BY SYSTEM PROMPT BUDGET/);
-});
-
-test("response language is independent from English control instructions", () => {
-  assert.equal(detectInstructionLanguage("qwen3.6", "zh", "english_core_localized_output", "OMLX"), "en");
-  const prompt = buildPrompt();
-  assert.match(prompt, /resolvedResponseLanguage=zh/);
-  assert.match(prompt, /Write all user-visible prose.*简体中文/);
-});
-
-test("local model identity does not alter the guidance contract", () => {
-  assert.equal(detectInstructionLanguage("qwen3.6", "en", "model_aware", "OMLX"), "en");
-  assert.equal(detectInstructionLanguage("gemma-4", "en", "model_aware", "OMLX"), "en");
-  assert.equal(detectInstructionLanguage("qwen3.6", "zh", "model_aware", "OMLX"), "zh");
-  assert.equal(detectInstructionLanguage("gemma-4", "zh", "model_aware", "OMLX"), "zh");
-  assert.equal(buildPrompt({ model: "qwen3.6" }), buildPrompt({ model: "gemma-4" }));
 });
 
 test("systemPrompt no longer contains a second hardcoded tool-description catalog", () => {

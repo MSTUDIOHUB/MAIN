@@ -484,28 +484,6 @@ export function importLegacyPlanStructuredEvidenceFact(
   return null;
 }
 
-/** Promote only facts extracted at a trusted runtime source/tool boundary. */
-export function createRuntimePlanStructuredEvidenceFacts(
-  values: Iterable<unknown> | null | undefined,
-  options: { sourceObservationRefs?: string[] } = {},
-): PlanStructuredEvidenceFact[] {
-  const result: PlanStructuredEvidenceFact[] = [];
-  for (const value of values || []) {
-    const parsed = typeof value === "string"
-      ? importLegacyPlanStructuredEvidenceFact(value)
-      : normalizePlanStructuredEvidenceFact(value, "runtime_observation");
-    if (!parsed) continue;
-    result.push({
-      ...parsed,
-      authority: "runtime_observation",
-      ...(normalizeSourceObservationRefs(options.sourceObservationRefs).length > 0
-        ? { sourceObservationRefs: normalizeSourceObservationRefs(options.sourceObservationRefs) }
-        : {}),
-    } as PlanStructuredEvidenceFact);
-  }
-  return mergePlanStructuredEvidenceFacts(result);
-}
-
 export function importLegacyPlanStructuredEvidenceFacts(
   values: Iterable<unknown> | null | undefined,
 ): PlanStructuredEvidenceFact[] {

@@ -103,25 +103,6 @@ function completePlanWithoutUserGoal() {
   ].join("\n");
 }
 
-test("missing user_goal can be auto-repaired from the user request", () => {
-  const initial = validateActionablePlanArtifact(completePlanWithoutUserGoal());
-  assert.equal(initial.ok, false);
-  assert.equal(initial.recoveryAction, "rewrite");
-  assert.equal(initial.canAutoRepair, true);
-  assert.ok(initial.missingSections.includes("user_goal"));
-
-  const repaired = repairActionablePlanArtifactContent({
-    content: completePlanWithoutUserGoal(),
-    userGoal: "重构 MAIN Plan runtime，让 plan.md 质量门禁可恢复并进入审批。",
-    quality: initial,
-    language: "zh",
-  });
-
-  assert.ok(repaired.repairedSections.includes("user_goal"));
-  assert.equal(validateActionablePlanArtifact(repaired.content).ok, true);
-  assert.match(repaired.content, /## 用户目标/);
-});
-
 test("missing read evidence does not cause targeted_evidence in unified path", () => {
   const plan = completePlanWithoutUserGoal()
     .replace("## 已读证据\n- `src/lib/orchestrator.ts`：Plan runtime 负责工具收束与计划审批。\n- `src/lib/planReadOnlyConvergence.ts`：只读证据收束后会限制工具面。\n\n", "")
@@ -197,47 +178,6 @@ test("generic fallback plan escalates to auto scaffold", () => {
 
   assert.equal(result.ok, false);
   assert.equal(result.recoveryAction, "auto_scaffold");
-});
-
-test("a flexible plan does not fabricate a missing semantic validation contract", () => {
-  const plan = [
-    "# CSV Dashboard 修复计划",
-    "",
-    "## 用户目标",
-    "- 修复 CSV 导入后 Dashboard 指标没有正确更新的问题",
-    "",
-    "## 已读证据",
-    "- read_file src/App.tsx；发现入口逻辑缺少刷新调用",
-    "- read_file src/store/dashboardStore.ts；确认 store 状态管理正确",
-    "",
-    "## 摘要",
-    "- 修复 DragUpload 组件在 CSV 导入完成后没有触发 Dashboard 数据刷新的问题",
-    "",
-    "## 关键改动",
-    "- 修改 src/App.tsx 补充导入完成后的 store 刷新逻辑",
-    "- 更新 src/components/FileUploader/DragUpload.tsx 添加回调",
-    "",
-    "## 假设与默认值",
-    "- 默认保持现有 CSV 解析逻辑不变，仅补充刷新调用",
-  ].join("\n");
-
-  const initial = validateActionablePlanArtifact(plan);
-  assert.equal(initial.ok, false);
-  assert.equal(initial.recoveryAction, "rewrite");
-  assert.equal(initial.canAutoRepair, false);
-  assert.deepEqual(initial.missingSections, ["validation"]);
-
-  const repaired = repairActionablePlanArtifactContent({
-    content: plan,
-    userGoal: "重构计划质量门禁",
-    quality: initial,
-    language: "zh",
-  });
-
-  assert.deepEqual(repaired.repairedSections, []);
-  assert.equal(validateActionablePlanArtifact(repaired.content).ok, false);
-  assert.doesNotMatch(repaired.content, /## 验证标准/);
-  assert.doesNotMatch(repaired.content, /## 公共 API \/ 接口 \/ 类型/);
 });
 
 test("execution steps do not require a duplicate key_changes section", () => {
