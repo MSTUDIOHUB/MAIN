@@ -118,24 +118,3 @@ export function deriveTurnRuntimePhaseForTool(input: {
     status: input.status || "running",
   });
 }
-
-export function deriveTurnRuntimePhaseForText(
-  text: string,
-  language?: ToolPresentationLanguage,
-  fallback?: TurnRuntimePhase,
-): TurnRuntimePhase {
-  const value = String(text || "").toLowerCase();
-  if (/归因|方案|原因|取舍|收束|diagnos|root cause|tradeoff|proposal|user_options/.test(value)) {
-    return makeTurnRuntimePhase("diagnosis", language, { domain: fallback?.domain, status: "running" });
-  }
-  if (/验证|测试|构建|build|test|verify/.test(value)) {
-    return makeTurnRuntimePhase("validation", language, { domain: fallback?.domain, status: "running" });
-  }
-  if (/修改|实现|修复|编辑|write|replace|implement|fix|edit/.test(value)) {
-    return makeTurnRuntimePhase("implementation", language, { domain: fallback?.domain, status: "running" });
-  }
-  if (/读取|检查|上下文|分析|read|inspect|context|analyz/.test(value)) {
-    return makeTurnRuntimePhase("context", language, { domain: fallback?.domain, status: "running" });
-  }
-  return normalizeTurnRuntimePhase(fallback, language) || makeTurnRuntimePhase("scope", language);
-}

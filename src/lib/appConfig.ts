@@ -1,6 +1,4 @@
-import type { AppConfig, LocalConfig } from "./appTypes";
-import { normalizeContextMemoryState, type ContextMemoryState } from "./contextMemory";
-import {
+import type { AppConfig, LocalConfig } from "./appTypes";import {
   normalizeCloudProtocol,
   normalizeCloudToolProtocol,
   getDefaultLocalProviderEndpoint,
@@ -161,29 +159,4 @@ export function resolveRuntimeLaneKey(config: Partial<AppConfig> | null | undefi
     `api_format=${normalizeRuntimeLaneToken(cloudApiFormat)}`,
     `auth=${normalizeRuntimeLaneToken(cloudAuthMode)}`,
   ].join("|");
-}
-
-export function normalizeContextMemoryStateByRuntimeKey(value: unknown): Record<string, ContextMemoryState | null> {
-  if (!value || typeof value !== "object") return {};
-  const normalized: Record<string, ContextMemoryState | null> = {};
-  for (const [rawLaneKey, laneState] of Object.entries(value as Record<string, unknown>)) {
-    const laneKey = String(rawLaneKey || "").trim();
-    if (!laneKey) continue;
-    const normalizedState = normalizeContextMemoryState(laneState);
-    if (normalizedState) normalized[laneKey] = normalizedState;
-  }
-  return normalized;
-}
-
-export function resolveContextMemoryStateForRuntimeLane(
-  laneKey: string,
-  laneMap: Record<string, ContextMemoryState | null> | null | undefined,
-  legacyState: ContextMemoryState | null | undefined,
-): ContextMemoryState | null {
-  const normalizedLaneMap = normalizeContextMemoryStateByRuntimeKey(laneMap);
-  const laneState = normalizeContextMemoryState(normalizedLaneMap[laneKey]);
-  if (laneState) return laneState;
-  return Object.keys(normalizedLaneMap).length === 0
-    ? normalizeContextMemoryState(legacyState)
-    : null;
 }

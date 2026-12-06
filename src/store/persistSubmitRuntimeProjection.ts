@@ -80,27 +80,6 @@ function prepareSubmitRuntimeProjection<TState extends Record<string, any>>(
 }
 
 /**
- * Build the explicit temporary/memory projection used after bounded storage
- * retries. A transient write failure never changes the Session's recording
- * policy; an already-disabled Session remains disabled.
- */
-export function buildTemporarySubmitRuntimeProjection<TState extends Record<string, any>>(
-  input: SubmitRuntimeProjectionBaseInput<TState>,
-): TState {
-  if (input.sessionId == null) return input.state;
-  const sessions = input.state.sessionsByWorkspace?.[input.scopeKey] || [];
-  const sessionRecord = sessions.find((candidate: any) => candidate.id === input.sessionId);
-  // A missing Session record must not turn the final runtime-only fallback into
-  // `durable_session_missing`. Returning the same projection omits the durable
-  // Session patch while still allowing the owner-scoped Turn to close.
-  if (!sessionRecord) return input.state;
-  return prepareSubmitRuntimeProjection(
-    input,
-    sessionRecord?.recordingDisabled === true,
-  ).projectedState;
-}
-
-/**
  * Persist a submission conclusion without mutating the live Store. The caller
  * may publish the returned projection only after this promise resolves and its
  * run owner is still current.

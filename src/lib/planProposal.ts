@@ -1,7 +1,4 @@
-import {
-  extractTypedPlanDraftProtocolBlock,
-  hasTypedPlanDraftEnvelope,
-} from "./planDraftIngress";
+import { extractTypedPlanDraftProtocolBlock } from "./planDraftIngress";
 
 export type PlanJobStatus = "pending" | "in_progress" | "completed";
 
@@ -152,10 +149,6 @@ export function extractPlanDraftPreview(text: string): string | null {
   return rootText;
 }
 
-export function hasPlanDraftPreview(text: string): boolean {
-  return extractPlanDraftPreview(text) !== null;
-}
-
 // ── Tiered Plan Output Support ──────────────────────────────────────
 // Accept the supported document/protocol shapes without inferring anything
 // about the model that produced them.
@@ -175,46 +168,6 @@ export interface TextPlanProposal {
 }
 
 type TieredPlanResult = TypedPlanProposal | StructuredPlanProposal | TextPlanProposal;
-
-// Detect the plan output tier from model text
-export function detectPlanTier(text: string): 1 | 2 | 3 | 0 {
-  if (!text.trim()) return 0;
-  const rootText = stripReasoningBlocks(text);
-
-  // New runtime proposals carry typed authority rather than model-authored
-  // Markdown. Keep tier 1 as the historical numeric API while materialization
-  // distinguishes the typed envelope from the legacy <plan> jobs protocol.
-  if (hasTypedPlanDraftEnvelope(rootText)) return 1;
-
-  // Tier 1: [PROPOSAL START] ... <plan>{...}</plan> ... [PROPOSAL END]
-  if (PROPOSAL_START_RE.test(rootText) && PLAN_BLOCK_RE.test(rootText)) {
-    return 1;
-  }
-
-  // Tier 2: <proposed_plan> ... </proposed_plan>
-  if (/<proposed_plan(?:\s[^>]*)?>([\s\S]*?)<\/proposed_plan>/i.test(rootText)) {
-    return 2;
-  }
-
-  // Tier 3: Plain markdown with plan-like structure (headings + structured lines)
-  const headingRe = /^#{1,4}\s+\S+/gm;
-  const bulletRe = /^\s*[-*]\s+\S+/gm;
-  const numberedRe = /^\d+\.\s+\S+/gm;
-  const tableRe = /^\|.+\|/gm;
-  const headingMatches = rootText.match(headingRe);
-  const bulletMatches = rootText.match(bulletRe);
-  const numberedMatches = rootText.match(numberedRe);
-  const tableMatches = rootText.match(tableRe);
-
-  const structuredCount = [headingMatches, bulletMatches, numberedMatches, tableMatches]
-    .filter(Boolean).reduce((sum, arr) => sum + arr!.length, 0);
-
-  if (structuredCount >= 3 && rootText.length >= 120) {
-    return 3;
-  }
-
-  return 0;
-}
 
 // Extract plan from any tier, returning a unified result
 export function extractTieredPlanProposal(text: string): TieredPlanResult | null {
@@ -288,25 +241,4 @@ export function hasExplicitPlanProposal(text: string): boolean {
     proposal.kind === "typed_plan_candidate" ||
     proposal.kind === "tier2_proposed_plan"
   );
-}
-
-/**
- * @deprecated Hidden provider reasoning is diagnostic history only and can
- * never be a Plan materialization channel. Kept as a fail-closed compatibility
- * export for persisted callers while they migrate to visible/native ingress.
- */
-export function extractExplicitPlanProtocolFromReasoning(_text: string): null {
-  return null;
-}
-
-// Normalize any tier to a unified format that the runtime can consume
-export function normalizePlanProposal(proposal: TieredPlanResult): StructuredPlanProposal {
-  if ("jobs" in proposal) {
-    return proposal;
-  }
-  if (proposal.kind === "typed_plan_candidate") {
-    throw new Error("typed_plan_candidate_requires_runtime_materialization");
-  }
-  // Convert Tier 2/3 to StructuredPlanProposal with empty jobs
-  return { markdown: proposal.markdown, jobs: [] };
 }

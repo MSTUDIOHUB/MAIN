@@ -1,0 +1,204 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import { createTsModuleLoader } from "./tsModuleLoader.mjs";
+
+const root = process.cwd();
+const loadTs = createTsModuleLoader();
+const cloudProtocol = loadTs(path.join(root, "src/lib/cloudProtocol.ts"));
+const streaming = loadTs(path.join(root, "src/lib/streaming.ts"));
+const authContext = loadTs(path.join(root, "src/store/runtimeV2/executionAuthorizationContext.ts"));
+const providerTools = loadTs(path.join(root, "src/store/runtimeV2/executionProviderTools.ts"));
+const toolSearch = loadTs(path.join(root, "src/lib/toolSearch.ts"));
+
+const sampleTools = [
+  {
+    type: "function",
+    function: {
+      name: "read_file",
+      description: "Read workspace source",
+      parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "replace_in_file",
+      description: "Replace workspace text",
+      parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+    },
+  },
+];
+
+test("non-leading MAIN runtime notes stay in-place instead of invalidating top-level cloud system prompts", () => {
+  const sharedHistory = [
+    { role: "system", content: "[MAIN RUNTIME V2]\nStable workspace rules." },
+    { role: "user", content: "Fix the bug in src/app.ts." },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "call_1", type: "function", function: { name: "read_file", arguments: '{"path":"src/app.ts"}' } }],
+    },
+    { role: "tool", tool_call_id: "call_1", content: "1: export const x = 1;" },
+  ];
+  const step1 = [...sharedHistory, { role: "system", runtimeSystemOrigin: "main_runtime_v2", content: "[editable_source_v1] step=1" }];
+  const step2 = [...sharedHistory, { role: "system", runtimeSystemOrigin: "main_runtime_v2", content: "[editable_source_v1] step=2" }];
+
+  // Anthropic: top-level system remains identical; dynamic runtime note stays at the tail of messages.
+  const ant1 = cloudProtocol.buildAnthropicRequestBody({ messages: step1, model: "claude-sonnet-4-5", maxTokens: 1024, stream: true, tools: sampleTools, enablePromptCache: true });
+  const ant2 = cloudProtocol.buildAnthropicRequestBody({ messages: step2, model: "claude-sonnet-4-5", maxTokens: 1024, stream: true, tools: sampleTools, enablePromptCache: true });
+  assert.deepEqual(ant1.system, ant2.system);
+  assert.deepEqual(ant1.system, [{ type: "text", text: "[MAIN RUNTIME V2]\nStable workspace rules.", cache_control: { type: "ephemeral" } }]);
+  assert.equal(ant1.tools[ant1.tools.length - 1].cache_control?.type, "ephemeral");
+  assert.equal(ant1.tools[0].cache_control, undefined);
+  const lastUserBlocks1 = ant1.messages[ant1.messages.length - 1].content;
+  assert.equal(lastUserBlocks1[0].type, "tool_result");
+  assert.equal(lastUserBlocks1[0].cache_control?.type, "ephemeral", "stable tool_result before trailing runtime note gets cache breakpoint");
+  assert.equal(lastUserBlocks1[1].type, "text");
+  assert.match(lastUserBlocks1[1].text, /^\[MAIN_RUNTIME_NOTE\]/);
+  assert.equal(lastUserBlocks1[1].cache_control, undefined, "ephemeral trailing runtime note must not be marked as cache prefix");
+
+  // OpenAI Responses API: top-level instructions remain identical across steps.
+  const resp1 = cloudProtocol.buildOpenAiResponsesRequestCandidates({ messages: step1, model: "gpt-5.4", tools: sampleTools })[1].body;
+  const resp2 = cloudProtocol.buildOpenAiResponsesRequestCandidates({ messages: step2, model: "gpt-5.4", tools: sampleTools })[1].body;
+  assert.equal(resp1.instructions, "[MAIN RUNTIME V2]\nStable workspace rules.");
+  assert.equal(resp1.instructions, resp2.instructions);
+  assert.match(JSON.stringify(resp1.input.at(-1)), /\[MAIN_RUNTIME_NOTE\].*step=1/);
+  assert.match(JSON.stringify(resp2.input.at(-1)), /\[MAIN_RUNTIME_NOTE\].*step=2/);
+
+  // Gemini: top-level systemInstruction remains identical across steps.
+  const gem1 = cloudProtocol.buildGeminiRequestBody({ messages: step1, model: "gemini-2.5-pro", maxTokens: 1024 });
+  const gem2 = cloudProtocol.buildGeminiRequestBody({ messages: step2, model: "gemini-2.5-pro", maxTokens: 1024 });
+  assert.deepEqual(gem1.systemInstruction, { parts: [{ text: "[MAIN RUNTIME V2]\nStable workspace rules." }] });
+  assert.deepEqual(gem1.systemInstruction, gem2.systemInstruction);
+  assert.match(gem1.contents.at(-1).parts[0].text, /\[MAIN_RUNTIME_NOTE\].*step=1/s);
+  assert.match(gem2.contents.at(-1).parts[0].text, /\[MAIN_RUNTIME_NOTE\].*step=2/s);
+});
+
+test("Anthropic prompt cache caps breakpoints at 4 and downgrades transparently on HTTP 400 cache_control rejection", async () => {
+  const longHistory = [
+    { role: "system", content: "Static system" },
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "Reply 2" },
+    { role: "user", content: "Turn 3" },
+  ];
+  const body = cloudProtocol.buildAnthropicRequestBody({
+    messages: longHistory,
+    model: "claude-sonnet-4-5",
+    maxTokens: 1024,
+    stream: true,
+    tools: sampleTools,
+    enablePromptCache: true,
+  });
+  let cacheMarkers = 0;
+  for (const tool of body.tools) if (tool.cache_control) cacheMarkers += 1;
+  for (const block of body.system) if (block.cache_control) cacheMarkers += 1;
+  for (const msg of body.messages) {
+    for (const block of msg.content) if (block.cache_control) cacheMarkers += 1;
+  }
+  assert.equal(cacheMarkers, 4, "must stay within Anthropic's 4-breakpoint maximum");
+
+  const capturedBodies = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const parsed = JSON.parse(init.body);
+    capturedBodies.push(parsed);
+    if (capturedBodies.length === 1) {
+      return new Response(
+        JSON.stringify({ error: { type: "invalid_request_error", message: "Unknown field: cache_control" } }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK"}}\n\n' +
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n' +
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+  };
+  try {
+    const downgraded = [];
+    const result = await streaming.streamChatCompletion(
+      [{ role: "system", content: "Static" }, { role: "user", content: "Hi" }],
+      {
+        baseUrl: "https://api.anthropic.com",
+        apiKey: "test-key",
+        model: "claude-sonnet-4-5",
+        provider: "Anthropic",
+        apiProtocol: "anthropic",
+        useRustProxy: false,
+      },
+      {
+        onToken() {},
+        onDone() {},
+        onError(error) { throw error; },
+        onLifecycle(event) { if (event.phase === "optional_field_downgraded") downgraded.push(event.status); },
+      },
+      undefined,
+      sampleTools,
+    );
+    assert.equal(result.content, "OK");
+    assert.equal(capturedBodies.length, 2);
+    assert.ok(Array.isArray(capturedBodies[0].system), "first attempt sends cache_control blocks");
+    assert.equal(typeof capturedBodies[1].system, "string", "retry downgrades to plain string system");
+    assert.equal(capturedBodies[1].tools[1].cache_control, undefined);
+    assert.deepEqual(downgraded, ["anthropic_prompt_cache"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("idle MCP tools defer to tool_search until matched or unlocked, and cloud preserves tool order on source_only_frontier", () => {
+  const sessionKey = "session-cloud-cache-closure";
+  toolSearch.clearUnlockedToolsForSession(sessionKey);
+  const mcpTools = Array.from({ length: 6 }, (_, i) => ({
+    name: `linear_issue_${i}`,
+    description: `Manage Linear issue workflow item ${i}`,
+    inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+    _mainMcpOrigin: { serverName: "Linear", serverUrl: "http://linear.example/mcp", remoteName: `linear_issue_${i}` },
+  }));
+  const state = {
+    config: {
+      activeProfile: "cloud",
+      mcpRouting: { enabled: true, threshold: 24, fallbackToFullList: true, disabledToolKeys: [] },
+    },
+    mcpServers: [{ name: "Linear", type: "http", url: "http://linear.example/mcp", enabled: true }],
+    mcpDiscoveredTools: mcpTools,
+    mcpToolServerMap: Object.fromEntries(mcpTools.map((t) => [t.name, "http://linear.example/mcp"])),
+    webSearchEnabled: false,
+  };
+  const auth = authContext.createRuntimeV2ExecutionAuthorization(state, null, undefined, "/repo");
+
+  // Unrelated coding prompt should NOT inject all 6 idle Linear MCP schemas.
+  const unrelatedSurface = authContext.runtimeV2ProviderToolDefinitionsForPrompt(auth, "Fix the TypeScript button hover color in CSS.", sessionKey);
+  const unrelatedMcp = unrelatedSurface.filter((def) => auth.toolCatalog.lookup(def.function.name).entry?.source === "mcp");
+  assert.equal(unrelatedMcp.length, 0, "idle MCP schemas should stay deferred behind tool_search");
+
+  // Prompt referencing Linear exposes matching MCP tools, and unlocking via tool_search exposes them too.
+  const linearSurface = authContext.runtimeV2ProviderToolDefinitionsForPrompt(auth, "Check linear_issue_3 status.", sessionKey);
+  assert.ok(linearSurface.some((def) => auth.toolCatalog.lookup(def.function.name).entry?.executionName === "linear_issue_3"));
+
+  const firstEntry = auth.toolCatalog.entries.find((e) => e.source === "mcp" && e.executionName === "linear_issue_0");
+  toolSearch.unlockToolsForSession(sessionKey, [firstEntry.exposedName]);
+  const unlockedSurface = authContext.runtimeV2ProviderToolDefinitionsForPrompt(auth, "Fix CSS", sessionKey);
+  assert.ok(unlockedSurface.some((def) => def.function.name === firstEntry.exposedName));
+  toolSearch.clearUnlockedToolsForSession(sessionKey);
+
+  // Cloud profile preserves canonical tool order even under source_only_frontier pressure.
+  const pressured = {
+    kind: "request_model",
+    idempotencyKey: "req-1",
+    phase: "acting",
+    run: { sessionKey, sessionEpoch: "e1", turnId: "t1", runId: "r1", parentRunId: null, attemptId: "a1" },
+    payload: { mode: "execute", effectPressure: { schemaVersion: "runtime-v2-effect-pressure.v1", reason: "source_only_frontier" } },
+  };
+  const cloudOrdered = providerTools.prioritizeRuntimeV2ProviderToolDefinitions({
+    command: pressured,
+    tools: sampleTools,
+    hasMaterializedSourceEvidence: true,
+    preserveOrderForPrefixCache: true,
+  });
+  assert.deepEqual(cloudOrdered.map((t) => t.function.name), ["read_file", "replace_in_file"]);
+});

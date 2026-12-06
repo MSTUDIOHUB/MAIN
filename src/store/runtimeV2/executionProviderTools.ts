@@ -289,9 +289,14 @@ export function prioritizeRuntimeV2ProviderToolDefinitions(input: {
   readonly command: RuntimeV2Command;
   readonly tools: readonly ToolDefinition[];
   readonly hasMaterializedSourceEvidence: boolean;
+  readonly preserveOrderForPrefixCache?: boolean;
 }): ToolDefinition[] {
   const pressure = input.command.payload.effectPressure as { reason?: string } | undefined;
-  if (!input.hasMaterializedSourceEvidence || pressure?.reason !== "source_only_frontier") {
+  if (
+    input.preserveOrderForPrefixCache ||
+    !input.hasMaterializedSourceEvidence ||
+    pressure?.reason !== "source_only_frontier"
+  ) {
     return [...input.tools];
   }
   return [

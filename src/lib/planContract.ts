@@ -1,13 +1,5 @@
-import type {
-  PlanAuthoringContract,
-  PlanGoalFacetContract,
-} from "./planAuthoringContract";
-import type { PlanEvidenceBundle } from "./planEvidence";
-import {
-  projectPlanTaskValidationPrimitives,
-  type PlanTask,
-  type PlanTaskEvidence,
-} from "./workflowModels";
+import type { PlanGoalFacetContract } from "./planAuthoringContract";
+import { type PlanTask, type PlanTaskEvidence } from "./workflowModels";
 import {
   analyzeValidationCommand,
   isAcceptanceCapableValidationSpec,
@@ -21,17 +13,12 @@ import {
   validatePlanCoverageClosure,
   type PlanCoverageObligation,
 } from "./planCoverageContract";
-import { formatPlanStructuredEvidenceFacts } from "./planStructuredEvidence";
 import {
   normalizePlanSourceObservations,
   type PlanSourceObservation,
 } from "./planSourceObservation";
 import { workspacePathsReferToSameFile } from "./workspacePaths";
-import {
-  createPlanEvidenceReceipt,
-  validateCandidateAgainstPlanEvidenceReceipt,
-  type PlanEvidenceReceipt,
-} from "./planEvidenceReceipt";
+import { validateCandidateAgainstPlanEvidenceReceipt, type PlanEvidenceReceipt } from "./planEvidenceReceipt";
 import {
   validatePlanValidationSurfaces,
   type PlannedValidationHarness,
@@ -146,19 +133,8 @@ export interface PlanCandidateV5 {
   projection: PlanCandidateProjection;
 }
 
-/** Compatibility aliases; their runtime payload is schema 5 and requires a receipt. */
-export type PlanCandidateV4 = PlanCandidateV5;
 export type PlanCandidateV3 = PlanCandidateV5;
 export type PlanCandidateV2 = PlanCandidateV5;
-
-function stableHash(value: string): string {
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0");
-}
 
 function canonicalValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalValue);
@@ -176,23 +152,6 @@ export function hashPlanProjection(content: string): string {
 
 export function hashPlanCandidate(candidate: PlanCandidateV3): string {
   return `plan-candidate-sha256-${sha256Hex(JSON.stringify(canonicalValue(candidate)))}`;
-}
-
-export function projectPlanCandidateEvidenceStatement(
-  fact: PlanEvidenceBundle["facts"][number],
-): string {
-  const summary = String(fact.summary || "").trim();
-  const structured = formatPlanStructuredEvidenceFacts(fact.structuredFacts)
-    .filter((item) => !summary.includes(item));
-  const sourceProvenance = normalizePlanSourceObservations(fact.sourceObservations)
-    .map((item) =>
-      `source_observation(${item.path}:L${item.startLine}-L${item.endLine},${item.excerptHash},version=${item.versionToken})`
-    );
-  return [summary, ...structured, ...sourceProvenance].filter(Boolean).join(" ");
-}
-
-function clonePlanSourceObservations(values: unknown): PlanSourceObservation[] {
-  return normalizePlanSourceObservations(values).map((item) => ({ ...item }));
 }
 
 function unique(values: string[]): string[] {
@@ -397,203 +356,6 @@ function validateCandidateEvidenceSourceObservations(
   return [];
 }
 
-function escaped(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function referencesNearToken(content: string, token: string, prefix: "G" | "C" | "R"): string[] {
-  const tokenPattern = new RegExp(`(?:^|[^A-Za-z0-9_])${escaped(token)}(?:[^A-Za-z0-9_]|$)`, "i");
-  const referencePattern = new RegExp(`\\b${prefix}\\d+\\b`, "gi");
-  return unique(String(content || "")
-    .split(/\r?\n/)
-    .filter((line) => tokenPattern.test(line))
-    .flatMap((line) => line.match(referencePattern) || [])
-    .map((reference) => reference.toUpperCase())
-    .filter((reference) => reference !== token.toUpperCase()));
-}
-
-function resolveGoalRefs(content: string, token: string, goals: PlanGoalFacetContract[]): string[] {
-  const allowed = new Set(goals.map((goal) => goal.id));
-  const explicit = referencesNearToken(content, token, "G").filter((reference) => allowed.has(reference));
-  if (explicit.length > 0) return explicit;
-  return goals.length === 1 ? [goals[0]!.id] : goals.map((goal) => goal.id);
-}
-
-function operationForText(text: string): PlanCandidateChange["operation"] {
-  if (/(?:不修改|保持不变|无需改动|preserve|keep\b.{0,40}\bunchanged|no[- ]change)/i.test(text)) return "preserve";
-  if (/(?:删除|移除|delete|remove)/i.test(text)) return "delete";
-  if (/(?:新增|创建|添加|create|add)/i.test(text)) return "create";
-  return "modify";
-}
-
-function normalizedGoals(input: {
-  authoringContract?: PlanAuthoringContract;
-  objective: string;
-  goals?: PlanGoalFacetContract[];
-}): PlanGoalFacetContract[] {
-  const source = input.authoringContract?.facets?.length
-    ? input.authoringContract.facets
-    : input.goals?.length
-      ? input.goals
-      : [{ id: "G1", index: 1, text: input.objective }];
-  return source.map((goal, index) => ({
-    id: String(goal.id || `G${index + 1}`).toUpperCase(),
-    index: Number(goal.index) || index + 1,
-    text: String(goal.text || input.objective).trim(),
-  }));
-}
-
-export function createDraftPlanCandidate(input: {
-  content: string;
-  bundle: PlanEvidenceBundle;
-  authoringContract?: PlanAuthoringContract;
-  goals?: PlanGoalFacetContract[];
-  summary: string[];
-  findings: string[];
-  diagnoses?: Array<{
-    text: string;
-    certainty: PlanCandidateDiagnosis["certainty"];
-    evidenceRefs: string[];
-    chainRefs?: string[];
-  }>;
-  changes: Array<{
-    text: string;
-    targetRef: string;
-    evidenceRefs: string[];
-    diagnosisRefs?: string[];
-  }>;
-  decisions?: Array<{
-    text: string;
-    evidenceRefs?: string[];
-    diagnosisRefs?: string[];
-    disposition?: "change" | "preserve";
-  }>;
-  interfaces: string[];
-  tests: string[];
-  assumptions: string[];
-  blockingChoices: string[];
-}): PlanCandidateV3 {
-  const objective = input.authoringContract?.objective || input.bundle.objective;
-  const goals = normalizedGoals({
-    authoringContract: input.authoringContract,
-    objective,
-    goals: input.goals,
-  });
-  const allowedEvidenceRefs = new Set(input.bundle.facts.map((fact) => fact.id));
-  const diagnosisInputs = input.diagnoses !== undefined
-    ? input.diagnoses
-    : input.findings.map((text) => ({
-        text,
-        certainty: "inferred" as const,
-        evidenceRefs: input.bundle.facts.map((fact) => fact.id),
-        chainRefs: input.bundle.facts.map((fact) => fact.id),
-      }));
-  const diagnoses = diagnosisInputs.map((diagnosis, index): PlanCandidateDiagnosis => {
-    const evidenceRefs = unique(diagnosis.evidenceRefs)
-      .filter((reference) => allowedEvidenceRefs.has(reference));
-    const chainRefs = unique(diagnosis.chainRefs || evidenceRefs)
-      .filter((reference) => evidenceRefs.includes(reference));
-    return {
-      id: `R${index + 1}`,
-      text: diagnosis.text,
-      certainty: diagnosis.certainty,
-      evidenceRefs,
-      goalRefs: resolveGoalRefs(input.content, `R${index + 1}`, goals),
-      chainRefs,
-    };
-  });
-  const changes = input.changes.map((change, index): PlanCandidateChange => {
-    const explicitId = change.text.match(/(?:^|\s)(C\d+)\b/i)?.[1]?.toUpperCase();
-    const id = explicitId || `C${index + 1}`;
-    const explicitDiagnosisRefs = referencesNearToken(input.content, id, "R")
-      .filter((reference) => diagnoses.some((diagnosis) => diagnosis.id === reference));
-    const requestedDiagnosisRefs = change.diagnosisRefs?.length
-      ? change.diagnosisRefs
-      : explicitDiagnosisRefs.length > 0
-        ? explicitDiagnosisRefs
-        : diagnoses
-            .filter((diagnosis) => diagnosis.evidenceRefs.some((reference) =>
-              change.evidenceRefs.includes(reference)
-            ))
-            .map((diagnosis) => diagnosis.id);
-    const diagnosisRefs = unique(requestedDiagnosisRefs);
-    return {
-      id,
-      text: change.text,
-      targetRef: change.targetRef,
-      evidenceRefs: unique(change.evidenceRefs),
-      diagnosisRefs,
-      goalRefs: resolveGoalRefs(input.content, id, goals),
-      operation: operationForText(change.text),
-      expectedOutcome: change.text,
-      relationships: [],
-      executionEvidence: [],
-    };
-  });
-  const decisions = (input.decisions || []).map((decision, index): PlanCandidateDecision => {
-    const explicitId = decision.text.match(/(?:^|\s)(D\d+)\b/i)?.[1]?.toUpperCase();
-    const id = explicitId || `D${index + 1}`;
-    return {
-      id,
-      text: decision.text,
-      goalRefs: resolveGoalRefs(input.content, id, goals),
-      evidenceRefs: unique(decision.evidenceRefs || []),
-      diagnosisRefs: unique(decision.diagnosisRefs || diagnoses
-        .filter((diagnosis) => diagnosis.evidenceRefs.some((reference) =>
-          (decision.evidenceRefs || []).includes(reference)
-        ))
-        .map((diagnosis) => diagnosis.id)),
-      disposition: decision.disposition || "preserve",
-    };
-  });
-  const authoringContractId = input.authoringContract?.contractId || `legacy-${stableHash(JSON.stringify({
-    objective,
-    goals,
-  }))}`;
-  const projectionContent = String(input.content || "").replace(/\r\n?/g, "\n").trim();
-  return {
-    schemaVersion: PLAN_CANDIDATE_SCHEMA_VERSION,
-    state: "draft",
-    ingress: "legacy_markdown_import",
-    contractId: `${authoringContractId}:${input.bundle.hash}`,
-    authoringContractId,
-    bundleHash: input.bundle.hash,
-    objective,
-    goals,
-    diagnosisRequired: input.authoringContract?.diagnosisRequired === true,
-    evidence: input.bundle.facts.map((fact) => ({
-      id: fact.id,
-      target: fact.target,
-      sourceTool: fact.tool,
-      statement: projectPlanCandidateEvidenceStatement(fact),
-      sourceHash: fact.hash,
-      sourceObservations: clonePlanSourceObservations(fact.sourceObservations),
-      certainty: "observed",
-    })),
-    coverageObligations: (input.bundle.coverageObligations || []).map((item) => ({
-      ...item,
-      evidenceRefs: [...item.evidenceRefs],
-      targetRefs: [...item.targetRefs],
-    })),
-    evidenceReceipt: createPlanEvidenceReceipt(input.bundle),
-    summary: [...input.summary],
-    diagnoses,
-    findings: [...input.findings],
-    changes,
-    decisions,
-    interfaces: [...input.interfaces],
-    tests: [...input.tests],
-    validations: [],
-    assumptions: [...input.assumptions],
-    blockingChoices: [...input.blockingChoices],
-    projection: {
-      format: "markdown",
-      content: projectionContent,
-      contentHash: hashPlanProjection(projectionContent),
-    },
-  };
-}
-
 function validationEvidenceForPrimitive(primitive: ValidationPrimitiveSpec): PlanTaskEvidence[] {
   switch (primitive.kind) {
     case "finite_command":
@@ -613,76 +375,6 @@ function validationEvidenceForPrimitive(primitive: ValidationPrimitiveSpec): Pla
     case "advisory":
       return [{ kind: "manual_user_validation", value: primitive.note }];
   }
-}
-
-export function sealPlanCandidate(input: {
-  candidate: PlanCandidateV3;
-  content: string;
-  runtimeTasks: PlanTask[];
-}): PlanCandidateV3 {
-  const content = String(input.content || "").replace(/\r\n?/g, "\n").trim();
-  // A typed-runtime proposal already owns the validation graph. Re-projecting
-  // it from Markdown/task prose would reintroduce language-sensitive authority.
-  // Legacy imports have no typed validation graph and keep the compatibility
-  // projection until their persisted artifact is migrated.
-  const validations: PlanCandidateValidation[] = input.candidate.ingress === "typed_runtime"
-    ? input.candidate.validations.map((validation) => ({
-        ...validation,
-        goalRefs: [...validation.goalRefs],
-        changeRefs: [...validation.changeRefs],
-        primitive: { ...validation.primitive },
-        blocking: isAcceptanceCapableValidationSpec(validation.primitive),
-      }))
-    : [];
-  const changes = input.candidate.changes.map((change) => {
-    const normalizedTarget = change.targetRef.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
-    const matchingTask = input.runtimeTasks.find((task) =>
-      task.executionKind !== "validation" &&
-      (task.evidence || []).some((evidence) =>
-        evidence.kind === "file" &&
-        evidence.value.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase() === normalizedTarget
-      )
-    );
-    return matchingTask?.evidence?.length
-      ? { ...change, executionEvidence: matchingTask.evidence.map((evidence) => ({ ...evidence })) }
-      : change;
-  });
-  if (input.candidate.ingress !== "typed_runtime") {
-    let validationIndex = 0;
-    for (const task of input.runtimeTasks) {
-      const primitives = projectPlanTaskValidationPrimitives(task);
-      for (const primitive of primitives) {
-        validationIndex += 1;
-        const id = `V${validationIndex}`;
-        const taskGoalRefs = unique([
-          ...(task.goalRefs || []),
-          ...(task.requirementRef ? task.requirementRef.match(/\bG\d+\b/gi) || [] : []),
-        ].map((reference) => reference.toUpperCase()));
-        validations.push({
-          id,
-          goalRefs: taskGoalRefs.length > 0
-            ? taskGoalRefs
-            : resolveGoalRefs(content, id, input.candidate.goals),
-          changeRefs: referencesNearToken(content, id, "C")
-            .filter((reference) => input.candidate.changes.some((change) => change.id === reference)),
-          primitive: { ...primitive, id, description: primitive.description || task.text },
-          expectedOutcome: task.text,
-          blocking: isAcceptanceCapableValidationSpec(primitive),
-        });
-      }
-    }
-  }
-  return {
-    ...input.candidate,
-    state: "sealed",
-    changes,
-    validations,
-    projection: {
-      format: "markdown",
-      content,
-      contentHash: hashPlanProjection(content),
-    },
-  };
 }
 
 export function renderPlanCandidateMarkdown(candidate: PlanCandidateV3): string {

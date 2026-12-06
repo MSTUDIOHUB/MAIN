@@ -182,14 +182,9 @@ export function runtimeV2ProviderToolDefinitionsForPrompt(
         enabled: true,
       }]),
   ).values()];
-  const routed = routeMcpToolsForPrompt({
-    tools: mcpEntries.map((entry) => entry.mcpTool!),
-    servers,
-    toolServerMap: authorization.toolCatalog.mcpToolServerMap,
-    userPrompt,
-    config: authorization.mcpRouting,
-  }).tools;
-  const routedTools = new Set(routed);
+  const hasToolSearch = authorization.toolDefinitions.some((definition) =>
+    definition.function.name === "tool_search"
+  );
   const explicitEntries = mcpEntries.filter((entry) =>
     promptExplicitlyNamesTool(userPrompt, entry)
   );
@@ -197,12 +192,36 @@ export function runtimeV2ProviderToolDefinitionsForPrompt(
   const selectedNames = new Set(
     explicitEntries.map((entry) => entry.exposedName),
   );
-  for (const entry of mcpEntries) {
-    if (selectedNames.size >= Math.max(threshold, explicitEntries.length)) {
-      break;
-    }
-    if (entry.mcpTool && routedTools.has(entry.mcpTool)) {
-      selectedNames.add(entry.exposedName);
+  const promptTrimmed = userPrompt.trim();
+  const routedResult = routeMcpToolsForPrompt({
+    tools: mcpEntries.map((entry) => entry.mcpTool!),
+    servers,
+    toolServerMap: authorization.toolCatalog.mcpToolServerMap,
+    userPrompt,
+    config: hasToolSearch && promptTrimmed.length > 0 && mcpEntries.length > 2
+      ? {
+          ...authorization.mcpRouting,
+          threshold: Math.min(threshold, mcpEntries.length - 1),
+          fallbackToFullList: false,
+        }
+      : hasToolSearch
+        ? { ...authorization.mcpRouting, fallbackToFullList: false }
+        : authorization.mcpRouting,
+  });
+  const routedTools = new Set(routedResult.tools);
+  const shouldIncludeRouted =
+    routedResult.telemetry.pickSource === "heuristic" ||
+    routedResult.telemetry.pickSource === "disabled" ||
+    (routedResult.telemetry.pickSource === "full_list" && (!hasToolSearch || mcpEntries.length <= 2 || promptTrimmed.length === 0)) ||
+    (!hasToolSearch && routedResult.telemetry.pickSource === "fallback_full_list");
+  if (shouldIncludeRouted) {
+    for (const entry of mcpEntries) {
+      if (selectedNames.size >= Math.max(threshold, explicitEntries.length)) {
+        break;
+      }
+      if (entry.mcpTool && routedTools.has(entry.mcpTool)) {
+        selectedNames.add(entry.exposedName);
+      }
     }
   }
   const unlocked = getUnlockedToolsForSession(sessionKey);

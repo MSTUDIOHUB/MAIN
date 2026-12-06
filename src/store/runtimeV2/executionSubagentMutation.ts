@@ -238,19 +238,3 @@ export async function commitRuntimeV2StagedChildBatch(input: {
     runPreflight: mutationPreflight,
   });
 }
-
-export async function commitRuntimeV2StagedChildMutation(input: {
-  readonly ports: RuntimeV2ExecutionPortsInput;
-  readonly parentCommand: RuntimeV2Command;
-  readonly job: RuntimeV2SubagentJob;
-  readonly staged: RuntimeV2StagedChildMutation;
-  readonly signal?: AbortSignal;
-}): Promise<RuntimeV2ChildMutationCommitResult> {
-  return commitRuntimeV2StagedChildBatch({
-    ports: input.ports,
-    parentCommand: input.parentCommand,
-    job: input.job,
-    stagedList: [input.staged],
-    signal: input.signal,
-  });
-}

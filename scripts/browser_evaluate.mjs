@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { stat, mkdir, readdir, unlink } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { stat, mkdir, readdir, readFile, unlink } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -154,22 +156,138 @@ function resolveWorkspaceFile(value, workspace) {
   return resolved;
 }
 
+async function fileExists(targetPath) {
+  return (await stat(targetPath).catch(() => null))?.isFile() === true;
+}
+
+function browserCacheRoot() {
+  if (process.env.MAIN_BROWSER_RUNTIME_CACHE_DIR?.trim()) {
+    return path.resolve(process.env.MAIN_BROWSER_RUNTIME_CACHE_DIR.trim());
+  }
+  if (process.platform === "win32") {
+    return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "MAIN", "browser-runtime");
+  }
+  if (process.platform === "darwin") {
+    return path.join(os.homedir(), "Library", "Caches", "MAIN", "browser-runtime");
+  }
+  return path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "MAIN", "browser-runtime");
+}
+
+function browserShellRelativePath() {
+  if (process.platform === "darwin") {
+    const dir = process.arch === "arm64" ? "chrome-headless-shell-mac-arm64" : "chrome-headless-shell-mac-x64";
+    return path.join(dir, "chrome-headless-shell");
+  }
+  if (process.platform === "win32") {
+    return path.join("chrome-headless-shell-win64", "chrome-headless-shell.exe");
+  }
+  const dir = process.arch === "arm64" ? "chrome-headless-shell-linux-arm64" : "chrome-headless-shell-linux64";
+  return path.join(dir, "chrome-headless-shell");
+}
+
+function systemChromiumCandidates() {
+  const envOverride = process.env.MAIN_BROWSER_EXECUTABLE_PATH?.trim();
+  const candidates = envOverride ? [envOverride] : [];
+  if (process.platform === "darwin") {
+    candidates.push(
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "/Applications/Chromium.app/Contents/MacOS/Chromium",
+      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+      "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+    );
+  } else if (process.platform === "win32") {
+    const programFiles = [process.env["ProgramFiles(x86)"], process.env.ProgramFiles, process.env.LOCALAPPDATA].filter(Boolean);
+    for (const base of programFiles) {
+      candidates.push(
+        path.join(base, "Microsoft", "Edge", "Application", "msedge.exe"),
+        path.join(base, "Google", "Chrome", "Application", "chrome.exe"),
+        path.join(base, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+      );
+    }
+  } else {
+    candidates.push(
+      "/usr/bin/chromium",
+      "/usr/bin/chromium-browser",
+      "/usr/bin/google-chrome",
+      "/usr/bin/google-chrome-stable",
+      "/usr/bin/microsoft-edge",
+      "/snap/bin/chromium",
+    );
+  }
+  return candidates;
+}
+
+async function resolveCachedOrSystemBrowser(runtimeDir, manifest, { allowDownload = true } = {}) {
+  const revision = typeof manifest?.revision === "string" && manifest.revision.trim() ? manifest.revision.trim() : null;
+  const cacheDir = browserCacheRoot();
+  const cachedShell = revision ? path.join(cacheDir, `chromium_headless_shell-${revision}`, browserShellRelativePath()) : null;
+  if (cachedShell && await fileExists(cachedShell)) return cachedShell;
+
+  // Check Playwright's default host browser cache if already installed on this machine.
+  const hostPlaywrightCache = process.env.PLAYWRIGHT_BROWSERS_PATH && process.env.PLAYWRIGHT_BROWSERS_PATH !== "0"
+    ? path.resolve(process.env.PLAYWRIGHT_BROWSERS_PATH)
+    : process.platform === "darwin"
+      ? path.join(os.homedir(), "Library", "Caches", "ms-playwright")
+      : process.platform === "win32"
+        ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "ms-playwright")
+        : path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "ms-playwright");
+  if (revision) {
+    const hostShell = path.join(hostPlaywrightCache, `chromium_headless_shell-${revision}`, browserShellRelativePath());
+    if (await fileExists(hostShell)) return hostShell;
+  }
+
+  for (const candidate of systemChromiumCandidates()) {
+    if (await fileExists(candidate)) return candidate;
+  }
+
+  // Last resort: on-demand install of Chromium headless shell into user cache using bundled playwright-core CLI.
+  if (allowDownload && process.env.MAIN_BROWSER_AUTO_DOWNLOAD !== "0" && cachedShell) {
+    const cliPath = path.join(runtimeDir, "playwright-core", "cli.js");
+    if (await fileExists(cliPath)) {
+      await mkdir(cacheDir, { recursive: true });
+      const install = spawnSync(process.execPath, [cliPath, "install", "--only-shell", "chromium"], {
+        env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: cacheDir },
+        stdio: ["ignore", "ignore", "pipe"],
+        timeout: 180_000,
+      });
+      if (install.status === 0 && await fileExists(cachedShell)) return cachedShell;
+    }
+  }
+  return null;
+}
+
 async function loadChromium() {
   const runtime = fileURLToPath(new URL("../browser-runtime/runtime/", import.meta.url));
-  if ((await stat(path.join(runtime, "manifest.json")).catch(() => null))?.isFile()) {
+  const manifestPath = path.join(runtime, "manifest.json");
+  if (await fileExists(manifestPath)) {
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8").catch(() => "{}"));
     const module = await import(pathToFileURL(path.join(runtime, "playwright-core", "index.mjs")).href);
     const name = process.platform === "win32" ? "chrome-headless-shell.exe" : "chrome-headless-shell";
-    const executablePath = path.join(runtime, `${process.platform}-${process.arch}`, "chromium", name);
-    if (!(await stat(executablePath).catch(() => null))?.isFile()) {
-      throw new Error(`Packaged Chromium headless shell is missing for ${process.platform}-${process.arch}.`);
+    const bundledExecutable = path.join(runtime, `${process.platform}-${process.arch}`, "chromium", name);
+    if (await fileExists(bundledExecutable)) {
+      return { chromium: module.chromium, executablePath: bundledExecutable };
     }
-    return { chromium: module.chromium, executablePath };
+    if (manifest?.mode === "on_demand") {
+      const resolved = await resolveCachedOrSystemBrowser(runtime, manifest);
+      if (resolved) return { chromium: module.chromium, executablePath: resolved };
+      throw new Error(`No local Chromium/Chrome/Edge browser found and on-demand Chromium install failed for ${process.platform}-${process.arch}.`);
+    }
+    throw new Error(`Packaged Chromium headless shell is missing for ${process.platform}-${process.arch}.`);
   }
   const errors = [];
   for (const specifier of ["playwright", "@playwright/test"]) {
     try {
       const mod = await import(specifier);
-      if (mod.chromium) return { chromium: mod.chromium };
+      if (mod.chromium) {
+        const defaultExec = typeof mod.chromium.executablePath === "function" ? mod.chromium.executablePath() : "";
+        if (defaultExec && await fileExists(defaultExec)) {
+          return { chromium: mod.chromium };
+        }
+        const fallbackExec = await resolveCachedOrSystemBrowser(runtime, null, { allowDownload: false });
+        if (fallbackExec) return { chromium: mod.chromium, executablePath: fallbackExec };
+        return { chromium: mod.chromium };
+      }
     } catch (error) {
       errors.push(`${specifier}: ${error?.message || String(error)}`);
     }

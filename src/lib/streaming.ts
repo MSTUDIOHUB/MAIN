@@ -40,6 +40,7 @@ import {
 } from "./cloudProtocol";
 import {
   applyStreamResponseFormat,
+  isUnsupportedAnthropicPromptCacheOption,
   isUnsupportedAssistantReasoningOption,
   isUnsupportedPromptProgressOption,
   isUnsupportedStreamResponseFormat,
@@ -185,6 +186,8 @@ export interface StreamRequestOptions {
   includeThinkingControl?: boolean;
   /** Opt out after an endpoint rejects replayed reasoning fields on assistant messages. */
   includeAssistantReasoningReplay?: boolean;
+  /** Opt out after an Anthropic-compatible endpoint rejects cache_control breakpoints. */
+  includeAnthropicPromptCache?: boolean;
   visualTransportBinding?: VisualTransportRequestBinding;
   timeoutMs?: number;
   /** Optional per-request guard for reasoning-only output before any semantic
@@ -583,12 +586,6 @@ interface StreamCallbacks {
   }) => void;
 }
 
-// ── Max Output Tokens Escalation ────────────────────────────────────
-// From claude-code-haha: when the model hits max_tokens (finish_reason: "length"),
-// we can retry with a higher limit. Escalation ladder: 4k → 8k → 16k → 32k → 64k.
-
-const MAX_TOKENS_LADDER = [4096, 8192, 16384, 32768, 65536];
-
 /**
  * Determine the initial max_tokens based on context limit.
  * Reuses the same output budget as the context compactor so input/output
@@ -597,26 +594,6 @@ const MAX_TOKENS_LADDER = [4096, 8192, 16384, 32768, 65536];
 export function computeInitialMaxTokens(contextLimit?: number): number {
   if (!contextLimit) return 4096;
   return Math.max(4096, computeContextBudgets(contextLimit).outputBudget);
-}
-
-function computeMaxTokensCeiling(contextLimit?: number): number {
-  if (!contextLimit) return 65536;
-  return Math.max(
-    computeInitialMaxTokens(contextLimit),
-    Math.min(32768, Math.floor(contextLimit * 0.35)),
-  );
-}
-
-/**
- * Get the next escalation level for max_tokens.
- * Returns null if already at maximum.
- */
-export function escalateMaxTokens(currentMaxTokens: number, contextLimit?: number): number | null {
-  const ceiling = computeMaxTokensCeiling(contextLimit);
-  for (const level of MAX_TOKENS_LADDER) {
-    if (level > currentMaxTokens && level <= ceiling) return level;
-  }
-  return null; // Already at maximum
 }
 
 // ── Multimodal Content Helpers ───────────────────────────────────────
@@ -1860,36 +1837,41 @@ function buildApiUrl(settings: StreamSettings): string {
 }
 
 // ── Rust SSE Proxy (bypasses CORS for cloud endpoints) ────────────────
-// When useRustProxy is true, the POST request is made from Rust.
-// Chunks arrive as Tauri events and are parsed using the same SSE logic.
+interface PreparedStreamingRequest {
+  isOllama: boolean;
+  isAnthropic: boolean;
+  isGemini: boolean;
+  maxTokens: number;
+  body: Record<string, unknown>;
+  apiUrl: string;
+  headers: Record<string, string>;
+  visualProtocol: "ollama" | "anthropic" | "gemini" | "openai_chat_completions";
+  openAiReplay: ReturnType<typeof createOpenAiChatAssistantReplayCollector> | undefined;
+}
 
-async function streamViaRustProxy(
+function buildStreamingTransportRequest(
   messages: ChatMessage[],
   settings: StreamSettings,
-  callbacks: StreamCallbacks,
-  signal?: AbortSignal,
   tools?: ToolDefinition[],
   maxTokensOverride?: number,
   options: StreamRequestOptions = {},
-): Promise<StreamResult> {
-  const { onToken, onDone, onError } = callbacks;
+): PreparedStreamingRequest {
   const isOllama = isOllamaProvider(settings);
   const isAnthropic = isAnthropicProvider(settings);
   const isGemini = isGeminiProvider(settings);
   const isOpenAiCloud = isOpenAiCloudChatCompletions(settings);
   const openAiReplay = isOpenAiCloud && settings.reasoningRequest !== "off"
-    ? createOpenAiChatAssistantReplayCollector(settings) : undefined;
+    ? createOpenAiChatAssistantReplayCollector(settings)
+    : undefined;
   const maxTokens = maxTokensOverride ?? computeInitialMaxTokens(settings.contextLimit);
   const nativeTools = !!tools?.length && !isAnthropic && !isGemini && shouldSendNativeTools(settings);
-
-  // Build the request body (same logic as streamChatCompletion)
   const geminiRequest = isGemini ? buildGeminiRuntimeRequest(settings, messages, maxTokens) : null;
+
   let body: Record<string, unknown> = isOllama
     ? {
         model: settings.model,
         messages: messages.map((m) => mapMessageForApi(m, true, {
-          includeAssistantReasoning:
-            settings.preserveAssistantReasoning === true,
+          includeAssistantReasoning: settings.preserveAssistantReasoning === true,
         })),
         stream: true,
         options: buildOllamaOptions(settings, maxTokens),
@@ -1901,101 +1883,136 @@ async function streamViaRustProxy(
           maxTokens,
           stream: true,
           tools,
+          enablePromptCache: options.includeAnthropicPromptCache !== false,
         })
       : isGemini
         ? geminiRequest?.body ?? {}
-      : {
-          model: settings.model,
-          messages: mapOpenAiChatMessages(messages, settings, nativeTools, false, options.includeAssistantReasoningReplay !== false),
-          stream: true,
-          ...(options.includeStreamUsage !== false ? { stream_options: { include_usage: true } } : {}),
-          ...(isOmlxProvider(settings) && options.includePromptProgress !== false ? { return_progress: true } : {}),
-          max_tokens: maxTokens,
-          ...(settings.sendSamplingParameters === true && settings.temperature != null ? { temperature: settings.temperature } : {}),
-          ...(settings.sendSamplingParameters === true && settings.topP != null ? { top_p: settings.topP } : {}),
-          ...buildOpenAiCompatibleReasoningRequestExtras(
-            settings,
-            maxTokens,
-            options.includeThinkingControl !== false,
-          ),
-        };
+        : {
+            model: settings.model,
+            messages: mapOpenAiChatMessages(
+              messages,
+              settings,
+              nativeTools,
+              false,
+              options.includeAssistantReasoningReplay !== false,
+            ),
+            stream: true,
+            ...(options.includeStreamUsage !== false ? { stream_options: { include_usage: true } } : {}),
+            ...(isOmlxProvider(settings) && options.includePromptProgress !== false ? { return_progress: true } : {}),
+            max_tokens: maxTokens,
+            ...(settings.sendSamplingParameters === true && settings.temperature != null ? { temperature: settings.temperature } : {}),
+            ...(settings.sendSamplingParameters === true && settings.topP != null ? { top_p: settings.topP } : {}),
+            ...buildOpenAiCompatibleReasoningRequestExtras(
+              settings,
+              maxTokens,
+              options.includeThinkingControl !== false,
+            ),
+          };
 
-  body = applyStreamResponseFormat(body, isOllama ? "ollama" : isAnthropic || isGemini ? "unsupported" : "openai_chat", options.responseFormat);
-
+  body = applyStreamResponseFormat(
+    body,
+    isOllama ? "ollama" : isAnthropic || isGemini ? "unsupported" : "openai_chat",
+    options.responseFormat,
+  );
   if (nativeTools) {
     body.tools = normalizeToolDefinitions(tools!);
   }
   applyOpenAiToolChoice(body, settings, tools, options.toolChoice);
-  const visualProtocol = isOllama
+
+  const visualProtocol: PreparedStreamingRequest["visualProtocol"] = isOllama
     ? "ollama"
     : isAnthropic
-    ? "anthropic"
-    : isGemini
-    ? "gemini"
-    : "openai_chat_completions";
-
+      ? "anthropic"
+      : isGemini
+        ? "gemini"
+        : "openai_chat_completions";
   const apiUrl = geminiRequest?.url ?? buildApiUrl(settings);
   const protocol: CloudApiProtocol = isAnthropic ? "anthropic" : isGemini ? "gemini" : "openai";
   const headers: Record<string, string> = isOllama
     ? { "Content-Type": "application/json" }
     : buildCloudHeaders(protocol, settings.apiKey, true, settings.customHeaders, settings.authMode);
 
-  if (isGemini) {
-    try {
-      const payload = await postJsonRequest(apiUrl, headers, body, settings, signal, callbacks);
-      const content = extractGeminiResponseText(payload);
-      if (content) onToken(content);
-      const result = attachVisualTransportReceipt({
-        content,
-        toolCalls: [],
-        finishReason: "stop",
-        ...(extractProviderTokenUsage(payload) ? { usage: extractProviderTokenUsage(payload) } : {}),
-      }, messages, body, visualProtocol, options.visualTransportBinding);
-      onDone(result);
-      return result;
-    } catch (err) {
-      const normalizedError = toError(err, "Gemini request failed.");
-      onError(normalizedError);
-      throw normalizedError;
-    }
+  return {
+    isOllama,
+    isAnthropic,
+    isGemini,
+    maxTokens,
+    body,
+    apiUrl,
+    headers,
+    visualProtocol,
+    openAiReplay,
+  };
+}
+
+async function executeGeminiNonStreaming(
+  prepared: PreparedStreamingRequest,
+  messages: ChatMessage[],
+  settings: StreamSettings,
+  callbacks: StreamCallbacks,
+  signal: AbortSignal | undefined,
+  options: StreamRequestOptions,
+): Promise<StreamResult> {
+  try {
+    const payload = await postJsonRequest(prepared.apiUrl, prepared.headers, prepared.body, settings, signal, callbacks);
+    const content = extractGeminiResponseText(payload);
+    if (content) callbacks.onToken(content);
+    const usage = extractProviderTokenUsage(payload);
+    const result = attachVisualTransportReceipt({
+      content,
+      toolCalls: [],
+      finishReason: "stop",
+      ...(usage ? { usage } : {}),
+    }, messages, prepared.body, prepared.visualProtocol, options.visualTransportBinding);
+    callbacks.onDone(result);
+    return result;
+  } catch (err) {
+    const normalizedError = err instanceof Error ? err : toError(err, "Gemini request failed.");
+    callbacks.onError(normalizedError);
+    throw normalizedError;
   }
+}
 
-  // Generate a unique stream ID
-  const streamId = `stream-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const streamStartedAt = Date.now();
-  let rustProxyChunkCount = 0;
-  let rustProxyByteCount = 0;
-  let lastChunkAt = streamStartedAt;
-  let lastProgressLifecycleAt = 0;
-  let lastNoProgressWarningAt = 0;
-  const STREAM_PROGRESS_LIFECYCLE_INTERVAL_MS = 5_000;
-  const STREAM_NO_PROGRESS_WARNING_MS = 45_000;
-  callbacks.onLifecycle?.({
-    phase: "stream_started",
+type UnifiedStreamGuardAction =
+  | { kind: "continue" }
+  | { kind: "complete"; result: StreamResult; lifecycleStatus: "reasoning_guard" | "action_guard" }
+  | {
+      kind: "error";
+      error: Error;
+      tag: "_garbledAbort" | "_visibleTextRepetitionAbort" | "_semanticProgressAbort";
+      lifecycleStatus?: "visible_text_repetition" | "no_visible_progress_timeout";
+      resetToken?: boolean;
+    };
+
+function createUnifiedStreamSession(params: {
+  messages: ChatMessage[];
+  settings: StreamSettings;
+  callbacks: StreamCallbacks;
+  options: StreamRequestOptions;
+  prepared: PreparedStreamingRequest;
+  streamStartedAt: number;
+  streamId?: string;
+  getStats: () => { chunkCount: number; byteCount: number };
+  getOnModelOutput: () => (() => void) | undefined;
+  isStopped: () => boolean;
+  onReasoningTimeout: () => void;
+}) {
+  const {
+    messages,
+    settings,
+    callbacks,
+    options,
+    prepared,
+    streamStartedAt,
     streamId,
-    elapsedMs: 0,
-    chunkCount: 0,
-    byteCount: 0,
-    status: "started",
-  });
+    getStats,
+    getOnModelOutput,
+    isStopped,
+    onReasoningTimeout,
+  } = params;
+  const { onToken } = callbacks;
+  const { body, visualProtocol, isAnthropic, openAiReplay } = prepared;
 
-  // ── Deferred pattern: resolve/reject from outside the Promise ─────
-  let resolveResult: ((result: StreamResult) => void) | null = null;
-  let rejectResult: ((err: Error) => void) | null = null;
-  const resultPromise = new Promise<StreamResult>((resolve, reject) => {
-    resolveResult = resolve;
-    rejectResult = reject;
-  });
-
-  let onModelOutput: (() => void) | undefined;
-  const anthropicProcessor = isAnthropic
-    ? createAnthropicStreamProcessor((token) => {
-        fullContent += token;
-        refreshSemanticProgress();
-        onToken(token);
-      }, () => onModelOutput?.(), callbacks.onUsageReceipt) : null;
-
-  // Accumulate results
   let fullContent = "";
   let emittedOpenAiCompatibleText = "";
   let emittedOpenAiCompatibleReasoning = "";
@@ -2012,37 +2029,18 @@ async function streamViaRustProxy(
   let clientStopReason: StreamResult["clientStopReason"];
   const toolCallsMap = new Map<number, StreamedToolCall>();
 
-  let unlistenChunk: UnlistenFn | null = null;
-  let unlistenDone: UnlistenFn | null = null;
-  let noProgressInterval: ReturnType<typeof setInterval> | null = null;
-  let abortSignalHandler: (() => void) | null = null;
-  let startStreamInvoked = false;
-  let resolved = false;
-
-  // Buffer for partial SSE lines
   let sseBuffer = "";
-
-  // Track reasoning phase for thinking models (e.g., Qwen3.5 with reasoning_content)
   let reasoningActive = false;
-  // Some llama.cpp servers cannot properly decode thinking tokens and emit
-  // a single "?" per token instead of real text.  We buffer reasoning tokens
-  // until we can verify the content is legitimate.  If it's all "?" we
-  // silently discard it so the user doesn't see a wall of "?????".
   let reasoningBuffer = "";
   let reasoningEmitted = false;
   let reasoningGarbled = false;
 
-  /** Check whether a string consists entirely of '?' (garbled reasoning) */
   const isGarbled = (s: string) => /^[?]+$/.test(s);
-
   const openReasoningBlock = () => {
-    if (reasoningActive) return;
-    reasoningActive = true;
+    if (!reasoningActive) reasoningActive = true;
   };
-
   const closeReasoningBlock = () => {
-    if (!reasoningActive) return;
-    reasoningActive = false;
+    if (reasoningActive) reasoningActive = false;
   };
 
   const refreshSemanticProgress = () => {
@@ -2058,6 +2056,20 @@ async function streamViaRustProxy(
       callbacks.onPublicText(lastPublicText);
     }
   };
+
+  const anthropicProcessor = isAnthropic
+    ? createAnthropicStreamProcessor(
+        (token) => {
+          fullContent += token;
+          refreshSemanticProgress();
+          onToken(token);
+        },
+        () => getOnModelOutput()?.(),
+        callbacks.onUsageReceipt,
+      )
+    : null;
+
+  const reasoningOnlyTimer = createReasoningOnlyTimer(options.reasoningOnlyTimeoutMs, onReasoningTimeout);
 
   const buildSemanticDiagnostics = (): StreamSemanticDiagnostics => ({
     rawContentChars: semanticProgress.rawContentChars,
@@ -2111,317 +2123,369 @@ async function streamViaRustProxy(
       : {}),
   }, messages, body, visualProtocol, options.visualTransportBinding);
 
-  const stopReasoningOnlyRunaway = (reason: "reasoning_char_limit" | "reasoning_only_timeout") => {
-    if (resolved || providerTerminalSeen) return false;
-    if (reason === "reasoning_char_limit" && !shouldStopReasoningOnlyStream({
+  const buildResult = (): StreamResult => anthropicProcessor
+    ? attachVisualTransportReceipt(
+        {
+          ...anthropicProcessor.getResult(),
+          ...(clientStopReason ? { toolCalls: [], finishReason: null, clientStopReason } : {}),
+        },
+        messages,
+        body,
+        visualProtocol,
+        options.visualTransportBinding,
+      )
+    : buildCurrentOpenAiCompatibleResult();
+
+  const triggerReasoningOnlyTimeout = (): StreamResult | null => {
+    if (isStopped() || providerTerminalSeen) return null;
+    clientStopReason = "reasoning_only_timeout";
+    finishReason = null;
+    closeReasoningBlock();
+    reasoningBuffer = "";
+    const result = buildResult();
+    emitStreamingConsole(
+      "streaming",
+      "warn",
+      "Reasoning-only stream reached its limit before visible output or a tool call.",
+      { reason: "reasoning_only_timeout", reasoningChars: result.reasoningContent?.length || 0 },
+    );
+    return result;
+  };
+
+  const processSseLine = (line: string, checkGuards: boolean): UnifiedStreamGuardAction => {
+    const trimmed = line.trim();
+    if (!trimmed) return { kind: "continue" };
+    if (trimmed === "data: [DONE]" || trimmed === "data:[DONE]") {
+      providerTerminalSeen = true;
+      reasoningOnlyTimer.clear();
+      return { kind: "continue" };
+    }
+    const jsonText = trimmed.startsWith("data: ")
+      ? trimmed.slice(6)
+      : trimmed.startsWith("data:")
+        ? trimmed.slice(5).trimStart()
+        : trimmed;
+    let json: unknown;
+    try {
+      json = JSON.parse(jsonText);
+    } catch {
+      return { kind: "continue" };
+    }
+
+    openAiReplay?.observe(json);
+    const usage = extractProviderTokenUsage(json);
+    if (usage) {
+      providerTokenUsage = usage;
+      callbacks.onUsageReceipt?.(usage);
+    }
+    if (checkGuards) {
+      const promptProgress = extractStreamPromptProgress(json);
+      if (promptProgress) {
+        const { chunkCount, byteCount } = getStats();
+        callbacks.onLifecycle?.({
+          phase: "prompt_progress",
+          ...(streamId ? { streamId } : {}),
+          elapsedMs: Date.now() - streamStartedAt,
+          chunkCount,
+          byteCount,
+          ...promptProgress,
+        });
+      }
+    }
+
+    const extracted = extractOpenAiCompatibleDelta(json);
+    const resolvedReasoning = resolveOpenAiCompatibleReasoningDelta(extracted, emittedOpenAiCompatibleReasoning);
+    emittedOpenAiCompatibleReasoning = resolvedReasoning.emittedText;
+    const reasoningDelta = resolvedReasoning.delta;
+    if (reasoningDelta && !reasoningGarbled) {
+      providerReasoningContent += reasoningDelta;
+      providerReasoningField = providerReasoningField ?? extracted.reasoningField;
+      refreshSemanticProgress();
+      if (checkGuards) {
+        if (reasoningEmitted) {
+          openReasoningBlock();
+        } else {
+          reasoningBuffer += reasoningDelta;
+          if (!isGarbled(reasoningBuffer)) {
+            reasoningEmitted = true;
+            openReasoningBlock();
+            reasoningBuffer = "";
+          } else if (reasoningBuffer.length > 20) {
+            reasoningGarbled = true;
+            reasoningBuffer = "";
+            emitStreamingConsole("streaming", "info", "reasoning_content is all '?' — cancelling stream");
+            const garbledErr = new Error(
+              "模型的思考令牌无法被服务器解码（reasoning_content 全为 '?'），无法产生回复。\n" +
+              "建议：1) 更新 llama.cpp 至最新版本  2) 在服务端启动时加 --reasoning off  3) 更换模型",
+            );
+            return { kind: "error", error: garbledErr, tag: "_garbledAbort" };
+          }
+        }
+      }
+    }
+
+    const resolvedText = resolveOpenAiCompatibleTextDelta(extracted, emittedOpenAiCompatibleText);
+    emittedOpenAiCompatibleText = resolvedText.emittedText;
+    const textDelta = resolvedText.delta;
+    const hasModelProgress = !!reasoningDelta || !!textDelta || extracted.toolCalls.length > 0;
+    if (textDelta) {
+      closeReasoningBlock();
+      fullContent += textDelta;
+      refreshSemanticProgress();
+      if (checkGuards && toolCallsMap.size === 0) {
+        const match = detectVisibleTextRepetition(semanticProgress.semanticContent);
+        if (match) {
+          finishReason = "length";
+          closeReasoningBlock();
+          const error = createVisibleTextRepetitionError(match);
+          emitStreamingConsole(
+            "streaming",
+            "warn",
+            "Visible stream repetition detected; cancelling before further duplicate output.",
+            {
+              ...match,
+              samplePreview: visibleRepetitionSamplePreview(semanticProgress.semanticContent, match.cycleChars),
+            },
+          );
+          return {
+            kind: "error",
+            error,
+            tag: "_visibleTextRepetitionAbort",
+            lifecycleStatus: "visible_text_repetition",
+            resetToken: true,
+          };
+        }
+      }
+      emitContentForDisplay(textDelta);
+    }
+
+    if (extracted.finishReason) finishReason = extracted.finishReason;
+    if (extracted.providerTerminal) providerTerminalSeen = true;
+    if (extracted.toolCalls.length > 0) {
+      for (const tc of extracted.toolCalls as Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }>) {
+        const idx = tc.index ?? 0;
+        const existing = toolCallsMap.get(idx);
+        if (existing) {
+          if (!existing.id && tc.id) existing.id = tc.id;
+          if (!existing.name && tc.function?.name) existing.name = tc.function.name;
+          if (tc.function?.arguments) existing.arguments += tc.function.arguments;
+        } else {
+          toolCallsMap.set(idx, {
+            index: idx,
+            id: tc.id ?? "",
+            name: tc.function?.name ?? "",
+            arguments: tc.function?.arguments ?? "",
+          });
+        }
+        if (firstToolAt === null) firstToolAt = Date.now();
+      }
+    }
+
+    if (!checkGuards) return { kind: "continue" };
+
+    if (hasModelProgress) {
+      getOnModelOutput()?.();
+      const { chunkCount, byteCount } = getStats();
+      callbacks.onLifecycle?.({
+        phase: "model_progress",
+        ...(streamId ? { streamId } : {}),
+        elapsedMs: Date.now() - streamStartedAt,
+        chunkCount,
+        byteCount,
+        status: "streaming",
+      });
+    }
+
+    if (!isStopped() && finishReason === null && shouldStopActionlessStream({
+      reasoningChars: providerReasoningContent.length,
+      visibleChars: semanticProgress.semanticVisibleChars,
+      toolCallCount: toolCallsMap.size,
+      actionOnlyCharLimit: options.actionOnlyCharLimit,
+    })) {
+      clientStopReason = "action_char_limit";
+      closeReasoningBlock();
+      reasoningBuffer = "";
+      const dynamicLimit = Math.max(1, Math.floor(Number(options.actionOnlyCharLimit) || 1));
+      emitStreamingConsole(
+        "streaming",
+        "warn",
+        `Action-oriented stream exceeded ${dynamicLimit} chars without a tool call; cancelling stream.`,
+      );
+      return { kind: "complete", result: buildCurrentOpenAiCompatibleResult(), lifecycleStatus: "action_guard" };
+    }
+
+    if (!isStopped() && !providerTerminalSeen && finishReason === null && shouldStopReasoningOnlyStream({
       reasoningChars: providerReasoningContent.length,
       visibleChars: semanticProgress.semanticVisibleChars,
       toolCallCount: toolCallsMap.size,
       settings,
       reasoningOnlyCharLimit: options.reasoningOnlyCharLimit,
     })) {
-      return false;
+      clientStopReason = "reasoning_char_limit";
+      closeReasoningBlock();
+      reasoningBuffer = "";
+      const result = buildCurrentOpenAiCompatibleResult();
+      emitStreamingConsole(
+        "streaming",
+        "warn",
+        "Reasoning-only stream reached its limit before visible output or a tool call.",
+        { reason: "reasoning_char_limit", reasoningChars: result.reasoningContent?.length || 0 },
+      );
+      return { kind: "complete", result, lifecycleStatus: "reasoning_guard" };
     }
 
-    resolved = true;
-    clientStopReason = reason;
-    if (reason === "reasoning_only_timeout") finishReason = null;
-    closeReasoningBlock();
-    reasoningBuffer = "";
-    const result = anthropicProcessor
-      ? attachVisualTransportReceipt({
-          ...anthropicProcessor.getResult(), toolCalls: [], finishReason: null, clientStopReason,
-        }, messages, body, visualProtocol, options.visualTransportBinding)
-      : buildCurrentOpenAiCompatibleResult();
-    emitStreamingConsole(
-      "streaming",
-      "warn",
-      "Reasoning-only stream reached its limit before visible output or a tool call.",
-      { reason, reasoningChars: result.reasoningContent?.length || 0 },
-    );
-    callbacks.onLifecycle?.({
-      phase: "stream_cancelled",
-      streamId,
-      elapsedMs: Date.now() - streamStartedAt,
-      chunkCount: rustProxyChunkCount,
-      byteCount: rustProxyByteCount,
-      status: "reasoning_guard",
-    });
-    invoke("cancel_chat_stream", { streamId }).catch(() => {});
-    onDone(result);
-    resolveResult?.(result);
-    cleanup();
-    return true;
-  };
-
-  const reasoningOnlyTimer = createReasoningOnlyTimer(options.reasoningOnlyTimeoutMs, () => {
-    stopReasoningOnlyRunaway("reasoning_only_timeout");
-  });
-
-  const stopActionlessRunaway = () => {
-    if (resolved || anthropicProcessor || finishReason !== null) return false;
-    if (!shouldStopActionlessStream({
+    reasoningOnlyTimer.observe({
       reasoningChars: providerReasoningContent.length,
       visibleChars: semanticProgress.semanticVisibleChars,
-      toolCallCount: toolCallsMap.size,
-      actionOnlyCharLimit: options.actionOnlyCharLimit,
-    })) {
-      return false;
-    }
-    resolved = true;
-    clientStopReason = "action_char_limit";
-    closeReasoningBlock();
-    reasoningBuffer = "";
-    const dynamicLimit = Math.max(
-      1,
-      Math.floor(Number(options.actionOnlyCharLimit) || 1),
-    );
-    emitStreamingConsole(
-      "streaming",
-      "warn",
-      `Action-oriented stream exceeded ${dynamicLimit} chars without a tool call; cancelling stream.`,
-    );
-    callbacks.onLifecycle?.({
-      phase: "stream_cancelled",
-      streamId,
-      elapsedMs: Date.now() - streamStartedAt,
-      chunkCount: rustProxyChunkCount,
-      byteCount: rustProxyByteCount,
-      status: "action_guard",
+      toolCalls: toolCallsMap.values(),
+      finished: providerTerminalSeen || isStopped(),
     });
-    invoke("cancel_chat_stream", { streamId }).catch(() => {});
-    const result = buildCurrentOpenAiCompatibleResult();
-    onDone(result);
-    resolveResult?.(result);
-    cleanup();
-    return true;
-  };
 
-  const stopNoVisibleProgressStall = () => {
-    if (resolved || anthropicProcessor) return false;
     const elapsedMs = Date.now() - streamStartedAt;
     if (
-      options.contextOwnership === "caller" ||
-      !shouldStopNoVisibleStreamStall({
-      elapsedMs,
-      visibleChars: semanticProgress.semanticVisibleChars,
-      toolCallCount: toolCallsMap.size,
-      reasoningChars: providerReasoningContent.length,
+      !isStopped() &&
+      options.contextOwnership !== "caller" &&
+      shouldStopNoVisibleStreamStall({
+        elapsedMs,
+        visibleChars: semanticProgress.semanticVisibleChars,
+        toolCallCount: toolCallsMap.size,
+        reasoningChars: providerReasoningContent.length,
       })
     ) {
-      return false;
+      finishReason = "length";
+      closeReasoningBlock();
+      reasoningBuffer = "";
+      const message = `STREAM_NO_VISIBLE_PROGRESS_TIMEOUT: model stream produced chunks for ${elapsedMs}ms without semantic-visible output or tool calls.`;
+      const { chunkCount, byteCount } = getStats();
+      emitStreamingConsole(
+        "streaming",
+        "warn",
+        "Stream produced chunks but no visible content or tool calls; cancelling.",
+        { elapsedMs, chunkCount, byteCount },
+      );
+      return {
+        kind: "error",
+        error: new Error(message),
+        tag: "_semanticProgressAbort",
+        lifecycleStatus: "no_visible_progress_timeout",
+      };
     }
 
-    resolved = true;
-    finishReason = "length";
-    closeReasoningBlock();
-    reasoningBuffer = "";
-    const message = `STREAM_NO_VISIBLE_PROGRESS_TIMEOUT: model stream produced chunks for ${elapsedMs}ms without semantic-visible output or tool calls.`;
-    emitStreamingConsole(
-      "streaming",
-      "warn",
-      "Stream produced chunks but no visible content or tool calls; cancelling.",
-      { elapsedMs, chunkCount: rustProxyChunkCount, byteCount: rustProxyByteCount },
-    );
-    callbacks.onLifecycle?.({
-      phase: "stream_error",
-      streamId,
-      elapsedMs,
-      chunkCount: rustProxyChunkCount,
-      byteCount: rustProxyByteCount,
-      status: "no_visible_progress_timeout",
-      error: message,
-    });
-    invoke("cancel_chat_stream", { streamId }).catch(() => {});
-    const error = new Error(message);
-    onError(error);
-    rejectResult?.(error);
-    cleanup();
-    return true;
+    return { kind: "continue" };
   };
 
-  const stopVisibleTextRepetition = () => {
-    if (resolved || anthropicProcessor || toolCallsMap.size > 0) return false;
-    const match = detectVisibleTextRepetition(semanticProgress.semanticContent);
-    if (!match) return false;
-
-    resolved = true;
-    finishReason = "length";
-    closeReasoningBlock();
-    const error = createVisibleTextRepetitionError(match);
-    emitStreamingConsole(
-      "streaming",
-      "warn",
-      "Visible stream repetition detected; cancelling before further duplicate output.",
-      {
-        ...match,
-        samplePreview: visibleRepetitionSamplePreview(semanticProgress.semanticContent, match.cycleChars),
-      },
-    );
-    callbacks.onLifecycle?.({
-      phase: "stream_error",
-      streamId,
-      elapsedMs: Date.now() - streamStartedAt,
-      chunkCount: rustProxyChunkCount,
-      byteCount: rustProxyByteCount,
-      status: "visible_text_repetition",
-      error: error.message,
-    });
-    invoke("cancel_chat_stream", { streamId }).catch(() => {});
-    onToken("__ESCALATION_RESET__:");
-    onError(error);
-    rejectResult?.(error);
-    cleanup();
-    return true;
-  };
-
-  const processSseChunk = (rawChunk: string) => {
+  const processChunk = (rawChunk: string): UnifiedStreamGuardAction => {
     if (anthropicProcessor) {
       anthropicProcessor.processChunk(rawChunk);
       if (options.reasoningOnlyTimeoutMs) reasoningOnlyTimer.observe(anthropicProcessor.getProgress());
-      return;
+      return { kind: "continue" };
     }
-
     sseBuffer += rawChunk;
-
     const lines = sseBuffer.split("\n");
     sseBuffer = lines.pop() ?? "";
     for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      if (trimmed === "data: [DONE]" || trimmed === "data:[DONE]") {
-        providerTerminalSeen = true;
-        reasoningOnlyTimer.clear();
-        continue;
-      }
-      try {
-        const jsonText = trimmed.startsWith("data: ")
-          ? trimmed.slice(6)
-          : trimmed.startsWith("data:")
-            ? trimmed.slice(5).trimStart()
-            : trimmed;
-        const json = JSON.parse(jsonText);
-        openAiReplay?.observe(json);
-        const usage = extractProviderTokenUsage(json);
-        if (usage) {
-          providerTokenUsage = usage;
-          callbacks.onUsageReceipt?.(usage);
-        }
-        const promptProgress = extractStreamPromptProgress(json);
-        if (promptProgress) {
-          callbacks.onLifecycle?.({
-            phase: "prompt_progress",
-            streamId,
-            elapsedMs: Date.now() - streamStartedAt,
-            chunkCount: rustProxyChunkCount,
-            byteCount: rustProxyByteCount,
-            ...promptProgress,
-          });
-        }
-        const extracted = extractOpenAiCompatibleDelta(json);
-          // Handle reasoning_content from thinking models (Qwen3.5, DeepSeek-R1, etc.)
-          // Buffer tokens until we can verify they're not garbled "?" output
-          // from a llama.cpp server that can't decode the thinking tokens.
-          const resolvedReasoning = resolveOpenAiCompatibleReasoningDelta(extracted, emittedOpenAiCompatibleReasoning);
-          emittedOpenAiCompatibleReasoning = resolvedReasoning.emittedText;
-          const reasoningDelta = resolvedReasoning.delta;
-          if (reasoningDelta && !reasoningGarbled) {
-            providerReasoningContent += reasoningDelta;
-            providerReasoningField = providerReasoningField ?? extracted.reasoningField;
-            refreshSemanticProgress();
-            if (reasoningEmitted) {
-              openReasoningBlock();
-            } else {
-              // Accumulate in buffer until we can verify
-              reasoningBuffer += reasoningDelta;
-              if (!isGarbled(reasoningBuffer)) {
-                // Content contains real characters — flush buffer + emit
-                reasoningEmitted = true;
-                openReasoningBlock();
-                reasoningBuffer = "";
-              } else if (reasoningBuffer.length > 20) {
-                // All '?' — the server cannot decode this model's thinking
-                // tokens.  The model will never produce readable content.
-                // Cancel the Rust stream to avoid waiting for a timeout,
-                // then report the error.
-                reasoningGarbled = true;
-                reasoningBuffer = "";
-                emitStreamingConsole("streaming", "info", "reasoning_content is all '?' — cancelling stream");
-                invoke("cancel_chat_stream", { streamId }).catch(() => {});
-                const garbledErr = new Error(
-                  "模型的思考令牌无法被服务器解码（reasoning_content 全为 '?'），无法产生回复。\n" +
-                  "建议：1) 更新 llama.cpp 至最新版本  2) 在服务端启动时加 --reasoning off  3) 更换模型"
-                );
-                onError(garbledErr);
-                rejectResult?.(garbledErr);
-                cleanup();
-                return;
-              }
-            }
-          }
-
-          // Handle regular content
-          const resolvedText = resolveOpenAiCompatibleTextDelta(extracted, emittedOpenAiCompatibleText);
-          emittedOpenAiCompatibleText = resolvedText.emittedText;
-          const textDelta = resolvedText.delta;
-          const hasModelProgress =
-            !!reasoningDelta || !!textDelta || extracted.toolCalls.length > 0;
-          if (textDelta) {
-            // Close reasoning block if we were in one
-            closeReasoningBlock();
-            fullContent += textDelta;
-            refreshSemanticProgress();
-            if (stopVisibleTextRepetition()) return;
-            emitContentForDisplay(textDelta);
-          }
-
-          if (extracted.finishReason) finishReason = extracted.finishReason;
-          if (extracted.providerTerminal) providerTerminalSeen = true;
-          if (extracted.toolCalls.length > 0) {
-            for (const tc of extracted.toolCalls as Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }>) {
-              const idx: number = tc.index ?? 0;
-              const existing = toolCallsMap.get(idx);
-              if (existing) {
-                if (!existing.id && tc.id) existing.id = tc.id;
-                if (!existing.name && tc.function?.name) existing.name = tc.function.name;
-                if (tc.function?.arguments) existing.arguments += tc.function.arguments;
-              } else {
-                toolCallsMap.set(idx, {
-                  index: idx,
-                  id: tc.id ?? "",
-                  name: tc.function?.name ?? "",
-                  arguments: tc.function?.arguments ?? "",
-                });
-              }
-              if (firstToolAt === null) firstToolAt = Date.now();
-            }
-          }
-          if (hasModelProgress) {
-            onModelOutput?.();
-            callbacks.onLifecycle?.({
-              phase: "model_progress",
-              streamId,
-              elapsedMs: Date.now() - streamStartedAt,
-              chunkCount: rustProxyChunkCount,
-              byteCount: rustProxyByteCount,
-              status: "streaming",
-            });
-          }
-          if (stopActionlessRunaway()) return;
-          if (stopReasoningOnlyRunaway("reasoning_char_limit")) return;
-          reasoningOnlyTimer.observe({
-            reasoningChars: providerReasoningContent.length,
-            visibleChars: semanticProgress.semanticVisibleChars,
-            toolCalls: toolCallsMap.values(),
-            finished: providerTerminalSeen || resolved,
-          });
-          if (stopNoVisibleProgressStall()) return;
-      } catch { /* skip */ }
+      const action = processSseLine(line, true);
+      if (action.kind !== "continue") return action;
     }
+    return { kind: "continue" };
   };
 
+  const flush = (checkGuards: boolean): UnifiedStreamGuardAction => {
+    if (anthropicProcessor) {
+      if (!clientStopReason) anthropicProcessor.flush();
+      return { kind: "continue" };
+    }
+    if (!clientStopReason && sseBuffer.trim()) {
+      const pending = sseBuffer;
+      sseBuffer = "";
+      for (const line of pending.split("\n")) {
+        const action = processSseLine(line, checkGuards);
+        if (action.kind !== "continue") return action;
+      }
+    }
+    return { kind: "continue" };
+  };
+
+  const finalize = (): { ok: true; result: StreamResult } | { ok: false; error: Error } => {
+    closeReasoningBlock();
+    reasoningBuffer = "";
+    if (reasoningGarbled && !fullContent.trim()) {
+      return {
+        ok: false,
+        error: new Error(
+          "模型只输出了无法解码的思考令牌（reasoning_content 全为 '?'），没有产生实际回复内容。\n" +
+          "可能原因：llama.cpp 版本不支持该模型的 thinking 模式。\n" +
+          "建议：更新 llama.cpp 至最新版本，或更换不启用 thinking 的模型。",
+        ),
+      };
+    }
+    reasoningGarbled = true;
+    return { ok: true, result: buildResult() };
+  };
+
+  return {
+    processChunk,
+    flush,
+    finalize,
+    triggerReasoningOnlyTimeout,
+    clearTimer: () => reasoningOnlyTimer.clear(),
+    getClientStopReason: () => clientStopReason,
+  };
+}
+
+// When useRustProxy is true, the POST request is made from Rust.
+// Chunks arrive as Tauri events and are parsed using the same SSE logic.
+
+async function streamViaRustProxy(
+  messages: ChatMessage[],
+  settings: StreamSettings,
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal,
+  tools?: ToolDefinition[],
+  maxTokensOverride?: number,
+  options: StreamRequestOptions = {},
+): Promise<StreamResult> {
+  const { onToken, onDone, onError } = callbacks;
+  const prepared = buildStreamingTransportRequest(messages, settings, tools, maxTokensOverride, options);
+  if (prepared.isGemini) {
+    return executeGeminiNonStreaming(prepared, messages, settings, callbacks, signal, options);
+  }
+
+  const streamId = `stream-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const streamStartedAt = Date.now();
+  let rustProxyChunkCount = 0;
+  let rustProxyByteCount = 0;
+  let lastChunkAt = streamStartedAt;
+  let lastProgressLifecycleAt = 0;
+  let lastNoProgressWarningAt = 0;
+  const STREAM_PROGRESS_LIFECYCLE_INTERVAL_MS = 5_000;
+  const STREAM_NO_PROGRESS_WARNING_MS = 45_000;
+  callbacks.onLifecycle?.({
+    phase: "stream_started",
+    streamId,
+    elapsedMs: 0,
+    chunkCount: 0,
+    byteCount: 0,
+    status: "started",
+  });
+
+  let resolveResult: ((result: StreamResult) => void) | null = null;
+  let rejectResult: ((err: Error) => void) | null = null;
+  const resultPromise = new Promise<StreamResult>((resolve, reject) => {
+    resolveResult = resolve;
+    rejectResult = reject;
+  });
+
+  let onModelOutput: (() => void) | undefined;
+  let unlistenChunk: UnlistenFn | null = null;
+  let unlistenDone: UnlistenFn | null = null;
+  let noProgressInterval: ReturnType<typeof setInterval> | null = null;
+  let abortSignalHandler: (() => void) | null = null;
+  let startStreamInvoked = false;
+  let resolved = false;
+
   const cleanup = () => {
-    reasoningOnlyTimer.clear();
+    session.clearTimer();
     unlistenChunk?.();
     unlistenDone?.();
     if (signal && abortSignalHandler) {
@@ -2434,9 +2498,59 @@ async function streamViaRustProxy(
     }
   };
 
+  const applyGuardAction = (action: UnifiedStreamGuardAction) => {
+    if (action.kind === "continue" || resolved) return;
+    resolved = true;
+    invoke("cancel_chat_stream", { streamId }).catch(() => {});
+    if (action.kind === "complete") {
+      callbacks.onLifecycle?.({
+        phase: "stream_cancelled",
+        streamId,
+        elapsedMs: Date.now() - streamStartedAt,
+        chunkCount: rustProxyChunkCount,
+        byteCount: rustProxyByteCount,
+        status: action.lifecycleStatus,
+      });
+      onDone(action.result);
+      resolveResult?.(action.result);
+    } else {
+      if (action.lifecycleStatus) {
+        callbacks.onLifecycle?.({
+          phase: "stream_error",
+          streamId,
+          elapsedMs: Date.now() - streamStartedAt,
+          chunkCount: rustProxyChunkCount,
+          byteCount: rustProxyByteCount,
+          status: action.lifecycleStatus,
+          error: action.error.message,
+        });
+      }
+      if (action.resetToken) onToken("__ESCALATION_RESET__:");
+      onError(action.error);
+      rejectResult?.(action.error);
+    }
+    cleanup();
+  };
+
+  const session = createUnifiedStreamSession({
+    messages,
+    settings,
+    callbacks,
+    options,
+    prepared,
+    streamStartedAt,
+    streamId,
+    getStats: () => ({ chunkCount: rustProxyChunkCount, byteCount: rustProxyByteCount }),
+    getOnModelOutput: () => onModelOutput,
+    isStopped: () => resolved,
+    onReasoningTimeout: () => {
+      const result = session.triggerReasoningOnlyTimeout();
+      if (!result) return;
+      applyGuardAction({ kind: "complete", result, lifecycleStatus: "reasoning_guard" });
+    },
+  });
+
   // ── Await listeners BEFORE starting stream ──────────────────────
-  // This prevents the race condition where the Rust side emits
-  // chat-stream-done before the JS listeners are registered.
   const [chunkUnlisten, doneUnlisten] = await Promise.all([
     listen<{ stream_id: string; chunk: string }>("chat-stream-chunk", (event) => {
       if (resolved || event.payload.stream_id !== streamId) return;
@@ -2465,7 +2579,7 @@ async function streamViaRustProxy(
             status: "streaming",
           });
         }
-        processSseChunk(event.payload.chunk);
+        applyGuardAction(session.processChunk(event.payload.chunk));
       } catch (err) {
         if (resolved) return;
         resolved = true;
@@ -2491,15 +2605,14 @@ async function streamViaRustProxy(
       http_status?: number;
       retry_after?: string;
     }>("chat-stream-done", (event) => {
-      if (event.payload.stream_id !== streamId) return;
-      if (resolved) return;
+      if (event.payload.stream_id !== streamId || resolved) return;
       resolved = true;
       callbacks.onLifecycle?.({
         phase: event.payload.status === "cancelled"
           ? "stream_cancelled"
           : event.payload.status === "error"
-          ? "stream_error"
-          : "stream_done",
+            ? "stream_error"
+            : "stream_done",
         streamId,
         elapsedMs: Date.now() - streamStartedAt,
         chunkCount: rustProxyChunkCount,
@@ -2508,13 +2621,8 @@ async function streamViaRustProxy(
         error: event.payload.error,
       });
 
-      // Process any remaining buffer
       try {
-        if (anthropicProcessor) {
-          anthropicProcessor.flush();
-        } else if (sseBuffer.trim()) {
-          processSseChunk("\n"); // Force flush by adding newline
-        }
+        session.flush(true);
       } catch (err) {
         const error = toError(err, "Failed to finalize streaming response.");
         onError(error);
@@ -2536,7 +2644,7 @@ async function streamViaRustProxy(
                 settings,
                 callbacks,
                 signal,
-                maxTokens,
+                prepared.maxTokens,
                 tools,
                 options,
               );
@@ -2547,7 +2655,6 @@ async function streamViaRustProxy(
           })();
           return;
         }
-
         const err = event.payload.http_status
           ? createProviderHttpError(event.payload.http_status, "", errorMessage, event.payload.retry_after)
           : new Error(errorMessage);
@@ -2559,39 +2666,14 @@ async function streamViaRustProxy(
         onError(err);
         rejectResult?.(err);
       } else {
-        // Close any unclosed reasoning block before finalizing
-        closeReasoningBlock();
-        // If reasoning was still buffered (never emitted, never garbled-detected),
-        // it was too short to decide — discard it silently.
-        reasoningBuffer = "";
-
-        // If the entire stream produced only garbled reasoning with no
-        // actual content, surface a helpful error instead of an empty reply.
-        if (reasoningGarbled && !fullContent.trim()) {
-          const garbledErr = new Error(
-            "模型只输出了无法解码的思考令牌（reasoning_content 全为 '?'），没有产生实际回复内容。\n" +
-            "可能原因：llama.cpp 版本不支持该模型的 thinking 模式。\n" +
-            "建议：更新 llama.cpp 至最新版本，或更换不启用 thinking 的模型。"
-          );
-          onError(garbledErr);
-          rejectResult?.(garbledErr);
-          cleanup();
-          return;
+        const finalized = session.finalize();
+        if (!finalized.ok) {
+          onError(finalized.error);
+          rejectResult?.(finalized.error);
+        } else {
+          onDone(finalized.result);
+          resolveResult?.(finalized.result);
         }
-
-        reasoningGarbled = true; // prevent further buffering
-
-        const result: StreamResult = anthropicProcessor
-          ? attachVisualTransportReceipt(
-              anthropicProcessor.getResult(),
-              messages,
-              body,
-              visualProtocol,
-              options.visualTransportBinding,
-            )
-          : buildCurrentOpenAiCompatibleResult();
-        onDone(result);
-        resolveResult?.(result);
       }
 
       cleanup();
@@ -2601,9 +2683,6 @@ async function streamViaRustProxy(
   unlistenChunk = chunkUnlisten;
   unlistenDone = doneUnlisten;
 
-  // Install cancellation before dispatching start_chat_stream. Tauri commands
-  // can be scheduled independently, so Rust also keeps an early-cancel
-  // tombstone for this exact streamId until the stream lease is registered.
   if (signal) {
     abortSignalHandler = () => {
       if (resolved) return;
@@ -2648,22 +2727,19 @@ async function streamViaRustProxy(
   }, 5_000);
   (noProgressInterval as ReturnType<typeof setInterval> & { unref?: () => void }).unref?.();
 
-  // Now safe to start the stream: listeners are fully registered before Rust emits chunks.
   startStreamInvoked = true;
-  onModelOutput = callbacks.onRequestDispatched?.(body, apiUrl, streamId);
+  onModelOutput = callbacks.onRequestDispatched?.(prepared.body, prepared.apiUrl, streamId);
   invoke("start_chat_stream", {
     streamId,
-    url: apiUrl,
-    headers,
-    body: JSON.stringify(body),
+    url: prepared.apiUrl,
+    headers: prepared.headers,
+    body: JSON.stringify(prepared.body),
     authMode: settings.authMode,
     tokenRef: settings.tokenRef,
     timeoutMs: options.timeoutMs,
-  }).catch(err => {
+  }).catch((err) => {
     if (resolved) return;
     resolved = true;
-    // An IPC acknowledgement can fail after Rust has dispatched the request.
-    // Release that exact backend lease before abandoning its event listeners.
     invoke("cancel_chat_stream", { streamId }).catch(() => {});
     const error = toError(err, "Failed to start the cloud stream.");
     onError(error);
@@ -2736,9 +2812,11 @@ export async function streamChatCompletion(
   const needsForcedToolChoiceGuard = !openAiResponses &&
     (options.toolChoice === "required" || typeof options.toolChoice === "object") &&
     shouldAttachOpenAiToolChoice(settings, tools, options.toolChoice, transcriptCompat);
+  const needsAnthropicPromptCacheGuard = anthropic && options.includeAnthropicPromptCache !== false;
   if ((!needsResponseFormatGuard && !needsStreamUsageGuard && !needsPromptProgressGuard &&
-       !needsThinkingControlGuard && !needsReasoningReplayGuard && !needsForcedToolChoiceGuard) ||
-      anthropic || gemini) {
+       !needsThinkingControlGuard && !needsReasoningReplayGuard && !needsForcedToolChoiceGuard &&
+       !needsAnthropicPromptCacheGuard) ||
+      gemini) {
     return requestAttempt(callbacks);
   }
   let outputStarted = false;
@@ -2792,6 +2870,11 @@ export async function streamChatCompletion(
       emitStreamingConsole("streaming", "info", "forced tool_choice unsupported; retrying the same request with tool_choice=auto");
       callbacks.onLifecycle?.({ phase: "optional_field_downgraded", status: "forced_tool_choice" });
       return streamChatCompletion(messages, settings, callbacks, signal, tools, maxTokensOverride, { ...options, toolChoice: "auto" });
+    }
+    if (canDowngradePreOutput && needsAnthropicPromptCacheGuard && isUnsupportedAnthropicPromptCacheOption(errorMessage)) {
+      emitStreamingConsole("streaming", "info", "Anthropic cache_control unsupported; retrying the same request without explicit cache breakpoints");
+      callbacks.onLifecycle?.({ phase: "optional_field_downgraded", status: "anthropic_prompt_cache" });
+      return streamChatCompletion(messages, settings, callbacks, signal, tools, maxTokensOverride, { ...options, includeAnthropicPromptCache: false });
     }
     terminalLifecycle.forEach((event) => callbacks.onLifecycle?.(event));
     callbacks.onError(error instanceof Error ? error : toError(error, "Structured output request failed."));
@@ -2890,101 +2973,20 @@ async function streamChatCompletionAttempt(
     byteCount: 0,
     status: "started",
   });
-  const maxTokens = maxTokensOverride ?? computeInitialMaxTokens(settings.contextLimit);
-  const isGemini = isGeminiProvider(settings);
-  const isOpenAiCloud = isOpenAiCloudChatCompletions(settings);
-  const openAiReplay = isOpenAiCloud && settings.reasoningRequest !== "off"
-    ? createOpenAiChatAssistantReplayCollector(settings) : undefined;
-  const nativeTools = !!tools?.length && !isAnthropic && !isGemini && shouldSendNativeTools(settings);
 
-  // Build the request body based on provider
-  const geminiRequest = isGemini ? buildGeminiRuntimeRequest(settings, messages, maxTokens) : null;
-  let body: Record<string, unknown> = isOllama
-    ? {
-        model: settings.model,
-        messages: messages.map((m) => mapMessageForApi(m, true, {
-          includeAssistantReasoning:
-            settings.preserveAssistantReasoning === true,
-        })),
-        stream: true,
-        options: buildOllamaOptions(settings, maxTokens),
-      }
-    : isAnthropic
-      ? buildAnthropicRequestBody({
-          messages: messages as ProtocolChatMessage[],
-          model: settings.model,
-          maxTokens,
-          stream: true,
-          tools,
-        })
-      : isGemini
-        ? geminiRequest?.body ?? {}
-      : {
-          model: settings.model,
-          messages: mapOpenAiChatMessages(messages, settings, nativeTools, false, options.includeAssistantReasoningReplay !== false),
-          stream: true,
-          ...(options.includeStreamUsage !== false ? { stream_options: { include_usage: true } } : {}),
-          ...(isOmlxProvider(settings) && options.includePromptProgress !== false ? { return_progress: true } : {}),
-          max_tokens: maxTokens,
-          ...(settings.sendSamplingParameters === true && settings.temperature != null ? { temperature: settings.temperature } : {}),
-          ...(settings.sendSamplingParameters === true && settings.topP != null ? { top_p: settings.topP } : {}),
-          ...buildOpenAiCompatibleReasoningRequestExtras(
-            settings,
-            maxTokens,
-            options.includeThinkingControl !== false,
-          ),
-        };
-
-  // Native tool catalogs share one OpenAI-compatible function schema,
-  // including Ollama's /api/chat transport.
-  body = applyStreamResponseFormat(body, isOllama ? "ollama" : isAnthropic || isGemini ? "unsupported" : "openai_chat", options.responseFormat);
-
-  if (nativeTools) {
-    body.tools = normalizeToolDefinitions(tools!);
-  }
-  applyOpenAiToolChoice(body, settings, tools, options.toolChoice);
-  const visualProtocol = isOllama
-    ? "ollama"
-    : isAnthropic
-    ? "anthropic"
-    : isGemini
-    ? "gemini"
-    : "openai_chat_completions";
-
-  const apiUrl = geminiRequest?.url ?? buildApiUrl(settings);
-  const protocol: CloudApiProtocol = isAnthropic ? "anthropic" : isGemini ? "gemini" : "openai";
-  const headers: Record<string, string> = isOllama
-    ? { "Content-Type": "application/json" }
-    : buildCloudHeaders(protocol, settings.apiKey, true, settings.customHeaders, settings.authMode);
-
-  if (isGemini) {
-    try {
-      const payload = await postJsonRequest(apiUrl, headers, body, settings, signal, callbacks);
-      const content = extractGeminiResponseText(payload);
-      if (content) onToken(content);
-      const result = attachVisualTransportReceipt({
-        content,
-        toolCalls: [],
-        finishReason: "stop",
-        ...(extractProviderTokenUsage(payload) ? { usage: extractProviderTokenUsage(payload) } : {}),
-      }, messages, body, visualProtocol, options.visualTransportBinding);
-      onDone(result);
-      return result;
-    } catch (err) {
-      const normalizedError = err instanceof Error ? err : toError(err, "Gemini request failed.");
-      onError(normalizedError);
-      throw normalizedError;
-    }
+  const prepared = buildStreamingTransportRequest(messages, settings, tools, maxTokensOverride, options);
+  if (prepared.isGemini) {
+    return executeGeminiNonStreaming(prepared, messages, settings, callbacks, signal, options);
   }
 
   let response: Response;
   let onModelOutput: (() => void) | undefined;
   try {
-    onModelOutput = callbacks.onRequestDispatched?.(body, apiUrl);
-    response = await fetch(apiUrl, {
+    onModelOutput = callbacks.onRequestDispatched?.(prepared.body, prepared.apiUrl);
+    response = await fetch(prepared.apiUrl, {
       method: "POST",
-      headers,
-      body: JSON.stringify(body),
+      headers: prepared.headers,
+      body: JSON.stringify(prepared.body),
       signal,
     });
   } catch (err) {
@@ -2995,7 +2997,7 @@ async function streamChatCompletionAttempt(
     if (isLocalProfile(settings) && isRecoverableFrontendTransportError(err)) {
       const normalizedError = toError(err, "Request failed.");
       emitStreamingConsole("streaming", "warn", "frontend stream transport failed; retrying through Rust proxy", {
-        url: apiUrl,
+        url: prepared.apiUrl,
         model: settings.model,
         error: normalizedError.message,
       });
@@ -3020,7 +3022,6 @@ async function streamChatCompletionAttempt(
   }
 
   if (!response.ok || !response.body) {
-    // Check for context_length_exceeded error (common with local models)
     let errorBody = "";
     try {
       errorBody = await response.text();
@@ -3047,156 +3048,38 @@ async function streamChatCompletionAttempt(
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
-  const anthropicProcessor = isAnthropic
-    ? createAnthropicStreamProcessor((token) => {
-        fullContent += token;
-        refreshSemanticProgress();
-        onToken(token);
-      }, onModelOutput, callbacks.onUsageReceipt) : null;
-  let buffer = "";
+  let stopped = false;
 
-  // Accumulate text content
-  let fullContent = "";
-  let emittedOpenAiCompatibleText = "";
-  let emittedOpenAiCompatibleReasoning = "";
-  let providerReasoningContent = "";
-  let providerReasoningField: StreamResult["reasoningField"] | null = null;
-  let providerTokenUsage: StreamResult["usage"] | undefined;
-  let semanticProgress = analyzeSemanticStreamProgress({ content: "", reasoningContent: "" });
-  let lastPublicText = "";
-  let firstSemanticVisibleAt: number | null = null;
-  let firstToolAt: number | null = null;
-  let emittedMirrorSemanticContent = "";
-
-  // Track finish_reason from the stream
-  let finishReason: "stop" | "length" | "tool_calls" | null = null;
-  let providerTerminalSeen = false;
-  let clientStopReason: StreamResult["clientStopReason"];
-
-  // Track reasoning phase for thinking models (e.g., Qwen3.5 with reasoning_content)
-  let reasoningActive = false;
-  // Buffer reasoning tokens to detect garbled "?" output from llama.cpp
-  let reasoningBuffer = "";
-  let reasoningEmitted = false;
-  let reasoningGarbled = false;
-  const isGarbled = (s: string) => /^[?]+$/.test(s);
-
-  const openReasoningBlock = () => {
-    if (reasoningActive) return;
-    reasoningActive = true;
-  };
-
-  const closeReasoningBlock = () => {
-    if (!reasoningActive) return;
-    reasoningActive = false;
-  };
-
-  const refreshSemanticProgress = () => {
-    semanticProgress = analyzeSemanticStreamProgress({
-      content: fullContent,
-      reasoningContent: providerReasoningContent,
-    });
-    if (semanticProgress.semanticVisibleChars > 0 && firstSemanticVisibleAt === null) {
-      firstSemanticVisibleAt = Date.now();
-    }
-    if (callbacks.onPublicText && semanticProgress.semanticContent !== lastPublicText) {
-      lastPublicText = semanticProgress.semanticContent;
-      callbacks.onPublicText(lastPublicText);
-    }
-  };
-
-  const buildSemanticDiagnostics = (): StreamSemanticDiagnostics => ({
-    rawContentChars: semanticProgress.rawContentChars,
-    reasoningChars: semanticProgress.reasoningChars,
-    semanticVisibleChars: semanticProgress.semanticVisibleChars,
-    mirrorKind: semanticProgress.mirrorKind,
-    overlapRatio: semanticProgress.overlapRatio,
-    contentHash: semanticProgress.contentHash,
-    reasoningHash: semanticProgress.reasoningHash,
-    normalizedContentHash: semanticProgress.normalizedContentHash,
-    normalizedReasoningHash: semanticProgress.normalizedReasoningHash,
-    firstSemanticVisibleElapsedMs: firstSemanticVisibleAt === null
-      ? null
-      : Math.max(0, firstSemanticVisibleAt - streamStartedAt),
-    firstToolElapsedMs: firstToolAt === null
-      ? null
-      : Math.max(0, firstToolAt - streamStartedAt),
-  });
-
-  const emitContentForDisplay = (rawDelta: string) => {
-    if (!rawDelta) return;
-    if (semanticProgress.mirrorKind === "none") {
-      onToken(rawDelta);
-      return;
-    }
-    const nextSemantic = semanticProgress.semanticContent;
-    const semanticDelta = nextSemantic.startsWith(emittedMirrorSemanticContent)
-      ? nextSemantic.slice(emittedMirrorSemanticContent.length)
-      : emittedMirrorSemanticContent
-        ? ""
-        : nextSemantic;
-    emittedMirrorSemanticContent = nextSemantic;
-    if (semanticDelta) onToken(semanticDelta);
-  };
-
-  // Accumulate tool calls across deltas, keyed by index
-  const toolCallsMap = new Map<number, StreamedToolCall>();
-
-  const buildCurrentOpenAiCompatibleResult = (): StreamResult => attachVisualTransportReceipt({
-    content: fullContent,
-    actionableContent: semanticProgress.actionableContent,
-    semanticContent: semanticProgress.semanticContent,
-    toolCalls: clientStopReason === "reasoning_only_timeout" ? [] : finalizeStreamedToolCalls(toolCallsMap),
-    finishReason,
-    ...(clientStopReason ? { clientStopReason } : {}),
-    streamDiagnostics: buildSemanticDiagnostics(),
-    ...(providerTokenUsage ? { usage: providerTokenUsage } : {}),
-    ...openAiStreamReplayResult(openAiReplay, fullContent, providerReasoningContent, toolCallsMap, clientStopReason),
-    ...(providerReasoningContent.trim()
-      ? {
-          reasoningContent: providerReasoningContent,
-          ...(providerReasoningField ? { reasoningField: providerReasoningField } : {}),
-        }
-      : {}),
-  }, messages, body, visualProtocol, options.visualTransportBinding);
-
-  const throwIfVisibleTextRepetition = () => {
-    if (toolCallsMap.size > 0) return;
-    const match = detectVisibleTextRepetition(semanticProgress.semanticContent);
-    if (!match) return;
-    const error = createVisibleTextRepetitionError(match);
-    emitStreamingConsole(
-      "streaming",
-      "warn",
-      "Visible stream repetition detected; cancelling before further duplicate output.",
-      {
-        ...match,
-        samplePreview: visibleRepetitionSamplePreview(semanticProgress.semanticContent, match.cycleChars),
-      },
-    );
-    onToken("__ESCALATION_RESET__:");
-    reader.cancel().catch(() => {});
-    throw Object.assign(error, { _visibleTextRepetitionAbort: true });
-  };
-
-  const reasoningOnlyTimer = createReasoningOnlyTimer(options.reasoningOnlyTimeoutMs, () => {
-    if (signal?.aborted || providerTerminalSeen) return;
-    clientStopReason = "reasoning_only_timeout";
-    finishReason = null;
-    callbacks.onLifecycle?.({
-      phase: "stream_cancelled",
-      elapsedMs: Date.now() - streamStartedAt,
-      chunkCount: frontendChunkCount,
-      byteCount: frontendByteCount,
-      status: "reasoning_guard",
-    });
-    void reader.cancel().catch(() => {});
+  const session = createUnifiedStreamSession({
+    messages,
+    settings,
+    callbacks,
+    options,
+    prepared,
+    streamStartedAt,
+    getStats: () => ({ chunkCount: frontendChunkCount, byteCount: frontendByteCount }),
+    getOnModelOutput: () => onModelOutput,
+    isStopped: () => stopped || Boolean(signal?.aborted),
+    onReasoningTimeout: () => {
+      if (signal?.aborted) return;
+      const timedOut = session.triggerReasoningOnlyTimeout();
+      if (!timedOut) return;
+      stopped = true;
+      callbacks.onLifecycle?.({
+        phase: "stream_cancelled",
+        elapsedMs: Date.now() - streamStartedAt,
+        chunkCount: frontendChunkCount,
+        byteCount: frontendByteCount,
+        status: "reasoning_guard",
+      });
+      void reader.cancel().catch(() => {});
+    },
   });
 
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done || clientStopReason === "reasoning_only_timeout") break;
+      if (done || session.getClientStopReason() === "reasoning_only_timeout") break;
       const now = Date.now();
       frontendChunkCount += 1;
       frontendByteCount += value.byteLength;
@@ -3208,9 +3091,7 @@ async function streamChatCompletionAttempt(
           byteCount: frontendByteCount,
           status: "streaming",
         });
-      } else if (
-        now - frontendLastProgressLifecycleAt >= 5_000
-      ) {
+      } else if (now - frontendLastProgressLifecycleAt >= 5_000) {
         frontendLastProgressLifecycleAt = now;
         callbacks.onLifecycle?.({
           phase: "chunk_progress",
@@ -3221,213 +3102,18 @@ async function streamChatCompletionAttempt(
         });
       }
       const chunkText = decoder.decode(value, { stream: true });
-
-      if (anthropicProcessor) {
-        anthropicProcessor.processChunk(chunkText);
-        if (options.reasoningOnlyTimeoutMs) reasoningOnlyTimer.observe(anthropicProcessor.getProgress());
-        continue;
+      const action = session.processChunk(chunkText);
+      if (action.kind === "complete") {
+        stopped = true;
+        await reader.cancel().catch(() => {});
+        onDone(action.result);
+        return action.result;
       }
-
-      buffer += chunkText;
-
-      // OpenAI-compatible SSE and Ollama's raw newline-delimited JSON share
-      // one normalized delta path. Provider framing is removed before decode.
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        if (trimmed === "data: [DONE]" || trimmed === "data:[DONE]") {
-          providerTerminalSeen = true;
-          reasoningOnlyTimer.clear();
-          continue;
-        }
-
-        try {
-          const jsonText = trimmed.startsWith("data: ")
-            ? trimmed.slice(6)
-            : trimmed.startsWith("data:")
-              ? trimmed.slice(5).trimStart()
-              : trimmed;
-          const json = JSON.parse(jsonText);
-          openAiReplay?.observe(json);
-          const usage = extractProviderTokenUsage(json);
-          if (usage) {
-            providerTokenUsage = usage;
-            callbacks.onUsageReceipt?.(usage);
-          }
-          const promptProgress = extractStreamPromptProgress(json);
-          if (promptProgress) {
-            callbacks.onLifecycle?.({
-              phase: "prompt_progress",
-              elapsedMs: Date.now() - streamStartedAt,
-              chunkCount: frontendChunkCount,
-              byteCount: frontendByteCount,
-              ...promptProgress,
-            });
-          }
-          const extracted = extractOpenAiCompatibleDelta(json);
-            // Handle reasoning_content from thinking models (Qwen3.5, DeepSeek-R1, etc.)
-            // Buffer tokens until we can verify they're not garbled "?" output
-            const resolvedReasoning = resolveOpenAiCompatibleReasoningDelta(extracted, emittedOpenAiCompatibleReasoning);
-            emittedOpenAiCompatibleReasoning = resolvedReasoning.emittedText;
-            const reasoningDelta = resolvedReasoning.delta;
-            if (reasoningDelta && !reasoningGarbled) {
-              providerReasoningContent += reasoningDelta;
-              providerReasoningField = providerReasoningField ?? extracted.reasoningField;
-              refreshSemanticProgress();
-              if (reasoningEmitted) {
-                openReasoningBlock();
-              } else {
-                reasoningBuffer += reasoningDelta;
-                if (!isGarbled(reasoningBuffer)) {
-                  reasoningEmitted = true;
-                  openReasoningBlock();
-                  reasoningBuffer = "";
-                } else if (reasoningBuffer.length > 20) {
-                  reasoningGarbled = true;
-                  reasoningBuffer = "";
-                  emitStreamingConsole("streaming", "info", "reasoning_content is all '?' — cancelling stream");
-                  reader.cancel().catch(() => {});
-                  const garbledErr = new Error(
-                    "模型的思考令牌无法被服务器解码（reasoning_content 全为 '?'），无法产生回复。\n" +
-                    "建议：1) 更新 llama.cpp 至最新版本  2) 在服务端启动时加 --reasoning off  3) 更换模型"
-                  );
-                  onError(garbledErr);
-                  throw Object.assign(garbledErr, { _garbledAbort: true });
-                }
-              }
-            }
-
-            // Handle text content deltas
-            const resolvedText = resolveOpenAiCompatibleTextDelta(extracted, emittedOpenAiCompatibleText);
-            emittedOpenAiCompatibleText = resolvedText.emittedText;
-            const textDelta = resolvedText.delta;
-            const hasModelProgress =
-              !!reasoningDelta || !!textDelta || extracted.toolCalls.length > 0;
-            if (textDelta) {
-              // Close reasoning block if we were in one
-              closeReasoningBlock();
-              fullContent += textDelta;
-              refreshSemanticProgress();
-              throwIfVisibleTextRepetition();
-              emitContentForDisplay(textDelta);
-            }
-
-            // Detect finish_reason for truncation awareness
-            if (extracted.finishReason) finishReason = extracted.finishReason;
-            if (extracted.providerTerminal) providerTerminalSeen = true;
-
-            // Handle tool_call deltas (native function calling)
-            if (extracted.toolCalls.length > 0) {
-              for (const tc of extracted.toolCalls as Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }>) {
-                const idx: number = tc.index ?? 0;
-                const existing = toolCallsMap.get(idx);
-
-                if (existing) {
-                  if (!existing.id && tc.id) existing.id = tc.id;
-                  if (!existing.name && tc.function?.name) existing.name = tc.function.name;
-                  // Accumulate arguments fragments
-                  if (tc.function?.arguments) {
-                    existing.arguments += tc.function.arguments;
-                  }
-                } else {
-                  // New tool call entry
-                  toolCallsMap.set(idx, {
-                    index: idx,
-                    id: tc.id ?? "",
-                    name: tc.function?.name ?? "",
-                    arguments: tc.function?.arguments ?? "",
-                  });
-                }
-                if (firstToolAt === null) firstToolAt = Date.now();
-              }
-            }
-            if (hasModelProgress) {
-              onModelOutput?.();
-              callbacks.onLifecycle?.({
-                phase: "model_progress",
-                elapsedMs: Date.now() - streamStartedAt,
-                chunkCount: frontendChunkCount,
-                byteCount: frontendByteCount,
-                status: "streaming",
-              });
-            }
-            if (finishReason === null && shouldStopReasoningOnlyStream({
-              reasoningChars: providerReasoningContent.length,
-              visibleChars: semanticProgress.semanticVisibleChars,
-              toolCallCount: toolCallsMap.size,
-              settings,
-              reasoningOnlyCharLimit: options.reasoningOnlyCharLimit,
-            })) {
-              clientStopReason = "reasoning_char_limit";
-              closeReasoningBlock();
-              reasoningBuffer = "";
-              const dynamicLimit = Math.floor(
-                Number(options.reasoningOnlyCharLimit) || 0,
-              ) || (isLocalProfile(settings)
-                ? 96_000
-                : REASONING_ONLY_STREAM_GUARD_CHAR_LIMIT);
-              emitStreamingConsole(
-                "streaming",
-                "warn",
-                `Reasoning-only stream exceeded ${dynamicLimit} chars without visible output or tool calls; cancelling stream.`,
-              );
-              await reader.cancel().catch(() => {});
-              const result = buildCurrentOpenAiCompatibleResult();
-              onDone(result);
-              return result;
-            }
-            reasoningOnlyTimer.observe({
-              reasoningChars: providerReasoningContent.length,
-              visibleChars: semanticProgress.semanticVisibleChars,
-              toolCalls: toolCallsMap.values(),
-              finished: providerTerminalSeen,
-            });
-            if (finishReason === null && shouldStopActionlessStream({
-              reasoningChars: providerReasoningContent.length,
-              visibleChars: semanticProgress.semanticVisibleChars,
-              toolCallCount: toolCallsMap.size,
-              actionOnlyCharLimit: options.actionOnlyCharLimit,
-            })) {
-              clientStopReason = "action_char_limit";
-              closeReasoningBlock();
-              reasoningBuffer = "";
-              const dynamicLimit = Math.max(
-                1,
-                Math.floor(Number(options.actionOnlyCharLimit) || 1),
-              );
-              emitStreamingConsole(
-                "streaming",
-                "warn",
-                `Action-oriented stream exceeded ${dynamicLimit} chars without a tool call; cancelling stream.`,
-              );
-              await reader.cancel().catch(() => {});
-              const result = buildCurrentOpenAiCompatibleResult();
-              onDone(result);
-              return result;
-            }
-            const elapsedMs = Date.now() - streamStartedAt;
-            if (
-              options.contextOwnership !== "caller" &&
-              shouldStopNoVisibleStreamStall({
-              elapsedMs,
-              visibleChars: semanticProgress.semanticVisibleChars,
-              toolCallCount: toolCallsMap.size,
-              reasoningChars: providerReasoningContent.length,
-              })
-            ) {
-              await reader.cancel().catch(() => {});
-              throw Object.assign(new Error(
-                `STREAM_NO_VISIBLE_PROGRESS_TIMEOUT: model stream produced chunks for ${elapsedMs}ms without semantic-visible output or tool calls.`,
-              ), { _semanticProgressAbort: true });
-            }
-        } catch (e) {
-          // Re-throw garbled-reasoning abort — must not be swallowed
-          if (e && ((e as any)._garbledAbort || (e as any)._semanticProgressAbort || (e as any)._visibleTextRepetitionAbort)) throw e;
-          // malformed SSE chunk — skip
-        }
+      if (action.kind === "error") {
+        stopped = true;
+        if (action.resetToken) onToken("__ESCALATION_RESET__:");
+        await reader.cancel().catch(() => {});
+        throw Object.assign(action.error, { [action.tag]: true });
       }
     }
   } catch (err) {
@@ -3438,7 +3124,7 @@ async function streamChatCompletionAttempt(
     ) {
       const normalizedError = toError(err, "Streaming request failed.");
       emitStreamingConsole("streaming", "warn", "frontend response body ended early; retrying once through Rust proxy", {
-        url: apiUrl,
+        url: prepared.apiUrl,
         model: settings.model,
         error: normalizedError.message,
       });
@@ -3462,111 +3148,19 @@ async function streamChatCompletionAttempt(
     if ((err as Error).name !== "AbortError") onError(toError(err, "Streaming request failed."));
     throw err;
   } finally {
-    reasoningOnlyTimer.clear();
+    session.clearTimer();
   }
 
-  // Flush any remaining buffer
-  if (anthropicProcessor) {
-    if (!clientStopReason) anthropicProcessor.flush();
-  } else if (!clientStopReason && buffer.trim()) {
-    for (const line of buffer.trim().split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed === "data: [DONE]") continue;
-      const jsonText = trimmed.startsWith("data: ")
-        ? trimmed.slice(6)
-        : trimmed.startsWith("data:")
-          ? trimmed.slice(5).trimStart()
-          : trimmed;
-      try {
-        const json = JSON.parse(jsonText);
-        openAiReplay?.observe(json);
-        const extracted = extractOpenAiCompatibleDelta(json);
-        const resolvedReasoning =
-          resolveOpenAiCompatibleReasoningDelta(
-            extracted,
-            emittedOpenAiCompatibleReasoning,
-          );
-        emittedOpenAiCompatibleReasoning =
-          resolvedReasoning.emittedText;
-        if (resolvedReasoning.delta) {
-          providerReasoningContent += resolvedReasoning.delta;
-          providerReasoningField =
-            providerReasoningField ?? extracted.reasoningField;
-          refreshSemanticProgress();
-        }
-        const resolvedText = resolveOpenAiCompatibleTextDelta(
-          extracted,
-          emittedOpenAiCompatibleText,
-        );
-        emittedOpenAiCompatibleText = resolvedText.emittedText;
-        if (resolvedText.delta) {
-          fullContent += resolvedText.delta;
-          refreshSemanticProgress();
-          emitContentForDisplay(resolvedText.delta);
-        }
-        if (extracted.finishReason) {
-          finishReason = extracted.finishReason;
-        }
-        for (const tc of extracted.toolCalls as Array<{
-          index?: number;
-          id?: string;
-          function?: { name?: string; arguments?: string };
-        }>) {
-          const index = tc.index ?? 0;
-          const existing = toolCallsMap.get(index);
-          if (existing) {
-            if (!existing.id && tc.id) existing.id = tc.id;
-            if (!existing.name && tc.function?.name) {
-              existing.name = tc.function.name;
-            }
-            existing.arguments += tc.function?.arguments || "";
-          } else {
-            toolCallsMap.set(index, {
-              index,
-              id: tc.id || "",
-              name: tc.function?.name || "",
-              arguments: tc.function?.arguments || "",
-            });
-          }
-        }
-      } catch { /* ignore malformed final frame */ }
-    }
+  session.flush(false);
+  const finalized = session.finalize();
+  if (!finalized.ok) {
+    throw finalized.error;
   }
 
-  // Close any unclosed reasoning block
-  closeReasoningBlock();
-  // Discard any buffered (never-verified) reasoning content
-  reasoningBuffer = "";
-
-  // If the entire stream produced only garbled reasoning with no actual
-  // content, throw a descriptive error instead of returning an empty result.
-  if (reasoningGarbled && !fullContent.trim()) {
-    throw new Error(
-      "模型只输出了无法解码的思考令牌（reasoning_content 全为 '?'），没有产生实际回复内容。\n" +
-      "可能原因：llama.cpp 版本不支持该模型的 thinking 模式。\n" +
-      "建议：更新 llama.cpp 至最新版本，或更换不启用 thinking 的模型。"
-    );
-  }
-
-  reasoningGarbled = true;
-
-  const result: StreamResult = anthropicProcessor
-    ? attachVisualTransportReceipt(
-        {
-          ...anthropicProcessor.getResult(),
-          ...(clientStopReason ? { toolCalls: [], finishReason: null, clientStopReason } : {}),
-        },
-        messages,
-        body,
-        visualProtocol,
-        options.visualTransportBinding,
-      )
-    : buildCurrentOpenAiCompatibleResult();
-
-  if (result.finishReason === "length") {
+  if (finalized.result.finishReason === "length") {
     emitStreamingConsole("streaming", "warn", `Response truncated — finish_reason is "length". Consider increasing max_tokens.`);
   }
 
-  onDone(result);
-  return result;
+  onDone(finalized.result);
+  return finalized.result;
 }

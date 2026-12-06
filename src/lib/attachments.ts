@@ -36,10 +36,6 @@ const IMAGE_ATTACHMENT_EXTENSIONS = ["png", "jpg", "jpeg"];
 
 export const CHAT_ATTACHMENT_PREFIX = ".MAIN-chat-attachments";
 
-export const SUPPORTED_TEXT_ATTACHMENT_EXTENSIONS = TEXT_ATTACHMENT_EXTENSIONS;
-export const SUPPORTED_DOCUMENT_ATTACHMENT_EXTENSIONS = DOCUMENT_ATTACHMENT_EXTENSIONS;
-export const SUPPORTED_TABULAR_ATTACHMENT_EXTENSIONS = TABULAR_ATTACHMENT_EXTENSIONS;
-export const SUPPORTED_IMAGE_ATTACHMENT_EXTENSIONS = IMAGE_ATTACHMENT_EXTENSIONS;
 export const SUPPORTED_ATTACHMENT_EXTENSIONS = [
   ...TEXT_ATTACHMENT_EXTENSIONS,
   ...DOCUMENT_ATTACHMENT_EXTENSIONS,
@@ -74,10 +70,6 @@ export function classifyAttachment(pathOrName: string): AttachmentKind | "image"
   if (DOCUMENT_ATTACHMENT_SET.has(ext)) return "document";
   if (TEXT_ATTACHMENT_SET.has(ext)) return "text";
   return "unsupported";
-}
-
-export function isImageAttachment(pathOrName: string): boolean {
-  return classifyAttachment(pathOrName) === "image";
 }
 
 export function isSupportedAttachment(pathOrName: string): boolean {

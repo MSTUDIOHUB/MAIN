@@ -75,10 +75,6 @@ const {
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/sanitize.ts"));
 
 const {
-  normalizeAssistantTurn,
-} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/normalizedTurn.ts"));
-
-const {
   resolveStreamingAssistantDisplay,
   shouldProjectStreamingAssistantToCapsule,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/streamDisplayPolicy.ts"));
@@ -479,17 +475,6 @@ test("Gemma4 proposal markers and user options are protocol, not chat text", () 
     assert.match(cleaned, /\| 问题 \| 修复 \|/);
     assert.doesNotMatch(cleaned, /PROPOSAL|user_options|<option|tool_use|<tool>|read_file|src\/App\.tsx/i);
   }
-
-  const normalized = normalizeAssistantTurn({
-    content: raw,
-    toolCalls: [],
-    finishReason: "stop",
-  });
-  assert.match(normalized.visibleText, /# 修复计划/);
-  assert.doesNotMatch(normalized.visibleText, /PROPOSAL|user_options|tool_use|read_file/i);
-  assert.equal(normalized.replyOptions.length, 1);
-  assert.equal(normalized.toolCalls.length, 1);
-  assert.equal(normalized.toolCalls[0].name, "read_file");
 });
 
 test("streaming display policy holds every preapproval Plan candidate outside Capsule", () => {

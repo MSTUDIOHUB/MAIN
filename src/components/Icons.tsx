@@ -1,5 +1,4 @@
 // @ts-nocheck
-import React from "react";
 
 export const createIcon = (svgContent) => ({ className, ...props }) => (
   <svg {...props} className={className ? `shrink-0 ${className}` : "shrink-0 w-4 h-4"} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -14,7 +13,6 @@ export const IconTerminal = createIcon(<><polyline points="4 17 10 11 4 5" /><li
 export const IconColumns = createIcon(<><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><line x1="12" y1="3" x2="12" y2="21" /></>);
 export const IconClose = createIcon(<><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></>);
 export const IconImageIcon = createIcon(<><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" /></>);
-export const IconAgent = createIcon(<path d="M12 2a2 2 0 0 1 2 2c0 1.1-.9 2-2 2s-2-.9-2-2a2 2 0 0 1 2-2zm0 6c2.67 0 8 1.34 8 4v2H4v-2c0-2.66 5.33-4 8-4z" />);
 export const IconSubagent = createIcon(<><rect x="5" y="5" width="14" height="11" rx="3" /><path d="M9 16v2" /><path d="M15 16v2" /><path d="M8 21c.8-1.3 2.2-2 4-2s3.2.7 4 2" /><circle cx="9.5" cy="10.5" r=".75" fill="currentColor" stroke="none" /><circle cx="14.5" cy="10.5" r=".75" fill="currentColor" stroke="none" /><path d="M12 5V2" /></>);
 export const IconSubagentClosed = createIcon(<><rect x="5" y="4" width="14" height="11" rx="3" /><circle cx="9.5" cy="9.5" r=".75" fill="currentColor" stroke="none" /><circle cx="14.5" cy="9.5" r=".75" fill="currentColor" stroke="none" /><path d="M8 20h8" /></>);
 export const IconChat = createIcon(<><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></>);
@@ -48,8 +46,6 @@ export const IconFileVideo = createIcon(<><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 
 export const IconSave = createIcon(<><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" /><polyline points="17 21 17 13 7 13 7 21" /><polyline points="7 3 7 8 15 8" /></>);
 export const IconTool = createIcon(<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />);
 export const IconStop = createIcon(<rect x="6" y="6" width="12" height="12" rx="1" />);
-export const IconPlay = createIcon(<polygon points="8 5 19 12 8 19 8 5" />);
-export const IconPause = createIcon(<><rect x="7" y="5" width="3" height="14" rx="1" /><rect x="14" y="5" width="3" height="14" rx="1" /></>);
 export const IconRefresh = createIcon(<><polyline points="23 4 23 10 17 10" /><polyline points="1 20 1 14 7 14" /><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10" /><path d="M20.49 15a9 9 0 0 1-14.85 3.36L1 14" /></>);
 export const IconGitBranch = createIcon(<><line x1="6" y1="3" x2="6" y2="15" /><circle cx="18" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><path d="M18 9a9 9 0 0 1-9 9" /></>);
 export const IconGitCommit = createIcon(<><circle cx="12" cy="12" r="3" /><line x1="3" y1="12" x2="9" y2="12" /><line x1="15" y1="12" x2="21" y2="12" /></>);
@@ -59,9 +55,6 @@ export const IconGitHub = ({ className, ...props }) => (
     <path d="M12 2C6.48 2 2 6.58 2 12.26c0 4.52 2.86 8.36 6.84 9.72.5.1.68-.22.68-.5 0-.24-.01-1.05-.01-1.9-2.78.62-3.37-1.22-3.37-1.22-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.89 1.56 2.34 1.11 2.91.85.09-.66.35-1.11.63-1.37-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.31.1-2.72 0 0 .84-.28 2.75 1.05A9.32 9.32 0 0 1 12 6.93c.85 0 1.7.12 2.5.34 1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.46.1 2.72.64.72 1.03 1.64 1.03 2.76 0 3.94-2.34 4.8-4.57 5.06.36.32.68.94.68 1.9 0 1.37-.01 2.47-.01 2.81 0 .28.18.6.69.5A10.08 10.08 0 0 0 22 12.26C22 6.58 17.52 2 12 2Z" />
   </svg>
 );
-export const IconTrash2 = createIcon(<><polyline points="3 6 5 6 21 6" /><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /><path d="M10 11v6" /><path d="M14 11v6" /><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" /></>);
-export const IconLock = createIcon(<><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V8a4 4 0 1 1 8 0v3" /></>);
-export const IconUnlock = createIcon(<><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V8a4 4 0 0 1 7.6-1.8" /></>);
 export const IconLogoM = ({ className, style, ...props }) => (
   <svg {...props} className={className ? `shrink-0 ${className}` : "shrink-0 w-6 h-6"} viewBox="150 190 220 150" fill="currentColor" style={style}>
     <path d="M323.961 212.5V307L297.98 322V243.983L258.98 266.5L219.98 243.983V322L194 307V212.5L206.99 205L258.98 235.017L310.971 205L323.961 212.5Z" />

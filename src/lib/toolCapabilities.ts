@@ -796,10 +796,6 @@ function classifyMcpToolDescription(text: string): ToolRiskLevel {
   return "external_write";
 }
 
-export function classifyMcpToolName(name: string): ToolRiskLevel {
-  return classifyMcpTool({ name, description: "", inputSchema: null });
-}
-
 function buildServerLookup(servers: MCPServer[]): Record<string, MCPServer> {
   const lookup: Record<string, MCPServer> = {};
   for (const server of servers) {

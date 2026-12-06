@@ -527,31 +527,6 @@ test("initial plus explicit and auto resumes form attempts 1→2→3 with exact 
   assert.equal(isPlanLifecycleExecutionAuthorized(state), true);
 });
 
-test("bounded auto-resume issues a one-shot child handoff from the exact checkpoint", () => {
-  const issued = issuePlanAutoResumeAttempt({
-    lifecycle: executingState(),
-    instruction: "continue from checkpoint",
-    checkpointHash: "checkpoint-sha256-1",
-    executionRunId: "run-execution-2",
-    executionLeaseId: "execution-lease-2",
-    authorizationRequestId: "checkpoint-request-2",
-    issuedAt: 50,
-    pause: {
-      reason: "max_iterations_auto_resume",
-      resultKind: "partial",
-      resumeCondition: "bounded_auto_resume_checkpoint",
-    },
-  });
-  assert.equal(issued.ok, true);
-  assert.equal(issued.lifecycle.status, "handoff_pending");
-  assert.equal(issued.lifecycle.lastIssuedAttempt, 2);
-  assert.equal(issued.handoff.executionRunId, "run-execution-2");
-  assert.equal(issued.handoff.parentRunId, "run-execution-1");
-  assert.equal(issued.handoff.executionAttempt, 2);
-  assert.equal(issued.lifecycle.execution.runId, "run-execution-1");
-  assert.equal(issued.lifecycle.executionLease.authorization.kind, "auto_resume_checkpoint");
-});
-
 test("tool approval continuation requires the exact paused Run and action decision", () => {
   const paused = pauseExecuting(executingState(), 50, {
     reason: "tool_permission",

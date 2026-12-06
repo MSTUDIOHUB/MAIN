@@ -1,8 +1,5 @@
 export type AgentLoopResultKind = "success" | "partial" | "blocked" | "error";
 
-/** Canonical reason shared by the producer and owner of a user-choice pause. */
-export const USER_CHOICE_PAUSE_REASON = "awaiting_user_choice" as const;
-
 export type AgentLoopPauseKind =
   | "action_required"
   | "no_action"
@@ -161,16 +158,4 @@ export function normalizeAgentLoopOutcome(
     normalizeReason(input?.reason, `agent_loop_unknown_outcome:${status || "missing"}`),
     "error",
   );
-}
-
-export function isSuccessfulAgentLoopOutcome(
-  outcome: AgentLoopOutcome,
-): outcome is Extract<AgentLoopOutcome, { status: "completed" }> {
-  return outcome.status === "completed" && outcome.resultKind === "success";
-}
-
-export function isErrorAgentLoopOutcome(
-  outcome: AgentLoopOutcome,
-): outcome is Extract<AgentLoopOutcome, { status: "completed" }> {
-  return outcome.status === "completed" && outcome.resultKind === "error";
 }

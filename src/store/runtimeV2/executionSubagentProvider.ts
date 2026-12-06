@@ -81,12 +81,14 @@ export async function requestRuntimeV2ChildStep(input: {
         ...input.messages,
         {
           role: "system" as const,
+          runtimeSystemOrigin: "main_runtime_v2" as const,
           content: buildRuntimeLanguageDirective(input.ports.context.phaseLanguage),
         },
         ...(input.responseMode === "action_or_final" &&
             input.recoveryOccurrence > 0
           ? [{
               role: "system" as const,
+              runtimeSystemOrigin: "main_runtime_v2" as const,
               content:
                 `CHILD_RECOVERY_PIVOT ${input.recoveryOccurrence}: the previous child step produced no new evidence. Use a genuinely different allowed read/validation action for one named missing fact, or conclude from retained evidence. Do not repeat the closed action.`,
             }]
@@ -94,12 +96,14 @@ export async function requestRuntimeV2ChildStep(input: {
         ...(attempt.textEnvelope
           ? [{
               role: "system" as const,
+              runtimeSystemOrigin: "main_runtime_v2" as const,
               content: containsProviderTextEnvelopePrompt(
                 input.ports.context.phaseLanguage,
                 input.responseMode === "report_required",
               ),
             }, {
               role: "system" as const,
+              runtimeSystemOrigin: "main_runtime_v2" as const,
               content: compactTextEnvelopeCatalog(input.tools),
             }]
           : []),

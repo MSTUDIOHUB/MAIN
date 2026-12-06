@@ -12,19 +12,24 @@ const resources = path.resolve(directory);
 const runtime = path.join(resources, "browser-runtime", "runtime");
 const script = path.join(resources, "scripts", "browser_evaluate.mjs");
 const manifest = JSON.parse(await readFile(path.join(runtime, "manifest.json"), "utf8"));
-if (expectedPlatforms.length) assert.deepEqual([...manifest.platforms].sort(), [...expectedPlatforms].sort());
+const isOnDemand = manifest.mode === "on_demand";
 const platform = `${process.platform}-${process.arch}`;
-assert.ok(manifest.platforms.includes(platform), `The artifact lacks its host browser runtime for ${platform}`);
-
-for (const target of manifest.platforms) {
-  const windows = target.startsWith("win32");
-  const binDir = path.join(runtime, target);
-  assert.ok((await stat(path.join(binDir, windows ? "node.exe" : "node"))).isFile());
-  assert.ok((await stat(path.join(binDir, "chromium", windows ? "chrome-headless-shell.exe" : "chrome-headless-shell"))).isFile());
+let node = process.execPath;
+if (isOnDemand) {
+  assert.ok((await stat(path.join(runtime, "playwright-core", "index.mjs"))).isFile(), "on_demand runtime must ship playwright-core");
+} else {
+  if (expectedPlatforms.length) assert.deepEqual([...manifest.platforms].sort(), [...expectedPlatforms].sort());
+  assert.ok(manifest.platforms.includes(platform), `The artifact lacks its host browser runtime for ${platform}`);
+  for (const target of manifest.platforms) {
+    const windows = target.startsWith("win32");
+    const binDir = path.join(runtime, target);
+    assert.ok((await stat(path.join(binDir, windows ? "node.exe" : "node"))).isFile());
+    assert.ok((await stat(path.join(binDir, "chromium", windows ? "chrome-headless-shell.exe" : "chrome-headless-shell"))).isFile());
+  }
+  node = path.join(runtime, platform, process.platform === "win32" ? "node.exe" : "node");
+  const { stdout } = await promisify(execFile)(node, ["--version"], { timeout: 10_000 });
+  assert.equal(stdout.trim(), `v${manifest.nodeVersion}`);
 }
-const node = path.join(runtime, platform, process.platform === "win32" ? "node.exe" : "node");
-const { stdout } = await promisify(execFile)(node, ["--version"], { timeout: 10_000 });
-assert.equal(stdout.trim(), `v${manifest.nodeVersion}`);
 
 const workspace = await mkdtemp(path.join(tmpdir(), "main-packaged-browser-smoke-"));
 const server = createServer((_request, response) => {
@@ -43,7 +48,7 @@ function evaluate(url, actions = "click: #restart", checks = "text: Ready", fixt
       cwd: workspace,
       env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: path.join(workspace, "no-host-browser-cache") },
       stdio: ["pipe", "pipe", "pipe"],
-      timeout: 30_000,
+      timeout: isOnDemand ? 120_000 : 30_000,
     });
     let result = "";
     let diagnostics = "";

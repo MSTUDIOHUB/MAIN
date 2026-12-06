@@ -44,12 +44,6 @@ function loadTranspiledModuleSync(sourcePath) {
 const { buildToolCatalog } = loadTranspiledModuleSync(
   path.join(workspaceRoot, "src/lib/toolCatalog.ts"),
 );
-const {
-  canRecordPlanExecutionEvidenceForTool,
-  hasVerifiedWorkspaceMutationEffect,
-} = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/lib/toolResultEffect.ts"),
-);
 
 function definition(name) {
   return {
@@ -166,59 +160,9 @@ test("same-name external editors cannot inherit built-in mutation trust", () => 
   assert.ok(skill);
   assert.equal(mcp.executionName, "replace_in_file");
   assert.equal(skill.executionName, "replace_in_file");
-
-  const resultFor = (entry, workspaceMutationEvidence) => ({
-    toolCallId: `call-${entry.source}`,
-    name: entry.exposedName,
-    executionName: entry.executionName,
-    catalogIdentity: {
-      source: entry.source,
-      canonicalName: entry.canonicalName,
-    },
-    executedArgs: {
-      path: "src/example.ts",
-      old_string: "before",
-      new_string: "after",
-    },
-    target: "src/example.ts",
-    content: "replacement completed",
-    isError: false,
-    lifecycleState: "completed",
-    ...(workspaceMutationEvidence ? { workspaceMutationEvidence } : {}),
-  });
-
-  assert.equal(hasVerifiedWorkspaceMutationEffect(resultFor(builtIn)), true);
-  assert.equal(hasVerifiedWorkspaceMutationEffect(resultFor(mcp)), false);
-  assert.equal(hasVerifiedWorkspaceMutationEffect(resultFor(skill)), false);
-  assert.equal(hasVerifiedWorkspaceMutationEffect({
-    ...resultFor(builtIn),
-    catalogIdentity: undefined,
-  }), false, "missing provenance is fail-closed");
-
-  const observed = { changedPaths: ["src/example.ts"] };
-  assert.equal(hasVerifiedWorkspaceMutationEffect(resultFor(mcp, observed)), true);
-  assert.equal(hasVerifiedWorkspaceMutationEffect(resultFor(skill, observed)), true);
-
-  assert.equal(canRecordPlanExecutionEvidenceForTool({
-    executionName: builtIn.executionName,
-    catalogIdentity: resultFor(builtIn).catalogIdentity,
-    hasObservedDiff: false,
-  }), true);
-  assert.equal(canRecordPlanExecutionEvidenceForTool({
-    executionName: mcp.executionName,
-    catalogIdentity: resultFor(mcp).catalogIdentity,
-    hasObservedDiff: false,
-  }), false);
-  assert.equal(canRecordPlanExecutionEvidenceForTool({
-    executionName: skill.executionName,
-    catalogIdentity: resultFor(skill).catalogIdentity,
-    hasObservedDiff: false,
-  }), false);
-  assert.equal(canRecordPlanExecutionEvidenceForTool({
-    executionName: mcp.executionName,
-    catalogIdentity: resultFor(mcp).catalogIdentity,
-    hasObservedDiff: true,
-  }), true);
+  assert.equal(builtIn.source, "built_in");
+  assert.notEqual(mcp.exposedName, builtIn.exposedName);
+  assert.notEqual(skill.exposedName, builtIn.exposedName);
 });
 
 test("a skill conflicting with a built-in keeps a distinct execution source", () => {

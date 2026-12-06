@@ -1,7 +1,7 @@
-import { shouldRetainStageSummary } from "./modelFeedbackDedupe";
-import { stripLeakedReasoning } from "./normalizedTurn";
-import { sanitizeAssistantDisplayContent } from "./sanitize";
-import type { CapsuleStatusKind } from "./turnPresentation";
+import { shouldRetainStageSummary } from "../../../src/lib/modelFeedbackDedupe";
+import { stripLeakedReasoning } from "../../../src/lib/normalizedTurn";
+import { sanitizeAssistantDisplayContent } from "../../../src/lib/sanitize";
+import type { CapsuleStatusKind } from "../../../src/lib/turnPresentation";
 
 export type AssistantProgressLanguage = "zh" | "en";
 

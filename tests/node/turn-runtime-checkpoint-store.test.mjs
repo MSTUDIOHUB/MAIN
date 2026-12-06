@@ -491,44 +491,6 @@ test("session persistence drops recursive Store fields and stays size-stable", (
   assert.deepEqual(JSON.parse(thirdEncoding), JSON.parse(secondEncoding));
 });
 
-test("store round-trips only the exact Session-owned subagent closure receipt ledger", () => {
-  const snapshot = buildExactPendingReviewSnapshot();
-  const ledger = closureReceiptRuntime.createSubagentClosureReceiptLedger({
-    owner: {
-      workspaceKey: workspace,
-      sessionKey,
-      sessionEpoch,
-    },
-    now: 110,
-  });
-  snapshot.subagentClosureReceiptLedger = ledger;
-
-  const built = store.buildSessionRuntimeSnapshotFromStoreState({
-    ...snapshot,
-    currentWorkspace: workspace,
-    currentSessionId: sessionId,
-  });
-  assert.deepEqual(built.subagentClosureReceiptLedger, ledger);
-
-  const sanitized = store.sanitizeSessionRuntimeSnapshotForPersist(snapshot);
-  assert.deepEqual(sanitized.subagentClosureReceiptLedger, ledger);
-
-  const restored = store.normalizeSessionRuntimeSnapshot(snapshot, restoreOptions());
-  assert.deepEqual(restored.subagentClosureReceiptLedger, ledger);
-
-  const crossWorkspace = store.normalizeSessionRuntimeSnapshot(
-    snapshot,
-    restoreOptions({ workspacePath: "/repo/other-workspace" }),
-  );
-  assert.equal(crossWorkspace.subagentClosureReceiptLedger, null);
-
-  const crossEpoch = store.normalizeSessionRuntimeSnapshot(
-    snapshot,
-    restoreOptions({ expectedSessionEpoch: "checkpoint-plan-epoch-replaced" }),
-  );
-  assert.equal(crossEpoch.subagentClosureReceiptLedger, null);
-});
-
 test("cold restore revokes stale Plan approval identity and workspace ownership", () => {
   const staleRequestSnapshot = buildExactPendingReviewSnapshot();
   staleRequestSnapshot.activeActionRequest = {

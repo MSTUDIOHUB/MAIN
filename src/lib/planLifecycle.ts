@@ -1579,5 +1579,3 @@ export function migrateLegacyPlanLifecycle(
     lastIssuedAttempt: 0,
   });
 }
-
-export const migrateLegacyPlanLifecycleState = migrateLegacyPlanLifecycle;

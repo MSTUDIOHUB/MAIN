@@ -39,39 +39,6 @@ export interface PlannedValidationHarness {
   binding: PlannedValidationHarnessBinding;
 }
 
-function record(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
-function boundedString(value: unknown, maxChars = 500): string {
-  const text = typeof value === "string" ? value.trim() : "";
-  return text && text.length <= maxChars && !/[\u0000-\u001f]/.test(text) ? text : "";
-}
-
-export function normalizePlannedValidationHarness(value: unknown): PlannedValidationHarness | null {
-  const input = record(value);
-  const binding = record(input?.binding);
-  if (!input || !binding) return null;
-  const surface = input.surface === "browser" || input.surface === "desktop"
-    ? input.surface
-    : null;
-  const ownerRef = boundedString(input.ownerRef);
-  if (!surface || !ownerRef) return null;
-  if (binding.kind === "direct_target") {
-    const targetRef = boundedString(binding.targetRef);
-    return targetRef ? { surface, ownerRef, binding: { kind: "direct_target", targetRef } } : null;
-  }
-  if (binding.kind === "manifest_script") {
-    const manifestRef = boundedString(binding.manifestRef);
-    const scriptName = boundedString(binding.scriptName, 80);
-    if (!manifestRef || !/^[A-Za-z0-9:_-]{1,80}$/.test(scriptName)) return null;
-    return { surface, ownerRef, binding: { kind: "manifest_script", manifestRef, scriptName } };
-  }
-  return null;
-}
-
 function normalizeInteractionTarget(value: string): string {
   return String(value || "")
     .trim()

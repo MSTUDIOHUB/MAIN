@@ -1,18 +1,11 @@
 import {
-  analyzePtyObservationResult,
   isLocalDevServerHealthProbeCommand,
   localDevServerUrlsShareOrigin,
   resolveDevServerRuntimeState,
-} from "./devServerRuntime";
+} from "../../../src/lib/devServerRuntime";
 import {
-  browserResultLooksSuccessful,
-  commandResultLooksSuccessful,
-  resolveStructuredDesktopAutomationOutcome,
-} from "./planEvidence";
-import {
-  parseToolFeedbackEnvelope,
   type ToolFeedbackStatus,
-} from "./toolFeedbackEnvelope";
+} from "../../../src/lib/toolFeedbackEnvelope";
 import {
   classifyFiniteValidationCommandCapability,
   isFinitePlanValidationCommand,
@@ -21,13 +14,12 @@ import {
   type PlanExecutionEvidenceEntry,
   type PlanTask,
   type ValidationObligation,
-} from "./workflowModels";
+} from "../../../src/lib/workflowModels";
 import {
   looksLikeExplicitShellCommandInput,
   type CommandDirective,
-} from "./runIntent";
-import type { RecoveryActionContract } from "./executeRecoveryTools";
-import { isWorkspaceMutationToolName } from "./workspaceMutationTools";
+} from "../../../src/lib/runIntent";
+import { isWorkspaceMutationToolName } from "../../../src/lib/workspaceMutationTools";
 
 export const VERIFICATION_TOOL_NAMES = new Set([
   "run_command",
@@ -118,39 +110,6 @@ export function hasSuccessfulWorkspaceMutationEvidence(input: {
     entry.kind === "file" &&
     isWorkspaceMutationToolName(entry.sourceTool) &&
     isSuccessfulStructuredEvidence(entry)
-  );
-}
-
-/**
- * Decide max-iteration continuation from trusted transaction evidence only.
- * Tool-call prose and successful cache/policy responses never participate.
- */
-export function hasDurableExecutionProgress(input: {
-  ledger: PlanExecutionEvidenceEntry[];
-  transactionId?: string | null;
-  recoveryActionContract: Pick<RecoveryActionContract, "ptyGeneration">;
-}): boolean {
-  const ledger = scopeExecutionEvidenceLedger(input.ledger, input.transactionId);
-  if (ledger.some((entry) => isSuccessfulStructuredEvidence(entry) && (
-    (entry.kind === "file" && isWorkspaceMutationToolName(entry.sourceTool)) ||
-    (entry.kind === "cmd" && entry.sourceTool === "run_command" &&
-      isFinitePlanValidationCommand(entry.value || entry.target || "")) ||
-    entry.kind === "browser_dom" || entry.kind === "browser_screenshot"
-  ))) return true;
-
-  const generation = input.recoveryActionContract.ptyGeneration;
-  if (typeof generation !== "number") return false;
-  const devServerState = resolveDevServerRuntimeState(ledger);
-  return devServerState.status === "ready" &&
-    devServerState.foregroundGeneration === generation &&
-    ledger.some((entry) =>
-    entry.sourceTool === "execute_command" &&
-    (entry.observationStatus === "pending" || entry.observationStatus === "running") &&
-    entry.foregroundGeneration === generation
-  ) && ledger.some((entry) =>
-    PTY_OBSERVATION_TOOL_NAMES.has(entry.sourceTool) &&
-    entry.observationStatus === "ready" &&
-    entry.foregroundGeneration === generation
   );
 }
 
@@ -826,45 +785,4 @@ export function buildExecuteEvidenceClosureAudit(input: {
     completionAllowed: gap === "none",
     gap,
   };
-}
-
-/**
- * Provider-neutral verification classification shared by the live loop and
- * Goal continuation replay. Starting or typing into a PTY is progress; only a
- * later ready observation verifies the long-lived process.
- */
-export function isSuccessfulVerificationToolObservation(
-  observation: VerificationToolObservation,
-): boolean {
-  if (
-    observation.isError ||
-    observation.internalFeedback ||
-    !VERIFICATION_TOOL_NAMES.has(observation.name)
-  ) {
-    return false;
-  }
-
-  const parsedFeedback = parseToolFeedbackEnvelope(observation.content || "");
-  const feedbackStatus = observation.feedbackStatus ?? parsedFeedback?.envelope.status ?? null;
-  if (feedbackStatus !== null && feedbackStatus !== "completed") return false;
-  const content = parsedFeedback?.body ?? observation.content ?? "";
-
-  if (observation.name === "browser_evaluate") {
-    return browserResultLooksSuccessful(content);
-  }
-  if (observation.name === "computer_use") {
-    return resolveStructuredDesktopAutomationOutcome(content, {
-      requireCausalInteraction: true,
-    }) === "verified";
-  }
-  if (observation.name === "execute_command") {
-    return false;
-  }
-  if (PTY_OBSERVATION_TOOL_NAMES.has(observation.name)) {
-    return analyzePtyObservationResult(content).status === "ready";
-  }
-  if (observation.name === "run_command") {
-    return commandResultLooksSuccessful(observation.name, content);
-  }
-  return false;
 }

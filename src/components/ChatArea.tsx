@@ -3,7 +3,7 @@ import { useUnityEditorReconnect } from "./useUnityEditorReconnect";
 import { runtimeV2GuidanceDelivery } from "../lib/runtime-v2/guidance";
 import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { IconAt, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconColumns, IconFile, IconFileText, IconFolder, IconImageIcon, IconLogoM, IconSettings, IconStop, IconSubagent, IconSubagentClosed, IconTerminal, IconZap } from "./Icons";
+import { IconAt, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconColumns, IconFile, IconFileText, IconFolder, IconImageIcon, IconLogoM, IconSubagent, IconSubagentClosed, IconTerminal, IconZap } from "./Icons";
 import StudioHexCheckbox from "./StudioHexCheckbox";
 import TurnTaskProgressCard from "./TurnTaskProgressCard";
 import { renderCompactMarkdownInline, renderCompactMarkdownText } from "./compactMarkdown";
@@ -24,7 +24,7 @@ import PlanApprovalDialog from "./PlanApprovalDialog";
 import { samePlanDocumentRef } from "../lib/planDocuments";
 import { resolveAutoScrollState } from "../lib/chatScroll";
 import { parseMessageContent } from "../lib/messageParser";
-import { sanitizeAIOutput, sanitizeAssistantDisplayContent, sanitizeVisibleAssistantText } from "../lib/sanitize";
+import { sanitizeAssistantDisplayContent, sanitizeVisibleAssistantText } from "../lib/sanitize";
 import { stripLeakedReasoning } from "../lib/normalizedTurn";
 import {
   deriveThoughtDisplay,
@@ -42,41 +42,13 @@ import {
   deriveTurnElapsedSeconds,
   resolveTurnRunTimeWindow,
 } from "../lib/turnElapsedTime";
-import {
-  buildPlanTaskEvidenceAudit,
-  deriveVisibleConversationTurnStatus,
-  hasLivePlanWorkspace,
-  isConversationTurnRuntimeClosed,
-  isGenericConversationTitle,
-  isEphemeralPlanArtifactPath,
-  normalizeConversationDisplayTitle,
-  isPlanConversationTurn,
-  looksLikeReasoningLeakTitle,
-  resolveActiveConversationTurn,
-  resolvePinnedConversationTurn,
-  summarizePlanIntent,
-  isPlanTaskAwaitingBrowserValidation,
-  isPlanTaskAwaitingExternalValidation,
-  type ConversationTurn,
-  type ReplyOption,
-} from "../lib/workflowModels";
+import { buildPlanTaskEvidenceAudit, deriveVisibleConversationTurnStatus, hasLivePlanWorkspace, isConversationTurnRuntimeClosed, isGenericConversationTitle, isEphemeralPlanArtifactPath, normalizeConversationDisplayTitle, isPlanConversationTurn, resolveActiveConversationTurn, resolvePinnedConversationTurn, summarizePlanIntent, isPlanTaskAwaitingBrowserValidation, isPlanTaskAwaitingExternalValidation, type ConversationTurn } from "../lib/workflowModels";
 import { resolveConversationTurnIntent } from "../lib/runIntent";
 import { formatPlanExecutionProgressSnapshot, summarizePlanExecutionProgressSnapshot } from "../lib/planExecutionRecovery";
-import {
-  countCompletedToolCalls,
-  type ChatOperationCluster,
-} from "../lib/toolUiGrouping";
+import { type ChatOperationCluster } from "../lib/toolUiGrouping";
 import { buildLiveTurnProcessTimelineModel, buildTurnProcessArchiveModel, type TurnArchiveStep } from "../lib/turnProcessArchive";
-import { getChatFeedbackStatusCopy, normalizeChatFeedbackStatus } from "../lib/chatFeedback";
-import { appendDebugLog } from "../lib/debugLog";
-import type { UserContextItem } from "../lib/userContextItems";
-import {
-  AGENT_CONTENT_PREVIEW_CHARS,
-  STREAMING_AGENT_CONTENT_PREVIEW_CHARS,
-  formatTokenCount,
-  getDisplayAgentContent,
-  normalizeTranscriptDedupeText,
-} from "../lib/chat/chatContentPreview";
+import { getChatFeedbackStatusCopy, normalizeChatFeedbackStatus } from "../lib/chatFeedback";import type { UserContextItem } from "../lib/userContextItems";
+import { AGENT_CONTENT_PREVIEW_CHARS, STREAMING_AGENT_CONTENT_PREVIEW_CHARS, formatTokenCount, getDisplayAgentContent } from "../lib/chat/chatContentPreview";
 import { shouldRetainStageSummary } from "../lib/modelFeedbackDedupe";
 import {
   getAgentVisibleMarkdownText,
@@ -332,32 +304,6 @@ function VisualContextDeliveryBadge({
   );
 }
 
-function getStageLabel(stage: any, language: "zh" | "en"): string {
-  const zh: any = {
-    idle: "待生成",
-    plan: "计划",
-    requirements: "需求",
-    design: "历史计划",
-    tasks: "任务",
-    bugfix: "修复",
-    ready_to_execute: "待执行",
-    executing: "执行中",
-    completed: "已完成",
-  };
-  const en: any = {
-    idle: "Idle",
-    plan: "Plan",
-    requirements: "Requirements",
-    design: "Legacy Plan",
-    tasks: "Tasks",
-    bugfix: "Bugfix",
-    ready_to_execute: "Ready",
-    executing: "Executing",
-    completed: "Completed",
-  };
-  return (language === "zh" ? zh : en)[stage] || String(stage);
-}
-
 function UserImagePreviewModal({
   item,
   onClose,
@@ -438,75 +384,6 @@ function getTurnStatusTone(status: string): string {
     default:
       return "border-[#27272a] bg-[#09090b] text-[#a1a1aa]";
   }
-}
-
-function TurnSummaryCard({
-  turn,
-  hiddenCount,
-  fallbackSummary,
-  onOpenPlan,
-  onExpand,
-  embedded = false,
-  copy,
-  chatFontSize = 13,
-}: {
-  turn: ConversationTurn;
-  hiddenCount: number;
-  fallbackSummary?: string;
-  onOpenPlan?: () => void;
-  onExpand?: () => void;
-  embedded?: boolean;
-  copy: {
-    summary: string;
-    collapsedSummary: string;
-    expandHistory: (count: number) => string;
-    openPlan: string;
-  };
-  chatFontSize?: number;
-}) {
-  const cleanTurnSummary = sanitizeAIOutput(turn.summary || "");
-  const summaryText = (looksLikeReasoningLeakTitle(cleanTurnSummary) ? "" : cleanTurnSummary) || sanitizeAIOutput(fallbackSummary || "") || copy.collapsedSummary;
-  const shellClass = embedded
-    ? "rounded-none bg-transparent px-1 py-1"
-    : "rounded-2xl border border-[#1f1f23] bg-[#09090b] px-4 py-3";
-
-  return (
-    <div data-testid="turn-summary-card" className={shellClass}>
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0 flex-1">
-          <div className="text-[11px] uppercase tracking-[0.18em] text-[#71717a] flex items-center gap-1.5">
-            <IconFileText className="h-3.5 w-3.5 shrink-0" />
-            {copy.summary}
-          </div>
-          <div className="mt-2 text-[13px] leading-relaxed text-[#e4e4e7]">
-            <MarkdownRenderer
-              content={summaryText}
-              baseFontSize={chatFontSize}
-              sourceId={`turn-summary-${turn.id}`}
-            />
-          </div>
-          {hiddenCount > 0 && (
-            <button
-              onClick={onExpand}
-              className="mt-3 inline-flex items-center rounded-full border border-[#27272a] bg-[#050507] px-3 py-1 text-[11px] text-[#a1a1aa] transition-colors hover:border-[#3f3f46] hover:text-[#f4f4f5]"
-            >
-              {copy.expandHistory(hiddenCount)}
-            </button>
-          )}
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          {isPlanConversationTurn(turn) && onOpenPlan && (
-            <button
-              onClick={onOpenPlan}
-              className="theme-plan-button rounded-full border px-3 py-1.5 text-[11px] transition-colors"
-            >
-              {copy.openPlan}
-            </button>
-          )}
-        </div>
-      </div>
-    </div>
-  );
 }
 
 function ContextCompressionNotice({ block, language }: { block: any; language: "zh" | "en" }) {
@@ -782,155 +659,6 @@ function PlanExecutionSystemNotice({ block, language }: { block: any; language: 
   );
 }
 
-function ProgressBlock({
-  block,
-  language,
-}: {
-  block: any;
-  language: "zh" | "en";
-}) {
-  const phase = String(block.phase || "investigating");
-  const status = String(block.status || "running");
-  const title = String(block.title || (language === "zh" ? "正在推进" : "Working"));
-  const why = String(block.why || "");
-  const action = String(block.action || "");
-  const evidence = String(block.evidence || "");
-  const evidenceExcerpt = String(block.evidenceExcerpt || "");
-  const observedFact = String(block.observedFact || "");
-  const hypothesisStatus = String(block.hypothesisStatus || "");
-  const next = String(block.next || "");
-  const targets = Array.isArray(block.targets) ? block.targets.filter(Boolean).slice(0, 3) : [];
-  const phaseLabel = language === "zh"
-    ? phase === "understanding" ? "理解目标"
-      : phase === "editing" ? "修改中"
-      : phase === "verifying" ? "验证中"
-      : phase === "blocked" ? "受阻"
-      : phase === "summarizing" ? "整理中"
-      : "调查中"
-    : phase === "understanding" ? "Understanding"
-      : phase === "editing" ? "Editing"
-      : phase === "verifying" ? "Verifying"
-      : phase === "blocked" ? "Blocked"
-      : phase === "summarizing" ? "Summarizing"
-      : "Investigating";
-  const statusLabel = language === "zh"
-    ? status === "done" ? "完成" : status === "failed" ? "失败" : "进行中"
-    : status === "done" ? "Done" : status === "failed" ? "Failed" : "Running";
-  const Icon = phase === "editing"
-    ? IconCode
-    : phase === "verifying"
-    ? IconTerminal
-    : phase === "blocked"
-    ? IconClose
-    : phase === "summarizing"
-    ? IconColumns
-    : IconFileText;
-  const statusClass = status === "failed"
-    ? "text-[#fb7185] border-[rgba(251,113,133,0.28)] bg-[rgba(251,113,133,0.08)]"
-    : status === "done"
-    ? "text-[#86efac] border-[rgba(52,211,153,0.22)] bg-[rgba(52,211,153,0.08)]"
-    : "text-[#93c5fd] border-[rgba(96,165,250,0.28)] bg-[rgba(96,165,250,0.1)]";
-
-  return (
-    <div data-testid="progress-block" data-phase={phase} data-status={status} className="ml-9 w-full max-w-[min(820px,calc(100%-2.25rem))]">
-      <div className="rounded-xl border border-[color-mix(in_srgb,var(--accent-light)_28%,transparent)] bg-[color-mix(in_srgb,var(--accent)_8%,#050505)] px-3.5 py-3 shadow-sm">
-        <div className="flex min-w-0 items-start gap-3">
-          <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[rgba(96,165,250,0.18)] bg-[rgba(96,165,250,0.08)] text-[#93c5fd]">
-            {status === "running" ? (
-              <span className="h-2.5 w-2.5 rounded-full bg-[#60a5fa] shadow-[0_0_10px_rgba(96,165,250,0.75)] animate-pulse" />
-            ) : (
-              <Icon className="h-3.5 w-3.5" />
-            )}
-          </span>
-          <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <span className="text-[10px] font-medium uppercase tracking-[0.16em] text-[#93c5fd]">{phaseLabel}</span>
-              <span className={`rounded-full border px-2 py-0.5 text-[10px] ${statusClass}`}>{statusLabel}</span>
-              {targets.length > 0 && (
-                <span className="min-w-0 truncate text-[10px] text-[var(--surface-text-muted)]">
-                  {targets.join(language === "zh" ? "、" : ", ")}
-                </span>
-              )}
-            </div>
-            <div className="mt-1 text-[13px] font-semibold leading-5 text-[var(--surface-text)]">{title}</div>
-            {why && (
-              <div data-testid="progress-why" className="mt-1 text-[12px] leading-5 text-[var(--surface-text-subtle)]">{why}</div>
-            )}
-            {(action || observedFact || evidenceExcerpt || evidence || next) && (
-              <div className="mt-2 grid gap-1.5 text-[11px] leading-5 text-[var(--surface-text-subtle)]">
-                {action && <div><span className="text-[#93c5fd]">{language === "zh" ? "动作：" : "Action: "}</span>{action}</div>}
-                {observedFact && <div><span className="text-[#a5b4fc]">{language === "zh" ? "观察：" : "Observed: "}</span>{observedFact}</div>}
-                {evidenceExcerpt && <div><span className="text-[#c4b5fd]">{language === "zh" ? "证据摘录：" : "Evidence excerpt: "}</span>{evidenceExcerpt}</div>}
-                {evidence && <div><span className="text-[#a5b4fc]">{language === "zh" ? "证据：" : "Evidence: "}</span>{evidence}</div>}
-                {hypothesisStatus && <div><span className="text-[#fbbf24]">{language === "zh" ? "状态：" : "Status: "}</span>{hypothesisStatus}</div>}
-                {next && <div><span className="text-[#86efac]">{language === "zh" ? "下一步：" : "Next: "}</span>{next}</div>}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function PlanShortcutCard({
-  turn,
-  hasPlanContent,
-  canOpenPlan,
-  onOpenPlan,
-  copy,
-}: {
-  turn: ConversationTurn;
-  hasPlanContent: boolean;
-  canOpenPlan: boolean;
-  onOpenPlan: () => void;
-  copy: {
-    planLabel: string;
-    describePlan: (prompt: string, maxLength?: number) => string;
-    planGenerating: (prompt: string) => string;
-    planReady: string;
-    openPlan: string;
-    generating: string;
-    turnStatusLabels: Record<string, string>;
-  };
-}) {
-  const description = hasPlanContent
-    ? copy.describePlan(turn.userPrompt)
-    : turn.status === "planning"
-    ? copy.planGenerating(turn.userPrompt)
-    : copy.planReady;
-
-  return (
-    <div className="theme-plan-surface ml-9 rounded-2xl border px-4 py-3">
-      <div className="flex items-center justify-between gap-3">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="theme-plan-pill rounded-full border px-2 py-0.5 text-[10px] uppercase tracking-[0.16em]">
-              {copy.planLabel}
-            </span>
-            <span className={`rounded-full border px-2 py-0.5 text-[10px] ${getTurnStatusTone(turn.status)}`}>
-              {copy.turnStatusLabels[turn.status] || turn.status}
-            </span>
-          </div>
-          <div className="theme-plan-text mt-2 text-[13px] leading-relaxed">{description}</div>
-        </div>
-        {canOpenPlan ? (
-          <button
-            onClick={onOpenPlan}
-            className="theme-plan-button shrink-0 rounded-full border px-3 py-1.5 text-[11px] transition-colors"
-          >
-            {copy.openPlan}
-          </button>
-        ) : (
-          <span className="shrink-0 rounded-full border border-[#27272a] bg-[#09090b] px-3 py-1.5 text-[11px] text-[#a1a1aa]">
-            {copy.generating}
-          </span>
-        )}
-      </div>
-    </div>
-  );
-}
-
 function isFinishedTurnStatus(status: string) {
   return status === "done" ||
     status === "completed" ||
@@ -1181,8 +909,6 @@ function ThoughtBlock({
     </div>
   );
 }
-
-
 
 function TurnPhaseDivider({ label }: { label: string }) {
   return (
@@ -2354,77 +2080,6 @@ function AgentContentBlock({
     </div>
   );
 }
-
-const RunStatusTimer = memo(function RunStatusTimer({
-  activeSessionKey,
-  isStreaming,
-  label,
-}: {
-  activeSessionKey?: string | null;
-  isStreaming: boolean;
-  label: string;
-}) {
-  const storedElapsedTime = useAppStore((s) => {
-    const runtimeElapsed = activeSessionKey
-      ? s.runtimeBySessionKey?.[activeSessionKey]?.elapsedTime
-      : undefined;
-    return Math.max(0, Number(runtimeElapsed ?? s.elapsedTime ?? 0) || 0);
-  });
-  const [displayElapsedTime, setDisplayElapsedTime] = useState(storedElapsedTime);
-  const elapsedBaseRef = useRef(storedElapsedTime);
-  const elapsedSessionKeyRef = useRef(activeSessionKey ?? null);
-  const wasStreamingRef = useRef(false);
-
-  useEffect(() => {
-    const nextSessionKey = activeSessionKey ?? null;
-    if (elapsedSessionKeyRef.current === nextSessionKey) return;
-    elapsedSessionKeyRef.current = nextSessionKey;
-    elapsedBaseRef.current = storedElapsedTime;
-    wasStreamingRef.current = false;
-    setDisplayElapsedTime(storedElapsedTime);
-  }, [activeSessionKey, storedElapsedTime]);
-
-  useEffect(() => {
-    elapsedBaseRef.current = Math.max(elapsedBaseRef.current, storedElapsedTime);
-    setDisplayElapsedTime((current) => Math.max(current, storedElapsedTime));
-  }, [storedElapsedTime]);
-
-  useEffect(() => {
-    if (!isStreaming) {
-      wasStreamingRef.current = false;
-      return;
-    }
-
-    const isNewRun = !wasStreamingRef.current && storedElapsedTime === 0;
-    const baseElapsed = isNewRun ? 0 : Math.max(elapsedBaseRef.current, storedElapsedTime);
-    wasStreamingRef.current = true;
-    if (isNewRun) {
-      elapsedBaseRef.current = 0;
-      setDisplayElapsedTime(0);
-    }
-    const startedAt = Date.now();
-
-    const tick = () => {
-      const derivedElapsed = baseElapsed + Math.floor((Date.now() - startedAt) / 1000);
-      elapsedBaseRef.current = Math.max(elapsedBaseRef.current, derivedElapsed);
-      setDisplayElapsedTime((current) => Math.max(current, storedElapsedTime, derivedElapsed));
-    };
-
-    tick();
-    const timerId = window.setInterval(tick, 250);
-    return () => {
-      window.clearInterval(timerId);
-      tick();
-    };
-  }, [activeSessionKey, storedElapsedTime, isStreaming]);
-
-  return (
-    <div className="pointer-events-none flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[#27272a] bg-[#09090b] px-2.5 py-1 text-[10px] font-medium text-[#a1a1aa]" style={{ height: 28 }}>
-      <span className="h-1.5 w-1.5 rounded-full bg-amber-400 shadow-[0_0_5px_#fbbf24] animate-pulse" />
-      {label} {Math.floor(displayElapsedTime / 60)}m{displayElapsedTime % 60}s
-    </div>
-  );
-});
 
 const TurnTimer = memo(function TurnTimer({
   turnId,
@@ -4047,7 +3702,6 @@ export default function ChatArea({
       return [];
     })();
 
-
     const renderedQuestionCardIds = new Set<string>();
     const renderTurnBlockItem = (item) => {
       if (item.kind !== "readContextGroup" && item.kind !== "operationCluster" && item.block?.type === "thought") return null;
@@ -4977,9 +4631,6 @@ export default function ChatArea({
 
         <div className="flex min-w-0 items-center gap-2 overflow-x-auto">
 
-
-
-
           {hasLivePlanWorkspaceContent && (
             <button
               data-testid="top-plan-panel-button"
@@ -5311,8 +4962,6 @@ export default function ChatArea({
                             </svg>
                           </button>
                         )}
-
-
 
                         {!planReviewActionRequest && !userChoiceActionRequest && (
                           <button

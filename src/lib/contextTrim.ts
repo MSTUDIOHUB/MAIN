@@ -668,28 +668,6 @@ function joinCompressionSummaries(
   return sections.length > 0 ? sections.join("\n\n") : undefined;
 }
 
-// endregion
-
-/**
- * Trim messages to fit within the context window.
- *
- * Strategy (middle-out, inspired by claude-code-haha):
- * 1. Always keep the system message (first message, role === "system")
- * 2. Reserve `reservedForOutput` tokens for the model's response
- * 3. Keep the most recent messages (they have the most context)
- * 4. For dropped messages, insert a compact summary marker
- * 5. If still over budget, drop oldest messages first
- *
- * Returns the trimmed array (does NOT mutate the original).
- */
-export function trimMessagesToContext(
-  messages: TrimMessage[],
-  contextLimit: number,
-  reservedForOutput: number = 8192,
-): TrimMessage[] {
-  return trimMessagesToContextDetailed(messages, contextLimit, reservedForOutput).messages;
-}
-
 export function trimMessagesToContextDetailed(
   messages: TrimMessage[],
   contextLimit: number,
@@ -1255,7 +1233,6 @@ export function compactSystemMessages(
     compactedSystemGroups: keptGroups.size,
   };
 }
-
 
 export interface ManageContextResult {
   messages: TrimMessage[];

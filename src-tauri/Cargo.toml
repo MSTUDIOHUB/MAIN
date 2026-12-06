@@ -1,6 +1,6 @@
 [package]
 name = "tauri-app"
-version = "2.4.7"
+version = "2.5.0"
 description = "MAIN open-source local-first desktop agent workbench"
 authors = ["The MAIN Contributors"]
 license = "Apache-2.0"
@@ -45,8 +45,6 @@ sha2 = "0.10"
 url = "2"
 
 # ── Architecture Spec §1 Backend Requirements ──────────────────────────
-# Context-limit token counting
-tiktoken-rs = "0.6"
 # Embedded PTY for the Terminal panel
 portable-pty = "0.8"
 # HTTP client for cloud endpoint connectivity test, model discovery & streaming (bypasses CORS)

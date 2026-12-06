@@ -17,19 +17,10 @@ import {
 } from "../../lib/contextMemory";
 import { resolveWorkspaceAwareWorkflowMode } from "../../lib/runIntent";
 
-export interface ConfigSlice {
-  config: AppConfig;
-  setConfig: (patch: Partial<AppConfig> | ((prev: AppConfig) => AppConfig)) => void;
-}
-
 export const PROVIDER_COMPATIBILITY_FORCE_XML_TTL_MS = 12 * 60 * 1000;
 export const PROVIDER_COMPATIBILITY_NATIVE_RECOVERY_SUCCESS_STREAK = 2;
 
 export const defaultConfig: AppConfig = createDefaultAppConfig();
-
-export function normalizeAppIconVariant(value: unknown): AppConfig["appIconVariant"] {
-  return value === "light" ? "light" : "dark";
-}
 
 export function normalizeReasoningDisplay(value: unknown, fallback: ReasoningDisplayMode = "hidden"): ReasoningDisplayMode {
   return value === "debug_summary" || value === "raw_debug" || value === "hidden"

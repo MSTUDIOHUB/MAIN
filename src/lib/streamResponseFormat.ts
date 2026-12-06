@@ -57,6 +57,17 @@ export function isUnsupportedAssistantReasoningOption(message: string): boolean 
   );
 }
 
+/** Retry Anthropic requests without cache_control / block-array system when a proxy rejects them. */
+export function isUnsupportedAnthropicPromptCacheOption(message: string): boolean {
+  const text = String(message || "").toLowerCase();
+  if (!/^http\s+(?:400|422)\b/.test(text.trim())) return false;
+  if (isRejectedOptionalStreamField(message, "(?:cache_control(?:\\.type)?|system(?:\\[\\d+\\])?\\.cache_control)", ["cache_control", "system"])) {
+    return true;
+  }
+  return /\bcache_control\b/.test(text) ||
+    (/\bsystem\b/.test(text) && /(?:must be a string|expected (?:a )?string|should be a valid string)/.test(text));
+}
+
 export function isUnsupportedJsonSchemaResponseFormat(message: string): boolean {
   const text = String(message || "").toLowerCase();
   if (!/^http\s+(?:400|422)\b/.test(text.trim())) return false;

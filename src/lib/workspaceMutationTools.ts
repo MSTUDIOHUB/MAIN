@@ -114,14 +114,6 @@ function extractApplyPatchMutationRequests(
   );
 }
 
-function extractApplyPatchCreationTargets(patch: string): string[] {
-  const targets: string[] = [];
-  for (const match of String(patch || "").matchAll(/^\*\*\*\s+Add\s+File:\s*(.+)$/gmi)) {
-    if (match[1]) targets.push(normalizeApplyPatchHeaderPath(match[1]));
-  }
-  return [...new Set(targets.filter(Boolean))];
-}
-
 function extractApplyPatchMoveTargets(patch: string): string[] {
   const targets: string[] = [];
   for (const match of String(patch || "").matchAll(/^\*\*\*\s+Move\s+to:\s*(.+)$/gmi)) {
@@ -216,21 +208,4 @@ export function resolveWorkspaceMutationCreationTargets(
     return resolveWorkspaceMutationTargets(name, args, fallbackTarget);
   }
   return [];
-}
-
-/** Create-only mutations fail instead of overwriting when the target exists. */
-export function resolveWorkspaceMutationCreateOnlyTargets(
-  name: string,
-  args: Record<string, unknown> = {},
-): string[] {
-  if (name === "apply_patch") {
-    return extractApplyPatchCreationTargets(String(args.patch || ""));
-  }
-  if (name === UNITY_CREATE_SCENE_TOOL) return resolveWorkspaceMutationTargets(name, args);
-  return [];
-}
-
-export function hasResolvedWorkspaceMutationTarget(name: string, target: string): boolean {
-  const normalizedTarget = normalizeMutationPath(target);
-  return Boolean(normalizedTarget && normalizedTarget.toLowerCase() !== String(name || "").toLowerCase());
 }

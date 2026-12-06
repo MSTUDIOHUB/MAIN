@@ -44,7 +44,6 @@ test("shared Plan recovery modules do not independently hard-code the envelope t
     "src/lib/runtime-v2/controller.ts",
     "src/lib/runtime-v2/decision.ts",
     "src/lib/runtime-v2/recovery.ts",
-    "src/lib/planRuntime.ts",
     "src/store/submitPromptContext.ts",
   ];
 

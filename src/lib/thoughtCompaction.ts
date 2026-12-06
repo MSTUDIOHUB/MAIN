@@ -197,28 +197,6 @@ export function compactThoughtContentForPersist(text: string): string {
   return compacted.length > 2400 ? compacted.slice(0, 2400).trimEnd() : compacted;
 }
 
-function compactProcessAssistantText(text: string, language: "zh" | "en"): string {
-  const display = deriveThoughtDisplay(String(text || ""), {
-    language,
-    mode: "latest",
-    density: "adaptive",
-    maxSummaryLines: 6,
-  });
-  return display.summaryText || compactThoughtContentForPersist(String(text || ""));
-}
-
-export function pickProcessAssistantText(
-  visibleText: string,
-  hiddenThought: string | undefined,
-  language: "zh" | "en",
-): string {
-  const visible = String(visibleText || "").trim();
-  const hidden = String(hiddenThought || "").trim();
-  const hiddenSummary = hidden ? compactProcessAssistantText(hidden, language) : "";
-  if (hiddenSummary) return hiddenSummary;
-  return compactProcessAssistantText(visible, language);
-}
-
 export function appendThoughtDelta(existing: string, incoming: string): string {
   const current = String(existing || "");
   const delta = String(incoming || "");

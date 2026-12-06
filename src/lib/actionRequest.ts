@@ -8,7 +8,7 @@ import type { HarnessRunMarker } from "./harnessCrashTelemetry";
 import { isHarnessMarkerOwnedByPlanExecution } from "./planExecutionOwnership";
 import type { PlanLifecycleState } from "./planLifecycle";
 import { isPerCallOnlyToolRisk, type ToolRiskLevel } from "./toolCapabilities";
-import { normalizeUserQuestionnaire, sameUserQuestionnaire, validateUserChoiceAnswer, type UserQuestionnaire, type UserChoiceAnswer } from "./userQuestions";
+import { normalizeUserQuestionnaire, sameUserQuestionnaire, type UserQuestionnaire } from "./userQuestions";
 import { normalizePlanDocumentRef, type PlanDocumentRef } from "./planDocuments";
 
 export const ACTION_REQUEST_SCHEMA_VERSION = 1 as const;
@@ -201,15 +201,6 @@ export function isMatchingUserChoiceResolution(input: {
     (input.isCustomReply === true
       ? identity.allowCustomReply === true
       : identity.optionValues.some((value) => normalizeNonEmptyString(value) === optionValue));
-}
-
-export function isMatchingStructuredUserChoiceResolution(input: {
-  current: UserChoiceResolutionIdentity | null | undefined;
-  submitted: UserChoiceResolutionIdentity | null | undefined;
-  answer: UserChoiceAnswer;
-}): boolean {
-  return isExactUserChoiceResolutionIdentity(input.current, input.submitted) &&
-    !!input.current?.questionnaire && validateUserChoiceAnswer(input.current.questionnaire, input.answer, input.current.requestId).ok;
 }
 
 function normalizeNonEmptyString(value: unknown): string {
@@ -451,19 +442,6 @@ export function isActionRequestOwnedByRun(
     request.sessionKey === owner.sessionKey &&
     request.turnId === owner.turnId &&
     request.runId === owner.runId;
-}
-
-export function resolveActionRequest(
-  request: ActionRequest,
-  status: Extract<ActionRequestStatus, "resolved" | "cancelled" | "stale">,
-  now = Date.now(),
-): ActionRequest {
-  if (request.status !== "pending") return request;
-  return {
-    ...request,
-    status,
-    resolvedAt: now,
-  } as ActionRequest;
 }
 
 /**

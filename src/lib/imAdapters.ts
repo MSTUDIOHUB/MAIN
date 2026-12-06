@@ -167,29 +167,7 @@ export function createFeishuPairingCode(): string {
   return String(Math.floor(100000 + Math.random() * 900000));
 }
 
-function createRandomToken(length: number): string {
-  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  const values = new Uint32Array(length);
-  const cryptoSource = globalThis.crypto;
-  if (cryptoSource?.getRandomValues) {
-    cryptoSource.getRandomValues(values);
-  } else {
-    for (let index = 0; index < values.length; index += 1) {
-      values[index] = Math.floor(Math.random() * alphabet.length);
-    }
-  }
-  return Array.from(values, (value) => alphabet[value % alphabet.length]).join("");
-}
-
 export const FEISHU_APPROVAL_TTL_MS = 10 * 60 * 1000;
-
-export function createFeishuApprovalId(): string {
-  return `apv_${createRandomToken(12).toLowerCase()}`;
-}
-
-export function createFeishuApprovalNonce(): string {
-  return createRandomToken(24);
-}
 
 export function createDefaultFeishuAdapterConfig(): FeishuAdapterConfig {
   return {

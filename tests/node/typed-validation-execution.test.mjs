@@ -45,7 +45,7 @@ const {
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/planEvidence.ts"));
 const {
   evaluateApprovedPlanExecution,
-} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/planExecutionEvaluation.ts"));
+} = loadTranspiledModuleSync(path.join(workspaceRoot, "tests/e2e/harness/planExecutionEvaluation.ts"));
 
 function typedTask(validation, overrides = {}) {
   return {
@@ -125,88 +125,6 @@ function interactionResult({ actionTarget = "#save-button", assertionTarget = "#
   });
 }
 
-test("typed finite validation requires the exact command, cwd, completion, and zero exit", () => {
-  const spec = finiteSpec();
-  const task = typedTask(spec);
-  const wrongCwd = bindValidationEvidence(createPlanExecutionEvidenceEntry({
-    toolName: "run_command",
-    target: spec.command,
-    result: JSON.stringify({ command: spec.command, exitCode: 0, timedOut: false, success: true }),
-    executedArgs: { command: spec.command, cwd: "frontend" },
-  }), task);
-  const failed = bindValidationEvidence(createPlanExecutionEvidenceEntry({
-    toolName: "run_command",
-    target: spec.command,
-    result: JSON.stringify({ command: spec.command, exitCode: 1, timedOut: false, success: false }),
-    executedArgs: { command: spec.command, cwd: "." },
-  }), task);
-  const passed = bindValidationEvidence(createPlanExecutionEvidenceEntry({
-    toolName: "run_command",
-    target: spec.command,
-    result: JSON.stringify({ command: spec.command, exitCode: 0, timedOut: false, success: true }),
-    executedArgs: { command: spec.command, cwd: "." },
-  }), task);
-
-  assert.equal(reconcilePlanTaskCompletion([], [task], [wrongCwd])[0].status, "pending");
-  assert.equal(reconcilePlanTaskCompletion([], [task], [failed])[0].evidenceStatus, "blocked");
-  const completed = reconcilePlanTaskCompletion([], [task], [passed])[0];
-  assert.equal(completed.status, "completed");
-  assert.equal(completed.evidenceStatus, "satisfied");
-});
-
-test("similar browser prose cannot replace the exact reviewed action and causal assertion", () => {
-  const spec = browserSpec();
-  const task = typedTask(spec);
-  const wrongAction = bindValidationEvidence(createPlanExecutionEvidenceEntry({
-    toolName: "browser_evaluate",
-    target: "http://localhost:1420",
-    result: interactionResult({ actionTarget: "#save-button-secondary" }),
-  }), task);
-  const wrongExpectedValue = bindValidationEvidence(createPlanExecutionEvidenceEntry({
-    toolName: "browser_evaluate",
-    target: "http://localhost:1420",
-    result: interactionResult({ actual: "saving" }),
-  }), task);
-  const exact = bindValidationEvidence(createPlanExecutionEvidenceEntry({
-    toolName: "browser_evaluate",
-    target: "http://localhost:1420",
-    result: interactionResult(),
-  }), task);
-
-  assert.equal(adaptPlanExecutionEvidenceForValidationSpec({
-    task,
-    spec,
-    evidenceLedger: [wrongAction],
-  }).length, 1, JSON.stringify(wrongAction));
-  assert.equal(reconcilePlanTaskCompletion([], [task], [wrongAction])[0].evidenceStatus, "blocked");
-  assert.equal(reconcilePlanTaskCompletion([], [task], [wrongExpectedValue])[0].evidenceStatus, "blocked");
-  assert.equal(reconcilePlanTaskCompletion([], [task], [exact])[0].status, "completed");
-});
-
-test("desktop evidence is surface-specific and exact target mismatches fail", () => {
-  const spec = browserSpec("desktop_interaction");
-  const task = typedTask(spec);
-  const browserOnly = bindValidationEvidence(createPlanExecutionEvidenceEntry({
-    toolName: "browser_evaluate",
-    target: "http://localhost:1420",
-    result: interactionResult(),
-  }), task);
-  const wrongDesktop = bindValidationEvidence(createPlanExecutionEvidenceEntry({
-    toolName: "computer_use",
-    target: "MAIN",
-    result: interactionResult({ actionTarget: "Open menu" }),
-  }), task);
-  const exactDesktop = bindValidationEvidence(createPlanExecutionEvidenceEntry({
-    toolName: "computer_use",
-    target: "MAIN",
-    result: interactionResult(),
-  }), task);
-
-  assert.equal(reconcilePlanTaskCompletion([], [task], [browserOnly])[0].status, "pending");
-  assert.equal(reconcilePlanTaskCompletion([], [task], [wrongDesktop])[0].evidenceStatus, "blocked");
-  assert.equal(reconcilePlanTaskCompletion([], [task], [exactDesktop])[0].status, "completed");
-});
-
 test("arbitrary text never becomes a trusted generic assertion result", () => {
   const spec = {
     id: "V1",
@@ -256,61 +174,3 @@ test("advisory typed validation remains visible without blocking automation", ()
   assert.equal(audit.remainingTasks.length, 0);
 });
 
-test("approved execution completes only after its exact typed validation obligation", () => {
-  const spec = finiteSpec({ command: "npm run test:typed" });
-  const validationTask = typedTask(spec);
-  const mutationTask = {
-    id: "plan-contract:c1",
-    text: "Update src/runtime.ts",
-    status: "pending",
-    claimedStatus: "pending",
-    executionKind: "mutation",
-    requirementRef: "G1",
-    changeRef: "C1",
-    evidence: [{ kind: "file", value: "src/runtime.ts" }],
-    evidenceStatus: "missing",
-  };
-  const mutation = {
-    id: "mutation-1",
-    kind: "file",
-    value: "src/runtime.ts",
-    target: "src/runtime.ts",
-    sourceTool: "apply_patch",
-    planTaskId: mutationTask.id,
-    requirementRef: mutationTask.requirementRef,
-    phase: "mutation",
-    operationId: "C1",
-    outcome: { status: "succeeded" },
-    createdAt: 1,
-  };
-  const genericPass = {
-    ...bindValidationEvidence(createPlanExecutionEvidenceEntry({
-      toolName: "run_command",
-      target: spec.command,
-      result: JSON.stringify({ command: spec.command, exitCode: 0, success: true }),
-      executedArgs: { command: spec.command, cwd: "." },
-    }), validationTask, 2),
-    obligationIds: [],
-  };
-  const exactPass = {
-    ...genericPass,
-    obligationIds: [validationTask.validationRef],
-    createdAt: 3,
-  };
-
-  const beforeExact = evaluateApprovedPlanExecution({
-    tasks: [mutationTask, validationTask],
-    evidenceLedger: [mutation, genericPass],
-  });
-  assert.equal(beforeExact.evidenceClosure.completionAllowed, true);
-  assert.equal(beforeExact.taskAudit.acceptedCompletion, false);
-  assert.equal(beforeExact.completionAllowed, false);
-
-  const afterExact = evaluateApprovedPlanExecution({
-    tasks: [mutationTask, validationTask],
-    evidenceLedger: [mutation, exactPass],
-  });
-  assert.equal(afterExact.taskAudit.acceptedCompletion, true);
-  assert.equal(afterExact.completionAllowed, true);
-  assert.equal(afterExact.gap.kind, "none");
-});

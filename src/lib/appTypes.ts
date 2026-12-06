@@ -1,4 +1,3 @@
-import type { AttachedFile } from "./attachments";
 import type { CloudToolProtocol, ReasoningDisplayMode } from "./cloudProtocol";
 import type { CloudProfileConfig, CloudServerConfig } from "./cloudServers";
 import type { ImAdaptersConfig } from "./imAdapters";
@@ -96,11 +95,4 @@ export interface AppConfig {
   cloudExperimentalLoginEnabled: boolean;
   imAdapters: ImAdaptersConfig;
   workspace: string;
-}
-
-export interface QueuedUserMessageInput {
-  text: string;
-  images?: string[];
-  contextMentions?: string[];
-  attachedFiles?: AttachedFile[];
 }

@@ -184,9 +184,6 @@ export type MainThreadEvent =
   | { schemaVersion: typeof MAIN_THREAD_EVENT_SCHEMA_VERSION; type: "item.completed"; threadId: string; turnId: string; timestampMs: number; item: MainThreadItem }
   | { schemaVersion: typeof MAIN_THREAD_EVENT_SCHEMA_VERSION; type: "error"; threadId: string; turnId?: string; timestampMs: number; error: MainThreadError };
 
-/** Versioned event envelope used by session, turn, run, and action projections. */
-export type TurnEventV2 = MainThreadEvent;
-
 export type MainThreadEventInput = DistributiveOmit<MainThreadEvent, "schemaVersion">;
 
 export function normalizeEventStreamMode(value: unknown, fallback: EventStreamMode = "dual"): EventStreamMode {

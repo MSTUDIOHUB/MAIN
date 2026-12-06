@@ -187,18 +187,3 @@ export function getImageFilesFromClipboard(e: ClipboardEvent): File[] {
   }
   return files;
 }
-
-/**
- * Extract image Files from a DragEvent.
- */
-export function getImageFilesFromDrop(e: DragEvent): File[] {
-  const files: File[] = [];
-  if (e.dataTransfer?.files) {
-    for (const file of e.dataTransfer.files) {
-      if (file.type.startsWith("image/")) {
-        files.push(file);
-      }
-    }
-  }
-  return files;
-}

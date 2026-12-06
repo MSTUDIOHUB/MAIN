@@ -17,7 +17,7 @@ const structuralAssertionsSource = fs.readFileSync(
   "utf8",
 );
 const e2eBridgeSource = fs.readFileSync(
-  path.join(process.cwd(), "src/lib/e2e.ts"),
+  path.join(process.cwd(), "tests/e2e/harness/e2e.ts"),
   "utf8",
 );
 const legacyProbeSource = fs.readFileSync(

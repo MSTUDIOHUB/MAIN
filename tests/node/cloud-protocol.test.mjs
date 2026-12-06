@@ -93,7 +93,7 @@ const {
   normalizeLocalToolProtocol,
   parseCloudCustomHeaders,
 } = await loadCloudProtocolModule();
-const { parseTextForTools } = await loadCloudProtocolModule(path.join(workspaceRoot, "src/lib/textToolParser.ts"));
+const { parseToolUseBlock } = await loadCloudProtocolModule(path.join(workspaceRoot, "src/lib/textToolParser.ts"));
 
 const compactReadTool = {
   type: "function",
@@ -860,9 +860,10 @@ test("cloud responses XML compaction advertises only the current schema surface"
   assert.match(instructions, /read_file\(path: string\)/);
   const example = instructions.match(/^<tool_call>[\s\S]*?^<\/tool_call>/m)?.[0];
   assert.ok(example, "compaction retains a complete executable example of the current text protocol");
-  assert.deepEqual(parseTextForTools(example).toolCalls.map(({ name, arguments: args }) => ({ name, arguments: args })), [{
+  const parsedExample = JSON.parse(example.replace(/^<tool_call>|<\/tool_call>$/g, "").trim());
+  assert.deepEqual({ name: parsedExample.name, arguments: parsedExample.arguments }, {
     name: "read_file", arguments: { path: "src/example.ts" },
-  }]);
+  });
   assert.doesNotMatch(instructions, /write_file|replace_in_file|run_command|protocol=native/);
 });
 
@@ -889,9 +890,9 @@ test("Responses XML compaction preserves the prompt's active catalog when native
   assert.match(instructions, /protocol=xml-text/);
   assert.match(instructions, /read_file\(path: string\)/);
   assert.match(instructions, /<tool>read_file<\/tool>/);
-  const example = instructions.match(/^<tool_use>[\s\S]*?^<\/tool_use>/m)?.[0];
+  const example = instructions.match(/^<tool_use>([\s\S]*?)^<\/tool_use>/m)?.[1];
   assert.ok(example);
-  assert.deepEqual(parseTextForTools(example).toolCalls.map(({ name, arguments: args }) => ({ name, arguments: args })), [{
+  assert.deepEqual(parseToolUseBlock(example).map(({ name, arguments: args }) => ({ name, arguments: args })), [{
     name: "read_file", arguments: { path: "src/example.ts" },
   }]);
   assert.doesNotMatch(instructions, /available=none|protocol=none/);

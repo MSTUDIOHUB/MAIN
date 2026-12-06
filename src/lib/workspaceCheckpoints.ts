@@ -70,19 +70,6 @@ export function listWorkspaceCheckpoints(
   return checkpointsBySession.get(normalizeKey(sessionKey)) || [];
 }
 
-/**
- * Returns the earliest recorded baseline for a file in the session so a full
- * rewind restores the file to its original state before the agent touched it.
- */
-export function getInitialFileBaselineForSession(
-  sessionKey: string | null | undefined,
-  path: string,
-): WorkspaceFileCheckpoint | null {
-  const target = normalizePath(path);
-  const list = listWorkspaceCheckpoints(sessionKey);
-  return list.find((cp) => cp.path === target) || null;
-}
-
 export async function rewindWorkspaceCheckpoints(
   sessionKey: string | null | undefined,
   handlers: {
