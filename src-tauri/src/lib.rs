@@ -20,7 +20,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
-use tiktoken_rs::{cl100k_base, CoreBPE};
 use walkdir::WalkDir;
 
 use crate::network_guard::{
@@ -126,7 +125,6 @@ extern "C" {
     fn setpgid(pid: c_int, pgid: c_int) -> c_int;
 }
 
-static TOKENIZER: OnceLock<CoreBPE> = OnceLock::new();
 static TERMINAL_ENV_OVERRIDES: OnceLock<HashMap<String, String>> = OnceLock::new();
 static WORKSPACE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -3928,17 +3926,6 @@ fn start_pty_reader_thread(
 // endregion
 
 // region: IPC 命令实现
-
-fn get_tokenizer() -> Result<&'static CoreBPE, String> {
-    if let Some(tok) = TOKENIZER.get() {
-        return Ok(tok);
-    }
-    let built = cl100k_base().map_err(|e| e.to_string())?;
-    let _ = TOKENIZER.set(built);
-    TOKENIZER
-        .get()
-        .ok_or_else(|| "Tokenizer 初始化失败".to_string())
-}
 
 #[tauri::command]
 fn get_workspace_root(state: State<WorkspaceState>) -> Result<String, String> {
@@ -8892,12 +8879,6 @@ async fn prepare_cloud_auth_request(
 
 // endregion
 
-#[tauri::command]
-fn count_tokens(text: String) -> Result<usize, String> {
-    let tokenizer = get_tokenizer()?;
-    Ok(tokenizer.encode_with_special_tokens(&text).len())
-}
-
 /// Proxy an HTTP request through the Rust backend (bypasses WebView CORS).
 /// Each request owns an independent cancellation slot. A foreground Turn must
 /// never abort an unrelated request that belongs to another Session or Run.
@@ -13412,14 +13393,29 @@ fn browser_validation_script_path() -> PathBuf {
 
 fn browser_validation_node(script: &Path) -> Option<PathBuf> {
     let runtime = script.parent()?.parent()?.join("browser-runtime").join("runtime");
-    if runtime.join("manifest.json").is_file() {
+    let manifest_path = runtime.join("manifest.json");
+    if manifest_path.is_file() {
+        let manifest: Value = fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or(Value::Null);
         let (platform, name) = match (std::env::consts::OS, std::env::consts::ARCH) {
             ("macos", "aarch64") => ("darwin-arm64", "node"),
             ("windows", "x86_64") => ("win32-x64", "node.exe"),
-            _ => return None,
+            _ => ("", ""),
         };
-        let node = runtime.join(platform).join(name);
-        return node.is_file().then_some(node);
+        if !platform.is_empty() {
+            let bundled = runtime.join(platform).join(name);
+            if bundled.is_file() {
+                return Some(bundled);
+            }
+        }
+        if manifest.get("mode").and_then(Value::as_str) == Some("on_demand")
+            && runtime.join("playwright-core").join("index.mjs").is_file()
+        {
+            return resolve_node_executable();
+        }
+        return None;
     }
     resolve_node_executable()
 }
@@ -14169,7 +14165,6 @@ pub fn run() {
             git_commit_all,
             git_push_current_branch,
             git_create_branch,
-            count_tokens,
             get_system_memory,
             append_debug_log,
             read_debug_log,
@@ -15891,8 +15886,14 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
             executable.parent().unwrap().to_path_buf()
         };
         assert!(script.starts_with(&expected_resources));
-        let node = super::browser_validation_node(&script).expect("packaged Node.js");
-        assert!(node.starts_with(expected_resources.join("browser-runtime").join("runtime")));
+        let runtime_dir = expected_resources.join("browser-runtime").join("runtime");
+        let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(runtime_dir.join("manifest.json")).unwrap()).unwrap();
+        let node = super::browser_validation_node(&script).expect("browser validation Node.js");
+        if manifest.get("mode").and_then(serde_json::Value::as_str) == Some("on_demand") {
+            assert!(runtime_dir.join("playwright-core").join("index.mjs").is_file());
+        } else {
+            assert!(node.starts_with(&runtime_dir));
+        }
 
         let workspace = tempfile::tempdir().unwrap();
         let site = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -1,40 +1,41 @@
+import { registerE2EHookProvider } from "../../../src/lib/e2eHooks";
 import {
   GLOBAL_CHAT_KEY,
   finalizeStreamingTaskBlocks,
   sanitizeTaskBlocksForPersist,
   useAppStore,
-} from "../store/useAppStore";
+} from "../../../src/store/useAppStore";
 import {
   CLASSIC_ACCENT_SWATCHES,
   normalizeThemeConfigFields,
   resolveMatchingPresetId,
   type ClassicAccentKey,
-} from "./themePresets";
-import { syncPlanArtifactAfterToolSuccess } from "./planArtifactSync";
+} from "../../../src/lib/themePresets";
+import { syncPlanArtifactAfterToolSuccess } from "../../../src/lib/planArtifactSync";
 import {
   extractPlanTasks,
   getPlanArtifactTitle,
   type PlanArtifact,
   type PlanExecutionEvidenceEntry,
-} from "./workflowModels";
+} from "../../../src/lib/workflowModels";
 import {
   hashPlanCandidate,
   hashPlanProjection,
   PLAN_CANDIDATE_SCHEMA_VERSION,
   type PlanCandidateV5,
-} from "./planContract";
-import { createPlanEvidenceReceipt } from "./planEvidenceReceipt";
+} from "../../../src/lib/planContract";
+import { createPlanEvidenceReceipt } from "../../../src/lib/planEvidenceReceipt";
 import {
   buildPlanReviewActionRequest,
   buildUserChoiceActionRequest,
-} from "./actionRequest";
-import { buildToolPermissionActionRequest } from "./pendingToolReview";
+} from "../../../src/lib/actionRequest";
+import { buildToolPermissionActionRequest } from "../../../src/lib/pendingToolReview";
 import {
   buildPlanApprovalIdentity,
   buildPlanExecutionInstructionHash,
   buildTypedPlanApprovalIdentity,
   resolveTypedPlanReviewAuthority,
-} from "./planApprovalIdentity";
+} from "../../../src/lib/planApprovalIdentity";
 import {
   createPlanLifecycleSessionEpoch,
   createPlanLifecycleState,
@@ -42,36 +43,36 @@ import {
   isPlanLifecycleExecutionAuthorizedForRun,
   PLAN_LIFECYCLE_SCHEMA_VERSION,
   reducePlanLifecycle,
-} from "./planLifecycle";
-import { capturePlanExecutionRunProvenance } from "./planExecutionProvenance";
-import { evaluateApprovedPlanExecution } from "./planExecutionEvaluation";
-import { issuePlanExplicitResumeAttempt } from "./planExecutionContinuation";
+} from "../../../src/lib/planLifecycle";
+import { capturePlanExecutionRunProvenance } from "../../../src/lib/planExecutionProvenance";
+import { evaluateApprovedPlanExecution } from "../../../src/lib/planExecutionEvaluation";
+import { issuePlanExplicitResumeAttempt } from "../../../src/lib/planExecutionContinuation";
 import {
   readHarnessRunMarker,
   type HarnessRunMarker,
-} from "./harnessCrashTelemetry";
+} from "../../../src/lib/harnessCrashTelemetry";
 import {
   appendRuntimeEventWithResult,
   MAIN_THREAD_EVENT_SCHEMA_VERSION,
   withEventSchema,
-} from "./turnEvents";
+} from "../../../src/lib/turnEvents";
 import {
   projectSubagentRuns,
   resolveSubagentCapacityPolicy,
   SUBAGENT_CLOSURE_SCHEMA_VERSION,
-} from "./subagents";
+} from "../../../src/lib/subagents";
 import {
   isCloudSettingsScenario,
   seedCloudSettingsScenario,
-} from "./e2e/scenarios/cloudSettings";
-import { acceptWorkspaceComposerInstruction } from "../store/workspaceComposerIntentAdmission";
+} from "./scenarios/cloudSettings";
+import { acceptWorkspaceComposerInstruction } from "../../../src/store/workspaceComposerIntentAdmission";
 import {
   TURN_RUNTIME_CONTRACT_SCHEMA_VERSION,
   createCanonicalTurnRuntime,
   reduceCanonicalTurnRuntime,
-} from "./turnRuntimeContract";
-import { createTurnRuntimeCheckpoint } from "./turnRuntimeCheckpoint";
-import { buildAssistantStageCheckpoint } from "./assistantProgressPresentation";
+} from "../../../src/lib/turnRuntimeContract";
+import { createTurnRuntimeCheckpoint } from "../../../src/lib/turnRuntimeCheckpoint";
+import { buildAssistantStageCheckpoint } from "../../../src/lib/assistantProgressPresentation";
 import {
   RUNTIME_V2_EVENT_SCHEMA_VERSION,
   UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
@@ -83,7 +84,7 @@ import {
   type RuntimeV2Event,
   type RuntimeV2EventDraft,
   type TurnAggregateV1,
-} from "./runtime-v2";
+} from "../../../src/lib/runtime-v2";
 
 const PLAN_FLOW_SCENARIO = "plan-flow";
 const PLAN_QUICK_REPLY_APPROVAL_SCENARIO = "plan-quick-reply-approval";
@@ -9154,7 +9155,7 @@ function seedRealOmlxPlanFlowScenario() {
   bridge.setRealMcpFixture = async (url: string, allowFixtureEditorChecks = false, enabled = true) => {
     const servers = [{ name: "fixture", type: "http" as const, url, enabled }];
     useAppStore.getState().setMcpServers(servers);
-    const { discoverAllMcpTools } = await import("./mcpClient");
+    const { discoverAllMcpTools } = await import("../../../src/lib/mcpClient");
     const discovered = await discoverAllMcpTools(servers, { forceRefresh: true });
     useAppStore.getState().setMcpDiscoveredTools(discovered.tools, discovered.toolServerMap);
     if (allowFixtureEditorChecks) useAppStore.setState({ autoApproveTools: true, autoApproveToolScopes: ["workspace_write", "mcp_action"] });
@@ -11484,6 +11485,12 @@ function seedSidebarRemoveLastWorkspaceScenario() {
   bridge.cleanup = cleanup;
   return cleanup;
 }
+
+registerE2EHookProvider({
+  getQuickReplyHandler: getE2EQuickReplyHandler,
+  getResumeExecutionHandler: getE2EResumeExecutionHandler,
+  getSavePlanDocumentHandler: getE2ESavePlanDocumentHandler,
+});
 
 export function initializeE2EScenarios(): (() => void) | undefined {
   const scenario = getScenarioName();

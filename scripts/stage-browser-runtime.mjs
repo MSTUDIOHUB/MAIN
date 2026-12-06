@@ -138,7 +138,8 @@ async function stagePlatform(platform, info, revision, cacheDir, destination) {
 const target = process.argv[2] || process.env.TAURI_ENV_TARGET_TRIPLE || "";
 const output = process.argv[3] ? path.resolve(process.argv[3]) : path.join(root, "src-tauri", "browser-runtime", "runtime");
 const platforms = platformsFor(target);
-if (platforms.length > 0) {
+const bundleBinaries = process.env.MAIN_BUNDLE_BROWSER_RUNTIME === "1";
+if (platforms.length > 0 || !bundleBinaries) {
   const corePackage = JSON.parse(await readFile(path.join(playwrightCore, "package.json"), "utf8"));
   const browserRegistry = JSON.parse(await readFile(path.join(playwrightCore, "browsers.json"), "utf8"));
   const revision = browserRegistry.browsers.find((browser) => browser.name === "chromium-headless-shell")?.revision;
@@ -151,9 +152,20 @@ if (platforms.length > 0) {
       recursive: true,
       filter: (entry) => !path.relative(playwrightCore, entry).split(path.sep).includes(".local-browsers"),
     });
-    for (const platform of platforms) await stagePlatform(platform, assets[platform], revision, cacheDir, stage);
-    await signBrowserRuntimeMac(stage, platforms);
-    await writeFile(path.join(stage, "manifest.json"), JSON.stringify({ nodeVersion, playwrightVersion: corePackage.version, revision, platforms }));
+    if (bundleBinaries) {
+      for (const platform of platforms) await stagePlatform(platform, assets[platform], revision, cacheDir, stage);
+      await signBrowserRuntimeMac(stage, platforms);
+    }
+    await writeFile(
+      path.join(stage, "manifest.json"),
+      JSON.stringify({
+        mode: bundleBinaries ? "bundled" : "on_demand",
+        nodeVersion,
+        playwrightVersion: corePackage.version,
+        revision,
+        platforms: bundleBinaries ? platforms : [],
+      }),
+    );
     if (await stat(output).catch(() => null)) {
       const previous = await readFile(path.join(output, "manifest.json"), "utf8").catch(() => "");
       if (!previous.includes('"playwrightVersion"') || !previous.includes('"nodeVersion"')) {
@@ -163,7 +175,11 @@ if (platforms.length > 0) {
     if (process.platform !== "win32") await chmod(stage, 0o755);
     await rm(output, { recursive: true, force: true });
     await rename(stage, output);
-    console.log(`Staged headless browser runtime for ${platforms.join(", ")}`);
+    console.log(
+      bundleBinaries
+        ? `Staged bundled headless browser runtime for ${platforms.join(", ")}`
+        : `Staged lightweight on-demand browser runtime (playwright-core ${corePackage.version}, revision ${revision})`,
+    );
   } finally {
     await rm(stage, { recursive: true, force: true });
   }

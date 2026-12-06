@@ -39,7 +39,7 @@ import {
   createPlanLifecycleSessionEpoch,
   createPlanLifecycleState,
 } from "./lib/planLifecycle";
-import { getE2EQuickReplyHandler, initializeE2EScenarios } from "./lib/e2e";
+import { getE2EQuickReplyHandler } from "./lib/e2eHooks";
 import {
   deleteChatSessionTempFiles,
   deleteProjectSession,
@@ -1104,7 +1104,19 @@ export default function App() {
   const addSkill = useAppStore((s) => s.addSkill);
   const updateSkill = useAppStore((s) => s.updateSkill);
 
-  useEffect(() => initializeE2EScenarios(), []);
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    let disposed = false;
+    let cleanup: (() => void) | undefined;
+    void import("../tests/e2e/harness/e2e").then((mod) => {
+      if (disposed) return;
+      cleanup = mod.initializeE2EScenarios();
+    });
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
+  }, []);
   useEffect(() => {
     void useAppStore.getState().migrateLegacySkillPackages();
   }, []);

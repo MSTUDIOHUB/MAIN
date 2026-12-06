@@ -149,6 +149,41 @@ test("a packaged browser runtime missing its Playwright module reports not-ready
   assert.deepEqual(result.assertions, []);
 });
 
+test("an on_demand packaged browser runtime launches via cached or system Chromium without bundling Chromium", async (t) => {
+  const server = await startServer("<!doctype html><title>OnDemand</title><main id=app>OnDemand Ready</main>");
+  const directory = await mkdtemp(path.join(os.tmpdir(), "main-on-demand-browser-runtime-"));
+  t.after(server.close);
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const scripts = path.join(directory, "scripts");
+  const runtime = path.join(directory, "browser-runtime", "runtime");
+  await Promise.all([mkdir(scripts), mkdir(runtime, { recursive: true })]);
+  const script = path.join(scripts, "browser_evaluate.mjs");
+  await Promise.all([
+    cp(browserEvaluateScript, script),
+    fsSync.promises.symlink(path.join(workspaceRoot, "node_modules", "playwright-core"), path.join(runtime, "playwright-core"), "dir"),
+    writeFile(path.join(runtime, "manifest.json"), JSON.stringify({ mode: "on_demand", revision: "1217", platforms: [] })),
+  ]);
+  const result = await runBrowserEvaluate(
+    { url: server.url, waitForText: "OnDemand Ready", checks: "selector: #app;;title: OnDemand", timeoutMs: 2500, screenshot: false },
+    directory,
+    script,
+  );
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.status, 200);
+  assert.equal(result.title, "OnDemand");
+
+  // Bundled manifest without the packaged Chromium executable still fails closed.
+  await writeFile(path.join(runtime, "manifest.json"), JSON.stringify({ mode: "bundled", revision: "1217", platforms: [] }));
+  const missingBundled = await runBrowserEvaluate(
+    { url: server.url, checks: "text: OnDemand Ready", timeoutMs: 2500, screenshot: false },
+    directory,
+    script,
+  );
+  assert.equal(missingBundled.ok, false);
+  assert.equal(missingBundled.failureType, "browser_runtime_unavailable");
+  assert.equal(missingBundled.navigationCompleted, false);
+});
+
 test("browser evaluator completes a DOM validation without a title/body mismatch", async (t) => {
   const server = await startServer("<!doctype html><title>Ready</title><main id=app>Ready</main>");
   t.after(server.close);

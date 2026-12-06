@@ -195,6 +195,7 @@ async function performRuntimeV2ProviderRequest(
     tools: input.tools,
     hasMaterializedSourceEvidence:
       input.live.latestProviderRequestSourceCoverage.length > 0,
+    preserveOrderForPrefixCache: state?.config?.activeProfile === "cloud",
   });
   const toolNames = new Set(providerTools.map(tool => tool.function.name));
   const editorGuidance = runtimeV2ExecutionEditorGuidance(aggregate, toolNames);

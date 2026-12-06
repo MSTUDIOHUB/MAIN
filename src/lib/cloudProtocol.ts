@@ -125,6 +125,35 @@ export interface ProtocolChatMessage {
   tool_call_id?: string;
   reasoning_content?: string;
   reasoning?: string;
+  runtimeSystemOrigin?: string;
+}
+
+export const CLOUD_RUNTIME_NOTE_MARKER = "[MAIN_RUNTIME_NOTE]";
+const CLOUD_RUNTIME_NOTE_PREFIX = `${CLOUD_RUNTIME_NOTE_MARKER}\nMAIN supplied this runtime context under the current request and existing authorization.\n`;
+
+/**
+ * Keep leading static system instructions in top-level system/instructions fields
+ * while projecting non-leading per-step MAIN runtime notes in place as user notes
+ * so Anthropic, OpenAI Responses, and Gemini preserve prefix cache across steps.
+ */
+export function projectCloudNonLeadingRuntimeNotes<T extends ProtocolChatMessage>(
+  messages: readonly T[],
+): T[] {
+  let seenConversation = false;
+  let changed = false;
+  const projected = messages.map((message) => {
+    if (message.role !== "system") seenConversation = true;
+    if (!seenConversation || message.role !== "system" || message.runtimeSystemOrigin !== "main_runtime_v2") {
+      return message;
+    }
+    changed = true;
+    const { runtimeSystemOrigin: _origin, ...rest } = message;
+    const content: string | ProtocolContentPart[] = typeof message.content === "string"
+      ? `${CLOUD_RUNTIME_NOTE_PREFIX}${message.content}`
+      : [{ type: "text", text: CLOUD_RUNTIME_NOTE_PREFIX }, ...message.content];
+    return { ...rest, role: "user", content } as T;
+  });
+  return changed ? projected : [...messages];
 }
 
 export interface StreamedToolCallLike {
@@ -174,9 +203,14 @@ export interface ProtocolInstructionProfile {
   noiseRules: string[];
 }
 
+export interface AnthropicCacheControl {
+  type: "ephemeral";
+}
+
 interface AnthropicTextBlock {
   type: "text";
   text: string;
+  cache_control?: AnthropicCacheControl;
 }
 
 interface AnthropicImageBlock {
@@ -191,6 +225,7 @@ interface AnthropicImageBlock {
         type: "url";
         url: string;
       };
+  cache_control?: AnthropicCacheControl;
 }
 
 interface AnthropicToolUseBlock {
@@ -198,12 +233,14 @@ interface AnthropicToolUseBlock {
   id: string;
   name: string;
   input: Record<string, unknown>;
+  cache_control?: AnthropicCacheControl;
 }
 
 interface AnthropicToolResultBlock {
   type: "tool_result";
   tool_use_id: string;
   content: string;
+  cache_control?: AnthropicCacheControl;
 }
 
 export type AnthropicContentBlock =
@@ -221,6 +258,7 @@ export interface AnthropicToolDefinition {
   name: string;
   description: string;
   input_schema: ToolDefinition["function"]["parameters"];
+  cache_control?: AnthropicCacheControl;
 }
 
 export interface BuildAnthropicRequestOptions {
@@ -231,6 +269,7 @@ export interface BuildAnthropicRequestOptions {
   temperature?: number;
   topP?: number;
   tools?: ToolDefinition[];
+  enablePromptCache?: boolean;
 }
 
 export interface BuildGeminiRequestOptions {
@@ -1089,7 +1128,8 @@ export function compactCloudResponsesInstructions(
 export function buildOpenAiResponsesInputCandidates(
   messages: ProtocolChatMessage[],
 ): OpenAiResponsesInputCandidate[] {
-  const filteredMessages = messages.filter((message) => message.role !== "system");
+  const projected = projectCloudNonLeadingRuntimeNotes(messages);
+  const filteredMessages = projected.filter((message) => message.role !== "system");
   const inputMessages = filteredMessages.length > 0
     ? filteredMessages
     : [{ role: "user", content: "" } as ProtocolChatMessage];
@@ -1114,7 +1154,7 @@ export function buildOpenAiResponsesInputCandidates(
 export function extractOpenAiResponsesInstructions(
   messages: ProtocolChatMessage[],
 ): string | undefined {
-  const instructions = messages
+  const instructions = projectCloudNonLeadingRuntimeNotes(messages)
     .filter((message) => message.role === "system")
     .map((message) => extractTextContent(message.content).trim())
     .filter(Boolean)
@@ -1468,8 +1508,9 @@ function geminiPartHasContent(part: GeminiRequestContentPart): boolean {
 }
 
 export function buildGeminiRequestBody(options: BuildGeminiRequestOptions): Record<string, unknown> {
-  const systemInstruction = extractOpenAiResponsesInstructions(options.messages);
-  const contents = options.messages
+  const projected = projectCloudNonLeadingRuntimeNotes(options.messages);
+  const systemInstruction = extractOpenAiResponsesInstructions(projected);
+  const contents = projected
     .filter((message) => message.role !== "system")
     .map((message) => ({
       role: mapGeminiRole(message.role),
@@ -1557,10 +1598,11 @@ export function mapMessagesForAnthropic(messages: ProtocolChatMessage[]): {
   system?: string;
   messages: AnthropicRequestMessage[];
 } {
+  const projected = projectCloudNonLeadingRuntimeNotes(messages);
   const systemParts: string[] = [];
   const mapped: AnthropicRequestMessage[] = [];
 
-  for (const message of messages) {
+  for (const message of projected) {
     if (message.role === "system") {
       const text = extractTextContent(message.content).trim();
       if (text) systemParts.push(text);
@@ -1603,19 +1645,83 @@ export function mapMessagesForAnthropic(messages: ProtocolChatMessage[]): {
   };
 }
 
+function isRuntimeNoteAnthropicBlock(block: AnthropicContentBlock): boolean {
+  return block.type === "text" && block.text.startsWith(CLOUD_RUNTIME_NOTE_MARKER);
+}
+
+/**
+ * Place up to 4 ephemeral Anthropic prompt cache breakpoints:
+ * 1) Last tool definition (caches all tools)
+ * 2) Top-level static system prompt block
+ * 3-4) Last stable (non-runtime-note) content block of up to the last two user messages
+ *      so every multi-turn tool loop hits the prior step's written cache prefix.
+ */
+function applyAnthropicPromptCacheBreakpoints(
+  messages: AnthropicRequestMessage[],
+  maxMessageBreakpoints: number,
+): AnthropicRequestMessage[] {
+  if (maxMessageBreakpoints <= 0 || messages.length === 0) return messages;
+  const targets: Array<{ messageIndex: number; blockIndex: number }> = [];
+  for (let messageIndex = messages.length - 1; messageIndex >= 0 && targets.length < maxMessageBreakpoints; messageIndex -= 1) {
+    const message = messages[messageIndex];
+    if (message.role !== "user" || message.content.length === 0) continue;
+    let blockIndex = message.content.length - 1;
+    while (blockIndex >= 0 && isRuntimeNoteAnthropicBlock(message.content[blockIndex])) {
+      blockIndex -= 1;
+    }
+    if (blockIndex >= 0) {
+      targets.push({ messageIndex, blockIndex });
+    }
+  }
+  if (targets.length === 0) return messages;
+  const targetByMessage = new Map(targets.map((entry) => [entry.messageIndex, entry.blockIndex]));
+  return messages.map((message, messageIndex) => {
+    const blockIndex = targetByMessage.get(messageIndex);
+    if (blockIndex === undefined) return message;
+    return {
+      ...message,
+      content: message.content.map((block, index) =>
+        index === blockIndex ? { ...block, cache_control: { type: "ephemeral" as const } } : block,
+      ),
+    };
+  });
+}
+
 export function buildAnthropicRequestBody(options: BuildAnthropicRequestOptions): Record<string, unknown> {
   const mapped = mapMessagesForAnthropic(options.messages);
+  const anthropicTools = convertOpenAiToolsToAnthropic(options.tools);
+  const enableCache = options.enablePromptCache === true;
+  let remainingBreakpoints = enableCache ? 4 : 0;
+
+  let toolsPayload: AnthropicToolDefinition[] = anthropicTools;
+  if (enableCache && anthropicTools.length > 0 && remainingBreakpoints > 0) {
+    toolsPayload = anthropicTools.map((tool, index) =>
+      index === anthropicTools.length - 1
+        ? { ...tool, cache_control: { type: "ephemeral" as const } }
+        : tool,
+    );
+    remainingBreakpoints -= 1;
+  }
+
+  let systemPayload: string | AnthropicTextBlock[] | undefined = mapped.system;
+  if (enableCache && mapped.system && remainingBreakpoints > 0) {
+    systemPayload = [{ type: "text", text: mapped.system, cache_control: { type: "ephemeral" } }];
+    remainingBreakpoints -= 1;
+  }
+
+  const messagesPayload = enableCache
+    ? applyAnthropicPromptCacheBreakpoints(mapped.messages, Math.min(2, remainingBreakpoints))
+    : mapped.messages;
+
   const body: Record<string, unknown> = {
     model: options.model,
     max_tokens: options.maxTokens,
     stream: options.stream,
-    messages: mapped.messages,
+    messages: messagesPayload,
   };
 
-  if (mapped.system) body.system = mapped.system;
-
-  const anthropicTools = convertOpenAiToolsToAnthropic(options.tools);
-  if (anthropicTools.length > 0) body.tools = anthropicTools;
+  if (systemPayload) body.system = systemPayload;
+  if (toolsPayload.length > 0) body.tools = toolsPayload;
   if (options.temperature != null) body.temperature = options.temperature;
   if (options.topP != null) body.top_p = options.topP;
 

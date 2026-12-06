@@ -16,7 +16,7 @@ async function collectSourceFiles(directory) {
   return nested.flat();
 }
 
-test("src/lib keeps Zustand ownership behind the e2e bridge exception", async () => {
+test("src/lib keeps Zustand ownership out of src/lib", async () => {
   const sourceFiles = await collectSourceFiles(libRoot);
   const storeImports = [];
 
@@ -26,5 +26,5 @@ test("src/lib keeps Zustand ownership behind the e2e bridge exception", async ()
     storeImports.push(path.relative(workspaceRoot, sourcePath));
   }
 
-  assert.deepEqual(storeImports.sort(), ["src/lib/e2e.ts"]);
+  assert.deepEqual(storeImports.sort(), []);
 });

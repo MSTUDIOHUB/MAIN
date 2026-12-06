@@ -136,7 +136,7 @@ test("production Composer ingress passes immutable snapshots to the durable work
 });
 
 test("real OMLX Plan replay enters through the production Composer admission boundary", () => {
-  const source = fsSync.readFileSync(path.join(workspaceRoot, "src/lib/e2e.ts"), "utf8");
+  const source = fsSync.readFileSync(path.join(workspaceRoot, "tests/e2e/harness/e2e.ts"), "utf8");
   const scenarioStart = source.indexOf("function seedRealOmlxPlanFlowScenario()");
   const submitStart = source.indexOf("bridge.sendCloudMessage = async", scenarioStart);
   const submitEnd = source.indexOf("bridge.sendDirectEditMessage", submitStart);

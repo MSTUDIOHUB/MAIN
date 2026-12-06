@@ -40,6 +40,7 @@ import {
 } from "./cloudProtocol";
 import {
   applyStreamResponseFormat,
+  isUnsupportedAnthropicPromptCacheOption,
   isUnsupportedAssistantReasoningOption,
   isUnsupportedPromptProgressOption,
   isUnsupportedStreamResponseFormat,
@@ -185,6 +186,8 @@ export interface StreamRequestOptions {
   includeThinkingControl?: boolean;
   /** Opt out after an endpoint rejects replayed reasoning fields on assistant messages. */
   includeAssistantReasoningReplay?: boolean;
+  /** Opt out after an Anthropic-compatible endpoint rejects cache_control breakpoints. */
+  includeAnthropicPromptCache?: boolean;
   visualTransportBinding?: VisualTransportRequestBinding;
   timeoutMs?: number;
   /** Optional per-request guard for reasoning-only output before any semantic
@@ -1901,6 +1904,7 @@ async function streamViaRustProxy(
           maxTokens,
           stream: true,
           tools,
+          enablePromptCache: options.includeAnthropicPromptCache !== false,
         })
       : isGemini
         ? geminiRequest?.body ?? {}
@@ -2736,9 +2740,11 @@ export async function streamChatCompletion(
   const needsForcedToolChoiceGuard = !openAiResponses &&
     (options.toolChoice === "required" || typeof options.toolChoice === "object") &&
     shouldAttachOpenAiToolChoice(settings, tools, options.toolChoice, transcriptCompat);
+  const needsAnthropicPromptCacheGuard = anthropic && options.includeAnthropicPromptCache !== false;
   if ((!needsResponseFormatGuard && !needsStreamUsageGuard && !needsPromptProgressGuard &&
-       !needsThinkingControlGuard && !needsReasoningReplayGuard && !needsForcedToolChoiceGuard) ||
-      anthropic || gemini) {
+       !needsThinkingControlGuard && !needsReasoningReplayGuard && !needsForcedToolChoiceGuard &&
+       !needsAnthropicPromptCacheGuard) ||
+      gemini) {
     return requestAttempt(callbacks);
   }
   let outputStarted = false;
@@ -2792,6 +2798,11 @@ export async function streamChatCompletion(
       emitStreamingConsole("streaming", "info", "forced tool_choice unsupported; retrying the same request with tool_choice=auto");
       callbacks.onLifecycle?.({ phase: "optional_field_downgraded", status: "forced_tool_choice" });
       return streamChatCompletion(messages, settings, callbacks, signal, tools, maxTokensOverride, { ...options, toolChoice: "auto" });
+    }
+    if (canDowngradePreOutput && needsAnthropicPromptCacheGuard && isUnsupportedAnthropicPromptCacheOption(errorMessage)) {
+      emitStreamingConsole("streaming", "info", "Anthropic cache_control unsupported; retrying the same request without explicit cache breakpoints");
+      callbacks.onLifecycle?.({ phase: "optional_field_downgraded", status: "anthropic_prompt_cache" });
+      return streamChatCompletion(messages, settings, callbacks, signal, tools, maxTokensOverride, { ...options, includeAnthropicPromptCache: false });
     }
     terminalLifecycle.forEach((event) => callbacks.onLifecycle?.(event));
     callbacks.onError(error instanceof Error ? error : toError(error, "Structured output request failed."));
@@ -2916,6 +2927,7 @@ async function streamChatCompletionAttempt(
           maxTokens,
           stream: true,
           tools,
+          enablePromptCache: options.includeAnthropicPromptCache !== false,
         })
       : isGemini
         ? geminiRequest?.body ?? {}

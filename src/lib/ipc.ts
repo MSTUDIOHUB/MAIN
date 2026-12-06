@@ -2133,11 +2133,3 @@ export function onPtyData(handler: (chunk: string) => void, sessionKey?: string)
 }
 
 // endregion
-
-// region: Token 统计命令
-
-export function countTokens(text: string): Promise<number> {
-  return invoke<number>("count_tokens", { text });
-}
-
-// endregion
