@@ -38,7 +38,7 @@ const {
   resolvePlanArtifactAfterToolSuccess,
   syncPlanArtifactAfterToolSuccess,
 } = loadTs(
-  path.join(workspaceRoot, "src/lib/planArtifactSync.ts"),
+  path.join(workspaceRoot, "tests/e2e/harness/planArtifactSync.ts"),
 );
 
 test("resolving a plan artifact does not publish it before the caller accepts quality", async () => {

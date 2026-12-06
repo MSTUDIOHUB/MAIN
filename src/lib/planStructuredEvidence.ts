@@ -506,50 +506,6 @@ export function createRuntimePlanStructuredEvidenceFacts(
   return mergePlanStructuredEvidenceFacts(result);
 }
 
-const NATIVE_UI_HARNESS_COMMAND_RE = /\b(?:tauri-driver|webdriverio|wdio|appium|spectron)\b/i;
-
-/**
- * Discover finite native UI harnesses from an exact runtime-read manifest.
- * The caller must attach the source observation ref before the fact can become
- * authoritative. Unknown manifests and dynamic script composition fail closed.
- */
-export function extractRuntimeValidationCapabilityFacts(input: {
-  path: string;
-  source: string;
-}): PlanValidationCapabilityFact[] {
-  const path = String(input.path || "").replace(/\\/g, "/").toLowerCase();
-  if (!path.endsWith("package.json")) return [];
-  let manifest: unknown;
-  try {
-    manifest = JSON.parse(String(input.source || ""));
-  } catch {
-    return [];
-  }
-  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) return [];
-  const scripts = (manifest as { scripts?: unknown }).scripts;
-  if (!scripts || typeof scripts !== "object" || Array.isArray(scripts)) return [];
-  return Object.entries(scripts as Record<string, unknown>)
-    .flatMap(([name, value]) => {
-      const scriptName = String(name || "").trim();
-      const commandBody = typeof value === "string" ? value.trim() : "";
-      if (
-        !scriptName ||
-        !/^[A-Za-z0-9:_-]{1,80}$/.test(scriptName) ||
-        !commandBody ||
-        !NATIVE_UI_HARNESS_COMMAND_RE.test(commandBody)
-      ) return [];
-      return [{
-        kind: "validation_capability" as const,
-        authority: "runtime_observation" as const,
-        surface: "desktop" as const,
-        producer: "native_harness" as const,
-        ownerRef: ".",
-        command: `npm run ${scriptName}`,
-      }];
-    })
-    .slice(0, 8);
-}
-
 export function importLegacyPlanStructuredEvidenceFacts(
   values: Iterable<unknown> | null | undefined,
 ): PlanStructuredEvidenceFact[] {

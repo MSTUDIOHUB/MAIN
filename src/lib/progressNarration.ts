@@ -412,66 +412,6 @@ export function buildToolProgressNarration(input: ToolProgressNarrationInput): P
   });
 }
 
-export function buildToolCallsProgressNarration(input: {
-  calls: Array<{ name: string; target?: string }>;
-  language?: ToolPresentationLanguage;
-  userGoal?: string;
-  turnIntent?: ResolvedUserIntent | string;
-  workflowMode?: "chat" | "edit" | "plan" | string;
-  currentHypothesis?: string;
-  previousObservation?: string;
-  status?: ProgressNarrationStatus;
-  source?: ProgressNarrationSource;
-}): ProgressNarration | null {
-  const calls = input.calls.filter((call) => call?.name).slice(0, 3);
-  if (calls.length === 0) return null;
-  const language = normalizeLanguage(input.language);
-  if (calls.length === 1) {
-    return buildToolProgressNarration({
-      toolName: calls[0].name,
-      target: calls[0].target,
-      language,
-      userGoal: input.userGoal,
-      turnIntent: input.turnIntent,
-      workflowMode: input.workflowMode,
-      currentHypothesis: input.currentHypothesis,
-      previousObservation: input.previousObservation,
-      status: input.status || "running",
-      source: input.source || "runtime",
-    });
-  }
-
-  const first = buildToolProgressNarration({
-    toolName: calls[0].name,
-    target: calls[0].target,
-    language,
-    userGoal: input.userGoal,
-    turnIntent: input.turnIntent,
-    workflowMode: input.workflowMode,
-    currentHypothesis: input.currentHypothesis,
-    previousObservation: input.previousObservation,
-    status: input.status || "running",
-    source: input.source || "runtime",
-  });
-  const presentations = calls.map((call) =>
-    formatToolPresentation({ toolName: call.name, target: call.target, language }).summary
-  );
-  const extra = input.calls.length - calls.length;
-  const targets = calls
-    .map((call) => compactToolPresentationTarget(call.target || "", call.name, language))
-    .filter(Boolean);
-  return normalizeProgressNarration({
-    ...first,
-    title: language === "zh"
-      ? `准备执行 ${input.calls.length} 个相关步骤`
-      : `Prepare ${input.calls.length} related steps`,
-    action: language === "zh"
-      ? `正在安排：${presentations.join("；")}${extra > 0 ? `，另有 ${extra} 个步骤` : ""}。`
-      : `Preparing: ${presentations.join("; ")}${extra > 0 ? `, plus ${extra} more` : ""}.`,
-    targets,
-  });
-}
-
 function inferPlanGroundingDomain(calls: Array<{ name: string; target?: string }>): "scope" | "data" | "chart" | "theme" | "mixed" | "source" {
   const joined = calls.map((call) => `${call.name} ${call.target || ""}`).join(" ").toLowerCase();
   const hasData = /csv|import|upload|usecsvparser|dashboardstore|order|coursecleaner|dateutils|raworders|filteredorders|paidamount|completedtime/.test(joined);

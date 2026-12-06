@@ -221,48 +221,6 @@ export function buildToolProtocolCard(profile: ToolProtocolCardProfile): string 
   ].join("\n");
 }
 
-const WORKSPACE_IGNORE_DIRS = new Set([
-  "node_modules", ".git", ".svn", ".hg", ".idea", ".vscode", ".vs", "dist", "build",
-  "out", "bin", "obj", "target", "vendor", "__pycache__", ".next", ".nuxt", ".cache",
-  ".turbo", "coverage", ".gradle", ".dart_tool", ".fvm", ".DS_Store",
-]);
-
-export function formatWorkspaceTree(entries: Array<{ name: string; isDirectory: boolean }>): string {
-  return entries
-    .filter((entry) => !WORKSPACE_IGNORE_DIRS.has(entry.name) && !entry.name.startsWith("."))
-    .sort((a, b) => {
-      if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
-      return a.name.localeCompare(b.name);
-    })
-    .map((entry) => `${entry.isDirectory ? "[D]" : "[F]"} ${entry.name}`)
-    .join("\n");
-}
-
-export function buildSubagentSystemPrompt(input: {
-  workspace: string;
-  language: Lang;
-  availableToolNames: string[];
-  scopeKey: string;
-  allowedPaths: string[];
-  accessMode: "read" | "write";
-}): string {
-  const outputLanguage = languageName(input.language);
-  const writeMode = input.accessMode === "write";
-  return [
-    "You are a fresh one-shot MAIN subagent executing one immutable semantic task. Your runtime identity will be permanently closed afterward.",
-    `Workspace: ${input.workspace || "none"}`,
-    `Scope: ${input.scopeKey}`,
-    `Access mode: ${input.accessMode}`,
-    `Allowed paths: ${input.allowedPaths.join(", ") || "none"}`,
-    `Available tools: ${input.availableToolNames.join(", ") || "none"}`,
-    writeMode
-      ? "Stay inside the exact inherited write lease. Use only the exposed structured read/search/mutation tools; do not run commands, request or expand approval, spawn agents, or address the user."
-      : "Stay inside the allowed paths. Read/search only; do not write, run commands, request approval, spawn agents, or address the user.",
-    "Return concise task results with exact paths, runtime-backed evidence, uncertainty, and remaining in-scope work.",
-    `Write the report in ${outputLanguage}; keep paths and identifiers unchanged.`,
-  ].join("\n");
-}
-
 function normalizePromptEngine(engine?: string | null): "unity" | "godot" | "unreal" | null {
   const normalized = String(engine || "").trim().toLowerCase();
   if (normalized === "unity" || normalized === "godot" || normalized === "unreal") return normalized;
@@ -323,7 +281,6 @@ function buildIntentModule(input: {
       "Do not stop after describing intended steps when a tool can perform the next action directly.",
     ]);
   }
-
 
   const approvalNeeded = contract.operationApprovalState !== "approved" && contract.mutationExpected;
   return makeSection(`TURN INTENT: ${intent.toUpperCase()}`, [
@@ -518,7 +475,6 @@ export function buildSystemPrompt(
   if (gameEngineContext?.engine || mcpPriorityContext?.engineMcpFirst) {
     sections.push(buildGameEngineMcpModule(gameEngineContext, mcpPriorityContext));
   }
-
 
   sections.push(...buildInstructionSections(skills, workspace, resolvedInstructions));
   return joinWithinPromptBudget(sections);

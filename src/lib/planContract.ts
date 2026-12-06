@@ -146,8 +146,6 @@ export interface PlanCandidateV5 {
   projection: PlanCandidateProjection;
 }
 
-/** Compatibility aliases; their runtime payload is schema 5 and requires a receipt. */
-export type PlanCandidateV4 = PlanCandidateV5;
 export type PlanCandidateV3 = PlanCandidateV5;
 export type PlanCandidateV2 = PlanCandidateV5;
 

@@ -217,15 +217,6 @@ function buildProviderCompatibilityInstructionText(
   ].join("\n");
 }
 
-export function hasProviderNativeToolsDisabled(messages: CompatibilityMessage[]): boolean {
-  return messages.some((message) =>
-    message.role === "system"
-    && typeof message.content === "string"
-    && message.content.includes(PROVIDER_COMPATIBILITY_TAG)
-    && message.content.includes("native_tools_disabled=true"),
-  );
-}
-
 export function buildProviderCompatibilitySystemMessage(
   workflowMode: "chat" | "edit" | "plan",
   toolDefinitions: ToolDefinition[] = [],

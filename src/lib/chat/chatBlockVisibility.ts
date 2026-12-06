@@ -12,15 +12,7 @@ import {
   getAgentPreviewContent,
   normalizeTranscriptDedupeText,
 } from "./chatContentPreview";
-import {
-  compactToolTarget,
-  fullToolTarget,
-  READ_CONTEXT_TOOL_NAMES,
-} from "./chatToolSummary";
-
-export function hasRenderableAgentContent(blocks: any[]) {
-  return blocks.some((block) => hasRenderableAgentBlock(block));
-}
+import { compactToolTarget, fullToolTarget } from "./chatToolSummary";
 
 export function hasRenderableAgentBlock(block: any) {
   if (block.type !== "agent") return false;
@@ -236,31 +228,6 @@ export function resolvePlanArtifactOwnerTurnId(input: {
 }): string | null {
   if (!input.hasReviewableArtifact) return null;
   return input.actionOwnerTurnId || input.progressOwnerTurnId || input.reviewReadyTurnId || null;
-}
-
-export function isCompletedReadContextTool(block: any) {
-  return (
-    block?.type === "tool" &&
-    block.toolStatus === "executed" &&
-    !block.diff &&
-    READ_CONTEXT_TOOL_NAMES.has(String(block.toolName || ""))
-  );
-}
-
-export function isReadContextHardBoundary(block: any) {
-  if (!block) return false;
-  if (block.type === "user" || block.type === "jobList") return true;
-  if (block.type === "progress") return true;
-  if (block.type === "agent") {
-    if (block.hiddenProcess && !block.streaming) return false;
-    if (isTransparentToolNarrationBlock(block)) return false;
-    return hasRenderableAgentBlock(block);
-  }
-  if (block.type === "tool") {
-    if (block.toolStatus !== "pending") return !isCompletedReadContextTool(block);
-    return block.toolName !== "write_file" && block.toolName !== "replace_in_file" && block.toolName !== "apply_patch";
-  }
-  return false;
 }
 
 export function isCachedReadContextBlock(block: any) {

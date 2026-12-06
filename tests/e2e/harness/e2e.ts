@@ -11,7 +11,7 @@ import {
   resolveMatchingPresetId,
   type ClassicAccentKey,
 } from "../../../src/lib/themePresets";
-import { syncPlanArtifactAfterToolSuccess } from "../../../src/lib/planArtifactSync";
+import { syncPlanArtifactAfterToolSuccess } from "./planArtifactSync";
 import {
   extractPlanTasks,
   getPlanArtifactTitle,
@@ -45,7 +45,7 @@ import {
   reducePlanLifecycle,
 } from "../../../src/lib/planLifecycle";
 import { capturePlanExecutionRunProvenance } from "../../../src/lib/planExecutionProvenance";
-import { evaluateApprovedPlanExecution } from "../../../src/lib/planExecutionEvaluation";
+import { evaluateApprovedPlanExecution } from "./planExecutionEvaluation";
 import { issuePlanExplicitResumeAttempt } from "../../../src/lib/planExecutionContinuation";
 import {
   readHarnessRunMarker,
@@ -72,7 +72,7 @@ import {
   reduceCanonicalTurnRuntime,
 } from "../../../src/lib/turnRuntimeContract";
 import { createTurnRuntimeCheckpoint } from "../../../src/lib/turnRuntimeCheckpoint";
-import { buildAssistantStageCheckpoint } from "../../../src/lib/assistantProgressPresentation";
+import { buildAssistantStageCheckpoint } from "./assistantProgressPresentation";
 import {
   RUNTIME_V2_EVENT_SCHEMA_VERSION,
   UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,

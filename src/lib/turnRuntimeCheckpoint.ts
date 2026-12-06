@@ -1164,26 +1164,6 @@ export function updateTurnRuntimeCheckpointCanonical(input: {
   });
 }
 
-export function updateTurnRuntimePlanningCheckpoint(input: {
-  checkpoint: TurnRuntimeCheckpointV1;
-  collaborationLedger: CollaborationLedgerV1;
-  updatedAt?: number;
-}): TurnRuntimeCheckpointV1 | null {
-  const collaborationLedger = normalizeCollaborationLedger(
-    input.collaborationLedger,
-    { parentTurnId: input.checkpoint.owner.turnId },
-  );
-  if (!collaborationLedger) return null;
-  return normalizeTurnRuntimeCheckpoint({
-    ...input.checkpoint,
-    revision: input.checkpoint.revision + 1,
-    planning: {
-      collaborationLedger,
-    },
-    updatedAt: Math.max(input.checkpoint.updatedAt, input.updatedAt ?? Date.now()),
-  });
-}
-
 export function restoreDurableTurnPlanningActivities(
   checkpoint: TurnRuntimeCheckpointV1 | null | undefined,
   receiptLedger: SubagentClosureReceiptLedger | null | undefined,

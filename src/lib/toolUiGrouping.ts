@@ -338,10 +338,6 @@ export function buildCompletedToolGroupRanges(
   return ranges;
 }
 
-export function countCompletedToolCalls(blocks: ToolUiGroupBlock[]): number {
-  return blocks.filter((block) => block.type === "tool" && String(block.toolStatus || "") === "executed").length;
-}
-
 export type ChatOperationKind =
   | "explore"
   | "read"

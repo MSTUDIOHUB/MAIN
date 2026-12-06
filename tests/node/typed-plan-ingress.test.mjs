@@ -42,9 +42,6 @@ const {
   createPlanAuthoringContract,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/planAuthoringContract.ts"));
 const {
-  materializePlanArtifactFromVisibleText,
-} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/planMaterialization.ts"));
-const {
   buildPlanEvidenceBundle,
   formatPlanEvidenceBundleForModel,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/planEvidence.ts"));
@@ -70,9 +67,6 @@ const {
 const {
   sanitizeAssistantDisplayContent,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/sanitize.ts"));
-const {
-  consumeNativePlanCandidateSubmission,
-} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/requiredToolProtocol.ts"));
 const {
   classifyPlanArtifactQualityResult,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/workflowModels.ts"));
@@ -1041,128 +1035,6 @@ test("exact source observations remain immutable from runtime read through seale
   ), []);
 });
 
-test("runtime typed ingress renders Markdown only after graph validation", () => {
-  const raw = `This text is not authority.\n${envelope(draftWithText("Bind runtime ownership."))}\nNor is this.`;
-  const result = materializePlanArtifactFromVisibleText({
-    visibleText: raw,
-    ingressMode: "typed_runtime",
-    userGoal: objective,
-    evidenceBundle: bundle,
-    language: "en",
-  });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.source, "typed_runtime_plan");
-  assert.equal(result.candidate.ingress, "typed_runtime");
-  assert.match(result.content, /# Plan/);
-  assert.doesNotMatch(result.content, /This text is not authority|Nor is this|plan_candidate|schemaVersion/);
-  assert.equal(result.content, result.candidate.projection.content);
-});
-
-test("native submit tool arguments enter the same validate and render ingress", () => {
-  const draft = draftWithText("Bind runtime ownership through native submission.");
-  const submission = consumeNativePlanCandidateSubmission({
-    enabled: true,
-    result: {
-      content: "free-form progress is not Plan authority",
-      toolCalls: [{
-        index: 0,
-        id: "call-submit-plan",
-        name: "submit_plan_candidate",
-        arguments: JSON.stringify(draft),
-      }],
-      finishReason: "tool_calls",
-    },
-  });
-  assert.equal(submission.consumed, true);
-  const result = materializePlanArtifactFromVisibleText({
-    visibleText: submission.result.content,
-    ingressMode: "typed_runtime",
-    userGoal: objective,
-    evidenceBundle: bundle,
-    language: "en",
-  });
-
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.source, "typed_runtime_plan");
-  assert.equal(result.candidate.ingress, "typed_runtime");
-  assert.match(result.content, /Bind runtime ownership through native submission/);
-  assert.doesNotMatch(result.content, /free-form progress|plan_candidate|schemaVersion/);
-});
-
-test("typed ingress tolerates a JSON fence but rejects multiple candidates as ambiguous", () => {
-  const draft = draftWithText("Bind runtime ownership.");
-  const fenced = materializePlanArtifactFromVisibleText({
-    visibleText: `<plan_candidate>\n\`\`\`json\n${JSON.stringify(draft)}\n\`\`\`\n</plan_candidate>`,
-    ingressMode: "typed_runtime",
-    userGoal: objective,
-    evidenceBundle: bundle,
-    language: "en",
-  });
-  assert.equal(fenced.ok, true, JSON.stringify(fenced));
-
-  const ambiguous = materializePlanArtifactFromVisibleText({
-    visibleText: `${envelope(draft)}\n${envelope(draft)}`,
-    ingressMode: "typed_runtime",
-    userGoal: objective,
-    evidenceBundle: bundle,
-    language: "en",
-  });
-  assert.equal(ambiguous.ok, false);
-  assert.match(ambiguous.reason, /typed_plan_(?:draft|repair)_ambiguous_multiple/);
-});
-
-test("typed interaction validation requires recognized causal action identities", () => {
-  const draft = draftWithText("Bind runtime ownership.");
-  draft.validations[0].primitive = {
-    kind: "browser_interaction",
-    actions: [{ kind: "click", target: "#save" }],
-    assertions: [{ kind: "visibility", target: "#done" }],
-  };
-  const result = materializePlanArtifactFromVisibleText({
-    visibleText: envelope(draft),
-    ingressMode: "typed_runtime",
-    userGoal: objective,
-    evidenceBundle: bundle,
-    language: "en",
-  });
-  assert.equal(result.ok, false);
-  assert.match(result.reason, /browser_interaction_causal_contract_invalid/);
-});
-
-test("typed interaction ingress reports unsupported runtime verbs before generic invalidity", () => {
-  const unsupportedAction = draftWithText("Bind runtime ownership.");
-  unsupportedAction.validations[0].primitive = {
-    kind: "browser_interaction",
-    actions: [{ id: "save", kind: "open", target: "#save" }],
-    assertions: [{ kind: "visibility", target: "#done", afterActionId: "save" }],
-  };
-  const actionResult = materializePlanArtifactFromVisibleText({
-    visibleText: envelope(unsupportedAction),
-    ingressMode: "typed_runtime",
-    userGoal: objective,
-    evidenceBundle: bundle,
-    language: "en",
-  });
-  assert.equal(actionResult.ok, false);
-  assert.match(actionResult.reason, /browser_interaction_action_kind_unsupported:open/);
-
-  const unsupportedAssertion = draftWithText("Bind runtime ownership.");
-  unsupportedAssertion.validations[0].primitive = {
-    kind: "browser_interaction",
-    actions: [{ id: "save", kind: "click", target: "#save" }],
-    assertions: [{ kind: "popup_magic", target: "#done", afterActionId: "save" }],
-  };
-  const assertionResult = materializePlanArtifactFromVisibleText({
-    visibleText: envelope(unsupportedAssertion),
-    ingressMode: "typed_runtime",
-    userGoal: objective,
-    evidenceBundle: bundle,
-    language: "en",
-  });
-  assert.equal(assertionResult.ok, false);
-  assert.match(assertionResult.reason, /browser_interaction_assertion_kind_unsupported:popup_magic/);
-});
-
 test("typed validation ingress reports the exact invalid field", () => {
   const cases = [
     {
@@ -1239,11 +1111,10 @@ test("real evidence builder, injected IDs, and typed ingress share one identity"
   });
   assert.equal(runtimeBundle.facts[0]?.id, "E1");
   assert.match(formatPlanEvidenceBundleForModel(runtimeBundle, "en"), /\[E1\].*src\/runtime\.ts/);
-  const result = materializePlanArtifactFromVisibleText({
-    visibleText: envelope(draftWithText("Use the exact injected evidence identity.")),
-    ingressMode: "typed_runtime",
-    userGoal: objective,
-    evidenceBundle: runtimeBundle,
+  const result = createTypedRuntimePlanCandidate({
+    draft: draftWithText("Use the exact injected evidence identity.", runtimeBundle),
+    bundle: runtimeBundle,
+    authoringContract: contract,
     language: "en",
   });
   assert.equal(result.ok, true, JSON.stringify(result));
@@ -1277,7 +1148,6 @@ test("deterministic fallback constructs runtime_synthesized authority without Ma
 test("production Plan prompts and materialization calls cannot regress to legacy Markdown authority", () => {
   const promptFiles = [
     path.join(workspaceRoot, "src/lib/systemPrompt.ts"),
-    path.join(workspaceRoot, "src/lib/planRuntime.ts"),
     path.join(workspaceRoot, "src/lib/planAuthoringContract.ts"),
     path.join(workspaceRoot, "src/store/submitPromptContext.ts"),
     path.join(workspaceRoot, "src/store/runtimeV2/planRunner.ts"),
@@ -1314,17 +1184,8 @@ test("legacy Markdown is isolated from runtime typed ingress", () => {
     "- Run `node --test tests/node/typed-plan-ingress.test.mjs` and require exit status 0.",
     "</proposed_plan>",
   ].join("\n");
-  const runtime = materializePlanArtifactFromVisibleText({
-    visibleText: legacy,
-    ingressMode: "typed_runtime",
-    userGoal: objective,
-    evidenceBundle: bundle,
-    language: "en",
-  });
-  assert.equal(runtime.ok, false);
-  assert.equal(runtime.reason, "typed_plan_draft_missing");
   assert.equal(extractExplicitPlanProtocolFromReasoning(legacy), null);
-  assert.deepEqual(classifyPlanArtifactQualityResult({ ok: false, reason: runtime.reason }), {
+  assert.deepEqual(classifyPlanArtifactQualityResult({ ok: false, reason: "typed_plan_draft_missing" }), {
     ok: false,
     reason: "typed_plan_draft_missing",
     missingSections: [],
@@ -1478,16 +1339,6 @@ test("decision-only Plans retain advisory assertions but require executable acce
   assert.equal(result.candidate.validations[0].primitive.kind, "assertion");
   assert.equal(result.candidate.validations[0].blocking, false);
   assert.equal(result.candidate.validations[1].blocking, true);
-
-  const materialized = materializePlanArtifactFromVisibleText({
-    visibleText: envelope(draft),
-    ingressMode: "typed_runtime",
-    userGoal: decisionContract.objective,
-    evidenceBundle: decisionBundle,
-    language: "en",
-  });
-  assert.equal(materialized.ok, true, JSON.stringify(materialized));
-  assert.equal(materialized.candidate.decisions.length, 1);
 });
 
 test("empty-workspace create materializes from a structured root owner without inferred changeTargets", () => {
@@ -1525,11 +1376,19 @@ test("empty-workspace create materializes from a structured root owner without i
     targetOwnerRef: ".",
     operation: "create",
   };
-  const result = materializePlanArtifactFromVisibleText({
-    visibleText: envelope(createDraft),
-    ingressMode: "typed_runtime",
-    userGoal: createObjective,
-    evidenceBundle: emptyBundle,
+  const createContract = createPlanAuthoringContract({
+    objective: createObjective,
+    contextSignals: {
+      imageParts: 0,
+      mentionedFilePaths: [],
+      attachedFilePaths: [],
+    },
+    language: "en",
+  });
+  const result = createTypedRuntimePlanCandidate({
+    draft: createDraft,
+    bundle: emptyBundle,
+    authoringContract: createContract,
     language: "en",
   });
   assert.equal(result.ok, true, JSON.stringify(result));

@@ -55,19 +55,6 @@ function collectValidationSectionLines(content: string): string[] {
   return lines;
 }
 
-export function findPlanValidationSectionHeadingLineIndex(content: string): number {
-  const lines = String(content || "").split(/\r?\n/);
-  return lines.findIndex((line) => {
-    const heading = line.trim().match(/^(#{2,6})\s+(.+?)\s*$/);
-    if (!heading) return false;
-    const headingText = (heading[2] || "")
-      .replace(/\*\*/g, "")
-      .replace(/^\d+[.)、]\s*/, "")
-      .trim();
-    return PLAN_VALIDATION_SECTION_RE.test(headingText);
-  });
-}
-
 export function planArtifactRequiresExecutableValidation(artifact: PlanArtifact): boolean {
   const validationLines = collectValidationSectionLines(artifact.content);
   if (validationLines.length === 0) return false;

@@ -1,8 +1,6 @@
 import { workspacePathsReferToSameFile } from "./workspacePaths";
 import type { ValidationPrimitiveSpec } from "./validationContract";
 
-export const PLAN_COVERAGE_CONTRACT_VERSION = 1 as const;
-
 export type PlanCoverageObligationKind =
   | "confirmed_change_rationale"
   | "contract_mismatch"

@@ -34,14 +34,13 @@ function loadTs(sourcePath) {
 }
 
 const devServerRuntime = loadTs(path.join(workspaceRoot, "src/lib/devServerRuntime.ts"));
-const cachePolicy = loadTs(path.join(workspaceRoot, "src/lib/readOnlyToolCachePolicy.ts"));
 const sanitizer = loadTs(path.join(workspaceRoot, "src/lib/ptyOutputSanitizer.ts"));
 const ipc = loadTs(path.join(workspaceRoot, "src/lib/ipc.ts"));
 const toolExecutor = loadTs(path.join(workspaceRoot, "src/lib/toolExecutor.ts"));
 const ptyCommandRuntime = loadTs(path.join(workspaceRoot, "src/lib/ptyCommandRuntime.ts"));
 const recoveryTools = loadTs(path.join(workspaceRoot, "src/lib/executeRecoveryTools.ts"));
 const planEvidence = loadTs(path.join(workspaceRoot, "src/lib/planEvidence.ts"));
-const verificationEvidence = loadTs(path.join(workspaceRoot, "src/lib/verificationEvidence.ts"));
+const verificationEvidence = loadTs(path.join(workspaceRoot, "tests/e2e/harness/verificationEvidence.ts"));
 
 test("load_skill returns the immutable admitted body without executing it", async () => {
   const snapshot = Object.freeze({
@@ -577,15 +576,6 @@ test("completion rejects a health probe from another origin without inventing a 
     mutationExpected: false,
   });
   assert.equal(wrongPageAudit.gap, "none");
-});
-
-test("volatile terminal observations are never eligible for the read-only cache", () => {
-  for (const name of ["read_pty_buffer", "read_pty_tail", "read_pty_since", "get_pty_status"]) {
-    assert.equal(cachePolicy.isVolatileReadOnlyToolName(name), true, name);
-    assert.equal(cachePolicy.shouldCacheReadOnlyToolResult(name), false, name);
-  }
-  assert.equal(cachePolicy.isVolatileReadOnlyToolName("read_file"), false);
-  assert.equal(cachePolicy.shouldCacheReadOnlyToolResult("read_file"), true);
 });
 
 test("the unified execute recovery surface keeps PTY observation diagnostic-only", () => {

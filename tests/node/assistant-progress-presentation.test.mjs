@@ -39,7 +39,7 @@ const {
   buildCapsuleLiveGuidance,
   buildCapsulePhaseGuidance,
 } = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/lib/assistantProgressPresentation.ts"),
+  path.join(workspaceRoot, "tests/e2e/harness/assistantProgressPresentation.ts"),
 );
 
 test("ChatArea keeps concise complete findings while Capsule keeps only current intent", () => {

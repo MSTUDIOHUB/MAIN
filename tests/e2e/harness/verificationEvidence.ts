@@ -3,16 +3,16 @@ import {
   isLocalDevServerHealthProbeCommand,
   localDevServerUrlsShareOrigin,
   resolveDevServerRuntimeState,
-} from "./devServerRuntime";
+} from "../../../src/lib/devServerRuntime";
 import {
   browserResultLooksSuccessful,
   commandResultLooksSuccessful,
   resolveStructuredDesktopAutomationOutcome,
-} from "./planEvidence";
+} from "../../../src/lib/planEvidence";
 import {
   parseToolFeedbackEnvelope,
   type ToolFeedbackStatus,
-} from "./toolFeedbackEnvelope";
+} from "../../../src/lib/toolFeedbackEnvelope";
 import {
   classifyFiniteValidationCommandCapability,
   isFinitePlanValidationCommand,
@@ -21,13 +21,13 @@ import {
   type PlanExecutionEvidenceEntry,
   type PlanTask,
   type ValidationObligation,
-} from "./workflowModels";
+} from "../../../src/lib/workflowModels";
 import {
   looksLikeExplicitShellCommandInput,
   type CommandDirective,
-} from "./runIntent";
-import type { RecoveryActionContract } from "./executeRecoveryTools";
-import { isWorkspaceMutationToolName } from "./workspaceMutationTools";
+} from "../../../src/lib/runIntent";
+import type { RecoveryActionContract } from "../../../src/lib/executeRecoveryTools";
+import { isWorkspaceMutationToolName } from "../../../src/lib/workspaceMutationTools";
 
 export const VERIFICATION_TOOL_NAMES = new Set([
   "run_command",

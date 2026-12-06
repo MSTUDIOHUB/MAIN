@@ -100,11 +100,6 @@ export interface TypedPlanDraftV1 {
   blockingChoices: string[];
 }
 
-export type TypedPlanDraftEnvelopeResult =
-  | { status: "absent" }
-  | { status: "invalid"; failures: string[] }
-  | { status: "parsed"; draft: TypedPlanDraftV1 };
-
 export type TypedPlanCandidateIngressResult =
   | { ok: true; candidate: PlanCandidateV3 }
   | { ok: false; failures: string[] };
@@ -527,63 +522,6 @@ function createTargetBelongsToOwner(targetRef: string, ownerRef: string): boolea
   const ownerBase = owner.split("/").pop() || "";
   const boundary = owner === "." || !ownerBase.includes(".") ? owner : parentPath(owner);
   return boundary === "." || parentPath(target) === boundary || parentPath(target).startsWith(`${boundary}/`);
-}
-
-function typedDraftFromUnknown(value: unknown): TypedPlanDraftEnvelopeResult {
-  const input = record(value);
-  if (!input) return { status: "invalid", failures: ["typed_plan_draft_not_object"] };
-  if (input.schemaVersion !== TYPED_PLAN_DRAFT_SCHEMA_VERSION) {
-    return { status: "invalid", failures: ["typed_plan_draft_schema_mismatch"] };
-  }
-  const requiredArrays = [
-    "evidenceRefs",
-    "goalEvidenceBases",
-    "diagnoses",
-    "changes",
-    "decisions",
-    "validations",
-  ];
-  const defaultableArrays = ["summary", "interfaces", "assumptions", "blockingChoices"];
-  const missing = [
-    ...requiredArrays.filter((key) => !Array.isArray(input[key])),
-    ...defaultableArrays.filter((key) => hasOwn(input, key) && !Array.isArray(input[key])),
-  ];
-  if (missing.length > 0) {
-    return { status: "invalid", failures: missing.map((key) => `typed_plan_draft_field_missing:${key}`) };
-  }
-  return {
-    status: "parsed",
-    draft: {
-      ...input,
-      ...Object.fromEntries(defaultableArrays.map((key) => [
-        key,
-        Array.isArray(input[key]) ? input[key] : [],
-      ])),
-    } as unknown as TypedPlanDraftV1,
-  };
-}
-
-export function extractTypedPlanDraftEnvelope(text: string): TypedPlanDraftEnvelopeResult {
-  const blocks = collectTypedPlanDraftProtocolBlocks(text);
-  if (blocks.length === 0) return { status: "absent" };
-  if (blocks.length > 1) {
-    return { status: "invalid", failures: ["typed_plan_draft_ambiguous_multiple"] };
-  }
-  let payload = blocks[0]?.payload || "";
-  const fenced = payload.match(/^```(?:json)?\s*\n?([\s\S]*?)\n?```$/i);
-  if (fenced) payload = String(fenced[1] || "").trim();
-  if (!payload || /^```/.test(payload)) {
-    return { status: "invalid", failures: ["typed_plan_draft_json_missing"] };
-  }
-  try {
-    return typedDraftFromUnknown(JSON.parse(payload));
-  } catch {
-    return { status: "invalid", failures: ["typed_plan_draft_json_invalid"] };
-  }
-}
-
-export function hasTypedPlanDraftEnvelope(text: string): boolean {
-  return extractTypedPlanDraftEnvelope(text).status !== "absent";
 }
 
 function candidateValidationLine(

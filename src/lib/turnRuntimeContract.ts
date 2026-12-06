@@ -707,8 +707,6 @@ export function planCanonicalTurnCancellation(input: {
   };
 }
 
-export type TurnIngressMode = "submit" | "queue" | "guidance";
-
 export type CanonicalRunTransactionOutcome =
   | { status: "completed"; resultKind: Exclude<TurnCompletionResultKind, "canceled">; reason: string }
   | { status: "paused"; pauseKind: TurnRunPauseKind; reason: string }

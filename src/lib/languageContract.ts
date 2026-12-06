@@ -53,9 +53,3 @@ export function buildCommentaryLanguageAnchor(targetLanguage: "zh" | "en"): stri
     ? "上一轮随工具附带的英文进展说明已被系统拦截。接下来的所有面向用户的阶段说明、提问与计划正文必须全部使用简体中文（代码/路径/命令除外）。"
     : "The previous non-English progress commentary was suppressed. Write all upcoming user-facing progress notes, questions, and plan text in English (keeping code/paths/commands verbatim).";
 }
-
-export function buildPlanDeliverableLanguageRejection(targetLanguage: "zh" | "en"): string {
-  return targetLanguage === "zh"
-    ? "WORK_PLAN_REJECTED: 提交的计划正文（planMarkdown/markdown）使用了与用户语言不一致的英文。请保持相同技术方案与步骤，将全部面向用户的计划正文、标题与说明改写为简体中文后重新提交（代码符号、路径与命令保持原样）。"
-    : "WORK_PLAN_REJECTED: The submitted plan Markdown body does not match the user's English language requirement. Rewrite all user-facing headings, prose, and descriptions in English (keeping code symbols, paths, and commands verbatim) and resubmit.";
-}

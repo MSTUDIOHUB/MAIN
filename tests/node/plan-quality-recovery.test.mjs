@@ -58,10 +58,6 @@ const {
   validateActionablePlanArtifact,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/workflowModels.ts"));
 
-const {
-  materializePlanArtifactFromVisibleText,
-} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/planMaterialization.ts"));
-
 function completePlanWithoutUserGoal() {
   return [
     "# 计划",
@@ -168,28 +164,6 @@ test("nonstandard but complete proposed plan does not enter quality recovery", (
 
   const initial = validateActionablePlanArtifact(draft);
   assert.equal(initial.ok, true, initial.reason);
-
-  const materialized = materializePlanArtifactFromVisibleText({
-    visibleText: draft,
-    userGoal: "修复 CSV 导入后 Dashboard 指标没有正确更新的问题。",
-    evidence: [
-      "read_file src/components/FileUploader/DragUpload.tsx; excerpt=上传组件负责读取 CSV 文件并触发解析入口",
-      "read_file src/store/dashboardStore.ts; excerpt=store 保存 dashboard 指标和导入状态",
-    ],
-    files: [
-      "src/components/FileUploader/DragUpload.tsx",
-      "src/store/dashboardStore.ts",
-      "src/components/Dashboard/OverviewCards.tsx",
-    ],
-    turnContext: { imageParts: 2 },
-    language: "zh",
-  });
-
-  assert.equal(materialized.ok, true, materialized.reason);
-  assert.equal(validateActionablePlanArtifact(materialized.content || "").ok, true);
-  assert.match(materialized.content || "", /## Approach/);
-  assert.match(materialized.content || "", /## Validation/);
-  assert.doesNotMatch(materialized.content || "", /excerpt=/);
 });
 
 test("generic fallback plan escalates to auto scaffold", () => {

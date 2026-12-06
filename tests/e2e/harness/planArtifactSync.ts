@@ -2,8 +2,8 @@ import {
   canonicalizePlanArtifactPath,
   detectPlanArtifactKind,
   type PlanArtifactKind,
-} from "./workflowModels";
-import type { PlanCandidateV2 } from "./planContract";
+} from "../../../src/lib/workflowModels";
+import type { PlanCandidateV2 } from "../../../src/lib/planContract";
 
 type SyncedPlanArtifactKind = Exclude<PlanArtifactKind, "summary">;
 

@@ -25,9 +25,6 @@ export type ResolvedUserIntent =
   | "report";
 export type ResolvedRunIntent = ResolvedUserIntent;
 
-export function isMutationRuntimeIntent(intent: ResolvedUserIntent | string | null | undefined): boolean {
-  return intent === "execute";
-}
 export type RunIntentRiskLevel = "low" | "medium" | "high";
 export type RunIntentUiCategory = "workflow_mode" | "output_style" | "discussion";
 export type RunIntentToolPolicy = "none" | "read_only" | "write" | "plan_gated";
@@ -571,8 +568,6 @@ const HIGH_RISK_PATTERNS: Array<{ key: string; patterns: RegExp[] }> = [
     ],
   },
 ];
-
-const CONTINUATION_INTENTS = new Set<RunIntentControlAction>(["approve_plan", "resume_plan_execution"]);
 
 export type MainIntentShortcut = Exclude<ResolvedUserIntent, "respond" | "discuss" | "execute">;
 
@@ -1404,12 +1399,6 @@ export function looksLikeAmbiguousChatExecutionInput(input: string): boolean {
   if (matchesAny(normalizedInput, STRONG_SUMMARIZE_PATTERNS)) return false;
   if (matchesAny(normalizedInput, STRONG_REPORT_PATTERNS)) return false;
   return matchesAny(normalizedInput, AMBIGUOUS_CHAT_EXECUTION_PATTERNS);
-}
-
-export function isPlanContinuationAction(
-  action: RunIntentControlAction | undefined,
-): action is RunIntentControlAction {
-  return !!action && CONTINUATION_INTENTS.has(action);
 }
 
 export function looksLikePlanContinuationOrApprovalInput(

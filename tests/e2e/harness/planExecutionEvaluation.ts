@@ -1,4 +1,4 @@
-import type { CommandDirective } from "./runIntent";
+import type { CommandDirective } from "../../../src/lib/runIntent";
 import {
   buildPlanTaskEvidenceAudit,
   canDowngradeUnavailableBrowserValidationToAdvisory,
@@ -8,7 +8,7 @@ import {
   type PlanExecutionEvidenceEntry,
   type PlanTask,
   type PlanTaskEvidenceAudit,
-} from "./workflowModels";
+} from "../../../src/lib/workflowModels";
 import {
   buildExecuteEvidenceClosureAudit,
   resolveCommandEvidenceRequirements,

@@ -270,7 +270,6 @@ test("game-engine MCP production modules contain no removed Studio lifecycle ter
     "src/lib/runtimeTools.ts",
     "src/lib/replyOptions.ts",
     "src/lib/streamDisplayPolicy.ts",
-    "src/lib/executionDigest.ts",
   ];
   const source = targets
     .map((target) => fsSync.readFileSync(path.join(workspaceRoot, target), "utf8"))

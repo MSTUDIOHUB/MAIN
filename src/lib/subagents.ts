@@ -1,28 +1,12 @@
 import type { AppConfig } from "./appTypes";
-import {
-  getModelLaneBurstAdmission,
-  getModelLaneCapacityObservation,
-} from "./modelLaneCoordinator";
-import type { SubagentDelegationPreference } from "./turnIntake";
+import { getModelLaneCapacityObservation } from "./modelLaneCoordinator";
 export type { SubagentDelegationPreference } from "./turnIntake";
 import type {
   FileReadObservationIdentity,
   FileReadWindowIdentity,
 } from "./fileReadObservation";
 import { appendRuntimeEvent, withEventSchema, type MainThreadEvent } from "./turnEvents";
-import {
-  normalizeWorkspacePathIdentity,
-  relativizeToWorkspacePath,
-} from "./workspacePaths";
-import {
-  COLLABORATION_LEDGER_SCHEMA_VERSION,
-  type CollaborationAccessMode,
-  type CollaborationLedgerV1,
-  type CollaborationTaskKind,
-  type CollaborationTaskLifecycleState,
-  type CollaborationTaskTerminalState,
-  type CollaborationWorkItemV1,
-} from "./collaborationWorkItems";
+import { COLLABORATION_LEDGER_SCHEMA_VERSION, type CollaborationAccessMode, type CollaborationLedgerV1, type CollaborationTaskLifecycleState, type CollaborationTaskTerminalState, type CollaborationWorkItemV1 } from "./collaborationWorkItems";
 import type { PlanExecutionEvidenceEntry } from "./workflowModels";
 
 export type SubagentStatus =
@@ -173,33 +157,6 @@ export interface SubagentRunRecord extends SubagentRunSnapshot {
   };
 }
 
-export interface SpawnSubagentRequest {
-  name?: string;
-  role?: string;
-  taskKey?: string;
-  taskKind?: CollaborationTaskKind;
-  objective: string;
-  delegationReason?: string;
-  successCriteria?: string;
-  scopeKey?: string;
-  scope?: string;
-  allowedPaths?: string;
-  requiredPaths?: string;
-  expectedOutput?: string;
-  accessMode?: CollaborationAccessMode;
-  dependsOn?: string;
-  independentReviewOf?: string;
-}
-
-export type DelegationRuntimePhase =
-  | "context"
-  | "diagnostic"
-  | "mutation"
-  | "validation"
-  | "finalization";
-
-export type DelegationDecisionAction = "admit" | "defer" | "deny";
-
 export type DelegationDecisionReason =
   | "explicit_preference"
   | "explicit_permission"
@@ -217,73 +174,6 @@ export type DelegationDecisionReason =
   | "write_not_authorized"
   | "runtime_capacity_busy"
   | "runtime_capacity_degraded";
-
-export interface DelegationRuntimeHealth {
-  laneKey: string;
-  profile: "local" | "cloud";
-  state: "ready" | "busy" | "degraded" | "unknown";
-  activeChildren: number;
-  queuedChildren: number;
-  capacityLimit: number;
-  memorySafety: "safe" | "unsafe" | "unknown" | "not_applicable";
-  recentSuccessfulRuns: number;
-  latestStartupMs: number | null;
-  latestCapacityWaitMs: number | null;
-}
-
-export interface DelegationDecision {
-  action: DelegationDecisionAction;
-  reason: DelegationDecisionReason;
-  phase: DelegationRuntimePhase;
-  preference: SubagentDelegationPreference;
-  pendingSubagentCount: number;
-  runtimeHealthState: DelegationRuntimeHealth["state"] | "not_provided";
-}
-
-export type SpawnSubagentResult =
-  | {
-      subagentId: string;
-      collaborationTaskId: string;
-      name: string;
-      status: "queued" | "running";
-      scopeKey: string;
-      /** Effective contract after runtime scope normalization/downgrade. */
-      accessMode: CollaborationAccessMode;
-      taskKind: CollaborationTaskKind;
-      /** Runtime-normalized authorization roots used to settle scope ownership. */
-      allowedPaths: string[];
-    }
-  | {
-      subagentId: null;
-      collaborationTaskId: string | null;
-      name: string;
-      status: "deferred";
-      scopeKey: string;
-      reason: DelegationDecisionReason;
-      conflictingSubagentId?: string;
-      conflictingScopeKey?: string;
-      existingEvidenceReceipt?: {
-        collaborationTaskId: string;
-        subagentId: string;
-        runId: string;
-        status: "completed" | "partial" | "blocked" | "canceled";
-        evidenceReceiptIds: string[];
-        evidenceCount: number;
-      };
-    };
-
-export interface CollaborationTaskJoinOutcome {
-  collaborationTaskId: string;
-  subagentId: string;
-  taskKey: string;
-  status: string;
-  closureState: "satisfied" | "partial" | "unverified";
-  adoptedEvidenceCount: number;
-  adoptedEvidenceTargets: string[];
-  /** Evidence adoption is independent from whole-task completion. */
-  evidenceAdopted: boolean;
-  terminalComplete: boolean;
-}
 
 export interface SubagentEvidenceFactReference {
   fact: string;
@@ -342,57 +232,6 @@ export interface SubagentEvidenceItem {
   provenance: SubagentEvidenceProvenance;
 }
 
-export interface SubagentPathCoverageAudit {
-  requiredPaths: string[];
-  coveredPaths: string[];
-  /** Required paths whose latest runtime state is still failed. */
-  failedPaths: string[];
-  /** Required paths without a successful observation, including failed paths. */
-  uncoveredPaths: string[];
-}
-
-/**
- * Reconcile required child-scope roots with runtime-owned observations. A
- * later successful observation resolves an earlier failure for the same path;
- * activity on a descendant does not claim that an entire directory root was
- * covered.
- */
-export function resolveSubagentPathCoverage(input: {
-  requiredPaths: string[];
-  observedPaths: Iterable<string>;
-  failedPaths: Iterable<string>;
-}): SubagentPathCoverageAudit {
-  const requiredByIdentity = new Map<string, string>();
-  for (const path of input.requiredPaths) {
-    const identity = normalizeSubagentScopePathIdentity(String(path || ""));
-    if (identity && !requiredByIdentity.has(identity)) {
-      requiredByIdentity.set(identity, String(path || "").trim().replace(/\\/g, "/"));
-    }
-  }
-  const observedIdentities = new Set([...input.observedPaths]
-    .map((path) => normalizeSubagentScopePathIdentity(String(path || "")))
-    .filter(Boolean));
-  const failedIdentities = new Set([...input.failedPaths]
-    .map((path) => normalizeSubagentScopePathIdentity(String(path || "")))
-    .filter(Boolean));
-  const requiredEntries = [...requiredByIdentity.entries()];
-  const coveredPaths = requiredEntries
-    .filter(([identity]) => observedIdentities.has(identity))
-    .map(([, path]) => path);
-  const failedPaths = requiredEntries
-    .filter(([identity]) => !observedIdentities.has(identity) && failedIdentities.has(identity))
-    .map(([, path]) => path);
-  const uncoveredPaths = requiredEntries
-    .filter(([identity]) => !observedIdentities.has(identity))
-    .map(([, path]) => path);
-  return {
-    requiredPaths: requiredEntries.map(([, path]) => path),
-    coveredPaths,
-    failedPaths,
-    uncoveredPaths,
-  };
-}
-
 export interface SubagentResultEnvelope {
   subagentId: string;
   collaborationTaskId?: string;
@@ -414,55 +253,6 @@ export interface SubagentResultEnvelope {
   error?: string;
 }
 
-export interface WaitSubagentsRequest {
-  subagentIds?: string[];
-  collaborationTaskIds?: string[];
-}
-
-export interface WaitSubagentsResult {
-  results: SubagentResultEnvelope[];
-  pendingIds: string[];
-}
-
-export interface CancelSubagentRequest {
-  subagentId?: string;
-  collaborationTaskId?: string;
-}
-
-export interface CancelSubagentResult {
-  canceled: boolean;
-  status: "cancel_requested" | "already_closed" | "not_found";
-  subagentId: string | null;
-  collaborationTaskId: string | null;
-}
-
-export interface SubagentExecutionScope {
-  subagentId: string;
-  collaborationTaskId: string;
-  parentSessionKey: string;
-  scopeKey: string;
-  workspace: string;
-  allowedPaths: string[];
-  /** Paths confirmed as files before the child model receives its first tool surface. */
-  allowedFilePaths: string[];
-  /** Remaining exact paths; directory tools may target only these entries. */
-  allowedDirectoryPaths: string[];
-  scopeKind: "exact_files" | "directory_or_mixed";
-  accessMode: CollaborationAccessMode;
-  /** A scope-invalid tool is removed after its first blocked call in this child run. */
-  blockedToolNames: string[];
-}
-
-export interface RuntimeTraceContext {
-  threadId: string;
-  turnId: string;
-  runId: string;
-  parentRunId: string | null;
-  agentKind: "parent" | "subagent";
-  subagentId?: string;
-  collaborationTaskId?: string;
-}
-
 export interface SubagentCapacityPolicy {
   laneKey: string;
   profile: "local" | "cloud";
@@ -481,126 +271,6 @@ export interface SubagentCapacityPolicy {
   maxBurstActiveRequests: number;
   /** Safety fuse for simultaneously registered one-shot child workflows. */
   maxConcurrentChildren: number;
-}
-
-function boundedCount(value: unknown): number {
-  return Math.max(0, Math.floor(Number(value || 0)));
-}
-
-/**
- * Resolve dot segments before a path participates in a child-scope decision.
- * A raw prefix check is not a security boundary: `src/../package.json` is not
- * inside `src`, while `other/../src/main.ts` does overlap a `src` lease.
- * Traversal above the supplied workspace-relative root is rejected.
- */
-function normalizeSubagentScopePathIdentity(value: string): string {
-  const normalized = normalizeWorkspacePathIdentity(value);
-  if (!normalized) return "";
-  const drive = normalized.match(/^([a-z]:)\/(.*)$/i);
-  const absolute = normalized.startsWith("/");
-  const source = drive ? drive[2] : absolute ? normalized.slice(1) : normalized;
-  const segments: string[] = [];
-  for (const segment of source.split("/")) {
-    if (!segment || segment === ".") continue;
-    if (segment === "..") {
-      if (segments.length === 0) return "";
-      segments.pop();
-      continue;
-    }
-    segments.push(segment);
-  }
-  const joined = segments.join("/");
-  if (drive) return joined ? `${drive[1]}/${joined}` : `${drive[1]}/`;
-  if (absolute) return joined ? `/${joined}` : "/";
-  return joined || ".";
-}
-
-/**
- * Provider-neutral collaboration availability. Runtime decides only whether
- * delegation is safe and authorized; the parent model owns whether useful
- * semantic work exists and how to split it.
- */
-export function resolveDelegationDecision(input: {
-  preference?: SubagentDelegationPreference;
-  phase: DelegationRuntimePhase;
-  hasWorkspace: boolean;
-  pendingSubagentCount?: number;
-  subagentDepth?: number;
-  runtimeHealth?: DelegationRuntimeHealth | null;
-}): DelegationDecision {
-  const preference = input.preference || "unspecified";
-  const pendingSubagentCount = boundedCount(input.pendingSubagentCount);
-  const decision = (
-    action: DelegationDecisionAction,
-    reason: DelegationDecisionReason,
-  ): DelegationDecision => ({
-    action,
-    reason,
-    phase: input.phase,
-    preference,
-    pendingSubagentCount,
-    runtimeHealthState: input.runtimeHealth?.state || "not_provided",
-  });
-
-  if (boundedCount(input.subagentDepth) > 0) {
-    return decision("deny", "subagent_recursion_forbidden");
-  }
-  if (!input.hasWorkspace) return decision("deny", "workspace_unavailable");
-  if (preference === "forbidden") return decision("deny", "user_forbidden");
-  if (
-    input.phase !== "context" &&
-    input.phase !== "diagnostic" &&
-    input.phase !== "mutation" &&
-    input.phase !== "validation"
-  ) {
-    return decision("defer", "phase_not_eligible");
-  }
-  if (preference === "preferred") {
-    // "Preferred" exposes collaboration throughout the eligible lifecycle.
-    // It never creates an initial spawn barrier or withholds parent tools.
-    return decision("admit", "explicit_preference");
-  }
-  if (preference === "allowed") {
-    if (input.runtimeHealth?.state === "degraded") {
-      return decision("defer", "runtime_capacity_degraded");
-    }
-    if (input.runtimeHealth?.state === "busy") {
-      return decision("defer", "runtime_capacity_busy");
-    }
-    return decision("admit", "explicit_permission");
-  }
-  return decision("defer", "collaboration_not_enabled");
-}
-
-export function buildSubagentPolicyDeferral(input: {
-  collaborationTaskId?: string | null;
-  name?: string;
-  scopeKey?: string;
-  reason: DelegationDecisionReason;
-  conflictingSubagentId?: string;
-  conflictingScopeKey?: string;
-  existingEvidenceReceipt?: Extract<
-    SpawnSubagentResult,
-    { status: "deferred" }
-  >["existingEvidenceReceipt"];
-}): Extract<SpawnSubagentResult, { status: "deferred" }> {
-  return {
-    subagentId: null,
-    collaborationTaskId: input.collaborationTaskId || null,
-    name: String(input.name || "delegation").trim().slice(0, 32) || "delegation",
-    status: "deferred",
-    scopeKey: String(input.scopeKey || "delegation").trim().slice(0, 96) || "delegation",
-    reason: input.reason,
-    ...(input.conflictingSubagentId
-      ? { conflictingSubagentId: input.conflictingSubagentId }
-      : {}),
-    ...(input.conflictingScopeKey
-      ? { conflictingScopeKey: input.conflictingScopeKey }
-      : {}),
-    ...(input.existingEvidenceReceipt
-      ? { existingEvidenceReceipt: input.existingEvidenceReceipt }
-      : {}),
-  };
 }
 
 const TERMINAL_SUBAGENT_STATUSES = new Set<SubagentStatus>([
@@ -1037,13 +707,6 @@ export function projectSubagentRuns(events: readonly MainThreadEvent[]): Subagen
   return [...records.values()].sort((a, b) => a.createdAt - b.createdAt);
 }
 
-export function getSubagentRunsForTurn(
-  events: readonly MainThreadEvent[],
-  parentTurnId: string,
-): SubagentRunRecord[] {
-  return projectSubagentRuns(events).filter((run) => run.parentTurnId === parentTurnId);
-}
-
 interface CapacityWaiter {
   signal?: AbortSignal;
   resolve: () => void;
@@ -1074,7 +737,6 @@ interface OwnedSubagentAbortController extends SubagentRuntimeOwnership {
 }
 
 const childAbortControllers = new Map<string, OwnedSubagentAbortController>();
-const SUBAGENT_RUNTIME_HEALTH_TTL_MS = 10 * 60_000;
 
 interface SubagentRuntimeSample {
   recordedAt: number;
@@ -1150,19 +812,6 @@ interface CollaborationTaskRuntimeRecord {
   result?: SubagentResultEnvelope;
 }
 
-export interface VerifiedCollaborationDependencyContext {
-  collaborationTaskId: string;
-  taskKey: string;
-  terminalState: "completed" | "partial";
-  evidenceReceiptIds: string[];
-  observations: Array<{
-    tool: string;
-    target: string;
-    detail: string;
-    facts: string[];
-  }>;
-}
-
 const collaborationTaskRecords = new Map<string, CollaborationTaskRuntimeRecord>();
 
 function collaborationParentKey(input: {
@@ -1195,89 +844,6 @@ function getCollaborationTaskRecordsForParent(input: {
   return [...collaborationTaskRecords.entries()]
     .filter(([key]) => key.startsWith(parentKey))
     .map(([, record]) => record);
-}
-
-/**
- * Build the only child-to-child handoff allowed by the one-shot model. The
- * next instance receives task-owned receipt IDs and runtime-authenticated tool
- * observations for explicit dependencies, never the former child's messages,
- * reasoning, or model-authored summary.
- */
-export function getVerifiedCollaborationDependencyContext(input: {
-  threadId: string;
-  sessionEpoch?: string;
-  parentTurnId: string;
-  dependencies: string[];
-}): VerifiedCollaborationDependencyContext[] {
-  const requested = new Set(input.dependencies
-    .map((value) => String(value || "").trim().toLocaleLowerCase())
-    .filter(Boolean));
-  if (requested.size === 0) return [];
-  return getCollaborationTaskRecordsForParent(input)
-    .filter((record) =>
-      requested.has(record.workItem.collaborationTaskId.toLocaleLowerCase()) ||
-      requested.has(record.workItem.taskKey.toLocaleLowerCase())
-    )
-    .flatMap((record) => {
-      const result = record.result;
-      const authoritative = !!result &&
-        result.subagentId === record.subagentId &&
-        result.collaborationTaskId === record.workItem.collaborationTaskId &&
-        isAuthoritativeSubagentClosure(result.closureAudit, {
-          threadId: record.threadId,
-          parentTurnId: record.parentTurnId,
-          collaborationTaskId: record.workItem.collaborationTaskId,
-          subagentId: record.subagentId,
-          runId: record.runId,
-          scopeKey: result.scopeKey,
-        }) &&
-        result.status === result.closureAudit.status &&
-        (
-          result.closureAudit.state === "satisfied" ||
-          result.closureAudit.state === "partial"
-        );
-      const acceptedToolCallIds = new Set(
-        authoritative
-          ? result.closureAudit.acceptedEvidenceToolCallIds
-          : [],
-      );
-      const observations = authoritative
-        ? result.evidence
-          .filter((item) =>
-            item.provenance.source === "tool_observation" &&
-            item.provenance.owner.subagentId === record.subagentId &&
-            item.provenance.owner.collaborationTaskId ===
-              record.workItem.collaborationTaskId &&
-            item.provenance.owner.runId === record.runId &&
-            !!item.provenance.sourceToolCallId &&
-            acceptedToolCallIds.has(item.provenance.sourceToolCallId)
-          )
-          .slice(0, 8)
-          .map((item) => ({
-            tool: String(item.tool || "").slice(0, 80),
-            target: String(item.target || "").slice(0, 500),
-            detail: String(item.detail || "").slice(0, 1_000),
-            facts: (item.facts || []).slice(0, 8).map((fact) =>
-              String(fact || "").slice(0, 500)
-            ),
-          }))
-        : [];
-      if (observations.length === 0 && record.evidenceReceiptIds.length === 0) {
-        return [];
-      }
-      return [{
-        collaborationTaskId: record.workItem.collaborationTaskId,
-        taskKey: record.workItem.taskKey,
-        terminalState:
-          result?.closureAudit.state === "partial" ||
-            record.terminalState === "partial"
-            ? "partial" as const
-            : "completed" as const,
-        evidenceReceiptIds: [...record.evidenceReceiptIds],
-        observations,
-      }];
-    })
-    .slice(0, 4);
 }
 
 export type CollaborationTaskAdmission =
@@ -1496,32 +1062,6 @@ export function updateCollaborationTaskState(input: {
   return true;
 }
 
-export function closeCollaborationTask(input: {
-  threadId: string;
-  sessionEpoch?: string;
-  parentTurnId: string;
-  collaborationTaskId: string;
-  result: SubagentResultEnvelope;
-  now?: number;
-}): boolean {
-  const key = collaborationTaskKey(input);
-  const record = collaborationTaskRecords.get(key);
-  if (!record || record.state === "closed") return false;
-  const now = input.now ?? Date.now();
-  record.result = input.result;
-  record.terminalState = input.result.status === "completed"
-    ? "completed"
-    : input.result.status === "degraded"
-    ? "partial"
-    : input.result.status === "canceled"
-    ? "canceled"
-    : "blocked";
-  record.state = "closed";
-  record.updatedAt = Math.max(record.updatedAt, now);
-  record.closedAt = now;
-  return true;
-}
-
 export function getCollaborationLedgerForParent(input: {
   threadId: string;
   sessionEpoch?: string;
@@ -1634,63 +1174,12 @@ export function restoreCollaborationRuntimeLedgerForParent(input: {
   }
 }
 
-export function resolveCollaborationSubagentIds(input: {
-  threadId: string;
-  sessionEpoch?: string;
-  parentTurnId: string;
-  collaborationTaskIds: string[];
-}): string[] {
-  const requested = new Set(input.collaborationTaskIds.map((value) => String(value || "").trim()));
-  return getCollaborationTaskRecordsForParent(input)
-    .filter((record) => requested.has(record.workItem.collaborationTaskId))
-    .map((record) => record.subagentId);
-}
-
-export function clearCollaborationRuntimeLedgerForParent(input: {
-  threadId: string;
-  sessionEpoch?: string;
-  parentTurnId: string;
-}): void {
-  const parentKey = `${collaborationParentKey(input)}::`;
-  for (const key of collaborationTaskRecords.keys()) {
-    if (key.startsWith(parentKey)) collaborationTaskRecords.delete(key);
-  }
-}
-
-export function closeOutstandingCollaborationTasksForParent(input: {
-  threadId: string;
-  sessionEpoch?: string;
-  parentTurnId: string;
-  now?: number;
-}): void {
-  const now = input.now ?? Date.now();
-  for (const record of getCollaborationTaskRecordsForParent(input)) {
-    if (record.state === "closed") continue;
-    if (!record.terminalState) record.terminalState = "interrupted";
-    record.state = "closed";
-    record.updatedAt = Math.max(record.updatedAt, now);
-    record.closedAt = now;
-  }
-}
-
 export function normalizeSubagentSessionEpoch(value: unknown): string {
   return String(value || "").trim() || LEGACY_SUBAGENT_SESSION_EPOCH;
 }
 
 function normalizeSubagentGeneration(value: unknown): string {
   return String(value || "").trim() || `subagent-generation-${++coordinationGenerationSequence}`;
-}
-
-function normalizedRuntimeOwnership(
-  input: Partial<SubagentRuntimeOwnership>,
-  legacyGeneration?: string,
-): SubagentRuntimeOwnership {
-  return {
-    sessionEpoch: normalizeSubagentSessionEpoch(input.sessionEpoch),
-    generation: String(input.generation || "").trim() ||
-      String(legacyGeneration || "").trim() ||
-      normalizeSubagentGeneration(undefined),
-  };
 }
 
 function coordinationKey(
@@ -1700,22 +1189,6 @@ function coordinationKey(
   subagentId: string,
 ): string {
   return `${threadId}::${normalizeSubagentSessionEpoch(sessionEpoch)}::${parentTurnId}::${subagentId}`;
-}
-
-function scopeOwnershipKey(input: {
-  threadId: string;
-  sessionEpoch?: string;
-  parentTurnId: string;
-  subagentId: string;
-  generation?: string;
-}): string {
-  return [
-    input.threadId,
-    normalizeSubagentSessionEpoch(input.sessionEpoch),
-    input.parentTurnId,
-    input.subagentId,
-    String(input.generation || "").trim(),
-  ].join("::");
 }
 
 function hasRuntimeOwnership(
@@ -1745,56 +1218,6 @@ function releaseCoordinatedRun(key: string, expected: SubagentRuntimeOwnership):
   return true;
 }
 
-export function parseSubagentAllowedPaths(value: unknown, workspace = ""): string[] {
-  const paths = String(value || "")
-    .split(/[\n,;]+/)
-    .map((entry) => entry.trim())
-    .filter(Boolean)
-    .map((entry) => relativizeToWorkspacePath(entry, workspace))
-    .map((entry) => String(entry || "")
-      .replace(/\\/g, "/")
-      .replace(/^[`'\"]+|[`'\"]+$/g, "")
-      .replace(/^\.\//, "")
-      .replace(/\/+$/, "")
-      .trim())
-    .filter(Boolean);
-  const seen = new Set<string>();
-  return paths.filter((path) => {
-    const identity = normalizeSubagentScopePathIdentity(path);
-    if (!identity || seen.has(identity)) return false;
-    seen.add(identity);
-    return true;
-  });
-}
-
-function pathContains(scopePath: string, targetPath: string): boolean {
-  const scope = normalizeSubagentScopePathIdentity(scopePath);
-  const target = normalizeSubagentScopePathIdentity(targetPath);
-  if (!scope || !target) return false;
-  if (scope === ".") return true;
-  return target === scope || target.startsWith(`${scope}/`);
-}
-
-export function acquireSubagentScopeLease(input: SubagentScopeLease): void {
-  const ownership = normalizedRuntimeOwnership(input, `legacy-generation:${input.subagentId}`);
-  const lease: SubagentScopeLease = {
-    ...input,
-    ...ownership,
-    allowedPaths: input.allowedPaths.map(normalizeSubagentScopePathIdentity).filter(Boolean),
-  };
-  scopeLeases.set(scopeOwnershipKey(lease), lease);
-}
-
-export function reserveSubagentScope(input: SubagentScopeLease): void {
-  const ownership = normalizedRuntimeOwnership(input, `legacy-generation:${input.subagentId}`);
-  const lease: SubagentScopeLease = {
-    ...input,
-    ...ownership,
-    allowedPaths: input.allowedPaths.map(normalizeSubagentScopePathIdentity).filter(Boolean),
-  };
-  scopeReservations.set(scopeOwnershipKey(lease), lease);
-}
-
 interface SubagentScopeOwnershipExpectation extends SubagentRuntimeOwnership {
   threadId: string;
   parentTurnId: string;
@@ -1813,25 +1236,6 @@ function matchesScopeOwnership(
     String(lease.generation || "").trim() === expected.generation;
 }
 
-export function activateSubagentScopeLease(
-  subagentId: string,
-  expected?: SubagentScopeOwnershipExpectation,
-): boolean {
-  const alreadyActive = [...scopeLeases.values()].some((lease) =>
-    matchesScopeOwnership(lease, subagentId, expected)
-  );
-  if (alreadyActive) return true;
-  const reservations = [...scopeReservations.entries()].filter(([, lease]) =>
-    matchesScopeOwnership(lease, subagentId, expected)
-  );
-  if (reservations.length === 0) return false;
-  for (const [key, reservation] of reservations) {
-    scopeReservations.delete(key);
-    scopeLeases.set(key, reservation);
-  }
-  return true;
-}
-
 export function releaseSubagentScopeLease(
   subagentId: string,
   expected?: SubagentScopeOwnershipExpectation,
@@ -1842,137 +1246,6 @@ export function releaseSubagentScopeLease(
   for (const [key, reservation] of scopeReservations.entries()) {
     if (matchesScopeOwnership(reservation, subagentId, expected)) scopeReservations.delete(key);
   }
-}
-
-export function findSubagentScopeConflict(input: {
-  threadId: string;
-  sessionEpoch?: string;
-  targetPath: string;
-  currentSubagentId?: string | null;
-}): SubagentScopeLease | null {
-  // A reservation is ownership from the moment spawn is admitted. Waiting for
-  // the child to make its first tool call allowed the parent to duplicate the
-  // same reads during model startup.
-  const childOwnership = new Map<string, SubagentScopeLease>([
-    ...scopeReservations.entries(),
-    ...scopeLeases.entries(),
-  ]);
-  for (const lease of childOwnership.values()) {
-    if (lease.threadId !== input.threadId) continue;
-    if (
-      input.sessionEpoch &&
-      normalizeSubagentSessionEpoch(lease.sessionEpoch) !== normalizeSubagentSessionEpoch(input.sessionEpoch)
-    ) continue;
-    if (lease.subagentId === input.currentSubagentId) continue;
-    const target = normalizeSubagentScopePathIdentity(
-      relativizeToWorkspacePath(input.targetPath, lease.workspace),
-    );
-    if (!target) continue;
-    if (lease.allowedPaths.some((allowed) =>
-      pathContains(allowed, target) || pathContains(target, allowed)
-    )) return lease;
-  }
-  return null;
-}
-
-export function findSubagentLeaseOverlap(input: {
-  threadId: string;
-  sessionEpoch?: string;
-  workspace: string;
-  allowedPaths: string[];
-  accessMode?: CollaborationAccessMode;
-}): SubagentScopeLease | null {
-  const candidates = input.allowedPaths
-    .map((path) => normalizeSubagentScopePathIdentity(relativizeToWorkspacePath(path, input.workspace)))
-    .filter(Boolean);
-  const childOwnership = new Map<string, SubagentScopeLease>([
-    ...scopeReservations.entries(),
-    ...scopeLeases.entries(),
-  ]);
-  for (const lease of childOwnership.values()) {
-    if (lease.threadId !== input.threadId) continue;
-    if (
-      input.sessionEpoch &&
-      normalizeSubagentSessionEpoch(lease.sessionEpoch) !== normalizeSubagentSessionEpoch(input.sessionEpoch)
-    ) continue;
-    if ((input.accessMode || "read") === "read" && (lease.accessMode || "read") === "read") {
-      continue;
-    }
-    if (candidates.some((candidate) => lease.allowedPaths.some((allowed) =>
-      pathContains(allowed, candidate) || pathContains(candidate, allowed)
-    ))) return lease;
-  }
-  return null;
-}
-
-export function validateSubagentScopeTarget(
-  scope: SubagentExecutionScope,
-  targetPath: string,
-): boolean {
-  const target = normalizeSubagentScopePathIdentity(
-    relativizeToWorkspacePath(targetPath, scope.workspace),
-  );
-  return !!target && scope.allowedPaths.some((allowed) => pathContains(allowed, target));
-}
-
-export function resolveSubagentScopedReadTargets(input: {
-  scope: SubagentExecutionScope;
-  requestedPath: string;
-}):
-  | { action: "allow"; requestedPath: string; targets: string[] }
-  | { action: "narrow"; requestedPath: string; targets: string[]; reason: "root_default" | "ancestor_narrowed" }
-  | { action: "block"; requestedPath: string; targets: [] } {
-  const rawRequestedPath = String(input.requestedPath || "").trim().replace(/\\/g, "/");
-  if (rawRequestedPath && validateSubagentScopeTarget(input.scope, rawRequestedPath)) {
-    return { action: "allow", requestedPath: rawRequestedPath, targets: [rawRequestedPath] };
-  }
-
-  const isRootDefault = !rawRequestedPath || rawRequestedPath === "." || rawRequestedPath === "./";
-  const normalizedRequested = isRootDefault
-    ? "."
-    : normalizeSubagentScopePathIdentity(
-        relativizeToWorkspacePath(rawRequestedPath, input.scope.workspace),
-      );
-  // Invalid traversal and unrelated paths remain hard failures. Only a root
-  // default or a genuine ancestor of an owned path can be safely narrowed.
-  if (!isRootDefault && !normalizedRequested) {
-    return { action: "block", requestedPath: rawRequestedPath || ".", targets: [] };
-  }
-  const candidates = input.scope.allowedPaths.filter((allowed) =>
-    isRootDefault || pathContains(normalizedRequested, allowed)
-  );
-  if (candidates.length === 0) {
-    return { action: "block", requestedPath: rawRequestedPath || ".", targets: [] };
-  }
-  const candidateIdentities = new Set(candidates.map(normalizeSubagentScopePathIdentity));
-  const ownedDirectories = input.scope.allowedDirectoryPaths
-    .filter((path) => candidateIdentities.has(normalizeSubagentScopePathIdentity(path)));
-  const targets = candidates.filter((candidate, index) => {
-    const identity = normalizeSubagentScopePathIdentity(candidate);
-    if (!identity || candidates.findIndex((item) =>
-      normalizeSubagentScopePathIdentity(item) === identity
-    ) !== index) return false;
-    return !ownedDirectories.some((directory) => {
-      const directoryIdentity = normalizeSubagentScopePathIdentity(directory);
-      return directoryIdentity !== identity && pathContains(directoryIdentity, identity);
-    });
-  });
-  return {
-    action: "narrow",
-    requestedPath: rawRequestedPath || ".",
-    targets,
-    reason: isRootDefault ? "root_default" : "ancestor_narrowed",
-  };
-}
-
-export function recordSubagentScopeBlockedTool(
-  scope: SubagentExecutionScope,
-  toolName: string,
-): boolean {
-  const normalized = String(toolName || "").trim();
-  if (!normalized || scope.blockedToolNames.includes(normalized)) return false;
-  scope.blockedToolNames.push(normalized);
-  return true;
 }
 
 function normalizeCoordinatedSubagentResult(
@@ -2102,508 +1375,6 @@ export function registerCoordinatedSubagentRun(input: CoordinatedSubagentRun): v
   });
 }
 
-export function getPendingCoordinatedSubagentIds(
-  threadId: string,
-  parentTurnId: string,
-  sessionEpoch?: string,
-): string[] {
-  const normalizedSessionEpoch = normalizeSubagentSessionEpoch(sessionEpoch);
-  return [...coordinatedRuns.values(), ...completedCoordinatedRuns.values()]
-    .filter((run) =>
-      run.threadId === threadId &&
-      normalizeSubagentSessionEpoch(run.sessionEpoch) === normalizedSessionEpoch &&
-      run.parentTurnId === parentTurnId
-    )
-    .map((run) => run.subagentId);
-}
-
-export function cancelCoordinatedSubagent(input: {
-  threadId: string;
-  sessionEpoch?: string;
-  parentTurnId: string;
-  subagentId?: string;
-  collaborationTaskId?: string;
-}): CancelSubagentResult {
-  const sessionEpoch = normalizeSubagentSessionEpoch(input.sessionEpoch);
-  const requestedSubagentId = String(input.subagentId || "").trim();
-  const requestedTaskId = String(input.collaborationTaskId || "").trim();
-  const activeRun = [...coordinatedRuns.values()].find((candidate) =>
-    candidate.threadId === input.threadId &&
-    normalizeSubagentSessionEpoch(candidate.sessionEpoch) === sessionEpoch &&
-    candidate.parentTurnId === input.parentTurnId &&
-    (
-      (requestedSubagentId && candidate.subagentId === requestedSubagentId) ||
-      (requestedTaskId && candidate.collaborationTaskId === requestedTaskId)
-    )
-  );
-  const completedRun = [...completedCoordinatedRuns.values()].find((candidate) =>
-    candidate.threadId === input.threadId &&
-    normalizeSubagentSessionEpoch(candidate.sessionEpoch) === sessionEpoch &&
-    candidate.parentTurnId === input.parentTurnId &&
-    (
-      (requestedSubagentId && candidate.subagentId === requestedSubagentId) ||
-      (requestedTaskId && candidate.collaborationTaskId === requestedTaskId)
-    )
-  );
-  const run = activeRun || completedRun;
-  if (!run) {
-    return {
-      canceled: false,
-      status: "not_found",
-      subagentId: requestedSubagentId || null,
-      collaborationTaskId: requestedTaskId || null,
-    };
-  }
-  if (completedRun || run.result || !hasLiveSubagentController(run.subagentId, {
-    threadId: run.threadId,
-    sessionEpoch,
-    parentTurnId: run.parentTurnId,
-    generation: String(run.generation || "").trim(),
-  })) {
-    return {
-      canceled: false,
-      status: "already_closed",
-      subagentId: run.subagentId,
-      collaborationTaskId: run.collaborationTaskId || null,
-    };
-  }
-  const canceled = cancelSubagentRun(run.subagentId, {
-    threadId: run.threadId,
-    sessionEpoch,
-    parentTurnId: run.parentTurnId,
-    generation: String(run.generation || "").trim(),
-  });
-  return {
-    canceled,
-    status: canceled ? "cancel_requested" : "already_closed",
-    subagentId: run.subagentId,
-    collaborationTaskId: run.collaborationTaskId || null,
-  };
-}
-
-export async function waitForCoordinatedSubagents(input: {
-  threadId: string;
-  sessionEpoch?: string;
-  parentTurnId: string;
-  subagentIds?: string[];
-  signal?: AbortSignal;
-}): Promise<WaitSubagentsResult> {
-  const sessionEpoch = normalizeSubagentSessionEpoch(input.sessionEpoch);
-  const parentRuns = [...coordinatedRuns.values(), ...completedCoordinatedRuns.values()].filter((run) =>
-    run.threadId === input.threadId &&
-    normalizeSubagentSessionEpoch(run.sessionEpoch) === sessionEpoch &&
-    run.parentTurnId === input.parentTurnId
-  );
-  if (parentRuns.length === 0) return { results: [], pendingIds: [] };
-
-  const requestedIds = new Set((input.subagentIds || [])
-    .map((value) => String(value || "").trim())
-    .filter(Boolean));
-  const requestsAllRegistered = [...requestedIds].some((value) => value.toLowerCase() === "all");
-  const explicitlyMatchedRuns = requestedIds.size > 0
-    ? parentRuns.filter((run) => requestedIds.has(run.subagentId))
-    : [];
-  // The coordination ledger, not model-authored IDs, owns the wait boundary.
-  // Empty, wildcard-like, stale, or otherwise unmatched requests therefore
-  // mean "join the currently registered children for this parent Turn". This
-  // prevents an invalid ID from returning an empty result and spending another
-  // model iteration on the same wait. A genuinely matching subset remains a
-  // supported way to join only selected children.
-  const runs = requestedIds.size === 0 || requestsAllRegistered || explicitlyMatchedRuns.length === 0
-    ? parentRuns
-    : explicitlyMatchedRuns;
-
-  const completions = Promise.all(runs.map((run) => run.completion));
-  const waitSignal = input.signal;
-  const settledResults = waitSignal
-    ? await new Promise<SubagentResultEnvelope[]>((resolve, reject) => {
-        if (waitSignal.aborted) {
-          reject(makeAbortError());
-          return;
-        }
-        const onAbort = () => reject(makeAbortError());
-        const settle = <T>(handler: (value: T) => void) => (value: T) => {
-          waitSignal.removeEventListener("abort", onAbort);
-          handler(value);
-        };
-        waitSignal.addEventListener("abort", onAbort, { once: true });
-        completions.then(settle(resolve), settle(reject));
-      })
-    : await completions;
-  const results: SubagentResultEnvelope[] = [];
-  for (const [index, run] of runs.entries()) {
-    const ownership = {
-      sessionEpoch: normalizeSubagentSessionEpoch(run.sessionEpoch),
-      generation: String(run.generation || "").trim(),
-    };
-    const key = coordinationKey(run.threadId, ownership.sessionEpoch, run.parentTurnId, run.subagentId);
-    // If the slot was replaced while this wait was blocked, the old result is
-    // stale evidence. Do not consume it or release the replacement.
-    if (
-      coordinatedRuns.get(key) !== run &&
-      completedCoordinatedRuns.get(key) !== run
-    ) continue;
-    results.push(settledResults[index]);
-    releaseCoordinatedRun(key, ownership);
-  }
-  return {
-    results,
-    pendingIds: getPendingCoordinatedSubagentIds(input.threadId, input.parentTurnId, sessionEpoch),
-  };
-}
-
-export function getCoordinatedSubagentRunCount(
-  threadId: string,
-  parentTurnId: string,
-  sessionEpoch?: string,
-): number {
-  const normalizedSessionEpoch = normalizeSubagentSessionEpoch(sessionEpoch);
-  return [...coordinatedRuns.values()].filter((run) =>
-    run.threadId === threadId &&
-    normalizeSubagentSessionEpoch(run.sessionEpoch) === normalizedSessionEpoch &&
-    run.parentTurnId === parentTurnId
-  ).length;
-}
-
-export interface ParentSubagentFinalizationResult {
-  requestedIds: string[];
-  canceledIds: string[];
-  controllerMissingIds: string[];
-  settledIds: string[];
-  timedOutIds: string[];
-  releasedCount: number;
-}
-
-export async function finalizeCoordinatedSubagentsForParent(input: {
-  threadId: string;
-  sessionEpoch?: string;
-  parentTurnId: string;
-  graceMs?: number;
-}): Promise<ParentSubagentFinalizationResult> {
-  const sessionEpoch = normalizeSubagentSessionEpoch(input.sessionEpoch);
-  const runs = [...coordinatedRuns.values(), ...completedCoordinatedRuns.values()].filter((run) =>
-    run.threadId === input.threadId &&
-    normalizeSubagentSessionEpoch(run.sessionEpoch) === sessionEpoch &&
-    run.parentTurnId === input.parentTurnId
-  );
-  const requestedIds = runs.filter((run) => !run.result).map((run) => run.subagentId);
-  const canceledIds: string[] = [];
-  const controllerMissingIds: string[] = [];
-  for (const id of requestedIds) {
-    const run = runs.find((candidate) => candidate.subagentId === id);
-    if (run && cancelSubagentRun(id, {
-      threadId: run.threadId,
-      sessionEpoch,
-      parentTurnId: run.parentTurnId,
-      generation: String(run.generation || "").trim(),
-    })) canceledIds.push(id);
-    else controllerMissingIds.push(id);
-  }
-
-  const graceMs = Math.max(0, input.graceMs ?? 2_000);
-  const completions = runs.map(async (run) => {
-    await run.completion.catch(() => undefined);
-    return run.subagentId;
-  });
-  const settledIds = new Set<string>();
-  if (completions.length > 0 && graceMs > 0) {
-    await Promise.race([
-      Promise.all(completions.map(async (completion) => {
-        const id = await completion;
-        settledIds.add(id);
-      })),
-      new Promise<void>((resolve) => setTimeout(resolve, graceMs)),
-    ]);
-  }
-
-  let releasedCount = 0;
-  for (const run of runs) {
-    const ownership = {
-      sessionEpoch: normalizeSubagentSessionEpoch(run.sessionEpoch),
-      generation: String(run.generation || "").trim(),
-    };
-    if (releaseCoordinatedRun(
-      coordinationKey(run.threadId, ownership.sessionEpoch, run.parentTurnId, run.subagentId),
-      ownership,
-    )) {
-      releasedCount += 1;
-    }
-  }
-  return {
-    requestedIds,
-    canceledIds,
-    controllerMissingIds,
-    settledIds: [...settledIds],
-    timedOutIds: requestedIds.filter((id) => !settledIds.has(id)),
-    releasedCount,
-  };
-}
-
-function makeAbortError(): Error {
-  const error = new Error("Subagent execution was canceled.");
-  error.name = "AbortError";
-  return error;
-}
-
-function effectiveLaneLimit(policy: SubagentCapacityPolicy): number {
-  const degradedUntil = degradedUntilByLane.get(policy.laneKey) || 0;
-  if (degradedUntil > Date.now()) return 1;
-  if (degradedUntil > 0) degradedUntilByLane.delete(policy.laneKey);
-  if (
-    policy.profile === "local" &&
-    policy.maxBurstActiveRequests > policy.maxActiveRequests &&
-    getModelLaneBurstAdmission(policy.laneKey).allowed
-  ) {
-    return policy.maxBurstActiveRequests;
-  }
-  return policy.maxActiveRequests;
-}
-
-export function recordSubagentRuntimeSample(input: {
-  laneKey: string;
-  startupMs: number;
-  capacityWaitMs: number;
-  successful: boolean;
-  recordedAt?: number;
-}): void {
-  const recordedAt = input.recordedAt || Date.now();
-  const samples = runtimeSamplesByLane.get(input.laneKey) || [];
-  runtimeSamplesByLane.set(input.laneKey, [
-    ...samples.filter((sample) =>
-      recordedAt - sample.recordedAt <= SUBAGENT_RUNTIME_HEALTH_TTL_MS
-    ),
-    {
-      recordedAt,
-      startupMs: Math.max(0, Math.floor(input.startupMs)),
-      capacityWaitMs: Math.max(0, Math.floor(input.capacityWaitMs)),
-      successful: input.successful,
-    },
-  ].slice(-8));
-}
-
-/**
- * A read-only snapshot used by Auto delegation. Missing runtime observations
- * stay unknown; policy limits are not fabricated into proof that a local
- * model has enough memory or that child startup is inexpensive.
- */
-export function getSubagentAdmissionHealth(
-  policy: SubagentCapacityPolicy,
-  now = Date.now(),
-): DelegationRuntimeHealth {
-  const lane = capacityLanes.get(policy.laneKey);
-  const capacityLimit = effectiveLaneLimit(policy);
-  const activeChildren = lane?.active || 0;
-  const queuedChildren = lane?.queue.length || 0;
-  const degraded = (degradedUntilByLane.get(policy.laneKey) || 0) > now;
-  const recentSamples = (runtimeSamplesByLane.get(policy.laneKey) || [])
-    .filter((sample) => now - sample.recordedAt <= SUBAGENT_RUNTIME_HEALTH_TTL_MS);
-  const successfulSamples = recentSamples.filter((sample) => sample.successful);
-  const latestSuccessfulSample = successfulSamples[successfulSamples.length - 1] || null;
-  const burstAdmission = getModelLaneBurstAdmission(policy.laneKey);
-  const memorySafety: DelegationRuntimeHealth["memorySafety"] = policy.profile === "cloud"
-    ? "not_applicable"
-    : burstAdmission.allowed
-      ? "safe"
-      : burstAdmission.reason === "degraded" || burstAdmission.reason === "memory_probe_unavailable"
-        ? "unsafe"
-        : "unknown";
-  const state: DelegationRuntimeHealth["state"] = degraded || memorySafety === "unsafe"
-    ? "degraded"
-    : queuedChildren > 0 || activeChildren >= capacityLimit
-      ? "busy"
-      : latestSuccessfulSample || memorySafety === "safe"
-        ? "ready"
-        : "unknown";
-  return {
-    laneKey: policy.laneKey,
-    profile: policy.profile,
-    state,
-    activeChildren,
-    queuedChildren,
-    capacityLimit,
-    memorySafety,
-    recentSuccessfulRuns: successfulSamples.length,
-    latestStartupMs: latestSuccessfulSample?.startupMs ?? null,
-    latestCapacityWaitMs: latestSuccessfulSample?.capacityWaitMs ?? null,
-  };
-}
-
-export function getSubagentBurstAdmission(policy: SubagentCapacityPolicy) {
-  const degradedUntil = degradedUntilByLane.get(policy.laneKey) || 0;
-  if (degradedUntil > Date.now()) {
-    return {
-      allowed: false,
-      reason: "capacity_degraded",
-      safeOverlapSamples: 0,
-      lastSafeOverlapAt: null,
-      activeRequests: 0,
-    };
-  }
-  return getModelLaneBurstAdmission(policy.laneKey);
-}
-
-function scheduleCapacityReevaluation(state: CapacityLaneState): void {
-  if (state.reevaluationTimer || state.queue.length === 0) return;
-  state.reevaluationTimer = setTimeout(() => {
-    state.reevaluationTimer = null;
-    state.limit = effectiveLaneLimit(state.policy);
-    drainCapacityLane(state);
-  }, 1_000);
-}
-
-function drainCapacityLane(state: CapacityLaneState): void {
-  state.limit = effectiveLaneLimit(state.policy);
-  while (state.active < state.limit && state.queue.length > 0) {
-    const waiter = state.queue.shift()!;
-    if (waiter.signal?.aborted) {
-      waiter.reject(makeAbortError());
-      continue;
-    }
-    if (waiter.onAbort) waiter.signal?.removeEventListener("abort", waiter.onAbort);
-    state.active += 1;
-    waiter.resolve();
-  }
-  if (state.queue.length > 0) scheduleCapacityReevaluation(state);
-  else if (state.reevaluationTimer) {
-    clearTimeout(state.reevaluationTimer);
-    state.reevaluationTimer = null;
-  }
-}
-
-async function acquireSubagentCapacity(
-  policy: SubagentCapacityPolicy,
-  signal?: AbortSignal,
-): Promise<{ queued: boolean; release: () => void }> {
-  if (signal?.aborted) throw makeAbortError();
-  const limit = effectiveLaneLimit(policy);
-  const state = capacityLanes.get(policy.laneKey) || {
-    active: 0,
-    limit,
-    queue: [],
-    policy,
-    reevaluationTimer: null,
-  };
-  state.policy = policy;
-  state.limit = limit;
-  capacityLanes.set(policy.laneKey, state);
-
-  let queued = false;
-  if (state.active < state.limit) {
-    state.active += 1;
-  } else {
-    queued = true;
-    await new Promise<void>((resolve, reject) => {
-      const waiter: CapacityWaiter = { signal, resolve, reject };
-      if (signal) {
-        waiter.onAbort = () => {
-          const index = state.queue.indexOf(waiter);
-          if (index >= 0) state.queue.splice(index, 1);
-          reject(makeAbortError());
-        };
-        signal.addEventListener("abort", waiter.onAbort, { once: true });
-      }
-      state.queue.push(waiter);
-      scheduleCapacityReevaluation(state);
-    });
-  }
-
-  let released = false;
-  return {
-    queued,
-    release: () => {
-      if (released) return;
-      released = true;
-      state.active = Math.max(0, state.active - 1);
-      drainCapacityLane(state);
-    },
-  };
-}
-
-export async function withSubagentCapacity<T>(input: {
-  policy: SubagentCapacityPolicy;
-  signal?: AbortSignal;
-  onQueued?: () => void;
-  task: () => Promise<T>;
-}): Promise<T> {
-  const existingLane = capacityLanes.get(input.policy.laneKey);
-  if (existingLane && existingLane.active >= effectiveLaneLimit(input.policy)) {
-    input.onQueued?.();
-  }
-  const acquisitionPromise = acquireSubagentCapacity(input.policy, input.signal);
-  const acquisition = await acquisitionPromise;
-  try {
-    return await input.task();
-  } finally {
-    acquisition.release();
-  }
-}
-
-export function reportSubagentCapacityFailure(
-  policy: SubagentCapacityPolicy,
-  error: unknown,
-): boolean {
-  const message = error instanceof Error ? error.message : String(error || "");
-  const shouldDegrade = /SUBAGENT_MEMORY_PRESSURE_DEGRADED|\b(?:oom|out of memory|memory allocation|429|524)\b|connection reset|socket hang up|gateway timeout|no visible progress|stream.*timeout/i.test(message);
-  if (!shouldDegrade) return false;
-  degradedUntilByLane.set(policy.laneKey, Date.now() + 16_000);
-  const lane = capacityLanes.get(policy.laneKey);
-  if (lane) {
-    lane.limit = 1;
-    drainCapacityLane(lane);
-  }
-  return true;
-}
-
-function abortControllerOwnershipKey(input: {
-  subagentId: string;
-  threadId: string;
-  sessionEpoch: string;
-  parentTurnId: string;
-  generation: string;
-}): string {
-  return [
-    input.threadId,
-    input.sessionEpoch,
-    input.parentTurnId,
-    input.subagentId,
-    input.generation,
-  ].join("::");
-}
-
-export function registerSubagentAbortController(
-  id: string,
-  controller: AbortController,
-  expected?: SubagentScopeOwnershipExpectation,
-): void {
-  const existingScope = [...scopeReservations.values(), ...scopeLeases.values()]
-    .find((lease) => lease.subagentId === id);
-  const ownership = expected || (existingScope
-    ? {
-        threadId: existingScope.threadId,
-        sessionEpoch: normalizeSubagentSessionEpoch(existingScope.sessionEpoch),
-        parentTurnId: existingScope.parentTurnId,
-        generation: String(existingScope.generation || "").trim(),
-      }
-    : {
-        threadId: "legacy-thread",
-        sessionEpoch: LEGACY_SUBAGENT_SESSION_EPOCH,
-        parentTurnId: "legacy-parent-turn",
-        generation: `legacy-generation:${id}`,
-      });
-  const entry: OwnedSubagentAbortController = {
-    subagentId: id,
-    threadId: ownership.threadId,
-    parentTurnId: ownership.parentTurnId,
-    sessionEpoch: ownership.sessionEpoch,
-    generation: ownership.generation,
-    controller,
-  };
-  childAbortControllers.set(abortControllerOwnershipKey({
-    subagentId: id,
-    ...ownership,
-  }), entry);
-}
-
 function matchingAbortControllerEntries(
   id: string,
   expected?: SubagentScopeOwnershipExpectation,
@@ -2617,15 +1388,6 @@ function matchingAbortControllerEntries(
       entry.generation === expected.generation
     ))
   );
-}
-
-export function unregisterSubagentAbortController(
-  id: string,
-  expected?: SubagentScopeOwnershipExpectation,
-): void {
-  for (const [key] of matchingAbortControllerEntries(id, expected)) {
-    childAbortControllers.delete(key);
-  }
 }
 
 export function cancelSubagentRun(

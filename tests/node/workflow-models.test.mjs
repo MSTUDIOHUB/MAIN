@@ -18,10 +18,6 @@ function loadPlanEvidenceModule() {
   return loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/planEvidence.ts"));
 }
 
-function loadApprovedPlanExecutionScopeModule() {
-  return loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/approvedPlanExecutionScope.ts"));
-}
-
 function loadPlanControlModule() {
   return loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/planControl.ts"));
 }
@@ -153,12 +149,6 @@ const {
   assessPlanExecutableValidation,
   isExecutablePlanValidationTask,
 } = loadPlanExecutableValidationModule();
-
-const {
-  buildApprovedPlanScopeConflictFingerprint,
-  resolveApprovedPlanCommandScope,
-  resolveApprovedPlanMutationScope,
-} = loadApprovedPlanExecutionScopeModule();
 
 const {
   buildPlanApprovalChoiceHint,
@@ -2952,16 +2942,6 @@ test("runtime plan projection canonicalizes short execution targets from qualifi
   ]), JSON.stringify(tasks));
   assert.equal(mutationPaths.includes("toolbar.js"), false);
   assert.equal(mutationPaths.includes("main.js"), false);
-
-  const toolbarScope = resolveApprovedPlanMutationScope({
-    workflowMode: "plan",
-    isPlanApproved: true,
-    toolName: "replace_in_file",
-    args: { path: "src/components/toolbar.js" },
-    target: "src/components/toolbar.js",
-    tasks,
-  });
-  assert.equal(toolbarScope.allowed, true, JSON.stringify(toolbarScope));
 });
 
 test("runtime plan task derivation does not collapse an ambiguous basename", () => {
@@ -3198,216 +3178,6 @@ test("mutation location identifiers are not required in fresh changed lines", ()
   });
 
   assert.equal(audit.allTrustedComplete, true);
-});
-
-test("approved Plan blocks workspace mutations outside the reviewed task targets", () => {
-  const tasks = extractPlanTasks(
-    "- [ ] 修改 `src/hooks/useCsvParser.ts`，将 `creator` 映射为 `creatorName`。",
-  );
-  const allowed = resolveApprovedPlanMutationScope({
-    workflowMode: "edit",
-    isPlanApproved: true,
-    toolName: "write_file",
-    args: { path: "src/hooks/useCsvParser.ts" },
-    target: "src/hooks/useCsvParser.ts",
-    tasks,
-  });
-  const blocked = resolveApprovedPlanMutationScope({
-    workflowMode: "edit",
-    isPlanApproved: true,
-    toolName: "apply_patch",
-    args: { patch: "*** Begin Patch\n*** Update File: src/App.tsx\n@@\n-old\n+new\n*** End Patch" },
-    target: "src/App.tsx",
-    tasks,
-  });
-
-  assert.equal(allowed.allowed, true);
-  assert.equal(blocked.allowed, false);
-  assert.deepEqual(blocked.unexpectedTargets, ["src/app.tsx"]);
-
-  const moveOutsideScope = resolveApprovedPlanMutationScope({
-    workflowMode: "edit",
-    isPlanApproved: true,
-    toolName: "apply_patch",
-    args: {
-      patch: [
-        "*** Begin Patch",
-        "*** Update File: src/hooks/useCsvParser.ts",
-        "*** Move to: src/unreviewed/useCsvParser.ts",
-        "*** End Patch",
-      ].join("\n"),
-    },
-    target: "src/hooks/useCsvParser.ts",
-    tasks,
-  });
-  assert.equal(moveOutsideScope.allowed, false);
-  assert.deepEqual(moveOutsideScope.requestedTargets, [
-    "src/hooks/usecsvparser.ts",
-    "src/unreviewed/usecsvparser.ts",
-  ]);
-  assert.deepEqual(moveOutsideScope.unexpectedTargets, ["src/unreviewed/usecsvparser.ts"]);
-});
-
-test("approved Plan executes only exactly reviewed shell commands", () => {
-  const tasks = extractPlanTasks([
-    "- [ ] 修改 `src/main.js` 修复初始化顺序。",
-    "- [ ] 运行 `npm test` 验证。",
-  ].join("\n"));
-  const allowed = resolveApprovedPlanCommandScope({
-    workflowMode: "plan",
-    isPlanApproved: true,
-    toolName: "run_command",
-    args: { command: "npm test" },
-    tasks,
-  });
-  const readOnly = resolveApprovedPlanCommandScope({
-    workflowMode: "plan",
-    isPlanApproved: true,
-    toolName: "run_command",
-    args: { command: "git status" },
-    tasks,
-  });
-  const blocked = resolveApprovedPlanCommandScope({
-    workflowMode: "plan",
-    isPlanApproved: true,
-    toolName: "execute_command",
-    args: { command: "npm test; touch src/unplanned.ts" },
-    tasks,
-  });
-
-  assert.equal(allowed.allowed, true);
-  assert.equal(readOnly.allowed, false);
-  assert.equal(blocked.allowed, false);
-  assert.deepEqual(blocked.plannedCommands, ["npm test"]);
-  for (const command of [
-    "find src -delete",
-    "git diff --output=src/unplanned.patch",
-    "sort input.txt -o src/unplanned.ts",
-  ]) {
-    assert.equal(resolveApprovedPlanCommandScope({
-      workflowMode: "plan",
-      isPlanApproved: true,
-      toolName: "run_command",
-      args: { command },
-      tasks,
-    }).allowed, false, command);
-  }
-});
-
-test("approved Plan scope conflict identity is based on revision and targets, not mutation tool", () => {
-  const tasks = extractPlanTasks("- [ ] 修改 `src/main.js` 修复初始化顺序。");
-  const writeConflict = resolveApprovedPlanMutationScope({
-    workflowMode: "plan",
-    isPlanApproved: true,
-    toolName: "write_file",
-    args: { path: "src/components/toolbar.js" },
-    target: "src/components/toolbar.js",
-    tasks,
-  });
-  const patchConflict = resolveApprovedPlanMutationScope({
-    workflowMode: "plan",
-    isPlanApproved: true,
-    toolName: "apply_patch",
-    args: {
-      patch: "*** Begin Patch\n*** Update File: src/components/toolbar.js\n@@\n-old\n+new\n*** End Patch",
-    },
-    target: "src/components/toolbar.js",
-    tasks,
-  });
-
-  assert.equal(writeConflict.allowed, false);
-  assert.equal(patchConflict.allowed, false);
-  assert.equal(
-    buildApprovedPlanScopeConflictFingerprint({
-      planRevision: 2,
-      unexpectedTargets: writeConflict.unexpectedTargets,
-      plannedTargets: writeConflict.plannedTargets,
-    }),
-    buildApprovedPlanScopeConflictFingerprint({
-      planRevision: 2,
-      unexpectedTargets: patchConflict.unexpectedTargets,
-      plannedTargets: patchConflict.plannedTargets,
-    }),
-  );
-});
-
-test("approved Plan applies the same target scope to MCP edits and deletes", () => {
-  const tasks = extractPlanTasks(
-    "- [ ] 修改 `Assets/Scripts/Foo.cs` 添加启动保护。",
-  );
-  const allowedMcp = resolveApprovedPlanMutationScope({
-    workflowMode: "plan",
-    isPlanApproved: true,
-    toolName: "script_apply_edits",
-    args: { path: "Assets/Scripts", name: "Foo" },
-    target: "Assets/Scripts/Foo.cs",
-    tasks,
-  });
-  const blockedMcp = resolveApprovedPlanMutationScope({
-    workflowMode: "plan",
-    isPlanApproved: true,
-    toolName: "script_apply_edits",
-    args: { path: "Assets/Scripts", name: "Other" },
-    target: "Assets/Scripts/Other.cs",
-    tasks,
-  });
-  const blockedDelete = resolveApprovedPlanMutationScope({
-    workflowMode: "plan",
-    isPlanApproved: true,
-    toolName: "delete_workspace_path",
-    args: { path: "Assets/Scripts/Other.cs" },
-    target: "Assets/Scripts/Other.cs",
-    tasks,
-  });
-  const inspectOnly = resolveApprovedPlanMutationScope({
-    workflowMode: "plan",
-    isPlanApproved: true,
-    toolName: "manage_script",
-    args: { action: "inspect", path: "Assets/Scripts", name: "Foo" },
-    target: "manage_script",
-    tasks,
-  });
-
-  assert.equal(allowedMcp.allowed, true);
-  assert.equal(blockedMcp.allowed, false);
-  assert.equal(blockedDelete.allowed, false);
-  assert.equal(inspectOnly.applies, false);
-});
-
-test("approved Plan scope never treats a nested source path as its shorter relative suffix", () => {
-  const tasks = extractPlanTasks(
-    "- [ ] 修改 src-tauri/src/main.rs 的 macOS 文件打开事件。",
-  );
-  const truncated = resolveApprovedPlanMutationScope({
-    workflowMode: "plan",
-    isPlanApproved: true,
-    toolName: "replace_in_file",
-    args: { path: "src/main.rs" },
-    target: "src/main.rs",
-    tasks,
-  });
-  const absoluteExact = resolveApprovedPlanMutationScope({
-    workflowMode: "plan",
-    isPlanApproved: true,
-    toolName: "replace_in_file",
-    args: { path: "/Users/example/MD Viewer/src-tauri/src/main.rs" },
-    target: "/Users/example/MD Viewer/src-tauri/src/main.rs",
-    tasks,
-  });
-  const exploratoryRead = resolveApprovedPlanMutationScope({
-    workflowMode: "plan",
-    isPlanApproved: true,
-    toolName: "read_file",
-    args: { path: "src/main.js" },
-    target: "src/main.js",
-    tasks,
-  });
-
-  assert.equal(truncated.allowed, false);
-  assert.deepEqual(truncated.unexpectedTargets, ["src/main.rs"]);
-  assert.equal(absoluteExact.allowed, true);
-  assert.equal(exploratoryRead.applies, false);
-  assert.equal(exploratoryRead.allowed, true);
 });
 
 test("read-only shell commands do not satisfy file evidence", () => {

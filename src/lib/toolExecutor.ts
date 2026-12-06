@@ -52,12 +52,7 @@ import { executeUnityMcpObservation, normalizeMcpWorkspace, workspaceUnityCliCon
 import { executeUnityOfficialMcp, executeUnityOfficialMcpConsole } from "./unityOfficialMcp";
 import { UNITY_CLI_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "./runtime-v2/workspaceReadPolicy";
 import { isBuiltInToolName, type ToolCatalog } from "./toolCatalog";
-import {
-  classifyBuiltInTool,
-  classifyMcpToolName,
-  isRiskAutoExecutable,
-  normalizeLocalFileReadPath,
-} from "./toolCapabilities";
+import { normalizeLocalFileReadPath } from "./toolCapabilities";
 import { getShellToolCwd } from "./toolExecutionContract";
 import { UNITY_CREATE_SCENE_TOOL } from "./workspaceMutationTools";
 import { formatDirectoryNodesForTool } from "./workspacePaths";
@@ -1212,16 +1207,4 @@ export async function executeTool(
         "Tool Skills require an exact ToolCatalog identity.",
       );
   }
-}
-
-/**
- * Legacy helper for callers that only have a tool name. The orchestrator uses
- * the richer ToolCapabilityRegistry so MCP descriptions and per-call SQL risk
- * can refine this default classification.
- */
-export function isReadOnlyTool(name: string): boolean {
-  const risk = !isBuiltInToolName(name) && isMcpTool(name)
-    ? classifyMcpToolName(name)
-    : classifyBuiltInTool(name);
-  return isRiskAutoExecutable(risk);
 }

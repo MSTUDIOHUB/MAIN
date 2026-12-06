@@ -1,17 +1,5 @@
 import type { ResolvedUserIntent } from "./runIntent";
-import {
-  classifyBuiltInTool,
-  getToolRiskLevelForCall,
-  getLocalFileReadPathForToolCall,
-  isLocalFileReadApproved,
-  isPerCallOnlyToolRisk,
-  isToolAutoExecutableForCall,
-  type ToolCapabilityRegistry,
-  type ToolRiskLevel,
-  type ToolPermissionPolicy,
-} from "./toolCapabilities";
-import type { ToolDefinition } from "./toolSchemas";
-import { normalizeToolCallForExecution } from "./toolCallNormalization";
+import { getToolRiskLevelForCall, getLocalFileReadPathForToolCall, isLocalFileReadApproved, isPerCallOnlyToolRisk, isToolAutoExecutableForCall, type ToolCapabilityRegistry, type ToolRiskLevel, type ToolPermissionPolicy } from "./toolCapabilities";import { normalizeToolCallForExecution } from "./toolCallNormalization";
 
 export type ToolLifecycleState =
   | "queued"
@@ -22,16 +10,6 @@ export type ToolLifecycleState =
   | "declined"
   | "blocked";
 
-export interface ToolLifecycleRecord {
-  id: string;
-  toolCallId: string;
-  toolName: string;
-  target: string;
-  state: ToolLifecycleState;
-  reason?: string;
-  updatedAt: number;
-}
-
 export interface RuntimeToolSpec {
   name: string;
   source: "built_in" | "skill" | "mcp" | "unknown";
@@ -39,10 +17,6 @@ export interface RuntimeToolSpec {
   autoExecutable: boolean;
   approvalRequired: boolean;
   enabled: boolean;
-}
-
-export interface RuntimeToolSpecRegistry {
-  tools: Record<string, RuntimeToolSpec>;
 }
 
 export interface RuntimeToolCall {
@@ -162,32 +136,6 @@ function isPlanFileReadBeforeTasks(name: string, args: Record<string, unknown>, 
     .toLowerCase();
   if (!rawPath) return false;
   return rawPath.includes(".main/plans");
-}
-
-export function createRuntimeToolSpecRegistry(input: {
-  toolDefinitions: ToolDefinition[];
-  capabilityRegistry: ToolCapabilityRegistry;
-}): RuntimeToolSpecRegistry {
-  const tools: Record<string, RuntimeToolSpec> = {};
-
-  for (const tool of input.toolDefinitions) {
-    const name = tool.function.name;
-    const capability = input.capabilityRegistry.tools[name];
-    const risk = capability?.risk ?? classifyBuiltInTool(name);
-    const approvalRequired = input.capabilityRegistry.policy.approvalRequiredRiskLevels.includes(risk);
-    const enabled = capability?.enabled ?? !input.capabilityRegistry.policy.disabledRiskLevels.includes(risk);
-
-    tools[name] = {
-      name,
-      source: capability?.source ?? "unknown",
-      risk,
-      autoExecutable: capability?.autoExecutable ?? false,
-      approvalRequired,
-      enabled,
-    };
-  }
-
-  return { tools };
 }
 
 export function initialLifecycleStateForPlanAction(action: RuntimeToolPlanAction): ToolLifecycleState {

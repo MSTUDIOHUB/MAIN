@@ -213,7 +213,6 @@ import {
 import {
   makeTurnRuntimePhase,
   normalizeTurnRuntimePhase,
-  deriveTurnRuntimePhaseForText,
   type TurnRuntimePhase,
 } from "../lib/turnPhase";
 import { hasReviewablePlanArtifact, normalizePlanApprovalChoice } from "../lib/planControl";
@@ -246,7 +245,6 @@ import {
   type PlanReviewIdentity,
 } from "../lib/planLifecycle";
 import {
-  buildPlanExecutionProgressUpdate,
   isPlanReviewExecutionLeaseActive,
   normalizePlanExecutionProgressSnapshot,
   resolveRestoredPlanExecutionTaskIdentity,
@@ -17446,12 +17444,10 @@ export const useTheme = () => {
 export {
   resolveRuntimeLaneKey,
   resolveContextMemoryStateForRuntimeLane,
-  deriveTurnRuntimePhaseForText,
   normalizeTurnRuntimePhase,
   makeTurnRuntimePhase,
   resolveConversationTurnIntent,
   getIntentPolicy,
-  buildPlanExecutionProgressUpdate,
   normalizePlanExecutionProgressSnapshot,
   resolveStreamingAssistantDisplay,
 };

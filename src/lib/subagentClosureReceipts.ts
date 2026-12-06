@@ -665,15 +665,6 @@ export function issueSubagentClosureReceipts(input: {
   };
 }
 
-export function findSubagentClosureReceipt(
-  ledger: SubagentClosureReceiptLedger | null | undefined,
-  receiptId: string,
-): CanonicalSubagentClosureReceipt | null {
-  const normalized = normalizeSubagentClosureReceiptLedger(ledger);
-  if (!normalized) return null;
-  return normalized.receipts.find((receipt) => receipt.receiptId === receiptId) || null;
-}
-
 /**
  * Resolve checkpoint references against the independent runtime-issued ledger.
  * This is an identity/scope join, not a signature check: the Session store is

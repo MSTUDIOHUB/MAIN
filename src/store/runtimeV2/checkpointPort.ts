@@ -525,10 +525,3 @@ export function getRuntimeV2EmergencyTerminalEnvelope(
 ): RuntimeV2EmergencyTerminalEnvelopeV1 | null {
   return emergencyEnvelopeForOwner(state, owner);
 }
-
-/** Narrow type-only guard used by adapter tests without importing a Store. */
-export function isRuntimeV2CheckpointEvent(value: unknown): value is RuntimeV2Event {
-  return !!value && typeof value === "object" &&
-    typeof (value as { type?: unknown }).type === "string" &&
-    typeof (value as { eventId?: unknown }).eventId === "string";
-}

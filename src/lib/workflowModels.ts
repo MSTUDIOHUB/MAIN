@@ -1033,26 +1033,6 @@ export function isPlanConversationTurn(turn: ConversationTurn | null | undefined
   return resolveConversationTurnIntent(turn) === "plan";
 }
 
-/**
- * 根据产物类型推导当前计划阶段。
- */
-export function planStageFromArtifactKind(kind: PlanArtifactKind): PlanStage {
-  switch (kind) {
-    case "plan":
-      return "plan";
-    case "requirements":
-      return "requirements";
-    case "design":
-      return "design";
-    case "tasks":
-      return "tasks";
-    case "bugfix":
-      return "bugfix";
-    default:
-      return "idle";
-  }
-}
-
 const SHELL_COMMAND_START_RE = /^(?:pnpm|npm|npx|yarn|bun|corepack|cargo|rustup|pip3?|pytest|python3?|uv|go|swift|dotnet|mvn|mvnw|(?:\.\/)?(?:gradle|gradlew|mvnw)|git|brew|mkdir|cp|mv|rm|touch|chmod|tauri|vite|node|deno|composer|php|phpunit|ruby|rails|bundle|rspec|make|cmake|ctest|xcodebuild|eslint|biome|ruff|mypy)\b/i;
 const SHELL_COMMAND_FRAGMENT_RE = /(?:\.\/(?:gradlew|mvnw)\b|\b(?:pnpm|npm|npx|yarn|bun|corepack|cargo|rustup|pip3?|pytest|python3?|uv|go|swift|dotnet|mvn|mvnw|gradle|gradlew|git|brew|mkdir|cp|mv|rm|touch|chmod|tauri|vite|node|deno|composer|php|phpunit|ruby|rails|bundle|rspec|make|cmake|ctest|xcodebuild|eslint|biome|ruff|mypy)\b)[^\n`"'，。；;)]*/gi;
 const SHELL_COMMAND_CODE_IDENTIFIER_RE = /^(?:tauri|vite|node|deno|composer|php|ruby|rails|make|cmake|xcodebuild)::|^[A-Za-z_$][\w$]*(?:::|[.[(])/;
@@ -2609,13 +2589,6 @@ export function findUnsatisfiedPlanTaskEvidence(
   );
 }
 
-export function findFirstUnsatisfiedPlanTaskEvidence(
-  task: Pick<PlanTask, "id" | "requirementRef" | "text" | "commands" | "evidence">,
-  evidenceLedger: PlanExecutionEvidenceEntry[] = [],
-): PlanTaskEvidence | null {
-  return findUnsatisfiedPlanTaskEvidence(task, evidenceLedger)[0] || null;
-}
-
 /**
  * A composite task can remain incomplete because its validation command is
  * pending even after the source edit is already proven. Recovery must inspect
@@ -2634,27 +2607,6 @@ export function planTaskHasUnsatisfiedSourceMutationEvidence(
   return fileEvidence.some((item) =>
     !planTaskEvidenceItemSatisfied(item, taskEvidenceLedger)
   );
-}
-
-export function findFirstPlanTaskEvidenceRecord(
-  task: Pick<PlanTask, "id" | "requirementRef" | "text" | "commands" | "evidence">,
-  evidenceLedger: PlanExecutionEvidenceEntry[] = [],
-): { record: PlanExecutionEvidenceEntry; ledgerIndex: number } | null {
-  const evidence = planTaskEvidenceItems(task);
-  if (evidence.length === 0 || evidenceLedger.length === 0) return null;
-
-  for (let ledgerIndex = 0; ledgerIndex < evidenceLedger.length; ledgerIndex += 1) {
-    const record = evidenceLedger[ledgerIndex];
-    if (
-      evidenceRecordBelongsToPlanTask(task, record) &&
-      evidenceRecordCanSatisfyAcceptance(record) &&
-      evidence.some((item) => evidenceMatchesRecord(item, record))
-    ) {
-      return { record, ledgerIndex };
-    }
-  }
-
-  return null;
 }
 
 function typedValidationObligationId(
@@ -3053,48 +3005,12 @@ export function isPlanTaskBlockingAutomation(
   return true;
 }
 
-export function planTaskNeedsUserValidationLabel(
-  task: Pick<PlanTask, "evidenceStatus" | "validationCapability">,
-): boolean {
-  return isPlanTaskAwaitingExternalValidation(task) ||
-    (isPlanTaskAwaitingBrowserValidation(task) && task.validationCapability !== "browser_screenshot");
-}
-
 export function hasBrowserValidationCapability(toolNames: Iterable<string> | undefined | null): boolean {
   if (!toolNames) return false;
   for (const name of toolNames) {
     if (sourceToolLooksLikeBrowserAutomation(name)) return true;
   }
   return false;
-}
-
-export function describePlanValidationDecision(input: {
-  task: Pick<PlanTask, "text" | "evidenceStatus" | "validationCapability">;
-  language: "zh" | "en";
-  browserValidationAvailable?: boolean;
-}): string {
-  const status = input.task.evidenceStatus;
-  if (status === "requires_browser_validation") {
-    if (input.browserValidationAvailable) {
-      return input.language === "zh"
-        ? "下一步应使用浏览器自动化：打开实际 dev server URL，执行 DOM 断言，必要时截图；不要用 curl/grep/cat 替代页面渲染验证。"
-        : "Next use browser automation: open the real dev-server URL, run DOM assertions, and take a screenshot if needed; do not substitute curl/grep/cat for rendered-page validation.";
-    }
-    return input.language === "zh"
-      ? "当前缺少浏览器自动化能力；将具体复核项放入最终结论供用户检查，不阻止已满足自动证据的任务完成。"
-      : "Browser automation is unavailable; put the concrete review item in the final conclusion without blocking completion of already-satisfied automated evidence.";
-  }
-  if (status === "requires_tauri_validation") {
-    return input.language === "zh"
-      ? "该项需要 Tauri/桌面运行时复核；普通 Vite 页面不能替代，将它作为最终结论中的非阻塞用户复核项。"
-      : "This item needs Tauri/desktop-runtime review; a Vite page cannot substitute for it, so report it as non-blocking user review in the final conclusion.";
-  }
-  if (status === "requires_user_confirmation") {
-    return input.language === "zh"
-      ? "该项需要用户确认；在最终结论中列出建议复核内容，不把它作为任务成功闸门。"
-      : "This item requires user confirmation; list it as suggested review in the final conclusion instead of making it a task-success gate.";
-  }
-  return "";
 }
 
 /**
@@ -5010,16 +4926,6 @@ export function classifyPlanArtifactQualityResult(
     recoveryAction: "rewrite",
     canAutoRepair: false,
   };
-}
-
-export function canDeterministicallyMaterializePlan(input: {
-  recoveryAction?: PlanArtifactRecoveryAction | null;
-  closureReady: boolean;
-}): boolean {
-  return input.closureReady && (
-    input.recoveryAction === "rewrite" ||
-    input.recoveryAction === "auto_scaffold"
-  );
 }
 
 function detectPlanLanguage(content: string): "zh" | "en" {

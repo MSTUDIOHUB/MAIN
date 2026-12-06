@@ -586,12 +586,6 @@ interface StreamCallbacks {
   }) => void;
 }
 
-// ── Max Output Tokens Escalation ────────────────────────────────────
-// From claude-code-haha: when the model hits max_tokens (finish_reason: "length"),
-// we can retry with a higher limit. Escalation ladder: 4k → 8k → 16k → 32k → 64k.
-
-const MAX_TOKENS_LADDER = [4096, 8192, 16384, 32768, 65536];
-
 /**
  * Determine the initial max_tokens based on context limit.
  * Reuses the same output budget as the context compactor so input/output
@@ -600,26 +594,6 @@ const MAX_TOKENS_LADDER = [4096, 8192, 16384, 32768, 65536];
 export function computeInitialMaxTokens(contextLimit?: number): number {
   if (!contextLimit) return 4096;
   return Math.max(4096, computeContextBudgets(contextLimit).outputBudget);
-}
-
-function computeMaxTokensCeiling(contextLimit?: number): number {
-  if (!contextLimit) return 65536;
-  return Math.max(
-    computeInitialMaxTokens(contextLimit),
-    Math.min(32768, Math.floor(contextLimit * 0.35)),
-  );
-}
-
-/**
- * Get the next escalation level for max_tokens.
- * Returns null if already at maximum.
- */
-export function escalateMaxTokens(currentMaxTokens: number, contextLimit?: number): number | null {
-  const ceiling = computeMaxTokensCeiling(contextLimit);
-  for (const level of MAX_TOKENS_LADDER) {
-    if (level > currentMaxTokens && level <= ceiling) return level;
-  }
-  return null; // Already at maximum
 }
 
 // ── Multimodal Content Helpers ───────────────────────────────────────

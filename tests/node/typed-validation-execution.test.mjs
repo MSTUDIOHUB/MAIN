@@ -45,7 +45,7 @@ const {
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/planEvidence.ts"));
 const {
   evaluateApprovedPlanExecution,
-} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/planExecutionEvaluation.ts"));
+} = loadTranspiledModuleSync(path.join(workspaceRoot, "tests/e2e/harness/planExecutionEvaluation.ts"));
 
 function typedTask(validation, overrides = {}) {
   return {

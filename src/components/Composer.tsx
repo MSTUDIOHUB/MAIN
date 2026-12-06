@@ -1,7 +1,7 @@
 // @ts-nocheck
 import { isQueuedChatGuidanceEligible, isQueuedWorkspaceGuidanceEligible } from "../store/workspaceGuidance";
 import React, { useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
-import { IconAt, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconChevronUp as IconChevronUpIcon, IconImageIcon, IconRefresh, IconSearch, IconSettings, IconStop, IconZap, IconGlobe, IconShield, IconSubagent, IconGauge } from "./Icons";
+import { IconAt, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconSearch, IconStop, IconZap, IconGlobe, IconShield, IconSubagent, IconGauge } from "./Icons";
 import MainOnboardingPanel from "./MainOnboardingPanel";
 import ProjectInitReviewModal from "./ProjectInitReviewModal";
 import KnowledgePicker from "./KnowledgePicker";
@@ -20,9 +20,7 @@ import { getPendingSessionCancellation } from "../store/sessionCancellationBarri
 import { useEffectiveThemeMode } from "./useThemePalette";
 import type { AgentMessage, ContentPart } from "../lib/agentMessages";
 import { createWorkspaceFileIndexController } from "../lib/workspaceFileIndex";
-import { getIntentPolicy, getMainIntentShortcuts, getRunIntentCategoryLabel, getRunIntentLabel, parseMainDebugShortcut, parseMainIntentShortcutForMode, resolveComposerIntentSuggestion } from "../lib/runIntent";
-import { isPlanTaskTrustedComplete } from "../lib/workflowModels";
-import {
+import { getIntentPolicy, getMainIntentShortcuts, getRunIntentCategoryLabel, getRunIntentLabel, parseMainDebugShortcut, parseMainIntentShortcutForMode, resolveComposerIntentSuggestion } from "../lib/runIntent";import {
   classifyAttachment,
   createAttachedFileDescriptor,
   attachmentIdentity,
@@ -142,58 +140,6 @@ const workspaceFileIndexController = createWorkspaceFileIndexController(
   (workspacePath: string) => getAllWorkspaceFiles(workspacePath),
   { maxEntries: 8 },
 );
-
-function ExecutionProgressCard({
-  tasks,
-  stage,
-}: {
-  tasks: Array<{ id: string; text: string; status: "pending" | "in_progress" | "completed" }>;
-  stage: "ready" | "executing" | "completed";
-}) {
-  const completedCount = tasks.filter(isPlanTaskTrustedComplete).length;
-
-  return (
-    <div className="mb-3 overflow-hidden rounded-[28px] border border-[#3a3a3d] bg-[#262625] shadow-[0_14px_40px_rgba(0,0,0,0.28)]">
-      <div className="flex items-center justify-between border-b border-[#3a3a3d] px-5 py-4">
-        <div className="text-[16px] font-semibold text-[#f4f4f5]">
-          共 {tasks.length} 个任务，已经完成 {completedCount} 个
-        </div>
-        <div className="text-[11px] text-[#a1a1aa]">
-          {stage === "completed" ? "已完成" : stage === "ready" ? "待执行" : "执行中"}
-        </div>
-      </div>
-
-      <div className="px-5 py-4">
-        <div className="space-y-3">
-          {tasks.map((task, index) => {
-            const tone =
-              isPlanTaskTrustedComplete(task)
-                ? "text-[#f5f5f5]"
-                : task.status === "in_progress"
-                ? "text-[#facc15]"
-                : "text-[#e4e4e7]";
-
-            const marker =
-              isPlanTaskTrustedComplete(task)
-                ? "◉"
-                : task.status === "in_progress"
-                ? "◎"
-                : "○";
-
-            return (
-              <div key={task.id} className="flex items-start gap-3">
-                <div className={`mt-[2px] text-[18px] leading-none ${tone}`}>{marker}</div>
-                <div className={`min-w-0 text-[16px] leading-relaxed ${tone}`}>
-                  {index + 1}. {task.text}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-    </div>
-  );
-}
 
 export default function Composer({
   contextMentions,
@@ -1002,7 +948,6 @@ export default function Composer({
     const imageFiles = getImageFilesFromClipboard(e.nativeEvent);
     if (imageFiles.length === 0) return;
 
-
     // Prevent default paste (image data, not text)
     e.preventDefault();
     for (const file of imageFiles) {
@@ -1065,7 +1010,6 @@ export default function Composer({
   }, [
     addAttachmentDescriptors,
     buildAttachmentNotice,
-
 
     onAttachFile,
 
@@ -1162,8 +1106,6 @@ export default function Composer({
     activeSessionKey,
     addAttachmentDescriptors,
     buildAttachmentNotice,
-
-
 
   ]);
 
@@ -1853,9 +1795,7 @@ export default function Composer({
           onDrop={handleDrop}
         >
 
-
         {/* Action Diff Card */}
-
 
         {showMainOnboarding && (
           <MainOnboardingPanel
@@ -1928,8 +1868,6 @@ export default function Composer({
               </button>
             </div>
           )}
-
-
 
           {/* Attached files tags */}
           {attachedFiles.length > 0 && (

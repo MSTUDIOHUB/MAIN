@@ -16,7 +16,3 @@ export function releasePlanExecutionDispatch(executionLeaseId: string | null | u
   const normalized = String(executionLeaseId || "").trim();
   if (normalized) activePlanExecutionDispatchClaims.delete(normalized);
 }
-
-export function hasPlanExecutionDispatchClaim(executionLeaseId: string): boolean {
-  return activePlanExecutionDispatchClaims.has(String(executionLeaseId || "").trim());
-}

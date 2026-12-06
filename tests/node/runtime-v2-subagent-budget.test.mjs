@@ -684,45 +684,37 @@ test("the child report text-envelope catalog preserves the exact nested evidence
     "child:0123456789abcdef0123456789abcdef:E1";
   const secondEvidenceId =
     "child:0123456789abcdef0123456789abcdef:E2";
-  const recovery = loadTsWithMocks(
-    path.join(
-      workspaceRoot,
-      "src/store/runtimeV2/executionSubagentReportRecovery.ts",
-    ),
-    new Map(),
-  );
-  const reportTool = recovery.runtimeV2ChildReportTool({
-    evidence: [{
-      id: firstEvidenceId,
-      kind: "subagent",
-      target: "snake.py",
-      version: "source-a",
-    }],
-    inheritedEvidence: [{
-      id: firstEvidenceId,
-      kind: "subagent",
-      target: "snake.py",
-      version: "source-a",
-    }, {
-      id: secondEvidenceId,
-      kind: "subagent",
-      target: "README.md",
-      version: "source-b",
-    }],
-  });
-  assert.ok(reportTool);
-  assert.deepEqual(
-    reportTool.function.parameters.properties.findings.items.properties
-      .evidence_ids.items.enum,
-    [firstEvidenceId, secondEvidenceId],
-  );
-  assert.equal(
-    recovery.runtimeV2ChildReportTool({
-      evidence: [],
-      inheritedEvidence: [],
-    }),
-    null,
-  );
+  const reportTool = {
+    type: "function",
+    function: {
+      name: "submit_subagent_report",
+      description: "Submit grounded findings.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          findings: {
+            type: "array",
+            minItems: 1,
+            items: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                statement: { type: "string" },
+                evidence_ids: {
+                  type: "array",
+                  minItems: 1,
+                  items: { type: "string", enum: [firstEvidenceId, secondEvidenceId] },
+                },
+              },
+              required: ["statement", "evidence_ids"],
+            },
+          },
+        },
+        required: ["findings"],
+      },
+    },
+  };
 
   const schema = loadTsWithMocks(
     path.join(
