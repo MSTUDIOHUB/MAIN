@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { KnowledgeReference } from "./knowledgeReferences";
 export type { KnowledgeReference } from "./knowledgeReferences";
-import type { PlanDocumentRef, PlanDocumentScope, SavePlanDocumentInput } from "./planDocuments";
+import type { PlanDocumentRef, SavePlanDocumentInput } from "./planDocuments";
 export type { PlanDocumentOwner, PlanDocumentRef, PlanDocumentScope, SavePlanDocumentInput } from "./planDocuments";
 import type { GithubSkillSource } from "./githubSkillSource";
 import type { WebSearchProvider } from "./networkRead";
@@ -664,36 +664,6 @@ export interface KnowledgeImportResult {
   deduped: boolean;
 }
 
-export interface SessionMemory {
-  buildFlow: BuildFlowStep[];
-  packageManager?: string | null;
-  repoStructure: string[];
-  previousFailures: FailureRecord[];
-  reflections: ReflectionRecord[];
-  updatedAtMs: number;
-}
-
-export interface BuildFlowStep {
-  command: string;
-  purpose: string;
-}
-
-export interface FailureRecord {
-  stepId: string;
-  toolCall: string;
-  stderr: string;
-  verification: string;
-  timestampMs: number;
-}
-
-export interface ReflectionRecord {
-  failureStepId: string;
-  summary: string;
-  adjustedStrategy: string;
-  avoidRepeating: string[];
-  timestampMs: number;
-}
-
 export interface EvalReport {
   generatedAtMs: number;
   benchmarkRoot: string;
@@ -801,63 +771,7 @@ export interface RuntimeHarnessReport {
   events: unknown[];
 }
 
-export type AgentRole = "planner" | "executor" | "critic";
 export type TraceResultKind = "success" | "partial" | "blocked" | "error" | "canceled";
-
-export interface TaskNode {
-  id: string;
-  description: string;
-  agent: AgentRole;
-  dependencies: string[];
-  tool?: string | null;
-  input: unknown;
-}
-
-export interface TaskGraph {
-  id: string;
-  nodes: TaskNode[];
-}
-
-export interface MultiAgentPlan {
-  objective: string;
-  graph: TaskGraph;
-}
-
-export interface TaskGraphStepResult {
-  nodeId: string;
-  success: boolean;
-  output: unknown;
-  latencyMs: number;
-  toolCalls: number;
-}
-
-export interface TaskGraphExecution {
-  graphId: string;
-  runId: string;
-  success: boolean;
-  waves: string[][];
-  results: TaskGraphStepResult[];
-  latencyMs: number;
-}
-
-export interface CriticReport {
-  hallucinationDetected: boolean;
-  checkedSteps: number;
-  missingEvidence: string[];
-  summary: string;
-}
-
-export type McpToolDomain = "unity" | "browser" | "git" | "filesystem" | "terminal";
-
-export interface McpToolDescriptor {
-  name: string;
-  domain: McpToolDomain;
-  description: string;
-  permissionScope: string;
-  traceable: boolean;
-  replayable: boolean;
-  inputSchema: unknown;
-}
 
 export interface McpReplayRef {
   taskId: string;
@@ -1291,10 +1205,6 @@ export function openFileExternal(path: string, workspace?: string): Promise<Open
   return invoke<OpenFileExternalResult>("open_file_external", { path, workspace });
 }
 
-export function getWorkspaceRoot(): Promise<string> {
-  return invoke<string>("get_workspace_root");
-}
-
 export function setWorkspaceRoot(path: string): Promise<string> {
   return invoke<string>("set_workspace_root", { path });
 }
@@ -1321,10 +1231,6 @@ export function writeFile(path: string, content: string, workspace?: string): Pr
 
 export function writeFileCreateNew(path: string, content: string, workspace?: string): Promise<void> {
   return invoke<void>("write_file_create_new", { path, content, workspace });
-}
-
-export function writeFileAtomic(path: string, content: string, workspace?: string): Promise<void> {
-  return invoke<void>("write_file_atomic", { path, content, workspace });
 }
 
 export function writeChatTempFile(sessionKey: string, path: string, content: string): Promise<string> {
@@ -1422,10 +1328,6 @@ export function savePlanDocument(input: SavePlanDocumentInput): Promise<PlanDocu
 
 export function readPlanDocument(reference: PlanDocumentRef): Promise<PlanDocumentRef & { markdown: string }> {
   return invoke("read_plan_document", { reference });
-}
-
-export function listPlanDocuments(scope: PlanDocumentScope): Promise<PlanDocumentRef[]> {
-  return invoke<PlanDocumentRef[]>("list_plan_documents", { scope });
 }
 
 export function deleteWorkspacePath(path: string, workspace?: string, expectedVersion?: string): Promise<{ changed: boolean; previousVersion: string }> {
@@ -1820,18 +1722,6 @@ export function deletePlanFiles(scope: {
   return invoke("delete_plan_files", scope);
 }
 
-export function runHookCommand(
-  command: string,
-  input?: string,
-  timeoutMs?: number,
-): Promise<HookCommandOutput> {
-  return invoke<HookCommandOutput>("run_hook_command", {
-    command,
-    input,
-    timeoutMs,
-  });
-}
-
 export async function runUnityEditorOperation(
   command: "unity_create_scene" | "unity_compile_project" | "unity_probe_editor" | "unity_cli_console" | "unity_official_mcp" | "unity_test_project" | "capture_unity_game_view",
   args: Record<string, unknown>,
@@ -1977,26 +1867,6 @@ export function findSymbolReferences(input: {
   });
 }
 
-export function loadSessionMemory(workspace?: string): Promise<SessionMemory> {
-  return invoke<SessionMemory>("load_session_memory", { workspace });
-}
-
-export function recordSessionFailure(
-  stepId: string,
-  toolCall: string,
-  stderr: string,
-  verification: string,
-  workspace?: string,
-): Promise<ReflectionRecord> {
-  return invoke<ReflectionRecord>("record_session_failure", {
-    stepId,
-    toolCall,
-    stderr,
-    verification,
-    workspace,
-  });
-}
-
 export function runEvalHarness(workspace?: string): Promise<EvalReport> {
   return invoke<EvalReport>("run_eval_harness", { workspace });
 }
@@ -2008,32 +1878,12 @@ export function runRuntimeHarness(
   return invoke<RuntimeHarnessReport>("run_runtime_harness", { request, workspace });
 }
 
-export function createMultiAgentPlan(objective: string): Promise<MultiAgentPlan> {
-  return invoke<MultiAgentPlan>("create_multi_agent_plan", { objective });
-}
-
-export function listMcpTools(): Promise<McpToolDescriptor[]> {
-  return invoke<McpToolDescriptor[]>("list_mcp_tools");
-}
-
 export function callMcpTool(call: McpToolCall, workspace?: string): Promise<McpToolResult> {
   return invoke<McpToolResult>("call_mcp_tool", { call, workspace });
 }
 
-export function executeTaskGraph(graph: TaskGraph, workspace?: string): Promise<TaskGraphExecution> {
-  return invoke<TaskGraphExecution>("execute_task_graph", { graph, workspace });
-}
-
-export function reviewTaskGraphExecution(execution: TaskGraphExecution): Promise<CriticReport> {
-  return invoke<CriticReport>("review_task_graph_execution", { execution });
-}
-
 export function getGitStatus(workspace?: string, includeStats?: boolean): Promise<GitStatus> {
   return invoke<GitStatus>("get_git_status", { workspace, includeStats });
-}
-
-export function getGitFileList(workspace: string, filter?: string): Promise<GitFileEntry[]> {
-  return invoke<GitFileEntry[]>("get_git_file_list", { workspace, filter });
 }
 
 export async function getGitDiff(workspace: string, path?: string, filter?: string): Promise<GitDiffEntry[]> {
@@ -2059,10 +1909,6 @@ export function gitCreateBranch(workspace: string, branch: string): Promise<GitS
 
 export function spawnPty(cols: number, rows: number, sessionKey?: string, workspace?: string): Promise<void> {
   return invoke<void>("spawn_pty", { cols, rows, sessionKey, workspace });
-}
-
-export function closePty(sessionKey?: string): Promise<PtyCloseResult> {
-  return invoke<PtyCloseResult>("close_pty", { sessionKey });
 }
 
 export function resizePty(cols: number, rows: number, sessionKey?: string): Promise<void> {
@@ -2103,10 +1949,6 @@ export function readPtyTail(maxChars?: number, sessionKey?: string): Promise<Pty
 
 export function readPtySince(offset: number, maxChars?: number, sessionKey?: string): Promise<PtyReadResult> {
   return invoke<PtyReadResult>("read_pty_since", { offset, maxChars, sessionKey });
-}
-
-export function clearPtyBuffer(sessionKey?: string): Promise<PtyReadResult> {
-  return invoke<PtyReadResult>("clear_pty_buffer", { sessionKey });
 }
 
 export function getPtyStatus(sessionKey?: string): Promise<PtyStatus> {

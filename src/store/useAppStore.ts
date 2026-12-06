@@ -1216,10 +1216,6 @@ export interface AppState {
   messages: Message[];
   isGenerating: boolean;
   abortController: AbortController | null;
-  addMessage: (msg: Message) => void;
-  updateMessage: (id: string, patch: Partial<Message>) => void;
-  clearMessages: () => void;
-  setGenerating: (value: boolean, ctrl?: AbortController | null) => void;
   closeTurnAsCanceled: (turnId: string, options?: { reason?: string; message?: string; returnQueuedMessages?: boolean }) => boolean;
   stopGeneration: (options?: { returnQueuedMessages?: boolean }) => void;
 
@@ -1234,7 +1230,6 @@ export interface AppState {
   workspaceTreePanelWidth: number;
   workspaceContentVersion: number;
   setShowDiff: (v: boolean) => void;
-  setShowPlanPanel: (v: boolean) => void;
   setShowTerminal: (v: boolean) => void;
   showFilePanel: boolean;
   fileViewerPath: string;
@@ -1250,7 +1245,6 @@ export interface AppState {
   loadNextFileViewerWindow: () => Promise<void>;
   clearFileViewer: () => void;
   closeFilePanel: () => void;
-  setSelectedDiffTaskId: (id: number | null) => void;
   openDiffForTask: (taskId: number) => void;
   openGitDiffPreview: (entries: GitDiffEntry[], sourceLabel?: string) => void;
   clearGitDiffPreview: () => void;
@@ -1266,8 +1260,6 @@ export interface AppState {
   closeRightPanel: () => void;
   setRightPanelWidth: (w: number) => void;
   setSidebarWidth: (w: number) => void;
-  setShowWorkspaceTreePanel: (v: boolean) => void;
-  toggleWorkspaceTreePanel: () => void;
   setWorkspaceTreePanelWidth: (w: number) => void;
   bumpWorkspaceContentVersion: () => void;
 
@@ -1282,7 +1274,6 @@ export interface AppState {
   setSettingsTab: (tab: string) => void;
   setIsSkillsOpen: (v: boolean) => void;
   setIsAddingSkill: (v: boolean) => void;
-  setShowFilePicker: (v: boolean) => void;
 
   // Composer / context
   input: string;
@@ -1319,8 +1310,6 @@ export interface AppState {
   mcpDiscoveredTools: MCPTool[];
   mcpToolServerMap: Record<string, string>;
   setMcpServers: (servers: MCPServer[]) => void;
-  addMcpServer: (server: MCPServer) => void;
-  removeMcpServer: (name: string) => void;
   setMcpDiscoveredTools: (tools: MCPTool[], toolServerMap: Record<string, string>) => void;
   refreshMcpDiscovery: () => Promise<void>;
   managedProjectRulesByWorkspace: Record<string, ManagedProjectRulesPreference>;
@@ -1335,8 +1324,6 @@ export interface AppState {
   setFeishuAdapterStatus: (status: Partial<FeishuAdapterRuntimeStatus>) => void;
   upsertFeishuPairingRequest: (request: FeishuPendingPairing) => void;
   removeFeishuPairingRequest: (openId: string) => void;
-  clearFeishuPairingRequests: () => void;
-  addPendingFeishuApproval: (approval: FeishuPendingApproval) => void;
   resolvePendingFeishuApproval: (
     userId: string,
     code: string,
@@ -1375,7 +1362,6 @@ export interface AppState {
   setKnowledgeBases: (v: KnowledgeBase[]) => void;
   upsertKnowledgeBase: (base: KnowledgeBase) => void;
   removeKnowledgeBase: (id: string) => void;
-  getEnabledKnowledgeBaseIds: () => string[];
 
   // Instructions & Hooks
   resolvedInstructionSet: ResolvedInstructionSet | null;
@@ -1394,12 +1380,6 @@ export interface AppState {
       instructionIo?: ResolvedInstructionIo;
     },
   ) => Promise<ResolvedInstructionSet | null>;
-  setResolvedInstructionSet: (resolved: ResolvedInstructionSet | null) => void;
-  setLoadedHookDefinitions: (hooks: HookDefinition[], loadedAt?: number | null) => void;
-  appendHookExecutionRecords: (records: HookExecutionRecord[]) => void;
-  markSessionHookInitialized: (sessionKey: string) => void;
-  hasSessionHookInitialized: (sessionKey: string) => boolean;
-  resetHookSessionCache: () => void;
 
   // Sessions — nested by workspace path
   sessionsByWorkspace: Record<string, Session[]>;
@@ -1425,7 +1405,6 @@ export interface AppState {
       | ((runtime: SessionRuntimeState) => Partial<SessionRuntimeState>),
   ) => void;
   setCurrentWorkspace: (path: string) => void;
-  setSelectedWorkspace: (path: string) => void;
   addSession: (workspacePath: string, session: Session) => void;
   removeSession: (
     workspacePath: string,
@@ -1437,9 +1416,6 @@ export interface AppState {
 
   // Task Flow (now driven by real agent loop)
   taskFlow: TaskBlock[];
-  setTaskFlow: (updater: (prev: TaskBlock[]) => TaskBlock[]) => void;
-  acceptDiff: (id: number) => void;
-  rejectDiff: (id: number) => void;
   revertDiffGroups: (groups: DiffRevertRequest[]) => Promise<DiffRevertResult[]>;
 
   // Data management
@@ -1485,7 +1461,6 @@ export interface AppState {
   rejectPlan: (expected?: PlanReviewResolutionIdentity) => boolean;
   rejectPlanAndDeleteFiles: (expected?: PlanReviewResolutionIdentity) => Promise<void>;
   showWorkflowMenu: boolean;
-  setShowWorkflowMenu: (v: boolean) => void;
 
   // Elapsed time tracking
   elapsedTime: number;
@@ -1529,7 +1504,6 @@ export interface AppState {
   setPreferSubagents: (v: boolean) => void;
   setWebSearchEnabled: (v: boolean) => void;
   setWebSearchProvider: (provider: WebSearchProvider) => void;
-  setReadOnlyAutoApproveForSession: (v: boolean) => void;
   resolveStructuredUserChoice: (answer: import("../lib/userQuestions").UserChoiceAnswer, identity: UserChoiceResolutionIdentity) => Promise<boolean>;
 
   queueUserMessage: (
@@ -1559,7 +1533,6 @@ export interface AppState {
   setActiveGuidance: (text: string, target: CanonicalRunIdentity) => boolean;
   guideWorkspaceRun: (input: { text?: string; receiptId?: string; queuedMessageId?: string; target: CanonicalRunIdentity }) => Promise<boolean>;
   clearActiveGuidance: () => void;
-  consumeActiveGuidance: (target: CanonicalRunIdentity) => ActiveGuidance | null;
   acceptWorkspaceInstruction: (
     input: AcceptWorkspaceInstructionInput,
   ) => Promise<WorkspaceInstructionAcceptance>;
@@ -1567,18 +1540,13 @@ export interface AppState {
   dispatchNextWorkspaceInstruction: (expectedSessionKey?: string) => boolean;
   restoreReturnedWorkspaceDrafts: (expectedQueue: WorkspaceTurnQueueState, draftText: string, hasDraftPayload: boolean) =>
     Pick<WorkspaceInstructionPayload, "text" | "images" | "knowledgeReferences"> | null;
-  setAgentStatus: (s: AgentStatus) => void;
   resolveReview: (action: "accept" | "reject") => void;
   allowToolAction: (taskId: number, identity?: ToolPermissionResolutionIdentity) => void;
   rejectToolAction: (taskId: number, identity?: ToolPermissionResolutionIdentity) => void;
   approvePendingReviewOnce: (identity?: ToolPermissionResolutionIdentity) => void;
   approvePendingReviewForSession: (identity?: ToolPermissionResolutionIdentity) => void;
-  resetForWorkspace: () => void;
 
-  // Job List management
-  addJobList: (jobs: JobItem[]) => number;
   updateJobList: (blockId: number, updater: (jobs: JobItem[]) => JobItem[]) => void;
-  setJobStatus: (blockId: number, jobId: string, status: JobItem["status"]) => void;
 
   // Main entry point — sends a user message and starts the agent loop
   sendMessage: (
@@ -1642,9 +1610,6 @@ export interface AppState {
   // 回合分组视图
   currentTurnId: string | null;
   conversationTurns: ConversationTurn[];
-  createConversationTurn: (turn: Pick<ConversationTurn, "id" | "userPrompt" | "title" | "mode" | "status">) => void;
-  setCurrentTurnId: (turnId: string | null) => void;
-  appendBlockToTurn: (turnId: string, blockId: number) => void;
   updateConversationTurn: (turnId: string, patch: Partial<ConversationTurn>) => void;
   setConversationTurnStatus: (turnId: string, status: ConversationTurnStatus) => void;
   setConversationTurnSummary: (turnId: string, summary: string) => void;
@@ -8252,11 +8217,6 @@ export const useAppStore = create<AppState>()(
   messages: [],
   isGenerating: false,
   abortController: null,
-  addMessage: (msg) => set((s) => ({ messages: [...s.messages, msg] })),
-  updateMessage: (id, patch) =>
-    set((s) => ({ messages: s.messages.map((m) => (m.id === id ? { ...m, ...patch } : m)) })),
-  clearMessages: () => set({ messages: [] }),
-  setGenerating: (value, ctrl = null) => set({ isGenerating: value, abortController: ctrl }),
   closeTurnAsCanceled: (turnId, options) => {
     const current = get();
     const turn = current.conversationTurns.find((candidate) => candidate.id === turnId);
@@ -8498,13 +8458,6 @@ export const useAppStore = create<AppState>()(
     showTerminal: v ? false : get().showTerminal,
     rightPanelTab: v ? "diff" : get().rightPanelTab,
   }),
-  setShowPlanPanel: (v) => {
-    if (v) {
-      void get().openPlanWorkspacePanel();
-      return;
-    }
-    set({ showPlanPanel: false });
-  },
   setShowTerminal: (v) => set({
     showTerminal: v,
     showPlanPanel: v ? false : get().showPlanPanel,
@@ -8599,7 +8552,6 @@ export const useAppStore = create<AppState>()(
     fileViewerError: "",
     fileViewerLoading: false,
   }),
-  setSelectedDiffTaskId: (id) => set({ selectedDiffTaskId: id }),
   openDiffForTask: (taskId) => {
     const task = get().taskFlow.find((block) => block.type === "tool" && block.id === taskId && !!block.diff);
     if (!task || task.type !== "tool" || !task.diff) return;
@@ -8904,8 +8856,6 @@ export const useAppStore = create<AppState>()(
   setSidebarWidth: (w) => set({ sidebarWidth: Math.max(180, Math.min(450, w)) }),
   showWorkspaceTreePanel: false,
   workspaceTreePanelWidth: 320,
-  setShowWorkspaceTreePanel: (v) => set({ showWorkspaceTreePanel: v }),
-  toggleWorkspaceTreePanel: () => set((s) => ({ showWorkspaceTreePanel: !s.showWorkspaceTreePanel })),
   setWorkspaceTreePanelWidth: (w) => set({ workspaceTreePanelWidth: Math.max(220, Math.min(520, w)) }),
 
   // Modals
@@ -8919,7 +8869,6 @@ export const useAppStore = create<AppState>()(
   setSettingsTab: (tab) => set({ settingsTab: tab }),
   setIsSkillsOpen: (v) => set({ isSkillsOpen: v }),
   setIsAddingSkill: (v) => set({ isAddingSkill: v }),
-  setShowFilePicker: (v) => set({ showFilePicker: v }),
 
       // Composer / workspace state
       ...createWorkspaceSlice(set),
@@ -9029,30 +8978,6 @@ export const useAppStore = create<AppState>()(
   currentTurnId: null,
   conversationTurns: [],
   currentTurnState: createDefaultCurrentTurnState(),
-  createConversationTurn: (turn) =>
-    set((s) => ({
-      conversationTurns: [
-        ...s.conversationTurns,
-        {
-          ...turn,
-          summary: "",
-          blockIds: [],
-          processCollapsed: false,
-          collapsed: false,
-          createdAt: Date.now(),
-        },
-      ],
-      currentTurnId: turn.id,
-    })),
-  setCurrentTurnId: (turnId) => set({ currentTurnId: turnId }),
-  appendBlockToTurn: (turnId, blockId) =>
-    set((s) => ({
-      conversationTurns: s.conversationTurns.map((turn) =>
-        turn.id === turnId && !turn.blockIds.includes(blockId)
-          ? { ...turn, blockIds: [...turn.blockIds, blockId] }
-          : turn
-      ),
-    })),
   updateConversationTurn: (turnId, patch) =>
     set((s) => ({
       conversationTurns: s.conversationTurns.map((turn) =>
@@ -9137,8 +9062,6 @@ export const useAppStore = create<AppState>()(
     });
     void get().refreshMcpDiscovery();
   },
-  addMcpServer: (server) => get().setMcpServers([...get().mcpServers, server]),
-  removeMcpServer: (name) => get().setMcpServers(get().mcpServers.filter((sv) => sv.name !== name)),
   setMcpDiscoveredTools: (tools, toolServerMap) => {
     const filtered = filterMcpDiscoveryForServers(tools, toolServerMap, get().mcpServers);
     setMcpToolServerMap(filtered.toolServerMap);
@@ -9227,16 +9150,6 @@ export const useAppStore = create<AppState>()(
   removeFeishuPairingRequest: (openId) =>
     set((s) => ({
       feishuPairingRequests: s.feishuPairingRequests.filter((request) => request.openId !== openId),
-    })),
-  clearFeishuPairingRequests: () => set({ feishuPairingRequests: [] }),
-  addPendingFeishuApproval: (approval) =>
-    set((s) => ({
-      pendingFeishuApprovals: [
-        approval,
-        ...s.pendingFeishuApprovals.filter((item) =>
-          item.code !== approval.code && item.approvalId !== approval.approvalId
-        ),
-      ].slice(0, 20),
     })),
   resolvePendingFeishuApproval: (userId, code, action = "approve") => {
     const normalizedCode = code.trim().toLowerCase();
@@ -9424,10 +9337,6 @@ export const useAppStore = create<AppState>()(
     }),
   removeKnowledgeBase: (id) =>
     set((s) => ({ knowledgeBases: s.knowledgeBases.filter((item) => item.id !== id) })),
-  getEnabledKnowledgeBaseIds: () =>
-    get().knowledgeBases
-      .filter((base) => base.enabled)
-      .map((base) => base.id),
 
   resolvedInstructionSet: null,
   instructionSources: [],
@@ -9507,29 +9416,6 @@ export const useAppStore = create<AppState>()(
     }
     return resolved;
   },
-  setResolvedInstructionSet: (resolved) =>
-    set({
-      resolvedInstructionSet: resolved,
-      instructionSources: resolved?.sources ?? [],
-      instructionLastLoadedAt: resolved?.loadedAt ?? null,
-    }),
-  setLoadedHookDefinitions: (hooks, loadedAt = Date.now()) =>
-    set({
-      loadedHookDefinitions: hooks,
-      hookLastLoadedAt: loadedAt,
-    }),
-  appendHookExecutionRecords: (records) =>
-    set((s) => ({
-      hookExecutionRecords: [...records, ...s.hookExecutionRecords].slice(0, 30),
-    })),
-  markSessionHookInitialized: (sessionKey) =>
-    set((s) => ({
-      sessionHookCache: s.sessionHookCache.includes(sessionKey)
-        ? s.sessionHookCache
-        : [...s.sessionHookCache, sessionKey],
-    })),
-  hasSessionHookInitialized: (sessionKey) => get().sessionHookCache.includes(sessionKey),
-  resetHookSessionCache: () => set({ sessionHookCache: [] }),
 
   // Sessions — nested by workspace
   sessionsByWorkspace: defaultSessionsByWorkspace,
@@ -9794,10 +9680,6 @@ export const useAppStore = create<AppState>()(
       })
       .catch(() => {});
   },
-  setSelectedWorkspace: (path: string) => {
-    const normalizedPath = path.trim();
-    set({ selectedWorkspace: normalizedPath });
-  },
 
   addSession: (workspacePath: string, session: Session) => {
     set((s) => {
@@ -9981,32 +9863,10 @@ export const useAppStore = create<AppState>()(
 
   // Task Flow — now starts empty (no more mock data)
   taskFlow: [],
-  setTaskFlow: (updater) => set((s) => ({ taskFlow: updater(s.taskFlow) })),
 
   // Elapsed time
   elapsedTime: 0,
 
-  // Accept / Reject diff (for the RightPanel diff viewer)
-  acceptDiff: (id) => {
-    const state = get();
-    set({ showDiff: false });
-    if (state.pendingReviewResolve && state.pendingReviewTaskId === id) {
-      get().allowToolAction(id);
-    }
-  },
-
-  rejectDiff: (id) => {
-    const state = get();
-    set((s) => ({
-      taskFlow: s.taskFlow.map((t) =>
-        t.id === id && t.type === "tool" ? { ...t, status: "error", toolStatus: "rejected", message: "Changes rejected by user." } : t
-      ),
-      showDiff: false,
-    }));
-    if (state.pendingReviewResolve && state.pendingReviewTaskId === id) {
-      get().rejectToolAction(id);
-    }
-  },
   revertDiffGroups: async (groups) => {
     const sourceInitialState = get();
     const sourceWorkspace = sourceInitialState.currentWorkspace.trim();
@@ -12482,7 +12342,6 @@ export const useAppStore = create<AppState>()(
     await get().deletePersistedPlanFiles();
   },
   showWorkflowMenu: false,
-  setShowWorkflowMenu: (v) => set({ showWorkflowMenu: v }),
 
   // ── Agent Orchestrator ──────────────────────────────────────────────
 
@@ -12541,7 +12400,6 @@ export const useAppStore = create<AppState>()(
   },
   setWebSearchEnabled: (v) => set({ webSearchEnabled: v }),
   setWebSearchProvider: (provider) => set({ webSearchProvider: normalizeWebSearchProvider(provider) }),
-  setReadOnlyAutoApproveForSession: (v) => set({ readOnlyAutoApproveForSession: v }),
 
   resolveStructuredUserChoice: async (answer, identity) => {
     const state = get();
@@ -12776,54 +12634,6 @@ export const useAppStore = create<AppState>()(
   clearActiveGuidance: () => {
     set({ activeGuidance: null });
     logStoreEvent("active_guidance_cleared");
-  },
-  consumeActiveGuidance: (target) => {
-    const state = get();
-    const requestedTarget = normalizeCanonicalRunIdentity(target);
-    const guidance = normalizeActiveGuidance(state.activeGuidance);
-    if (!requestedTarget || !guidance) {
-      if (state.activeGuidance && !guidance) {
-        set({ activeGuidance: null });
-        logStoreEvent("active_guidance_cleared", { reason: "invalid_contract" });
-      }
-      return null;
-    }
-    if (guidance.consumedAt !== null && guidance.consumedAt !== undefined) {
-      set({ activeGuidance: null });
-      return null;
-    }
-    // A late callback from an older attempt must not consume a newer Run's
-    // guidance. Preserve it for its exact owner in that case.
-    if (!isSameCanonicalRunIdentity(guidance.target, requestedTarget)) return null;
-    const selection = selectCurrentTurnIngress(state);
-    const exactRunningOwner =
-      selection.activeTurn?.turn.status === "open" &&
-      selection.activeTurn.run?.status === "running" &&
-      isSameCanonicalRunIdentity(
-        selection.activeTurn.run.identity,
-        requestedTarget,
-      );
-    // A completion fence moves the exact Run to `finalizing` before the
-    // already-admitted Guide is consumed. That sealed phase rejects new Guide
-    // admission, but it must not discard the item that won the race.
-    if (!exactRunningOwner) {
-      set({ activeGuidance: null });
-      logStoreEvent("active_guidance_cleared", {
-        reason: "owner_no_longer_guidable",
-        turnId: requestedTarget.turnId,
-        runId: requestedTarget.runId,
-      });
-      return null;
-    }
-    const consumed = { ...guidance, consumedAt: Date.now() };
-    set({ activeGuidance: null });
-    logStoreEvent("active_guidance_consumed", {
-      turnId: requestedTarget.turnId,
-      runId: requestedTarget.runId,
-      attemptId: requestedTarget.attemptId,
-      chars: consumed.text.length,
-    });
-    return consumed;
   },
   restoreReturnedWorkspaceDrafts: (expectedQueue, draftText, hasDraftPayload) => {
     const state = get();
@@ -14777,7 +14587,6 @@ export const useAppStore = create<AppState>()(
     completeAdmittedTurn(postDispatchInspection.owner ? "success" : "error", summary);
     return true;
   },
-  setAgentStatus: (s) => set({ agentStatus: s }),
   resolveReview: (action) => {
     const state = get();
     if (state.pendingReviewResolve) {
@@ -14957,95 +14766,6 @@ export const useAppStore = create<AppState>()(
       resolve({ action: "reject" });
     });
   },
-  resetForWorkspace: () => {
-    const state = get();
-    state.abortController?.abort();
-    set({
-      taskFlow: [],
-      runtimeEvents: [],
-      harnessRunMarker: null,
-      messages: [],
-      agentMessages: [],
-      contextMemoryState: null,
-      contextMemoryStateByRuntimeKey: {},
-      providerCompatibilityByRuntimeKey: {},
-      selectedDiffTaskId: null,
-      input: "",
-      contextMentions: [],
-      attachedFiles: [],
-      selectedMainModeKey: "main_mode",
-      pendingRunDecision: null,
-      pendingRunDecisionResolver: null,
-      executionConsentPolicy: "ask_per_turn",
-      agentStatus: "idle",
-      isGenerating: false,
-      abortController: null,
-      showPlanPanel: false,
-      showDiff: false,
-      showTerminal: false,
-      showFilePanel: false,
-      rightPanelTab: "plan",
-      pendingReviewResolve: null,
-      pendingReviewTaskId: null,
-      activeActionRequest: null,
-      pendingToolCall: null,
-      pendingFeishuApprovals: [],
-      autoApproveTools: false,
-      autoApproveToolScopes: [],
-      preferSubagents: false,
-      webSearchEnabled: false,
-      webSearchProvider: DEFAULT_WEB_SEARCH_PROVIDER,
-      approvedLocalFileReadPaths: [],
-      approvedShellPermissionRules: [],
-      readOnlyAutoApproveForSession: false,
-      queuedUserMessage: null,
-      activeGuidance: null,
-      workspaceTurnQueue: null,
-      workspaceInstructionLedger: [],
-      transcriptPartial: false,
-      transcriptLoadedTurns: 0,
-      transcriptTotalTurns: 0,
-      currentTurnExecutionConsent: { turnId: null, granted: false },
-      planArtifacts: [],
-      planTasks: [],
-      planExecutionEvidenceLedger: [],
-      planExecutionEvidenceCount: 0,
-      planAutoResumeCount: 0,
-      planExecutionProgressSnapshot: null,
-      planLifecycle: createEmptyPlanLifecycleForSession(null),
-      planStage: "idle",
-      isPlanApproved: false,
-      planApprovalChoice: null,
-      pendingPlanApprovalHandoff: null,
-      planApprovalExecutionStartedForTurnId: null,
-      normalizedStreamState: defaultNormalizedStreamState,
-      resolvedInstructionSet: null,
-      instructionSources: [],
-      loadedHookDefinitions: defaultHookDefinitions,
-      hookExecutionRecords: [],
-      instructionLastLoadedAt: null,
-      hookLastLoadedAt: null,
-      sessionHookCache: [],
-      fileViewerPath: "",
-      fileViewerContent: "",
-      fileViewerWindow: null,
-      fileViewerError: "",
-      fileViewerLoading: false,
-      conversationTurns: [],
-      currentTurnId: null,
-      currentSessionId: null,
-      elapsedTime: 0,
-    });
-  },
-
-  // ── Job List Actions ──────────────────────────────────────────────
-
-  addJobList: (jobs: JobItem[]) => {
-    const blockId = get()._nextTaskId();
-    const block: TaskBlock = { id: blockId, type: "jobList", jobs };
-    set((s) => ({ taskFlow: [...s.taskFlow, block] }));
-    return blockId;
-  },
 
   updateJobList: (blockId: number, updater: (jobs: JobItem[]) => JobItem[]) => {
     set((s) => ({
@@ -15055,12 +14775,6 @@ export const useAppStore = create<AppState>()(
           : t
       ),
     }));
-  },
-
-  setJobStatus: (blockId: number, jobId: string, status: JobItem["status"]) => {
-    get().updateJobList(blockId, (jobs) =>
-      jobs.map((j) => (j.id === jobId ? { ...j, status } : j))
-    );
   },
 
   _nextTaskId: () => ++taskIdCounter,
