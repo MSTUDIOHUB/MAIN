@@ -3029,6 +3029,7 @@ test("multi-owner direct Execute may edit directly while a recorded contract rem
       "apply_patch",
       "run_command",
       "record_execution_contract",
+      "ask_user_questions",
     ],
     "failed acceptance keeps inspection, correction, contract revision and finite checks available",
   );

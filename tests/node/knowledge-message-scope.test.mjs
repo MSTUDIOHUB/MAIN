@@ -18,6 +18,11 @@ const refs = load("src/lib/knowledgeReferences.ts", { "./sha256": load("src/lib/
 const picker = load("src/lib/knowledgePicker.ts");
 const source = { kind: "source", kbId: "kb-1", sourceId: "source-1", sourceRevision: "rev-1", label: "项目约定" };
 const { prepareKnowledgeContext } = load("src/store/prepareKnowledgeContext.ts", { "../lib/knowledgeReferences": refs });
+const { runtimeV2ChatToolNames } = load("src/store/runtimeV2/readOnlyPolicy.ts", {
+  "../../lib/networkRead": load("src/lib/networkRead.ts"),
+  "../../lib/runtimeEngineSelection": load("src/lib/runtimeEngineSelection.ts"),
+  "../../lib/runtime-v2/workspaceReadPolicy": load("src/lib/runtime-v2/workspaceReadPolicy.ts"),
+});
 
 test("message scope is explicit, versioned, copied and never falls back to enabled bases", () => {
   assert.deepEqual(refs.normalizeKnowledgeReferences(undefined), []);
@@ -208,41 +213,173 @@ test("official TOC and search honor separate authority while explicit selection 
   assert.equal(refs.knowledgeCitationInScope({ ...citation, admittedIndexRevision: "initial" }, [{ ...active, activationMode: "explicit_message" }]), false);
 });
 
-test("engine binding requires a matching installed preset and preserves explicit scopes", async () => {
-  const { enginePresetFromProjectVersion, resolveActiveEngineKnowledgeReferences } = load("src/lib/engineManualBinding.ts");
-  assert.equal(enginePresetFromProjectVersion("m_EditorVersion: 2022.3.62f1"), null);
-  assert.equal(enginePresetFromProjectVersion("m_EditorVersion: 2022.3.62t16"), "tuanjie");
-  assert.equal(enginePresetFromProjectVersion("m_EditorVersion: 6000.0.32f1"), "unity6");
+const engineDetails = load("src/lib/engineManualDetails.ts");
+const engineBinding = load("src/lib/engineManualBinding.ts", { "./engineManualDetails": engineDetails });
+const unityProfile = { kind: "unity", projectRoot: ".", descriptorPath: "ProjectSettings/ProjectVersion.txt", projectVersion: "6000.0.32f1", manualPresetId: "unity6" };
+
+test("downloading a manual is independent of persisted workspace bindings", () => {
+  const storage = new Map();
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+    removeItem: key => storage.delete(key),
+  } });
+  try {
+    const { getWorkspaceEngineManualBinding: get, setWorkspaceEngineManualBinding: set } = engineBinding;
+    assert.equal(get("/fixture-a"), null);
+    set("/fixture-a", "unity6");
+    assert.equal(get("/fixture-a"), "unity6");
+    set("/fixture-a", "unity-6000.6");
+    assert.equal(get("/fixture-a"), "unity-6000.6");
+    assert.equal(get("/fixture-b"), null);
+    assert.equal(get(null), null);
+    set("/fixture-b", "godot");
+    set("/fixture-a", null);
+    assert.equal(get("/fixture-a"), null);
+    assert.equal(get("/fixture-b"), "godot");
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "localStorage", previous);
+    else delete globalThis.localStorage;
+  }
+});
+
+test("engine binding requires a linked preset and preserves explicit scopes", async () => {
+  const { resolveActiveEngineKnowledgeReferences } = engineBinding;
   const unity = { id: "unity", enabled: true, sourceCount: 1, presetId: "unity6", indexRevision: "index-u" };
-  const tuanjie = { ...unity, id: "tuanjie", presetId: "tuanjie", indexRevision: "index-t" };
+  const tuanjie = { ...unity, id: "tuanjie", enabled: false, sourceCount: 0, tocEntryCount: 800, presetId: "tuanjie", indexRevision: "index-t" };
   const unrelated = { ...unity, id: "unrelated", presetId: undefined, name: "Unity 6" };
   const listBases = async () => [unity, tuanjie, unrelated];
-  const input = { workspace: "/fixture", knowledgeBases: [] };
-  const unknown = await resolveActiveEngineKnowledgeReferences(input, { detect: async () => null, listBases });
+  const input = { boundPresetId: "tuanjie", knowledgeBases: [] };
+  const unknown = await resolveActiveEngineKnowledgeReferences({ ...input, boundPresetId: null }, { listBases: () => assert.fail("unlinked workspace reads no manual index") });
   assert.deepEqual(unknown.references, []);
-  const matched = await resolveActiveEngineKnowledgeReferences(input, { detect: async () => "tuanjie", listBases });
+  const matched = await resolveActiveEngineKnowledgeReferences({ ...input, explicitReferences: [source] }, { listBases });
   assert.deepEqual(matched.activePresetIds, ["tuanjie"]);
-  assert.equal(matched.references[0].kbId, "tuanjie");
-  const mismatch = await resolveActiveEngineKnowledgeReferences(input, { detect: async () => "tuanjie", listBases: async () => [unity, unrelated] });
+  assert.deepEqual(matched.references.slice(0, 1), [source]);
+  assert.equal(matched.references[1].kbId, "tuanjie");
+  const mismatch = await resolveActiveEngineKnowledgeReferences(input, { listBases: async () => [unity, unrelated] });
   assert.deepEqual(mismatch.references, []);
   const explicitReferences = [{ kind: "base", kbId: "unity", indexRevision: "index-u" }];
-  const explicit = await resolveActiveEngineKnowledgeReferences({ ...input, explicitReferences }, { detect: async () => "tuanjie", listBases });
+  const explicit = await resolveActiveEngineKnowledgeReferences({ ...input, explicitReferences }, { listBases });
   assert.deepEqual(explicit.references, explicitReferences);
   assert.deepEqual(explicit.activePresetIds, []);
 });
 
-test("engine knowledge binding honors the admitted workspace profile, including an absent one", async () => {
-  const { resolveActiveEngineKnowledgeReferences } = load("src/lib/engineManualBinding.ts");
-  const unity = { id: "unity", enabled: true, sourceCount: 1, presetId: "unity6", indexRevision: "index-u" };
-  const dependencies = {
-    detect: async () => assert.fail("the admitted profile must suppress repeat detection"),
-    listBases: async () => [unity],
-  };
-  const input = { workspace: "/fixture", knowledgeBases: [] };
-  const absent = await resolveActiveEngineKnowledgeReferences({ ...input, workspaceEngineProfile: null }, dependencies);
-  assert.equal(absent.detectedPresetId, null);
-  const workspaceEngineProfile = { kind: "unity", projectRoot: ".", descriptorPath: "ProjectSettings/ProjectVersion.txt", projectVersion: "6000.0.32f1", manualPresetId: "unity6" };
-  const matched = await resolveActiveEngineKnowledgeReferences({ ...input, workspaceEngineProfile }, dependencies);
-  assert.deepEqual(matched.activePresetIds, ["unity6"]);
-  assert.equal(matched.references[0].kbId, "unity");
+test("a Godot GDScript manual is scoped to the explicitly chosen index revision", async () => {
+  const { resolveActiveEngineKnowledgeReferences } = engineBinding;
+  const manual = { id: "godot-base", name: "Godot / GDScript", presetId: "godot", indexRevision: "godot-index", tocEntryCount: 100 };
+  const input = { boundPresetId: "godot", knowledgeBases: [] };
+  const matched = await resolveActiveEngineKnowledgeReferences(input, { listBases: async () => [manual] });
+  assert.deepEqual(matched.references, [{ kind: "base", kbId: "godot-base", label: "Godot / GDScript", indexRevision: "godot-index", activationMode: "workspace_active", presetId: "godot" }]);
+  const { getBuiltinEngineNavigatorSkills } = load("src/lib/engineManualSkills.ts", { "./engineManualDetails": engineDetails });
+  assert.match(getBuiltinEngineNavigatorSkills(matched.activePresetIds)[0].content, /@GDScript\.preload/);
+});
+
+test("each Unity release admits only its own cached index, with a shared navigator", async () => {
+  const base = { id: "unity-legacy", name: "Unity 6000.0", presetId: "unity6", indexRevision: "index-0", tocEntryCount: 10 };
+  const later = { ...base, id: "unity-current", name: "Unity 6000.6", presetId: "unity-6000.6", indexRevision: "index-6" };
+  const dependencies = { listBases: async () => [base, later] };
+  for (const chosen of [base, later]) {
+    const result = await engineBinding.resolveActiveEngineKnowledgeReferences({ boundPresetId: chosen.presetId, knowledgeBases: [] }, dependencies);
+    assert.deepEqual(result.references, [{ kind: "base", kbId: chosen.id, indexRevision: chosen.indexRevision, label: chosen.name,
+      activationMode: "workspace_active", presetId: chosen.presetId }]);
+  }
+  const unavailable = await engineBinding.resolveActiveEngineKnowledgeReferences({ boundPresetId: "unity-6000.7", knowledgeBases: [] }, dependencies);
+  assert.deepEqual(unavailable.references, []);
+  const { getBuiltinEngineNavigatorSkills } = load("src/lib/engineManualSkills.ts", { "./engineManualDetails": engineDetails });
+  assert.deepEqual(getBuiltinEngineNavigatorSkills(["unity6", "unity-6000.6", "unity-7000.0"]).map(skill => skill.name), ["unity6-manual-navigator"]);
+  assert.equal(engineDetails.unityManualVersion("unity6"), "6000.0");
+  assert.equal(engineDetails.unityManualVersion("unity-6000.6"), "6000.6");
+  assert.equal(engineDetails.engineManualPresetId("unity-6000.0"), null);
+  assert.equal(engineDetails.engineManualPresetId("unity-6000.6/"), null);
+});
+
+test("Godot and Tuanjie exact releases use their own indexes while retaining existing associations", async () => {
+  const { getBuiltinEngineNavigatorSkills } = load("src/lib/engineManualSkills.ts", { "./engineManualDetails": engineDetails });
+  for (const [family, exact, version, navigator] of [
+    ["godot", "godot-4.6", "4.6", "godot-manual-navigator"],
+    ["tuanjie", "tuanjie-1.10", "1.10", "tuanjie-manual-navigator"],
+  ]) {
+    const legacy = { id: `${family}-legacy`, name: family, presetId: family, indexRevision: "legacy", tocEntryCount: 10 };
+    const historical = { id: exact, name: `${family} ${version}`, presetId: exact, indexRevision: "historical", tocEntryCount: 10 };
+    for (const chosen of [legacy, historical]) {
+      const packet = await engineBinding.resolveActiveEngineKnowledgeReferences({ boundPresetId: chosen.presetId, knowledgeBases: [] },
+        { listBases: async () => [legacy, historical] });
+      assert.deepEqual(packet.references.map(({ kbId, indexRevision }) => [kbId, indexRevision]), [[chosen.id, chosen.indexRevision]]);
+    }
+    const unavailable = await engineBinding.resolveActiveEngineKnowledgeReferences({ boundPresetId: exact, knowledgeBases: [] },
+      { listBases: async () => [legacy] });
+    assert.deepEqual(unavailable.references, []);
+    assert.equal(engineDetails.engineManualVersion(exact), version);
+    assert.equal(engineDetails.engineManualFamilyId(exact), family);
+    assert.deepEqual(getBuiltinEngineNavigatorSkills([family, exact]).map((skill) => skill.name), [navigator]);
+  }
+  assert.equal(engineDetails.engineManualPresetId("godot-4.7"), null);
+  assert.equal(engineDetails.engineManualPresetId("godot-latest"), null);
+});
+
+test("catalog pointers remain separate from source evidence in a bounded receipt", () => {
+  const manual = { kind: "base", kbId: "unity", indexRevision: "index-u", activationMode: "workspace_active", presetId: "unity6" };
+  const entry = { kbId: "unity", symbol: "Rigidbody.linearVelocity", title: "Rigidbody.linearVelocity", url: "https://docs.example.test/linearVelocity", cached: false };
+  const result = { query: "Rigidbody.linearVelocity", hits: [], catalogMatches: [entry] };
+  assert.deepEqual(JSON.parse(refs.boundKnowledgeToolResult(result, [manual], 2048)), result);
+  const bounded = JSON.parse(refs.boundKnowledgeToolResult({ ...result, catalogMatches: [entry, { ...entry, title: "long".repeat(2048) }] }, [manual], 1024));
+  assert.deepEqual(bounded.hits, []);
+  assert.deepEqual(bounded.catalogMatches, [entry]);
+  assert.throws(() => refs.boundKnowledgeToolResult(result, [source], 2048), /KNOWLEDGE_SCOPE_MISMATCH/);
+});
+
+test("a manually selected engine manual reaches read-only API questions, Chat, Execute and Plan", async () => {
+  let activeLink = "tuanjie";
+  let inspectCalls = 0;
+  let discardedAnswers = 0;
+  const manual = { id: "tuanjie", name: "团结引擎", sourceCount: 0, tocEntryCount: 10, presetId: "tuanjie", indexRevision: "index-t" };
+  const returnContext = input => input.context;
+  const { runSubmitRuntime } = load("src/store/submitRuntimeRunner.ts", {
+    "../lib/turnCapabilities": load("src/lib/turnCapabilities.ts"),
+    "../lib/ipc": {},
+    "../lib/runtimeEngineSelection": { resolveRuntimeEngineVersion: value => value, resolveRuntimeV2VisibleRunnerKind: ({ runtimeIntent }) => runtimeIntent },
+    "../lib/runtimeContextBudget": { resolveRuntimeContextBudget: async () => null },
+    "./runtimeV2/chatRunner": { runSubmitRuntimeV2Chat: returnContext },
+    "./runtimeV2/executeRunner": { runSubmitRuntimeV2Execute: returnContext },
+    "./runtimeV2/planRunner": { runSubmitRuntimeV2Plan: returnContext },
+    "./runtimeV2/workspaceReadRunner": { runSubmitRuntimeV2WorkspaceRead: returnContext },
+    "./runtimeV2/submissionContext": { withRuntimeV2ContextBudget: context => context },
+    "./runtimeV2/intentClarification": { handleRuntimeV2IntentClarification: async () => null },
+    "./prepareKnowledgeContext": { prepareKnowledgeContext },
+    "../lib/contextTrim": { estimateMessagesTokens: () => 0 },
+    "../lib/knowledgeReferences": refs,
+    "../lib/engineManualBinding": { getWorkspaceEngineManualBinding: workspace => workspace === "/fixture" ? activeLink : null,
+      resolveActiveEngineKnowledgeReferences: input => engineBinding.resolveActiveEngineKnowledgeReferences(input, { listBases: async () => [manual] }) },
+    "../lib/agentSkills": { mergeEngineNavigatorSkillsIntoCatalog: () => ({ explicitSkillIds: [] }) },
+    "../lib/workspaceEngineProfile": { resolveWorkspaceEngineProfile: async () => { inspectCalls++; return unityProfile; } },
+  });
+  const submit = (runtimeRunIntent, { workspace = "/fixture", capabilityRestrictions = [], preparedChatAnswer, preparedWorkspaceRead } = {}) => runSubmitRuntime({
+    get: () => ({ conversationTurns: [{ id: "turn", runtimeEngineVersion: "v2", userPrompt: "官方ObjectPool对象池怎么使用？" }] }),
+    context: { turnId: "turn", runWorkspace: workspace, runtimeRunIntent, capabilityRestrictions, preparedChatAnswer, preparedWorkspaceRead,
+      turnInputContextSignals: { attachedFilePaths: [] }, abortCtrl: new AbortController() },
+    logStoreEvent() {},
+  });
+  for (const intent of ["workspace_read", "chat", "execute", "plan"]) {
+    const context = await submit(intent);
+    assert.deepEqual(context.knowledgeContext.references.map(ref => ref.kbId), ["tuanjie"]);
+    assert.equal(context.knowledgeContext.state, "standby");
+    assert.deepEqual(context.knowledgeContext.hits, []);
+    assert.match(refs.renderKnowledgeContextAnchor(context.knowledgeContext), /one qualified symbol/);
+    if (intent === "chat") assert.deepEqual([...runtimeV2ChatToolNames({ context })], ["knowledge_search", "knowledge_get_excerpt"]);
+    if (intent === "plan") assert.match(context.workspaceInstructionContext, /"manualPresetId":"unity6"/);
+  }
+  const noFiles = await submit("execute", { capabilityRestrictions: ["workspace_read"] });
+  assert.equal(noFiles.knowledgeContext.state, "standby");
+  assert.equal(noFiles.workspaceInstructionContext, undefined);
+  assert.equal((await submit("chat", { workspace: null })).knowledgeContext, undefined);
+  assert.equal((await submit("chat", { workspace: "/other" })).knowledgeContext, undefined);
+  const prepared = submit("chat", { preparedChatAnswer: { dispose: () => { discardedAnswers++; } } });
+  activeLink = null;
+  const sealed = await prepared;
+  assert.equal(discardedAnswers, 1);
+  assert.equal(sealed.preparedChatAnswer, undefined);
+  assert.equal(sealed.knowledgeContext.references[0].presetId, "tuanjie");
+  assert.equal((await submit("execute")).knowledgeContext, undefined);
+  assert.equal(inspectCalls, 2);
 });

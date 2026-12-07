@@ -56,7 +56,8 @@ test.beforeEach(async ({ page }) => {
       if (command === "read_debug_log") return { path: "/tmp/main-package-updates.log", content: "", truncated: false };
       if (command === "get_workspace_root") return "";
       if (command === "set_workspace_root" || command === "canonicalize_workspace_path") return String(args?.path || "");
-      if (command === "list_project_sessions" || command === "rebuild_project_sessions_index" || command === "discover_personal_agent_skills" || command === "glob_search") return [];
+      if (command === "list_all_session_snapshots" || command === "list_legacy_session_files" || command === "list_project_sessions"
+        || command === "rebuild_project_sessions_index" || command === "discover_personal_agent_skills" || command === "glob_search") return [];
       if (command === "save_project_session") return args?.session;
       if (command === "read_file") throw new Error("ENOENT");
       if (command === "plugin:dialog|open") return "/tmp/team-skills.zip";
@@ -84,13 +85,12 @@ test.beforeEach(async ({ page }) => {
     };
   }, { oldId: OLD_ID, newId: NEW_ID, zipId: ZIP_ID, registrationId: REGISTRATION_ID, packageName: PACKAGE_NAME, source: SOURCE });
   await page.goto("/?e2eScenario=global-chat-tool-scope");
-  await expect(page.getByRole("button", { name: "技能与提示词", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "技能", exact: true })).toBeVisible();
 });
 
 async function openSkills(page: Page) {
-  await page.getByRole("button", { name: "技能与提示词", exact: true }).click();
-  return page.getByRole("heading", { name: "技能与提示词", exact: true })
-    .locator("xpath=ancestor::div[contains(@class, 'rounded-xl')][1]");
+  await page.getByRole("button", { name: "技能", exact: true }).click();
+  return page.getByRole("dialog", { name: "技能", exact: true });
 }
 
 async function registration(page: Page) {
@@ -129,7 +129,7 @@ test("GitHub checks stage a verified candidate and explicit Update preserves reg
     allowImplicitInvocation: false, packageStorage: { kind: "global", packageId: NEW_ID },
     githubSource: SOURCE, entryPoints: ["skills/review/SKILL.md", "skills/release/SKILL.md"],
   });
-  await modal.getByRole("button", { name: "完成", exact: true }).click();
+  await modal.getByRole("button", { name: "关闭", exact: true }).click();
   await page.reload();
   await openSkills(page);
   expect((await registration(page)).packageStorage.packageId).toBe(NEW_ID);

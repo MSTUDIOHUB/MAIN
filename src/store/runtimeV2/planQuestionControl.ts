@@ -1,7 +1,9 @@
 import type { AgentMessage } from "../../lib/agentMessages";
+import { hasConfirmedPlanInterview } from "../../lib/planDecisionJournal";
 import { formatPlanSubmissionDiagnostics, type PlanSubmissionDiagnostic } from "../../lib/planDrafts";
-import { normalizeUserQuestionnaire, validateUserChoiceAnswer, validateUserQuestionnaireDefinition, userQuestionnaireDefinitionFeedback,
-  type UserQuestion, type UserQuestionAnswer, type UserQuestionnaire } from "../../lib/userQuestions";
+import { normalizeUserQuestionnaire, validateUserQuestionnaireDefinition, userQuestionnaireDefinitionFeedback,
+  type UserQuestion, type UserQuestionnaire } from "../../lib/userQuestions";
+import { confirmedUserQuestionAnswers, userQuestionDefinitionKey } from "../../lib/userQuestionHistory";
 import type { RuntimeV2NormalizedToolCall, RuntimeV2RunIdentity, TurnAggregateV1 } from "../../lib/runtime-v2";
 import type { RuntimeV2PlanRunnerInput } from "./planRunnerTypes";
 import type { PlanLedger } from "./planLedger";
@@ -11,6 +13,21 @@ import { pausedAgentLoopOutcome } from "../../lib/runOutcome";
 import { ASK_PLAN_QUESTIONS } from "./planQuestionTool";
 import { settlePlanTool } from "./planEvidencePort";
 import { appendPlanToolResult } from "./planHistory";
+
+export async function rejectUnconfirmedPlanSubmission(input: {
+  ledger: PlanLedger;
+  run: RuntimeV2RunIdentity;
+  call: RuntimeV2NormalizedToolCall;
+  messages: AgentMessage[];
+}): Promise<boolean> {
+  const { ledger, run, call, messages } = input;
+  const planState = ledger.snapshot()!;
+  if (planState.planInterviewMode !== "grill_then_plan" || hasConfirmedPlanInterview(planState)) return false;
+  const feedback = "The requested interview needs a confirmed user answer. Use ask_plan_questions before submitting the WorkPlan.";
+  await settlePlanTool({ ledger, run, call, status: "blocked", modelContent: feedback });
+  appendPlanToolResult(messages, call.id, feedback);
+  return true;
+}
 
 export type PlanVerificationPolicy = "manual_advisory" | "add_automated_test" | "save_draft";
 export const PLAN_VERIFICATION_CONFIRMATION_PURPOSE = "plan_verification_confirmation" as const;
@@ -179,35 +196,6 @@ function sameRun(left: RuntimeV2RunIdentity, right: RuntimeV2RunIdentity): boole
     left.parentRunId === right.parentRunId && left.attemptId === right.attemptId;
 }
 
-function questionDefinitionKey({ id: _id, ...definition }: UserQuestion): string {
-  // These definitions have been normalized, including the answer defaults.
-  return JSON.stringify(definition);
-}
-
-function confirmedPlanAnswers(aggregate: TurnAggregateV1, run: RuntimeV2RunIdentity) {
-  const questionnaires = new Map<string, UserQuestionnaire>();
-  const answers = new Map<string, UserQuestionAnswer>();
-  for (const event of aggregate.events) {
-    if ((event.type !== "run.paused" && event.type !== "run.decision_recorded") || !sameRun(event.run, run)) continue;
-    if (event.type === "run.paused") {
-      const questionnaire = normalizeUserQuestionnaire(event.blocker.questionnaire);
-      if (questionnaire) questionnaires.set(event.blocker.requestId, questionnaire);
-      continue;
-    }
-    if (event.choice === "stop" || !event.answer) continue;
-    const questionnaire = questionnaires.get(event.requestId);
-    if (!questionnaire) continue;
-    const checked = validateUserChoiceAnswer(questionnaire, event.answer, event.requestId);
-    if (!checked.ok) continue;
-    for (const answer of checked.answer.answers) {
-      if (!answer.selectedValues.length && !answer.text) continue;
-      const question = questionnaire.questions.find(item => item.id === answer.questionId)!;
-      answers.set(questionDefinitionKey(question), answer);
-    }
-  }
-  return answers;
-}
-
 /** Both Plan runners admit questions here, after provider normalization. */
 export async function handlePlanQuestionTool(input: {
   runner: RuntimeV2PlanRunnerInput;
@@ -255,9 +243,9 @@ export async function handlePlanQuestionTool(input: {
     return null;
   }
 
-  const confirmed = confirmedPlanAnswers(aggregate, run);
+  const confirmed = confirmedUserQuestionAnswers(aggregate, run);
   const answers = questionnaire.questions.flatMap(question => {
-    const answer = confirmed.get(questionDefinitionKey(question));
+    const answer = confirmed.get(userQuestionDefinitionKey(question));
     return answer ? [{ ...answer, questionId: question.id, prompt: question.prompt,
       selectedLabels: answer.selectedValues.map(id => question.options.find(option => option.id === id)!.label) }] : [];
   });

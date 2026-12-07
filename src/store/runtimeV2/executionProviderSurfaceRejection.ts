@@ -27,6 +27,7 @@ import {
   runtimeV2ProviderToolArgumentViolation,
 } from "./executionProviderTools";
 import { providerAssistantHistory, withProviderToolCallIds } from "./providerChatHistory";
+import { ASK_USER_QUESTIONS } from "./executionQuestionControl";
 
 function rejectedProviderResult(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
@@ -172,6 +173,19 @@ export function rejectRuntimeV2FailedShellPredecessor(input: {
   return rejectedProviderResult({ ...input, rejectedCall: input.result.toolCalls[index]!, reason: "already_rejected",
     feedbackCode: "provider_batch_predecessor_failed",
     feedback: "ACTION_NOT_EXECUTED: an earlier shell command in this batch was already blocked or failed. No command in this batch ran. Re-observe the missing prerequisite or propose independent work separately; downstream commands cannot assume predecessor success." });
+}
+
+export function rejectRuntimeV2MixedQuestionBatch(input: {
+  readonly ports: RuntimeV2ExecutionPortsInput;
+  readonly command: RuntimeV2Command;
+  readonly result: RuntimeV2NormalizedProviderResult;
+}): RuntimeV2NormalizedProviderResult | null {
+  if (input.result.toolCalls.length < 2) return null;
+  const question = input.result.toolCalls.find(call => call.name === ASK_USER_QUESTIONS);
+  return question ? rejectedProviderResult({ ...input, rejectedCall: question, reason: "question_requires_isolated_call",
+    feedbackCode: "question_requires_isolated_call",
+    actionIdentity: runtimeV2ProviderToolCallIdentity({ name: "mixed_question_batch", arguments: question.arguments }),
+    feedback: "ACTION_NOT_EXECUTED: ask_user_questions must be the only call in the response. Send the questions alone and wait for the user's answer before proposing dependent actions." }) : null;
 }
 
 /** OpenAI-compatible servers may return native tool arguments that violate

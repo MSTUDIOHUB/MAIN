@@ -1,4 +1,6 @@
 /** Questions describe user information. Answers never grant tool permission. */
+export const ASK_USER_QUESTIONS = "ask_user_questions";
+
 export interface UserQuestionOption { readonly id: string; readonly label: string; readonly description?: string }
 export interface UserQuestion {
   readonly id: string;
@@ -12,7 +14,7 @@ export interface UserQuestion {
 }
 export interface UserQuestionnaire {
   readonly revision: number;
-  readonly purpose: "plan_confirmation" | "plan_interview" | "rules_interview" | "plan_verification_confirmation";
+  readonly purpose: "plan_confirmation" | "plan_interview" | "rules_interview" | "plan_verification_confirmation" | "execution_clarification";
   readonly title: string;
   readonly summary?: string;
   readonly questions: readonly UserQuestion[];
@@ -47,7 +49,7 @@ export function validateUserQuestionnaireDefinition(value: unknown): UserQuestio
   if (!record(value)) return invalid("$", "Expected a questionnaire object.");
   if (!Number.isSafeInteger(value.revision) || Number(value.revision) < 1) return invalid("revision", "Expected a positive integer revision.");
   if (!text(value.title)) return invalid("title", "Provide a nonempty questionnaire title.");
-  if (!["plan_confirmation", "plan_interview", "rules_interview", "plan_verification_confirmation"].includes(String(value.purpose))) return invalid("purpose", "Unknown questionnaire purpose.");
+  if (!["plan_confirmation", "plan_interview", "rules_interview", "plan_verification_confirmation", "execution_clarification"].includes(String(value.purpose))) return invalid("purpose", "Unknown questionnaire purpose.");
   if (!Array.isArray(value.questions) || !value.questions.length) return invalid("questions", "Provide at least one real question.");
   const ids = new Set<string>();
   const questions: UserQuestion[] = [];
@@ -95,9 +97,9 @@ export function normalizeUserQuestionnaire(value: unknown): UserQuestionnaire | 
   return checked.ok ? checked.questionnaire : null;
 }
 
-export function userQuestionnaireDefinitionFeedback(issue: UserQuestionnaireDefinitionIssue): string {
+export function userQuestionnaireDefinitionFeedback(issue: UserQuestionnaireDefinitionIssue, toolName = "ask_plan_questions"): string {
   return JSON.stringify({ code: "QUESTION_DEFINITION_INVALID", ...issue, effect: "none",
-    instruction: "Correct this exact field in ask_plan_questions. Supply explicit stable option IDs and labels for single/multiple; use options:[] for text. No user answer or confirmation has been recorded." });
+    instruction: `Correct this exact field in ${toolName}. Supply explicit stable option IDs and labels for single/multiple; use options:[] for text. No user answer or confirmation has been recorded.` });
 }
 
 export type UserChoiceAnswerValidation = { readonly ok: true; readonly answer: UserChoiceAnswer } | { readonly ok: false; readonly reason: string };

@@ -1,5 +1,6 @@
 import type { Skill } from "./appTypes";
 import { isMap, isSeq, parseDocument } from "yaml";
+import { getSkillMentions } from "./skillMentions";
 import {
   discoverPersonalAgentSkills,
   globSearch,
@@ -434,7 +435,7 @@ const SHORT_SKILL_REFERENCE = /^s:[a-f0-9]{8}(?::[1-9]\d*)?$/iu;
  * display-name punctuation, a trailing colon may be a collision suffix and
  * cannot terminate a partial ref. The picker appends a separating space. */
 function explicitSkillReferences(prompt: string): Set<string> {
-  const references = new Set<string>();
+  const references = new Set(getSkillMentions(prompt).map(({ reference }) => reference));
   const tokens = /(?:^|\s)[$@](s:[a-f0-9]{8}(?::[1-9]\d*)?)(?=$|\s|[.,;!?，。；：！？])/giu;
   for (const match of prompt.matchAll(tokens)) references.add(match[1]!.toLowerCase());
   return references;
@@ -611,7 +612,7 @@ export async function loadSkillCatalog(input: {
     ? await discoverPersonalAgentSkills(workspace || undefined, Object.keys(externalSkillSources).filter((source) => isExternalSkillSourceEnabled(externalSkillSources, source))).catch(() => [])
     : [];
   for (const document of personalDocuments) {
-    if (!isExternalSkillSourceEnabled(externalSkillSources, document.platformSource)) continue;
+    if (document.pathUnavailable || !isExternalSkillSourceEnabled(externalSkillSources, document.platformSource)) continue;
     const entryPath = String(document.entryPath || "").trim();
     const basePath = String(document.basePath || "").trim();
     if (!entryPath || !basePath || isInternalSystemSkillPath(entryPath)) continue;

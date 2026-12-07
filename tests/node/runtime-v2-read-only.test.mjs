@@ -629,6 +629,24 @@ test("source-free Chat in a coding workspace does not build a tool catalog or re
   assert.doesNotMatch(contents, /\/fixture|Appended earlier source bytes|Project-only rule|unrelated_mcp/);
 });
 
+test("an explicitly selected manual supplies only its knowledge tools to workspace Chat", () => {
+  const knowledgeContext = { state: "standby", query: "", hits: [], note: "",
+    references: [{ kind: "base", kbId: "tuanjie-manual", label: "Tuanjie", indexRevision: "rev-1", activationMode: "workspace_active", presetId: "tuanjie" }] };
+  const input = {
+    get: () => ({ config: {}, conversationTurns: [{ id: turn.turnId, userPrompt: "官方ObjectPool对象池怎么使用？" }] }),
+    context: { runtimeRunIntent: "respond", runWorkspace: "/fixture", requiredCapabilities: [], readOnlyStrategy: "chat", phaseLanguage: "zh", turnId: turn.turnId, knowledgeContext },
+    live: types.createRuntimeV2LiveExecutionState(),
+  };
+  const command = { payload: { mode: "chat" } };
+  const tools = auth.providerToolDefinitionsForCommand(input, command).map(tool => tool.function.name).sort();
+  assert.deepEqual(tools, ["knowledge_get_excerpt", "knowledge_search"]);
+  const instruction = providerHistory.providerHistory(input.live, input).messages[0].content;
+  assert.match(instruction, /\[ACTIVE ENGINE MANUAL KNOWLEDGE BASE\] Tuanjie \(tuanjie\)/);
+  assert.doesNotMatch(instruction, /\[WORKSPACE ENGINE METADATA\]/);
+  const globalChat = { ...input, context: { ...input.context, runWorkspace: "" } };
+  assert.deepEqual(auth.providerToolDefinitionsForCommand(globalChat, command), []);
+});
+
 test("prepared Chat streams through its canonical activity, is adopted once, and falls back when unavailable", async () => {
   const provider = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderPort.ts"));
   const streaming = loadTs(path.join(workspaceRoot, "src/lib/streaming.ts"));
@@ -744,7 +762,7 @@ test("enabled Chat and analyze require source checks for current facts without f
     state.webSearchEnabled = true;
     const offline = { ...input, context: { ...input.context, networkRead: undefined }, live: types.createRuntimeV2LiveExecutionState() };
     const offlineInstruction = providerHistory.providerHistory(offline.live, offline).messages[0].content;
-    assert.match(offlineInstruction, /Network access is disabled for this Turn/);
+    assert.match(offlineInstruction, /General-purpose web tools are disabled for this Turn/);
     assert.doesNotMatch(offlineInstruction, /use web_search or web_fetch before answering/);
   }
 });

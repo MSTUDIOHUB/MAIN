@@ -1,75 +1,62 @@
+import { engineManualPresetId, isEngineManualIndexed } from "./engineManualDetails";
 import type { KnowledgeBase } from "./ipc";
 import type { KnowledgeReference } from "./knowledgeReferences";
 import type { EngineManualPresetId } from "./engineManualSkills";
-import type { WorkspaceEngineProfile } from "./workspaceEngineProfile";
 
-export function enginePresetFromProjectVersion(versionFile: string): EngineManualPresetId | null {
-  const editorVersion = /^m_EditorVersion:[ \t]*(\S+)/mi.exec(versionFile)?.[1];
-  if (/^m_TuanjieEditorVersion:[ \t]*\S+/mi.test(versionFile) ||
-      (editorVersion && /(?:^\d{4}\.\d+\.\d+t\d+$|tuanjie)/i.test(editorVersion))) {
-    return "tuanjie";
-  }
-  return editorVersion && /^6000\.\d+\.\d+/i.test(editorVersion) ? "unity6" : null;
+function workspaceBindingKey(workspace: string): string {
+  return `main:workspace-engine-manual:${workspace.trim()}`;
 }
 
-export async function detectWorkspaceEnginePreset(workspace?: string): Promise<EngineManualPresetId | null> {
-  const { resolveWorkspaceEngineProfile } = await import("./workspaceEngineProfile");
-  return (await resolveWorkspaceEngineProfile(workspace))?.manualPresetId ?? null;
+export function getWorkspaceEngineManualBinding(workspace?: string | null): EngineManualPresetId | null {
+  if (!workspace?.trim()) return null;
+  try {
+    return engineManualPresetId(globalThis.localStorage.getItem(workspaceBindingKey(workspace)) ?? "");
+  } catch {
+    return null;
+  }
+}
+
+export function setWorkspaceEngineManualBinding(workspace: string, presetId: EngineManualPresetId | null): void {
+  if (!workspace.trim()) return;
+  const key = workspaceBindingKey(workspace);
+  if (presetId) globalThis.localStorage.setItem(key, presetId);
+  else globalThis.localStorage.removeItem(key);
 }
 
 export async function resolveActiveEngineKnowledgeReferences(input: {
-  readonly workspace?: string;
-  readonly workspaceEngineProfile?: WorkspaceEngineProfile | null;
+  readonly boundPresetId: EngineManualPresetId | null;
   readonly knowledgeBases: readonly KnowledgeBase[];
   readonly explicitReferences?: readonly KnowledgeReference[];
 }, dependencies = {
-  detect: detectWorkspaceEnginePreset,
   listBases: async () => (await import("./ipc")).knowledgeListBases(),
 }): Promise<{
   readonly references: readonly KnowledgeReference[];
   readonly activePresetIds: readonly string[];
-  readonly detectedPresetId: EngineManualPresetId | null;
 }> {
   const explicit = [...(input.explicitReferences || [])];
-  const detectedPresetId = input.workspaceEngineProfile === undefined
-    ? await dependencies.detect(input.workspace)
-    : input.workspaceEngineProfile?.manualPresetId ?? null;
-  const bases = detectedPresetId
-    ? await dependencies.listBases().catch(() => input.knowledgeBases)
-    : input.knowledgeBases;
-  const explicitPresets = new Set(
-    explicit.map(ref => bases.find(base => base.id === ref.kbId)?.presetId).filter(Boolean),
-  );
-  const noAutomaticBinding = {
+  const withoutWorkspaceManual = {
     references: Object.freeze(explicit),
     activePresetIds: Object.freeze([] as string[]),
-    detectedPresetId,
   };
-  if (!detectedPresetId) return noAutomaticBinding;
-  if (explicitPresets.size) {
-    return {
-      ...noAutomaticBinding,
-      activePresetIds: Object.freeze(
-        explicitPresets.size === 1 && explicitPresets.has(detectedPresetId) ? [detectedPresetId] : [],
-      ),
-    };
-  }
+  const { boundPresetId } = input;
+  if (!boundPresetId) return withoutWorkspaceManual;
+  const bases = await dependencies.listBases().catch(() => input.knowledgeBases);
+  // Existing message references retain their scope, including those saved by earlier versions of the picker.
+  if (explicit.some(ref => bases.some(base => ref.kbId === base.id && base.presetId))) return withoutWorkspaceManual;
   const selected = bases
-    .filter(base => base.presetId === detectedPresetId && base.enabled &&
-      (base.sourceCount > 0 || (base.tocEntryCount ?? 0) > 0))
+    .filter(base => base.presetId === boundPresetId && isEngineManualIndexed(base))
     .sort((a, b) => b.updatedAtMs - a.updatedAtMs || a.id.localeCompare(b.id))[0];
-  if (!selected) return noAutomaticBinding;
+  if (!selected) return withoutWorkspaceManual;
   const standby: KnowledgeReference = Object.freeze({
     kind: "base",
     kbId: selected.id,
     indexRevision: selected.indexRevision,
     label: selected.name,
     activationMode: "workspace_active",
-    presetId: detectedPresetId,
+    presetId: boundPresetId,
   });
   return {
     references: Object.freeze([...explicit, standby]),
-    activePresetIds: Object.freeze([detectedPresetId]),
-    detectedPresetId,
+    activePresetIds: Object.freeze([boundPresetId]),
   };
 }

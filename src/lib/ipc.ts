@@ -587,7 +587,8 @@ export interface KnowledgeBase {
   presetId?: string | null;
   tocEntryCount?: number;
   tocIndexedSourceCount?: number;
-  presetSyncStatus?: "done" | "partial";
+  officialPageCount?: number;
+  presetSyncStatus?: "done" | "partial" | "cancelled";
 }
 
 export interface EngineManualPreset {
@@ -601,6 +602,7 @@ export interface EngineManualPreset {
   officialDomains: string[];
   searchSiteFilter: string;
   documentationVersion: string;
+  releaseChannel?: string;
 }
 
 export interface KnowledgeSource {
@@ -648,11 +650,20 @@ export interface KnowledgeSearchHit {
   sourceOverview?: { totalChunks: number; totalChars: number; nextChunkId?: string | null } | null;
 }
 
+export interface KnowledgeCatalogMatch {
+  kbId: string;
+  symbol: string;
+  title: string;
+  url: string;
+  cached: boolean;
+}
+
 export interface KnowledgeSearchResult {
   query: string;
   searchedKnowledgeBaseIds: string[];
   hits: KnowledgeSearchHit[];
   note: string;
+  catalogMatches?: KnowledgeCatalogMatch[];
   attemptedTiers?: string[];
   hydratedCount?: number;
 }
@@ -1107,6 +1118,23 @@ export interface DiscoveredPersonalAgentSkill {
   supportingFiles: string[];
   platformSource?: "codex" | "claude" | "gemini" | "custom";
   scope?: "personal" | "workspace";
+  registeredPath?: boolean;
+  pathUnavailable?: boolean;
+}
+
+export type SkillPathScope = "personal" | "workspace";
+
+/** List path links without reading their Skill files, for management when Custom is disabled. */
+export function listRegisteredLocalAgentSkillPaths(workspace?: string): Promise<DiscoveredPersonalAgentSkill[]> {
+  return invoke("list_registered_local_agent_skill_paths", { workspace });
+}
+
+export function registerLocalAgentSkill(path: string, workspace?: string, scope?: SkillPathScope): Promise<DiscoveredPersonalAgentSkill> {
+  return invoke("register_local_agent_skill", { path, workspace, scope });
+}
+
+export function unregisterLocalAgentSkill(entryPath: string, workspace?: string, scope?: SkillPathScope): Promise<void> {
+  return invoke("unregister_local_agent_skill", { entryPath, workspace, scope });
 }
 
 /** Discover standard Codex, Claude and Gemini roots. Native discovery captures
@@ -1632,6 +1660,18 @@ export function knowledgeListBases(): Promise<KnowledgeBase[]> {
 
 export function knowledgeListPresets(): Promise<EngineManualPreset[]> {
   return invoke<EngineManualPreset[]>("knowledge_list_presets");
+}
+
+export function knowledgeRefreshUnityVersions(): Promise<EngineManualPreset[]> {
+  return invoke<EngineManualPreset[]>("knowledge_refresh_unity_versions");
+}
+
+export function knowledgeRefreshGodotVersions(): Promise<EngineManualPreset[]> {
+  return invoke<EngineManualPreset[]>("knowledge_refresh_godot_versions");
+}
+
+export function knowledgeRefreshTuanjieVersions(): Promise<EngineManualPreset[]> {
+  return invoke<EngineManualPreset[]>("knowledge_refresh_tuanjie_versions");
 }
 
 export function knowledgeBootstrapPreset(presetId: string): Promise<KnowledgeBase> {

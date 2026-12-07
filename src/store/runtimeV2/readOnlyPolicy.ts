@@ -30,8 +30,10 @@ export function runtimeV2ChatToolNames(input: Pick<RuntimeV2ExecutionPortsInput,
     for (const name of RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES) names.add(name);
   }
   const knowledge = input.context.knowledgeContext;
+  const hasWorkspace = !!input.context.runWorkspace?.trim();
   if (knowledge && knowledge.state !== "error" && knowledge.state !== "stale" &&
-    knowledge.references.some(reference => reference.kind !== "base" || reference.activationMode !== "workspace_active")) {
+    knowledge.references.some(reference => reference.kind !== "base" || reference.activationMode !== "workspace_active" ||
+      (hasWorkspace && !!reference.presetId))) {
     for (const name of RUNTIME_V2_KNOWLEDGE_READ_TOOL_NAMES) names.add(name);
   }
   if (input.context.skillCatalog?.explicitSkillIds.length) names.add("load_skill");

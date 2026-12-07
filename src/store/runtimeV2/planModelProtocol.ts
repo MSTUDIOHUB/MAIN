@@ -1,6 +1,6 @@
 import type { AgentMessage } from "../../lib/agentMessages";
 import { buildRuntimeLanguageDirective } from "../../lib/languageContract";
-import { PLAN_CLARIFICATION_GUIDANCE, PLAN_QUESTION_TOOL } from "./planQuestionTool";
+import { PLAN_CLARIFICATION_GUIDANCE, PLAN_QUESTION_TOOL, REQUIRED_PLAN_INTERVIEW_GUIDANCE } from "./planQuestionTool";
 import type { StreamResult } from "../../lib/streaming";
 import {
   READ_ONLY_SUBAGENT_ACCESS_MODES,
@@ -88,7 +88,7 @@ export function planModelToolCandidates(
 
 export function planModelTools(context: RuntimeV2SubmissionContext): ToolDefinition[] {
   const canAskPlanQuestions = Boolean(
-    context.planPurpose ||
+    context.planPurpose || context.planInterviewMode === "grill_then_plan" ||
     context.sourcePlanDraft ||
     context.allowVoluntaryPlanQuestions,
   );
@@ -323,7 +323,8 @@ export function providerPlanMessages(input: {
         collaborationRequired
           ? "[REQUIRED COLLABORATION]\nThe user explicitly requires a planning child. Before submitting, admit at least one bounded read-only child through spawn_subagent, later join it, assess its result, and cite any adopted exact evidence ID. This is a hard admission condition, not a collaboration preference."
           : "",
-        input.context.planPurpose || input.context.sourcePlanDraft
+        input.context.planInterviewMode === "grill_then_plan" ? REQUIRED_PLAN_INTERVIEW_GUIDANCE : "",
+        input.context.planPurpose || input.context.sourcePlanDraft || input.context.planInterviewMode === "grill_then_plan"
           ? PLAN_CLARIFICATION_GUIDANCE
           : "Decide whether to call ask_plan_questions based on real ambiguity: if the goal, scope, and implementation approach can be determined from the user's request and workspace inspection, do NOT ask unnecessary questions—submit the complete WorkPlan directly via submit_runtime_v2_work_plan. Call ask_plan_questions ONLY when a consequential design, scope, or acceptance tradeoff genuinely requires the user's choice.",
         collaborationGuidance

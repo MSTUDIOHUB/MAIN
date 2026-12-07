@@ -8,7 +8,8 @@ const guidance = load("src/lib/runtime-v2/guidance.ts");
 const ingress = load("src/lib/turnIngress.ts");
 const { createRuntimeV2CheckpointPort } = load("src/store/runtimeV2/checkpointPort.ts");
 const { createWorkspaceTurnQueueState, reduceWorkspaceTurnQueue, reconcileWorkspaceTurnQueueOnRestore } = load("src/store/workspaceTurnQueue.ts");
-const { isQueuedWorkspaceGuidanceEligible } = load("src/store/workspaceGuidance.ts");
+const { isQueuedWorkspaceGuidanceEligible, isQueuedChatGuidanceEligible } = load("src/store/workspaceGuidance.ts");
+const { encodeSkillDraft } = load("src/lib/skillMentions.ts");
 
 const turn = { workspaceKey: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "epoch", clientSubmissionId: "original", turnId: "turn" };
 const run = { sessionKey: turn.sessionKey, sessionEpoch: turn.sessionEpoch, turnId: turn.turnId, runId: "run", parentRunId: null, attemptId: "attempt" };
@@ -60,6 +61,10 @@ test("only the exact unclaimed Composer receipt can leave FIFO as guidance", () 
   assert.ok(isQueuedWorkspaceGuidanceEligible(queue.entries[0]));
   const withExplicitIntent = { ...queue.entries[0], instruction: { ...queue.entries[0].instruction, payload: { text, dispatchHints: { explicitIntent: "plan" } } } };
   assert.equal(isQueuedWorkspaceGuidanceEligible(withExplicitIntent), false);
+  const skillText = encodeSkillDraft(text, [{ name: "UI", reference: "s:1234abcd" }]);
+  const withSkill = { ...queue.entries[0], instruction: { ...queue.entries[0].instruction, payload: { text: skillText } } };
+  assert.equal(isQueuedWorkspaceGuidanceEligible(withSkill), false);
+  assert.equal(isQueuedChatGuidanceEligible({ text: skillText }), false);
   const claimed = reduceWorkspaceTurnQueue(queue, { type: "claim", sessionKey: turn.sessionKey, sessionEpoch: turn.sessionEpoch,
     claimId: "dispatcher", expectedVersion: queue.version, at: 3 }).state;
   assert.equal(promote(claimed).disposition, "rejected");

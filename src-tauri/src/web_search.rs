@@ -389,10 +389,14 @@ async fn fetch_text(url: &str, max_bytes: usize) -> Result<FetchedBody, String> 
     let response = crate::send_guarded_public_get(url, USER_AGENT, Duration::from_secs(15))
         .await
         .map_err(|error| format!("Network request failed: {error}"))?;
-    read_fetched_body(response, max_bytes).await
+    read_fetched_body(response, max_bytes, false).await
 }
 
-async fn read_fetched_body(response: Response, max_bytes: usize) -> Result<FetchedBody, String> {
+async fn read_fetched_body(
+    response: Response,
+    max_bytes: usize,
+    publisher_pages_only: bool,
+) -> Result<FetchedBody, String> {
     let status = response.status();
     if !status.is_success() {
         return Err(format!("HTTP request failed with status {status}"));
@@ -404,7 +408,7 @@ async fn read_fetched_body(response: Response, max_bytes: usize) -> Result<Fetch
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let (bytes, truncated) = read_limited_response(response, max_bytes).await?;
+    let (bytes, truncated) = read_limited_response(response, max_bytes, publisher_pages_only).await?;
     let text = String::from_utf8_lossy(&bytes).to_string();
     Ok(FetchedBody {
         status: status.as_u16(),
@@ -418,19 +422,43 @@ async fn read_fetched_body(response: Response, max_bytes: usize) -> Result<Fetch
 async fn read_limited_response(
     response: Response,
     max_bytes: usize,
+    publisher_pages_only: bool,
 ) -> Result<(Vec<u8>, bool), String> {
     let mut bytes = Vec::new();
     let mut stream = response.bytes_stream();
+    const PAGE_PROBE_INTERVAL: usize = 128 * 1024;
+    let mut next_page_probe = PAGE_PROBE_INTERVAL;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| format!("Failed to read response body: {e}"))?;
-        if bytes.len() + chunk.len() > max_bytes {
-            let remaining = max_bytes.saturating_sub(bytes.len());
-            bytes.extend_from_slice(&chunk[..remaining]);
+        let received = chunk.len().min(max_bytes.saturating_sub(bytes.len()));
+        bytes.extend_from_slice(&chunk[..received]);
+        let truncated = received < chunk.len();
+        if publisher_pages_only && (bytes.len() >= next_page_probe || truncated) {
+            if let Some(pages) = complete_publisher_pages(&bytes) {
+                return Ok((pages, false));
+            }
+            next_page_probe = bytes.len() + PAGE_PROBE_INTERVAL;
+        }
+        if truncated {
             return Ok((bytes, true));
         }
-        bytes.extend_from_slice(&chunk);
     }
     Ok((bytes, false))
+}
+
+fn complete_publisher_pages(bytes: &[u8]) -> Option<Vec<u8>> {
+    static PAGE_START: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
+    let page_start = PAGE_START.get_or_init(|| regex::bytes::Regex::new(r#"^\s*\{\s*"pages"\s*:\s*"#).unwrap());
+    let array = &bytes[page_start.find(bytes)?.end()..];
+    let mut parser = serde_json::Deserializer::from_slice(array).into_iter::<Vec<(String, String)>>();
+    if parser.next()?.ok()?.is_empty() {
+        return None;
+    }
+    // The complete publisher page list arrives before the site's large search dictionaries.
+    let mut catalog = b"{\"pages\":".to_vec();
+    catalog.extend_from_slice(&array[..parser.byte_offset()]);
+    catalog.push(b'}');
+    Some(catalog)
 }
 
 fn looks_like_html(content_type: &str, body: &str) -> bool {
@@ -1004,19 +1032,76 @@ fn github_title_from_url(url: &Url) -> String {
         .unwrap_or_default()
 }
 
+fn is_unity_member_index(url: &str, preserve_markup: bool) -> bool {
+    preserve_markup && Url::parse(url).is_ok_and(|url| {
+        url.path().ends_with("/ScriptReference/docdata/index.json")
+            && (url.host_str() == Some("docs.unity3d.com")
+                || url.host_str() == Some("docs.unity.cn") && url.path().starts_with("/cn/tuanjiemanual/"))
+    })
+}
+
+pub(crate) fn official_document_timeout(url: &str, preserve_markup: bool) -> Duration {
+    Duration::from_secs(if is_unity_member_index(url, preserve_markup) { 32 } else { 15 })
+}
+
 pub(crate) async fn fetch_official_document(
     url: &str,
     preserve_markup: bool,
     allows_url: &(dyn Fn(&Url) -> bool + Sync),
 ) -> Result<WebFetchResponse, String> {
     let response = crate::send_guarded_public_get_scoped(
-        url, USER_AGENT, Duration::from_secs(15), Some(allows_url),
+        url, USER_AGENT, official_document_timeout(url, preserve_markup), Some(allows_url),
     )
     .await?;
-    let body = read_fetched_body(response, MAX_RESPONSE_BYTES).await?;
+    use crate::knowledge::presets::{decode_godot_inventory, godot_docs_version, godot_inventory_version};
+    let response_url = response.url().clone();
+    if let Some(version) = godot_inventory_version(&response_url).filter(|_| preserve_markup) {
+        if !response.status().is_success() {
+            return Err(format!("HTTP request failed with status {}", response.status()));
+        }
+        let (bytes, truncated) = read_limited_response(response, MAX_RESPONSE_BYTES, false).await?;
+        if truncated {
+            return Err("KNOWLEDGE_GODOT_INVENTORY_TOO_LARGE".into());
+        }
+        let content = decode_godot_inventory(&bytes, version)?;
+        return Ok(WebFetchResponse {
+            url: url.to_string(),
+            final_url: response_url.to_string(),
+            title: format!("Godot {version} official Sphinx inventory"),
+            char_count: content.chars().count(),
+            content,
+            content_type: "text/plain".into(),
+            truncated: false,
+            source: "official_document".into(),
+            retrieval: None,
+        });
+    }
+    // Unity publishes its member list inside a larger, version-scoped search index.
+    let max_bytes = if preserve_markup && response.url().path().ends_with("/docdata/index.json") {
+        16 * 1024 * 1024
+    } else if godot_docs_version(&response_url).is_some() {
+        // Sphinx includes the class navigation before the official article.
+        8 * 1024 * 1024
+    } else {
+        MAX_RESPONSE_BYTES
+    };
+    let publisher_pages_only = is_unity_member_index(response.url().as_str(), preserve_markup);
+    let mut body = read_fetched_body(response, max_bytes, publisher_pages_only).await?;
+    if let Some((requested_page, _)) = url.split_once('#').filter(|_| {
+        Url::parse(url).is_ok_and(|url| godot_docs_version(&url).is_some())
+    }) {
+        if body.final_url.split('#').next() != Some(requested_page) {
+            return Err("KNOWLEDGE_GODOT_ANCHOR_REDIRECTED".into());
+        }
+        body.final_url = url.to_string();
+    }
     let html = looks_like_html(&body.content_type, &body.text);
     let title = if html { extract_html_title(&body.text) } else { String::new() };
-    let content = if preserve_markup || !html { body.text } else { html_to_text(&body.text) };
+    let content = if preserve_markup || !html {
+        body.text
+    } else {
+        official_article_text(&body.text, &body.final_url)?
+    };
     Ok(WebFetchResponse {
         url: url.to_string(),
         final_url: body.final_url,
@@ -1028,6 +1113,151 @@ pub(crate) async fn fetch_official_document(
         source: "official_document".into(),
         retrieval: None,
     })
+}
+
+fn official_article_text(html: &str, final_url: &str) -> Result<String, String> {
+    if Url::parse(final_url).is_ok_and(|url| crate::knowledge::presets::godot_docs_version(&url).is_some()) {
+        return godot_article_text(html, final_url);
+    }
+    let article = Regex::new(r"(?is)<article\b[^>]*>(.*?)</article>").unwrap();
+    let heading = Regex::new(r"(?is)<h1\b[^>]*>(.*?)</h1>").unwrap();
+    let epic = final_url.starts_with("https://dev.epicgames.com/");
+    let legacy_content;
+    let source = match article.captures(html).and_then(|capture| capture.get(1)) {
+        Some(article) => article.as_str(),
+        None if epic || final_url.starts_with("https://docs.unity.com/") => {
+            return Err("KNOWLEDGE_OFFICIAL_ARTICLE_MISSING".into());
+        }
+        None => {
+            legacy_content = legacy_unity_content(html);
+            legacy_content.as_deref().unwrap_or(html)
+        }
+    };
+    let inner_heading = heading.captures(source);
+    let page_title = inner_heading.as_ref().map(|capture| capture[1].to_owned())
+        .or_else(|| epic.then(|| heading.captures(html)).flatten().map(|capture| capture[1].to_owned()))
+        .map(|title| normalize_whitespace(&decode_html_entities(&strip_tags(&title))));
+    let Some(page_title) = page_title.filter(|title| {
+        !title.is_empty() && !title.to_ascii_lowercase().contains("page not found")
+    }) else {
+        return Err("KNOWLEDGE_OFFICIAL_ARTICLE_MISSING".into());
+    };
+    let text = official_markup_text(source, false);
+    use crate::knowledge::tuanjie_releases;
+    if let Some(expected) = tuanjie_releases::exact_release_from_url(final_url) {
+        if tuanjie_releases::published_release(html) != Some(expected) {
+            return Err("KNOWLEDGE_TUANJIE_DOCUMENT_VERSION_MISMATCH".into());
+        }
+    }
+    let tuanjie_version = final_url.starts_with(tuanjie_releases::TUANJIE_DOCS_ROOT)
+        .then(|| tuanjie_releases::published_version(html)).flatten();
+    Ok(tuanjie_version.into_iter().map(|version| format!("Tuanjie documentation version: {version}"))
+        .chain(inner_heading.is_none().then_some(page_title))
+        .chain(std::iter::once(text))
+        .collect::<Vec<_>>().join("\n"))
+}
+
+fn official_markup_text(source: &str, preserve_code: bool) -> String {
+    let ignored = Regex::new(
+        r#"(?is)<(?:script|style|noscript|svg|nav|header|footer|aside)\b[^>]*>.*?</(?:script|style|noscript|svg|nav|header|footer|aside)>|<a\b[^>]*\bclass=["'][^"']*\bswitch-link\b[^"']*["'][^>]*>.*?</a>|<!--.*?-->"#,
+    ).unwrap();
+    let blocks = Regex::new(r"(?is)</?(?:br|p|div|li|tr|pre|h[1-6])\b[^>]*>").unwrap();
+    let cell_separators = Regex::new(r"(?is)</(?:th|td)\s*>\s*<(?:th|td)\b[^>]*>").unwrap();
+    let cells = Regex::new(r"(?is)</(?:th|td)\b[^>]*>").unwrap();
+    let tags = Regex::new(r"(?is)<[^>]+>").unwrap();
+    let text = ignored.replace_all(source, " ");
+    let plain_text = |markup: &str| {
+        let markup = blocks.replace_all(markup, "\n");
+        let markup = cell_separators.replace_all(&markup, " | ");
+        let markup = cells.replace_all(&markup, " ");
+        decode_html_entities(&tags.replace_all(&markup, ""))
+            .lines().map(normalize_whitespace).filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n")
+    };
+    if !preserve_code {
+        return plain_text(&text);
+    }
+    let pre = Regex::new(r"(?is)<pre\b[^>]*>(.*?)</pre>").unwrap();
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    for capture in pre.captures_iter(&text) {
+        let block = capture.get(0).unwrap();
+        pieces.push(plain_text(&text[start..block.start()]));
+        let code = decode_html_entities(&tags.replace_all(&capture[1], ""));
+        pieces.push(format!("```\n{}\n```", code.trim_matches('\n')));
+        start = block.end();
+    }
+    pieces.push(plain_text(&text[start..]));
+    pieces.into_iter().filter(|piece| !piece.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+fn godot_article_text(html: &str, final_url: &str) -> Result<String, String> {
+    let missing = "KNOWLEDGE_OFFICIAL_ARTICLE_MISSING";
+    let div = Regex::new(r"(?is)</?div\b[^>]*>").unwrap();
+    let article = Regex::new(r#"(?is)<div\b[^>]*\bitemprop=["']articleBody["'][^>]*>"#).unwrap();
+    let article = &html[article.find(html).ok_or(missing)?.end()..];
+    let (_, closing_start) = enclosing_html_end(article, &div).ok_or(missing)?;
+    let article = &article[..closing_start];
+    let heading = Regex::new(r"(?is)<h1\b[^>]*>.*?</h1>").unwrap();
+    let heading = heading.find(article).ok_or(missing)?.as_str();
+    let url = Url::parse(final_url).map_err(|error| error.to_string())?;
+    if let Some(fragment) = url.fragment() {
+        let anchor = Regex::new(&format!(r#"(?is)<(section|p|span)\b[^>]*\bid=["']{}["'][^>]*>"#, regex::escape(fragment)))
+            .map_err(|error| error.to_string())?;
+        let capture = anchor.captures(article).ok_or("KNOWLEDGE_GODOT_ANCHOR_NOT_FOUND")?;
+        let start = capture.get(0).unwrap();
+        let remaining = &article[start.end()..];
+        let end = if &capture[1] == "section" {
+            let section = Regex::new(r"(?is)</?section\b[^>]*>").unwrap();
+            let (end, _) = enclosing_html_end(remaining, &section).ok_or(missing)?;
+            start.end() + end
+        } else {
+            let separator = Regex::new(r#"(?is)<hr\b[^>]*classref-item-separator|</section>"#).unwrap();
+            separator.find(remaining).map_or(article.len(), |item| start.end() + item.start())
+        };
+        let content = official_markup_text(&article[start.start()..end], true);
+        let title = official_markup_text(heading, false);
+        return Ok(format!("{title}\n{content}"));
+    }
+    Ok(official_markup_text(article, true))
+}
+
+fn legacy_unity_content(html: &str) -> Option<String> {
+    let wrapper = Regex::new(r#"(?is)<div\b[^>]*\bid=["']content-wrap["'][^>]*>"#).unwrap();
+    let contents = &html[wrapper.find(html)?.end()..];
+    let tags = Regex::new(r"(?is)</?div\b[^>]*>").unwrap();
+    let (_, closing_start) = enclosing_html_end(contents, &tags)?;
+    let content = &contents[..closing_start];
+    let chrome = Regex::new(
+        r#"(?is)<div\b[^>]*\bclass=["'](?:scrollToFeedback|suggest|footer-wrapper)["'][^>]*>"#,
+    ).unwrap();
+    let mut clean = String::new();
+    let mut start = 0;
+    for component in chrome.find_iter(content) {
+        if component.start() < start {
+            continue;
+        }
+        if let Some((end, _)) = enclosing_html_end(&content[component.end()..], &tags) {
+            clean.push_str(&content[start..component.start()]);
+            start = component.end() + end;
+        }
+    }
+    clean.push_str(&content[start..]);
+    Some(clean)
+}
+
+fn enclosing_html_end(contents: &str, tags: &Regex) -> Option<(usize, usize)> {
+    let mut depth = 1usize;
+    for tag in tags.find_iter(contents) {
+        if tag.as_str().starts_with("</") {
+            depth -= 1;
+            if depth == 0 {
+                return Some((tag.end(), tag.start()));
+            }
+        } else {
+            depth += 1;
+        }
+    }
+    None
 }
 
 pub async fn fetch_page_raw(url: &str) -> Result<WebFetchResponse, String> {
@@ -1201,6 +1431,78 @@ mod tests {
         assert!(text.contains("Hello world"));
         assert!(text.contains("One Two"));
         assert!(!text.contains("alert"));
+    }
+
+    #[test]
+    fn unity_catalog_stops_only_after_a_complete_member_list() {
+        let prefix = br#"{ "pages": [["Vector3", "Vector3 [type]"],["Rigidbody-linearVelocity","Rigidbody.linearVelocity"]],"searchIndex":{"#;
+        let catalog: Value = serde_json::from_slice(&complete_publisher_pages(prefix).unwrap()).unwrap();
+        assert_eq!(catalog["pages"].as_array().unwrap().len(), 2);
+        let partial = br#"{ "pages": [["Vector3", "Vector3"],["Rigidbody-linearVelocity","Rigidbody.linearVelocity"]"#;
+        assert!(complete_publisher_pages(partial).is_none());
+        assert!(complete_publisher_pages(br#"{"pages":[[]]}"#).is_none());
+        assert_eq!(official_document_timeout("https://docs.unity3d.com/6000.6/Documentation/ScriptReference/docdata/index.json", true), Duration::from_secs(32));
+        assert_eq!(official_document_timeout("https://docs.unity3d.com/6000.6/Documentation/ScriptReference/Transform.html", false), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn official_article_keeps_api_declarations_and_omits_site_navigation() {
+        let url = "https://docs.unity.com/en-us/engine/6000.0/script-reference/unityengine/pool/objectpool1/get";
+        let html = r#"<header>Version selector</header><aside>Unrelated API names</aside>
+          <article><nav>Breadcrumbs</nav><h1>Get</h1><pre><span>public T </span><span>Get</span><span>();</span></pre>
+          <h2>Description</h2><p>Returns an instance from the pool.</p></article>"#;
+        let content = official_article_text(html, url).unwrap();
+        assert_eq!(content, "Get\npublic T Get();\nDescription\nReturns an instance from the pool.");
+        assert!(official_article_text("<h1>Browser challenge</h1>", url).is_err());
+    }
+
+    #[test]
+    fn official_article_accepts_epic_header_and_scopes_tuanjie_legacy_content() {
+        let epic = "https://dev.epicgames.com/documentation/fortnite/verse-api/fortnitedotcom/devices/button_device";
+        let html = r#"<main><div><h1>button_device class</h1></div>
+          <article><h2>Data Members</h2><table><tr><td><code>InteractedWithEvent</code></td>
+          <td><code>listenable(payload)</code></td></tr></table></article></main>"#;
+        assert_eq!(official_article_text(html, epic).unwrap(),
+            "button_device class\nData Members\nInteractedWithEvent | listenable(payload)");
+        assert!(official_article_text("<h1><!-- blank --></h1>", epic).is_err());
+
+        let tuanjie = "https://docs.unity.cn/cn/tuanjiemanual/ScriptReference/GameObject.SetActive.html";
+        let html = r#"<div>Site menu</div><div id="VersionNumber">Version: <b>1.11 </b></div>
+          <div id="content-wrap"><div class="content-block">
+          <h1><a href="GameObject.html">GameObject</a>.SetActive</h1>
+          <div class="scrollToFeedback"><a>Leave feedback</a></div>
+          <div class="suggest"><div><p>Suggest a change</p></div></div>
+          <a class="switch-link gray-btn">Switch to Manual</a>
+          <p>public void SetActive(bool value);</p></div></div><div>Page feedback</div>"#;
+        assert_eq!(official_article_text(html, tuanjie).unwrap(),
+            "Tuanjie documentation version: 1.11\nGameObject.SetActive\npublic void SetActive(bool value);");
+        let exact = "https://docs.unity.cn/cn/tuanjiemanual/1.11/ScriptReference/GameObject.SetActive.html";
+        assert!(official_article_text(html, exact).unwrap().contains("Tuanjie documentation version: 1.11"));
+        let wrong = "https://docs.unity.cn/cn/tuanjiemanual/1.10/ScriptReference/GameObject.SetActive.html";
+        assert_eq!(official_article_text(html, wrong).unwrap_err(), "KNOWLEDGE_TUANJIE_DOCUMENT_VERSION_MISMATCH");
+    }
+
+    #[test]
+    fn godot_article_uses_exact_member_and_keeps_gdscript_indentation() {
+        let url = "https://docs.godotengine.org/en/4.7/classes/class_characterbody2d.html";
+        let html = r#"<nav>Version selector</nav><div itemprop="articleBody">
+          <section id="class-characterbody2d"><h1>CharacterBody2D</h1>
+          <section id="method-descriptions"><h2>Methods</h2>
+          <p id="class-characterbody2d-method-move-and-slide">bool <b>move_and_slide</b>()</p>
+          <p>Moves the body based on velocity.</p>
+          <pre><span>func _physics_process(delta):</span>
+    <span>move_and_slide()</span></pre>
+          <hr class="classref-item-separator docutils" />
+          <p id="class-characterbody2d-method-unrelated">void unrelated()</p>
+          </section></section></div>"#;
+        let content = official_article_text(html, &format!("{url}#class-characterbody2d-method-move-and-slide")).unwrap();
+        assert!(content.starts_with("CharacterBody2D\nbool move_and_slide()"));
+        assert!(content.contains("\n    move_and_slide()\n"));
+        assert!(!content.contains("unrelated"));
+        assert!(!content.contains("Version selector"));
+        let content = official_article_text(html, &format!("{url}#method-descriptions")).unwrap();
+        assert!(content.contains("unrelated"));
+        assert!(official_article_text(html, &format!("{url}#missing")).is_err());
     }
 
     #[test]

@@ -215,7 +215,7 @@ test("an auto-created workspace session keeps the submitted composer preferences
 
 test("clearChatHistory revokes workspace owners before durable clear and only then clears local state", () => {
   const source = readSource("src/store/useAppStore.ts");
-  const start = source.indexOf("clearChatHistory: () => {");
+  const start = source.indexOf("clearChatHistory: (workspacePath) => {");
   const end = source.indexOf("\n\n  resetAllSettings:", start);
   assert.notEqual(start, -1);
   assert.notEqual(end, -1);
@@ -537,6 +537,112 @@ function seedWorkspaceSession(
     abortController: null,
   });
 }
+
+test("deleting a background session with the same ID leaves the visible session intact", () => {
+  const { useAppStore } = loadTranspiledModuleSync("src/store/useAppStore.ts");
+  const originalState = useAppStore.getState();
+  const visible = "/workspace-delete-visible";
+  const background = "/workspace-delete-background";
+  const id = 803;
+  const nextBackgroundId = 802;
+  const revoked = [];
+  try {
+    seedWorkspaceSession(useAppStore, visible, id, "visible-delete-turn");
+    const state = useAppStore.getState();
+    useAppStore.setState({
+      abortController: { abort: () => revoked.push("visible") },
+      webSearchEnabled: true,
+      sessionsByWorkspace: {
+        ...state.sessionsByWorkspace,
+        [background]: [
+          { id, title: "Delete this session", active: true, messages: [] },
+          { id: nextBackgroundId, title: "Keep this session", active: false, messages: [] },
+        ],
+      },
+      activeSessionByWorkspace: { ...state.activeSessionByWorkspace, [background]: id },
+    });
+    useAppStore.getState().updateRuntimeForSession(`${background}:${id}`, {
+      abortController: { abort: () => revoked.push("background") },
+    });
+
+    useAppStore.getState().removeSession(background, id);
+
+    const latest = useAppStore.getState();
+    assert.deepEqual(revoked, ["background"]);
+    assert.equal(latest.currentSessionId, id);
+    assert.equal(latest.currentTurnId, "visible-delete-turn");
+    assert.equal(latest.webSearchEnabled, true);
+    assert.equal(latest.sessionsByWorkspace[visible][0].active, true);
+    assert.equal(latest.activeSessionByWorkspace[visible], id);
+    assert.equal(latest.activeSessionByWorkspace[background], nextBackgroundId);
+    assert.deepEqual(latest.sessionsByWorkspace[background].map((session) => [session.id, session.active]), [
+      [nextBackgroundId, true],
+    ]);
+  } finally {
+    useAppStore.setState(originalState, true);
+  }
+});
+
+test("clearing a background project revokes only the exact project and leaves the visible session intact", async () => {
+  const { useAppStore } = loadTranspiledModuleSync("src/store/useAppStore.ts");
+  const originalState = useAppStore.getState();
+  const previousTauriInvoke = tauriInvoke;
+  const target = "/workspace-clear-background";
+  const visible = `${target}:visible`;
+  const sessionId = 804;
+  const targetSessionKey = `${target}:${sessionId}`;
+  const visibleSessionKey = `${visible}:${sessionId}`;
+  const durableClear = deferred();
+  const clearInvoked = deferred();
+  const aborted = [];
+  try {
+    seedWorkspaceSession(useAppStore, visible, sessionId, "visible-turn");
+    const state = useAppStore.getState();
+    useAppStore.setState({
+      abortController: { abort: () => aborted.push("visible") },
+      workspaces: [{ path: target, name: "Background", addedAt: 1, lastActiveAt: 1, pinned: true }],
+      sessionsByWorkspace: {
+        ...state.sessionsByWorkspace,
+        [target]: [{ id: sessionId, title: "Background", active: true, messages: [] }],
+      },
+      activeSessionByWorkspace: { ...state.activeSessionByWorkspace, [target]: sessionId },
+    });
+    useAppStore.getState().saveCurrentRuntimeToSession();
+    useAppStore.getState().updateRuntimeForSession(targetSessionKey, {
+      abortController: { abort: () => aborted.push("background") },
+    });
+    tauriInvoke = (command, payload) => {
+      if (command === "clear_project_sessions") {
+        clearInvoked.resolve(payload.workspace);
+        return durableClear.promise;
+      }
+      return Promise.resolve("");
+    };
+
+    const clear = useAppStore.getState().clearChatHistory(target);
+    assert.equal(await withTimeout(clearInvoked.promise, "scoped durable clear"), target);
+    assert.deepEqual(aborted, ["background"]);
+    assert.equal(useAppStore.getState().currentTurnId, "visible-turn");
+    assert.equal(useAppStore.getState().currentSessionId, sessionId);
+    assert.equal(useAppStore.getState().runtimeBySessionKey[targetSessionKey], undefined);
+    assert.ok(useAppStore.getState().runtimeBySessionKey[visibleSessionKey]);
+    assert.equal(useAppStore.getState().sessionsByWorkspace[target].length, 1);
+
+    durableClear.resolve();
+    await clear;
+    const cleared = useAppStore.getState();
+    assert.equal(cleared.sessionsByWorkspace[target], undefined);
+    assert.equal(cleared.activeSessionByWorkspace[target], undefined);
+    assert.equal(cleared.workspaces.find((entry) => entry.path === target).pinned, true);
+    assert.equal(cleared.sessionsByWorkspace[visible][0].id, sessionId);
+    assert.equal(cleared.currentTurnId, "visible-turn");
+    assert.equal(cleared.currentSessionId, sessionId);
+  } finally {
+    durableClear.resolve();
+    tauriInvoke = previousTauriInvoke;
+    useAppStore.setState(originalState, true);
+  }
+});
 
 test("workspace admission waits behind the clear fence and creates one FIFO Turn per instruction", async () => {
   const { useAppStore } = loadTranspiledModuleSync(

@@ -104,7 +104,7 @@ export interface SubmissionRuntimeContext {
    * Conversation summaries and legacy session memory never populate it. */
   workspaceInstructionContext?: string;
   planPurpose?: "plan" | "rules";
-  planInterviewMode?: "grill";
+  planInterviewMode?: import("./grillMe").PlanInterviewMode;
   allowVoluntaryPlanQuestions?: boolean;
   sourcePlanDraft?: import("./planDrafts").PlanDraftRecord;
   approvedPlanContinuation?: import("./runtime-v2/contracts").ApprovedWorkPlanContinuationReference;

@@ -6,12 +6,17 @@ import {
 import type { MainModeKey } from "../../lib/mainModes";
 import type { MainIntentShortcut } from "../../lib/runIntent";
 
+export interface ComposerCommandSelection {
+  readonly mode: "grill" | "rules";
+}
+
 export interface WorkspaceSlice {
   input: string;
   preferredResponseLanguage: Lang;
   contextMentions: string[];
   attachedFiles: AttachedFile[];
   selectedMainModeKey: MainModeKey;
+  lockedComposerCommand: ComposerCommandSelection | null;
   workspaceContentVersion: number;
 
   setInput: (value: string, options?: { preserveLockedComposerIntent?: boolean }) => void;
@@ -22,6 +27,7 @@ export interface WorkspaceSlice {
   setAttachedFiles: (files: Array<AttachedFile | string>) => void;
   setSelectedMainModeKey: (key: MainModeKey) => void;
   setLockedComposerIntent: (intent: MainIntentShortcut | null) => void;
+  setLockedComposerCommand: (mode: ComposerCommandSelection["mode"] | null) => void;
   bumpWorkspaceContentVersion: () => void;
 }
 
@@ -52,6 +58,7 @@ export const createWorkspaceSlice = (set: any): WorkspaceSlice => ({
   contextMentions: [],
   attachedFiles: [],
   selectedMainModeKey: "main_mode",
+  lockedComposerCommand: null,
   workspaceContentVersion: 1,
 
   setInput: (value, options) => set((state: any) => {
@@ -60,7 +67,7 @@ export const createWorkspaceSlice = (set: any): WorkspaceSlice => ({
     return {
       input: value,
       ...(value.trim().length === 0 && !options?.preserveLockedComposerIntent
-        ? { lockedComposerIntent: null }
+        ? { lockedComposerIntent: null, lockedComposerCommand: null }
         : {}),
       ...(state.dismissedPendingDecisionInputKey && currentInputKey !== nextInputKey
         ? { dismissedPendingDecisionInputKey: null }
@@ -89,9 +96,17 @@ export const createWorkspaceSlice = (set: any): WorkspaceSlice => ({
   setSelectedMainModeKey: (key) => set((state: any) => ({
     selectedMainModeKey: key,
     lockedComposerIntent: null,
+    lockedComposerCommand: null,
     rightPanelTab: normalizeStoredRightPanelTab(state.rightPanelTab),
   })),
-  setLockedComposerIntent: (intent) => set({ lockedComposerIntent: intent }),
+  setLockedComposerIntent: (intent) => set((state: WorkspaceSlice) => ({
+    lockedComposerIntent: intent,
+    ...(intent && state.lockedComposerCommand?.mode === "rules" ? { lockedComposerCommand: null } : {}),
+  })),
+  setLockedComposerCommand: (mode) => set({
+    lockedComposerCommand: mode ? { mode } : null,
+    ...(mode === "rules" ? { lockedComposerIntent: null } : {}),
+  }),
   bumpWorkspaceContentVersion: () => set((state: any) => ({
     workspaceContentVersion: state.workspaceContentVersion + 1,
   })),

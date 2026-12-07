@@ -1,4 +1,4 @@
-import { appendPlanDecisionJournal, buildPlanDecisionJournal } from "../../lib/planDecisionJournal";
+import { appendPlanDecisionJournal, buildPlanDecisionJournal, hasConfirmedPlanInterview } from "../../lib/planDecisionJournal";
 import { completedAgentLoopOutcome } from "../../lib/runOutcome";
 import type { ProjectInitInspection, RulesDraftReview } from "../../lib/projectInit";
 import { withProjectInitManagedBlock } from "../../lib/projectInit";
@@ -48,6 +48,11 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
   const deadlineAt = resolveRuntimeV2PlanSubmissionLifecycle({ aggregate: ledger.snapshot()!, run, fallbackStartedAt: Date.now() }).originalDeadlineAt;
   const collaboration = createRuntimeV2PlanCollaboration({ runner: input, ledger, run, messages, evidence, evidenceContents,
     deadlineAt, logStoreEvent: input.logStoreEvent });
+  const combinedPlanAndAsk = input.context.planInterviewMode === "grill_then_plan";
+  const requiresInterviewConfirmation = combinedPlanAndAsk || Boolean(input.context.planPurpose);
+  const hasConfirmedDecision = () => combinedPlanAndAsk
+    ? hasConfirmedPlanInterview(ledger.snapshot()!)
+    : ledger.snapshot()!.events.some(event => event.type === "run.decision_recorded" && event.answer && event.choice !== "stop");
   const complete = async (documentRef: PlanDocumentRef, markdown: string) => {
     const rules = input.context.planPurpose === "rules";
     input.set((state: any) => {
@@ -117,11 +122,9 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
     const recovered = recoveryCalls;
     recoveryCalls = null;
     const baseDocumentTools = planDocumentTools({ ...input.context, networkRead: ledger.snapshot()?.networkRead, knowledgeContext: ledger.snapshot()?.knowledgeContext });
-    const hasConfirmedDecision = ledger.snapshot()!.events.some(event => event.type === "run.decision_recorded" && event.answer && event.choice !== "stop");
-    const requiresInterviewConfirmation = input.context.planPurpose === "plan" || input.context.planPurpose === "rules";
     const documentCustomTools = narrowRejectionSynthesis
       ? narrowedPlanSubmissionTools(baseDocumentTools, { submissionRepairPending: false })
-          .filter(tool => tool.function.name !== SUBMIT_PLAN_DOCUMENT || !requiresInterviewConfirmation || hasConfirmedDecision)
+          .filter(tool => tool.function.name !== SUBMIT_PLAN_DOCUMENT || !requiresInterviewConfirmation || hasConfirmedDecision())
       : baseDocumentTools;
     let response: { visibleText?: string; toolCalls: import("../../lib/runtime-v2").RuntimeV2NormalizedProviderResult["toolCalls"]; rejectedAdmission?: boolean; advertisedToolNames?: readonly string[] };
     try {
@@ -158,7 +161,7 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
         await feedback("A user question or document submission must be a single control call, after other tool results have settled."); continue;
       }
       if (call.name === ASK_PLAN_QUESTIONS) {
-        const pause = await handlePlanQuestionTool({ runner: input, ledger, run, call, messages, includeResultChoice: true,
+        const pause = await handlePlanQuestionTool({ runner: input, ledger, run, call, messages, includeResultChoice: !combinedPlanAndAsk,
           receiptAlreadySettled: recovered?.settledQuestion,
           joinChildren: async () => !collaboration.activeChildCount() || collaboration.joinActive("plan_question_requires_joined_children", true),
         });
@@ -166,8 +169,7 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
         continue;
       }
       if (call.name === SUBMIT_PLAN_DOCUMENT) {
-        const requiresInterviewConfirmation = input.context.planPurpose === "plan" || input.context.planPurpose === "rules";
-        if (requiresInterviewConfirmation && !ledger.snapshot()!.events.some(event => event.type === "run.decision_recorded" && event.answer && event.choice !== "stop")) { await feedback("No user confirmation has been received. Investigate and ask the consequential user-owned questions before saving a plan."); continue; }
+        if (requiresInterviewConfirmation && !hasConfirmedDecision()) { await feedback("No user confirmation has been received. Investigate and ask the consequential user-owned questions before saving a plan."); continue; }
         if (input.context.planPurpose === "rules" && !inspection) { await feedback("The captured AGENTS.md base is missing. No rules draft can be saved without its original review base."); continue; }
         const rawTitle = typeof call.arguments.title === "string" ? call.arguments.title.trim() : "";
         const title = rawTitle ? planDocumentDisplayTitle(rawTitle) : "";

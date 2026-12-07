@@ -437,9 +437,9 @@ test("composer subagent preference toggle activates after the current run stops"
   const guidanceButton = page.getByTestId("composer-guidance-button");
   const queueButton = page.getByTestId("composer-queue-button");
   const runningActions = queueButton.locator("xpath=..");
-  await expect(
-    page.locator('[data-testid="composer-subagent-preference-toggle"] + [data-testid="composer-auto-review-toggle"]'),
-  ).toHaveCount(1);
+  await expect(subagentToggle.locator("xpath=following::button[1]")).toHaveAttribute(
+    "data-testid", "composer-auto-review-toggle",
+  );
   for (const theme of ["light", "dark", "black"] as const) {
     await page.evaluate((nextTheme) => (window as any).__CODELY_E2E__?.setThemeMode?.(nextTheme), theme);
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
@@ -456,10 +456,11 @@ test("composer subagent preference toggle activates after the current run stops"
   }
 });
 
-test("chat history remains scrollable during rapid streaming updates", async ({ page }) => {
+test("chat history stays in place while reading and returns to the latest reply during streaming", async ({ page }, testInfo) => {
   await page.goto("/?e2eScenario=streaming-responsiveness");
 
   const scroller = page.getByTestId("chat-scroll-container");
+  const jumpToLatest = page.getByRole("button", { name: "返回对话底部" });
   await expect(
     page.locator("section[data-turn-id='e2e-responsive-active-turn']").getByTestId("turn-state-anchor"),
   ).toContainText("流式滚动回归");
@@ -469,18 +470,29 @@ test("chat history remains scrollable during rapid streaming updates", async ({ 
   await scroller.evaluate((el) => {
     el.scrollTop = el.scrollHeight;
   });
-  const bottom = await scroller.evaluate((el) => el.scrollTop);
-
-  await scroller.hover();
-  await page.mouse.wheel(0, -900);
-
-  await expect
-    .poll(async () => scroller.evaluate((el) => el.scrollTop), { timeout: 2500 })
-    .toBeLessThan(bottom - 100);
+  await expect(jumpToLatest).toHaveCount(0);
 
   await expect
     .poll(async () => page.evaluate(() => (window as any).__CODELY_E2E__?.getSnapshot?.().tickCount ?? 0))
     .toBeGreaterThan(5);
+
+  for (const theme of ["light", "dark", "black"] as const) {
+    await page.evaluate((mode) => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect.poll(() => scroller.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(3);
+    const bottom = await scroller.evaluate((el) => el.scrollTop);
+    await scroller.hover({ position: { x: 40, y: 100 } });
+    await page.mouse.wheel(0, -900);
+    await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBeLessThan(bottom - 100);
+    await expect(jumpToLatest).toBeVisible({ timeout: 2500 });
+    await jumpToLatest.screenshot({ path: testInfo.outputPath(`jump-to-latest-${theme}.png`) });
+
+    if (theme === "light") await jumpToLatest.click();
+    else await jumpToLatest.press("Enter");
+
+    await expect(jumpToLatest).toHaveCount(0);
+    await expect.poll(() => scroller.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(3);
+  }
 });
 
 test("queued plain text is shown as waiting and can guide the exact v2 Turn", async ({ page }, testInfo) => {

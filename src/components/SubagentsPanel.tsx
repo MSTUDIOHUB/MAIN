@@ -16,6 +16,7 @@ import {
   type SubagentStatus,
 } from "../lib/subagents";
 import type { ThemeMode } from "../lib/appTypes";
+import MarkdownRenderer from "./MarkdownRenderer";
 
 interface SubagentsPanelProps {
   runs: SubagentRunRecord[];
@@ -371,8 +372,8 @@ export default function SubagentsPanel({
               <div className={`text-[10px] font-medium uppercase ${isLight ? "text-[#5f6368]" : "text-[#8f8f98]"}`}>
                 {language === "zh" ? "返回摘要" : "Returned summary"}
               </div>
-              <div className={`mt-2 whitespace-pre-wrap break-words rounded-[6px] border px-3 py-2 text-[11px] leading-5 ${isLight ? "border-[#e4e4e7] bg-[#f8f9fa] text-[#3c4043]" : "border-[#27272a] bg-[#09090b] text-[#d4d4d8]"}`}>
-                {selected.summary}
+              <div className="mt-2 rounded-[6px] border border-[var(--surface-border-soft)] bg-[var(--surface-2)] px-3 py-2">
+                <MarkdownRenderer content={selected.summary} baseFontSize={11} presentation="assistant_update" />
               </div>
             </section>
           )}

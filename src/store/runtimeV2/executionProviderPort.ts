@@ -61,6 +61,7 @@ import {
   rejectRuntimeV2InvalidProviderToolArguments,
   rejectRuntimeV2UnexpectedProviderTool,
   rejectRuntimeV2FailedShellPredecessor,
+  rejectRuntimeV2MixedQuestionBatch,
 } from "./executionProviderSurfaceRejection";
 import { providerAssistantHistory, withProviderToolCallIds } from "./providerChatHistory";
 
@@ -253,6 +254,8 @@ export function createRuntimeV2ProviderPort(
             result,
           });
           if (surfaceRejection) return surfaceRejection;
+          const mixedQuestion = rejectRuntimeV2MixedQuestionBatch({ ports: input, command, result });
+          if (mixedQuestion) return mixedQuestion;
           const argumentRejection =
             rejectRuntimeV2InvalidProviderToolArguments({
               ports: input,

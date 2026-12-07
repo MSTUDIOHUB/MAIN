@@ -528,7 +528,7 @@ function systemInstruction(input: RuntimeV2ExecutionPortsInput): string {
 
   const networkInstruction = readOnlyNetworkPolicy(input).enabled
     ? `Web search is enabled. Search provider: ${readOnlyNetworkPolicy(input).provider}. For explicit web requests or current/time-sensitive external facts, use web_search or web_fetch before answering. Anchor queries to the Current Date (${currentDate}). Check actual results before claiming information is unavailable; cite source URLs and dates, and state any gaps in freshness or precision. Ordinary conversation does not require a search.`
-    : "Network access is disabled for this Turn.";
+    : "General-purpose web tools are disabled for this Turn.";
   const languageDirective = input.context.phaseLanguage === "en"
     ? "Language requirement: Write ALL user-visible stage commentary and the final answer in English. Keep code, file paths, symbol names, and commands unchanged."
     : "语言要求：所有面向用户的阶段说明（commentary）与最终答复必须严格使用简体中文；仅保留代码、文件路径、符号名和命令原样，不要整段切换为英文。";

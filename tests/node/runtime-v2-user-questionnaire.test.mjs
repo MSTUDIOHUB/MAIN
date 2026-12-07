@@ -63,3 +63,65 @@ for (const purpose of ["plan_confirmation", "plan_interview", "rules_interview"]
   assert.equal(stopped.state.workPlan, null);
   assert.equal(append(stopped.state, "run.resumed", { run, requestId: "optional-request" }).disposition, "rejected");
 });
+
+test("an Execute question receipt survives restart and a committed answer resumes only its owning turn", async () => {
+  const { pendingExecutionQuestion, settleExecutionQuestion } = load("src/store/runtimeV2/executionQuestionControl.ts");
+  const { createRuntimeV2LiveExecutionState } = load("src/store/runtimeV2/executionTypes.ts");
+  const { installRuntimeV2ExecutionDecisionReplay } = load("src/store/runtimeV2/executionDecisionReplay.ts");
+  let aggregate = append(null, "turn.admitted", { turn: owner, strategy: "execute", objective: "Run an approved check", constraints: [], acceptanceCriteria: [] }).state;
+  const commit = (type, fields) => {
+    const result = append(aggregate, type, { run, ...fields });
+    assert.equal(result.disposition, "applied", type);
+    aggregate = result.state;
+  };
+  commit("run.started", { phase: "observing" });
+  const model = runtime.decideNextCommands(aggregate)[0];
+  commit("command.scheduled", { command: model });
+  const call = { id: "ask-1", name: "ask_user_questions", arguments: { title: "Choose a mode", questions: [
+    { id: "mode", prompt: "What is the scope of this check?", selectionMode: "text", options: [], required: true },
+  ] } };
+  commit("provider.responded", { idempotencyKey: model.idempotencyKey, result: { toolCalls: [call], diagnostics: [] } });
+  const command = runtime.decideNextCommands(aggregate)[0];
+  commit("command.scheduled", { command });
+  const receipt = settleExecutionQuestion(aggregate, command, createRuntimeV2LiveExecutionState());
+  assert.equal(receipt.status, "succeeded");
+  assert.deepEqual(receipt.evidence, []);
+  assert.equal(aggregate.run.status, "running");
+  commit(receipt.type, receipt);
+
+  const coldCheckpoint = () => {
+    const raw = runtime.createRuntimeV2Checkpoint({ aggregate, revision: aggregate.nextSequence, updatedAt: aggregate.updatedAt });
+    const wire = JSON.parse(JSON.stringify(runtime.serializeRuntimeV2CheckpointMap({ [owner.turnId]: raw })));
+    return runtime.normalizeRuntimeV2Checkpoint(wire[owner.turnId]);
+  };
+  aggregate = coldCheckpoint().aggregate;
+  const blocker = pendingExecutionQuestion(aggregate);
+  assert.equal(blocker.questionnaire.purpose, "execution_clarification");
+  assert.equal(blocker.evidenceSequence, aggregate.events.at(-1).sequence);
+  commit("run.paused", { blocker });
+  const answer = { requestId: blocker.requestId, revision: blocker.questionnaire.revision, answers: [{ questionId: "mode", selectedValues: [], text: "Registry only" }] };
+  commit("run.decision_recorded", { requestId: blocker.requestId, choice: "recheck", answer });
+  const checkpoint = coldCheckpoint();
+  const dispatches = [];
+  let currentSession = "/other:1";
+  const state = { runtimeV2Checkpoints: { [owner.turnId]: checkpoint }, activeActionRequest: null, currentTurnId: owner.turnId,
+    currentSessionId: 1, sessionsByWorkspace: { [owner.workspaceKey]: [{ id: 1, planLifecycleEpoch: owner.sessionEpoch }] },
+    getCurrentSessionKey: () => currentSession, harnessRunMarker: { turnId: owner.turnId, sessionKey: owner.sessionKey, runId: run.runId, status: "paused" },
+    conversationTurns: [{ id: owner.turnId, userPrompt: aggregate.objective.text }],
+    sendMessage: (text, _, options) => { dispatches.push({ text, options }); return true; } };
+  let replay;
+  installRuntimeV2ExecutionDecisionReplay({ getState: () => state, subscribe: listener => { replay = listener; return () => {}; } });
+  await Promise.resolve();
+  assert.equal(dispatches.length, 0);
+  currentSession = owner.sessionKey;
+  replay();
+  await Promise.resolve();
+  assert.equal(dispatches.length, 1);
+  assert.equal(dispatches[0].options.turnIdOverride, owner.turnId);
+  assert.equal(dispatches[0].options.runIdOverride, run.runId);
+  assert.equal(dispatches[0].options.executionResumeRequestId, blocker.requestId);
+  assert.equal(dispatches[0].options.runtimeIntentOverride, "execute");
+  commit("run.resumed", { requestId: blocker.requestId });
+  assert.equal(pendingExecutionQuestion(aggregate), null);
+  assert.equal(aggregate.workPlan, null);
+});

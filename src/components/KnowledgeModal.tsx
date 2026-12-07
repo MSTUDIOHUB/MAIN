@@ -1,922 +1,657 @@
-// @ts-nocheck
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { engineManualFamilyId, getEngineManualDetails, isEngineManualIndexed } from "../lib/engineManualDetails";
 import {
   knowledgeBootstrapPreset,
+  knowledgeCancelImportUrl,
   knowledgeCreateBase,
   knowledgeDeleteBase,
   knowledgeImportSource,
   knowledgeImportUrl,
-  knowledgeCancelImportUrl,
   knowledgeListBases,
   knowledgeListPresets,
   knowledgeListSources,
   knowledgeRebuildBase,
+  knowledgeRefreshGodotVersions,
+  knowledgeRefreshTuanjieVersions,
+  knowledgeRefreshUnityVersions,
   knowledgeSearch,
   knowledgeSetBaseEnabled,
   type EngineManualPreset,
   type KnowledgeBase,
+  type KnowledgeCatalogMatch,
   type KnowledgeSearchHit,
   type KnowledgeSource,
 } from "../lib/ipc";
-import { normalizeWebSearchProvider } from "../lib/networkRead";
 import { useAppStore } from "../store/useAppStore";
-import { useEffectiveThemeMode } from "./useThemePalette";
 import ToggleSwitch from "./ToggleSwitch";
-import KnowledgeEvidence from "./KnowledgeEvidence";
 import {
-  IconBook,
-  IconClose,
-  IconFile,
-  IconPlus,
-  IconRefresh,
-  IconSearch,
-  IconTrash,
+  IconBook, IconChevronDown, IconClose, IconCode, IconEllipsis,
+  IconExternalLink, IconFile, IconFolder, IconGlobe, IconPlus, IconRefresh, IconSearch, IconTrash,
 } from "./Icons";
+import "./KnowledgeModal.css";
 
 const COPY = {
   zh: {
-    title: "知识库",
-    subtitle: "在聊天中输入 # 选择整库或单篇资料，仅本条消息检索。资料保存在个人知识库，不会把全文塞进上下文。",
-    create: "新建知识库",
-    namePlaceholder: "例如 Python 官方标准库",
-    descPlaceholder: "用途说明，可选",
-    import: "导入资料",
-    rebuild: "重建索引",
-    delete: "删除",
-    enabled: "已启用",
-    disabled: "未启用",
-    enableBase: "启用知识库",
-    sources: "来源",
-    noBases: "暂无知识库",
-    noSources: "暂无来源文件",
-    status: "状态",
-    chunks: "分块",
-    deduped: "已存在，跳过重复导入",
-    testSearch: "测试检索",
-    searchPlaceholder: "输入问题或关键词",
-    searching: "检索中...",
-    close: "完成",
-    importFailed: "导入失败",
-    loading: "加载中...",
-    desktopOnly: "知识库后端需要在 MAIN 桌面应用中使用；浏览器预览仅显示界面。",
+    title: "知识库", navigation: "知识库分类", close: "关闭", personal: "个人资料", engines: "引擎 API",
+    create: "新建知识库", save: "创建", cancel: "取消", name: "名称", description: "描述（选填）", noBases: "还没有个人知识库",
+    mentionHint: "聊天时输入 # 引用资料。", hidden: "已从 # 菜单隐藏", hide: "从 # 菜单隐藏", show: "在 # 菜单中显示",
+    documents: "资料", sourceCount: (count: number) => `${count} 份资料`, noSources: "这个知识库还是空的", manage: "管理知识库",
+    import: "导入资料", importFile: "本地文件", importWeb: "网页链接", importFailed: "导入失败", url: "网页地址",
+    webOptions: "抓取设置", followLinks: "同时导入子页面", maxDepth: "抓取层数", maxPages: "页数上限", importing: "正在导入…",
+    rebuild: "重建索引", delete: "删除知识库", confirmDelete: (name: string) => `删除「${name}」及其中的资料？`,
+    search: "搜索", searching: "正在搜索…", searchPersonal: "搜索这座知识库", searchApi: "搜索 API 名称", apiExample: (symbol: string) => `例如 ${symbol}`,
+    noMatches: "没有找到匹配的资料。", noApiMatches: "当前文档中没有找到匹配的 API。", online: "联网查找",
+    catalogOnly: "找到了目录条目，暂未读到官方正文。",
+    officialSite: "官方文档", officialPage: "官方原文", openSource: "打开原文", builtinSummary: "内置摘要", cachedApi: "已缓存正文", directoryMatch: "仅目录",
+    documentVersion: "文档版本", rolling: "官方滚动文档", fetchVersions: "获取版本",
+    fetchingVersions: "正在获取官方文档版本…", versionsRefreshed: "版本列表已更新。", noVersions: "没有获取到官方文档版本。",
+    sync: "获取索引", update: "更新索引", syncing: "正在获取索引…", notDownloaded: "尚未获取索引",
+    indexedSymbols: (count: string) => `${count} 个目录条目`, cachedPages: (count: string) => `${count} 个官方页面已缓存`,
+    coverage: "目录用于定位 API，正文按需获取。", partial: "部分官方资料获取失败。",
+    loading: "加载中…", noPresets: "没有可用的引擎 API 文档。",
+    needsOcr: "需 OCR", unverified: "待重新核验", needsIndex: "待索引", sourceError: "索引失败",
+    desktopOnly: "请在 MAIN 桌面应用中管理知识库。",
   },
   en: {
-    title: "Knowledge",
-    subtitle: "Type # in chat to select libraries or documents for that message only. Your personal sources are searched locally; full documents are not injected.",
-    create: "New Knowledge Base",
-    namePlaceholder: "e.g. Python Standard Library Docs",
-    descPlaceholder: "Optional description",
-    import: "Import Sources",
-    rebuild: "Rebuild Index",
-    delete: "Delete",
-    enabled: "Enabled",
-    disabled: "Disabled",
-    enableBase: "Enable knowledge base",
-    sources: "Sources",
-    noBases: "No knowledge bases yet",
-    noSources: "No sources yet",
-    status: "Status",
-    chunks: "chunks",
-    deduped: "Already exists, skipped duplicate import",
-    testSearch: "Test Search",
-    searchPlaceholder: "Ask a question or enter keywords",
-    searching: "Searching...",
-    close: "Done",
-    importFailed: "Import failed",
-    loading: "Loading...",
-    desktopOnly: "The knowledge backend is available in the MAIN desktop app; browser preview only renders the UI.",
+    title: "Knowledge", navigation: "Knowledge sections", close: "Close", personal: "Personal", engines: "Engine APIs",
+    create: "New knowledge base", save: "Create", cancel: "Cancel", name: "Name", description: "Description (optional)", noBases: "No personal knowledge bases yet",
+    mentionHint: "Type # in chat to reference your sources.", hidden: "Hidden from the # menu", hide: "Hide from the # menu", show: "Show in the # menu",
+    documents: "Sources", sourceCount: (count: number) => `${count} ${count === 1 ? "source" : "sources"}`, noSources: "This knowledge base is empty", manage: "Manage knowledge base",
+    import: "Import sources", importFile: "Local files", importWeb: "Web link", importFailed: "Import failed", url: "Web page URL",
+    webOptions: "Crawl options", followLinks: "Include linked pages", maxDepth: "Depth limit", maxPages: "Page limit", importing: "Importing…",
+    rebuild: "Rebuild index", delete: "Delete knowledge base", confirmDelete: (name: string) => `Delete “${name}” and its sources?`,
+    search: "Search", searching: "Searching…", searchPersonal: "Search this knowledge base", searchApi: "Search by API name", apiExample: (symbol: string) => `e.g. ${symbol}`,
+    noMatches: "No matching sources found.", noApiMatches: "No matching API found in the available documentation.", online: "Search online",
+    catalogOnly: "Index entries found. The official pages are unavailable.",
+    officialSite: "Official documentation", officialPage: "Official page", openSource: "Open source", builtinSummary: "Built-in summary", cachedApi: "Cached page", directoryMatch: "Index entry only",
+    documentVersion: "Documentation version", rolling: "Rolling official documentation", fetchVersions: "Get versions",
+    fetchingVersions: "Fetching official documentation versions…", versionsRefreshed: "Version list updated.", noVersions: "No official documentation versions were found.",
+    sync: "Get index", update: "Update index", syncing: "Getting index…", notDownloaded: "Index not downloaded",
+    indexedSymbols: (count: string) => `${count} directory entries`, cachedPages: (count: string) => `${count} official pages cached`,
+    coverage: "The index locates APIs. Pages are fetched as needed.", partial: "Some official sources could not be fetched.",
+    loading: "Loading…", noPresets: "No engine API documentation available.",
+    needsOcr: "Needs OCR", unverified: "Verification needed", needsIndex: "Not indexed", sourceError: "Indexing failed",
+    desktopOnly: "Manage knowledge bases in the MAIN desktop app.",
   },
-} as const;
+};
+
+type Copy = typeof COPY.zh;
+type ModalProps = { isOpen: boolean; onClose: () => void; currentWorkspace?: string };
+type Progress = { kbId: string; presetId?: string; current: number; total: number };
+type SearchResult = { query: string; hits: KnowledgeSearchHit[]; catalogMatches: KnowledgeCatalogMatch[]; online: boolean };
+type VersionPicker = { testId: string; refresh: () => Promise<EngineManualPreset[]> };
+
+const versionPickers: Readonly<Partial<Record<string, VersionPicker>>> = {
+  unity6: { testId: "unity", refresh: knowledgeRefreshUnityVersions },
+  godot: { testId: "godot", refresh: knowledgeRefreshGodotVersions },
+  tuanjie: { testId: "tuanjie", refresh: knowledgeRefreshTuanjieVersions },
+};
+
+const documentExtensions = ["pdf", "docx", "xlsx", "xls", "csv", "tsv", "txt", "md", "markdown", "rst", "html", "htm"];
+
+function presetGroupId(preset: EngineManualPreset): string {
+  return engineManualFamilyId(preset.presetId) ?? preset.presetId;
+}
+
+function documentationVersion(preset: EngineManualPreset, copy: Copy): string {
+  return preset.documentationVersion.toLowerCase().includes("rolling") ? copy.rolling : preset.documentationVersion;
+}
+
+function errorMessage(error: unknown, copy: Copy) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/^KNOWLEDGE_(?:(?:UNITY|GODOT)_RELEASE_SELECTOR|TUANJIE_(?:SELECTOR|RELEASE_SOURCE|CURRENT_RELEASE))_/.test(message)) return copy.noVersions;
+  return /__TAURI__|reading ['"]invoke['"]/i.test(message) ? copy.desktopOnly : message;
+}
 
 function formatSize(bytes: number) {
-  const value = Number(bytes) || 0;
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
-  return `${(value / 1024 / 1024).toFixed(1)} MB`;
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-function normalizeSelectedFiles(selected: unknown): string[] {
-  if (!selected) return [];
-  if (Array.isArray(selected)) return selected.filter((item): item is string => typeof item === "string");
-  return typeof selected === "string" ? [selected] : [];
+function getSourceStatus(source: KnowledgeSource, copy: Copy) {
+  if (source.provenance === "unverified_legacy") return copy.unverified;
+  if (source.status === "indexed") return null;
+  if (source.status === "needs_ocr") return copy.needsOcr;
+  return source.status === "error" ? copy.sourceError : copy.needsIndex;
 }
 
-function friendlyErrorMessage(err: unknown, copy: typeof COPY.zh | typeof COPY.en): string {
-  const message = err instanceof Error ? err.message : String(err || "");
-  if (/__TAURI__|invoke|is not a function|reading 'invoke'|reading "invoke"/i.test(message)) {
-    return copy.desktopOnly;
-  }
-  return message;
+function OfficialLink({ url, children, onError }: { url: string; children: ReactNode; onError: (error: unknown) => void }) {
+  if (!/^https?:\/\//i.test(url)) return null;
+  return <a className="knowledge-link" href={url} target="_blank" rel="noreferrer" onClick={(event) => {
+    if (!isTauri()) return;
+    event.preventDefault();
+    void openUrl(url).catch(onError);
+  }}>
+    {children}<IconExternalLink className="h-3 w-3" aria-hidden="true" />
+  </a>;
 }
 
-export default function KnowledgeModal({ isOpen, onClose, currentWorkspace }: {
-  isOpen: boolean;
-  onClose: () => void;
-  currentWorkspace?: string;
+function ActionMenu({ trigger, label, disabled, children }: {
+  trigger: ReactNode;
+  label?: string;
+  disabled: boolean;
+  children: ReactNode;
 }) {
-  const language = useAppStore((s) => s.config.language) === "en" ? "en" : "zh";
-  const themeMode = useEffectiveThemeMode();
-  const isLight = themeMode === "light";
-  const isBlack = themeMode === "black";
-  const copy = COPY[language];
-  const knowledgeBases = useAppStore((s) => s.knowledgeBases);
-  const searchProvider = useAppStore((s) => s.webSearchProvider);
-  const setKnowledgeBases = useAppStore((s) => s.setKnowledgeBases);
-  const upsertKnowledgeBase = useAppStore((s) => s.upsertKnowledgeBase);
-  const removeKnowledgeBase = useAppStore((s) => s.removeKnowledgeBase);
-  const [selectedId, setSelectedId] = useState("");
-  const [sources, setSources] = useState<KnowledgeSource[]>([]);
-  const [name, setName] = useState("");
-  const [description, setDescription] = useState("");
-  const [busy, setBusy] = useState("");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  function dismiss() {
+    setMenuOpen(false);
+    button.current?.focus();
+  }
+  useEffect(() => {
+    if (!menuOpen) return;
+    function onPointerDown(event: PointerEvent) {
+      if (event.target instanceof Node && !root.current?.contains(event.target)) setMenuOpen(false);
+    }
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [menuOpen]);
+  return <div ref={root} className="knowledge-menu" onBlur={(event) => {
+    if (!event.currentTarget.contains(event.relatedTarget)) setMenuOpen(false);
+  }} onKeyDown={(event) => {
+    if (menuOpen && event.key === "Escape") {
+      event.preventDefault();
+      dismiss();
+    }
+  }}>
+    <button ref={button} type="button" className={`knowledge-button ${label ? "knowledge-icon-button" : "knowledge-primary"}`}
+      title={label} aria-label={label} aria-expanded={menuOpen} disabled={disabled} onClick={() => setMenuOpen(!menuOpen)}>{trigger}</button>
+    {menuOpen && <div className="knowledge-menu-popover" onClick={(event) => {
+      if (event.target instanceof Element && event.target.closest("button")) dismiss();
+    }}>{children}</div>}
+  </div>;
+}
+
+function SearchBox({ copy, base, preset, disabled, onCacheUpdated }: {
+  copy: Copy;
+  base: KnowledgeBase;
+  preset?: EngineManualPreset;
+  disabled: boolean;
+  onCacheUpdated?: (id: string) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [result, setResult] = useState<SearchResult | null>(null);
   const [error, setError] = useState("");
-  const [searchQuery, setSearchQuery] = useState("");
-  const [allowWebFallbackSearch, setAllowWebFallbackSearch] = useState(false);
-  const [hits, setHits] = useState<KnowledgeSearchHit[]>([]);
-  const [presets, setPresets] = useState<readonly EngineManualPreset[]>([]);
+  const [searching, setSearching] = useState(false);
+  const requestRef = useRef<AbortController | null>(null);
+  const inputId = useId();
+  const apiSearch = !!preset;
+  const example = preset && getEngineManualDetails(preset.presetId)?.example;
+  useEffect(() => () => requestRef.current?.abort(), []);
 
-  const [showImportMenu, setShowImportMenu] = useState(false);
-  const [webImportState, setWebImportState] = useState<"idle" | "input" | "progress">("idle");
-  const [webUrl, setWebUrl] = useState("");
-  const [recursive, setRecursive] = useState(false);
-  const [maxDepth, setMaxDepth] = useState(2);
-  const [maxPages, setMaxPages] = useState(50);
-  const [progress, setProgress] = useState({
-    status: "",
-    url: "",
-    current: 0,
-    total: 0,
-    error: "",
-  });
-
-  const selectedBase = useMemo(
-    () => knowledgeBases.find((base) => base.id === selectedId) || knowledgeBases[0] || null,
-    [knowledgeBases, selectedId],
-  );
-
-  const ownerKey = `${isOpen}:${selectedBase?.id || ""}:${selectedBase?.indexRevision || ""}`;
-  const ownerRef = useRef({ key: ownerKey, generation: 0 });
-  if (ownerRef.current.key !== ownerKey) ownerRef.current = { key: ownerKey, generation: ownerRef.current.generation + 1 };
-  const searchRequest = useRef<AbortController | null>(null);
-  useEffect(() => {
-    setHits([]);
-    setBusy(current => current === "search" ? "" : current);
-    return () => searchRequest.current?.abort();
-  }, [ownerKey]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    let cancelled = false;
-    setBusy("load");
-    knowledgeListPresets()
-      .then((items) => {
-        if (!cancelled && Array.isArray(items) && items.length > 0) {
-          setPresets(items);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setPresets([]);
-      });
-    knowledgeListBases()
-      .then((bases) => {
-        if (cancelled) return;
-        setKnowledgeBases(bases);
-        setSelectedId((current) => current || bases[0]?.id || "");
-      })
-      .catch((err) => {
-        if (!cancelled) setError(friendlyErrorMessage(err, copy));
-      })
-      .finally(() => {
-        if (!cancelled) setBusy("");
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [isOpen, setKnowledgeBases]);
-
-  useEffect(() => {
-    if (!isOpen || !selectedBase?.id) {
-      setSources([]);
-      return;
-    }
-    let cancelled = false;
-    setSources([]);
-    knowledgeListSources(selectedBase.id)
-      .then((items) => {
-        if (!cancelled) setSources(items);
-      })
-      .catch((err) => {
-        if (!cancelled) setError(friendlyErrorMessage(err, copy));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [isOpen, selectedBase?.id]);
-
-  useEffect(() => {
-    const isPresetBusy = busy.startsWith("preset:");
-    if ((webImportState !== "progress" || !selectedBase) && !isPresetBusy) return;
-    let unlistenFn: (() => void) | null = null;
-    
-    const setupListener = async () => {
-      const { listen } = await import("@tauri-apps/api/event");
-      const unlisten = await listen<{
-        kbId: string;
-        presetId?: string;
-        status: string;
-        url?: string;
-        current: number;
-        total: number;
-        error?: string;
-      }>("knowledge-import-progress", (event) => {
-        if (!isPresetBusy && selectedBase && event.payload.kbId !== selectedBase.id) return;
-        setProgress({
-          status: event.payload.status,
-          url: event.payload.url || "",
-          current: event.payload.current,
-          total: event.payload.total,
-          error: event.payload.error || "",
-        });
-        if (event.payload.status === "done" && webImportState === "progress" && selectedBase) {
-          setWebImportState("idle");
-          knowledgeListSources(selectedBase.id).then(setSources);
-        }
-      });
-      unlistenFn = unlisten;
-    };
-    
-    void setupListener();
-    
-    return () => {
-      if (unlistenFn) unlistenFn();
-    };
-  }, [webImportState, selectedBase?.id, busy]);
-
-  if (!isOpen) return null;
-
-  const createBase = async () => {
-    const trimmed = name.trim();
-    if (!trimmed || busy) return;
-    setBusy("create");
-    setError("");
-    try {
-      const base = await knowledgeCreateBase(trimmed, description.trim());
-      upsertKnowledgeBase(base);
-      setSelectedId(base.id);
-      setName("");
-      setDescription("");
-    } catch (err) {
-      setError(friendlyErrorMessage(err, copy));
-    } finally {
-      setBusy("");
-    }
-  };
-
-  const bootstrapPreset = async (presetId: string) => {
-    if (busy) return;
-    setBusy(`preset:${presetId}`);
-    setError("");
-    try {
-      const base = await knowledgeBootstrapPreset(presetId);
-      upsertKnowledgeBase(base);
-      setSelectedId(base.id);
-      setSources(await knowledgeListSources(base.id));
-    } catch (err) {
-      setError(friendlyErrorMessage(err, copy));
-    } finally {
-      setBusy("");
-    }
-  };
-
-  const toggleBaseEnabled = async (base: KnowledgeBase, enabled: boolean) => {
-    if (busy) return;
-    setBusy(`toggle:${base.id}`);
-    setError("");
-    try {
-      const updated = await knowledgeSetBaseEnabled(base.id, enabled);
-      upsertKnowledgeBase(updated);
-    } catch (err) {
-      setError(friendlyErrorMessage(err, copy));
-    } finally {
-      setBusy("");
-    }
-  };
-
-  const startWebImport = async () => {
-    if (!selectedBase || !webUrl.trim() || busy) return;
-    setBusy("web-import");
-    setError("");
-    setProgress({
-      status: "starting",
-      url: webUrl.trim(),
-      current: 0,
-      total: 1,
-      error: "",
-    });
-    setWebImportState("progress");
-    try {
-      const result = await knowledgeImportUrl(
-        selectedBase.id,
-        webUrl.trim(),
-        recursive,
-        maxDepth,
-        maxPages,
-      );
-      upsertKnowledgeBase(result);
-      setSources(await knowledgeListSources(selectedBase.id));
-      setWebImportState("idle");
-      setWebUrl("");
-    } catch (err) {
-      setError(friendlyErrorMessage(err, copy));
-      setWebImportState("idle");
-    } finally {
-      setBusy("");
-    }
-  };
-
-  const cancelWebImport = async () => {
-    if (!selectedBase) return;
-    try {
-      await knowledgeCancelImportUrl(selectedBase.id);
-    } catch (err) {
-      console.error("Cancel web import failed:", err);
-    }
-  };
-
-  const importSources = async () => {
-    if (!selectedBase || busy) return;
-    setBusy("import");
-    setError("");
-    try {
-      const selected = await open({
-        multiple: true,
-        filters: [{
-          name: "Documents",
-          extensions: ["pdf", "docx", "xlsx", "xls", "csv", "tsv", "txt", "md", "markdown", "rst", "html", "htm"],
-        }],
-      });
-      const files = normalizeSelectedFiles(selected);
-      for (const file of files) {
-        const result = await knowledgeImportSource(selectedBase.id, file, currentWorkspace || undefined);
-        upsertKnowledgeBase(result.base);
-      }
-      setSources(await knowledgeListSources(selectedBase.id));
-    } catch (err) {
-      setError(`${copy.importFailed}: ${friendlyErrorMessage(err, copy)}`);
-    } finally {
-      setBusy("");
-    }
-  };
-
-  const rebuildBase = async () => {
-    if (!selectedBase || busy) return;
-    setBusy("rebuild");
-    setError("");
-    try {
-      upsertKnowledgeBase(await knowledgeRebuildBase(selectedBase.id));
-      setSources(await knowledgeListSources(selectedBase.id));
-    } catch (err) {
-      setError(friendlyErrorMessage(err, copy));
-    } finally {
-      setBusy("");
-    }
-  };
-
-  const deleteBase = async () => {
-    if (!selectedBase || busy) return;
-    setBusy("delete");
-    setError("");
-    try {
-      await knowledgeDeleteBase(selectedBase.id);
-      removeKnowledgeBase(selectedBase.id);
-      const remaining = knowledgeBases.filter((base) => base.id !== selectedBase.id);
-      setSelectedId(remaining[0]?.id || "");
-      setSources([]);
-      setHits([]);
-    } catch (err) {
-      setError(friendlyErrorMessage(err, copy));
-    } finally {
-      setBusy("");
-    }
-  };
-
-  const runSearch = async () => {
-    if (!selectedBase || !searchQuery.trim() || busy) return;
-    const requestOwner = ownerRef.current.generation;
+  async function runSearch(online = false) {
+    const submittedQuery = query.trim();
+    if (disabled || !submittedQuery || (online && !preset)) return;
+    requestRef.current?.abort();
     const request = new AbortController();
-    searchRequest.current = request;
-    setBusy("search");
+    requestRef.current = request;
+    setResult(null);
+    setSearching(true);
     setError("");
     try {
       const bases = await knowledgeListBases();
       request.signal.throwIfAborted();
-      const base = bases.find(item => item.id === selectedBase.id);
-      if (!base) throw new Error(copy.noBases);
-      const allowNetwork = allowWebFallbackSearch && base.enabled && !!base.presetId;
-      const result = await knowledgeSearch(
-        searchQuery.trim(),
-        [{
-          kind: "base",
-          kbId: base.id,
-          indexRevision: base.indexRevision,
-          ...(allowNetwork ? { activationMode: "workspace_active", presetId: base.presetId! } as const : {}),
-        }],
-        6,
-        allowNetwork ? { mode: "officialSearch", provider: normalizeWebSearchProvider(searchProvider) } : { mode: "local" },
-        request.signal,
-      );
-      if (ownerRef.current.generation === requestOwner) setHits(result.hits || []);
+      const current = bases.find((item) => item.id === base.id);
+      if (!current) throw new Error(copy.noBases);
+      const result = await knowledgeSearch(submittedQuery, [{
+        kind: "base", kbId: current.id, indexRevision: current.indexRevision,
+        ...(online && preset ? { activationMode: "workspace_active" as const, presetId: preset.presetId } : {}),
+      }], 6, online ? { mode: "officialToc" } : { mode: "local" }, request.signal);
+      if (request.signal.aborted) return;
+      setResult({ query: submittedQuery, hits: result.hits, catalogMatches: result.catalogMatches ?? [], online });
+      if (result.hydratedCount) onCacheUpdated?.(current.id);
     } catch (err) {
-      if (!request.signal.aborted && ownerRef.current.generation === requestOwner) setError(friendlyErrorMessage(err, copy));
+      if (!request.signal.aborted) setError(errorMessage(err, copy));
     } finally {
-      if (searchRequest.current === request) searchRequest.current = null;
-      if (ownerRef.current.generation === requestOwner) setBusy("");
+      if (requestRef.current === request) {
+        requestRef.current = null;
+        if (!request.signal.aborted) setSearching(false);
+      }
     }
-  };
+  }
 
-  const errorBoxClass = isLight
-    ? "border-[#fca5a5] bg-[#fef2f2] text-[#b91c1c]"
-    : isBlack
-      ? "border-[#7f1d1d] bg-[#220c0e] text-[#fca5a5]"
-      : "border-[#7f1d1d] bg-[#3a1d1f] text-[#fca5a5]";
-
-  const dangerButtonClass = isLight
-    ? "border-[#fca5a5] bg-[#fef2f2] text-[#dc2626] hover:bg-[#fee2e2]"
-    : isBlack
-      ? "border-[#7f1d1d] bg-[#140a0c] text-[#fca5a5] hover:bg-[#2a1215]"
-      : "border-[#7f1d1d] bg-[#1f1214] text-[#fca5a5] hover:bg-[#3a1d1f]";
-
-  const enabledBadgeClass = isLight
-    ? "border border-[#86efac] bg-[#dcfce7] text-[#047857]"
-    : isBlack
-      ? "border border-[#166534] bg-[#031d0e] text-[#34d399]"
-      : "border border-[#166534] bg-[#052e16] text-[#34d399]";
-
-  const disabledBadgeClass = isLight
-    ? "border border-[#d4d4d8] bg-[#e4e4e7] text-[#52525b]"
-    : "bg-[#18181b] text-[#71717a]";
-
-  const selectedCardClass = isLight
-    ? "theme-border bg-[color-mix(in_srgb,var(--accent,#9333ea)_7%,#ffffff_93%)] shadow-xs"
-    : isBlack
-      ? "theme-border bg-[color-mix(in_srgb,var(--accent,#9333ea)_16%,#050507_84%)]"
-      : "theme-border bg-[color-mix(in_srgb,var(--accent,#9333ea)_14%,#19191d_86%)]";
-
-  const idlePresetCardClass = isLight
-    ? "border-[#d4d4d8] bg-[#f8fafc] hover:border-[#a1a1aa]"
-    : isBlack
-      ? "border-[#202026] bg-[#050507] hover:border-[#303038]"
-      : "border-[#2b2b32] bg-[#151518] hover:border-[#3f3f48]";
-
-  return (
-    <div
-      data-theme-mode={themeMode}
-      className={`absolute inset-0 z-50 flex items-center justify-center backdrop-blur-sm ${
-        isLight ? "bg-slate-900/45" : "bg-black/80"
-      }`}
-    >
-      <div className="flex max-h-[82vh] w-[860px] overflow-hidden rounded-xl border border-[#27272a] bg-[#09090b] shadow-2xl">
-        <div className="flex w-[280px] shrink-0 flex-col border-r border-[#27272a] bg-[#050507]">
-          <div className="flex items-center justify-between border-b border-[#27272a] px-4 py-4">
-            <div className="flex items-center gap-2 text-sm font-bold text-white">
-              <IconBook className="h-4 w-4" />
-              {copy.title}
-            </div>
-            <button onClick={onClose} className="text-[#a1a1aa] hover:text-white">
-              <IconClose className="h-4 w-4" />
-            </button>
-          </div>
-          <div className="space-y-2 border-b border-[#27272a] p-3">
-            <input
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              placeholder={copy.namePlaceholder}
-              className="w-full rounded-md border border-[#27272a] bg-[#000000] px-3 py-2 text-xs text-white outline-none theme-ring"
-            />
-            <input
-              value={description}
-              onChange={(event) => setDescription(event.target.value)}
-              placeholder={copy.descPlaceholder}
-              className="w-full rounded-md border border-[#27272a] bg-[#000000] px-3 py-2 text-xs text-white outline-none theme-ring"
-            />
-            <button
-              onClick={createBase}
-              disabled={!name.trim() || !!busy}
-              className="flex w-full items-center justify-center gap-2 rounded-md theme-bg px-3 py-2 text-xs font-bold transition-colors theme-bg-hover disabled:opacity-50"
-            >
-              <IconPlus className="h-3.5 w-3.5" />
-              {copy.create}
-            </button>
-          </div>
-          <div className="flex-1 overflow-y-auto p-3">
-            {knowledgeBases.length === 0 ? (
-              <div className="py-8 text-center text-xs text-[#71717a]">{busy === "load" ? copy.loading : copy.noBases}</div>
-            ) : (
-              <div className="space-y-2">
-                {knowledgeBases.map((base) => (
-                  <button
-                    key={base.id}
-                    disabled={!!busy}
-                    onClick={() => setSelectedId(base.id)}
-                    className={`w-full rounded-lg border p-3 text-left transition-colors ${
-                      selectedBase?.id === base.id
-                        ? selectedCardClass
-                        : "border-[#27272a] bg-[#000000] hover:border-[#3f3f46]"
-                    }`}
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="min-w-0 flex-1 truncate text-xs font-bold text-[#f4f4f5]">{base.name}</span>
-                      <span className={`rounded px-1.5 py-0.5 text-[9px] font-bold ${base.enabled ? enabledBadgeClass : disabledBadgeClass}`}>
-                        {base.enabled ? copy.enabled : copy.disabled}
-                      </span>
-                    </div>
-                    <div className="mt-1 text-[10px] text-[#71717a]">
-                      {base.sourceCount} {copy.sources}
-                      {(base.tocEntryCount ?? 0) > 0 ? ` · ${base.tocEntryCount} TOC` : ""}
-                      {" · "}
-                      {base.indexStatus}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+  return <section className="knowledge-search">
+    <form onSubmit={(event) => { event.preventDefault(); void runSearch(); }}>
+      <label htmlFor={inputId} className="knowledge-section-label">{apiSearch ? copy.searchApi : copy.searchPersonal}</label>
+      <div className="knowledge-search-input">
+        <IconSearch className="h-4 w-4" aria-hidden="true" />
+        <input id={inputId} placeholder={example ? copy.apiExample(example) : undefined} autoComplete="off" spellCheck={!apiSearch}
+          value={query} onChange={(event) => setQuery(event.target.value)} disabled={disabled} />
+        <button type="submit" className="knowledge-button" disabled={disabled || searching || !query.trim()}>{copy.search}</button>
+      </div>
+      {apiSearch && <button type="button" className="knowledge-link knowledge-online" disabled={disabled || searching || !query.trim()}
+        onClick={() => void runSearch(true)}>
+        <IconGlobe className="h-3.5 w-3.5" aria-hidden="true" />{copy.online}
+      </button>}
+    </form>
+    {searching && <p className="knowledge-muted" role="status">{copy.searching}</p>}
+    {error && <p className="knowledge-error" role="alert">{error}</p>}
+    {result && <div className="knowledge-results" aria-label={result.query} aria-live="polite">
+      {result.hits.length === 0 && result.catalogMatches.length === 0 && <p className="knowledge-muted">{apiSearch ? copy.noApiMatches : copy.noMatches}</p>}
+      {result.online && result.catalogMatches.length > 0 && !result.hits.some((hit) => hit.citation.sourceKind === "official_document") &&
+        <p className="knowledge-muted" role="status">{copy.catalogOnly}</p>}
+      {result.hits.map((hit) => <article key={`${hit.citation.sourceId}:${hit.citation.chunkId}`} className="knowledge-result">
+        <div className="knowledge-result-heading">
+          <strong>{hit.citation.sourceTitle || hit.citation.sourceId}{hit.citation.page != null && ` · p.${hit.citation.page}`}</strong>
+          {hit.citation.sourceUrl && <OfficialLink url={hit.citation.sourceUrl} onError={(err) => setError(errorMessage(err, copy))}>{apiSearch ? copy.officialPage : copy.openSource}</OfficialLink>}
         </div>
-
-        <div className="flex min-w-0 flex-1 flex-col">
-          <div className="border-b border-[#27272a] px-5 py-4">
-            <p className="text-xs text-[#a1a1aa]">{copy.subtitle}</p>
-            {error && (
-              <p
-                role="alert"
-                className={`mt-2.5 rounded-md border px-3 py-2 text-xs font-medium ${errorBoxClass}`}
-              >
-                {error}
-              </p>
-            )}
-            <div className="mt-3">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="text-[11px] font-bold uppercase tracking-wide text-[#e4e4e7]">
-                  {language === "en" ? "Official Engine Code Manuals (One-Click Acquire & Auto-Sync)" : "官方引擎代码手册 (一键获取 · 零预注入按需检索 · 联网穿透)"}
-                </span>
-                <span className="text-[10px] text-[#71717a]">
-                  {language === "en" ? "Workspace-aware mutual exclusion + Navigator Skill" : "自动识别工作区引擎 · 跨引擎互斥 · 自动挂载导航 Skill"}
-                </span>
-              </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                {presets.map((preset) => {
-                  const matchedBase = knowledgeBases.find(
-                    (base) => base.presetId === preset.presetId,
-                  );
-                  const isBootstrapping = busy === `preset:${preset.presetId}`;
-                  const isSelectedPreset = !!matchedBase && selectedBase?.id === matchedBase.id;
-                  return (
-                    <div
-                      key={preset.presetId}
-                      className={`flex flex-col justify-between rounded-lg border p-2.5 transition-colors ${
-                        isSelectedPreset ? selectedCardClass : idlePresetCardClass
-                      }`}
-                    >
-                      <div>
-                        <div className="flex items-center justify-between gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => matchedBase && setSelectedId(matchedBase.id)}
-                            className={`truncate text-left text-xs font-bold hover:underline ${
-                              isLight ? "text-[#09090b]" : "text-[#fafafa]"
-                            }`}
-                          >
-                            {preset.name}
-                          </button>
-                          {matchedBase && (
-                            <ToggleSwitch
-                              checked={matchedBase.enabled}
-                              disabled={!!busy}
-                              onCheckedChange={(checked) => void toggleBaseEnabled(matchedBase, checked)}
-                              aria-label={`${copy.enableBase}: ${preset.name}`}
-                            />
-                          )}
-                        </div>
-                        <p className={`mt-1 line-clamp-2 text-[10px] leading-relaxed ${isLight ? "text-[#52525b]" : "text-[#a1a1aa]"}`}>
-                          {preset.description}
-                        </p>
-                        <p className={`mt-1 text-[10px] ${isLight ? "text-[#52525b]" : "text-[#a1a1aa]"}`}>
-                          {preset.documentationVersion}
-                          {matchedBase && ` · ${matchedBase.tocIndexedSourceCount ?? 0}/${preset.tocUrls.length} ${language === "en" ? "verified indexes" : "已核验目录"}`}
-                        </p>
-                        {matchedBase?.presetSyncStatus === "partial" && (
-                          <p role="status" className="mt-1 text-[10px] opacity-80">
-                            {language === "en" ? "Some official files could not be acquired" : "部分官方文件获取失败"}
-                          </p>
-                        )}
-                      </div>
-                      <div
-                        className={`mt-2.5 flex items-center justify-between gap-2 border-t pt-2 ${
-                          isLight ? "border-[#e4e4e7]" : isBlack ? "border-[#18181b]" : "border-[#232329]"
-                        }`}
-                      >
-                        <span className={`truncate text-[10px] font-medium ${isLight ? "text-[#52525b]" : "text-[#8c8c97]"}`}>
-                          {isBootstrapping && progress.total > 0
-                            ? `${progress.current} / ${progress.total}`
-                            : matchedBase
-                              ? `${matchedBase.sourceCount} ${copy.sources} · ${matchedBase.tocEntryCount ?? 0} TOC`
-                              : language === "en"
-                                ? "Not acquired"
-                                : "尚未获取"}
-                        </span>
-                        <button
-                          type="button"
-                          disabled={!!busy}
-                          onClick={() => void bootstrapPreset(preset.presetId)}
-                          title={language === "en" ? "Download from the official documentation site" : "从官方文档站点联网获取"}
-                          className={`shrink-0 rounded px-2.5 py-1 text-[10px] font-bold transition-colors disabled:opacity-50 ${
-                            matchedBase
-                              ? isLight
-                                ? "border border-[#d4d4d8] bg-[#ffffff] text-[#18181b] hover:bg-[#f4f4f5]"
-                                : isBlack
-                                  ? "border border-[#27272a] bg-[#121216] text-[#e4e4e7] hover:bg-[#1d1d23] hover:text-white"
-                                  : "border border-[#3f3f46] bg-[#202025] text-[#e4e4e7] hover:bg-[#27272d] hover:text-white"
-                              : "theme-bg theme-bg-hover"
-                          }`}
-                        >
-                          {isBootstrapping
-                            ? language === "en"
-                              ? "Syncing..."
-                              : "正在获取..."
-                            : matchedBase
-                              ? language === "en"
-                                ? "Download update"
-                                : "联网更新"
-                              : language === "en"
-                                ? "Download manual"
-                                : "联网获取"}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+        {(hit.citation.sourceKind || hit.citation.documentationVersion) && <div className="knowledge-muted">
+          {[hit.citation.sourceKind === "builtin_summary" ? copy.builtinSummary : hit.citation.sourceKind === "official_document" ? copy.cachedApi : null,
+            hit.citation.documentationVersion].filter(Boolean).join(" · ")}
+        </div>}
+        <p>{hit.excerpt || hit.text}</p>
+      </article>)}
+      {result.catalogMatches.filter((entry) => !result.hits.some((hit) => hit.citation.sourceKind === "official_document" && hit.citation.sourceUrl === entry.url)).map((entry) =>
+        <article key={`${entry.symbol}:${entry.url}`} className="knowledge-result">
+          <div className="knowledge-result-heading">
+            <strong>{entry.symbol || entry.title}</strong>
+            <OfficialLink url={entry.url} onError={(err) => setError(errorMessage(err, copy))}>{copy.officialPage}</OfficialLink>
           </div>
+          <div className="knowledge-muted">{entry.cached ? copy.cachedApi : copy.directoryMatch}</div>
+        </article>)}
+    </div>}
+  </section>;
+}
 
-          {selectedBase ? (
-            <div className="flex-1 overflow-y-auto p-5">
-              <div className="mb-4 flex items-start justify-between gap-4">
-                <div className="min-w-0">
-                  <h3 className="truncate text-base font-bold text-white">{selectedBase.name}</h3>
-                  <p className="mt-1 text-xs text-[#a1a1aa]">{selectedBase.description || (language === "en" ? "Local keyword retrieval" : "本地关键词检索")}</p>
-                </div>
-                <div className="flex shrink-0 items-center gap-3">
-                  <label className="flex items-center gap-2 text-xs text-[#a1a1aa] cursor-pointer hover:text-white">
-                    <ToggleSwitch
-                      checked={selectedBase.enabled}
-                      disabled={!!busy}
-                      onCheckedChange={(checked) => void toggleBaseEnabled(selectedBase, checked)}
-                      aria-label={copy.enableBase}
-                    />
-                    <span>{selectedBase.enabled ? copy.enabled : copy.disabled}</span>
-                  </label>
-                  <div className="relative">
-                    <button
-                      onClick={() => setShowImportMenu(!showImportMenu)}
-                      disabled={!!busy}
-                      className="flex items-center gap-2 rounded-md theme-bg px-3 py-2 text-xs font-bold theme-bg-hover disabled:opacity-50"
-                    >
-                      <IconFile className="h-3.5 w-3.5" />
-                      {copy.import}
-                    </button>
-                    {showImportMenu && (
-                      <div className="absolute right-0 mt-1.5 z-50 w-40 rounded-md border border-[#27272a] bg-[#09090b] shadow-2xl py-1">
-                        <button
-                          onClick={() => {
-                            setShowImportMenu(false);
-                            void importSources();
-                          }}
-                          className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-[#e4e4e7] hover:bg-[#18181b] hover:text-white"
-                        >
-                          <IconFile className="h-3.5 w-3.5 text-[#a1a1aa]" />
-                          导入本地文件
-                        </button>
-                        <button
-                          onClick={() => {
-                            setShowImportMenu(false);
-                            setWebImportState("input");
-                          }}
-                          className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-[#e4e4e7] hover:bg-[#18181b] hover:text-white"
-                        >
-                          <IconBook className="h-3.5 w-3.5 text-[#a1a1aa]" />
-                          网页文档导入
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
+function WebImportForm({ copy, onCancel, onImport }: {
+  copy: Copy;
+  onCancel: () => void;
+  onImport: (url: string, recursive: boolean, depth: number, limit: number) => void;
+}) {
+  const [url, setUrl] = useState("");
+  const [recursive, setRecursive] = useState(false);
+  const [depth, setDepth] = useState(2);
+  const [limit, setLimit] = useState(50);
+  return <form className="knowledge-form" onSubmit={(event) => {
+    event.preventDefault();
+    if (url.trim()) onImport(url.trim(), recursive, depth, limit);
+  }}>
+    <label>{copy.url}<input autoFocus type="url" value={url} placeholder="https://…" onChange={(event) => setUrl(event.target.value)} required /></label>
+    <details className="knowledge-advanced">
+      <summary>{copy.webOptions}</summary>
+      <div className="knowledge-inline"><ToggleSwitch checked={recursive} onCheckedChange={setRecursive} aria-label={copy.followLinks} />{copy.followLinks}</div>
+      {recursive && <div className="knowledge-inline">
+        <label>{copy.maxDepth}<select value={depth} onChange={(event) => setDepth(Number(event.target.value))}>{[1, 2, 3].map((value) => <option key={value}>{value}</option>)}</select></label>
+        <label>{copy.maxPages}<select value={limit} onChange={(event) => setLimit(Number(event.target.value))}>{[10, 20, 50, 100].map((value) => <option key={value}>{value}</option>)}</select></label>
+      </div>}
+    </details>
+    <div className="knowledge-form-actions">
+      <button type="button" className="knowledge-button" onClick={onCancel}>{copy.cancel}</button>
+      <button type="submit" className="knowledge-button knowledge-primary" disabled={!url.trim()}>{copy.import}</button>
+    </div>
+  </form>;
+}
 
-              {webImportState === "input" && (
-                <div className="mb-5 rounded-lg border border-[#3f3f46] bg-[#0d0d11]/80 backdrop-blur-sm p-4 space-y-3 shadow-lg transition-all duration-300">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                      <IconBook className="h-3.5 w-3.5 text-[#3b82f6]" />
-                      导入网页/在线文档
-                    </span>
-                    <button
-                      onClick={() => setWebImportState("idle")}
-                      className="text-[#a1a1aa] hover:text-white text-xs font-bold"
-                    >
-                      取消
-                    </button>
-                  </div>
-                  <div className="space-y-2">
-                    <input
-                      value={webUrl}
-                      onChange={(e) => setWebUrl(e.target.value)}
-                      placeholder="输入网页链接 (例如 https://docs.python.org/3/library/os.html)"
-                      className="w-full rounded-md border border-[#27272a] bg-[#000000] px-3 py-2 text-xs text-white outline-none theme-ring"
-                    />
-                    <div className="flex flex-wrap items-center gap-4 text-xs text-[#a1a1aa] pt-1">
-                      <label className="flex items-center gap-2 cursor-pointer hover:text-white transition-colors">
-                        <ToggleSwitch
-                          checked={recursive}
-                          onCheckedChange={setRecursive}
-                          aria-label="递归导入子链接"
-                        />
-                        递归导入子链接
-                      </label>
-                      {recursive && (
-                        <>
-                          <div className="flex items-center gap-1.5">
-                            <span>最大深度</span>
-                            <select
-                              value={maxDepth}
-                              onChange={(e) => setMaxDepth(Number(e.target.value))}
-                              className="rounded border border-[#27272a] bg-[#000000] px-2 py-1 text-xs text-white outline-none"
-                            >
-                              <option value={1}>1 层 (仅直接子链接)</option>
-                              <option value={2}>2 层 (推荐)</option>
-                              <option value={3}>3 层 (较多页面)</option>
-                            </select>
-                          </div>
-                          <div className="flex items-center gap-1.5">
-                            <span>页面限制</span>
-                            <select
-                              value={maxPages}
-                              onChange={(e) => setMaxPages(Number(e.target.value))}
-                              className="rounded border border-[#27272a] bg-[#000000] px-2 py-1 text-xs text-white outline-none"
-                            >
-                              <option value={10}>10 页</option>
-                              <option value={20}>20 页</option>
-                              <option value={50}>50 页 (推荐)</option>
-                              <option value={100}>100 页</option>
-                            </select>
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                  <button
-                    onClick={startWebImport}
-                    disabled={!webUrl.trim() || !!busy}
-                    className="w-full rounded-md theme-bg py-2 text-xs font-bold transition-colors theme-bg-hover disabled:opacity-50"
-                  >
-                    开始抓取与本地索引
-                  </button>
-                </div>
-              )}
+function KnowledgeDialog({ onClose, currentWorkspace }: Omit<ModalProps, "isOpen">) {
+  const language = useAppStore((state) => state.config.language) === "en" ? "en" : "zh";
+  const copy = COPY[language];
+  const bases = useAppStore((state) => state.knowledgeBases);
+  const setBases = useAppStore((state) => state.setKnowledgeBases);
+  const upsertBase = useAppStore((state) => state.upsertKnowledgeBase);
+  const removeBase = useAppStore((state) => state.removeKnowledgeBase);
+  const [view, setView] = useState<"personal" | "engines">("personal");
+  const [personalId, setPersonalId] = useState("");
+  const [engineGroupId, setEngineGroupId] = useState("unity6");
+  const [selectedPresetIds, setSelectedPresetIds] = useState<Record<string, string>>({});
+  const [refreshedGroupId, setRefreshedGroupId] = useState("");
+  const [presets, setPresets] = useState<EngineManualPreset[] | null>(null);
+  const [panel, setPanel] = useState<"create" | "web" | "delete" | null>(null);
+  const [sources, setSources] = useState<{ baseId: string; items: KnowledgeSource[] } | null>(null);
+  const [busy, setBusy] = useState<string | null>("load");
+  const [error, setError] = useState("");
+  const [progress, setProgress] = useState<Progress | null>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const titleId = useId();
 
-              {webImportState === "progress" && (
-                <div className="mb-5 rounded-lg border border-[#3b82f6] bg-[#0d0d11]/80 backdrop-blur-sm p-4 space-y-3 shadow-lg">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-white flex items-center gap-1.5 animate-pulse">
-                      <span className="flex h-2 w-2 relative">
-                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#3b82f6] opacity-75"></span>
-                        <span className="relative inline-flex rounded-full h-2 w-2 bg-[#3b82f6]"></span>
-                      </span>
-                      正在爬取网页并建立本地索引...
-                    </span>
-                    <button
-                      onClick={cancelWebImport}
-                      className={`rounded border px-2.5 py-1 text-[10px] font-medium transition-colors ${dangerButtonClass}`}
-                    >
-                      终止抓取
-                    </button>
-                  </div>
-                  
-                  <div className="space-y-1.5">
-                    <div className="flex justify-between text-[11px]">
-                      <span className="text-[#a1a1aa] truncate max-w-[70%]">
-                        {progress.status === "fetching" ? `抓取中: ${progress.url}` : "准备中..."}
-                      </span>
-                      <span className="text-[#3b82f6] font-bold">
-                        {progress.current} / {progress.total} 页
-                      </span>
-                    </div>
-                    <div className="h-1.5 w-full bg-[#000000] rounded-full overflow-hidden">
-                      <div
-                        className="h-full bg-[#3b82f6] transition-all duration-300"
-                        style={{
-                          width: `${Math.min(100, Math.max(5, (progress.current / (progress.total || 1)) * 100))}%`
-                        }}
-                      ></div>
-                    </div>
-                  </div>
-                </div>
-              )}
+  const personalBases = bases.filter((base) => !base.presetId);
+  const personalBase = personalBases.find((base) => base.id === personalId) ?? personalBases[0];
+  const hasLoadedPresets = Boolean(presets?.length);
+  const engineGroups = new Map<string, EngineManualPreset[]>();
+  for (const preset of presets ?? []) {
+    const groupId = presetGroupId(preset);
+    const versions = engineGroups.get(groupId);
+    if (versions) versions.push(preset);
+    else engineGroups.set(groupId, [preset]);
+  }
+  const selectedGroupId = engineGroups.has(engineGroupId) ? engineGroupId : engineGroups.keys().next().value ?? "";
+  const versions = engineGroups.get(selectedGroupId) ?? [];
+  const versionPicker = versionPickers[selectedGroupId];
+  const preferredPresetId = selectedPresetIds[selectedGroupId] ?? selectedGroupId;
+  const selectedPreset = versions.find((preset) => preset.presetId === preferredPresetId) ?? versions[0];
+  const engineBase = selectedPreset && bases.find((base) => base.presetId === selectedPreset.presetId);
+  const baseId = personalBase?.id;
+  const baseRevision = personalBase?.indexRevision;
+  const currentSources = sources && sources.baseId === baseId ? sources.items : null;
+  const engineReady = !!engineBase && isEngineManualIndexed(engineBase);
+  const locale = language === "zh" ? "zh-CN" : "en";
 
-              <div className="mb-5 flex items-center gap-2">
-                <button onClick={rebuildBase} disabled={!!busy || sources.length === 0} className="flex items-center gap-2 rounded-md border border-[#27272a] bg-[#000000] px-3 py-2 text-xs text-[#a1a1aa] hover:bg-[#18181b] hover:text-white disabled:opacity-50">
-                  <IconRefresh className="h-3.5 w-3.5" />
-                  {copy.rebuild}
-                </button>
-                <button onClick={deleteBase} disabled={!!busy} className={`flex items-center gap-2 rounded-md border px-3 py-2 text-xs font-medium transition-colors disabled:opacity-50 ${dangerButtonClass}`}>
-                  <IconTrash className="h-3.5 w-3.5" />
-                  {copy.delete}
-                </button>
-              </div>
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const opener = document.activeElement;
+    dialog.showModal();
+    closeRef.current?.focus();
+    return () => {
+      dialog.close();
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+    };
+  }, []);
 
-              <div className="mb-5">
-                <div className="mb-2 text-xs font-bold uppercase tracking-wide text-[#71717a]">{copy.sources}</div>
-                {sources.length === 0 ? (
-                  <div className="rounded-lg border border-[#27272a] bg-[#000000] p-5 text-center text-xs text-[#71717a]">{copy.noSources}</div>
-                ) : (
-                  <div className="space-y-2">
-                    {sources.map((source) => (
-                      <div key={source.id} className="rounded-lg border border-[#27272a] bg-[#000000] p-3">
-                        <div className="flex items-center gap-2">
-                          <IconFile className="h-4 w-4 text-[#a1a1aa]" />
-                          <span className="min-w-0 flex-1 truncate text-xs font-bold text-[#e4e4e7]">{source.title}</span>
-                          <span className="text-[10px] text-[#71717a]">{formatSize(source.size)}</span>
-                        </div>
-                        <div className="mt-1 flex flex-wrap gap-2 text-[10px] text-[#71717a]">
-                          <span>{copy.status}: {source.provenance === "unverified_legacy"
-                            ? (language === "en" ? "Reverification needed" : "等待重新核验")
-                            : source.status}</span>
-                          <span>{source.ext}</span>
-                          <span>{source.hash}</span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+  useEffect(() => {
+    let active = true;
+    knowledgeListBases().then((items) => {
+      if (active) setBases(items);
+    }).catch((err) => {
+      if (active) setError(errorMessage(err, copy));
+    }).finally(() => {
+      if (active) setBusy(null);
+    });
+    return () => { active = false; };
+  }, [copy, setBases]);
 
-              <div>
-                <div className="mb-2 flex items-center justify-between">
-                  <div className="text-xs font-bold uppercase tracking-wide text-[#71717a]">{copy.testSearch}</div>
-                  <label className="flex items-center gap-2 text-[11px] text-[#a1a1aa] cursor-pointer hover:text-white">
-                    <ToggleSwitch
-                      checked={allowWebFallbackSearch}
-                      onCheckedChange={setAllowWebFallbackSearch}
-                      disabled={!selectedBase?.enabled || !selectedBase?.presetId}
-                      aria-label="允许官方站点联网穿透检索"
-                    />
-                    <span>{language === "en" ? "Allow official web fallback & auto-cache" : "未命中时允许官方站点联网检索并自动缓存"}</span>
-                  </label>
-                </div>
-                <div className="flex gap-2">
-                  <input
-                    value={searchQuery}
-                    onChange={(event) => setSearchQuery(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") void runSearch();
-                    }}
-                    placeholder={copy.searchPlaceholder}
-                    className="min-w-0 flex-1 rounded-md border border-[#27272a] bg-[#000000] px-3 py-2 text-xs text-white outline-none theme-ring"
-                  />
-                  <button onClick={runSearch} disabled={!searchQuery.trim() || !!busy} className="flex items-center gap-2 rounded-md border border-[#27272a] bg-[#18181b] px-3 py-2 text-xs font-bold text-[#e4e4e7] hover:bg-[#27272a] disabled:opacity-50">
-                    <IconSearch className="h-3.5 w-3.5" />
-                    {busy === "search" ? copy.searching : copy.testSearch}
-                  </button>
-                </div>
-                {hits.length > 0 && (
-                  <div className="mt-3 space-y-2">
-                    {hits.map((hit) => (
-                      <div key={hit.citation.chunkId} className="rounded-lg border border-[#27272a] bg-[#000000] p-3">
-                        <div className="mb-1 text-[10px] font-bold text-[#86d9a3]">
-                          {hit.citation.sourceTitle}
-                          {hit.citation.page ? ` · p.${hit.citation.page}` : ""}
-                          {hit.citation.block ? ` · ${hit.citation.block}` : ""}
+  useEffect(() => {
+    if (view !== "engines" || hasLoadedPresets) return;
+    let active = true;
+    knowledgeListPresets().then((items) => {
+      if (active) setPresets(items || []);
+    }).catch((err) => {
+      if (active) { setError(errorMessage(err, copy)); setPresets([]); }
+    });
+    return () => { active = false; };
+  }, [copy, hasLoadedPresets, view]);
 
-                        </div>
-                        <KnowledgeEvidence packet={{ state: "retrieved", query: searchQuery, references: selectedBase ? [{ kind: "base", kbId: selectedBase.id, indexRevision: selectedBase.indexRevision }] : [], hits: [hit], note: "" }} language={language === "en" ? "en" : "zh"} />
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          ) : (
-            <div className="flex flex-1 items-center justify-center text-xs text-[#71717a]">{copy.noBases}</div>
-          )}
+  useEffect(() => {
+    if (!baseId || view !== "personal") return;
+    let active = true;
+    knowledgeListSources(baseId).then((items) => {
+      if (active) setSources({ baseId, items });
+    }).catch((err) => {
+      if (active) setError(errorMessage(err, copy));
+    });
+    return () => { active = false; };
+  }, [baseId, baseRevision, copy, view]);
 
-          <div className="flex justify-end border-t border-[#27272a] bg-[#000000] px-5 py-4">
-            <button onClick={onClose} className="rounded-md theme-bg px-6 py-1.5 text-xs font-bold theme-bg-hover">
-              {copy.close}
+  useEffect(() => {
+    const progressOwner = busy === "web" ? baseId : busy === "sync" ? selectedPreset?.presetId : undefined;
+    if (!progressOwner) return;
+    let active = true;
+    let dispose: (() => void) | undefined;
+    void import("@tauri-apps/api/event").then(({ listen }) => listen<Progress>("knowledge-import-progress", ({ payload }) => {
+      if (active && (busy === "web" ? payload.kbId === progressOwner : payload.presetId === progressOwner)) setProgress(payload);
+    })).then((unlisten) => {
+      if (active) dispose = unlisten;
+      else unlisten();
+    }).catch(() => {});
+    return () => { active = false; dispose?.(); };
+  }, [baseId, busy, selectedPreset?.presetId]);
+
+  function navigate(nextView: typeof view, id?: string) {
+    if (busy) return;
+    setError("");
+    setPanel(null);
+    setView(nextView);
+    if (id && nextView === "personal") setPersonalId(id);
+    if (id && nextView === "engines") setEngineGroupId(id);
+  }
+
+  async function perform(action: string, fn: () => Promise<void>) {
+    if (busy) return;
+    setError("");
+    setProgress(null);
+    setBusy(action);
+    try {
+      await fn();
+    } catch (err) {
+      setError(errorMessage(err, copy));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function createBase(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    const name = String(data.get("name") ?? "").trim();
+    if (!name) return;
+    void perform("create", async () => {
+      const base = await knowledgeCreateBase(name, String(data.get("description") ?? "").trim());
+      upsertBase(base);
+      setPersonalId(base.id);
+      setPanel(null);
+    });
+  }
+
+  function importFiles(base: KnowledgeBase) {
+    void perform("files", async () => {
+      try {
+        const selected = await open({ multiple: true, filters: [{ name: copy.documents, extensions: documentExtensions }] });
+        for (const file of typeof selected === "string" ? [selected] : selected ?? []) {
+          const result = await knowledgeImportSource(base.id, file, currentWorkspace || undefined);
+          upsertBase(result.base);
+        }
+      } catch (err) {
+        throw new Error(`${copy.importFailed} · ${errorMessage(err, copy)}`);
+      }
+    });
+  }
+
+  function syncEngine(preset: EngineManualPreset) {
+    void perform("sync", async () => upsertBase(await knowledgeBootstrapPreset(preset.presetId)));
+  }
+
+  function selectVersion(groupId: string, presetId: string) {
+    setSelectedPresetIds((previous) => ({ ...previous, [groupId]: presetId }));
+  }
+
+  function refreshVersions(selected: EngineManualPreset, picker: VersionPicker) {
+    const groupId = presetGroupId(selected);
+    setRefreshedGroupId("");
+    void perform("manual-versions", async () => {
+      const updated = await picker.refresh();
+      if (!updated.some((preset) => presetGroupId(preset) === groupId)) throw new Error(copy.noVersions);
+      const selectedIds = new Set([...Object.values(selectedPresetIds), selected.presetId]);
+      const updatedIds = new Set(updated.map((preset) => preset.presetId));
+      setPresets((previous) => [
+        ...updated,
+        ...(previous ?? []).filter((preset) => selectedIds.has(preset.presetId) && !updatedIds.has(preset.presetId)),
+      ]);
+      selectVersion(groupId, selected.presetId);
+      setRefreshedGroupId(groupId);
+    });
+  }
+
+  function refreshEngineCache(id: string) {
+    void knowledgeListBases().then((items) => {
+      const current = items.find((base) => base.id === id);
+      if (current) upsertBase(current);
+    }).catch(() => {});
+  }
+
+  function selectPanel(next: typeof panel) {
+    setError("");
+    setPanel(next);
+  }
+
+  return <dialog ref={dialogRef} aria-labelledby={titleId} className="knowledge-dialog" onCancel={(event) => {
+    event.preventDefault();
+    if (panel && !busy) selectPanel(null);
+    else onClose();
+  }}>
+    <div className="knowledge-shell">
+      <header className="knowledge-topbar">
+        <h2 id={titleId}><IconBook className="h-4 w-4" aria-hidden="true" />{copy.title}</h2>
+        <nav aria-label={copy.navigation} className="knowledge-sections">
+          <button type="button" aria-pressed={view === "personal"} disabled={!!busy} onClick={() => navigate("personal")}>
+            <IconFolder className="h-3.5 w-3.5" aria-hidden="true" />{copy.personal}
+          </button>
+          <button type="button" aria-pressed={view === "engines"} disabled={!!busy} onClick={() => navigate("engines")}>
+            <IconCode className="h-3.5 w-3.5" aria-hidden="true" />{copy.engines}
+          </button>
+        </nav>
+        <button ref={closeRef} type="button" className="knowledge-button knowledge-icon-button knowledge-close" onClick={onClose} aria-label={copy.close} title={copy.close}>
+          <IconClose className="h-4 w-4" aria-hidden="true" />
+        </button>
+      </header>
+      <div className="knowledge-body">
+        <aside className="knowledge-rail" aria-label={view === "personal" ? copy.personal : copy.engines}>
+          {view === "personal" ? <>
+            <button type="button" disabled={!!busy} className="knowledge-button knowledge-new" onClick={() => selectPanel("create")}>
+              <IconPlus className="h-4 w-4" aria-hidden="true" />{copy.create}
             </button>
-          </div>
-        </div>
+            <ul className="knowledge-rail-list">
+              {personalBases.map((base) => <li key={base.id}>
+                <button type="button" className="knowledge-rail-item" disabled={!!busy} aria-current={panel !== "create" && base.id === personalBase?.id ? "true" : undefined}
+                  onClick={() => navigate("personal", base.id)}>
+                  <IconBook className="h-4 w-4" aria-hidden="true" /><span><strong>{base.name}</strong><small>{copy.sourceCount(base.sourceCount)}</small></span>
+                </button>
+              </li>)}
+            </ul>
+            <p className="knowledge-rail-hint">{copy.mentionHint}</p>
+          </> : <ul className="knowledge-rail-list">
+            {Array.from(engineGroups, ([groupId, group]) => {
+              const details = getEngineManualDetails(groupId);
+              const label = groupId === "unity6" ? "Unity" : details?.[language] ?? group[0].name;
+              return <li key={groupId}>
+                <button type="button" className="knowledge-rail-item" disabled={!!busy} aria-current={selectedGroupId === groupId ? "true" : undefined}
+                  onClick={() => navigate("engines", groupId)}>
+                  {details ? <img className="knowledge-engine-logo" src={details.logo} width={20} height={20} alt="" draggable={false} />
+                    : <IconCode className="h-4 w-4" aria-hidden="true" />}
+                  <span><strong>{label}</strong></span>
+                </button>
+              </li>;
+            })}
+          </ul>}
+        </aside>
+        <section className="knowledge-main" aria-busy={busy === "load" || undefined}>
+          {error && <p className="knowledge-error" role="alert">{error}</p>}
+          {busy === "load" ? <p className="knowledge-empty" role="status">{copy.loading}</p>
+            : view === "personal" ? panel === "create" ? <>
+              <div className="knowledge-main-heading"><h3>{copy.create}</h3></div>
+              <form className="knowledge-form" onSubmit={createBase}>
+                <label>{copy.name}<input name="name" required autoFocus /></label>
+                <label>{copy.description}<input name="description" /></label>
+                <div className="knowledge-form-actions">
+                  <button type="button" className="knowledge-button" disabled={!!busy} onClick={() => selectPanel(null)}>{copy.cancel}</button>
+                  <button type="submit" className="knowledge-button knowledge-primary" disabled={!!busy}>{copy.save}</button>
+                </div>
+              </form>
+            </> : personalBase ? <>
+              <div className="knowledge-main-heading">
+                <div>
+                  <h3>{personalBase.name}</h3>
+                  {personalBase.description && <p>{personalBase.description}</p>}
+                  {!personalBase.enabled && <p>{copy.hidden}</p>}
+                </div>
+                <div className="knowledge-inline">
+                  <ActionMenu key={`import:${personalBase.id}`} disabled={!!busy} trigger={<>
+                    <IconPlus className="h-4 w-4" aria-hidden="true" />{copy.import}<IconChevronDown className="h-3 w-3" aria-hidden="true" />
+                  </>}>
+                    <button type="button" onClick={() => importFiles(personalBase)}><IconFile className="h-4 w-4" aria-hidden="true" />{copy.importFile}</button>
+                    <button type="button" onClick={() => selectPanel("web")}><IconGlobe className="h-4 w-4" aria-hidden="true" />{copy.importWeb}</button>
+                  </ActionMenu>
+                  <ActionMenu key={`manage:${personalBase.id}`} disabled={!!busy} label={copy.manage} trigger={<IconEllipsis className="h-4 w-4" aria-hidden="true" />}>
+                    <button type="button" onClick={() => void perform("enabled", async () => upsertBase(await knowledgeSetBaseEnabled(personalBase.id, !personalBase.enabled)))}>
+                      <span aria-hidden="true">#</span>{personalBase.enabled ? copy.hide : copy.show}
+                    </button>
+                    <button type="button" disabled={!personalBase.sourceCount} onClick={() => void perform("rebuild", async () => upsertBase(await knowledgeRebuildBase(personalBase.id)))}>
+                      <IconRefresh className="h-4 w-4" aria-hidden="true" />{copy.rebuild}
+                    </button>
+                    <button type="button" className="knowledge-danger" onClick={() => selectPanel("delete")}><IconTrash className="h-4 w-4" aria-hidden="true" />{copy.delete}</button>
+                  </ActionMenu>
+                </div>
+              </div>
+              {panel === "web" && busy !== "web" && <WebImportForm key={personalBase.id} copy={copy} onCancel={() => selectPanel(null)}
+                onImport={(url, recursive, depth, limit) => void perform("web", async () => {
+                  upsertBase(await knowledgeImportUrl(personalBase.id, url, recursive, depth, limit));
+                  setPanel(null);
+                })} />}
+              {busy === "web" && <div className="knowledge-progress">
+                <p role="status">{copy.importing}{progress?.total ? ` ${progress.current}/${progress.total}` : ""}</p>
+                <button type="button" className="knowledge-button" onClick={() => void knowledgeCancelImportUrl(personalBase.id).catch((err) => setError(errorMessage(err, copy)))}>{copy.cancel}</button>
+              </div>}
+              {panel === "delete" && <div className="knowledge-form">
+                <p>{copy.confirmDelete(personalBase.name)}</p>
+                <div className="knowledge-form-actions">
+                  <button type="button" className="knowledge-button" disabled={!!busy} onClick={() => selectPanel(null)}>{copy.cancel}</button>
+                  <button type="button" className="knowledge-button knowledge-danger" disabled={!!busy} onClick={() => void perform("delete", async () => {
+                    await knowledgeDeleteBase(personalBase.id);
+                    removeBase(personalBase.id);
+                    setPersonalId("");
+                    setPanel(null);
+                  })}>{copy.delete}</button>
+                </div>
+              </div>}
+              {!!personalBase.sourceCount && <SearchBox key={`${personalBase.id}:${personalBase.indexRevision}`} base={personalBase} copy={copy} disabled={!!busy || !!panel} />}
+              <div className="knowledge-source-list">
+                <h4 className="knowledge-section-label">{copy.sourceCount(personalBase.sourceCount)}</h4>
+                {personalBase.sourceCount === 0 ? <p className="knowledge-empty knowledge-empty-small">{copy.noSources}</p>
+                  : currentSources ? <ul>{currentSources.map((source) => {
+                    const status = getSourceStatus(source, copy);
+                    return <li key={source.id}>
+                      <IconFile className="h-4 w-4" aria-hidden="true" />
+                      <span title={source.title}>{source.title}{status && <small>{status}</small>}</span>
+                      <small>{formatSize(source.size)}</small>
+                    </li>;
+                  })}</ul> : <p className="knowledge-muted" role="status">{copy.loading}</p>}
+              </div>
+            </> : <div className="knowledge-empty">
+              <span className="knowledge-glyph"><IconFolder className="h-5 w-5" aria-hidden="true" /></span>
+              <h3>{copy.noBases}</h3>
+            </div> : selectedPreset ? <>
+              <div className="knowledge-main-heading">
+                <div>
+                  <h3>{selectedGroupId === "unity6" ? "Unity" : getEngineManualDetails(selectedGroupId)?.[language] ?? selectedPreset.name}</h3>
+                  {!versionPicker && <p>{copy.documentVersion} · {documentationVersion(selectedPreset, copy)}</p>}
+                </div>
+                <div className="knowledge-inline">
+                  <OfficialLink url={selectedPreset.entryUrl} onError={(err) => setError(errorMessage(err, copy))}>{copy.officialSite}</OfficialLink>
+                  <button type="button" className={`knowledge-button ${engineReady ? "" : "knowledge-primary"}`} disabled={!!busy} onClick={() => syncEngine(selectedPreset)}><IconRefresh className="h-3.5 w-3.5" aria-hidden="true" />{engineReady ? copy.update : copy.sync}</button>
+                </div>
+              </div>
+              {versionPicker && <div className="knowledge-versions">
+                <div className="knowledge-inline">
+                  <label>
+                    <span className="knowledge-section-label">{copy.documentVersion}</span>
+                    <span className="knowledge-version-control">
+                      <select data-testid={`knowledge-${versionPicker.testId}-version`} value={selectedPreset.presetId} disabled={!!busy} onChange={(event) => {
+                        setError("");
+                        selectVersion(selectedGroupId, event.currentTarget.value);
+                      }}>
+                        {versions.map((preset) => <option key={preset.presetId} value={preset.presetId}>
+                          {documentationVersion(preset, copy)}{preset.releaseChannel && ` · ${preset.releaseChannel}`}
+                        </option>)}
+                      </select>
+                      <IconChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                    </span>
+                  </label>
+                  <button type="button" className="knowledge-button" data-testid={`knowledge-refresh-${versionPicker.testId}-versions`} disabled={!!busy} onClick={() => refreshVersions(selectedPreset, versionPicker)}>
+                    <IconRefresh className="h-3.5 w-3.5" aria-hidden="true" />{copy.fetchVersions}
+                  </button>
+                </div>
+                {(busy === "manual-versions" || refreshedGroupId === selectedGroupId) && <p role="status" className="knowledge-muted">{busy === "manual-versions" ? copy.fetchingVersions : copy.versionsRefreshed}</p>}
+              </div>}
+              <div className="knowledge-coverage">
+                {busy === "sync" ? <p role="status">{copy.syncing}{progress?.total ? ` ${progress.current}/${progress.total}` : ""}</p> : engineReady ? <>
+                  <p>{copy.indexedSymbols((engineBase?.tocEntryCount ?? 0).toLocaleString(locale))}{engineBase?.officialPageCount != null && ` · ${copy.cachedPages(engineBase.officialPageCount.toLocaleString(locale))}`}</p>
+                  <p className="knowledge-muted">{copy.coverage}</p>
+                </> : <p>{copy.notDownloaded}</p>}
+                {busy !== "sync" && engineBase?.presetSyncStatus === "partial" && <p className="knowledge-muted" role="status">{copy.partial}</p>}
+              </div>
+              {engineReady && engineBase && busy !== "sync" && <SearchBox key={engineBase.id} base={engineBase} preset={selectedPreset} copy={copy} disabled={!!busy}
+                onCacheUpdated={refreshEngineCache} />}
+            </> : <p className="knowledge-empty" role="status">{presets === null ? copy.loading : copy.noPresets}</p>}
+        </section>
       </div>
     </div>
-  );
+  </dialog>;
+}
+
+export default function KnowledgeModal({ isOpen, ...props }: ModalProps) {
+  return isOpen ? <KnowledgeDialog {...props} /> : null;
 }

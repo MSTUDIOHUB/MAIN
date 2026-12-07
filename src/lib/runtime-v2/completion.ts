@@ -22,6 +22,7 @@ import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
 import { effectiveRuntimeV2CompletionRequirement } from "./completionRequirement";
 import { normalizedEvidenceUrl } from "./readOnlyProgress";
+import { ASK_USER_QUESTIONS } from "../userQuestions";
 
 /** Facts supplied by a store adapter after it has inspected actual tool and
  * validation receipts. Provider wording is intentionally reduced to a
@@ -99,6 +100,8 @@ function completedRuntimeV2ActionFacts(
       const command = event.command;
       if (command.kind !== "execute_tool" && command.kind !== "execute_validation") continue;
       const name = String(command.payload.toolName || "");
+      // User questions settle through their own pause and decision events.
+      if (name === ASK_USER_QUESTIONS) continue;
       const key = actionKey(name, command.payload.arguments || {});
       const readOnly = isRuntimeV2ReadOnlyToolName(name);
       const args = (command.payload.arguments || {}) as Readonly<Record<string, unknown>>;

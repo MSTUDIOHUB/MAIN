@@ -131,6 +131,8 @@ test.beforeEach(async ({ page }) => {
         eventListeners.delete(Number(args?.eventId ?? args?.handler));
         return null;
       }
+      if (cmd === "list_all_session_snapshots" || cmd === "list_legacy_session_files") return [];
+      if (cmd === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
       if (cmd === "get_workspace_root") return gitWorkspace;
       if (cmd === "set_workspace_root" || cmd === "canonicalize_workspace_path") return String(args?.path ?? gitWorkspace);
       if (cmd === "get_system_memory") return { total_gb: 32, available_gb: 24 };

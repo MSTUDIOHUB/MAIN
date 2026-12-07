@@ -2,7 +2,11 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::io::Read;
 use url::Url;
+
+const GODOT_DOCS_HOST: &str = "docs.godotengine.org";
+pub(super) const GODOT_DEFAULT_VERSION: &str = "4.7";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +38,8 @@ pub struct EngineManualPreset {
     pub official_domains: Vec<String>,
     pub search_site_filter: String,
     pub documentation_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_channel: Option<String>,
     #[serde(skip_serializing)]
     pub builtin_toc_entries: Vec<TocSeedEntry>,
     #[serde(skip_serializing)]
@@ -41,14 +47,71 @@ pub struct EngineManualPreset {
 }
 
 pub fn list_engine_manual_presets() -> Vec<EngineManualPreset> {
-    vec![unity6_preset(), tuanjie_preset(), ue6_verse_preset()]
+    vec![unity6_preset(), tuanjie_preset(), ue6_verse_preset(), godot_preset()]
 }
 
 pub fn find_engine_manual_preset(preset_id: &str) -> Option<EngineManualPreset> {
     let normalized = preset_id.trim().to_ascii_lowercase();
+    if let Some(version) = unity_version_for_preset(&normalized) {
+        return Some(unity_version_preset(version, None));
+    }
+    if let Some(version) = super::tuanjie_releases::version_for_preset(&normalized) {
+        return Some(tuanjie_version_preset(version, None));
+    }
+    if let Some(version) = godot_version_for_preset(&normalized) {
+        return Some(godot_version_preset(version, None));
+    }
     list_engine_manual_presets()
         .into_iter()
         .find(|preset| preset.preset_id == normalized)
+}
+
+pub(crate) fn unity_version_parts(version: &str) -> Option<(u16, u16)> {
+    let (major, minor) = version.split_once('.')?;
+    if major.len() != 4 || minor.len() > 3 || !major.bytes().chain(minor.bytes()).all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let major: u16 = major.parse().ok()?;
+    let minor: u16 = minor.parse().ok()?;
+    (major >= 6000 && version == format!("{major}.{minor}")).then_some((major, minor))
+}
+
+pub(super) fn unity_version_for_preset(id: &str) -> Option<&str> {
+    if id == "unity6" {
+        return Some("6000.0");
+    }
+    let version = id.strip_prefix("unity-")?;
+    (version != "6000.0" && unity_version_parts(version).is_some()).then_some(version)
+}
+
+pub(super) fn unity_version_preset(version: &str, release_channel: Option<String>) -> EngineManualPreset {
+    if version == "6000.0" {
+        let mut preset = unity6_preset();
+        if release_channel.is_some() {
+            preset.release_channel = release_channel;
+        }
+        return preset;
+    }
+    let old_base = format!("https://docs.unity3d.com/{version}/Documentation/");
+    let new_base = format!("https://docs.unity.com/en-us/engine/{version}");
+    EngineManualPreset {
+        preset_id: format!("unity-{version}"),
+        name: format!("Unity {version} 官方文档"),
+        description: format!("Unity {version} 官方脚本 API 与用户手册。"),
+        engine_family: "unity6".into(),
+        entry_url: format!("{new_base}/script-reference"),
+        toc_urls: vec![
+            format!("{old_base}ScriptReference/docdata/index.json"),
+            format!("{old_base}Manual/docdata/toc.json"),
+        ],
+        seed_urls: Vec::new(),
+        official_domains: vec!["docs.unity3d.com".into(), "docs.unity.com".into()],
+        search_site_filter: format!("site:docs.unity.com/en-us/engine/{version}"),
+        documentation_version: format!("Unity {version}"),
+        release_channel,
+        builtin_toc_entries: Vec::new(),
+        builtin_docs: Vec::new(),
+    }
 }
 
 fn unity6_preset() -> EngineManualPreset {
@@ -60,7 +123,7 @@ fn unity6_preset() -> EngineManualPreset {
         engine_family: "unity6".to_string(),
         entry_url: format!("{base}index.html"),
         toc_urls: vec![
-            format!("{base}docdata/toc.json"),
+            format!("{base}docdata/index.json"),
             "https://docs.unity3d.com/6000.0/Documentation/Manual/docdata/toc.json".to_string(),
         ],
         seed_urls: vec![
@@ -75,9 +138,10 @@ fn unity6_preset() -> EngineManualPreset {
             format!("{base}Time.html"),
             format!("{base}Coroutine.html"),
         ],
-        official_domains: vec!["docs.unity3d.com".to_string()],
-        search_site_filter: "site:docs.unity3d.com/6000.0/Documentation".to_string(),
+        official_domains: vec!["docs.unity3d.com".to_string(), "docs.unity.com".to_string()],
+        search_site_filter: "site:docs.unity.com/en-us/engine/6000.0".to_string(),
         documentation_version: "Unity 6000.0".to_string(),
+        release_channel: Some("LTS".into()),
         builtin_toc_entries: vec![
             TocSeedEntry {
                 symbol: "UnityEngine.Awaitable".to_string(),
@@ -152,7 +216,29 @@ public class PlayerController : MonoBehaviour
     }
 }
 
-fn tuanjie_preset() -> EngineManualPreset {
+pub(super) fn tuanjie_version_preset(version: &str, release_channel: Option<String>) -> EngineManualPreset {
+    let root = format!("{}{version}/", super::tuanjie_releases::TUANJIE_DOCS_ROOT);
+    EngineManualPreset {
+        preset_id: format!("tuanjie-{version}"),
+        name: format!("团结引擎 {version} 官方文档"),
+        description: format!("团结引擎 {version} 脚本 API 与用户手册。"),
+        engine_family: "tuanjie".into(),
+        entry_url: format!("{root}Manual/index.html"),
+        toc_urls: vec![
+            format!("{root}ScriptReference/docdata/index.json"),
+            format!("{root}Manual/docdata/toc.json"),
+        ],
+        seed_urls: Vec::new(),
+        official_domains: vec!["docs.unity.cn".into()],
+        search_site_filter: format!("site:docs.unity.cn/cn/tuanjiemanual/{version}"),
+        documentation_version: format!("Tuanjie {version}"),
+        release_channel,
+        builtin_toc_entries: Vec::new(),
+        builtin_docs: Vec::new(),
+    }
+}
+
+pub(super) fn tuanjie_preset() -> EngineManualPreset {
     let script_base = "https://docs.unity.cn/cn/tuanjiemanual/ScriptReference/";
     let manual_base = "https://docs.unity.cn/cn/tuanjiemanual/Manual/";
     EngineManualPreset {
@@ -162,7 +248,7 @@ fn tuanjie_preset() -> EngineManualPreset {
         engine_family: "tuanjie".to_string(),
         entry_url: format!("{manual_base}index.html"),
         toc_urls: vec![
-            format!("{script_base}docdata/toc.json"),
+            format!("{script_base}docdata/index.json"),
             format!("{manual_base}docdata/toc.json"),
         ],
         seed_urls: vec![
@@ -176,6 +262,7 @@ fn tuanjie_preset() -> EngineManualPreset {
         official_domains: vec!["docs.unity.cn".to_string(), "unity.cn".to_string()],
         search_site_filter: "site:docs.unity.cn/cn/tuanjiemanual".to_string(),
         documentation_version: "Tuanjie official rolling documentation".to_string(),
+        release_channel: None,
         builtin_toc_entries: vec![
             TocSeedEntry {
                 symbol: "WeChatWASM.WX".to_string(),
@@ -236,16 +323,21 @@ public class HarmonyBridge
 }
 
 fn ue6_verse_preset() -> EngineManualPreset {
-    let doc_base = "https://dev.epicgames.com/documentation/en-us/uefn/";
+    let doc_base = "https://dev.epicgames.com/documentation/en-us/fortnite/";
+    let language_guide = format!("{doc_base}programming-with-verse-in-unreal-editor-for-fortnite");
     EngineManualPreset {
         preset_id: "ue6_verse".to_string(),
-        name: "UE6 / UEFN Verse 代码手册".to_string(),
-        description: "Unreal Engine / UEFN 官方 Verse 语言参考手册与核心模块 API（涵盖类型系统、<decides><transacts> 失败上下文、sync/race/rush 并发及 Devices/SceneGraph API）。".to_string(),
+        name: "UEFN Verse 官方文档".to_string(),
+        description: "Epic 官方 Verse 语言参考与 UEFN API 模块。".to_string(),
         engine_family: "ue6_verse".to_string(),
-        entry_url: format!("{doc_base}verse-language-reference"),
+        entry_url: language_guide.clone(),
         toc_urls: vec![
-            format!("{doc_base}verse-language-reference"),
+            language_guide,
             format!("{doc_base}verse-api"),
+            format!("{doc_base}verse-api/fortnitedotcom/devices"),
+            format!("{doc_base}verse-api/versedotorg/verse"),
+            format!("{doc_base}verse-api/versedotorg/simulation"),
+            format!("{doc_base}verse-api/versedotorg/scenegraph"),
         ],
         seed_urls: vec![
             format!("{doc_base}verse-language-reference"),
@@ -257,8 +349,9 @@ fn ue6_verse_preset() -> EngineManualPreset {
             format!("{doc_base}create-your-own-device-using-verse"),
         ],
         official_domains: vec!["dev.epicgames.com".to_string()],
-        search_site_filter: "site:dev.epicgames.com/documentation/fortnite verse".to_string(),
+        search_site_filter: "site:dev.epicgames.com/documentation fortnite verse".to_string(),
         documentation_version: "UEFN official rolling Verse documentation".to_string(),
+        release_channel: None,
         builtin_toc_entries: vec![
             TocSeedEntry {
                 symbol: "creative_device".to_string(),
@@ -357,6 +450,62 @@ game_round_controller := class(creative_device):
     }
 }
 
+pub(super) fn godot_version_minor(version: &str) -> Option<u16> {
+    let minor = version.strip_prefix("4.")?;
+    if minor.len() > 3 || !minor.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value: u16 = minor.parse().ok()?;
+    (version == format!("4.{value}")).then_some(value)
+}
+
+pub(super) fn godot_version_for_preset(id: &str) -> Option<&str> {
+    if id == "godot" {
+        return Some(GODOT_DEFAULT_VERSION);
+    }
+    let version = id.strip_prefix("godot-")?;
+    (version != GODOT_DEFAULT_VERSION && godot_version_minor(version).is_some()).then_some(version)
+}
+
+pub(crate) fn godot_docs_version(url: &Url) -> Option<&str> {
+    if url.scheme() != "https" || url.host_str() != Some(GODOT_DOCS_HOST)
+        || url.port().is_some() || !url.username().is_empty() || url.password().is_some()
+    {
+        return None;
+    }
+    let (version, _) = url.path().strip_prefix("/en/")?.split_once('/')?;
+    godot_version_minor(version).map(|_| version)
+}
+
+pub(crate) fn godot_inventory_version(url: &Url) -> Option<&str> {
+    let version = godot_docs_version(url)?;
+    (url.path() == format!("/en/{version}/objects.inv")).then_some(version)
+}
+
+fn godot_preset() -> EngineManualPreset {
+    godot_version_preset(GODOT_DEFAULT_VERSION, None)
+}
+
+pub(super) fn godot_version_preset(version: &str, release_channel: Option<String>) -> EngineManualPreset {
+    let base = format!("https://{GODOT_DOCS_HOST}/en/{version}/");
+    let preset_id = if version == GODOT_DEFAULT_VERSION { "godot".into() } else { format!("godot-{version}") };
+    EngineManualPreset {
+        preset_id,
+        name: "Godot / GDScript 官方文档".into(),
+        description: format!("Godot {version} 官方 GDScript 语言指南、内置函数及引擎类 API。"),
+        engine_family: "godot".into(),
+        entry_url: format!("{base}tutorials/scripting/gdscript/index.html"),
+        toc_urls: vec![format!("{base}objects.inv")],
+        seed_urls: Vec::new(),
+        official_domains: vec![GODOT_DOCS_HOST.into()],
+        search_site_filter: format!("site:{GODOT_DOCS_HOST}/en/{version}/"),
+        documentation_version: format!("Godot {version}"),
+        release_channel,
+        builtin_toc_entries: Vec::new(),
+        builtin_docs: Vec::new(),
+    }
+}
+
 impl EngineManualPreset {
     pub fn allows_document_url(&self, url: &Url) -> bool {
         if url.scheme() != "https"
@@ -374,14 +523,36 @@ impl EngineManualPreset {
         {
             return false;
         }
+        if let Some(version) = unity_version_for_preset(&self.preset_id) {
+            return allows_versioned_unity_document(url, version);
+        }
+        if let Some(version) = super::tuanjie_releases::version_for_preset(&self.preset_id) {
+            return url.host_str() == Some("docs.unity.cn")
+                && path.strip_prefix("/cn/tuanjiemanual/").and_then(|path| path.split_once('/'))
+                    .is_some_and(|(release, article)| release == version
+                        && (article.starts_with("Manual/") || article.starts_with("ScriptReference/")));
+        }
+        if let Some(version) = godot_version_for_preset(&self.preset_id) {
+            return godot_docs_version(url) == Some(version)
+                && path.strip_prefix(&format!("/en/{version}/")).is_some_and(|path| {
+                    path == "objects.inv" || (path.ends_with(".html")
+                        && (path.starts_with("classes/")
+                            || path.starts_with("tutorials/scripting/gdscript/")
+                            || path.starts_with("tutorials/migrating/")))
+                });
+        }
         match (self.preset_id.as_str(), url.host_str()) {
-            ("unity6", Some("docs.unity3d.com")) => path.starts_with("/6000.0/Documentation/"),
             ("tuanjie", Some("docs.unity.cn")) => {
                 path.starts_with("/cn/tuanjiemanual/Manual/")
                     || path.starts_with("/cn/tuanjiemanual/ScriptReference/")
             }
             ("ue6_verse", Some("dev.epicgames.com")) => {
-                ["/documentation/en-us/uefn/", "/documentation/fortnite/"]
+                [
+                    "/documentation/en-us/fortnite/",
+                    "/documentation/fortnite/",
+                    "/documentation/en-us/uefn/",
+                    "/documentation/uefn/",
+                ]
                     .into_iter()
                     .filter_map(|prefix| path.strip_prefix(prefix))
                     .any(|suffix| {
@@ -395,9 +566,29 @@ impl EngineManualPreset {
         }
     }
 
+    pub fn catalog_snapshot_key(&self, url: &str) -> String {
+        // Keep search-index updates on the same snapshot used by older clients.
+        if self.preset_id == "ue6_verse" {
+            return url.replace("/en-us/fortnite/", "/en-us/uefn/")
+                .replace("/programming-with-verse-in-unreal-editor-for-fortnite", "/verse-language-reference");
+        }
+        url.replace("/docdata/index.json", "/docdata/toc.json")
+    }
+
     pub fn document_url(&self, mut url: Url) -> Option<Url> {
         if !self.allows_document_url(&url) {
             return None;
+        }
+        if self.engine_family == "godot" {
+            // Sphinx anchors identify distinct, publisher-documented API members.
+            if url.path().ends_with("/objects.inv") || url.fragment().is_some_and(|fragment| {
+                fragment.is_empty() || fragment.len() > 256
+                    || !fragment.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            }) {
+                return None;
+            }
+            url.set_query(None);
+            return Some(url);
         }
         url.set_fragment(None);
         // Locale is part of the documentation identity. Discard tracking data.
@@ -411,6 +602,112 @@ impl EngineManualPreset {
         }
         Some(url)
     }
+}
+
+fn allows_versioned_unity_document(url: &Url, version: &str) -> bool {
+    let Some(mut path) = url.path_segments() else { return false };
+    match url.host_str() {
+        Some("docs.unity3d.com") => {
+            path.next() == Some(version)
+                && path.next() == Some("Documentation")
+                && matches!(path.next(), Some("Manual" | "ScriptReference"))
+                && path.next().is_some_and(|part| !part.is_empty())
+        }
+        Some("docs.unity.com") => {
+            path.next().is_some_and(|locale| locale.eq_ignore_ascii_case("en-us"))
+                && path.next() == Some("engine")
+                && path.next() == Some(version)
+                && matches!(path.next(), Some("manual" | "script-reference"))
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn decode_godot_inventory(data: &[u8], version: &str) -> Result<String, String> {
+    const MAX_EXPANDED_BYTES: u64 = 16 * 1024 * 1024;
+    let mut parts = data.splitn(5, |&byte| byte == b'\n');
+    for expected in [
+        "# Sphinx inventory version 2",
+        "# Project: Godot Engine",
+        &format!("# Version: {version}"),
+        "# The remainder of this file is compressed using zlib.",
+    ] {
+        if parts.next() != Some(expected.as_bytes()) {
+            return Err("KNOWLEDGE_GODOT_INVALID_INVENTORY".into());
+        }
+    }
+    let compressed = parts.next().ok_or("KNOWLEDGE_GODOT_INVALID_INVENTORY")?;
+    let mut contents = String::new();
+    flate2::read::ZlibDecoder::new(compressed)
+        .take(MAX_EXPANDED_BYTES + 1)
+        .read_to_string(&mut contents)
+        .map_err(|error| format!("KNOWLEDGE_GODOT_INVALID_INVENTORY: {error}"))?;
+    if contents.len() as u64 > MAX_EXPANDED_BYTES {
+        return Err("KNOWLEDGE_GODOT_INVENTORY_TOO_LARGE".into());
+    }
+    Ok(contents)
+}
+
+fn parse_godot_inventory(preset: &EngineManualPreset, root: &Url, raw: &str) -> Vec<TocSeedEntry> {
+    let pattern = Regex::new(r"^(.+?) (std:doc|std:label) -?\d+ (\S+) (.+)$").unwrap();
+    let mut pages = std::collections::HashMap::new();
+    let mut members = Vec::new();
+    for captures in raw.lines().filter_map(|line| pattern.captures(line)) {
+        let (_, [name, role, link, label]) = captures.extract();
+        if link.starts_with("classes/") {
+            if role == "std:doc" && label != "-" {
+                pages.insert(link, label);
+            } else if role == "std:label" {
+                members.push((name, link));
+            }
+        } else if (link.starts_with("tutorials/scripting/gdscript/") || link.starts_with("tutorials/migrating/")) && label != "-" {
+            members.push((label, link));
+        }
+    }
+    let mut entries: Vec<_> = pages.iter().filter_map(|(link, label)| {
+        godot_catalog_entry(preset, root, link, (*label).into())
+    }).collect();
+    for (name, link) in members {
+        let symbol = if link.starts_with("classes/") {
+            let Some((class_page, _)) = link.split_once('#') else { continue };
+            let Some(class_name) = pages.get(class_page) else { continue };
+            let Some((_, member)) = ["_method_", "_property_", "_signal_", "_constant_", "_enum_", "_annotation_", "_constructor_", "_operator_"]
+                .iter().find_map(|marker| name.split_once(marker)) else { continue };
+            format!("{class_name}.{member}")
+        } else {
+            name.to_string()
+        };
+        if let Some(entry) = godot_catalog_entry(preset, root, link, symbol) {
+            entries.push(entry);
+        }
+    }
+    entries.sort_unstable_by(|a, b| a.url.cmp(&b.url).then(a.symbol.cmp(&b.symbol)));
+    entries
+}
+
+fn godot_catalog_entry(preset: &EngineManualPreset, root: &Url, link: &str, symbol: String) -> Option<TocSeedEntry> {
+    Some(TocSeedEntry {
+        title: symbol.clone(),
+        symbol,
+        url: preset.document_url(root.join(link).ok()?)?.to_string(),
+    })
+}
+
+fn json_catalog_entry(
+    preset: &EngineManualPreset,
+    root: &Url,
+    link: &str,
+    title: &str,
+) -> Option<TocSeedEntry> {
+    let mut url = root.join(link).ok()?;
+    if !url.path().ends_with(".html") && !link.starts_with("https://") {
+        url.set_path(&format!("{}.html", url.path()));
+    }
+    Some(TocSeedEntry {
+        symbol: link.split('#').next()?.replace('-', "."),
+        title: title.trim().to_owned(),
+        url: preset.document_url(url)?.to_string(),
+    })
 }
 
 fn parse_json_toc(
@@ -437,17 +734,8 @@ fn parse_json_toc(
             .map(str::trim)
             .filter(|title| !title.is_empty())
         {
-            if let Ok(mut url) = root.join(link) {
-                if !url.path().ends_with(".html") && !link.starts_with("https://") {
-                    url.set_path(&format!("{}.html", url.path()));
-                }
-                if let Some(url) = preset.document_url(url) {
-                    entries.push(TocSeedEntry {
-                        symbol: link.replace('-', "."),
-                        title: title.to_string(),
-                        url: url.to_string(),
-                    });
-                }
+            if let Some(entry) = json_catalog_entry(preset, root, link, title) {
+                entries.push(entry);
             }
         }
     }
@@ -466,7 +754,20 @@ pub fn parse_toc_payload(
         return Err("KNOWLEDGE_TOC_OUTSIDE_PRESET".into());
     }
     let mut entries = Vec::new();
-    if base.path().ends_with("/docdata/toc.json") {
+    if godot_inventory_version(&base).is_some() {
+        entries = parse_godot_inventory(preset, &base, raw_content);
+    } else if base.path().ends_with("/docdata/index.json") {
+        #[derive(Deserialize)]
+        struct SearchIndex {
+            pages: Vec<(String, String)>,
+        }
+        let index = serde_json::from_str::<SearchIndex>(raw_content)
+            .map_err(|err| format!("KNOWLEDGE_TOC_INVALID_SEARCH_INDEX: {err}"))?;
+        let root = base.join("../").map_err(|err| err.to_string())?;
+        entries.extend(index.pages.iter()
+            .filter(|(link, title)| !link.trim().is_empty() && !title.trim().is_empty())
+            .filter_map(|(link, title)| json_catalog_entry(preset, &root, link.trim(), title)));
+    } else if base.path().ends_with("/docdata/toc.json") {
         let tree: Value = serde_json::from_str(raw_content)
             .map_err(|err| format!("KNOWLEDGE_TOC_INVALID_JSON: {err}"))?;
         let root = base.join("../").map_err(|err| err.to_string())?;
@@ -475,7 +776,10 @@ pub fn parse_toc_payload(
         let anchors = Regex::new(r#"(?is)<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>"#)
             .expect("constant TOC anchor pattern");
         let tags = Regex::new(r"(?is)<[^>]+>").expect("constant HTML tag pattern");
-        for captures in anchors.captures_iter(raw_content) {
+        let article = Regex::new(r"(?is)<article\b[^>]*>(.*?)</article>")
+            .expect("constant HTML article pattern");
+        let content = article.captures(raw_content).and_then(|capture| capture.get(1));
+        for captures in anchors.captures_iter(content.map_or(raw_content, |article| article.as_str())) {
             let href = captures[1].trim();
             if href.is_empty() || href.starts_with('#') {
                 continue;
@@ -487,6 +791,11 @@ pub fn parse_toc_payload(
             else {
                 continue;
             };
+            if url.path() == base.path()
+                || (base.path().contains("/verse-api") && !url.path().contains("/verse-api/"))
+            {
+                continue;
+            }
             let title = tags
                 .replace_all(&captures[2], " ")
                 .split_whitespace()
@@ -494,12 +803,10 @@ pub fn parse_toc_payload(
                 .join(" ");
             if !title.is_empty() {
                 entries.push(TocSeedEntry {
-                    symbol: url
-                        .path()
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or_default()
-                        .replace('-', " "),
+                    symbol: url.path().split_once("/verse-api/").map_or_else(
+                        || title.clone(),
+                        |(_, symbol)| symbol.to_owned(),
+                    ),
                     title,
                     url: url.to_string(),
                 });
@@ -519,13 +826,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tuanjie_pinned_preset_keeps_its_publisher_index_and_members_on_the_exact_release() {
+        let preset = find_engine_manual_preset("tuanjie-1.10").unwrap();
+        assert_eq!(preset.documentation_version, "Tuanjie 1.10");
+        let reference = "https://docs.unity.cn/cn/tuanjiemanual/1.10/ScriptReference/GameObject.SetActive.html";
+        let input = r#"{"pages":[["GameObject.SetActive","GameObject.SetActive"],["https://docs.unity.cn/cn/tuanjiemanual/1.9/ScriptReference/Old.html","Old API"]]}"#;
+        let entries = parse_toc_payload(&preset, &preset.toc_urls[0], input).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].url, reference);
+        for invalid in [
+            "https://docs.unity.cn/cn/tuanjiemanual/1.11/ScriptReference/GameObject.SetActive.html",
+            "https://docs.unity.cn/cn/tuanjiemanual/ScriptReference/GameObject.SetActive.html",
+            "https://docs.unity.cn/cn/tuanjiemanual/1.10/ScriptReference/foo%2fold.html",
+        ] {
+            assert!(!preset.allows_document_url(&Url::parse(invalid).unwrap()));
+        }
+        assert!(find_engine_manual_preset("tuanjie-1.010").is_none());
+    }
+
+    #[test]
     fn nested_toc_keeps_parent_nodes_and_correct_document_roots() {
         let preset = tuanjie_preset();
         let tree = r#"{"title":"Parent","link":"Parent","children":[
           {"title":"Child","link":"Parent.Child#example"},
           {"title":"Other version","link":"https://docs.unity3d.com/6000.0/Documentation/Manual/outside.html"}
         ]}"#;
-        let entries = parse_toc_payload(&preset, &preset.toc_urls[0], tree).unwrap();
+        let toc_url = preset.catalog_snapshot_key(&preset.toc_urls[0]);
+        let entries = parse_toc_payload(&preset, &toc_url, tree).unwrap();
         assert_eq!(entries.len(), 2);
         assert!(entries[0].url.ends_with("/ScriptReference/Parent.html"));
         assert!(entries[1]
@@ -536,17 +863,80 @@ mod tests {
     }
 
     #[test]
+    fn publisher_search_index_includes_type_members() {
+        let preset = unity6_preset();
+        let raw = r#"{"pages":[["Pool.ObjectPool_1","ObjectPool<T0>"],
+          ["Pool.ObjectPool_1.Get","ObjectPool<T0>.Get"],
+          ["Rigidbody-linearVelocity","Rigidbody.linearVelocity"],
+          ["https://outside.example/Other","Other"]],"searchIndex":{"ignored":[1,2]}}"#;
+        let entries = parse_toc_payload(&preset, &preset.toc_urls[0], raw).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[1].symbol, "Pool.ObjectPool_1.Get");
+        assert_eq!(entries[1].title, "ObjectPool<T0>.Get");
+        assert!(entries[1].url.ends_with("/ScriptReference/Pool.ObjectPool_1.Get.html"));
+        assert_eq!(entries[2].symbol, "Rigidbody.linearVelocity");
+    }
+
+    #[test]
+    fn godot_inventory_keeps_member_anchors_and_rejects_other_releases() {
+        use std::io::Write;
+
+        let rows = r#"classes/class_characterbody2d std:doc -1 classes/class_characterbody2d.html CharacterBody2D
+class_characterbody2d_method_move_and_slide std:label -1 classes/class_characterbody2d.html#class-characterbody2d-method-move-and-slide -
+class_characterbody2d_property_velocity std:label -1 classes/class_characterbody2d.html#class-characterbody2d-property-velocity -
+classes/class_@gdscript std:doc -1 classes/class_%40gdscript.html @GDScript
+class_@gdscript_method_preload std:label -1 classes/class_%40gdscript.html#class-gdscript-method-preload -
+class_@gdscript_annotation_@export std:label -1 classes/class_%40gdscript.html#class-gdscript-annotation-export -
+tutorials/scripting/gdscript/gdscript_basics std:doc -1 tutorials/scripting/gdscript/gdscript_basics.html GDScript reference
+outside std:doc -1 ../stable/classes/class_node.html Outside
+"#;
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(rows.as_bytes()).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let envelope = |version: &str| {
+            let mut result = format!("# Sphinx inventory version 2\n# Project: Godot Engine\n# Version: {version}\n# The remainder of this file is compressed using zlib.\n").into_bytes();
+            result.extend_from_slice(&compressed);
+            result
+        };
+        let preset = godot_preset();
+        let raw = decode_godot_inventory(&envelope("4.7"), "4.7").unwrap();
+        let entries = parse_toc_payload(&preset, &preset.toc_urls[0], &raw).unwrap();
+        assert_eq!(entries.len(), 7);
+        for (symbol, fragment) in [
+            ("CharacterBody2D.move_and_slide", "#class-characterbody2d-method-move-and-slide"),
+            ("CharacterBody2D.velocity", "#class-characterbody2d-property-velocity"),
+            ("@GDScript.preload", "#class-gdscript-method-preload"),
+            ("@GDScript.@export", "#class-gdscript-annotation-export"),
+        ] {
+            assert!(entries.iter().any(|entry| entry.symbol == symbol && entry.url.ends_with(fragment)));
+        }
+        assert!(decode_godot_inventory(&envelope("4.8"), "4.7").is_err());
+        assert!(decode_godot_inventory(b"generic HTML", "4.7").is_err());
+        assert!(!preset.allows_document_url(&Url::parse("https://docs.godotengine.org/en/stable/classes/class_node.html").unwrap()));
+        let older = find_engine_manual_preset("godot-4.6").unwrap();
+        assert_eq!(older.engine_family, "godot");
+        assert!(!older.allows_document_url(&Url::parse(&preset.toc_urls[0]).unwrap()));
+        assert!(parse_toc_payload(&older, &preset.toc_urls[0], &raw).is_err());
+        assert!(find_engine_manual_preset("godot-4.7").is_none());
+        let raw = decode_godot_inventory(&envelope("4.6"), "4.6").unwrap();
+        assert!(parse_toc_payload(&older, &older.toc_urls[0], &raw).unwrap()[0].url.starts_with("https://docs.godotengine.org/en/4.6/"));
+    }
+
+    #[test]
     fn document_scope_rejects_wrong_versions_and_external_redirect_targets() {
         let preset = unity6_preset();
         let original = Url::parse(&preset.entry_url).unwrap();
         for target in [
             "https://docs.unity3d.com/6000.0/Documentation/Manual/MonoBehaviour.html",
+            "https://docs.unity.com/en-us/engine/6000.0/script-reference/unityengine/rigidbody/linearvelocity",
             "../Manual/MonoBehaviour.html",
         ] {
             assert!(preset.allows_document_url(&original.join(target).unwrap()));
         }
         for target in [
             "https://docs.unity3d.com/2022.3/Documentation/ScriptReference/Other.html",
+            "https://docs.unity.com/en-us/engine/6000.6/script-reference/unityengine/rigidbody/linearvelocity",
+            "https://docs.unity.com/en-us/engine/6000.0/other/file",
             "https://docs.unity3d.com.example.org/6000.0/Documentation/Other.html",
             "http://docs.unity3d.com/6000.0/Documentation/Other.html",
             "/6000.0/Documentation/%2f%2e%2e/Other.html",
@@ -556,6 +946,29 @@ mod tests {
                 "{target}"
             );
         }
+    }
+
+    #[test]
+    fn unity_release_presets_pin_both_publisher_hosts_to_the_exact_version() {
+        let preset = find_engine_manual_preset("unity-6000.3").unwrap();
+        assert_eq!(preset.documentation_version, "Unity 6000.3");
+        assert_eq!(preset.toc_urls[0], "https://docs.unity3d.com/6000.3/Documentation/ScriptReference/docdata/index.json");
+        for url in [
+            "https://docs.unity3d.com/6000.3/Documentation/ScriptReference/Rigidbody-linearVelocity.html",
+            "https://docs.unity.com/en-US/engine/6000.3/script-reference/unityengine/rigidbody/linearvelocity",
+        ] {
+            assert!(preset.document_url(Url::parse(url).unwrap()).is_some());
+        }
+        for url in [
+            "https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Rigidbody-linearVelocity.html",
+            "https://docs.unity.com/en-US/engine/6000.30/script-reference/unityengine/rigidbody/linearvelocity",
+            "https://docs.unity.com/en-us/engine/7000.0/script-reference/unityengine/rigidbody/linearvelocity",
+        ] {
+            assert!(preset.document_url(Url::parse(url).unwrap()).is_none());
+        }
+        assert!(find_engine_manual_preset("unity-6000.0").is_none());
+        assert!(find_engine_manual_preset("unity-6000.1.7").is_none());
+        assert_eq!(find_engine_manual_preset("unity6").unwrap().documentation_version, "Unity 6000.0");
     }
 
     #[test]

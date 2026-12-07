@@ -17,6 +17,7 @@ import SettingsModal from "./components/SettingsModal";
 import SkillsModal from "./components/SkillsModal";
 import KnowledgeModal from "./components/KnowledgeModal";
 import ThemeStyles from "./components/ThemeStyles";
+import WorkspaceActionDialog, { type WorkspaceDestructiveAction } from "./components/WorkspaceActionDialog";
 import {
   useAppStore,
   translations,
@@ -59,6 +60,7 @@ import {
   canonicalizeWorkspacePath,
 } from "./lib/ipc";
 import { resolveSessionTranscriptPageMetadata } from "./lib/sessionTranscriptPaging";
+import { parseSessionRuntimeKey } from "./lib/sessionTypes";
 import {
   type AttachmentPickerResult,
   type AttachedFile,
@@ -87,7 +89,7 @@ import {
 } from "./lib/actionRequest";
 import { MAIN_THREAD_EVENT_SCHEMA_VERSION } from "./lib/turnEvents";
 import { } from "./lib/submit/turnSubmission";
-import { deferSubmissionForWorkspaceClear } from "./store/workspaceClearSubmissionBarrier";
+import { deferSubmissionForWorkspaceClear, isWorkspaceClearSubmissionBarrierActive } from "./store/workspaceClearSubmissionBarrier";
 import {
   captureSessionRestoreRevisionFence,
   isSessionRestoreRevisionFenceCurrent,
@@ -99,6 +101,7 @@ import {
 } from "./store/sessionAdmissionReadiness";
 import {
   acceptWorkspaceComposerInstruction,
+  resolveComposerSubmissionText,
   type WorkspaceComposerIntentSnapshot,
 } from "./store/workspaceComposerIntentAdmission";
 import {
@@ -221,6 +224,14 @@ type PendingSessionDelete = {
   title: string;
   workspaceLabel: string;
 } | null;
+
+type PendingWorkspaceAction = {
+  action: WorkspaceDestructiveAction;
+  path: string;
+  workspaceName: string;
+  busy: boolean;
+  error: string;
+};
 
 type ModelRuntimeLock = {
   isLocked: boolean;
@@ -701,6 +712,7 @@ export default function App() {
   const currentSessionId = useAppStore((s) => s.currentSessionId);
   const setCurrentWorkspace = useAppStore((s) => s.setCurrentWorkspace);
   const addWorkspaceEntry = useAppStore((s) => s.addWorkspaceEntry);
+  const setWorkspacePinned = useAppStore((s) => s.setWorkspacePinned);
   const removeWorkspaceEntry = useAppStore((s) => s.removeWorkspaceEntry);
   const addSession = useAppStore((s) => s.addSession);
   const removeSession = useAppStore((s) => s.removeSession);
@@ -725,6 +737,7 @@ export default function App() {
   const feishuStartingRef = useRef(false);
   const sessionSaveTimerRef = useRef<number | null>(null);
   const sessionTranscriptCacheRef = useRef<Map<string, SessionTranscriptCacheEntry>>(new Map());
+  const workspaceSessionReadGenerations = useRef(new Map<string, number>());
   const sessionRecoveryAttemptRef = useRef<string>("");
   const lastSessionRuntimeSignatureRef = useRef<string>("");
   const sessionRestoreTokenRef = useRef(0);
@@ -734,6 +747,7 @@ export default function App() {
   const [sessionMigrationError, setSessionMigrationError] = useState<string | null>(null);
   const [sessionMigrationAttempt, setSessionMigrationAttempt] = useState(0);
   const [pendingSessionDelete, setPendingSessionDelete] = useState<PendingSessionDelete>(null);
+  const [pendingWorkspaceAction, setPendingWorkspaceAction] = useState<PendingWorkspaceAction | null>(null);
 
   // ── Agent State (from store, replaces all inline implementations) ─────
   const taskFlow = useAppStore((s) => s.taskFlow);
@@ -935,10 +949,16 @@ export default function App() {
     scopeKey: string,
     options: { rebuildIndex?: boolean } = {},
   ) => {
+    const generation = workspaceSessionReadGenerations.current.get(scopeKey);
+    if (isWorkspaceClearSubmissionBarrierActive(scopeKey)) return [];
     try {
       let diskSessions = options.rebuildIndex
         ? await rebuildProjectSessionsIndex(scopeKey)
         : await listProjectSessions(scopeKey);
+      if (generation !== workspaceSessionReadGenerations.current.get(scopeKey) ||
+          isWorkspaceClearSubmissionBarrierActive(scopeKey)) {
+        return useAppStore.getState().sessionsByWorkspace[scopeKey] || [];
+      }
       const existingBeforeMerge = useAppStore.getState().sessionsByWorkspace[scopeKey] || [];
       const existingTemporaryIds = new Set(
         existingBeforeMerge
@@ -1516,6 +1536,7 @@ export default function App() {
     images?: string[],
     submitOptions?: {
       queuedUserMessageId?: string;
+      onWorkspaceAccepted?: (owner: { sessionKey: string; sessionEpoch: string }) => void;
       workspaceComposerIntentSnapshot?: WorkspaceComposerIntentSnapshot;
       workspaceSubmissionPayloadSnapshot?: {
         contextMentions: string[];
@@ -1525,14 +1546,16 @@ export default function App() {
     },
   ) => {
     const state = useAppStore.getState();
+    const composerIntent = submitOptions?.workspaceComposerIntentSnapshot;
+    const language = state.config.language === "en" ? "en" : "zh";
     const isWorkspaceSession = !!String(state.currentWorkspace || "").trim() &&
       resolveSessionWorkspaceKey(state.currentWorkspace) !== GLOBAL_CHAT_KEY;
     if (isWorkspaceSession && !submitOptions?.queuedUserMessageId) {
       const acceptance = await acceptWorkspaceComposerInstruction({
         text,
         images,
-        language: state.config.language === "en" ? "en" : "zh",
-        intentSnapshot: submitOptions?.workspaceComposerIntentSnapshot,
+        language,
+        intentSnapshot: composerIntent,
         payloadSnapshot: {
           contextMentions: submitOptions?.workspaceSubmissionPayloadSnapshot
             ? submitOptions.workspaceSubmissionPayloadSnapshot.contextMentions
@@ -1557,8 +1580,11 @@ export default function App() {
         textChars: text.length,
         images: images?.length ?? 0,
       });
+      if (acceptance.accepted) submitOptions?.onWorkspaceAccepted?.(acceptance.receipt);
       return acceptance.accepted;
     }
+    if (composerIntent?.lockedComposerRules) return false;
+    const submissionText = resolveComposerSubmissionText(text, composerIntent, language);
     const visibleSessionKey = resolveSessionRuntimeKey(resolveSessionWorkspaceKey(state.currentWorkspace), state.currentSessionId) || "";
     const queuedReplay = submitOptions?.queuedUserMessageId
       ? state.queuedUserMessage?.id === submitOptions.queuedUserMessageId &&
@@ -1578,10 +1604,14 @@ export default function App() {
     const knowledgeReferencesSnapshot = queuedReplay
       ? [...(queuedReplay.knowledgeReferences || [])]
       : [...(submitOptions?.workspaceSubmissionPayloadSnapshot?.knowledgeReferences || [])];
-    const explicitComposerIntent = queuedReplay?.runtimeIntentOverride === "plan"
-      ? "plan" : submitOptions?.workspaceComposerIntentSnapshot?.lockedComposerIntent || undefined;
+    const lockedIntent = queuedReplay?.runtimeIntentOverride === "plan"
+      ? "plan" : composerIntent?.lockedComposerIntent || undefined;
+    const planInterviewMode = queuedReplay?.planInterviewMode || (composerIntent?.lockedComposerGrill
+      ? lockedIntent === "plan" ? "grill_then_plan" : "grill"
+      : undefined);
+    const explicitComposerIntent = planInterviewMode ? "plan" : lockedIntent;
     const hasPayload =
-      text.trim().length > 0 ||
+      submissionText.trim().length > 0 ||
       knowledgeReferencesSnapshot.length > 0 ||
       contextMentionsSnapshot.length > 0 ||
       attachedFilesSnapshot.length > 0 ||
@@ -1600,19 +1630,20 @@ export default function App() {
         isGenerating: state.isGenerating,
       });
       if (queuedReplay) return false;
-      return !!state.queueUserMessage(text, images, {
+      return !!state.queueUserMessage(submissionText, images, {
         afterTurnId: state.currentTurnId || undefined,
         contextMentions: contextMentionsSnapshot,
         attachedFiles: attachedFilesSnapshot,
         knowledgeReferences: knowledgeReferencesSnapshot,
-        ...(explicitComposerIntent ? { runtimeIntentOverride: explicitComposerIntent } : {}),
+        ...(lockedIntent ? { runtimeIntentOverride: lockedIntent } : {}),
+        ...(planInterviewMode ? { planInterviewMode } : {}),
 
       });
     }
 
     appendDebugLog("info", "ui.sendMessage", {
       phase: "accepted",
-      textChars: text.length,
+      textChars: submissionText.length,
       images: images?.length ?? 0,
       contextMentions: contextMentionsSnapshot.length,
       attachedFiles: attachedFilesSnapshot.length,
@@ -1623,12 +1654,13 @@ export default function App() {
 
     const dispatch = (onQueuedReplayPreflight?: (settled: Promise<unknown>) => void) => {
       const latest = useAppStore.getState();
-      return latest.sendMessage(text, images, {
+      return latest.sendMessage(submissionText, images, {
         contextMentionsSnapshot,
         attachedFilesSnapshot,
         knowledgeReferencesSnapshot,
         ...(explicitComposerIntent ? { explicitIntent: explicitComposerIntent } : {}),
-        ...(submitOptions?.workspaceComposerIntentSnapshot ? { subagentPreferenceOverride: submitOptions.workspaceComposerIntentSnapshot.subagentPreference } : {}),
+        ...(planInterviewMode ? { planInterviewMode } : {}),
+        ...(composerIntent ? { subagentPreferenceOverride: composerIntent.subagentPreference } : {}),
 
         submissionOriginSessionKey,
         ...(queuedReplay
@@ -2501,7 +2533,7 @@ export default function App() {
 
   const handleOpenWorkspacePath = async (
     path: string,
-    options: { selectFirstSession?: boolean; rebuildIndex?: boolean } = {},
+    options: { selectFirstSession?: boolean; rebuildIndex?: boolean; existingOnly?: boolean } = {},
   ) => {
     const rawPath = String(path || "").trim();
     if (!rawPath) return;
@@ -2513,11 +2545,16 @@ export default function App() {
       } catch {
         stablePath = await setWorkspaceRootIpc(rawPath);
       }
-      const wasKnownWorkspace = useAppStore.getState().workspaces.some((entry: any) => entry.path === stablePath);
+      const workspaces = useAppStore.getState().workspaces;
+      const wasKnownWorkspace = workspaces.some((entry) => entry.path === stablePath);
+      if ((options.existingOnly && !wasKnownWorkspace && !workspaces.some((entry) => entry.path === rawPath)) ||
+          isWorkspaceClearSubmissionBarrierActive(stablePath)) return;
       const shouldRebuildIndex = options.rebuildIndex ?? !wasKnownWorkspace;
       addWorkspaceEntry(stablePath);
       const rememberedSessionId = useAppStore.getState().activeSessionByWorkspace[stablePath] ?? null;
       const existing = await refreshSessionsForScope(stablePath, { rebuildIndex: shouldRebuildIndex });
+      if (!useAppStore.getState().workspaces.some((entry) => entry.path === stablePath) ||
+          isWorkspaceClearSubmissionBarrierActive(stablePath)) return;
       const targetSession =
         existing.find((session: any) => rememberedSessionId != null && session.id === rememberedSessionId) ||
         existing.find((session: any) => session.active) ||
@@ -2583,6 +2620,7 @@ export default function App() {
         // clearing only visible chat fields and leaking the previous Session's
         // closure ledger, checkpoints, events, queue, or provider lane state.
         ...emptyRuntime,
+        lockedComposerCommand: null,
         config: {
           ...state.config,
           workflowMode,
@@ -2635,6 +2673,7 @@ export default function App() {
 
     openSessionScope(GLOBAL_CHAT_KEY);
     const existing = await refreshSessionsForScope(GLOBAL_CHAT_KEY);
+    if (useAppStore.getState().currentWorkspace) return;
     if (existing.length === 0) {
       setCurrentWorkspace("");
       setCurrentSessionId(null);
@@ -2650,28 +2689,69 @@ export default function App() {
   };
 
   const handleRemoveWorkspaceEntry = async (path: string) => {
-    const normalizedPath = String(path || "").trim();
-    if (!normalizedPath) return;
-
     const state = useAppStore.getState();
-    const wasActive = resolveSessionWorkspaceKey(state.currentWorkspace) === normalizedPath;
-    const remainingWorkspaces = state.workspaces.filter((entry: any) => entry.path !== normalizedPath);
-
-    state.saveCurrentRuntimeToSession();
-    removeWorkspaceEntry(normalizedPath);
+    const wasActive = resolveSessionWorkspaceKey(state.currentWorkspace) === path;
+    const remainingWorkspaces = state.workspaces.filter((entry) => entry.path !== path);
+    if (wasActive) {
+      persistCurrentSessionInBackground();
+      setCurrentWorkspace("");
+      setCurrentSessionId(null);
+      resetToEmptyChatView();
+    }
+    removeWorkspaceEntry(path);
 
     if (!wasActive) return;
-
     const nextWorkspace = remainingWorkspaces[0]?.path;
     if (nextWorkspace) {
-      await handleOpenWorkspacePath(nextWorkspace, { selectFirstSession: true });
+      await handleOpenWorkspacePath(nextWorkspace, { selectFirstSession: true, existingOnly: true });
     } else {
       await handleOpenGlobalChat();
     }
   };
 
+  const requestWorkspaceAction = (action: WorkspaceDestructiveAction, path: string) => {
+    const workspace = useAppStore.getState().workspaces.find((entry) => entry.path === path);
+    if (!workspace || isWorkspaceClearSubmissionBarrierActive(path)) return;
+    setPendingWorkspaceAction({ action, path, workspaceName: workspace.name, busy: false, error: "" });
+  };
+
+  const confirmWorkspaceAction = async () => {
+    if (!pendingWorkspaceAction || pendingWorkspaceAction.busy) return;
+    const { action, path } = pendingWorkspaceAction;
+    const state = useAppStore.getState();
+    if (!state.workspaces.some((entry) => entry.path === path)) {
+      setPendingWorkspaceAction(null);
+      return;
+    }
+    setPendingWorkspaceAction({ ...pendingWorkspaceAction, busy: true, error: "" });
+    try {
+      if (action === "remove") {
+        await handleRemoveWorkspaceEntry(path);
+      } else {
+        const generations = workspaceSessionReadGenerations.current;
+        generations.set(path, (generations.get(path) ?? 0) + 1);
+        await state.clearChatHistory(path);
+        for (const key of sessionTranscriptCacheRef.current.keys()) {
+          if (parseSessionRuntimeKey(key)?.workspaceKey === path) sessionTranscriptCacheRef.current.delete(key);
+        }
+        const latest = useAppStore.getState();
+        if (latest.currentWorkspace === path && latest.currentSessionId == null) {
+          useAppStore.setState({ ...CLOSED_SESSION_PANEL_STATE });
+        }
+      }
+      setPendingWorkspaceAction(null);
+    } catch (error) {
+      appendDebugLog("warn", "workspace.sidebar", { action, path, error: getErrorMessage(error) });
+      setPendingWorkspaceAction({
+        ...pendingWorkspaceAction,
+        busy: false,
+        error: config.language === "en" ? "Unable to complete the action. Try again." : "操作失败，请重试。",
+      });
+    }
+  };
+
   const handleCreateSessionForScope = async (scopeKey: string) => {
-    if (!scopeKey) return;
+    if (!scopeKey || isWorkspaceClearSubmissionBarrierActive(scopeKey)) return;
 
     const state = useAppStore.getState();
     const liveScope = resolveSessionWorkspaceKey(state.currentWorkspace);
@@ -2750,6 +2830,7 @@ export default function App() {
   };
 
   const handleSelectSession = async (scopeKey: string, id: number) => {
+    if (isWorkspaceClearSubmissionBarrierActive(scopeKey)) return;
     const state = useAppStore.getState();
     const currentScopeKey = resolveSessionWorkspaceKey(state.currentWorkspace);
     if (state.currentSessionId && (currentScopeKey !== scopeKey || state.currentSessionId !== id)) {
@@ -2772,8 +2853,10 @@ export default function App() {
     setPendingSessionDelete((current) =>
       current?.scopeKey === scopeKey && current?.id === id ? null : current,
     );
+    if (isWorkspaceClearSubmissionBarrierActive(scopeKey)) return;
 
     const state = useAppStore.getState();
+    const generation = workspaceSessionReadGenerations.current.get(scopeKey);
     const wasCurrent = scopeKey === resolveSessionWorkspaceKey(state.currentWorkspace) && id === state.currentSessionId;
     const sessionTempKey = resolveSessionRuntimeKey(scopeKey, id);
     const sessionsBeforeDelete = state.sessionsByWorkspace[scopeKey] || [];
@@ -2799,6 +2882,8 @@ export default function App() {
       }
     }
     void deleteProjectSession(scopeKey, id).then((sessions) => {
+      if (generation !== workspaceSessionReadGenerations.current.get(scopeKey) ||
+          isWorkspaceClearSubmissionBarrierActive(scopeKey)) return;
       useAppStore.setState((latest: any) => ({
         sessionsByWorkspace: {
           ...latest.sessionsByWorkspace,
@@ -3982,18 +4067,30 @@ export default function App() {
         onInstallUpdate={handleInstallMainUpdate}
         onSetSidebarWidth={setSidebarWidth}
         onStartResizing={(event) => startPanelResize(event, "sidebar")}
-        onOpenGlobalChat={handleOpenGlobalChat}
         onAddWorkspace={handleSelectWorkspace}
         onSelectWorkspace={handleSelectWorkspace}
-        onSelectWorkspaceRoot={(path) => void handleOpenWorkspacePath(path, { selectFirstSession: true })}
-        onRemoveWorkspaceEntry={handleRemoveWorkspaceEntry}
+        onSelectWorkspaceRoot={(path) => void handleOpenWorkspacePath(path, { selectFirstSession: true, existingOnly: true })}
+        onSetWorkspacePinned={setWorkspacePinned}
+        onRemoveWorkspaceEntry={(path) => requestWorkspaceAction("remove", path)}
+        onClearWorkspaceSessions={(path) => requestWorkspaceAction("clear-sessions", path)}
         onCreateSession={handleCreateSessionForScope}
         onSelectSession={handleSelectSession}
         onDeleteSession={handleDeleteSession}
       />
-      <ChatArea taskFlow={taskFlow} t={t} config={config} setSettingsTab={setSettingsTab} setIsSettingsOpen={setIsSettingsOpen} activeDiffTask={activeDiffTask} endOfFlowRef={endOfFlowRef} isStreaming={isStreaming} activeSessionKey={activeSessionKey} onStopGeneration={handleStopGeneration} onLoadOlderSessionHistory={getCachedSessionTranscript(activeSessionKey)?.hasMore ? handleLoadOlderSessionHistory : undefined} allowToolAction={allowToolAction} rejectToolAction={rejectToolAction} autoApproveTools={autoApproveTools} onToggleAutoApprove={setAutoApproveTools} preferSubagents={preferSubagents} onTogglePreferSubagents={setPreferSubagents} contextMentions={contextMentions} setContextMentions={setContextMentions} attachedFiles={attachedFiles} setAttachedFiles={setAttachedFiles} onAttachFile={handleAttachFile}   currentWorkspace={currentWorkspace} handleAcceptInline={handleAcceptInline} handleRejectInline={handleRejectInline} onSendMessage={handleSendMessage} onQuickReply={handleQuickReply} />
+      <ChatArea taskFlow={taskFlow} t={t} config={config} setSettingsTab={setSettingsTab} setIsSettingsOpen={setIsSettingsOpen} activeDiffTask={activeDiffTask} endOfFlowRef={endOfFlowRef} isStreaming={isStreaming} activeSessionKey={activeSessionKey} onStopGeneration={handleStopGeneration} onLoadOlderSessionHistory={getCachedSessionTranscript(activeSessionKey)?.hasMore ? handleLoadOlderSessionHistory : undefined} allowToolAction={allowToolAction} rejectToolAction={rejectToolAction} autoApproveTools={autoApproveTools} onToggleAutoApprove={setAutoApproveTools} preferSubagents={preferSubagents} onTogglePreferSubagents={setPreferSubagents} contextMentions={contextMentions} setContextMentions={setContextMentions} attachedFiles={attachedFiles} setAttachedFiles={setAttachedFiles} onAttachFile={handleAttachFile}   currentWorkspace={currentWorkspace} handleAcceptInline={handleAcceptInline} handleRejectInline={handleRejectInline} onSendMessage={handleSendMessage} onQuickReply={handleQuickReply} onOpenSkills={() => setIsSkillsOpen(true)} />
       <FilePanel width={filePanelWidth} onStartResizing={(event) => startPanelResize(event, "files")} />
       <RightPanel activeDiffTask={activeDiffTask} rightPanelWidth={rightPanelWidth} startResizing={(event) => startPanelResize(event, "right")} />
+      {pendingWorkspaceAction && (
+        <WorkspaceActionDialog
+          action={pendingWorkspaceAction.action}
+          workspaceName={pendingWorkspaceAction.workspaceName}
+          language={config.language}
+          busy={pendingWorkspaceAction.busy}
+          error={pendingWorkspaceAction.error}
+          onCancel={() => setPendingWorkspaceAction(null)}
+          onConfirm={() => void confirmWorkspaceAction()}
+        />
+      )}
       {pendingSessionDelete && (
         <div
           data-testid="delete-session-confirmation"

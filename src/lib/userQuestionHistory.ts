@@ -1,6 +1,6 @@
 import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
 import type { RuntimeV2RunIdentity } from "./runtime-v2/contracts";
-import { normalizeUserQuestionnaire, validateUserChoiceAnswer, type UserQuestionnaire } from "./userQuestions";
+import { normalizeUserQuestionnaire, validateUserChoiceAnswer, type UserQuestion, type UserQuestionAnswer, type UserQuestionnaire } from "./userQuestions";
 
 export interface UserQuestionHistoryItem {
   readonly id: string;
@@ -19,6 +19,35 @@ export interface UserQuestionHistoryEntry {
 
 function requestKey(run: RuntimeV2RunIdentity, requestId: string): string {
   return JSON.stringify([run.sessionKey, run.sessionEpoch, run.turnId, run.runId, run.parentRunId, run.attemptId, requestId]);
+}
+
+export function userQuestionDefinitionKey({ id: _id, ...definition }: UserQuestion): string {
+  return JSON.stringify(definition);
+}
+
+/** Find confirmed answers for equivalent normalized questions on this exact Run. */
+export function confirmedUserQuestionAnswers(aggregate: TurnAggregateV1, run: RuntimeV2RunIdentity): ReadonlyMap<string, UserQuestionAnswer> {
+  const owner = requestKey(run, "");
+  const questionnaires = new Map<string, UserQuestionnaire>();
+  const answers = new Map<string, UserQuestionAnswer>();
+  for (const event of aggregate.events) {
+    if ((event.type !== "run.paused" && event.type !== "run.decision_recorded") || requestKey(event.run, "") !== owner) continue;
+    if (event.type === "run.paused") {
+      const questionnaire = normalizeUserQuestionnaire(event.blocker.questionnaire);
+      if (questionnaire) questionnaires.set(event.blocker.requestId, questionnaire);
+      continue;
+    }
+    const questionnaire = questionnaires.get(event.requestId);
+    if (!questionnaire || event.choice === "stop" || !event.answer) continue;
+    const checked = validateUserChoiceAnswer(questionnaire, event.answer, event.requestId);
+    if (!checked.ok) continue;
+    for (const answer of checked.answer.answers) {
+      if (!answer.selectedValues.length && !answer.text) continue;
+      const question = questionnaire.questions.find(item => item.id === answer.questionId)!;
+      answers.set(userQuestionDefinitionKey(question), answer);
+    }
+  }
+  return answers;
 }
 
 /** Read-only presentation of committed user answers from the canonical ledger.

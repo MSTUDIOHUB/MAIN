@@ -1,5 +1,9 @@
 @import "tailwindcss";
 
+html[data-theme="light"] img[src="/engine-logos/unity.svg"] {
+  filter: brightness(0);
+}
+
 :root {
   --surface-0: #111112;
   --surface-1: #151518;

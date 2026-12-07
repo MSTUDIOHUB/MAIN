@@ -25,7 +25,7 @@ import { deriveReadOnlyRecoveryWindow } from "../../lib/runtime-v2/readOnlyProgr
 import { isRuntimeV2LifecycleDeadlineError, runtimeV2ProviderRecoveryStallExpired } from "../../lib/runtime-v2/lifecycle";
 import { upsertRuntimeV2ContextAnchor } from "./executionProviderHistory";
 import { runRuntimeV2PlanInterview } from "./planInterview";
-import { handlePlanQuestionTool, recoverPlanQuestion } from "./planQuestionControl";
+import { handlePlanQuestionTool, recoverPlanQuestion, rejectUnconfirmedPlanSubmission } from "./planQuestionControl";
 import { handleWorkPlanDraftRejection, maybeRecoverExhaustedPlanValidationDraft, prepareAdaptiveWorkPlanCandidate, resolvePlanVerificationPolicyResume } from "./planVerificationControl";
 import { ASK_PLAN_QUESTIONS, hasExecutablePlanChoice } from "./planQuestionTool";
 import { recoverPendingPlanReadBatch, replayPendingPlanReadBatch } from "./planReadRecovery";
@@ -447,6 +447,7 @@ export async function runSubmitRuntimeV2Plan(
       const [firstCall] = response.toolCalls;
       if (response.toolCalls.length === 1 && firstCall?.name === SUBMIT_WORK_PLAN_TOOL_NAME) {
         const call = firstCall;
+        if (await rejectUnconfirmedPlanSubmission({ ledger, run: identity.run, call, messages })) continue;
         const { joined, resubmit } = await planCollaboration.joinForSubmission();
         if (resubmit || runtimeV2PendingGuidance(ledger.snapshot())) {
           await settlePlanTool({ ledger, run: identity.run, call, status: "blocked" });

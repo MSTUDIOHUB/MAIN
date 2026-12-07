@@ -15,7 +15,7 @@
 
 1. 下载与你的系统匹配的 ZIP，解压后启动 MAIN。当前支持 macOS Apple Silicon 和 Windows x64。[下载最新版本](https://github.com/MSTUDIOHUB/MAIN/releases/latest) · [安装与更新](docs/main-manual/install-and-update.md)
 2. 点击顶部模型状态进入设置。使用本地模型时，启动 LM Studio、Ollama 或 OMLX，填写服务地址并扫描模型。使用云端模型时，选择 OpenAI Compatible（Chat Completions）、OpenAI Responses API、Anthropic 或 Gemini，填写服务地址、模型和所需凭证。[本地模型配置](docs/main-manual/local-models.md) · [云端模型配置](docs/main-manual/cloud-models.md)
-3. 在左侧添加项目文件夹并打开会话。第一次可以发送「请只读分析这个项目，指出主要入口和测试命令」，然后查看读取记录和结论。[快速开始手册](docs/main-manual/quickstart.md)
+3. 点击左侧「项目」旁的文件夹加号，添加项目文件夹并打开会话。第一次可以发送「请只读分析这个项目，指出主要入口和测试命令」，然后查看读取记录和结论。[快速开始手册](docs/main-manual/quickstart.md)
 
 工作区会话和运行记录保存在本机。使用云端模型时，当前任务所需的上下文会发送给你配置的服务。
 
@@ -52,8 +52,8 @@ MAIN 根据实际修改和验证结果汇总交付情况，包括测试、编译
 | --- | --- |
 | 文件、Git 与终端 | 搜索和编辑项目文件，查看 Git 状态与 Diff。用 Shell 运行测试或构建，用交互式终端（PTY）运行开发服务器等长驻进程。[Git 工作流](docs/main-manual/git-workflows.md) · [终端与工具](docs/main-manual/terminal-and-tools.md) |
 | 浏览器验证 | 检查可访问页面的 DOM、控制台和交互结果，配合项目命令验证 Web 改动。[工具参考](docs/main-manual/tools-reference.md) |
-| 知识库 | 导入资料并建立本地索引，输入 `#` 为当前消息选择资料库或文档，查看实际引用的来源和片段。[知识库](docs/main-manual/knowledge-base.md) |
-| Skills 与 MCP | 从本地目录、ZIP 或 GitHub 添加技能，输入 `$` 选择可用的 Skill。配置 MCP 服务器接入外部工具。[技能与协议包](docs/main-manual/skills-and-protocols.md) · [MCP 服务器](docs/main-manual/mcp.md) |
+| 知识库 | 输入 `#` 为当前消息选择个人资料。通过输入框下方的「引擎 API」给工作区关联手册并查看官方正文、来源和文档版本。[知识库](docs/main-manual/knowledge-base.md) |
+| Skills 与 MCP | 关联本地 `SKILL.md`，或从 ZIP、GitHub 添加技能包。输入 `$` 为当前消息选择技能。配置 MCP 服务器接入外部工具。[技能与协议包](docs/main-manual/skills-and-protocols.md) · [MCP 服务器](docs/main-manual/mcp.md) |
 | 游戏引擎项目 | 任务需要时识别 Unity、Godot、Unreal Engine 和 UEFN 工程，结合项目元数据、已配置的手册与现有验证命令工作。环境就绪的 Unity 工程还可验证 C# 编译与 Shader 导入。[Unity 工具链](docs/UNITY_CLI_SKILL_WORKFLOW.md) |
 | 飞书远程控制 | 配置适配器并配对后，可以通过飞书私聊向已关联的工作区会话提交任务。[飞书远程控制](docs/main-manual/feishu-remote-control.md) |
 

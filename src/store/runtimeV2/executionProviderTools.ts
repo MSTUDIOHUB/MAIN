@@ -23,6 +23,7 @@ import {
 } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { filterToCoreAndUnlockedTools } from "../../lib/toolSearch";
 import { aggregateForCurrentTurn } from "./executionAggregate";
+import { ASK_USER_QUESTIONS, EXECUTION_QUESTION_TOOL } from "./executionQuestionControl";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
   deriveRuntimeV2ExecutionContract,
@@ -225,10 +226,10 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       ...(unitySceneApproved ? [UNITY_CREATE_SCENE_TOOL] : [])]),
   });
   const contractMutationTargets = runtimeV2ExecutionContractMutationTargets(contract);
-  return selected.filter(definition => !contract || (
+  const definitions = selected.filter(definition => definition.function.name !== ASK_USER_QUESTIONS && (!contract || (
     definition.function.name === "delete_workspace_path" ? contractDeleteTargets.length > 0
       : contractMutationTargets.length > 0 || !isWorkspaceMutationToolName(definition.function.name)
-  )).map((definition) => {
+  ))).map((definition) => {
     if (contract && isWorkspaceMutationToolName(definition.function.name) && definition.function.parameters.properties?.path) {
       const contractedDelete = definition.function.name === "delete_workspace_path";
       return {
@@ -286,6 +287,11 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       },
     };
   });
+  if ((mode === "execute" || mode === "validate") &&
+      (aggregate?.strategy === "execute" || aggregate?.workPlan?.status === "approved")) {
+    definitions.push(EXECUTION_QUESTION_TOOL);
+  }
+  return definitions;
 }
 
 /**

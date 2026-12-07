@@ -1,5 +1,5 @@
 import { normalizeAttachedFile, type AttachedFile } from "../lib/attachments";
-import { parseGrillMeCommand, requestsExplicitPlanInterview } from "../lib/grillMe";
+import { isPlanInterviewMode, parseGrillMeCommand, requestsExplicitPlanInterview } from "../lib/grillMe";
 import { saveProjectSession } from "../lib/ipc";
 import { withSubmitSessionPersistenceOwner } from "./persistSubmitRuntimeProjection";
 import type { FeishuRemoteContext } from "../lib/remoteContextTypes";
@@ -2218,6 +2218,8 @@ export async function runSubmitAsyncWorkflowRun<
     planPurpose: (() => {
       const explicitPurpose = (input.options as { planPurpose?: unknown } | undefined)?.planPurpose;
       if (explicitPurpose === "rules") return "rules" as const;
+      if (checkpoint?.aggregate.planInterviewMode === "grill_then_plan" ||
+        (input.options as { planInterviewMode?: unknown } | undefined)?.planInterviewMode === "grill_then_plan") return undefined;
       if (explicitPurpose === "plan") return "plan" as const;
       if (input.runtimeRunIntent === "plan") {
         const turnPrompt = input.sessionGet().conversationTurns.find((turn: ConversationTurn) => turn.id === input.turnId)?.userPrompt || "";
@@ -2228,8 +2230,10 @@ export async function runSubmitAsyncWorkflowRun<
       return undefined;
     })(),
     planInterviewMode: (() => {
+      if (input.runtimeRunIntent !== "plan") return undefined;
+      if (checkpoint?.aggregate.planInterviewMode) return checkpoint.aggregate.planInterviewMode;
       const explicitMode = (input.options as { planInterviewMode?: unknown } | undefined)?.planInterviewMode;
-      if (explicitMode === "grill") return "grill" as const;
+      if (isPlanInterviewMode(explicitMode)) return explicitMode;
       const turnPrompt = input.sessionGet().conversationTurns.find((turn: ConversationTurn) => turn.id === input.turnId)?.userPrompt || "";
       return parseGrillMeCommand(turnPrompt) ? "grill" as const : undefined;
     })(),

@@ -140,10 +140,10 @@ function createHarness(suffix, { deferBootstrap = false, deferCancellation = fal
       assert.equal(requests.length, 1, "real sendMessage must reach exactly one preflight request");
       return accepted.receipt;
     },
-    async acceptComposer(text, explicitIntent) {
+    async acceptComposer(text, explicitIntent, lockedComposerGrill = false) {
       store.setState({ lockedComposerIntent: explicitIntent });
       const intentSnapshot = Object.freeze({ mainModeKey: "main_mode", lockedComposerIntent: explicitIntent,
-        subagentPreference: "unspecified" });
+        lockedComposerGrill, subagentPreference: "unspecified" });
       const accepted = await acceptWorkspaceComposerInstruction({
         text, language: "en", intentSnapshot,
         payloadSnapshot: { contextMentions: [], attachedFiles: [] },
@@ -818,6 +818,26 @@ test("captured Analyze Composer ingress survives clearing its UI lock before sem
       assert.equal(harness.store.getState().runtimeEvents.find((event) => event.type === "turn.completed" &&
         event.turnId === receipt.turnId)?.resultKind, "blocked");
     }
+    assert.equal(harness.requests.length, 1);
+  } finally { harness.cleanup(); }
+});
+
+test("Plan plus Ask survives durable workspace admission and semantic preflight as one Turn", async () => {
+  const harness = createHarness("captured-plan-and-ask-composer");
+  try {
+    const text = "Plan a cache migration. Do not modify any workspace files.";
+    const receipt = await harness.acceptComposer(text, "plan", true);
+    assert.equal(harness.store.getState().lockedComposerIntent, null);
+    assert.equal(JSON.parse(harness.requests[0][0][1].content).currentRequest, text);
+    const result = semanticResult("plan", ["workspace_read"], "plan", ["workspace_write"]);
+    harness.resolve(0, result);
+    await waitFor(() => harness.workflows.length === 1);
+    const workflow = harness.workflows[0];
+    assert.equal(workflow.turnId, receipt.turnId);
+    assert.equal(workflow.effectiveRunIntent, "plan");
+    assert.equal(workflow.options.planInterviewMode, "grill_then_plan");
+    assert.equal(workflow.options.planPurpose, undefined);
+    assert.deepEqual(workflow.options.semanticIntent, result.semantic);
     assert.equal(harness.requests.length, 1);
   } finally { harness.cleanup(); }
 });

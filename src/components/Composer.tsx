@@ -1,7 +1,10 @@
 // @ts-nocheck
 import { isQueuedChatGuidanceEligible, isQueuedWorkspaceGuidanceEligible } from "../store/workspaceGuidance";
-import React, { useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
-import { IconAt, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconSearch, IconStop, IconZap, IconGlobe, IconShield, IconSubagent, IconGauge } from "./Icons";
+import { resolveComposerSubmissionText } from "../store/workspaceComposerIntentAdmission";
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
+import { IconAt, IconBook, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconSearch, IconStop, IconZap, IconGlobe, IconShield, IconSubagent, IconGauge, IconCircleHelp } from "./Icons";
+import ComposerEngineManual from "./ComposerEngineManual";
+import ComposerSkillPicker, { skillPickerListId, skillPickerOptionId } from "./ComposerSkillPicker";
 import MainOnboardingPanel from "./MainOnboardingPanel";
 import ProjectInitReviewModal from "./ProjectInitReviewModal";
 import KnowledgePicker from "./KnowledgePicker";
@@ -41,12 +44,15 @@ import { GRILL_ME_COMMAND, GRILL_ME_COMMAND_ALIASES, parseGrillMeCommand } from 
 import type { ProjectInitPreview } from "../lib/projectInit";
 import { projectInitIpcIo } from "../lib/projectInitIpc";
 import {
-  applySkillPickerSelection,
   filterSkillPickerCandidates,
   getSkillPickerSession,
   loadSkillPickerCandidates,
+  removeSkillPickerToken,
   type SkillPickerCandidate,
 } from "../lib/skillPicker";
+import { decodeSkillDraft, displaySkillMentions, encodeSkillDraft } from "../lib/skillMentions";
+
+export const COMPOSER_BOTTOM_EXTENSION_PX = 6;
 
 // ── ContextRing SVG Component ──────────────────────────────────────────
 
@@ -56,15 +62,14 @@ function ContextRing({ percentage, themeMode }: { percentage: number; themeMode:
   const offset = circumference * (1 - Math.min(percentage, 100) / 100);
   const isLightTheme = themeMode === "light";
   const isBlackTheme = themeMode === "black";
-  const track = isLightTheme ? "#d4d4d8" : isBlackTheme ? "#202026" : "#27272a";
 
   let stroke = isLightTheme ? "#2563eb" : isBlackTheme ? "#c4c4cc" : "#a1a1aa";
   if (percentage > 90) stroke = isLightTheme ? "#dc2626" : "#ef4444";
   else if (percentage >= 75) stroke = isLightTheme ? "#b45309" : "#eab308";
 
   return (
-    <svg viewBox="0 0 16 16" className="w-3.5 h-3.5">
-      <circle cx="8" cy="8" r={r} stroke={track} strokeWidth="2" fill="none" />
+    <svg viewBox="0 0 16 16" className="h-4 w-4" aria-hidden="true">
+      <circle cx="8" cy="8" r={r} stroke="var(--surface-text-subtle)" strokeOpacity="0.85" strokeWidth="2" fill="none" />
       <circle
         cx="8" cy="8" r={r}
         stroke={stroke}
@@ -127,13 +132,9 @@ function getSlashSession(value: string, cursorPos: number): { anchor: number; qu
   return { anchor: slashIndex, query };
 }
 
-function removeSlashSessionToken(value: string, anchor: number): string {
-  if (anchor < 0 || anchor >= value.length || value[anchor] !== "/") return value;
-  const afterSlash = value.slice(anchor + 1);
-  const whitespaceIndex = afterSlash.search(/\s/);
-  const tokenEnd = whitespaceIndex < 0 ? value.length : anchor + 1 + whitespaceIndex;
-  const trailingWhitespaceLength = value.slice(tokenEnd).match(/^\s*/)?.[0]?.length ?? 0;
-  return value.slice(0, anchor) + value.slice(tokenEnd + trailingWhitespaceLength);
+function removeSlashSessionToken(value: string, anchor: number, query: string): string {
+  if (anchor < 0 || value[anchor] !== "/") return value;
+  return value.slice(0, anchor) + value.slice(anchor + 1 + query.length);
 }
 
 const workspaceFileIndexController = createWorkspaceFileIndexController(
@@ -169,6 +170,7 @@ export default function Composer({
   onHeightChange,
   activeSessionKey,
   chatFontSize,
+  onOpenSkills,
 }) {
   // ── Mention (file search) state ──
   const [showMentionMenu, setShowMentionMenu] = useState(false);
@@ -208,10 +210,10 @@ export default function Composer({
     documentRef?: import("../lib/planDocuments").PlanDocumentRef;
   } | null>(null);
   const [showWebSearchPanel, setShowWebSearchPanel] = useState(false);
-  const [isCloudUsageHovered, setIsCloudUsageHovered] = useState(false);
-  const [isCloudUsageFocused, setIsCloudUsageFocused] = useState(false);
-  const [isCloudUsagePinned, setIsCloudUsagePinned] = useState(false);
-  const [cloudUsageDismissed, setCloudUsageDismissed] = useState(false);
+  const [isUsageHovered, setIsUsageHovered] = useState(false);
+  const [isUsageFocused, setIsUsageFocused] = useState(false);
+  const [isUsagePinned, setIsUsagePinned] = useState(false);
+  const [usageDismissed, setUsageDismissed] = useState(false);
   const [allFiles, setAllFiles] = useState<string[]>([]);
   const [isFilesLoading, setIsFilesLoading] = useState(false);
   const [isSubmitPending, setIsSubmitPending] = useState(false);
@@ -227,10 +229,11 @@ export default function Composer({
   const skillLoadRequestIdRef = useRef(0);
   const skillLoadOwnerRef = useRef(null);
   const webSearchPanelRef = useRef<HTMLDivElement>(null);
-  const cloudUsageRef = useRef<HTMLDivElement>(null);
+  const usageRef = useRef<HTMLDivElement>(null);
   const composerShellRef = useRef<HTMLDivElement>(null);
   const helpButtonRef = useRef<HTMLButtonElement>(null);
   const slashAnchorRef = useRef(-1);
+  const slashSelectionCaretRef = useRef<number | null>(null);
   const submitPendingRef = useRef(false);
   const isComposingRef = useRef(false);
   const compositionEndedAtRef = useRef(0);
@@ -285,14 +288,30 @@ export default function Composer({
   const clearActiveGuidance = useAppStore((s) => s.clearActiveGuidance);
   const lockedComposerIntent = useAppStore((s) => s.lockedComposerIntent);
   const setLockedComposerIntent = useAppStore((s) => s.setLockedComposerIntent);
+  const selectedCommand = useAppStore((s) => s.lockedComposerCommand);
+  const setLockedComposerCommand = useAppStore((s) => s.setLockedComposerCommand);
   const webSearchEnabled = useAppStore((s) => s.webSearchEnabled);
   const webSearchProvider = useAppStore((s) => s.webSearchProvider);
   const setWebSearchEnabled = useAppStore((s) => s.setWebSearchEnabled);
   const setWebSearchProvider = useAppStore((s) => s.setWebSearchProvider);
-  const [draftInput, setDraftInput] = useState(storeInput);
+  const [encodedDraft, setEncodedDraft] = useState(storeInput || "");
+  const { text: draftInput, skills: draftSkills } = useMemo(() => decodeSkillDraft(encodedDraft || ""), [encodedDraft]);
+  const setDraftInput = useCallback((update) => setEncodedDraft((current) => {
+    const draft = decodeSkillDraft(current || "");
+    return encodeSkillDraft(typeof update === "function" ? update(draft.text) : update, draft.skills);
+  }), []);
+  useLayoutEffect(() => {
+    const caret = slashSelectionCaretRef.current;
+    if (caret === null) return;
+    slashSelectionCaretRef.current = null;
+    const textarea = textareaRef.current;
+    textarea?.focus();
+    textarea?.setSelectionRange(caret, caret);
+  }, [draftInput]);
   const [draftOwnerKey, setDraftOwnerKey] = useState(knowledgeOwnerKey);
+  const skillChips = draftOwnerKey === knowledgeOwnerKey ? draftSkills : [];
   const lastSyncedStoreInput = useRef(storeInput);
-  const [debouncedInput, setDebouncedInput] = useState(storeInput);
+  const [debouncedInput, setDebouncedInput] = useState(draftInput);
   const mainIntentShortcuts = useMemo(
     () => getMainIntentShortcuts(language === "en" ? "en" : "zh", { mainModeKey: "main_mode" }),
     [language],
@@ -354,6 +373,8 @@ export default function Composer({
     : "本轮已捕获子智能体协作设置，执行停止后才能更改。";
   const hasDraftPayload =
     draftInput.trim().length > 0 ||
+    skillChips.length > 0 ||
+    selectedCommand !== null ||
     knowledgeReferences.length > 0 ||
     contextMentions.length > 0 ||
     attachedFiles.length > 0 ||
@@ -388,10 +409,11 @@ export default function Composer({
   });
   const activeGuidancePreview = String(activeGuidance?.text || "").trim();
   const hasGuidanceUnsupportedPayload =
-    contextMentions.length > 0 || attachedFiles.length > 0 || pendingImages.length > 0;
+    contextMentions.length > 0 || attachedFiles.length > 0 || pendingImages.length > 0 || skillChips.length > 0;
   const draftHasExplicitTurnIntent = Boolean(
     parseProjectInitCommand(draftInput) ||
     parseGrillMeCommand(draftInput) ||
+    selectedCommand ||
     lockedComposerIntent ||
     parseMainDebugShortcut(draftInput) ||
     parseMainIntentShortcutForMode(draftInput, "main_mode"),
@@ -431,27 +453,27 @@ export default function Composer({
       {
         id: "yahoo",
         label: "Yahoo",
-        detail: language === "en" ? "Free web results" : "免费网页结果",
+        detail: language === "en" ? "Web results" : "网页结果",
       },
       {
         id: "quark",
         label: language === "en" ? "Quark" : "夸克",
-        detail: language === "en" ? "Free web compatibility source" : "免费网页兼容源",
+        detail: language === "en" ? "Compatible web source" : "网页兼容源",
       },
       {
         id: "duckduckgo",
         label: "DuckDuckGo",
-        detail: language === "en" ? "Free web results" : "免费网页结果",
+        detail: language === "en" ? "Web results" : "网页结果",
       },
       {
         id: "bing",
         label: "Bing",
-        detail: language === "en" ? "Free web compatibility source" : "免费网页兼容源",
+        detail: language === "en" ? "Compatible web source" : "网页兼容源",
       },
       {
         id: "baidu",
         label: "Baidu",
-        detail: language === "en" ? "Chinese web compatibility source" : "中文网页兼容源",
+        detail: language === "en" ? "Chinese web source" : "中文网页兼容源",
       },
     ],
     [language],
@@ -460,8 +482,9 @@ export default function Composer({
     webSearchProviderOptions.find((item) => item.id === webSearchProvider)?.label || "Yahoo";
   const webSearchButtonTitle = webSearchEnabled
     ? `${language === "en" ? "Web search enabled" : "网络搜索已开启"}: ${activeWebSearchProviderLabel}`
-    : "开启后允许模型在网络上搜索答案";
+    : (language === "en" ? "Enable web search" : "开启后允许模型在网络上搜索答案");
   const composerIntentSuggestion = useMemo(() => {
+    if (selectedCommand) return null;
     return resolveComposerIntentSuggestion({
       input: draftInput,
       language: language === "en" ? "en" : "zh",
@@ -472,7 +495,7 @@ export default function Composer({
       planStage,
       isPlanApproved,
     });
-  }, [dismissedSuggestedIntentKey, draftInput, isPlanApproved, language, lockedComposerIntent, planStage, planTasks.length, "main_mode"]);
+  }, [dismissedSuggestedIntentKey, draftInput, isPlanApproved, language, lockedComposerIntent, planStage, planTasks.length, selectedCommand]);
   const suggestedComposerIntent = composerIntentSuggestion?.intent ?? null;
   const explicitComposerIntent = composerIntentSuggestion?.explicitIntent ?? null;
   const composerIntentSuggestionKind = composerIntentSuggestion?.kind ?? null;
@@ -488,9 +511,20 @@ export default function Composer({
   const lockedComposerIntentLabel = lockedComposerIntent
     ? getRunIntentLabel(lockedComposerIntent, language === "en" ? "en" : "zh")
     : null;
-  const lockedComposerIntentCategoryLabel = lockedComposerIntent
-    ? getRunIntentCategoryLabel(lockedComposerIntent, language === "en" ? "en" : "zh")
-    : null;
+  const composerModeChips = [
+    lockedComposerIntentLabel && {
+      id: lockedComposerIntent,
+      label: lockedComposerIntentLabel,
+      remove: () => setLockedComposerIntent(null),
+    },
+    selectedCommand && {
+      id: selectedCommand.mode,
+      label: selectedCommand.mode === "grill"
+        ? (language === "en" ? "Ask" : "询问")
+        : (language === "en" ? "Rules" : "规则"),
+      remove: () => setLockedComposerCommand(null),
+    },
+  ].filter(Boolean);
   // Debounce input for token estimation (300ms)
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedInput(draftInput), 300);
@@ -511,19 +545,22 @@ export default function Composer({
       setPendingImages([]);
     } else {
       if (composerRunActive || queuedChatMessage || workspaceDraftsReady) return;
-      if (isChatComposer && lastSyncedStoreInput.current === storeInput) return;
+      if (lastSyncedStoreInput.current === storeInput) return;
     }
     lastSyncedStoreInput.current = storeInput;
-    setDraftInput(storeInput || "");
-  }, [composerRunActive, draftOwnerKey, isChatComposer, knowledgeOwnerKey, queuedChatMessage, storeInput, workspaceDraftsReady]);
+    setEncodedDraft(storeInput || "");
+  }, [composerRunActive, draftOwnerKey, knowledgeOwnerKey, queuedChatMessage, storeInput, workspaceDraftsReady]);
 
   useEffect(() => {
     if (!workspaceDraftsReady || !workspaceTurnQueue || isSubmitPending || draftOwnerKey !== knowledgeOwnerKey) return;
-    const restored = useAppStore.getState().restoreReturnedWorkspaceDrafts(workspaceTurnQueue, draftInput, hasDraftPayload);
+    const restored = useAppStore.getState().restoreReturnedWorkspaceDrafts(workspaceTurnQueue, encodedDraft, hasDraftPayload);
     if (!restored) return;
-    setDraftInput(restored.text);
+    setEncodedDraft(restored.text);
+    if (restored.lockedComposerGrill || restored.lockedComposerRules) {
+      setLockedComposerCommand(restored.lockedComposerRules ? "rules" : "grill");
+    }
     mergeRestoredDraftContext(restored);
-  }, [draftInput, draftOwnerKey, hasDraftPayload, isSubmitPending, knowledgeOwnerKey, mergeRestoredDraftContext,
+  }, [encodedDraft, draftOwnerKey, hasDraftPayload, isSubmitPending, knowledgeOwnerKey, mergeRestoredDraftContext, setLockedComposerCommand,
     workspaceDraftsReady, workspaceTurnQueue]);
 
   useEffect(() => {
@@ -557,9 +594,12 @@ export default function Composer({
       if (!latest || latest.isGenerating || !["idle", "error"].includes(latest.agentStatus)) return;
       if (!latest.clearQueuedUserMessage({ expectedId: queuedChatMessage.id, disposition: "restored" })) return;
       const { text, contextMentions: mentions, attachedFiles: files } = queuedChatMessage;
-      const restoredDraft = [draftInput, text].filter(Boolean).join("\n\n");
-      setDraftInput(restoredDraft);
+      const restoredDraft = [encodedDraft, text].filter(Boolean).join("\n\n");
+      setEncodedDraft(restoredDraft);
       setStoreInput(restoredDraft, { preserveLockedComposerIntent: true });
+      if (!draftInput.trim() && !latest.lockedComposerCommand && queuedChatMessage.planInterviewMode) {
+        setLockedComposerCommand("grill");
+      }
       if (!draftInput.trim() && !latest.lockedComposerIntent && queuedChatMessage.runtimeIntentOverride === "plan") {
         setLockedComposerIntent("plan");
       }
@@ -569,21 +609,21 @@ export default function Composer({
     };
     void settleQueuedChatMessage();
     return () => { active = false; };
-  }, [activeSessionKey, composerRunActive, draftInput, draftOwnerKey, knowledgeOwnerKey, mergeRestoredDraftContext,
-    onSendMessage, queuedChatMessage, setAttachedFiles, setContextMentions, setLockedComposerIntent, setStoreInput]);
+  }, [activeSessionKey, composerRunActive, draftInput, encodedDraft, draftOwnerKey, knowledgeOwnerKey, mergeRestoredDraftContext,
+    onSendMessage, queuedChatMessage, setAttachedFiles, setContextMentions, setLockedComposerCommand, setLockedComposerIntent, setStoreInput]);
 
   useEffect(() => {
     if (!restoreDraftRef) return;
     restoreDraftRef.current = (text: string) => {
-      if (draftInput !== text && !draftInput.endsWith(`\n\n${text}`)) {
-        const next = [draftInput, text].filter(Boolean).join("\n\n");
-        setDraftInput(next);
+      if (encodedDraft !== text && !encodedDraft.endsWith(`\n\n${text}`)) {
+        const next = [encodedDraft, text].filter(Boolean).join("\n\n");
+        setEncodedDraft(next);
         setStoreInput(next, { preserveLockedComposerIntent: true });
       }
       textareaRef.current?.focus();
     };
     return () => { restoreDraftRef.current = null; };
-  }, [draftInput, restoreDraftRef, setStoreInput]);
+  }, [encodedDraft, restoreDraftRef, setStoreInput]);
 
   useEffect(() => {
     return () => {
@@ -606,54 +646,51 @@ export default function Composer({
     return historyTokens + inputTokens + imageTokens;
   }, [agentMessages, debouncedInput, pendingImages]);
 
-  const showCloudUsageTooltip =
-    activeProfile === "cloud" &&
-    !cloudUsageDismissed &&
-    (isCloudUsageHovered || isCloudUsageFocused || isCloudUsagePinned);
+  const isCloudProfile = activeProfile === "cloud";
+  const showUsageTooltip = !usageDismissed && (isUsageHovered || isUsageFocused || isUsagePinned);
+  const usageTooltipId = isCloudProfile ? "composer-cloud-usage-tooltip" : "composer-local-context-tooltip";
 
   useEffect(() => {
-    if (activeProfile === "cloud") return;
-    setIsCloudUsageHovered(false);
-    setIsCloudUsageFocused(false);
-    setIsCloudUsagePinned(false);
-    setCloudUsageDismissed(false);
+    setIsUsageHovered(false);
+    setIsUsageFocused(false);
+    setIsUsagePinned(false);
+    setUsageDismissed(false);
   }, [activeProfile]);
 
   useEffect(() => {
-    if (!showCloudUsageTooltip) return;
+    if (!showUsageTooltip) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.stopPropagation();
-        setCloudUsageDismissed(true);
-        setIsCloudUsagePinned(false);
+        setUsageDismissed(true);
+        setIsUsagePinned(false);
       }
     };
     document.addEventListener("keydown", handleKeyDown);
     return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [showCloudUsageTooltip]);
+  }, [showUsageTooltip]);
 
   useEffect(() => {
-    if (!isCloudUsagePinned) return;
+    if (!isUsagePinned) return;
     const handlePointerDown = (event: MouseEvent) => {
-      if (cloudUsageRef.current && !cloudUsageRef.current.contains(event.target as Node)) {
-        setIsCloudUsagePinned(false);
+      if (usageRef.current && !usageRef.current.contains(event.target as Node)) {
+        setIsUsagePinned(false);
       }
     };
     document.addEventListener("mousedown", handlePointerDown);
     return () => document.removeEventListener("mousedown", handlePointerDown);
-  }, [isCloudUsagePinned]);
+  }, [isUsagePinned]);
 
   const rawUsagePercent = contextLimit > 0 ? (currentTokens / contextLimit) * 100 : 0;
   const usagePercent = Math.min(100, Math.round(rawUsagePercent * 10) / 10);
   const usageEnglish = language === "en";
   const tokenNumber = (count: number) => count.toLocaleString(usageEnglish ? "en-US" : "zh-CN");
-  const cloudUsageTriggerLabel = usageEnglish ? "Cloud token usage" : "云端 Token 用量";
+  const usageTriggerLabel = isCloudProfile
+    ? (usageEnglish ? "Cloud token usage" : "云端 Token 用量")
+    : (usageEnglish ? "Local context usage" : "本地上下文用量");
   const contextLabel = usageEnglish ? "Estimated context" : "预估上下文消耗";
   const cloudContextEstimate = `~${tokenNumber(currentTokens)} tokens`;
-  const contextTitle = usageEnglish
-    ? "Estimated tokens for the current conversation history, draft and pending images"
-    : "估算当前会话历史、草稿和待发送图片所占用的 Token";
-  const localContextTitle = `${contextTitle}\n${tokenNumber(currentTokens)} / ${tokenNumber(contextLimit)} tokens`;
+  const localContextEstimate = `~${tokenNumber(currentTokens)} / ${tokenNumber(contextLimit)} tokens`;
   const apiLabel = usageEnglish ? "Turn API reported" : "本轮 API 已回报";
   const usageWaiting = usageEnglish ? "waiting for usage" : "等待回报";
   const usageMissing = usageEnglish ? "unavailable" : "未提供";
@@ -753,13 +790,11 @@ export default function Composer({
         optionId: "grill-me",
         command: GRILL_ME_COMMAND[language === "en" ? "en" : "zh"],
         label: language === "en" ? "Grill-Me Plan Interview" : "先澄清需求",
-        description: composerRunActive
-          ? (language === "en" ? "Available after the current run stops." : "当前执行结束后可用。")
-          : (language === "en"
-            ? "Interview me on design tradeoffs and edge cases before finalizing the plan."
-            : "通过提问确认目标、范围和关键取舍，再生成方案。"),
+        description: language === "en"
+          ? "Interview me on design tradeoffs and edge cases before finalizing the plan."
+          : "通过提问确认目标、范围和关键取舍，再生成方案。",
         aliases: [...GRILL_ME_COMMAND_ALIASES, "interview"],
-        disabled: composerRunActive,
+        disabled: false,
       },
       {
         kind: "workspace_command" as const,
@@ -875,6 +910,8 @@ export default function Composer({
     setHighlightedSkillIndex(0);
   }, []);
 
+  useEffect(() => { closeSkillMenu(); }, [knowledgeOwnerKey, closeSkillMenu]);
+
   const isCurrentSkillOwner = useCallback((owner) => {
     const state = useAppStore.getState();
     return owner && String(state.currentWorkspace || "").trim() === owner.workspace &&
@@ -908,8 +945,9 @@ export default function Composer({
     return () => { if (skillLoadRequestIdRef.current === requestId) skillLoadRequestIdRef.current += 1; };
   }, [showSkillMenu, currentWorkspace, skills, externalSkillSelections, externalSkillSources, isCurrentSkillOwner]);
 
-  const visibleSkillItems = useMemo(() => filterSkillPickerCandidates(skillCandidates, skillSession?.query || ""), [skillCandidates, skillSession?.query]);
-  useEffect(() => { setHighlightedSkillIndex(0); }, [skillSession?.query, skillCandidates]);
+  const skillQuery = skillSession?.query ?? "";
+  const visibleSkillItems = useMemo(() => filterSkillPickerCandidates(skillCandidates, skillQuery), [skillCandidates, skillQuery]);
+  useEffect(() => { setHighlightedSkillIndex(0); }, [skillQuery, skillCandidates]);
   useEffect(() => {
     if (showSkillMenu) skillMenuRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
   }, [showSkillMenu, highlightedSkillIndex]);
@@ -1107,52 +1145,6 @@ export default function Composer({
 
   ]);
 
-  // ── Insert @ from the @ button click ──
-  const handleAtButtonClick = () => {
-
-    closeSkillMenu();
-    const ta = textareaRef.current;
-    if (!ta) return;
-    ta.focus();
-
-    const start = ta.selectionStart;
-    const end = ta.selectionEnd;
-    const before = draftInput.slice(0, start);
-    const after = draftInput.slice(end);
-
-    // Only insert @ if preceded by whitespace or at start (avoid email-like)
-    const charBefore = start > 0 ? before[start - 1] : " ";
-    const needSpace = charBefore !== " " && charBefore !== "\n";
-
-    const insert = needSpace ? " @" : "@";
-    const newValue = before + insert + after;
-    setDraftInput(newValue);
-    setStoreInput(newValue, { preserveLockedComposerIntent: true });
-
-    // Schedule cursor position and trigger mention menu
-    const anchorPos = start + insert.length - 1; // position of the @
-    mentionAnchorRef.current = anchorPos;
-    setMentionQuery("");
-    setShowMentionMenu(true);
-    void ensureWorkspaceFilesLoaded();
-
-    requestAnimationFrame(() => {
-      ta.selectionStart = ta.selectionEnd = anchorPos + 1;
-    });
-  };
-
-  const handleOpenMainGuideSlashCommands = useCallback(() => {
-    setShowMainOnboarding(false);
-    closeMentionMenu();
-    closeSkillMenu();
-    setShowSlashMenu(true);
-    setSlashQuery("");
-    setHighlightedSlashIndex(0);
-    setShowWebSearchPanel(false);
-    slashAnchorRef.current = -1;
-    requestAnimationFrame(() => textareaRef.current?.focus());
-  }, [closeMentionMenu, closeSkillMenu, ]);
-
   const dismissMainOnboarding = useCallback(() => {
     setShowMainOnboarding(false);
     requestAnimationFrame(() => helpButtonRef.current?.focus());
@@ -1166,7 +1158,7 @@ export default function Composer({
     closeMentionMenu();
     closeSlashMenu();
     setShowWebSearchPanel(false);
-    setIsCloudUsagePinned(false);
+    setIsUsagePinned(false);
     setShowMainOnboarding(true);
   }, [closeMentionMenu, closeSlashMenu, dismissMainOnboarding,  showMainOnboarding]);
 
@@ -1266,40 +1258,19 @@ export default function Composer({
     }
   }, [bumpWorkspaceContentVersion, composerRunActive, language, projectInitReview, refreshInstructionAndHookState]);
 
-  const handleSelectMainIntentShortcut = (item) => {
-    const parsed = parseMainIntentShortcutForMode(draftInput, "main_mode");
-    const slashAnchor = slashAnchorRef.current;
-    const nextInput = slashAnchor >= 0
-      ? removeSlashSessionToken(draftInput, slashAnchor)
-      : parsed
-      ? parsed.rest.trimStart()
-      : draftInput.replace(/^\s*\/[^\s]*\s*/, "");
-    closeSlashMenu();
-    setLockedComposerIntent(item.intent);
-    setDraftInput(nextInput);
-    setStoreInput(nextInput, { preserveLockedComposerIntent: true });
-    requestAnimationFrame(() => textareaRef.current?.focus());
-  };
-
   const handleSelectSlashItem = (entry) => {
     if (!entry || entry.disabled) return;
+    const slashAnchor = slashAnchorRef.current;
+    const nextInput = removeSlashSessionToken(draftInput, slashAnchor, slashQuery);
     if (entry.kind === "workspace_command") {
-      const before = draftInput;
-      const slashAnchor = slashAnchorRef.current;
-      const after = slashAnchor >= 0
-        ? removeSlashSessionToken(before, slashAnchor)
-        : (parseProjectInitCommand(before) || parseGrillMeCommand(before))
-          ? ""
-          : before;
-      const next = `${entry.command}${after.trim() ? ` ${after.trim()}` : " "}`;
-      setDraftInput(next);
-      setStoreInput(next, { preserveLockedComposerIntent: true });
-      setLockedComposerIntent(null);
-      closeSlashMenu();
-      requestAnimationFrame(() => textareaRef.current?.focus());
-      return;
+      setLockedComposerCommand(entry.optionId === "rules" ? "rules" : "grill");
+    } else {
+      setLockedComposerIntent(entry.item.intent);
     }
-    handleSelectMainIntentShortcut(entry.item);
+    closeSlashMenu();
+    slashSelectionCaretRef.current = slashAnchor >= 0 ? slashAnchor : null;
+    setDraftInput(nextInput);
+    setStoreInput(encodeSkillDraft(nextInput, skillChips), { preserveLockedComposerIntent: true });
   };
 
   const handleToggleAutoReview = useCallback(async () => {
@@ -1326,7 +1297,7 @@ export default function Composer({
   const handleToggleWebSearch = useCallback(() => {
     const nextValue = !webSearchEnabled;
     setWebSearchEnabled(nextValue);
-    setIsCloudUsagePinned(false);
+    setIsUsagePinned(false);
     setShowWebSearchPanel(true);
   }, [setWebSearchEnabled, webSearchEnabled]);
 
@@ -1337,23 +1308,37 @@ export default function Composer({
   }, [setWebSearchEnabled, setWebSearchProvider]);
 
   const handleSubmitComposerMessage = useCallback(async () => {
-    const textToSend = draftInput;
-    const storeInputAtSubmit = useAppStore.getState().input;
+    const { input: storeInputAtSubmit, currentSessionId: sessionAtSubmit, currentWorkspace: workspaceAtSubmit } = useAppStore.getState();
     const imagesToSend = [...pendingImages];
     const contextMentionsToSend = [...contextMentions];
     const attachedFilesToSend = attachedFiles.map((file) => normalizeAttachedFile(file));
     const knowledgeToSend = knowledgeReferences.map(reference => ({ ...reference }));
     const knowledgeOwnerToSend = knowledgeOwnerKey;
     const lockedIntentToConsume = lockedComposerIntent;
-    if (parseProjectInitCommand(textToSend) && !currentWorkspace) { setAttachmentNotice(language === "en" ? "Open a project to write AGENTS.md rules." : "请先打开项目，再编写 AGENTS.md 规则。"); return; }
+    const commandToConsume = selectedCommand;
+    const composerIntent = {
+      mainModeKey: "main_mode",
+      lockedComposerIntent: lockedIntentToConsume,
+      ...(commandToConsume?.mode === "grill" ? { lockedComposerGrill: true } : {}),
+      ...(commandToConsume?.mode === "rules" ? { lockedComposerRules: true } : {}),
+      subagentPreference: preferSubagents ? "preferred" : "unspecified",
+    };
+    const textToSend = skillChips.length
+      ? encodeSkillDraft(resolveComposerSubmissionText(draftInput, composerIntent, language), skillChips)
+      : draftInput;
+    if (!currentWorkspace && (commandToConsume?.mode === "rules" || parseProjectInitCommand(draftInput))) {
+      setAttachmentNotice(language === "en" ? "Open a project to write AGENTS.md rules." : "请先打开项目，再编写 AGENTS.md 规则。");
+      return;
+    }
     const hasPayload =
       textToSend.trim().length > 0 ||
+      commandToConsume !== null ||
       knowledgeToSend.length > 0 ||
       contextMentions.length > 0 ||
       attachedFiles.length > 0 ||
       imagesToSend.length > 0;
 
-    if (!hasPayload || submitPendingRef.current) {
+    if (!hasPayload || submitPendingRef.current || draftOwnerKey !== knowledgeOwnerKey) {
       return;
     }
     submitPendingRef.current = true;
@@ -1362,12 +1347,10 @@ export default function Composer({
     closeSkillMenu();
     setKnowledgeSession(null);
     try {
+      let acceptedWorkspace: { sessionKey: string; sessionEpoch: string } | undefined;
       const accepted = await Promise.resolve(onSendMessage(textToSend, imagesToSend, {
-        workspaceComposerIntentSnapshot: {
-          mainModeKey: "main_mode",
-          lockedComposerIntent: lockedIntentToConsume,
-          subagentPreference: preferSubagents ? "preferred" : "unspecified",
-        },
+        onWorkspaceAccepted: (owner) => { acceptedWorkspace = owner; },
+        workspaceComposerIntentSnapshot: composerIntent,
         workspaceSubmissionPayloadSnapshot: {
           contextMentions: contextMentionsToSend,
           attachedFiles: attachedFilesToSend,
@@ -1378,14 +1361,35 @@ export default function Composer({
         return;
       }
 
-      setDraftInput((currentDraft) => currentDraft === textToSend ? "" : currentDraft);
+      const canCleanDraft = (state) => {
+        if (state.currentWorkspace !== workspaceAtSubmit) return false;
+        if (state.currentSessionId === sessionAtSubmit) return knowledgeOwnerRef.current === knowledgeOwnerToSend;
+        if (sessionAtSubmit !== null || !acceptedWorkspace) return false;
+        const scope = resolveSessionWorkspaceKey(state.currentWorkspace);
+        return resolveSessionRuntimeKey(scope, state.currentSessionId) === acceptedWorkspace.sessionKey &&
+          state.sessionsByWorkspace[scope]?.some((session) => session.id === state.currentSessionId && session.planLifecycleEpoch === acceptedWorkspace.sessionEpoch);
+      };
+      const submittedReferences = new Set(skillChips.map(({ reference }) => reference));
+      const discardSubmittedSkills = (current: string) => {
+        if (current === encodedDraft) return "";
+        if (!submittedReferences.size) return current;
+        const draft = decodeSkillDraft(current);
+        return encodeSkillDraft(draft.text === draftInput ? "" : draft.text,
+          draft.skills.filter(({ reference }) => !submittedReferences.has(reference)));
+      };
+      setEncodedDraft((current) => {
+        return canCleanDraft(useAppStore.getState()) ? discardSubmittedSkills(current) : current;
+      });
       setKnowledgeReferences(current => knowledgeOwnerRef.current === knowledgeOwnerToSend &&
         JSON.stringify(current) === JSON.stringify(knowledgeToSend) ? [] : current);
 
       const latestState = useAppStore.getState();
-      if (knowledgeOwnerRef.current === knowledgeOwnerToSend &&
-        storeInputAtSubmit && latestState.input === storeInputAtSubmit) {
-        setStoreInput("", { preserveLockedComposerIntent: true });
+      if (canCleanDraft(latestState) && latestState.input) {
+        const nextStoreInput = latestState.input === storeInputAtSubmit ? "" : discardSubmittedSkills(latestState.input);
+        if (nextStoreInput !== latestState.input) {
+          lastSyncedStoreInput.current = nextStoreInput;
+          setStoreInput(nextStoreInput, { preserveLockedComposerIntent: true });
+        }
       }
       // A locked intent is a one-shot capability owned by this exact accepted
       // submission. Clear it with a value CAS even if a busy Run kept or
@@ -1395,6 +1399,13 @@ export default function Composer({
         latestState.lockedComposerIntent === lockedIntentToConsume
       ) {
         setLockedComposerIntent(null);
+      }
+      if (commandToConsume) {
+        if (latestState.lockedComposerCommand === commandToConsume) {
+          setLockedComposerCommand(null);
+        } else if (activeSessionKey && latestState.runtimeBySessionKey[activeSessionKey]?.lockedComposerCommand === commandToConsume) {
+          latestState.updateRuntimeForSession(activeSessionKey, { lockedComposerCommand: null });
+        }
       }
       setPendingImages((currentImages) => (
         currentImages.length === imagesToSend.length &&
@@ -1425,7 +1436,7 @@ export default function Composer({
       submitPendingRef.current = false;
       setIsSubmitPending(false);
     }
-  }, [attachedFiles, closeSlashMenu, closeSkillMenu, contextMentions, currentWorkspace, draftInput, knowledgeReferences, knowledgeOwnerKey, language, lockedComposerIntent, onSendMessage, pendingImages, preferSubagents, setLockedComposerIntent, setStoreInput]);
+  }, [activeSessionKey, attachedFiles, closeSlashMenu, closeSkillMenu, contextMentions, currentWorkspace, draftInput, draftOwnerKey, encodedDraft, knowledgeReferences, knowledgeOwnerKey, language, lockedComposerIntent, onSendMessage, pendingImages, preferSubagents, selectedCommand, setLockedComposerCommand, setLockedComposerIntent, setStoreInput, skillChips]);
 
   const handleGuideCurrentRun = useCallback(async () => {
     const guidanceText = draftInput.trim();
@@ -1474,18 +1485,7 @@ export default function Composer({
 
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
-    const nativeEvent = e.nativeEvent as InputEvent & { isComposing?: boolean };
-    const inputType = typeof nativeEvent.inputType === "string" ? nativeEvent.inputType.toLowerCase() : "";
-    const justFinishedComposition = Date.now() - compositionEndedAtRef.current < 140;
-    const isImeCompositionInput =
-      isComposingRef.current ||
-      nativeEvent.isComposing === true ||
-      inputType.includes("composition") ||
-      justFinishedComposition;
     setDraftInput(value);
-    if (lockedComposerIntent && value.trim().length === 0 && !isImeCompositionInput) {
-      setLockedComposerIntent(null);
-    }
 
     const cursorPos = e.target.selectionStart ?? value.length;
     const nextKnowledgeSession = getKnowledgePickerSession(value, cursorPos);
@@ -1547,25 +1547,58 @@ export default function Composer({
 
   const handleSelectSkill = (candidate: SkillPickerCandidate) => {
     const textarea = textareaRef.current;
-    if (!textarea || false || isComposingRef.current || Date.now() - compositionEndedAtRef.current < 140 ||
+    if (!textarea || isComposingRef.current || Date.now() - compositionEndedAtRef.current < 140 ||
       isSkillsLoading || skillPickerError || !skillMenuOpenRef.current ||
-      !isCurrentSkillOwner(skillLoadOwnerRef.current) || textarea.selectionStart !== textarea.selectionEnd ||
-      !visibleSkillItems.some((item) => item.id === candidate.id && item.insertText === candidate.insertText)) return;
+      !isCurrentSkillOwner(skillLoadOwnerRef.current) || draftOwnerKey !== knowledgeOwnerKey ||
+      !visibleSkillItems.some((item) => item.id === candidate.id && item.reference === candidate.reference)) return;
+
     const cursor = textarea.selectionStart;
+    if (cursor !== textarea.selectionEnd) return;
     const currentSession = getSkillPickerSession(textarea.value, cursor);
     if (!currentSession || !skillSession || currentSession.anchor !== skillSession.anchor || currentSession.query !== skillSession.query) {
       closeSkillMenu();
       return;
     }
-    const selection = applySkillPickerSelection(textarea.value, cursor, currentSession, candidate);
+    const selection = removeSkillPickerToken(textarea.value, cursor, currentSession);
     if (!selection) return;
-    setDraftInput(selection.value);
-    setStoreInput(selection.value, { preserveLockedComposerIntent: true });
+    const selectedSkills = skillChips.some(({ reference }) => reference === candidate.reference)
+      ? skillChips : [...skillChips, { reference: candidate.reference, name: candidate.name }];
+    const next = encodeSkillDraft(selection.value, selectedSkills);
+    setEncodedDraft(next);
+    setStoreInput(next, { preserveLockedComposerIntent: true });
     closeSkillMenu();
     textarea.focus();
     requestAnimationFrame(() => {
       if (textareaRef.current === textarea && textarea.value === selection.value) textarea.selectionStart = textarea.selectionEnd = selection.cursor;
     });
+  };
+
+  const removeSkillChip = (reference: string) => {
+    const next = encodeSkillDraft(draftInput, skillChips.filter((skill) => skill.reference !== reference));
+    setEncodedDraft(next);
+    setStoreInput(next, { preserveLockedComposerIntent: true });
+    textareaRef.current?.focus();
+  };
+
+  const handleSkillPickerKey = (event: React.KeyboardEvent): boolean => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const direction = event.key === "ArrowDown" ? 1 : -1;
+      setHighlightedSkillIndex((index) => Math.max(0, Math.min(visibleSkillItems.length - 1, index + direction)));
+      return true;
+    }
+    if ((event.key === "Enter" && !event.altKey && !event.shiftKey) || (event.key === "Tab" && !event.shiftKey)) {
+      event.preventDefault();
+      const candidate = visibleSkillItems[highlightedSkillIndex];
+      if (candidate) handleSelectSkill(candidate);
+      return true;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeSkillMenu();
+      return true;
+    }
+    return false;
   };
 
   // ── Select a file from the mention menu ──
@@ -1586,7 +1619,7 @@ export default function Composer({
       const after = draftInput.slice(cursorPos);
       const nextValue = before + after;
       setDraftInput(nextValue);
-      setStoreInput(nextValue, { preserveLockedComposerIntent: true });
+      setStoreInput(encodeSkillDraft(nextValue, skillChips), { preserveLockedComposerIntent: true });
 
       // Move cursor to end of insertion point
       requestAnimationFrame(() => {
@@ -1642,24 +1675,7 @@ export default function Composer({
       return;
     }
 
-    if (showSkillMenu && !isImeKeyInput) {
-      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-        e.preventDefault();
-        setHighlightedSkillIndex((index) => e.key === "ArrowDown"
-          ? Math.min(index + 1, Math.max(0, visibleSkillItems.length - 1)) : Math.max(index - 1, 0));
-        return;
-      }
-      if ((e.key === "Enter" && !e.altKey && !e.shiftKey) || (e.key === "Tab" && !e.shiftKey)) {
-        e.preventDefault();
-        if (!isSkillsLoading && !skillPickerError && visibleSkillItems[highlightedSkillIndex]) handleSelectSkill(visibleSkillItems[highlightedSkillIndex]);
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        closeSkillMenu();
-        return;
-      }
-    }
+    if (showSkillMenu && !isImeKeyInput && handleSkillPickerKey(e)) return;
 
     if (showMentionMenu) {
       if (e.key === "ArrowDown") {
@@ -1687,16 +1703,6 @@ export default function Composer({
     }
 
     if (showSlashMenu) {
-      if (
-        e.key === "Enter" &&
-        !e.altKey &&
-        !e.shiftKey &&
-        (parseProjectInitCommand(draftInput) || parseGrillMeCommand(draftInput))
-      ) {
-        e.preventDefault();
-        void handleSubmitComposerMessage();
-        return;
-      }
       if (e.key === "ArrowDown") {
         e.preventDefault();
         setHighlightedSlashIndex((prev) => Math.min(prev + 1, Math.max(0, visibleSlashItems.length - 1)));
@@ -1783,7 +1789,7 @@ export default function Composer({
       )}
       <div
         className="absolute left-6 right-6 z-20 pointer-events-none flex justify-center"
-        style={{ bottom: "calc(env(safe-area-inset-bottom, 0px) + 1.5rem)" }}
+        style={{ bottom: `calc(env(safe-area-inset-bottom, 0px) + 1.5rem - ${COMPOSER_BOTTOM_EXTENSION_PX}px)` }}
       >
         <div
           ref={composerShellRef}
@@ -1800,7 +1806,6 @@ export default function Composer({
             language={language === "en" ? "en" : "zh"}
             themeMode={themeMode}
             onDismiss={dismissMainOnboarding}
-            onOpenSlashCommands={handleOpenMainGuideSlashCommands}
           />
         )}
 
@@ -1851,7 +1856,11 @@ export default function Composer({
           </div>
         )}
 
-        <div className={`bg-[#09090b] border border-[#27272a] transition-all flex flex-col relative z-20 ${activeDiffTask ? 'rounded-b-xl border-t-0' : 'rounded-xl'} ${composerRunActive ? 'border-[#3f3f46]' : 'focus-within:border-[#3f3f46]'}`} style={undefined}>
+        <div
+          data-testid="composer-input-shell"
+          className={`relative z-20 flex flex-col bg-[var(--surface-2)] ${activeDiffTask ? "rounded-b-xl" : "rounded-xl"}`}
+          style={{ paddingBottom: COMPOSER_BOTTOM_EXTENSION_PX }}
+        >
 
           {attachmentNotice && (
             <div className="flex items-center justify-between gap-3 px-4 pt-3 text-[11px] text-[#fbbf24]">
@@ -1918,23 +1927,39 @@ export default function Composer({
               <button type="button" aria-label={language === "en" ? "Remove knowledge source" : "移除知识资料"} onClick={() => setKnowledgeReferences(current => current.filter(item => knowledgeReferenceIdentity(item) !== knowledgeReferenceIdentity(reference)))}><IconClose className="h-3 w-3" /></button>
             </span>)}
           </div>}
+          {skillChips.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 px-4 pt-2.5" data-testid="skill-selection-chips">
+              {skillChips.map(({ reference, name }) => (
+                <span key={reference} data-testid="skill-selection-chip" title={name}
+                  className="inline-flex h-7 max-w-full select-none items-center gap-1.5 rounded-md border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] pl-2 pr-1 text-xs font-medium text-[var(--surface-text-strong)]">
+                  <IconBook className="h-3.5 w-3.5 shrink-0 text-[var(--accent-hover)]" aria-hidden="true" />
+                  <span className="truncate">{name}</span>
+                  <button type="button" aria-label={language === "en" ? `Remove Skill ${name}` : `移除技能 ${name}`}
+                    className="grid size-5 shrink-0 place-items-center rounded text-[var(--surface-text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--surface-text-strong)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                    onClick={() => removeSkillChip(reference)}>
+                    <IconClose className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
           <div className="relative">
             <textarea
               ref={handleTextareaRef}
               data-testid="composer-textarea"
               role={showSkillMenu || showSlashMenu ? "combobox" : undefined}
               aria-haspopup={showSkillMenu || showSlashMenu ? "listbox" : undefined}
-              aria-controls={showSkillMenu ? "main-skill-picker-menu" : showSlashMenu ? "main-slash-command-menu" : undefined}
+              aria-controls={showSkillMenu ? skillPickerListId : showSlashMenu ? "main-slash-command-menu" : undefined}
               aria-expanded={showSkillMenu || showSlashMenu}
               aria-activedescendant={
                 showSkillMenu && !isSkillsLoading && visibleSkillItems[highlightedSkillIndex]
-                  ? `main-skill-picker-option-${highlightedSkillIndex}`
+                  ? skillPickerOptionId(highlightedSkillIndex)
                   : showSlashMenu && visibleSlashItems[highlightedSlashIndex]
                   ? `main-shortcut-option-${visibleSlashItems[highlightedSlashIndex].kind === "workspace_command" ? (visibleSlashItems[highlightedSlashIndex].optionId || "rules") : visibleSlashItems[highlightedSlashIndex].item.intent}`
                   : undefined
               }
               aria-autocomplete={showSkillMenu || showSlashMenu ? "list" : undefined}
-              className="max-h-[36vh] min-h-[3.5rem] w-full bg-transparent border-none outline-none resize-none overflow-hidden text-[#e4e4e7] p-4 text-[13px] leading-relaxed placeholder:text-[#a1a1aa]"
+              className="block max-h-[36vh] min-h-[3rem] w-full resize-none overflow-hidden border-none bg-transparent px-4 pb-1.5 pt-2.5 text-[13px] leading-relaxed text-[var(--surface-text)] outline-none placeholder:text-[var(--surface-text-muted)]"
               style={{ fontSize: `${resolvedComposerFontSize}px` }}
               rows={activeDiffTask ? 1 : 2}
               placeholder={composerPlaceholder}
@@ -1972,63 +1997,29 @@ export default function Composer({
                 if (!applied) { setKnowledgeSession(null); return; }
                 setKnowledgeReferences(references);
                 setDraftInput(applied.value);
-                setStoreInput(applied.value, { preserveLockedComposerIntent: true });
+                setStoreInput(encodeSkillDraft(applied.value, skillChips), { preserveLockedComposerIntent: true });
                 setKnowledgeSession(null);
                 textarea.focus();
                 requestAnimationFrame(() => { if (textareaRef.current === textarea && textarea.value === applied.value) textarea.selectionStart = textarea.selectionEnd = applied.cursor; });
               }} />
 
             {showSkillMenu && (
-              <div
-                id="main-skill-picker-menu"
-                ref={skillMenuRef}
-                role="listbox"
-                aria-label={language === "en" ? "MAIN Skills" : "MAIN 技能"}
-                data-testid="skill-picker-menu"
-                className="absolute left-4 bottom-full mb-1 w-[min(34rem,calc(100%-2rem))] max-w-[34rem] rounded-lg border overflow-hidden z-50 flex flex-col shadow-lg"
-                style={{ background: "var(--surface-1)", borderColor: "var(--surface-border)", color: "var(--surface-text)" }}
-              >
-                <div className="flex items-center gap-2 border-b px-3 py-2 text-[11px]" style={{ borderColor: "var(--surface-border)", color: "var(--surface-text-muted)" }}>
-                  <span className="font-mono font-bold theme-text">$</span>
-                  <span>{skillSession?.query
-                    ? (language === "en" ? `Search Skills: ${skillSession.query}` : `搜索技能：${skillSession.query}`)
-                    : (language === "en" ? "Choose a Skill" : "选择技能")}</span>
-                </div>
-                <div className="max-h-72 overflow-y-auto p-1.5">
-                  {isSkillsLoading ? <p role="status" className="px-3 py-4 text-[11px]" style={{ color: "var(--surface-text-muted)" }}>{language === "en" ? "Loading available Skills…" : "正在加载可用技能…"}</p>
-                    : skillPickerError ? <p role="status" className="px-3 py-4 text-[11px]" style={{ color: "var(--surface-text-muted)" }}>{language === "en" ? "Could not load Skills. Close this menu and retry." : "无法加载技能，请关闭菜单后重试。"}</p>
-                    : visibleSkillItems.length === 0 ? <p role="status" className="px-3 py-4 text-[11px]" style={{ color: "var(--surface-text-muted)" }}>{skillSession?.query
-                      ? (language === "en" ? "No matching Skills." : "没有匹配的技能。")
-                      : (language === "en" ? "No available Skills. Add Skills in Skills & Prompts first." : "尚无可用技能，请先在“技能与提示词”中添加。")}</p>
-                    : visibleSkillItems.map((candidate, index) => (
-                      <button
-                        key={candidate.id}
-                        id={`main-skill-picker-option-${index}`}
-                        role="option"
-                        aria-selected={index === highlightedSkillIndex}
-                        data-skill-id={candidate.id}
-                        title={candidate.entryPath || candidate.insertText}
-                        onMouseDown={(event) => event.preventDefault()}
-                        onMouseEnter={() => setHighlightedSkillIndex(index)}
-                        onClick={() => handleSelectSkill(candidate)}
-                        className="w-full rounded-md px-3 py-2 text-left transition-colors"
-                        style={{ background: index === highlightedSkillIndex ? "var(--accent-subtle)" : "transparent" }}
-                      >
-                        <span className="flex flex-wrap items-center gap-2">
-                          <span className="text-[12px] font-semibold" style={{ color: "var(--surface-text-strong)" }}>{candidate.name}</span>
-                          <span className="text-[10px]" style={{ color: "var(--surface-text-subtle)" }}>{language === "en"
-                            ? ({ "自定义规则": "Custom Skill", "技能包": "Skill Package", "项目技能": "Project Skill", "本机技能": "Local Skill" }[candidate.sourceLabel] || candidate.sourceLabel)
-                            : candidate.sourceLabel}{candidate.packageName ? ` · ${candidate.packageName}` : ""}</span>
-                          {candidate.manualOnly && <span className="text-[10px]" style={{ color: "var(--surface-text-muted)" }}>{language === "en" ? "Manual only" : "仅手动"}</span>}
-                        </span>
-                        <span className="mt-0.5 block text-[11px] leading-snug" style={{ color: "var(--surface-text-muted)" }}>{candidate.description}</span>
-                      </button>
-                    ))}
-                </div>
-                <div className="flex flex-wrap items-center gap-3 border-t px-3 py-1.5 text-[10px]" style={{ borderColor: "var(--surface-border)", color: "var(--surface-text-subtle)" }}>
-                  <span>{mentionHintUpDown}</span><span>{language === "en" ? "Enter / Tab Select" : "Enter / Tab 选择"}</span><span>{mentionHintEsc}</span>
-                </div>
-              </div>
+              <ComposerSkillPicker
+                popupRef={skillMenuRef}
+                language={language === "en" ? "en" : "zh"}
+                query={skillQuery}
+                items={visibleSkillItems}
+                highlighted={highlightedSkillIndex}
+                loading={isSkillsLoading}
+                loadError={skillPickerError}
+                onHighlight={setHighlightedSkillIndex}
+                onSelect={handleSelectSkill}
+                onManage={onOpenSkills ? () => {
+                  closeSkillMenu();
+                  textareaRef.current?.focus();
+                  onOpenSkills();
+                } : undefined}
+              />
             )}
 
             {/* ── @ Mention dropdown ── */}
@@ -2202,7 +2193,7 @@ export default function Composer({
                       {queuedRows.map(row => (
                         <div key={row.id} className="mt-0.5 flex items-center gap-2">
                           <div className="min-w-0 flex-1 truncate text-[12px] leading-snug">
-                            {row.text.trim() || (language === "en" ? "Turn with attachments or images" : "包含附件或图片的回合")}
+                            {displaySkillMentions(row.text).trim() || (language === "en" ? "Turn with attachments or images" : "包含附件或图片的回合")}
                           </div>
                           {queuedGuidanceAvailable && row.guidanceSource && (
                             <button
@@ -2260,98 +2251,84 @@ export default function Composer({
             </div>
           )}
 
-          <div className="flex items-center justify-between gap-3 px-3 py-2.5 bg-[#09090b] rounded-b-xl border-t border-[#27272a]">
+          <div data-testid="composer-input-toolbar" className="flex items-center justify-between gap-3 px-3 py-1">
             <div className="relative flex min-w-0 flex-wrap items-center gap-2">
 
-              {activeProfile === "cloud" ? (
-                <div
-                  ref={cloudUsageRef}
-                  className="relative flex items-center"
-                  onMouseEnter={() => {
-                    setIsCloudUsageHovered(true);
-                    setCloudUsageDismissed(false);
+              <div
+                key={activeProfile}
+                ref={usageRef}
+                className="relative flex items-center"
+                onMouseEnter={() => {
+                  setIsUsageHovered(true);
+                  setUsageDismissed(false);
+                }}
+                onMouseLeave={() => {
+                  setIsUsageHovered(false);
+                  if (!isUsageFocused) setUsageDismissed(false);
+                }}
+                onBlur={(event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                    setIsUsageFocused(false);
+                    setIsUsagePinned(false);
+                    if (!isUsageHovered) setUsageDismissed(false);
+                  }
+                }}
+              >
+                <button
+                  type="button"
+                  data-testid={isCloudProfile ? "composer-cloud-usage-trigger" : "composer-local-context-usage"}
+                  aria-label={usageTriggerLabel}
+                  aria-expanded={showUsageTooltip}
+                  aria-describedby={showUsageTooltip ? usageTooltipId : undefined}
+                  onFocus={() => {
+                    setIsUsageFocused(true);
+                    setUsageDismissed(false);
                   }}
-                  onMouseLeave={() => {
-                    setIsCloudUsageHovered(false);
-                    if (!isCloudUsageFocused) setCloudUsageDismissed(false);
+                  onClick={() => {
+                    setShowWebSearchPanel(false);
+                    setShowMainOnboarding(false);
+                    const shouldPin = usageDismissed || !isUsagePinned;
+                    setIsUsagePinned(shouldPin);
+                    setUsageDismissed(!shouldPin);
                   }}
-                  onBlur={(event) => {
-                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                      setIsCloudUsageFocused(false);
-                      setIsCloudUsagePinned(false);
-                      if (!isCloudUsageHovered) setCloudUsageDismissed(false);
-                    }
-                  }}
+                  className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150 ${showUsageTooltip ? "is-active" : ""}`}
                 >
-                  <button
-                    type="button"
-                    data-testid="composer-cloud-usage-trigger"
-                    aria-label={cloudUsageTriggerLabel}
-                    aria-expanded={showCloudUsageTooltip}
-                    onFocus={() => {
-                      setIsCloudUsageFocused(true);
-                      setCloudUsageDismissed(false);
-                    }}
-                    onClick={() => {
-                      setShowWebSearchPanel(false);
-                      setShowMainOnboarding(false);
-                      if (cloudUsageDismissed) {
-                        setCloudUsageDismissed(false);
-                        setIsCloudUsagePinned(true);
-                      } else if (isCloudUsagePinned) {
-                        setIsCloudUsagePinned(false);
-                        setCloudUsageDismissed(true);
-                      } else {
-                        setIsCloudUsagePinned(true);
-                      }
-                    }}
-                    className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150 ${showCloudUsageTooltip ? "is-active" : ""}`}
-                  >
+                  {isCloudProfile ? (
                     <IconGauge className="h-4 w-4" aria-hidden="true" />
-                  </button>
-                  {showCloudUsageTooltip && (
-                    <div
-                      id="composer-cloud-usage-tooltip"
-                      role="tooltip"
-                      data-testid="composer-cloud-usage-tooltip"
-                      className="absolute bottom-full left-0 z-50 pb-2 select-text"
-                    >
+                  ) : (
+                    <ContextRing percentage={usagePercent} themeMode={themeMode} />
+                  )}
+                </button>
+                {showUsageTooltip && (
+                  <div
+                    id={usageTooltipId}
+                    role="tooltip"
+                    data-testid={usageTooltipId}
+                    className="absolute bottom-full left-0 z-50 pb-2 select-text"
+                  >
+                    <div className="w-max min-w-[236px] max-w-[320px] rounded-xl border border-[var(--surface-border)] bg-[var(--surface-elevated)] px-3 py-2.5 text-[11px] text-[var(--surface-text)] shadow-2xl">
                       <div
-                        className={`w-max min-w-[236px] max-w-[320px] rounded-xl border px-3 py-2.5 text-[11px] shadow-2xl ${
-                          isLightTheme
-                            ? "border-[#d4d4d8] bg-white text-[#18181b] shadow-[0_16px_40px_rgba(15,23,42,0.16)]"
-                            : "border-[#27272a] bg-[#18181b] text-[#f4f4f5] shadow-[0_16px_40px_rgba(0,0,0,0.45)]"
-                        }`}
+                        data-testid="composer-context-estimate"
+                        className="flex items-baseline justify-between gap-4"
                       >
-                        <div
-                          data-testid="composer-context-estimate"
-                          className="flex items-baseline justify-between gap-4"
-                        >
-                          <span className={isLightTheme ? "text-[#52525b]" : "text-[#a1a1aa]"}>
-                            {contextLabel}
-                          </span>
-                          <span className="font-mono font-semibold">
-                            {cloudContextEstimate}
-                          </span>
-                        </div>
-                        <div className={`mt-1.5 border-t pt-1.5 ${isLightTheme ? "border-[#e4e4e7]" : "border-[#27272a]"}`}>
+                        <span className="text-[var(--surface-text-muted)]">{contextLabel}</span>
+                        <span className="font-mono font-semibold">
+                          {isCloudProfile ? cloudContextEstimate : `${usagePercent.toFixed(1)}%`}
+                        </span>
+                      </div>
+                      {isCloudProfile ? (
+                        <div className="mt-1.5 border-t border-[var(--surface-border)] pt-1.5">
                           <div
                             data-testid="composer-turn-api-usage"
                             className="flex items-baseline justify-between gap-4"
                           >
-                            <span className={isLightTheme ? "text-[#52525b]" : "text-[#a1a1aa]"}>
-                              {apiLabel}
-                            </span>
-                            <span className="font-mono font-semibold">
-                              {apiUsageValue}
-                            </span>
+                            <span className="text-[var(--surface-text-muted)]">{apiLabel}</span>
+                            <span className="font-mono font-semibold">{apiUsageValue}</span>
                           </div>
                           {apiExtraLines.length > 0 && (
                             <div
                               data-testid="composer-turn-api-usage-details"
-                              className={`mt-1 space-y-0.5 font-mono text-[10px] leading-relaxed ${
-                                isLightTheme ? "text-[#52525b]" : "text-[#a1a1aa]"
-                              }`}
+                              className="mt-1 space-y-0.5 font-mono text-[10px] leading-relaxed text-[var(--surface-text-muted)]"
                             >
                               {apiExtraLines.map((line) => (
                                 <div key={line}>{line}</div>
@@ -2359,134 +2336,81 @@ export default function Composer({
                             </div>
                           )}
                         </div>
-                      </div>
+                      ) : (
+                        <div className="mt-1 font-mono text-[var(--surface-text-muted)]">{localContextEstimate}</div>
+                      )}
                     </div>
-                  )}
-                </div>
-              ) : (
-                <div
-                  data-testid="composer-local-context-usage"
-                  className="flex items-center gap-1.5 ml-0.5 text-[var(--surface-text-muted)] font-mono text-[11px] font-semibold select-none"
-                  title={localContextTitle}
-                >
-                  <ContextRing percentage={usagePercent} themeMode={themeMode} />
-                  <span>{usagePercent.toFixed(1)}%</span>
-                </div>
-              )}
+                  </div>
+                )}
+              </div>
 
               <div className="composer-toolbar-divider h-4 w-px mx-1"></div>
 
-              {(
-                                              <button
-                                                ref={helpButtonRef}
-                                                type="button"
-                                                data-testid="composer-help-button"
-                                                onClick={toggleMainOnboarding}
-                                                className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 text-[14px] font-semibold transition-all duration-150 ${showMainOnboarding ? "is-active" : ""}`}
-                                                title={language === "en" ? "Open the MAIN quick guide" : "打开 MAIN 使用指南"}
-                                                aria-label={language === "en" ? "Open the MAIN quick guide" : "打开 MAIN 使用指南"}
-                                                aria-controls="main-onboarding-panel"
-                                                aria-expanded={showMainOnboarding}
-                                              >
-                                                ?
-                                              </button>
-                                            )}
+              <button
+                onClick={handleAttachButtonClick}
+                className="panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150"
+                title={language === "en" ? "Attach file" : "附加文件"}
+              >
+                <IconPlus className="w-4 h-4" />
+              </button>
 
-              {/* @ Mention button — inserts @ and opens the same menu */}
-              {(
-                                              <>
-                                                <button
-                                                  onClick={handleAtButtonClick}
-                                                  className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150 ${showMentionMenu ? "is-active" : ""}`}
-                                                  title={language === "en" ? "Reference file" : "引用文件"}
-                                                >
-                                                  <IconAt className="w-3.5 h-3.5" />
-                                                </button>
-
-                                                <button
-                                                  onClick={handleAttachButtonClick}
-                                                  className="panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150"
-                                                  title={language === "en" ? "Attach file" : "附加文件"}
-                                                >
-                                                  <IconPlus className="w-4 h-4" />
-                                                </button>
-
-                                                <div className="relative" ref={webSearchPanelRef}>
-                                                  <button
-                                                    type="button"
-                                                    data-testid="composer-web-search-toggle"
-                                                    onClick={handleToggleWebSearch}
-                                                    className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150 ${webSearchEnabled ? "is-active" : ""}`}
-                                                    title={webSearchButtonTitle}
-                                                    aria-pressed={webSearchEnabled}
-                                                  >
-                                                    <IconGlobe className="w-4 h-4" />
-                                                  </button>
-                                                  {showWebSearchPanel && (
-                                                    <div
-                                                      className={`absolute bottom-[calc(100%+10px)] left-0 z-50 w-[300px] overflow-hidden rounded-xl border shadow-2xl ${
-                                                        isLightTheme
-                                                          ? "border-[#d4d4d8] bg-white text-[#18181b] shadow-[0_20px_60px_rgba(15,23,42,0.18)]"
-                                                          : "border-[#27272a] bg-[#18181b] text-[#f4f4f5] shadow-[0_20px_60px_rgba(0,0,0,0.45)]"
-                                                      }`}
-                                                    >
-                                                      <div className={`border-b px-3 py-2 text-[11px] font-semibold ${isLightTheme ? "border-[#e4e4e7] text-[#52525b]" : "border-[#27272a] text-[#a1a1aa]"}`}>
-                                                        {language === "en" ? "Web Search" : "网络搜索"}
-                                                      </div>
-                                                      <div className="p-1.5">
-                                                        {webSearchProviderOptions.map((option) => {
-                                                          const selected = webSearchProvider === option.id;
-                                                          return (
-                                                            <button
-                                                              key={option.id}
-                                                              type="button"
-                                                              onClick={() => handleSelectWebSearchProvider(option.id)}
-                                                              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                                                                selected
-                                                                  ? isLightTheme
-                                                                    ? "bg-[var(--accent-subtle)] text-[var(--accent-hover)]"
-                                                                    : "bg-[rgba(255,255,255,0.08)] text-white"
-                                                                  : isLightTheme
-                                                                  ? "text-[#374151] hover:bg-[#f4f4f5]"
-                                                                  : "text-[#d4d4d8] hover:bg-[#27272a]"
-                                                              }`}
-                                                            >
-                                                              <IconGlobe className={`h-4 w-4 ${selected ? "" : "opacity-70"}`} />
-                                                              <span className="min-w-0 flex-1">
-                                                                <span className="block truncate text-[13px] font-semibold">{option.label}</span>
-                                                                <span className={`block truncate text-[11px] ${selected ? "opacity-75" : isLightTheme ? "text-[#71717a]" : "text-[#71717a]"}`}>
-                                                                  {option.detail}
-                                                                </span>
-                                                              </span>
-                                                              <span className={`text-[11px] ${selected ? "opacity-90" : "opacity-50"}`}>
-                                                                {language === "en" ? "Free" : "免费"}
-                                                              </span>
-                                                            </button>
-                                                          );
-                                                        })}
-                                                      </div>
-                                                      <label
-                                                        className={`flex w-full items-center justify-between gap-3 border-t px-3 py-2 text-left text-[12px] ${
-                                                          isLightTheme
-                                                            ? "border-[#e4e4e7] text-[#71717a]"
-                                                            : "border-[#27272a] text-[#a1a1aa]"
-                                                        }`}
-                                                      >
-                                                        <span>{language === "en" ? "Web Search" : "网络搜索"}</span>
-                                                        <ToggleSwitch
-                                                          checked={webSearchEnabled}
-                                                          onCheckedChange={(enabled) => {
-                                                            setWebSearchEnabled(enabled);
-                                                            if (!enabled) setShowWebSearchPanel(false);
-                                                          }}
-                                                          aria-label={language === "en" ? "Web Search" : "网络搜索"}
-                                                        />
-                                                      </label>
-                                                    </div>
-                                                  )}
-                                                </div>
-                                              </>
-                                            )}
+              <div className="relative" ref={webSearchPanelRef}>
+                <button
+                  type="button"
+                  data-testid="composer-web-search-toggle"
+                  onClick={handleToggleWebSearch}
+                  className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150 ${webSearchEnabled ? "is-active" : ""}`}
+                  title={webSearchButtonTitle}
+                  aria-pressed={webSearchEnabled}
+                  aria-expanded={showWebSearchPanel}
+                  aria-controls={showWebSearchPanel ? "composer-web-search-panel" : undefined}
+                >
+                  <IconGlobe className="h-4 w-4" />
+                </button>
+                {showWebSearchPanel && (
+                  <div
+                    id="composer-web-search-panel"
+                    data-testid="composer-web-search-panel"
+                    className="absolute bottom-[calc(100%+10px)] left-0 z-50 w-56 overflow-hidden rounded-xl border border-[var(--surface-border)] bg-[var(--surface-elevated)] text-[var(--surface-text)] shadow-2xl"
+                  >
+                    <div className="flex items-center justify-between gap-3 border-b border-[var(--surface-border)] px-3 py-2 text-[12px] font-semibold">
+                      <span id="composer-web-search-label">{language === "en" ? "Web Search" : "网络搜索"}</span>
+                      <ToggleSwitch
+                        checked={webSearchEnabled}
+                        onCheckedChange={(enabled) => {
+                          setWebSearchEnabled(enabled);
+                          if (!enabled) setShowWebSearchPanel(false);
+                        }}
+                        aria-labelledby="composer-web-search-label"
+                      />
+                    </div>
+                    <div className="p-1.5">
+                      {webSearchProviderOptions.map((option) => {
+                        const selected = webSearchProvider === option.id;
+                        return (
+                          <button
+                            key={option.id}
+                            type="button"
+                            onClick={() => handleSelectWebSearchProvider(option.id)}
+                            aria-pressed={selected}
+                            className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left outline-offset-[-2px] transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${
+                              selected
+                                ? "bg-[var(--accent-subtle)] text-[var(--surface-text-strong)]"
+                                : "hover:bg-[var(--surface-3)]"
+                            }`}
+                          >
+                            <IconGlobe className="h-4 w-4 shrink-0" aria-hidden="true" />
+                            <span className="min-w-0">
+                              <span className="block truncate text-[13px] font-semibold">{option.label}</span>
+                              <span className="block truncate text-[11px] text-[var(--surface-text-muted)]">{option.detail}</span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
               {onTogglePreferSubagents && (
                 <button
                   type="button"
@@ -2509,36 +2433,69 @@ export default function Composer({
                   )}
                 </button>
               )}
-              {onToggleAutoApprove && (
+              <div className="flex shrink-0 items-center gap-2">
+                {onToggleAutoApprove && (
+                  <button
+                    type="button"
+                    data-testid="composer-auto-review-toggle"
+                    onClick={handleToggleAutoReview}
+                    disabled={autoReviewToggleDisabled}
+                    className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150 disabled:cursor-not-allowed disabled:opacity-70 ${autoApproveTools ? "is-active" : ""}`}
+                    title={autoReviewButtonTitle}
+                    aria-pressed={autoApproveTools}
+                  >
+                    <IconShield className="h-4 w-4" />
+                  </button>
+                )}
+                <ComposerEngineManual
+                  key={currentWorkspace || "global"}
+                  workspace={currentWorkspace}
+                  language={language === "en" ? "en" : "zh"}
+                  onOpen={() => {
+                    closeMentionMenu();
+                    closeSlashMenu();
+                    closeSkillMenu();
+                    setKnowledgeSession(null);
+                    setShowWebSearchPanel(false);
+                    setShowMainOnboarding(false);
+                    setIsUsagePinned(false);
+                  }}
+                />
                 <button
+                  ref={helpButtonRef}
                   type="button"
-                  data-testid="composer-auto-review-toggle"
-                  onClick={handleToggleAutoReview}
-                  disabled={autoReviewToggleDisabled}
-                  className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150 disabled:cursor-not-allowed disabled:opacity-70 ${autoApproveTools ? "is-active" : ""}`}
-                  title={autoReviewButtonTitle}
-                  aria-pressed={autoApproveTools}
+                  data-testid="composer-help-button"
+                  onClick={toggleMainOnboarding}
+                  className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150 ${showMainOnboarding ? "is-active" : ""}`}
+                  title={language === "en" ? "Open the MAIN quick guide" : "打开 MAIN 使用指南"}
+                  aria-label={language === "en" ? "Open the MAIN quick guide" : "打开 MAIN 使用指南"}
+                  aria-controls="main-onboarding-panel"
+                  aria-expanded={showMainOnboarding}
                 >
-                  <IconShield className="h-4 w-4" />
+                  <IconCircleHelp className="h-4 w-4" aria-hidden="true" />
                 </button>
-              )}
-
+              </div>
             </div>
 
-            <div className="flex items-center gap-2">
-              {lockedComposerIntentLabel && !activeDiffTask && !composerRunActive && (
+            <div className="flex shrink-0 items-center gap-2">
+              {!activeDiffTask && composerModeChips.map(({ id, label, remove }) => (
                 <button
+                  key={id}
                   type="button"
-                  onClick={() => setLockedComposerIntent(null)}
-                  className="rounded-full border px-2.5 py-1 text-[10px] font-semibold tracking-[0.04em] transition-colors hover:bg-[#18181b]"
-                  style={{ borderColor: "var(--accent-subtle-border)", backgroundColor: "var(--accent-subtle)", color: isLightTheme ? "var(--accent-hover)" : "var(--accent-light)" }}
-                  title={language === "en" ? "Click to remove intent" : "点击取消意图胶囊"}
+                  data-testid={`composer-mode-chip-${id}`}
+                  onClick={() => {
+                    remove();
+                    textareaRef.current?.focus();
+                  }}
+                  className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] px-2 text-[9px] font-semibold leading-none outline-offset-2 transition-colors hover:border-[var(--accent)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                  style={{ color: `color-mix(in srgb, var(${isLightTheme ? "--accent-hover" : "--accent-light"}) 65%, var(--surface-text-strong))` }}
+                  aria-label={language === "en" ? `Remove ${label}` : `移除${label}`}
+                  title={language === "en" ? `Remove ${label}` : `移除${label}`}
                 >
-                  {lockedComposerIntentLabel}
-                  {lockedComposerIntentCategoryLabel ? <span className="ml-1 opacity-70">· {lockedComposerIntentCategoryLabel}</span> : null}
-                  <span className="ml-1">×</span>
+                  {label}
+                  <IconClose className="h-2.5 w-2.5" aria-hidden="true" />
                 </button>
-              )}
+              ))}
 
               {/* Send / Stop button */}
               {!activeDiffTask && (
@@ -2592,12 +2549,14 @@ export default function Composer({
                   </>
                 ) : (
                   <button
+                    type="button"
                     data-testid="composer-send-button"
                     disabled={isComposerSubmitting || !hasDraftPayload}
                     onClick={handleSubmitComposerMessage}
-                    className="bg-[#09090b] border border-[#27272a] text-[#a1a1aa] hover:bg-white hover:text-black w-8 h-8 flex items-center justify-center rounded-md transition-colors disabled:opacity-50 shadow-sm"
+                    aria-label={language === "en" ? "Send message" : "发送消息"}
+                    className="grid size-8 shrink-0 place-items-center rounded-full bg-[var(--accent)] text-[var(--accent-contrast)] outline-offset-2 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] enabled:cursor-pointer enabled:hover:bg-[var(--accent-hover)] disabled:opacity-45"
                   >
-                    <IconArrowUp className="w-4 h-4" />
+                    <IconArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
                 )
               )}

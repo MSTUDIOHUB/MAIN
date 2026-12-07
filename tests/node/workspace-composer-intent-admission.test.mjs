@@ -168,6 +168,33 @@ test("a locked Composer intent becomes an immutable dispatch decision", () => {
   assert.match(hints.intentSummary, /^Plan:/);
 });
 
+test("Plan and Ask compose without command text or a separate result-kind interview", () => {
+  const text = "Plan a compatible cache migration";
+  const hints = build({ text, snapshot: { lockedComposerIntent: "plan", lockedComposerGrill: true } });
+  assert.equal(hints.explicitIntent, "plan");
+  assert.equal(hints.planInterviewMode, "grill_then_plan");
+  assert.equal(hints.planPurpose, undefined);
+  assert.equal(hints.turnTitle, text);
+  assert.equal(hints.skipIntentResolution, undefined);
+
+  const askOnly = build({ text, snapshot: { lockedComposerGrill: true } });
+  assert.equal(askOnly.planPurpose, "plan");
+  assert.equal(askOnly.planInterviewMode, "grill");
+});
+
+test("a Rules capsule can start without putting a slash command into the objective", async () => {
+  const submission = await acceptWorkspaceComposerInstruction({
+    text: "",
+    language: "zh",
+    intentSnapshot: { mainModeKey: "main_mode", lockedComposerIntent: null, lockedComposerRules: true, subagentPreference: "unspecified" },
+    payloadSnapshot: { contextMentions: [], attachedFiles: [] },
+    acceptWorkspaceInstruction: async input => input,
+  });
+  assert.equal(submission.text, "检查项目并起草项目规则。");
+  assert.equal(submission.dispatchHints.planPurpose, "rules");
+  assert.equal(submission.dispatchHints.explicitIntent, "plan");
+});
+
 test("Chinese and English Plan shortcuts converge on the same structured intent", () => {
   const english = build({ text: "/plan inspect the runtime" });
   const chinese = build({

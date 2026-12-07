@@ -10,12 +10,13 @@ import {
 import type { ApprovedWorkPlanContinuationReference } from "../lib/runtime-v2/contracts";
 import type { RuntimeV2PlanAuthority } from "../lib/runtime-v2/workPlan";
 import { normalizeKnowledgeReferences } from "../lib/knowledgeReferences";
+import { getWorkspaceEngineManualBinding } from "../lib/engineManualBinding";
 import { retireRemovedFeatures } from "../lib/retiredFeatureMigration";
 import { createTerminalCredentialProjection } from "../lib/terminalCredentialHistory";
 import { resolveSessionModeAffinity, normalizeSessionModeAffinity, buildStandardSessionDefaultTitle, type SessionModeAffinity, type SessionModeAffinityLike } from "../lib/mainModes";
 import { captureNetworkRead, DEFAULT_WEB_SEARCH_PROVIDER, normalizeWebSearchProvider, type WebSearchProvider } from "../lib/networkRead";
 import { MAX_CONCURRENT_MANAGED_WORKSPACE_SESSIONS } from "../lib/mainSelfControl";
-import { createRuntimeV2ExecutionBlockerView, resolveRuntimeV2ExecutionBlocker, resolveRuntimeV2StructuredUserChoice } from "./runtimeV2/executionBlocker";
+import { createRuntimeV2ExecutionBlockerView, resolveRuntimeV2ExecutionBlocker, resolveRuntimeV2StructuredUserChoice, runtimeV2BlockerResumeIntent } from "./runtimeV2/executionBlocker";
 import { installRuntimeV2ExecutionDecisionReplay } from "./runtimeV2/executionDecisionReplay";
 import { reconcileRuntimeV2TimelineBlocks } from "./runtimeV2/projectionTimeline";
 import { deriveStreamSettings } from "../lib/providerLaneSettings";
@@ -97,7 +98,7 @@ import {
   refreshApprovedProjectInitBlock,
   type ManagedProjectRulesPreference,
 } from "../lib/projectInit";
-import { parseGrillMeCommand, requestsExplicitPlanInterview } from "../lib/grillMe";
+import { isPlanInterviewMode, parseGrillMeCommand, requestsExplicitPlanInterview, type PlanInterviewMode } from "../lib/grillMe";
 import { projectInitIpcIo } from "../lib/projectInitIpc";
 import {
   loadHooksConfig,
@@ -361,6 +362,7 @@ import {
   createWorkspaceSlice,
   normalizePendingDecisionInputKey,
   normalizeStoredRightPanelTab,
+  type ComposerCommandSelection,
 } from "./slices/workspaceSlice";
 import {
   createSubmitPreRunSessionPatcher,
@@ -792,7 +794,7 @@ export const translations = {
   zh: {
     workspace: "工作区", conversations: "历史会话", new: "新建会话",
     chatSpace: "聊天", globalChat: "聊天", noChats: "暂无聊天",
-    skills: "技能与提示词", knowledge: "知识库", diff: "变更比对", terminal: "集成终端", settings: "系统设置",
+    skills: "技能", knowledge: "知识库", diff: "变更比对", terminal: "集成终端", settings: "系统设置",
     openProject: "打开文件夹", noWorkspace: "尚未选择项目", noConversations: "暂无会话记录",
     localSetup: "本地引擎配置", cloudSetup: "云端接口配置", general: "通用设置", contextSetup: "背景压缩",
     instruction: "用户指令", reject: "全部拒绝", accept: "全部接受",
@@ -1032,6 +1034,7 @@ export interface SessionRuntimeState extends SessionRuntimeSnapshot {
   attachedFiles: AttachedFile[];
   preferredResponseLanguage: Lang;
   lockedComposerIntent: MainIntentShortcut | null;
+  lockedComposerCommand: ComposerCommandSelection | null;
   pendingRunDecision: PendingRunDecision | null;
   pendingRunDecisionResolver:
     | ((choice: "approve_once" | "approve_thread" | "cancel") => void)
@@ -1122,6 +1125,7 @@ export interface WorkspaceEntry {
   name: string;
   addedAt: number;
   lastActiveAt: number;
+  pinned?: boolean;
 }
 
 export type AgentStatus = "idle" | "running" | "pending_review" | "error";
@@ -1279,6 +1283,7 @@ export interface AppState {
   attachedFiles: AttachedFile[];
   selectedMainModeKey: MainModeKey;
   lockedComposerIntent: MainIntentShortcut | null;
+  lockedComposerCommand: ComposerCommandSelection | null;
   pendingRunDecision: PendingRunDecision | null;
   dismissedPendingDecisionInputKey: string | null;
   executionConsentPolicy: ExecutionConsentPolicy;
@@ -1292,6 +1297,7 @@ export interface AppState {
   setSelectedMainModeKey: (key: MainModeKey) => void;
 
   setLockedComposerIntent: (intent: MainIntentShortcut | null) => void;
+  setLockedComposerCommand: (mode: ComposerCommandSelection["mode"] | null) => void;
   dismissPendingRunDecision: () => void;
   resolvePendingRunDecision: (
     choice:
@@ -1385,6 +1391,7 @@ export interface AppState {
   selectedWorkspace: string;
   currentSessionId: number | null;
   addWorkspaceEntry: (path: string) => void;
+  setWorkspacePinned: (path: string, pinned: boolean) => void;
   removeWorkspaceEntry: (path: string) => void;
   getCurrentSessionKey: () => string | null;
   saveCurrentRuntimeToSession: () => void;
@@ -1414,7 +1421,7 @@ export interface AppState {
   revertDiffGroups: (groups: DiffRevertRequest[]) => Promise<DiffRevertResult[]>;
 
   // Data management
-  clearChatHistory: () => Promise<void>;
+  clearChatHistory: (workspacePath?: string) => Promise<void>;
   resetAllSettings: () => void;
 
   // Workflow mode
@@ -1510,6 +1517,7 @@ export interface AppState {
       attachedFiles?: AttachedFile[];
       knowledgeReferences?: readonly import("../lib/knowledgeReferences").KnowledgeReference[];
       runtimeIntentOverride?: ResolvedRunIntent;
+      planInterviewMode?: PlanInterviewMode;
 
       /** Opaque one-shot capability captured by the visible composer submit. */
 
@@ -1534,7 +1542,10 @@ export interface AppState {
   /** Reconcile a terminal head and claim at most one exact FIFO entry. */
   dispatchNextWorkspaceInstruction: (expectedSessionKey?: string) => boolean;
   restoreReturnedWorkspaceDrafts: (expectedQueue: WorkspaceTurnQueueState, draftText: string, hasDraftPayload: boolean) =>
-    Pick<WorkspaceInstructionPayload, "text" | "images" | "knowledgeReferences"> | null;
+    (Pick<WorkspaceInstructionPayload, "text" | "images" | "knowledgeReferences"> & {
+      lockedComposerGrill?: true;
+      lockedComposerRules?: true;
+    }) | null;
   resolveReview: (action: "accept" | "reject") => void;
   allowToolAction: (taskId: number, identity?: ToolPermissionResolutionIdentity) => void;
   rejectToolAction: (taskId: number, identity?: ToolPermissionResolutionIdentity) => void;
@@ -1573,7 +1584,7 @@ export interface AppState {
       attachedFilesSnapshot?: Array<AttachedFile | string>;
     knowledgeReferencesSnapshot?: readonly import("../lib/knowledgeReferences").KnowledgeReference[];
     planPurpose?: "plan" | "rules";
-    planInterviewMode?: "grill";
+    planInterviewMode?: PlanInterviewMode;
     sourcePlanDraft?: import("../lib/planDrafts").PlanDraftRecord;
     approvedPlanContinuation?: ApprovedWorkPlanContinuationReference;
 
@@ -1858,6 +1869,7 @@ function normalizeWorkspaceEntries(
       name: String(entry.name || "").trim() || getWorkspaceDisplayName(path),
       addedAt: Number(entry.addedAt) || now,
       lastActiveAt: Number(entry.lastActiveAt) || Number(entry.addedAt) || now,
+      ...(entry.pinned === true ? { pinned: true } : {}),
     });
   }
   if (shouldInferFromSessions) {
@@ -5452,7 +5464,7 @@ export function normalizeQueuedUserMessage(value: unknown): QueuedUserMessage | 
     ...(attachedFiles.length > 0 ? { attachedFiles } : {}),
     ...(knowledgeReferences.length > 0 ? { knowledgeReferences } : {}),
     ...(runtimeIntentOverride ? { runtimeIntentOverride } : {}),
-
+    ...(isPlanInterviewMode(record.planInterviewMode) ? { planInterviewMode: record.planInterviewMode } : {}),
     createdAt: Number.isFinite(Number(record.createdAt)) ? Number(record.createdAt) : Date.now(),
     status: "queued",
   };
@@ -5551,6 +5563,7 @@ const sessionRuntimeKeys = [
   "attachedFiles",
   "preferredResponseLanguage",
   "lockedComposerIntent",
+  "lockedComposerCommand",
   "pendingRunDecision",
   "pendingRunDecisionResolver",
   "autoApproveTools",
@@ -5748,6 +5761,7 @@ function createSessionRuntimeFromState(state: Partial<AppState>): SessionRuntime
       : [],
     preferredResponseLanguage: state.preferredResponseLanguage || "zh",
     lockedComposerIntent: state.lockedComposerIntent ?? null,
+    lockedComposerCommand: state.lockedComposerCommand ?? null,
     pendingRunDecision: state.pendingRunDecision ?? null,
     pendingRunDecisionResolver: state.pendingRunDecisionResolver ?? null,
     autoApproveTools: normalizedAutoApproveToolScopes.length > 0,
@@ -6278,6 +6292,7 @@ function getSessionRuntimeUiPatch(
 ): Partial<AppState> {
   const normalizedRuntime = {
     ...runtime,
+    lockedComposerCommand: runtime.lockedComposerCommand ?? null,
     taskFlow: projectHistory(archiveConsumedReplyOptionsFromTaskFlow(runtime.taskFlow || [])),
     conversationTurns: projectHistory(runtime.conversationTurns),
     agentMessages: projectHistory(runtime.agentMessages),
@@ -6339,6 +6354,18 @@ export function buildRestoredSessionRuntimePatch(input: {
       ? "pending_review"
       : "idle";
   const parsedExpectedOwner = parseSessionRuntimeKey(input.expectedSessionKey);
+  const activeLifecycle = input.fallbackState.planLifecycle;
+  const cachedRuntime = input.expectedSessionKey
+    ? input.fallbackState.runtimeBySessionKey?.[input.expectedSessionKey]
+    : null;
+  const composerDraftOwner = input.expectedSessionKey && input.expectedSessionEpoch &&
+    activeLifecycle?.sessionKey === input.expectedSessionKey &&
+    activeLifecycle?.sessionEpoch === input.expectedSessionEpoch
+    ? input.fallbackState
+    : cachedRuntime?.planLifecycle?.sessionKey === input.expectedSessionKey &&
+      cachedRuntime?.planLifecycle?.sessionEpoch === input.expectedSessionEpoch
+      ? cachedRuntime
+      : null;
   const runtime = createSessionRuntimeFromState({
     ...input.fallbackState,
     ...normalized,
@@ -6371,6 +6398,7 @@ export function buildRestoredSessionRuntimePatch(input: {
     lockedComposerIntent: sanitizeHydratedLockedComposerIntent(
       input.fallbackState.lockedComposerIntent,
     ) as MainIntentShortcut | null,
+    lockedComposerCommand: composerDraftOwner?.lockedComposerCommand ?? null,
   });
   return getSessionRuntimeUiPatch(runtime, {
     resetPanels: input.resetPanels === true,
@@ -9546,6 +9574,7 @@ export const useAppStore = create<AppState>()(
       const now = Date.now();
       const existing = s.workspaces.find((entry) => entry.path === normalizedPath);
       const nextEntry: WorkspaceEntry = {
+        ...existing,
         path: normalizedPath,
         name: existing?.name || getWorkspaceDisplayName(normalizedPath),
         addedAt: existing?.addedAt || now,
@@ -9562,6 +9591,13 @@ export const useAppStore = create<AppState>()(
       };
     });
   },
+  setWorkspacePinned: (path, pinned) => {
+    set((state) => ({
+      workspaces: state.workspaces.map((entry) =>
+        entry.path === path ? { ...entry, pinned } : entry,
+      ),
+    }));
+  },
   removeWorkspaceEntry: (path: string) => {
     const normalizedPath = path.trim();
     if (!normalizedPath) return;
@@ -9570,6 +9606,9 @@ export const useAppStore = create<AppState>()(
     discardWorkspaceClearSubmissionReplayState(normalizedPath);
     set((s) => ({
       workspaces: s.workspaces.filter((entry) => entry.path !== normalizedPath),
+      ...(s.selectedWorkspace === normalizedPath
+        ? { selectedWorkspace: s.currentWorkspace === normalizedPath ? "" : s.currentWorkspace }
+        : {}),
       activeSessionByWorkspace: Object.fromEntries(
         Object.entries(s.activeSessionByWorkspace).filter(([key]) => key !== normalizedPath),
       ),
@@ -9705,17 +9744,19 @@ export const useAppStore = create<AppState>()(
       const activeSessionByWorkspace = { ...s.activeSessionByWorkspace };
       activeSessionByWorkspace[resolveSessionWorkspaceKey(s.currentWorkspace)] = s.currentSessionId;
       const now = Date.now();
+      const existing = s.workspaces.find((entry) => entry.path === normalizedPath);
       const nextWorkspaceEntry: WorkspaceEntry = {
+        ...existing,
         path: normalizedPath,
-        name: getWorkspaceDisplayName(normalizedPath),
-        addedAt: s.workspaces.find((entry) => entry.path === normalizedPath)?.addedAt || now,
+        name: existing?.name || getWorkspaceDisplayName(normalizedPath),
+        addedAt: existing?.addedAt || now,
         lastActiveAt: now,
       };
       return {
         currentWorkspace: normalizedPath,
         selectedWorkspace: normalizedPath,
         sessionsByWorkspace: updated,
-        workspaces: s.workspaces.some((entry) => entry.path === normalizedPath)
+        workspaces: existing
           ? s.workspaces.map((entry) => entry.path === normalizedPath ? nextWorkspaceEntry : entry)
           : [...s.workspaces, nextWorkspaceEntry],
         activeSessionByWorkspace,
@@ -9749,7 +9790,7 @@ export const useAppStore = create<AppState>()(
     void setWorkspaceRootIpc(normalizedPath)
       .then((canonicalPath) => {
         const stablePath = canonicalPath || normalizedPath;
-        set((s) => ({
+        set((s) => s.currentWorkspace !== normalizedPath ? s : ({
           currentWorkspace: stablePath,
           selectedWorkspace: stablePath,
           sessionsByWorkspace: {
@@ -9763,8 +9804,9 @@ export const useAppStore = create<AppState>()(
           workspaces: (() => {
             const existing = s.workspaces.find((entry) => entry.path === stablePath || entry.path === normalizedPath);
             const nextEntry = {
+              ...existing,
               path: stablePath,
-              name: getWorkspaceDisplayName(stablePath),
+              name: existing?.name || getWorkspaceDisplayName(stablePath),
               addedAt: existing?.addedAt || Date.now(),
               lastActiveAt: Date.now(),
             };
@@ -9823,7 +9865,8 @@ export const useAppStore = create<AppState>()(
   },
 
   removeSession: (workspacePath: string, sessionId: number, options: { nextSessionId?: number | null } = {}) => {
-    const sessionKey = resolveSessionRuntimeKey(workspacePath, sessionId);
+    const scopeKey = resolveSessionWorkspaceKey(workspacePath);
+    const sessionKey = resolveSessionRuntimeKey(scopeKey, sessionId);
     const current = get();
     const activeSessionKey = resolveSessionRuntimeKey(
       resolveSessionWorkspaceKey(current.currentWorkspace),
@@ -9861,27 +9904,28 @@ export const useAppStore = create<AppState>()(
       });
     }
     set((s) => {
-      const wsSessions = s.sessionsByWorkspace[workspacePath];
+      const wsSessions = s.sessionsByWorkspace[scopeKey];
       if (!wsSessions) return s;
       const filtered = wsSessions.filter((sess) => sess.id !== sessionId);
-      const isCurrentSession = s.currentSessionId === sessionId;
-      const nextSessionId = isCurrentSession
-        ? options.nextSessionId ?? filtered[0]?.id ?? null
-        : s.currentSessionId;
+      const isCurrentScope = resolveSessionWorkspaceKey(s.currentWorkspace) === scopeKey;
+      const isCurrentSession = isCurrentScope && s.currentSessionId === sessionId;
+      const isSelectedSession = isCurrentSession ||
+        (!isCurrentScope && s.activeSessionByWorkspace[scopeKey] === sessionId);
+      const nextSessionId = options.nextSessionId ?? filtered[0]?.id ?? null;
       const runtimeBySessionKey = { ...s.runtimeBySessionKey };
       if (sessionKey) delete runtimeBySessionKey[sessionKey];
       return {
         sessionsByWorkspace: {
           ...s.sessionsByWorkspace,
-          [workspacePath]: filtered.map((sess) => ({
+          [scopeKey]: filtered.map((sess) => ({
             ...sess,
-            active: isCurrentSession ? sess.id === nextSessionId : sess.active,
+            active: isSelectedSession ? sess.id === nextSessionId : sess.active,
           })),
         },
-        activeSessionByWorkspace: isCurrentSession
+        activeSessionByWorkspace: isSelectedSession
           ? {
               ...s.activeSessionByWorkspace,
-              [workspacePath]: nextSessionId,
+              [scopeKey]: nextSessionId,
             }
           : s.activeSessionByWorkspace,
         currentSessionId: isCurrentSession ? nextSessionId : s.currentSessionId,
@@ -10537,9 +10581,13 @@ export const useAppStore = create<AppState>()(
 
   // ── Data Management ──────────────────────────────────────────────────
 
-  clearChatHistory: () => {
+  clearChatHistory: (workspacePath) => {
     const current = get();
-    const workspaceKey = resolveSessionWorkspaceKey(current.currentWorkspace);
+    const visibleWorkspaceKey = resolveSessionWorkspaceKey(current.currentWorkspace);
+    const workspaceKey = workspacePath === undefined
+      ? visibleWorkspaceKey
+      : resolveSessionWorkspaceKey(workspacePath);
+    const activeSessionId = workspaceKey === visibleWorkspaceKey ? current.currentSessionId : null;
     const existingTransaction = workspaceClearTransactions.get(workspaceKey);
     if (existingTransaction) return existingTransaction;
     let resolveTransaction!: () => void;
@@ -10556,12 +10604,15 @@ export const useAppStore = create<AppState>()(
     let workspaceClearReplayPublicationReady = false;
     let workspaceClearBarrierSettled = false;
     try {
-    const activeSessionKey = resolveSessionRuntimeKey(workspaceKey, current.currentSessionId);
+    const activeSessionKey = resolveSessionRuntimeKey(workspaceKey, activeSessionId);
     const activeRuntime = activeSessionKey ? createSessionRuntimeFromState(current) : null;
     const ownedRuntimesForRecovery = new Map<string, SessionRuntimeState>();
-    const runtimeSessionPrefix = `${workspaceKey}:`;
+    const ownedSessionId = (sessionKey: string) => {
+      const owner = parseSessionRuntimeKey(sessionKey);
+      return owner?.workspaceKey === workspaceKey ? String(owner.sessionId) : null;
+    };
     Object.entries(current.runtimeBySessionKey).forEach(([sessionKey, runtime]) => {
-      if (sessionKey.startsWith(runtimeSessionPrefix)) {
+      if (ownedSessionId(sessionKey)) {
         ownedRuntimesForRecovery.set(sessionKey, runtime);
       }
     });
@@ -10571,12 +10622,10 @@ export const useAppStore = create<AppState>()(
     const sessionIds = new Set<string>(
       (current.sessionsByWorkspace[workspaceKey] || []).map((session) => String(session.id)),
     );
-    if (current.currentSessionId != null) sessionIds.add(String(current.currentSessionId));
-    Object.keys(current.runtimeBySessionKey).forEach((sessionKey) => {
-      if (sessionKey.startsWith(runtimeSessionPrefix)) {
-        const sessionId = sessionKey.slice(runtimeSessionPrefix.length);
-        if (sessionId) sessionIds.add(sessionId);
-      }
+    if (activeSessionId != null) sessionIds.add(String(activeSessionId));
+    ownedRuntimesForRecovery.forEach((_, sessionKey) => {
+      const sessionId = ownedSessionId(sessionKey);
+      if (sessionId) sessionIds.add(sessionId);
     });
 
     const revocations = revokeWorkspaceSessionRuntimesBeforeClear({
@@ -10613,12 +10662,10 @@ export const useAppStore = create<AppState>()(
     set((state) => {
       const runtimeBySessionKey = { ...state.runtimeBySessionKey };
       Object.keys(runtimeBySessionKey).forEach((sessionKey) => {
-        if (sessionKey.startsWith(runtimeSessionPrefix)) delete runtimeBySessionKey[sessionKey];
+        if (ownedSessionId(sessionKey)) delete runtimeBySessionKey[sessionKey];
       });
-      const ownsVisibleSession = resolveSessionRuntimeKey(
-        resolveSessionWorkspaceKey(state.currentWorkspace),
-        state.currentSessionId,
-      ) === activeSessionKey;
+      const ownsVisibleSession = resolveSessionWorkspaceKey(state.currentWorkspace) === workspaceKey &&
+        state.currentSessionId === activeSessionId;
       if (!ownsVisibleSession) return { runtimeBySessionKey };
       return {
         ...buildHistoryClearRevokedRuntime(
@@ -10670,9 +10717,7 @@ export const useAppStore = create<AppState>()(
           }),
         );
         terminalRuntimes.set(sessionKey, terminalRuntime);
-        const ownerSessionId = sessionKey.startsWith(runtimeSessionPrefix)
-          ? sessionKey.slice(runtimeSessionPrefix.length)
-          : "";
+        const ownerSessionId = ownedSessionId(sessionKey);
         const ownerSession = recoverySessions.find(
           (session) => String(session.id) === ownerSessionId,
         );
@@ -10748,10 +10793,8 @@ export const useAppStore = create<AppState>()(
         const survivingSessionIds = new Set(workspaceSessions.map((session) => String(session.id)));
         const runtimeBySessionKey = { ...state.runtimeBySessionKey };
         terminalRuntimes.forEach((runtime, sessionKey) => {
-          const ownerSessionId = sessionKey.startsWith(runtimeSessionPrefix)
-            ? sessionKey.slice(runtimeSessionPrefix.length)
-            : "";
-          if (!survivingSessionIds.has(ownerSessionId)) return;
+          const ownerSessionId = ownedSessionId(sessionKey);
+          if (!ownerSessionId || !survivingSessionIds.has(ownerSessionId)) return;
           runtimeBySessionKey[sessionKey] = createSessionRuntimeFromState(runtime);
         });
         const sessionsByWorkspace = {
@@ -10764,7 +10807,7 @@ export const useAppStore = create<AppState>()(
               : session;
           }),
         };
-        const visibleRuntime = activeSessionKey && survivingSessionIds.has(String(current.currentSessionId))
+        const visibleRuntime = activeSessionKey && survivingSessionIds.has(String(activeSessionId))
           ? terminalRuntimes.get(activeSessionKey) || null
           : null;
         const shouldPublishVisibleRuntime = !!visibleRuntime &&
@@ -10774,10 +10817,10 @@ export const useAppStore = create<AppState>()(
           ? { ...visibleRuntime, sessionsByWorkspace, runtimeBySessionKey }
           : { sessionsByWorkspace, runtimeBySessionKey };
       });
-      if (activeSessionKey && current.currentSessionId != null) {
+      if (activeSessionKey && activeSessionId != null) {
         set((state) => {
           const sessionStillExists = (state.sessionsByWorkspace[workspaceKey] || []).some(
-            (session) => String(session.id) === String(current.currentSessionId),
+            (session) => String(session.id) === String(activeSessionId),
           );
           if (!sessionStillExists) return {};
           const shouldRestoreVisibleSession =
@@ -10786,12 +10829,12 @@ export const useAppStore = create<AppState>()(
           const shouldRestoreWorkspacePointer = state.activeSessionByWorkspace[workspaceKey] == null;
           if (!shouldRestoreVisibleSession && !shouldRestoreWorkspacePointer) return {};
           return {
-            ...(shouldRestoreVisibleSession ? { currentSessionId: current.currentSessionId } : {}),
+            ...(shouldRestoreVisibleSession ? { currentSessionId: activeSessionId } : {}),
             ...(shouldRestoreWorkspacePointer
               ? {
                   activeSessionByWorkspace: {
                     ...state.activeSessionByWorkspace,
-                    [workspaceKey]: current.currentSessionId,
+                    [workspaceKey]: activeSessionId,
                   },
                 }
               : {}),
@@ -10827,7 +10870,7 @@ export const useAppStore = create<AppState>()(
       delete sessionsByWorkspace[workspaceKey];
       delete activeSessionByWorkspace[workspaceKey];
       Object.keys(runtimeBySessionKey).forEach((key) => {
-        if (key.startsWith(runtimeSessionPrefix)) delete runtimeBySessionKey[key];
+        if (ownedSessionId(key)) delete runtimeBySessionKey[key];
       });
       const workspaceStillVisible = resolveSessionWorkspaceKey(s.currentWorkspace) === workspaceKey;
       if (!workspaceStillVisible) {
@@ -11035,6 +11078,7 @@ export const useAppStore = create<AppState>()(
       contextMentions: [],
       attachedFiles: [],
       lockedComposerIntent: null,
+      lockedComposerCommand: null,
       conversationTurns: [],
       currentTurnId: null,
       currentTurnState: createDefaultCurrentTurnState(),
@@ -12524,9 +12568,7 @@ export const useAppStore = create<AppState>()(
         sanitizeTaskBlocksForPersist, buildRuntimeSnapshot: buildSessionRuntimeSnapshotFromStoreState, persistSessionRecord: saveProjectSession, isCurrent }),
       dispatch: (turn, requestId) => {
         const aggregate = normalizeRuntimeV2Checkpoint(get().runtimeV2Checkpoints?.[turn.id])?.aggregate;
-        const strategy = aggregate?.strategy;
-        const intent = strategy === "chat" ? "respond" : strategy === "analyze" ? "analyze" :
-          strategy === "plan" && !aggregate?.planContinuation ? "plan" : "execute";
+        const intent = runtimeV2BlockerResumeIntent(aggregate);
         get().sendMessage(turn.userPrompt, undefined, { hidden: true, reuseCurrentTurn: true, turnIdOverride: turn.id,
           runIdOverride: identity.runId, executionResumeRequestId: requestId, resolvedIntent: intent, runtimeIntentOverride: intent,
           skipIntentResolution: true, submissionOriginSessionKey: identity.sessionKey });
@@ -12554,7 +12596,7 @@ export const useAppStore = create<AppState>()(
       attachedFiles: options?.attachedFiles,
       knowledgeReferences: options?.knowledgeReferences,
       runtimeIntentOverride: options?.runtimeIntentOverride,
-
+      planInterviewMode: options?.planInterviewMode,
       createdAt: Date.now(),
       status: "queued",
     });
@@ -12762,8 +12804,11 @@ export const useAppStore = create<AppState>()(
     const text = [draftText, ...drafts.map(draft => draft.text)].filter(Boolean).join("\n\n");
     const contextMentions = [...new Set([...state.contextMentions, ...drafts.flatMap(draft => draft.contextMentions ?? [])])];
     const attachedFiles = mergeAttachedFiles(state.attachedFiles, drafts.flatMap(draft => draft.attachedFiles ?? []));
-    const restorePlan = !hasDraftPayload && !state.lockedComposerIntent &&
-      drafts.length === 1 && drafts[0].dispatchHints?.explicitIntent === "plan";
+    const restoredDraft = !hasDraftPayload && !state.lockedComposerIntent && drafts.length === 1 ? drafts[0] : null;
+    const hints = restoredDraft?.dispatchHints;
+    const restoreGrill = isPlanInterviewMode(hints?.planInterviewMode) && !!restoredDraft && !parseGrillMeCommand(restoredDraft.text);
+    const restoreRules = hints?.planPurpose === "rules" && !!restoredDraft && !parseProjectInitCommand(restoredDraft.text);
+    const restorePlan = hints?.explicitIntent === "plan" && hints.planPurpose !== "rules" && hints.planInterviewMode !== "grill";
     set({
       workspaceTurnQueue: consumed.state,
       input: text,
@@ -12775,6 +12820,8 @@ export const useAppStore = create<AppState>()(
       text,
       images: drafts.flatMap(draft => draft.images ?? []),
       knowledgeReferences: drafts.flatMap(draft => draft.knowledgeReferences ?? []),
+      ...(restoreGrill ? { lockedComposerGrill: true } : {}),
+      ...(restoreRules ? { lockedComposerRules: true } : {}),
     };
   },
   acceptWorkspaceInstruction: async (input) => {
@@ -12807,7 +12854,9 @@ export const useAppStore = create<AppState>()(
       return { accepted: false, reason: "workspace_required", retryable: false };
     }
     if (parseProjectInitCommand(text)) input = { ...input, dispatchHints: { ...input.dispatchHints, explicitIntent: "plan", planPurpose: "rules" } };
-    else if (parseGrillMeCommand(text)) input = { ...input, dispatchHints: { ...input.dispatchHints, explicitIntent: "plan", planPurpose: "plan", planInterviewMode: "grill" } };
+    else if (parseGrillMeCommand(text) && input.dispatchHints?.planInterviewMode !== "grill_then_plan") {
+      input = { ...input, dispatchHints: { ...input.dispatchHints, explicitIntent: "plan", planPurpose: "plan", planInterviewMode: "grill" } };
+    }
     const requestedAt = Date.now();
     const clientSubmissionId = String(input.clientSubmissionId || "").trim() ||
       createWorkspaceRuntimeIdentity("workspace-submission", requestedAt);
@@ -12949,6 +12998,7 @@ export const useAppStore = create<AppState>()(
         contextMentions: state.contextMentions,
         attachedFiles: state.attachedFiles,
         lockedComposerIntent: state.lockedComposerIntent,
+        lockedComposerCommand: state.lockedComposerCommand,
       }));
       initial = get();
       sessionId = autoSession.id;
@@ -14427,7 +14477,7 @@ export const useAppStore = create<AppState>()(
         knowledgeReferencesSnapshot: (head.instruction.payload.knowledgeReferences || []).map(reference => ({ ...reference })),
         submissionOriginSessionKey: sessionKey,
         ...(hints.planPurpose === "rules" || hints.planPurpose === "plan" ? { planPurpose: hints.planPurpose } : {}),
-        ...(hints.planInterviewMode === "grill" ? { planInterviewMode: "grill" as const } : {}),
+        ...(isPlanInterviewMode(hints.planInterviewMode) ? { planInterviewMode: hints.planInterviewMode } : {}),
         ...(sourcePlanDraft ? { sourcePlanDraft } : {}),
         ...(approvedPlanContinuation ? { approvedPlanContinuation } : {}),
         turnIdOverride: head.receipt.turnId,
@@ -14931,7 +14981,7 @@ export const useAppStore = create<AppState>()(
     attachedFilesSnapshot?: Array<AttachedFile | string>;
     knowledgeReferencesSnapshot?: readonly import("../lib/knowledgeReferences").KnowledgeReference[];
     planPurpose?: "plan" | "rules";
-    planInterviewMode?: "grill";
+    planInterviewMode?: PlanInterviewMode;
     sourcePlanDraft?: import("../lib/planDrafts").PlanDraftRecord;
     approvedPlanContinuation?: ApprovedWorkPlanContinuationReference;
 
@@ -14979,9 +15029,7 @@ export const useAppStore = create<AppState>()(
           sanitizeTaskBlocksForPersist, buildRuntimeSnapshot: buildSessionRuntimeSnapshotFromStoreState, persistSessionRecord: saveProjectSession, isCurrent }),
         dispatch: (turn, requestId) => {
           const aggregate = normalizeRuntimeV2Checkpoint(get().runtimeV2Checkpoints?.[turn.id])?.aggregate;
-          const resumedIntent = aggregate?.strategy;
-          const intent = resumedIntent === "chat" ? "respond" : resumedIntent === "analyze" ? "analyze" :
-            resumedIntent === "plan" && !aggregate?.planContinuation ? "plan" : "execute";
+          const intent = runtimeV2BlockerResumeIntent(aggregate);
           get().sendMessage(turn.userPrompt, undefined, { hidden: true, reuseCurrentTurn: true, turnIdOverride: turn.id,
             runIdOverride: executionChoice.runId, executionResumeRequestId: requestId, resolvedIntent: intent, runtimeIntentOverride: intent,
             skipIntentResolution: true, submissionOriginSessionKey: executionChoice.sessionKey });
@@ -15025,9 +15073,13 @@ export const useAppStore = create<AppState>()(
     }
     if (parseProjectInitCommand(text)) {
       if (!String(state.currentWorkspace || "").trim()) return false;
-      options = { ...options, explicitIntent: "plan", planPurpose: "rules" };
+      options = { ...options, explicitIntent: "plan", planPurpose: "rules", planInterviewMode: undefined };
+    } else if (options?.planInterviewMode === "grill_then_plan") {
+      options = { ...options, explicitIntent: "plan", planPurpose: undefined };
     } else if (parseGrillMeCommand(text)) {
       options = { ...options, explicitIntent: "plan", planPurpose: "plan", planInterviewMode: "grill" };
+    } else if (options?.planInterviewMode === "grill") {
+      options = { ...options, explicitIntent: "plan", planPurpose: "plan" };
     } else if (requestsExplicitPlanInterview(text) && !options?.planPurpose) {
       options = { ...options, planPurpose: "plan" };
     }
@@ -15208,7 +15260,8 @@ export const useAppStore = create<AppState>()(
           ...(queuedRunContext.runtimeIntentOverride || replayOptions?.runtimeIntentOverride
             ? { resolvedIntent: queuedRunContext.runtimeIntentOverride || replayOptions?.runtimeIntentOverride }
             : {}),
-
+          ...(replayOptions?.planPurpose ? { planPurpose: replayOptions.planPurpose } : {}),
+          ...(replayOptions?.planInterviewMode ? { planInterviewMode: replayOptions.planInterviewMode } : {}),
         })) as WorkspaceJsonObject;
         void get().acceptWorkspaceInstruction({
           text,
@@ -15258,7 +15311,7 @@ export const useAppStore = create<AppState>()(
           runtimeIntentOverride:
             queuedRunContext.runtimeIntentOverride ||
             replayOptions?.runtimeIntentOverride,
-
+          planInterviewMode: replayOptions?.planInterviewMode,
           replyOptionRequestIdentity: replayOptions?.replyOptionRequestIdentity,
           replyOptionIsCustom: replayOptions?.replyOptionIsCustom,
           parentRunIdOverride: replayOptions?.parentRunIdOverride,
@@ -15311,7 +15364,9 @@ export const useAppStore = create<AppState>()(
             attachedFilesSnapshot: latestQueued!.attachedFiles || [],
             knowledgeReferencesSnapshot: latestQueued!.knowledgeReferences || [],
             runtimeIntentOverride: latestQueued!.runtimeIntentOverride,
-
+            ...(latestQueued!.planInterviewMode ? {
+              explicitIntent: "plan", planInterviewMode: latestQueued!.planInterviewMode,
+            } : {}),
             queuedUserMessageId: latestQueued!.id,
             submissionOriginSessionKey,
           });
@@ -15513,7 +15568,8 @@ export const useAppStore = create<AppState>()(
             ...(queuedOptions?.runtimeIntentOverride
               ? { resolvedIntent: queuedOptions.runtimeIntentOverride }
               : {}),
-
+            ...(options?.planPurpose ? { planPurpose: options.planPurpose } : {}),
+            ...(options?.planInterviewMode ? { planInterviewMode: options.planInterviewMode } : {}),
           })) as WorkspaceJsonObject;
           void latest.acceptWorkspaceInstruction({
             text: queuedText,
@@ -15526,7 +15582,11 @@ export const useAppStore = create<AppState>()(
           });
           return;
         }
-        latest.queueUserMessage(queuedText, queuedImages, { ...queuedOptions, knowledgeReferences: options?.knowledgeReferencesSnapshot || [] });
+        latest.queueUserMessage(queuedText, queuedImages, {
+          ...queuedOptions,
+          planInterviewMode: options?.planInterviewMode,
+          knowledgeReferences: options?.knowledgeReferencesSnapshot || [],
+        });
       },
       approvePendingReviewOnce: () => {
         get().approvePendingReviewOnce();
@@ -15788,6 +15848,7 @@ export const useAppStore = create<AppState>()(
             if (supportsOmlxFirstResponse(request.config) && !request.explicitIntent && !remoteFeishu &&
                 !images?.length && !attachedFilesSnapshot.length &&
                 !options?.knowledgeReferencesSnapshot?.length &&
+                !getWorkspaceEngineManualBinding(state.currentWorkspace) &&
                 !hasExplicitSkillInvocation(request.input) &&
                 !(turnNetworkRead?.enabled ?? state.webSearchEnabled)) {
               const recentConversation = state.conversationTurns.filter((turn) =>

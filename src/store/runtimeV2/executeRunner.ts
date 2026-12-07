@@ -32,7 +32,6 @@ import { approvedPlanExecutionRepair, retryableUnityEditorCheck, unresolvedUnity
 import { runtimeV2UnityPlayModeUnavailable } from "../../lib/runtime-v2/unityPlayMode";
 import { normalizeNetworkRead } from "../../lib/networkRead";
 import { resolveSubagentCapacityPolicy } from "../../lib/subagents";
-import type { ConversationTurn } from "../../lib/workflowModels";
 import { watchRuntimeV2ExecutionCancellation } from "./executionCancellation";
 import {
   createRuntimeV2CheckpointPort,
@@ -58,6 +57,8 @@ import {
   createRuntimeV2RunnerIdentity,
   createRuntimeV2RunnerSettlement,
   runtimeV2TerminalOutcomeToLegacy,
+  createRuntimeV2RunnerIdFactory,
+  findRuntimeV2RunnerTurn,
 } from "./executionRunnerIdentity";
 import { createRuntimeV2ProjectionPort } from "./projectionPort";
 import { runtimeV2UnityGameViewAttachment } from "./executionUnityGameView";
@@ -67,6 +68,7 @@ import { projectFiniteValidationCommands } from "./executionProviderContext";
 import { isProjectBaselineForWorkspace } from "../../lib/workspaceAdmission";
 import { pausedAgentLoopOutcome } from "../../lib/runOutcome";
 import { executionRecoveryOptions, finishPendingExecutionVerification, projectRuntimeV2ExecutionBlocker } from "./executionBlocker";
+import { pendingExecutionQuestion } from "./executionQuestionControl";
 import { admitExecuteSessionSourceCarryover } from "./sessionSourceCarryover";
 import { createRuntimeV2PlanReviewCommit, resolveApprovedRuntimeV2WorkPlanFromAggregate } from "./workPlanAdapter";
 import { deriveProactiveCollaboration } from "./proactiveSubagents";
@@ -98,22 +100,13 @@ export interface RuntimeV2ExecuteRunnerInput {
   readonly logStoreEvent: (event: string, data?: Record<string, unknown>) => void;
 }
 
-function nowIdFactory() {
-  let ordinal = 0;
-  return (scope: string) => `${scope}:${Date.now().toString(36)}:${++ordinal}`;
-}
-
-function currentTurn(state: any, turnId: string): ConversationTurn | null {
-  return state?.conversationTurns?.find((turn: ConversationTurn) => turn.id === turnId) || null;
-}
-
 /** Production adapter shared by visible Execute Turns, approved Plan
  * continuations, and internal Goal slices. */
 export async function runSubmitRuntimeV2Execute(
   input: RuntimeV2ExecuteRunnerInput,
 ): Promise<RuntimeRunSettlement> {
   const initialState = input.get();
-  const turn = currentTurn(initialState, input.context.turnId);
+  const turn = findRuntimeV2RunnerTurn(initialState, input.context.turnId);
   if (!turn) throw new Error(`RUNTIME_V2_TURN_MISSING:${input.context.turnId}`);
   const identity = createRuntimeV2RunnerIdentity(
     initialState,
@@ -121,7 +114,7 @@ export async function runSubmitRuntimeV2Execute(
     turn,
   );
   const live = createRuntimeV2LiveExecutionState();
-  const nextId = nowIdFactory();
+  const nextId = createRuntimeV2RunnerIdFactory();
   const checkpoint = createRuntimeV2CheckpointPort({
     get: input.get,
     set: input.set,
@@ -394,7 +387,7 @@ export async function runSubmitRuntimeV2Execute(
       if (before.run?.status === "paused") {
         if (before.run.blocker?.decision && before.run.blocker.decision !== "stop") {
           await controller.resumeRun(before.run.blocker.requestId);
-          if (before.run.blocker.decision === "recheck") {
+          if (before.run.blocker.decision === "recheck" && before.run.blocker.reasonCode !== "user_questionnaire") {
             live.messages.push({ role: "system", content: before.run.blocker.decisionSource === "editor_reconnected"
               ? "The exact project Editor became available. Recheck the committed files under the existing authority."
               : "The user requested a recheck of the paused prerequisite. Re-observe the exact prerequisite before retrying; no extra permissions or acceptance were granted." });
@@ -404,6 +397,13 @@ export async function runSubmitRuntimeV2Execute(
         }
         projectRuntimeV2ExecutionBlocker({ aggregate: before, get: input.get, set: input.set, language: input.context.phaseLanguage });
         return createRuntimeV2RunnerSettlement(input.context, pausedAgentLoopOutcome(before.run.blocker?.reasonCode || "action_required", "action_required"));
+      }
+      const question = pendingExecutionQuestion(before);
+      if (question) {
+        if (await controller.driveOnce({ joinBeforeUserInput: true })) continue;
+        signal.throwIfAborted();
+        await controller.pauseRun(question);
+        continue;
       }
       const finishPending = finishPendingExecutionVerification(before, input.context.phaseLanguage);
       if (finishPending) {

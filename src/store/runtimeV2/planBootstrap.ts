@@ -210,6 +210,7 @@ export async function bootstrapRuntimeV2Plan(
   if (existing) input = { ...input, context: {
     ...input.context,
     planPurpose: existing.aggregate.planPurpose,
+    planInterviewMode: existing.aggregate.planInterviewMode ?? input.context.planInterviewMode,
     sourcePlanDraft: input.context.sourcePlanDraft ?? persistedAdmission?.sourcePlanDraft,
     workspaceInstructionContext: existing.aggregate.workspaceInstructionContext ?? input.context.workspaceInstructionContext,
     knowledgeContext: existing.aggregate.knowledgeContext,
@@ -314,6 +315,7 @@ async function prepareRuntimeV2Plan({ input, initialState, turn, identity, ledge
       turn: identity.turn,
       strategy: "plan",
       ...(input.context.planPurpose ? { planPurpose: input.context.planPurpose } : {}),
+      ...(input.context.planInterviewMode ? { planInterviewMode: input.context.planInterviewMode } : {}),
       ...(input.context.sourcePlanDraft ? { sourcePlanDraft: input.context.sourcePlanDraft } : {}),
       ...(typeof input.context.workspaceInstructionContext === "string" ? { workspaceInstructionContext: input.context.workspaceInstructionContext } : {}),
       ...(input.context.knowledgeContext ? { knowledgeContext: input.context.knowledgeContext } : {}),

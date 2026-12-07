@@ -4486,9 +4486,10 @@ dependencies = [
 
 [[package]]
 name = "tauri-app"
-version = "2.5.1"
+version = "2.5.2"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "futures-util",
  "glob",
  "objc2",

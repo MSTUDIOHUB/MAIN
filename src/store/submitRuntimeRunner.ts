@@ -19,7 +19,7 @@ import { handleRuntimeV2IntentClarification } from "./runtimeV2/intentClarificat
 import { prepareKnowledgeContext } from "./prepareKnowledgeContext";
 import { estimateMessagesTokens } from "../lib/contextTrim";
 import { normalizeKnowledgeReferences } from "../lib/knowledgeReferences";
-import { resolveActiveEngineKnowledgeReferences } from "../lib/engineManualBinding";
+import { getWorkspaceEngineManualBinding, resolveActiveEngineKnowledgeReferences } from "../lib/engineManualBinding";
 import { mergeEngineNavigatorSkillsIntoCatalog } from "../lib/agentSkills";
 import { resolveWorkspaceEngineProfile } from "../lib/workspaceEngineProfile";
 
@@ -67,10 +67,11 @@ export async function runSubmitRuntime(
     });
     throw new Error("RUNTIME_V2_TURN_ADMISSION_REQUIRED");
   }
+  const boundPresetId = getWorkspaceEngineManualBinding(input.context.runWorkspace);
   const clarification = await handleRuntimeV2IntentClarification({ ...input, persistSessionRecord: input.persistSessionRecord || saveProjectSession }, runtimeV2RunnerKind);
   if (clarification) return clarification;
   const runtimeConfig = input.get().config || {};
-  const runtimeContextBudgetPromise = runtimeV2RunnerKind === "chat" && input.context.preparedChatAnswer
+  const runtimeContextBudgetPromise = runtimeV2RunnerKind === "chat" && input.context.preparedChatAnswer && !boundPresetId
     ? computeRuntimeContextBudget({ configuredContextLimit: runtimeConfig.local?.contextLimit, providerContextLimit: null,
       modelLoaded: null, availableMemoryBytes: null })
     : resolveRuntimeContextBudget(runtimeConfig);
@@ -83,30 +84,26 @@ export async function runSubmitRuntime(
   ])];
   const prompt = turn?.userPrompt || "";
   const engineSpecificRequest =
-    /\b(?:unity|tuanjie|godot|unreal|ue[456]|uefn|monobehaviour|uobject|projectversion|build\.cs)\b|团结引擎|引擎版本/i.test(prompt);
+    /\b(?:unity|tuanjie|godot|gdscript|unreal|ue[456]|uefn|monobehaviour|uobject|projectversion|build\.cs)\b|团结引擎|引擎版本/i.test(prompt);
   const engineSourcePaths = contextPaths.some(path =>
     /\.(?:cs|asmdef|asmref|gd|gdshader|godot|uproject|uefnproject|cpp|h|hpp|verse)(?:#L\d+(?:-L\d+)?|:\d+(?::\d+)?)?$/i.test(path));
+  const projectCodingLane = runtimeV2RunnerKind === "execute" || runtimeV2RunnerKind === "plan";
   const projectDetailsRelevant = engineSpecificRequest || input.context.requiredCapabilities?.includes("command") ||
-    ((runtimeV2RunnerKind === "execute" || runtimeV2RunnerKind === "plan") &&
-      (engineSourcePaths || !!input.context.sourceInvestigationTurnId));
+    (projectCodingLane && (boundPresetId || engineSourcePaths || !!input.context.sourceInvestigationTurnId));
   const canInspectEngine = runtimeV2RunnerKind !== "chat" && !!input.context.runWorkspace && projectDetailsRelevant &&
     !normalizeTurnCapabilityRestrictions(input.context.capabilityRestrictions).includes("workspace_read") &&
     !normalizeTurnApprovalCapabilities(input.context.approvalRequiredCapabilities).includes("workspace_read");
-  const engineContextPromise = (async () => {
-    const engineProfile = canInspectEngine ? await resolveWorkspaceEngineProfile(input.context.runWorkspace, { contextPaths }) : null;
-    const needsManual = Boolean(explicitReferences?.length) || (engineSpecificRequest &&
-      /\b(?:api|manual|docs?|documentation|compatib\w*|version)\b|文档|手册|版本|兼容|接口用法/i.test(prompt));
-    const manuals = needsManual && engineProfile?.manualPresetId
-      ? await resolveActiveEngineKnowledgeReferences({
-          workspaceEngineProfile: engineProfile,
+  // Workspace descriptors provide project facts. The selected reference's scope comes from the workspace preference.
+  const [runtimeContextBudget, engineProfile, resolvedEngineManuals] = await Promise.all([
+    runtimeContextBudgetPromise,
+    canInspectEngine ? resolveWorkspaceEngineProfile(input.context.runWorkspace, { contextPaths }) : null,
+    boundPresetId && explicitReferences
+      ? resolveActiveEngineKnowledgeReferences({
+          boundPresetId,
           knowledgeBases: Array.isArray(input.get().knowledgeBases) ? input.get().knowledgeBases : [],
-          explicitReferences: explicitReferences || undefined,
+          explicitReferences,
         })
-      : null;
-    return { engineProfile, manuals };
-  })();
-  const [runtimeContextBudget, { engineProfile, manuals: resolvedEngineManuals }] = await Promise.all([
-    runtimeContextBudgetPromise, engineContextPromise,
+      : null,
   ]);
   const budgetedContext = withRuntimeV2ContextBudget(input.context, runtimeContextBudget);
   const effectiveReferences = resolvedEngineManuals ? resolvedEngineManuals.references : rawExplicitReferences;
@@ -117,13 +114,17 @@ export async function runSubmitRuntime(
     reservedInputTokens: estimateMessagesTokens(input.get().agentMessages || []),
     signal: input.context.abortCtrl.signal,
   }) : undefined;
-  const skillCatalog = resolvedEngineManuals?.activePresetIds.length
-    ? mergeEngineNavigatorSkillsIntoCatalog(budgetedContext.skillCatalog, resolvedEngineManuals.activePresetIds)
+  const activePresetIds = resolvedEngineManuals?.activePresetIds || [];
+  const hasWorkspaceManual = activePresetIds.length > 0;
+  const skillCatalog = hasWorkspaceManual
+    ? mergeEngineNavigatorSkillsIntoCatalog(budgetedContext.skillCatalog, activePresetIds)
     : budgetedContext.skillCatalog;
+  if (hasWorkspaceManual) input.context.preparedChatAnswer?.dispose?.();
   const runtimeContext = {
     ...budgetedContext,
     knowledgeContext,
     skillCatalog,
+    ...(hasWorkspaceManual ? { preparedChatAnswer: undefined, preparedWorkspaceRead: undefined } : {}),
     ...(canInspectEngine ? {
       workspaceInstructionContext: [budgetedContext.workspaceInstructionContext,
         engineProfile ? `[WORKSPACE ENGINE METADATA]\n${JSON.stringify(engineProfile)}\nRead-only project facts. Use existing project validation commands from this root when authorized. A version, editor diagnostic, or language parse is not proof of a project build or test.`

@@ -26,6 +26,8 @@ import { parseGrillMeCommand } from "../lib/grillMe";
 export interface WorkspaceComposerIntentSnapshot {
   readonly mainModeKey: MainModeKey;
   readonly lockedComposerIntent: MainIntentShortcut | null;
+  readonly lockedComposerGrill?: boolean;
+  readonly lockedComposerRules?: boolean;
   readonly subagentPreference: SubagentDelegationPreference;
 }
 
@@ -59,6 +61,21 @@ export interface WorkspaceComposerInstructionAdmissionInput<TAcceptance> {
   }) => Promise<TAcceptance>;
 }
 
+export function resolveComposerSubmissionText(
+  text: string,
+  snapshot: WorkspaceComposerIntentSnapshot | undefined,
+  language: "zh" | "en",
+): string {
+  if (text.trim()) return text;
+  if (snapshot?.lockedComposerRules) {
+    return language === "en" ? "Review the project and draft its rules." : "检查项目并起草项目规则。";
+  }
+  if (snapshot?.lockedComposerGrill) {
+    return language === "en" ? "Ask me questions to clarify what I want to plan." : "向我提问，明确需要规划的目标。";
+  }
+  return text;
+}
+
 /**
  * Converts an explicit shortcut or one-shot Composer capsule into JSON-only
  * dispatch candidates. The runtime still revalidates privileged Goal/Plan
@@ -72,23 +89,25 @@ export function buildWorkspaceComposerIntentDispatchHints(
   const subagentPreference = normalizeSubagentDelegationPreference(
     input.snapshot.subagentPreference,
   );
-  if (parseProjectInitCommand(input.text)) return {
+  const grillMeCommand = parseGrillMeCommand(input.text);
+  if (parseProjectInitCommand(input.text) || (!grillMeCommand && input.snapshot.lockedComposerRules)) return {
     subagentPreference, explicitIntent: "plan", planPurpose: "rules",
     turnTitle: input.language === "en" ? "Write project rules" : "编写项目规则",
   };
-  const grillMeCommand = parseGrillMeCommand(input.text);
-  if (grillMeCommand) {
-    const label = grillMeCommand.request
-      ? buildLocalTurnTitle(grillMeCommand.request, "plan", input.language)
+  if (grillMeCommand || input.snapshot.lockedComposerGrill) {
+    const parsed = parseMainIntentShortcutForMode(input.text, mainModeKey);
+    const withPlan = input.snapshot.lockedComposerIntent === "plan" || parsed?.intent === "plan";
+    const request = grillMeCommand ? grillMeCommand.request : parsed?.intent === "plan" ? parsed.rest : input.text;
+    const label = request?.trim()
+      ? buildLocalTurnTitle(request, "plan", input.language)
       : input.language === "en" ? "Grill-Me Plan" : "需求澄清";
     return {
       subagentPreference,
       explicitIntent: "plan",
-      planPurpose: "plan",
-      planInterviewMode: "grill",
+      ...(withPlan ? { planInterviewMode: "grill_then_plan" } : { planPurpose: "plan", planInterviewMode: "grill" }),
       turnTitle: label,
       intentSummary: buildRunIntentSummary({
-        input: grillMeCommand.request || input.text,
+        input: request || input.text,
         intent: "plan",
         language: input.language,
         reason: input.language === "en"
@@ -162,7 +181,7 @@ export function acceptWorkspaceComposerInstruction<TAcceptance>(
       })
     : undefined;
   return input.acceptWorkspaceInstruction({
-    text: input.text,
+    text: resolveComposerSubmissionText(input.text, input.intentSnapshot, input.language),
     ...(input.images?.length ? { images: [...input.images] } : {}),
     contextMentions: [...input.payloadSnapshot.contextMentions],
     attachedFiles: input.payloadSnapshot.attachedFiles.map((file) => ({ ...file })),

@@ -13,6 +13,14 @@ import { runtimeV2UnityPlayModeUnavailable } from "../../lib/runtime-v2/unityPla
 const REPORT_PENDING_VALIDATION = "report_pending_validation";
 const REPORT_PENDING_EDITOR_VERIFICATION = "report_pending_editor_verification";
 
+export function runtimeV2BlockerResumeIntent(aggregate: TurnAggregateV1 | undefined) {
+  if (aggregate?.strategy === "chat") return "respond";
+  if (aggregate?.strategy === "analyze") return "analyze";
+  if (aggregate?.strategy === "plan" && !aggregate.planContinuation &&
+      aggregate.run?.blocker?.questionnaire?.purpose !== "execution_clarification") return "plan";
+  return "execute";
+}
+
 function isVerificationBlocker(aggregate: TurnAggregateV1): boolean {
   const blocker = aggregate.run?.blocker;
   return blocker?.reasonCode === "unity_editor_verification_pending" ||

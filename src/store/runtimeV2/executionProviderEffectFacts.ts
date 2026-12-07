@@ -182,6 +182,9 @@ export function deriveRuntimeV2ProviderEffectFacts(
   for (const event of aggregate?.events || []) {
     if (event.type === "provider.responded") {
       for (const receipt of event.result.actionReceipts || []) {
+        // Both rejection and deferral close the provider call without running it.
+        // The semantic rejection identity still governs whether it can be retried.
+        unexecutedToolCallIds.add(receipt.call.id);
         // A repeated-rejection reflection carries no independent denial.
         // Reconstruct authority from its original receipt, including after
         // restoring a checkpoint written by the old unexecuted-action bug.
@@ -194,7 +197,6 @@ export function deriveRuntimeV2ProviderEffectFacts(
           sourcePrerequisites.delete(receipt.actionIdentity);
           sourceReadProtectedIdentities.add(receipt.actionIdentity);
         }
-        else if (receipt.status === "not_executed") unexecutedToolCallIds.add(receipt.call.id);
       }
     }
     if (event.type === "run.resumed") {

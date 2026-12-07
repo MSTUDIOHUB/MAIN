@@ -1,9 +1,17 @@
+import type { TurnAggregateV1 } from "./aggregate";
 import type {
   RuntimeV2Command,
   RuntimeV2RunIdentity,
   RuntimeV2SubagentJob,
   RuntimeV2SubagentTelemetry,
 } from "./contracts";
+
+export function runtimeV2SubagentsForCurrentRun(state: TurnAggregateV1): RuntimeV2SubagentJob[] {
+  const parentRunId = state.run?.identity.runId;
+  return parentRunId
+    ? state.subagents.filter((job) => job.parentRunId === parentRunId)
+    : [];
+}
 
 export function runtimeV2JobMatchesSchedule(job: RuntimeV2SubagentJob, command: RuntimeV2Command): boolean {
   if (job.parentRunId !== command.run.runId) return false;

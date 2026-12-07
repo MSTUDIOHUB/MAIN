@@ -3,6 +3,7 @@ import type { RuntimeV2NormalizedProviderResult, TurnAggregateV1 } from "../../l
 
 export const ASK_PLAN_QUESTIONS = "ask_plan_questions";
 export const PLAN_CLARIFICATION_GUIDANCE = "Keep clarifying throughout planning, including after earlier answers, during synthesis, and when revising a draft. If a new decision owned by the user would materially change the scope, method, or acceptance checks, use ask_plan_questions with the specific question, why it matters, and 2-3 concrete options with concise tradeoffs (recommended choice first) when alternatives exist. Flag oversized multi-subsystem scopes for splitting rather than bundling unrelated deliverables. Resolve facts you can discover with safe reads. Treat explicit requirements in the original request and confirmed answers as resolved decisions. Continue directly when there is no unresolved user decision. Answers never approve execution.";
+export const REQUIRED_PLAN_INTERVIEW_GUIDANCE = "The user selected both Plan and Ask. Use ask_plan_questions and receive an answer before submitting the plan. Ask about the highest-impact decision the user owns, use safe reads to resolve facts, and use the confirmed answer in the plan. The Plan selection already determines the deliverable.";
 
 export function hasExecutablePlanChoice(aggregate: TurnAggregateV1): boolean {
   if (aggregate.events.some(event => event.type === "turn.admitted" && !!event.sourcePlanDraft)) return true;

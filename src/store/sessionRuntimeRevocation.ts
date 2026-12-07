@@ -1,4 +1,5 @@
 import type { HarnessRunMarker } from "../lib/harnessCrashTelemetry";
+import { parseSessionRuntimeKey } from "../lib/sessionTypes";
 
 export interface RevocableSessionRuntime {
   currentTurnId?: string | null;
@@ -91,7 +92,7 @@ export function revokeSessionRuntimeBeforeDelete(input: {
 }
 
 function isRuntimeSessionOwnedByWorkspace(sessionKey: string, workspaceKey: string): boolean {
-  return sessionKey.startsWith(`${workspaceKey}:`) && sessionKey.length > workspaceKey.length + 1;
+  return parseSessionRuntimeKey(sessionKey)?.workspaceKey === workspaceKey;
 }
 
 /**

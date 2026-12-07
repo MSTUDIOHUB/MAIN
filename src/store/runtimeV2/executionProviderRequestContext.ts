@@ -1,9 +1,16 @@
 import type { AgentMessage } from "../../lib/agentMessages";
+import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
 import { boundRuntimeV2ProviderConversation } from "./executionProviderDecisionView";
 import type { RuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
 import { pruneAlternativeRecoveryStaleExamplesAndFeedback } from "./executionProviderFeedback";
 import { materializedRuntimeV2SourceCoverage } from "./executionProviderSourceCoverage";
 import type { RuntimeV2MaterializedSourceCoverage } from "./executionTypes";
+
+export function runtimeV2ExecutionQuestionInstruction(toolNames: ReadonlySet<string>): string {
+  return toolNames.has(ASK_USER_QUESTIONS)
+    ? "Use ask_user_questions alone at a check-in explicitly requested by the user, or before an action that depends on a consequential decision only they can make. Continue from confirmed answers within the existing scope."
+    : "";
+}
 
 interface ExecuteRequestContext {
   readonly workspace: string;

@@ -51,17 +51,26 @@ test("the Web Search panel uses a switch while its compact toolbar entrance rema
 });
 
 for (const theme of ["light", "dark", "black"] as const) {
-  test(`free web providers default to Yahoo and allow Quark selection (${theme})`, async ({ page }) => {
+  test(`the compact web search panel puts its switch above the provider list (${theme})`, async ({ page }, testInfo) => {
     await page.goto("/?e2eScenario=composer-main-shortcuts");
     await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     const toolbar = page.getByTestId("composer-web-search-toggle");
     await toolbar.click();
     await expect(toolbar).toHaveAttribute("title", "网络搜索已开启: Yahoo");
-    await expect(page.getByRole("button", { name: /^夸克/ })).toBeVisible();
-    await expect(page.getByRole("button", { name: /^Yahoo/ })).toBeVisible();
-    await expect(page.getByRole("button", { name: /^DuckDuckGo/ })).toBeVisible();
-    await page.screenshot({ path: `test-results/web-providers-${theme}.png` });
-    await page.getByRole("button", { name: /^夸克/ }).click();
+    const panel = page.getByTestId("composer-web-search-panel");
+    const yahoo = panel.getByRole("button", { name: /^Yahoo/ });
+    const quark = panel.getByRole("button", { name: /^夸克/ });
+    const toggle = panel.getByRole("switch", { name: "网络搜索" });
+    await expect(panel.getByText("网络搜索", { exact: true })).toHaveCount(1);
+    await expect(panel).not.toContainText(/免费|free/i);
+    await expect(yahoo).toHaveAttribute("aria-pressed", "true");
+    await expect(quark).toBeVisible();
+    await expect(panel.getByRole("button", { name: /^DuckDuckGo/ })).toBeVisible();
+    expect((await panel.boundingBox())?.width).toBeLessThan(300);
+    expect((await toggle.boundingBox())?.y).toBeLessThan((await yahoo.boundingBox())?.y ?? 0);
+    await panel.screenshot({ path: testInfo.outputPath(`web-providers-${theme}.png`) });
+    await quark.click();
     await expect(toolbar).toHaveAttribute("title", "网络搜索已开启: 夸克");
     await expect(toolbar).toHaveAttribute("aria-pressed", "true");
   });
@@ -74,7 +83,9 @@ test("composer keeps a two-line minimum height and grows until it scrolls", asyn
   await expect(textarea).toHaveAttribute("placeholder", "输入需求，/ 选择计划或规则，# 选择资料...");
 
   const initialBox = await textarea.boundingBox();
-  expect(initialBox?.height ?? 0).toBeGreaterThanOrEqual(56);
+  const lineHeight = await textarea.evaluate(node => parseFloat(getComputedStyle(node).lineHeight));
+  expect(initialBox?.height ?? 0).toBeGreaterThanOrEqual(lineHeight * 2);
+  expect(initialBox?.height ?? Infinity).toBeLessThanOrEqual(lineHeight * 2 + 18);
 
   await textarea.fill("第一行\n第二行\n第三行\n第四行");
   const grownBox = await textarea.boundingBox();
@@ -222,8 +233,19 @@ for (const { language, query, command, alias, request } of [
       }
     }
     await textarea.press("Enter");
-    await expect(textarea).toHaveValue(`${command} `);
+    await expect(textarea).toHaveValue("");
+    const askChip = page.getByTestId("composer-mode-chip-grill");
+    await expect(askChip).toHaveText(language === "en" ? "Ask" : "询问");
     await expect(option).toHaveCount(0);
+    await textarea.fill(request);
+    await textarea.press("Enter");
+    await expect.poll(() => page.evaluate(text => {
+      const sessions = (window as any).__WORKSPACE_ADMISSION_E2E__.savedSessions;
+      const entry = [...sessions].reverse().flatMap(session => session?.runtimeSnapshot?.workspaceTurnQueue?.entries || [])
+        .find(candidate => candidate.instruction.payload.text === text);
+      return entry?.instruction.payload.dispatchHints;
+    }, request)).toMatchObject({ explicitIntent: "plan", planPurpose: "plan", planInterviewMode: "grill" });
+    await expect(askChip).toHaveCount(0);
 
     for (const prefix of [command, alias]) {
       const prompt = `${prefix} ${request}`;
@@ -239,6 +261,88 @@ for (const { language, query, command, alias, request } of [
     }
   });
 }
+
+test("Plan and Ask are independent compact chips and submit one interview before planning", async ({ page }, testInfo) => {
+  await page.goto("/?e2eScenario=composer-main-shortcuts");
+  const textarea = page.getByTestId("composer-textarea");
+  const toolbar = page.getByTestId("composer-input-toolbar");
+  const plan = toolbar.getByTestId("composer-mode-chip-plan");
+  const ask = toolbar.getByTestId("composer-mode-chip-grill");
+  const request = "梳理缓存设计的取舍\n保留两行任务正文";
+
+  await textarea.fill(request);
+  await textarea.evaluate((node: HTMLTextAreaElement) => node.setSelectionRange(0, 0));
+  await textarea.press("/");
+  await page.getByTestId("main-shortcut-item-plan").click();
+  await expect(textarea).toHaveValue(request);
+  await expect(plan).toHaveText("计划");
+
+  await textarea.fill(`${request}\n/问`);
+  await textarea.press("Enter");
+  await expect(textarea).toHaveValue(`${request}\n`);
+  await expect(plan).toBeVisible();
+  await expect(ask).toHaveText("询问");
+  await ask.click();
+  await expect(ask).toHaveCount(0);
+  await expect(plan).toBeVisible();
+
+  await textarea.fill("/问");
+  await page.getByTestId("main-shortcut-item-grill-me").click();
+  await plan.click();
+  await expect(plan).toHaveCount(0);
+  await expect(ask).toBeVisible();
+  await textarea.fill("/");
+  await textarea.press("Enter");
+  await expect(textarea).toHaveValue("");
+  await expect(plan).toBeVisible();
+  await expect(ask).toBeVisible();
+  const toolHeight = (await toolbar.getByTestId("composer-web-search-toggle").boundingBox())?.height;
+  expect((await plan.boundingBox())?.height).toBe(toolHeight);
+  expect((await ask.boundingBox())?.height).toBe(toolHeight);
+
+  for (const theme of ["light", "dark", "black"] as const) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await toolbar.screenshot({ path: testInfo.outputPath(`composer-modes-${theme}.png`) });
+  }
+
+  await textarea.fill(request);
+  await textarea.press("Enter");
+  await expect.poll(() => page.evaluate(text => {
+    const sessions = (window as any).__WORKSPACE_ADMISSION_E2E__.savedSessions;
+    const entry = [...sessions].reverse().flatMap(session => session?.runtimeSnapshot?.workspaceTurnQueue?.entries || [])
+      .find(candidate => candidate.instruction.payload.text === text);
+    return entry?.instruction.payload.dispatchHints;
+  }, request)).toMatchObject({ explicitIntent: "plan", planInterviewMode: "grill_then_plan" });
+  await expect(plan).toHaveCount(0);
+  await expect(ask).toHaveCount(0);
+});
+
+test("Rules replaces the planning chips and sends from the chip alone", async ({ page }) => {
+  await page.goto("/?e2eScenario=composer-main-shortcuts");
+  const textarea = page.getByTestId("composer-textarea");
+  await textarea.fill("/");
+  await page.getByTestId("main-shortcut-item-plan").click();
+  await textarea.fill("/问");
+  await page.getByTestId("main-shortcut-item-grill-me").click();
+  await textarea.fill("/规则");
+  await textarea.press("Enter");
+  await expect(textarea).toHaveValue("");
+  const rules = page.getByTestId("composer-mode-chip-rules");
+  await expect(rules).toHaveText("规则");
+  await expect(page.getByTestId("composer-mode-chip-plan")).toHaveCount(0);
+  await expect(page.getByTestId("composer-mode-chip-grill")).toHaveCount(0);
+  await page.getByTestId("composer-send-button").click();
+  await expect.poll(() => page.evaluate(() => {
+    const sessions = (window as any).__WORKSPACE_ADMISSION_E2E__.savedSessions;
+    const entry = [...sessions].reverse().flatMap(session => session?.runtimeSnapshot?.workspaceTurnQueue?.entries || [])[0];
+    return entry?.instruction.payload;
+  })).toMatchObject({
+    text: expect.stringMatching(/^[^/]/),
+    dispatchHints: { explicitIntent: "plan", planPurpose: "rules" },
+  });
+  await expect(rules).toHaveCount(0);
+});
 
 test("Shift+Tab toggles plan intent mode in the MAIN composer", async ({ page }) => {
   await page.goto("/?e2eScenario=composer-main-shortcuts");

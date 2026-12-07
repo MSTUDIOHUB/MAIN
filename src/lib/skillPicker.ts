@@ -16,12 +16,11 @@ export interface SkillPickerCandidate {
   readonly packageName?: string;
   readonly entryPath: string | null;
   readonly manualOnly: boolean;
-  readonly insertText: string;
+  readonly reference: string;
 }
 
 const TOKEN = /^[\p{L}\p{N}_.:/-]*$/u;
 const TOKEN_CHARACTER = /^[\p{L}\p{N}_.:/-]$/u;
-const RESERVED_REFERENCE = /^s:[a-f0-9]{8}(?::[1-9]\d*)?$/;
 
 /** Open only at a word boundary, never for escaped dollars or shell ${...}. */
 export function getSkillPickerSession(value: string, cursor: number): SkillPickerSession | null {
@@ -36,14 +35,7 @@ export function getSkillPickerSession(value: string, cursor: number): SkillPicke
 /** Raw admitted entries include manual-only Skills for the user to select.
  * The model's implicit catalog deliberately omits those entries. */
 export function buildSkillPickerCandidates(snapshot: SkillCatalogSnapshot): SkillPickerCandidate[] {
-  const names = new Map<string, number>();
-  for (const entry of snapshot.entries) {
-    const key = entry.name.toLocaleLowerCase();
-    names.set(key, (names.get(key) || 0) + 1);
-  }
   return snapshot.entries.map((entry) => {
-    const safeName = /^[\p{L}\p{N}_-]+$/u.test(entry.name) && !RESERVED_REFERENCE.test(entry.name)
-      && names.get(entry.name.toLocaleLowerCase()) === 1;
     const sourceLabel = entry.isBuiltIn ? "内置技能"
       : entry.source === "panel" ? "自定义规则"
         : entry.source === "package" ? "技能包"
@@ -55,7 +47,7 @@ export function buildSkillPickerCandidates(snapshot: SkillCatalogSnapshot): Skil
       id: entry.id, name: entry.name, description: entry.description, sourceLabel,
       ...(entry.packageName ? { packageName: entry.packageName } : {}),
       entryPath: entry.entryPath, manualOnly: !entry.allowImplicitInvocation,
-      insertText: `$${safeName ? entry.name : skillReference(snapshot, entry.id)}`,
+      reference: skillReference(snapshot, entry.id),
     };
   });
 }
@@ -86,8 +78,8 @@ export async function loadSkillPickerCandidates(input: {
 }
 
 /** Reject a stale anchor/query instead of replacing unrelated draft text. */
-export function applySkillPickerSelection(
-  value: string, cursor: number, session: SkillPickerSession, candidate: SkillPickerCandidate,
+export function removeSkillPickerToken(
+  value: string, cursor: number, session: SkillPickerSession,
 ): { value: string; cursor: number } | null {
   const current = getSkillPickerSession(value, cursor);
   if (!current || current.anchor !== session.anchor || current.query !== session.query) return null;
@@ -100,8 +92,9 @@ export function applySkillPickerSelection(
   // Dots/colons can occur inside a name or reference, but trailing sentence
   // punctuation belongs to the draft rather than to the completion token.
   while (end > cursor && /[.:/]/u.test(value[end - 1]!)) end--;
+  const prefix = value.slice(0, session.anchor);
   const suffix = value.slice(end);
-  const space = /^(?:\s|[.,;:!?，。；：！？])/u.test(suffix) ? "" : " ";
-  const inserted = candidate.insertText + space;
-  return { value: value.slice(0, session.anchor) + inserted + suffix, cursor: session.anchor + inserted.length };
+  const leading = prefix.replace(/[\t ]+$/, "");
+  const separator = suffix && !/^[\s.,;:!?，。；：！？]/u.test(suffix) ? prefix.slice(leading.length) : "";
+  return { value: leading + separator + suffix, cursor: leading.length + separator.length };
 }
