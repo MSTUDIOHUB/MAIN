@@ -428,8 +428,11 @@ jobs:
                   raise SystemExit(f"Missing updater asset: {asset_path}")
               if not signature_path.is_file():
                   raise SystemExit(f"Missing updater signature: {signature_path}")
+              signature = signature_path.read_text(encoding="utf-8").strip()
+              if not signature:
+                  raise SystemExit(f"Empty updater signature: {signature_path}")
               return {
-                  "signature": signature_path.read_text(encoding="utf-8").strip(),
+                  "signature": signature,
                   "url": asset_url(file_name),
               }
 
@@ -463,7 +466,6 @@ jobs:
           set -euo pipefail
 
           tag="v${VERSION}"
-          create_flags=()
           assets=(
             "release-assets/${APP_NAME}_${VERSION}_macOS_apple_silicon.zip"
             "release-assets/${APP_NAME}_${VERSION}_windows_x64.zip"
@@ -475,18 +477,11 @@ jobs:
             release-assets/latest.json
           )
 
-          if [[ "${{ inputs.draft }}" == "true" ]]; then
-            create_flags+=(--draft)
-          fi
-
-          if [[ "${{ inputs.prerelease }}" == "true" ]]; then
-            create_flags+=(--prerelease)
-          fi
-
           gh release create "$tag" \
             "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "${APP_NAME} ${VERSION}" \
             --notes-file release-assets/release_notes.md \
-            "${create_flags[@]}"
+            --draft="${{ inputs.draft }}" \
+            --prerelease="${{ inputs.prerelease }}"
