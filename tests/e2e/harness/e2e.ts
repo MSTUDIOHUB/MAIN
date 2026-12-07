@@ -11490,6 +11490,7 @@ registerE2EHookProvider({
   getQuickReplyHandler: getE2EQuickReplyHandler,
   getResumeExecutionHandler: getE2EResumeExecutionHandler,
   getSavePlanDocumentHandler: getE2ESavePlanDocumentHandler,
+  initializeScenarios: initializeE2EScenarios,
 });
 
 export function initializeE2EScenarios(): (() => void) | undefined {

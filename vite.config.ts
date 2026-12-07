@@ -11,7 +11,23 @@ const frozenRuntimeValidation = process.env.MAIN_FROZEN_RUNTIME_E2E === "1";
 
 // https://vite.dev/config/
 export default defineConfig(async () => ({
-  plugins: [react(), tailwindcss()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    {
+      name: "main-dev-e2e-preload",
+      apply: "serve",
+      transformIndexHtml() {
+        return [
+          {
+            tag: "script",
+            attrs: { type: "module", src: "/tests/e2e/harness/e2e.ts" },
+            injectTo: "head",
+          },
+        ];
+      },
+    },
+  ],
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

@@ -5,6 +5,7 @@ export interface RuntimeV2ValidationCorrectionWindow {
   readonly active: boolean;
   readonly failureSequence: number | null;
   readonly repeatedFailedValidations: number;
+  readonly consecutiveFailedValidations: number;
   /** The sealed finite validator itself failed before yielding any exact
    * source diagnostic. Runtime must request a different bounded validator,
    * not invent a source-read loop. */
@@ -87,6 +88,7 @@ export function deriveRuntimeV2ValidationCorrectionWindow(
     active: false,
     failureSequence: null,
     repeatedFailedValidations: 0,
+    consecutiveFailedValidations: 0,
     validationCommandUnavailable: false,
     failedValidationCommand: null,
     diagnosticSourceHints: [],
@@ -112,6 +114,14 @@ export function deriveRuntimeV2ValidationCorrectionWindow(
   const failure = failures[0];
   if (!failure) return inactive;
 
+  let consecutiveFailedValidations = 0;
+  for (let index = aggregate.events.length - 1; index >= 0; index -= 1) {
+    const event = aggregate.events[index]!;
+    if (!isRuntimeV2ValidationAttempt(event)) continue;
+    if (event.passed) break;
+    if (realFailedValidation(event)) consecutiveFailedValidations += 1;
+  }
+
   const commands = new Map(aggregate.events.flatMap((event) =>
     event.type === "command.scheduled"
       ? [[event.command.idempotencyKey, event.command] as const]
@@ -134,6 +144,7 @@ export function deriveRuntimeV2ValidationCorrectionWindow(
     active: true,
     failureSequence: failure.sequence,
     repeatedFailedValidations,
+    consecutiveFailedValidations: Math.max(1, consecutiveFailedValidations),
     validationCommandUnavailable:
       failure.failureKind === "execution_failed" &&
       hints.length === 0 &&

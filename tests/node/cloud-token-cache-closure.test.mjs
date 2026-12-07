@@ -202,3 +202,49 @@ test("idle MCP tools defer to tool_search until matched or unlocked, and cloud p
   });
   assert.deepEqual(cloudOrdered.map((t) => t.function.name), ["read_file", "replace_in_file"]);
 });
+
+test("absorbed engineering guardrails and multi-failure VALIDATION_CORRECTION notes preserve cloud prefix caching across steps", () => {
+  const staticLeadingSystem =
+    "[MAIN RUNTIME V2]\n" +
+    "Before a final answer, use evidence from actual tool results. Carry out the user's authorized task and verify its observable result (tests must check real behavior without mock-only tautologies or test-only production hooks). For bugs or code-review/user feedback, verify claims and trace the root cause against current source or a reproduction before editing—refute false positives with evidence rather than agreeing blindly, make the smallest justified change at the origin, and validate after modification.";
+  const sharedHistory = [
+    { role: "system", content: staticLeadingSystem },
+    { role: "user", content: "Fix the failing test and re-run." },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "call_val", type: "function", function: { name: "replace_in_file", arguments: '{"path":"src/app.ts"}' } }],
+    },
+    { role: "tool", tool_call_id: "call_val", content: "updated src/app.ts" },
+  ];
+  const normalStep = [
+    ...sharedHistory,
+    { role: "system", runtimeSystemOrigin: "main_runtime_v2", content: "[VALIDATION_CORRECTION] step=1" },
+  ];
+  const escalatedStep = [
+    ...sharedHistory,
+    {
+      role: "system",
+      runtimeSystemOrigin: "main_runtime_v2",
+      content: "[VALIDATION_CORRECTION] Multiple consecutive fix attempts failed validation: stop patching surface symptoms, trace the bad value or state upstream to its origin, and re-check caller/architecture contracts before the next minimal fix.",
+    },
+  ];
+
+  // Top-level system / instructions / systemInstruction remain byte-identical across normal and escalated steps.
+  const antNormal = cloudProtocol.buildAnthropicRequestBody({ messages: normalStep, model: "claude-sonnet-4-5", maxTokens: 1024, stream: true, tools: sampleTools, enablePromptCache: true });
+  const antEscalated = cloudProtocol.buildAnthropicRequestBody({ messages: escalatedStep, model: "claude-sonnet-4-5", maxTokens: 1024, stream: true, tools: sampleTools, enablePromptCache: true });
+  assert.deepEqual(antNormal.system, antEscalated.system);
+  assert.deepEqual(antNormal.tools, antEscalated.tools);
+  assert.match(antEscalated.messages.at(-1).content.at(-1).text, /stop patching surface symptoms/);
+
+  const openaiNormal = cloudProtocol.buildOpenAiResponsesRequestCandidates({ messages: normalStep, model: "gpt-5.4", tools: sampleTools })[1].body;
+  const openaiEscalated = cloudProtocol.buildOpenAiResponsesRequestCandidates({ messages: escalatedStep, model: "gpt-5.4", tools: sampleTools })[1].body;
+  assert.equal(openaiNormal.instructions, staticLeadingSystem);
+  assert.equal(openaiNormal.instructions, openaiEscalated.instructions);
+  assert.match(JSON.stringify(openaiEscalated.input.at(-1)), /stop patching surface symptoms/);
+
+  const geminiNormal = cloudProtocol.buildGeminiRequestBody({ messages: normalStep, model: "gemini-2.5-pro", maxTokens: 1024 });
+  const geminiEscalated = cloudProtocol.buildGeminiRequestBody({ messages: escalatedStep, model: "gemini-2.5-pro", maxTokens: 1024 });
+  assert.deepEqual(geminiNormal.systemInstruction, geminiEscalated.systemInstruction);
+  assert.match(geminiEscalated.contents.at(-1).parts[0].text, /stop patching surface symptoms/);
+});

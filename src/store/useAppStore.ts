@@ -301,12 +301,6 @@ import { getFilePreviewStrategy } from "../lib/filePreviewStrategy";
 import { normalizeExternalSkillSelections, type ExternalSkillSelection } from "../lib/externalSkillSelections";
 import { normalizeExternalSkillSources, type ExternalSkillSource, type ExternalSkillSources } from "../lib/externalSkillSources";
 import {
-  normalizeBuiltinEngineeringSkillModes,
-  type BuiltinEngineeringSkillId,
-  type BuiltinEngineeringSkillMode,
-  type BuiltinEngineeringSkillModes,
-} from "../lib/builtinEngineeringSkills";
-import {
   sanitizeUserContextItemsForPersist,
 } from "../lib/userContextItems";
 import { resolveSessionTranscriptPageMetadata } from "../lib/sessionTranscriptPaging";
@@ -1345,9 +1339,7 @@ export interface AppState {
   skills: Skill[];
   externalSkillSelections: ExternalSkillSelection[];
   externalSkillSources: ExternalSkillSources;
-  builtinEngineeringSkillModes: BuiltinEngineeringSkillModes;
   setExternalSkillSource: (source: ExternalSkillSource, enabled: boolean) => void;
-  setBuiltinEngineeringSkillMode: (id: BuiltinEngineeringSkillId, mode: BuiltinEngineeringSkillMode) => void;
   setExternalSkillSelection: (selection: ExternalSkillSelection) => void;
   setSkills: (v: Skill[]) => void;
   toggleSkill: (id: string) => void;
@@ -9215,15 +9207,8 @@ export const useAppStore = create<AppState>()(
   skills: defaultSkills,
   externalSkillSelections: [],
   externalSkillSources: normalizeExternalSkillSources(undefined),
-  builtinEngineeringSkillModes: normalizeBuiltinEngineeringSkillModes(undefined),
   setExternalSkillSource: (source, enabled) => set((state) => ({
     externalSkillSources: normalizeExternalSkillSources({ ...state.externalSkillSources, [source]: enabled }),
-  })),
-  setBuiltinEngineeringSkillMode: (id, mode) => set((state) => ({
-    builtinEngineeringSkillModes: normalizeBuiltinEngineeringSkillModes({
-      ...state.builtinEngineeringSkillModes,
-      [id]: mode,
-    }),
   })),
   setExternalSkillSelection: (selection) => set((state) => ({
     externalSkillSelections: normalizeExternalSkillSelections([...state.externalSkillSelections, selection]),
@@ -9367,7 +9352,6 @@ export const useAppStore = create<AppState>()(
         undefined,
         state.externalSkillSelections,
         state.externalSkillSources,
-        state.builtinEngineeringSkillModes,
       );
       if (
         workspaceInstructionProjectionOwner.canCommit(
@@ -9395,7 +9379,6 @@ export const useAppStore = create<AppState>()(
         options.instructionIo,
         state.externalSkillSelections,
         state.externalSkillSources,
-        state.builtinEngineeringSkillModes,
       ),
       loadHooksConfig(requestedWorkspace),
     ]);
@@ -10895,7 +10878,6 @@ export const useAppStore = create<AppState>()(
       skills: defaultSkills,
       externalSkillSelections: [],
       externalSkillSources: normalizeExternalSkillSources(undefined),
-      builtinEngineeringSkillModes: normalizeBuiltinEngineeringSkillModes(undefined),
       knowledgeBases: defaultKnowledgeBases,
       mcpServers: DEFAULT_MCP_SERVERS,
       mcpDiscoveredTools: [],
@@ -16263,7 +16245,6 @@ export const useAppStore = create<AppState>()(
           skills: admissionState.skills,
           externalSkillSelections: admissionState.externalSkillSelections,
           externalSkillSources: admissionState.externalSkillSources,
-          builtinEngineeringSkillModes: admissionState.builtinEngineeringSkillModes,
           associatedPaths,
           userPrompt,
           includeProjectBaseline: options?.includeProjectBaseline,
@@ -16579,9 +16560,6 @@ export const useAppStore = create<AppState>()(
         skills: normalizePersistedSkills(persistedState.skills ?? current.skills),
         externalSkillSelections: normalizeExternalSkillSelections(persistedState.externalSkillSelections),
         externalSkillSources: normalizeExternalSkillSources(persistedState.externalSkillSources),
-        builtinEngineeringSkillModes: normalizeBuiltinEngineeringSkillModes(
-          persistedState.builtinEngineeringSkillModes,
-        ),
         config: {
           ...current.config,
           ...(persistedConfig as any),

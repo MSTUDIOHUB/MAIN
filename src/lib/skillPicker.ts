@@ -1,6 +1,5 @@
 import type { Skill } from "./appTypes";
 import { loadSkillCatalog, skillReference, type SkillCatalogSnapshot } from "./agentSkills";
-import type { BuiltinEngineeringSkillModes } from "./builtinEngineeringSkills";
 import type { ExternalSkillSelection } from "./externalSkillSelections";
 import type { ExternalSkillSources } from "./externalSkillSources";
 
@@ -76,16 +75,12 @@ export async function loadSkillPickerCandidates(input: {
   readonly skills: readonly Skill[];
   readonly externalSkillSelections: readonly ExternalSkillSelection[];
   readonly externalSkillSources?: ExternalSkillSources;
-  readonly builtinEngineeringSkillModes?: BuiltinEngineeringSkillModes;
 }): Promise<SkillPickerCandidate[]> {
   const snapshot = await loadSkillCatalog({
     workspace: input.workspace,
     skills: [...input.skills],
     externalSkillSelections: input.externalSkillSelections.map((selection) => ({ ...selection })),
     externalSkillSources: input.externalSkillSources ? { ...input.externalSkillSources } : undefined,
-    ...(input.builtinEngineeringSkillModes
-      ? { builtinEngineeringSkillModes: { ...input.builtinEngineeringSkillModes } }
-      : {}),
   });
   return buildSkillPickerCandidates(snapshot);
 }

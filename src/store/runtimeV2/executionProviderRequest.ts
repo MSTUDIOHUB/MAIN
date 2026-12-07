@@ -316,6 +316,7 @@ async function performRuntimeV2ProviderRequest(
         validationCommandUnavailable: validationCorrection.validationCommandUnavailable,
         failedValidationCommand: validationCorrection.failedValidationCommand,
         replacementValidationExhausted: validationCorrection.validationCommandUnavailable && validationCorrection.repeatedFailedValidations >= 1,
+        consecutiveFailedValidations: validationCorrection.consecutiveFailedValidations,
         turnTasksAnchor: formatRuntimeV2TurnTasksAnchor(aggregate),
         unityProjectFragment: deriveUnityCompilation(aggregate)?.receipt?.result.status === "project_fragment" && projectValidationCommands.length === 0,
         responseLanguage: input.ports.context.phaseLanguage,

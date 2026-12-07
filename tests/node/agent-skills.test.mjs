@@ -45,12 +45,6 @@ async function loadAgentSkillsModule(ipcStubs) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText;
   new Function("exports", "module", engineOutput)(engineModule.exports, engineModule);
-  const builtinModule = { exports: {} };
-  const builtinSource = await fs.readFile(path.join(workspaceRoot, "src/lib/builtinEngineeringSkills.ts"), "utf8");
-  const builtinOutput = ts.transpileModule(builtinSource, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-  }).outputText;
-  new Function("exports", "module", builtinOutput)(builtinModule.exports, builtinModule);
   const module = { exports: {} };
   const localRequire = (specifier) => {
     if (specifier === "yaml") return createRequire(import.meta.url)(specifier);
@@ -59,7 +53,6 @@ async function loadAgentSkillsModule(ipcStubs) {
     if (specifier === "./externalSkillSelections") return selectionModule.exports;
     if (specifier === "./externalSkillSources") return sourcesModule.exports;
     if (specifier === "./engineManualSkills") return engineModule.exports;
-    if (specifier === "./builtinEngineeringSkills") return builtinModule.exports;
     throw new Error(`Unexpected require in test: ${specifier}`);
   };
   new Function("exports", "module", "require", transpiled)(
@@ -1054,4 +1047,57 @@ test("a disabled higher-priority source cannot hide an admitted same-name enable
   assert.equal(catalog.entries.length, 1);
   assert.equal(catalog.entries[0].platformSource, "claude");
   assert.deepEqual(catalog.explicitSkillIds, [catalog.entries[0].id]);
+});
+
+test("internal .system host meta-skills are excluded and Claude disable-model-invocation forces manual invocation", async () => {
+  const api = await loadAgentSkillsModule({
+    discoverPersonalAgentSkills: async () => [
+      {
+        platformSource: "codex",
+        scope: "personal",
+        entryPath: "/home/.codex/skills/.system/skill-installer/SKILL.md",
+        basePath: "/home/.codex/skills/.system/skill-installer",
+        content: "---\nname: skill-installer\n---\nINTERNAL",
+        supportingFiles: [],
+      },
+      {
+        platformSource: "claude",
+        scope: "personal",
+        entryPath: "/home/.claude/skills/deploy-prod/SKILL.md",
+        basePath: "/home/.claude/skills/deploy-prod",
+        content: "---\nname: deploy-prod\ndescription: Production deployment.\ndisable-model-invocation: true\n---\nDEPLOY_BODY",
+        supportingFiles: [],
+      },
+    ],
+    globSearch: async () => [".agents/skills/.system/skill-creator/SKILL.md"],
+  });
+  assert.equal(api.isInternalSystemSkillPath("/home/.codex/skills/.system/skill-installer/SKILL.md"), true);
+  assert.equal(api.isInternalSystemSkillPath(".agents/skills/.system/skill-creator/SKILL.md"), true);
+  assert.equal(api.isInternalSystemSkillPath("/home/.codex/skills/custom/SKILL.md"), false);
+
+  const implicit = await api.loadSkillCatalog({
+    workspace: "/repo",
+    skills: [],
+    externalSkillSelections: [
+      externalSelection("/home/.codex/skills/.system/skill-installer/SKILL.md", "auto"),
+      externalSelection("/home/.claude/skills/deploy-prod/SKILL.md", "auto"),
+      externalSelection("/repo/.agents/skills/.system/skill-creator/SKILL.md", "auto", "/repo"),
+    ],
+    userPrompt: "Help me review this file",
+  });
+  assert.equal(implicit.entries.length, 1);
+  assert.equal(implicit.entries[0].name, "deploy-prod");
+  assert.equal(implicit.entries[0].allowImplicitInvocation, false);
+  assert.equal(api.renderSkillCatalogContext(implicit), "");
+
+  const explicit = await api.loadSkillCatalog({
+    workspace: "/repo",
+    skills: [],
+    externalSkillSelections: [
+      externalSelection("/home/.claude/skills/deploy-prod/SKILL.md", "auto"),
+    ],
+    userPrompt: "Run $deploy-prod now",
+  });
+  assert.deepEqual(explicit.explicitSkillIds, [explicit.entries[0].id]);
+  assert.equal(api.isSkillVisibleToModel(explicit, "deploy-prod"), true);
 });

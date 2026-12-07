@@ -95,10 +95,10 @@ test("imported Skills retain their collection name and can be searched by it", (
   assert.deepEqual(picker.filterSkillPickerCandidates(items, "Unity Skills").map((item) => item.id), ["bundle-entry"]);
 });
 
-test("picker labels built-in engineering Skills distinctly and forwards mode settings to loadSkillCatalog", async () => {
+test("picker labels built-in Skills distinctly without requiring retired builtinEngineeringSkillModes", async () => {
   const candidates = picker.buildSkillPickerCandidates({
     entries: [
-      entry("builtin:engineering:systematic-debugging", "systematic-debugging", {
+      entry("builtin:sample:guide", "sample-guide", {
         source: "panel",
         isBuiltIn: true,
         entryPath: null,
@@ -108,20 +108,13 @@ test("picker labels built-in engineering Skills distinctly and forwards mode set
   });
   assert.equal(candidates[0].sourceLabel, "内置技能");
   assert.equal(candidates[0].manualOnly, true);
-  assert.equal(candidates[0].insertText, "$systematic-debugging");
+  assert.equal(candidates[0].insertText, "$sample-guide");
 
-  const modes = {
-    "systematic-debugging": "auto",
-    "test-driven-development": "manual",
-    "receiving-code-review": "disabled",
-  };
   snapshot = { entries: [] };
   await picker.loadSkillPickerCandidates({
     workspace: "/project",
     skills: [],
     externalSkillSelections: [],
-    builtinEngineeringSkillModes: modes,
   });
-  assert.deepEqual(catalogInput.builtinEngineeringSkillModes, modes);
-  assert.notEqual(catalogInput.builtinEngineeringSkillModes, modes);
+  assert.equal("builtinEngineeringSkillModes" in catalogInput, false);
 });

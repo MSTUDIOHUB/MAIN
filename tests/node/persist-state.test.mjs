@@ -346,35 +346,17 @@ test("legacy hydration preserves non-Goal composer intent", () => {
   assert.equal(stripped.lockedComposerIntent, "plan");
 });
 
-test("built-in engineering skill modes default to manual, persist valid overrides, and never leak into skills", () => {
-  const defaults = {
-    "systematic-debugging": "manual",
-    "test-driven-development": "manual",
-    "receiving-code-review": "manual",
-  };
-  assert.deepEqual(buildPersistedAppState({}).builtinEngineeringSkillModes, defaults);
-  assert.deepEqual(stripLegacyRuntimeFieldsFromPersistedState({}).builtinEngineeringSkillModes, defaults);
-
-  const customModes = {
-    "systematic-debugging": "auto",
-    "test-driven-development": "disabled",
-    "receiving-code-review": "invalid-mode",
-    "unknown-skill": "auto",
-  };
-  const persisted = buildPersistedAppState({ builtinEngineeringSkillModes: customModes, skills: [] });
-  assert.deepEqual(persisted.builtinEngineeringSkillModes, {
-    "systematic-debugging": "auto",
-    "test-driven-development": "disabled",
-    "receiving-code-review": "manual",
-  });
-  assert.deepEqual(persisted.skills, []);
-
+test("retired builtinEngineeringSkillModes is stripped on hydration and omitted from persisted state", () => {
   const hydrated = stripLegacyRuntimeFieldsFromPersistedState({
     builtinEngineeringSkillModes: { "receiving-code-review": "auto" },
+    skills: [],
   });
-  assert.deepEqual(hydrated.builtinEngineeringSkillModes, {
-    "systematic-debugging": "manual",
-    "test-driven-development": "manual",
-    "receiving-code-review": "auto",
+  assert.equal("builtinEngineeringSkillModes" in hydrated, false);
+
+  const persisted = buildPersistedAppState({
+    builtinEngineeringSkillModes: { "systematic-debugging": "auto" },
+    skills: [],
   });
+  assert.equal("builtinEngineeringSkillModes" in persisted, false);
+  assert.deepEqual(persisted.skills, []);
 });
