@@ -275,7 +275,6 @@ export default function Composer({
   const skills = useAppStore((s) => s.skills);
   const externalSkillSelections = useAppStore((s) => s.externalSkillSelections);
   const externalSkillSources = useAppStore((s) => s.externalSkillSources);
-  const builtinEngineeringSkillModes = useAppStore((s) => s.builtinEngineeringSkillModes);
   const isPlanApproved = useAppStore((s) => s.isPlanApproved);
   const planTasks = useAppStore((s) => s.planTasks);
   const planStage = useAppStore((s) => s.planStage);
@@ -881,8 +880,7 @@ export default function Composer({
     return owner && String(state.currentWorkspace || "").trim() === owner.workspace &&
       state.currentSessionId === owner.sessionId && state.skills === owner.skills &&
       state.externalSkillSelections === owner.externalSkillSelections &&
-      state.externalSkillSources === owner.externalSkillSources &&
-      state.builtinEngineeringSkillModes === owner.builtinEngineeringSkillModes;
+      state.externalSkillSources === owner.externalSkillSources;
   }, []);
   useEffect(() => {
     if (!showSkillMenu || !skillMenuOpenRef.current) return;
@@ -890,7 +888,7 @@ export default function Composer({
     const owner = {
       workspace: String(currentWorkspace || "").trim(),
       sessionId: useAppStore.getState().currentSessionId,
-      skills, externalSkillSelections, externalSkillSources, builtinEngineeringSkillModes,
+      skills, externalSkillSelections, externalSkillSources,
     };
     skillLoadOwnerRef.current = owner;
     setSkillCandidates([]);
@@ -908,7 +906,7 @@ export default function Composer({
       setIsSkillsLoading(false);
     });
     return () => { if (skillLoadRequestIdRef.current === requestId) skillLoadRequestIdRef.current += 1; };
-  }, [showSkillMenu, currentWorkspace, skills, externalSkillSelections, externalSkillSources, builtinEngineeringSkillModes, isCurrentSkillOwner]);
+  }, [showSkillMenu, currentWorkspace, skills, externalSkillSelections, externalSkillSources, isCurrentSkillOwner]);
 
   const visibleSkillItems = useMemo(() => filterSkillPickerCandidates(skillCandidates, skillSession?.query || ""), [skillCandidates, skillSession?.query]);
   useEffect(() => { setHighlightedSkillIndex(0); }, [skillSession?.query, skillCandidates]);

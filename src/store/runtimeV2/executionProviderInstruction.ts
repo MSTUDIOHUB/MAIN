@@ -93,6 +93,7 @@ export function providerModeInstruction(
     readonly validationCommandUnavailable?: boolean;
     readonly failedValidationCommand?: string | null;
     readonly replacementValidationExhausted?: boolean;
+    readonly consecutiveFailedValidations?: number;
     readonly turnTasksAnchor?: string;
     readonly unityProjectFragment?: boolean;
     readonly responseLanguage?: "zh" | "en";
@@ -114,6 +115,7 @@ export function providerModeInstruction(
     validationCommandUnavailable: false,
     failedValidationCommand: null,
     replacementValidationExhausted: false,
+    consecutiveFailedValidations: 0,
   },
 ): string {
   const mode = String(command.payload.mode || "").trim();
@@ -282,7 +284,12 @@ export function providerModeInstruction(
   ].filter(Boolean).join(" ");
   const validationGuidance = [
     toolSurface.validationCorrectionActive
-      ? "[VALIDATION_CORRECTION] Use the actual failed validation diagnostics to identify the missing fact or smallest correction; safe reads remain available. Re-verify after the correction."
+      ? [
+          "[VALIDATION_CORRECTION] Use the actual failed validation diagnostics to identify the missing fact or smallest correction; safe reads remain available. Re-verify after the correction.",
+          (toolSurface.consecutiveFailedValidations ?? 0) >= 2
+            ? "Multiple consecutive fix attempts failed validation: stop patching surface symptoms, trace the bad value or state upstream to its origin, and re-check caller/architecture contracts before the next minimal fix."
+            : "",
+        ].filter(Boolean).join(" ")
       : "",
     toolSurface.validationCommandUnavailable
       ? `The previous validation command is unavailable${toolSurface.failedValidationCommand ? `: ${JSON.stringify(toolSurface.failedValidationCommand)}` : ""}. Choose an available finite validator that tests the same required behavior; do not repeat the unavailable command.`

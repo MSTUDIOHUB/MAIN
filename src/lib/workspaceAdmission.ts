@@ -15,7 +15,6 @@ import {
 import { sha256Hex } from "./sha256";
 import type { ExternalSkillSelection } from "./externalSkillSelections";
 import type { ExternalSkillSources } from "./externalSkillSources";
-import type { BuiltinEngineeringSkillModes } from "./builtinEngineeringSkills";
 
 const DEFAULT_BASELINE_RENDER_CHARS = 12_000;
 const MIN_BASELINE_RENDER_CHARS = 512;
@@ -95,7 +94,6 @@ export interface ResolveWorkspaceAdmissionInput {
   readonly skills: readonly InstructionSkillLike[];
   readonly externalSkillSelections?: readonly ExternalSkillSelection[];
   readonly externalSkillSources?: ExternalSkillSources;
-  readonly builtinEngineeringSkillModes?: BuiltinEngineeringSkillModes;
   readonly associatedPaths?: readonly string[];
   readonly userPrompt?: string;
   readonly io: WorkspaceAdmissionIo;
@@ -341,7 +339,6 @@ export async function resolveWorkspaceAdmissionSnapshot(
 ): Promise<WorkspaceAdmissionSnapshot> {
   const externalSkillSelections = (input.externalSkillSelections || []).map((selection) => ({ ...selection }));
   const externalSkillSources = input.externalSkillSources ? { ...input.externalSkillSources } : undefined;
-  const builtinEngineeringSkillModes = input.builtinEngineeringSkillModes ? { ...input.builtinEngineeringSkillModes } : undefined;
   let canonicalWorkspace: string;
   try {
     canonicalWorkspace = normalizedWorkspace(
@@ -380,7 +377,6 @@ export async function resolveWorkspaceAdmissionSnapshot(
       shared.instructionIo,
       externalSkillSelections,
       externalSkillSources,
-      builtinEngineeringSkillModes,
     ),
     input.includeProjectBaseline === false ? Promise.resolve(null) : baselineLoader({
       workspace: canonicalWorkspace,

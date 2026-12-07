@@ -20,10 +20,6 @@ import {
   isSafeProtocolPackagePath,
 } from "./protocolPackages";
 import { getBuiltinEngineNavigatorSkills } from "./engineManualSkills";
-import {
-  getBuiltinEngineeringSkills,
-  type BuiltinEngineeringSkillModes,
-} from "./builtinEngineeringSkills";
 
 export type SkillCatalogSource = "panel" | "personal" | "workspace" | "package";
 export type SkillPlatformSource = "codex" | "claude" | "gemini" | "custom";
@@ -159,6 +155,7 @@ interface ParsedSkillDocument {
   readonly name: string;
   readonly description: string;
   readonly triggers: readonly string[];
+  readonly disableModelInvocation?: boolean;
   readonly body: string;
   readonly warnings: readonly string[];
 }
@@ -177,6 +174,10 @@ function normalizeSlashPath(value: string): string {
     .replace(/^\.\/+/, "")
     .replace(/\/+$/, "")
     .trim();
+}
+
+export function isInternalSystemSkillPath(value: string): boolean {
+  return /(?:^|\/)\.system(?:\/|$)/i.test(normalizeSlashPath(value));
 }
 
 function directoryName(value: string): string {
@@ -233,10 +234,14 @@ export function parseSkillDocument(raw: string, fallbackName: string, fallbackDe
       triggers.push(...triggerScalar.split(",").map((s) => s.trim()).filter(Boolean));
     }
   }
+  const disableModelInvocation =
+    document.get("disable-model-invocation") === true ||
+    document.get("disable_model_invocation") === true;
   return {
     name: name || fallbackName.trim(),
     description: description || fallbackDescription.trim(),
     triggers,
+    ...(disableModelInvocation ? { disableModelInvocation: true } : {}),
     // Keep the complete SKILL.md. Frontmatter is useful provenance and is how
     // Codex/OpenCode Skill authors expect the loaded resource to look.
     body: value,
@@ -464,6 +469,13 @@ export function allowImplicitFromConfig(config: string | null | undefined): bool
   return !/allow_implicit_invocation\s*:\s*false\b/i.test(String(config || ""));
 }
 
+export function isExternalSkillImplicitAllowed(
+  openaiYaml: string | null | undefined,
+  parsed?: { readonly disableModelInvocation?: boolean } | null,
+): boolean {
+  return allowImplicitFromConfig(openaiYaml) && parsed?.disableModelInvocation !== true;
+}
+
 function validEntryName(value: string, fallback: string): string {
   const name = String(value || "").trim();
   return (name || fallback.trim()).slice(0, 128);
@@ -502,7 +514,6 @@ export async function loadSkillCatalog(input: {
   readonly externalSkillSelections?: readonly ExternalSkillSelection[];
   readonly externalSkillSources?: ExternalSkillSources;
   readonly activeEnginePresetIds?: readonly string[];
-  readonly builtinEngineeringSkillModes?: BuiltinEngineeringSkillModes;
 }): Promise<SkillCatalogSnapshot> {
   const workspace = String(input.workspace || "").trim();
   const entries: SkillCatalogEntry[] = [];
@@ -603,7 +614,7 @@ export async function loadSkillCatalog(input: {
     if (!isExternalSkillSourceEnabled(externalSkillSources, document.platformSource)) continue;
     const entryPath = String(document.entryPath || "").trim();
     const basePath = String(document.basePath || "").trim();
-    if (!entryPath || !basePath) continue;
+    if (!entryPath || !basePath || isInternalSystemSkillPath(entryPath)) continue;
     const mode = resolveExternalSkillMode(document.scope === "workspace" ? projectExternalSkillSelections : input.externalSkillSelections, entryPath, workspace);
     if (!mode || mode === "disabled") continue;
     const fallbackName = normalizeSlashPath(basePath).split("/").pop() || "personal-skill";
@@ -625,7 +636,7 @@ export async function loadSkillCatalog(input: {
       platformSource: document.platformSource || "custom",
       ...(parsed.triggers.length > 0 ? { triggers: parsed.triggers } : {}),
       version: stableContentVersion(admittedBody),
-      allowImplicitInvocation: mode === "auto" && allowImplicitFromConfig(document.openaiYaml),
+      allowImplicitInvocation: mode === "auto" && isExternalSkillImplicitAllowed(document.openaiYaml, parsed),
       supportingFiles: [...new Set(
         (document.supportingFiles || []).map((value) => String(value || "").trim()).filter(Boolean),
       )].slice(0, MAX_SUPPORTING_FILES),
@@ -693,6 +704,7 @@ export async function loadSkillCatalog(input: {
         warnings.push(`Workspace Skill entry ${rawEntryPath} is outside the standard Skill roots and was omitted.`);
         continue;
       }
+      if (isInternalSystemSkillPath(entryPath)) continue;
       const platformSource = entryPath.startsWith(".claude/") ? "claude" : "codex";
       if (!isExternalSkillSourceEnabled(externalSkillSources, platformSource)) continue;
       // Native discovery already resolved aliases and admitted this exact entry.
@@ -721,7 +733,7 @@ export async function loadSkillCatalog(input: {
           basePath,
           ...(parsed.triggers.length > 0 ? { triggers: parsed.triggers } : {}),
           version: stableContentVersion(admittedBody),
-          allowImplicitInvocation: mode === "auto" && await allowImplicitFor(basePath, workspace),
+          allowImplicitInvocation: mode === "auto" && !parsed.disableModelInvocation && await allowImplicitFor(basePath, workspace),
           supportingFiles: await supportingFilesFor(basePath, entryPath, workspace),
         }));
       } catch (error) {
@@ -747,15 +759,6 @@ export async function loadSkillCatalog(input: {
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index]!;
     if (priority(entry) > preferred.get(entry.name.toLocaleLowerCase())!) entries.splice(index, 1);
-  }
-  if (input.builtinEngineeringSkillModes !== undefined) {
-    const existingNames = new Set(entries.map((entry) => entry.name.toLocaleLowerCase()));
-    for (const builtinEntry of getBuiltinEngineeringSkills(input.builtinEngineeringSkillModes)) {
-      const key = builtinEntry.name.toLocaleLowerCase();
-      if (existingNames.has(key)) continue;
-      existingNames.add(key);
-      entries.push(freezeEntry(builtinEntry));
-    }
   }
   const prompt = String(input.userPrompt || "");
   const requestedReferences = explicitSkillReferences(prompt);

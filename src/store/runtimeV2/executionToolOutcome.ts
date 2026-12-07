@@ -1,5 +1,6 @@
 import { unityValidationInvocations } from "../../lib/validationContract";
 import { isUnmanagedUnityVerification, projectEditorPlayModeFilter, verifiedProjectEditorPlayModeResult, verifiedUnityValidationResult } from "../../lib/unityValidation";
+import { isMainSelfControlToolName } from "../../lib/runtime-v2/workspaceReadPolicy";
 
 export function unityValidationToolTimeoutMs(toolName: string, args: Record<string, unknown>): number | undefined {
   if (toolName !== "run_command") return;
@@ -47,6 +48,10 @@ export function runtimeV2StructuredToolOutcome(toolName: string, output: unknown
   } else if (toolName === "unity_create_scene" && (result?.success !== true ||
     typeof result.version !== "string" || !/^sha256-[a-f\d]{64}$/.test(result.version))) {
     reason = "unity_scene_result_unverified";
+  } else if (isMainSelfControlToolName(toolName) && (result?.ok === false || result?.success === false)) {
+    reason = typeof result.errorCode === "string" && result.errorCode.trim()
+      ? result.errorCode.trim().toLowerCase()
+      : "self_control_tool_failed";
   }
   return reason ? { status: "failed", failureKind: "execution_failed", failureReasonCode: reason }
     : { status: "succeeded" };

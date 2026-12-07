@@ -9,7 +9,12 @@ import type { ResolvedUserIntent } from "./runIntent";
 import type { ToolCatalog } from "./toolCatalog";
 import type { ToolDefinition } from "./toolSchemas";
 import { looksDangerousShellCommand } from "./toolExecutionContract";
-import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "./runtime-v2/workspaceReadPolicy";
+import {
+  ENABLE_UNITY_OFFICIAL_MCP_TOOL,
+  MAIN_SELF_CONTROL_WRITE_TOOL_NAMES,
+  RUNTIME_V2_EDITOR_READ_TOOL_NAMES,
+  WORKSPACE_SESSION_READ_TOOL_NAMES,
+} from "./runtime-v2/workspaceReadPolicy";
 
 export type PromptLanguageStrategy = "english_core_localized_output" | "model_aware" | "pure_english" | "pure_user_language";
 
@@ -180,6 +185,7 @@ const READ_ONLY_BUILT_INS = new Set([
   "get_pty_status",
   "get_project_skeleton",
   "get_file_outline",
+  ...WORKSPACE_SESSION_READ_TOOL_NAMES,
 ]);
 
 const WORKSPACE_WRITE_BUILT_INS = new Set(["replace_in_file", "write_file", "apply_patch", "unity_create_scene"]);
@@ -734,7 +740,7 @@ export function classifyKnownBuiltInTool(name: string): ToolRiskLevel | null {
   if (BROWSER_CONTROL_BUILT_INS.has(name)) return "browser_control";
   if (DESKTOP_CONTROL_BUILT_INS.has(name)) return "desktop_control";
   if (DESTRUCTIVE_BUILT_INS.has(name)) return "destructive";
-  if (name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) return "external_write";
+  if (name === ENABLE_UNITY_OFFICIAL_MCP_TOOL || MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(name)) return "external_write";
   return null;
 }
 

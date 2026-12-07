@@ -1079,3 +1079,58 @@ test("source and package switches independently control real dollar-menu candida
     request.body.includes("Interpret MAIN's current user request.") || request.body.includes("[MAIN RUNTIME V2]")).length)).toBe(0);
   await expect(page.getByTestId("user-message-content")).toHaveCount(0);
 });
+
+test("clean skills panel removes built-in engineering section, hides .system skills, and shows compatibility hints", async ({ page }) => {
+  await page.goto("/?e2eScenario=cloud-tool-fallback");
+  await page.evaluate(() => {
+    const docs = [
+      {
+        entryPath: "/home/.codex/skills/.system/skill-installer/SKILL.md",
+        basePath: "/home/.codex/skills/.system/skill-installer",
+        platformSource: "codex",
+        scope: "personal",
+        content: "---\nname: skill-installer\ndescription: Hidden host installer.\n---\nBody.",
+        openaiYaml: null,
+        supportingFiles: ["/home/.codex/skills/.system/skill-installer/scripts/install.py"],
+      },
+      {
+        entryPath: "/home/.codex/skills/repo-script-tool/SKILL.md",
+        basePath: "/home/.codex/skills/repo-script-tool",
+        platformSource: "codex",
+        scope: "personal",
+        content: "---\nname: repo-script-tool\ndescription: Runs local python scripts.\n---\nRun python3 scripts/check.py.",
+        openaiYaml: null,
+        supportingFiles: ["/home/.codex/skills/repo-script-tool/scripts/check.py"],
+      },
+      {
+        entryPath: "/home/.claude/skills/claude-only/SKILL.md",
+        basePath: "/home/.claude/skills/claude-only",
+        platformSource: "claude",
+        scope: "personal",
+        content: "---\nname: claude-only\ndescription: Manual workflow with host frontmatter.\ndisable-model-invocation: true\nallowed-tools: Bash(git *)\n---\nCheck !`git status`.",
+        openaiYaml: null,
+        supportingFiles: [],
+      },
+    ];
+    (window as any).__SKILLS_RUNTIME_E2E__.personalSkills = docs;
+    sessionStorage.setItem("__EXTERNAL_SKILLS_FIXTURE__", JSON.stringify(docs));
+  });
+
+  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await expect(page.getByText("尚未添加技能。", { exact: false })).toBeVisible();
+  await expect(page.getByText("内置工程技能", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("systematic-debugging", { exact: true })).toHaveCount(0);
+
+  await page.getByRole("button", { name: "本机发现的技能", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "本机发现的技能", exact: true });
+  await expect(dialog.locator('[data-external-skill-path*=".system"]')).toHaveCount(0);
+
+  const scriptCard = dialog.locator('[data-external-skill-path="/home/.codex/skills/repo-script-tool/SKILL.md"]');
+  await expect(scriptCard).toContainText("需工作区终端");
+  await expect(scriptCard.getByTestId("external-skill-compatibility")).toContainText("全局聊天不可执行");
+
+  const claudeCard = dialog.locator('[data-external-skill-path="/home/.claude/skills/claude-only/SKILL.md"]');
+  await expect(claudeCard).toContainText("部分兼容");
+  await expect(claudeCard.getByTestId("external-skill-compatibility")).toContainText("忽略专属 frontmatter");
+  await expect(claudeCard.getByText("来源规则要求仅手动调用。", { exact: true })).toBeVisible();
+});

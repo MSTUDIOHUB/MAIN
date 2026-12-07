@@ -52,6 +52,14 @@ const TOOL_VERB_LABELS: Record<string, { zh: string; en: string }> = {
   find_gameobjects: { zh: "查找场景对象", en: "Find game objects" },
   manage_camera: { zh: "管理相机", en: "Manage camera" },
   execute_code: { zh: "执行代码", en: "Execute code" },
+  list_workspace_sessions: { zh: "列出工作区对话", en: "List workspace sessions" },
+  read_workspace_session: { zh: "读取对话记录", en: "Read workspace session" },
+  search_workspace_sessions: { zh: "检索历史对话", en: "Search workspace sessions" },
+  monitor_workspace_sessions: { zh: "监控并行对话", en: "Monitor workspace sessions" },
+  create_skill: { zh: "创建可用 Skill", en: "Create MAIN Skill" },
+  create_workspace_session: { zh: "新建并行对话", en: "Create workspace session" },
+  send_workspace_session_message: { zh: "向对话发送指令", en: "Send message to session" },
+  cancel_workspace_session: { zh: "停止并行对话", en: "Cancel workspace session" },
   Error: { zh: "系统请求失败", en: "System request failed" },
 };
 
@@ -70,6 +78,8 @@ const DISCOVERY_TOOLS = new Set([
   "index_workspace_documents",
   "knowledge_search",
   "find_gameobjects",
+  "list_workspace_sessions",
+  "search_workspace_sessions",
 ]);
 
 const INSPECTION_TOOLS = new Set([
@@ -85,9 +95,11 @@ const INSPECTION_TOOLS = new Set([
   "knowledge_get_excerpt",
   "web_fetch",
   "execute_code",
+  "read_workspace_session",
+  "monitor_workspace_sessions",
 ]);
 
-const EDIT_TOOLS = new Set(["replace_in_file", "write_file", "apply_patch", "delete_workspace_path"]);
+const EDIT_TOOLS = new Set(["replace_in_file", "write_file", "apply_patch", "delete_workspace_path", "create_skill"]);
 const COMMAND_TOOLS = new Set([
   "execute_command",
   "run_command",
@@ -100,6 +112,9 @@ const COMMAND_TOOLS = new Set([
   "get_pty_status",
   "clear_pty_buffer",
   "manage_camera",
+  "create_workspace_session",
+  "send_workspace_session_message",
+  "cancel_workspace_session",
 ]);
 
 const VERIFY_COMMAND_RE = /\b(?:test|build|lint|check|typecheck|tsc|playwright|vitest|jest|pytest|cargo\s+(?:test|check)|go\s+test)\b/i;
@@ -142,6 +157,18 @@ export function compactToolPresentationTarget(
   }
 
   if (target === "." || target === "./") return language === "en" ? "Project root" : "项目根目录";
+  if (
+    toolName === "create_skill" ||
+    toolName === "create_workspace_session" ||
+    toolName === "send_workspace_session_message" ||
+    toolName === "cancel_workspace_session" ||
+    toolName === "read_workspace_session" ||
+    toolName === "search_workspace_sessions" ||
+    toolName === "monitor_workspace_sessions" ||
+    toolName === "list_workspace_sessions"
+  ) {
+    return target.length > 80 ? `${target.slice(0, 77).trim()}...` : target;
+  }
   if (toolName === "run_command" || toolName === "execute_command" || toolName === "browser_evaluate" || toolName === "computer_use") {
     return target.length > 80 ? `${target.slice(0, 77).trim()}...` : target;
   }

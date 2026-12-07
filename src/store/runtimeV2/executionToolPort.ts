@@ -23,8 +23,9 @@ import {
   type ToolPort,
 } from "../../lib/runtime-v2";
 import { executeResolveReviewFindingReceiptJson } from "./executionPlanAuthorization";
-import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, RUNTIME_V2_SOURCE_READ_TOOL_NAMES, UNITY_CLI_CONSOLE_TOOL, UNITY_GAME_VIEW_TOOL, UNITY_MCP_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, isMainSelfControlToolName, RUNTIME_V2_SOURCE_READ_TOOL_NAMES, UNITY_CLI_CONSOLE_TOOL, UNITY_GAME_VIEW_TOOL, UNITY_MCP_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { enableRuntimeV2UnityOfficialMcp, recoverRuntimeV2UnityConsole, runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
+import { executeRuntimeV2MainSelfControlTool } from "./executionMainSelfControl";
 import {
   RUNTIME_V2_VALIDATION_TOOL_NAMES,
   aggregateForCurrentTurn,
@@ -313,6 +314,8 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
                     return captureRuntimeV2UnityGameView(input, command, executionArgs, signal);
                   if (toolName === ENABLE_UNITY_OFFICIAL_MCP_TOOL)
                     return enableRuntimeV2UnityOfficialMcp(input, executionArgs, signal);
+                  if (isMainSelfControlToolName(toolName))
+                    return executeRuntimeV2MainSelfControlTool(input, toolName, executionArgs, signal);
                   if (managedEditorTest) {
                     const checked = await executeManagedUnityPlayMode(input, command, executionArgs, authorization.shellPermissionApproval, signal, playMode);
                     postPlayModeConsole = checked.console;

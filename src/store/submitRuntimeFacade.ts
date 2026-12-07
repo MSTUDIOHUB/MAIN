@@ -326,8 +326,9 @@ export function createSubmitSessionRuntimeFacade<
   const seedSessionRuntime = () => {
     if (borrowed) return;
     params.set((state) => {
+      const existingRuntime = state.runtimeBySessionKey[params.runSessionKey];
       const runtime = stampOwnedRuntime(params.createRuntimeFromState(
-        isRunSessionActive(state) ? state : scopeStateToOwner(state),
+        isRunSessionActive(state) ? state : scopeStateToOwner(state, existingRuntime),
       ));
       lastKnownOwnerRuntime = runtime;
       return {

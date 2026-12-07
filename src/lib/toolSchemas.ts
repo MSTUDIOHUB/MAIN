@@ -1189,6 +1189,233 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "list_workspace_sessions",
+      description: "列出当前工作区内的全部对话会话（合并内存实时状态与 SQLite 持久化记录），返回会话 ID、标题、实时运行状态、轮次数及最近提问/回答摘要。不会泄露其他工作区或全局聊天。",
+      parameters: {
+        type: "object",
+        properties: {
+          limit: {
+            type: "number",
+            description: "最多返回的会话数量（默认 20，最大 50）",
+          },
+          include_current: {
+            type: "boolean",
+            description: "是否包含当前正在进行的会话（默认 true）",
+          },
+          status_filter: {
+            type: "string",
+            enum: ["all", "running", "awaiting_approval", "idle", "error"],
+            description: "可选，按实时运行状态过滤会话（默认 all）",
+          },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "read_workspace_session",
+      description: "分页读取当前工作区内指定对话的回合记录、用户提问与助手最终回复摘要。支持超长会话向后翻页与字符预算控制。",
+      parameters: {
+        type: "object",
+        properties: {
+          session_id: {
+            type: "number",
+            description: "目标会话的数字 ID（可从 list_workspace_sessions 获取）",
+          },
+          limit_turns: {
+            type: "number",
+            description: "本次读取的回合数量（默认 10，最大 30）",
+          },
+          before_turn_index: {
+            type: "number",
+            description: "分页游标：只读取该索引之前的更早回合，省略则从最新回合开始",
+          },
+          include_tool_summaries: {
+            type: "boolean",
+            description: "是否附带每回合调用的工具名称与状态摘要（默认 false）",
+          },
+          max_chars: {
+            type: "number",
+            description: "返回正文的最大字符数预算（默认 16000，最大 32000）",
+          },
+        },
+        required: ["session_id"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "search_workspace_sessions",
+      description: "跨当前工作区的所有历史与实时对话检索关键词，或传入 query='*' / 'all' 获取全工作区各对话的汇总摘要以便整体总结。",
+      parameters: {
+        type: "object",
+        properties: {
+          query: {
+            type: "string",
+            description: "搜索关键词（多个词用空格分隔），或传 '*' / 'all' 获取全工作区对话摘要",
+          },
+          limit_sessions: {
+            type: "number",
+            description: "最多扫描的最近会话数（默认 10，最大 25）",
+          },
+          limit_matches: {
+            type: "number",
+            description: "最多返回的匹配片段数量（默认 20，最大 50）",
+          },
+        },
+        required: ["query"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "monitor_workspace_sessions",
+      description: "监控当前工作区内多个并行对话会话的状态、当前回合进度、最近工具调用与结果摘要。传入 wait_ms > 0 时可等待子对话进入终态或任意状态变更后再返回。",
+      parameters: {
+        type: "object",
+        properties: {
+          session_ids: {
+            type: "string",
+            description: "可选，逗号分隔的数字会话 ID 列表；省略则监控工作区内最近的相关会话",
+          },
+          wait_ms: {
+            type: "number",
+            description: "可选，阻塞等待状态变化的毫秒数（0 到 30000，默认 0 立即返回快照）",
+          },
+          wait_for: {
+            type: "string",
+            enum: ["any", "all"],
+            description: "当 wait_ms > 0 时等待任意一个被监控会话结束（any）还是全部结束（all，默认 all）",
+          },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "create_skill",
+      description: "在 MAIN 中创建并立即激活一个可复用的 Skill（始终需用户单次批准）。默认写入当前工作区 `.agents/skills/<slug>/SKILL.md` 并注册启用；也可设 scope='global' 注册为全局面板 Skill。",
+      parameters: {
+        type: "object",
+        properties: {
+          name: {
+            type: "string",
+            description: "Skill 名称（如 code-review-checklist，不允许包含路径分隔符或 .system）",
+          },
+          description: {
+            type: "string",
+            description: "简洁说明该 Skill 解决什么问题及何时适用",
+          },
+          content: {
+            type: "string",
+            description: "Skill 的完整 Markdown 执行指南正文",
+          },
+          scope: {
+            type: "string",
+            enum: ["workspace", "global"],
+            description: "保存范围：workspace（默认，需已打开工作区）或 global（面板全局可用）",
+          },
+          mode: {
+            type: "string",
+            enum: ["auto", "manual"],
+            description: "激活方式：auto（默认，允许模型按描述自动匹配）或 manual（仅手动/点名触发）",
+          },
+          triggers: {
+            type: "array",
+            items: { type: "string" },
+            description: "可选，关键词触发词列表",
+          },
+          overwrite: {
+            type: "boolean",
+            description: "同名 Skill 已存在时是否允许覆盖更新（默认 false）",
+          },
+        },
+        required: ["name", "description", "content"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "create_workspace_session",
+      description: "在当前工作区内新建一个独立的并行后台对话会话并投递初始任务，不会切换用户当前正在浏览的前台标签页。受最大并发数与禁止子会话递归派发限制。",
+      parameters: {
+        type: "object",
+        properties: {
+          title: {
+            type: "string",
+            description: "新建对话的简短标题（用于在会话列表与监控中识别）",
+          },
+          prompt: {
+            type: "string",
+            description: "投递给该新对话的首条任务指令",
+          },
+          mode: {
+            type: "string",
+            enum: ["analyze", "execute"],
+            description: "运行模式：analyze（默认，只读调研/分析）或 execute（可执行工作区操作）",
+          },
+        },
+        required: ["title", "prompt"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "send_workspace_session_message",
+      description: "向当前工作区内一个处于空闲状态的其他已有对话发送新消息并异步执行（禁止向当前正在执行的自身会话或正在运行中的会话投递）。",
+      parameters: {
+        type: "object",
+        properties: {
+          session_id: {
+            type: "number",
+            description: "目标已有对话的数字 ID",
+          },
+          prompt: {
+            type: "string",
+            description: "要发送给该对话的新指令内容",
+          },
+          mode: {
+            type: "string",
+            enum: ["analyze", "execute"],
+            description: "本轮执行模式：analyze（默认，只读分析）或 execute（可执行修改）",
+          },
+        },
+        required: ["session_id", "prompt"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "cancel_workspace_session",
+      description: "中止并取消当前工作区内某个其他正在运行的并行对话回合（不能取消发起请求的当前对话自身）。",
+      parameters: {
+        type: "object",
+        properties: {
+          session_id: {
+            type: "number",
+            description: "要停止的并行对话数字 ID",
+          },
+          reason: {
+            type: "string",
+            description: "可选，停止原因说明",
+          },
+        },
+        required: ["session_id"],
+      },
+    },
+  },
   TOOL_SEARCH_DEFINITION,
 ];
 

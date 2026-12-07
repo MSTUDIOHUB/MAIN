@@ -14,6 +14,7 @@ import { retireRemovedFeatures } from "../lib/retiredFeatureMigration";
 import { createTerminalCredentialProjection } from "../lib/terminalCredentialHistory";
 import { resolveSessionModeAffinity, normalizeSessionModeAffinity, buildStandardSessionDefaultTitle, type SessionModeAffinity, type SessionModeAffinityLike } from "../lib/mainModes";
 import { captureNetworkRead, DEFAULT_WEB_SEARCH_PROVIDER, normalizeWebSearchProvider, type WebSearchProvider } from "../lib/networkRead";
+import { MAX_CONCURRENT_MANAGED_WORKSPACE_SESSIONS } from "../lib/mainSelfControl";
 import { createRuntimeV2ExecutionBlockerView, resolveRuntimeV2ExecutionBlocker, resolveRuntimeV2StructuredUserChoice } from "./runtimeV2/executionBlocker";
 import { installRuntimeV2ExecutionDecisionReplay } from "./runtimeV2/executionDecisionReplay";
 import { reconcileRuntimeV2TimelineBlocks } from "./runtimeV2/projectionTimeline";
@@ -42,6 +43,7 @@ import {
   getProjectSkeleton,
   ingestAttachmentFile,
   listDirectory,
+  loadProjectSession,
   readChatTempFile,
   readDocument,
   readFile,
@@ -300,12 +302,6 @@ import {
 import { getFilePreviewStrategy } from "../lib/filePreviewStrategy";
 import { normalizeExternalSkillSelections, type ExternalSkillSelection } from "../lib/externalSkillSelections";
 import { normalizeExternalSkillSources, type ExternalSkillSource, type ExternalSkillSources } from "../lib/externalSkillSources";
-import {
-  normalizeBuiltinEngineeringSkillModes,
-  type BuiltinEngineeringSkillId,
-  type BuiltinEngineeringSkillMode,
-  type BuiltinEngineeringSkillModes,
-} from "../lib/builtinEngineeringSkills";
 import {
   sanitizeUserContextItemsForPersist,
 } from "../lib/userContextItems";
@@ -1095,6 +1091,7 @@ export interface Session {
   title: string;
   date: string;
   active: boolean;
+  managedByParentSessionKey?: string | null;
   sessionModeAffinity?: SessionModeAffinity;
   titleSource?: "default" | "local_seed" | "semantic" | "manual";
   semanticTitleUpdatedAt?: number;
@@ -1345,9 +1342,7 @@ export interface AppState {
   skills: Skill[];
   externalSkillSelections: ExternalSkillSelection[];
   externalSkillSources: ExternalSkillSources;
-  builtinEngineeringSkillModes: BuiltinEngineeringSkillModes;
   setExternalSkillSource: (source: ExternalSkillSource, enabled: boolean) => void;
-  setBuiltinEngineeringSkillMode: (id: BuiltinEngineeringSkillId, mode: BuiltinEngineeringSkillMode) => void;
   setExternalSkillSelection: (selection: ExternalSkillSelection) => void;
   setSkills: (v: Skill[]) => void;
   toggleSkill: (id: string) => void;
@@ -1627,6 +1622,40 @@ export interface AppState {
   };
   startNewTurn: (remoteFeishu?: FeishuRemoteContext | null) => void;
   getCurrentRunIntent: () => ResolvedUserIntent;
+  launchWorkspaceSessionTask: (input: {
+    workspace: string;
+    sessionId?: number;
+    title?: string;
+    prompt: string;
+    mode?: "analyze" | "execute";
+    callerSessionKey: string;
+  }) => Promise<
+    | {
+        ok: true;
+        sessionId: number;
+        sessionKey: string;
+        turnId: string;
+        title: string;
+        mode: "analyze" | "execute";
+        created: boolean;
+      }
+    | { ok: false; errorCode: string; message: string }
+  >;
+  cancelWorkspaceSessionTask: (input: {
+    workspace: string;
+    sessionId: number;
+    callerSessionKey: string;
+    reason?: string;
+  }) => Promise<
+    | {
+        ok: true;
+        sessionId: number;
+        sessionKey: string;
+        turnId: string | null;
+        alreadyIdle: boolean;
+      }
+    | { ok: false; errorCode: string; message: string }
+  >;
 }
 
 function isPendingToolPermissionResolutionCurrent(
@@ -8207,6 +8236,99 @@ const localPreferencesStorage: PersistStorage<Partial<AppState>> | undefined = j
   },
 };
 
+function buildRefreshWorkspaceAdmission(
+  get: () => AppState,
+  associatedPaths: readonly string[],
+): NonNullable<Parameters<typeof startSubmitAsyncWorkflowRun<AppState, AbortController>>[0]["refreshWorkspaceAdmission"]> {
+  return async (workspace, userPrompt, options) => {
+    if (workspace) await get().refreshManagedProjectRules(workspace);
+    const discovery = options?.includeMcp !== false ? get().refreshMcpDiscovery() : null;
+    const admissionState = get();
+    const freezeMcp = () => resolveWorkspaceMcpView({
+      workspace,
+      manualServers: get().mcpServers,
+      manualTools: get().mcpDiscoveredTools,
+      manualToolServerMap: get().mcpToolServerMap,
+      disabledToolKeys: normalizeMcpRoutingConfig(get().config.mcpRouting).disabledToolKeys,
+      planObservationsAllowed: isRiskAutoExecutable("external_read", normalizeToolPermissionPolicy(get().config.toolPermissionPolicy)),
+    });
+    const normalizedAssociatedPaths = [...associatedPaths];
+    if (!String(workspace || "").trim()) {
+      return {
+        instructions: await get().refreshInstructionAndHookState(
+          normalizedAssociatedPaths,
+          { workspace, projectToUi: false, userPrompt },
+        ),
+        baseline: null,
+        mcpSnapshot: discovery ? await bindWorkspaceUnityMcpView(freezeMcp(), undefined) : null,
+        warnings: [],
+      };
+    }
+    const snapshot = await resolveWorkspaceAdmissionSnapshot({
+      workspace,
+      skills: admissionState.skills,
+      externalSkillSelections: admissionState.externalSkillSelections,
+      externalSkillSources: admissionState.externalSkillSources,
+      associatedPaths: normalizedAssociatedPaths,
+      userPrompt,
+      includeProjectBaseline: options?.includeProjectBaseline,
+      io: workspaceAdmissionIpcIo,
+    });
+    if (!discovery) return {
+      instructions: snapshot.instructions,
+      baseline: snapshot.baseline,
+      mcpSnapshot: { workspace, mcpServers: [], mcpDiscoveredTools: [], mcpToolServerMap: {} },
+      warnings: snapshot.warnings.map((warning) => `${warning.code}: ${warning.message}`),
+    };
+    await Promise.race([discovery, new Promise<void>(resolve => setTimeout(resolve, 800))]);
+    const refreshedMetadata = options?.includeProjectBaseline === false
+      ? await buildProjectBaselineContext({ workspace, io: projectBaselineIpcIo, metadataOnly: true }).catch(() => null)
+      : null;
+    const baseline = snapshot.baseline || (refreshedMetadata?.anchors.length ? refreshedMetadata : null);
+    const editorVersion = baseline?.facts.runtimes.find(fact => fact.name === "unity")?.version;
+    const mcpView = freezeMcp();
+    const boundMcp = await Promise.race([
+      bindWorkspaceUnityMcpView(mcpView, editorVersion),
+      new Promise<null>(resolve => setTimeout(() => resolve(null), 800)),
+    ]) || await bindWorkspaceUnityMcpView(mcpView, undefined);
+    const officialVersion = editorVersion?.startsWith("6000.") &&
+      !baseline?.facts.runtimes.some(fact => fact.name === "tuanjie") ? editorVersion : undefined;
+    let officialMcpView = boundMcp;
+    if (officialVersion) {
+      if (get().config.unityOfficialMcpEnabled) {
+        try {
+          const official = await bindWorkspaceUnityOfficialMcp(boundMcp, officialVersion, AbortSignal.timeout(10_000));
+          if (get().config.unityOfficialMcpEnabled) officialMcpView = official;
+        } catch (error) {
+          logStoreEvent("workspace_unity_official_mcp_unavailable", { workspace, reason: String(error) });
+        }
+      } else {
+        officialMcpView = Object.freeze({ ...boundMcp, unityOfficialMcpOfferVersion: officialVersion });
+      }
+    }
+    const mcpSnapshot = await bindWorkspaceUnityCliConsole(officialVersion
+      ? Object.freeze({ ...officialMcpView, unityGameViewSupported: true })
+      : officialMcpView, editorVersion);
+    logStoreEvent("workspace_mcp_admitted", {
+      workspace,
+      configured: mcpView.mcpServers.length,
+      discovered: mcpView.mcpDiscoveredTools.length,
+      admitted: mcpSnapshot.mcpDiscoveredTools.length,
+      boundEditors: Object.keys(mcpSnapshot.unityBindings || {}).length,
+      unityOfficialMcp: !!mcpSnapshot.unityOfficialMcp,
+      unityCliConsole: !!mcpSnapshot.unityCliConsole,
+    });
+    return {
+      instructions: snapshot.instructions,
+      baseline,
+      mcpSnapshot,
+      warnings: snapshot.warnings.map((warning) =>
+        `${warning.code}: ${warning.message}`
+      ),
+    };
+  };
+}
+
 export const useAppStore = create<AppState>()(
   persist(
     sessionSyncMiddleware((set, get) => ({
@@ -9215,15 +9337,8 @@ export const useAppStore = create<AppState>()(
   skills: defaultSkills,
   externalSkillSelections: [],
   externalSkillSources: normalizeExternalSkillSources(undefined),
-  builtinEngineeringSkillModes: normalizeBuiltinEngineeringSkillModes(undefined),
   setExternalSkillSource: (source, enabled) => set((state) => ({
     externalSkillSources: normalizeExternalSkillSources({ ...state.externalSkillSources, [source]: enabled }),
-  })),
-  setBuiltinEngineeringSkillMode: (id, mode) => set((state) => ({
-    builtinEngineeringSkillModes: normalizeBuiltinEngineeringSkillModes({
-      ...state.builtinEngineeringSkillModes,
-      [id]: mode,
-    }),
   })),
   setExternalSkillSelection: (selection) => set((state) => ({
     externalSkillSelections: normalizeExternalSkillSelections([...state.externalSkillSelections, selection]),
@@ -9367,7 +9482,6 @@ export const useAppStore = create<AppState>()(
         undefined,
         state.externalSkillSelections,
         state.externalSkillSources,
-        state.builtinEngineeringSkillModes,
       );
       if (
         workspaceInstructionProjectionOwner.canCommit(
@@ -9395,7 +9509,6 @@ export const useAppStore = create<AppState>()(
         options.instructionIo,
         state.externalSkillSelections,
         state.externalSkillSources,
-        state.builtinEngineeringSkillModes,
       ),
       loadHooksConfig(requestedWorkspace),
     ]);
@@ -10895,7 +11008,6 @@ export const useAppStore = create<AppState>()(
       skills: defaultSkills,
       externalSkillSelections: [],
       externalSkillSources: normalizeExternalSkillSources(undefined),
-      builtinEngineeringSkillModes: normalizeBuiltinEngineeringSkillModes(undefined),
       knowledgeBases: defaultKnowledgeBases,
       mcpServers: DEFAULT_MCP_SERVERS,
       mcpDiscoveredTools: [],
@@ -16231,97 +16343,10 @@ export const useAppStore = create<AppState>()(
       acquireHarnessRunMarker,
       persistHarnessRunMarkerIfOwned,
       getWorkspaceTree,
-      refreshWorkspaceAdmission: async (workspace, userPrompt, options) => {
-        if (workspace) await get().refreshManagedProjectRules(workspace);
-        const discovery = options?.includeMcp !== false ? get().refreshMcpDiscovery() : null;
-        const admissionState = get();
-        const freezeMcp = () => resolveWorkspaceMcpView({
-          workspace,
-          manualServers: get().mcpServers,
-          manualTools: get().mcpDiscoveredTools,
-          manualToolServerMap: get().mcpToolServerMap,
-          disabledToolKeys: normalizeMcpRoutingConfig(get().config.mcpRouting).disabledToolKeys,
-          planObservationsAllowed: isRiskAutoExecutable("external_read", normalizeToolPermissionPolicy(get().config.toolPermissionPolicy)),
-        });
-        const associatedPaths = [
-          ...turnInputContextSignals.mentionedFilePaths,
-          ...turnInputContextSignals.attachedFilePaths,
-        ];
-        if (!String(workspace || "").trim()) {
-          return {
-            instructions: await get().refreshInstructionAndHookState(
-              associatedPaths,
-              { workspace, projectToUi: false, userPrompt },
-            ),
-            baseline: null,
-            mcpSnapshot: discovery ? await bindWorkspaceUnityMcpView(freezeMcp(), undefined) : null,
-            warnings: [],
-          };
-        }
-        const snapshot = await resolveWorkspaceAdmissionSnapshot({
-          workspace,
-          skills: admissionState.skills,
-          externalSkillSelections: admissionState.externalSkillSelections,
-          externalSkillSources: admissionState.externalSkillSources,
-          builtinEngineeringSkillModes: admissionState.builtinEngineeringSkillModes,
-          associatedPaths,
-          userPrompt,
-          includeProjectBaseline: options?.includeProjectBaseline,
-          io: workspaceAdmissionIpcIo,
-        });
-        if (!discovery) return {
-          instructions: snapshot.instructions,
-          baseline: snapshot.baseline,
-          mcpSnapshot: { workspace, mcpServers: [], mcpDiscoveredTools: [], mcpToolServerMap: {} },
-          warnings: snapshot.warnings.map((warning) => `${warning.code}: ${warning.message}`),
-        };
-        await Promise.race([discovery, new Promise<void>(resolve => setTimeout(resolve, 800))]);
-        const refreshedMetadata = options?.includeProjectBaseline === false
-          ? await buildProjectBaselineContext({ workspace, io: projectBaselineIpcIo, metadataOnly: true }).catch(() => null)
-          : null;
-        const baseline = snapshot.baseline || (refreshedMetadata?.anchors.length ? refreshedMetadata : null);
-        const editorVersion = baseline?.facts.runtimes.find(fact => fact.name === "unity")?.version;
-        const mcpView = freezeMcp();
-        const boundMcp = await Promise.race([
-          bindWorkspaceUnityMcpView(mcpView, editorVersion),
-          new Promise<null>(resolve => setTimeout(() => resolve(null), 800)),
-        ]) || await bindWorkspaceUnityMcpView(mcpView, undefined);
-        const officialVersion = editorVersion?.startsWith("6000.") &&
-          !baseline?.facts.runtimes.some(fact => fact.name === "tuanjie") ? editorVersion : undefined;
-        let officialMcpView = boundMcp;
-        if (officialVersion) {
-          if (get().config.unityOfficialMcpEnabled) {
-            try {
-              const official = await bindWorkspaceUnityOfficialMcp(boundMcp, officialVersion, AbortSignal.timeout(10_000));
-              if (get().config.unityOfficialMcpEnabled) officialMcpView = official;
-            } catch (error) {
-              logStoreEvent("workspace_unity_official_mcp_unavailable", { workspace, reason: String(error) });
-            }
-          } else {
-            officialMcpView = Object.freeze({ ...boundMcp, unityOfficialMcpOfferVersion: officialVersion });
-          }
-        }
-        const mcpSnapshot = await bindWorkspaceUnityCliConsole(officialVersion
-          ? Object.freeze({ ...officialMcpView, unityGameViewSupported: true })
-          : officialMcpView, editorVersion);
-        logStoreEvent("workspace_mcp_admitted", {
-          workspace,
-          configured: mcpView.mcpServers.length,
-          discovered: mcpView.mcpDiscoveredTools.length,
-          admitted: mcpSnapshot.mcpDiscoveredTools.length,
-          boundEditors: Object.keys(mcpSnapshot.unityBindings || {}).length,
-          unityOfficialMcp: !!mcpSnapshot.unityOfficialMcp,
-          unityCliConsole: !!mcpSnapshot.unityCliConsole,
-        });
-        return {
-          instructions: snapshot.instructions,
-          baseline,
-          mcpSnapshot,
-          warnings: snapshot.warnings.map((warning) =>
-            `${warning.code}: ${warning.message}`
-          ),
-        };
-      },
+      refreshWorkspaceAdmission: buildRefreshWorkspaceAdmission(get, [
+        ...turnInputContextSignals.mentionedFilePaths,
+        ...turnInputContextSignals.attachedFilePaths,
+      ]),
       nowMs,
       sendStartedAt,
       getLastTurnToolSummary,
@@ -16350,6 +16375,656 @@ export const useAppStore = create<AppState>()(
     });
 
     return true;
+  },
+
+  launchWorkspaceSessionTask: async ({
+    workspace,
+    sessionId,
+    title,
+    prompt,
+    mode: rawMode,
+    callerSessionKey,
+  }) => {
+    const cleanWorkspace = String(workspace || "").trim();
+    if (!cleanWorkspace) {
+      return { ok: false, errorCode: "WORKSPACE_REQUIRED", message: "An open workspace is required." };
+    }
+    const cleanPrompt = String(prompt || "").trim();
+    if (!cleanPrompt) {
+      return { ok: false, errorCode: "INVALID_PROMPT", message: "A non-empty prompt is required." };
+    }
+    const scopeKey = resolveSessionWorkspaceKey(cleanWorkspace);
+    const cleanCallerKey = String(callerSessionKey || "").trim();
+    const callerSessionId = parseSessionRuntimeKey(cleanCallerKey)?.sessionId ?? null;
+    const mode: "analyze" | "execute" = rawMode === "execute" ? "execute" : "analyze";
+
+    let diskSession: Session | null = null;
+    if (sessionId != null) {
+      const numericId = Number(sessionId);
+      if (!Number.isSafeInteger(numericId) || numericId <= 0) {
+        return { ok: false, errorCode: "SESSION_NOT_FOUND", message: `Session ${sessionId} was not found.` };
+      }
+      const initialState = get();
+      const targetSessionKey = resolveSessionRuntimeKey(scopeKey, numericId);
+      if (
+        !targetSessionKey ||
+        (cleanCallerKey && targetSessionKey === cleanCallerKey) ||
+        numericId === initialState.currentSessionId
+      ) {
+        return {
+          ok: false,
+          errorCode: "CANNOT_TARGET_CURRENT_SESSION",
+          message: "Cannot send a background task to the currently active or calling session.",
+        };
+      }
+      const inMemory = (initialState.sessionsByWorkspace[scopeKey] || []).find((s) => s.id === numericId);
+      if (!inMemory) {
+        const loaded = await loadProjectSession(scopeKey, numericId).catch(() => null);
+        if (!loaded || typeof loaded !== "object") {
+          return { ok: false, errorCode: "SESSION_NOT_FOUND", message: `Session ${numericId} was not found.` };
+        }
+        diskSession = loaded as Session;
+      }
+    }
+
+    const state = get();
+    const existingSessions = state.sessionsByWorkspace[scopeKey] || [];
+    const callerSession = callerSessionId != null
+      ? existingSessions.find((s) => s.id === callerSessionId) || null
+      : null;
+    if (callerSession?.managedByParentSessionKey) {
+      return {
+        ok: false,
+        errorCode: "RECURSION_DEPTH_EXCEEDED",
+        message: "Managed workspace child sessions cannot spawn or message nested child sessions (max recursion depth is 1).",
+      };
+    }
+
+    const isSessionLiveBusy = (candidate: Session): boolean => {
+      const candidateKey = resolveSessionRuntimeKey(scopeKey, candidate.id);
+      if (!candidateKey) return false;
+      const runtime = isSessionRuntimeActive(state, candidateKey)
+        ? state
+        : state.runtimeBySessionKey[candidateKey] ?? candidate.runtimeSnapshot;
+      return Boolean(
+        getPendingSessionCancellation(candidateKey) ||
+        runtime?.isGenerating === true ||
+        runtime?.agentStatus === "running" ||
+        runtime?.activeActionRequest?.status === "pending" ||
+        (isSessionRuntimeActive(state, candidateKey) ? state.abortController : runtime?.abortController) != null,
+      );
+    };
+
+    const activeManagedCount = existingSessions.filter(
+      (candidate) => Boolean(candidate.managedByParentSessionKey) && isSessionLiveBusy(candidate),
+    ).length;
+
+    const now = Date.now();
+    const language = state.config.language === "en" ? "en" : "zh";
+    let targetSession: Session;
+    let targetSessionId: number;
+    let targetSessionKey: string;
+    let baseRuntime: SessionRuntimeState;
+    const isCreated = sessionId == null;
+
+    if (!isCreated) {
+      targetSessionId = Number(sessionId);
+      targetSessionKey = resolveSessionRuntimeKey(scopeKey, targetSessionId)!;
+      if (
+        (cleanCallerKey && targetSessionKey === cleanCallerKey) ||
+        targetSessionId === state.currentSessionId
+      ) {
+        return {
+          ok: false,
+          errorCode: "CANNOT_TARGET_CURRENT_SESSION",
+          message: "Cannot send a background task to the currently active or calling session.",
+        };
+      }
+      const existing = existingSessions.find((s) => s.id === targetSessionId) || diskSession;
+      if (!existing) {
+        return { ok: false, errorCode: "SESSION_NOT_FOUND", message: `Session ${targetSessionId} was not found.` };
+      }
+      if (isSessionLiveBusy(existing)) {
+        return {
+          ok: false,
+          errorCode: "SESSION_BUSY",
+          message: `Session ${targetSessionId} is currently running or awaiting user approval.`,
+        };
+      }
+      if (
+        existing.managedByParentSessionKey &&
+        activeManagedCount >= MAX_CONCURRENT_MANAGED_WORKSPACE_SESSIONS
+      ) {
+        return {
+          ok: false,
+          errorCode: "MAX_CONCURRENT_MANAGED_SESSIONS_REACHED",
+          message: `Reached the limit of ${MAX_CONCURRENT_MANAGED_WORKSPACE_SESSIONS} concurrent active managed workspace sessions.`,
+        };
+      }
+      const ensuredEpoch = existing.planLifecycleEpoch || createPlanLifecycleSessionEpoch(now);
+      targetSession = existing.planLifecycleEpoch
+        ? existing
+        : { ...existing, planLifecycleEpoch: ensuredEpoch };
+      const existingRuntime = state.runtimeBySessionKey[targetSessionKey];
+      if (existingRuntime) {
+        baseRuntime = existingRuntime;
+      } else {
+        const affinity = resolveSessionModeAffinity(
+          targetSession as SessionModeAffinityLike,
+          state.selectedMainModeKey || "main_mode",
+        );
+        const restoredPatch = buildRestoredSessionRuntimePatch({
+          snapshot: targetSession.runtimeSnapshot,
+          fallbackState: state,
+          workspacePath: scopeKey,
+          expectedSessionKey: targetSessionKey,
+          expectedSessionEpoch: ensuredEpoch,
+          taskFlow: targetSession.messages,
+          conversationTurns: targetSession.runtimeSnapshot?.conversationTurns,
+          resetPanels: false,
+        });
+        const emptySnapshot = buildEmptySessionRuntimeSnapshot(state, affinity, {
+          sessionKey: targetSessionKey,
+          sessionEpoch: ensuredEpoch,
+          createdAt: Number(targetSession.updatedAtMs) || now,
+        });
+        baseRuntime = createSessionRuntimeFromState({
+          ...state,
+          ...emptySnapshot,
+          ...restoredPatch,
+          currentWorkspace: scopeKey,
+          currentSessionId: targetSessionId,
+          isGenerating: false,
+          agentStatus: "idle",
+          abortController: null,
+        });
+      }
+    } else {
+      if (activeManagedCount >= MAX_CONCURRENT_MANAGED_WORKSPACE_SESSIONS) {
+        return {
+          ok: false,
+          errorCode: "MAX_CONCURRENT_MANAGED_SESSIONS_REACHED",
+          message: `Reached the limit of ${MAX_CONCURRENT_MANAGED_WORKSPACE_SESSIONS} concurrent active managed workspace sessions.`,
+        };
+      }
+      const usedIds = new Set<number>(
+        existingSessions.map((candidate) => Number(candidate.id)).filter((id) => Number.isSafeInteger(id)),
+      );
+      let candidateId = now;
+      while (usedIds.has(candidateId) || candidateId === state.currentSessionId) {
+        candidateId += 1;
+      }
+      targetSessionId = candidateId;
+      targetSessionKey = resolveSessionRuntimeKey(scopeKey, targetSessionId)!;
+      const planLifecycleEpoch = createPlanLifecycleSessionEpoch(targetSessionId);
+      const createdAtIso = new Date(now).toISOString();
+      const cleanTitle = String(title || "").trim() || cleanPrompt.replace(/\s+/g, " ").slice(0, 48);
+      const affinity = resolveCurrentSessionModeAffinityFromState(state);
+      const emptySnapshot = buildEmptySessionRuntimeSnapshot(state, affinity, {
+        sessionKey: targetSessionKey,
+        sessionEpoch: planLifecycleEpoch,
+        createdAt: now,
+      });
+      targetSession = {
+        id: targetSessionId,
+        planLifecycleEpoch,
+        title: cleanTitle,
+        date: createdAtIso,
+        updatedAt: createdAtIso,
+        updatedAtMs: now,
+        active: false,
+        managedByParentSessionKey: cleanCallerKey || null,
+        sessionModeAffinity: affinity,
+        titleSource: "manual",
+        storageStatus: "temporary",
+        recordingDisabled: !state.config.sessionRecordingEnabled,
+        messages: [],
+        runtimeSnapshot: emptySnapshot,
+      };
+      baseRuntime = createSessionRuntimeFromState({
+        ...state,
+        ...emptySnapshot,
+        currentWorkspace: scopeKey,
+        currentSessionId: targetSessionId,
+        isGenerating: false,
+        agentStatus: "idle",
+        abortController: null,
+      });
+    }
+
+    const turnId = createWorkspaceRuntimeIdentity("turn", now);
+    const userBlockId = get()._nextTaskId();
+    const userBlock: TaskBlock = {
+      id: userBlockId,
+      turnId,
+      type: "user",
+      content: cleanPrompt,
+    };
+    const turnTitle = targetSession.title || cleanPrompt.replace(/\s+/g, " ").slice(0, 48);
+    const effectiveWorkflowMode = mode === "execute" ? "edit" : "chat";
+    const newTurn: ConversationTurn = {
+      id: turnId,
+      runtimeEngineVersion: "v2",
+      userPrompt: cleanPrompt,
+      title: turnTitle,
+      intentSummary: turnTitle,
+      mode: effectiveWorkflowMode,
+      intent: mode,
+      displayIntent: mode,
+      status: "executing",
+      summary: "",
+      blockIds: [userBlockId],
+      collapsed: false,
+      processCollapsed: false,
+      createdAt: now,
+    };
+    const nextTaskFlow = [...(baseRuntime.taskFlow || []), userBlock];
+    const nextConversationTurns = [...(baseRuntime.conversationTurns || []), newTurn];
+    const ensuredLifecycle = baseRuntime.planLifecycle?.sessionKey === targetSessionKey
+      ? baseRuntime.planLifecycle
+      : createEmptyPlanLifecycleForSession(targetSessionKey, {
+          sessionEpoch: targetSession.planLifecycleEpoch,
+          now,
+        });
+    const seededRuntime: SessionRuntimeState = {
+      ...baseRuntime,
+      taskFlow: nextTaskFlow,
+      conversationTurns: nextConversationTurns,
+      currentTurnId: turnId,
+      currentTurnState: { ...createDefaultCurrentTurnState(), turnId },
+      planLifecycle: ensuredLifecycle,
+      isGenerating: true,
+      agentStatus: "running",
+      abortController: null,
+      elapsedTime: 0,
+      transcriptLoadedTurns: Math.max(
+        Number(baseRuntime.transcriptLoadedTurns) || 0,
+        nextConversationTurns.length,
+      ),
+      transcriptTotalTurns: Math.max(
+        Number(baseRuntime.transcriptTotalTurns) || 0,
+        nextConversationTurns.length,
+      ),
+    };
+
+    set((s) => {
+      const currentList = s.sessionsByWorkspace[scopeKey] || [];
+      const alreadyListed = currentList.some((candidate) => candidate.id === targetSessionId);
+      const nextList = alreadyListed
+        ? currentList.map((candidate) =>
+            candidate.id === targetSessionId
+              ? {
+                  ...candidate,
+                  planLifecycleEpoch: targetSession.planLifecycleEpoch,
+                  updatedAt: new Date(now).toISOString(),
+                  updatedAtMs: now,
+                }
+              : candidate
+          )
+        : [targetSession, ...currentList];
+      return {
+        sessionsByWorkspace: {
+          ...s.sessionsByWorkspace,
+          [scopeKey]: nextList,
+        },
+        runtimeBySessionKey: {
+          ...s.runtimeBySessionKey,
+          [targetSessionKey]: seededRuntime,
+        },
+      };
+    });
+
+    const {
+      sessionGet,
+      sessionSet,
+      getSessionRuntimeOwnerToken,
+      hasSessionRuntimeOwnership,
+      getSessionRevisionToken,
+      publishOwnerScopedRuntimeProjection,
+    } = createSubmitSessionRuntimeController<AppState, SessionRuntimeState>({
+      get,
+      set,
+      runSessionKey: targetSessionKey,
+      createRuntimeFromState: createSessionRuntimeFromState,
+      pickRuntimePatch: pickSessionRuntimePatch,
+      normalizePatch: (patch) =>
+        normalizeTaskFlowPatchForConsumedReplyOptions(patch as Record<string, unknown>),
+      derivePlanStageFromArtifacts,
+      createDefaultCurrentTurnState,
+      logStoreEvent,
+    });
+    const elapsedTimer = startSubmitElapsedTimer({
+      sessionGet,
+      sessionSet,
+      initialElapsedSeconds: 0,
+    });
+    const currentMainModeKey = mapLegacyNexusModeToMainMode(state.selectedMainModeKey);
+    const sendStartedAt = nowMs();
+
+    void startSubmitAsyncWorkflowRun({
+      text: cleanPrompt,
+      turnId,
+      uiDisplayTurnId: turnId,
+      currentImages: [],
+      mentionSnapshot: [],
+      attachedFilesSnapshot: [],
+      runSessionKey: targetSessionKey,
+      runWorkspace: cleanWorkspace,
+      runSessionId: targetSessionId,
+      runScopeKey: scopeKey,
+      currentMainModeKey,
+      preferredLanguage: language,
+      effectiveRunIntent: mode,
+      runtimeRunIntent: mode,
+      effectiveWorkflowMode,
+      effectiveCommandDirective: null,
+      effectiveIntentSummary: turnTitle,
+      preservePlanState: false,
+      shouldContinuePlanIntent: false,
+      shouldContinuePreviousTurnIntent: false,
+      shouldExecuteOnceFromReplyOption: false,
+      currentTurn: null,
+      previousTurnContinuationTarget: null,
+      existingTurn: null,
+      selectedChoiceText: "",
+      turnInputContextSignals: {
+        imageParts: 0,
+        mentionedFilePaths: [],
+        attachedFilePaths: [],
+        subagentPreference: "unspecified",
+        subagentRequirement: "optional",
+      },
+      remoteFeishu: undefined,
+      options: {
+        hidden: false,
+        skipIntentResolution: true,
+        resolvedIntent: mode,
+        runtimeIntentOverride: mode,
+        submissionOriginSessionKey: targetSessionKey,
+      },
+      isHidden: false,
+      createVisibleTurnForHiddenMessage: false,
+      nextTaskId: () => get()._nextTaskId(),
+      sessionGet,
+      sessionSet,
+      getSessionRuntimeOwnerToken,
+      hasSessionRuntimeOwnership,
+      getSessionRevisionToken,
+      publishOwnerScopedRuntimeProjection,
+      elapsedTimer,
+      markUserContextItemFailed: () => {},
+      ingestAttachmentFile,
+      readFile,
+      readDocument,
+      analyzeTabularDocument,
+      createAbortController: () => new AbortController(),
+      getCurrentHarnessInstanceId,
+      readHarnessRunMarker,
+      acquireHarnessRunMarker,
+      persistHarnessRunMarkerIfOwned,
+      getWorkspaceTree,
+      refreshWorkspaceAdmission: buildRefreshWorkspaceAdmission(get, []),
+      nowMs,
+      sendStartedAt,
+      getLastTurnToolSummary,
+      getLastVisibleTurnAgentSummary,
+      persistBootstrapProjection: (projectedState) => persistSubmitRuntimeProjection({
+        state: projectedState,
+        scopeKey,
+        sessionId: targetSessionId,
+        sanitizeTaskBlocksForPersist,
+        buildRuntimeSnapshot: buildSessionRuntimeSnapshotFromStoreState,
+        persistSessionRecord: saveProjectSession,
+        isCurrent: hasSessionRuntimeOwnership,
+        nowMs: Date.now,
+      }),
+      PLAN_EXECUTION_PROGRESS_DEFAULT_MAX_ITERATIONS,
+      PROVIDER_COMPATIBILITY_FORCE_XML_TTL_MS,
+      PROVIDER_COMPATIBILITY_NATIVE_RECOVERY_SUCCESS_STREAK,
+      sanitizeTaskBlocksForPersist,
+      sanitizeAgentMessagesForPersist,
+      buildSessionRuntimeSnapshot: buildSessionRuntimeSnapshotFromStoreState,
+      normalizeProviderCompatibilityByRuntimeKey,
+      compactCompletedTurnAgentMessages,
+      normalizeQueuedUserMessage,
+      startApprovedPlanExecutionInCurrentTurn,
+      logStoreEvent,
+    });
+
+    return {
+      ok: true,
+      sessionId: targetSessionId,
+      sessionKey: targetSessionKey,
+      turnId,
+      title: turnTitle,
+      mode,
+      created: isCreated,
+    };
+  },
+
+  cancelWorkspaceSessionTask: async ({ workspace, sessionId, callerSessionKey, reason: rawReason }) => {
+    const cleanWorkspace = String(workspace || "").trim();
+    if (!cleanWorkspace) {
+      return { ok: false, errorCode: "WORKSPACE_REQUIRED", message: "An open workspace is required." };
+    }
+    const numericId = Number(sessionId);
+    if (!Number.isSafeInteger(numericId) || numericId <= 0) {
+      return { ok: false, errorCode: "SESSION_NOT_FOUND", message: `Session ${sessionId} was not found.` };
+    }
+    const scopeKey = resolveSessionWorkspaceKey(cleanWorkspace);
+    const targetSessionKey = resolveSessionRuntimeKey(scopeKey, numericId);
+    const cleanCallerKey = String(callerSessionKey || "").trim();
+    const initialState = get();
+    if (
+      !targetSessionKey ||
+      (cleanCallerKey && targetSessionKey === cleanCallerKey) ||
+      numericId === initialState.currentSessionId
+    ) {
+      return {
+        ok: false,
+        errorCode: "CANNOT_CANCEL_CURRENT_SESSION",
+        message: "Cannot cancel the currently active foreground or calling session.",
+      };
+    }
+
+    const inMemorySession = (initialState.sessionsByWorkspace[scopeKey] || []).find((s) => s.id === numericId);
+    const keyedRuntime = initialState.runtimeBySessionKey[targetSessionKey];
+    if (!inMemorySession && !keyedRuntime) {
+      const diskSession = await loadProjectSession(scopeKey, numericId).catch(() => null);
+      if (!diskSession) {
+        return { ok: false, errorCode: "SESSION_NOT_FOUND", message: `Session ${numericId} was not found.` };
+      }
+      return {
+        ok: true,
+        sessionId: numericId,
+        sessionKey: targetSessionKey,
+        turnId: null,
+        alreadyIdle: true,
+      };
+    }
+
+    const latest = get();
+    const targetActive = isSessionRuntimeActive(latest, targetSessionKey);
+    const runtime = targetActive ? createSessionRuntimeFromState(latest) : latest.runtimeBySessionKey[targetSessionKey];
+    const isBusy = Boolean(
+      runtime && (
+        runtime.isGenerating === true ||
+        runtime.agentStatus === "running" ||
+        runtime.activeActionRequest?.status === "pending" ||
+        runtime.abortController != null
+      ),
+    );
+    if (!runtime || !isBusy) {
+      return {
+        ok: true,
+        sessionId: numericId,
+        sessionKey: targetSessionKey,
+        turnId: runtime?.currentTurnId || null,
+        alreadyIdle: true,
+      };
+    }
+
+    try {
+      runtime.abortController?.abort();
+    } catch {
+      // Ignore abort errors on already aborted controllers.
+    }
+    if (runtime.pendingReviewResolve) {
+      try {
+        runtime.pendingReviewResolve({ action: "reject" });
+      } catch {
+        // Ignore resolver errors on already settled approvals.
+      }
+    }
+
+    const turnId = runtime.currentTurnId;
+    if (!turnId) {
+      set((s) => {
+        const cur = s.runtimeBySessionKey[targetSessionKey];
+        if (!cur) return {};
+        return {
+          runtimeBySessionKey: {
+            ...s.runtimeBySessionKey,
+            [targetSessionKey]: {
+              ...cur,
+              isGenerating: false,
+              agentStatus: "idle",
+              abortController: null,
+              activeActionRequest: null,
+              pendingReviewResolve: null,
+              pendingReviewTaskId: null,
+              pendingToolCall: null,
+            },
+          },
+        };
+      });
+      return {
+        ok: true,
+        sessionId: numericId,
+        sessionKey: targetSessionKey,
+        turnId: null,
+        alreadyIdle: false,
+      };
+    }
+
+    const language = latest.config.language === "en" ? "en" : "zh";
+    const reason = String(rawReason || "canceled_by_workspace_orchestrator").trim() || "canceled_by_workspace_orchestrator";
+    const message = language === "en"
+      ? `Canceled by workspace orchestrator (${reason}).`
+      : `已被工作区协同调度终止（${reason}）。`;
+    const ownedActionRequest = runtime.activeActionRequest?.sessionKey === targetSessionKey &&
+      runtime.activeActionRequest.turnId === turnId
+      ? runtime.activeActionRequest
+      : null;
+    const ownedMarker = runtime.harnessRunMarker?.sessionKey === targetSessionKey &&
+      runtime.harnessRunMarker.turnId === turnId
+      ? runtime.harnessRunMarker
+      : null;
+    const ownerRunId = ownedActionRequest?.runId || getHarnessActionRunId(ownedMarker);
+    const ownerParentRunId = ownedActionRequest?.parentRunId || ownedMarker?.parentRunId || null;
+    const scopedStateForFence = ({
+      ...latest,
+      ...runtime,
+      currentWorkspace: scopeKey === GLOBAL_CHAT_KEY ? "" : scopeKey,
+      currentSessionId: numericId,
+    }) as AppState;
+    const controlPlaneFence = captureCanceledTurnControlPlaneFence({
+      state: scopedStateForFence,
+      sessionKey: targetSessionKey,
+      turnId,
+      runId: ownerRunId,
+    });
+    const {
+      sessionGet,
+      sessionSet,
+      getSessionRevisionToken,
+      hasSessionRuntimeOwnership,
+      publishOwnerScopedRuntimeProjection,
+    } = createSubmitSessionRuntimeController<AppState, SessionRuntimeState>({
+      get,
+      set,
+      runSessionKey: targetSessionKey,
+      createRuntimeFromState: createSessionRuntimeFromState,
+      pickRuntimePatch: pickSessionRuntimePatch,
+      normalizePatch: (patch) =>
+        normalizeTaskFlowPatchForConsumedReplyOptions(patch as Record<string, unknown>),
+      derivePlanStageFromArtifacts,
+      createDefaultCurrentTurnState,
+      logStoreEvent,
+    });
+    const cancellationStart = beginSessionCancellation(targetSessionKey, turnId, async () => {
+      const result = await commitCanceledTurn({
+        sessionKey: targetSessionKey,
+        scopeKey,
+        sessionId: numericId,
+        turnId,
+        runId: ownerRunId,
+        parentRunId: ownerParentRunId,
+        reason,
+        message,
+        controlPlaneFence,
+        nextTaskId: () => get()._nextTaskId(),
+        sessionGet,
+        getSessionRevisionToken,
+        isCurrent: hasSessionRuntimeOwnership,
+        persistProjection: (projectedState, options) => persistSubmitRuntimeProjection({
+          state: projectedState,
+          scopeKey,
+          sessionId: numericId,
+          sanitizeTaskBlocksForPersist,
+          buildRuntimeSnapshot: buildSessionRuntimeSnapshotFromStoreState,
+          persistSessionRecord: saveProjectSession,
+          isCurrent: options?.isCurrent,
+          nowMs: Date.now,
+        }),
+        publishProjection: publishOwnerScopedRuntimeProjection,
+        persistHarnessMarker: settleCanceledTurnHarnessProjection,
+        log: logStoreEvent,
+        nowMs: Date.now,
+      });
+      const settledState = sessionGet();
+      const terminalSettled = result.disposition.startsWith("already_closed")
+        ? hasTurnTerminalConclusion(settledState, targetSessionKey, turnId)
+        : hasCanceledTurnTerminalProjection({
+            sessionKey: targetSessionKey,
+            turnId,
+            runtimeEvents: settledState.runtimeEvents,
+            taskFlow: settledState.taskFlow,
+          });
+      if (!terminalSettled) {
+        sessionSet({
+          isGenerating: false,
+          agentStatus: "idle",
+          abortController: null,
+          activeActionRequest: null,
+          pendingReviewResolve: null,
+          pendingReviewTaskId: null,
+          pendingToolCall: null,
+        });
+      }
+      return {
+        sessionKey: targetSessionKey,
+        turnId,
+        terminalSettled,
+        disposition: result.disposition,
+      };
+    });
+    if (cancellationStart.started) {
+      sessionSet((s) => ({
+        activeActionRequest: s.activeActionRequest?.turnId === turnId ? null : s.activeActionRequest,
+        pendingReviewResolve: null,
+        pendingReviewTaskId: null,
+        pendingToolCall: null,
+      }));
+    }
+
+    return {
+      ok: true,
+      sessionId: numericId,
+      sessionKey: targetSessionKey,
+      turnId,
+      alreadyIdle: false,
+    };
   },
 
     })),
@@ -16579,9 +17254,6 @@ export const useAppStore = create<AppState>()(
         skills: normalizePersistedSkills(persistedState.skills ?? current.skills),
         externalSkillSelections: normalizeExternalSkillSelections(persistedState.externalSkillSelections),
         externalSkillSources: normalizeExternalSkillSources(persistedState.externalSkillSources),
-        builtinEngineeringSkillModes: normalizeBuiltinEngineeringSkillModes(
-          persistedState.builtinEngineeringSkillModes,
-        ),
         config: {
           ...current.config,
           ...(persistedConfig as any),

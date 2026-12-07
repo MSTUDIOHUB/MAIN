@@ -27,7 +27,7 @@ import {
   type RuntimeV2Command,
 } from "../../lib/runtime-v2";
 import {
-  ENABLE_UNITY_OFFICIAL_MCP_TOOL,
+  ENABLE_UNITY_OFFICIAL_MCP_TOOL, CREATE_SKILL_TOOL_NAME,
   isRuntimeV2ReadOnlyToolName,
 } from "../../lib/runtime-v2/workspaceReadPolicy";
 import {
@@ -412,7 +412,7 @@ export async function authorizeToolForCurrentTurn(
   if (exposedName === ENABLE_UNITY_OFFICIAL_MCP_TOOL && Object.keys(args).length) {
     return { allowed: false, reason: "The Unity Official MCP setting takes no arguments.", allowExternalLocalRead: false };
   }
-  const approvalRequiredCapability = exposedName === ENABLE_UNITY_OFFICIAL_MCP_TOOL
+  const approvalRequiredCapability = exposedName === ENABLE_UNITY_OFFICIAL_MCP_TOOL || exposedName === CREATE_SKILL_TOOL_NAME
     ? "external_interaction" : runtimeV2ToolApprovalCapability(input, exposedName, args);
   const manualReview = approvalRequiredCapability ? {
     allowed: false as const,

@@ -5,14 +5,14 @@ import MarkdownRenderer from "./MarkdownRenderer";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { useAppStore } from "../store/useAppStore";
-import { allowImplicitFromConfig, parseSkillDocument } from "../lib/agentSkills";
+import {
+  isExternalSkillImplicitAllowed,
+  isInternalSystemSkillPath,
+  parseSkillDocument,
+} from "../lib/agentSkills";
 import { normalizeExternalSkillSelections, resolveExternalSkillMode } from "../lib/externalSkillSelections";
 import { isExternalSkillSourceEnabled, normalizeExternalSkillSources } from "../lib/externalSkillSources";
-import {
-  listBuiltinEngineeringSkillSpecs,
-  normalizeBuiltinEngineeringSkillModes,
-  type BuiltinEngineeringSkillMode,
-} from "../lib/builtinEngineeringSkills";
+import { inspectExternalSkillCompatibility } from "../lib/externalSkillCompatibility";
 import { isSafeProtocolPackagePath } from "../lib/protocolPackages";
 import { discoverPersonalAgentSkills, extractGlobalSkillPackage, fetchAndInstallGithubSkillPackage, loadGlobalSkillPackageCatalog } from "../lib/ipc";
 import type { Skill } from "../lib/appTypes";
@@ -68,6 +68,7 @@ async function readPackagePreviews(
 const SKILLS_COPY = {
   zh: {
     activeDesc: "启用后，下一轮会先向 Agent 展示技能名称和描述；匹配后再加载完整内容。",
+    emptySkills: "尚未添加技能。点击「添加技能」创建规则或导入技能包，或从「本机发现的技能」中选用。",
     addSkill: "添加技能",
     builtIn: "内置",
     package: "技能包",
@@ -107,10 +108,11 @@ const SKILLS_COPY = {
     addExternal: "添加到 MAIN", externalScope: "作用范围", externalMode: "使用方式", externalProject: "当前项目", externalGlobal: "全局 · 所有项目",
     externalUnadded: "未添加", externalAuto: "自动匹配", externalManual: "仅手动调用", externalDisabled: "已停用", externalStatus: "MAIN 当前状态：",
     externalScopeHint: "项目设置优先于全局；切换范围可分别设置。", externalSourceManual: "来源规则要求仅手动调用。",
-    builtinEngineeringTitle: "内置工程技能",
-    builtinEngineeringHint: "随 MAIN 内置，默认支持 $技能名 显式调用，也可按需开启模型自动匹配或停用。",
-    viewInstructions: "查看说明",
-    hideInstructions: "收起说明",
+    compatScriptsBadge: "需工作区终端",
+    compatPartialBadge: "部分兼容",
+    compatScriptsNote: "含脚本资源：仅在打开工作区时可通过终端命令（需审批与本机环境）运行，全局聊天不可执行。",
+    compatPartialNote: "含宿主专属特性：MAIN 仅加载 SKILL.md 与参考文档作为指令，自动忽略专属 frontmatter、MCP 挂载或宿主独有工具。",
+    compatPartialAndScriptsNote: "含宿主专属配置与脚本：MAIN 仅加载文档说明（忽略专属 frontmatter / 自动 MCP / 专属工具），脚本需在工作区终端经审批运行。",
     foundSkills: (count: number) => `发现 ${count} 个技能`,
     containsSkills: (count: number) => `包含 ${count} 个技能`,
     previewUnavailable: "部分技能说明无法完整解析或读取；请检查 SKILL.md 格式和文件访问权限后重试导入。",
@@ -133,6 +135,7 @@ const SKILLS_COPY = {
   },
   en: {
     activeDesc: "On the next Turn, MAIN first shows the Agent each active Skill's name and description, then loads full instructions only when selected.",
+    emptySkills: "No Skills added yet. Click Add Skill to create rules or import a package, or choose from Skills discovered on this computer.",
     addSkill: "Add Skill",
     builtIn: "Built-in",
     package: "Skill Package",
@@ -172,10 +175,11 @@ const SKILLS_COPY = {
     addExternal: "Add to MAIN", externalScope: "Scope", externalMode: "Invocation", externalProject: "Current project", externalGlobal: "Global · All projects",
     externalUnadded: "Not added", externalAuto: "Automatic matching", externalManual: "Manual invocation only", externalDisabled: "Disabled", externalStatus: "Current MAIN status:",
     externalScopeHint: "Project settings override global settings. Switch scope to configure each.", externalSourceManual: "The source Skill requires manual invocation.",
-    builtinEngineeringTitle: "Built-in Engineering Skills",
-    builtinEngineeringHint: "Bundled with MAIN. Available via $skill out of the box, or switch each skill to Auto or Disabled.",
-    viewInstructions: "View instructions",
-    hideInstructions: "Hide instructions",
+    compatScriptsBadge: "Workspace shell",
+    compatPartialBadge: "Partial compatibility",
+    compatScriptsNote: "Includes scripts: runnable only in an open workspace via approved terminal commands; unavailable in Global Chat.",
+    compatPartialNote: "Uses host-specific features: MAIN loads SKILL.md and references as guidance only, ignoring host frontmatter, auto-MCP, or exclusive tools.",
+    compatPartialAndScriptsNote: "Uses host-specific features & scripts: MAIN loads Markdown guidance only (ignoring host frontmatter/MCP/exclusive tools); scripts require workspace shell approval.",
     foundSkills: (count: number) => `Found ${count} Skills`,
     containsSkills: (count: number) => `Contains ${count} Skills`,
     previewUnavailable: "Some Skill documents could not be fully parsed or read. Check the SKILL.md format and file access, then import again.",
@@ -214,7 +218,8 @@ function ExternalSkillCard({ skill, workspace, selections, setSelection, copy })
   useEffect(() => { setScope(chooseInitialScope()); }, [workspace, skill.entryPath]);
   const workspaceScope = scope === "project" ? projectScope : null;
   const selected = selections.find((entry) => entry.entryPath === entryPath && entry.workspaceScope === workspaceScope);
-  const implicitAllowed = allowImplicitFromConfig(skill.openaiYaml);
+  const implicitAllowed = isExternalSkillImplicitAllowed(skill.openaiYaml, skill);
+  const compatibility = skill.compatibility || inspectExternalSkillCompatibility(skill);
   const effectiveMode = resolveExternalSkillMode(projectOnly ? selections.filter((entry) => entry.workspaceScope !== null) : selections, skill.entryPath, workspace);
   const modeLabel = (mode) => mode === "disabled" ? copy.externalDisabled : mode === "manual" || (mode === "auto" && !implicitAllowed)
     ? copy.externalManual : mode === "auto" ? copy.externalAuto : copy.externalUnadded;
@@ -223,6 +228,11 @@ function ExternalSkillCard({ skill, workspace, selections, setSelection, copy })
     setSelection({ entryPath, workspaceScope: projectOnly ? projectScope : workspaceScope, mode });
   };
   const controlStyle = { background: "var(--surface-0)", borderColor: "var(--surface-border)", color: "var(--surface-text)" };
+  const compatNote = compatibility.level === "partial_host"
+    ? (compatibility.hasScripts ? copy.compatPartialAndScriptsNote : copy.compatPartialNote)
+    : compatibility.level === "workspace_scripts"
+      ? copy.compatScriptsNote
+      : "";
   return (
     <li className="rounded-md border p-3 text-[11px]" style={{ borderColor: "var(--surface-border)", background: "var(--surface-0)" }} data-external-skill-path={skill.entryPath}>
       <div className="flex flex-wrap items-center gap-2">
@@ -230,8 +240,23 @@ function ExternalSkillCard({ skill, workspace, selections, setSelection, copy })
         <span className="rounded border px-1.5 py-0.5 text-[10px]" style={{ borderColor: "var(--surface-border)", color: "var(--surface-text-muted)" }}>
           {{ codex: "Codex", claude: "Claude Code", gemini: "Gemini / Antigravity", custom: "Custom" }[skill.platformSource] || "Custom"}
         </span>
+        {compatibility.hasScripts && (
+          <span className="rounded border px-1.5 py-0.5 text-[10px]" style={{ borderColor: "var(--surface-border)", color: "var(--surface-text-muted)" }}>
+            {copy.compatScriptsBadge}
+          </span>
+        )}
+        {compatibility.level === "partial_host" && (
+          <span className="rounded border px-1.5 py-0.5 text-[10px]" style={{ borderColor: "var(--surface-border)", color: "var(--surface-text-muted)" }}>
+            {copy.compatPartialBadge}
+          </span>
+        )}
       </div>
       {skill.description && <p className="mt-1" style={{ color: "var(--surface-text-muted)" }}>{skill.description}</p>}
+      {compatNote && (
+        <p data-testid="external-skill-compatibility" className="mt-1 text-[10px] leading-relaxed" style={{ color: "var(--surface-text-muted)" }}>
+          {compatNote}
+        </p>
+      )}
       <p className="mt-1 break-all font-mono text-[10px]" style={{ color: "var(--surface-text-subtle)" }}>{skill.entryPath}</p>
       <p className="mt-2" role="status">{copy.externalStatus} {modeLabel(effectiveMode)}</p>
       <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -273,11 +298,8 @@ export default function SkillsModal({
   const setExternalSkillSelection = useAppStore((s) => s.setExternalSkillSelection);
   const externalSkillSources = useAppStore((s) => s.externalSkillSources);
   const setExternalSkillSource = useAppStore((s) => s.setExternalSkillSource);
-  const builtinEngineeringSkillModes = useAppStore((s) => s.builtinEngineeringSkillModes);
-  const setBuiltinEngineeringSkillMode = useAppStore((s) => s.setBuiltinEngineeringSkillMode);
   const applyGithubSkillUpdate = useAppStore((s) => s.applyGithubSkillUpdate);
   const copy = SKILLS_COPY[language];
-  const [expandedBuiltinSkillId, setExpandedBuiltinSkillId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [formType, setFormType] = useState<"instruction" | "package">("instruction");
   const [formName, setFormName] = useState("");
@@ -375,10 +397,13 @@ export default function SkillsModal({
       setIsDiscoveryLoading(false);
     } else if (isOpen && showDiscoveredSkills) void discoverPersonalAgentSkills(currentWorkspace || undefined, enabledSources).then((entries) => {
       if (current) {
-        setDiscoveredSkills(entries.map((entry) => ({
-          ...entry,
-          ...parseSkillDocument(entry.content, entry.basePath.split(/[\\/]/).pop() || "Skill", ""),
-        })));
+        setDiscoveredSkills(entries
+          .filter((entry) => !isInternalSystemSkillPath(entry.entryPath))
+          .map((entry) => ({
+            ...entry,
+            ...parseSkillDocument(entry.content, entry.basePath.split(/[\\/]/).pop() || "Skill", ""),
+            compatibility: inspectExternalSkillCompatibility(entry),
+          })));
         setDiscoveryWorkspace(workspace);
         setDiscoverySources(externalSkillSources);
         setIsDiscoveryLoading(false);
@@ -667,7 +692,11 @@ export default function SkillsModal({
                 </div>
               </div>
               <div className="space-y-3">
-                {skills.map(skill => (
+                {skills.length === 0 ? (
+                  <p className="rounded-lg border border-dashed p-4 text-center text-[11px] leading-relaxed" style={{ borderColor: "var(--surface-border)", color: "var(--surface-text-muted)" }}>
+                    {copy.emptySkills}
+                  </p>
+                ) : skills.map(skill => (
                   <div key={skill.id} className={`group flex items-start gap-3 p-4 rounded-lg border transition-colors shadow-sm ${skill.active ? 'theme-subtle-bg theme-border' : 'bg-[#000000] border-[#27272a] hover:border-[#3f3f46]'}`}>
                     <ToggleSwitch checked={skill.active} onCheckedChange={() => toggleSkill(skill.id)} aria-label={`${skill.name}: ${language === "en" ? "Enabled" : "启用"}`} className="mt-0.5" />
                     <div className="flex-1 min-w-0">
@@ -715,96 +744,6 @@ export default function SkillsModal({
                     </div>
                   </div>
                 ))}
-              </div>
-              <div className="mt-6 border-t pt-5" style={{ borderColor: "var(--surface-border)" }}>
-                <div className="mb-3">
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-[#e4e4e7]">
-                    {copy.builtinEngineeringTitle}
-                  </h3>
-                  <p className="mt-1 text-[11px] text-[#a1a1aa]">{copy.builtinEngineeringHint}</p>
-                </div>
-                <div className="space-y-3">
-                  {(() => {
-                    const normalizedModes = normalizeBuiltinEngineeringSkillModes(
-                      builtinEngineeringSkillModes,
-                    );
-                    const controlStyle = {
-                      background: "var(--surface-0)",
-                      borderColor: "var(--surface-border)",
-                      color: "var(--surface-text)",
-                    };
-                    return listBuiltinEngineeringSkillSpecs().map((spec) => {
-                      const currentMode = normalizedModes[spec.skillId];
-                      const isExpanded = expandedBuiltinSkillId === spec.id;
-                      const isEnabled = currentMode !== "disabled";
-                      return (
-                        <div
-                          key={spec.id}
-                          className={`rounded-lg border p-4 transition-colors shadow-sm ${
-                            isEnabled ? "theme-subtle-bg theme-border" : "bg-[#000000] border-[#27272a]"
-                          }`}
-                        >
-                          <div className="flex flex-wrap items-start justify-between gap-3">
-                            <div className="flex-1 min-w-0">
-                              <div className="flex items-center gap-1.5">
-                                <span
-                                  className={`text-[13px] font-bold truncate ${
-                                    isEnabled ? "text-white" : "text-[#e4e4e7]"
-                                  }`}
-                                >
-                                  {spec.name}
-                                </span>
-                                <IconShield className="w-3 h-3 text-[#71717a] shrink-0" title={copy.builtIn} />
-                              </div>
-                              <p className="mt-1.5 text-[11px] text-[#a1a1aa] leading-relaxed">
-                                {spec.description}
-                              </p>
-                            </div>
-                            <div className="flex items-center gap-2 shrink-0">
-                              <select
-                                aria-label={`${spec.name}: ${copy.externalMode}`}
-                                value={currentMode}
-                                onChange={(event) =>
-                                  setBuiltinEngineeringSkillMode(
-                                    spec.skillId,
-                                    event.target.value as BuiltinEngineeringSkillMode,
-                                  )
-                                }
-                                className="rounded-md border px-2 py-1.5 text-[11px] theme-ring"
-                                style={controlStyle}
-                              >
-                                <option value="auto">{copy.externalAuto}</option>
-                                <option value="manual">{copy.externalManual}</option>
-                                <option value="disabled">{copy.externalDisabled}</option>
-                              </select>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedBuiltinSkillId(isExpanded ? null : spec.id)
-                                }
-                                className="rounded-md border px-2.5 py-1.5 text-[11px] font-medium transition-colors"
-                                style={controlStyle}
-                              >
-                                {isExpanded ? copy.hideInstructions : copy.viewInstructions}
-                              </button>
-                            </div>
-                          </div>
-                          {isExpanded && (
-                            <div
-                              className="mt-3 max-h-60 overflow-y-auto rounded-md border p-3 text-xs"
-                              style={{
-                                borderColor: "var(--surface-border)",
-                                background: "var(--surface-0)",
-                              }}
-                            >
-                              <MarkdownRenderer content={spec.content} />
-                            </div>
-                          )}
-                        </div>
-                      );
-                    });
-                  })()}
-                </div>
               </div>
             </>
           ) : (

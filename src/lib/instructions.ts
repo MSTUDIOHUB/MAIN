@@ -6,7 +6,6 @@ import {
 import { sha256Hex } from "./sha256";
 import type { ExternalSkillSelection } from "./externalSkillSelections";
 import type { ExternalSkillSources } from "./externalSkillSources";
-import type { BuiltinEngineeringSkillModes } from "./builtinEngineeringSkills";
 
 export type InstructionSourceKind =
   | "legacy"
@@ -288,7 +287,6 @@ export async function loadResolvedInstructions(
   io: ResolvedInstructionIo = { readFile, globSearch, listDirectory },
   externalSkillSelections: readonly ExternalSkillSelection[] = [],
   externalSkillSources?: ExternalSkillSources,
-  builtinEngineeringSkillModes?: BuiltinEngineeringSkillModes,
 ): Promise<ResolvedInstructionSet> {
   const immutableWorkspace = workspace.trim();
   const normalizedAssociated = associatedPaths.map(normalizePath).filter(Boolean);
@@ -508,7 +506,6 @@ export async function loadResolvedInstructions(
     userPrompt,
     externalSkillSelections,
     externalSkillSources,
-    ...(builtinEngineeringSkillModes ? { builtinEngineeringSkillModes } : {}),
   });
 
   const loadedAt = Date.now();

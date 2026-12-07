@@ -75,15 +75,22 @@ pub(crate) fn discover_agent_skills_in_root(
         return Ok(Vec::new());
     }
     let mut entries = WalkDir::new(root)
-        .min_depth(2)
         .max_depth(8)
         // The standard root may contain links to independently maintained Skills.
         // Only the resolved Skill base is admitted; descendant links are rejected.
         .follow_links(true)
         .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(".system")
+        })
         .filter_map(Result::ok)
         .filter(|entry| {
-            entry.file_type().is_file()
+            entry.depth() >= 2
+                && entry.file_type().is_file()
                 && entry
                     .file_name()
                     .to_string_lossy()
@@ -481,5 +488,24 @@ mod tests {
             entries[0].base_path,
             external.canonicalize().unwrap().to_string_lossy()
         );
+    }
+
+    #[test]
+    fn discovery_skips_internal_dot_system_skill_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let workspace = root.path().join("project");
+        for path in [
+            home.join(".codex/skills/.system/skill-installer"),
+            home.join(".codex/skills/.system/skill-creator"),
+            workspace.join(".agents/skills/.system/skill-creator"),
+            home.join(".codex/skills/custom-review"),
+        ] {
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("SKILL.md"), "# Instructions\n").unwrap();
+        }
+        let entries = discover_at(&home, Some(&workspace));
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].entry_path.ends_with("custom-review/SKILL.md"));
     }
 }

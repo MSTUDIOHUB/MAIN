@@ -39,7 +39,10 @@ import {
   createPlanLifecycleSessionEpoch,
   createPlanLifecycleState,
 } from "./lib/planLifecycle";
-import { getE2EQuickReplyHandler } from "./lib/e2eHooks";
+import {
+  getE2EQuickReplyHandler,
+  initializeRegisteredE2EScenarios,
+} from "./lib/e2eHooks";
 import {
   deleteChatSessionTempFiles,
   deleteProjectSession,
@@ -1106,6 +1109,10 @@ export default function App() {
 
   useEffect(() => {
     if (!import.meta.env.DEV) return;
+    const syncInit = initializeRegisteredE2EScenarios();
+    if (syncInit.handled) {
+      return syncInit.cleanup;
+    }
     let disposed = false;
     let cleanup: (() => void) | undefined;
     void import("../tests/e2e/harness/e2e").then((mod) => {

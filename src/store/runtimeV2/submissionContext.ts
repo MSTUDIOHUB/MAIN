@@ -1,6 +1,6 @@
 import { explicitShellCommandFromRequest, isEditorDiagnosticRepairRequest, looksLikeExplicitWorkspaceMutationRequest, type CommandDirective, type ResolvedRunIntent, type SemanticTaskIntent } from "../../lib/runIntent";
 import type { RuntimeV2CompletionRequirement } from "../../lib/runtime-v2/contracts";
-import { requestedRuntimeV2NetworkRead } from "../../lib/runtime-v2/completionRequirement";
+import { requestedRuntimeV2NetworkRead, requestedRuntimeV2SelfControlOperation } from "../../lib/runtime-v2/completionRequirement";
 import { normalizeTurnApprovalCapabilities, normalizeTurnCapabilityRestrictions, type TurnCapability } from "../../lib/turnCapabilities";
 import type { SkillCatalogSnapshot } from "../../lib/agentSkills";
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
@@ -120,6 +120,11 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
   const directive = context.effectiveCommandDirective;
   const required = context.requiredCapabilities || [];
   const editorDiagnostics = isEditorDiagnosticRepairRequest(request);
+  const selfControlOp = requestedRuntimeV2SelfControlOperation(request);
+  if (selfControlOp && !editorDiagnostics && directive?.kind !== "file_modify" &&
+      context.semanticWorkType !== "implement" && !required.includes("workspace_write")) {
+    return selfControlOp;
+  }
   if (editorDiagnostics || context.semanticWorkType === "implement" || required.includes("workspace_write") ||
       directive?.kind === "file_modify" || (!context.semanticWorkType && looksLikeExplicitWorkspaceMutationRequest(request))) {
     return { kind: "workspace_change", ...(editorDiagnostics ? { editorDiagnostics: true } : {}) };
