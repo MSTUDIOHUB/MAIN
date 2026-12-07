@@ -5,7 +5,7 @@
   <p>连接本地或云端模型，在同一个对话里理解代码、审阅方案、修改项目并验证结果。</p>
 
   <p>
-    <a href="https://github.com/MSTUDIOHUB/MAIN-Releases/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/MSTUDIOHUB/MAIN-Releases?label=release" /></a>
+    <a href="https://github.com/MSTUDIOHUB/MAIN/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/MSTUDIOHUB/MAIN?label=release" /></a>
     <a href="https://github.com/MSTUDIOHUB/MAIN/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/MSTUDIOHUB/MAIN/actions/workflows/ci.yml/badge.svg" /></a>
     <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" /></a>
   </p>
@@ -13,7 +13,7 @@
 
 ## 快速开始
 
-1. 下载与你的系统匹配的 ZIP，解压后启动 MAIN。当前支持 macOS Apple Silicon 和 Windows x64。[下载最新版本](https://github.com/MSTUDIOHUB/MAIN-Releases/releases/latest) · [安装与更新](docs/main-manual/install-and-update.md)
+1. 下载与你的系统匹配的 ZIP，解压后启动 MAIN。当前支持 macOS Apple Silicon 和 Windows x64。[下载最新版本](https://github.com/MSTUDIOHUB/MAIN/releases/latest) · [安装与更新](docs/main-manual/install-and-update.md)
 2. 点击顶部模型状态进入设置。使用本地模型时，启动 LM Studio、Ollama 或 OMLX，填写服务地址并扫描模型。使用云端模型时，选择 OpenAI Compatible（Chat Completions）、OpenAI Responses API、Anthropic 或 Gemini，填写服务地址、模型和所需凭证。[本地模型配置](docs/main-manual/local-models.md) · [云端模型配置](docs/main-manual/cloud-models.md)
 3. 在左侧添加项目文件夹并打开会话。第一次可以发送「请只读分析这个项目，指出主要入口和测试命令」，然后查看读取记录和结论。[快速开始手册](docs/main-manual/quickstart.md)
 
@@ -57,8 +57,6 @@ MAIN 根据实际修改和验证结果汇总交付情况，包括测试、编译
 | 游戏引擎项目 | 任务需要时识别 Unity、Godot、Unreal Engine 和 UEFN 工程，结合项目元数据、已配置的手册与现有验证命令工作。环境就绪的 Unity 工程还可验证 C# 编译与 Shader 导入。[Unity 工具链](docs/UNITY_CLI_SKILL_WORKFLOW.md) |
 | 飞书远程控制 | 配置适配器并配对后，可以通过飞书私聊向已关联的工作区会话提交任务。[飞书远程控制](docs/main-manual/feishu-remote-control.md) |
 
-2.4.2 增强了多引擎识别、中文和英文输出的一致性以及计划恢复。OMLX 的「合并意图识别与首轮回复」是默认关闭的实验选项，开启后可在一次请求中处理意图识别与普通问答的首轮回复，遇到无效响应时回退到标准流程。[2.4.2 发布说明](docs/releases/Release_Notes_2.4.2_ZH.md)
-
 ## 重构后的架构
 
 MAIN 使用 React 和 Tauri 2 构建桌面工作台。TypeScript Runtime v2 负责生产任务的意图路由、模型循环、审批、恢复和结论。Rust 宿主负责本机操作校验、进程管理和会话存储。模型适配层处理不同服务的请求、流式响应与工具协议，任务状态由运行时根据计划和工具回执推进。
@@ -80,7 +78,7 @@ flowchart LR
 | 模型协议与工具扩展 | [本地 Provider 路由](src/lib/localProviderRouting.ts) · [云端协议](src/lib/cloudProtocol.ts) · [工具定义](src/lib/toolSchemas.ts) · [工具执行](src/lib/toolExecutor.ts) |
 | 桌面交互、权限与持久化 | [React 组件](src/components/) · [受信任执行](src-tauri/src/trusted_execution.rs) · [网络校验](src-tauri/src/network_guard.rs) · [会话存储](src-tauri/src/session_store.rs) |
 | 确定性回放与回归 | [Rust Harness](src-tauri/src/harness/) · [评测夹具](benchmark/) · [Node 与 Playwright 测试](tests/) |
-| 工作区扩展资产 | [项目规则、模板、Hooks 与权限示例](.MAIN/) |
+| 工作区扩展资产 | [项目规则](docs/main-manual/first-workspace.md) · [技能与协议包](docs/main-manual/skills-and-protocols.md) |
 
 [架构与职责](docs/ARCHITECTURE.md) · [Run / Turn 生命周期](docs/RUNTIME_LIFECYCLE.md) · [Session 持久化](docs/SESSION_PERSISTENCE.md) · [测试与回放](docs/TESTING_AND_REPLAY.md)
 

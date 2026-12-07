@@ -458,7 +458,7 @@ test("desktop Actions generation preserves the same canonical notes in its actua
   const appleSiliconAsset = path.join(assetsDir, `MAIN_${version}_updater_darwin_aarch64.app.tar.gz`);
   await fs.writeFile(appleSiliconAsset, "Apple Silicon updater placeholder");
   await fs.writeFile(`${appleSiliconAsset}.sig`, "aarch64-signature\n");
-  const options = { cwd: rootDir, env: { ...process.env, VERSION: version, APP_NAME: "MAIN", UPDATE_REPO: "owner/updates" }, stdio: "pipe" };
+  const options = { cwd: rootDir, env: { ...process.env, VERSION: version, APP_NAME: "MAIN", GITHUB_REPOSITORY: "MSTUDIOHUB/MAIN" }, stdio: "pipe" };
   execFileSync("bash", ["-c", notesStep.run], options);
   const notesPath = path.join(assetsDir, "release_notes.md");
   assert.equal(await fs.readFile(notesPath, "utf8"), authored);
@@ -468,6 +468,9 @@ test("desktop Actions generation preserves the same canonical notes in its actua
   assert.equal(manifest.platforms["darwin-aarch64"].signature, "aarch64-signature");
   assert.deepEqual(Object.keys(manifest.platforms).sort(), ["darwin-aarch64", "darwin-aarch64-app", "windows-x86_64", "windows-x86_64-nsis"]);
   assert.equal(manifest.platforms["windows-x86_64"].signature, "new-windows-signature");
+  for (const { url } of Object.values(manifest.platforms)) {
+    assert.ok(url.startsWith(`https://github.com/MSTUDIOHUB/MAIN/releases/download/v${version}/`));
+  }
   await writeArchivedNotes(rootDir, version, " \n\t");
   assert.throws(() => execFileSync("bash", ["-c", notesStep.run], options));
   assert.equal(await fs.readFile(notesPath, "utf8"), authored);
