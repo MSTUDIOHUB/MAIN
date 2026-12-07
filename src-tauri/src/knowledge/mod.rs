@@ -1,5 +1,9 @@
 pub mod migration;
 pub mod presets;
+pub(crate) mod tuanjie_releases;
+pub(crate) mod unity_releases;
+pub(crate) mod godot_releases;
+pub(crate) mod manual_releases;
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -36,6 +40,8 @@ pub struct KnowledgeBase {
     pub toc_entry_count: usize,
     #[serde(default)]
     pub toc_indexed_source_count: usize,
+    #[serde(default)]
+    pub official_page_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_sync_status: Option<String>,
 }
@@ -120,6 +126,22 @@ pub struct KnowledgeSearchResult {
     pub note: String,
     pub attempted_tiers: Vec<String>,
     pub hydrated_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub catalog_matches: Vec<KnowledgeCatalogMatch>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeCatalogMatch {
+    pub kb_id: String,
+    pub symbol: String,
+    pub title: String,
+    pub url: String,
+    pub cached: bool,
+    #[serde(skip)]
+    pub(crate) entry_id: String,
+    #[serde(skip)]
+    pub(crate) cached_source_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -449,6 +471,10 @@ fn init_db(conn: &Connection) -> Result<(), String> {
           PRIMARY KEY (source_key, entry_id)
         );
         CREATE INDEX IF NOT EXISTS toc_snapshot_entry_idx ON toc_snapshot_entries(entry_id);
+        CREATE TABLE IF NOT EXISTS preset_sync (
+          kb_id TEXT PRIMARY KEY,
+          status TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS source_provenance (
           source_id TEXT PRIMARY KEY,
           content_hash TEXT NOT NULL,
@@ -547,7 +573,7 @@ fn base_from_row(conn: &Connection) -> Result<KnowledgeBase, String> {
                 .unwrap_or(0)
                 .max(0) as usize;
             Ok(KnowledgeBase {
-                id,
+                id: id.clone(),
                 name: row.get(1)?,
                 description: row.get(2)?,
                 enabled: row.get::<_, i64>(3)? != 0,
@@ -563,7 +589,15 @@ fn base_from_row(conn: &Connection) -> Result<KnowledgeBase, String> {
                     "SELECT COUNT(DISTINCT source_key) FROM toc_snapshot_entries WHERE source_key<>'builtin'",
                     [], |row| row.get::<_, i64>(0)
                 )?.max(0) as usize,
-                preset_sync_status: None,
+                official_page_count: conn.query_row(
+                    "SELECT COUNT(*) FROM source_provenance p JOIN sources s
+                     ON s.id=p.source_id AND s.hash=p.content_hash
+                     WHERE p.kind='official_document' AND s.status='indexed'",
+                    [], |row| row.get::<_, i64>(0)
+                )?.max(0) as usize,
+                preset_sync_status: conn.query_row(
+                    "SELECT status FROM preset_sync WHERE kb_id=?1", params![&id], |row| row.get(0)
+                ).optional()?,
             })
         },
     )
@@ -628,7 +662,7 @@ pub fn ensure_preset_knowledge_base(
     let root = knowledge_root(app_data_dir);
     fs::create_dir_all(&root)
         .map_err(|error| format!("创建知识库根目录失败 {}: {error}", root.display()))?;
-    let id = format!("kb_preset_{}", sanitize_file_name(&preset.preset_id));
+    let id = format!("kb_preset_{}", sanitize_file_name(&preset.preset_id).replace('.', "_"));
     let conn = open_or_create_db(app_data_dir, &id)?;
     let now = now_millis() as i64;
     conn.execute(
@@ -645,6 +679,9 @@ pub fn replace_toc_snapshot(
     source_key: &str,
     entries: &[presets::TocSeedEntry],
 ) -> Result<usize, String> {
+    let entries: Vec<_> = entries.iter().filter(|entry| {
+        !entry.url.trim().is_empty() && !entry.title.trim().is_empty()
+    }).collect();
     if entries.is_empty() {
         return Err("KNOWLEDGE_TOC_EMPTY".into());
     }
@@ -660,45 +697,47 @@ pub fn replace_toc_snapshot(
     }
     tx.execute("DELETE FROM toc_snapshot_entries WHERE source_key=?1", params![source_key])
         .map_err(|error| error.to_string())?;
-    let mut inserted = 0usize;
-    for item in entries {
-        let url = item.url.trim();
-        let symbol = item.symbol.trim();
-        let title = item.title.trim();
-        if url.is_empty() || title.is_empty() {
-            continue;
-        }
-        let entry_id = format!("toc_{}", short_hash(url.as_bytes()));
-        tx.execute(
+    {
+        let mut upsert = tx.prepare_cached(
             "INSERT INTO toc_entries (id, kb_id, symbol, title, url, hydrated_source_id)
              VALUES (?1, ?2, ?3, ?4, ?5, NULL)
              ON CONFLICT(url) DO UPDATE SET symbol = excluded.symbol, title = excluded.title",
-            params![&entry_id, kb_id, symbol, title, url],
-        )
-        .map_err(|error| format!("写入 TOC 条目失败: {error}"))?;
-        tx.execute(
-            "DELETE FROM toc_fts WHERE entry_id = ?1",
-            params![&entry_id],
-        )
-        .map_err(|error| format!("更新 TOC 全文索引失败: {error}"))?;
-        tx.execute(
-            "INSERT INTO toc_fts (symbol, title, entry_id) VALUES (?1, ?2, ?3)",
-            params![
-                lexical_index_text(symbol),
-                lexical_index_text(title),
-                &entry_id
-            ],
-        )
-        .map_err(|error| format!("写入 TOC 全文索引失败: {error}"))?;
-        tx.execute(
-            "INSERT OR IGNORE INTO toc_snapshot_entries (source_key,entry_id) VALUES (?1,?2)",
-            params![source_key, &entry_id],
         ).map_err(|error| error.to_string())?;
-        inserted += 1;
+        let mut membership = tx.prepare_cached(
+            "INSERT OR IGNORE INTO toc_snapshot_entries (source_key,entry_id) VALUES (?1,?2)",
+        ).map_err(|error| error.to_string())?;
+        for item in &entries {
+            let url = item.url.trim();
+            let entry_id = format!("toc_{}", short_hash(url.as_bytes()));
+            upsert.execute(params![&entry_id, kb_id, item.symbol.trim(), item.title.trim(), url])
+                .map_err(|error| format!("写入 TOC 条目失败: {error}"))?;
+            membership.execute(params![source_key, entry_id]).map_err(|error| error.to_string())?;
+        }
+    }
+    // entry_id is unindexed in FTS. Delete in one pass instead of rescanning for each page.
+    tx.execute(
+        "DELETE FROM toc_fts WHERE entry_id IN (SELECT entry_id FROM toc_snapshot_entries WHERE source_key=?1)
+         OR entry_id NOT IN (SELECT entry_id FROM toc_snapshot_entries)",
+        params![source_key],
+    ).map_err(|error| format!("更新 TOC 全文索引失败: {error}"))?;
+    {
+        let mut select = tx.prepare_cached(
+            "SELECT t.id, t.symbol, t.title FROM toc_entries t JOIN toc_snapshot_entries snapshot
+             ON snapshot.entry_id=t.id WHERE snapshot.source_key=?1",
+        ).map_err(|error| error.to_string())?;
+        let mut rows = select.query(params![source_key]).map_err(|error| error.to_string())?;
+        let mut insert = tx.prepare_cached("INSERT INTO toc_fts (symbol, title, entry_id) VALUES (?1, ?2, ?3)")
+            .map_err(|error| error.to_string())?;
+        while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+            let entry_id: String = row.get(0).map_err(|error| error.to_string())?;
+            let symbol: String = row.get(1).map_err(|error| error.to_string())?;
+            let title: String = row.get(2).map_err(|error| error.to_string())?;
+            insert.execute(params![catalog_index_text(&symbol), catalog_index_text(&title), entry_id])
+                .map_err(|error| format!("写入 TOC 全文索引失败: {error}"))?;
+        }
     }
     tx.execute_batch(
-        "DELETE FROM toc_fts WHERE entry_id NOT IN (SELECT entry_id FROM toc_snapshot_entries);
-         DELETE FROM toc_entries WHERE id NOT IN (SELECT entry_id FROM toc_snapshot_entries);"
+        "DELETE FROM toc_entries WHERE id NOT IN (SELECT entry_id FROM toc_snapshot_entries);"
     ).map_err(|error| error.to_string())?;
     tx.execute(
         "UPDATE knowledge_base SET updated_at_ms = ?1 WHERE id = ?2",
@@ -707,49 +746,89 @@ pub fn replace_toc_snapshot(
     .map_err(|error| format!("更新知识库时间戳失败: {error}"))?;
     tx.commit()
         .map_err(|error| format!("提交 TOC 索引事务失败: {error}"))?;
-    Ok(inserted)
+    Ok(entries.len())
 }
 
-pub fn search_unhydrated_toc_entries(
+pub fn record_preset_sync_status(
+    app_data_dir: &Path,
+    base: &KnowledgeBase,
+    status: &str,
+) -> Result<KnowledgeBase, String> {
+    let _guard = PRESET_COMMIT_LOCK.lock().map_err(|error| error.to_string())?;
+    let conn = open_db(app_data_dir, &base.id)?;
+    let changed = conn.execute(
+        "INSERT INTO preset_sync (kb_id, status) SELECT id, ?3 FROM knowledge_base
+         WHERE id=?1 AND created_at_ms=?2 AND preset_id IS NOT NULL
+         ON CONFLICT(kb_id) DO UPDATE SET status=excluded.status",
+        params![base.id, base.created_at_ms as i64, status],
+    ).map_err(|error| error.to_string())?;
+    if changed == 0 {
+        return Err("STALE_KNOWLEDGE_REFERENCE: preset library was replaced".into());
+    }
+    base_from_row(&conn)
+}
+
+fn search_catalog_matches(
+    conn: &Connection,
+    kb_id: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<KnowledgeCatalogMatch>, String> {
+    let fts_query = normalize_fts_query(&strip_symbol_generics(query));
+    if fts_query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT t.id, t.symbol, t.title, t.url, (
+                SELECT p.source_id FROM source_provenance p JOIN sources s ON s.id=p.source_id
+                WHERE (p.source_id=t.hydrated_source_id OR p.url=t.url)
+                  AND s.status='indexed' AND s.hash=p.content_hash AND p.kind='official_document'
+                LIMIT 1
+            ), bm25(toc_fts) AS rank
+            FROM toc_fts
+            JOIN toc_entries t ON t.id = toc_fts.entry_id
+            WHERE toc_fts MATCH ?1
+              AND EXISTS(SELECT 1 FROM toc_snapshot_entries d WHERE d.entry_id=t.id)
+            ORDER BY rank, t.id
+            LIMIT 80
+            "#,
+        )
+        .map_err(|error| format!("查询 TOC 索引失败: {error}"))?;
+    let rows = stmt
+        .query_map(params![fts_query], |row| {
+            let source: Option<String> = row.get(4)?;
+            Ok(KnowledgeCatalogMatch {
+                kb_id: kb_id.into(),
+                entry_id: row.get(0)?,
+                symbol: row.get(1)?,
+                title: row.get(2)?,
+                url: row.get(3)?,
+                cached: source.is_some(),
+                cached_source_id: source,
+            })
+        })
+        .map_err(|error| format!("读取 TOC 索引匹配失败: {error}"))?;
+    let mut entries = rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
+    entries.sort_by_cached_key(|entry| std::cmp::Reverse(catalog_relevance(entry, query)));
+    entries.truncate(limit);
+    Ok(entries)
+}
+
+#[cfg(test)]
+fn search_unhydrated_toc_entries(
     app_data_dir: &Path,
     kb_id: &str,
     query: &str,
     limit: usize,
 ) -> Result<Vec<(String, String, String)>, String> {
-    let fts_query = normalize_fts_query(query);
-    if fts_query.trim().is_empty() {
-        return Ok(Vec::new());
-    }
     let conn = open_db(app_data_dir, kb_id)?;
-    let mut stmt = conn
-        .prepare(
-            r#"
-            SELECT t.id, t.title, t.url, bm25(toc_fts) AS rank
-            FROM toc_fts
-            JOIN toc_entries t ON t.id = toc_fts.entry_id
-            WHERE toc_fts MATCH ?1
-              AND EXISTS(SELECT 1 FROM toc_snapshot_entries d WHERE d.entry_id=t.id)
-              AND NOT EXISTS(
-                SELECT 1 FROM sources s JOIN source_provenance p ON p.source_id=s.id
-                WHERE s.id=t.hydrated_source_id AND s.status='indexed' AND s.hash=p.content_hash
-                  AND p.kind='official_document'
-              )
-            ORDER BY rank, t.id
-            LIMIT ?2
-            "#,
-        )
-        .map_err(|error| format!("查询 TOC 索引失败: {error}"))?;
-    let rows = stmt
-        .query_map(params![fts_query, limit.clamp(1, 5) as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(|error| format!("读取 TOC 索引匹配失败: {error}"))?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())
+    Ok(search_catalog_matches(&conn, kb_id, query, limit)?
+        .into_iter()
+        .filter(|entry| !entry.cached)
+        .map(|entry| (entry.entry_id, entry.title, entry.url))
+        .collect())
 }
 
 pub fn list_knowledge_bases(app_data_dir: &Path) -> Result<Vec<KnowledgeBase>, String> {
@@ -1239,6 +1318,102 @@ fn lexical_index_text(value: &str) -> String {
     lexical_terms(value, true).join(" ")
 }
 
+fn strip_symbol_generics(value: &str) -> String {
+    let mut result = String::new();
+    let mut depth = 0usize;
+    for ch in value.chars() {
+        match ch {
+            '<' if depth > 0 || result.ends_with(char::is_alphanumeric) => depth += 1,
+            '>' if depth > 0 => depth -= 1,
+            _ if depth == 0 => result.push(ch),
+            _ => {}
+        }
+    }
+    result
+}
+
+fn catalog_symbol(value: &str) -> String {
+    strip_symbol_generics(value).split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .filter(|term| !term.is_empty())
+        .map(|term| term.rsplit_once('_').filter(|(_, arity)| {
+            !arity.is_empty() && arity.bytes().all(|byte| byte.is_ascii_digit())
+        }).map_or(term, |(name, _)| name).to_lowercase())
+        .collect::<Vec<_>>().join(".")
+}
+
+fn catalog_index_text(value: &str) -> String {
+    let alias = lexical_index_text(&catalog_symbol(value));
+    let raw = lexical_index_text(value);
+    if alias == raw { raw } else { format!("{raw} {alias}") }
+}
+
+fn catalog_relevance(entry: &KnowledgeCatalogMatch, query: &str) -> (usize, usize) {
+    let query_symbol = catalog_symbol(query);
+    let symbol = catalog_symbol(&entry.symbol);
+    let title = catalog_symbol(&entry.title);
+    let exactness = if title == query_symbol || symbol == query_symbol {
+        3
+    } else if symbol.strip_suffix(&query_symbol).is_some_and(|head| head.ends_with('.'))
+        || query_symbol.strip_suffix(&symbol).is_some_and(|head| head.ends_with('.'))
+    {
+        2
+    } else if verse_catalog_member(entry, &query_symbol).is_some() {
+        1
+    } else {
+        0
+    };
+    let coverage = query_symbol.split('.').filter(|term| {
+        symbol.split('.').chain(title.split('.')).any(|word| word == *term)
+    }).count();
+    (exactness, coverage)
+}
+
+fn verse_catalog_member<'a>(entry: &KnowledgeCatalogMatch, query_symbol: &'a str) -> Option<&'a str> {
+    if !entry.url.contains("/verse-api/") {
+        return None;
+    }
+    let (owner, member) = query_symbol.rsplit_once('.')?;
+    let title = catalog_symbol(&entry.title);
+    let symbol = catalog_symbol(&entry.symbol);
+    (owner == title || owner == symbol || owner.strip_suffix(&title).is_some_and(|prefix| prefix.ends_with('.')))
+        .then_some(member)
+}
+
+pub(crate) fn catalog_hydration_candidates<'a>(
+    result: &'a KnowledgeSearchResult,
+    kb_id: &str,
+) -> Vec<&'a KnowledgeCatalogMatch> {
+    let matches = result.catalog_matches.iter().filter(|entry| entry.kb_id == kb_id);
+    let strongest = matches.clone().map(|entry| catalog_relevance(entry, &result.query).0).max().unwrap_or(0);
+    matches.filter(|entry| !entry.cached && catalog_relevance(entry, &result.query).0 == strongest)
+        .take(2).collect()
+}
+
+pub(crate) fn has_relevant_official_hit(result: &KnowledgeSearchResult, kb_id: &str) -> bool {
+    let mut official = result.hits.iter().filter(|hit| {
+        hit.citation.kb_id == kb_id && hit.citation.source_kind.as_deref() == Some("official_document")
+    });
+    let exact_matches: Vec<_> = result.catalog_matches.iter().filter(|entry| {
+        entry.kb_id == kb_id && catalog_relevance(entry, &result.query).0 >= 2
+    }).collect();
+    if !exact_matches.is_empty() {
+        return official.any(|hit| exact_matches.iter().any(|entry| {
+            entry.cached_source_id.as_deref() == Some(hit.citation.source_id.as_str())
+        }));
+    }
+    let query = catalog_symbol(&result.query);
+    official.any(|hit| {
+        let text = catalog_symbol(&hit.text);
+        catalog_symbol(&hit.citation.source_title).contains(&query) || text.contains(&query)
+            || result.catalog_matches.iter().any(|entry| {
+                entry.cached_source_id.as_deref() == Some(hit.citation.source_id.as_str())
+                    && verse_catalog_member(entry, &query).is_some_and(|member| {
+                        text.split('.').any(|word| word == member)
+                    })
+            })
+    })
+}
+
 fn normalize_fts_query(query: &str) -> String {
     let mut seen = HashSet::new();
     lexical_terms(query, false)
@@ -1291,9 +1466,6 @@ fn verify_base_revision(
     admitted_revision: &str,
     allow_workspace_active: bool,
 ) -> Result<(), String> {
-    if allow_workspace_active && !base.enabled {
-        return Err("STALE_KNOWLEDGE_REFERENCE: active library is disabled".into());
-    }
     if base.index_revision == admitted_revision
         || (allow_workspace_active
             && is_compatible_hydrated_revision(conn, admitted_revision, &base.index_revision)?)
@@ -1334,6 +1506,9 @@ pub fn append_preset_document(
     } else {
         "official_document"
     };
+    if document.truncated && !document.builtin_summary {
+        return Err("KNOWLEDGE_OFFICIAL_DOCUMENT_TRUNCATED".into());
+    }
     if document.content.trim().chars().count() < 40 {
         return Err("KNOWLEDGE_DOCUMENT_EMPTY".into());
     }
@@ -1708,10 +1883,11 @@ fn manual_source_scope(preset_id: Option<&str>, source_kind: Option<&str>) -> Op
     let preset = presets::find_engine_manual_preset(preset_id?)?;
     let scope = match kind {
         "builtin_summary" => "Built-in summary of selected topics",
-        "official_document" => match preset.preset_id.as_str() {
+        "official_document" => match preset.engine_family.as_str() {
             "unity6" => "Unity Manual and ScriptReference",
             "tuanjie" => "Tuanjie Manual and ScriptReference",
             "ue6_verse" => "UEFN Verse language and API documentation",
+            "godot" => "Godot GDScript language guide and class API reference",
             _ => return None,
         },
         _ => return None,
@@ -1815,12 +1991,40 @@ pub fn search(
     let bases = resolve_selected_bases(app_data_dir, references)?;
     let fts_query = normalize_fts_query(query);
     let mut candidates = Vec::new();
+    let mut catalog_matches = Vec::new();
     for selected in &bases {
-        candidates.extend(collect_bm25_hits(app_data_dir, selected, &fts_query, 60)?);
+        if selected.base.preset_id.is_some() && selected.source_ids.is_none() {
+            let conn = open_db(app_data_dir, &selected.base.id)?;
+            conn.execute_batch("BEGIN DEFERRED").map_err(|error| error.to_string())?;
+            verify_selected_snapshot(&conn, selected)?;
+            catalog_matches.extend(search_catalog_matches(&conn, &selected.base.id, query, 16)?);
+            let symbol_query = normalize_fts_query(&strip_symbol_generics(query));
+            candidates.extend(collect_bm25_hits(app_data_dir, selected, &symbol_query, 60)?);
+        } else {
+            candidates.extend(collect_bm25_hits(app_data_dir, selected, &fts_query, 60)?);
+        }
+    }
+    catalog_matches.sort_by_cached_key(|entry| std::cmp::Reverse(catalog_relevance(entry, query)));
+    catalog_matches.truncate(limit.clamp(1, 16));
+    let mut catalog_sources = HashMap::new();
+    for entry in &catalog_matches {
+        if let Some(source_id) = entry.cached_source_id.as_deref() {
+            catalog_sources.entry(source_id).or_insert(catalog_relevance(entry, query));
+        }
     }
     candidates.sort_by(|a, b| {
-        a.rank
-            .total_cmp(&b.rank)
+        let preference = |hit: &CandidateHit| {
+            let relevance = catalog_sources.get(hit.source_id.as_str()).copied().unwrap_or_default();
+            let tier = match hit.source_kind.as_deref() {
+                Some("official_document") if relevance.0 > 0 => 0,
+                Some("official_document") if hit.admitted_index_revision.is_some() => 1,
+                Some("builtin_summary") => 3,
+                _ => 2,
+            };
+            (tier, std::cmp::Reverse(relevance))
+        };
+        preference(a).cmp(&preference(b))
+            .then(a.rank.total_cmp(&b.rank))
             .then(a.kb_id.cmp(&b.kb_id))
             .then(a.chunk_id.cmp(&b.chunk_id))
     });
@@ -1830,6 +2034,9 @@ pub fn search(
         .map(|hit| candidate_hit(hit, query))
         .collect();
     let mut note="Local lexical matches within this message's selected materials only; no semantic or synonym recall is implied. Empty hits means no supporting indexed evidence was found in that scope.".to_string();
+    if !catalog_matches.is_empty() {
+        note.push_str(" Catalog matches are official page pointers. Their titles do not verify API signatures or project availability.");
+    }
     if hits.is_empty() {
         if let Some(overview) = selected_source_overview(app_data_dir, references)? {
             hits.push(overview);
@@ -1843,6 +2050,7 @@ pub fn search(
         note,
         attempted_tiers: vec!["local".into()],
         hydrated_count: 0,
+        catalog_matches,
     })
 }
 
@@ -2564,7 +2772,11 @@ mod tests {
             content: "Awaitable.NextFrameAsync waits until the next frame in Unity 6.",
         }, Some(HydrationScope { admitted_revision: &base.index_revision, toc_entry: None }), || false);
         set_knowledge_base_enabled(root.path(), &base.id, false).unwrap();
-        assert!(append().unwrap_err().contains("STALE_KNOWLEDGE_REFERENCE"));
+        assert!(append().unwrap());
+        record_preset_sync_status(root.path(), &base, "partial").unwrap();
+        let reopened = get_knowledge_base(root.path(), &base.id).unwrap();
+        assert_eq!(reopened.preset_sync_status.as_deref(), Some("partial"));
+        assert_eq!(reopened.official_page_count, 1);
         delete_knowledge_base(root.path(), &base.id).unwrap();
         assert!(append().is_err());
         assert!(!kb_dir(root.path(), &base.id).exists());

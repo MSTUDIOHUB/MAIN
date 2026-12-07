@@ -5,6 +5,9 @@ import path from "node:path";
 import { createRequire } from "node:module";
 
 import ts from "typescript";
+import { createTsModuleLoader } from "./tsModuleLoader.mjs";
+
+const skillMentions = createTsModuleLoader()("src/lib/skillMentions.ts");
 
 const workspaceRoot = process.cwd();
 const externalSelection = (entryPath, mode = "auto", workspaceScope = null) => ({ entryPath, workspaceScope, mode });
@@ -44,7 +47,16 @@ async function loadAgentSkillsModule(ipcStubs) {
   const engineOutput = ts.transpileModule(engineSource, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText;
-  new Function("exports", "module", engineOutput)(engineModule.exports, engineModule);
+  const detailModule = { exports: {} };
+  const detailSource = await fs.readFile(path.join(workspaceRoot, "src/lib/engineManualDetails.ts"), "utf8");
+  const detailOutput = ts.transpileModule(detailSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  new Function("exports", "module", detailOutput)(detailModule.exports, detailModule);
+  new Function("exports", "module", "require", engineOutput)(engineModule.exports, engineModule, (specifier) => {
+    if (specifier === "./engineManualDetails") return detailModule.exports;
+    throw new Error(`Unexpected require in engine skills test: ${specifier}`);
+  });
   const module = { exports: {} };
   const localRequire = (specifier) => {
     if (specifier === "yaml") return createRequire(import.meta.url)(specifier);
@@ -53,6 +65,7 @@ async function loadAgentSkillsModule(ipcStubs) {
     if (specifier === "./externalSkillSelections") return selectionModule.exports;
     if (specifier === "./externalSkillSources") return sourcesModule.exports;
     if (specifier === "./engineManualSkills") return engineModule.exports;
+    if (specifier === "./skillMentions") return skillMentions;
     throw new Error(`Unexpected require in test: ${specifier}`);
   };
   new Function("exports", "module", "require", transpiled)(
@@ -914,6 +927,10 @@ test("explicit short references select one admitted manual Skill despite an ambi
   assert.deepEqual(selected.explicitSkillIds, ["panel:two"]);
   assert.deepEqual(api.listSkillCatalog(selected).entries.map((entry) => entry.id), ["panel:two"]);
   assert.equal(api.loadSkillContent(selected, ref).content, "SECOND");
+  const tagged = skillMentions.encodeSkillDraft("Review this.", [{ reference: ref, name: "duplicate" }]);
+  assert.ok(api.hasExplicitSkillInvocation(tagged));
+  assert.deepEqual((await api.loadSkillCatalog({ workspace: "", skills: [...skills].reverse(), userPrompt: tagged })).explicitSkillIds, ["panel:two"]);
+  assert.deepEqual((await api.loadSkillCatalog({ workspace: "", skills: skills.slice(0, 1), userPrompt: tagged })).explicitSkillIds, []);
   const byName = await api.loadSkillCatalog({ workspace: "", skills, userPrompt: "Use $duplicate" });
   assert.deepEqual(byName.explicitSkillIds, []);
   assert.match(byName.warnings.join(" "), /ambiguous/);

@@ -8,7 +8,7 @@ import { planModelToolCandidates } from "./planModelProtocol";
 import { renderPlanSkillContext } from "./planSkillContext";
 import type { RuntimeV2SubmissionContext } from "./submissionContext";
 
-import { ASK_PLAN_QUESTIONS, PLAN_CLARIFICATION_GUIDANCE, PLAN_QUESTION_TOOL } from "./planQuestionTool";
+import { ASK_PLAN_QUESTIONS, PLAN_CLARIFICATION_GUIDANCE, PLAN_QUESTION_TOOL, REQUIRED_PLAN_INTERVIEW_GUIDANCE } from "./planQuestionTool";
 export { ASK_PLAN_QUESTIONS };
 export const SUBMIT_PLAN_DOCUMENT = "submit_plan_document";
 const submit: ToolDefinition = { type: "function", function: { name: SUBMIT_PLAN_DOCUMENT,
@@ -21,7 +21,7 @@ export function planDocumentTools(context: RuntimeV2SubmissionContext): ToolDefi
 
 export function planDocumentMessages(context: RuntimeV2SubmissionContext, objective: string): AgentMessage[] {
   const rules = context.planPurpose === "rules";
-  const grillMode = context.planInterviewMode === "grill";
+  const grillMode = Boolean(context.planInterviewMode);
   const interviewOptional = !rules && !grillMode && !context.planPurpose;
   const collaborationRequirement = context.turnInputContextSignals?.subagentRequirement;
   const collaborationGuidance = buildSubagentDelegationGuidance({
@@ -36,7 +36,9 @@ export function planDocumentMessages(context: RuntimeV2SubmissionContext, object
     buildRuntimeLanguageDirective(context.phaseLanguage),
     rules ? "Investigate the current project and existing root AGENTS.md, ask only consequential user-owned constraints, then draft an editable AGENTS.md. Preserve existing human rules unless the user changed them. Distinguish observed facts from confirmed preferences. Do not publish AGENTS.md yourself."
       : "Investigate safely, identify consequential gaps, and form a complete useful plan document. Conceptual plans need no invented file targets, shell commands or validations.",
-    grillMode
+    context.planInterviewMode === "grill_then_plan"
+      ? REQUIRED_PLAN_INTERVIEW_GUIDANCE
+      : grillMode
       ? "The user requested an interview. If the goal, target, or deliverable is too unclear to identify what is relevant, use ask_plan_questions first to resolve the user's intent. When the request points to relevant project evidence, inspect the facts that can narrow the question. Focus each round on the 1-3 highest-leverage decisions (scope boundaries, tradeoffs, edge cases, and verification criteria). When viable approaches exist, lay out 2-3 concrete options with concise tradeoffs (recommended choice first). If the request spans multiple independent subsystems, propose splitting into separate plans before detailing steps."
       : interviewOptional
         ? "Decide whether ask_plan_questions is needed: ask ONLY when a consequential method, scope, or deliverable tradeoff is genuinely ambiguous; if the goal is already clear, skip unnecessary questions and call submit_plan_document directly."

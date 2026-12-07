@@ -47,6 +47,7 @@ export interface RuntimeV2DecisionInput {
   readonly proactiveCollaboration?: RuntimeV2ProactiveCollaboration;
   readonly settledProactiveJobIds?: readonly string[];
   readonly checkUnityCompilation?: boolean;
+  readonly joinBeforeUserInput?: boolean;
   readonly projectValidationRecovery?: { readonly command: string; readonly manifestVersion: string };
 }
 
@@ -586,6 +587,10 @@ export function decideNextCommands(
   if (state.run?.status === "paused") return [];
   if (!state.run || state.run.status === "completed" || state.terminalOutcome) return [];
   if (state.scheduledCommands.length > 0) return [];
+  if (input.joinBeforeUserInput) {
+    const join = finalJoinActiveSubagentsCommand(state);
+    return join ? [join] : [];
+  }
   if (input.resultKind && input.resultReason) {
     if ((input.resultKind === "success" || input.resultKind === "partial") &&
       runtimeV2PendingGuidance(state) && !state.recovery.exhausted && !state.pendingToolCalls.length &&

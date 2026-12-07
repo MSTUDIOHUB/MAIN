@@ -16,6 +16,8 @@ async function seedKnowledge(page: Page, theme = "dark") {
       sessionsByWorkspace: sessions, activeSessionByWorkspace: { [workspaceA]: 201, [workspaceB]: 202 }, selectedMainModeKey: "main_mode",
     } }));
     const base = { id: "kb-cn", name: "中文产品资料", description: "本地词面索引", enabled: true, sourceCount: 2, indexStatus: "ready", indexRevision: "index-v1", embeddingProfile: "fts5_cjk_bigram_v2", createdAtMs: now, updatedAtMs: now };
+    const installedManual = { ...base, id: "kb-engine", name: "Unity 6.0", presetId: "unity6" };
+    const hiddenBase = { ...base, id: "kb-hidden", name: "归档资料", enabled: false };
     const source = { id: "source-cn", kbId: base.id, title: "项目约定", originalPath: "fixture.md", storagePath: "fixture.md", ext: ".md", size: 3200, hash: "fixture-hash", status: "indexed", metadata: {}, lastIndexedAtMs: now, sourceRevision: "source-v1" };
     const state = (window as any).__KNOWLEDGE_E2E__ = { calls: [] as any[], holdCatalog: false, pending: [] as Array<() => void>, admissions: [] as any[], pendingAdmissions: [] as Array<() => void>, fixtureModel: false, modelRequests: [] as any[], callbacks: {} as Record<number, any>, listeners: {} as Record<string, number[]> };
     let callbackId = 1;
@@ -44,7 +46,7 @@ async function seedKnowledge(page: Page, theme = "dark") {
       if (command.startsWith("knowledge_")) state.calls.push({ command, args: JSON.parse(JSON.stringify(args || {})) });
       if (command === "knowledge_list_bases") {
         if (state.holdCatalog) await new Promise<void>(release => state.pending.push(release));
-        return [base];
+        return [base, installedManual, hiddenBase];
       }
       if (command === "knowledge_list_sources") return [source, { ...source, id: "source-scan", title: "扫描件待 OCR", status: "needs_ocr", sourceRevision: "scan-v1" }];
       if (command === "knowledge_search" || command === "knowledge_get_excerpt") {
@@ -93,6 +95,10 @@ test("hash searches and multi-selects exact versioned libraries or sources witho
   await input.fill("#");
   const picker = page.getByTestId("knowledge-picker");
   await expect(picker.getByRole("checkbox")).toHaveCount(3);
+  await expect(picker.getByRole("checkbox", { name: "Unity 6.0" })).toHaveCount(0);
+  await expect(picker.getByRole("checkbox", { name: "归档资料" })).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__KNOWLEDGE_E2E__.calls
+    .filter((entry: any) => entry.command === "knowledge_list_sources").map((entry: any) => entry.args.kbId))).toEqual(["kb-cn"]);
   await expect(picker.getByRole("checkbox", { name: "扫描件待 OCR", exact: true })).toBeDisabled();
   await picker.getByRole("checkbox", { name: "中文产品资料", exact: true }).check();
   await picker.getByRole("checkbox", { name: "项目约定", exact: true }).check();
@@ -222,8 +228,8 @@ test("the production preflight and excerpt executor use only the message's froze
 
 test("global first-request wire includes selected evidence and the next Turn inherits no retrieval grant", async ({ page }) => {
   await seedKnowledge(page);
-  await page.evaluate(async () => {
-    const { useAppStore } = await import("/src/store/useAppStore.ts");
+  const store = await page.evaluateHandle(async () => (await import("/src/store/useAppStore.ts")).useAppStore);
+  await store.evaluate((useAppStore) => {
     const state = useAppStore.getState();
     (window as any).__KNOWLEDGE_E2E__.fixtureModel = true;
     useAppStore.setState({ currentWorkspace: null, selectedWorkspace: null, currentSessionId: null,
@@ -255,8 +261,7 @@ test("global first-request wire includes selected evidence and the next Turn inh
   });
   expect(canonical?.references).toEqual([{ kind: "source", kbId: "kb-cn", sourceId: "source-cn", sourceRevision: "source-v1" }]);
   expect(canonical?.hits[0]?.citation.sourceId).toBe("source-cn");
-  await page.evaluate(async () => {
-    const { useAppStore } = await import("/src/store/useAppStore.ts");
+  await store.evaluate((useAppStore) => {
     if (!useAppStore.getState().sendMessage("这一条进行普通聊天。", undefined, { resolvedIntent: "respond", skipIntentResolution: true, knowledgeReferencesSnapshot: [] })) throw new Error("second Turn not admitted");
   });
   await expect.poll(() => page.evaluate(async () => {

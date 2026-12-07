@@ -42,6 +42,8 @@ async function seedPicker(page: Page, theme = "dark", empty = false) {
     internals.invoke = async (command: string, args?: any) => {
       if (command === "plugin:event|listen") return callbackId++;
       if (command === "plugin:event|unlisten") return null;
+      if (command === "list_all_session_snapshots" || command === "list_legacy_session_files") return [];
+      if (command === "plugin:dialog|open") return "/tmp/example-skill";
       if (command === "get_system_memory") return { total_gb: 32, available_gb: 24 };
       if (command === "get_workspace_root") return activeWorkspace;
       if (command === "canonicalize_workspace_path") return args.path;
@@ -90,12 +92,14 @@ test("dollar opens only admitted auto and manual Skills, filters locally, and su
   await expect(menu.getByRole("option").nth(0)).toHaveAttribute("aria-selected", "true");
   await input.press("ArrowDown");
   await input.press("Enter");
-  await expect(input).toHaveValue("$beta-review ");
+  await expect(input).toHaveValue("");
+  await expect(page.getByTestId("skill-selection-chip")).toHaveText("beta-review");
   await expect(menu).toHaveCount(0);
   await input.fill("Use $external-man");
   await expect(menu.getByRole("option")).toHaveCount(1);
   await input.press("Tab");
-  await expect(input).toHaveValue("Use $external-manual ");
+  await expect(input).toHaveValue("Use");
+  await expect(page.getByTestId("skill-selection-chip")).toHaveText(["beta-review", "external-manual"]);
   expect(await page.evaluate(() => (window as any).__SKILL_PICKER_E2E__.sends)).toBe(0);
 });
 
@@ -106,13 +110,92 @@ test("click selects an exact same-name Skill and Escape leaves the draft unchang
   const menu = page.getByTestId("skill-picker-menu");
   await expect(menu.getByRole("option")).toHaveCount(2);
   await menu.locator('[data-skill-id="panel:duplicate-b"]').click();
-  await expect(input).toHaveValue(/^Please use \$s:[a-f0-9]{8} /);
+  await expect(input).toHaveValue("Please use");
+  await expect(page.getByTestId("skill-selection-chip")).toHaveText("same-name");
   await input.fill("$alpha");
   await expect(menu).toBeVisible();
   await input.press("Escape");
   await expect(menu).toHaveCount(0);
   await expect(input).toHaveValue("$alpha");
   expect(await page.evaluate(() => (window as any).__SKILL_PICKER_E2E__.sends)).toBe(0);
+});
+
+test("dollar selects a removable Skill tag without a toolbar button", async ({ page }) => {
+  await seedPicker(page);
+  const input = page.getByTestId("composer-textarea");
+  await expect(page.getByTestId("composer-input-toolbar").getByRole("button", { name: "选择技能", exact: true })).toHaveCount(0);
+  const picker = page.getByRole("listbox", { name: "MAIN 技能" });
+  await input.fill("先检查发布清单 $beta");
+  await expect(picker.getByRole("option")).toHaveCount(1);
+  await input.press("Escape");
+  await expect(picker).toHaveCount(0);
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("先检查发布清单 $beta");
+
+  await input.fill("先检查发布清单 $beta-review");
+  await expect(picker.getByRole("option")).toHaveCount(1);
+  await input.press("Enter");
+  await expect(input).toHaveValue("先检查发布清单");
+  const chip = page.getByTestId("skill-selection-chip");
+  await expect(chip).toHaveText("beta-review");
+  await input.press("Backspace");
+  await expect(chip).toHaveText("beta-review");
+  await chip.getByRole("button", { name: "移除技能 beta-review" }).click();
+  await expect(chip).toHaveCount(0);
+  await expect(input).toHaveValue("先检查发布清");
+  await expect(input).toBeFocused();
+  await expect(picker).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__SKILL_PICKER_E2E__.sends)).toBe(0);
+});
+
+test("pending admission consumes only the Skill selected for that message", async ({ page }) => {
+  await seedPicker(page);
+  const store = await page.evaluateHandle(async () => (await import("/src/store/useAppStore.ts")).useAppStore);
+  await store.evaluate((useAppStore) => {
+    const fixture = (window as any).__SKILL_PICKER_E2E__;
+    useAppStore.setState({ acceptWorkspaceInstruction: async ({ text }) => {
+      fixture.admittedText = text;
+      await new Promise<void>((release) => { fixture.releaseAdmission = release; });
+      return { accepted: true, receipt: { receiptId: "choice-receipt", turnId: "choice-turn" }, queuePosition: 0, durability: "durable" };
+    } } as any);
+  });
+  const input = page.getByTestId("composer-textarea");
+  const chips = page.getByTestId("skill-selection-chip");
+  await input.fill("first draft $beta");
+  await page.getByRole("option", { name: /beta-review/ }).click();
+  await page.getByTestId("composer-send-button").click();
+  await expect.poll(() => page.evaluate(() => (window as any).__SKILL_PICKER_E2E__.admittedText)).toMatch(/first draft\n\n\[\$beta-review\]\(main-skill:s:[a-f0-9]{8}\)/);
+  await input.fill("second draft $alpha");
+  await page.getByRole("option", { name: /alpha-review/ }).click();
+  await expect(chips).toHaveText(["beta-review", "alpha-review"]);
+  await page.evaluate(() => (window as any).__SKILL_PICKER_E2E__.releaseAdmission());
+  await expect(chips).toHaveText("alpha-review");
+  await expect(input).toHaveValue("second draft");
+  expect(await store.evaluate((useAppStore) => useAppStore.getState().input)).not.toContain("beta-review");
+});
+
+test("first workspace message consumes its Skill when admission creates a chat", async ({ page }) => {
+  await seedPicker(page);
+  const store = await page.evaluateHandle(async () => (await import("/src/store/useAppStore.ts")).useAppStore);
+  await store.evaluate((useAppStore, workspace) => {
+    const sessionEpoch = "first-skill-chat";
+    useAppStore.setState({ currentSessionId: null, activeSessionByWorkspace: { [workspace]: null }, acceptWorkspaceInstruction: async ({ text }) => {
+      const fixture = (window as any).__SKILL_PICKER_E2E__;
+      fixture.admittedText = text;
+      const session = { id: 153, title: "First Skill", active: true, messages: [], date: new Date().toISOString(), storageStatus: "temporary", planLifecycleEpoch: sessionEpoch };
+      useAppStore.setState((state) => ({ currentSessionId: session.id, activeSessionByWorkspace: { [workspace]: session.id },
+        sessionsByWorkspace: { ...state.sessionsByWorkspace, [workspace]: [session] } } as any));
+      return { accepted: true, receipt: { receiptId: "choice-receipt", turnId: "choice-turn", sessionKey: `${workspace}:${session.id}`, sessionEpoch }, queuePosition: 0, durability: "durable" };
+    } } as any);
+  }, WORKSPACE_A);
+  const input = page.getByTestId("composer-textarea");
+  await input.fill("$beta");
+  await page.getByRole("option", { name: /beta-review/ }).click();
+  await expect(page.getByTestId("skill-selection-chip")).toHaveText("beta-review");
+  await page.getByTestId("composer-send-button").click();
+  await expect.poll(() => page.evaluate(() => (window as any).__SKILL_PICKER_E2E__.admittedText)).toContain("[$beta-review]");
+  await expect(page.getByTestId("skill-selection-chip")).toHaveCount(0);
+  expect(await store.evaluate((useAppStore) => useAppStore.getState().input)).toBe("");
 });
 
 test("clicking a Skill cannot replace an active IME composition draft", async ({ page }) => {
@@ -176,7 +259,8 @@ test("workspace switching fences a late catalog before selecting a new workspace
   });
   await expect(menu.getByText("workspace-a-only", { exact: true })).toHaveCount(0);
   await menu.getByRole("option").click();
-  await expect(input).toHaveValue("$workspace-b-only ");
+  await expect(input).toHaveValue("");
+  await expect(page.getByTestId("skill-selection-chip")).toHaveText("workspace-b-only");
 });
 
 test("source settings fence an open picker and restore an admitted manual Skill when enabled again", async ({ page }) => {
@@ -212,7 +296,8 @@ test("source settings fence an open picker and restore an admitted manual Skill 
   });
   await expect(menu.getByText("external-manual", { exact: true })).toBeVisible();
   await menu.getByRole("option").click();
-  await expect(input).toHaveValue("$external-manual ");
+  await expect(input).toHaveValue("");
+  await expect(page.getByTestId("skill-selection-chip")).toHaveText("external-manual");
   expect(await page.evaluate(() => (window as any).__SKILL_PICKER_E2E__.sends)).toBe(0);
 });
 
@@ -224,5 +309,24 @@ for (const theme of ["light", "dark", "black"] as const) {
     await expect(menu.getByRole("option")).toHaveCount(7);
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     await menu.screenshot({ path: testInfo.outputPath(`skill-picker-${theme}.png`), animations: "disabled" });
+    await page.getByTestId("composer-textarea").press("Escape");
+    await page.getByTestId("composer-textarea").fill("先检查发布清单 $beta");
+    await expect(menu.getByRole("option")).toHaveCount(1);
+    await menu.getByRole("option").filter({ hasText: "beta-review" }).click();
+    await expect(page.getByTestId("skill-selection-chip")).toHaveText("beta-review");
+    await page.getByTestId("composer-input-shell").screenshot({ path: testInfo.outputPath(`selected-skill-${theme}.png`), animations: "disabled" });
+    await page.getByTestId("composer-textarea").fill("先检查发布清单 $");
+    await menu.getByRole("button", { name: "管理技能", exact: true }).click();
+    const manager = page.getByRole("dialog", { name: "技能", exact: true });
+    await expect(manager).toBeVisible();
+    await expect(manager.getByRole("button", { name: "alpha-review", exact: true })).toBeVisible();
+    await manager.screenshot({ path: testInfo.outputPath(`skill-manager-${theme}.png`), animations: "disabled" });
+    await manager.getByRole("button", { name: "添加技能", exact: true }).click();
+    await manager.getByRole("button", { name: "本地路径", exact: true }).click();
+    const localPath = manager.getByTestId("skills-local-path");
+    await expect(localPath).toBeFocused();
+    await manager.getByRole("button", { name: "选择文件夹", exact: true }).click();
+    await expect(localPath).toHaveValue("/tmp/example-skill");
+    await manager.screenshot({ path: testInfo.outputPath(`skill-add-path-${theme}.png`), animations: "disabled" });
   });
 }

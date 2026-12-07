@@ -15,7 +15,7 @@
 
 1. 下载与你的系统匹配的 ZIP，解压后启动 MAIN。当前支持 macOS Apple Silicon 和 Windows x64。[下载最新版本](https://github.com/MSTUDIOHUB/MAIN/releases/latest) · [安装与更新](docs/main-manual/install-and-update.md)
 2. 点击顶部模型状态进入设置。使用本地模型时，启动 LM Studio、Ollama 或 OMLX，填写服务地址并扫描模型。使用云端模型时，选择 OpenAI Compatible（Chat Completions）、OpenAI Responses API、Anthropic 或 Gemini，填写服务地址、模型和所需凭证。[本地模型配置](docs/main-manual/local-models.md) · [云端模型配置](docs/main-manual/cloud-models.md)
-3. 在左侧添加项目文件夹并打开会话。第一次可以发送「请只读分析这个项目，指出主要入口和测试命令」，然后查看读取记录和结论。[快速开始手册](docs/main-manual/quickstart.md)
+3. 点击左侧「项目」旁的文件夹加号，添加项目文件夹并打开会话。第一次可以发送「请只读分析这个项目，指出主要入口和测试命令」，然后查看读取记录和结论。[快速开始手册](docs/main-manual/quickstart.md)
 
 工作区会话和运行记录保存在本机。使用云端模型时，当前任务所需的上下文会发送给你配置的服务。
 

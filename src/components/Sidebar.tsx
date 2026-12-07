@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   IconBook,
-  IconChat,
   IconChevronDown,
   IconChevronRight,
+  IconEllipsis,
   IconFolder,
+  IconFolderMinus,
   IconGitBranch,
   IconGitCommit,
   IconGitPush,
+  IconPin,
   IconPlus,
   IconRefresh,
   IconSearch,
@@ -16,7 +18,6 @@ import {
   IconZap,
 } from "./Icons";
 import { createPortal } from "react-dom";
-import StudioHexCheckbox from "./StudioHexCheckbox";
 import { GLOBAL_CHAT_KEY, resolveSessionWorkspaceKey, useAppStore, type WorkspaceEntry } from "../store/useAppStore";
 import { useEffectiveThemeMode } from "./useThemePalette";
 import { looksLikeReasoningLeakTitle, normalizeConversationDisplayTitle } from "../lib/workflowModels";
@@ -35,6 +36,11 @@ interface GitMenuState {
   top: number;
   left: number;
   maxHeight: number;
+}
+
+interface WorkspaceMenuState {
+  workspacePath: string;
+  trigger: HTMLButtonElement;
 }
 
 interface GitMenuThemeClasses {
@@ -75,6 +81,25 @@ const IconLogoM = ({ className, ...props }: { className?: string; [key: string]:
   </svg>
 );
 
+function RunningSessionRing() {
+  const gradientId = useId();
+  return (
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"
+      data-testid="sidebar-session-running-highlight"
+      className="theme-text size-4 shrink-0 origin-center motion-safe:animate-spin">
+      <defs>
+        <linearGradient id={gradientId} gradientUnits="userSpaceOnUse" x1="8" y1="2" x2="14" y2="8">
+          <stop offset="0%" stopColor="currentColor" stopOpacity={0.22} />
+          <stop offset="67%" stopColor="currentColor" />
+          <stop offset="100%" stopColor="color-mix(in srgb, currentColor 65%, var(--surface-text-strong))" />
+        </linearGradient>
+      </defs>
+      <circle cx={8} cy={8} r={6} stroke="currentColor" strokeOpacity={0.2} strokeWidth={1.5} />
+      <path d="M8 2a6 6 0 0 1 6 6" stroke={`url(#${gradientId})`} strokeWidth={1.65} strokeLinecap="round" />
+    </svg>
+  );
+}
+
 interface SidebarProps {
   config: Record<string, any> & { onOpenSettings: () => void; onOpenSkills: () => void; onOpenKnowledge?: () => void };
   t: Record<string, string>;
@@ -95,11 +120,12 @@ interface SidebarProps {
   updateProgressPercent?: number | null;
   onInstallUpdate?: () => void;
   onSetSidebarWidth: (w: number) => void;
-  onOpenGlobalChat: () => void;
   onAddWorkspace: () => void;
   onSelectWorkspace: () => void;
   onSelectWorkspaceRoot?: (path: string) => void;
-  onRemoveWorkspaceEntry?: (path: string) => void;
+  onSetWorkspacePinned: (path: string, pinned: boolean) => void;
+  onRemoveWorkspaceEntry: (path: string) => void;
+  onClearWorkspaceSessions: (path: string) => void;
   onCreateSession: (scopeKey: string) => void;
   onSelectSession: (scopeKey: string, id: number) => void;
   onDeleteSession: (scopeKey: string, id: number) => void;
@@ -177,20 +203,22 @@ export default function Sidebar({
   updateError = "",
   updateProgressPercent = null,
   onInstallUpdate,
-  onOpenGlobalChat,
   onAddWorkspace,
   onSelectWorkspace,
   onSelectWorkspaceRoot,
   onCreateSession,
   onSelectSession,
   onDeleteSession,
+  onSetWorkspacePinned,
   onRemoveWorkspaceEntry,
+  onClearWorkspaceSessions,
   onStartResizing,
 }: SidebarProps) {
   const sidebarRef = useRef<HTMLDivElement | null>(null);
   const sidebarSplitContainerRef = useRef<HTMLDivElement | null>(null);
   const gitMenuRef = useRef<HTMLDivElement | null>(null);
-  const [chatExpanded, setChatExpanded] = useState(true);
+  const workspaceMenuRef = useRef<HTMLDivElement | null>(null);
+  const [workspaceMenu, setWorkspaceMenu] = useState<WorkspaceMenuState | null>(null);
   const [chatSectionHeight, setChatSectionHeight] = useState<number>(() => readStoredSidebarChatSectionHeight());
   const [isResizingChatSection, setIsResizingChatSection] = useState(false);
   const chatResizeCleanupRef = useRef<(() => void) | null>(null);
@@ -222,7 +250,6 @@ export default function Sidebar({
   }, []);
 
   const handleStartResizingChatSection = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    if (!chatExpanded) return;
     event.preventDefault();
     chatResizeCleanupRef.current?.();
     const startY = event.clientY;
@@ -258,7 +285,7 @@ export default function Sidebar({
     window.addEventListener("pointermove", handleMove);
     window.addEventListener("pointerup", cleanup);
     window.addEventListener("pointercancel", cleanup);
-  }, [chatExpanded, chatSectionHeight]);
+  }, [chatSectionHeight]);
   const openGitDiffPreview = useAppStore((s) => s.openGitDiffPreview);
   const clearGitDiffPreview = useAppStore((s) => s.clearGitDiffPreview);
   const setShowDiff = useAppStore((s) => s.setShowDiff);
@@ -272,7 +299,7 @@ export default function Sidebar({
       if (!entry?.path || seen.has(entry.path)) return false;
       seen.add(entry.path);
       return true;
-    });
+    }).sort((a, b) => Number(b.pinned === true) - Number(a.pinned === true));
   }, [workspaces]);
   const workspacePathsKey = useMemo(() => workspaceEntries.map((entry) => entry.path).join("\n"), [workspaceEntries]);
   const activeGlobalSessionId = useMemo(() => {
@@ -377,6 +404,29 @@ export default function Sidebar({
     };
   }, [gitMenu]);
 
+  useEffect(() => {
+    if (!workspaceMenu) return;
+    workspaceMenuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus({ preventScroll: true });
+    const close = () => setWorkspaceMenu(null);
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (workspaceMenu.trigger.contains(target) || workspaceMenuRef.current?.contains(target)) return;
+      close();
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("resize", close);
+    };
+  }, [workspaceMenu]);
+
+  const workspaceMenuEntry = workspaceEntries.find((entry) => entry.path === workspaceMenu?.workspacePath);
+  const workspaceMoreLabel = config.language === "en" ? "More" : "更多";
+  const pinnedLabel = config.language === "en" ? "Pinned" : "已置顶";
+
   const formatDate = (dateStr: string) => {
     if (!dateStr) return "";
     try {
@@ -386,12 +436,12 @@ export default function Sidebar({
     }
   };
 
-  const projectChatsLabel = config.language === "en" ? "Projects" : "项目";
+  const projectsLabel = config.language === "en" ? "Projects" : "项目";
   const chatLabel = config.language === "en" ? "Chat" : "聊天";
   const newLabel = config.language === "en" ? "New" : "新建";
   const addWorkspaceLabel = config.language === "en" ? "New Project" : "新项目";
   const missingLabel = config.language === "en" ? "Missing details" : "详情缺失";
-  const dropHint = config.language === "en" ? "Drop folders here to add workspaces" : "拖拽文件夹到这里加入工作区";
+  const dropHint = config.language === "en" ? "Drop folders here to add projects" : "拖拽文件夹到这里添加项目";
   const showUpdateButton = Boolean(availableUpdateVersion) && updateStatus !== "idle" && updateStatus !== "checking";
   const updateInProgress = updateStatus === "downloading" || updateStatus === "installing";
   const updateButtonText = (() => {
@@ -753,7 +803,7 @@ export default function Sidebar({
             aria-label={runningLabel}
             title={runningLabel}
           >
-            <StudioHexCheckbox status="running" runningAnimation="rotate" />
+            <RunningSessionRing />
           </span>
         )}
         <div className="flex min-w-0 flex-1 flex-col">
@@ -867,7 +917,7 @@ export default function Sidebar({
   return (
     <div
       ref={sidebarRef}
-      className={`relative z-10 flex shrink-0 flex-col overflow-hidden border-r shadow-sm ${
+      className={`relative z-10 flex shrink-0 flex-col overflow-hidden border-r ${
         isBlackTheme ? "bg-[rgba(8,8,10,0.78)] backdrop-blur-xl backdrop-saturate-150" : "bg-[#09090b]"
       } ${
         isWorkspaceDropActive ? "border-[var(--accent)]" : "border-[#27272a]"
@@ -877,7 +927,7 @@ export default function Sidebar({
       data-testid="workspace-sidebar"
     >
       <div
-        className={`flex shrink-0 flex-col justify-center border-b border-[#27272a] px-4 pb-4 pt-10 select-none ${
+        className={`flex shrink-0 flex-col justify-center px-4 pb-1 pt-10 select-none ${
           isBlackTheme ? "bg-[rgba(10,10,12,0.62)]" : "bg-[#09090b]"
         }`}
       >
@@ -914,20 +964,21 @@ export default function Sidebar({
           </div>
         )}
 
-        <div className="flex items-center justify-between gap-3 text-[10px] font-bold uppercase tracking-widest text-[#71717a]">
-          <span className="pointer-events-none">{t.workspace || "WORKSPACE"}</span>
+        <div className="flex items-center justify-between gap-3 text-[13px] font-bold uppercase tracking-widest text-[#71717a]">
+          <span className="pointer-events-none">{projectsLabel}</span>
           <button
+            type="button"
             onClick={onAddWorkspace || onSelectWorkspace}
             data-testid="sidebar-add-workspace"
-            className={`pointer-events-auto flex h-8 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-semibold normal-case tracking-normal transition-colors ${
+            className={`pointer-events-auto grid h-8 w-8 shrink-0 place-items-center rounded-md border transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${
               isWorkspaceDropActive
-                ? "border-[var(--accent)] bg-[var(--accent-subtle)] text-white"
-                : "border-[#27272a] bg-[#000000] text-[#e4e4e7] hover:bg-[#18181b] hover:text-white"
+                ? "border-[var(--accent)] bg-[var(--accent-subtle)] theme-text"
+                : "border-transparent text-[var(--surface-text)] hover:bg-[var(--surface-3)]"
             }`}
-            title={dropHint}
+            aria-label={addWorkspaceLabel}
+            title={addWorkspaceLabel}
           >
-            <IconPlus className="h-3.5 w-3.5" />
-            <span>{addWorkspaceLabel}</span>
+            <IconPlus aria-hidden="true" className="h-[18px] w-[18px]" />
           </button>
         </div>
         {isWorkspaceDropActive && (
@@ -937,13 +988,9 @@ export default function Sidebar({
         )}
       </div>
 
-      <div ref={sidebarSplitContainerRef} className="flex min-h-0 flex-1 flex-col px-3 pb-4 pt-3">
+      <div ref={sidebarSplitContainerRef} className="flex min-h-0 flex-1 flex-col px-3 pb-4 pt-1">
         <div className="min-h-[120px] flex-1 overflow-y-auto pr-1">
           <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2 px-1">
-              <div className="text-[11px] font-bold uppercase tracking-wider text-[#71717a]">{projectChatsLabel}</div>
-            </div>
-
             {workspaceEntries.length === 0 ? (
               <div className="mx-1 rounded-lg border border-dashed border-[#27272a] px-3 py-6 text-center text-[11px] leading-relaxed text-[#71717a]">
                 {dropHint}
@@ -1000,6 +1047,13 @@ export default function Sidebar({
                           <span className="sidebar-label truncate text-[13px] font-medium text-[#e4e4e7]">
                             {workspaceName}
                           </span>
+                          {workspace.pinned && (
+                            <IconPin
+                              role="img"
+                              aria-label={pinnedLabel}
+                              className="h-3 w-3 text-[var(--surface-text-muted)]"
+                            />
+                          )}
                         </button>
                         {showStatus && (
                           <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" title={status} />
@@ -1032,14 +1086,21 @@ export default function Sidebar({
                         </button>
                         <button
                           type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onRemoveWorkspaceEntry?.(workspacePath);
+                          data-testid="sidebar-workspace-more"
+                          onClick={(event) => {
+                            const trigger = event.currentTarget;
+                            setWorkspaceMenu((current) => current?.workspacePath === workspacePath
+                              ? null
+                              : { workspacePath, trigger });
                           }}
-                          className={`${panelIconButtonClass} opacity-70 group-hover:opacity-100`}
-                          title={config.language === "en" ? "Remove from sidebar" : "从侧边栏移除"}
+                          className={`${panelIconButtonClass} ${workspaceMenu?.workspacePath === workspacePath ? "is-active" : ""}`}
+                          aria-label={workspaceMoreLabel}
+                          aria-haspopup="menu"
+                          aria-expanded={workspaceMenu?.workspacePath === workspacePath}
+                          aria-controls={workspaceMenu?.workspacePath === workspacePath ? "sidebar-workspace-menu" : undefined}
+                          title={workspaceMoreLabel}
                         >
-                          <IconTrash className="h-3.5 w-3.5" />
+                          <IconEllipsis aria-hidden="true" className="h-4 w-4" />
                         </button>
                       </div>
 
@@ -1063,31 +1124,27 @@ export default function Sidebar({
         </div>
 
         <div className="mt-2 shrink-0 pt-1">
-          {chatExpanded ? (
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label={config.language === "en" ? "Resize chat list height" : "拖动调整聊天列表高度"}
+            title={config.language === "en" ? "Drag to resize chat list height (double-click to reset)" : "上下拖动调整聊天列表高度（双击恢复默认）"}
+            data-testid="sidebar-chat-resizer"
+            onPointerDown={handleStartResizingChatSection}
+            onDoubleClick={() => setChatSectionHeight(DEFAULT_SIDEBAR_CHAT_HEIGHT)}
+            className={`group -mx-1 mb-2 flex h-3 cursor-row-resize items-center justify-center rounded transition-colors ${
+              isResizingChatSection ? "bg-[#27272a]" : "hover:bg-[#18181b]"
+            }`}
+          >
             <div
-              role="separator"
-              aria-orientation="horizontal"
-              aria-label={config.language === "en" ? "Resize chat list height" : "拖动调整聊天列表高度"}
-              title={config.language === "en" ? "Drag to resize chat list height (double-click to reset)" : "上下拖动调整聊天列表高度（双击恢复默认）"}
-              data-testid="sidebar-chat-resizer"
-              onPointerDown={handleStartResizingChatSection}
-              onDoubleClick={() => setChatSectionHeight(DEFAULT_SIDEBAR_CHAT_HEIGHT)}
-              className={`group -mx-1 mb-2 flex h-3 cursor-row-resize items-center justify-center rounded transition-colors ${
-                isResizingChatSection ? "bg-[#27272a]" : "hover:bg-[#18181b]"
+              className={`h-[2px] w-10 rounded-full transition-colors ${
+                isResizingChatSection ? "bg-[var(--accent)]" : "bg-[#27272a] group-hover:bg-[#52525b]"
               }`}
-            >
-              <div
-                className={`h-[2px] w-10 rounded-full transition-colors ${
-                  isResizingChatSection ? "bg-[var(--accent)]" : "bg-[#27272a] group-hover:bg-[#52525b]"
-                }`}
-              />
-            </div>
-          ) : (
-            <div className="mb-3 border-t border-[#18181b]" />
-          )}
+            />
+          </div>
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2 px-1">
-              <div className="text-[11px] font-bold uppercase tracking-wider text-[#71717a]">{chatLabel}</div>
+              <div className="text-[13px] font-bold uppercase tracking-wider text-[#71717a]">{chatLabel}</div>
               <button
                 onClick={() => onCreateSession?.(GLOBAL_CHAT_KEY)}
                 className="flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-[#e4e4e7] transition-colors hover:bg-[#18181b] hover:text-white"
@@ -1099,51 +1156,18 @@ export default function Sidebar({
             </div>
 
             <div
-              className="overflow-y-auto pr-1"
-              style={chatExpanded ? { height: `${chatSectionHeight}px` } : undefined}
+              role="region"
+              aria-label={config.language === "en" ? "Chat sessions" : "聊天会话"}
+              className="space-y-0.5 overflow-y-auto pr-1"
+              style={{ height: `${chatSectionHeight}px` }}
             >
-              <div className="space-y-0.5">
-                <button
-                  data-testid="sidebar-global-chat-row"
-                  onClick={() => {
-                    onOpenGlobalChat?.();
-                    setChatExpanded((value) => (currentWorkspace ? true : !value));
-                  }}
-                  className={`group flex w-full items-center gap-2 rounded-md px-2 py-2 transition-colors ${
-                    activeScopeKey === GLOBAL_CHAT_KEY ? "bg-[#18181b]" : "hover:bg-[#18181b]"
-                  }`}
-                >
-                  {chatExpanded ? (
-                    <IconChevronDown className="h-3.5 w-3.5 shrink-0 text-[#71717a]" />
-                  ) : (
-                    <IconChevronRight className="h-3.5 w-3.5 shrink-0 text-[#71717a]" />
-                  )}
-                  <IconChat
-                    data-testid="sidebar-global-chat-icon"
-                    className={`h-4 w-4 shrink-0 ${activeScopeKey === GLOBAL_CHAT_KEY ? "theme-text" : "text-[#71717a]"}`}
-                  />
-                  <span className="sidebar-label truncate text-[13px] font-medium text-[#e4e4e7]">
-                    {chatLabel}
-                  </span>
-                  <span className="ml-auto text-[10px] text-[#71717a]">{sortedGlobalSessions.length}</span>
-                </button>
-
-                {chatExpanded && (
-                  <div className="ml-3 space-y-0.5 border-l border-[#27272a] pl-2">
-                    {sortedGlobalSessions.length === 0 ? (
-                      <div className="py-4 text-center text-[11px] text-[#71717a]">
-                        {t.noChats || "No chats yet"}
-                      </div>
-                    ) : (
-                      sortedGlobalSessions.map((session) => renderSession(
-                        GLOBAL_CHAT_KEY,
-                        session,
-                        activeGlobalSessionId,
-                      ))
-                    )}
-                  </div>
-                )}
-              </div>
+              {sortedGlobalSessions.length === 0 ? (
+                <div className="py-4 text-center text-[11px] text-[#71717a]">
+                  {t.noChats || "No chats yet"}
+                </div>
+              ) : (
+                sortedGlobalSessions.map((session) => renderSession(GLOBAL_CHAT_KEY, session, activeGlobalSessionId))
+              )}
             </div>
           </div>
         </div>
@@ -1174,6 +1198,77 @@ export default function Sidebar({
           {t.settings || "Settings"}
         </button>
       </div>
+
+      {workspaceMenu && workspaceMenuEntry && (() => {
+        const anchor = workspaceMenu.trigger.getBoundingClientRect();
+        const margin = 8;
+        const gap = 4;
+        const width = Math.min(config.language === "en" ? 208 : 184, window.innerWidth - 2 * margin);
+        const left = Math.max(margin, Math.min(anchor.right - width, window.innerWidth - width - margin));
+        const placeAbove = window.innerHeight - anchor.bottom < 120 && anchor.top > window.innerHeight - anchor.bottom;
+        const itemClass = "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] hover:bg-[var(--surface-3)] focus-visible:bg-[var(--surface-3)] focus-visible:outline-none";
+        const select = (action: () => void) => {
+          setWorkspaceMenu(null);
+          workspaceMenu.trigger.focus({ preventScroll: true });
+          action();
+        };
+        return createPortal(
+          <div
+            ref={workspaceMenuRef}
+            id="sidebar-workspace-menu"
+            data-testid="sidebar-workspace-menu"
+            role="menu"
+            aria-label={workspaceMenuEntry.name}
+            className="fixed z-[1000] rounded-lg border border-[var(--surface-border)] bg-[var(--surface-elevated)] p-1 text-[var(--surface-text)] shadow-lg"
+            style={{
+              width,
+              left,
+              ...(placeAbove ? { bottom: window.innerHeight - anchor.top + gap } : { top: anchor.bottom + gap }),
+            }}
+            onBlur={(event) => {
+              if (event.relatedTarget === workspaceMenu.trigger) return;
+              if (!event.currentTarget.contains(event.relatedTarget)) setWorkspaceMenu(null);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" || event.key === "Tab") {
+                if (event.key === "Escape") event.preventDefault();
+                setWorkspaceMenu(null);
+                workspaceMenu.trigger.focus({ preventScroll: true });
+                return;
+              }
+              const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+              const index = items.indexOf(document.activeElement as HTMLElement);
+              const nextIndex = event.key === "Home" ? 0
+                : event.key === "End" ? items.length - 1
+                : event.key === "ArrowDown" ? (index + 1) % items.length
+                : event.key === "ArrowUp" ? (index - 1 + items.length) % items.length
+                : null;
+              if (nextIndex === null) return;
+              event.preventDefault();
+              items[nextIndex]?.focus();
+            }}
+          >
+            <button type="button" role="menuitem" tabIndex={-1} className={itemClass}
+              onClick={() => select(() => onSetWorkspacePinned(workspaceMenuEntry.path, !workspaceMenuEntry.pinned))}>
+              <IconPin aria-hidden="true" className="h-4 w-4" />
+              {workspaceMenuEntry.pinned
+                ? (config.language === "en" ? "Unpin" : "取消置顶")
+                : (config.language === "en" ? "Pin" : "置顶")}
+            </button>
+            <button type="button" role="menuitem" tabIndex={-1} className={itemClass}
+              onClick={() => select(() => onRemoveWorkspaceEntry(workspaceMenuEntry.path))}>
+              <IconFolderMinus aria-hidden="true" className="h-4 w-4" />
+              {config.language === "en" ? "Remove from Workspace" : "从工作区移除"}
+            </button>
+            <button type="button" role="menuitem" tabIndex={-1} className={`${itemClass} ${gitMenuThemeClasses.dangerText}`}
+              onClick={() => select(() => onClearWorkspaceSessions(workspaceMenuEntry.path))}>
+              <IconTrash aria-hidden="true" className="h-4 w-4" />
+              {config.language === "en" ? "Clear All Sessions" : "清空所有会话"}
+            </button>
+          </div>,
+          document.body,
+        );
+      })()}
 
       {gitMenu && typeof document !== "undefined" && createPortal((
         <div

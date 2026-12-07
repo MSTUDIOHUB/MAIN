@@ -62,6 +62,7 @@ import { runtimeV2StructuredToolOutcome, unityValidationToolTimeoutMs } from "./
 import { runtimeV2BoundEditorObservation, runtimeV2CatalogToolSource, runtimeV2ToolVisibleToProvider } from "./executionAuthorizationContext";
 import { parseResultRecord } from "./executionEvidence";
 import { executeRuntimeV2UnityTool } from "./executionUnityRepair";
+import { ASK_USER_QUESTIONS, settleExecutionQuestion } from "./executionQuestionControl";
 import { boundRuntimeV2UnityPlayMode, executeManagedUnityPlayMode, rejectedUnityPlayModeBinding, unityPlayModeConsoleFailure, unityPlayModePrerequisiteFailureReason } from "./executionUnityPlayMode";
 import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorConsoleDebugSummary, runtimeV2EditorConsoleEvidence, type RuntimeV2PipelineConsoleSample } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { UNITY_MCP_CONSOLE_ARGS, UNITY_MCP_REPAIR_CONSOLE_ARGS } from "../../lib/workspaceMcp";
@@ -92,6 +93,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
         throw new Error(`Unsupported Runtime v2 tool command: ${command.kind}`);
       }
       const toolName = stringValue(command.payload.toolName, 256);
+      if (toolName === ASK_USER_QUESTIONS) return settleExecutionQuestion(aggregateForCurrentTurn(input), command, input.live);
       const args = command.payload.arguments && typeof command.payload.arguments === "object" && !Array.isArray(command.payload.arguments)
         ? command.payload.arguments as Record<string, unknown>
         : {};

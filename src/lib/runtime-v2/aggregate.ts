@@ -33,6 +33,7 @@ export interface TurnAggregateV1 {
   readonly turn: RuntimeV2TurnIdentity;
   readonly strategy: RuntimeV2Strategy;
   readonly planPurpose?: "plan" | "rules";
+  readonly planInterviewMode?: import("../grillMe").PlanInterviewMode;
   readonly workspaceInstructionContext?: string;
   readonly knowledgeContext?: import("../knowledgeReferences").KnowledgeContextPacket;
   readonly networkRead?: import("../networkRead").NetworkReadPolicy;

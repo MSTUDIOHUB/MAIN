@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import ts from "typescript";
+import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 let catalogInput;
 let snapshot = { entries: [] };
@@ -17,7 +18,7 @@ new Function("exports", "module", "require", source)(module.exports, module, (na
   throw new Error(`Unexpected import ${name}`);
 });
 const picker = module.exports;
-const candidate = { id: "review", name: "review", insertText: "$review" };
+const { decodeSkillDraft, displaySkillMentions, encodeSkillDraft } = createTsModuleLoader()("src/lib/skillMentions.ts");
 const entry = (id, name, rest = {}) => ({ id, name, description: "Inspect changes", source: "personal", platformSource: "codex", entryPath: `/skills/${id}/SKILL.md`, allowImplicitInvocation: true, ...rest });
 
 test("dollar completion opens only at a valid token and cursor boundary", () => {
@@ -30,34 +31,34 @@ test("dollar completion opens only at a valid token and cursor boundary", () => 
   for (const cursor of [-1, 100, 1.5]) assert.equal(picker.getSkillPickerSession("$", cursor), null);
 });
 
-test("completion preserves surrounding draft and replaces a token remainder at the cursor", () => {
+test("selecting a Skill consumes its query while preserving surrounding prose and punctuation", () => {
   for (const [value, cursor, expected, nextCursor] of [
-    ["Use $rev", 8, "Use $review ", 12],
-    ["Use $rev then inspect", 8, "Use $review then inspect", 11],
-    ["Use $review then inspect", 8, "Use $review then inspect", 11],
-    ["$rev\nnext", 4, "$review\nnext", 7],
-    ["$rev.", 4, "$review.", 7],
-    ["$rev, next", 4, "$review, next", 7],
-    ["$rev。下一步", 4, "$review。下一步", 7],
-    ["Use $ab𠮷z then inspect", 7, "Use $review then inspect", 11],
+    ["Use $rev", 8, "Use", 3],
+    ["Use $rev then inspect", 8, "Use then inspect", 3],
+    ["Use $review then inspect", 8, "Use then inspect", 3],
+    ["$rev\nnext", 4, "\nnext", 0],
+    ["$rev.", 4, ".", 0],
+    ["$rev, next", 4, ", next", 0],
+    ["$rev。下一步", 4, "。下一步", 0],
+    ["Use $ab𠮷z then inspect", 7, "Use then inspect", 3],
   ]) {
     const session = picker.getSkillPickerSession(value, cursor);
-    assert.deepEqual(picker.applySkillPickerSelection(value, cursor, session, candidate), { value: expected, cursor: nextCursor });
+    assert.deepEqual(picker.removeSkillPickerToken(value, cursor, session), { value: expected, cursor: nextCursor });
   }
   const stale = { anchor: 4, query: "rev" };
-  assert.equal(picker.applySkillPickerSelection("Use $other", 10, stale, candidate), null);
-  assert.equal(picker.applySkillPickerSelection("Before $rev", 11, stale, candidate), null);
+  assert.equal(picker.removeSkillPickerToken("Use $other", 10, stale), null);
+  assert.equal(picker.removeSkillPickerToken("Before $rev", 11, stale), null);
 });
 
-test("picker includes admitted manual Skills and inserts unambiguous references for duplicate or unsafe names", () => {
+test("picker includes admitted manual Skills and gives every Skill a reference independent of its displayed name", () => {
   const entries = [entry("first", "review"), entry("second", "review"), entry("manual", "scene-check", { allowImplicitInvocation: false }),
     entry("punct", "scene.check"), entry("space", "Scene Check"), entry("namedref", "s:abcdef12")];
   const original = JSON.stringify(entries);
   const candidates = picker.buildSkillPickerCandidates({ entries });
-  assert.deepEqual(candidates.slice(0, 2).map((item) => item.insertText), ["$s:first000", "$s:second00"]);
-  assert.equal(candidates[2].insertText, "$scene-check");
+  assert.deepEqual(candidates.slice(0, 2).map((item) => item.reference), ["s:first000", "s:second00"]);
+  assert.equal(candidates[2].reference, "s:manual00");
   assert.equal(candidates[2].manualOnly, true);
-  assert.ok(candidates.slice(3).every((item) => item.insertText.startsWith("$s:")));
+  assert.ok(candidates.slice(3).every((item) => item.reference.startsWith("s:")));
   assert.equal(JSON.stringify(entries), original);
   assert.ok(picker.filterSkillPickerCandidates(candidates, "SCENE").some((item) => item.name === "scene-check"));
   assert.equal(picker.filterSkillPickerCandidates([
@@ -84,6 +85,16 @@ test("fresh picker loading uses registered Skills and the same external admissio
   assert.equal(items[0].manualOnly, true);
 });
 
+test("queued Skill labels are recoverable and stay separate from manually typed mentions", () => {
+  const first = { name: "Unity [UI] 🌱", reference: "s:1234abcd" };
+  const second = { name: "Unity UI", reference: "s:4321abcd" };
+  const text = "请检查界面\n$typed-skill\n";
+  const encoded = encodeSkillDraft(text, [first, second]);
+  assert.deepEqual(decodeSkillDraft(encoded), { text, skills: [first, second] });
+  assert.deepEqual(decodeSkillDraft(`${encodeSkillDraft("", [second])}\n\n${encoded}`), { text, skills: [second, first] });
+  assert.match(displaySkillMentions(encoded), /\$Unity \[UI\] 🌱 \$Unity UI$/u);
+});
+
 test("imported Skills retain their collection name and can be searched by it", () => {
   const items = picker.buildSkillPickerCandidates({ entries: [
     entry("bundle-entry", "scene-review", { source: "package", packageName: "Unity Skills" }),
@@ -108,7 +119,7 @@ test("picker labels built-in Skills distinctly without requiring retired builtin
   });
   assert.equal(candidates[0].sourceLabel, "内置技能");
   assert.equal(candidates[0].manualOnly, true);
-  assert.equal(candidates[0].insertText, "$sample-guide");
+  assert.equal(candidates[0].reference, "s:builtin:sample:guide");
 
   snapshot = { entries: [] };
   await picker.loadSkillPickerCandidates({

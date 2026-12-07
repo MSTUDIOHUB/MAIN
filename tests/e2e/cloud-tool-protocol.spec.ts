@@ -9,11 +9,12 @@ test.beforeEach(async ({ page }) => {
 
     let callbackId = 1;
     const callbacks = new Map<number, unknown>();
-    let fallbackNoToolRequests = 0;
     let getProjectSkeletonCalls = 0;
     const requests: Array<{ hasTools: boolean; body: string }> = [];
     const readFileCalls: string[] = [];
     const listDirectoryCalls: string[] = [];
+    const executionCommands: string[] = [];
+    let executionQuestionAttempts = 0;
     const ingestedAttachments: Array<{
       sessionKey: string;
       sourcePath: string;
@@ -23,12 +24,10 @@ test.beforeEach(async ({ page }) => {
       requests,
       readFileCalls,
       listDirectoryCalls,
+      executionCommands,
       ingestedAttachments,
       get getProjectSkeletonCalls() {
         return getProjectSkeletonCalls;
-      },
-      get fallbackNoToolRequests() {
-        return fallbackNoToolRequests;
       },
     };
 
@@ -69,6 +68,12 @@ test.beforeEach(async ({ page }) => {
           requiresApproval: false,
         };
       }
+      if (cmd === "run_command" && new URLSearchParams(location.search).has("executionQuestion")) {
+        const command = String(args?.command ?? "");
+        executionCommands.push(command);
+        return { command, stdout: "question-complete", stderr: "", exitCode: 0, timedOut: false,
+          durationMs: 1, success: true, stdoutTruncated: false, stderrTruncated: false };
+      }
       if (
         cmd === "list_all_session_snapshots" ||
         cmd === "list_legacy_session_files" ||
@@ -104,6 +109,7 @@ test.beforeEach(async ({ page }) => {
         throw new Error(`unsupported attachment: ${sourcePath}`);
       }
       if (cmd === "get_chat_temp_root") return "/tmp/e2e-chat-temp";
+      if (cmd === "read_source_navigation") throw new Error("Command read_source_navigation not found");
       if (cmd === "glob_search") return [];
       if (cmd === "list_directory") {
         const path = String(args?.path ?? "");
@@ -171,6 +177,7 @@ test.beforeEach(async ({ page }) => {
         const body = String(args?.body ?? "{}");
         const parsed = JSON.parse(body);
         const hasTools = Array.isArray(parsed.tools) && parsed.tools.length > 0;
+        const executionQuestion = new URLSearchParams(location.search).has("executionQuestion");
         if (body.includes("hidden semantic title generator")) {
           return JSON.stringify({
             output_text: JSON.stringify({
@@ -185,10 +192,10 @@ test.beforeEach(async ({ page }) => {
           return JSON.stringify({
             output_text: JSON.stringify({
               semantic: {
-                objective: "读取 README.md 并说明当前检查结果",
-                workType: "answer",
+                objective: executionQuestion ? "读取 README.md，询问输出用途，答复后运行 `printf question-complete` 并报告输出" : "读取 README.md 并说明当前检查结果",
+                workType: executionQuestion ? "operate" : "answer",
                 answerFormat: "answer",
-                requiredCapabilities: [],
+                requiredCapabilities: executionQuestion ? ["workspace_read", "command"] : [],
                 forbiddenCapabilities: [],
                 approvalRequiredCapabilities: [],
               },
@@ -199,13 +206,25 @@ test.beforeEach(async ({ page }) => {
         }
         requests.push({ hasTools, body });
 
+        if (executionQuestion) {
+          const functionCall = (name: string, params: object) => ({
+            type: "function_call", call_id: `${name}-${requests.length}`, name, arguments: JSON.stringify(params),
+          });
+          const run = () => functionCall("run_command", { command: "printf question-complete", description: "打印结果" });
+          if (executionCommands.length) return JSON.stringify({ output_text: "命令已输出 question-complete。" });
+          if (body.includes("用于发布记录")) return JSON.stringify({ output: [run()] });
+          if (!readFileCalls.includes("README.md")) return JSON.stringify({ output: [functionCall("read_file", { path: "README.md", view: "source" })] });
+          const question = functionCall("ask_user_questions", { title: "确认输出用途", questions: [{ id: "use", prompt: "命令输出用于什么？", selectionMode: "text", options: [], required: true }] });
+          executionQuestionAttempts += 1;
+          return JSON.stringify({ output: executionQuestionAttempts === 1 ? [run(), question] : [question] });
+        }
+
         if (scenario === "cloud-tool-fallback") {
           if (hasTools) {
             throw new Error(
               "HTTP 400: invalid_request_error unsupported parameter: 'tools'",
             );
           }
-          fallbackNoToolRequests += 1;
           if (readFileCalls.includes("README.md")) {
             return JSON.stringify({
               output_text: "已读取 README.md，确认包含 fallback-ok。",
@@ -213,7 +232,7 @@ test.beforeEach(async ({ page }) => {
           }
           return JSON.stringify({
             output_text:
-              '<runtime-v2-tools>{"toolCalls":[{"id":"fallback-read","name":"read_file","arguments":{"path":"README.md"}}]}</runtime-v2-tools>',
+              '<tool_call>{"name":"read_file","arguments":{"path":"README.md"}}</tool_call>',
           });
         }
 
@@ -242,26 +261,8 @@ test.beforeEach(async ({ page }) => {
         }
 
         if (scenario === "ordinary-continue-new-turn") {
-          if (readFileCalls.includes("README.md")) {
-            return JSON.stringify({
-              output_text: "已在新回合继续处理旧任务上下文。",
-            });
-          }
-          return hasTools
-            ? JSON.stringify({
-                output: [
-                  {
-                    type: "function_call",
-                    call_id: "continued-read",
-                    name: "read_file",
-                    arguments: JSON.stringify({ path: "README.md" }),
-                  },
-                ],
-              })
-            : JSON.stringify({
-                output_text:
-                  '<runtime-v2-tools>{"toolCalls":[{"id":"continued-read","name":"read_file","arguments":{"path":"README.md"}}]}</runtime-v2-tools>',
-              });
+          // This follow-up is admitted as a reply about the previous turn.
+          return JSON.stringify({ output_text: "已在新回合继续处理旧任务上下文。" });
         }
 
         if (scenario === "local-file-read-approval") {
@@ -334,6 +335,32 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
+test("a natural-language check-in pauses Execute after reading, then resumes the same turn", async ({ page }) => {
+  await page.goto("/?e2eScenario=cloud-tool-fallback&executionQuestion=1");
+  await expect(page.getByText("E2E Cloud Tool Fallback", { exact: true })).toBeVisible();
+  const textarea = page.getByTestId("composer-textarea");
+  await textarea.fill("执行 `printf question-complete` 并报告输出。执行前先读取 README.md，然后问我命令输出用于什么，收到答复后再运行。");
+  await page.getByTestId("composer-send-button").click();
+  await expect.poll(async () => page.evaluate(() => (window as any).__CODELY_E2E__.getSnapshot().conversationTurns)).toBe(1);
+
+  const questionnaire = page.getByTestId("structured-user-questionnaire");
+  await expect(questionnaire.getByTestId("structured-question-prompt")).toContainText("命令输出用于什么？");
+  const turnId = await page.locator("section[data-turn-id]").getAttribute("data-turn-id");
+  const runningFacts = () => page.evaluate(() => {
+    const probe = (window as any).__CLOUD_TOOL_PROTOCOL_TEST__;
+    return { readFileCalls: probe.readFileCalls, commands: probe.executionCommands,
+      correctedBatch: probe.requests.some((request: { body: string }) => request.body.includes("question_requires_isolated_call")) };
+  });
+  await expect.poll(runningFacts).toEqual({ readFileCalls: ["README.md"], commands: [], correctedBatch: true });
+  await questionnaire.locator("textarea").fill("用于发布记录");
+  await questionnaire.getByRole("button", { name: "确认并继续" }).click();
+
+  await expect(page.getByText("命令已输出 question-complete。", { exact: true })).toBeVisible();
+  await expect(page.locator("section[data-turn-id]")).toHaveCount(1);
+  await expect(page.locator(`section[data-turn-id='${turnId}']`).getByTestId("user-question-answer-history")).toContainText("用于发布记录");
+  await expect.poll(runningFacts).toEqual({ readFileCalls: ["README.md"], commands: ["printf question-complete"], correctedBatch: true });
+});
+
 test("cloud Responses falls back from native tools to the Runtime v2 text envelope", async ({
   page,
 }) => {
@@ -352,22 +379,20 @@ test("cloud Responses falls back from native tools to the Runtime v2 text envelo
     .poll(async () =>
       page.evaluate(() => {
         const probe = (window as any).__CLOUD_TOOL_PROTOCOL_TEST__;
+        const requests = (probe?.requests || []) as Array<{ hasTools: boolean; body: string }>;
+        const nativeIndex = requests.findIndex(request => request.hasTools);
         return {
-          attemptedNativeTools:
-            probe?.requests?.some((request: any) => request.hasTools) ?? false,
-          retriedWithoutNativeTools: (probe?.requests || []).some(
-            (request: any) => !request.hasTools,
-          ),
+          attemptedNativeTools: nativeIndex >= 0,
+          retriedWithTextEnvelope: nativeIndex >= 0 && requests.slice(nativeIndex + 1).some(request =>
+            !request.hasTools && request.body.includes("[runtime-v2 allowed tool catalog]") && request.body.includes("read_file")),
           readFileCalls: probe?.readFileCalls || [],
-          fallbackNoToolRequests: probe?.fallbackNoToolRequests ?? 0,
         };
       }),
     )
     .toEqual({
       attemptedNativeTools: true,
-      retriedWithoutNativeTools: true,
+      retriedWithTextEnvelope: true,
       readFileCalls: ["README.md"],
-      fallbackNoToolRequests: 2,
     });
 });
 
@@ -421,6 +446,8 @@ test("Composer shows the latest owned Turn's reported usage separately from its 
     return completed >= 2 && failed > 0;
   }).toBe(true);
 
+  await expect(page.getByTestId("composer-send-button")).toBeVisible();
+  await page.mouse.move(0, 0);
   await trigger.hover();
   await expect(tooltip).toBeVisible();
   const { completed } = await page.evaluate(() => (window as any).__USAGE_RECEIPTS__);
@@ -439,17 +466,52 @@ test("Composer shows the latest owned Turn's reported usage separately from its 
     await trigger.locator("xpath=../../..").screenshot({ path: testInfo.outputPath(`composer-usage-${theme}.png`) });
   }
 
+  await page.mouse.move(0, 0);
   await page.evaluate(() => (window as any).__CODELY_E2E__?.setActiveProfile?.("local"));
   await expect(trigger).toHaveCount(0);
   await expect(tooltip).toHaveCount(0);
   await expect(localUsage).toBeVisible();
-  await expect(localUsage).toHaveText(/\d+\.\d+%/);
+  await expect(localUsage).toHaveText("");
 
   await page.evaluate(() => (window as any).__CODELY_E2E__?.setActiveProfile?.("cloud"));
   await page.getByTestId("workspace-new-session").first().click();
   await trigger.hover();
   await expect(tooltip).toBeVisible();
   await expect(api).toHaveText(/本轮 API 已回报\s*—/);
+});
+
+test("Composer shows local context figures only when the ring is hovered or focused", async ({ page }, testInfo) => {
+  await page.goto("/?e2eScenario=cloud-tool-fallback");
+  const cloudUsage = page.getByTestId("composer-cloud-usage-trigger");
+  await cloudUsage.hover();
+  await expect(page.getByTestId("composer-context-estimate")).toHaveText(/预估上下文消耗\s*~[\d,]+ tokens/);
+  await expect(page.getByTestId("composer-turn-api-usage")).toHaveText(/本轮 API 已回报\s*—/);
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => (window as any).__CODELY_E2E__?.setActiveProfile?.("local"));
+  const localUsage = page.getByTestId("composer-local-context-usage");
+  const localTooltip = page.getByTestId("composer-local-context-tooltip");
+
+  await expect(localUsage).toBeVisible();
+  await expect(localUsage).toHaveText("");
+  await expect(localUsage).toHaveAccessibleName("本地上下文用量");
+  await expect(localTooltip).toHaveCount(0);
+
+  for (const theme of ["light", "dark", "black"]) {
+    await page.evaluate((mode) => (window as any).__CODELY_E2E__?.setThemeMode?.(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await localUsage.hover();
+    await expect(localTooltip).toContainText(/预估上下文消耗\s*\d+\.\d+%/);
+    await expect(localTooltip).toContainText(/~[\d,]+ \/ [\d,]+ tokens/);
+    await expect(page.getByTestId("composer-turn-api-usage")).toHaveCount(0);
+    await localTooltip.locator(":scope > div").screenshot({ path: testInfo.outputPath(`composer-local-context-${theme}.png`) });
+    await page.mouse.move(0, 0);
+    await expect(localTooltip).toHaveCount(0);
+  }
+
+  await localUsage.focus();
+  await expect(localTooltip).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(localTooltip).toHaveCount(0);
 });
 
 test("tool flow shows progress narration without exposing raw protocol", async ({

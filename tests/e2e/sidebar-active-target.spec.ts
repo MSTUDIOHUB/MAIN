@@ -4,7 +4,9 @@ type SidebarActiveScenario =
   | "global-active"
   | "global-switch-gap"
   | "project-with-background-global-pending"
-  | "parallel-project-runs";
+  | "parallel-project-runs"
+  | "empty-global"
+  | "workspace-menu";
 
 async function seedStaleSelectedWorkspace(
   page: Page,
@@ -12,9 +14,11 @@ async function seedStaleSelectedWorkspace(
   scenario: SidebarActiveScenario = "global-active",
 ) {
   await page.addInitScript(({ seedThemeMode, seedScenario }) => {
-    window.localStorage.clear();
+    const shouldSeed = seedScenario !== "workspace-menu" || !sessionStorage.getItem("sidebar-menu-seeded");
+    if (shouldSeed) window.localStorage.clear();
 
     const workspace = "/tmp/e2e-sidebar-stale-selected";
+    const archive = "/tmp/Archive";
     const globalKey = "__MAIN_GLOBAL_CHAT__";
     const now = new Date("2026-05-31T08:00:00.000Z").toISOString();
     const projectSession = {
@@ -31,6 +35,7 @@ async function seedStaleSelectedWorkspace(
     const projectSessions = seedScenario === "parallel-project-runs"
       ? [projectSession, { ...projectSession, id: 9102, title: "Background Project Session", active: false }]
       : [projectSession];
+    const archiveSession = { ...projectSession, id: 9103, title: "Archive Session" };
     const globalSession = {
       id: 9201,
       title: "Global Chat Session",
@@ -42,7 +47,8 @@ async function seedStaleSelectedWorkspace(
       recordingDisabled: true,
       messages: [],
     };
-    const currentWorkspace = seedScenario === "project-with-background-global-pending" || seedScenario === "parallel-project-runs"
+    const globalSessions = seedScenario === "empty-global" ? [] : [globalSession];
+    const currentWorkspace = seedScenario === "project-with-background-global-pending" || seedScenario === "parallel-project-runs" || seedScenario === "empty-global"
       ? workspace
       : "";
     const currentSessionId = currentWorkspace || seedScenario === "global-switch-gap" ? projectSession.id : globalSession.id;
@@ -88,7 +94,8 @@ async function seedStaleSelectedWorkspace(
       pendingToolCall: null,
     };
 
-    window.localStorage.setItem("local-agent-ide", JSON.stringify({
+    if (seedScenario === "workspace-menu") sessionStorage.setItem("sidebar-menu-seeded", "1");
+    if (shouldSeed) window.localStorage.setItem("local-agent-ide", JSON.stringify({
       state: {
         config: {
           language: "zh",
@@ -107,11 +114,15 @@ async function seedStaleSelectedWorkspace(
         currentWorkspace,
         selectedWorkspace: workspace,
         currentSessionId,
-        workspaces: [{ path: workspace, name: "DataFiles", addedAt: Date.now() - 2_000, lastActiveAt: Date.now() - 2_000 }],
-        activeSessionByWorkspace: { [workspace]: projectSession.id, [globalKey]: globalSession.id },
+        workspaces: [
+          { path: workspace, name: "DataFiles", addedAt: Date.now() - 2_000, lastActiveAt: Date.now() - 2_000 },
+          ...(seedScenario === "workspace-menu" ? [{ path: archive, name: "Archive", addedAt: Date.now(), lastActiveAt: Date.now() }] : []),
+        ],
+        activeSessionByWorkspace: { [workspace]: projectSession.id, [globalKey]: globalSessions[0]?.id ?? null },
         sessionsByWorkspace: {
           [workspace]: projectSessions,
-          [globalKey]: [globalSession],
+          ...(seedScenario === "workspace-menu" ? { [archive]: [archiveSession] } : {}),
+          [globalKey]: globalSessions,
         },
         taskFlow: [
           { id: 1, turnId: "global-turn", type: "user", content: "Global Chat Session" },
@@ -156,16 +167,28 @@ async function seedStaleSelectedWorkspace(
       currentWindow: { label: "main" },
       currentWebview: { label: "main" },
     };
+    const directoryPickerCalls: unknown[] = [];
+    (window as any).__SIDEBAR_E2E_DIRECTORY_PICKER_CALLS__ = directoryPickerCalls;
     internals.invoke = async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "plugin:event|listen") return callbackId++;
       if (cmd === "plugin:event|unlisten") return null;
+      if (cmd === "plugin:dialog|open") {
+        directoryPickerCalls.push(args?.options);
+        return seedScenario === "workspace-menu" ? archive : null;
+      }
       if (cmd === "list_all_session_snapshots" || cmd === "list_legacy_session_files") return [];
       if (cmd === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
       if (cmd === "get_system_memory") return { total_gb: 32, available_gb: 24 };
       if (cmd === "get_workspace_root") return "";
       if (cmd === "set_workspace_root" || cmd === "canonicalize_workspace_path") return String(args?.path ?? workspace);
       if (cmd === "list_project_sessions" || cmd === "rebuild_project_sessions_index") {
-        return String(args?.workspace ?? "") === workspace ? projectSessions : [globalSession];
+        if (sessionStorage.getItem(`sidebar-cleared:${args?.workspace}`)) return [];
+        if (args?.workspace === archive) return [archiveSession];
+        return String(args?.workspace ?? "") === workspace ? projectSessions : globalSessions;
+      }
+      if (cmd === "clear_project_sessions") {
+        sessionStorage.setItem(`sidebar-cleared:${args?.workspace}`, "1");
+        return null;
       }
       if (cmd === "save_project_session") return args?.session ?? {};
       if (cmd === "load_project_session_meta") return globalSession;
@@ -217,21 +240,60 @@ async function setProjectRuntimeStatuses(
 }
 
 for (const themeMode of ["dark", "light", "black"] as const) {
+  test(`matches section headings to project names and shows an icon-only directory picker (${themeMode})`, async ({ page }, testInfo) => {
+    await seedStaleSelectedWorkspace(page, themeMode);
+    await page.goto("/");
+    await expect(page.locator("html")).toHaveAttribute("data-theme", themeMode);
+
+    const sidebar = page.getByTestId("workspace-sidebar");
+    const addProject = sidebar.getByTestId("sidebar-add-workspace");
+    const projectsHeading = sidebar.getByText("项目", { exact: true });
+    const chatHeading = sidebar.getByText("聊天", { exact: true });
+    const projectName = sidebar.getByText("DataFiles", { exact: true });
+    await expect(projectsHeading).toHaveCount(1);
+    await expect(projectsHeading.locator("../..")).toHaveCSS("border-bottom-width", "0px");
+    await expect(chatHeading).toHaveCount(1);
+    const projectNameFontSize = await projectName.evaluate((element) => getComputedStyle(element).fontSize);
+    await expect(projectsHeading).toHaveCSS("font-size", projectNameFontSize);
+    await expect(chatHeading).toHaveCSS("font-size", projectNameFontSize);
+    await expect(sidebar.getByText("工作区", { exact: true })).toHaveCount(0);
+    await expect(sidebar).toHaveCSS("box-shadow", "none");
+    await expect(addProject).toHaveAccessibleName("新项目");
+    await expect(addProject).toHaveText("");
+    await expect(addProject.locator("svg")).toBeVisible();
+    const projectRow = sidebar.getByTestId("sidebar-workspace-row").first();
+    await expect(projectRow).toBeVisible();
+    const headerBox = await addProject.boundingBox();
+    const projectBox = await projectRow.boundingBox();
+    expect(projectBox!.y - (headerBox!.y + headerBox!.height)).toBe(8);
+    await addProject.focus();
+    await addProject.press("Enter");
+    const calls = await page.evaluate(() => (window as any).__SIDEBAR_E2E_DIRECTORY_PICKER_CALLS__);
+    expect(calls).toMatchObject([{ directory: true, multiple: false }]);
+    await sidebar.screenshot({ path: testInfo.outputPath(`sidebar-projects-${themeMode}.png`) });
+    await sidebar.getByRole("button", { name: "更多", exact: true }).click();
+    const menu = page.getByRole("menu", { name: "DataFiles" });
+    await expect(menu.getByRole("menuitem", { name: "置顶", exact: true })).toBeFocused();
+    await menu.screenshot({ path: testInfo.outputPath(`sidebar-project-menu-${themeMode}.png`) });
+    await page.keyboard.press("End");
+    await expect(menu.getByRole("menuitem", { name: "清空所有会话" })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+    await expect(sidebar.getByRole("button", { name: "更多", exact: true })).toBeFocused();
+  });
+
   test(`global chat remains the only highlighted target when selectedWorkspace is stale (${themeMode})`, async ({ page }) => {
     await seedStaleSelectedWorkspace(page, themeMode);
     await page.goto("/");
 
     const workspaceRow = page.getByTestId("sidebar-workspace-row").filter({ hasText: "DataFiles" }).first();
-    const chatRow = page.getByTestId("sidebar-global-chat-row");
-    const globalSessionRow = page.getByTestId("session-item-9201");
+    const chatList = page.getByRole("region", { name: "聊天会话" });
+    const globalSessionRow = chatList.locator(':scope > [data-testid="session-item-9201"]');
     const projectSessionRow = page.getByTestId("session-item-9101");
 
     await expect(workspaceRow).toBeVisible();
-    await expect(chatRow).toBeVisible();
     await expect(globalSessionRow).toBeVisible();
     await expect(projectSessionRow).toBeVisible();
-    await expect(chatRow).toHaveClass(/bg-\[#18181b\]/);
-    await expect(chatRow.getByTestId("sidebar-global-chat-icon")).toHaveClass(/theme-text/);
     await expect(globalSessionRow).toHaveClass(/bg-\[#18181b\]/);
     await expect(globalSessionRow.locator(":scope > :first-child")).toContainText("Global Chat Session");
     await expect(globalSessionRow.locator(":scope > :not(button) svg")).toHaveCount(0);
@@ -243,7 +305,7 @@ for (const themeMode of ["dark", "light", "black"] as const) {
     expect(projectSessionRowClasses).not.toContain("bg-[#18181b]");
   });
 
-  test(`parallel project sessions display running hexagons independently (${themeMode})`, async ({ page }, testInfo) => {
+  test(`parallel project sessions display independent circular running indicators (${themeMode})`, async ({ page }, testInfo) => {
     await seedStaleSelectedWorkspace(page, themeMode, "parallel-project-runs");
     await page.goto("/");
     await expect(page.locator("html")).toHaveAttribute("data-theme", themeMode);
@@ -262,22 +324,29 @@ for (const themeMode of ["dark", "light", "black"] as const) {
     for (const indicator of [selectedIndicator, backgroundIndicator]) {
       await expect(indicator).toBeVisible();
       await expect(indicator).not.toHaveAccessibleName("");
-      const hexagon = indicator.getByTestId("studio-hex-checkbox");
-      await expect(hexagon).toHaveAttribute("data-hex-status", "in_progress");
-      await expect(hexagon.locator(":scope > path")).toHaveCount(0);
-      await expect(indicator.getByTestId("studio-hex-rotating-highlight")).toHaveCSS("animation-name", "spin");
+      const highlight = indicator.getByTestId("sidebar-session-running-highlight");
+      const track = highlight.locator("circle");
+      await expect(track).toHaveAttribute("cx", "8");
+      await expect(track).toHaveAttribute("cy", "8");
+      await expect(track).toHaveAttribute("r", "6");
+      await expect(highlight.locator(":scope > path")).toHaveAttribute("stroke", /^url\(#.+\)$/);
+      await expect(highlight).toHaveCSS("transform-origin", "8px 8px");
+      await expect(highlight).toHaveCSS("animation-name", "spin");
+      await expect(highlight).toHaveCSS("animation-timing-function", "linear");
+      await expect(highlight).toHaveCSS("animation-iteration-count", "infinite");
     }
     await expect(selected.locator(":scope > :first-child")).toHaveAttribute("data-testid", "sidebar-session-running-icon");
     await expect(background.locator(":scope > :first-child")).toHaveAttribute("data-testid", "sidebar-session-running-icon");
-    const backgroundRotor = backgroundIndicator.getByTestId("studio-hex-rotating-highlight");
+    const backgroundRotor = backgroundIndicator.getByTestId("sidebar-session-running-highlight");
     const initialRotation = await backgroundRotor.evaluate(element => getComputedStyle(element).transform);
     await expect.poll(() => backgroundRotor.evaluate(element => getComputedStyle(element).transform)).not.toBe(initialRotation);
     await page.getByTestId("workspace-sidebar").screenshot({ path: testInfo.outputPath(`running-sessions-${themeMode}.png`) });
 
     await setProjectRuntimeStatuses(page, "streaming", "streaming");
     await page.emulateMedia({ reducedMotion: "reduce" });
-    await expect(selectedIndicator.getByTestId("studio-hex-rotating-highlight")).toHaveCSS("animation-name", "none");
+    await expect(selectedIndicator.getByTestId("sidebar-session-running-highlight")).toHaveCSS("animation-name", "none");
     await expect(backgroundRotor).toHaveCSS("animation-name", "none");
+    await expect(backgroundRotor).toBeVisible();
     await page.emulateMedia({ reducedMotion: "no-preference" });
 
     await setProjectRuntimeStatuses(page, "streaming", "pending_review");
@@ -285,7 +354,7 @@ for (const themeMode of ["dark", "light", "black"] as const) {
     await expect(background.locator(":scope > :first-child")).toContainText("Background Project Session");
     await expect(background.getByTitle("pending_review")).toBeVisible();
     await expect(background.locator(":scope > :not(button) svg")).toHaveCount(0);
-    await expect(selectedIndicator.getByTestId("studio-hex-rotating-highlight")).toHaveCSS("animation-name", "spin");
+    await expect(selectedIndicator.getByTestId("sidebar-session-running-highlight")).toHaveCSS("animation-name", "spin");
 
     await setProjectRuntimeStatuses(page, "idle", "pending_review");
     await expect(selectedIndicator).toHaveCount(0);
@@ -295,16 +364,70 @@ for (const themeMode of ["dark", "light", "black"] as const) {
   });
 }
 
-test("global chat child remains highlighted during the workspace switch gap", async ({ page }) => {
+test("project menu persists pins and confirms scoped removal and history clearing", async ({ page }) => {
+  await seedStaleSelectedWorkspace(page, "dark", "workspace-menu");
+  await page.goto("/");
+  const rows = page.getByTestId("sidebar-workspace-row");
+  const archive = rows.filter({ hasText: "Archive" });
+  const dataFiles = rows.filter({ hasText: "DataFiles" });
+  const dialog = page.getByTestId("workspace-action-confirmation");
+  const openMenu = async (row: typeof archive) => {
+    await row.getByRole("button", { name: "更多", exact: true }).click();
+    return page.getByTestId("sidebar-workspace-menu");
+  };
+
+  await expect(rows.first()).toHaveText("DataFiles");
+  await (await openMenu(archive)).getByRole("menuitem", { name: "置顶", exact: true }).click();
+  await expect(rows.first()).toHaveText("Archive");
+  await expect(archive.getByRole("img", { name: "已置顶" })).toBeVisible();
+  await page.reload();
+  await expect(rows.first()).toHaveText("Archive");
+  await (await openMenu(archive)).getByRole("menuitem", { name: "取消置顶" }).click();
+  await expect(rows.first()).toHaveText("DataFiles");
+
+  await (await openMenu(dataFiles)).getByRole("menuitem", { name: "清空所有会话" }).click();
+  await expect(dialog).toContainText("DataFiles");
+  await expect(dialog.getByRole("button", { name: "取消" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(page.getByTestId("session-item-9101")).toBeVisible();
+  await (await openMenu(dataFiles)).getByRole("menuitem", { name: "清空所有会话" }).click();
+  await dialog.getByRole("button", { name: "确认清空" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(dataFiles).toBeVisible();
+  await expect(page.getByTestId("session-item-9101")).toHaveCount(0);
+  await expect(page.getByTestId("session-item-9103")).toBeVisible();
+  await expect(page.getByTestId("session-item-9201")).toHaveClass(/bg-\[#18181b\]/);
+  expect(await page.evaluate(() => sessionStorage.getItem("sidebar-cleared:/tmp/e2e-sidebar-stale-selected"))).toBe("1");
+  expect(await page.evaluate(() => sessionStorage.getItem("sidebar-cleared:/tmp/Archive"))).toBeNull();
+
+  await (await openMenu(archive)).getByRole("menuitem", { name: "从工作区移除" }).click();
+  await expect(dialog).toContainText("Archive");
+  await dialog.getByRole("button", { name: "取消" }).click();
+  await expect(archive).toBeVisible();
+  await archive.getByRole("button", { name: "Archive", exact: true }).click();
+  await expect(archive.getByTestId("sidebar-workspace-icon")).toHaveClass(/theme-text/);
+  await (await openMenu(archive)).getByRole("menuitem", { name: "从工作区移除" }).click();
+  await dialog.getByRole("button", { name: "确认移除" }).click();
+  await expect(archive).toHaveCount(0);
+  await expect(dataFiles.getByTestId("sidebar-workspace-icon")).toHaveClass(/theme-text/);
+  await page.reload();
+  await expect(dataFiles).toBeVisible();
+  await expect(archive).toHaveCount(0);
+  await page.getByTestId("sidebar-add-workspace").click();
+  await expect(archive).toBeVisible();
+  await expect(page.getByTestId("session-item-9103")).toBeVisible();
+  await expect(page.getByTestId("session-item-9101")).toHaveCount(0);
+});
+
+test("global chat session remains highlighted during the workspace switch gap", async ({ page }) => {
   await seedStaleSelectedWorkspace(page, "dark", "global-switch-gap");
   await page.goto("/");
 
   const workspaceRow = page.getByTestId("sidebar-workspace-row").filter({ hasText: "DataFiles" }).first();
-  const chatRow = page.getByTestId("sidebar-global-chat-row");
   const globalSessionRow = page.getByTestId("session-item-9201");
   const projectSessionRow = page.getByTestId("session-item-9101");
 
-  await expect(chatRow).toHaveClass(/bg-\[#18181b\]/);
   await expect(globalSessionRow).toHaveClass(/bg-\[#18181b\]/);
   await expect(globalSessionRow.locator(":scope > :first-child")).toContainText("Global Chat Session");
   await expect(workspaceRow.getByTestId("sidebar-workspace-icon")).not.toHaveClass(/theme-text/);
@@ -318,7 +441,6 @@ test("background global chat pending decision does not surface in the active pro
   await page.goto("/");
 
   const workspaceRow = page.getByTestId("sidebar-workspace-row").filter({ hasText: "DataFiles" }).first();
-  const chatRow = page.getByTestId("sidebar-global-chat-row");
   const globalSessionRow = page.getByTestId("session-item-9201");
   const projectSessionRow = page.getByTestId("session-item-9101");
 
@@ -328,8 +450,35 @@ test("background global chat pending decision does not surface in the active pro
   await expect(page.getByTestId("execution-capsule-pending-run-decision")).toHaveCount(0);
   await expect(page.getByTestId("execution-capsule-shell")).toHaveCount(0);
 
-  const chatRowClasses = (await chatRow.getAttribute("class"))?.split(/\s+/) ?? [];
   const globalSessionRowClasses = (await globalSessionRow.getAttribute("class"))?.split(/\s+/) ?? [];
-  expect(chatRowClasses).not.toContain("bg-[#18181b]");
   expect(globalSessionRowClasses).not.toContain("bg-[#18181b]");
+});
+
+test("selects an existing global chat directly from a project", async ({ page }) => {
+  await seedStaleSelectedWorkspace(page, "dark", "parallel-project-runs");
+  await page.goto("/");
+
+  const projectSession = page.getByTestId("session-item-9101");
+  const globalSession = page.getByRole("region", { name: "聊天会话" }).getByTestId("session-item-9201");
+  const selectedBackground = /(?:^|\s)bg-\[#18181b\](?:\s|$)/;
+  await expect(projectSession).toHaveClass(selectedBackground);
+  await globalSession.click();
+  await expect(globalSession).toHaveClass(selectedBackground);
+  await expect(projectSession).not.toHaveClass(selectedBackground);
+  await projectSession.click();
+  await expect(projectSession).toHaveClass(selectedBackground);
+  await expect(globalSession).not.toHaveClass(selectedBackground);
+});
+
+test("creates and lists a global chat when the list is empty", async ({ page }) => {
+  await seedStaleSelectedWorkspace(page, "dark", "empty-global");
+  await page.goto("/");
+
+  const sidebar = page.getByTestId("workspace-sidebar");
+  const chatList = sidebar.getByRole("region", { name: "聊天会话" });
+  await expect(chatList).toContainText("暂无聊天");
+  await sidebar.getByTitle("新建聊天").click();
+  const newChat = chatList.locator(':scope > [data-testid^="session-item-"]');
+  await expect(newChat).toContainText("新聊天");
+  await expect(newChat).toHaveClass(/(?:^|\s)bg-\[#18181b\](?:\s|$)/);
 });

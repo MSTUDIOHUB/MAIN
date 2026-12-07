@@ -1,6 +1,6 @@
 import { appendPlanToolResult } from "./planHistory";
 import { runtimeV2PendingGuidance } from "../../lib/runtime-v2/guidance";
-import { buildPlanDecisionJournal } from "../../lib/planDecisionJournal";
+import { buildPlanDecisionJournal, hasConfirmedPlanInterview } from "../../lib/planDecisionJournal";
 import type { RuntimeRunSettlement } from "../../lib/runtimeRunSettlement";
 import { WORK_PLAN_V1_SCHEMA_VERSION, isRuntimeV2ProviderTransportsUnavailableError, type RuntimeV2NormalizedProviderResult, type SealedWorkPlanV1 } from "../../lib/runtime-v2";
 import { runtimeV2CheckpointWriteFailureReason } from "../../lib/runtime-v2/checkpoint";
@@ -447,6 +447,13 @@ export async function runSubmitRuntimeV2Plan(
       const [firstCall] = response.toolCalls;
       if (response.toolCalls.length === 1 && firstCall?.name === SUBMIT_WORK_PLAN_TOOL_NAME) {
         const call = firstCall;
+        const planState = ledger.snapshot()!;
+        if (planState.planInterviewMode === "grill_then_plan" && !hasConfirmedPlanInterview(planState)) {
+          const feedback = "The requested interview needs a confirmed user answer. Use ask_plan_questions before submitting the WorkPlan.";
+          await settlePlanTool({ ledger, run: identity.run, call, status: "blocked", modelContent: feedback });
+          appendPlanToolResult(messages, call.id, feedback);
+          continue;
+        }
         const { joined, resubmit } = await planCollaboration.joinForSubmission();
         if (resubmit || runtimeV2PendingGuidance(ledger.snapshot())) {
           await settlePlanTool({ ledger, run: identity.run, call, status: "blocked" });

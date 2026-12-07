@@ -3,13 +3,13 @@ import { useUnityEditorReconnect } from "./useUnityEditorReconnect";
 import { runtimeV2GuidanceDelivery } from "../lib/runtime-v2/guidance";
 import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { IconAt, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconColumns, IconFile, IconFileText, IconFolder, IconImageIcon, IconLogoM, IconSubagent, IconSubagentClosed, IconTerminal, IconZap } from "./Icons";
+import { IconArrowUp, IconAt, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconColumns, IconFile, IconFileText, IconFolder, IconImageIcon, IconLogoM, IconSubagent, IconSubagentClosed, IconTerminal, IconZap } from "./Icons";
 import StudioHexCheckbox from "./StudioHexCheckbox";
 import TurnTaskProgressCard from "./TurnTaskProgressCard";
 import { renderCompactMarkdownInline, renderCompactMarkdownText } from "./compactMarkdown";
 import type { ExplicitTurnTaskInput } from "../lib/chat/turnTaskProgressModel";
 import ActionCard from "./ActionCard";
-import Composer from "./Composer";
+import Composer, { COMPOSER_BOTTOM_EXTENSION_PX } from "./Composer";
 import JobListCard from "./JobListCard";
 import MarkdownRenderer from "./MarkdownRenderer";
 import StreamingCursor from "./StreamingCursor";
@@ -22,8 +22,9 @@ import { formatSavedPlanDraftForDisplay } from "../lib/planDrafts";
 import PlanReviewCapsule from "./PlanReviewCapsule";
 import PlanApprovalDialog from "./PlanApprovalDialog";
 import { samePlanDocumentRef } from "../lib/planDocuments";
-import { resolveAutoScrollState } from "../lib/chatScroll";
+import { getDistanceFromBottom, resolveAutoScrollState } from "../lib/chatScroll";
 import { parseMessageContent } from "../lib/messageParser";
+import { displaySkillMentions } from "../lib/skillMentions";
 import { sanitizeAssistantDisplayContent, sanitizeVisibleAssistantText } from "../lib/sanitize";
 import { stripLeakedReasoning } from "../lib/normalizedTurn";
 import {
@@ -2182,6 +2183,7 @@ export default function ChatArea({
   handleRejectInline,
   onSendMessage,
   onQuickReply,
+  onOpenSkills,
 }) {
   const language = config.language === "en" ? "en" : "zh";
   const effectiveThemeMode = useEffectiveThemeMode();
@@ -2211,6 +2213,7 @@ export default function ChatArea({
         : `Building the plan for: ${prompt.replace(/\s+/g, " ").trim().slice(0, 28)}`,
     planReady: language === "zh" ? "计划已进入当前回合，可点击查看。" : "The plan is attached to this turn and ready to open.",
     generating: language === "zh" ? "生成中" : "Generating",
+    jumpToLatest: language === "zh" ? "返回对话底部" : "Jump to latest message",
     modelUnselected: language === "zh" ? "未选择模型" : "No model selected",
     cloudLabel: language === "zh" ? "云端" : "Cloud",
     taskTracking: language === "zh" ? "任务跟踪" : "Task Tracking",
@@ -2374,6 +2377,8 @@ export default function ChatArea({
   const chatContainerRef = useRef<HTMLDivElement>(null);
   const turnRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const lastScrollTopRef = useRef(0);
+  const pauseAutoScrollUntilRef = useRef(0);
+  const olderHistoryLoadRef = useRef<{ preservePosition: boolean } | null>(null);
   const previousSessionKeyRef = useRef(activeSessionKey ?? null);
   const previousFirstTurnIdRef = useRef<string | null>(null);
   const [isAutoScroll, setIsAutoScroll] = useState(true);
@@ -2513,7 +2518,12 @@ export default function ChatArea({
     const replacedHistory = previousFirstTurnIdRef.current !== firstTurnId;
     previousSessionKeyRef.current = nextSessionKey;
     previousFirstTurnIdRef.current = firstTurnId;
-    if (!sessionChanged && !replacedHistory) return;
+    if (!sessionChanged && (!replacedHistory || olderHistoryLoadRef.current)) return;
+    if (sessionChanged) {
+      olderHistoryLoadRef.current = null;
+      pauseAutoScrollUntilRef.current = 0;
+      setOlderHistoryLoading(false);
+    }
 
     setPreviewImageItem(null);
     setIsAutoScroll(true);
@@ -2819,8 +2829,9 @@ export default function ChatArea({
 
   const capsuleCompletedCount = capsuleProgressItems.filter((item) => item.complete).length;
   const capsuleProgress = capsuleProgressItems.length > 0 ? Math.round((capsuleCompletedCount / capsuleProgressItems.length) * 100) : 0;
-  const composerPaddingBottom = composerHeight + 32;
-  const capsuleBottom = `calc(env(safe-area-inset-bottom, 0px) + 1.5rem + ${composerHeight + 12}px)`;
+  const composerContentHeight = composerHeight - COMPOSER_BOTTOM_EXTENSION_PX;
+  const composerPaddingBottom = composerContentHeight + 32;
+  const capsuleBottom = `calc(env(safe-area-inset-bottom, 0px) + 1.5rem + ${composerContentHeight + 12}px)`;
   const capsuleTurn = capsuleControlTurn || activeTurn;
   const capsuleTurnBlocks = capsuleTurn
     ? blocksByTurnId.byTurnId.get(capsuleTurn.id) || EMPTY_CHAT_BLOCKS
@@ -2970,7 +2981,8 @@ export default function ChatArea({
     if (!el) return;
 
     const currentScrollTop = el.scrollTop;
-    const nextAutoScroll = resolveAutoScrollState({
+    const atBottom = getDistanceFromBottom(currentScrollTop, el.scrollHeight, el.clientHeight) <= 1;
+    const nextAutoScroll = atBottom || resolveAutoScrollState({
       scrollTop: currentScrollTop,
       previousScrollTop: lastScrollTopRef.current,
       scrollHeight: el.scrollHeight,
@@ -2993,6 +3005,18 @@ export default function ChatArea({
     }
     setActiveVisibleTurnId(visibleConversationTurns.at(-1)?.id || null);
   }, [visibleConversationTurns]);
+
+  const jumpToLatest = (event: React.MouseEvent<HTMLButtonElement>) => {
+    const el = chatContainerRef.current;
+    if (!el) return;
+
+    if (olderHistoryLoadRef.current) olderHistoryLoadRef.current.preservePosition = false;
+    pauseAutoScrollUntilRef.current = 0;
+    el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
+    lastScrollTopRef.current = el.scrollTop;
+    setIsAutoScroll(true);
+    if (event.currentTarget.matches(":focus-visible")) el.focus({ preventScroll: true });
+  };
 
   const togglePanelTab = useCallback((tab: "plan" | "diff" | "terminal" | "subagents" | "file") => {
     const isCurrentlyOpen =
@@ -3097,7 +3121,7 @@ export default function ChatArea({
                   lineHeight: `${Math.max(22, Math.round(resolvedChatFontSize * 1.7))}px`,
                 }}
               >
-                {block.content}
+                {displaySkillMentions(block.content)}
               </div>
             )}
             <UserContextPillRow
@@ -4385,6 +4409,9 @@ export default function ChatArea({
     const el = chatContainerRef.current;
     if (!el) return;
     const rafId = window.requestAnimationFrame(() => {
+      // A wheel or scrollbar move can land before React handles the scroll event.
+      if (performance.now() < pauseAutoScrollUntilRef.current) return;
+      if (el.scrollTop < lastScrollTopRef.current - 2 && getDistanceFromBottom(el.scrollTop, el.scrollHeight, el.clientHeight) > 1) return;
       el.scrollTo({ top: el.scrollHeight, behavior: isStreaming ? "auto" : "smooth" });
       lastScrollTopRef.current = el.scrollTop;
     });
@@ -4608,6 +4635,8 @@ export default function ChatArea({
     </div>
   ) : null;
   const hasExecutionCapsuleControls = !!executionCapsuleControls;
+  const showJumpToLatest = groupedTurns.length > 0 && !isAutoScroll;
+  const capsuleRightInset = showJumpToLatest ? "right-14" : "right-6";
 
   return (
     <div ref={chatAreaRef} className="relative flex min-w-0 flex-1 flex-col bg-[#000000]">
@@ -4693,7 +4722,11 @@ export default function ChatArea({
 
       <div
         ref={chatContainerRef}
+        onWheel={(event) => {
+          if (!event.ctrlKey && event.deltaY < 0) pauseAutoScrollUntilRef.current = performance.now() + 100;
+        }}
         onScroll={handleScroll}
+        tabIndex={-1}
         data-testid="chat-scroll-container"
         className="chat-transcript flex-1 overflow-y-auto px-5 pt-5 transition-[padding-bottom] duration-250 ease-out"
         style={{ paddingBottom: `max(50vh, ${composerPaddingBottom}px)` }}
@@ -4720,17 +4753,24 @@ export default function ChatArea({
                 <button
                   type="button"
                   onClick={() => {
-                    if (olderHistoryLoading) return;
+                    if (olderHistoryLoadRef.current) return;
                     const el = chatContainerRef.current;
-                    const previousScrollHeight = el?.scrollHeight ?? 0;
-                    const previousScrollTop = el?.scrollTop ?? 0;
+                    if (!el) return;
+                    const previousScrollHeight = el.scrollHeight;
+                    const previousScrollTop = el.scrollTop;
+                    const load = {
+                      preservePosition: getDistanceFromBottom(previousScrollTop, previousScrollHeight, el.clientHeight) > 1,
+                    };
+                    olderHistoryLoadRef.current = load;
+                    if (load.preservePosition) setIsAutoScroll(false);
                     setOlderHistoryLoading(true);
                     Promise.resolve(onLoadOlderSessionHistory()).finally(() => {
                       window.requestAnimationFrame(() => {
-                        const latestEl = chatContainerRef.current;
-                        if (latestEl && previousScrollHeight > 0) {
-                          latestEl.scrollTop = latestEl.scrollHeight - previousScrollHeight + previousScrollTop;
-                          lastScrollTopRef.current = latestEl.scrollTop;
+                        if (olderHistoryLoadRef.current !== load) return;
+                        olderHistoryLoadRef.current = null;
+                        if (load.preservePosition && chatContainerRef.current === el) {
+                          el.scrollTop = el.scrollHeight - previousScrollHeight + previousScrollTop;
+                          lastScrollTopRef.current = el.scrollTop;
                         }
                         setOlderHistoryLoading(false);
                       });
@@ -4751,10 +4791,24 @@ export default function ChatArea({
         <div ref={endOfFlowRef} />
       </div>
 
+      {showJumpToLatest && (
+        <button
+          type="button"
+          data-testid="chat-jump-to-latest"
+          aria-label={copy.jumpToLatest}
+          title={copy.jumpToLatest}
+          onClick={jumpToLatest}
+          className="absolute right-3 z-20 grid size-8 cursor-pointer place-items-center rounded-full border border-[var(--surface-border)] bg-[var(--surface-elevated)] text-[var(--surface-text-muted)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-3)] hover:text-[var(--surface-text-strong)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+          style={{ bottom: capsuleBottom }}
+        >
+          <IconArrowUp aria-hidden="true" className="size-4 rotate-180" />
+        </button>
+      )}
+
       {/* Execution capsule */}
       {intentDecisionControls && (
         <div
-          className="absolute left-6 right-6 z-40 flex justify-center"
+          className={`absolute left-6 ${capsuleRightInset} z-40 flex justify-center`}
           style={{ bottom: capsuleBottom }}
         >
           {intentDecisionControls}
@@ -4762,7 +4816,7 @@ export default function ChatArea({
       )}
       {shouldShowMainCapsule && (
         <div
-          className="absolute left-6 right-6 z-30 pointer-events-none flex flex-col transition-all duration-300 ease-out"
+          className={`absolute left-6 ${capsuleRightInset} z-30 pointer-events-none flex flex-col transition-all duration-300 ease-out`}
           style={{
             bottom: capsuleBottom,
             "--capsule-available-height": `max(0px, calc(var(--chat-visible-height, 100dvh) - ${capsuleBottom} - 12px))`,
@@ -5026,6 +5080,7 @@ export default function ChatArea({
         handleRejectInline={handleRejectInline}
         setShowDiff={setShowDiff}
         onSendMessage={onSendMessage}
+        onOpenSkills={onOpenSkills}
         isStreaming={isStreaming}
         isRunActive={composerRunActive}
         turnIngressMode={composerTurnIngress.mode}

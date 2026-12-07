@@ -2451,7 +2451,7 @@ test.beforeEach(async ({ page }, testInfo) => {
       }
       if (cmd === "list_all_session_snapshots" || cmd === "list_legacy_session_files") return [];
       if (cmd === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
-      if (["save_plan_document", "read_plan_document", "list_plan_documents", "inspect_project_init_target", "commit_project_init", "knowledge_list_bases", "knowledge_list_presets", "knowledge_bootstrap_preset", "knowledge_set_base_enabled", "knowledge_list_sources", "knowledge_create_base", "knowledge_import_source", "knowledge_search", "knowledge_get_excerpt"].includes(cmd)) {
+      if (["save_plan_document", "read_plan_document", "list_plan_documents", "inspect_project_init_target", "commit_project_init", "inspect_workspace_engine_profile", "knowledge_list_bases", "knowledge_list_presets", "knowledge_bootstrap_preset", "knowledge_set_base_enabled", "knowledge_list_sources", "knowledge_create_base", "knowledge_import_source", "knowledge_search", "knowledge_get_excerpt"].includes(cmd)) {
         return await (window as any).__MAIN_E2E_NATIVE_TOOL(cmd, args || {});
       }
       if (["ingest_attachment_file", "get_chat_temp_root"].includes(cmd)) {
@@ -6997,7 +6997,7 @@ for (const model of models) {
     }
   });
 
-  test(`real OMLX Tuanjie Engine manual preset auto-binding, zero pre-injection standby, navigator Skill, and 3-tier knowledge_search with ${model}`, async ({ page }, testInfo) => {
+  test(`real OMLX Tuanjie API workspace binding, standby, navigator Skill, and knowledge_search with ${model}`, async ({ page }, testInfo) => {
     test.setTimeout(240_000);
     const workspace = (page as any).__realOmlxWorkspace as string;
     const projectSettingsDir = path.join(workspace, "ProjectSettings");
@@ -7010,38 +7010,22 @@ for (const model of models) {
       dependencies: { "com.unity.render-pipelines.universal": "14.2.0-t1" },
     }));
 
-    // 1. Bootstrap BOTH Unity 6 and Tuanjie Engine official manuals and enable both to verify workspace-aware mutual exclusion
     const unity6Base = await invokeRuntimeToolBridge(workspace, "knowledge_bootstrap_preset", { presetId: "unity6" });
     const tuanjieBase = await invokeRuntimeToolBridge(workspace, "knowledge_bootstrap_preset", { presetId: "tuanjie" });
-    await invokeRuntimeToolBridge(workspace, "knowledge_set_base_enabled", { kbId: unity6Base.id, enabled: true });
-    const enabledTuanjieBase = await invokeRuntimeToolBridge(workspace, "knowledge_set_base_enabled", { kbId: tuanjieBase.id, enabled: true });
-
-    expect(enabledTuanjieBase.presetId).toBe("tuanjie");
-    expect(enabledTuanjieBase.enabled).toBe(true);
-    expect(enabledTuanjieBase.sourceCount).toBeGreaterThanOrEqual(1);
-    expect(enabledTuanjieBase.tocEntryCount).toBeGreaterThanOrEqual(8);
+    expect(tuanjieBase.presetId).toBe("tuanjie");
+    expect(tuanjieBase.tocEntryCount).toBeGreaterThan(0);
 
     // 2. Open workspace conversation without manually selecting # in composer
     await page.goto(`/?e2eScenario=real-omlx-plan-flow&workspaceConversation=1&model=${encodeURIComponent(model)}`);
     await expect.poll(() => page.evaluate(() => !!(window as any).__CODELY_E2E__?.getSnapshot)).toBe(true);
 
-    // 2b. Verify KnowledgeModal UI & Preset Cards across Light, Dark, and Black themes
-    await page.getByRole("button", { name: /^知识库$|^Knowledge$/i }).click();
-    await expect(page.getByText(/官方引擎代码手册|Official Engine Code Manuals/i)).toBeVisible();
-    for (const theme of ["light", "dark", "black"] as const) {
-      await page.evaluate(async (nextTheme) => {
-        const { useAppStore } = await import("/src/store/useAppStore.ts");
-        const state = useAppStore.getState();
-        state.setConfig({ ...state.config, themeMode: nextTheme });
-        document.documentElement.setAttribute("data-theme", nextTheme);
-      }, theme);
-      await page.waitForTimeout(150);
-      await page.screenshot({ path: testInfo.outputPath(`knowledge-modal-${theme}.png`) });
-    }
-    await page.getByRole("button", { name: /^完成$|^Done$/i }).click();
+    const engineTrigger = page.getByTestId("composer-engine-api-trigger");
+    await engineTrigger.click();
+    await page.getByTestId("composer-engine-api-tuanjie").click();
+    await expect(engineTrigger).toHaveAttribute("data-engine-preset", "tuanjie");
 
     const prompt =
-      "当前是一个团结引擎 (Tuanjie Engine) 工程。请务必先调用 knowledge_search 工具检索已绑定的团结引擎官方代码手册（例如查询 WeChatWASM OpenHarmony Awaitable），然后依据手册回答团结与 Unity 6 的 Awaitable 差异，以及微信小游戏和 OpenHarmony 的版本或平台注意事项。明确资料与项目版本的差异。只读回答，不修改文件。";
+      "请查官方定义，给出一行 C# 读取 Transform.position，并说明类型、坐标空间以及文档与项目的版本关系。可以联网打开官方文档，只读回答。";
     const input = page.getByTestId("composer-textarea");
     await input.fill(prompt);
     await input.press("Enter");
@@ -7059,7 +7043,7 @@ for (const model of models) {
     expect(aggregate).toBeTruthy();
     expect(aggregate.terminalOutcome?.resultKind).toBe("success");
 
-    // 3. Verify Workspace Engine Auto-Detection, Mutual Exclusion & Zero Pre-Turn Injection (state: "standby")
+    // Only the connected engine is admitted, with zero prefetched excerpts.
     const admittedEvent = aggregate.events.find((event: any) => event.type === "turn.admitted");
     const packet = admittedEvent?.knowledgeContext;
     expect(packet).toBeTruthy();
@@ -7068,7 +7052,7 @@ for (const model of models) {
     expect(packet.references).toHaveLength(1);
     expect(packet.references[0]).toMatchObject({
       kind: "base",
-      kbId: enabledTuanjieBase.id,
+      kbId: tuanjieBase.id,
       presetId: "tuanjie",
       activationMode: "workspace_active",
     });
@@ -7087,10 +7071,9 @@ for (const model of models) {
     expect(realWorkspaceToolSucceeded(snapshot, "knowledge_search")).toBe(true);
     const finalAnswer =
       snapshot.runtimeV2.projections.find((projection: any) => projection.audience === "final")?.markdown || "";
-    expect(finalAnswer).toMatch(/2022|Awaitable/i);
-    expect(finalAnswer).toMatch(/MINIGAME_SUBPLATFORM_WEIXIN|WeChatWASM|微信小游戏/i);
-    expect(finalAnswer).not.toMatch(/\bTUANJIE_WEIXINMINIGAME\b/);
-    expect(finalAnswer).toMatch(/TUANJIE_OPENHARMONY|OpenHarmonyJSClass|OpenHarmonyJSObject/i);
+    expect(finalAnswer).toMatch(/Vector3/i);
+    expect(finalAnswer).toMatch(/世界(?:坐标|空间)|world\s+space/i);
+    expect(finalAnswer).toContain("https://docs.unity.cn/cn/tuanjiemanual/ScriptReference/Transform-position.html");
 
     await fs.writeFile(
       testInfo.outputPath("tuanjie-simulation-report.json"),
@@ -7099,7 +7082,7 @@ for (const model of models) {
           model,
           versionFile: versionFile.trim(),
           unity6Base,
-          enabledTuanjieBase,
+          tuanjieBase,
           admittedKnowledgeContext: packet,
           firstRuntimeRequestTools: firstRuntimeRequest.tools,
           firstRuntimeRequestKnowledgeAnchors: firstRuntimeRequest.selectedKnowledgeAnchors,

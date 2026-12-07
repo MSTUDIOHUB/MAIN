@@ -59,7 +59,8 @@ export async function runRuntimeV2PlanInterview(input: RuntimeV2PlanRunnerInput)
   // Ordinary workspace /plan runs go directly to the unified WorkPlan runner,
   // where the model decides whether genuine ambiguity warrants ask_plan_questions.
   if (!hasExplicitInterview && input.context.runWorkspace) return null;
-  const resolvedPurpose = existing
+  const interviewMode = existing?.aggregate.planInterviewMode ?? input.context.planInterviewMode;
+  const resolvedPurpose = interviewMode === "grill_then_plan" ? undefined : existing
     ? existing.aggregate.planPurpose || (interviewQuestions.length > 0 ? "plan" : undefined)
     : input.context.planPurpose;
   input = {
@@ -67,6 +68,7 @@ export async function runRuntimeV2PlanInterview(input: RuntimeV2PlanRunnerInput)
     context: {
       ...input.context,
       ...(resolvedPurpose ? { planPurpose: resolvedPurpose } : { planPurpose: undefined }),
+      planInterviewMode: interviewMode,
       workspaceInstructionContext: existing?.aggregate.workspaceInstructionContext ?? input.context.workspaceInstructionContext,
       knowledgeContext: existing ? existing.aggregate.knowledgeContext : input.context.knowledgeContext,
     },
@@ -80,6 +82,7 @@ export async function runRuntimeV2PlanInterview(input: RuntimeV2PlanRunnerInput)
   if (!existing) {
     const admission = resolveRuntimeV2ObjectiveAdmission(input.context, turn.userPrompt);
     await ledger.append({ type: "turn.admitted", turn: identity.turn, strategy: "plan", ...(input.context.planPurpose ? { planPurpose: input.context.planPurpose } : {}), ...(typeof input.context.workspaceInstructionContext === "string" ? { workspaceInstructionContext: input.context.workspaceInstructionContext } : {}), ...(input.context.knowledgeContext ? { knowledgeContext: input.context.knowledgeContext } : {}), networkRead: normalizeNetworkRead(input.context.networkRead),
+      ...(input.context.planInterviewMode ? { planInterviewMode: input.context.planInterviewMode } : {}),
       objective: admission.objective, constraints: admission.constraints, ...(admission.capabilityRestrictions !== undefined ? { capabilityRestrictions: admission.capabilityRestrictions } : {}), ...(admission.approvalRequiredCapabilities !== undefined ? { approvalRequiredCapabilities: admission.approvalRequiredCapabilities } : {}),
       acceptanceCriteria: admission.acceptanceCriteria.map(item => item.text), acceptanceCriterionIds: admission.acceptanceCriteria.map(item => item.id),
       ...(admission.acceptanceCriteria.some(item => item.evidenceRequirement) ? { acceptanceEvidenceRequirements: admission.acceptanceCriteria.map(item => item.evidenceRequirement ?? null) } : {}),

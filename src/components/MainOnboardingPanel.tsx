@@ -4,14 +4,12 @@ type Props = {
   language: "zh" | "en";
   themeMode: "light" | "dark" | "black";
   onDismiss: () => void;
-  onOpenSlashCommands: () => void;
 };
 
 export default function MainOnboardingPanel({
   language,
   themeMode,
   onDismiss,
-  onOpenSlashCommands,
 }: Props) {
   const dismissButtonRef = useRef<HTMLButtonElement>(null);
   const isEnglish = language === "en";
@@ -78,7 +76,7 @@ export default function MainOnboardingPanel({
           {
             label: "Context",
             title: "@ Reference files",
-            description: "Type @ or use the @ button to add exact workspace files. Use + to attach files that are outside the current workspace.",
+            description: "Type @ to reference project files. Use + to attach files from outside the project.",
           },
           {
             label: "Knowledge",
@@ -101,8 +99,6 @@ export default function MainOnboardingPanel({
             description: "The shield controls non-destructive approvals. The collaboration button lets MAIN use available child capacity for independent work.",
           },
         ],
-        openSlash: "Browse / commands",
-        note: "Game-development and MCP work now stay in the same MAIN agent loop. Configured tools remain subject to the current workspace and approval boundaries.",
       }
     : {
         title: "MAIN 使用指南",
@@ -117,7 +113,7 @@ export default function MainOnboardingPanel({
           {
             label: "上下文",
             title: "@ 引用文件",
-            description: "输入 @ 或点击 @ 按钮可精确引用工作区文件；使用 + 可以附加当前工作区之外的文件。",
+            description: "输入 @ 可引用项目中的文件。点击 + 可以附加项目外的文件。",
           },
           {
             label: "知识库",
@@ -127,7 +123,7 @@ export default function MainOnboardingPanel({
           {
             label: "技能",
             title: "$ 技能快捷菜单",
-            description: "输入 $ 搜索当前已添加且启用的技能；↑↓ 选择，Enter / Tab 插入，Esc 关闭。已关闭来源的技能不会出现在菜单中。",
+            description: "输入 $ 搜索当前已添加且启用的技能。↑↓ 选择，Enter / Tab 插入，Esc 关闭。已关闭来源的技能不会出现在菜单中。",
           },
           {
             label: "工作流",
@@ -140,8 +136,6 @@ export default function MainOnboardingPanel({
             description: "盾牌按钮控制非破坏性操作的自动批准；协作按钮允许 MAIN 为独立任务使用可用的子智能体容量。",
           },
         ],
-        openSlash: "浏览 / 命令",
-        note: "游戏开发与 MCP 工作现在统一进入 MAIN 的 agent loop；已配置工具仍受当前工作区范围和审批边界约束。",
       };
 
   useEffect(() => {
@@ -196,7 +190,7 @@ export default function MainOnboardingPanel({
           <div
             key={card.title}
             data-guide-card
-            className="rounded-2xl border px-4 py-3 md:last:col-span-2"
+            className="rounded-2xl border px-4 py-3"
             style={cardStyle}
           >
             <div className="text-[11px] font-semibold uppercase tracking-[0.18em]" style={stepLabelStyle}>
@@ -212,20 +206,6 @@ export default function MainOnboardingPanel({
         ))}
       </div>
 
-      <div className="flex flex-col gap-3 border-t px-4 pb-4 pt-3 md:flex-row md:items-center md:justify-between" style={dividerStyle}>
-        <div className="text-[11px] leading-relaxed md:max-w-[72%]" style={bodyStyle}>
-          {copy.note}
-        </div>
-        <button
-          type="button"
-          data-testid="main-onboarding-open-slash"
-          onClick={onOpenSlashCommands}
-          className="shrink-0 rounded-full border px-3.5 py-1.5 text-[11px] font-semibold text-white transition-colors hover:opacity-90"
-          style={{ borderColor: "var(--accent)", backgroundColor: "var(--accent)" }}
-        >
-          {copy.openSlash}
-        </button>
-      </div>
     </section>
   );
 }

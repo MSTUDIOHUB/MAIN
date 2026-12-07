@@ -1,0 +1,18 @@
+These marks identify the third-party engines documented in MAIN. MAIN is an independent project.
+
+Unity documentation icon
+Source https://docs.unity.com/icon.svg?2c1df8490d5770f8
+Unity and the Unity logo are trademarks or registered trademarks of Unity Technologies or its affiliates.
+
+Tuanjie editor application icon
+Source Tuanjie Editor 2022.3.62t16, UnityAppIcon.icns
+Tuanjie Engine and the Tuanjie Engine logo are trademarks of Unity China or its affiliates.
+
+Unreal Engine editor icon
+Source Epic Games Launcher, UnrealEditorServices.icns
+Unreal and Unreal Engine are trademarks or registered trademarks of Epic Games, Inc.
+
+Godot Engine icon
+Copyright (c) 2017 Andrea Calabró
+Source https://godotengine.org/assets/press/icon_color.svg
+Licensed under CC BY 4.0 https://creativecommons.org/licenses/by/4.0/

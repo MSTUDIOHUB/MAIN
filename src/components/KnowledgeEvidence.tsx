@@ -3,11 +3,16 @@ import type { KnowledgeContextPacket } from "../lib/knowledgeReferences";
 export default function KnowledgeEvidence({ packet, language }: { packet?: KnowledgeContextPacket; language: "zh" | "en" }) {
   if (!packet?.references.length) return null;
   const zh = language === "zh";
+  if (packet.state === "standby") {
+    const manuals = packet.references.map(ref => ref.label || ref.kbId).join(" · ");
+    return <p className="mt-2 text-xs" data-testid="knowledge-evidence" style={{ color: "var(--surface-text-muted)" }}>
+      {zh ? "按需查阅" : "Available on demand"} · {manuals}
+    </p>;
+  }
   const overview = packet.hits.some(hit => hit.retrievalKind === "source_overview");
   const omittedAll = !packet.hits.length && !!packet.omittedHits;
   const label = packet.state === "stale" ? (zh ? "资料已变化，请重新选择" : "Sources changed; select again")
     : packet.state === "error" ? (zh ? "资料检索失败" : "Source retrieval failed")
-      : packet.state === "standby" ? (zh ? "官方手册已绑定 · 按需检索" : "Official manual available on demand")
       : omittedAll ? (zh ? "资料片段超出本轮上下文预算" : "Source excerpts exceeded this Run's context budget")
         : packet.state === "no_hits" ? (zh ? "所选资料没有匹配片段" : "No matching excerpts in selected sources")
           : overview ? (zh ? "所选资料 · 有限开头概览" : "Selected source · limited opening overview")
@@ -15,7 +20,7 @@ export default function KnowledgeEvidence({ packet, language }: { packet?: Knowl
   const note = overview
     ? (zh ? "没有词面匹配，展示所选单篇资料的开头供继续读取。这不是检索命中，也不是全文总结。" : "No lexical match. This opening from the selected document supports further reading; it is not a search match or a complete summary.")
     : omittedAll ? (zh ? "本轮没有放入可引用的资料正文。请缩小所选范围或聚焦问题后重试。" : "No source text fits this Run. Narrow the selection or focus the question and try again.")
-      : packet.state === "retrieved" || packet.state === "standby" ? "" : packet.note;
+      : packet.state === "retrieved" ? "" : packet.note;
   return <details className="mt-2 max-w-full rounded-lg border px-3 py-2 text-xs" data-testid="knowledge-evidence"
     style={{ borderColor: "var(--surface-border)", background: "var(--surface-1)", color: "var(--surface-text)" }}>
     <summary className="cursor-pointer">{label}</summary>

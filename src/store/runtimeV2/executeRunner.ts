@@ -67,6 +67,7 @@ import { projectFiniteValidationCommands } from "./executionProviderContext";
 import { isProjectBaselineForWorkspace } from "../../lib/workspaceAdmission";
 import { pausedAgentLoopOutcome } from "../../lib/runOutcome";
 import { executionRecoveryOptions, finishPendingExecutionVerification, projectRuntimeV2ExecutionBlocker } from "./executionBlocker";
+import { pendingExecutionQuestion } from "./executionQuestionControl";
 import { admitExecuteSessionSourceCarryover } from "./sessionSourceCarryover";
 import { createRuntimeV2PlanReviewCommit, resolveApprovedRuntimeV2WorkPlanFromAggregate } from "./workPlanAdapter";
 import { deriveProactiveCollaboration } from "./proactiveSubagents";
@@ -394,7 +395,7 @@ export async function runSubmitRuntimeV2Execute(
       if (before.run?.status === "paused") {
         if (before.run.blocker?.decision && before.run.blocker.decision !== "stop") {
           await controller.resumeRun(before.run.blocker.requestId);
-          if (before.run.blocker.decision === "recheck") {
+          if (before.run.blocker.decision === "recheck" && before.run.blocker.reasonCode !== "user_questionnaire") {
             live.messages.push({ role: "system", content: before.run.blocker.decisionSource === "editor_reconnected"
               ? "The exact project Editor became available. Recheck the committed files under the existing authority."
               : "The user requested a recheck of the paused prerequisite. Re-observe the exact prerequisite before retrying; no extra permissions or acceptance were granted." });
@@ -404,6 +405,13 @@ export async function runSubmitRuntimeV2Execute(
         }
         projectRuntimeV2ExecutionBlocker({ aggregate: before, get: input.get, set: input.set, language: input.context.phaseLanguage });
         return createRuntimeV2RunnerSettlement(input.context, pausedAgentLoopOutcome(before.run.blocker?.reasonCode || "action_required", "action_required"));
+      }
+      const question = pendingExecutionQuestion(before);
+      if (question) {
+        if (await controller.driveOnce({ joinBeforeUserInput: true })) continue;
+        signal.throwIfAborted();
+        await controller.pauseRun(question);
+        continue;
       }
       const finishPending = finishPendingExecutionVerification(before, input.context.phaseLanguage);
       if (finishPending) {

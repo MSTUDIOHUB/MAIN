@@ -72,6 +72,7 @@ export interface QueuedUserMessage {
   knowledgeReferences?: readonly import("./knowledgeReferences").KnowledgeReference[];
   /** Preserve the resolved workflow contract across the busy-run queue. */
   runtimeIntentOverride?: ResolvedRunIntent;
+  planInterviewMode?: import("./grillMe").PlanInterviewMode;
 
 
   /** User guidance captured with the authorized continuation; never rebuilt from queue text. */

@@ -1,6 +1,13 @@
 import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
 import { validateUserChoiceAnswer } from "./userQuestions";
 
+export function hasConfirmedPlanInterview(aggregate: TurnAggregateV1): boolean {
+  const requests = new Set(aggregate.events.flatMap(event =>
+    event.type === "run.paused" && event.blocker.questionnaire?.purpose === "plan_interview" ? [event.blocker.requestId] : []));
+  return aggregate.events.some(event => event.type === "run.decision_recorded" &&
+    event.choice !== "stop" && !!event.answer && requests.has(event.requestId));
+}
+
 /** Complete user-owned decisions projected from the canonical ledger. This
  * is neither assumptions nor execution approval, and has no model/store copy. */
 export function buildPlanDecisionJournal(aggregate: TurnAggregateV1 | null | undefined): string | undefined {

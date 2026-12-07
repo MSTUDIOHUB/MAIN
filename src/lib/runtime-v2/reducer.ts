@@ -1,6 +1,7 @@
 import type { RuntimeV2RunState, TurnAggregateV1 } from "./aggregate";
 import { normalizeTurnApprovalCapabilities, normalizeTurnCapabilityRestrictions } from "../turnCapabilities";
 import { normalizeUserQuestionnaire, validateUserChoiceAnswer } from "../userQuestions";
+import { isPlanInterviewMode } from "../grillMe";
 import {
   RUNTIME_V2_EVENT_SCHEMA_VERSION,
   type RuntimeV2Phase,
@@ -180,6 +181,7 @@ function createInitialAggregate(event: Extract<RuntimeV2Event, { type: "turn.adm
     turn: event.turn,
     strategy: event.strategy,
     ...(event.planPurpose ? { planPurpose: event.planPurpose } : {}),
+    ...(event.planInterviewMode ? { planInterviewMode: event.planInterviewMode } : {}),
     ...(typeof event.workspaceInstructionContext === "string" ? { workspaceInstructionContext: event.workspaceInstructionContext } : {}),
     ...(event.knowledgeContext ? { knowledgeContext: event.knowledgeContext } : {}),
     ...(event.networkRead ? { networkRead: event.networkRead } : {}),
@@ -298,7 +300,9 @@ export function tryTransition(
       return rejection(null, "initial_event_required");
     }
     if ((event.workspaceInstructionContext !== undefined && typeof event.workspaceInstructionContext !== "string") ||
-      (event.planPurpose !== undefined && event.planPurpose !== "plan" && event.planPurpose !== "rules")) return rejection(null, "invalid_event_schema");
+      (event.planPurpose !== undefined && event.planPurpose !== "plan" && event.planPurpose !== "rules") ||
+      (event.planInterviewMode !== undefined && (!isPlanInterviewMode(event.planInterviewMode) || event.strategy !== "plan" ||
+        event.planPurpose === "rules" || (event.planInterviewMode === "grill_then_plan" && event.planPurpose !== undefined)))) return rejection(null, "invalid_event_schema");
     if (!isValidRuntimeV2PlanDraftSourceAdmission(event)) return rejection(null, "invalid_event_schema");
     return { disposition: "applied", state: createInitialAggregate(event) };
   }

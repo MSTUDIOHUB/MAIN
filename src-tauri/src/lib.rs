@@ -3947,14 +3947,24 @@ fn canonicalize_workspace_path(path: String) -> Result<String, String> {
         .to_string())
 }
 
+pub use workspace_engine::EngineProfile;
+
+pub fn inspect_workspace_engine_profile_in_workspace(
+    workspace: &Path,
+    context_paths: &[String],
+    project_root_hint: Option<&str>,
+) -> Option<EngineProfile> {
+    workspace_engine::inspect(workspace, context_paths, project_root_hint)
+}
+
 #[tauri::command]
 async fn inspect_workspace_engine_profile(
     workspace: String,
     context_paths: Vec<String>,
     project_root_hint: Option<String>,
-) -> Result<Option<workspace_engine::EngineProfile>, String> {
+) -> Result<Option<EngineProfile>, String> {
     run_file_read_io(move || {
-        Ok(workspace_engine::inspect(
+        Ok(inspect_workspace_engine_profile_in_workspace(
             Path::new(workspace.trim()),
             &context_paths,
             project_root_hint.as_deref(),
@@ -11525,7 +11535,14 @@ fn extract_property_signature(line: &str, access: &str, name: &str) -> String {
 
 // region: Protocol Package 管理
 
-use agent_skills::{discover_personal_agent_skills, read_agent_skill_resource};
+use agent_skills::{
+    discover_personal_agent_skills, list_registered_local_agent_skill_paths, read_agent_skill_resource,
+    register_local_agent_skill, unregister_local_agent_skill,
+};
+pub use agent_skills::{
+    discover_personal_agent_skills_in_app_data, list_registered_local_agent_skill_paths_in_app_data,
+    register_local_agent_skill_in_app_data, unregister_local_agent_skill_in_app_data, SkillPathScope,
+};
 #[cfg(test)]
 use agent_skills::discover_agent_skills_in_root;
 
@@ -12571,8 +12588,97 @@ fn knowledge_rebuild_base(
 }
 
 #[tauri::command]
-fn knowledge_list_presets() -> Vec<knowledge::presets::EngineManualPreset> {
-    knowledge::presets::list_engine_manual_presets()
+fn knowledge_list_presets(app: AppHandle) -> Result<Vec<knowledge::presets::EngineManualPreset>, String> {
+    let app_data_dir = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    list_engine_manual_presets_in_app_data(&app_data_dir)
+}
+
+pub fn list_engine_manual_presets_in_app_data(
+    app_data_dir: &Path,
+) -> Result<Vec<knowledge::presets::EngineManualPreset>, String> {
+    let mut presets = knowledge::unity_releases::list_presets(app_data_dir)?;
+    presets.extend(knowledge::tuanjie_releases::list_presets(app_data_dir)?);
+    presets.extend(knowledge::presets::list_engine_manual_presets().into_iter()
+        .filter(|preset| !matches!(preset.engine_family.as_str(), "unity6" | "tuanjie" | "godot")));
+    presets.extend(knowledge::godot_releases::list_presets(app_data_dir)?);
+    Ok(presets)
+}
+
+pub async fn refresh_unity_versions_in_app_data(
+    app_data_dir: &Path,
+) -> Result<Vec<knowledge::presets::EngineManualPreset>, String> {
+    let page = web_search::fetch_official_document(
+        knowledge::unity_releases::UNITY_RELEASE_SELECTOR,
+        true,
+        &knowledge::unity_releases::allows_selector_url,
+    ).await?;
+    if page.truncated {
+        return Err("KNOWLEDGE_UNITY_RELEASE_SELECTOR_TRUNCATED".into());
+    }
+    let releases = knowledge::unity_releases::parse_release_selector(&page.content)?;
+    knowledge::unity_releases::cache_releases(app_data_dir, releases)?;
+    list_engine_manual_presets_in_app_data(app_data_dir)
+}
+
+#[tauri::command]
+async fn knowledge_refresh_unity_versions(app: AppHandle) -> Result<Vec<knowledge::presets::EngineManualPreset>, String> {
+    let app_data_dir = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    refresh_unity_versions_in_app_data(&app_data_dir).await
+}
+
+pub async fn refresh_godot_versions_in_app_data(
+    app_data_dir: &Path,
+) -> Result<Vec<knowledge::presets::EngineManualPreset>, String> {
+    let page = web_search::fetch_official_document(
+        knowledge::godot_releases::GODOT_RELEASE_SELECTOR,
+        true,
+        &knowledge::godot_releases::allows_selector_url,
+    ).await?;
+    if page.truncated {
+        return Err("KNOWLEDGE_GODOT_RELEASE_SELECTOR_TRUNCATED".into());
+    }
+    let releases = knowledge::godot_releases::parse_release_selector(&page.content)?;
+    knowledge::godot_releases::cache_releases(app_data_dir, releases)?;
+    list_engine_manual_presets_in_app_data(app_data_dir)
+}
+
+#[tauri::command]
+async fn knowledge_refresh_godot_versions(app: AppHandle) -> Result<Vec<knowledge::presets::EngineManualPreset>, String> {
+    let app_data_dir = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    refresh_godot_versions_in_app_data(&app_data_dir).await
+}
+
+pub async fn refresh_tuanjie_versions_in_app_data(
+    app_data_dir: &Path,
+) -> Result<Vec<knowledge::presets::EngineManualPreset>, String> {
+    use knowledge::tuanjie_releases as releases;
+    let (selector, current) = futures_util::try_join!(
+        web_search::fetch_official_document(releases::TUANJIE_RELEASE_SELECTOR, true, &releases::allows_release_url),
+        web_search::fetch_official_document(releases::TUANJIE_CURRENT_REFERENCE, true, &releases::allows_release_url),
+    )?;
+    if selector.truncated || current.truncated {
+        return Err("KNOWLEDGE_TUANJIE_RELEASE_SOURCE_TRUNCATED".into());
+    }
+    let mut versions = releases::parse_release_selector(&selector.content)?;
+    let current = releases::published_release(&current.content)
+        .ok_or("KNOWLEDGE_TUANJIE_CURRENT_RELEASE_UNAVAILABLE")?;
+    let reference = web_search::fetch_official_document(
+        &releases::versioned_reference(current), true, &releases::allows_release_url,
+    ).await;
+    if reference.is_ok_and(|reference| !reference.truncated
+        && releases::exact_release_from_url(&reference.final_url) == Some(current)
+        && releases::published_release(&reference.content) == Some(current))
+    {
+        releases::mark_current(&mut versions, current);
+    }
+    releases::cache_releases(app_data_dir, &versions)?;
+    list_engine_manual_presets_in_app_data(app_data_dir)
+}
+
+#[tauri::command]
+async fn knowledge_refresh_tuanjie_versions(app: AppHandle) -> Result<Vec<knowledge::presets::EngineManualPreset>, String> {
+    let app_data_dir = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    refresh_tuanjie_versions_in_app_data(&app_data_dir).await
 }
 
 fn emit_preset_progress(
@@ -12599,32 +12705,15 @@ pub async fn bootstrap_preset_in_app_data(
     preset_id: &str,
     app: Option<&AppHandle>,
 ) -> Result<knowledge::KnowledgeBase, String> {
+    use futures_util::StreamExt;
+
     let preset = knowledge::presets::find_engine_manual_preset(preset_id)
         .ok_or_else(|| format!("未知的引擎手册预设: {preset_id}"))?;
     let base = knowledge::ensure_preset_knowledge_base(app_data_dir, &preset)?;
     set_import_cancelled(&base.id, false);
     let cancelled = || is_import_cancelled(&base.id);
-    let total = 1 + preset.toc_urls.len() + preset.seed_urls.len();
-    let mut current = 1;
-    let transport = PublicKnowledgeTransport { lease: None };
-
-    for doc in &preset.builtin_docs {
-        knowledge::append_preset_document(
-            app_data_dir,
-            &base,
-            &preset,
-            knowledge::PresetDocument {
-                title: &doc.title,
-                content: &doc.content,
-                source_url: &doc.source_url,
-                builtin_summary: true,
-                truncated: false,
-            },
-            None,
-            cancelled,
-        )?;
-    }
-    knowledge::replace_toc_snapshot(app_data_dir, &base, "builtin", &preset.builtin_toc_entries)?;
+    let total = preset.toc_urls.len();
+    let mut current = 0;
     emit_preset_progress(
         app,
         &base,
@@ -12634,49 +12723,39 @@ pub async fn bootstrap_preset_in_app_data(
         total,
     );
 
+    let shared_preset = std::sync::Arc::new(preset.clone());
+    let fetches = futures_util::stream::iter(preset.toc_urls.clone()).map(move |toc_url| {
+        let preset = shared_preset.clone();
+        async move {
+            let fetched = PublicKnowledgeTransport { lease: None }.fetch(&preset, &toc_url, true).await;
+            (toc_url, fetched)
+        }
+    }).buffer_unordered(4);
+    futures_util::pin_mut!(fetches);
     let mut incomplete = false;
-    for toc_url in &preset.toc_urls {
+    while let Some((toc_url, fetched)) = fetches.next().await {
         if cancelled() {
             break;
         }
         current += 1;
-        emit_preset_progress(app, &base, "toc_indexing", toc_url, current, total);
-        let result = match transport.fetch(&preset, toc_url, true).await {
+        emit_preset_progress(app, &base, "toc_indexing", &toc_url, current, total);
+        let result = match fetched {
             Ok(fetched)
                 if !fetched.truncated
                     && !cancelled()
-                    && (toc_url.ends_with("/docdata/toc.json")
-                        == url::Url::parse(&fetched.final_url)
-                            .is_ok_and(|url| url.path().ends_with("/docdata/toc.json"))) =>
+                    && (preset.engine_family != "godot" || fetched.final_url == toc_url)
+                    && (!toc_url.contains("/docdata/")
+                        || url::Url::parse(&fetched.final_url).is_ok_and(|url| {
+                            toc_url.ends_with(url.path()) && url.path().ends_with(".json")
+                        })) =>
             {
                 knowledge::presets::parse_toc_payload(&preset, &fetched.final_url, &fetched.content)
                     .and_then(|entries| {
-                        knowledge::replace_toc_snapshot(app_data_dir, &base, toc_url, &entries)
+                        let snapshot = preset.catalog_snapshot_key(&toc_url);
+                        knowledge::replace_toc_snapshot(app_data_dir, &base, &snapshot, &entries)
                     })
             }
             _ => Err("KNOWLEDGE_TOC_FETCH_INCOMPLETE".into()),
-        };
-        if result.is_err() {
-            incomplete = true;
-        }
-    }
-
-    for seed_url in &preset.seed_urls {
-        if cancelled() {
-            break;
-        }
-        current += 1;
-        emit_preset_progress(app, &base, "fetching", seed_url, current, total);
-        let result = match transport.fetch(&preset, seed_url, false).await {
-            Ok(fetched) => knowledge::append_preset_document(
-                app_data_dir,
-                &base,
-                &preset,
-                preset_document_from_fetch(&fetched, &preset.name),
-                None,
-                cancelled,
-            ),
-            Err(error) => Err(error),
         };
         if result.is_err() {
             incomplete = true;
@@ -12691,11 +12770,10 @@ pub async fn bootstrap_preset_in_app_data(
         "done"
     };
     emit_preset_progress(app, &base, status, &preset.entry_url, current, total);
+    let updated = knowledge::record_preset_sync_status(app_data_dir, &base, status)?;
     if cancelled() {
         return Err("知识库预设获取已取消".into());
     }
-    let mut updated = knowledge::get_knowledge_base(app_data_dir, &base.id)?;
-    updated.preset_sync_status = Some(status.into());
     Ok(updated)
 }
 
@@ -12744,9 +12822,9 @@ struct PublicKnowledgeTransport<'a> {
 impl PublicKnowledgeTransport<'_> {
     async fn request<T>(
         &self,
+        deadline: Duration,
         future: impl std::future::Future<Output = Result<T, String>> + Send,
     ) -> Result<T, String> {
-        let deadline = Duration::from_secs(16);
         match self.lease {
             Some(lease) => await_guarded_abortable_phase(lease, deadline, future)
                 .await
@@ -12770,7 +12848,8 @@ impl KnowledgeTransport for PublicKnowledgeTransport<'_> {
         preserve_markup: bool,
     ) -> Result<web_search::WebFetchResponse, String> {
         let allows_url = |target: &url::Url| preset.allows_document_url(target);
-        self.request(web_search::fetch_official_document(
+        let deadline = web_search::official_document_timeout(url, preserve_markup) + Duration::from_secs(1);
+        self.request(deadline, web_search::fetch_official_document(
             url,
             preserve_markup,
             &allows_url,
@@ -12783,7 +12862,7 @@ impl KnowledgeTransport for PublicKnowledgeTransport<'_> {
         query: String,
         provider: &str,
     ) -> Result<Vec<web_search::WebSearchResultItem>, String> {
-        self.request(web_search::web_search(
+        self.request(Duration::from_secs(16), web_search::web_search(
             query,
             Some(provider.to_owned()),
             Some(8),
@@ -12825,10 +12904,7 @@ async fn search_knowledge_with_transport(
 ) -> Result<knowledge::KnowledgeSearchResult, String> {
     let resolved_limit = limit.unwrap_or(8);
     let mut result = knowledge::search(app_data_dir, query, references, resolved_limit)?;
-    if !result.hits.is_empty()
-        || matches!(policy, KnowledgeLookupPolicy::Local)
-        || references.is_empty()
-    {
+    if matches!(policy, KnowledgeLookupPolicy::Local) || references.is_empty() {
         return Ok(result);
     }
 
@@ -12853,28 +12929,33 @@ async fn search_knowledge_with_transport(
     }
     let base = knowledge::get_knowledge_base(app_data_dir, kb_id)?;
     let Some(preset) = knowledge::presets::find_engine_manual_preset(preset_id).filter(|preset| {
-        base.enabled && base.preset_id.as_deref() == Some(preset.preset_id.as_str())
+        base.preset_id.as_deref() == Some(preset.preset_id.as_str())
     }) else {
         return Ok(result);
     };
+    if knowledge::has_relevant_official_hit(&result, kb_id) {
+        return Ok(result);
+    }
 
     let mut attempted_tiers = vec!["local".into(), "official_toc".into()];
     let mut hydrated_count = 0;
     let mut failures = 0;
-    let candidates = knowledge::search_unhydrated_toc_entries(app_data_dir, kb_id, query, 2)?;
-    for (entry_id, title, url) in candidates {
+    for entry in knowledge::catalog_hydration_candidates(&result, kb_id) {
         if transport.cancelled() {
             return Err("Aborted".into());
         }
-        let outcome = match transport.fetch(&preset, &url, false).await {
+        let outcome = match transport.fetch(&preset, &entry.url, false).await {
             Ok(fetched) => knowledge::append_preset_document(
                 app_data_dir,
                 &base,
                 &preset,
-                preset_document_from_fetch(&fetched, &title),
+                knowledge::PresetDocument {
+                    title: &entry.title,
+                    ..preset_document_from_fetch(&fetched, &entry.title)
+                },
                 Some(knowledge::HydrationScope {
                     admitted_revision,
-                    toc_entry: Some((&entry_id, &url)),
+                    toc_entry: Some((&entry.entry_id, &entry.url)),
                 }),
                 || transport.cancelled(),
             ),
@@ -12885,7 +12966,7 @@ async fn search_knowledge_with_transport(
     // A concurrent Turn may have hydrated the matching page while this one was fetching.
     result = knowledge::search(app_data_dir, query, references, resolved_limit)?;
 
-    if result.hits.is_empty() {
+    if !knowledge::has_relevant_official_hit(&result, kb_id) {
         if let KnowledgeLookupPolicy::OfficialSearch { provider } = policy {
             if !matches!(
                 provider.as_str(),
@@ -13077,7 +13158,7 @@ mod knowledge_tier_tests {
             provider: &str,
         ) -> Result<Vec<web_search::WebSearchResultItem>, String> {
             assert_eq!(provider, "bing");
-            assert!(query.starts_with("FixtureSearch site:docs.unity3d.com/6000.0/"));
+            assert!(query.starts_with("FixtureSearch site:docs.unity.com/en-us/engine/6000.0"));
             self.requests.lock().unwrap().push("search".into());
             Ok([
                 "https://example.org/6000.0/Documentation/ScriptReference/FixtureSearch.html",
@@ -13143,6 +13224,8 @@ mod knowledge_tier_tests {
             .await
             .unwrap();
             assert!(result.hits.is_empty());
+            assert_eq!(result.catalog_matches[0].url, TOC_PAGE);
+            assert!(!result.catalog_matches[0].cached);
             let result = search_knowledge_with_transport(
                 root.path(),
                 "FixtureToc",
@@ -13167,6 +13250,7 @@ mod knowledge_tier_tests {
             .unwrap();
             assert_eq!(result.attempted_tiers, ["local", "official_toc"]);
             assert_eq!(result.hydrated_count, 1);
+            assert!(result.catalog_matches[0].cached);
             assert_eq!(
                 result.hits[0].citation.source_url.as_deref(),
                 Some(TOC_PAGE)
@@ -13217,6 +13301,70 @@ mod knowledge_tier_tests {
                 *transport.requests.lock().unwrap(),
                 [TOC_PAGE, "search", SEARCH_PAGE]
             );
+        });
+    }
+
+    #[test]
+    fn exact_api_hydrates_when_builtin_and_personal_text_already_match() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let preset = knowledge::presets::find_engine_manual_preset("unity6").unwrap();
+            let base = knowledge::ensure_preset_knowledge_base(root.path(), &preset).unwrap();
+            knowledge::replace_toc_snapshot(root.path(), &base, "fixture", &[
+                knowledge::presets::TocSeedEntry {
+                    symbol: "Engine.Internal.FixtureToc".into(),
+                    title: "FixtureToc<T>".into(),
+                    url: TOC_PAGE.into(),
+                },
+                knowledge::presets::TocSeedEntry {
+                    symbol: "Engine.Internal.FixtureRoot".into(),
+                    title: "FixtureToc root class".into(),
+                    url: SEARCH_PAGE.into(),
+                },
+            ]).unwrap();
+            knowledge::append_preset_document(root.path(), &base, &preset, knowledge::PresetDocument {
+                title: "FixtureToc summary",
+                content: "FixtureToc appears here before the upstream reference has been downloaded.",
+                source_url: TOC_PAGE,
+                builtin_summary: true,
+                truncated: false,
+            }, None, || false).unwrap();
+            let base = knowledge::get_knowledge_base(root.path(), &base.id).unwrap();
+            let personal = knowledge::create_knowledge_base(root.path(), "Personal", "").unwrap();
+            let source_dir = knowledge::source_storage_dir(root.path(), &personal.id);
+            fs::create_dir_all(&source_dir).unwrap();
+            let source = source_dir.join("notes.md");
+            let body = "FixtureToc FixtureToc FixtureToc FixtureToc repeated in personal notes.";
+            fs::write(&source, body).unwrap();
+            let personal = knowledge::index_extracted_source(root.path(), &personal.id, &source, &source,
+                &json!({"content": body, "documentType": "text", "title": "FixtureToc"}), false).unwrap().base;
+            let refs = [
+                knowledge::KnowledgeReference::Base {
+                    kb_id: personal.id,
+                    index_revision: personal.index_revision,
+                    activation_mode: None,
+                    preset_id: None,
+                },
+                knowledge::KnowledgeReference::Base {
+                    kb_id: base.id.clone(),
+                    index_revision: base.index_revision.clone(),
+                    activation_mode: Some("workspace_active".into()),
+                    preset_id: base.preset_id.clone(),
+                },
+            ];
+            let transport = FakeKnowledgeTransport::default();
+            let result = search_knowledge_with_transport(root.path(), "FixtureToc<T>", &refs,
+                Some(2), KnowledgeLookupPolicy::OfficialToc, &transport).await.unwrap();
+            assert_eq!(result.hydrated_count, 1);
+            assert_eq!(*transport.requests.lock().unwrap(), [TOC_PAGE]);
+            assert!(result.catalog_matches[0].cached);
+            assert_eq!(result.hits.len(), 2);
+            assert_eq!(result.hits[0].citation.source_kind.as_deref(), Some("official_document"));
+            assert_eq!(result.hits[0].citation.source_url.as_deref(), Some(TOC_PAGE));
         });
     }
 }
@@ -14194,6 +14342,9 @@ pub fn run() {
             cleanup_legacy_image_studio_outputs,
             knowledge_list_bases,
             knowledge_list_presets,
+            knowledge_refresh_unity_versions,
+            knowledge_refresh_godot_versions,
+            knowledge_refresh_tuanjie_versions,
             knowledge_bootstrap_preset,
             knowledge_create_base,
             knowledge_set_base_enabled,
@@ -14206,6 +14357,9 @@ pub fn run() {
             knowledge_search,
             knowledge_get_excerpt,
             discover_personal_agent_skills,
+            list_registered_local_agent_skill_paths,
+            register_local_agent_skill,
+            unregister_local_agent_skill,
             read_agent_skill_resource,
             skill_packages::extract_global_skill_package,
             skill_packages::fetch_and_install_github_skill_package,

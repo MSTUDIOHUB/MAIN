@@ -7,7 +7,7 @@ import {
 } from "./contracts";
 import type { RuntimeV2Event } from "./events";
 import { validateRuntimeV2SubagentReport } from "./subagentReport";
-import { buildPlanDecisionJournal } from "../planDecisionJournal";
+import { buildPlanDecisionJournal, hasConfirmedPlanInterview } from "../planDecisionJournal";
 import { samePlanDocumentRef } from "../planDocuments";
 import { normalizePlanDraftRecord } from "../planDrafts";
 import { resolveSessionWorkspaceKey } from "../sessionTypes";
@@ -184,11 +184,13 @@ export function hasMatchingRuntimeV2SealedPlanAuthority(input: {
     } catch { return false; }
   });
   const journal = buildPlanDecisionJournal(state);
+  const requiredInterview = state.planInterviewMode === "grill_then_plan";
   const journalMatches = derivedFrom ? plan.decisionJournal === journal :
-    plan.decisionJournal === undefined && state.planPurpose === undefined || typeof plan.decisionJournal === "string" && plan.decisionJournal === journal;
-  const ready = event.continuation !== undefined
+    plan.decisionJournal === undefined && state.planPurpose === undefined && !requiredInterview ||
+    typeof plan.decisionJournal === "string" && plan.decisionJournal === journal;
+  const ready = (event.continuation !== undefined
     ? isValidRuntimeV2PlanContinuation(state, event)
-    : interviewed && journalMatches && savedDocument;
+    : interviewed && journalMatches && savedDocument) && (!requiredInterview || hasConfirmedPlanInterview(state));
   return ready && plan.status === "pending_review" &&
     event.workPlan.id === plan.id &&
     event.workPlan.revision === plan.revision &&

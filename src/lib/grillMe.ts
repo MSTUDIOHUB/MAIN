@@ -4,6 +4,12 @@ export interface GrillMeCommand {
   readonly request?: string;
 }
 
+export type PlanInterviewMode = "grill" | "grill_then_plan";
+
+export function isPlanInterviewMode(value: unknown): value is PlanInterviewMode {
+  return value === "grill" || value === "grill_then_plan";
+}
+
 export const GRILL_ME_COMMAND = { zh: "/问我", en: "/grill-me" } as const;
 export const GRILL_ME_COMMAND_ALIASES = [...Object.values(GRILL_ME_COMMAND), "/grill", "/追问", "/深度追问", "/访谈"];
 const GRILL_ME_PREFIX_PATTERN = new RegExp(`^(${GRILL_ME_COMMAND_ALIASES.join("|")})(?=$|\\s)([\\s\\S]*)$`, "i");

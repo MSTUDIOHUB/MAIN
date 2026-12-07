@@ -130,7 +130,7 @@ export function renderKnowledgeContextAnchor(packet?: KnowledgeContextPacket | n
   const active = packet.references.filter(ref => ref.kind === "base" && ref.activationMode === "workspace_active");
   const activeManuals = active.map(ref => `${ref.label || ref.kbId}${ref.kind === "base" && ref.presetId ? ` (${ref.presetId})` : ""}`).join(", ");
   const standby = activeManuals
-    ? `[ACTIVE ENGINE MANUAL KNOWLEDGE BASE] ${activeManuals} is available on demand via knowledge_search and knowledge_get_excerpt. Check citation version and coverage against live project facts. For version-specific APIs without a matching reference, use installed package or project source.`
+    ? `[ACTIVE ENGINE MANUAL KNOWLEDGE BASE] ${activeManuals}. The user selected this reference for the workspace. Use independently detected metadata for project facts. For API questions or unfamiliar symbols, search one qualified symbol with knowledge_search and check its declaration, overload and constraints. Use knowledge_get_excerpt for more context. When project information is available, report project and documentation versions separately and use installed declarations or compiler/Editor results to confirm compatibility. Describe how the page was retrieved using the tool result.`
     : "";
   if (packet.state === "standby") return standby;
   const header = [
@@ -195,23 +195,36 @@ export function boundKnowledgeToolResult(output: unknown, references: readonly K
   const isSearch = Array.isArray(record.hits);
   const hits = isSearch ? record.hits as unknown[] : [value];
   hits.forEach(hit => scopedKnowledgeHit(hit, references));
+  const catalogMatches = isSearch && Array.isArray(record.catalogMatches)
+    ? record.catalogMatches as import("./ipc").KnowledgeCatalogMatch[] : [];
+  for (const match of catalogMatches) {
+    if (!match || !references.some(ref => ref.kind === "base" && ref.kbId === match.kbId)) {
+      throw new Error("KNOWLEDGE_SCOPE_MISMATCH");
+    }
+  }
   const limit = Math.max(4, Math.floor(Number(maxChars) || 0));
   const original = JSON.stringify(value);
   if (original.length <= limit) return original;
   const selected: unknown[] = [];
+  const selectedMatches: typeof catalogMatches = [];
   const window = { type: "knowledge.result_window", scopeHash: knowledgeReferenceScopeHash(references), windowChars: limit };
   const previousOmitted = Number.isSafeInteger(record.omittedHits) ? Math.max(0, Number(record.omittedHits)) : 0;
   const build = () => ({
     ...(isSearch ? record : {}),
     ...window,
     hits: selected,
+    ...(catalogMatches.length ? { catalogMatches: selectedMatches } : {}),
     omittedHits: previousOmitted + hits.length - selected.length,
     truncated: true,
-    note: "Whole source excerpts were omitted for the shared Run read window; no partial JSON or uncited text is supplied.",
+    note: "Some search results exceeded the shared Run read window. Catalog matches are page pointers; excerpts include their citations.",
   });
   for (const hit of hits) {
     selected.push(hit);
     if (JSON.stringify(build()).length > limit) selected.pop();
+  }
+  for (const match of catalogMatches) {
+    selectedMatches.push(match);
+    if (JSON.stringify(build()).length > limit) selectedMatches.pop();
   }
   const bounded = JSON.stringify(build());
   if (bounded.length <= limit) return bounded;

@@ -29,7 +29,7 @@ pub(crate) enum EngineKind {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct EngineProfile {
+pub struct EngineProfile {
     kind: EngineKind,
     project_root: String,
     descriptor_path: String,
@@ -183,7 +183,10 @@ fn unity_version(contents: &str) -> (Option<String>, Option<&'static str>) {
     });
     let preset = if tuanjie.is_some() || unity_is_tuanjie {
         Some("tuanjie")
-    } else if unity.is_some_and(|version| version.starts_with("6000.")) {
+    } else if unity.is_some_and(|version| {
+        let release_end = version.match_indices('.').nth(1).map_or(version.len(), |(position, _)| position);
+        crate::knowledge::presets::unity_version_parts(&version[..release_end]).is_some()
+    }) {
         Some("unity6")
     } else {
         None
@@ -274,7 +277,10 @@ fn profile(workspace: &Path, path: &Path) -> Option<EngineProfile> {
         EngineKind::Unity => {
             (profile.project_version, profile.manual_preset_id) = unity_version(&contents)
         }
-        EngineKind::Godot => profile.project_version = godot_version(&contents),
+        EngineKind::Godot => {
+            profile.project_version = godot_version(&contents);
+            profile.manual_preset_id = Some("godot");
+        }
         EngineKind::Unreal => {
             let descriptor: Value =
                 serde_json::from_str(contents.trim_start_matches('\u{feff}')).ok()?;
@@ -394,6 +400,17 @@ mod tests {
     }
 
     #[test]
+    fn workspace_engine_preserves_unity_preview_release_version() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap();
+        write(&workspace, "ProjectSettings/ProjectVersion.txt", "m_EditorVersion: 7000.0.0a1\n");
+        let profile = inspect(&workspace, &[], None).unwrap();
+        assert_eq!(profile.kind, EngineKind::Unity);
+        assert_eq!(profile.manual_preset_id, Some("unity6"));
+        assert_eq!(profile.project_version.as_deref(), Some("7000.0.0a1"));
+    }
+
+    #[test]
     fn workspace_engine_uses_nearest_project_and_rejects_competing_contexts() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = directory.path().canonicalize().unwrap();
@@ -428,6 +445,7 @@ mod tests {
         assert_eq!(nested.kind, EngineKind::Godot);
         assert_eq!(nested.project_root, "Games/Adventure");
         assert_eq!(nested.project_version.as_deref(), Some("4.3"));
+        assert_eq!(nested.manual_preset_id, Some("godot"));
         assert!(inspect(&workspace, &[selected, "Assets/player.cs:3:1".into()], None).is_none());
         assert!(inspect(
             &workspace,

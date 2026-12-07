@@ -8839,6 +8839,8 @@ function seedStreamingResponsivenessScenario() {
       seedCount: readSeedCount(STREAMING_RESPONSIVENESS_SCENARIO),
     };
   };
+  bridge.setThemeMode = (mode: "light" | "dark" | "black") =>
+    useAppStore.getState().setConfig({ themeMode: mode });
 
   const cleanup = () => {
     window.clearInterval(timerId);
@@ -11156,7 +11158,7 @@ function seedSubagentsPanelScenario() {
           startedAt: now - 17_000,
           completedAt: now - 12_000,
           updatedAt: now - 12_000,
-          summary: "事件投影保持完成状态，并单独记录 closedAt。",
+          summary: "### 投影检查\n\n- **事件投影保持完成状态**\n- 单独记录 `closedAt`。",
           closureState: "satisfied",
           closureAudit: {
             schemaVersion: SUBAGENT_CLOSURE_SCHEMA_VERSION,

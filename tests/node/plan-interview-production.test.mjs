@@ -147,6 +147,22 @@ test("a global Plan confirms real choices, resumes the same Run and saves a conc
   assert.equal(h.load("src/lib/planDocumentRecords.ts").resolvePlanDocumentFromAggregate(aggregate).markdown, h.saves[0].markdown);
 });
 
+test("global Plan plus Ask requires a user decision before saving the ordinary Plan document", async () => {
+  const h = harness({ responses: [documentCall(), questionCall(), documentCall()] });
+  h.context.planPurpose = undefined;
+  h.context.planInterviewMode = "grill_then_plan";
+
+  assert.equal((await h.run()).outcome.status, "paused");
+  assert.equal(h.saves.length, 0);
+  assert.deepEqual(h.get().activeActionRequest.questionnaire.questions.map(question => question.id), ["method"]);
+  assert.equal((await h.answer()).ok, true);
+  h.context.planInterviewMode = undefined;
+
+  assert.equal((await h.run()).outcome.resultKind, "success");
+  assert.equal(h.saves.length, 1);
+  assert.match(h.saves[0].markdown, /## 用户选择 \/ Confirmed choices/);
+});
+
 test("a deterministically rejected Plan interview request closes without another model request", async () => {
   const h = harness({ responses: [new Error('HTTP 400: {"error":{"code":"invalid_request_error"}}')] });
   assert.equal((await h.run()).outcome.resultKind, "error");
@@ -505,6 +521,38 @@ function readinessSubmission(id, validation) {
 
 const manualReadinessCheck = { kind: "assertion", required: true, expectedOutcome: "Inspect whether collection works offline." };
 const executableReadinessCheck = { kind: "finite_command", command: "npm test", expectedOutcome: "The offline collector test passes." };
+
+test("workspace Plan plus Ask rejects premature submissions and resumes ordinary WorkPlan review", async () => {
+  const h = harness({ workspace: "/fixture", versionedReads: true, responses: [
+    readinessSubmission("too-early", executableReadinessCheck),
+    questionCall(),
+    { content: "", toolCalls: [readinessRead("observed-source", "src/main.js")], protocolViolation: null },
+    readinessSubmission("confirmed", executableReadinessCheck),
+  ] });
+  h.context.planPurpose = undefined;
+  h.context.planInterviewMode = "grill_then_plan";
+
+  assert.equal((await h.run()).outcome.status, "paused");
+  assert.equal(h.saves.length, 0);
+  assert.equal(h.get().activeActionRequest.questionnaire.purpose, "plan_interview");
+  assert.deepEqual(h.get().activeActionRequest.questionnaire.questions.map(question => question.id), ["method"]);
+  assert.equal((await h.answer()).ok, true);
+  const stored = runtime.serializeRuntimeV2CheckpointMap(h.get().runtimeV2Checkpoints)[h.context.turnId];
+  const restored = runtime.normalizeRuntimeV2Checkpoint(JSON.parse(JSON.stringify(stored)));
+  assert.equal(restored.aggregate.planInterviewMode, "grill_then_plan");
+  h.set({ runtimeV2Checkpoints: { [h.context.turnId]: restored } });
+  h.context.planInterviewMode = undefined;
+
+  assert.equal((await h.run()).outcome.status, "paused");
+  const aggregate = h.get().runtimeV2Checkpoints[h.context.turnId].aggregate;
+  assert.equal(aggregate.phase, "reviewing");
+  assert.equal(aggregate.workPlan.status, "pending_review");
+  assert.deepEqual(aggregate.run.identity, restored.aggregate.run.identity);
+  assert.match(aggregate.sealedWorkPlan.decisionJournal, /> Simple\n> Offline/);
+  assert.deepEqual(h.effects, ["get_project_skeleton", "read_file"]);
+  const rejected = aggregate.events.find(event => event.type === "tool.completed" && event.status === "blocked");
+  assert.match(rejected.modelContent, /requested interview needs a confirmed user answer/);
+});
 
 for (const corrected of [true, false]) test(`a repeated identical candidate gets one validation-only repair (${corrected ? "review" : "exhaustion"})`, async () => {
   const invalid = { kind: "finite_command", command: "unity command console get --level error", expectedOutcome: "The console is clear." };

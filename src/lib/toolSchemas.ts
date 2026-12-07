@@ -871,13 +871,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "knowledge_search",
-      description: "在用户本条消息用 # 选定的资料范围或当前工作区已启用的官方引擎代码手册（Unity 6 / 团结引擎 / UE6 Verse）内检索，返回正文片段和来源引用。支持本地索引、TOC 目录按需水合与受控官方站点联网兜底。",
+      description: "检索本条消息通过 # 选择的资料或当前工作区关联的引擎 API，返回目录候选和带版本、来源的正文片段。只有正文能用于核对声明。",
       parameters: {
         type: "object",
         properties: {
-          query: { type: "string", description: "用户问题或要检索的 API 类名/函数签名/概念" },
+          query: { type: "string", description: "检索 API 时每次传一个完整符号，如 ObjectPool.Release 或 /Fortnite.com/Devices；检索个人资料时传相关关键词。" },
           limit: { type: "number", description: "最多返回多少个片段，默认 8，最多 16" },
-          allow_web_fallback: { type: "boolean", description: "仅当前轮已启用联网搜索时生效。设为 true 且本地与官方目录均未命中时，可使用搜索服务查找官方文档。" },
+          allow_web_fallback: { type: "boolean", description: "当前轮启用联网搜索时，设为 true 可在本地和官方目录找不到相应正文时通过搜索服务查找官方页面。" },
         },
         required: ["query"],
       },
@@ -887,7 +887,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "knowledge_get_excerpt",
-      description: "读取当前消息已选资料范围内的片段摘录。可展开检索引用，或按 sourceOverview.nextChunkId 继续阅读同一资料；不能访问未选择的资料。",
+      description: "展开本轮检索引用的正文，或按 sourceOverview.nextChunkId 继续读取同一来源。",
       parameters: {
         type: "object",
         properties: {

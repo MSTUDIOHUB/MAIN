@@ -40,7 +40,7 @@ export interface CreateSubmitRuntimeContextInput {
   workspaceTree: string | null;
   workspaceInstructionContext?: string;
   planPurpose?: "plan" | "rules";
-  planInterviewMode?: "grill";
+  planInterviewMode?: import("../lib/grillMe").PlanInterviewMode;
   allowVoluntaryPlanQuestions?: boolean;
   sourcePlanDraft?: import("../lib/planDrafts").PlanDraftRecord;
   approvedPlanContinuation?: import("../lib/runtime-v2/contracts").ApprovedWorkPlanContinuationReference;

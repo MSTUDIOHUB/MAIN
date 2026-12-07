@@ -1,22 +1,26 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fsSync from "node:fs";
-import path from "node:path";
 import ts from "typescript";
 
-const sourcePath = path.join(process.cwd(), "src/store/sessionRuntimeRevocation.ts");
-const source = fsSync.readFileSync(sourcePath, "utf8");
-const transpiled = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-  fileName: sourcePath,
-}).outputText;
-const module = { exports: {} };
-new Function("exports", "module", "require", transpiled)(module.exports, module, () => ({}));
+function loadModule(sourcePath, loadDependency) {
+  const source = fsSync.readFileSync(sourcePath, "utf8");
+  const transpiled = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    fileName: sourcePath,
+  }).outputText;
+  const module = { exports: {} };
+  new Function("exports", "module", "require", transpiled)(module.exports, module, loadDependency);
+  return module.exports;
+}
 const {
   revokeAllSessionRuntimesBeforeSettingsReset,
   revokeSessionRuntimeBeforeDelete,
   revokeWorkspaceSessionRuntimesBeforeClear,
-} = module.exports;
+} = loadModule("src/store/sessionRuntimeRevocation.ts", (name) => {
+  assert.equal(name, "../lib/sessionTypes");
+  return loadModule("src/lib/sessionTypes.ts");
+});
 
 function marker(overrides = {}) {
   return {

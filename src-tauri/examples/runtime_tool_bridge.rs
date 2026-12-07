@@ -216,14 +216,48 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
             serde_json::to_value(tauri_app_lib::plan_documents::list(&root.join(".MAIN-test-appdata"), scope)?).map_err(|e| e.to_string())
         }
         "inspect_project_init_target" => serde_json::to_value(tauri_app_lib::inspect_project_init_target_in_workspace(&root)?).map_err(|e| e.to_string()),
+        "inspect_workspace_engine_profile" => {
+            let context_paths: Vec<String> = serde_json::from_value(args["contextPaths"].clone())
+                .map_err(|error| error.to_string())?;
+            serde_json::to_value(tauri_app_lib::inspect_workspace_engine_profile_in_workspace(
+                &root, &context_paths, args["projectRootHint"].as_str(),
+            )).map_err(|error| error.to_string())
+        }
         "commit_project_init" => serde_json::to_value(tauri_app_lib::commit_project_init_in_workspace(&root,
             args["expectedTargetPath"].as_str().unwrap_or("AGENTS.md"), args["expectedBaseVersion"].as_str(), args["content"].as_str().unwrap_or_default().to_owned())?).map_err(|e| e.to_string()),
         "knowledge_list_bases" => serde_json::to_value(tauri_app_lib::knowledge::list_knowledge_bases(&root.join(".MAIN-test-appdata"))?).map_err(|e| e.to_string()),
-        "knowledge_list_presets" => serde_json::to_value(tauri_app_lib::knowledge::presets::list_engine_manual_presets()).map_err(|e| e.to_string()),
+        "register_local_agent_skill" => {
+            let scope = serde_json::from_value(args["scope"].clone()).map_err(|error| error.to_string())?;
+            serde_json::to_value(tauri_app_lib::register_local_agent_skill_in_app_data(
+                &root.join(".MAIN-test-appdata"), args["path"].as_str().unwrap_or_default(), args["workspace"].as_str(), scope,
+            )?).map_err(|error| error.to_string())
+        }
+        "unregister_local_agent_skill" => {
+            let scope = serde_json::from_value(args["scope"].clone()).map_err(|error| error.to_string())?;
+            tauri_app_lib::unregister_local_agent_skill_in_app_data(
+                &root.join(".MAIN-test-appdata"), args["entryPath"].as_str().unwrap_or_default(), args["workspace"].as_str(), scope,
+            )?;
+            Ok(Value::Null)
+        }
+        "discover_personal_agent_skills" => {
+            let sources = serde_json::from_value(args["enabledSources"].clone()).map_err(|error| error.to_string())?;
+            serde_json::to_value(tauri_app_lib::discover_personal_agent_skills_in_app_data(
+                &root.join(".MAIN-test-appdata"), args["workspace"].as_str().map(String::from), sources,
+            )?).map_err(|error| error.to_string())
+        }
+        "list_registered_local_agent_skill_paths" => serde_json::to_value(
+            tauri_app_lib::list_registered_local_agent_skill_paths_in_app_data(
+                &root.join(".MAIN-test-appdata"), args["workspace"].as_str(),
+            )?
+        ).map_err(|error| error.to_string()),
+        "knowledge_list_presets" => serde_json::to_value(tauri_app_lib::list_engine_manual_presets_in_app_data(&root.join(".MAIN-test-appdata"))?).map_err(|e| e.to_string()),
+        "knowledge_refresh_unity_versions" => serde_json::to_value(tauri_app_lib::refresh_unity_versions_in_app_data(&root.join(".MAIN-test-appdata")).await?).map_err(|e| e.to_string()),
+        "knowledge_refresh_tuanjie_versions" => serde_json::to_value(tauri_app_lib::refresh_tuanjie_versions_in_app_data(&root.join(".MAIN-test-appdata")).await?).map_err(|e| e.to_string()),
         "knowledge_bootstrap_preset" => {
             let preset_id = args["presetId"].as_str().unwrap_or_default();
             serde_json::to_value(tauri_app_lib::bootstrap_preset_in_app_data(&root.join(".MAIN-test-appdata"), preset_id, None).await?).map_err(|e| e.to_string())
         }
+        "knowledge_refresh_godot_versions" => serde_json::to_value(tauri_app_lib::refresh_godot_versions_in_app_data(&root.join(".MAIN-test-appdata")).await?).map_err(|e| e.to_string()),
         "knowledge_set_base_enabled" => {
             let kb_id = args["kbId"].as_str().unwrap_or_default();
             let enabled = args["enabled"].as_bool().unwrap_or(true);

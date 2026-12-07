@@ -120,6 +120,11 @@ test.describe("subagent activity and right panel", () => {
       expect(panelBox!.x + panelBox!.width).toBeLessThanOrEqual(1440);
       expect(noticeBox!.x + noticeBox!.width).toBeLessThanOrEqual(panelBox!.x);
 
+      await page.getByTestId("subagent-list-item-subagent-euler").click();
+      const detail = page.getByTestId("subagent-detail");
+      await expect(detail.locator('[data-markdown-heading-level="3"]')).toContainText("投影检查");
+      await expect(detail.locator("li strong")).toHaveText("事件投影保持完成状态");
+      await expect(detail.locator("li code")).toHaveText("closedAt");
       await page.screenshot({ path: testInfo.outputPath(`subagents-${theme}.png`), fullPage: true });
     });
   }

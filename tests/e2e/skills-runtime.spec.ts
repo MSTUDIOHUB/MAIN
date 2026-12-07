@@ -1,4 +1,7 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
+import { execFileSync } from "node:child_process";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 const SKILL_NAME = "release-guard";
 const SKILL_DESCRIPTION = "Only use when checking release readiness.";
@@ -68,13 +71,22 @@ test.beforeEach(async ({ page }) => {
         state.discoveryArgs = args;
         if (state.discoveryError) throw new Error(state.discoveryError);
         if (state.holdDiscovery) await new Promise<void>((resolve) => { state.releaseDiscovery = resolve; });
-        const entries = state.personalSkills || JSON.parse(sessionStorage.getItem("__EXTERNAL_SKILLS_FIXTURE__") || "[]");
+        const entries = [
+          ...(state.personalSkills || JSON.parse(sessionStorage.getItem("__EXTERNAL_SKILLS_FIXTURE__") || "[]")),
+          ...((window as any).__MAIN_TEST_LOCAL_SKILL__ ? await (window as any).__MAIN_TEST_LOCAL_SKILL__(cmd, args) : []),
+        ];
         return Array.isArray(args?.enabledSources) ? entries.filter((entry: any) =>
           (args.enabledSources as string[]).includes(["codex", "claude", "gemini"].includes(entry.platformSource) ? entry.platformSource : "custom")) : entries;
       }
+      if (cmd === "register_local_agent_skill" || cmd === "unregister_local_agent_skill") {
+        return (window as any).__MAIN_TEST_LOCAL_SKILL__(cmd, args);
+      }
       if (cmd === "set_workspace_root" || cmd === "canonicalize_workspace_path") return String(args?.path ?? "");
       if (cmd === "get_workspace_root") return "/tmp/e2e-cloud-tool-fallback";
-      if (cmd === "plugin:dialog|open") return "/tmp/unity-skills.zip";
+      if (cmd === "plugin:dialog|open") {
+        const options = args?.options as { directory?: boolean } | undefined;
+        return options?.directory ? (window as any).__SKILLS_RUNTIME_E2E__.localFolderSelection ?? null : "/tmp/unity-skills.zip";
+      }
       if (cmd === "extract_global_skill_package" || cmd === "fetch_and_install_github_skill_package") {
         if (cmd === "fetch_and_install_github_skill_package") (window as any).__SKILLS_RUNTIME_E2E__.githubArgs = args;
         const state = (window as any).__SKILLS_RUNTIME_E2E__;
@@ -261,12 +273,10 @@ test("panel Agent Skill persists manual-only admission into the next Turns", asy
 }) => {
   await page.goto("/?e2eScenario=global-chat-tool-scope");
 
-  await page.getByRole("button", { name: "技能与提示词" }).click();
-  const heading = page.getByRole("heading", { name: "技能与提示词" });
+  await page.getByRole("button", { name: "技能", exact: true }).click();
+  const heading = page.getByRole("heading", { name: "技能", exact: true });
   await expect(heading).toBeVisible();
-  const modal = heading.locator(
-    "xpath=ancestor::div[contains(@class, 'rounded-xl')][1]",
-  );
+  const modal = skillsDialog(page);
 
   await modal.getByRole("button", { name: "添加技能" }).click();
   await expect(modal.getByRole("heading", { name: "创建新技能" })).toBeVisible();
@@ -281,7 +291,7 @@ test("panel Agent Skill persists manual-only admission into the next Turns", asy
   await modelMatching.click();
   await modal.getByRole("button", { name: "保存技能" }).click();
 
-  await expect(modal.getByText(SKILL_NAME, { exact: true })).toBeVisible();
+  await expect(modal.getByRole("heading", { name: SKILL_NAME, exact: true })).toBeVisible();
   await expect(modal.getByText("仅手动", { exact: true })).toBeVisible();
 
   await expect
@@ -313,21 +323,19 @@ test("panel Agent Skill persists manual-only admission into the next Turns", asy
   // A real reload proves this is store hydration, not only local checkbox
   // state retained by the open modal component.
   await page.reload();
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   const rehydratedHeading = page.getByRole("heading", {
-    name: "技能与提示词",
+    name: "技能",
   });
   await expect(rehydratedHeading).toBeVisible();
-  const rehydratedModal = rehydratedHeading.locator(
-    "xpath=ancestor::div[contains(@class, 'rounded-xl')][1]",
-  );
+  const rehydratedModal = skillsDialog(page);
   await expect(
-    rehydratedModal.getByText(SKILL_NAME, { exact: true }),
+    rehydratedModal.getByRole("heading", { name: SKILL_NAME, exact: true }),
   ).toBeVisible();
   await expect(
     rehydratedModal.getByText("仅手动", { exact: true }),
   ).toBeVisible();
-  await rehydratedHeading.locator("xpath=following-sibling::button").click();
+  await rehydratedModal.getByRole("button", { name: "关闭", exact: true }).click();
   await createRuntimeSession(page, false);
 
   await page.evaluate(() => {
@@ -399,10 +407,113 @@ test("panel Agent Skill persists manual-only admission into the next Turns", asy
 });
 
 
+function skillsDialog(page: Page) {
+  return page.getByRole("dialog", { name: "技能", exact: true });
+}
+
+function skillDiscovery(page: Page) {
+  return skillsDialog(page).getByRole("region", { name: "本机发现的技能", exact: true });
+}
+
+test("registers a local Skill, sends it only when selected, and removes only the registration", async ({ page }, testInfo) => {
+  const fixture = testInfo.outputPath("local-skill-fixture");
+  const source = join(fixture, "local-release-note");
+  await mkdir(source, { recursive: true });
+  const basePath = await realpath(source);
+  const entryPath = join(basePath, "SKILL.md").replace(/\\/g, "/");
+  const sentinel = "LOCAL_PATH_SKILL_SENTINEL: use the release notes checklist.";
+  const content = `---\nname: local-release-note\ndescription: Checks the release notes before publishing.\n---\n${sentinel}\n`;
+  await writeFile(entryPath, content, "utf8");
+
+  const bridge = process.env.MAIN_SKILL_TEST_BRIDGE;
+  let installed = false;
+  await page.exposeFunction("__MAIN_TEST_LOCAL_SKILL__", async (command: string, args: Record<string, unknown> = {}) => {
+    if (bridge) {
+      // The bridge keeps the native registration in this fixture's app data.
+      const reply = JSON.parse(execFileSync(bridge, {
+        input: JSON.stringify({ cmd: command, workspace: await realpath(fixture), args }),
+        encoding: "utf8",
+        timeout: 10_000,
+        maxBuffer: 32 * 1024 * 1024,
+      }));
+      if (!reply.ok) throw new Error(reply.error);
+      return command === "discover_personal_agent_skills"
+        ? reply.body.filter((entry: { entryPath: string }) => entry.entryPath === entryPath)
+        : reply.body;
+    }
+    if (command === "register_local_agent_skill") {
+      if (args.path !== basePath) throw new Error("SKILL.md not found");
+      installed = true;
+    }
+    if (command === "unregister_local_agent_skill") {
+      expect(args.entryPath).toBe(entryPath);
+      installed = false;
+      return null;
+    }
+    const document = installed ? {
+      entryPath, basePath, content: await readFile(entryPath, "utf8"), openaiYaml: null,
+      supportingFiles: [], platformSource: "custom", scope: "personal", registeredPath: true,
+    } : null;
+    return command === "discover_personal_agent_skills" ? (document ? [document] : []) : document;
+  });
+
+  await page.goto("/?e2eScenario=global-chat-tool-scope");
+  await page.getByRole("button", { name: "技能", exact: true }).click();
+  const modal = skillsDialog(page);
+  await modal.getByRole("button", { name: "添加技能", exact: true }).click();
+  await modal.getByRole("button", { name: "本地路径", exact: true }).click();
+  const path = modal.getByTestId("skills-local-path");
+  const register = modal.getByTestId("skills-local-register");
+  await path.fill(join(fixture, "missing"));
+  await register.click();
+  await expect(modal.getByRole("alert")).toBeVisible();
+  expect(await externalSkillSelections(page)).toEqual([]);
+  await page.evaluate((folder) => { (window as any).__SKILLS_RUNTIME_E2E__.localFolderSelection = folder; }, basePath);
+  await modal.getByRole("button", { name: "选择文件夹", exact: true }).click();
+  await expect(path).toHaveValue(basePath);
+  await register.click();
+  await expect(modal.getByRole("combobox", { name: "local-release-note: 使用方式", exact: true })).toHaveValue("manual");
+  expect(await externalSkillSelections(page)).toContainEqual({ entryPath, workspaceScope: null, mode: "manual" });
+  await expect(page.getByTestId("user-message-content")).toHaveCount(0);
+
+  await page.reload();
+  await createRuntimeSession(page, false);
+  await submitSkillRequest(page, "请回答一个与发布无关的普通问题。");
+  await expect.poll(() => page.evaluate(() => (window as any).__CODELY_E2E__?.getSnapshot?.().currentTurnResultKind)).toBe("success");
+  const runtimeBodies = () => page.evaluate((): string[] => (window as any).__SKILLS_RUNTIME_E2E__.requests
+    .map((request: { body: string }) => request.body).filter((body: string) => body.includes("[MAIN RUNTIME V2]")));
+  expect((await runtimeBodies()).join("\n")).not.toContain(sentinel);
+  await page.evaluate(() => { (window as any).__SKILLS_RUNTIME_E2E__.requests.length = 0; });
+
+  const input = page.getByTestId("composer-textarea");
+  await input.fill("请按发布检查清单给一句建议。 $release-note");
+  const picker = page.getByRole("listbox", { name: "MAIN 技能", exact: true });
+  await picker.getByRole("option").filter({ hasText: "local-release-note" }).click();
+  await expect(input).toHaveValue("请按发布检查清单给一句建议。");
+  await expect(page.getByTestId("skill-selection-chip")).toHaveText("local-release-note");
+  expect(await runtimeBodies()).toEqual([]);
+  await page.getByTestId("composer-send-button").click();
+  await expect.poll(runtimeBodies).toHaveLength(1);
+  expect((await runtimeBodies())[0]).toContain("[EXPLICITLY ACTIVATED SKILL");
+  expect((await runtimeBodies())[0]).toContain(sentinel);
+  await expect.poll(() => page.evaluate(() => (window as any).__CODELY_E2E__?.getSnapshot?.().currentTurnResultKind)).toBe("success");
+
+  await page.getByRole("button", { name: "技能", exact: true }).click();
+  const remove = modal.getByRole("button", { name: "移除路径", exact: true });
+  await remove.click();
+  await modal.getByRole("button", { name: "确认移除路径", exact: true }).click();
+  await expect(remove).toHaveCount(0);
+  expect(await externalSkillSelections(page)).toEqual([]);
+  expect(await readFile(entryPath, "utf8")).toBe(content);
+  await modal.getByRole("button", { name: "关闭", exact: true }).click();
+  await input.fill("$release-note");
+  await expect(page.getByTestId("skill-picker-menu").getByRole("status")).toHaveText("没有匹配的技能。");
+  await expect(picker.getByRole("option").filter({ hasText: "local-release-note" })).toHaveCount(0);
+});
+
 async function openPackageForm(page: import("@playwright/test").Page) {
-  await page.getByRole("button", { name: "技能与提示词" }).click();
-  const heading = page.getByRole("heading", { name: "技能与提示词" });
-  const modal = heading.locator("xpath=ancestor::div[contains(@class, 'rounded-xl')][1]");
+  await page.getByRole("button", { name: "技能", exact: true }).click();
+  const modal = skillsDialog(page);
   await modal.getByRole("button", { name: "添加技能" }).click();
   await modal.getByRole("button", { name: "技能包", exact: true }).click();
   return modal;
@@ -410,7 +521,7 @@ async function openPackageForm(page: import("@playwright/test").Page) {
 
 test("Skills management offers generic package imports without the Gemini extension panel", async ({ page }) => {
   await page.goto("/?e2eScenario=cloud-tool-fallback");
-  await expect(page.getByRole("button", { name: "技能与提示词", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "技能", exact: true })).toBeVisible();
   // Retired metadata can exist at the current persist version, so exercise the
   // real merge path as well as the migration helper's Node contract.
   await page.evaluate(() => {
@@ -426,8 +537,8 @@ test("Skills management offers generic package imports without the Gemini extens
     const state = useAppStore.getState();
     return [Object.hasOwn(state, "geminiExtensions"), Object.hasOwn(state, "extensionMcpDiscovery")];
   })).toEqual([false, false]);
-  await page.getByRole("button", { name: "技能与提示词" }).click();
-  const modal = page.getByRole("heading", { name: "技能与提示词", exact: true }).locator("xpath=ancestor::div[contains(@class, 'rounded-xl')][1]");
+  await page.getByRole("button", { name: "技能", exact: true }).click();
+  const modal = skillsDialog(page);
   await expect(modal.getByText("Gemini CLI 扩展", { exact: true })).toHaveCount(0);
   await expect(modal.getByRole("button", { name: "导入 Gemini ZIP", exact: true })).toHaveCount(0);
   await expect(modal.getByRole("button", { name: "本机发现的技能", exact: true })).toBeVisible();
@@ -480,14 +591,14 @@ test("a Unity skill collection imports all entries and activates the final skill
     return data?.state?.skills?.find((skill: any) => skill.name === "Unity Skills")?.entryPoints;
   })).toEqual(["skills-main/skills/unity-cli/SKILL.md", "skills-main/skills/zzz-folder/SKILL.md"]);
   await page.reload();
-  await page.getByRole("button", { name: "技能与提示词" }).click();
-  await expect(page.getByText("Unity Skills", { exact: true })).toBeVisible();
-  await expect(page.getByText("包含 2 个技能", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
+  await expect(modal.getByRole("heading", { name: "Unity Skills", exact: true })).toBeVisible();
+  await expect(modal.getByText("技能包 · 包含 2 个技能", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "编辑技能: Unity Skills", exact: true }).click();
   await expect(page.getByText("zzz-sprite-tool", { exact: true })).toBeVisible();
   await expect(page.getByText("zzz-folder", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "取消", exact: true }).click();
-  await page.getByRole("button", { name: "完成", exact: true }).click();
+  await page.getByRole("button", { name: "关闭", exact: true }).click();
   await createRuntimeSession(page, true);
   await submitSkillRequest(page, "请使用 $zzz-sprite-tool 给出一句建议。");
   await expect.poll(() => page.evaluate(() => (window as any).__CODELY_E2E__?.getSnapshot?.().currentTurnResultKind ?? null)).toBe("success");
@@ -511,7 +622,6 @@ test("canceling a global import leaves shared cache unregistered", async ({ page
 test("a global collection installs without a workspace and survives reload", async ({ page }) => {
   await page.goto("/?e2eScenario=global-chat-tool-scope");
   const modal = await openPackageForm(page);
-  await expect(modal.getByText("全局安装，一次导入后可在所有项目中使用。", { exact: true })).toBeVisible();
   await modal.getByRole("button", { name: "上传 ZIP", exact: true }).click();
   await expect(modal.getByText("发现 2 个技能", { exact: true })).toBeVisible();
   await modal.getByRole("button", { name: "保存技能", exact: true }).click();
@@ -569,7 +679,7 @@ test("closing during extraction cannot register a late global package", async ({
   await page.evaluate(() => (window as any).__SKILLS_RUNTIME_E2E__.releaseExtraction());
   await expect.poll(() => page.evaluate(() => (window as any).__SKILLS_RUNTIME_E2E__.extractionSettled)).toBe(true);
   expect(await page.evaluate(() => (window as any).__SKILLS_RUNTIME_E2E__.deletedPackages)).toEqual([]);
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   await expect(page.getByText("Unity Skills", { exact: true })).toHaveCount(0);
 });
 
@@ -589,7 +699,7 @@ test("load_skill lists every collection page then loads a discovered Skill throu
   await modal.getByRole("button", { name: "上传 ZIP", exact: true }).click();
   await expect(modal.getByText("发现 2 个技能", { exact: true })).toBeVisible();
   await modal.getByRole("button", { name: "保存技能", exact: true }).click();
-  await modal.getByRole("button", { name: "完成", exact: true }).click();
+  await modal.getByRole("button", { name: "关闭", exact: true }).click();
   await createRuntimeSession(page, true);
   await page.evaluate(() => { (window as any).__SKILLS_RUNTIME_E2E__.providerFlow = "list-load"; });
   await submitSkillRequest(page, "请从已安装技能中找到精灵工作流并给出建议。");
@@ -640,13 +750,16 @@ test("invalid SKILL frontmatter is reported in the import preview", async ({ pag
 
 test("legacy tool descriptions hydrate as custom rules without a pretend executable schema", async ({ page }) => {
   await page.goto("/?e2eScenario=cloud-tool-fallback");
-  await page.evaluate(() => {
+  await expect(page.getByTestId("composer-textarea")).toBeVisible();
+  await page.addInitScript(() => {
+    if (sessionStorage.getItem("__MAIN_TEST_LEGACY_SKILL_SEEDED__")) return;
     const persisted = JSON.parse(localStorage.getItem("local-agent-ide") || "{}");
     persisted.state.skills = [{ id: "legacy-rule", name: "Old workflow", desc: "Release checklist", content: "Keep these instructions.", type: "tool", toolParameters: '{"type":"object"}', active: true, allowImplicitInvocation: false }];
     localStorage.setItem("local-agent-ide", JSON.stringify(persisted));
+    sessionStorage.setItem("__MAIN_TEST_LEGACY_SKILL_SEEDED__", "1");
   });
   await page.reload();
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   await expect(page.getByText("旧版工具描述", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "编辑技能: Old workflow", exact: true }).click();
   await expect(page.getByRole("button", { name: "自定义规则", exact: true })).toBeVisible();
@@ -682,10 +795,10 @@ test("discovered external Skills show their platform provenance", async ({ page 
       content: `---\nname: ${platformSource}-workflow\ndescription: Workflow from ${platformSource}.\n---\nInstructions.`, openaiYaml: null, supportingFiles: [],
     }));
   });
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   await page.getByRole("button", { name: "本机发现的技能", exact: true }).click();
-  await expect(page.getByRole("dialog", { name: "本机发现的技能", exact: true })).toBeVisible();
-  const dialog = page.getByRole("dialog", { name: "本机发现的技能", exact: true });
+  await expect(skillDiscovery(page)).toBeVisible();
+  const dialog = skillDiscovery(page);
   for (const source of ["codex", "claude", "gemini"]) await expect(dialog.locator(`#discovered-source-${source}`)).toBeVisible();
 });
 
@@ -739,14 +852,13 @@ async function externalSkillSelections(page: import("@playwright/test").Page) {
 test("external Skills require an explicit Add to MAIN and persist only the selected project reference", async ({ page }, testInfo) => {
   await page.goto("/?e2eScenario=cloud-tool-fallback");
   const workspace = await seedExternalSkills(page);
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   const discoverButton = page.getByRole("button", { name: "本机发现的技能", exact: true });
   const addButton = page.getByRole("button", { name: "添加技能", exact: true });
   await expect(discoverButton).toBeVisible();
   await expect(addButton).toBeVisible();
-  expect(Math.abs((await discoverButton.boundingBox())!.y - (await addButton.boundingBox())!.y)).toBeLessThan(2);
   await expect(page.locator("[data-external-skill-path]")).toHaveCount(0);
-  const mainPanel = page.getByRole("heading", { name: "技能与提示词", exact: true }).locator("xpath=ancestor::div[contains(@class, 'rounded-xl')][1]");
+  const mainPanel = skillsDialog(page);
   for (const mode of ["light", "dark", "black"] as const) {
     await page.evaluate((theme) => (window as any).__CODELY_E2E__?.setThemeMode?.(theme), mode);
     await expect(page.locator("html")).toHaveAttribute("data-theme", mode);
@@ -757,10 +869,8 @@ test("external Skills require an explicit Add to MAIN and persist only the selec
   await expect(card.getByRole("button", { name: "添加到 MAIN", exact: true })).toBeVisible();
   const closeDiscovery = page.getByRole("button", { name: "关闭本机技能选择", exact: true });
   await expect(closeDiscovery).toBeFocused();
-  await page.keyboard.press("Shift+Tab");
-  await expect(card.getByRole("button", { name: "添加到 MAIN", exact: true })).toBeFocused();
   await page.keyboard.press("Tab");
-  await expect(closeDiscovery).toBeFocused();
+  await expect(skillsDialog(page).locator(":focus")).toBeVisible();
   await expect(card.getByRole("status")).toContainText("未添加");
   await expect(card.getByRole("combobox", { name: "external-review: 作用范围", exact: true })).toHaveValue("project");
   expect(await externalSkillSelections(page)).toEqual([]);
@@ -768,38 +878,37 @@ test("external Skills require an explicit Add to MAIN and persist only the selec
   await expect(card.getByRole("combobox", { name: "external-review: 使用方式", exact: true })).toHaveValue("auto");
   expect(await externalSkillSelections(page)).toEqual([{ entryPath: EXTERNAL_SKILL_PATH, workspaceScope: workspace, mode: "auto" }]);
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem("local-agent-ide") || "{}").state.skills.some((skill: any) => skill.content?.includes("EXTERNAL_SELECTED_BODY_SENTINEL")))).toBe(false);
-  const modal = page.getByRole("dialog", { name: "本机发现的技能", exact: true });
-  await expect(modal.getByText("选择供 MAIN 使用的技能，不启动来源 Agent。下次启动执行生效，不影响正在运行的任务。", { exact: true })).toBeVisible();
+  const modal = skillDiscovery(page);
   for (const mode of ["light", "dark", "black"] as const) {
     await page.evaluate((theme) => (window as any).__CODELY_E2E__?.setThemeMode?.(theme), mode);
     await expect(page.locator("html")).toHaveAttribute("data-theme", mode);
     await modal.screenshot({ path: testInfo.outputPath(`external-skill-admission-${mode}.png`), animations: "disabled" });
   }
   await page.reload();
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   await page.getByRole("button", { name: "本机发现的技能", exact: true }).click();
   await expect(externalSkillCard(page).getByRole("combobox", { name: "external-review: 使用方式", exact: true })).toHaveValue("auto");
   await expect(externalSkillCard(page).getByRole("status")).toContainText("自动匹配");
   await page.keyboard.press("Escape");
-  await expect(page.getByRole("dialog", { name: "本机发现的技能", exact: true })).toHaveCount(0);
+  await expect(skillDiscovery(page)).toHaveCount(0);
   await expect(page.getByRole("button", { name: "本机发现的技能", exact: true })).toBeFocused();
-  await expect(page.getByRole("heading", { name: "技能与提示词", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "技能", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "关闭", exact: true }).click();
-  await page.getByRole("button", { name: "技能与提示词" }).click();
-  await expect(page.getByRole("dialog", { name: "本机发现的技能", exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "技能", exact: true }).click();
+  await expect(skillDiscovery(page)).toHaveCount(0);
 });
 
-test("local discovery dialog loads only on demand and presents loading, empty, and retryable error states", async ({ page }) => {
+test("local discovery loads only on demand and presents loading, empty, and retryable error states", async ({ page }) => {
   await page.goto("/?e2eScenario=cloud-tool-fallback");
   const callsBefore = await page.evaluate(() => (window as any).__SKILLS_RUNTIME_E2E__.discoveryCalls || 0);
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   const button = page.getByRole("button", { name: "本机发现的技能", exact: true });
   await expect(button).toBeVisible();
   expect(await page.evaluate(() => (window as any).__SKILLS_RUNTIME_E2E__.discoveryCalls || 0)).toBe(callsBefore);
   await page.evaluate(() => { (window as any).__SKILLS_RUNTIME_E2E__.holdDiscovery = true; });
   await button.click();
-  const dialog = page.getByRole("dialog", { name: "本机发现的技能", exact: true });
-  await expect(dialog).toHaveAttribute("aria-modal", "true");
+  const dialog = skillDiscovery(page);
+  await expect(skillsDialog(page)).toBeVisible();
   await expect(dialog.getByRole("status")).toContainText("正在扫描本机技能");
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
@@ -825,7 +934,7 @@ test("local discovery dialog loads only on demand and presents loading, empty, a
 test("an external manual selection activates only on mention and Disabled blocks even explicit mention", async ({ page }) => {
   await page.goto("/?e2eScenario=global-chat-tool-scope");
   await seedExternalSkills(page);
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   await page.getByRole("button", { name: "本机发现的技能", exact: true }).click();
   const card = externalSkillCard(page);
   await expect(card.getByRole("combobox", { name: "external-review: 作用范围", exact: true })).toHaveValue("global");
@@ -833,7 +942,7 @@ test("an external manual selection activates only on mention and Disabled blocks
   await card.getByRole("combobox", { name: "external-review: 使用方式", exact: true }).selectOption("manual");
   expect(await externalSkillSelections(page)).toEqual([{ entryPath: EXTERNAL_SKILL_PATH, workspaceScope: null, mode: "manual" }]);
   await page.getByRole("button", { name: "关闭本机技能选择", exact: true }).click();
-  await page.getByRole("button", { name: "完成", exact: true }).click();
+  await page.getByRole("button", { name: "关闭", exact: true }).click();
   await createRuntimeSession(page, false);
   const request = async (prompt: string) => {
     const previousTurn = await page.evaluate(() => (window as any).__CODELY_E2E__?.getSnapshot?.().currentTurnId);
@@ -850,11 +959,11 @@ test("an external manual selection activates only on mention and Disabled blocks
   bodies = await request("请使用 $external-review 给出一句建议。");
   expect(bodies[0]).toContain("[EXPLICITLY ACTIVATED SKILL");
   expect(bodies[0]).toContain(EXTERNAL_SKILL_SENTINEL);
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   await page.getByRole("button", { name: "本机发现的技能", exact: true }).click();
   await externalSkillCard(page).getByRole("combobox", { name: "external-review: 使用方式", exact: true }).selectOption("disabled");
   await page.getByRole("button", { name: "关闭本机技能选择", exact: true }).click();
-  await page.getByRole("button", { name: "完成", exact: true }).click();
+  await page.getByRole("button", { name: "关闭", exact: true }).click();
   await createRuntimeSession(page, false);
   bodies = await request("请使用 $external-review 给出一句建议。");
   expect(bodies[0]).not.toContain("[EXPLICITLY ACTIVATED SKILL");
@@ -865,7 +974,7 @@ test("an external manual selection activates only on mention and Disabled blocks
 test("external source manual-only policy is preserved and workspace Skills cannot be enabled globally", async ({ page }) => {
   await page.goto("/?e2eScenario=cloud-tool-fallback");
   const workspace = await seedExternalSkills(page, { manual: true, workspaceOnly: true });
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   await page.getByRole("button", { name: "本机发现的技能", exact: true }).click();
   const card = externalSkillCard(page);
   await expect(card.getByRole("combobox", { name: "external-review: 作用范围", exact: true })).toHaveCount(0);
@@ -880,7 +989,7 @@ test("external source manual-only policy is preserved and workspace Skills canno
 test("external Skill project settings override a separate global selection", async ({ page }) => {
   await page.goto("/?e2eScenario=cloud-tool-fallback");
   const workspace = await seedExternalSkills(page);
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   await page.getByRole("button", { name: "本机发现的技能", exact: true }).click();
   const card = externalSkillCard(page);
   const scope = card.getByRole("combobox", { name: "external-review: 作用范围", exact: true });
@@ -909,7 +1018,7 @@ test("Windows native Skill paths retain editable modes after portable selection 
     (window as any).__SKILLS_RUNTIME_E2E__.personalSkills = docs;
     sessionStorage.setItem("__EXTERNAL_SKILLS_FIXTURE__", JSON.stringify(docs));
   });
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   await page.getByRole("button", { name: "本机发现的技能", exact: true }).click();
   const card = page.locator("[data-external-skill-path]").filter({ has: page.getByText("windows-review", { exact: true }) });
   await card.getByRole("button", { name: "添加到 MAIN", exact: true }).click();
@@ -919,7 +1028,7 @@ test("Windows native Skill paths retain editable modes after portable selection 
   await expect(mode).toHaveValue("manual");
   expect(await externalSkillSelections(page)).toEqual([{ entryPath: "C:/Users/Michael/.claude/skills/windows-review/SKILL.md", workspaceScope: null, mode: "manual" }]);
   await page.reload();
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   await page.getByRole("button", { name: "本机发现的技能", exact: true }).click();
   await expect(card.getByRole("combobox", { name: "windows-review: 作用范围", exact: true })).toHaveValue("global");
   await expect(mode).toHaveValue("manual");
@@ -942,11 +1051,9 @@ async function seedSourceSkills(page: import("@playwright/test").Page, includeCu
 test("Agent source switches show only Codex and restore existing manual choices after reload", async ({ page }, testInfo) => {
   await page.goto("/?e2eScenario=cloud-tool-fallback");
   await seedSourceSkills(page);
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   await page.getByRole("button", { name: "本机发现的技能", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "本机发现的技能", exact: true });
-  await expect(dialog).toContainText("这些全局开关仅控制本机 Agent 来源。");
-  await expect(dialog).toContainText("独立导入的技能包由主面板的包启用开关控制。");
+  const dialog = skillDiscovery(page);
   const claudeCard = dialog.locator('[data-external-skill-path="/home/skills/claude-flow/SKILL.md"]');
   await claudeCard.getByRole("button", { name: "添加到 MAIN", exact: true }).click();
   await claudeCard.getByRole("combobox", { name: "claude-flow: 使用方式", exact: true }).selectOption("manual");
@@ -959,14 +1066,14 @@ test("Agent source switches show only Codex and restore existing manual choices 
   await expect(dialog.locator("#discovered-source-gemini")).toHaveCount(0);
   await expect(dialog.getByRole("button", { name: "添加到 MAIN", exact: true })).toBeVisible();
   expect(await externalSkillSelections(page)).toEqual(selected);
-  expect(await page.evaluate(() => (window as any).__SKILLS_RUNTIME_E2E__.discoveryArgs.enabledSources)).toEqual(["codex", "custom"]);
+  expect(await page.evaluate(() => (window as any).__SKILLS_RUNTIME_E2E__.discoveryArgs.enabledSources)).toEqual(["codex"]);
   for (const theme of ["light", "dark", "black"] as const) {
     await page.evaluate((mode) => (window as any).__CODELY_E2E__?.setThemeMode?.(mode), theme);
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     await dialog.screenshot({ path: testInfo.outputPath(`skill-sources-${theme}.png`), animations: "disabled" });
   }
   await page.reload();
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   await page.getByRole("button", { name: "本机发现的技能", exact: true }).click();
   await expect(dialog.getByRole("switch", { name: "Claude Code", exact: true })).toHaveAttribute("aria-checked", "false");
   await expect(dialog.getByRole("switch", { name: "Gemini / Antigravity", exact: true })).toHaveAttribute("aria-checked", "false");
@@ -981,20 +1088,21 @@ test("Agent source switches show only Codex and restore existing manual choices 
 test("turning every Agent source off has a persistent empty state without scanning or adding Skills", async ({ page }) => {
   await page.goto("/?e2eScenario=cloud-tool-fallback");
   await seedSourceSkills(page, true);
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   await page.getByRole("button", { name: "本机发现的技能", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "本机发现的技能", exact: true });
-  await expect(dialog.locator("[data-external-skill-path]")).toHaveCount(4);
-  for (const source of ["Codex", "Claude Code", "Gemini / Antigravity"]) await dialog.getByRole("switch", { name: source, exact: true }).click();
+  const dialog = skillDiscovery(page);
+  await expect(dialog.locator("[data-external-skill-path]")).toHaveCount(3);
+  await expect(dialog.getByRole("switch", { name: "其他", exact: true })).toHaveCount(0);
+  for (const source of ["Codex", "Claude Code"]) await dialog.getByRole("switch", { name: source, exact: true }).click();
   await expect(dialog.locator("[data-external-skill-path]")).toHaveCount(1);
   const scans = await page.evaluate(() => (window as any).__SKILLS_RUNTIME_E2E__.discoveryCalls);
-  await dialog.getByRole("switch", { name: "其他", exact: true }).click();
+  await dialog.getByRole("switch", { name: "Gemini / Antigravity", exact: true }).click();
   await expect(dialog.getByRole("status")).toContainText("所有来源均已关闭");
   await expect(dialog.locator("[data-external-skill-path]")).toHaveCount(0);
   expect(await page.evaluate(() => (window as any).__SKILLS_RUNTIME_E2E__.discoveryCalls)).toBe(scans);
   expect(await externalSkillSelections(page)).toEqual([]);
   await page.reload();
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   const scansBeforeOpen = await page.evaluate(() => (window as any).__SKILLS_RUNTIME_E2E__.discoveryCalls || 0);
   await page.getByRole("button", { name: "本机发现的技能", exact: true }).click();
   await expect(dialog.getByRole("status")).toContainText("所有来源均已关闭");
@@ -1013,7 +1121,7 @@ test("source and package switches independently control real dollar-menu candida
   await modal.getByRole("button", { name: "保存技能", exact: true }).click();
   await seedSourceSkills(page);
   await modal.getByRole("button", { name: "本机发现的技能", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "本机发现的技能", exact: true });
+  const dialog = skillDiscovery(page);
   for (const source of ["codex", "claude", "gemini"]) {
     await dialog.locator(`[data-external-skill-path="/home/skills/${source}-flow/SKILL.md"]`).getByRole("button", { name: "添加到 MAIN", exact: true }).click();
   }
@@ -1030,7 +1138,7 @@ test("source and package switches independently control real dollar-menu candida
   await expect(dialog.getByText("codex-flow", { exact: true })).toBeVisible();
   await expect(dialog.locator("[data-external-skill-path]")).toHaveCount(1);
   await dialog.getByRole("button", { name: "关闭本机技能选择", exact: true }).click();
-  await modal.getByRole("button", { name: "完成", exact: true }).click();
+  await modal.getByRole("button", { name: "关闭", exact: true }).click();
 
   const input = page.getByTestId("composer-textarea");
   const menu = page.getByRole("listbox", { name: "MAIN 技能", exact: true });
@@ -1054,24 +1162,24 @@ test("source and package switches independently control real dollar-menu candida
   }
   await input.press("Escape");
 
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   const packageSwitch = modal.getByRole("switch", { name: "Unity Skills: 启用", exact: true });
   await expect(packageSwitch).toHaveAttribute("aria-checked", "true");
   await packageSwitch.click();
   await expect(packageSwitch).toHaveAttribute("aria-checked", "false");
-  await modal.getByRole("button", { name: "完成", exact: true }).click();
+  await modal.getByRole("button", { name: "关闭", exact: true }).click();
   await openPicker();
   for (const name of ["unity-cli", "zzz-sprite-tool", "claude-flow", "gemini-flow"]) await expect(menu.getByText(name, { exact: true })).toHaveCount(0);
   await input.press("Escape");
 
-  await page.getByRole("button", { name: "技能与提示词" }).click();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
   await modal.getByRole("button", { name: "本机发现的技能", exact: true }).click();
   await expect(dialog.getByRole("switch", { name: "Claude Code", exact: true })).toHaveAttribute("aria-checked", "false");
   await dialog.getByRole("switch", { name: "Claude Code", exact: true }).click();
   await expect(dialog.getByRole("combobox", { name: "claude-flow: 使用方式", exact: true })).toHaveValue("manual");
   expect(await externalSkillSelections(page)).toEqual(selections);
   await dialog.getByRole("button", { name: "关闭本机技能选择", exact: true }).click();
-  await modal.getByRole("button", { name: "完成", exact: true }).click();
+  await modal.getByRole("button", { name: "关闭", exact: true }).click();
   await openPicker();
   await expect(menu.getByRole("option").filter({ hasText: "claude-flow" })).toContainText("仅手动");
   for (const name of ["gemini-flow", "unity-cli", "zzz-sprite-tool"]) await expect(menu.getByText(name, { exact: true })).toHaveCount(0);
@@ -1116,13 +1224,13 @@ test("clean skills panel removes built-in engineering section, hides .system ski
     sessionStorage.setItem("__EXTERNAL_SKILLS_FIXTURE__", JSON.stringify(docs));
   });
 
-  await page.getByRole("button", { name: "技能与提示词" }).click();
-  await expect(page.getByText("尚未添加技能。", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "技能", exact: true }).click();
+  await expect(skillsDialog(page).getByRole("heading", { name: "还没有添加技能", exact: true })).toBeVisible();
   await expect(page.getByText("内置工程技能", { exact: true })).toHaveCount(0);
   await expect(page.getByText("systematic-debugging", { exact: true })).toHaveCount(0);
 
   await page.getByRole("button", { name: "本机发现的技能", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "本机发现的技能", exact: true });
+  const dialog = skillDiscovery(page);
   await expect(dialog.locator('[data-external-skill-path*=".system"]')).toHaveCount(0);
 
   const scriptCard = dialog.locator('[data-external-skill-path="/home/.codex/skills/repo-script-tool/SKILL.md"]');

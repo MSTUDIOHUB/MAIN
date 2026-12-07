@@ -171,8 +171,21 @@ test("switching to a 300+ turn session shows the recent page quickly and loads o
   expect(Date.now() - startedAt).toBeLessThan(700);
   await expect(page.getByText("User 1", { exact: true })).toHaveCount(0);
 
-  await page.getByRole("button", { name: "加载更早历史" }).click();
+  const loadOlder = page.getByRole("button", { name: "加载更早历史" });
+  await loadOlder.scrollIntoViewIfNeeded();
+  const firstRecentMessage = page.getByText("User 291", { exact: true });
+  await expect(firstRecentMessage).toBeInViewport();
+  const previousTop = await firstRecentMessage.evaluate((element) => element.getBoundingClientRect().top);
+
+  await loadOlder.click();
   await expect(page.getByText("User 290")).toBeVisible();
+  await expect.poll(async () => {
+    const currentTop = await firstRecentMessage.evaluate((element) => element.getBoundingClientRect().top);
+    return Math.abs(currentTop - previousTop);
+  }).toBeLessThan(3);
+
+  await page.getByRole("button", { name: "返回对话底部" }).click();
+  await expect(page.getByText("User 320", { exact: true })).toBeInViewport();
 });
 
 test("empty live runtime cache does not block restoring persisted transcript pages", async ({ page }) => {
@@ -371,6 +384,8 @@ test("deleting the current empty third session restores the previous session and
     internals.invoke = async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "plugin:event|listen") return callbackId++;
       if (cmd === "plugin:event|unlisten") return null;
+      if (cmd === "list_all_session_snapshots" || cmd === "list_legacy_session_files") return [];
+      if (cmd === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
       if (cmd === "get_system_memory") return { total_gb: 32, available_gb: 24 };
       if (cmd === "get_workspace_root") return workspace;
       if (cmd === "set_workspace_root" || cmd === "canonicalize_workspace_path") return String(args?.path ?? workspace);
@@ -492,7 +507,7 @@ test("deleting the first visible current session selects the next visible sessio
       conversationTurns: [],
       currentTurnId: null,
     };
-    const sessions = [
+    let sessions = [
       { id: 3101, title: "First Visible Session", date: "2026-05-06T09:30:03.000Z", active: true, storageStatus: "temporary", recordingDisabled: true, messages: [], runtimeSnapshot: firstRuntime },
       { id: 3102, title: "Second Visible Session", date: "2026-05-06T09:30:02.000Z", active: false, storageStatus: "temporary", recordingDisabled: true, messages: secondRuntime.taskFlow, runtimeSnapshot: secondRuntime },
       { id: 3103, title: "Third Visible Session", date: "2026-05-06T09:30:01.000Z", active: false, storageStatus: "temporary", recordingDisabled: true, messages: [{ id: 51, type: "agent", content: "Third visible content" }] },
@@ -538,20 +553,28 @@ test("deleting the first visible current session selects the next visible sessio
     internals.invoke = async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "plugin:event|listen") return callbackId++;
       if (cmd === "plugin:event|unlisten") return null;
+      if (cmd === "list_all_session_snapshots" || cmd === "list_legacy_session_files") return [];
+      if (cmd === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
       if (cmd === "get_system_memory") return { total_gb: 32, available_gb: 24 };
       if (cmd === "get_workspace_root") return workspace;
       if (cmd === "set_workspace_root" || cmd === "canonicalize_workspace_path") return String(args?.path ?? workspace);
-      if (cmd === "list_project_sessions" || cmd === "rebuild_project_sessions_index") return sessions;
+      if (cmd === "list_project_sessions" || cmd === "rebuild_project_sessions_index") return args?.workspace === workspace ? sessions : [];
       if (cmd === "save_project_session") return args?.session ?? {};
-      if (cmd === "delete_project_session") return sessions.filter((session) => session.id !== Number(args?.sessionId));
-      if (cmd === "delete_chat_session_temp_files") return null;
-      if (cmd === "load_project_session") return {};
+      if (cmd === "delete_project_session" && args?.workspace === workspace) {
+        sessions = sessions.filter((session) => session.id !== Number(args.sessionId));
+        return sessions;
+      }
+      if (cmd === "load_project_session" || cmd === "load_project_session_meta") {
+        return sessions.find((session) => session.id === Number(args?.sessionId)) ?? null;
+      }
       return null;
     };
   });
 
   await page.goto("/");
 
+  await page.getByTestId("session-item-3101").click();
+  await expect(page.getByTestId("session-item-3101")).toHaveClass(/bg-\[#18181b\]/);
   await page.getByTestId("session-delete-3101").click({ force: true });
   await expect(page.getByTestId("delete-session-confirmation")).toBeVisible();
   await expect(page.getByTestId("delete-session-confirmation")).toContainText("不可恢复");
@@ -559,6 +582,7 @@ test("deleting the first visible current session selects the next visible sessio
   await expect(page.getByTestId("session-item-3101")).toContainText("First Visible Session");
   await page.getByTestId("session-delete-3101").click({ force: true });
   await page.getByTestId("delete-session-confirm").click();
+  await expect(page.getByTestId("session-item-3101")).toHaveCount(0);
   await expect(page.getByText("Next visible content")).toBeVisible();
   await expect(page.getByTestId("session-item-3102")).toContainText("Second Visible Session");
 });

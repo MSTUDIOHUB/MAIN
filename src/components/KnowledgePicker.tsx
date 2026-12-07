@@ -32,7 +32,7 @@ const KnowledgePicker = forwardRef<KnowledgePickerHandle, {
     setLoading(true);
     setError("");
     void (async () => {
-      const bases = await knowledgeListBases();
+      const bases = (await knowledgeListBases()).filter(base => !base.presetId && base.enabled !== false);
       const sources = await Promise.allSettled(bases.map(base => knowledgeListSources(base.id)));
       if (current !== generation.current) return;
       const next: KnowledgePickerCandidate[] = [];

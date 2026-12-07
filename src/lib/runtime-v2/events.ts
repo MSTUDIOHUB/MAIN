@@ -69,6 +69,7 @@ export type RuntimeV2Event =
       readonly type: "turn.admitted";
       readonly desktopValidationRequested?: true;
       readonly planPurpose?: "plan" | "rules";
+      readonly planInterviewMode?: import("../grillMe").PlanInterviewMode;
       /** Exact prior saved draft selected for a new completion Turn; data only. */
       readonly sourcePlanDraft?: import("../planDrafts").PlanDraftRecord;
       readonly workspaceInstructionContext?: string;

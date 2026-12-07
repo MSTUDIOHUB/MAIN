@@ -1,5 +1,5 @@
-//! Standard Skill discovery and read-only resources. Discovery does not grant
-//! shell execution, workspace writes, or authority to choose an arbitrary root.
+//! Standard Skill discovery, user-selected local links, and read-only resources.
+//! Skill guidance does not grant shell execution or workspace writes.
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -8,7 +8,14 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
+use tauri::{AppHandle, Manager};
 use walkdir::WalkDir;
+
+mod local_paths;
+pub use local_paths::{
+    list_registered_local_agent_skill_paths_in_app_data, register_local_agent_skill_in_app_data,
+    unregister_local_agent_skill_in_app_data, SkillPathScope,
+};
 
 const MAX_TEXT_BYTES: u64 = 256_000;
 const MAX_SKILLS_PER_ROOT: usize = 512;
@@ -21,7 +28,7 @@ thread_local! {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct DiscoveredPersonalAgentSkill {
+pub struct DiscoveredPersonalAgentSkill {
     pub(crate) entry_path: String,
     pub(crate) base_path: String,
     pub(crate) content: String,
@@ -29,6 +36,10 @@ pub(crate) struct DiscoveredPersonalAgentSkill {
     pub(crate) supporting_files: Vec<String>,
     pub(crate) platform_source: String,
     pub(crate) scope: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) registered_path: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) path_unavailable: bool,
 }
 
 fn admitted_entries() -> &'static Mutex<HashMap<PathBuf, PathBuf>> {
@@ -100,48 +111,54 @@ pub(crate) fn discover_agent_skills_in_root(
         .filter_map(|entry| {
             // A directory alias is a supported installation. A SKILL.md leaf
             // alias must not turn the target file's parent into a Skill base.
-            if fs::symlink_metadata(entry.path())
-                .ok()?
-                .file_type()
-                .is_symlink()
-            {
-                return None;
-            }
-            let entry_path = entry.path().canonicalize().ok()?;
-            let base_path = entry_path.parent()?.to_path_buf();
-            let content = read_text(&entry_path, MAX_TEXT_BYTES).ok()?;
-            if content.trim().is_empty() {
-                return None;
-            }
-            let config = safe_resource_path(&base_path, "agents/openai.yaml").ok();
-            let openai_yaml = config.and_then(|path| read_text(&path, 32_000).ok());
-            let mut supporting_files = WalkDir::new(&base_path)
-                .min_depth(1)
-                .max_depth(5)
-                .follow_links(false)
-                .into_iter()
-                .filter_map(Result::ok)
-                .filter(|entry| entry.file_type().is_file())
-                .map(|entry| entry.path().to_path_buf())
-                .filter(|path| path != &entry_path && path != &base_path.join("agents/openai.yaml"))
-                .map(|path| path.to_string_lossy().into_owned())
-                .take(10)
-                .collect::<Vec<_>>();
-            supporting_files.sort();
-            supporting_files.truncate(10);
-            Some(DiscoveredPersonalAgentSkill {
-                entry_path: entry_path.to_string_lossy().into_owned(),
-                base_path: base_path.to_string_lossy().into_owned(),
-                content,
-                openai_yaml,
-                supporting_files,
-                platform_source: "custom".into(),
-                scope: "personal".into(),
-            })
+            read_skill_entry(entry.path()).ok()
         })
         .collect::<Vec<_>>();
     entries.sort_by(|left, right| left.entry_path.cmp(&right.entry_path));
     Ok(entries)
+}
+
+fn read_skill_entry(path: &Path) -> Result<DiscoveredPersonalAgentSkill, String> {
+    if !fs::symlink_metadata(path)
+        .map_err(|error| error.to_string())?
+        .is_file()
+    {
+        return Err("SKILL_ENTRY_INVALID: expected a regular SKILL.md file".into());
+    }
+    let entry_path = path.canonicalize().map_err(|error| error.to_string())?;
+    let base_path = entry_path
+        .parent()
+        .ok_or("SKILL_ENTRY_INVALID: missing Skill folder")?;
+    let content = read_text(&entry_path, MAX_TEXT_BYTES)?;
+    if content.trim().is_empty() {
+        return Err("SKILL_ENTRY_INVALID: SKILL.md is empty".into());
+    }
+    let config = safe_resource_path(base_path, "agents/openai.yaml").ok();
+    let openai_yaml = config.and_then(|path| read_text(&path, 32_000).ok());
+    let config_path = base_path.join("agents/openai.yaml");
+    let mut supporting_files = WalkDir::new(base_path)
+        .min_depth(1)
+        .max_depth(5)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| entry.into_path())
+        .filter(|path| path != &entry_path && path != &config_path)
+        .map(|path| path.to_string_lossy().into_owned())
+        .take(10)
+        .collect::<Vec<_>>();
+    supporting_files.sort();
+    Ok(DiscoveredPersonalAgentSkill {
+        entry_path: entry_path.to_string_lossy().into_owned(),
+        base_path: base_path.to_string_lossy().into_owned(),
+        content,
+        openai_yaml,
+        supporting_files,
+        platform_source: "custom".into(),
+        scope: "personal".into(),
+        registered_path: false,
+        path_unavailable: false,
+    })
 }
 
 fn validated_sources(requested: Option<Vec<String>>) -> Result<HashSet<String>, String> {
@@ -234,31 +251,109 @@ fn discover_at_enabled(
 
 #[tauri::command]
 pub(crate) fn discover_personal_agent_skills(
+    app: AppHandle,
+    workspace: Option<String>,
+    enabled_sources: Option<Vec<String>>,
+) -> Result<Vec<DiscoveredPersonalAgentSkill>, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
+    discover_personal_agent_skills_in_app_data(&app_data_dir, workspace, enabled_sources)
+}
+
+pub fn discover_personal_agent_skills_in_app_data(
+    app_data_dir: &Path,
     workspace: Option<String>,
     enabled_sources: Option<Vec<String>>,
 ) -> Result<Vec<DiscoveredPersonalAgentSkill>, String> {
     let enabled_sources = validated_sources(enabled_sources)?;
-    let Some(home) = super::user_home_dir() else {
-        return Ok(Vec::new());
-    };
     let workspace = workspace
         .as_deref()
         .filter(|value| !value.trim().is_empty())
         .map(Path::new);
-    let entries = discover_at_enabled(&home, workspace, &enabled_sources);
+    let mut entries = super::user_home_dir()
+        .map(|home| discover_at_enabled(&home, workspace, &enabled_sources))
+        .unwrap_or_default();
+    if enabled_sources.contains("custom") {
+        // A damaged link registry must leave standard sources usable.
+        if let Err(error) =
+            local_paths::merge_registered_links(app_data_dir, workspace, &mut entries)
+        {
+            eprintln!("Could not load registered Skill paths: {error}");
+        }
+    }
+    admit_skill_resources(&entries)?;
+    Ok(entries)
+}
+
+#[tauri::command]
+pub(crate) fn list_registered_local_agent_skill_paths(
+    app: AppHandle,
+    workspace: Option<String>,
+) -> Result<Vec<DiscoveredPersonalAgentSkill>, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
+    list_registered_local_agent_skill_paths_in_app_data(&app_data_dir, workspace.as_deref())
+}
+
+#[tauri::command]
+pub(crate) async fn register_local_agent_skill(
+    app: AppHandle,
+    path: String,
+    workspace: Option<String>,
+    scope: Option<SkillPathScope>,
+) -> Result<DiscoveredPersonalAgentSkill, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        register_local_agent_skill_in_app_data(&app_data_dir, &path, workspace.as_deref(), scope)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn unregister_local_agent_skill(
+    app: AppHandle,
+    entry_path: String,
+    workspace: Option<String>,
+    scope: Option<SkillPathScope>,
+) -> Result<(), String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        unregister_local_agent_skill_in_app_data(
+            &app_data_dir,
+            &entry_path,
+            workspace.as_deref(),
+            scope,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn admit_skill_resources(entries: &[DiscoveredPersonalAgentSkill]) -> Result<(), String> {
     let mut registry = admitted_entries()
         .lock()
         .map_err(|_| "Skill registry unavailable")?;
     // Retain other active workspaces' discoveries, removing entries whose base
     // no longer exists. This registry is guidance authority only.
     registry.retain(|entry, base| entry.is_file() && base.is_dir());
-    for entry in &entries {
+    for entry in entries.iter().filter(|entry| !entry.path_unavailable) {
         registry.insert(
             PathBuf::from(&entry.entry_path),
             PathBuf::from(&entry.base_path),
         );
     }
-    Ok(entries)
+    Ok(())
 }
 
 fn safe_resource_path(base: &Path, relative: &str) -> Result<PathBuf, String> {

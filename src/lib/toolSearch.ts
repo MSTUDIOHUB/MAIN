@@ -135,7 +135,7 @@ const PROMPT_CAPABILITY_UNLOCK_RULES: readonly {
     tools: ["web_search", "web_fetch"],
   },
   {
-    pattern: /\b(knowledge_search|knowledge_get_excerpt|知识库|代码手册|tuanjie|团结引擎|unity6|verse|uefn)\b/i,
+    pattern: /\b(knowledge_search|knowledge_get_excerpt|知识库|代码手册|tuanjie|团结引擎|unity6|verse|uefn|godot|gdscript)\b/i,
     tools: ["knowledge_search", "knowledge_get_excerpt"],
   },
   {
@@ -160,7 +160,7 @@ const PROMPT_CAPABILITY_UNLOCK_RULES: readonly {
 ];
 
 const EXTENDED_TOOL_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
-  knowledge_search: ["knowledge", "manual", "docs", "api", "tuanjie", "unity", "verse", "知识库", "代码手册", "团结引擎"],
+  knowledge_search: ["knowledge", "manual", "docs", "api", "tuanjie", "unity", "verse", "godot", "gdscript", "知识库", "代码手册", "团结引擎"],
   knowledge_get_excerpt: ["knowledge", "excerpt", "chunk", "manual", "知识库", "原文", "片段"],
   list_directory: ["directory", "folder", "ls", "tree", "目录", "文件夹"],
   get_project_skeleton: ["skeleton", "architecture", "tree", "overview", "unity", "骨架", "目录树", "架构"],
