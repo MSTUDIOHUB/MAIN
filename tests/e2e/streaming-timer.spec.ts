@@ -437,9 +437,9 @@ test("composer subagent preference toggle activates after the current run stops"
   const guidanceButton = page.getByTestId("composer-guidance-button");
   const queueButton = page.getByTestId("composer-queue-button");
   const runningActions = queueButton.locator("xpath=..");
-  await expect(
-    page.locator('[data-testid="composer-subagent-preference-toggle"] + [data-testid="composer-auto-review-toggle"]'),
-  ).toHaveCount(1);
+  await expect(subagentToggle.locator("xpath=following::button[1]")).toHaveAttribute(
+    "data-testid", "composer-auto-review-toggle",
+  );
   for (const theme of ["light", "dark", "black"] as const) {
     await page.evaluate((nextTheme) => (window as any).__CODELY_E2E__?.setThemeMode?.(nextTheme), theme);
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);

@@ -95,8 +95,7 @@ import {
   retryRuntimeV2ProviderLanguageMismatch,
   suppressMismatchedToolCommentary,
 } from "./executionProviderLanguageRetry";
-import { createRuntimeV2ExecuteRequestAssembler } from "./executionProviderRequestContext";
-import { ASK_USER_QUESTIONS } from "./executionQuestionControl";
+import { createRuntimeV2ExecuteRequestAssembler, runtimeV2ExecutionQuestionInstruction } from "./executionProviderRequestContext";
 
 export * from "./executionProviderRequestPolicy";
 
@@ -292,9 +291,7 @@ async function performRuntimeV2ProviderRequest(
       editorGuidance.instruction,
       requestMode === "validate" ? runtimeV2DeclaredUnityPlayModeInstruction(aggregate) : "",
       projectValidationReceipt,
-      toolNames.has(ASK_USER_QUESTIONS)
-        ? "Use ask_user_questions alone at a check-in explicitly requested by the user, or before an action that depends on a consequential decision only they can make. Continue from confirmed answers within the existing scope."
-        : "",
+      runtimeV2ExecutionQuestionInstruction(toolNames),
       aggregate?.strategy === "execute" && executionContract
         ? `Execution contract coverage (current mutation boundary): ${JSON.stringify(runtimeV2DirectExecuteContractCoverage(aggregate))}. Complete the missing targets and declared checks before a success report.`
         : "",

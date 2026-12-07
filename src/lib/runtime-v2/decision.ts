@@ -17,7 +17,7 @@ import { runtimeV2ActionFingerprint } from "./recovery";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { directContractValidationAuthority, nextDirectContractValidation } from "./executionContractScheduling";
-import { resolveRuntimeV2SubagentReferences, runtimeV2SubagentModelHandle } from "./subagents";
+import { resolveRuntimeV2SubagentReferences, runtimeV2SubagentModelHandle, runtimeV2SubagentsForCurrentRun } from "./subagents";
 import { deriveRuntimeV2PlanExecutionCoverage, resolveRuntimeV2PlanValidationScope, runtimeV2PlanValidationAuthority } from "./planExecution";
 import { deriveRuntimeV2ReviewDispositionLedger } from "./reviewFindings";
 import { hasPendingDirectExecutionWork, isRuntimeV2ValidationToolCall, runtimeV2DirectExecuteReadyForConclusion } from "./phaseTransition";
@@ -56,13 +56,6 @@ function commaSeparatedValues(value: unknown): string[] {
     .split(/[\n,]/)
     .map((entry) => entry.trim())
     .filter(Boolean);
-}
-
-function currentRunSubagents(state: TurnAggregateV1) {
-  const parentRunId = state.run?.identity.runId;
-  return parentRunId
-    ? state.subagents.filter((job) => job.parentRunId === parentRunId)
-    : [];
 }
 
 function admittedMaxChildRuns(
@@ -107,7 +100,7 @@ export function runtimeV2CollaborationPayload(
   // model lane before any provider request can start.
   const maxChildRuns = admittedMaxChildRuns(state, currentCapacity);
   const maxActiveSubagents = currentCapacity;
-  const runSubagents = currentRunSubagents(state);
+  const runSubagents = runtimeV2SubagentsForCurrentRun(state);
   const activeSubagents = runSubagents
     .filter((job) => job.status === "queued" || job.status === "running")
     .map((job) => ({
@@ -244,7 +237,7 @@ function boundedCommand(
 
 function executeReadyForConclusion(state: TurnAggregateV1): boolean {
   if (
-    currentRunSubagents(state).some(
+    runtimeV2SubagentsForCurrentRun(state).some(
       (job) => job.status === "queued" || job.status === "running",
     )
   ) {
@@ -566,7 +559,7 @@ function projectValidationRecoveryCommand(state: TurnAggregateV1, option: Runtim
 }
 
 function finalJoinActiveSubagentsCommand(state: TurnAggregateV1): RuntimeV2Command | null {
-  const activeJobIds = currentRunSubagents(state)
+  const activeJobIds = runtimeV2SubagentsForCurrentRun(state)
     .filter((job) => job.status === "queued" || job.status === "running")
     .map((job) => job.id);
   return activeJobIds.length > 0
@@ -661,7 +654,7 @@ export function decideNextCommands(
         ...commaSeparatedValues(toolCall.arguments.subagent_ids),
         ...commaSeparatedValues(toolCall.arguments.collaboration_task_ids),
       ];
-      const activeJobs = currentRunSubagents(state)
+      const activeJobs = runtimeV2SubagentsForCurrentRun(state)
         .filter((job) => job.status === "queued" || job.status === "running")
       const resolution = resolveRuntimeV2SubagentReferences({
         jobs: activeJobs,
@@ -739,7 +732,7 @@ export function decideNextCommands(
     return [command];
   }
 
-  const settledProactive = currentRunSubagents(state).filter(job => job.proactiveKey &&
+  const settledProactive = runtimeV2SubagentsForCurrentRun(state).filter(job => job.proactiveKey &&
     (job.status === "queued" || job.status === "running") && input.settledProactiveJobIds?.includes(job.id));
   if (settledProactive.length) return [boundedCommand(state, "join_subagents", { jobIds: settledProactive.map(job => job.id) })];
   const unityPlayMode = nextRuntimeV2UnityPlayModeValidation(state);

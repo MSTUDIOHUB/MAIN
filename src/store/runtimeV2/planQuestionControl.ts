@@ -1,4 +1,5 @@
 import type { AgentMessage } from "../../lib/agentMessages";
+import { hasConfirmedPlanInterview } from "../../lib/planDecisionJournal";
 import { formatPlanSubmissionDiagnostics, type PlanSubmissionDiagnostic } from "../../lib/planDrafts";
 import { normalizeUserQuestionnaire, validateUserQuestionnaireDefinition, userQuestionnaireDefinitionFeedback,
   type UserQuestion, type UserQuestionnaire } from "../../lib/userQuestions";
@@ -12,6 +13,21 @@ import { pausedAgentLoopOutcome } from "../../lib/runOutcome";
 import { ASK_PLAN_QUESTIONS } from "./planQuestionTool";
 import { settlePlanTool } from "./planEvidencePort";
 import { appendPlanToolResult } from "./planHistory";
+
+export async function rejectUnconfirmedPlanSubmission(input: {
+  ledger: PlanLedger;
+  run: RuntimeV2RunIdentity;
+  call: RuntimeV2NormalizedToolCall;
+  messages: AgentMessage[];
+}): Promise<boolean> {
+  const { ledger, run, call, messages } = input;
+  const planState = ledger.snapshot()!;
+  if (planState.planInterviewMode !== "grill_then_plan" || hasConfirmedPlanInterview(planState)) return false;
+  const feedback = "The requested interview needs a confirmed user answer. Use ask_plan_questions before submitting the WorkPlan.";
+  await settlePlanTool({ ledger, run, call, status: "blocked", modelContent: feedback });
+  appendPlanToolResult(messages, call.id, feedback);
+  return true;
+}
 
 export type PlanVerificationPolicy = "manual_advisory" | "add_automated_test" | "save_draft";
 export const PLAN_VERIFICATION_CONFIRMATION_PURPOSE = "plan_verification_confirmation" as const;

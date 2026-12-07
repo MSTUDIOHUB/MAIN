@@ -13,6 +13,18 @@ import type { ConversationTurn } from "../../lib/workflowModels";
 import type { RuntimeV2SubmissionContext } from "./submissionContext";
 import { resolveRuntimeV2SessionEpoch } from "./sessionIdentity";
 
+export function createRuntimeV2RunnerIdFactory() {
+  let ordinal = 0;
+  return (scope: string) => `${scope}:${Date.now().toString(36)}:${++ordinal}`;
+}
+
+export function findRuntimeV2RunnerTurn(
+  state: { readonly conversationTurns?: readonly ConversationTurn[] } | null | undefined,
+  turnId: string,
+): ConversationTurn | null {
+  return state?.conversationTurns?.find((turn) => turn.id === turnId) || null;
+}
+
 export function createRuntimeV2RunnerIdentity(
   state: any,
   context: RuntimeV2SubmissionContext,
