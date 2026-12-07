@@ -3521,6 +3521,7 @@ test("a failed validation preserves diagnostic guidance without creating a read 
       active: true,
       failureSequence: 2,
       repeatedFailedValidations: 0,
+      consecutiveFailedValidations: 1,
       validationCommandUnavailable: false,
       failedValidationCommand: null,
       diagnosticSourceHints: [{

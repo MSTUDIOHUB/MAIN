@@ -23,6 +23,25 @@ export const UNITY_CLI_CONSOLE_TOOL = "unity_cli_console";
 export const UNITY_OFFICIAL_MCP_CONSOLE_TOOL = "unity_official_mcp_console";
 export const UNITY_GAME_VIEW_TOOL = "capture_unity_game_view";
 export const ENABLE_UNITY_OFFICIAL_MCP_TOOL = "enable_unity_official_mcp";
+export const CREATE_SKILL_TOOL_NAME = "create_skill";
+export const WORKSPACE_SESSION_READ_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "list_workspace_sessions",
+  "read_workspace_session",
+  "search_workspace_sessions",
+  "monitor_workspace_sessions",
+]);
+export const WORKSPACE_SESSION_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "create_workspace_session",
+  "send_workspace_session_message",
+  "cancel_workspace_session",
+]);
+export const MAIN_SELF_CONTROL_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  CREATE_SKILL_TOOL_NAME,
+  ...WORKSPACE_SESSION_WRITE_TOOL_NAMES,
+]);
+export function isMainSelfControlToolName(toolName: string): boolean {
+  return WORKSPACE_SESSION_READ_TOOL_NAMES.has(toolName) || MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(toolName);
+}
 export const UNITY_CONSOLE_TOOL_NAMES: ReadonlySet<string> = new Set([UNITY_OFFICIAL_MCP_CONSOLE_TOOL, UNITY_MCP_CONSOLE_TOOL, UNITY_CLI_CONSOLE_TOOL]);
 /** Live Editor observations have no file-version authority or source replay. */
 export const RUNTIME_V2_EDITOR_READ_TOOL_NAMES: ReadonlySet<string> = new Set(["unity_mcp_scene", UNITY_GAME_VIEW_TOOL, ...UNITY_CONSOLE_TOOL_NAMES]);
@@ -58,7 +77,8 @@ export function isRuntimeV2ReadOnlyToolName(toolName: string): boolean {
     RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(toolName) ||
     RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(toolName) ||
     RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(toolName) ||
-    RUNTIME_V2_KNOWLEDGE_READ_TOOL_NAMES.has(toolName);
+    RUNTIME_V2_KNOWLEDGE_READ_TOOL_NAMES.has(toolName) ||
+    WORKSPACE_SESSION_READ_TOOL_NAMES.has(toolName);
 }
 
 export function isRuntimeV2ReadOnlyToolCall(call: { readonly name: string; readonly boundEditorObservation?: true }): boolean {

@@ -1,5 +1,8 @@
 import type { TaskBlock } from "./taskTypes";
-import { ENABLE_UNITY_OFFICIAL_MCP_TOOL } from "./runtime-v2/workspaceReadPolicy";
+import {
+  ENABLE_UNITY_OFFICIAL_MCP_TOOL,
+  MAIN_SELF_CONTROL_WRITE_TOOL_NAMES,
+} from "./runtime-v2/workspaceReadPolicy";
 import { getToolTarget } from "./toolTarget";
 import {
   ACTION_REQUEST_SCHEMA_VERSION,
@@ -172,6 +175,32 @@ export function derivePendingReviewArgumentDisclosure(
     const summarized = actions.split(/\r?\n/).filter(line => line.trim() && !line.trimStart().startsWith("#")).length > 3;
     return detail ? { argumentName: "computer_use", detail, summaryTruncated: summarized } : null;
   }
+  if (toolName === "create_skill") {
+    const scope = String(args.scope || "workspace").trim() || "workspace";
+    const mode = String(args.mode || "auto").trim() || "auto";
+    const desc = redactPendingReviewSecrets(String(args.description || "")).trim();
+    const content = redactPendingReviewSecrets(String(args.content || "")).trim();
+    const detail = [
+      `name: ${String(args.name || "").trim()}`,
+      `scope: ${scope}, mode: ${mode}, overwrite: ${args.overwrite === true}`,
+      ...(desc ? [`description: ${desc}`] : []),
+      ...(content ? [`content\n${content.slice(0, 1200)}${content.length > 1200 ? "\n..." : ""}`] : []),
+    ].join("\n");
+    return { argumentName: "create_skill", detail, summaryTruncated: content.length > 1200 };
+  }
+  if (toolName === "create_workspace_session" || toolName === "send_workspace_session_message") {
+    const prompt = redactPendingReviewSecrets(String(args.prompt || "")).trim();
+    const header = toolName === "create_workspace_session"
+      ? `title: ${String(args.title || "").trim()}, mode: ${String(args.mode || "analyze").trim()}`
+      : `session_id: ${String(args.session_id ?? "")}, mode: ${String(args.mode || "analyze").trim()}`;
+    const detail = [header, ...(prompt ? [`prompt\n${prompt}`] : [])].join("\n");
+    return detail ? { argumentName: toolName, detail, summaryTruncated: detail.length > 240 } : null;
+  }
+  if (toolName === "cancel_workspace_session") {
+    const reason = redactPendingReviewSecrets(String(args.reason || "")).trim();
+    const detail = [`session_id: ${String(args.session_id ?? "")}`, ...(reason ? [`reason: ${reason}`] : [])].join("\n");
+    return { argumentName: "cancel_workspace_session", detail, summaryTruncated: false };
+  }
   const preferredKeys = toolName === "run_command" || toolName === "execute_command"
     ? ["command", "cmd", "input"]
     : toolName === "send_pty_input"
@@ -203,7 +232,9 @@ export function getPendingToolReviewArgumentDisclosure(
 
 export function derivePendingReviewTarget(toolName: string, args: Record<string, unknown>, localFileReadPath?: string): string {
   if (localFileReadPath && localFileReadPath.trim()) return summarizePendingReviewText(localFileReadPath);
-  if (toolName === ENABLE_UNITY_OFFICIAL_MCP_TOOL) return getToolTarget(toolName, args);
+  if (toolName === ENABLE_UNITY_OFFICIAL_MCP_TOOL || MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(toolName)) {
+    return getToolTarget(toolName, args);
+  }
   if (toolName === "apply_patch") {
     return summarizePendingPatchTarget(String(args.patch || "")) || "workspace patch";
   }

@@ -3,7 +3,7 @@ import {
   capturePlanExecutionRunProvenance,
 } from "../../lib/planExecutionProvenance";
 import { buildToolPermissionActionRequest } from "../../lib/pendingToolReview";
-import { ENABLE_UNITY_OFFICIAL_MCP_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, MAIN_SELF_CONTROL_WRITE_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { getToolPresentationLabel } from "../../lib/toolPresentation";
 import { reduceRunTransition } from "../../lib/runTransitionReducer";
 import type { ToolReviewDecision } from "../../lib/toolReviewDecision";
@@ -135,7 +135,7 @@ export async function requestRuntimeV2ToolPermission(input: {
     turnId: input.command.run.turnId,
     runId: input.command.run.runId,
     parentRunId: input.command.run.parentRunId,
-    title: input.toolName === ENABLE_UNITY_OFFICIAL_MCP_TOOL
+    title: input.toolName === ENABLE_UNITY_OFFICIAL_MCP_TOOL || MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(input.toolName)
       ? getToolPresentationLabel(input.toolName, input.ports.context.phaseLanguage)
       : String(turn?.title || turn?.userPrompt || input.toolName),
     taskId,

@@ -17,7 +17,7 @@ import {
 } from "../../lib/turnIntake";
 import { buildLoadSkillToolDefinition } from "../../lib/agentSkills";
 import { filterToCoreAndUnlockedTools } from "../../lib/toolSearch";
-import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES, RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES, RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES, WORKSPACE_SESSION_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { normalizeNetworkRead } from "../../lib/networkRead";
 import { normalizeKnowledgeReferences, renderKnowledgeContextAnchor } from "../../lib/knowledgeReferences";
 import { containsProviderTextEnvelopePrompt } from "./executionProviderContext";
@@ -51,6 +51,7 @@ export const PLAN_READ_ONLY_TOOL_NAMES = new Set([
   "knowledge_search",
   "knowledge_get_excerpt",
   ...RUNTIME_V2_EDITOR_READ_TOOL_NAMES,
+  ...WORKSPACE_SESSION_READ_TOOL_NAMES,
 ]);
 
 const GLOBAL_PLAN_READ_TOOL_NAMES = new Set([

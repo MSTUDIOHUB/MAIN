@@ -12,7 +12,11 @@ import { RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME } from "./reviewFindings";
 import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "./turnTasks";
 import { latestRuntimeV2DirectExecuteValidationSequence, runtimeV2DirectExecuteReadyForConclusion, summarizeRuntimeV2ExecuteEvidence } from "./phaseTransition";
 import { isWorkspaceMutationToolName } from "../workspaceMutationTools";
-import { isRuntimeV2ReadOnlyToolName, RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES } from "./workspaceReadPolicy";
+import {
+  isRuntimeV2ReadOnlyToolName,
+  MAIN_SELF_CONTROL_WRITE_TOOL_NAMES,
+  RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES,
+} from "./workspaceReadPolicy";
 import { analyzeValidationCommand } from "../validationContract";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
@@ -155,7 +159,6 @@ export function runtimeV2CommandTaskReadyForConclusion(
   const requirement = effectiveRuntimeV2CompletionRequirement(aggregate);
   if (
     aggregate.strategy !== "execute" || !aggregate.run ||
-    requirement?.kind !== "requested_operation" ||
     aggregate.workPlan || aggregate.sealedWorkPlan ||
     aggregate.objective.acceptanceEvidenceRequirements?.some((requirement) => requirement !== null) ||
     deriveRuntimeV2ExecutionContract(aggregate) ||
@@ -163,7 +166,24 @@ export function runtimeV2CommandTaskReadyForConclusion(
       isMutationToolName: isWorkspaceMutationToolName,
     }).mutationCount > 0
   ) return false;
-  const facts = completedRuntimeV2ActionFacts(aggregate, -1, requirement);
+  if (requirement?.kind === "requested_operation") {
+    const facts = completedRuntimeV2ActionFacts(aggregate, -1, requirement);
+    return facts.hasOperation && facts.allSettled;
+  }
+  const hasSelfControlWrite = aggregate.events.some((event) =>
+    "run" in event &&
+    event.run.runId === aggregate.run!.identity.runId &&
+    event.type === "tool.completed" &&
+    event.status === "succeeded" &&
+    event.effectKind === "external_operation" &&
+    !!event.operationName &&
+    MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(event.operationName),
+  );
+  if (!hasSelfControlWrite) return false;
+  const facts = completedRuntimeV2ActionFacts(aggregate, -1, {
+    kind: "requested_operation",
+    channel: "external",
+  });
   return facts.hasOperation && facts.allSettled;
 }
 
@@ -234,7 +254,8 @@ export function decideRuntimeV2TerminalOutcome(
   }
   if (aggregate.strategy === "execute") {
     const requirement = effectiveRuntimeV2CompletionRequirement(aggregate);
-    if (requirement?.kind === "unspecified") return null;
+    const commandReady = runtimeV2CommandTaskReadyForConclusion(aggregate);
+    if (requirement?.kind === "unspecified" && !commandReady) return null;
     if (requirement?.kind === "requested_operation") {
       const operation = completedRuntimeV2ActionFacts(aggregate, -1, requirement);
       if (!operation.hasOperation || !operation.allSettled) return null;
@@ -261,7 +282,7 @@ export function decideRuntimeV2TerminalOutcome(
           "最新工作区效果已由后续有限验证确认，并已生成基于实际证据的完成报告。",
       };
     }
-    if (facts.mutationCount === 0 && runtimeV2CommandTaskReadyForConclusion(aggregate)) {
+    if (facts.mutationCount === 0 && commandReady) {
       return {
         resultKind: "success",
         resultReason: "已取得所请求操作的成功回执，并根据实际结果生成报告。",

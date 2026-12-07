@@ -52,6 +52,14 @@ export function getToolTarget(name: string, args: Record<string, unknown>): stri
     case "browser_evaluate": return (args.url as string) || "";
     case "computer_use": return (args.app_name as string) || (args.appName as string) || (args.app as string) || "desktop app";
     case ENABLE_UNITY_OFFICIAL_MCP_TOOL: return "Unity Official MCP";
+    case "list_workspace_sessions": return "workspace sessions";
+    case "read_workspace_session": return args.session_id != null ? `session #${args.session_id}` : "workspace session";
+    case "search_workspace_sessions": return String(args.query || "workspace sessions");
+    case "monitor_workspace_sessions": return String(args.session_ids || "workspace sessions");
+    case "create_skill": return `${String(args.name || "skill").trim() || "skill"} (${String(args.scope || "workspace").trim() || "workspace"})`;
+    case "create_workspace_session": return String(args.title || "workspace session");
+    case "send_workspace_session_message": return args.session_id != null ? `session #${args.session_id}` : "workspace session";
+    case "cancel_workspace_session": return args.session_id != null ? `session #${args.session_id}` : "workspace session";
     case "read_pty_buffer": return "terminal";
     case "read_pty_tail": return "terminal tail";
     case "read_pty_since": return `terminal @ ${args.offset ?? 0}`;

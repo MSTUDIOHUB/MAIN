@@ -10,6 +10,10 @@ const streaming = loadTs(path.join(root, "src/lib/streaming.ts"));
 const authContext = loadTs(path.join(root, "src/store/runtimeV2/executionAuthorizationContext.ts"));
 const providerTools = loadTs(path.join(root, "src/store/runtimeV2/executionProviderTools.ts"));
 const toolSearch = loadTs(path.join(root, "src/lib/toolSearch.ts"));
+const workspaceReadPolicy = loadTs(path.join(root, "src/lib/runtime-v2/workspaceReadPolicy.ts"));
+const contracts = loadTs(path.join(root, "src/lib/runtime-v2/contracts.ts"));
+const reducer = loadTs(path.join(root, "src/lib/runtime-v2/reducer.ts"));
+const checkpoint = loadTs(path.join(root, "src/lib/runtime-v2/checkpoint.ts"));
 
 const sampleTools = [
   {
@@ -247,4 +251,74 @@ test("absorbed engineering guardrails and multi-failure VALIDATION_CORRECTION no
   const geminiEscalated = cloudProtocol.buildGeminiRequestBody({ messages: escalatedStep, model: "gemini-2.5-pro", maxTokens: 1024 });
   assert.deepEqual(geminiNormal.systemInstruction, geminiEscalated.systemInstruction);
   assert.match(geminiEscalated.contents.at(-1).parts[0].text, /stop patching surface symptoms/);
+});
+
+test("self-control tools stay deferred behind tool_search on ordinary cloud coding prompts", () => {
+  const sessionKey = "session-self-control-tokless";
+  toolSearch.clearUnlockedToolsForSession(sessionKey);
+  const state = {
+    config: {
+      activeProfile: "cloud",
+      mcpRouting: { enabled: true, threshold: 24, fallbackToFullList: false, disabledToolKeys: [] },
+    },
+    mcpServers: [],
+    mcpDiscoveredTools: [],
+    mcpToolServerMap: {},
+    webSearchEnabled: false,
+  };
+  const auth = authContext.createRuntimeV2ExecutionAuthorization(state, null, undefined, "/repo");
+  const prompt = "Read src/app.ts and fix the null check";
+  const promptAvailable = authContext.runtimeV2ProviderToolDefinitionsForPrompt(auth, prompt, sessionKey);
+  const turn = { workspaceKey: "/repo", sessionKey, sessionEpoch: "e1", clientSubmissionId: "sub-1", turnId: "turn-tokless" };
+  let agg = reducer.transition(null, {
+    schemaVersion: contracts.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+    sequence: 0,
+    eventId: "ev-0",
+    at: 1,
+    type: "turn.admitted",
+    turn,
+    strategy: "execute",
+    objective: prompt,
+    constraints: [],
+    acceptanceCriteria: [],
+  });
+  agg = reducer.transition(agg, {
+    schemaVersion: contracts.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+    sequence: 1,
+    eventId: "ev-1",
+    at: 2,
+    type: "run.started",
+    run: { sessionKey, sessionEpoch: "e1", turnId: "turn-tokless", runId: "r1", parentRunId: null, attemptId: "a1" },
+    phase: "acting",
+  });
+  const ports = {
+    get: () => ({
+      ...state,
+      runtimeV2Checkpoints: {
+        "turn-tokless": checkpoint.createRuntimeV2Checkpoint({
+          revision: agg.nextSequence,
+          aggregate: agg,
+          updatedAt: agg.updatedAt,
+        }),
+      },
+    }),
+    context: { runWorkspace: "/repo", runSessionKey: sessionKey, turnId: "turn-tokless", runtimeRunIntent: "execute", effectiveRunIntent: "execute", phaseLanguage: "en" },
+    live: { messages: [] },
+  };
+  const command = {
+    kind: "request_model",
+    idempotencyKey: "req-tokless",
+    phase: "acting",
+    run: { sessionKey, sessionEpoch: "e1", turnId: "turn-tokless", runId: "r1", parentRunId: null, attemptId: "a1" },
+    payload: { mode: "execute" },
+  };
+  const selected = providerTools.selectRuntimeV2ProviderToolDefinitions({
+    ports,
+    command,
+    available: promptAvailable,
+    capabilityRegistry: auth.capabilityRegistry,
+  });
+  const leaked = selected.filter((def) => workspaceReadPolicy.isMainSelfControlToolName(def.function.name));
+  assert.equal(leaked.length, 0, "unrelated coding prompt must expose zero self-control tools in cloud schema");
+  toolSearch.clearUnlockedToolsForSession(sessionKey);
 });

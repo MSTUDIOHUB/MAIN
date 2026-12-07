@@ -24,14 +24,14 @@ export const TOOL_SEARCH_DEFINITION: ToolDefinition = {
   function: {
     name: TOOL_SEARCH_TOOL_NAME,
     description:
-      "按关键词按需搜索并解锁扩展工具（如 git、AST/符号引用、文档/表格分析、浏览器验证 browser_evaluate、桌面控制 computer_use 及 MCP 外部工具）。调用后匹配的工具会在当前会话中解锁并可直接调用。",
+      "按关键词按需搜索并解锁扩展工具（如 git、AST/符号引用、文档/表格分析、浏览器验证 browser_evaluate、桌面控制 computer_use、技能创建 create_skill、工作区历史对话检索与并行会话编排及 MCP 外部工具）。调用后匹配的工具会在当前会话中解锁并可直接调用。",
     parameters: {
       type: "object",
       properties: {
         query: {
           type: "string",
           description:
-            "要搜索的工具名称、类别或能力关键词（如 'git'、'ast'、'tabular'、'excel'、'pdf'、'browser'、'desktop'、'subagent'、'mcp'，或传 'all' 查看全部扩展工具摘要）",
+            "要搜索的工具名称、类别或能力关键词（如 'git'、'ast'、'tabular'、'excel'、'pdf'、'browser'、'desktop'、'subagent'、'skill'、'session'、'mcp'，或传 'all' 查看全部扩展工具摘要）",
         },
         limit: {
           type: "number",
@@ -138,6 +138,25 @@ const PROMPT_CAPABILITY_UNLOCK_RULES: readonly {
     pattern: /\b(knowledge_search|knowledge_get_excerpt|知识库|代码手册|tuanjie|团结引擎|unity6|verse|uefn)\b/i,
     tools: ["knowledge_search", "knowledge_get_excerpt"],
   },
+  {
+    pattern: /\bcreate_skill\b|(?:创建|新建|生成|编写|保存|注册|制作)[^。.!！？?\n]{0,40}?(?:skill|技能)|\b(?:create|new|write|save|build|author|register)\s+(?:[a-z0-9_'"-]+\s+){0,4}?skill\b/i,
+    tools: ["create_skill"],
+  },
+  {
+    pattern: /\b(?:list_workspace_sessions|read_workspace_session|search_workspace_sessions)\b|(?:(?:同|当前)?工作区|全部|所有|历史|其他|之前).{0,16}(?:对话|会话)|(?:对话|会话).{0,16}(?:历史|记录|总结|概括|梳理|回顾|检索|搜索)|\b(?:workspace\s+(?:sessions?|conversations?|history)|all\s+(?:sessions?|conversations?)|summari[sz]e\s+(?:sessions?|conversations?|chat\s+history)|read\s+(?:past\s+)?(?:sessions?|conversations?))\b/i,
+    tools: ["list_workspace_sessions", "read_workspace_session", "search_workspace_sessions"],
+  },
+  {
+    pattern: /\b(?:create_workspace_session|send_workspace_session_message|monitor_workspace_sessions|cancel_workspace_session)\b|(?:创建|新建|开启|开|启动|派发|发送|监控|查看|取消|停止).{0,18}(?:多个|几个|并行|新的|子|工作区)?(?:对话|会话|线程)|(?:并行|并发)(?:对话|会话|任务).{0,14}(?:监控|状态|进度)|\b(?:create|open|start|launch|spawn|send|monitor|watch|poll|cancel|stop)\s+(?:a\s+|new\s+|multiple\s+|parallel\s+)*(?:workspace\s+)?(?:sessions?|conversations?|threads?)\b/i,
+    tools: [
+      "create_workspace_session",
+      "send_workspace_session_message",
+      "monitor_workspace_sessions",
+      "cancel_workspace_session",
+      "list_workspace_sessions",
+      "read_workspace_session",
+    ],
+  },
 ];
 
 const EXTENDED_TOOL_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
@@ -163,6 +182,14 @@ const EXTENDED_TOOL_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   wait_subagents: ["subagent", "wait", "join", "子智能体", "等待"],
   web_search: ["web", "search", "internet", "google", "bing", "联网", "搜索"],
   web_fetch: ["web", "fetch", "url", "http", "抓取", "网页"],
+  create_skill: ["skill", "create_skill", "save_skill", "workflow", "技能", "创建技能", "保存技能"],
+  list_workspace_sessions: ["session", "conversation", "history", "workspace", "summarize", "对话", "会话", "历史", "列表", "总结"],
+  read_workspace_session: ["session", "conversation", "history", "turn", "transcript", "summarize", "对话", "会话", "记录", "读取", "总结"],
+  search_workspace_sessions: ["session", "conversation", "history", "search", "summarize", "workspace", "对话", "会话", "检索", "搜索", "总结"],
+  monitor_workspace_sessions: ["session", "conversation", "parallel", "monitor", "watch", "poll", "status", "progress", "对话", "会话", "并行", "监控", "进度"],
+  create_workspace_session: ["session", "conversation", "parallel", "create", "spawn", "thread", "对话", "会话", "并行", "新建"],
+  send_workspace_session_message: ["session", "conversation", "message", "followup", "send", "dispatch", "对话", "会话", "发送", "派发"],
+  cancel_workspace_session: ["session", "conversation", "cancel", "stop", "abort", "对话", "会话", "取消", "停止"],
 };
 
 export function inferPreUnlockedToolsFromPrompt(prompt: string): string[] {
