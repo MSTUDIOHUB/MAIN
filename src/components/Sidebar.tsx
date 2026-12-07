@@ -735,7 +735,7 @@ export default function Sidebar({
     const isActive = activeScopeKey === scopeKey && session.id === activeSessionId;
     const sessionStatus = sessionStatuses[`${scopeKey}:${session.id}`] || "idle";
     const isRunning = sessionStatus === "running";
-    const runningLabel = isRunning ? (config.language === "en" ? "Running" : "正在运行") : undefined;
+    const runningLabel = config.language === "en" ? "Running" : "正在运行";
     return (
       <div
         key={session.id}
@@ -745,34 +745,16 @@ export default function Sidebar({
           isActive ? "bg-[#18181b] text-[#ffffff] shadow-sm" : "text-[#e4e4e7] hover:bg-[#18181b]"
         }`}
       >
-        <span
-          className="flex h-[18px] w-4 shrink-0 items-center justify-center"
-          data-testid={isRunning ? "sidebar-session-running-icon" : undefined}
-          role={isRunning ? "img" : undefined}
-          aria-label={runningLabel}
-          title={runningLabel}
-        >
-          {isRunning ? (
-            <StudioHexCheckbox status="running" runningAnimation="rotate" />
-          ) : (
-            <IconChat
-              aria-hidden="true"
-              data-testid="sidebar-session-chat-icon"
-              className={isActive ? "h-3.5 w-3.5 shrink-0 theme-text" : "h-3.5 w-3.5 shrink-0 text-[#71717a]"}
-            />
-          )}
-        </span>
-        {!isRunning && sessionStatus !== "idle" && (
+        {isRunning && (
           <span
-            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-              sessionStatus === "error"
-                ? "bg-[#f87171]"
-                : sessionStatus === "pending_review"
-                ? "bg-[#facc15]"
-                : "bg-[var(--accent)]"
-            }`}
-            title={sessionStatus}
-          />
+            className="flex h-[18px] w-4 shrink-0 items-center justify-center"
+            data-testid="sidebar-session-running-icon"
+            role="img"
+            aria-label={runningLabel}
+            title={runningLabel}
+          >
+            <StudioHexCheckbox status="running" runningAnimation="rotate" />
+          </span>
         )}
         <div className="flex min-w-0 flex-1 flex-col">
           <span className="sidebar-session-title truncate text-[13px]">{resolveSessionDisplayTitle(session)}</span>
@@ -785,6 +767,18 @@ export default function Sidebar({
               <span className="rounded border border-[#3f3f46] bg-[#18181b] px-1 text-[#a1a1aa]">
                 {config.language === "en" ? "Temporary" : "临时"}
               </span>
+            )}
+            {!isRunning && sessionStatus !== "idle" && (
+              <span
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  sessionStatus === "error"
+                    ? "bg-[#f87171]"
+                    : sessionStatus === "pending_review"
+                    ? "bg-[#facc15]"
+                    : "bg-[var(--accent)]"
+                }`}
+                title={sessionStatus}
+              />
             )}
           </span>
         </div>

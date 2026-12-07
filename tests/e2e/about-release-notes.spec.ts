@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import fs from "node:fs";
 
 const RELEASE_NOTES = fs.readFileSync("docs/releases/Release_Notes_2.3.8_ZH.md", "utf8");
-const RELEASE_URL = "https://github.com/MSTUDIOHUB/MAIN-Releases/releases/tag/v2.3.8";
+const RELEASE_URL = "https://github.com/MSTUDIOHUB/MAIN/releases/tag/v2.3.8";
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(({ notes }) => {

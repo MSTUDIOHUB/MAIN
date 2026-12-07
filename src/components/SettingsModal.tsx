@@ -148,7 +148,7 @@ function settingsOptionButtonClass(isSelected: boolean, extra = "") {
 
 type SettingsUpdateStatus = "idle" | "checking" | "upToDate" | "available" | "downloading" | "installing" | "error";
 
-const MAIN_RELEASES_URL = "https://github.com/MSTUDIOHUB/MAIN-Releases/releases";
+const MAIN_RELEASES_URL = "https://github.com/MSTUDIOHUB/MAIN/releases";
 
 function releasePageUrl(version: string) {
   const normalized = String(version || "").trim().replace(/^v/, "");

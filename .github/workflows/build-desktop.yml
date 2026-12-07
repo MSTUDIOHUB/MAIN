@@ -7,16 +7,6 @@ on:
         description: "Release version without leading v, for example 1.4.1"
         required: true
         type: string
-      release_repo:
-        description: "Public GitHub repo for release downloads"
-        required: true
-        default: "MSTUDIOHUB/MAIN-Releases"
-        type: string
-      update_repo:
-        description: "Public GitHub repo for updater feed assets"
-        required: true
-        default: "MSTUDIOHUB/MAIN-UpdateFeed"
-        type: string
       draft:
         description: "Create the public GitHub Release as a draft"
         required: true
@@ -30,6 +20,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: desktop-release-${{ inputs.version }}
+  cancel-in-progress: false
 
 env:
   APP_NAME: MAIN
@@ -318,14 +312,14 @@ jobs:
   publish:
     name: Publish public release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     needs:
       - macos
       - windows
     env:
       VERSION: ${{ inputs.version }}
-      RELEASE_REPO: ${{ inputs.release_repo }}
-      UPDATE_REPO: ${{ inputs.update_repo }}
-      GH_TOKEN: ${{ secrets.PUBLIC_RELEASES_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -400,7 +394,7 @@ jobs:
             echo ""
             echo "## Source and release boundary"
             echo ""
-            echo "This release repository contains packaged desktop binaries. Source code and contribution instructions are available at https://github.com/MSTUDIOHUB/MAIN."
+            echo "The desktop downloads, updater assets and source are available at https://github.com/${GITHUB_REPOSITORY}."
           } > release-assets/release_notes.md
 
           ls -lah release-assets
@@ -419,10 +413,10 @@ jobs:
 
           app_name = os.environ["APP_NAME"]
           version = os.environ["VERSION"]
-          update_repo = os.environ["UPDATE_REPO"]
+          release_repo = os.environ["GITHUB_REPOSITORY"]
           tag = f"v{version}"
           assets_dir = pathlib.Path("release-assets")
-          base_url = f"https://github.com/{update_repo}/releases/download/{tag}"
+          base_url = f"https://github.com/{release_repo}/releases/download/{tag}"
 
           def asset_url(file_name):
               return f"{base_url}/{urllib.parse.quote(file_name)}"
@@ -463,24 +457,17 @@ jobs:
           python3 -m json.tool release-assets/latest.json >/dev/null
           ls -lah release-assets/latest.json
 
-      - name: Publish to public GitHub Releases repos
+      - name: Publish to MAIN Releases
         shell: bash
         run: |
           set -euo pipefail
 
-          if [[ -z "${GH_TOKEN}" ]]; then
-            echo "::error::Missing PUBLIC_RELEASES_TOKEN secret. Add a GitHub token that can write releases to ${RELEASE_REPO} and ${UPDATE_REPO}."
-            exit 1
-          fi
-
           tag="v${VERSION}"
           create_flags=()
-          download_assets=(
+          assets=(
             "release-assets/${APP_NAME}_${VERSION}_macOS_apple_silicon.zip"
             "release-assets/${APP_NAME}_${VERSION}_windows_x64.zip"
             release-assets/release_notes.md
-          )
-          updater_assets=(
             "release-assets/${APP_NAME}_${VERSION}_updater_darwin_aarch64.app.tar.gz"
             "release-assets/${APP_NAME}_${VERSION}_updater_darwin_aarch64.app.tar.gz.sig"
             "release-assets/${APP_NAME}_${VERSION}_updater_windows_x86_64.exe"
@@ -496,52 +483,10 @@ jobs:
             create_flags+=(--prerelease)
           fi
 
-          if gh release view "$tag" --repo "$RELEASE_REPO" >/dev/null 2>&1; then
-            gh release edit "$tag" \
-              --repo "$RELEASE_REPO" \
-              --title "${APP_NAME} ${VERSION}" \
-              --notes-file release-assets/release_notes.md \
-              --draft="${{ inputs.draft }}" \
-              --prerelease="${{ inputs.prerelease }}"
-
-            gh release delete-asset "$tag" SHA256SUMS.txt \
-              --repo "$RELEASE_REPO" \
-              --yes >/dev/null 2>&1 || true
-
-            gh release upload "$tag" \
-              "${download_assets[@]}" \
-              --repo "$RELEASE_REPO" \
-              --clobber
-          else
-            gh release create "$tag" \
-              "${download_assets[@]}" \
-              --repo "$RELEASE_REPO" \
-              --title "${APP_NAME} ${VERSION}" \
-              --notes-file release-assets/release_notes.md \
-              "${create_flags[@]}"
-          fi
-
-          if gh release view "$tag" --repo "$UPDATE_REPO" >/dev/null 2>&1; then
-            gh release edit "$tag" \
-              --repo "$UPDATE_REPO" \
-              --title "${APP_NAME} Updater ${VERSION}" \
-              --notes-file release-assets/release_notes.md \
-              --draft="${{ inputs.draft }}" \
-              --prerelease="${{ inputs.prerelease }}"
-
-            gh release delete-asset "$tag" SHA256SUMS.txt \
-              --repo "$UPDATE_REPO" \
-              --yes >/dev/null 2>&1 || true
-
-            gh release upload "$tag" \
-              "${updater_assets[@]}" \
-              --repo "$UPDATE_REPO" \
-              --clobber
-          else
-            gh release create "$tag" \
-              "${updater_assets[@]}" \
-              --repo "$UPDATE_REPO" \
-              --title "${APP_NAME} Updater ${VERSION}" \
-              --notes-file release-assets/release_notes.md \
-              "${create_flags[@]}"
-          fi
+          gh release create "$tag" \
+            "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "${APP_NAME} ${VERSION}" \
+            --notes-file release-assets/release_notes.md \
+            "${create_flags[@]}"

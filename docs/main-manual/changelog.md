@@ -29,6 +29,14 @@ MAIN 的公开版本说明保存在 `docs/releases/`，网站手册可以把这�
 
 版本说明按新到旧排列。安装包是否已发布，以公开 Releases 页面为准：
 
+- [2.5.1](../releases/Release_Notes_2.5.1_ZH.md)
+- [2.5.0](../releases/Release_Notes_2.5.0_ZH.md)
+- [2.4.7](../releases/Release_Notes_2.4.7_ZH.md)
+- [2.4.6](../releases/Release_Notes_2.4.6_ZH.md)
+- [2.4.5](../releases/Release_Notes_2.4.5_ZH.md)
+- [2.4.4](../releases/Release_Notes_2.4.4_ZH.md)
+- [2.4.3](../releases/Release_Notes_2.4.3_ZH.md)
+- [2.4.2](../releases/Release_Notes_2.4.2_ZH.md)
 - [2.4.1](../releases/Release_Notes_2.4.1_ZH.md)
 - [2.4.0](../releases/Release_Notes_2.4.0_ZH.md)
 - [2.3.9](../releases/Release_Notes_2.3.9_ZH.md)
