@@ -115,4 +115,10 @@ test("desktop release workflow publishes Apple Silicon and Windows updater manif
   assert.match(workflow, /darwin-aarch64/);
   assert.match(workflow, /windows-x86_64/);
   assert.doesNotMatch(workflow, /release-assets\/SHA256SUMS/);
+  assert.match(workflow, /contents: write/);
+  assert.match(workflow, /GH_TOKEN: \$\{\{ github\.token \}\}/);
+  assert.match(workflow, /release_repo = os\.environ\["GITHUB_REPOSITORY"\]/);
+  assert.match(workflow, /--repo "\$GITHUB_REPOSITORY"\s+\\\n\s+--target "\$GITHUB_SHA"/);
+  assert.equal(workflow.match(/gh release create/g)?.length, 1);
+  assert.doesNotMatch(workflow, /MAIN-Releases|MAIN-UpdateFeed|PUBLIC_RELEASES_TOKEN/);
 });

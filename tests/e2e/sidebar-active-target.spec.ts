@@ -233,7 +233,8 @@ for (const themeMode of ["dark", "light", "black"] as const) {
     await expect(chatRow).toHaveClass(/bg-\[#18181b\]/);
     await expect(chatRow.getByTestId("sidebar-global-chat-icon")).toHaveClass(/theme-text/);
     await expect(globalSessionRow).toHaveClass(/bg-\[#18181b\]/);
-    await expect(globalSessionRow.locator("svg").first()).toHaveClass(/theme-text/);
+    await expect(globalSessionRow.locator(":scope > :first-child")).toContainText("Global Chat Session");
+    await expect(globalSessionRow.locator(":scope > :not(button) svg")).toHaveCount(0);
     await expect(workspaceRow.getByTestId("sidebar-workspace-icon")).not.toHaveClass(/theme-text/);
 
     const workspaceRowClasses = (await workspaceRow.getAttribute("class"))?.split(/\s+/) ?? [];
@@ -253,6 +254,8 @@ for (const themeMode of ["dark", "light", "black"] as const) {
     await expect(selected).toHaveClass(selectedBackground);
     await expect(background).toBeVisible();
     await expect(background).not.toHaveClass(selectedBackground);
+    await expect(selected.locator(":scope > :first-child")).toContainText("Project Session");
+    await expect(background.locator(":scope > :first-child")).toContainText("Background Project Session");
     await setProjectRuntimeStatuses(page, "running", "running");
     const selectedIndicator = selected.getByTestId("sidebar-session-running-icon");
     const backgroundIndicator = background.getByTestId("sidebar-session-running-icon");
@@ -264,8 +267,8 @@ for (const themeMode of ["dark", "light", "black"] as const) {
       await expect(hexagon.locator(":scope > path")).toHaveCount(0);
       await expect(indicator.getByTestId("studio-hex-rotating-highlight")).toHaveCSS("animation-name", "spin");
     }
-    await expect(selected.getByTestId("sidebar-session-chat-icon")).toHaveCount(0);
-    await expect(background.getByTestId("sidebar-session-chat-icon")).toHaveCount(0);
+    await expect(selected.locator(":scope > :first-child")).toHaveAttribute("data-testid", "sidebar-session-running-icon");
+    await expect(background.locator(":scope > :first-child")).toHaveAttribute("data-testid", "sidebar-session-running-icon");
     const backgroundRotor = backgroundIndicator.getByTestId("studio-hex-rotating-highlight");
     const initialRotation = await backgroundRotor.evaluate(element => getComputedStyle(element).transform);
     await expect.poll(() => backgroundRotor.evaluate(element => getComputedStyle(element).transform)).not.toBe(initialRotation);
@@ -279,13 +282,16 @@ for (const themeMode of ["dark", "light", "black"] as const) {
 
     await setProjectRuntimeStatuses(page, "streaming", "pending_review");
     await expect(backgroundIndicator).toHaveCount(0);
+    await expect(background.locator(":scope > :first-child")).toContainText("Background Project Session");
     await expect(background.getByTitle("pending_review")).toBeVisible();
-    await expect(background.getByTestId("sidebar-session-chat-icon")).toBeVisible();
+    await expect(background.locator(":scope > :not(button) svg")).toHaveCount(0);
     await expect(selectedIndicator.getByTestId("studio-hex-rotating-highlight")).toHaveCSS("animation-name", "spin");
 
     await setProjectRuntimeStatuses(page, "idle", "pending_review");
     await expect(selectedIndicator).toHaveCount(0);
-    await expect(selected.getByTestId("sidebar-session-chat-icon")).toBeVisible();
+    await expect(selected.locator(":scope > :first-child")).toContainText("Project Session");
+    await expect(selected.locator(":scope > :not(button) svg")).toHaveCount(0);
+    await page.getByTestId("workspace-sidebar").screenshot({ path: testInfo.outputPath(`idle-and-pending-sessions-${themeMode}.png`) });
   });
 }
 
@@ -300,7 +306,7 @@ test("global chat child remains highlighted during the workspace switch gap", as
 
   await expect(chatRow).toHaveClass(/bg-\[#18181b\]/);
   await expect(globalSessionRow).toHaveClass(/bg-\[#18181b\]/);
-  await expect(globalSessionRow.locator("svg").first()).toHaveClass(/theme-text/);
+  await expect(globalSessionRow.locator(":scope > :first-child")).toContainText("Global Chat Session");
   await expect(workspaceRow.getByTestId("sidebar-workspace-icon")).not.toHaveClass(/theme-text/);
 
   const projectSessionRowClasses = (await projectSessionRow.getAttribute("class"))?.split(/\s+/) ?? [];

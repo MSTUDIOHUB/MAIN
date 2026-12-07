@@ -7,8 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import { APP_NAME, UPDATER_PLATFORM_ASSETS, parseAppVersion, readArchivedReleaseNotes, syncReleaseVersions, writeUpdaterManifest, toWindowsWixVersion } from "./release_tools.mjs";
 
-const DEFAULT_RELEASE_REPO = "MSTUDIOHUB/MAIN-Releases";
-const DEFAULT_UPDATE_REPO = "MSTUDIOHUB/MAIN-UpdateFeed";
+const DEFAULT_RELEASE_REPO = "MSTUDIOHUB/MAIN";
 const MAC_ARM64_TARGET = "aarch64-apple-darwin";
 const WINDOWS_X64_TARGET = "x86_64-pc-windows-msvc";
 const RELEASE_NOTES_FILE_NAME = "release_notes.md";
@@ -24,7 +23,7 @@ function printHelp() {
 
 Options:
   --release-repo <owner/repo>  Public downloads repo. Default: ${DEFAULT_RELEASE_REPO}
-  --update-repo <owner/repo>   Public updater feed repo. Default: ${DEFAULT_UPDATE_REPO}
+  --update-repo <owner/repo>   Public updater feed repo. Defaults to the downloads repo.
   --draft                     Create or update GitHub Releases as drafts.
   --prerelease                Mark GitHub Releases as pre-releases.
   --no-upload                 Build and stage assets without uploading.
@@ -62,7 +61,7 @@ function parseArgs(argv) {
     platform,
     version: "",
     releaseRepo: DEFAULT_RELEASE_REPO,
-    updateRepo: DEFAULT_UPDATE_REPO,
+    updateRepo: "",
     draft: false,
     prerelease: false,
     upload: true,
@@ -157,6 +156,7 @@ function parseArgs(argv) {
     options.version = arg;
   }
 
+  options.updateRepo ||= options.releaseRepo;
   return options;
 }
 
@@ -910,24 +910,28 @@ async function publishAssets({ rootDir, tag, stageDir, assetsDir, notesPath, opt
     fail(`No updater assets found in ${assetsDir}`);
   }
 
+  const sharedRelease = options.releaseRepo.toLowerCase() === options.updateRepo.toLowerCase();
+  const releaseAssets = updateExistingNotes ? [...downloadAssets, notesPath] : downloadAssets;
   createOrUpdateRelease({
     tag,
     repo: options.releaseRepo,
     title: `${APP_NAME} ${options.version}`,
     notesPath,
-    assetPaths: updateExistingNotes ? [...downloadAssets, notesPath] : downloadAssets,
+    assetPaths: sharedRelease ? [...releaseAssets, ...updaterAssets] : releaseAssets,
     options,
     updateExistingNotes,
   });
-  createOrUpdateRelease({
-    tag,
-    repo: options.updateRepo,
-    title: `${APP_NAME} Updater ${options.version}`,
-    notesPath,
-    assetPaths: updaterAssets,
-    options,
-    updateExistingNotes,
-  });
+  if (!sharedRelease) {
+    createOrUpdateRelease({
+      tag,
+      repo: options.updateRepo,
+      title: `${APP_NAME} Updater ${options.version}`,
+      notesPath,
+      assetPaths: updaterAssets,
+      options,
+      updateExistingNotes,
+    });
+  }
 
   return manifestResult;
 }
@@ -948,7 +952,6 @@ function printLocalSummary({ stageDir, assetsDir, options, tag, uploaded }) {
   console.log(`- Stage dir: ${stageDir}`);
   console.log(`- Assets dir: ${assetsDir}`);
   console.log(`- Downloads: https://github.com/${options.releaseRepo}/releases/tag/${tag}`);
-  console.log(`- Updater:   https://github.com/${options.updateRepo}/releases/tag/${tag}`);
   console.log(`- Manifest:  https://github.com/${options.updateRepo}/releases/latest/download/latest.json`);
 
   if (!uploaded) {

@@ -5,12 +5,9 @@ import { spawnSync } from "node:child_process";
 import { parseAppVersion } from "./release_tools.mjs";
 
 const SOURCE_REPO = "MSTUDIOHUB/MAIN";
-const RELEASE_REPO = "MSTUDIOHUB/MAIN-Releases";
-const UPDATE_REPO = "MSTUDIOHUB/MAIN-UpdateFeed";
 const WORKFLOW_FILE = "build-desktop.yml";
 const WORKFLOW_REF = "main";
 const REQUIRED_SECRET_NAMES = [
-  "PUBLIC_RELEASES_TOKEN",
   "TAURI_SIGNING_PRIVATE_KEY",
   "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
 ];
@@ -36,9 +33,8 @@ Options:
 
 Notes:
   - The version is required and must not start with "v".
-  - Default behavior publishes downloads to ${RELEASE_REPO}.
-  - Updater feed assets publish to ${UPDATE_REPO}.
-  - The workflow requires PUBLIC_RELEASES_TOKEN and Tauri updater signing secrets in ${SOURCE_REPO}.
+  - Downloads and updater assets are published together in ${SOURCE_REPO}.
+  - The workflow requires Tauri updater signing secrets in ${SOURCE_REPO}.
 `);
 }
 
@@ -163,10 +159,6 @@ function workflowArgs(options) {
     "-f",
     `version=${options.version}`,
     "-f",
-    `release_repo=${RELEASE_REPO}`,
-    "-f",
-    `update_repo=${UPDATE_REPO}`,
-    "-f",
     `draft=${String(options.draft)}`,
     "-f",
     `prerelease=${String(options.prerelease)}`,
@@ -176,21 +168,14 @@ function workflowArgs(options) {
 function printReleaseLinks(version) {
   console.log("");
   console.log("Release URLs:");
-  console.log(`- Downloads release: https://github.com/${RELEASE_REPO}/releases/tag/v${version}`);
-  console.log(`- Downloads latest:  https://github.com/${RELEASE_REPO}/releases/latest`);
-  console.log(`- Updater release:   https://github.com/${UPDATE_REPO}/releases/tag/v${version}`);
-  console.log(`- Updater manifest:  https://github.com/${UPDATE_REPO}/releases/latest/download/latest.json`);
+  console.log(`- Downloads release: https://github.com/${SOURCE_REPO}/releases/tag/v${version}`);
+  console.log(`- Downloads latest:  https://github.com/${SOURCE_REPO}/releases/latest`);
+  console.log(`- Updater manifest:  https://github.com/${SOURCE_REPO}/releases/latest/download/latest.json`);
 }
 
 function ensureGhReady() {
   requireSuccess("gh", ["--version"], "GitHub CLI gh is not installed or not available in PATH.");
   requireSuccess("gh", ["auth", "status", "--hostname", "github.com"], "GitHub CLI is not logged in. Run: gh auth login");
-}
-
-function ensureRepoAccess() {
-  requireSuccess("gh", ["repo", "view", SOURCE_REPO, "--json", "nameWithOwner"], `Cannot access source repo: ${SOURCE_REPO}`);
-  requireSuccess("gh", ["repo", "view", RELEASE_REPO, "--json", "nameWithOwner"], `Cannot access public downloads repo: ${RELEASE_REPO}`);
-  requireSuccess("gh", ["repo", "view", UPDATE_REPO, "--json", "nameWithOwner"], `Cannot access public updater repo: ${UPDATE_REPO}`);
 }
 
 function ensureSecretExists() {
@@ -247,27 +232,25 @@ function ensureHeadIsOriginMain() {
   return head;
 }
 
-function ensureReleaseDoesNotExist(version, repo, label) {
+function ensureReleaseDoesNotExist(version) {
   const tag = `v${version}`;
-  const result = run("gh", ["release", "view", tag, "--repo", repo, "--json", "tagName,url"]);
+  const result = run("gh", ["release", "view", tag, "--repo", SOURCE_REPO, "--json", "tagName,url"]);
 
   if (result.status === 0) {
-    fail(`Release ${tag} already exists in ${label} (${repo}). Pick a new version.`);
+    fail(`Release ${tag} already exists in ${SOURCE_REPO}. Pick a new version.`);
   }
 
   const output = `${result.stderr}\n${result.stdout}`.toLowerCase();
   if (!output.includes("not found") && !output.includes("release not found") && !output.includes("http 404")) {
-    fail(`Could not check whether release ${tag} exists in ${label} (${repo}).`, result.stderr || result.stdout);
+    fail(`Could not check whether release ${tag} exists in ${SOURCE_REPO}.`, result.stderr || result.stdout);
   }
 }
 
 function preflight(options) {
   console.log("Running preflight checks...");
   ensureGhReady();
-  ensureRepoAccess();
   ensureSecretExists();
-  ensureReleaseDoesNotExist(options.version, RELEASE_REPO, "downloads repo");
-  ensureReleaseDoesNotExist(options.version, UPDATE_REPO, "updater repo");
+  ensureReleaseDoesNotExist(options.version);
   ensureCleanWorktree();
   const headSha = ensureHeadIsOriginMain();
   console.log("Preflight checks passed.");
