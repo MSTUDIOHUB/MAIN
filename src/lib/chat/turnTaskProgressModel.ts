@@ -1,5 +1,6 @@
 export type TurnTaskChecklistStatus =
   | "completed"
+  | "applied"
   | "in_progress"
   | "pending"
   | "failed"
@@ -25,6 +26,8 @@ export interface TurnTaskProgressModel {
   items: TurnTaskChecklistItem[];
   totalCount: number;
   completedCount: number;
+  appliedCount: number;
+  isTerminal: boolean;
   inProgressCount: number;
   failedCount: number;
   blockedCount: number;
@@ -35,6 +38,7 @@ export interface TurnTaskProgressModel {
 function normalizeExplicitTaskStatus(status: string): TurnTaskChecklistStatus {
   const value = String(status || "").toLowerCase();
   if (value === "completed" || value === "done" || value === "skipped") return "completed";
+  if (value === "applied") return "applied";
   if (value === "in_progress" || value === "running") return "in_progress";
   if (value === "failed" || value === "error") return "failed";
   if (value === "blocked" || value === "rejected") return "blocked";
@@ -79,7 +83,7 @@ export function buildTurnTaskProgressModel(input: {
   const items: TurnTaskChecklistItem[] = tasks
     .map((task, idx) => {
       let status = normalizeExplicitTaskStatus(task.status);
-      if (status !== "completed" && currentPlanTaskId && task.id === currentPlanTaskId) {
+      if (status !== "completed" && status !== "applied" && currentPlanTaskId && task.id === currentPlanTaskId) {
         status = "in_progress";
       }
       if (isTerminalTurnStatus && status === "in_progress") {
@@ -98,10 +102,11 @@ export function buildTurnTaskProgressModel(input: {
 
   const totalCount = items.length;
   const completedCount = items.filter((item) => item.status === "completed").length;
+  const appliedCount = items.filter((item) => item.status === "applied").length;
   const inProgressCount = items.filter((item) => item.status === "in_progress").length;
   const failedCount = items.filter((item) => item.status === "failed").length;
   const blockedCount = items.filter((item) => item.status === "blocked").length;
-  const progressPercent = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
+  const progressPercent = totalCount > 0 ? Math.round(((completedCount + appliedCount) / totalCount) * 100) : 0;
 
   let overallStatus: TurnTaskChecklistStatus = "pending";
   if (
@@ -130,6 +135,8 @@ export function buildTurnTaskProgressModel(input: {
     items,
     totalCount,
     completedCount,
+    appliedCount,
+    isTerminal: isTerminalTurnStatus,
     inProgressCount,
     failedCount,
     blockedCount,

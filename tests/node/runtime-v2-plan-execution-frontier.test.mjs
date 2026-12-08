@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import ts from "typescript";
+import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const workspaceRoot = process.cwd();
 const cache = new Map();
@@ -98,7 +99,7 @@ function sealSnakePlan(steps, validations = [{
   cwd: ".",
   expectedOutcome: "All approved snake tests pass.",
   required: true,
-}]) {
+}], sameTurnDefectCorrection) {
   return runtime.sealWorkPlanV1({
     draft: {
       schemaVersion: runtime.WORK_PLAN_V1_SCHEMA_VERSION,
@@ -110,6 +111,7 @@ function sealSnakePlan(steps, validations = [{
       risks: [],
       assumptions: [],
       blockingQuestions: [],
+      ...(sameTurnDefectCorrection ? { sameTurnDefectCorrection } : {}),
     },
     evidence: steps.flatMap((step, index) =>
       step.operation === "modify"
@@ -214,6 +216,184 @@ function commitMutation(
     presentation: { toolName, target },
   });
 }
+
+test("approved Unity Plan compiles the accumulated source versions before Editor work or finalization", async () => {
+  const script = "Assets/Scripts/Ball.cs";
+  const assembly = "Assets/Scripts/Breakout.asmdef";
+  const version = (hex) => `sha256-${hex.repeat(64)}`;
+  const plan = sealSnakePlan([
+    { title: "Update Ball", operation: "modify", targets: [script], basis: ["E1"], dependsOn: [], change: "Update the ball.", expectedOutcome: "Ball uses the requested behavior." },
+    { title: "Create assembly", operation: "create", targets: [assembly], basis: [], dependsOn: [0], change: "Define the game assembly.", expectedOutcome: "The game assembly contains Ball." },
+  ], []);
+  const first = commitMutation(approvedAggregate(plan), "ball", script, version("a"));
+  const editorCheck = { checkUnityCompilation: true };
+  assert.deepEqual(runtime.decideNextCommands(first, editorCheck), []);
+
+  for (const call of [
+    { id: "console", name: "unity_cli_console", arguments: {} },
+    { id: "scene", name: "unity_create_scene", arguments: {} },
+    { id: "play-mode", name: "run_command", arguments: { command: "unity test . --mode PlayMode" } },
+  ]) {
+    const [check] = runtime.decideNextCommands({ ...first, pendingToolCalls: [call] }, editorCheck);
+    assert.equal(check.payload.toolName, "unity_compile_project");
+  }
+  const [flush] = runtime.decideNextCommands(first, { resultKind: "partial", resultReason: "Plan stopped after the first change." });
+  assert.equal(flush.payload.toolName, "unity_compile_project");
+  const scheduled = applyEvent(first, "command.scheduled", { run, command: flush });
+  const checkpoint = runtime.createRuntimeV2Checkpoint({
+    revision: scheduled.nextSequence, aggregate: scheduled, updatedAt: scheduled.updatedAt,
+  });
+  const nativeLoad = createTsModuleLoader({ "@tauri-apps/api/core": { invoke: async (name, args) => {
+    assert.equal(name, "unity_compile_project");
+    assert.equal(args.deferClosed, false);
+    assert.deepEqual(args.expectedVersions, { [script]: version("a") });
+    return { status: "passed", editor: "closed", kind: "csharp", projectRoot: ".",
+      targets: [{ path: script, version: version("a") }] };
+  } } });
+  const toolPort = nativeLoad("src/store/runtimeV2/executionToolPort.ts").createRuntimeV2ToolPort({
+    get: () => ({ runtimeV2Checkpoints: { [turn.turnId]: checkpoint } }),
+    context: { runWorkspace: turn.workspaceKey, runSessionKey: turn.sessionKey, turnId: turn.turnId, phaseLanguage: "en" },
+    live: nativeLoad("src/store/runtimeV2/executionTypes.ts").createRuntimeV2LiveExecutionState(),
+    now: Date.now, nextId: scope => scope, logStoreEvent() {},
+  });
+  const receipt = await toolPort.execute({ command: flush, signal: new AbortController().signal });
+  assert.equal(receipt.status, "succeeded");
+  assert.equal(JSON.parse(receipt.modelContent).editor, "closed");
+  const [cancel] = runtime.decideNextCommands(first, { resultKind: "canceled", resultReason: "User stopped." });
+  assert.equal(cancel.kind, "finalize_turn");
+
+  let finished = commitMutation(first, "assembly", assembly, version("b"));
+  const [compiled] = runtime.decideNextCommands(finished, editorCheck);
+  assert.equal(compiled.payload.target, `${script}, ${assembly}`);
+  finished = applyEvent(finished, "command.scheduled", { run, command: compiled });
+  finished = applyEvent(finished, "tool.completed", {
+    run, idempotencyKey: compiled.idempotencyKey, status: "succeeded", evidence: [],
+    modelContent: JSON.stringify({
+      status: "passed", kind: "csharp",
+      targets: [{ path: script, version: version("a") }, { path: assembly, version: version("b") }],
+    }),
+  });
+  assert.deepEqual(runtime.decideNextCommands(finished, editorCheck), []);
+});
+
+test("approved Unity Plan does not defer for a completed source within a partially finished step or for another project", () => {
+  const script = "Assets/Scripts/Ball.cs";
+  for (const targets of [
+    [script, "README.md"],
+    [script, "AnotherProject/Assets/Scripts/Paddle.cs"],
+  ]) {
+    const plan = sealSnakePlan([{
+      title: "Create files", operation: "create", targets, basis: [], dependsOn: [], change: "Create the approved files.", expectedOutcome: "Both files exist.",
+    }], []);
+    const state = commitMutation(approvedAggregate(plan), "ball", script);
+    assert.deepEqual(runtime.deriveRuntimeV2PlanExecutionFrontier(state).readyMutationTargets, [targets[1]]);
+    const [check] = runtime.decideNextCommands(state, { checkUnityCompilation: true });
+    assert.equal(check.payload.toolName, "unity_compile_project");
+  }
+});
+
+test("coalesced C# checks preserve new versions past a passed boundary and stay ahead of Shader imports", () => {
+  const [first, second, third, shader] = [
+    "Assets/First.cs", "Assets/Second.cs", "Assets/Third.asmref", "Assets/Lighting.shader",
+  ];
+  const plan = sealSnakePlan([first, second, third, shader].map(target => ({
+    title: `Create ${target}`, operation: "create", targets: [target], basis: [], dependsOn: [],
+    change: "Create the approved file.", expectedOutcome: "The file is ready for engine verification.",
+  })), []);
+  const editorCheck = { checkUnityCompilation: true };
+  let state = commitMutation(approvedAggregate(plan), "first", first);
+  const [initial] = runtime.decideNextCommands(state, { resultKind: "partial", resultReason: "Verify this boundary." });
+  state = applyEvent(state, "command.scheduled", { run, command: initial });
+  state = applyEvent(state, "tool.completed", {
+    run, idempotencyKey: initial.idempotencyKey, status: "succeeded", evidence: [],
+    modelContent: JSON.stringify({ status: "passed", kind: "csharp" }),
+  });
+
+  state = commitMutation(state, "second", second);
+  state = commitMutation(state, "shader", shader);
+  assert.deepEqual(runtime.decideNextCommands(state, editorCheck), []);
+  state = commitMutation(state, "third", third);
+  const [check] = runtime.decideNextCommands(state, editorCheck);
+  assert.equal(check.payload.editorCheckKind, "csharp");
+  assert.equal(check.payload.target, `${second}, ${third}`);
+  state = applyEvent(state, "command.scheduled", { run, command: check });
+  state = applyEvent(state, "tool.completed", {
+    run, idempotencyKey: check.idempotencyKey, status: "succeeded", evidence: [],
+    modelContent: JSON.stringify({ status: "passed", kind: "csharp" }),
+  });
+  const [importShader] = runtime.decideNextCommands(state, editorCheck);
+  assert.equal(importShader.payload.editorCheckKind, "shader_import");
+  assert.equal(importShader.payload.target, shader);
+});
+
+test("coalescing flushes before a queued patch can exceed the engine target limit or mix projects", () => {
+  const files = Array.from({ length: 25 }, (_, index) => `Assets/Script${index}.cs`);
+  const otherProject = "Other/Assets/Other.cs";
+  const plan = sealSnakePlan([...files, otherProject].map(target => ({
+    title: `Create ${target}`, operation: "create", targets: [target], basis: [], dependsOn: [],
+    change: "Create the approved file.", expectedOutcome: "The file is ready for engine verification.",
+  })), []);
+  const editorCheck = { checkUnityCompilation: true };
+  let state = approvedAggregate(plan);
+  for (const [index, file] of files.slice(0, 23).entries()) state = commitMutation(state, `script-${index}`, file);
+  assert.deepEqual(runtime.decideNextCommands(state, editorCheck), []);
+  const call = targets => ({
+    id: "patch", name: "apply_patch", arguments: { patch: [
+      "*** Begin Patch",
+      ...targets.flatMap(target => [`*** Add File: ${target}`, "+// Approved source"]),
+      "*** End Patch",
+    ].join("\n") },
+  });
+  for (const targets of [files.slice(23), [otherProject]]) {
+    const [compile] = runtime.decideNextCommands({ ...state, pendingToolCalls: [call(targets)] }, editorCheck);
+    assert.equal(compile.payload.editorCheckKind, "csharp");
+    assert.equal(compile.payload.target.split(", ").length, 23);
+  }
+  state = commitMutation(state, "script-23", files[23]);
+  assert.equal(runtime.decideNextCommands(state, editorCheck)[0].payload.target.split(", ").length, 24);
+});
+
+test("an approved multi-file patch requires exact source and ready operations for each path", () => {
+  const { validateToolAgainstPhaseAndPlan } =
+    loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionAuthorization.ts"));
+  const script = "Assets/Scripts/Ball.cs";
+  const assembly = "Assets/Scripts/Breakout.asmdef";
+  const dependent = "Assets/Tests/BallTests.cs";
+  const state = approvedAggregate(sealSnakePlan([script, assembly, dependent].map((target, index) => ({
+    title: `Implement ${target}`,
+    operation: index === 0 ? "modify" : "create",
+    targets: [target],
+    basis: index === 0 ? ["E1"] : [],
+    dependsOn: index === 2 ? [0] : [],
+    change: "Prepare the approved source.",
+    expectedOutcome: "The reviewed source is available.",
+  })), []));
+  const checkpoint = runtime.createRuntimeV2Checkpoint({ revision: state.nextSequence, aggregate: state, updatedAt: state.updatedAt });
+  const callId = "patch-plan-sources";
+  const ports = {
+    get: () => ({ runtimeV2Checkpoints: { [turn.turnId]: checkpoint } }),
+    context: { runWorkspace: turn.workspaceKey, turnId: turn.turnId },
+    live: { mutationSourceCoverageByToolCallId: new Map(), latestProviderActionWindow: null, messages: [] },
+  };
+  const authorize = (addedFile, updatedFile = script) => validateToolAgainstPhaseAndPlan({
+    ports, command: { kind: "execute_tool", phase: state.phase, idempotencyKey: callId, run, payload: { toolCallId: callId } },
+    toolName: "apply_patch", target: script, args: { patch: [
+      "*** Begin Patch",
+      `*** Update File: ${updatedFile}`, "@@", "-class Ball {}", "+class Ball { public bool Active; }",
+      `*** Add File: ${addedFile}`, '+{"name":"Breakout"}',
+      "*** End Patch",
+    ].join("\n") },
+  });
+  assert.equal(authorize(assembly).reasonCode, "mutation_source_lease_missing");
+  ports.live.mutationSourceCoverageByToolCallId.set(callId, [{
+    target: script, version: `sha256-${"a".repeat(64)}`, complete: true,
+    windows: [{ startLine: 1, endLine: 1, content: "class Ball {}" }],
+  }]);
+  assert.equal(authorize(assembly).allowed, true);
+  assert.equal(authorize(dependent).reasonCode, "approved_plan_mutation_scope");
+  assert.equal(authorize("Assets/Scripts/Unreviewed.cs").reasonCode, "approved_plan_mutation_scope");
+  assert.equal(authorize(script, assembly).reasonCode, "approved_plan_mutation_scope");
+});
 
 function completePlanValidation(state, plan, index, passed) {
   const validation = plan.draft.validations[index];
@@ -363,6 +543,94 @@ test("a post-write compiler failure survives reload and drives only the scoped r
   state = applyEvent(state, "tool.completed", rejection);
   assert.equal(approvedPlanExecutionRepair(state).kind, "compiler_scope");
   assert.equal(runtime.deriveRuntimeV2PlanExecutionCoverage(state).allRequiredValidationsPassed, false);
+});
+
+test("a current cross-file Unity compile failure permits completing the exact reviewed post-image", () => {
+  const { isApprovedUnityCorrection, requiresApprovedPlanRepairLease, validateToolAgainstApprovedPlan } =
+    loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionPlanAuthorization.ts"));
+  const { validateToolAgainstPhaseAndPlan } =
+    loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionAuthorization.ts"));
+  const ball = "Assets/Scripts/Ball.cs";
+  const powerUp = "Assets/Scripts/PowerUp.cs";
+  const bootstrap = "Assets/Scripts/Bootstrap.cs";
+  const outside = "Assets/Scripts/Outside.cs";
+  const ballVersion = `sha256-${"1".repeat(64)}`;
+  const powerUpVersion = `sha256-${"2".repeat(64)}`;
+  const steps = [powerUp, ball, bootstrap].map((target, index) => ({
+    title: `Implement ${target}`,
+    operation: index === 0 ? "create" : "modify",
+    targets: [target],
+    basis: index === 0 ? [] : [`E${index + 1}`],
+    change: "Implement the reviewed power-up behavior.",
+    expectedOutcome: "Power-up behavior is ready to validate.",
+    dependsOn: index === 2 ? [0, 1] : [],
+  }));
+  const validation = { stepIndexes: [0, 1, 2], kind: "finite_command", command: "unity test . --mode PlayMode --filter PowerUpTests",
+    cwd: ".", useProjectEditor: true, expectedTestCases: 1,
+    expectedOutcome: "The reviewed power-up behavior passes PlayMode.", required: true };
+  const resultTargets = [{ path: powerUp, version: powerUpVersion }, { path: ball, version: ballVersion }];
+  const failed = (authorization, targets = resultTargets) => {
+    let state = approvedAggregate(sealSnakePlan(steps, [validation], authorization));
+    state = commitMutation(state, "first-power-up-write", powerUp, powerUpVersion);
+    state = commitMutation(state, "partial-ball-write", ball, ballVersion);
+    const compile = { kind: "execute_tool", phase: state.phase, idempotencyKey: "intermediate-compile", run,
+      payload: { toolName: "unity_compile_project", runtimeOwnedUnityCompile: true, mutationSequence: state.nextSequence - 1 } };
+    state = applyEvent(state, "command.scheduled", { run, command: compile });
+    return applyEvent(state, "tool.completed", { run, status: "failed", idempotencyKey: compile.idempotencyKey,
+      evidence: [], modelContent: JSON.stringify({ status: "failed", editor: "connected", projectRoot: ".", targets,
+        diagnostics: [{ file: powerUp, line: 66, column: 27, code: "CS1061", message: "Bootstrap.ApplyPowerUp is missing" }],
+      }) });
+  };
+
+  let state = failed("authorized");
+  const checkpoint = runtime.createRuntimeV2Checkpoint({ revision: state.nextSequence, aggregate: state, updatedAt: state.updatedAt });
+  const stored = runtime.serializeRuntimeV2CheckpointMap({ [turn.turnId]: checkpoint })[turn.turnId];
+  state = runtime.normalizeRuntimeV2Checkpoint(stored, turn).aggregate;
+
+  assert.equal(isApprovedUnityCorrection(state, ball), true);
+  assert.equal(isApprovedUnityCorrection(state, outside), false);
+  assert.equal(isApprovedUnityCorrection(failed(undefined), ball), false, "legacy approval grants no cross-file repair");
+  assert.equal(isApprovedUnityCorrection(failed("authorized", [resultTargets[0]]), ball), false, "the compiler did not observe this post-image");
+  assert.equal(isApprovedUnityCorrection(failed("authorized", [resultTargets[0], { path: ball, version: powerUpVersion }]), ball), false,
+    "the compiler observed a different post-image");
+  const ports = { get: () => ({ runtimeV2Checkpoints: { [turn.turnId]: checkpoint } }),
+    context: { runWorkspace: turn.workspaceKey, turnId: turn.turnId },
+    live: { mutationSourceCoverageByToolCallId: new Map(), latestProviderActionWindow: null, messages: [] } };
+  const authorize = (toolName, target, args, writeFileTarget) => validateToolAgainstApprovedPlan({
+    ports, aggregate: state, command: { kind: "execute_tool", phase: state.phase, idempotencyKey: "repair-test", run, payload: {} },
+    toolName, target, args, writeFileTarget,
+  });
+  const replace = { path: ball, search_text: "private void Launch()", replace_text: "public void Launch()" };
+  assert.equal(authorize("replace_in_file", ball, replace).allowed, true);
+  assert.equal(requiresApprovedPlanRepairLease(state, "replace_in_file", replace, ball), true);
+  assert.equal(authorize("replace_in_file", bootstrap, { ...replace, path: bootstrap }).allowed, true,
+    "the next approved dependency is still writable");
+  assert.equal(authorize("replace_in_file", outside, { ...replace, path: outside }).allowed, false);
+  assert.equal(authorize("delete_workspace_path", ball, { path: ball }).allowed, false);
+  assert.equal(authorize("write_file", ball, { path: ball }, { path: ball, exists: false }).allowed, false,
+    "repair only authorizes modifying an existing post-image");
+  assert.equal(authorize("write_file", ball, { path: ball }, { path: ball, exists: true }).allowed, true);
+  assert.deepEqual(runtime.deriveRuntimeV2TurnTasks(state, "zh").map(task => task.status), ["applied", "applied", "in_progress"]);
+  const approveRepair = () => validateToolAgainstPhaseAndPlan({
+    ports, command: { kind: "execute_tool", phase: state.phase, idempotencyKey: "repair-execution", run,
+      payload: { toolCallId: "ball-repair" } }, toolName: "replace_in_file", target: ball, args: replace,
+  });
+  assert.equal(approveRepair().reasonCode, "mutation_source_lease_missing");
+  const coverBall = version => ports.live.mutationSourceCoverageByToolCallId.set("ball-repair", [{
+    target: ball, version, complete: true,
+    windows: [{ startLine: 1, endLine: 1, content: "private void Launch() {}" }],
+  }]);
+  coverBall(powerUpVersion);
+  assert.equal(approveRepair().allowed, false, "exact matching text alone cannot amend a different version");
+  coverBall(ballVersion);
+  assert.equal(approveRepair().allowed, true);
+  const frontierInstruction = providerContext.recordApprovedPlanContext(ports, state).frontierInstruction;
+  assert.match(frontierInstruction, /"appliedStepIndexes":\[0,1\]/);
+  assert.match(frontierInstruction, /"compilerRepairTargets":\["Assets\/Scripts\/PowerUp.cs","Assets\/Scripts\/Ball.cs"\]/);
+  assert.match(frontierInstruction, /"validationReady":false/);
+
+  state = commitMutation(state, "complete-ball-write", ball, `sha256-${"3".repeat(64)}`, "replace_in_file");
+  assert.equal(isApprovedUnityCorrection(state, ball), false, "a newer mutation invalidates the failed compiler receipt");
 });
 
 function snakeSteps() {
@@ -768,4 +1036,119 @@ test("approved execution dispatches independent validation prep and committed-co
   assert.deepEqual(codeReview.allowedPaths, ["game.py"]);
   assert.notEqual(codeReview.proactiveKey, validationPrep.proactiveKey);
   assert.deepEqual(deriveProactiveCollaboration({ ...facts, state, capacity: 1 }), { reason: "slots_in_use" });
+});
+
+test("deriveRuntimeV2TurnTasks highlights one active ready step at a time, skips preserve steps, and marks applied step-by-step", () => {
+  const plan = sealSnakePlan([
+    {
+      title: "Create PowerUpType.cs",
+      operation: "create",
+      targets: ["Assets/Scripts/PowerUpType.cs"],
+      basis: [],
+      change: "Add PowerUpType enum",
+      expectedOutcome: "PowerUpType exists",
+      dependsOn: [],
+    },
+    {
+      title: "Create PowerUp.cs",
+      operation: "create",
+      targets: ["Assets/Scripts/PowerUp.cs"],
+      basis: [],
+      change: "Add PowerUp component",
+      expectedOutcome: "PowerUp exists",
+      dependsOn: [],
+    },
+    {
+      title: "Modify Paddle.cs",
+      operation: "modify",
+      targets: ["Assets/Scripts/Paddle.cs"],
+      basis: [],
+      change: "Handle paddle power-ups",
+      expectedOutcome: "Paddle handles power-ups",
+      dependsOn: [],
+    },
+    {
+      title: "Preserve Brick.cs",
+      operation: "preserve",
+      targets: ["Assets/Scripts/Brick.cs"],
+      basis: [],
+      change: "Keep Brick intact",
+      expectedOutcome: "Brick stays unchanged",
+      dependsOn: [],
+    },
+  ]);
+
+  let state = approvedAggregate(plan);
+  state = applyEvent(state, "phase.changed", { run, phase: "acting", reason: "implementation" });
+
+  // Without scheduled command, only the first ready step is active (in_progress), not all 3; preserve step is skipped.
+  assert.deepEqual(
+    runtime.deriveRuntimeV2TurnTasks(state, "zh").map((task) => ({ id: task.id, status: task.status })),
+    [
+      { id: "workplan-step-1", status: "in_progress" },
+      { id: "workplan-step-2", status: "pending" },
+      { id: "workplan-step-3", status: "pending" },
+    ],
+  );
+
+  // When a specific ready target is actively scheduled, that step becomes the single in_progress item.
+  const scheduledState = applyEvent(state, "command.scheduled", {
+    run,
+    command: {
+      idempotencyKey: "active-paddle-edit",
+      kind: "execute_tool",
+      phase: state.phase,
+      run,
+      payload: {
+        toolName: "replace_in_file",
+        arguments: { path: "Assets/Scripts/Paddle.cs" },
+      },
+    },
+  });
+  assert.deepEqual(
+    runtime.deriveRuntimeV2TurnTasks(scheduledState, "zh").map((task) => task.status),
+    ["pending", "pending", "in_progress"],
+  );
+
+  // Committing step 1 flips it immediately to "applied" while leaving only step 2 in_progress.
+  state = commitMutation(state, "step-1-write", "Assets/Scripts/PowerUpType.cs");
+  assert.deepEqual(
+    runtime.deriveRuntimeV2TurnTasks(state, "zh").map((task) => task.status),
+    ["applied", "in_progress", "pending"],
+  );
+
+  // Committing step 2 flips it to "applied" while step 3 becomes the sole active step.
+  state = commitMutation(state, "step-2-write", "Assets/Scripts/PowerUp.cs");
+  assert.deepEqual(
+    runtime.deriveRuntimeV2TurnTasks(state, "zh").map((task) => task.status),
+    ["applied", "applied", "in_progress"],
+  );
+
+  // Committing step 3 and reaching terminal success flips all 3 tasks to "completed".
+  state = commitMutation(state, "step-3-write", "Assets/Scripts/Paddle.cs", `sha256-${"c".repeat(64)}`, "replace_in_file");
+  state = applyEvent(state, "phase.changed", { run, phase: "finalizing", reason: "done" });
+  const outcome = {
+    resultKind: "success",
+    reason: "All steps done",
+    completedAt: state.updatedAt + 1,
+    finalProjectionId: "final-plan-tasks",
+  };
+  state = applyEvent(state, "run.completed", { run, outcome });
+  state = applyEvent(state, "projection.published", {
+    run,
+    audience: "final",
+    projectionId: outcome.finalProjectionId,
+    projection: {
+      id: outcome.finalProjectionId,
+      audience: "final",
+      markdown: "All steps done",
+      kind: "final",
+      dedupeKey: outcome.finalProjectionId,
+    },
+  });
+  state = applyEvent(state, "turn.completed", { turn, runId: run.runId, outcome });
+  assert.deepEqual(
+    runtime.deriveRuntimeV2TurnTasks(state, "zh").map((task) => task.status),
+    ["completed", "completed", "completed"],
+  );
 });

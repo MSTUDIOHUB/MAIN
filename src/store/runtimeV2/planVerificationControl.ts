@@ -9,6 +9,7 @@ import type {
   TurnAggregateV1,
   WorkPlanRuntimeEvidence,
 } from "../../lib/runtime-v2";
+import { WORK_PLAN_SIZE_LIMIT_CODE } from "../../lib/runtime-v2/workPlan";
 import type { RuntimeV2LiveExecutionState } from "./executionTypes";
 import { deriveReadOnlyRecoveryWindow } from "../../lib/runtime-v2/readOnlyProgress";
 import type { RuntimeRunSettlement } from "../../lib/runtimeRunSettlement";
@@ -406,6 +407,29 @@ export function prepareAdaptiveWorkPlanCandidate(input: {
   };
 }
 
+function isOrdinaryPlanCompileDiagnostic(diagnostic: PlanSubmissionDiagnostic): boolean {
+  return diagnostic.code === "plan_submission_compile_invalid" ||
+    (diagnostic.code === "plan_structure_invalid" && diagnostic.fieldPath === "summary" &&
+      /protocol markup/i.test(diagnostic.message));
+}
+
+const WORK_PLAN_SIZE_DIAGNOSTIC = "A WorkPlan must fit the bounded 14,000-character execution contract.";
+const WORK_PLAN_SIZE_CORRECTION = `${WORK_PLAN_SIZE_DIAGNOSTIC} Shorten planMarkdown and repeated descriptions, but keep the confirmed choices, exact scoped operations and paths, dependencies, evidence IDs, criteria, and runnable checks. Submit the full compact WorkPlan again.`;
+
+function isWorkPlanSizeDiagnostic(diagnostic: PlanSubmissionDiagnostic): boolean {
+  if (diagnostic.fieldPath !== "$") return false;
+  if (diagnostic.code === WORK_PLAN_SIZE_LIMIT_CODE) return true;
+  // Check only the two exact messages persisted before the validator emitted a code.
+  return diagnostic.code === "plan_structure_invalid" &&
+    (diagnostic.message === WORK_PLAN_SIZE_DIAGNOSTIC || diagnostic.message === WORK_PLAN_SIZE_CORRECTION);
+}
+
+function isRepairablePlanStructure(diagnostics: readonly PlanSubmissionDiagnostic[]): boolean {
+  return diagnostics.length > 0 && diagnostics.every(diagnostic => isWorkPlanSizeDiagnostic(diagnostic) ||
+    diagnostic.code === "plan_structure_invalid" &&
+    /^(?:steps\[\d+\]\.dependsOn|validations\[\d+\]\.useProjectEditor)$/.test(diagnostic.fieldPath));
+}
+
 /** Records a rejected WorkPlan candidate and pauses for user confirmation or saves a draft when appropriate. */
 export async function handleWorkPlanDraftRejection(input: {
   runner: RuntimeV2PlanRunnerInput;
@@ -428,32 +452,23 @@ export async function handleWorkPlanDraftRejection(input: {
       run: input.run,
       call: input.call,
       messages: input.messages,
-      diagnostics: [...input.diagnostics],
+      diagnostics: input.diagnostics.map(diagnostic => isWorkPlanSizeDiagnostic(diagnostic)
+        ? { ...diagnostic, message: WORK_PLAN_SIZE_CORRECTION }
+        : diagnostic),
     });
   }
-  const hasCompileRepairCandidate =
-    !input.executablePlanSelected &&
-    !input.priorReceipt &&
-    input.diagnostics.some((diagnostic) =>
-      diagnostic.code === "plan_submission_compile_invalid" ||
-      (diagnostic.code === "plan_structure_invalid" &&
-        diagnostic.fieldPath === "summary" &&
-        /protocol markup/i.test(diagnostic.message)),
-    );
-  const compileRepairCount = hasCompileRepairCandidate
-    ? (input.ledger.snapshot()?.events || []).filter((event) =>
-        event.type === "tool.completed" &&
-        samePlanRun(event.run, input.run) &&
-        event.status === "failed" &&
-        event.failureKind === "protocol_invalid" &&
-        event.failureReasonCode === PLAN_SUBMISSION_VALIDATION_REJECTION_CODE &&
-        parseRejectionDiagnostics(event.modelContent || event.presentation?.message).some((item) =>
-          item.code === "plan_submission_compile_invalid" ||
-          (item.code === "plan_structure_invalid" && item.fieldPath === "summary" && /protocol markup/i.test(item.message)),
-        ),
-      ).length
+  const hasCompileRepairCandidate = !input.priorReceipt && input.diagnostics.some(isOrdinaryPlanCompileDiagnostic);
+  const hasStructureRepairCandidate = isRepairablePlanStructure(input.diagnostics);
+  const canRepair = !input.executablePlanSelected && (hasCompileRepairCandidate || hasStructureRepairCandidate);
+  const repairCount = canRepair
+    ? (input.ledger.snapshot()?.events || []).filter((event) => {
+        if (event.type !== "tool.completed" || !samePlanRun(event.run, input.run) || event.status !== "failed" ||
+            event.failureKind !== "protocol_invalid" || event.failureReasonCode !== PLAN_SUBMISSION_VALIDATION_REJECTION_CODE) return false;
+        const diagnostics = parseRejectionDiagnostics(event.modelContent || event.presentation?.message);
+        return diagnostics.some(isOrdinaryPlanCompileDiagnostic) || isRepairablePlanStructure(diagnostics);
+      }).length
     : 0;
-  const shouldRepairOnce = hasCompileRepairCandidate && compileRepairCount <= 1;
+  const shouldRepairOnce = canRepair && repairCount === 1;
   input.runner.logStoreEvent("runtime_v2_plan_submission_rejected", {
     turnId: input.run.turnId,
     runId: input.run.runId,
@@ -465,7 +480,7 @@ export async function handleWorkPlanDraftRejection(input: {
     disposition: input.executablePlanSelected
       ? "continue_validation_readiness"
       : shouldRepairOnce
-        ? "repair_compile_invalid_once"
+        ? hasStructureRepairCandidate ? "repair_structure_invalid_once" : "repair_compile_invalid_once"
         : "save_reviewable_draft",
   });
   if (shouldRepairOnce) {

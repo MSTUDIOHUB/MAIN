@@ -82,26 +82,6 @@ html[data-theme="light"] img[src="/engine-logos/unity.svg"] {
   html[data-theme="light"] .right-panel-shell {
     box-shadow: -18px 0 44px rgba(15, 23, 42, 0.18);
   }
-
-  .plan-review-action-row {
-    align-items: stretch;
-    flex-direction: column;
-  }
-
-  .plan-review-button-group {
-    justify-content: flex-start;
-  }
-}
-
-@media (max-width: 520px) {
-  .plan-review-footer [data-testid="plan-adjust-form"] {
-    align-items: stretch;
-    flex-direction: column;
-  }
-
-  .plan-review-footer [data-testid="plan-adjust-submit"] {
-    width: 100%;
-  }
 }
 
 /* ── 核心重置与背景 (从纯黑抬到略亮的深灰) ────────────────────── */
@@ -925,6 +905,17 @@ html[data-theme="black"] .agent-explanation-capsule {
   background: rgba(0, 0, 0, 0.7);
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.58),
               inset 0 1px 1px rgba(255, 255, 255, 0.08);
+}
+
+.agent-explanation-capsule[data-action-kind="plan_review"] {
+  border-color: var(--surface-border);
+  background: var(--surface-2);
+  color: var(--surface-text);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 16%);
+}
+
+.agent-explanation-capsule[data-action-kind="plan_review"]::before {
+  content: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

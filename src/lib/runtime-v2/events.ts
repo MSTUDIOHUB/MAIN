@@ -25,6 +25,7 @@ import {
   type RuntimeV2ValidatedMutationVersion,
   type RuntimeV2WorkPlanReference,
 } from "./contracts";
+import type { PlanRevisionSource } from "../planDecisionJournal";
 import type {
   RuntimeV2PlanReviewCommit,
   SealedWorkPlanV1,
@@ -72,6 +73,8 @@ export type RuntimeV2Event =
       readonly planInterviewMode?: import("../grillMe").PlanInterviewMode;
       /** Exact prior saved draft selected for a new completion Turn; data only. */
       readonly sourcePlanDraft?: import("../planDrafts").PlanDraftRecord;
+      /** Historical review and canonical answers for a fresh Plan revision. */
+      readonly planRevisionSource?: PlanRevisionSource;
       readonly workspaceInstructionContext?: string;
       readonly knowledgeContext?: import("../knowledgeReferences").KnowledgeContextPacket;
       readonly networkRead?: import("../networkRead").NetworkReadPolicy;

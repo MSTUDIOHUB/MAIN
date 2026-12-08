@@ -1,36 +1,46 @@
-import { IconCheck, IconFileText } from "./Icons";
+import { useId, useRef, useState } from "react";
+import { IconCheck, IconChevronDown, IconChevronRight, IconEdit, IconEllipsis } from "./Icons";
 import type { PlanReviewActionRequest } from "../lib/actionRequest";
 
-interface PlanReviewCapsuleProps {
+const buttonClass = "min-h-8 rounded-md border border-[var(--surface-border)] px-2.5 text-xs font-semibold text-[var(--surface-text-strong)] hover:bg-[var(--surface-3)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] disabled:opacity-50";
+const optionClass = "flex min-h-9 w-full items-center gap-2.5 rounded-lg border px-2.5 py-1.5 text-left text-[13px] font-medium text-[var(--surface-text-strong)] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] disabled:opacity-50";
+
+export default function PlanReviewCapsule({ request, language, onOpenReview, onRequestRevision, onReject, onRejectAndDelete }: {
   request: PlanReviewActionRequest;
   language: "zh" | "en";
-  themeMode: "light" | "dark" | "black";
-  onOpenPlan: () => void;
-  onApprove: () => void;
-  opensApprovalDialog?: boolean;
-}
+  onOpenReview: () => void;
+  onRequestRevision: (text: string) => Promise<boolean>;
+  onReject: () => boolean;
+  onRejectAndDelete?: () => Promise<void>;
+}) {
+  const zh = language === "zh";
+  const formId = useId();
+  const moreId = useId();
+  const moreRef = useRef<HTMLButtonElement>(null);
+  const [showMore, setShowMore] = useState(false);
+  const busy = useRef(false);
+  const [editing, setEditing] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string>();
 
-/**
- * Compact, typed projection of a formal Plan review request. The PlanPanel is
- * still the canonical document surface; this checkpoint only makes the active
- * request discoverable and resolves the exact immutable request identity.
- */
-export default function PlanReviewCapsule({
-  request,
-  language,
-  themeMode,
-  onOpenPlan,
-  onApprove,
-  opensApprovalDialog = false,
-}: PlanReviewCapsuleProps) {
-  const isLight = themeMode === "light";
-  const isBlack = themeMode === "black";
-  const surface = isLight
-    ? "border-[rgba(15,23,42,0.12)] bg-[rgba(255,255,255,0.78)]"
-    : isBlack
-    ? "border-[#202026] bg-[#030304]"
-    : "border-[#27272a] bg-[#09090b]";
-  const secondaryTone = isLight ? "text-[#64748b]" : "text-[#a1a1aa]";
+  const submitFeedback = async () => {
+    const text = feedback.trim();
+    if (!text || busy.current) return;
+    busy.current = true;
+    setPending(true);
+    setError(undefined);
+    try {
+      if (!await onRequestRevision(text)) throw new Error();
+      setEditing(false);
+      setFeedback("");
+    } catch {
+      setError(zh ? "意见未提交，请重试。" : "Could not submit feedback. Try again.");
+    } finally {
+      busy.current = false;
+      setPending(false);
+    }
+  };
 
   return (
     <div
@@ -40,54 +50,68 @@ export default function PlanReviewCapsule({
       data-turn-id={request.turnId}
       data-run-id={request.runId}
       data-request-id={request.requestId}
-      data-plan-revision={String(request.planRevision)}
+      data-plan-revision={request.planRevision}
       data-artifact-hash={request.artifactHash}
-      className={`w-full rounded-xl border p-4 ${surface}`}
+      className="w-full text-left text-[var(--surface-text)]"
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || !showMore) return;
+        setShowMore(false);
+        moreRef.current?.focus();
+      }}
     >
-      <div className="flex min-w-0 flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex min-w-0 items-start gap-3">
-          <span className="theme-plan-pill flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border">
-            <IconFileText className="h-[18px] w-[18px]" />
-          </span>
-          <div className="min-w-0 flex-1 pt-0.5">
-            <span className="theme-plan-pill inline-flex rounded-full border px-2.5 py-1 text-[11px] font-medium leading-none">
-              {language === "zh" ? `计划待审核 · 修订 ${request.planRevision}` : `Plan review · revision ${request.planRevision}`}
-            </span>
-            <p className={`mt-2 text-left text-[12px] leading-5 ${secondaryTone}`}>
-              {language === "zh"
-                ? "请审阅当前计划；批准后将立即创建新的执行任务。"
-                : "Review the current plan. Approval immediately starts a new execution run."}
-            </p>
-          </div>
-        </div>
-        <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end">
-          <button
-            type="button"
-            data-testid="plan-review-capsule-open"
-            onClick={onOpenPlan}
-            className={`inline-flex h-10 flex-1 items-center justify-center whitespace-nowrap rounded-lg border px-4 text-[12px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 sm:flex-none ${
-              isLight
-                ? "border-[#d4d4d8] bg-white text-[#334155] hover:border-[var(--accent)] hover:text-[#111827] focus-visible:ring-offset-white"
-                : "border-[#3f3f46] bg-[#09090b] text-[#d4d4d8] hover:border-[var(--accent)] hover:bg-[#18181b] hover:text-white focus-visible:ring-offset-[#09090b]"
-            }`}
-          >
-            {language === "zh" ? "审阅计划" : "Review Plan"}
-          </button>
-          <button
-            type="button"
-            data-testid="plan-review-capsule-approve"
-            onClick={onApprove}
-            className={`theme-plan-primary inline-flex h-10 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-4 text-[12px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 sm:flex-none ${
-              isLight ? "focus-visible:ring-offset-white" : "focus-visible:ring-offset-[#09090b]"
-            }`}
-          >
-            <IconCheck className="h-4 w-4" />
-            {opensApprovalDialog
-              ? (language === "zh" ? "审阅并批准" : "Review & approve")
-              : (language === "zh" ? "批准执行" : "Approve & Execute")}
-          </button>
-        </div>
+      <div className="mb-1.5 flex items-center justify-between gap-2">
+        <span data-testid="capsule-status-label" className="px-1 text-sm font-semibold text-[var(--surface-text-strong)]">
+          {zh ? "待审批" : "Awaiting approval"}
+        </span>
+        <button ref={moreRef} type="button" data-testid="plan-review-more" disabled={pending} aria-expanded={showMore} aria-controls={moreId}
+          aria-label={zh ? "更多计划操作" : "More plan actions"} title={zh ? "更多计划操作" : "More plan actions"}
+          className="grid size-7 shrink-0 place-items-center rounded-md text-[var(--surface-text-muted)] hover:bg-[var(--surface-3)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] disabled:opacity-50"
+          onClick={() => setShowMore(value => !value)}>
+          <IconEllipsis aria-hidden="true" className="size-4" />
+        </button>
       </div>
+      <div className="grid gap-1">
+        <button type="button" data-testid="plan-review-capsule-approve" disabled={pending} onClick={onOpenReview}
+          className={`${optionClass} border-[var(--surface-border)] bg-[var(--surface-3)] hover:border-[var(--accent)] hover:bg-[var(--accent-subtle)]`}>
+          <IconCheck aria-hidden="true" className="size-4 shrink-0 text-[var(--accent)]" />
+          <span className="min-w-0 flex-1">{zh ? "审阅并批准" : "Review & approve"}</span>
+          <IconChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-[var(--surface-text-muted)]" />
+        </button>
+        <button type="button" data-testid="plan-adjust-open" aria-expanded={editing} aria-controls={formId} disabled={pending}
+          className={`${optionClass} ${editing ? "border-[var(--surface-border)] bg-[var(--surface-3)]" : "border-transparent hover:bg-[var(--surface-3)]"}`}
+          onClick={() => { setShowMore(false); setEditing(value => !value); }}>
+          <IconEdit aria-hidden="true" className="size-4 shrink-0 text-[var(--surface-text-muted)]" />
+          <span className="min-w-0 flex-1">{zh ? "提出修改" : "Request changes"}</span>
+          {editing ? <IconChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-[var(--surface-text-muted)]" />
+            : <IconChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-[var(--surface-text-muted)]" />}
+        </button>
+      </div>
+      <div id={moreId} className={showMore ? "mt-2 flex flex-wrap justify-end gap-1.5" : "hidden"}>
+        <button type="button" data-testid="plan-reject-button" disabled={pending} className={buttonClass} onClick={() => {
+          setShowMore(false);
+          if (!onReject()) {
+            setError(zh ? "无法处理此版计划，请重试。" : "Could not resolve this revision. Try again.");
+            moreRef.current?.focus();
+          }
+        }}>
+          {zh ? "拒绝并保留" : "Reject and keep"}
+        </button>
+        {onRejectAndDelete && <button type="button" data-testid="plan-reject-delete-button" disabled={pending} className={buttonClass}
+          onClick={() => void onRejectAndDelete().catch(() => setError(zh ? "清理计划文件失败，请在文件面板重试。" : "Could not clear plan files. Retry in the Files panel."))}>
+          {zh ? "拒绝并删除" : "Reject and delete"}
+        </button>}
+      </div>
+      {editing && <form id={formId} data-testid="plan-adjust-form" className="mt-2 grid justify-items-end gap-2 rounded-lg border border-[var(--surface-border)] bg-[var(--surface-1)] p-2 focus-within:border-[var(--accent)]"
+        onSubmit={(event) => { event.preventDefault(); void submitFeedback(); }}>
+        <textarea data-testid="plan-adjust-input" rows={2} autoFocus disabled={pending} value={feedback} onChange={(event) => setFeedback(event.target.value)}
+          aria-label={zh ? "计划修改意见" : "Requested plan changes"}
+          placeholder={zh ? "说明希望如何修改计划" : "Describe what to change in the plan"}
+          className="w-full min-w-0 resize-y rounded-md bg-[var(--surface-1)] px-2 py-1.5 text-[13px] leading-5 outline-none" />
+        <button type="submit" data-testid="plan-adjust-submit" disabled={pending || !feedback.trim()} className={`${buttonClass} theme-plan-primary border-transparent`}>
+          {pending ? zh ? "正在提交…" : "Submitting…" : zh ? "提交意见" : "Submit feedback"}
+        </button>
+      </form>}
+      {error && <p role="alert" className="mt-2 text-xs text-[var(--surface-text-muted)]">{error}</p>}
     </div>
   );
 }

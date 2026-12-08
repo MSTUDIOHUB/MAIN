@@ -196,6 +196,41 @@ function sameRun(left: RuntimeV2RunIdentity, right: RuntimeV2RunIdentity): boole
     left.parentRunId === right.parentRunId && left.attemptId === right.attemptId;
 }
 
+/** An optional proposal can wait when its provider batch also contains one
+ * valid question that determines what the Plan should do. */
+export function planQuestionForProviderCalls(
+  aggregate: TurnAggregateV1,
+  calls: readonly RuntimeV2NormalizedToolCall[],
+): RuntimeV2NormalizedToolCall | undefined {
+  const question = calls.find(call => call.name === ASK_PLAN_QUESTIONS);
+  if (!question || calls.length === 1) return question;
+  if (aggregate.subagentRequirement === "required" ||
+      calls.some(call => call !== question && call.name !== "spawn_subagent")) return undefined;
+  const purpose = aggregate.planPurpose === "rules" ? "rules_interview" : "plan_interview";
+  const revision = aggregate.events.filter(event => event.type === "run.paused" && event.blocker.questionnaire).length + 1;
+  return validateUserQuestionnaireDefinition({ ...question.arguments, revision, purpose }).ok ? question : undefined;
+}
+
+export async function prioritizePlanQuestionTool(input: {
+  ledger: PlanLedger;
+  run: RuntimeV2RunIdentity;
+  calls: readonly RuntimeV2NormalizedToolCall[];
+  messages: AgentMessage[];
+}): Promise<RuntimeV2NormalizedToolCall | undefined> {
+  const aggregate = input.ledger.snapshot()!;
+  const question = planQuestionForProviderCalls(aggregate, input.calls);
+  if (!question || input.calls.length === 1) return question;
+  const pending = new Set(aggregate.pendingToolCalls.map(call => call.id));
+  for (const call of input.calls) {
+    if (call.id === question.id || !pending.has(call.id)) continue;
+    const content = "ACTION_NOT_EXECUTED: The user decision takes priority. Reassess whether this optional child is still needed after the answer.";
+    await settlePlanTool({ ledger: input.ledger, run: input.run, call, status: "blocked",
+      failureReasonCode: "plan_question_before_optional_spawn", modelContent: content });
+    appendPlanToolResult(input.messages, call.id, content);
+  }
+  return question;
+}
+
 /** Both Plan runners admit questions here, after provider normalization. */
 export async function handlePlanQuestionTool(input: {
   runner: RuntimeV2PlanRunnerInput;
@@ -282,9 +317,9 @@ export function recoverPlanQuestion(aggregate: TurnAggregateV1, run: RuntimeV2Ru
   const latest = [...events].reverse();
   const response = latest.find(event => event.type === "provider.responded");
   const lastPause = latest.find(event => event.type === "run.paused");
-  if (!response || response.sequence <= (lastPause?.sequence ?? -1) || response.result.toolCalls.length !== 1) return null;
-  const call = response.result.toolCalls[0]!;
-  if (call.name !== ASK_PLAN_QUESTIONS) return null;
+  if (!response || response.sequence <= (lastPause?.sequence ?? -1)) return null;
+  const call = planQuestionForProviderCalls(aggregate, response.result.toolCalls);
+  if (!call) return null;
   if (aggregate.pendingToolCalls.some(pending => pending.id === call.id && pending.name === call.name)) {
     return { result: response.result, settled: false };
   }

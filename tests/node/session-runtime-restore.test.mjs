@@ -74,9 +74,22 @@ const {
   GLOBAL_CHAT_KEY,
   normalizeInterruptedConversationTurnsForRestore,
   normalizeSessionRuntimeSnapshot,
+  planFileReferencesForSession,
   sanitizeTaskBlocksForPersist,
   useAppStore,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/useAppStore.ts"));
+const {
+  createRuntimeV2Checkpoint,
+  RUNTIME_V2_EVENT_SCHEMA_VERSION,
+  sealWorkPlanV1,
+  serializeRuntimeV2CheckpointMap,
+  transition: runtimeV2Transition,
+  WORK_PLAN_V1_SCHEMA_VERSION,
+} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"));
+const {
+  createRuntimeV2PlanReviewCommit,
+  toRuntimeV2WorkPlanReference,
+} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtimeV2/workPlanAdapter.ts"));
 const { createSubmitSessionRuntimeFacade } = loadTranspiledModuleSync(
   path.join(workspaceRoot, "src/store/submitRuntimeFacade.ts"),
 );
@@ -6319,4 +6332,124 @@ test("a fresh Session snapshot cannot inherit runtime identity, memory, Goal, or
   assert.equal(snapshot.workspaceTurnQueue.sessionKey, sessionKey);
   assert.equal(snapshot.workspaceTurnQueue.sessionEpoch, sessionEpoch);
   assert.equal(snapshot.workspaceTurnQueue.updatedAt, createdAt);
+});
+
+test("planFileReferencesForSession normalizes serialized runtimeV2Checkpoints without aggregate", () => {
+  const workspaceKey = "/tmp/plan-restore-refs";
+  const sessionKey = `${workspaceKey}:1001`;
+  const sessionEpoch = "epoch-restore-1";
+  const turn = {
+    workspaceKey,
+    sessionKey,
+    sessionEpoch,
+    clientSubmissionId: "sub-restore-1",
+    turnId: "turn-restore-1",
+  };
+  const run = {
+    ...turn,
+    runId: "run-restore-1",
+    parentRunId: null,
+    attemptId: "attempt-1",
+  };
+  const { sha256Hex } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/sha256.ts"));
+  const sealedPlan = sealWorkPlanV1({
+    id: "WP-1",
+    revision: 1,
+    createdAt: 100,
+    evidence: [],
+    draft: {
+      schemaVersion: WORK_PLAN_V1_SCHEMA_VERSION,
+      objective: "Restore plan references",
+      summary: "# Restore Plan",
+      findings: [],
+      steps: [
+        {
+          title: "Step 1",
+          operation: "create",
+          targets: ["Assets/Test.cs"],
+          basis: [],
+          change: "Create Assets/Test.cs",
+          expectedOutcome: "Created",
+          dependsOn: [],
+        },
+      ],
+      validations: [],
+      risks: [],
+      assumptions: [],
+      blockingQuestions: [],
+    },
+  });
+  const documentRef = {
+    kind: "plan",
+    documentId: "doc-restore-1",
+    path: ".MAIN/plans/runtime-v2-plan.md",
+    title: "Restore Plan",
+    owner: {
+      workspace: workspaceKey,
+      sessionKey,
+      sessionEpoch,
+      turnId: turn.turnId,
+    },
+    revision: 1,
+    contentHash: sha256Hex(sealedPlan.markdown),
+  };
+  const pendingRef = toRuntimeV2WorkPlanReference(sealedPlan, "pending_review");
+  const reviewCommit = createRuntimeV2PlanReviewCommit({
+    plan: sealedPlan,
+    turn,
+    run,
+    requestId: "req-1",
+    createdAt: 102,
+    documentRef,
+  });
+  let aggregate = null;
+  let seq = 0;
+  const step = (type, fields) => {
+    aggregate = runtimeV2Transition(aggregate, {
+      schemaVersion: RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      sequence: seq++,
+      eventId: `evt-${seq}`,
+      at: 100 + seq,
+      type,
+      ...fields,
+    });
+  };
+  step("turn.admitted", { turn, strategy: "plan", objective: "Restore plan references", constraints: [], acceptanceCriteria: [] });
+  step("run.started", { run, phase: "planning" });
+  const saveCmd = {
+    idempotencyKey: "save-restore-plan-artifact",
+    kind: "execute_tool",
+    run,
+    phase: "planning",
+    payload: { toolName: "save_plan_document", runtimeOwnedPlanArtifact: true },
+  };
+  step("command.scheduled", { run, command: saveCmd });
+  step("tool.completed", {
+    run,
+    idempotencyKey: saveCmd.idempotencyKey,
+    status: "succeeded",
+    evidence: [],
+    modelContent: JSON.stringify({
+      planDocument: reviewCommit.artifact.documentRef,
+      markdown: sealedPlan.markdown,
+    }),
+  });
+  step("work_plan.sealed", { run, workPlan: pendingRef, sealedPlan, reviewCommit });
+
+  const serializedCheckpoints = serializeRuntimeV2CheckpointMap({
+    [turn.turnId]: createRuntimeV2Checkpoint({ aggregate, revision: aggregate.nextSequence, updatedAt: aggregate.updatedAt }),
+  });
+  assert.equal(serializedCheckpoints[turn.turnId].aggregate, undefined);
+
+  const refs = planFileReferencesForSession(
+    {
+      conversationTurns: [],
+      runtimeV2Checkpoints: serializedCheckpoints,
+      activeActionRequest: null,
+    },
+    sessionKey,
+    sessionEpoch,
+  );
+  assert.equal(refs.length, 1);
+  assert.equal(refs[0].path, ".MAIN/plans/runtime-v2-plan.md");
 });

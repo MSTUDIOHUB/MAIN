@@ -160,8 +160,29 @@ export function runtimeV2DelegationHints(value?: RuntimeV2ProactiveCollaboration
   }));
 }
 
+export function runtimeV2PlanDelegationHints(value: unknown) {
+  return Array.isArray(value) ? value.slice(0, 4) as ReturnType<typeof runtimeV2DelegationHints> : [];
+}
+
+export function runtimeV2PlanDelegationOfferKey(hints: ReturnType<typeof runtimeV2PlanDelegationHints>): string {
+  return sha256Hex(JSON.stringify(hints.map(hint => [
+    hint.taskKind, hint.objective, hint.primaryEvidence.map(item => [item.path, item.id]), hint.allowedPaths, hint.parentPaths,
+  ])));
+}
+
 function proposedList(value: unknown): readonly string[] {
   return typeof value === "string" ? [...new Set(value.split(/[,\n]/).map(item => item.trim()).filter(Boolean))] : [];
+}
+
+function requestPayloadForSpawn(state: TurnAggregateV1, toolCallId?: string) {
+  if (!toolCallId) return;
+  const runId = state.run?.identity.runId;
+  const response = [...state.events].reverse().find(event => event.type === "provider.responded" &&
+    event.run.runId === runId && event.result.toolCalls.some(call => call.id === toolCallId && call.name === "spawn_subagent"));
+  if (response?.type !== "provider.responded") return;
+  const request = state.events.find(event => event.type === "command.scheduled" && event.run.runId === runId &&
+    event.command.kind === "request_model" && event.command.idempotencyKey === response.idempotencyKey);
+  return request?.type === "command.scheduled" ? request.command.payload : undefined;
 }
 
 /** A pending call from an older request can only inherit its exact offered hint. */
@@ -172,21 +193,15 @@ function restoreLegacySourceProposal(input: {
   readonly targets: readonly RuntimeV2DelegationSourceTarget[];
 }): Readonly<Record<string, unknown>> {
   const { state, toolCallId, args, targets } = input;
-  if (!toolCallId || args.parent_paths !== undefined || typeof args.parent_work !== "string") return args;
-  const runId = state.run?.identity.runId;
-  const response = [...state.events].reverse().find(event => event.type === "provider.responded" &&
-    event.run.runId === runId && event.result.toolCalls.some(call => call.id === toolCallId && call.name === "spawn_subagent"));
-  if (response?.type !== "provider.responded") return args;
-  const request = state.events.find(event => event.type === "command.scheduled" && event.run.runId === runId &&
-    event.command.kind === "request_model" && event.command.idempotencyKey === response.idempotencyKey);
-  if (request?.type !== "command.scheduled" || request.command.payload.delegationSourceTargets !== undefined ||
-      !Array.isArray(request.command.payload.delegationHints)) return args;
+  if (args.parent_paths !== undefined || typeof args.parent_work !== "string") return args;
+  const request = requestPayloadForSpawn(state, toolCallId);
+  if (!request || request.delegationSourceTargets !== undefined || !Array.isArray(request.delegationHints)) return args;
 
   const paths = proposedList(args.required_paths);
   const references = proposedList(args.evidence_refs);
   const allowed = proposedList(args.allowed_paths);
   const parentWork = args.parent_work;
-  const hints = request.command.payload.delegationHints as ReturnType<typeof runtimeV2DelegationHints>;
+  const hints = request.delegationHints as ReturnType<typeof runtimeV2DelegationHints>;
   for (const hint of hints) {
     if (hint?.taskKind !== "review" || !Array.isArray(hint.primaryEvidence) || !Array.isArray(hint.allowedPaths) ||
         !Array.isArray(hint.parentPaths) || hint.primaryEvidence.length !== paths.length || references.length !== paths.length ||
@@ -280,14 +295,24 @@ export function runtimeV2OptionalDelegationProposal(input: {
   if ("sourceTargets" in input.collaboration) {
     return sourceDelegationProposal({ state: input.state, targets: input.collaboration.sourceTargets, args, paths, allowed, references });
   }
-  const scope = delegationScopes(input.collaboration).find(candidate =>
+  const matchesProposal = (candidate: Pick<RuntimeV2OptionalDelegationScope, "taskKind" | "primaryEvidence" | "allowedPaths">) =>
     (!args.task_kind || args.task_kind === candidate.taskKind) && candidate.primaryEvidence.length === paths.length &&
     candidate.primaryEvidence.every(evidence => paths.includes(evidence.path) &&
       (references.includes(evidence.id) || references.includes(evidence.path))) &&
     references.every(ref => candidate.primaryEvidence.some(evidence => ref === evidence.id || ref === evidence.path)) &&
     allowed.every(path => candidate.allowedPaths.includes(path)) &&
-    candidate.allowedPaths.length > 0);
-  if (!scope || (allowed.length && !paths.every(path => allowed.includes(path)))) return reject("no_independent_scope");
+    candidate.allowedPaths.length > 0 && (!allowed.length || paths.every(path => allowed.includes(path)));
+  const request = input.state.phase === "planning" ? requestPayloadForSpawn(input.state, input.toolCallId) : undefined;
+  const offered = request?.mode === "plan" ? runtimeV2PlanDelegationHints(request.delegationHints) : null;
+  const offeredScope = offered?.find(matchesProposal);
+  if (offered && !offeredScope) return {
+    ...reject("proposal_scope_mismatch"),
+    rejectedPlanDelegationOfferKey: runtimeV2PlanDelegationOfferKey(offered),
+  };
+  const scope = delegationScopes(input.collaboration).find(candidate => matchesProposal(candidate) &&
+    (!offeredScope || candidate.primaryEvidence.every(evidence =>
+      offeredScope.primaryEvidence.some(offered => offered.path === evidence.path && offered.id === evidence.id))));
+  if (!scope) return reject(offeredScope ? "stale_source_evidence" : "no_independent_scope");
   if (scope.parentPaths.length && !scope.parentPaths.some(path => parentWork.includes(path))) return reject("parent_work_not_in_scope");
   const jobs = input.state.subagents.filter(job => job.parentRunId === input.state.run?.identity.runId);
   if (jobs.some(job => job.proactiveKey === scope.proactiveKey || job.scopeKey === scope.scopeKey)) return reject("already_delegated");

@@ -52,9 +52,10 @@ export function runtimeV2ToolOutcomePresentation(completion: Completion, languag
     presentation?.observationSummary,
     completion.type === "tool.completed" ? completion.modelContent : undefined,
   ].filter((value, index, all) => value && all.indexOf(value) === index).join("\n");
+  const receiptSummary = notExecuted || blocked ? undefined : presentation?.receiptSummary;
   return { toolOutcome, message, diagnosticDetails, target: readableRead?.displayTarget,
-    observationSummary: completion.type === "validation.completed" && !notExecuted
-      ? presentation?.observationSummary || message : readableRead?.meta[0] || message } as const;
+    observationSummary: receiptSummary || (completion.type === "validation.completed" && !notExecuted
+      ? presentation?.observationSummary || message : readableRead?.meta[0] || message) } as const;
 }
 
 function compactDiffText(

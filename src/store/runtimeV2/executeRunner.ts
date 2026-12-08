@@ -19,7 +19,6 @@ import {
   hasCompletedRuntimeV2InitialObservation,
   isRuntimeV2TurnTerminallyClosed,
   runtimeV2DirectExecuteReadyForConclusion,
-  runtimeV2ProviderRecoveryStallExpired,
   runtimeV2CheckpointWriteFailureReason,
   summarizeRuntimeV2ExecuteEvidence,
   runtimeV2WorkspaceChangeReceipts,
@@ -48,7 +47,7 @@ import {
   runtimeV2ExecuteAcceptanceEvidenceRequirements,
 } from "./executionAcceptance";
 import {
-  isPostAlternativeRepetitionStall,
+  runtimeV2ExecutionRecoveryBlocker,
   runtimeV2ExecuteTerminalDecision,
   runtimeV2PhaseTransitionMessage,
   recoverRuntimeV2Validation,
@@ -67,7 +66,7 @@ import { restoreRuntimeV2ExecutionHistory } from "./executionProviderHistory";
 import { projectFiniteValidationCommands } from "./executionProviderContext";
 import { isProjectBaselineForWorkspace } from "../../lib/workspaceAdmission";
 import { pausedAgentLoopOutcome } from "../../lib/runOutcome";
-import { executionRecoveryOptions, finishPendingExecutionVerification, projectRuntimeV2ExecutionBlocker } from "./executionBlocker";
+import { finishPendingExecutionVerification, projectRuntimeV2ExecutionBlocker } from "./executionBlocker";
 import { pendingExecutionQuestion } from "./executionQuestionControl";
 import { admitExecuteSessionSourceCarryover } from "./sessionSourceCarryover";
 import { createRuntimeV2PlanReviewCommit, resolveApprovedRuntimeV2WorkPlanFromAggregate } from "./workPlanAdapter";
@@ -521,26 +520,14 @@ export async function runSubmitRuntimeV2Execute(
         aggregate: before, language: input.context.phaseLanguage,
         hasProjectValidation: projectValidators.length > 0,
       }, nextId)) continue;
-      if (
-        providerRecoveryPressure &&
-        (
-          runtimeV2ProviderRecoveryStallExpired(providerRecoveryLease, Date.now()) ||
-          isPostAlternativeRepetitionStall(before, providerRecoveryPressure)
-        )
-      ) {
-        input.logStoreEvent(
-          "runtime_v2_provider_recovery_stall_reached",
-          {
-            turnId: identity.turn.turnId,
-            runId: identity.run.runId,
-            phase: before.phase,
-            reason: providerRecoveryPressure.reason,
-            occurrence: providerRecoveryPressure.occurrence,
-            recoveryStartedAt: providerRecoveryLease?.startedAt || null,
-          },
-        );
-        await controller.pauseRun({ requestId: nextId("execution-choice"), reasonCode: "recovery_stalled", evidenceSequence: before.events[before.events.length - 1]!.sequence,
-          message: input.context.phaseLanguage === "zh" ? "恢复过程持续未产生新进展。请检查所需资源或权限后重新检查，或停止任务。" : "Recovery made no new progress. Check prerequisites and recheck, or stop.", ...executionRecoveryOptions(before) });
+      const recoveryBlocker = runtimeV2ExecutionRecoveryBlocker({ aggregate: before, pressure: providerRecoveryPressure,
+        lease: providerRecoveryLease, now: Date.now(), language: input.context.phaseLanguage });
+      if (recoveryBlocker) {
+        input.logStoreEvent("runtime_v2_provider_recovery_stall_reached", {
+          turnId: identity.turn.turnId, runId: identity.run.runId, phase: before.phase, reason: recoveryBlocker.reason,
+          occurrence: providerRecoveryPressure?.occurrence, recoveryStartedAt: providerRecoveryLease?.startedAt || null,
+        });
+        await controller.pauseRun({ requestId: nextId("execution-choice"), ...recoveryBlocker.blocker });
         continue;
       }
       const phaseTransition = decideRuntimeV2ExecutePhaseTransition(before, {

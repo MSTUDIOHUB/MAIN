@@ -10,8 +10,10 @@ import {
   latestRuntimeV2Answer,
   latestRuntimeV2ProviderConclusionText,
   runtimeV2DirectExecuteReadyForConclusion,
+  runtimeV2ProviderRecoveryStallExpired,
   summarizeRuntimeV2ExecuteEvidence,
   type RuntimeV2ExecutePhaseTransition,
+  type RuntimeV2ProviderRecoveryStallLease,
   type RuntimeV2ResultKind,
   type TurnAggregateV1,
 } from "../../lib/runtime-v2";
@@ -23,7 +25,11 @@ import { runtimeV2ContractValidationAttempts } from "../../lib/runtime-v2/execut
 import { runtimeV2DirectExecuteContractCoverage } from "../../lib/runtime-v2/phaseTransition";
 import { runtimeV2PendingGuidance } from "../../lib/runtime-v2/guidance";
 import { deriveRuntimeV2ReviewDispositionLedger } from "../../lib/runtime-v2/reviewFindings";
-import { runtimeV2DeliveredWorkspacePaths } from "../../lib/runtime-v2/validationReceipt";
+import { runtimeV2DeliveredWorkspacePaths, runtimeV2WorkspaceChangeReceipts } from "../../lib/runtime-v2/validationReceipt";
+import { deriveRuntimeV2PlanExecutionFrontier } from "../../lib/runtime-v2/planExecution";
+import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
+import { runtimeV2ProviderToolCallIdentity } from "./providerToolSurface";
+import { isApprovedUnityCorrection } from "./executionPlanAuthorization";
 import { executionRecoveryOptions } from "./executionBlocker";
 import { deriveRuntimeV2ValidationCorrectionWindow } from "./executionValidationCorrection";
 
@@ -297,6 +303,64 @@ export function truthfulRuntimeV2RecoveryStallDecision(input: {
   };
 }
 
+const PLAN_MUTATION_SCOPE_DENIALS = new Set([
+  "approved_plan_mutation_scope",
+  "approved_plan_write_file_operation_scope",
+  "continued_plan_mutation_scope",
+]);
+
+/** A repeated, already-explained scope denial is closed until its mutation
+ * boundary changes. Leave one decision for other ready targets, if any. */
+export function runtimeV2RepeatedPlanScopeBlocker(before: TurnAggregateV1) {
+  const runId = before.run?.identity.runId;
+  if (before.workPlan?.status !== "approved" || before.run?.status !== "running" ||
+      before.pendingToolCalls.length || before.scheduledCommands.length || runtimeV2PendingGuidance(before) ||
+      before.subagents.some(job => job.status === "queued" || job.status === "running")) return;
+  const commands = new Map(before.events.flatMap(event =>
+    event.type === "command.scheduled" && event.run.runId === runId
+      ? [[event.command.idempotencyKey, event.command] as const] : []));
+  const mutations = runtimeV2WorkspaceChangeReceipts(before);
+  const boundary = mutations[mutations.length - 1]?.sequence ?? -1;
+  let repeatedIdentity: string | undefined;
+  let alternativeOffered = false;
+  const refreshedTargets: string[] = [];
+  for (let index = before.events.length - 1; index >= 0; index -= 1) {
+    const event = before.events[index]!;
+    if (event.sequence <= boundary) return;
+    if (!("run" in event) || event.run.runId !== runId) continue;
+    if (event.type === "run.resumed" || event.type === "work_plan.approved" || event.type === "guidance.admitted") return;
+    if (event.type === "tool.completed" && event.status === "succeeded") {
+      refreshedTargets.push(...event.evidence.filter(item => item.kind === "source").map(item => item.target));
+    }
+    if (event.type === "provider.responded") {
+      const [receipt, other] = event.result.actionReceipts ?? [];
+      if (event.result.toolCalls.length || !receipt || other || receipt.status !== "rejected" ||
+          receipt.reasonCode !== "already_rejected" || !isWorkspaceMutationToolName(receipt.call.name)) {
+        if (!repeatedIdentity) return;
+        continue;
+      }
+      if (!receipt.priorFeedbackObserved) {
+        if (!repeatedIdentity) return;
+        continue;
+      }
+      if (!repeatedIdentity) repeatedIdentity = receipt.actionIdentity;
+      else if (receipt.actionIdentity === repeatedIdentity) alternativeOffered = true;
+    }
+    if (event.type !== "tool.completed" || !repeatedIdentity || event.status !== "blocked" ||
+        !PLAN_MUTATION_SCOPE_DENIALS.has(event.failureReasonCode || "")) continue;
+    const command = commands.get(event.idempotencyKey);
+    const name = command?.payload.toolName;
+    const target = event.presentation?.target;
+    if (typeof name !== "string" || !target || !isWorkspaceMutationToolName(name)) continue;
+    if (runtimeV2ProviderToolCallIdentity({ name, arguments: command?.payload.arguments as Record<string, unknown> || {} }) !== repeatedIdentity) continue;
+    if (refreshedTargets.some(path => workspacePathsReferToSameFile(path, target))) return;
+    if (!alternativeOffered && (deriveRuntimeV2PlanExecutionFrontier(before)?.readyMutationTargets.some(path =>
+      !workspacePathsReferToSameFile(path, target)) || deriveUnityCompilation(before)?.targets.some(path =>
+      !workspacePathsReferToSameFile(path, target) && isApprovedUnityCorrection(before, path)))) return;
+    return { target, actionIdentity: repeatedIdentity, reasonCode: event.failureReasonCode };
+  }
+}
+
 export function isPostAlternativeRepetitionStall(
   before: TurnAggregateV1,
   providerRecoveryPressure: ReturnType<typeof deriveRuntimeV2ProviderRecoveryPressure>,
@@ -340,6 +404,30 @@ export function isPostAlternativeRepetitionStall(
     latestKey = key;
   }
   return false;
+}
+
+export function runtimeV2ExecutionRecoveryBlocker(input: {
+  aggregate: TurnAggregateV1;
+  pressure: ReturnType<typeof deriveRuntimeV2ProviderRecoveryPressure>;
+  lease: RuntimeV2ProviderRecoveryStallLease | null;
+  now: number;
+  language: "zh" | "en";
+}) {
+  const { aggregate, pressure } = input;
+  if (!pressure) return;
+  const planScope = pressure.reason === "repeated_action_rejected" ? runtimeV2RepeatedPlanScopeBlocker(aggregate) : undefined;
+  if (!planScope && !runtimeV2ProviderRecoveryStallExpired(input.lease, input.now) &&
+      !isPostAlternativeRepetitionStall(aggregate, pressure)) return;
+  const zh = input.language === "zh";
+  const message = planScope
+    ? (zh ? `当前批准的计划无法继续修改 ${planScope.target}。请核对该文件的计划范围和当前版本后重新检查。`
+      : `The approved Plan cannot continue editing ${planScope.target}. Check the reviewed scope and current file version before rechecking.`)
+    : (zh ? "恢复过程持续未产生新进展。请检查所需资源或权限后重新检查，或停止任务。"
+      : "Recovery made no new progress. Check prerequisites and recheck, or stop.");
+  return { reason: planScope?.reasonCode ?? pressure.reason, blocker: {
+    reasonCode: "recovery_stalled" as const, evidenceSequence: aggregate.nextSequence - 1, message,
+    ...(planScope ? { actionIdentity: planScope.actionIdentity } : {}), ...executionRecoveryOptions(aggregate),
+  } };
 }
 
 export function runtimeV2PhaseTransitionMessage(

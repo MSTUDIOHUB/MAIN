@@ -77,7 +77,8 @@ test.beforeEach(async ({ page }) => {
         openExternalFailures[path] = message;
       },
       addPlanDocument() {
-        rootNodes.push({ name: ".MAIN", path: `${workspace}/.MAIN`, is_dir: true });
+        const mainPath = `${workspace}/.MAIN`;
+        if (!rootNodes.some(node => node.path === mainPath)) rootNodes.push({ name: ".MAIN", path: mainPath, is_dir: true });
         childNodes[`${workspace}/.MAIN`] = [{ name: "plans", path: plansPath, is_dir: true }];
         childNodes[plansPath] = [
           { name: planName, path: planPath, is_dir: true },
@@ -424,8 +425,10 @@ test("file viewer wrap switch supports Space and Enter while changing long-line 
 
 test("paused unapproved plan turns do not block plan file cleanup while actively executing turns show notice", async ({ page }) => {
   await page.goto("/?e2eScenario=diff-reload-summary");
-  await page.evaluate(async () => {
-    const store = await import("/src/store/useAppStore.ts");
+  const storeUrl = await page.evaluate(() => performance.getEntriesByType("resource")
+    .filter(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts").at(-1)?.name ?? "/src/store/useAppStore.ts");
+  await page.evaluate(async storeUrl => {
+    const store = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
     const state = store.useAppStore.getState();
     (window as any).__FILE_PANEL_TEST__.addPlanDocument();
     store.useAppStore.setState({
@@ -448,7 +451,7 @@ test("paused unapproved plan turns do not block plan file cleanup while actively
     });
     expectTruthy(state.currentWorkspace);
     function expectTruthy(v: unknown) { if (!v) throw new Error("missing workspace"); }
-  });
+  }, storeUrl);
 
   await page.getByRole("button", { name: "文件", exact: true }).click();
   const panel = page.getByTestId("file-panel");
@@ -465,8 +468,8 @@ test("paused unapproved plan turns do not block plan file cleanup while actively
   expect(calls).toHaveLength(1);
   expect(calls[0].protectedTurnIds).toBeUndefined();
 
-  await page.evaluate(async () => {
-    const store = await import("/src/store/useAppStore.ts");
+  await page.evaluate(async storeUrl => {
+    const store = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
     (window as any).__FILE_PANEL_TEST__.addPlanDocument();
     store.useAppStore.setState({
       isGenerating: true,
@@ -478,7 +481,7 @@ test("paused unapproved plan turns do not block plan file cleanup while actively
         planDocument: { kind: "plan", documentId: "plan-248825707b4d324172618f22" },
       }] as any,
     });
-  });
+  }, storeUrl);
   await panel.getByRole("button", { name: "刷新", exact: true }).click();
   await expect(plan).toBeVisible();
   await cleanup.click();

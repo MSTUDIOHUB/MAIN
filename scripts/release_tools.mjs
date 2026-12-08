@@ -63,11 +63,12 @@ async function writeJson(filePath, value) {
   await fs.writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
 }
 
-async function updateCargoTomlVersion(filePath, version) {
+async function cargoVersionChanges(filePath, version) {
   const raw = await fs.readFile(filePath, "utf8");
   const lines = raw.split("\n");
   let inPackageSection = false;
   let updated = false;
+  let packageName;
 
   const nextLines = lines.map((line) => {
     if (/^\s*\[package\]\s*$/.test(line)) {
@@ -80,9 +81,10 @@ async function updateCargoTomlVersion(filePath, version) {
       return line;
     }
 
+    if (inPackageSection) packageName ||= /^name\s*=\s*"([^"]+)"\s*$/.exec(line)?.[1];
     if (inPackageSection && /^version\s*=\s*".*"\s*$/.test(line) && !updated) {
       updated = true;
-      return `version = "${version}"`;
+      return line.replace(/"[^"]*"/, `"${version}"`);
     }
 
     return line;
@@ -92,10 +94,24 @@ async function updateCargoTomlVersion(filePath, version) {
     throw new Error(`Could not update package version in ${filePath}`);
   }
 
-  await fs.writeFile(filePath, nextLines.join("\n"), "utf8");
+  const contents = nextLines.join("\n");
+  const changes = contents !== raw ? [[filePath, contents]] : [];
+  const lockPath = path.join(path.dirname(filePath), "Cargo.lock");
+  if (!(await pathExists(lockPath))) return changes;
+  if (!packageName) throw new Error(`Could not find the root package name in ${filePath}`);
+
+  const lock = await fs.readFile(lockPath, "utf8");
+  const rootPackage = new RegExp(`^(\\[\\[package\\]\\]\\r?\\nname = "${escapeRegex(packageName)}"\\r?\\nversion = )"[^"\\r\\n]+"(?!\\r?\\nsource = )`, "gm");
+  if ([...lock.matchAll(rootPackage)].length !== 1) {
+    throw new Error(`Could not find a unique ${packageName} entry in ${lockPath}`);
+  }
+  const updatedLock = lock.replace(rootPackage, (_, prefix) => `${prefix}"${version}"`);
+  if (updatedLock !== lock) changes.push([lockPath, updatedLock]);
+  return changes;
 }
 
-export async function syncReleaseVersions({ rootDir, version }) {
+export async function syncReleaseVersions({ rootDir, version, checkOnly = false }) {
+  version = parseAppVersion(version).raw;
   const packageJsonPath = path.join(rootDir, "package.json");
   const packageLockPath = path.join(rootDir, "package-lock.json");
   const tauriConfigPath = path.join(rootDir, "src-tauri", "tauri.conf.json");
@@ -108,6 +124,14 @@ export async function syncReleaseVersions({ rootDir, version }) {
   const tauriConfig = await readJson(tauriConfigPath);
   const tauriMacConfig = await readJson(tauriMacConfigPath);
   const tauriWindowsConfig = await readJson(tauriWindowsConfigPath);
+  const configs = new Map([
+    [packageJsonPath, packageJson],
+    [packageLockPath, packageLock],
+    [tauriConfigPath, tauriConfig],
+    [tauriMacConfigPath, tauriMacConfig],
+    [tauriWindowsConfigPath, tauriWindowsConfig],
+  ]);
+  const originals = new Map([...configs].map(([file, value]) => [file, JSON.stringify(value)]));
 
   packageJson.version = version;
   packageLock.version = version;
@@ -123,14 +147,19 @@ export async function syncReleaseVersions({ rootDir, version }) {
   tauriWindowsConfig.bundle.windows.wix = tauriWindowsConfig.bundle.windows.wix || {};
   tauriWindowsConfig.bundle.windows.wix.version = toWindowsWixVersion(version);
 
-  await Promise.all([
-    writeJson(packageJsonPath, packageJson),
-    writeJson(packageLockPath, packageLock),
-    writeJson(tauriConfigPath, tauriConfig),
-    writeJson(tauriMacConfigPath, tauriMacConfig),
-    writeJson(tauriWindowsConfigPath, tauriWindowsConfig),
-    updateCargoTomlVersion(cargoTomlPath, version),
-  ]);
+  const changedConfigs = [...configs].filter(([file, value]) => JSON.stringify(value) !== originals.get(file));
+  const changedCargoFiles = await cargoVersionChanges(cargoTomlPath, version);
+  if (checkOnly) {
+    const mismatches = [...changedConfigs, ...changedCargoFiles].map(([file]) => path.relative(rootDir, file));
+    if (mismatches.length) {
+      throw new Error(`Version ${version} does not match ${mismatches.join(", ")}. Run npm run release:bump -- ${version} first.`);
+    }
+  } else {
+    await Promise.all([
+      ...changedConfigs.map(([file, value]) => writeJson(file, value)),
+      ...changedCargoFiles.map(([file, contents]) => fs.writeFile(file, contents, "utf8")),
+    ]);
+  }
 
   return {
     version,

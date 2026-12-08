@@ -59,6 +59,23 @@ test("policy denial, failed attempt and successful output remain distinct", () =
   }
 });
 
+test("activity rows disclose invoked sources without labeling a blocked operation as invoked", () => {
+  for (const [status, source, name] of [
+    ["succeeded", "Unity CLI 已验证", "unity_compile_project"],
+    ["succeeded", "已检索资料 · 1 个带出处的片段", "knowledge_search"],
+    ["failed", "Unity MCP 已调用", "unity_official_mcp_console"],
+    ["blocked", "Unity MCP 已调用", "unity_official_mcp_console"],
+  ]) {
+    for (const restored of [false, true]) {
+      const { aggregate, blocks, completion } = fixture(status, undefined, restored, name);
+      completion.presentation.receiptSummary = source;
+      const [projected] = reconcile(blocks, aggregate, 3, "zh");
+      if (status === "blocked") assert.doesNotMatch(projected.observationSummary, /已调用/);
+      else assert.equal(projected.observationSummary, source);
+    }
+  }
+});
+
 test("an unexecuted file read never contributes an observed read count", () => {
   const { blocks, aggregate } = fixture("blocked", "provider_batch_predecessor_unsettled", false, "read_file");
   const view = live({ blocks: reconcile(blocks, aggregate, 3, "zh"), language: "zh", includeThoughts: false });

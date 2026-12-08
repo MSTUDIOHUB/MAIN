@@ -206,7 +206,10 @@ test("Plan Capsule keeps full model feedback across tool boundaries and M follow
     fixture.chunk(0, 'data: {"prompt_progress":{"total":30000,"cache":10000,"processed":20000,"time_ms":900},"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n');
   });
   await expect(guidance).toContainText("正在处理上下文");
-  await expect(guidance.getByTestId("capsule-secondary-activity")).toContainText("20k / 30k tok");
+  await expect(guidance).not.toContainText("20k / 30k tok");
+  await page.getByRole("button", { name: "查看模型反馈历史" }).click();
+  await expect(page.getByTestId("capsule-plan-activity-details")).toContainText("20k / 30k tok");
+  await page.getByRole("button", { name: "关闭模型反馈历史" }).click();
   await expect(liveOutput).toHaveCount(0);
   await page.evaluate((reasoning) => {
     (window as any).__CAPSULE_PLAN_IO__.delta(0, { reasoning_content: reasoning });
@@ -359,7 +362,7 @@ test("Plan Capsule keeps full model feedback across tool boundaries and M follow
   await expect(archive).toContainText(findingTail);
 });
 
-test("Plan from the composer reuses a confirmed answer and reaches a single review", async ({ page }) => {
+test("Plan from the composer reuses a confirmed answer and sends feedback into a revision", async ({ page }) => {
   await mountPlanTransport(page, true);
   const capsule = page.getByTestId("agent-explanation-capsule");
   const form = page.getByTestId("structured-user-questionnaire");
@@ -429,6 +432,54 @@ test("Plan from the composer reuses a confirmed answer and reaches a single revi
   expect(events.filter((event: any) => event.type === "run.paused" && event.blocker.questionnaire)).toHaveLength(1);
   expect(events.filter((event: any) => event.type === "work_plan.sealed")).toHaveLength(1);
   expect(events.filter((event: any) => event.type === "work_plan.approved")).toHaveLength(0);
+
+  const review = page.getByTestId("plan-review-capsule");
+  const priorTurnId = await review.getAttribute("data-turn-id");
+  const priorRequestId = await review.getAttribute("data-request-id");
+  await expect(page.getByRole("button", { name: "审阅并批准", exact: true })).toHaveCount(1);
+  await review.getByTestId("plan-review-capsule-approve").click();
+  const dialog = page.getByTestId("plan-approval-dialog");
+  await expect(dialog).toHaveAttribute("data-request-id", priorRequestId!);
+  await expect(dialog).toContainText("场景验证计划");
+  await dialog.getByRole("button", { name: "稍后审阅" }).click();
+
+  // An admission failure must leave the exact review and draft available.
+  await page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    const { acceptWorkspaceInstruction } = useAppStore.getState();
+    useAppStore.setState({ acceptWorkspaceInstruction: async () => {
+      useAppStore.setState({ acceptWorkspaceInstruction });
+      return { accepted: false, reason: "persistence_failed", retryable: true };
+    } });
+  });
+  await review.getByTestId("plan-adjust-open").click();
+  const feedback = "保留键盘测试，再补充一次场景重新加载的检查。";
+  await review.getByTestId("plan-adjust-input").fill(feedback);
+  await review.getByTestId("plan-adjust-submit").click();
+  await expect(review.getByRole("alert")).toContainText("意见未提交");
+  await expect(review.getByTestId("plan-adjust-input")).toHaveValue(feedback);
+  await expect(review).toHaveAttribute("data-request-id", priorRequestId!);
+
+  await review.getByTestId("plan-adjust-submit").click();
+  await expect(review).toHaveCount(0);
+  await expect.poll(() => page.evaluate(async ({ priorTurnId, feedback }) => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    const state = useAppStore.getState();
+    const prior = state.conversationTurns.find(turn => turn.id === priorTurnId);
+    const revisions = state.conversationTurns.filter(turn => turn.userPrompt === feedback);
+    return {
+      priorResult: prior?.runtimeOutcome?.resultKind,
+      retainedPlan: Boolean(prior?.planDocument),
+      revisions: revisions.map(turn => ({
+        parent: turn.parentPlanTurnId, source: turn.workspaceInstructionSource, intent: turn.intent,
+        started: state.runtimeEvents.some(event => event.type === "run.started" && event.turnId === turn.id),
+      })),
+      approved: state.isPlanApproved,
+    };
+  }, { priorTurnId, feedback })).toEqual({
+    priorResult: "canceled", retainedPlan: true,
+    revisions: [{ parent: priorTurnId, source: "plan_adjustment", intent: "plan", started: true }], approved: false,
+  });
 });
 
 test("Canceled Plan callbacks cannot update a new chat and streamed chat conclusions stay in ChatArea", async ({ page }) => {

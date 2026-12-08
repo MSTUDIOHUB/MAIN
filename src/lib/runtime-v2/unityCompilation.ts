@@ -1,17 +1,24 @@
-import { normalizeValidationWorkspaceCwd, unityValidationInvocations } from "../validationContract";
+import { commandContainsShellExecutable, normalizeValidationWorkspaceCwd, unityValidationInvocations } from "../validationContract";
+import { unityCommandArguments } from "../unityValidation";
+import { resolveWorkspaceMutationRequests, UNITY_CREATE_SCENE_TOOL } from "../workspaceMutationTools";
 import type { TurnAggregateV1 } from "./aggregate";
 import { approvedRuntimeV2PlanContinuation } from "./planContinuationBaseline";
 import { freshRuntimeV2PipelineConsoleSample, runtimeV2EditorDiagnosticScope, isRuntimeV2EditorDiagnosticRepair, sameRuntimeV2ConsoleEditor, type RuntimeV2PipelineConsoleSample } from "./editorConsoleEvidence";
 import { isRuntimeV2FileVersion, runtimeV2DirectExecuteMutationTargets, runtimeV2ValidationBoundaryMatchesCurrent, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
 import { extractExactReadFileWindow } from "../readFileWindow";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
+import { deriveRuntimeV2PlanExecutionFrontier } from "./planExecution";
+import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "./workspaceReadPolicy";
 
 export const UNITY_COMPILE_PROJECT_TOOL = "unity_compile_project";
 export const UNITY_BASELINE_CHECK_KIND = "csharp_baseline";
+// The native Unity Editor check accepts at most this many versioned targets.
+const UNITY_EDITOR_CHECK_TARGET_LIMIT = 24;
 export type UnityEditorCheckKind = "csharp" | "shader_import";
 
 export interface UnityCompilationResult {
   readonly status: "passed" | "failed" | "unavailable" | "deferred_closed" | "not_unity_project" | "project_fragment";
+  readonly source?: "unity_cli" | "unity_editor_batch" | "unity_mcp";
   readonly editor?: "connected" | "closed";
   readonly editorPid?: number | null;
   readonly editorInstanceId?: string;
@@ -34,6 +41,15 @@ export interface UnityCompilationResult {
     readonly status: "discovered" | "unavailable";
     readonly suites: readonly { readonly filter: string; readonly cases: readonly string[] }[];
   };
+}
+
+export function unityEditorCheckSourceSummary(result: UnityCompilationResult, language: "zh" | "en"): string | undefined {
+  if (result.source === "unity_mcp") return language === "zh" ? "Unity MCP 已调用" : "Unity MCP called";
+  if (result.source !== "unity_cli" && result.source !== "unity_editor_batch") return;
+  const zh = language === "zh";
+  const route = result.source === "unity_cli" ? "Unity CLI" : zh ? "Unity 批处理" : "Unity Editor batch mode";
+  if (result.status === "passed") return zh ? `${route} 已验证` : `Verified by ${route}`;
+  if (result.status === "failed") return zh ? `${route} 检查未通过` : `${route} check failed`;
 }
 
 function latestExplicitRecheck(state: TurnAggregateV1): number {
@@ -202,7 +218,8 @@ function computeUnityEditorCheck(aggregate: TurnAggregateV1, kind: UnityEditorCh
       return [target];
     });
     if (affected.length) {
-      const pendingPaths = consoleRepair || receipt?.result.status !== "passed" ? targets : [];
+      const priorBoundaryPassed = receipt?.boundary === sequence && receipt.result.status === "passed";
+      const pendingPaths = consoleRepair || !priorBoundaryPassed ? targets : [];
       sequence = event.sequence;
       targets = [...new Set([...pendingPaths, ...affected])];
     }
@@ -313,8 +330,52 @@ export function hasRuntimeV2UnityProjectFragment(aggregate: TurnAggregateV1 | nu
   return false;
 }
 
-export function nextUnityEditorCheck(aggregate: TurnAggregateV1 | null) {
-  return deriveUnityEditorChecks(aggregate).find(check => check && !check.receipt) ?? null;
+function unityCompilationProjectRoot(target: string): string | undefined {
+  const segments = target.split("/");
+  const assetRoots = segments.flatMap((part, index) => /^(?:Assets|Packages)$/i.test(part) ? [index] : []);
+  if (assetRoots.length === 1) return segments.slice(0, assetRoots[0]).join("/") || ".";
+}
+
+export function requiresCurrentUnityCompilation(call: TurnAggregateV1["pendingToolCalls"][number]): boolean {
+  if (call.boundEditorObservation || RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(call.name) || call.name === UNITY_CREATE_SCENE_TOOL) {
+    return true;
+  }
+  if (!["run_command", "execute_command", "send_pty_input"].includes(call.name) || typeof call.arguments.command !== "string") return false;
+  const command = call.arguments.command;
+  return unityCommandArguments(command) !== null || unityValidationInvocations(command).length > 0 ||
+    commandContainsShellExecutable(command, "unity") || commandContainsShellExecutable(command, "tuanjie");
+}
+
+function canCoalesceUnityCompilation(aggregate: TurnAggregateV1, targets: readonly string[]): boolean {
+  const frontier = deriveRuntimeV2PlanExecutionFrontier(aggregate);
+  if (!frontier || targets.length >= UNITY_EDITOR_CHECK_TARGET_LIMIT ||
+      aggregate.pendingToolCalls.some(requiresCurrentUnityCompilation)) return false;
+  const project = unityCompilationProjectRoot(targets[0] ?? "");
+  if (!project || targets.some(path => unityCompilationProjectRoot(path) !== project)) return false;
+  const resolve = (path: string) => unityCompilationTarget(path, aggregate.turn.workspaceKey);
+  if (!frontier.readyMutationTargets.some(path => {
+    const target = resolve(path);
+    return target && unityCompilationProjectRoot(target) === project;
+  })) return false;
+  const queuedTargets = aggregate.pendingToolCalls.flatMap(call =>
+    resolveWorkspaceMutationRequests(call.name, call.arguments).flatMap(request => {
+      const path = request.operation && resolve(request.target);
+      return path ? [path] : [];
+    }));
+  return queuedTargets.every(path => unityCompilationProjectRoot(path) === project) &&
+    new Set([...targets, ...queuedTargets]).size <= UNITY_EDITOR_CHECK_TARGET_LIMIT;
+}
+
+/** An approved Plan can finish ready source edits before incurring the next
+ * compiler request. Editor calls and terminal settlement flush the same debt. */
+export function nextUnityEditorCheck(aggregate: TurnAggregateV1 | null, options: { readonly flush?: boolean } = {}) {
+  const [compilation, shader] = deriveUnityEditorChecks(aggregate);
+  if (compilation && !compilation.receipt && aggregate) {
+    // Shader import may evaluate C# in the Editor. Keep it behind this check
+    // even while further approved workspace edits are still eligible.
+    return !options.flush && canCoalesceUnityCompilation(aggregate, compilation.targets) ? null : compilation;
+  }
+  return shader && !shader.receipt ? shader : null;
 }
 
 /** An initial real compiler failure anchors a repair even when the selected

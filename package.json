@@ -32,6 +32,7 @@
     "test:workflow-assets": "node --test tests/node/*.test.mjs",
     "release:bump": "node scripts/release-bump.mjs",
     "release:desktop": "node scripts/release-desktop.mjs",
+    "release:local:desktop": "node scripts/release-local.mjs desktop",
     "release:local:mac": "node scripts/release-local.mjs mac",
     "release:local:windows": "node scripts/release-local.mjs windows",
     "release:mac:upload": "node scripts/release-local.mjs mac",

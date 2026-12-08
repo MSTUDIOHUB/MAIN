@@ -426,8 +426,9 @@ export function workPlanDraftFromSubmission(
       false,
       normalizationReasons,
     ) as WorkPlanDraftV1["risks"],
-    assumptions: parseJsonArrayFields(
+    assumptions: parseArrayFields(
       candidate,
+      ["assumptions"],
       ["assumptionsJson"],
       false,
       normalizationReasons,

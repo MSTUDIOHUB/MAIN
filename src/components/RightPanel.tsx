@@ -14,14 +14,15 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { save } from "@tauri-apps/plugin-dialog";
-import PlanPanel from "./PlanPanel";
+import PlanPanel, { PlanPanelToolbar } from "./PlanPanel";
 import PlanDocumentCard from "./PlanDocumentCard";
 import { continuePlanDraft } from "../store/planDraftContinuation";
 import { resolvePlanDocumentFromAggregate, resolvePlanDraftFromAggregate, resolveSessionPlanDocument } from "../lib/planDocumentRecords";
+import { isPlanCleanupPending, isPlanDocumentAvailable, isPlanPreviewAvailable } from "../lib/planFileAvailability";
 import { samePlanDocumentRef } from "../lib/planDocuments";
 import { createTerminalCredentialProjection } from "../lib/terminalCredentialHistory";
 import { buildLineDiff, getDiffStats } from "../lib/diff";
-import { getE2EQuickReplyHandler, getE2EResumeExecutionHandler, getE2ESavePlanDocumentHandler } from "../lib/e2eHooks";
+import { getE2EResumeExecutionHandler, getE2ESavePlanDocumentHandler } from "../lib/e2eHooks";
 import { resolveGlobalChatSessionKey, resolveSessionRuntimeKey, resolveSessionWorkspaceKey, type DiffRevertRequest, type TaskBlock, useAppStore } from "../store/useAppStore";
 import { deleteChatTempPath, exportTextFile, getPtyStatus, onPtyData, readPtyBuffer, resizePty, spawnPty, writePty, type GitDiffEntry } from "../lib/ipc";
 import { buildPlanTaskEvidenceAudit, collectChangeEntries, isPlanConversationTurn, type PlanArtifact, type PlanExecutionEvidenceEntry, type PlanTask } from "../lib/workflowModels";
@@ -35,7 +36,6 @@ import {
   buildTurnPresentationModel,
   canOfferPlanContinuation,
   isPlanActionRequestPresentationEligible,
-  resolvePlanPresentationBehavior,
 } from "../lib/turnPresentation";
 import { getHarnessActionRunId } from "../lib/harnessCrashTelemetry";
 import { isPlanCandidateBlock, isReviewablePlanBlock, selectLatestPlanCandidatePreview } from "../lib/chat/chatBlockVisibility";
@@ -926,12 +926,8 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
     planStage,
     conversationTurns,
     taskFlow,
-    approvePlan,
     resumePlanExecution,
-    rejectPlan,
-    rejectPlanAndDeleteFiles,
     sendMessage,
-    acceptWorkspaceInstruction,
     deletePersistedPlanFiles,
     deleteBrowserValidationArtifacts,
     agentStatus,
@@ -966,12 +962,8 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
     planStage: useAppStore((s) => s.planStage),
     conversationTurns: useAppStore((s) => s.conversationTurns),
     taskFlow: useAppStore((s) => s.taskFlow),
-    approvePlan: useAppStore((s) => s.approvePlan),
     resumePlanExecution: useAppStore((s) => s.resumePlanExecution),
-    rejectPlan: useAppStore((s) => s.rejectPlan),
-    rejectPlanAndDeleteFiles: useAppStore((s) => s.rejectPlanAndDeleteFiles),
     sendMessage: useAppStore((s) => s.sendMessage),
-    acceptWorkspaceInstruction: useAppStore((s) => s.acceptWorkspaceInstruction),
     deletePersistedPlanFiles: useAppStore((s) => s.deletePersistedPlanFiles),
     deleteBrowserValidationArtifacts: useAppStore((s) => s.deleteBrowserValidationArtifacts),
     agentStatus: useAppStore((s) => s.agentStatus),
@@ -1011,9 +1003,13 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
     const session = (state.sessionsByWorkspace[workspaceKey] || []).find(candidate => candidate.id === currentSessionId);
     return session?.planLifecycleEpoch || (state.planLifecycle.sessionKey === activeSessionKey ? state.planLifecycle.sessionEpoch : null);
   });
+  const planFileAvailability = useAppStore((state) => state.planFileAvailability);
+  const clearedPlanTurnId = useAppStore((state) => state.clearedPlanTurnId);
+  const cleanupPending = isPlanCleanupPending(planFileAvailability, activeSessionKey);
   const versionedPlanTurn = useMemo(() => resolveSessionPlanDocument(conversationTurns, {
     sessionKey: activeSessionKey, sessionEpoch: activeSessionEpoch,
-  }), [activeSessionKey, activeSessionEpoch, conversationTurns]);
+    isDocumentAvailable: reference => isPlanDocumentAvailable(planFileAvailability, reference),
+  }), [activeSessionKey, activeSessionEpoch, conversationTurns, planFileAvailability]);
   const versionedPlanRef = versionedPlanTurn?.planDocument;
   const versionedPlanAggregate = useMemo(() => versionedPlanTurn ? normalizeRuntimeV2Checkpoint(
     runtimeV2Checkpoints[versionedPlanTurn.id], {
@@ -1026,13 +1022,15 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
     return draft && samePlanDocumentRef(draft.documentRef, versionedPlanRef) ? draft : null;
   }, [versionedPlanAggregate, versionedPlanRef]);
   const latestPlanEntry = useMemo(() => {
-    const entries = conversationTurns.map((turn) => ({
+    const entries = conversationTurns.filter(turn => turn.id !== clearedPlanTurnId &&
+      isPlanDocumentAvailable(planFileAvailability, turn.planDocument) &&
+      isPlanPreviewAvailable(planFileAvailability, activeSessionKey, activeSessionEpoch, turn.id)).map((turn) => ({
       turn,
       blocks: taskFlow.filter((block) => block.turnId === turn.id),
     }));
 
     return [...entries].reverse().find((entry) => turnHasPlanPreview(entry.blocks)) || null;
-  }, [conversationTurns, taskFlow]);
+  }, [activeSessionEpoch, activeSessionKey, clearedPlanTurnId, conversationTurns, planFileAvailability, taskFlow]);
   const actionOwnedPlanTurn = useMemo(
     () => (
       (activeActionRequest?.kind === "plan_review" ||
@@ -1047,7 +1045,9 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
   );
   const latestPlanTurn = useMemo(() => {
     if (actionOwnedPlanTurn) return actionOwnedPlanTurn;
-    const newestFirst = [...conversationTurns].reverse();
+    const newestFirst = [...conversationTurns].reverse().filter(turn => turn.id !== clearedPlanTurnId &&
+      isPlanDocumentAvailable(planFileAvailability, turn.planDocument) &&
+      isPlanPreviewAvailable(planFileAvailability, activeSessionKey, activeSessionEpoch, turn.id));
     const selected = newestFirst.find((turn) => turn.id === latestPlanEntry?.turn.id || turn.approvedPlanContinuation) ||
       newestFirst.find((turn) => isPlanConversationTurn(turn)) || null;
     const source = selected?.approvedPlanContinuation?.turn;
@@ -1061,8 +1061,8 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
     // source in the panel. Switch when the continuation binds its own review.
     return aggregate?.planReviewCommit
       ? selected
-      : conversationTurns.find((turn) => turn.id === source.turnId) ?? selected;
-  }, [actionOwnedPlanTurn, activeSessionEpoch, activeSessionKey, conversationTurns, latestPlanEntry, runtimeV2Checkpoints]);
+      : newestFirst.find((turn) => turn.id === source.turnId) ?? selected;
+  }, [actionOwnedPlanTurn, activeSessionEpoch, activeSessionKey, clearedPlanTurnId, conversationTurns, latestPlanEntry, planFileAvailability, runtimeV2Checkpoints]);
   const hasVisiblePlanChoice = useMemo(
     () => !!latestPlanTurn && taskFlow.some((block) =>
       block.turnId === latestPlanTurn.id &&
@@ -1092,16 +1092,17 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
       const review = resolveRuntimeV2PlanReviewFromAggregate(aggregate);
       if (!aggregate || !review) return null;
       const documentRef = review.commit.artifact.documentRef ?? aggregate.planContinuation?.source.documentRef;
+      if (!isPlanDocumentAvailable(planFileAvailability, documentRef)) return null;
       if (!review.pending && versionedPlanRef &&
           !samePlanDocumentRef(documentRef, versionedPlanRef)) {
         return null;
       }
       return { review, progress: projectRuntimeV2PlanProgress(aggregate, review.commit.panel) };
     },
-    [activeSessionEpoch, activeSessionKey, latestPlanTurn, runtimeV2Checkpoints, versionedPlanRef],
+    [activeSessionEpoch, activeSessionKey, latestPlanTurn, planFileAvailability, runtimeV2Checkpoints, versionedPlanRef],
   );
   const runtimeV2PlanReview = runtimeV2PlanPanel?.review;
-  const canActOnApprovedPlan = !!runtimeV2PlanReview && !runtimeV2PlanReview.pending && !!latestPlanTurn &&
+  const canActOnApprovedPlan = !cleanupPending && !!runtimeV2PlanReview && !runtimeV2PlanReview.pending && !!latestPlanTurn &&
     !isGenerating && !abortController && activeActionRequest?.status !== "pending" &&
     (agentStatus === "idle" || agentStatus === "error");
   const canContinueApprovedPlan = useAppStore((state) =>
@@ -1164,7 +1165,7 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
     fallbackPlanPreview.length > 0 ||
     planStage !== "idle";
   const canApproveExecution =
-    hasActivePlanContext &&
+    !cleanupPending && hasActivePlanContext &&
     !isPlanApproved &&
     (
       planStage === "ready_to_execute" ||
@@ -1179,7 +1180,7 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
     !isPlanApproved &&
     latestPlanTurn?.status === "awaiting_input";
   const canResumeExecution =
-    !runtimeV2PlanReview &&
+    !cleanupPending && !runtimeV2PlanReview &&
     hasActivePlanContext &&
     !!activeSessionKey &&
     planLifecycle.sessionKey === activeSessionKey &&
@@ -1203,9 +1204,6 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
   });
   const planPresentationRequest = hasMatchingPlanReviewRequest || hasMatchingPlanChoiceRequest
     ? activeActionRequest
-    : null;
-  const planReviewResolutionIdentity = planPresentationRequest?.kind === "plan_review"
-    ? planPresentationRequest
     : null;
   // Legacy/restored turns can predate ActionRequest persistence. Project an
   // actual visible choice block as user_choice, but never infer Plan review.
@@ -1241,13 +1239,6 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
     ),
     requestId: planPresentationRequest?.requestId,
   });
-  const planPresentationBehavior = resolvePlanPresentationBehavior({
-    lifecycle: planPresentation.lifecycle,
-    actionKind: planPresentation.actionKind,
-    canApproveExecution,
-    canContinuePlanning,
-    canResumeExecution,
-  });
   const handleContinuePlanning = () => {
     const isRequirementsStage = planStage === "requirements";
     sendMessage(
@@ -1261,22 +1252,6 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
       undefined,
       { hidden: true, reuseCurrentTurn: true, preservePlanState: true, resolvedIntent: "plan", skipIntentResolution: true },
     );
-  };
-  const handlePlanAdjustment = (text: string) => {
-    const planTurnId = latestPlanTurn?.id || currentTurnId || undefined;
-    const e2eQuickReplyHandler = getE2EQuickReplyHandler();
-    if (e2eQuickReplyHandler?.(text, planTurnId)) return;
-    void acceptWorkspaceInstruction({
-      text,
-      source: "plan_adjustment",
-      dispatchHints: {
-        resolvedIntent: "plan",
-        runtimeIntentOverride: "plan",
-        skipIntentResolution: true,
-        preservePlanState: true,
-        ...(planTurnId ? { parentPlanTurnId: planTurnId } : {}),
-      },
-    });
   };
   const handleResumeExecution = () => {
     const e2eResumeHandler = getE2EResumeExecutionHandler();
@@ -1375,10 +1350,9 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
     }
     return {
       icon: IconFileText,
-      title: language === "zh" ? "计划工作区" : "Plan Workspace",
-      description: (!runtimeV2PlanReview ? versionedPlanRef?.title : null) || latestPlanTurn?.title || (language === "zh" ? "在这里查看计划预览、审批状态和执行进度。" : "Review plan previews, approval state, and execution progress here."),
+      title: language === "zh" ? "计划" : "Plan",
     };
-  }, [activeSubagentCount, changeSummary.entries.length, language, latestPlanTurn?.title, rightPanelTab, runtimeV2PlanReview, subagentRuns.length, versionedPlanRef?.title, viewedDiffTask?.target]);
+  }, [activeSubagentCount, changeSummary.entries.length, language, rightPanelTab, subagentRuns.length, viewedDiffTask?.target]);
 
   const terminalSessionKey = resolveSessionRuntimeKey(resolveSessionWorkspaceKey(currentWorkspace), currentSessionId) || undefined;
   const effectiveThemeMode = useEffectiveThemeMode();
@@ -1435,7 +1409,9 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
         data-turn-lifecycle={rightPanelTab === "plan" ? planPresentation.lifecycle : undefined}
         data-action-kind={rightPanelTab === "plan" ? planPresentation.actionKind : undefined}
         className={`right-panel-shell flex min-w-0 flex-col shrink-0 border-l z-10 ${
-          isLightTheme
+          rightPanelTab === "plan"
+            ? "border-[var(--surface-border-soft)] bg-[var(--surface-2)] text-[var(--surface-text)]"
+            : isLightTheme
             ? "border-[#e4e4e7] bg-[#ffffff] text-[#18181b]"
             : isBlackTheme
             ? "border-[#27272a] bg-[rgba(0,0,0,0.96)] text-[#d4d4d8]"
@@ -1443,7 +1419,7 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
         }`}
         style={{ "--right-panel-width": `${rightPanelWidth}px` } as React.CSSProperties}
       >
-        <div className={`min-h-[56px] shrink-0 border-b px-3 py-2 flex items-center justify-between gap-3 ${
+        {rightPanelTab !== "plan" && <div className={`min-h-[56px] shrink-0 border-b px-3 py-2 flex items-center justify-between gap-3 ${
           isLightTheme
             ? "border-[#e4e4e7] bg-[#fafafa]"
             : isBlackTheme
@@ -1463,42 +1439,6 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
                 <div className={`truncate text-[12px] font-semibold ${
                   isLightTheme ? "text-[#18181b]" : "text-[#e4e4e7]"
                 }`}>{panelMeta.title}</div>
-                {rightPanelTab === "plan" && (
-                  <span className={`shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] ${
-                    (planPresentationBehavior.mode === "review" ||
-                      planPresentationBehavior.mode === "choice" ||
-                      planPresentationBehavior.mode === "action_required" ||
-                      planPresentationBehavior.mode === "resumable")
-                      ? "border-[rgba(251,191,36,0.25)] bg-[rgba(251,191,36,0.12)] text-[#fbbf24]"
-                      : isLightTheme
-                      ? "border-[#e4e4e7] bg-[#ffffff] text-[#71717a]"
-                      : "border-[#27272a] bg-[#050505] text-[#a1a1aa]"
-                  }`}>
-                    {planPresentationBehavior.mode === "review"
-                      ? language === "zh" ? "待审批" : "Awaiting Approval"
-                      : planPresentationBehavior.mode === "choice"
-                      ? language === "zh" ? "待选择" : "Awaiting Choice"
-                      : planPresentationBehavior.mode === "action_required"
-                      ? language === "zh" ? "待处理" : "Action Required"
-                      : planPresentationBehavior.mode === "resumable"
-                      ? language === "zh" ? "已暂停" : "Paused"
-                      : planPresentationBehavior.mode === "success"
-                      ? language === "zh" ? "已完成" : "Completed"
-                      : planPresentationBehavior.mode === "failed"
-                      ? language === "zh" ? "失败" : "Failed"
-                      : planPresentationBehavior.mode === "no_action"
-                      ? language === "zh" ? "未执行" : "No Action"
-                      : versionedDraft
-                      ? language === "zh" ? "草稿" : "Draft"
-                      : versionedPlanRef
-                      ? language === "zh" ? "已保存" : "Saved"
-                      : planArtifacts.length > 0
-                      ? language === "zh" ? "已同步" : "Synced"
-                      : fallbackPlanPreview
-                      ? language === "zh" ? "预览" : "Preview"
-                      : language === "zh" ? "空闲" : "Idle"}
-                  </span>
-                )}
                 {rightPanelTab === "subagents" && (
                   <span className={`shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] ${
                     activeSubagentCount > 0
@@ -1527,16 +1467,20 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
           }`}>
             <IconClose className="w-4 h-4" />
           </button>
-        </div>
+        </div>}
+        {rightPanelTab === "plan" && !hasPlanPanelContent && <PlanPanelToolbar language={language} onClose={handleCloseRightPanel} />}
 
         <div className="min-h-0 flex-1 overflow-hidden">
           {rightPanelTab === "plan" && hasPlanPanelContent && (
             !runtimeV2PlanReview && versionedPlanRef ? (
-              <div data-testid="versioned-plan-panel" className="h-full overflow-y-auto px-4 pb-5">
-                <PlanDocumentCard reference={versionedPlanRef} draft={versionedDraft} language={language}
-                  inlineMarkdown={versionedPlanDocument && samePlanDocumentRef(versionedPlanDocument.documentRef, versionedPlanRef) ? versionedPlanDocument.markdown : undefined}
-                  continuationDisabled={agentStatus !== "idle" || isGenerating || activeActionRequest?.status === "pending"}
-                  onCompleteValidation={versionedDraft ? async (supplement) => (await continuePlanDraft({ get: useAppStore.getState, record: versionedDraft, supplement })).accepted : undefined} />
+              <div data-testid="versioned-plan-panel" className="plan-panel-versioned flex h-full min-h-0 flex-col">
+                <PlanPanelToolbar language={language} onClose={handleCloseRightPanel} />
+                <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-5">
+                  <PlanDocumentCard reference={versionedPlanRef} draft={versionedDraft} language={language}
+                    inlineMarkdown={versionedPlanDocument && samePlanDocumentRef(versionedPlanDocument.documentRef, versionedPlanRef) ? versionedPlanDocument.markdown : undefined}
+                    continuationDisabled={cleanupPending || agentStatus !== "idle" || isGenerating || activeActionRequest?.status === "pending"}
+                    onCompleteValidation={versionedDraft ? async (supplement) => (await continuePlanDraft({ get: useAppStore.getState, record: versionedDraft, supplement })).accepted : undefined} />
+                </div>
               </div>
             ) : (
             <PlanPanel
@@ -1558,11 +1502,9 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
               turns={conversationTurns}
               fallbackPreview={fallbackPlanPreview}
               fallbackTitle={latestPlanTurn?.title}
-              fallbackUpdatedAt={latestPlanTurn?.createdAt}
               onDeletePlanFiles={deletePersistedPlanFiles}
               onDeleteBrowserValidationFiles={deleteBrowserValidationArtifacts}
               onContinuePlanning={handleContinuePlanning}
-              onRequestAdjustment={handlePlanAdjustment}
               onResumeExecution={handleResumeExecution}
               onContinueApprovedWorkPlan={canContinueApprovedPlan && !approvedPlanRepair && latestPlanTurn && runtimeV2PlanReview
                 ? () => useAppStore.getState().continueApprovedWorkPlan(latestPlanTurn.id, runtimeV2PlanReview.commit.authority)
@@ -1573,21 +1515,7 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
                 ? () => useAppStore.getState().reviseApprovedWorkPlan(latestPlanTurn.id, runtimeV2PlanReview.commit.authority)
                 : undefined}
               onSaveDocument={handleSavePlanDocument}
-              onApprove={() => {
-                if (planReviewResolutionIdentity) {
-                  approvePlan(undefined, planReviewResolutionIdentity);
-                }
-              }}
-              onReject={() => {
-                if (planReviewResolutionIdentity) {
-                  rejectPlan(planReviewResolutionIdentity);
-                }
-              }}
-              onRejectAndDelete={() => {
-                if (planReviewResolutionIdentity) {
-                  void rejectPlanAndDeleteFiles(planReviewResolutionIdentity);
-                }
-              }}
+              onClose={handleCloseRightPanel}
             />)
           )}
 

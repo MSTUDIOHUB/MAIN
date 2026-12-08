@@ -26,6 +26,8 @@ import { renderPlanSkillContext } from "./planSkillContext";
 import { workspaceEditorObservationTools } from "../../lib/workspaceMcp";
 import { SUBMIT_WORK_PLAN_TOOL, SUBMIT_WORK_PLAN_TOOL_NAME } from "./planSubmissionToolSchema";
 
+const PLAN_ASSUMPTION_GUIDANCE = "Preserve explicit user-visible outcomes, including requested counts or limits. Use assumptions for routine, reversible implementation defaults that preserve those outcomes and acceptance criteria. A user-visible choice still needs clarification when it materially changes the outcome, even if the value can be configured later. Keep confirmed user choices in the plan as requirements.";
+
 export { SUBMIT_WORK_PLAN_TOOL, SUBMIT_WORK_PLAN_TOOL_NAME };
 export const PLAN_MODEL_REQUEST_TIMEOUT_MS = 90_000;
 export const PLAN_SYNTHESIS_REQUEST_TIMEOUT_MS = 3 * 60_000;
@@ -309,24 +311,24 @@ export function providerPlanMessages(input: {
         `Workspace: ${input.context.runWorkspace || "global"}`,
         `Respond in: ${language}`,
         buildRuntimeLanguageDirective(input.context.phaseLanguage),
-        "You are in Plan Mode: inspect relevant files with read-only tools and then submit a clear plan via submit_runtime_v2_work_plan.",
+        "You are in Plan Mode. Read the request, inspect the relevant project facts, settle material choices, and then draft a reviewable plan.",
+        input.context.planInterviewMode === "grill_then_plan" ? REQUIRED_PLAN_INTERVIEW_GUIDANCE : "",
+        (input.context.planPurpose || input.context.sourcePlanDraft || input.context.planInterviewMode === "grill_then_plan" ||
+          input.context.allowVoluntaryPlanQuestions) && PLAN_CLARIFICATION_GUIDANCE,
+        PLAN_ASSUMPTION_GUIDANCE,
         "Do not invent file paths or modify project files during planning. Never guess unverified filenames from a folder name; list the subdirectory or search first when its files are not yet in workspace overview.",
         "When the model lane has spare capacity, delegate independent read-only questions grounded in project evidence. Assign exact scopes and continue useful parent work. Reuse returned source evidence before reading the same files again.",
-        "Reuse prior read receipts. Inspect the smallest missing fact before expanding scope. Ask only for a consequential decision safe inspection cannot resolve.",
+        "Reuse prior read receipts. Inspect the smallest missing fact before expanding scope.",
         input.context.runWorkspace ? "If get_project_skeleton is available, use detail:symbols to locate relevant modules, and read their exact symbols or line ranges before citing source evidence." : "",
         ...(input.context.projectBaselineContext?.facts.runtimes.some(runtime => ["unity", "tuanjie"].includes(runtime.name)) ? [
           "For Unity or Tuanjie tests, check the project's existing test and runtime assembly definitions and references. Include each necessary .asmdef in the reviewed changes, with dependencies. A PlayMode test using yield must return IEnumerator. Bind PlayMode to a named suite with useProjectEditor and expectedTestCases so the same reviewed check can use the exact Editor or batch mode.",
         ] : []),
-        "Submit one concise WorkPlan with scope, key approach tradeoffs, a file-structure map (single responsibility and key interfaces per created/modified file), structured changes, and runnable validations. Right-size each step in changes[] to one self-contained, verifiable responsibility with exact targets—do not bundle unrelated modules into one vague step, and state concrete symbols, interfaces, and behavior decisions rather than generic intent. If the request spans multiple independent subsystems, propose splitting when ask_plan_questions is available or bound the phase clearly in risks. Give each check its working directory where needed and a concrete pass/fail outcome. Keep manual checks supplemental.",
+        "Submit one concise WorkPlan via submit_runtime_v2_work_plan with scope, key approach tradeoffs, a file-structure map (single responsibility and key interfaces per created/modified file), structured changes, and runnable validations. Right-size each step in changes[] to one self-contained, verifiable responsibility with exact targets—do not bundle unrelated modules into one vague step, and state concrete symbols, interfaces, and behavior decisions rather than generic intent. If the request spans multiple independent subsystems, propose splitting when ask_plan_questions is available or bound the phase clearly in risks. Give each check its working directory where needed and a concrete pass/fail outcome. Keep manual checks supplemental.",
         "Implementation acceptance normally needs a runnable behavioral test, executable assertion, or supported interaction that observes the user's outcome. Build, lint and typecheck are supplemental unless the admitted criterion explicitly asks for static verification.",
         `[ADMITTED CRITERIA]\n${criteria.map((criterion) => `${criterion.id}: ${criterion.text}`).join("\n")}`,
         collaborationRequired
           ? "[REQUIRED COLLABORATION]\nThe user explicitly requires a planning child. Before submitting, admit at least one bounded read-only child through spawn_subagent, later join it, assess its result, and cite any adopted exact evidence ID. This is a hard admission condition, not a collaboration preference."
           : "",
-        input.context.planInterviewMode === "grill_then_plan" ? REQUIRED_PLAN_INTERVIEW_GUIDANCE : "",
-        input.context.planPurpose || input.context.sourcePlanDraft || input.context.planInterviewMode === "grill_then_plan"
-          ? PLAN_CLARIFICATION_GUIDANCE
-          : "Decide whether to call ask_plan_questions based on real ambiguity: if the goal, scope, and implementation approach can be determined from the user's request and workspace inspection, do NOT ask unnecessary questions—submit the complete WorkPlan directly via submit_runtime_v2_work_plan. Call ask_plan_questions ONLY when a consequential design, scope, or acceptance tradeoff genuinely requires the user's choice.",
         collaborationGuidance
           ? `[COLLABORATION METHOD]\n${collaborationGuidance}`
           : "",
@@ -394,6 +396,9 @@ export function synthesisPlanTranscript(input: {
       role: "system",
       content: [
         buildRuntimeLanguageDirective(input.phaseLanguage || "zh"),
+        input.canAskPlanQuestions && (input.transport === "structured_response"
+          ? "If the evidence leaves a material user-visible, scope, or acceptance choice unresolved, put the focused questions in questions before drafting any detailed implementation or validation. Use the request, confirmed answers, and safe reads to settle discoverable facts first."
+          : PLAN_CLARIFICATION_GUIDANCE),
         input.submissionRepairPending
           ? input.transport === "structured_response"
             ? "Correct the rejected WorkPlan using the exact feedback and retained source receipts."
@@ -403,9 +408,7 @@ export function synthesisPlanTranscript(input: {
           ? "Return exactly one JSON object matching the supplied runtime_v2_work_plan_submission schema, without prose or Markdown fences."
           : "Read only a specific missing fact, or call submit_runtime_v2_work_plan with the complete plan.",
         input.validationDiscoveryFocus && "Capability searches repeated the same result. Use an available read for a concrete missing validation fact, ask about a consequential validation choice if needed, or resubmit with a demonstrably runnable check. Keep the implementation scope and do not invent capabilities.",
-        input.canAskPlanQuestions && (input.transport === "structured_response"
-          ? "If a consequential new user decision blocks completion, put the specific question in the questions field so MAIN pauses for an answer. Treat explicit requirements in the original request and confirmed answers as resolved decisions."
-          : PLAN_CLARIFICATION_GUIDANCE),
+        PLAN_ASSUMPTION_GUIDANCE,
         "Keep each step focused on one clear file-responsibility boundary with concrete symbol/behavior edits, and explicitly declare dependsOn 0-based step indexes between shared interfaces/base classes, consumer modules, and final assembly entrypoints; omitted dependsOn means [] (no dependencies) and is never auto-inferred. Preserve every admitted criterion and bounded validation. Cite the exact IDs of any adopted child evidence. A rejected submission is not a new fact or approval.",
       ].filter(Boolean).join(" "),
     },

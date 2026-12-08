@@ -1998,6 +1998,7 @@ export default function App() {
     syncTaskIdCounterFromBlocks(patch.taskFlow);
     useAppStore.setState(patch);
     useAppStore.getState().saveCurrentRuntimeToSession();
+    void useAppStore.getState().reconcileCurrentPlanFiles();
     cacheSessionTranscript(sessionKey, {
       ...nextEntry,
       runtimeRef: useAppStore.getState().runtimeBySessionKey?.[sessionKey],
@@ -2117,6 +2118,7 @@ export default function App() {
       lastSessionRuntimeSignatureRef.current = "";
       if (isCurrentRestore()) {
         useAppStore.getState().markWorkspaceClearSubmissionReplayReady(scopeKey, id);
+        void useAppStore.getState().reconcileCurrentPlanFiles();
       }
     };
     const startedAt = performance.now();

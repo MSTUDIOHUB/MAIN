@@ -194,14 +194,17 @@ test("ordinary Runtime v2 Execute has no whole-Turn wall-clock deadline", () => 
     path.join(process.cwd(), "src/store/runtimeV2", name),
     "utf8",
   )).join("\n");
+  const recoverySource = fs.readFileSync(path.join(process.cwd(), "src/store/runtimeV2/executionOutcome.ts"), "utf8");
+  const lifecycleSource = [runnerSource, recoverySource].join("\n");
   assert.doesNotMatch(
-    runnerSource,
+    lifecycleSource,
     /RUNTIME_V2_EXECUTION_DEADLINE_MS|admittedAt\s*\+|Date\.now\(\)\s*-\s*admittedAt/,
     "ordinary Execute must remain open while real work is still progressing",
   );
-  assert.match(runnerSource, /runtimeV2ProviderRecoveryStallExpired/);
+  assert.match(runnerSource, /runtimeV2ExecutionRecoveryBlocker\(/);
+  assert.match(recoverySource, /runtimeV2ProviderRecoveryStallExpired\(/);
   assert.doesNotMatch(
-    runnerSource,
+    lifecycleSource,
     /runtimeV2ProviderRecoveryOccurrenceLimitReached|provider_recovery_occurrence_limit_reached/,
     "a soft no-action count must not conclude an otherwise achievable Execute Run",
   );

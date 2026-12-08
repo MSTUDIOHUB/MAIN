@@ -13456,9 +13456,11 @@ fn delete_plan_files(
     workspace: Option<String>,
     chat_temp_session_key: Option<String>,
     protected_turn_ids: Option<Vec<String>>,
+    protect_legacy_files: Option<bool>,
 ) -> Result<plan_documents::PlanFileCleanup, String> {
     let _lock = get_workspace_write_lock().lock().unwrap();
     let protected = protected_turn_ids.as_deref().unwrap_or_default();
+    let protect_legacy_files = protect_legacy_files.unwrap_or_default();
     if let Some(session_key) = chat_temp_session_key {
         if workspace.is_some()
             || !session_key
@@ -13484,9 +13486,14 @@ fn delete_plan_files(
             &session_key,
             &legacy_plans,
             protected,
+            protect_legacy_files,
         );
     }
-    plan_documents::cleanup_workspace(&resolve_workspace_root(&state, workspace)?, protected)
+    plan_documents::cleanup_workspace(
+        &resolve_workspace_root(&state, workspace)?,
+        protected,
+        protect_legacy_files,
+    )
 }
 
 // endregion
@@ -15379,7 +15386,7 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
         }
         fs::write(plans_dir.join("notes.md"), "# keep").unwrap();
 
-        let removed = super::plan_documents::cleanup_workspace(&workspace, &[]).unwrap();
+        let removed = super::plan_documents::cleanup_workspace(&workspace, &[], false).unwrap();
         assert_eq!(removed.removed_legacy_files, 5);
 
         for name in [

@@ -9,7 +9,7 @@ import { isHarnessMarkerOwnedByPlanExecution } from "./planExecutionOwnership";
 import type { PlanLifecycleState } from "./planLifecycle";
 import { isPerCallOnlyToolRisk, type ToolRiskLevel } from "./toolCapabilities";
 import { normalizeUserQuestionnaire, sameUserQuestionnaire, type UserQuestionnaire } from "./userQuestions";
-import { normalizePlanDocumentRef, type PlanDocumentRef } from "./planDocuments";
+import { normalizePlanDocumentRef, samePlanDocumentRef, type PlanDocumentRef } from "./planDocuments";
 
 export const ACTION_REQUEST_SCHEMA_VERSION = 1 as const;
 
@@ -144,6 +144,19 @@ export type PlanReviewResolutionIdentity = Pick<
   PlanReviewActionRequest,
   "sessionKey" | "sessionEpoch" | "turnId" | "runId" | "parentRunId" | "requestId" | "planRevision" | "artifactHash" | "documentRef"
 >;
+
+export function isExactPlanReviewResolutionIdentity(
+  request: PlanReviewActionRequest,
+  expected: PlanReviewResolutionIdentity | null | undefined,
+): boolean {
+  return !!expected && request.requestId === expected.requestId &&
+    request.sessionKey === expected.sessionKey &&
+    (request.sessionEpoch || null) === (expected.sessionEpoch || null) &&
+    request.turnId === expected.turnId && request.runId === expected.runId &&
+    (request.parentRunId || null) === (expected.parentRunId || null) &&
+    request.planRevision === expected.planRevision && request.artifactHash === expected.artifactHash &&
+    samePlanDocumentRef(request.documentRef, expected.documentRef);
+}
 
 export function toUserChoiceResolutionIdentity(
   request: UserChoiceActionRequest,

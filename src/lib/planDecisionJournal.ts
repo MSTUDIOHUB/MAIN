@@ -1,5 +1,14 @@
 import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
+import type { RuntimeV2TurnIdentity } from "./runtime-v2/contracts";
 import { validateUserChoiceAnswer } from "./userQuestions";
+
+export interface PlanRevisionSource {
+  readonly turn: RuntimeV2TurnIdentity;
+  readonly planId: string;
+  readonly revision: number;
+  readonly digest: string;
+  readonly confirmedChoices?: string;
+}
 
 export function hasConfirmedPlanInterview(aggregate: TurnAggregateV1): boolean {
   const requests = new Set(aggregate.events.flatMap(event =>
@@ -41,7 +50,12 @@ export function buildPlanDecisionJournal(aggregate: TurnAggregateV1 | null | und
     }
   }
   const current = sections.length ? ["## 用户选择 / Confirmed choices", "", ...sections].join("\n") : undefined;
-  return [inheritedJournal, current].filter(Boolean).join("\n\n") || undefined;
+  const admission = aggregate.events.find(event => event.type === "turn.admitted");
+  const revised = admission?.planRevisionSource?.confirmedChoices;
+  const priorHeading = "## 此前的确认记录 / Prior confirmed choices";
+  const prior = revised && !revised.startsWith(priorHeading)
+    ? `${priorHeading}\n\n本轮明确修改的条件以新反馈为准。 / The latest explicit changes take precedence.\n\n${revised}` : revised;
+  return [prior, inheritedJournal, current].filter(Boolean).join("\n\n") || undefined;
 }
 
 export function appendPlanDecisionJournal(markdown: string, journal?: string): string {

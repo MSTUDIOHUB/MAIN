@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { createHash } from "node:crypto";
 
 import ts from "typescript";
 
@@ -455,6 +456,73 @@ test("cold restore exposes an exact Plan review without restoring execution auth
   assert.equal(patch.pendingReviewResolve, null);
   assert.equal(patch.pendingReviewTaskId, null);
   assert.equal(patch.activeActionRequest?.kind, "plan_review");
+});
+
+test("cold restore retains an exact Runtime v2 Plan review with no legacy Plan authority", () => {
+  const load = relative => loadTranspiledModuleSync(path.join(workspaceRoot, relative));
+  const runtime = load("src/lib/runtime-v2/index.ts");
+  const adapter = load("src/store/runtimeV2/workPlanAdapter.ts");
+  const projection = load("src/store/runtimeV2/planReviewProjection.ts");
+  const snapshot = buildExactPendingReviewSnapshot();
+  const turn = { workspaceKey: workspace, sessionKey, sessionEpoch, turnId,
+    clientSubmissionId: snapshot.conversationTurns[0].clientSubmissionId };
+  const run = { sessionKey, sessionEpoch, turnId, runId, parentRunId: null, attemptId: "plan-attempt" };
+  const plan = runtime.sealWorkPlanV1({ id: "WP-store-review", revision: 1, createdAt: 110,
+    evidence: [], draft: { schemaVersion: runtime.WORK_PLAN_V1_SCHEMA_VERSION, objective: "Add a test",
+      summary: "Add an automated acceptance check.", findings: [], risks: [], assumptions: [], blockingQuestions: [],
+      steps: [{ title: "Add the check", operation: "create", targets: ["test.js"], basis: [], dependsOn: [],
+        change: "Add the acceptance check.", expectedOutcome: "An executable check exists.", criterionIds: ["criterion-user-objective"] }],
+      validations: [{ kind: "finite_command", command: "node --test test.js", stepIndexes: [0], required: true,
+        expectedOutcome: "The check passes.", criterionIds: ["criterion-user-objective"] }],
+    },
+  });
+  const documentRef = { documentId: "plan-store-review", kind: "plan", revision: 1, title: "Add a test",
+    contentHash: createHash("sha256").update(plan.markdown).digest("hex"),
+    owner: { workspace, sessionKey, sessionEpoch, turnId }, path: `${workspace}/.MAIN/plans/plan-store-review/rev-1.md` };
+  const review = adapter.createRuntimeV2PlanReviewCommit({ plan, documentRef, turn, run, requestId: "pending-v2-review", createdAt: 120 });
+  const events = [
+    { type: "turn.admitted", turn, strategy: "plan", objective: plan.draft.objective, acceptanceCriteria: [], constraints: [] },
+    { type: "run.started", run, phase: "planning" },
+    { type: "command.scheduled", run, command: { idempotencyKey: "save-review", run, kind: "execute_tool", phase: "planning",
+      payload: { toolName: "save_plan_document", runtimeOwnedPlanArtifact: true } } },
+    { type: "tool.completed", run, idempotencyKey: "save-review", status: "succeeded", evidence: [],
+      modelContent: JSON.stringify({ planDocument: documentRef, markdown: plan.markdown }) },
+    { type: "work_plan.sealed", run, workPlan: adapter.toRuntimeV2WorkPlanReference(plan), sealedPlan: plan, reviewCommit: review },
+  ].map((event, sequence) => ({ ...event, schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+    sequence, eventId: `v2-plan-event-${sequence}`, at: 116 + sequence }));
+  const aggregate = runtime.replayRuntimeV2Events(events);
+  const checkpoint = runtime.createRuntimeV2Checkpoint({ aggregate, revision: events.length, updatedAt: 120 });
+  snapshot.runtimeV2Checkpoints = runtime.serializeRuntimeV2CheckpointMap({ [turnId]: checkpoint });
+  snapshot.turnRuntimeCheckpoints = {};
+  snapshot.planArtifacts = [];
+  snapshot.planLifecycle = planLifecycleRuntime.createPlanLifecycleState({ sessionKey, sessionEpoch, updatedAt: 118 });
+  snapshot.harnessRunMarker.closeReason = "runtime_v2_plan_review_required";
+  projection.applyReviewProjection({ set: update => Object.assign(snapshot, update(snapshot)) }, review);
+
+  const restored = store.normalizeSessionRuntimeSnapshot(snapshot, restoreOptions({ coldRestore: true }));
+  assert.equal(restored.activeActionRequest?.requestId, review.review.requestId);
+  assert.equal(restored.activeActionRequest?.artifactHash, review.authority.projectionHash);
+  assert.equal(restored.planStage, "ready_to_execute");
+  assert.equal(restored.conversationTurns[0].status, "awaiting_approval");
+  assert.equal(restored.planLifecycle.status, "empty");
+  assert.equal(restored.isPlanApproved, false);
+  assert.equal(restored.pendingPlanApprovalHandoff, null);
+  assert.equal(restored.runtimeV2Checkpoints[turnId].aggregate.events.length, events.length);
+  const patch = store.buildRestoredSessionRuntimePatch({ snapshot, workspacePath: workspace,
+    expectedSessionKey: sessionKey, expectedSessionEpoch: sessionEpoch, fallbackState: store.useAppStore.getState() });
+  assert.equal(patch.agentStatus, "pending_review");
+  assert.equal(patch.activeActionRequest?.requestId, review.review.requestId);
+  assert.equal(patch.abortController, null);
+
+  for (const badRequest of [{ artifactHash: "stale" }, { requestId: "other" }, { documentRef: undefined }]) {
+    const invalid = store.normalizeSessionRuntimeSnapshot({ ...snapshot,
+      activeActionRequest: { ...snapshot.activeActionRequest, ...badRequest },
+    }, restoreOptions({ coldRestore: true }));
+    assert.equal(invalid.activeActionRequest, null);
+  }
+  for (const ownerMismatch of [{ expectedSessionEpoch: "other" }, { workspacePath: "/different" }]) {
+    assert.equal(store.normalizeSessionRuntimeSnapshot(snapshot, restoreOptions({ coldRestore: true, ...ownerMismatch })).activeActionRequest, null);
+  }
 });
 
 test("session persistence drops recursive Store fields and stays size-stable", () => {

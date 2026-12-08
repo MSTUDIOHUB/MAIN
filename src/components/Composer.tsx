@@ -167,7 +167,7 @@ export default function Composer({
   onToggleAutoApprove,
   preferSubagents,
   onTogglePreferSubagents,
-  onHeightChange,
+  composerShellRef,
   activeSessionKey,
   chatFontSize,
   onOpenSkills,
@@ -230,7 +230,6 @@ export default function Composer({
   const skillLoadOwnerRef = useRef(null);
   const webSearchPanelRef = useRef<HTMLDivElement>(null);
   const usageRef = useRef<HTMLDivElement>(null);
-  const composerShellRef = useRef<HTMLDivElement>(null);
   const helpButtonRef = useRef<HTMLButtonElement>(null);
   const slashAnchorRef = useRef(-1);
   const slashSelectionCaretRef = useRef<number | null>(null);
@@ -1749,25 +1748,6 @@ export default function Composer({
           ? "Describe what you need; / for plans or rules, # for references..."
           : "输入需求，/ 选择计划或规则，# 选择资料...";
 
-  // region: Composer 高度同步
-  useEffect(() => {
-    if (!onHeightChange) return undefined;
-    const node = composerShellRef.current;
-    if (!node) return undefined;
-
-    const reportHeight = () => {
-      onHeightChange(node.offsetHeight);
-    };
-
-    reportHeight();
-    const observer = new ResizeObserver(reportHeight);
-    observer.observe(node);
-    return () => {
-      observer.disconnect();
-    };
-  }, [onHeightChange]);
-  // endregion
-
   return (
     <>
       {projectInitReview && (
@@ -1793,6 +1773,7 @@ export default function Composer({
       >
         <div
           ref={composerShellRef}
+          data-testid="composer-shell"
           className={`w-full max-w-3xl flex flex-col relative pointer-events-auto transition-all ${isDragOver ? 'ring-2 ring-[var(--accent)] ring-offset-2 ring-offset-[#000000]' : ''}`}
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}

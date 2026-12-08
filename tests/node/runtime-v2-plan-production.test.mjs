@@ -75,6 +75,27 @@ const { hashPlanDraftCandidate } = loadTs(path.join(workspaceRoot, "src/lib/plan
 const EXPLICIT_PLAN_TEST_BUDGET_MS = 8 * 60_000;
 const PLAN_RECOVERY_STALL_MS = 10 * 60_000;
 
+test("ordinary Plan prioritizes unresolved user choices and explains exact Editor validation fields", () => {
+  const messages = planProtocol.providerPlanMessages({
+    turn: { userPrompt: "Plan a change to an existing workflow." },
+    context: { runWorkspace: "/fixture", phaseLanguage: "en", allowVoluntaryPlanQuestions: true },
+    objective: { acceptanceCriteria: [] },
+  });
+  const guidance = messages[0].content;
+  assert.match(guidance, /single focused round before drafting the implementation or detailed validation/);
+  assert.ok(guidance.indexOf("use ask_plan_questions") < guidance.indexOf("Submit one concise WorkPlan"));
+  assert.match(guidance, /even if the value can be configured later/);
+  const synthesis = planProtocol.synthesisPlanTranscript({
+    messages: [], evidence: [], evidenceContents: new Map(), canAskPlanQuestions: true,
+    submissionRepairPending: false, compactRecovery: false, transport: "structured_response", phaseLanguage: "en",
+  })[0].content;
+  assert.ok(synthesis.indexOf("put the focused questions in questions") < synthesis.indexOf("Return exactly one JSON object"));
+  const fields = planProtocol.SUBMIT_WORK_PLAN_TOOL.function.parameters.properties;
+  assert.match(fields.changes.items.properties.dependsOn.description, /零基索引，每个值必须小于当前步骤下标/);
+  assert.match(fields.validations.items.properties.useProjectEditor.description,
+    /finite_command.*unity test \. --mode PlayMode --filter SuiteName.*cwd: \..*expectedTestCases/);
+});
+
 test("Plan Skill paging sends only unseen ranges, including when a covering receipt was evicted", async () => {
   const { boundReadOnlyHistory } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/readOnlyHistory.ts"));
   const parts = ["a".repeat(1000), "b".repeat(1000), "c".repeat(1000)];
@@ -345,7 +366,7 @@ test("Plan direct reads cannot bypass durable individual review requirements", a
   assert.match(messages[0].content, /TURN_TOOL_REVIEW_REQUIRED: workspace_read/);
 });
 
-function plan() {
+function plan(decisionJournal) {
   return runtime.sealWorkPlanV1({
     draft: {
       schemaVersion: runtime.WORK_PLAN_V1_SCHEMA_VERSION,
@@ -383,6 +404,7 @@ function plan() {
     id: "WP-production",
     revision: 2,
     createdAt: 10,
+    ...(decisionJournal ? { decisionJournal } : {}),
   });
 }
 
@@ -396,15 +418,7 @@ function event(sequence, at, value) {
   };
 }
 
-function reviewCheckpoint(owner = turn, ownerRun = run) {
-  const sealed = plan();
-  const commit = adapter.createRuntimeV2PlanReviewCommit({
-    plan: sealed,
-    turn: owner,
-    run: ownerRun,
-    requestId: "review-request-a",
-    createdAt: 20,
-  });
+function reviewCheckpoint(owner = turn, ownerRun = run, interview) {
   let checkpoint = null;
   const append = (value) => {
     const result = runtime.appendRuntimeV2Checkpoint({
@@ -420,12 +434,22 @@ function reviewCheckpoint(owner = turn, ownerRun = run) {
     type: "turn.admitted",
     turn: owner,
     strategy: "plan",
-    objective: sealed.draft.objective,
+    objective: "修复文件打开与标签显示",
     constraints: [],
     acceptanceCriteria: [],
   }));
   append(event(1, 11, { type: "run.started", run: ownerRun, phase: "planning" }));
-  append(event(2, 20, {
+  if (interview) {
+    const { questionnaire, answer } = interview;
+    append(event(2, 12, { type: "run.paused", run: ownerRun, blocker: { requestId: answer.requestId,
+      reasonCode: "user_questionnaire", evidenceSequence: 1, message: questionnaire.title, options: ["recheck", "stop"], questionnaire } }));
+    append(event(3, 13, { type: "run.decision_recorded", run: ownerRun, requestId: answer.requestId, choice: "recheck", answer }));
+    append(event(4, 14, { type: "run.resumed", run: ownerRun, requestId: answer.requestId }));
+  }
+  const { buildPlanDecisionJournal } = loadTs(path.join(workspaceRoot, "src/lib/planDecisionJournal.ts"));
+  const sealed = plan(buildPlanDecisionJournal(checkpoint.aggregate));
+  const commit = adapter.createRuntimeV2PlanReviewCommit({ plan: sealed, turn: owner, run: ownerRun, requestId: "review-request-a", createdAt: 20 });
+  append(event(checkpoint.aggregate.nextSequence, 20, {
     type: "work_plan.sealed",
     run: ownerRun,
     workPlan: adapter.toRuntimeV2WorkPlanReference(sealed),
@@ -961,15 +985,17 @@ async function runProductionPlanScenario(
   const projections = [];
   const runSessionKey = options.runSessionKey || turn.sessionKey;
   const revision = options.revision;
+  const adjusted = options.adjusted;
   let state = {
     ...(revision ? { currentWorkspace: turn.workspaceKey, currentSessionId: 1 } : {}),
-    conversationTurns: [...(revision?.turns || []), {
+    conversationTurns: [...(revision?.turns || adjusted?.turns || []), {
       id: turn.turnId,
       clientSubmissionId: turn.clientSubmissionId,
       userPrompt: options.userPrompt ?? "修复文件打开与标签显示",
       status: "running",
       blockIds: [],
       ...(revision ? { approvedPlanContinuation: { ...revision.source, revise: true } } : {}),
+      ...(adjusted ? { workspaceInstructionSource: adjusted.source || "plan_adjustment", parentPlanTurnId: adjusted.parentId } : {}),
     }],
     config: options.config || { language: "zh" },
     planLifecycle: {
@@ -978,6 +1004,7 @@ async function runProductionPlanScenario(
     },
     runtimeV2Checkpoints: {
       ...revision?.checkpoints,
+      ...adjusted?.checkpoints,
       ...(options.initialCheckpoint ? { [turn.turnId]: options.initialCheckpoint } : {}),
     },
     runtimeEvents: [],
@@ -3906,6 +3933,7 @@ test("production Plan rejects a questionnaire missing title before a corrected c
 
 test("production Plan runner seals the first valid evidence-grounded plan and pauses for review", async () => {
   const draft = plan().draft;
+  const assumption = "Keep the current tab width as the adjustable default.";
   const reviewedDraft = {
     ...draft,
     findings: draft.findings.map((finding) => ({
@@ -3941,6 +3969,8 @@ test("production Plan runner seals the first valid evidence-grounded plan and pa
         };
       }
       acceptedSubmissionRequest = messages;
+      const submissionTool = tools.find(definition => definition.function.name === "submit_runtime_v2_work_plan");
+      assert.deepEqual(submissionTool.function.parameters.properties.assumptions.items, { type: "string" });
       return {
         content: "",
         toolCalls: [{
@@ -3951,6 +3981,7 @@ test("production Plan runner seals the first valid evidence-grounded plan and pa
             changes: reviewedDraft.steps,
             validations: reviewedDraft.validations,
             questions: reviewedDraft.blockingQuestions,
+            assumptions: [assumption],
           }),
         }],
         usage: {},
@@ -3991,6 +4022,11 @@ test("production Plan runner seals the first valid evidence-grounded plan and pa
     result.checkpoint.aggregate,
   );
   assert.ok(resolved?.pending);
+  assert.deepEqual(resolved.plan.draft.assumptions, [assumption]);
+  assert.ok(resolved.plan.markdown.includes(assumption));
+  const persisted = runtime.serializeRuntimeV2CheckpointMap({ [turn.turnId]: result.checkpoint })[turn.turnId];
+  const restored = runtime.normalizeRuntimeV2Checkpoint(JSON.parse(JSON.stringify(persisted)));
+  assert.deepEqual(restored.aggregate.sealedWorkPlan.draft.assumptions, [assumption]);
   writtenPlan = result.savedDocuments[0]?.markdown;
   assert.equal(writtenPlan, resolved.plan.markdown);
   assert.equal(resolved.commit.artifact.content, writtenPlan);
@@ -4147,8 +4183,10 @@ test("Plan discovery keeps read and submit tools available until the model submi
 test("Plan synthesis falls back once from ignored native tools to a schema-bound response", async () => {
   let providerRound = 0;
   const synthesisRequests = [];
+  const assumption = "默认保留现有标签宽度配置。";
   const submission = {
     planMarkdown: "根因位于文件打开状态的所有权；修改保持现有工具边界。",
+    assumptions: [assumption],
     changes: [{
       title: "统一标签生命周期",
       operation: "modify",
@@ -4227,6 +4265,9 @@ test("Plan synthesis falls back once from ignored native tools to a schema-bound
   assert.deepEqual(synthesisRequests[2].tools, []);
   assert.equal(synthesisRequests[2].options.toolChoice, undefined);
   assert.equal(synthesisRequests[2].options.responseFormat.type, "json_schema");
+  assert.deepEqual(synthesisRequests[2].options.responseFormat.json_schema.schema.properties.assumptions.items, { type: "string" });
+  const resolvedPlan = adapter.resolveRuntimeV2PlanReviewFromAggregate(result.checkpoint.aggregate).plan;
+  assert.deepEqual(resolvedPlan.draft.assumptions, [assumption]);
   assert.match(
     synthesisRequests[2].messages
       .map((message) => String(message.content || ""))
@@ -6423,6 +6464,76 @@ function simplePlanSubmission(target = "src/new-fixture.js") {
   };
 }
 
+test("Plan adjustment carries exact prior answers from a rejected review into a new approval and cold restore", async () => {
+  const parent = { ...turn, turnId: "review-to-adjust", clientSubmissionId: "review-user-message" };
+  const parentRun = { ...run, turnId: parent.turnId, runId: "prior-plan-run", attemptId: "prior-plan-run" };
+  const requestId = "prior-tab-choice";
+  const prior = reviewCheckpoint(parent, parentRun, {
+    questionnaire: { revision: 1, purpose: "plan_interview", title: "Tab behavior", questions: [
+      { id: "tabs", prompt: "What should reopening a tab restore?", selectionMode: "text", required: true, options: [] },
+    ] },
+    answer: { requestId, revision: 1, answers: [{ questionId: "tabs", selectedValues: [], text: "Restore the cursor position in every saved tab." }] },
+  });
+  let checkpoint = prior.checkpoint;
+  const append = value => {
+    const result = runtime.appendRuntimeV2Checkpoint({ checkpoint, owner: parent, expectedRevision: checkpoint.revision,
+      event: event(checkpoint.aggregate.nextSequence, checkpoint.updatedAt + 1, value) });
+    assert.equal(result.disposition, "committed");
+    checkpoint = result.checkpoint;
+  };
+  const projection = runtime.buildRuntimeV2FinalProjection(checkpoint.aggregate, "prior-rejected-final", "canceled", "Plan rejected");
+  const outcome = { resultKind: "canceled", reason: "Plan rejected", completedAt: 23, finalProjectionId: projection.id };
+  append({ type: "run.aborted", run: parentRun, reason: outcome.reason });
+  append({ type: "run.completed", run: parentRun, outcome, finalProjection: projection });
+  append({ type: "projection.published", run: parentRun, audience: "final", projectionId: projection.id, projection });
+  append({ type: "turn.completed", turn: parent, runId: parentRun.runId, outcome });
+
+  const adjusted = { parentId: parent.turnId, turns: [{ id: parent.turnId, clientSubmissionId: parent.clientSubmissionId, userPrompt: "Original plan request" }],
+    checkpoints: { [parent.turnId]: checkpoint } };
+  const userPrompt = "Change the file-open shortcut to Ctrl+P. Keep other decisions.";
+  const submit = (messages) => {
+    const transcript = messages.map(message => message.content).join("\n");
+    assert.match(transcript, /Restore the cursor position in every saved tab/);
+    assert.match(transcript, /prior-tab-choice/);
+    assert.match(transcript, /latest explicit user feedback.*supersedes/);
+    assert.ok(transcript.includes(userPrompt));
+    return planProviderReply("submit-revised", "submit_runtime_v2_work_plan", simplePlanSubmission());
+  };
+  const next = await runProductionPlanScenario(submit, planFixtureTool, { adjusted, userPrompt });
+  const aggregate = next.checkpoint.aggregate;
+  assert.equal(aggregate.phase, "reviewing");
+  assert.equal(aggregate.sealedWorkPlan.id, prior.sealed.id);
+  assert.equal(aggregate.sealedWorkPlan.revision, prior.sealed.revision + 1);
+  assert.ok(aggregate.sealedWorkPlan.decisionJournal.includes(prior.sealed.decisionJournal));
+  assert.equal(aggregate.events[0].planRevisionSource.digest, prior.sealed.digest);
+  assert.ok(!aggregate.events.some(event => event.type === "work_plan.approved"));
+  const start = aggregate.events.find(event => event.type === "run.started");
+  const restored = await runProductionPlanScenario(submit, planFixtureTool, { userPrompt, initialCheckpoint: checkpointThrough(next.checkpoint, start.sequence) });
+  assert.equal(restored.checkpoint.aggregate.sealedWorkPlan.decisionJournal, aggregate.sealedWorkPlan.decisionJournal);
+
+  const unrelated = await runProductionPlanScenario(messages => {
+    assert.ok(!messages.some(message => String(message.content).includes("prior-tab-choice")));
+    return planProviderReply("submit-unrelated", "submit_runtime_v2_work_plan", simplePlanSubmission());
+  }, planFixtureTool, { adjusted: { ...adjusted, source: "composer" }, userPrompt });
+  assert.equal(unrelated.checkpoint.aggregate.phase, "reviewing");
+  assert.equal(unrelated.checkpoint.aggregate.events[0].planRevisionSource, undefined);
+});
+
+const preferredPlanningDelegation = {
+  turnInputContextSignals: { subagentPreference: "preferred" },
+  subagentCapacityPolicy: { maxActiveRequests: 1, modelRequestMode: "parallel" },
+  projectBaselineContext: { kind: "project_baseline_context", workspace: { canonicalPath: turn.workspaceKey },
+    fingerprints: { overall: "fixture" }, anchors: [{ path: "package.json", kind: "manifest" }],
+    facts: { languages: [], packageManagers: [], runtimes: [], scripts: [] }, topology: [], truncated: {}, omissions: [], diagnostics: [] },
+};
+
+async function versionedPlanFixtureTool(name, args) {
+  const text = await planFixtureTool(name, args);
+  if (name !== "read_file" || args.__raw) return text;
+  const { ensureVersionedReadFileResultForModel } = loadTs(path.join(workspaceRoot, "src/lib/readFileWindow.ts"));
+  return ensureVersionedReadFileResultForModel(args.path, text, `sha256-${createHash("sha256").update(text).digest("hex")}`);
+}
+
 test("production Plan starts an independently evidenced child only after the parent proposes it", { timeout: 30_000 }, async () => {
   let parentRound = 0;
   let childStarted = false;
@@ -6455,18 +6566,9 @@ test("production Plan starts an independently evidenced child only after the par
       return planProviderReply("parent-continues", "read_file", { path: "src/other.js" });
     }
     return planProviderReply("plan", "submit_runtime_v2_work_plan", simplePlanSubmission());
-  }, async (name, args) => {
-    const text = await planFixtureTool(name, args);
-    if (name !== "read_file" || args.__raw) return text;
-    const { ensureVersionedReadFileResultForModel } = loadTs(path.join(workspaceRoot, "src/lib/readFileWindow.ts"));
-    return ensureVersionedReadFileResultForModel(args.path, text, `sha256-${createHash("sha256").update(text).digest("hex")}`);
-  }, {
+  }, versionedPlanFixtureTool, {
+    ...preferredPlanningDelegation,
     initialCheckpoint: planningCheckpointWithRequirement("optional"),
-    turnInputContextSignals: { subagentPreference: "preferred" },
-    subagentCapacityPolicy: { maxActiveRequests: 1, modelRequestMode: "parallel" },
-    projectBaselineContext: { kind: "project_baseline_context", workspace: { canonicalPath: turn.workspaceKey },
-      fingerprints: { overall: "fixture" }, anchors: [{ path: "package.json", kind: "manifest" }],
-      facts: { languages: [], packageManagers: [], runtimes: [], scripts: [] }, topology: [], truncated: {}, omissions: [], diagnostics: [] },
   });
   assert.equal(result.settlement.outcome.status, "paused");
   const { events, subagents } = result.checkpoint.aggregate;
@@ -6475,6 +6577,52 @@ test("production Plan starts an independently evidenced child only after the par
   assert.ok(subagents[0].sourceToolCallId);
   assert.ok(events.some(event => event.type === "subagent.telemetry" && event.telemetry.phase === "first_token"));
   assert.ok(events.some(event => event.type === "tool.completed" && event.evidence.some(item => item.target === "src/other.js")));
+});
+
+test("a Plan proposal outside the offered scope returns the work to the parent and is not re-offered after restore", async () => {
+  let round = 0;
+  const result = await runProductionPlanScenario(async (messages, _settings, _callbacks, _signal, tools) => {
+    round++;
+    if (round === 1) return { content: "", usage: {}, toolCalls: ["src/main.js", "package.json"].map((path, index) => ({
+      id: `optional-source-${index}`, name: "read_file", arguments: JSON.stringify({ path }),
+    })) };
+    if (round === 2) {
+      assert.ok(tools.some(tool => tool.function.name === "spawn_subagent"));
+      const offer = messages.find(message => String(message.content).startsWith("Optional planning scopes"));
+      assert.match(offer.content, /"task_kind":"explore","required_paths":"package\.json","evidence_refs":"E\d+"/);
+      return planProviderReply("mismatched-scope", "spawn_subagent", {
+        task_kind: "explore", objective: "Check three files for the validation prerequisites.",
+        required_paths: "src/main.js,src/other.js,package.json", evidence_refs: "src/main.js,package.json",
+        success_criteria: "Report a runnable check.", parent_work: "Design the planned feature independently.",
+      });
+    }
+    assert.ok(!tools.some(tool => tool.function.name === "spawn_subagent"));
+    assert.match(messages.find(message => message.tool_call_id === "mismatched-scope")?.content || "", /proposal_scope_mismatch/);
+    return planProviderReply("parent-plan-after-rejection", "submit_runtime_v2_work_plan", simplePlanSubmission());
+  }, versionedPlanFixtureTool, {
+    ...preferredPlanningDelegation,
+    initialCheckpoint: planningCheckpointWithRequirement("optional"),
+  });
+  assert.equal(round, 3);
+  assert.equal(result.checkpoint.aggregate.phase, "reviewing");
+  assert.deepEqual(result.checkpoint.aggregate.subagents, []);
+  const events = result.checkpoint.aggregate.events;
+  const rejected = events.find(event => event.type === "command.scheduled" &&
+    event.command.payload.optionalDelegationRejected === "proposal_scope_mismatch");
+  assert.ok(rejected);
+  assert.equal(events.filter(event => event.type === "command.scheduled" && event.command.kind === "schedule_subagents").length, 1);
+  const settled = events.find(event => event.type === "command.completed" && event.idempotencyKey === rejected.command.idempotencyKey);
+  assert.equal(settled.status, "failed");
+  const restored = await runProductionPlanScenario(async (_messages, _settings, _callbacks, _signal, tools) => {
+    assert.ok(!tools.some(tool => tool.function.name === "spawn_subagent"));
+    return planProviderReply("restored-parent-plan", "submit_runtime_v2_work_plan", simplePlanSubmission());
+  }, versionedPlanFixtureTool, {
+    ...preferredPlanningDelegation,
+    initialCheckpoint: checkpointThrough(result.checkpoint, settled.sequence),
+  });
+  assert.equal(restored.checkpoint.aggregate.phase, "reviewing");
+  assert.deepEqual(restored.checkpoint.aggregate.subagents, []);
+  assert.ok(restored.logs.some(log => log.eventName === "runtime_v2_plan_provider_request_opened" && log.data.optionalDelegationOfferRejected));
 });
 
 test("approved Plan revision admits a model proposal backed by the exact changed-target read", { timeout: 30_000 }, async () => {
@@ -6686,6 +6834,100 @@ test("ordinary advisory-only Plan seals as reviewable once without blocking on d
   assert.equal(result.state.activeActionRequest?.kind, "plan_review");
   assert.equal(result.checkpoint.aggregate.events.filter(entry => entry.type === "run.completed").length, 0);
   assert.equal(result.checkpoint.aggregate.events.filter(entry => entry.type === "turn.completed").length, 0);
+});
+
+test("ordinary Plan repairs dependency and project Editor structure once after an interrupted model response", async () => {
+  const candidate = simplePlanSubmission();
+  const invalid = structuredClone(candidate);
+  invalid.changes[0].dependsOn = [1];
+  invalid.validations[0].useProjectEditor = true;
+  const boundedOutput = { content: "", semanticContent: "", reasoningContent: "Working",
+    clientStopReason: "reasoning_only_timeout", toolCalls: [], usage: {} };
+  const requests = [];
+  const result = await runProductionPlanScenario(async (messages) => {
+    requests.push(messages);
+    if (requests.length === 1) return boundedOutput;
+    if (requests.length === 2) return planProviderReply("invalid-project-plan", "submit_runtime_v2_work_plan", invalid);
+    assert.match(JSON.stringify(messages), /steps\[0\]\.dependsOn/);
+    assert.match(JSON.stringify(messages), /validations\[0\]\.useProjectEditor/);
+    return planProviderReply("corrected-project-plan", "submit_runtime_v2_work_plan", candidate);
+  }, planFixtureTool);
+  assert.equal(requests.length, 3);
+  assert.equal(result.checkpoint.aggregate.phase, "reviewing");
+  const rejection = result.checkpoint.aggregate.events.find(event => event.type === "tool.completed" &&
+    event.failureReasonCode === "runtime_v2_plan_submission_validation_rejected");
+  const restored = await runProductionPlanScenario(async () =>
+    planProviderReply("restored-project-plan", "submit_runtime_v2_work_plan", candidate),
+  planFixtureTool, { initialCheckpoint: checkpointThrough(result.checkpoint, rejection.sequence) });
+  assert.equal(restored.checkpoint.aggregate.phase, "reviewing");
+
+  let invalidRequests = 0;
+  const exhausted = await runProductionPlanScenario(async () => {
+    invalidRequests++;
+    assert.ok(invalidRequests <= 2, "ordinary Plan must stop after its one structural correction");
+    const rejected = structuredClone(invalid);
+    rejected.planMarkdown += ` Attempt ${invalidRequests}.`;
+    return planProviderReply(`invalid-plan-${invalidRequests}`, "submit_runtime_v2_work_plan", rejected);
+  }, planFixtureTool);
+  assert.equal(invalidRequests, 2);
+  assert.equal(exhausted.checkpoint.aggregate.terminalOutcome.resultKind, "partial");
+  assert.equal(exhausted.checkpoint.aggregate.sealedWorkPlan, null);
+  assert.equal(exhausted.checkpoint.aggregate.events.filter(event => event.type === "run.completed").length, 1);
+});
+
+test("oversized WorkPlan gets one compact correction in the same Run, including after cold restore", async () => {
+  const compact = simplePlanSubmission("src/size-bounded-owner.js");
+  compact.assumptions = ["Retain the agreed limit in both implementation and acceptance."];
+  const oversized = {
+    ...compact,
+    planMarkdown: compact.planMarkdown + "\n\n" + "Excess implementation explanation. ".repeat(450),
+  };
+  const reply = (id, candidate) => planProviderReply(id, "submit_runtime_v2_work_plan", candidate);
+  const assertGuidance = (messages, code = "plan_structure_size_limit") => {
+    const feedback = messages.find(message => message.role === "tool" && message.tool_call_id === "oversized-plan");
+    assert.ok(feedback);
+    const diagnostic = JSON.parse(feedback.content.replace(/^WORK_PLAN_REJECTED: /, "")).diagnostics[0];
+    assert.deepEqual([diagnostic.code, diagnostic.fieldPath], [code, "$"]);
+    assert.match(diagnostic.message, /14,000-character/);
+    assert.match(diagnostic.message, /Shorten.*planMarkdown.*keep.*confirmed choices/i);
+  };
+  let requests = 0;
+  const live = await runProductionPlanScenario(async (messages) => {
+    if (++requests === 1) return reply("oversized-plan", oversized);
+    assert.equal(requests, 2);
+    assertGuidance(messages);
+    return reply("compact-plan", compact);
+  }, planFixtureTool);
+  assert.equal(requests, 2);
+  assert.equal(live.checkpoint.aggregate.phase, "reviewing");
+  assert.deepEqual(live.checkpoint.aggregate.sealedWorkPlan.draft.assumptions, compact.assumptions);
+  assert.deepEqual(live.checkpoint.aggregate.sealedWorkPlan.draft.steps[0].targets, compact.changes[0].targets);
+  assert.equal(live.checkpoint.aggregate.sealedWorkPlan.draft.validations[0].command, compact.validations[0].command);
+  assert.equal(live.checkpoint.aggregate.events.filter(event => event.type === "run.started").length, 1);
+  assert.equal(live.checkpoint.aggregate.events.some(event => event.type === "work_plan.approved"), false);
+  const rejected = live.checkpoint.aggregate.events.find(event => event.type === "tool.completed" &&
+    event.failureReasonCode === "runtime_v2_plan_submission_validation_rejected");
+  assert.ok(rejected);
+  for (const code of ["plan_structure_size_limit", "plan_structure_invalid"]) {
+    const oldFeedback = rejected.modelContent.replace('"plan_structure_size_limit"', `"${code}"`);
+    const historicalEvents = live.checkpoint.aggregate.events.map(event => event === rejected
+      ? { ...event, modelContent: oldFeedback, presentation: { ...event.presentation, message: oldFeedback } }
+      : event);
+    const interrupted = checkpointThrough({
+      ...live.checkpoint, aggregate: { ...live.checkpoint.aggregate, events: historicalEvents },
+    }, rejected.sequence);
+    let restoredRequests = 0;
+    const restored = await runProductionPlanScenario(async (messages) => {
+      assert.equal(++restoredRequests, 1, "the second size rejection must close the one correction");
+      assertGuidance(messages, code);
+      return reply("still-oversized-plan", { ...oversized, planMarkdown: oversized.planMarkdown + " Still too long." });
+    }, planFixtureTool, { initialCheckpoint: interrupted });
+    assert.equal(restoredRequests, 1);
+    assert.equal(restored.settlement.outcome.resultKind, "partial");
+    assert.equal(restored.checkpoint.aggregate.sealedWorkPlan, null);
+    assert.equal(restored.checkpoint.aggregate.events.filter(event => event.type === "run.completed").length, 1);
+    assert.equal(restored.savedDocuments.length, 1);
+  }
 });
 
 for (const firstStop of ["length", "reasoning_only_timeout"]) test(`Plan responds to first pre-action ${firstStop} with bounded recovery and safe reads`, async () => {

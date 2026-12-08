@@ -1233,3 +1233,49 @@ test("Execute keeps safe reads beside leased mutations after its source-gap pass
     ["read_file", "grep_search", "apply_patch", "replace_in_file"],
   );
 });
+
+test("provider tool batches retain one novel companion update_tasks call without masking repeated primary actions", () => {
+  const edit = {
+    id: "edit-1",
+    name: "replace_in_file",
+    arguments: { path: "Assets/Scripts/PowerUp.cs", search_text: "a", replace_text: "b" },
+  };
+  const updateTasks = {
+    id: "tasks-1",
+    name: "update_tasks",
+    arguments: {
+      tasks: [
+        { id: "t1", title: "Inspect console error", status: "completed" },
+        { id: "t2", title: "Fix PowerUp.cs", status: "in_progress" },
+      ],
+    },
+  };
+
+  const editThenTasks = surface.boundRuntimeV2ProviderToolCalls([edit, updateTasks]);
+  assert.deepEqual(editThenTasks.accepted, [edit, updateTasks]);
+  assert.deepEqual(editThenTasks.discarded, []);
+  assert.equal(editThenTasks.selection, "first");
+
+  const tasksThenEdit = surface.boundRuntimeV2ProviderToolCalls([updateTasks, edit]);
+  assert.deepEqual(tasksThenEdit.accepted, [updateTasks, edit]);
+  assert.deepEqual(tasksThenEdit.discarded, []);
+  assert.equal(tasksThenEdit.selection, "first");
+
+  const read1 = { id: "read-1", name: "read_file", arguments: { path: "Assets/Scripts/PowerUp.cs" } };
+  const read2 = { id: "read-2", name: "read_file", arguments: { path: "Assets/Scripts/Paddle.cs" } };
+  const readThenTasks = surface.boundRuntimeV2ProviderToolCalls([read1, updateTasks]);
+  assert.deepEqual(readThenTasks.accepted, [read1, updateTasks]);
+  assert.equal(readThenTasks.selection, "first");
+
+  const multiReadThenTasks = surface.boundRuntimeV2ProviderToolCalls([read1, read2, updateTasks]);
+  assert.deepEqual(multiReadThenTasks.accepted, [read1, read2, updateTasks]);
+  assert.equal(multiReadThenTasks.selection, "safe_batch");
+
+  const editIdentity = surface.runtimeV2ProviderToolCallIdentity(edit);
+  const repeatedPrimary = surface.boundRuntimeV2ProviderToolCalls(
+    [edit, updateTasks],
+    new Set([editIdentity]),
+  );
+  assert.deepEqual(repeatedPrimary.accepted, []);
+  assert.equal(repeatedPrimary.selection, "all_attempted");
+});

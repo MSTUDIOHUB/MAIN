@@ -802,6 +802,26 @@ test("initial and restored Turn projections preserve validated intent metadata c
   assert.equal(restored.turn.intentSummary, initialTurn.intentSummary);
 });
 
+test("Plan adjustment projection recovers the exact parent from a legacy queued Turn", () => {
+  const admittedInstruction = instruction("feedback", 145, {
+    source: "plan_adjustment", payload: { text: "Keep other confirmed choices.",
+      dispatchHints: { resolvedIntent: "plan", parentPlanTurnId: "reviewed-plan" } },
+  });
+  const admittedReceipt = receipt("feedback", 145);
+  const input = { instruction: admittedInstruction, receipt: admittedReceipt, language: "en" };
+  const projected = buildWorkspaceInstructionConversationTurn(input);
+  assert.equal(projected.parentPlanTurnId, "reviewed-plan");
+  const entry = { instruction: admittedInstruction, receipt: admittedReceipt, status: "queued", claim: null,
+    enqueuedAt: 145, persistedAt: 146, updatedAt: 146 };
+  const legacy = { ...projected, parentPlanTurnId: undefined };
+  const reconcile = turn => reconcileWorkspaceInstructionProjection({ entry, taskFlow: [], conversationTurns: [turn], language: "en" });
+  const restored = reconcile(legacy);
+  assert.equal(restored.disposition, "ready");
+  assert.equal(restored.turn.parentPlanTurnId, "reviewed-plan");
+  assert.equal(reconcile({ ...legacy, parentPlanTurnId: "another-review" }).disposition, "conflict");
+  assert.equal(buildWorkspaceInstructionConversationTurn({ ...input, instruction: { ...admittedInstruction, source: "composer" } }).parentPlanTurnId, undefined);
+});
+
 test("Turn projection rejects unknown intent strings without granting a runtime mode", () => {
   const unknownInstruction = instruction("unknown-intent", 147, {
     payload: {

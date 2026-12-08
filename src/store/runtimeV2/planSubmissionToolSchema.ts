@@ -47,7 +47,7 @@ export const SUBMIT_WORK_PLAN_TOOL: ToolDefinition = {
               dependsOn: {
                 type: "array",
                 items: { type: "integer" },
-                description: "可选，前置步骤的 0-based 索引列表；省略表示 []（无前置依赖），运行时不会自动推断。当存在共享接口、基类或总装注册入口时，消费模块和总装步必须显式依赖定义它们的前置步骤。",
+                description: "前置步骤的零基索引，每个值必须小于当前步骤下标。例如 changes[0] 填 []，changes[1] 依赖它时填 [0]。先列共享接口或基类，再列消费和总装步骤。省略表示 []，运行时不会自动推断依赖。",
               },
               criterionIds: {
                 type: "array",
@@ -68,15 +68,15 @@ export const SUBMIT_WORK_PLAN_TOOL: ToolDefinition = {
               kind: {
                 type: "string",
                 enum: ["finite_command", "browser", "desktop", "assertion", "advisory"],
-                description: "finite_command、browser、desktop 可提供必要验收；assertion、advisory 仅作说明，不提供必要验收覆盖。计划阶段只描述验证，不执行。",
+                description: "finite_command、browser、desktop 可提供必要验收；assertion、advisory 仅作说明，不提供必要验收覆盖。Unity 或团结 PlayMode 的 useProjectEditor 路线必须使用 finite_command。计划阶段只描述验证，不执行。",
               },
               command: {
                 type: "string",
-                description: "可选，用于验证的构建/测试/检查命令（如 npm run build）",
+                description: "finite_command 的单条构建、测试或检查命令。项目 Editor PlayMode 必须填写 unity test . --mode PlayMode --filter SuiteName，将 SuiteName 换成计划实际覆盖的测试套件。",
               },
               cwd: { type: "string", description: "工作区相对目录，根目录用 ." },
               expectedTestCases: { type: "integer", description: "为 Unity 测试定义了确定的用例集时填正整数用例数。运行时要求该数量全部通过。" },
-              useProjectEditor: { type: "boolean", description: "Unity 或团结 PlayMode 验收设置为 true。命令用 unity test . --mode PlayMode --filter SuiteName，填写确定的正整数用例数。审批涵盖同一工程版本和测试筛选的在线与批处理方式。" },
+              useProjectEditor: { type: "boolean", description: "仅用于 Unity 或团结的 finite_command PlayMode 测试。true 时同时填写 command: unity test . --mode PlayMode --filter SuiteName、cwd: . 和正整数 expectedTestCases。在线和批处理共用工程版本、套件与用例数。" },
               expectedOutcome: {
                 type: "string",
                 description: "预期的验证通过结果与失败判据（能区分改动前后行为是否生效）。",
@@ -95,6 +95,11 @@ export const SUBMIT_WORK_PLAN_TOOL: ToolDefinition = {
             },
             required: ["expectedOutcome"],
           },
+        },
+        assumptions: {
+          type: "array",
+          items: { type: "string" },
+          description: "可选，明确列出可直接采用的、容易调整的默认值。已确认的用户要求写入计划和验收标准，重大未决选择先提问。",
         },
         questions: {
           type: "array",

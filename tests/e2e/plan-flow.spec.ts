@@ -34,17 +34,17 @@ test.beforeEach(async ({ page }) => {
         for (const key of Object.keys(files)) {
           if (key.startsWith(".MAIN/plans/")) delete files[key];
         }
-        return null;
+        return { removedDocumentIds: [], removedLegacyFiles: 1, protectedPlanFiles: 0 };
       }
       return null;
     };
   });
 });
 
-test("PlanPanel adjustment input can be clicked, focused, and submitted", async ({ page }) => {
+test("Plan review feedback opens in the Capsule and can be submitted", async ({ page }) => {
   await page.goto("/?e2eScenario=plan-flow");
 
-  await expect(page.getByTestId("turn-elapsed-time")).toHaveText("0s");
+  await expect(page.getByTestId("turn-state-anchor").getByTestId("turn-elapsed-time")).toHaveCount(0);
   await expect(page.locator("body")).not.toContainText("[PROPOSAL START]");
   await expect(page.locator("body")).not.toContainText("<user_options>");
   await expect(page.locator("body")).not.toContainText("<tool_use>");
@@ -53,6 +53,7 @@ test("PlanPanel adjustment input can be clicked, focused, and submitted", async 
   await expect(page.getByTestId("plan-save-button")).toHaveAttribute("data-save-state", "saved");
 
   await expect(page.getByTestId("execution-capsule-awaiting-choice")).toHaveCount(0);
+  await page.getByTestId("plan-adjust-open").click();
   const adjustmentInput = page.getByTestId("plan-adjust-input");
   await expect(adjustmentInput).toBeVisible();
   await adjustmentInput.click();
@@ -87,16 +88,25 @@ test("PlanPanel adjustment input can be clicked, focused, and submitted", async 
     });
 });
 
-test("PlanPanel review actions stay legible in light, dark, and black themes", async ({ page }, testInfo) => {
+test("Plan reading and Capsule review stay legible in light, dark, and black themes", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto("/?e2eScenario=plan-flow");
 
   const panel = page.getByTestId("plan-review-panel");
+  const capsule = page.getByTestId("plan-review-capsule");
   await expect(panel).toHaveCount(1);
   await expect(page.getByTestId("execution-capsule-awaiting-choice")).toHaveCount(0);
-  await expect(page.getByTestId("plan-approve-button")).toContainText("确认方案并继续执行");
-  await expect(page.getByTestId("plan-adjust-submit")).toContainText("提交意见");
-  await expect(page.getByTestId("plan-reject-button")).toContainText("拒绝并保留");
+  await expect(capsule.getByTestId("plan-review-capsule-approve")).toHaveText("审阅并批准");
+  const approveBounds = (await capsule.getByTestId("plan-review-capsule-approve").boundingBox())!;
+  const adjustBounds = (await capsule.getByTestId("plan-adjust-open").boundingBox())!;
+  expect(Math.abs(approveBounds.width - adjustBounds.width)).toBeLessThan(2);
+  expect(approveBounds.y + approveBounds.height).toBeLessThan(adjustBounds.y);
+  await expect(page.getByRole("button", { name: "审阅并批准", exact: true })).toHaveCount(1);
+  await expect(panel.getByTestId("plan-approve-button")).toHaveCount(0);
+  await expect(panel.getByTestId("plan-adjust-input")).toHaveCount(0);
+  await expect(page.getByTestId("plan-panel-heading")).toHaveText("计划");
+  await page.getByLabel("文件", { exact: true }).click();
+  await page.getByTestId("plan-adjust-open").click();
 
   for (const themeMode of ["light", "dark", "black"] as const) {
     await page.evaluate((mode) => (window as any).__CODELY_E2E__?.setThemeMode?.(mode), themeMode);
@@ -105,8 +115,9 @@ test("PlanPanel review actions stay legible in light, dark, and black themes", a
       .toBe(themeMode);
     await expect(panel).toBeVisible();
     await expect(page.getByTestId("plan-adjust-input")).toBeEditable();
-    await expect(page.getByTestId("plan-approve-button")).toBeInViewport();
+    await expect(capsule.getByTestId("plan-review-capsule-approve")).toBeInViewport();
     await panel.screenshot({ path: testInfo.outputPath(`plan-panel-review-${themeMode}.png`) });
+    await capsule.screenshot({ path: testInfo.outputPath(`plan-capsule-${themeMode}.png`) });
   }
 });
 
@@ -116,14 +127,15 @@ for (const viewportWidth of [900, 1100] as const) {
     await page.goto("/?e2eScenario=plan-flow");
 
     const shell = page.getByTestId("right-panel");
+    await expect(page.getByTestId("plan-review-capsule-approve")).toBeVisible();
+    if (!await shell.isVisible()) await page.getByTestId("top-plan-panel-button").click();
     await expect(shell).toBeVisible();
     await expect(shell).toHaveAttribute("data-panel-tab", "plan");
     await expect(shell).toHaveAttribute("data-turn-lifecycle", "action_required");
     await expect(shell).toHaveAttribute("data-action-kind", "plan_review");
     await expect(page.getByTestId("right-panel-resizer")).toBeHidden();
     await expect(page.getByTestId("plan-review-panel")).toHaveAttribute("data-plan-presentation", "review");
-    await expect(page.getByTestId("plan-approve-button")).toBeVisible();
-    await expect(page.getByTestId("plan-approve-button")).toBeInViewport();
+    await expect(shell.getByTestId("plan-approve-button")).toHaveCount(0);
     await expect
       .poll(async () => shell.evaluate((element) => getComputedStyle(element).position))
       .toBe("fixed");
@@ -134,6 +146,8 @@ for (const viewportWidth of [900, 1100] as const) {
 
     await page.getByTestId("right-panel-close").click();
     await expect(shell).toHaveCount(0);
+    await page.getByTestId("plan-review-capsule-approve").click();
+    await expect(page.getByTestId("plan-approve-button")).toBeInViewport();
   });
 }
 
@@ -158,11 +172,13 @@ test("plan flow supports save then approve and finish", async ({ page }) => {
     .toBe(1);
 
   await expect(page.getByTestId("execution-capsule-awaiting-choice")).toHaveCount(0);
-  await expect(page.getByTestId("plan-approve-button")).toBeVisible();
+  await expect(page.getByTestId("plan-approve-button")).toHaveCount(0);
+  await expect(page.getByTestId("plan-reject-button")).toBeHidden();
+  await page.getByTestId("plan-review-more").click();
   await expect(page.getByTestId("plan-reject-button")).toBeVisible();
   await expect(page.getByTestId("plan-reject-delete-button")).toBeVisible();
-  await expect(page.getByTestId("plan-adjust-input")).toBeVisible();
-  await expect(page.getByTestId("plan-adjust-input")).toHaveAttribute("placeholder", "说明需要如何调整，或提出其他要求");
+  await expect(page.getByTestId("plan-adjust-input")).toHaveCount(0);
+  await page.getByTestId("plan-review-more").press("Escape");
   // Adjustment is covered by the dedicated test above. Submitting one here
   // would intentionally invalidate this exact review lease, so approving the
   // stale bytes afterward would contradict the production contract.
@@ -171,7 +187,8 @@ test("plan flow supports save then approve and finish", async ({ page }) => {
     () => (window as any).__CODELY_E2E__?.getSnapshot?.().taskFlowUserCount ?? 0,
   );
 
-  await expect(page.getByTestId("plan-approve-button")).toBeVisible();
+  await page.getByTestId("plan-review-capsule-approve").click();
+  await expect(page.getByTestId("plan-approval-dialog")).toBeVisible();
   await page.getByTestId("plan-approve-button").click();
 
   await expect
@@ -247,14 +264,14 @@ test("clearing plan files from file panel removes the global plan toolbar button
   await page.goto("/?e2eScenario=plan-flow");
 
   await expect(page.getByTestId("top-plan-panel-button")).toBeVisible();
-  await expect(page.getByText("计划工作区").first()).toBeVisible();
+  await expect(page.getByTestId("plan-panel-heading")).toBeVisible();
 
   await page.getByLabel("文件").click();
   await expect(page.getByTestId("workspace-clear-plan-files-button")).toBeVisible();
   await page.getByTestId("workspace-clear-plan-files-button").click();
 
   await expect(page.getByTestId("top-plan-panel-button")).toHaveCount(0);
-  await expect(page.getByText("计划工作区")).toHaveCount(0);
+  await expect(page.getByTestId("plan-panel-heading")).toHaveCount(0);
   await expect
     .poll(async () =>
       page.evaluate(() => {

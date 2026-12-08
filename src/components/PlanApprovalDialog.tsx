@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { PlanReviewActionRequest } from "../lib/actionRequest";
 import MarkdownRenderer from "./MarkdownRenderer";
@@ -8,13 +8,16 @@ export default function PlanApprovalDialog({ request, markdown, language, onClos
   markdown: string;
   language: "zh" | "en";
   onClose: () => void;
-  onApprove: (request: PlanReviewActionRequest) => void;
+  onApprove: (request: PlanReviewActionRequest) => Promise<boolean> | boolean | void;
 }) {
   const zh = language === "zh";
   const dialogRef = useRef<HTMLDialogElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
   const descriptionId = useId();
+  const submitting = useRef(false);
+  const [pending, setPending] = useState(false);
+  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -28,7 +31,23 @@ export default function PlanApprovalDialog({ request, markdown, language, onClos
     };
   }, []);
 
-  const button = "rounded-lg border px-3 py-2 text-xs font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2";
+  const confirm = async () => {
+    if (submitting.current) return;
+    submitting.current = true;
+    setPending(true);
+    setFailed(false);
+    try {
+      if (await onApprove(request) === false) setFailed(true);
+      else onClose();
+    } catch {
+      setFailed(true);
+    } finally {
+      submitting.current = false;
+      setPending(false);
+    }
+  };
+
+  const button = "min-h-8 rounded-md border px-3 py-1.5 text-xs font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] disabled:opacity-50";
   const isManualVerification = markdown.includes("人工 / 外部验证模式");
   const hasSameTurnRepairPreAuth = markdown.includes("本轮修复预授权");
   return createPortal(
@@ -36,7 +55,7 @@ export default function PlanApprovalDialog({ request, markdown, language, onClos
       data-request-id={request.requestId} data-artifact-hash={request.artifactHash}
       className="fixed inset-0 m-auto w-[calc(100%-2rem)] max-w-4xl overflow-hidden rounded-xl border p-0 shadow-2xl backdrop:bg-black/65"
       style={{ borderColor: "var(--surface-border)", background: "var(--surface-1)", color: "var(--surface-text)" }}
-      onCancel={event => { event.preventDefault(); onClose(); }}>
+      onCancel={event => { event.preventDefault(); if (!submitting.current) onClose(); }}>
       <div className="flex max-h-[85vh] flex-col">
         <header className="border-b px-5 py-4" style={{ borderColor: "var(--surface-border)" }}>
           <h2 id={titleId} className="text-sm font-semibold">{zh ? "审阅计划" : "Review plan"}</h2>
@@ -64,8 +83,11 @@ export default function PlanApprovalDialog({ request, markdown, language, onClos
           <MarkdownRenderer content={markdown} sourceId={`plan-review:${request.requestId}`} />
         </div>
         <footer className="flex flex-wrap justify-end gap-2 border-t px-5 py-3" style={{ borderColor: "var(--surface-border)" }}>
-          <button ref={closeRef} type="button" className={button} style={{ borderColor: "var(--surface-border)" }} onClick={onClose}>{zh ? "稍后审阅" : "Review later"}</button>
-          <button type="button" className={`${button} theme-plan-primary`} onClick={() => onApprove(request)}>{zh ? "批准执行" : "Approve & execute"}</button>
+          {failed && <p role="alert" className="w-full text-xs text-[var(--surface-text-muted)]">{zh ? "未能确认此版计划，请重试。" : "Could not confirm this revision. Try again."}</p>}
+          <button ref={closeRef} type="button" disabled={pending} className={`${button} hover:bg-[var(--surface-3)]`} style={{ borderColor: "var(--surface-border)" }} onClick={onClose}>{zh ? "稍后审阅" : "Review later"}</button>
+          <button type="button" data-testid="plan-approve-button" disabled={pending} className={`${button} theme-plan-primary`} onClick={() => void confirm()}>
+            {pending ? zh ? "正在确认…" : "Confirming…" : zh ? "确认并执行" : "Confirm and execute"}
+          </button>
         </footer>
       </div>
     </dialog>, document.body,

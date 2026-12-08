@@ -1,4 +1,7 @@
-import type { RuntimeV2NormalizedToolCall } from "../../lib/runtime-v2";
+import {
+  UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
+  type RuntimeV2NormalizedToolCall,
+} from "../../lib/runtime-v2";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import { isRuntimeV2ReadOnlyToolCall } from "../../lib/runtime-v2/workspaceReadPolicy";
 import {
@@ -101,6 +104,52 @@ export function boundRuntimeV2ProviderToolCalls(
       accepted: [],
       discarded: [],
       selection: "empty",
+    };
+  }
+  const hasUpdateTasks = calls.some((call) => call.name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME);
+  const primaryCalls = hasUpdateTasks
+    ? calls.filter((call) => call.name !== UPDATE_RUNTIME_V2_TASKS_TOOL_NAME)
+    : [];
+  if (hasUpdateTasks && primaryCalls.length > 0) {
+    const primaryResult = boundRuntimeV2ProviderToolCalls(
+      primaryCalls,
+      attemptedIdentities,
+      rejectedIdentities,
+      options,
+    );
+    if (primaryResult.accepted.length === 0) {
+      return {
+        accepted: [],
+        discarded: [...calls],
+        selection: primaryResult.selection,
+      };
+    }
+    let selectedUpdateTasksIndex: number | null = null;
+    for (let idx = calls.length - 1; idx >= 0; idx -= 1) {
+      const call = calls[idx]!;
+      if (call.name !== UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) continue;
+      const identity = runtimeV2ProviderToolCallIdentity(call);
+      if (rejectedIdentities.has(identity) || attemptedIdentities.has(identity)) {
+        continue;
+      }
+      selectedUpdateTasksIndex = idx;
+      break;
+    }
+    const acceptedPrimary = new Set(primaryResult.accepted);
+    const accepted: RuntimeV2NormalizedToolCall[] = [];
+    const discarded: RuntimeV2NormalizedToolCall[] = [];
+    calls.forEach((call, idx) => {
+      if (idx === selectedUpdateTasksIndex || acceptedPrimary.has(call)) {
+        accepted.push(call);
+      } else {
+        discarded.push(call);
+      }
+    });
+    return {
+      accepted,
+      discarded,
+      ...(primaryResult.freshReadCalls ? { freshReadCalls: primaryResult.freshReadCalls } : {}),
+      selection: primaryResult.selection,
     };
   }
   const eligibleIndices = calls.flatMap((call, index) =>

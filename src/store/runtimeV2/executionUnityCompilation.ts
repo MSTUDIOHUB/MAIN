@@ -1,7 +1,7 @@
 import { runUnityEditorOperation } from "../../lib/ipc";
 import { executeTool } from "../../lib/toolExecutor";
 import { deriveRuntimeV2PlanExecutionFrontier, type RuntimeV2Command, type RuntimeV2EventDraft } from "../../lib/runtime-v2";
-import { deriveUnityCompilation, deriveUnityShaderImport, runtimeV2PipelineCompilerBaseline, unityCheckTargetInProject, unityCompilationMessage, unityCompilationTarget, unityShaderImportTarget, UNITY_COMPILE_PROJECT_TOOL, type UnityCompilationResult } from "../../lib/runtime-v2/unityCompilation";
+import { deriveUnityCompilation, deriveUnityShaderImport, runtimeV2PipelineCompilerBaseline, unityCheckTargetInProject, unityCompilationMessage, unityCompilationTarget, unityEditorCheckSourceSummary, unityShaderImportTarget, UNITY_COMPILE_PROJECT_TOOL, type UnityCompilationResult } from "../../lib/runtime-v2/unityCompilation";
 import { freshRuntimeV2PipelineConsoleSample, runtimeV2EditorConsoleEvidence, runtimeV2EditorDiagnosticScope, sameRuntimeV2ConsoleEditor, type RuntimeV2EditorConsoleEvidence } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { UNITY_CLI_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { workspaceUnityCliConsoleBinding, workspaceUnityOfficialConsoleBinding } from "../../lib/workspaceMcp";
@@ -53,7 +53,12 @@ export async function confirmRuntimeV2BoundUnityConsole(
       };
       let sample = await probe();
       if (sample && sample.sampledAt < startedAt && retryStaleSample && !probeSignal.aborted) sample = await probe();
-      if (sample && sample.sampledAt >= startedAt) return sample;
+      if (sample && sample.sampledAt >= startedAt) {
+        ports.logStoreEvent("runtime_v2_unity_console_confirmed", {
+          sessionKey: ports.context.runSessionKey, turnId: ports.context.turnId, toolName,
+        });
+        return sample;
+      }
     } catch {
       signal.throwIfAborted();
     }
@@ -86,15 +91,15 @@ export async function executeUnityCompilation(
     !authorization.policy.disabledRiskLevels.includes("shell") &&
     !runtimeV2ToolCapabilityRestriction(ports, "run_command", args) &&
     !runtimeV2ToolApprovalCapability(ports, "run_command", args);
-  // A closed Editor takes a full batch boot. Defer only for pending changes
-  // in the same project, so another project's write cannot consume this check.
+  // The approved C# frontier already coalesces pending writes before this
+  // command. A scheduled check must flush that debt even with a closed Editor.
   const projectHint = (path: string) => {
     const segments = path.split("/");
     const assets = segments.flatMap((part, index) => /^(?:Assets|Packages)$/i.test(part) ? [index] : []);
     return assets.length === 1 ? segments.slice(0, assets[0]).join("/") || "." : null;
   };
   const currentProjectHint = boundary.targets[0] ? projectHint(boundary.targets[0]) : null;
-  const deferClosed = deriveRuntimeV2PlanExecutionFrontier(aggregate)?.steps.some(step =>
+  const deferClosed = !(kind === "csharp" && aggregate.strategy === "plan" && aggregate.workPlan?.status === "approved") && deriveRuntimeV2PlanExecutionFrontier(aggregate)?.steps.some(step =>
     step.status !== "completed" && step.targets.some(path => {
       const target = resolveTarget(path, workspace);
       return !!target && (shader || currentProjectHint !== null && projectHint(target) === currentProjectHint);
@@ -139,14 +144,17 @@ export async function executeUnityCompilation(
             const matchesBinding = !consoleBinding || output.editor === "connected" &&
               output.editorPid === consoleBinding.editorPid && output.editorVersion === consoleBinding.editorVersion &&
               (output.projectRoot ?? ".") === ".";
+            const source = output.editor === "closed" ? "unity_editor_batch" : "unity_cli";
             if (output.status === "passed" || consoleBinding && output.status === "failed") {
               if (verifiedTargets && verifiedEditor && matchesBinding && (output.status === "failed" || verifiesIncludes)) {
-                nativeResult = output;
+                nativeResult = { ...output, source };
               } else if (consoleBinding) {
                 nativeResult = { status: "unavailable", message: "UNITY_EDITOR_INSTANCE_CHANGED: the Editor result did not match the Console binding and checked source versions." };
               }
             } else {
-              nativeResult = output;
+              nativeResult = output.status === "failed" && verifiedTargets && verifiedEditor
+                ? { ...output, source }
+                : output;
             }
           }
         } catch (error) {
@@ -163,10 +171,11 @@ export async function executeUnityCompilation(
           boundary.targets.some(path => !unityCheckTargetInProject(path)) ||
           nativeResult.projectRoot && nativeResult.projectRoot !== ".") return nativeResult;
       try {
-        return await observeBoundUnityMcpDiagnostics({
+        const mcpResult = await observeBoundUnityMcpDiagnostics({
           ports, signal, deadlineAt, workspace, kind, targets: boundary.targets, expectedVersions: boundary.expectedVersions,
           importTargets: boundary.importTargets,
-        }) ?? nativeResult;
+        });
+        return mcpResult ? { ...mcpResult, projectRoot: ".", source: "unity_mcp" } : nativeResult;
       } catch (error) {
         signal.throwIfAborted();
         const reasonCode = error instanceof Error ? /^MCP_UNITY_[A-Z_]+\b/.exec(error.message)?.[0] : undefined;
@@ -187,11 +196,12 @@ export async function executeUnityCompilation(
   const message = result.status === "passed"
     ? (shader ? (en ? "Shader import verified" : "已验证 Shader 导入") : (en ? "Compilation passed" : "编译通过"))
     : unityCompilationMessage(result) || (en ? "No verified Editor check result." : "未取得可验证的 Editor 检查结果。");
+  const sourceSummary = unityEditorCheckSourceSummary(result, en ? "en" : "zh");
   ports.logStoreEvent("runtime_v2_unity_compilation_completed", {
     sessionKey: command.run.sessionKey, turnId: command.run.turnId, runId: command.run.runId,
     commandKey: command.idempotencyKey, mutationSequence: boundary.sequence,
     status: result.status, checkKind: kind, projectRoot: result.projectRoot ?? null, editor: result.editor ?? null, editorPid: result.editorPid ?? null, editorInstanceId: result.editorInstanceId ?? null, targets: boundary.targets,
-    errorCount: result.errorCount ?? result.diagnostics?.length ?? 0,
+    errorCount: result.errorCount ?? result.diagnostics?.length ?? 0, source: result.source ?? null,
   });
   return {
     type: "tool.completed", run: command.run, idempotencyKey: command.idempotencyKey,
@@ -202,6 +212,7 @@ export async function executeUnityCompilation(
       : (result.status === "failed" ? "unity_compilation_failed" : "unity_compilation_unavailable") }),
     ...(silent ? {} : { presentation: {
       toolName: shader ? "unity_import_shader" : UNITY_COMPILE_PROJECT_TOOL, target: boundary.targets.join(", "), message,
+      ...(sourceSummary ? { receiptSummary: sourceSummary } : {}),
     } }),
   };
 }

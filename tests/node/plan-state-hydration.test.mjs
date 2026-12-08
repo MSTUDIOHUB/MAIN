@@ -180,11 +180,11 @@ test("plan UI distinguishes a candidate from an executable artifact without gues
 
   assert.match(rightPanelSource, /selectLatestPlanCandidatePreview\(latestPlanEntry\.blocks\)/);
   assert.match(planPanelSource, /data-plan-document-kind=/);
-  assert.match(planPanelSource, /这是模型生成的候选草稿，尚未形成通过校验的正式计划，不能审批或执行/);
+  assert.match(planPanelSource, /尚未形成通过校验的正式计划/);
   assert.doesNotMatch(planPanelSource, /候选草稿未通过计划校验/);
   assert.match(chatAreaSource, /计划草稿未通过校验/);
   assert.match(chatAreaSource, /block\.variant === "plan_quality_gate"/);
-  assert.match(chatAreaSource, /hasReviewablePlanArtifact && turn\.id === planArtifactOwnerTurnId/);
+  assert.match(chatAreaSource, /ownsReviewableArtifact: turn\.id === planArtifactOwnerTurnId/);
 });
 
 

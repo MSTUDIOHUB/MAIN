@@ -165,15 +165,19 @@ test("approved plan sidebar keeps progress compact and sends the exact review au
   });
 
   const originalTurn = page.locator('section[data-turn-id="sidebar-plan"]');
-  await expect(originalTurn.getByTestId("turn-intent-badge-plan")).toHaveText("计划");
+  await expect(originalTurn).toHaveAttribute("data-turn-presentation", "plan");
+  await expect(originalTurn.getByTestId("turn-state-anchor")).toContainText("交付游戏脚本和测试");
   const progress = page.getByTestId("plan-task-progress-toggle");
   await expect(progress).toContainText("1/2");
   await expect(progress).toContainText("必需验证 0/1");
   await expect(progress).toHaveAttribute("aria-expanded", "false");
   await expect(page.getByTestId("plan-task-row")).toHaveCount(0);
   await progress.press("Space");
-  await expect(page.getByTestId("plan-task-status")).toHaveText(["已实施", "待执行"]);
-  await expect(page.getByTestId("plan-required-validations")).toContainText("待验证");
+  for (const theme of ["light", "dark", "black"] as const) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.getByTestId("plan-task-status")).toHaveText(["改动已写入", "待执行"]);
+    await expect(page.getByTestId("plan-required-validations")).toContainText("待验证");
+  }
   await progress.click();
 
   const continueButton = page.getByTestId("continue-approved-work-plan");
@@ -182,7 +186,7 @@ test("approved plan sidebar keeps progress compact and sends the exact review au
   await expect(page.getByTestId("approved-work-plan-issues")).toContainText("game.py");
   const continuedTurn = page.locator('section[data-turn-id="sidebar-drift"]');
   await expect(continuedTurn.getByTestId("turn-state-anchor")).toBeVisible();
-  await expect(continuedTurn.getByTestId("turn-intent-badge-plan-revision")).toHaveCount(0);
+  await expect(continuedTurn).toHaveAttribute("data-turn-presentation", "blocked");
   await expect(progress).toHaveAttribute("aria-expanded", "false");
   await page.getByTestId("revise-approved-work-plan").click();
   expect(await page.evaluate(() => (window as any).__APPROVED_PLAN_SIDEBAR_ATTEMPTS__)).toEqual([
@@ -192,8 +196,8 @@ test("approved plan sidebar keeps progress compact and sends the exact review au
   const panel = page.getByTestId("plan-review-panel");
   await expect(panel).toHaveAttribute("data-turn-id", "sidebar-revision");
   const revisedTurn = page.locator('section[data-turn-id="sidebar-revision"]');
-  await expect(revisedTurn.getByTestId("turn-intent-badge-plan-revision")).toHaveText("复核修订");
-  await expect(revisedTurn.getByTestId("turn-intent-badge-plan")).toHaveCount(0);
+  await expect(revisedTurn).toHaveAttribute("data-turn-presentation", "plan");
+  await expect(revisedTurn.getByTestId("turn-state-anchor")).toBeVisible();
   await expect(panel).toContainText("修订后补齐游戏测试");
   await expect(progress).toContainText("0/1");
   await expect(progress).toHaveAttribute("aria-expanded", "false");

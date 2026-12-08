@@ -26,6 +26,7 @@ import {
   appendNovelRuntimeV2Evidence,
   hasMatchingRuntimeV2SealedPlanAuthority,
   isValidRuntimeV2PlanDraftSourceAdmission,
+  isValidRuntimeV2PlanRevisionAdmission,
   isValidRuntimeV2PlanDraftSourceObservation,
   isValidRuntimeV2SubagentCompletion,
   isValidRuntimeV2SubagentJob,
@@ -303,7 +304,7 @@ export function tryTransition(
       (event.planPurpose !== undefined && event.planPurpose !== "plan" && event.planPurpose !== "rules") ||
       (event.planInterviewMode !== undefined && (!isPlanInterviewMode(event.planInterviewMode) || event.strategy !== "plan" ||
         event.planPurpose === "rules" || (event.planInterviewMode === "grill_then_plan" && event.planPurpose !== undefined)))) return rejection(null, "invalid_event_schema");
-    if (!isValidRuntimeV2PlanDraftSourceAdmission(event)) return rejection(null, "invalid_event_schema");
+    if (!isValidRuntimeV2PlanDraftSourceAdmission(event) || !isValidRuntimeV2PlanRevisionAdmission(event)) return rejection(null, "invalid_event_schema");
     return { disposition: "applied", state: createInitialAggregate(event) };
   }
 

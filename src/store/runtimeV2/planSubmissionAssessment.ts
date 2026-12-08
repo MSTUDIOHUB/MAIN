@@ -102,7 +102,7 @@ export function assessPlanSubmission(input: {
   }
   try {
     diagnostics.push(...validateWorkPlanDraftV1(draft, input.evidence.map(item => item.id), input.evidence).map(issue => ({
-      code: "plan_structure_invalid", fieldPath: issue.path, criterionIds: [...input.criterionIds],
+      code: issue.code ?? "plan_structure_invalid", fieldPath: issue.path, criterionIds: [...input.criterionIds],
       message: /^validations\[\d+\]\.stepIndexes$/.test(issue.path) && draft.steps.length > 0
         ? `${issue.message} Reference changes[] using zero-based indexes from 0 to ${draft.steps.length - 1}.`
         : issue.message,

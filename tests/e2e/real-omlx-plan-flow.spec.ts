@@ -52,6 +52,7 @@ import { validateRealOmlxPlannedPermission, type RealOmlxApprovedPlanBinding, ty
 import { createRealOmlxChatTelemetry } from "./realOmlxChatTelemetry";
 import { canonicalChatNetworkRead, expectActualWebReadProviders, expectGlobalReadOnlyChatReply, type RealOmlxWebInvocation } from "./realOmlxChatReadOnlyAssertions";
 import { verifyUnityCollector } from "./realUnityCollectorOracle";
+import { multiballQuestionAnswer, multiballRequest } from "./realOmlxMultiballAnswers";
 import { observeRuntimeTask } from "./runtimeTaskObservation";
 import {
   classifyBenchmarkFirstResponse,
@@ -60,6 +61,7 @@ import {
   summarizeBenchmarkUsage,
   summarizeMainBenchmark,
 } from "../../scripts/coding-agent-benchmark.mjs";
+import { snapshotHashes, snapshotUnityProject } from "../../scripts/unity-project-snapshot.mjs";
 
 const runRealOmlx = process.env.MAIN_REAL_OMLX_E2E === "1";
 const omlxEndpoint = String(
@@ -93,6 +95,13 @@ const sourceNavigationBenchmark = process.env.REAL_OMLX_SOURCE_BENCH;
 const breakoutTask = "实现基本的打砖块游戏，使用2D Sprite做原型创作。UI使用legacy的unity ui，每次打掉砖块得到分数。如果有什么不清楚的向我提问";
 const breakoutReplayConfirmation = process.env.REAL_OMLX_BREAKOUT_REPLAY_CONFIRMATION === "1";
 const breakoutResumeSessionId = Number(process.env.REAL_OMLX_BREAKOUT_RESUME_SESSION_ID || 0);
+const multiballResumeSessionId = Number(process.env.REAL_OMLX_MULTIBALL_RESUME_SESSION_ID || 0);
+const multiballPriorEvidence = process.env.REAL_OMLX_MULTIBALL_PRIOR_EVIDENCE_DIR;
+const multiballRejectRetainedReview = process.env.REAL_OMLX_MULTIBALL_REJECT_RETAINED_REVIEW === "1";
+const multiballRequireRetainedChoices = process.env.REAL_OMLX_MULTIBALL_REQUIRE_RETAINED_CHOICES === "1";
+const multiballContinueApproved = process.env.REAL_OMLX_MULTIBALL_CONTINUE_APPROVED === "1";
+const multiballStopPaused = process.env.REAL_OMLX_MULTIBALL_STOP_PAUSED === "1";
+const multiballReviewFeedback = "保留原球，新增两球，总计三球，其他已确认条件照旧";
 const breakoutLegacyClarifier = "项目缺少 TextMeshPro 包（com.unity.textmeshpro），无法使用 TextMeshProUGUI 组件。你希望如何处理分数文本？A) 使用 legacy Text 组件（com.unity.ugui 内置，无需额外包）；B) 我帮你安装 TextMeshPro 包（需要联网，可能耗时）。";
 const breakoutLegacyRestatement = "沿用原指令：UI使用legacy的unity ui。";
 // Public tool call and decisions from the Nov 8 incident. Sequence 71 is
@@ -1393,7 +1402,7 @@ async function readRuntimeV2PlanReviewSnapshot(page: Page): Promise<any> {
   });
 }
 
-function assertFirstPlanWorkspaceTurnAdmission(snapshot: any): string {
+function assertFirstPlanWorkspaceTurnAdmission(snapshot: any, prompt = realOmlxRequest): string {
   const acceptanceReceipt = snapshot?.lastWorkspaceInstructionAcceptance?.accepted
     ? snapshot.lastWorkspaceInstructionAcceptance.receipt
     : null;
@@ -1430,7 +1439,7 @@ function assertFirstPlanWorkspaceTurnAdmission(snapshot: any): string {
   expect(String(admittedTurn?.title || "").trim()).not.toBe("");
   expect(admittedTurn?.intent).toBe("plan");
   expect(admittedTurn?.displayIntent).toBe("plan");
-  expect(admittedTurn?.userPrompt).toBe(realOmlxRequest);
+  expect(admittedTurn?.userPrompt).toBe(prompt);
   expect(String(admittedTurn?.status || "").trim()).not.toBe("");
   expect(snapshot?.conversationTurns).toBe(1);
   expect(ownedUserBlocks).toHaveLength(1);
@@ -1460,6 +1469,7 @@ test.skip(!runRealOmlx, "Set MAIN_REAL_OMLX_E2E=1 to run real local OMLX plan-fl
 
 test.beforeEach(async ({ page }, testInfo) => {
   const breakoutColdRestore = breakoutResumeSessionId > 0 && testInfo.title.startsWith("real OMLX Breakout incident Plan");
+  const coldSessionRestore = breakoutColdRestore || (multiballResumeSessionId > 0 && testInfo.title.startsWith("real OMLX TestCli multiball Plan benchmark"));
   const customWorkspace = process.env.REAL_OMLX_WORKSPACE;
   const workspacePath = customWorkspace && process.env.MAIN_DETERMINISTIC_PAUSE_E2E === "1"
     ? await fs.mkdtemp(path.join(path.resolve(customWorkspace), "independent-test-")) : customWorkspace
@@ -2316,7 +2326,7 @@ test.beforeEach(async ({ page }, testInfo) => {
     } finally { invocation.finishedAt = Date.now(); }
   });
 
-  await page.addInitScript(({ workspace, endpoint, apiKey, devServerUrl, fixture, limits, productionTools, skills, planOnly, breakoutColdRestore, sourceNavigationBenchmark }) => {
+  await page.addInitScript(({ workspace, endpoint, apiKey, devServerUrl, fixture, limits, productionTools, skills, planOnly, coldSessionRestore, sourceNavigationBenchmark }) => {
     const debugEntries = ((window as any).__REAL_OMLX_DEBUG_LOGS__ ??= []);
     (window as any).__REAL_OMLX_ACCEPTANCE_STATE__ ??= {
       authoringContractIds: [],
@@ -2371,7 +2381,7 @@ test.beforeEach(async ({ page }, testInfo) => {
     };
     // A neutral startup scope avoids a fresh seeded epoch for the archived
     // Session. The actual workspace picker then opens the saved project.
-    (window as any).__REAL_OMLX_WORKSPACE__ = breakoutColdRestore ? `${workspace}-cold-bootstrap` : workspace;
+    (window as any).__REAL_OMLX_WORKSPACE__ = coldSessionRestore ? `${workspace}-cold-bootstrap` : workspace;
     (window as any).__REAL_OMLX_CONFIG__ = { endpoint, apiKey, productionTools, skills };
 
     (window as any).__TAURI_EVENT_PLUGIN_INTERNALS__ ??= { unregisterListener: () => {} };
@@ -2440,13 +2450,13 @@ test.beforeEach(async ({ page }, testInfo) => {
       tail: ptyBuffer.slice(-8_000),
     });
     internals.invoke = async (cmd: string, args?: Record<string, unknown>) => {
-      if (breakoutColdRestore && cmd === "plugin:dialog|open") return workspace;
-      if (breakoutColdRestore && ["list_project_sessions", "rebuild_project_sessions_index"].includes(cmd)) {
+      if (coldSessionRestore && cmd === "plugin:dialog|open") return workspace;
+      if (coldSessionRestore && ["list_project_sessions", "rebuild_project_sessions_index"].includes(cmd)) {
         if (args?.workspace !== workspace) return [];
         const sessions = await (window as any).__MAIN_E2E_NATIVE_TOOL("list_project_sessions", args);
         return sessions.map(({ messages, runtimeSnapshot, ...metadata }: any) => ({ ...metadata, storageStatus: "ok" }));
       }
-      if (breakoutColdRestore && cmd === "load_project_session_page") {
+      if (coldSessionRestore && cmd === "load_project_session_page") {
         throw new Error("Test bridge exposes the production SessionStore full-snapshot fallback.");
       }
       if (cmd === "list_all_session_snapshots" || cmd === "list_legacy_session_files") return [];
@@ -3119,7 +3129,7 @@ test.beforeEach(async ({ page }, testInfo) => {
     devServerUrl: realOmlxDevServerUrl,
     fixture: realOmlxFixture,
     limits: REAL_OMLX_WORKSPACE_PROXY_LIMITS,
-    productionTools, skills, planOnly: realOmlxPlanOnly, breakoutColdRestore, sourceNavigationBenchmark,
+    productionTools, skills, planOnly: realOmlxPlanOnly, coldSessionRestore, sourceNavigationBenchmark,
   });
 });
 
@@ -6481,6 +6491,438 @@ async function settleVisiblePlanInterview(
 }
 
 for (const model of models) {
+  // Run the existing real-oMLX wrapper with REAL_OMLX_FIXTURE=unity,
+  // REAL_OMLX_TESTCLI_MULTIBALL=1, and REAL_OMLX_TEST_GREP="TestCli multiball Plan benchmark".
+  // REAL_OMLX_WORKSPACE must be a fresh copy. Set REAL_OMLX_EVIDENCE_DIR outside it.
+  // Review pending-review.json and write review-decision.json with its exact digest,
+  // decision (approve or withhold), and the review note before execution can start.
+  // To test review feedback, use the same workspace, a copy of its session DB,
+  // REAL_OMLX_MULTIBALL_RESUME_SESSION_ID, and REAL_OMLX_MULTIBALL_PRIOR_EVIDENCE_DIR.
+  // REAL_OMLX_MULTIBALL_REJECT_RETAINED_REVIEW dismisses the withheld review
+  // after exact feedback is durable so the workspace queue can dispatch it.
+  // REAL_OMLX_MULTIBALL_REQUIRE_RETAINED_CHOICES checks the source receipt on
+  // the first Plan request using REAL_OMLX_PROTOCOL_EVIDENCE_DIR.
+  test(`real OMLX TestCli multiball Plan benchmark with ${model}`, async ({ page }, testInfo) => {
+    test.skip(realOmlxFixture !== "unity" || !process.env.REAL_OMLX_WORKSPACE ||
+      process.env.REAL_OMLX_TESTCLI_MULTIBALL !== "1", "Requires a fresh, isolated TestCli workspace copy.");
+    test.setTimeout(realOmlxPlanTimeoutMs + realOmlxExecutionTimeoutMs + 390_000);
+    const workspace = (page as any).__realOmlxWorkspace as string;
+    const evidenceDir = process.env.REAL_OMLX_EVIDENCE_DIR || testInfo.outputPath("multiball");
+    await fs.mkdir(evidenceDir, { recursive: true });
+    const save = (name: string, data: unknown) => fs.writeFile(path.join(evidenceDir, name), JSON.stringify(data, null, 2));
+    const generated = new Set([".git", ".MAIN", ".MAIN-test-appdata", ".MAIN-chat-attachments", ".DS_Store",
+      "Library", "Logs", "Temp", "obj", "UserSettings"]);
+    const fingerprint = async () => {
+      const roots = (await fs.readdir(workspace)).filter(name => !generated.has(name)).sort();
+      const files = snapshotHashes(await snapshotUnityProject(workspace, roots));
+      return { files, sha256: createHash("sha256").update(JSON.stringify(files)).digest("hex") };
+    };
+    const before = await fingerprint();
+    expect(before.files["Assets/Scripts/Breakout/Ball.cs"]).toBeTruthy();
+    if (!multiballContinueApproved && !multiballStopPaused) expect(before.files["Assets/Scripts/Breakout/PowerUp.cs"]).toBeUndefined();
+    expect(before.files["Assets/Scenes/Breakout.unity"]).toBeTruthy();
+    await save("starting-fingerprint.json", before);
+    const questions: any[] = [];
+    const stages: Record<string, number> = {};
+    const seenPermissions = new Set<string>();
+    const answeredRequests = new Set<string>();
+    let lastSignature = "";
+    let final: any;
+    let aggregate: any;
+    let restoredReview: { sessionId: number; priorTurnId: string; priorDigest: string; text: string } | undefined;
+    let restoredExecution: { sourceTurnId: string; sourceDigest: string; expiredPermissionId: string } | undefined;
+    const declinedMcpPermissions: { requestId: string; turnId: string; at: number }[] = [];
+    let sourceChoices: { requestId: string; revision: number; values: string[] } | undefined;
+    let reviewDecision: { digest: string; decision: "approve" | "withhold"; note: string } | null = null;
+    const captureRetainedChoices = async () => {
+      const protocolDir = process.env.REAL_OMLX_PROTOCOL_EVIDENCE_DIR;
+      if (!sourceChoices || !protocolDir) return undefined;
+      const first = ((page as any).__realOmlxProviderWire || []).find((request: { tools?: string[] }) =>
+        request.tools?.includes("submit_runtime_v2_work_plan"));
+      if (!first) return undefined;
+      const filename = `${String(first.streamId).replace(/[^a-z0-9_-]/gi, "_")}.request.json`;
+      const payload = JSON.parse(await fs.readFile(path.join(protocolDir, filename), "utf8"));
+      const contents = (payload.messages || []).map((message: { content?: unknown }) =>
+        typeof message.content === "string" ? message.content : JSON.stringify(message.content)).join("\n");
+      const { requestId, revision, values } = sourceChoices;
+      const choiceEvidence = { filename, requestId, revision, retainedRequestId: contents.includes(requestId),
+        choices: values.map(value => ({ value, emitted: contents.includes(value) })) };
+      await save("retained-choice-wire.json", choiceEvidence);
+      return choiceEvidence;
+    };
+    const observe = async () => {
+      ({ snapshot: final, aggregate } = await page.evaluate(() => {
+        const bridge = (window as any).__CODELY_E2E__;
+        return { snapshot: bridge.getSnapshot(), aggregate: bridge.readOnlySnapshot().aggregate };
+      }));
+      const state = { phase: final.runtimeV2?.phase, workPlan: final.runtimeV2?.workPlan?.status,
+        pending: final.activeActionRequest?.kind, outcome: final.runtimeV2?.terminalOutcome?.resultKind,
+        events: aggregate?.events.length || 0, last: aggregate?.events.at(-1)?.type };
+      const signature = JSON.stringify(state);
+      if (signature !== lastSignature) {
+        lastSignature = signature;
+        console.log(`[real-omlx-multiball] ${signature}`);
+        await save("latest-runtime.json", { snapshot: final, aggregate });
+      }
+      if (final.dispatchError) throw new Error(final.dispatchError);
+      return final;
+    };
+    const awaitApprovedExecution = async (turnId: string, binding: RealOmlxApprovedPlanBinding) => {
+      await expect.poll(async () => {
+        const snapshot = await observe();
+        if (snapshot.runtimeV2?.turnId !== turnId) return false;
+        if (snapshot.activeActionRequest?.toolName === "enable_unity_official_mcp") {
+          const declined = await page.evaluate(async ({ workspace, turnId, digest }) => {
+            const { useAppStore } = await import("/src/store/useAppStore.ts");
+            const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/checkpoint.ts");
+            const state = useAppStore.getState();
+            const request = state.activeActionRequest;
+            const ledger = normalizeRuntimeV2Checkpoint(state.runtimeV2Checkpoints[turnId])?.aggregate;
+            const active = ledger?.run?.identity;
+            if (state.currentWorkspace !== workspace || state.currentTurnId !== turnId ||
+                ledger?.workPlan?.status !== "approved" || ledger.workPlan.digest !== digest ||
+                request?.kind !== "tool_permission" || request.status !== "pending" ||
+                request.toolName !== "enable_unity_official_mcp" || request.sessionKey !== active?.sessionKey ||
+                request.turnId !== turnId || request.runId !== active?.runId ||
+                request.taskId !== state.pendingReviewTaskId || request.toolCallId !== state.pendingToolCall?.toolCallId ||
+                state.pendingToolCall?.name !== request.toolName) return null;
+            state.rejectToolAction(request.taskId, { sessionKey: request.sessionKey, turnId, runId: request.runId,
+              taskId: request.taskId, requestId: request.requestId });
+            return useAppStore.getState().activeActionRequest?.requestId === request.requestId ? null
+              : { requestId: request.requestId, turnId, at: Date.now() };
+          }, { workspace, turnId, digest: binding.plan.digest });
+          if (declined) {
+            declinedMcpPermissions.push(declined);
+            await save("declined-out-of-scope-permissions.json", declinedMcpPermissions);
+            return false;
+          }
+        }
+        if (await approveReviewedExecutionPermission(page, testInfo, workspace, binding, seenPermissions)) return false;
+        return snapshot.runtimeV2?.terminal?.exactlyOnce === true && !snapshot.isGenerating;
+      }, { timeout: realOmlxExecutionTimeoutMs, intervals: [1_000] }).toBe(true);
+      stages.terminalAt = Date.now();
+      expectCanonicalRuntimeV2Terminal(final, { turnId, resultKind: final.runtimeV2.terminalOutcome.resultKind, strategy: "plan" });
+    };
+    const restore = multiballResumeSessionId > 0;
+    await page.goto(`/?e2eScenario=real-omlx-plan-flow&model=${encodeURIComponent(model)}${restore ? "&workspaceConversation=1" : ""}`);
+    await page.evaluate(() => {
+      const host = window as any;
+      const invoke = host.__TAURI_INTERNALS__.invoke;
+      host.__TAURI_INTERNALS__.invoke = async (command: string, args: unknown) => {
+        if (["read_source_navigation", "get_project_skeleton", "validate_workspace_path"].includes(command)) {
+          return host.__MAIN_E2E_NATIVE_TOOL(command, args);
+        }
+        if (["unity_compile_project", "unity_test_project", "unity_inspect_assemblies", "unity_cli_console", "unity_official_mcp"].includes(command)) {
+          const calls = (host.__MAIN_E2E_MULTIBALL_NATIVE_UNITY ??= []);
+          const call: { command: string; args: unknown; at: number; result?: unknown; error?: string } = { command, args, at: Date.now() };
+          calls.push(call);
+          try {
+            call.result = await host.__MAIN_E2E_NATIVE_TOOL(command, args);
+            return call.result;
+          } catch (error) {
+            call.error = String(error);
+            throw error;
+          }
+        }
+        return invoke(command, args);
+      };
+    });
+    try {
+      let turnId: string | undefined;
+      if (multiballStopPaused) {
+        if (!restore || !multiballPriorEvidence || path.resolve(multiballPriorEvidence) === path.resolve(evidenceDir)) {
+          throw new Error("Stopping a paused continuation requires its own session-store backup and the paused evidence.");
+        }
+        const previous = JSON.parse(await fs.readFile(path.join(multiballPriorEvidence, "paused-run.json"), "utf8"));
+        expect({ workspace, hash: before.sha256 }).toEqual({ workspace: previous.workspace, hash: previous.sha256 });
+        const loaded = await invokeRuntimeToolBridge(workspace, "load_project_session", { sessionId: multiballResumeSessionId });
+        turnId = String(loaded.runtimeSnapshot.currentTurnId);
+        const source = normalizeRuntimeV2Checkpoint(loaded.runtimeSnapshot.runtimeV2Checkpoints[turnId])?.aggregate;
+        expect(turnId).toBe(previous.turnId);
+        expect(source?.workPlan).toMatchObject({ status: "approved", digest: previous.digest });
+        expect(source?.run).toMatchObject({ status: "paused", identity: { runId: previous.runId },
+          blocker: { requestId: previous.requestId, reasonCode: "recovery_stalled", options: ["recheck", "stop"] } });
+        await page.getByTestId("sidebar-add-workspace").click();
+        await expect.poll(async () => {
+          const snapshot = await observe();
+          return { sessionId: snapshot.currentSessionId, turnId: snapshot.currentTurnId,
+            runId: snapshot.runtimeV2?.runId, requestId: snapshot.activeActionRequest?.requestId };
+        }, { timeout: 30_000 }).toEqual({ sessionId: multiballResumeSessionId, turnId,
+          runId: previous.runId, requestId: previous.requestId });
+        expect((page as any).__realOmlxProviderWire).toHaveLength(0);
+        await save("verified-paused-owner.json", { turnId, runId: previous.runId, requestId: previous.requestId, storageRevision: loaded.storageRevision });
+        stages.stopSubmittedAt = Date.now();
+        await page.getByRole("button", { name: /^(停止任务|Stop task)$/ }).click();
+        await expect.poll(async () => {
+          await observe();
+          return { turnId: aggregate?.turn.turnId, result: aggregate?.terminalOutcome?.resultKind };
+        }, { timeout: 30_000 }).toEqual({ turnId, result: "canceled" });
+        stages.terminalAt = Date.now();
+        expect((page as any).__realOmlxProviderWire).toHaveLength(0);
+        expect((await fingerprint()).sha256).toBe(before.sha256);
+        return;
+      }
+      if (multiballContinueApproved) {
+        if (!restore || !multiballPriorEvidence || path.resolve(multiballPriorEvidence) === path.resolve(evidenceDir)) {
+          throw new Error("Approved continuation requires a separate session-store backup and the interrupted execution evidence.");
+        }
+        const original = JSON.parse(await fs.readFile(path.join(multiballPriorEvidence, "benchmark.json"), "utf8"));
+        expect(original.workspace).toBe(workspace);
+        expect(original.afterHash).toBe(before.sha256);
+        expect(original.reviewDecision?.decision).toBe("approve");
+        const loaded = await invokeRuntimeToolBridge(workspace, "load_project_session", { sessionId: multiballResumeSessionId });
+        const sourceTurnId = String(loaded.runtimeSnapshot.currentTurnId);
+        const source = normalizeRuntimeV2Checkpoint(loaded.runtimeSnapshot.runtimeV2Checkpoints[sourceTurnId])?.aggregate;
+        const expired = loaded.runtimeSnapshot.activeActionRequest;
+        expect(expired).toMatchObject({ kind: "tool_permission", toolName: "enable_unity_official_mcp", status: "pending", turnId: sourceTurnId });
+        expect(source?.workPlan).toMatchObject({ status: "approved", digest: original.reviewDecision.digest });
+        const sourceDigest = source!.workPlan!.digest;
+        restoredExecution = { sourceTurnId, sourceDigest, expiredPermissionId: expired.requestId };
+        await page.getByTestId("sidebar-add-workspace").click();
+        await expect.poll(async () => {
+          const snapshot = await observe();
+          return { sessionId: snapshot.currentSessionId, turnId: snapshot.currentTurnId,
+            digest: snapshot.runtimeV2?.workPlan?.digest, request: snapshot.activeActionRequest ?? null };
+        }, { timeout: 30_000 }).toEqual({ sessionId: multiballResumeSessionId, turnId: sourceTurnId, digest: sourceDigest, request: null });
+        expect((page as any).__realOmlxProviderWire).toHaveLength(0);
+        await save("restored-approved-execution.json", { ...restoredExecution, storageRevision: loaded.storageRevision });
+        if (!aggregate?.terminalOutcome) {
+          const stop = page.getByTestId("composer-stop-button");
+          if (await stop.isVisible()) {
+            await stop.click();
+          } else {
+            // The cold view has no live Stop button. Invoke its existing Store
+            // callback only for the restored owner and unchanged sealed review.
+            expect(await page.evaluate(async ({ workspace, sourceTurnId, sourceDigest }) => {
+              const { useAppStore } = await import("/src/store/useAppStore.ts");
+              const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/checkpoint.ts");
+              const state = useAppStore.getState();
+              const ledger = normalizeRuntimeV2Checkpoint(state.runtimeV2Checkpoints[sourceTurnId])?.aggregate;
+              if (state.currentWorkspace !== workspace || state.currentTurnId !== sourceTurnId || state.isGenerating || state.activeActionRequest ||
+                  ledger?.workPlan?.status !== "approved" || ledger.workPlan.digest !== sourceDigest) return false;
+              state.stopGeneration();
+              return true;
+            }, { workspace, sourceTurnId, sourceDigest })).toBe(true);
+          }
+        }
+        await expect.poll(async () => {
+          await observe();
+          return aggregate?.turn?.turnId === sourceTurnId && aggregate.terminalOutcome?.resultKind === "canceled";
+        }, { timeout: 30_000 }).toBe(true);
+        await save("prior-execution-canceled.json", aggregate);
+        const continueButton = page.getByTestId("continue-approved-work-plan");
+        if (!await continueButton.isVisible()) await page.getByTestId("top-plan-panel-button").click();
+        stages.submittedAt = Date.now();
+        await continueButton.click();
+        await expect.poll(async () => {
+          await observe();
+          return aggregate?.turn?.turnId !== sourceTurnId && aggregate?.planContinuation?.source?.turn?.turnId === sourceTurnId &&
+            aggregate?.workPlan?.status === "approved" && aggregate.workPlan.digest === sourceDigest;
+        }, { timeout: 60_000 }).toBe(true);
+        const continuationTurnId = aggregate.turn.turnId;
+        await save("continued-approved-binding.json", { turnId: continuationTurnId, continuation: aggregate.planContinuation, workPlan: aggregate.workPlan });
+        await awaitApprovedExecution(continuationTurnId, { plan: aggregate.sealedWorkPlan, commit: aggregate.planReviewCommit });
+        return;
+      }
+      if (restore) {
+        if (!multiballPriorEvidence || path.resolve(multiballPriorEvidence) === path.resolve(evidenceDir)) {
+          throw new Error("Review feedback requires a separate evidence directory and the retained benchmark artifacts.");
+        }
+        const original = JSON.parse(await fs.readFile(path.join(multiballPriorEvidence, "benchmark.json"), "utf8"));
+        expect(original.workspace).toBe(workspace);
+        expect(original.beforeHash).toBe(before.sha256);
+        expect(original.afterHash).toBe(before.sha256);
+        expect(original.reviewDecision?.decision).toBe("withhold");
+        const loaded = await invokeRuntimeToolBridge(workspace, "load_project_session", { sessionId: multiballResumeSessionId });
+        const priorTurnId: string = loaded.runtimeSnapshot.currentTurnId;
+        const prior = normalizeRuntimeV2Checkpoint(loaded.runtimeSnapshot.runtimeV2Checkpoints[priorTurnId]);
+        expect(prior?.aggregate.planReviewCommit?.authority.digest).toBe(original.reviewDecision.digest);
+        if (multiballRequireRetainedChoices) {
+          expect(process.env.REAL_OMLX_PROTOCOL_EVIDENCE_DIR).toBeTruthy();
+          const decision = prior?.aggregate.events.find(event => event.type === "run.decision_recorded" &&
+            event.answer?.answers.some(answer => answer.text?.includes("40%")));
+          if (decision?.type !== "run.decision_recorded" || !decision.answer) throw new Error("Expected original confirmed TestCli answers.");
+          const pause = prior?.aggregate.events.find(event => event.type === "run.paused" && event.blocker.requestId === decision.requestId);
+          const definition = pause?.type === "run.paused" ? pause.blocker.questionnaire : undefined;
+          expect(definition?.revision).toBe(decision.answer.revision);
+          const values = decision.answer.answers.flatMap(answer => [
+            ...answer.selectedValues.map(value => definition?.questions.find(question => question.id === answer.questionId)?.options.find(option => option.id === value)?.label || ""),
+            ...(answer.text ? [answer.text] : []),
+          ]);
+          expect(values).toHaveLength(3);
+          expect(values.every(Boolean)).toBe(true);
+          sourceChoices = { requestId: decision.requestId, revision: decision.answer.revision, values };
+        }
+        await page.getByTestId("sidebar-add-workspace").click();
+        await expect.poll(async () => {
+          const snapshot = await observe();
+          return { sessionId: snapshot.currentSessionId, digest: snapshot.runtimeV2?.sealedWorkPlan?.digest,
+            turnId: snapshot.activeActionRequest?.turnId, kind: snapshot.activeActionRequest?.kind };
+        }, { timeout: 30_000 }).toEqual({ sessionId: multiballResumeSessionId, digest: original.reviewDecision.digest,
+          turnId: priorTurnId, kind: "plan_review" });
+        expect((page as any).__realOmlxProviderWire).toHaveLength(0);
+        restoredReview = { sessionId: multiballResumeSessionId, priorTurnId, priorDigest: original.reviewDecision.digest,
+          text: multiballReviewFeedback };
+        await save("restored-review.json", { ...restoredReview, storageRevision: loaded.storageRevision });
+        const persistedQueue = loaded.runtimeSnapshot.workspaceTurnQueue?.entries || [];
+        if (persistedQueue.length) {
+          expect(persistedQueue).toHaveLength(1);
+          const [feedback] = persistedQueue;
+          expect(feedback.instruction).toMatchObject({ source: "plan_adjustment",
+            payload: { text: multiballReviewFeedback, dispatchHints: { parentPlanTurnId: priorTurnId } } });
+          turnId = feedback.receipt.turnId;
+          stages.submittedAt = feedback.receipt.acceptedAt;
+          await save("retained-feedback.json", feedback.receipt);
+        } else {
+          await page.getByTestId("plan-adjust-open").click();
+          await page.getByTestId("plan-adjust-input").fill(multiballReviewFeedback);
+          stages.submittedAt = Date.now();
+          await page.getByTestId("plan-adjust-submit").click();
+        }
+        if (multiballRejectRetainedReview && persistedQueue.length && !persistedQueue[0].instruction.payload.dispatchHints?.replacePlanReview) {
+          await expect.poll(async () => {
+            const snapshot = await observe();
+            const feedback = snapshot.conversationTurnPreview.filter((turn: any) =>
+              turn.workspaceInstructionSource === "plan_adjustment" && turn.userPrompt === multiballReviewFeedback);
+            if (feedback.length !== 1 || (turnId && feedback[0].id !== turnId) ||
+                !snapshot.workspaceInstructionLedger.some((entry: any) => entry.turnId === feedback[0].id)) return false;
+            turnId = feedback[0].id;
+            return snapshot.activeActionRequest?.kind === "plan_review" && snapshot.activeActionRequest?.turnId === priorTurnId &&
+              snapshot.runtimeV2?.sealedWorkPlan?.digest === restoredReview?.priorDigest;
+          }, { timeout: 30_000 }).toBe(true);
+          expect((page as any).__realOmlxProviderWire).toHaveLength(0);
+          stages.priorReviewRejectedAt = Date.now();
+          await page.getByTestId("plan-review-more").click();
+          await page.getByTestId("plan-reject-button").click();
+        }
+      } else {
+        stages.submittedAt = Date.now();
+        const admission = await page.evaluate(async text => {
+          const bridge = (window as any).__CODELY_E2E__;
+          bridge.setPreferSubagents?.(true);
+          await bridge.sendCloudMessage(text);
+          return bridge.getSnapshot();
+        }, multiballRequest);
+        turnId = assertFirstPlanWorkspaceTurnAdmission(admission, multiballRequest);
+      }
+      await expect.poll(async () => {
+        const snapshot = await observe();
+        if (restoredReview && !turnId) {
+          turnId = snapshot.conversationTurnPreview.find((turn: any) => turn.id !== restoredReview?.priorTurnId &&
+            turn.workspaceInstructionSource === "plan_adjustment" && turn.userPrompt === multiballReviewFeedback)?.id;
+        }
+        if (!turnId || snapshot.runtimeV2?.turnId !== turnId) return false;
+        const request = await page.evaluate(() => (window as any).__CODELY_E2E__.structuredChoiceSnapshot());
+        const questionnaire = request?.questionnaire;
+        const key = `${request?.requestId}:${questionnaire?.revision}`;
+        if (request?.kind === "user_choice" && request.status === "pending" && questionnaire && !answeredRequests.has(key)) {
+          stages.firstQuestionAt ??= Date.now();
+          const form = page.getByTestId("structured-user-questionnaire").last();
+          for (const [index, question] of questionnaire.questions.entries()) {
+            if (questionnaire.questions.length > 1) await form.getByTestId("structured-question-step").nth(index).click();
+            const field = form.locator("fieldset");
+            const choice = multiballQuestionAnswer(question);
+            if (choice.input === "text") {
+              const other = field.getByTestId("structured-question-other-option").getByRole("button");
+              if (await other.isVisible()) await other.click();
+              await field.locator("textarea").fill(choice.text);
+            } else {
+              await field.getByRole(question.selectionMode === "multiple" ? "checkbox" : "radio").nth(choice.index).check();
+            }
+            questions.push({ requestId: request.requestId, question, choice,
+              selected: choice.input === "text" ? null : question.options[choice.index] });
+          }
+          await save("questionnaire.json", questions);
+          answeredRequests.add(key);
+          await form.getByRole("button", { name: "确认并继续", exact: true }).click();
+          stages.lastAnswerAt = Date.now();
+          return false;
+        }
+        if (snapshot.runtimeV2?.terminalOutcome && !snapshot.isGenerating) {
+          throw new Error(`Plan ended before review: ${JSON.stringify(snapshot.runtimeV2.terminalOutcome)}`);
+        }
+        if (request?.kind === "user_choice" && request.status === "pending" && !questionnaire) {
+          throw new Error(`Plan requested an unstructured answer: ${request.title}`);
+        }
+        return request?.kind === "plan_review" && snapshot.runtimeV2?.workPlan?.status === "pending_review" && !snapshot.isGenerating;
+      }, { timeout: realOmlxPlanTimeoutMs, intervals: [1_000] }).toBe(true);
+      if (!turnId) throw new Error("The Plan did not produce an owned turn.");
+      stages.reviewReadyAt = Date.now();
+      const review = expectRuntimeV2PlanReviewContract(await readRuntimeV2PlanReviewSnapshot(page), { turnId });
+      await fs.writeFile(path.join(evidenceDir, "plan-for-review.md"), review.sealedWorkPlan.markdown);
+      await save("plan-runtime.json", aggregate);
+      expect((await fingerprint()).sha256).toBe(before.sha256);
+      const digest = review.sealedWorkPlan.digest;
+      if (restoredReview) expect(digest).not.toBe(restoredReview.priorDigest);
+      if (multiballRequireRetainedChoices) {
+        const retained = await captureRetainedChoices();
+        expect(retained?.retainedRequestId, "The first Plan request must retain the original decision receipt.").toBe(true);
+        expect(retained?.choices.filter(choice => !choice.emitted), "The first Plan request must retain each original answer.").toEqual([]);
+      }
+      await save("pending-review.json", { digest, plan: review.sealedWorkPlan });
+      console.log(`[real-omlx-multiball-review] ${digest}`);
+      await expect.poll(async () => {
+        const content = await fs.readFile(path.join(evidenceDir, "review-decision.json"), "utf8").catch(error => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        });
+        if (content === null) return false;
+        const observed = JSON.parse(content);
+        expect(observed.digest).toBe(digest);
+        expect(["approve", "withhold"]).toContain(observed.decision);
+        expect(String(observed.note || "").trim()).not.toBe("");
+        reviewDecision = observed;
+        return true;
+      }, { timeout: 300_000, intervals: [1_000] }).toBe(true);
+      if ((reviewDecision as { decision?: string } | null)?.decision !== "approve") return;
+      expect((await readRuntimeV2PlanReviewSnapshot(page)).runtimeV2.sealedWorkPlan.digest).toBe(digest);
+      await page.getByTestId("plan-review-capsule-approve").click();
+      const approveButton = page.getByTestId("plan-approve-button");
+      stages.approvalSubmittedAt = Date.now();
+      await approveButton.click();
+      await expect.poll(async () => {
+        await observe();
+        return aggregate?.events.filter((event: any) => event.type === "work_plan.approved")
+          .map((event: any) => ({ turnId: event.run.turnId, digest: event.workPlan.digest }));
+      }, { timeout: 30_000 }).toEqual([{ turnId, digest }]);
+      await awaitApprovedExecution(turnId, { plan: review.sealedWorkPlan, commit: review.planReviewCommit });
+    } finally {
+      await observe().catch(() => undefined);
+      await captureRetainedChoices().catch(() => undefined);
+      const nativeUnity = await page.evaluate(() => (window as any).__MAIN_E2E_MULTIBALL_NATIVE_UNITY || []).catch(() => []);
+      await save("native-unity.json", nativeUnity);
+      const events = aggregate?.events || [];
+      const approvalAt = events.find((event: any) => event.type === "work_plan.approved")?.at;
+      if (approvalAt) stages.approvedAt = approvalAt;
+      const providerRounds = events.filter((event: any) => event.type === "command.scheduled" && event.command.kind === "request_model");
+      const toolResults = events.filter((event: any) => event.type === "tool.completed");
+      const compiler = toolResults.filter((event: any) => event.presentation?.toolName === "unity_compile_project")
+        .map((event: any) => {
+          try { return { sequence: event.sequence, receipt: JSON.parse(event.modelContent || "null") }; }
+          catch { return { sequence: event.sequence, receipt: { status: event.status, text: String(event.modelContent || "").slice(0, 2000) } }; }
+        });
+      const after = await fingerprint();
+      const changedPaths = [...new Set([...Object.keys(before.files), ...Object.keys(after.files)])]
+        .filter(target => before.files[target] !== after.files[target]);
+      const wire: { at: string; responseOrigin: string }[] = (page as any).__realOmlxProviderWire || [];
+      await save("benchmark.json", { model, workspace, prompt: multiballRequest, restoredReview, restoredExecution, stages, questions, changedPaths, reviewDecision, declinedMcpPermissions,
+        outcome: aggregate?.terminalOutcome || null, beforeHash: before.sha256, afterHash: after.sha256,
+        rounds: { plan: providerRounds.filter((event: any) => !approvalAt || event.at < approvalAt).length,
+          execution: providerRounds.filter((event: any) => approvalAt && event.at >= approvalAt).length },
+        requests: { plan: wire.filter(entry => !approvalAt || Date.parse(entry.at) < approvalAt).length,
+          execution: wire.filter(entry => approvalAt && Date.parse(entry.at) >= approvalAt).length },
+        confirmedChoices: events.filter((event: any) => event.type === "run.decision_recorded" && event.answer)
+          .map((event: any) => ({ at: event.at, requestId: event.requestId, answer: event.answer })),
+        tools: toolResults.map((event: any) => ({ tool: event.presentation?.toolName, sequence: event.sequence,
+          status: event.status, target: event.presentation?.target, reason: event.failureReasonCode })),
+        compiler, validations: events.filter((event: any) => event.type === "validation.completed"),
+        subagents: aggregate?.subagents || [],
+      });
+      await save("provider-wire.json", wire);
+      await save("final-runtime.json", aggregate || null);
+    }
+  });
+
   test(`real OMLX Breakout incident Plan reaches exact review with ${model}`, async ({ page }, testInfo) => {
     test.skip(realOmlxFixture !== "unity" || !process.env.REAL_OMLX_WORKSPACE,
       "Requires a caller-prepared copy of the original Unity project");

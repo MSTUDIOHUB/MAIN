@@ -186,6 +186,11 @@ test("switching to a 300+ turn session shows the recent page quickly and loads o
 
   await page.getByRole("button", { name: "返回对话底部" }).click();
   await expect(page.getByText("User 320", { exact: true })).toBeInViewport();
+  await expect(page.getByTestId("agent-explanation-capsule")).toHaveCount(0);
+  await expect.poll(() => page.getByTestId("chat-transcript-end").evaluate((tail) => {
+    const composer = document.querySelector('[data-testid="composer-shell"]')!;
+    return Math.round(composer.getBoundingClientRect().top - tail.getBoundingClientRect().bottom);
+  })).toBe(12);
 });
 
 test("empty live runtime cache does not block restoring persisted transcript pages", async ({ page }) => {

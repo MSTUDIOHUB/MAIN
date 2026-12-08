@@ -121,7 +121,7 @@ export async function approveAndDispatchRuntimeV2Plan(input: {
     readonly runId: string;
   }) => boolean;
   readonly log: (event: string, data?: Record<string, unknown>) => void;
-}): Promise<void> {
+}): Promise<boolean> {
   const owner = input.review.commit.review;
   const approved = await approveRuntimeV2PlanReviewCheckpoint({
     checkpoint: input.checkpoint,
@@ -138,7 +138,7 @@ export async function approveAndDispatchRuntimeV2Plan(input: {
       planTurnId: owner.turnId,
       requestId: owner.requestId,
     });
-    return;
+    return false;
   }
   const fail = async (error: unknown) => {
     const reason = input.language === "en"
@@ -177,7 +177,7 @@ export async function approveAndDispatchRuntimeV2Plan(input: {
     });
     if (!started) {
       await fail("send_message_rejected");
-      return;
+      return true;
     }
     input.log("runtime_v2_plan_execution_dispatched", {
       planTurnId: owner.turnId,
@@ -188,4 +188,5 @@ export async function approveAndDispatchRuntimeV2Plan(input: {
   } catch (error) {
     await fail(error);
   }
+  return true;
 }

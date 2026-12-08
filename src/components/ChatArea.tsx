@@ -9,7 +9,7 @@ import TurnTaskProgressCard from "./TurnTaskProgressCard";
 import { renderCompactMarkdownInline, renderCompactMarkdownText } from "./compactMarkdown";
 import type { ExplicitTurnTaskInput } from "../lib/chat/turnTaskProgressModel";
 import ActionCard from "./ActionCard";
-import Composer, { COMPOSER_BOTTOM_EXTENSION_PX } from "./Composer";
+import Composer from "./Composer";
 import JobListCard from "./JobListCard";
 import MarkdownRenderer from "./MarkdownRenderer";
 import StreamingCursor from "./StreamingCursor";
@@ -22,6 +22,8 @@ import { formatSavedPlanDraftForDisplay } from "../lib/planDrafts";
 import PlanReviewCapsule from "./PlanReviewCapsule";
 import PlanApprovalDialog from "./PlanApprovalDialog";
 import { samePlanDocumentRef } from "../lib/planDocuments";
+import { isPlanDocumentAvailable, isPlanPreviewAvailable } from "../lib/planFileAvailability";
+import { getE2EQuickReplyHandler } from "../lib/e2eHooks";
 import { getDistanceFromBottom, resolveAutoScrollState } from "../lib/chatScroll";
 import { parseMessageContent } from "../lib/messageParser";
 import { displaySkillMentions } from "../lib/skillMentions";
@@ -86,6 +88,7 @@ import {
 } from "../lib/pendingToolReview";
 import {
   getToolPermissionResolutionIdentity,
+  isExactPlanReviewResolutionIdentity,
   isExactToolPermissionResolutionIdentity,
   shouldRenderPermissionCapsule,
   type PlanReviewActionRequest,
@@ -97,7 +100,7 @@ import {
   isPlanReviewCapsulePresentationEligible,
   shouldRenderTurnBoundary,
 } from "../lib/turnPresentation";
-import { buildTypedPlanApprovalIdentity } from "../lib/planApprovalIdentity";
+import { buildTypedPlanApprovalIdentity, resolveTypedPlanReviewAuthority } from "../lib/planApprovalIdentity";
 import { isSubagentActiveStatus, projectSubagentRuns } from "../lib/subagents";
 import { getHarnessActionRunId } from "../lib/harnessCrashTelemetry";
 import { getCapsuleLiveActivitySnapshot, subscribeCapsuleLiveActivity } from "../lib/capsuleLiveActivity";
@@ -2193,12 +2196,10 @@ export default function ChatArea({
   const resolvedTurnProcessFontSize = resolveTurnProcessFontSize(resolvedChatFontSize);
   const copy = useMemo(() => ({
     planLabel: language === "zh" ? "计划" : "Plan",
-    planRevisionLabel: language === "zh" ? "复核修订" : "Plan revision",
     stopLabel: language === "zh" ? "停止" : "Stop",
     processingLabel: language === "zh" ? "处理中..." : "Processing...",
     turnDetails: language === "zh" ? "回合详情" : "Turn Details",
     openPlan: language === "zh" ? "打开计划" : "Open Plan",
-    viewPlan: language === "zh" ? "查看计划" : "View Plan",
     summary: language === "zh" ? "总结" : "Summary",
     collapsedSummary: language === "zh" ? "本轮过程已折叠，结论会优先保留在这里。" : "This turn is collapsed. The conclusion is kept here first.",
     expandHistory: (count: number) => language === "zh" ? `展开 ${count} 条过程记录` : `Expand ${count} process item(s)`,
@@ -2312,6 +2313,9 @@ export default function ChatArea({
   useUnityEditorReconnect();
   const turnRuntimeCheckpoints = useAppStore((s) => s.turnRuntimeCheckpoints);
   const workspaceTurnQueue = useAppStore((s) => s.workspaceTurnQueue);
+  const planFileAvailability = useAppStore((s) => s.planFileAvailability);
+  const requestPlanRevision = useAppStore((s) => s.requestPlanRevision);
+  const rejectPlanAndDeleteFiles = useAppStore((s) => s.rejectPlanAndDeleteFiles);
   const queuedTurnIds = useMemo(() => new Set(workspaceTurnQueue && workspaceTurnQueue.sessionKey === activeSessionKey
     ? workspaceTurnQueue.entries.filter(entry => entry.status === "queued" || entry.status === "persisting").map(entry => entry.receipt.turnId)
     : []), [activeSessionKey, workspaceTurnQueue]);
@@ -2375,6 +2379,11 @@ export default function ChatArea({
   const chatAreaRef = useRef<HTMLDivElement>(null);
   const restoreComposerDraft = useRef<((text: string) => void) | null>(null);
   const chatContainerRef = useRef<HTMLDivElement>(null);
+  const chatHistoryRef = useRef<HTMLDivElement>(null);
+  const composerShellRef = useRef<HTMLDivElement>(null);
+  const mainCapsuleRef = useRef<HTMLDivElement>(null);
+  const intentDecisionCapsuleRef = useRef<HTMLDivElement>(null);
+  const chatViewportSizeRef = useRef<{ width: number; height: number } | null>(null);
   const turnRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const lastScrollTopRef = useRef(0);
   const pauseAutoScrollUntilRef = useRef(0);
@@ -2385,7 +2394,6 @@ export default function ChatArea({
   const [activeVisibleTurnId, setActiveVisibleTurnId] = useState<string | null>(null);
   const [olderHistoryLoading, setOlderHistoryLoading] = useState(false);
   // region: 输入区上方执行胶囊状态
-  const [composerHeight, setComposerHeight] = useState(220);
   const [previewImageItem, setPreviewImageItem] = useState<UserContextItem | null>(null);
   const [approvalDialogRequest, setApprovalDialogRequest] = useState<PlanReviewActionRequest | null>(null);
   const [isCapsuleCollapsed, setIsCapsuleCollapsed] = useState(false);
@@ -2447,23 +2455,6 @@ export default function ChatArea({
   }, [isCapsuleCollapsed, activeSessionKey]);
 
   // endregion
-
-  useEffect(() => {
-    const container = chatContainerRef.current;
-    const area = chatAreaRef.current;
-    if (!container || !area) return;
-    let height = 0;
-    const resizeObserver = new ResizeObserver(([entry]) => {
-      if (!entry) return;
-      const scrollAreaHeight = entry.borderBoxSize[0]?.blockSize ?? container.offsetHeight;
-      if (scrollAreaHeight === height) return;
-      height = scrollAreaHeight;
-      if (height > 0) area.style.setProperty("--chat-visible-height", `${height}px`);
-      else area.style.removeProperty("--chat-visible-height");
-    });
-    resizeObserver.observe(container);
-    return () => resizeObserver.disconnect();
-  }, []);
 
   const committedBlockGroups = useRef(new Map<string, any[]>());
   const blocksByTurnId = useMemo(() => {
@@ -2650,6 +2641,8 @@ export default function ChatArea({
   const planReviewActionRequest =
     activeActionRequest?.kind === "plan_review" &&
     isPlanConversationTurn(planReviewOwnerTurn) &&
+    isPlanDocumentAvailable(planFileAvailability, activeActionRequest.documentRef) &&
+    isPlanPreviewAvailable(planFileAvailability, activeSessionKey, activeSessionEpoch, activeActionRequest.turnId) &&
     isPlanReviewCapsulePresentationEligible({
       actionKind: activeActionRequest.kind,
       requestStatus: activeActionRequest.status,
@@ -2669,22 +2662,24 @@ export default function ChatArea({
     })
       ? activeActionRequest
       : null;
-  const reviewCommit = runtimeV2PlanReview?.pending ? runtimeV2PlanReview.commit : null;
-  const reviewDialogBinding = reviewCommit && planReviewActionRequest &&
-    planReviewActionRequest.requestId === reviewCommit.review.requestId &&
-    planReviewActionRequest.sessionEpoch === reviewCommit.review.sessionEpoch &&
-    planReviewActionRequest.documentRef &&
-    samePlanDocumentRef(planReviewActionRequest.documentRef, reviewCommit.artifact.documentRef)
-    ? { request: planReviewActionRequest, markdown: reviewCommit.artifact.content }
-    : null;
-  const openApprovalDialog = reviewDialogBinding
-    ? () => setApprovalDialogRequest(reviewDialogBinding.request)
-    : undefined;
-  useEffect(() => {
-    if (approvalDialogRequest && approvalDialogRequest !== reviewDialogBinding?.request) {
-      setApprovalDialogRequest(null);
+  const reviewDialogBinding = useMemo(() => {
+    if (!planReviewActionRequest) return null;
+    if (runtimeV2PlanReview) {
+      const { commit, pending } = runtimeV2PlanReview;
+      if (!pending || planReviewActionRequest.requestId !== commit.review.requestId ||
+        planReviewActionRequest.sessionEpoch !== commit.review.sessionEpoch ||
+        !samePlanDocumentRef(planReviewActionRequest.documentRef, commit.artifact.documentRef)) return null;
+      return { request: planReviewActionRequest, markdown: commit.artifact.content };
     }
-  }, [approvalDialogRequest, reviewDialogBinding?.request]);
+    if (planReviewActionRequest.documentRef) return null;
+    const legacy = resolveTypedPlanReviewAuthority(planArtifacts);
+    return legacy.ok ? { request: planReviewActionRequest, markdown: legacy.artifact.content } : null;
+  }, [planArtifacts, planReviewActionRequest, runtimeV2PlanReview]);
+  const isApprovalDialogCurrent = !!reviewDialogBinding &&
+    isExactPlanReviewResolutionIdentity(reviewDialogBinding.request, approvalDialogRequest);
+  useEffect(() => {
+    if (approvalDialogRequest && !isApprovalDialogCurrent) setApprovalDialogRequest(null);
+  }, [approvalDialogRequest, isApprovalDialogCurrent]);
   const planProgressOwnerTurn = planExecutionProgressSnapshot?.turnId
     ? conversationTurns.find((turn) =>
         turn.id === planExecutionProgressSnapshot.turnId && isPlanConversationTurn(turn)
@@ -2701,12 +2696,13 @@ export default function ChatArea({
   });
   const activePlanFallbackPreview = useMemo(() => {
     if (!pinnedPlanTurn) return "";
+    if (!isPlanPreviewAvailable(planFileAvailability, activeSessionKey, activeSessionEpoch, pinnedPlanTurn.id)) return "";
     if (pinnedPlanTurn.id === planArtifactOwnerTurnId) return "";
     if (clearedPlanTurnId && pinnedPlanTurn.id === clearedPlanTurnId) return "";
     const entry = groupedTurns.find((item) => item.turn?.id === pinnedPlanTurn.id);
     if (!entry) return "";
     return selectLatestPlanCandidatePreview(entry.blocks);
-  }, [clearedPlanTurnId, groupedTurns, pinnedPlanTurn?.id, planArtifactOwnerTurnId]);
+  }, [activeSessionEpoch, activeSessionKey, clearedPlanTurnId, groupedTurns, pinnedPlanTurn?.id, planArtifactOwnerTurnId, planFileAvailability]);
   const userChoiceActionRequest =
     activeActionRequest?.kind === "user_choice" &&
     activeActionRequest.status === "pending" &&
@@ -2829,9 +2825,7 @@ export default function ChatArea({
 
   const capsuleCompletedCount = capsuleProgressItems.filter((item) => item.complete).length;
   const capsuleProgress = capsuleProgressItems.length > 0 ? Math.round((capsuleCompletedCount / capsuleProgressItems.length) * 100) : 0;
-  const composerContentHeight = composerHeight - COMPOSER_BOTTOM_EXTENSION_PX;
-  const composerPaddingBottom = composerContentHeight + 32;
-  const capsuleBottom = `calc(env(safe-area-inset-bottom, 0px) + 1.5rem + ${composerContentHeight + 12}px)`;
+  const capsuleBottom = "calc(var(--chat-composer-inset, 0px) + 12px)";
   const capsuleTurn = capsuleControlTurn || activeTurn;
   const capsuleTurnBlocks = capsuleTurn
     ? blocksByTurnId.byTurnId.get(capsuleTurn.id) || EMPTY_CHAT_BLOCKS
@@ -2866,12 +2860,13 @@ export default function ChatArea({
       : null;
   const hasLivePlanWorkspaceContent = useMemo(() => !!resolveSessionPlanDocument(conversationTurns, {
     sessionKey: activeSessionKey, sessionEpoch: activeSessionEpoch,
+    isDocumentAvailable: (reference) => isPlanDocumentAvailable(planFileAvailability, reference),
   }) || hasLivePlanWorkspace({
     planArtifacts,
     planTasks,
     planStage,
     fallbackPlanPreview: activePlanFallbackPreview,
-  }), [activePlanFallbackPreview, activeSessionEpoch, activeSessionKey, conversationTurns, planArtifacts, planStage, planTasks]);
+  }), [activePlanFallbackPreview, activeSessionEpoch, activeSessionKey, conversationTurns, planArtifacts, planFileAvailability, planStage, planTasks]);
   const permissionActionRequest = activeActionRequest?.kind === "tool_permission" &&
     !!activeSessionKey &&
     activeActionRequest.sessionKey === activeSessionKey
@@ -2911,7 +2906,10 @@ export default function ChatArea({
     ) return;
     onStopGeneration();
   }, [onStopGeneration, permissionResolutionIdentity]);
-  const capsuleControlTurnStatusKey = capsuleControlTurnVisibleStatus || capsuleControlTurn?.status || null;
+  const capsuleControlTurnStatusKey = capsuleControlTurn?.id === currentTurnId &&
+      capsuleControlTurn.status === "planning" && agentStatus === "running" && !planReviewActionRequest
+    ? "planning"
+    : capsuleControlTurnVisibleStatus || capsuleControlTurn?.status || null;
   const capsuleControlIsRunActive =
     agentStatus === "running" &&
     !!capsuleControlTurn &&
@@ -2966,7 +2964,7 @@ export default function ChatArea({
     capsuleControlTurn.id === permissionResolutionIdentity?.turnId &&
     !!pendingToolReviewForExecutionCapsule &&
     (capsuleControlHasChoiceContext || shouldShowExecutionCapsuleNormally);
-  const hasPlanReviewCapsule = Boolean(planReviewActionRequest && (!planReviewActionRequest.documentRef || openApprovalDialog));
+  const hasPlanReviewCapsule = Boolean(reviewDialogBinding);
   const hasUserChoiceCapsule = Boolean(userChoiceActionRequest && userChoiceOwnerTurn);
   const hasExecutionCapsule = Boolean(shouldShowExecutionCapsule && capsuleControlTurn);
   const shouldShowMainCapsule =
@@ -2980,14 +2978,22 @@ export default function ChatArea({
     const el = chatContainerRef.current;
     if (!el) return;
 
+    const viewport = chatViewportSizeRef.current;
+    const clientHeight = el.clientHeight;
+    const viewportChanged = viewport && (viewport.width !== el.clientWidth || viewport.height !== clientHeight);
+    const wheelPausingFollow = performance.now() < pauseAutoScrollUntilRef.current;
+    // Keep following through responsive reflow. The resize observer will realign the tail.
+    if (viewportChanged && isAutoScroll && !wheelPausingFollow) return;
+
     const currentScrollTop = el.scrollTop;
-    const atBottom = getDistanceFromBottom(currentScrollTop, el.scrollHeight, el.clientHeight) <= 1;
-    const nextAutoScroll = atBottom || resolveAutoScrollState({
+    const atBottom = getDistanceFromBottom(currentScrollTop, el.scrollHeight, clientHeight) <= 1;
+    const stillScrollingUp = wheelPausingFollow && currentScrollTop <= lastScrollTopRef.current;
+    const nextAutoScroll = !stillScrollingUp && (atBottom || resolveAutoScrollState({
       scrollTop: currentScrollTop,
       previousScrollTop: lastScrollTopRef.current,
       scrollHeight: el.scrollHeight,
-      clientHeight: el.clientHeight,
-    });
+      clientHeight,
+    }));
 
     setIsAutoScroll((value) => (value === nextAutoScroll ? value : nextAutoScroll));
     lastScrollTopRef.current = currentScrollTop;
@@ -3004,7 +3010,7 @@ export default function ChatArea({
       }
     }
     setActiveVisibleTurnId(visibleConversationTurns.at(-1)?.id || null);
-  }, [visibleConversationTurns]);
+  }, [isAutoScroll, visibleConversationTurns]);
 
   const jumpToLatest = (event: React.MouseEvent<HTMLButtonElement>) => {
     const el = chatContainerRef.current;
@@ -3077,6 +3083,8 @@ export default function ChatArea({
       const planAggregate = normalizeRuntimeV2Checkpoint(runtimeV2Checkpoints[block.turnId])?.aggregate;
       const savedPlan = resolvePlanDocumentFromAggregate(planAggregate);
       const savedDraft = resolvePlanDraftFromAggregate(planAggregate);
+      const showSavedPlan = savedPlan && isPlanDocumentAvailable(planFileAvailability, savedPlan.documentRef) &&
+        !(savedPlan.documentRef.kind === "plan" && planReviewActionRequest?.turnId === block.turnId);
       const guidanceDelivery = block.runtimeGuidance?.id
         ? runtimeV2GuidanceDelivery(planAggregate, block.runtimeGuidance.id) : null;
       const hasImageContext = userContextItems.some((item: UserContextItem) => item.kind === "image");
@@ -3130,16 +3138,14 @@ export default function ChatArea({
               onPreviewImage={setPreviewImageItem}
             />
             <KnowledgeEvidence packet={planAggregate?.knowledgeContext} language={language} />
-            <PlanDocumentCard reference={savedPlan?.documentRef} draft={savedDraft}
+            {showSavedPlan && <PlanDocumentCard reference={savedPlan.documentRef} draft={savedDraft}
               language={language} continuationDisabled={agentStatus !== "idle" || isStreaming || activeActionRequest?.status === "pending"}
               onCompleteValidation={savedDraft ? async (supplement) => (await continuePlanDraft({ get: useAppStore.getState, record: savedDraft, supplement })).accepted : undefined}
-              onReviewPlan={savedPlan && reviewDialogBinding?.request.turnId === block.turnId &&
-                samePlanDocumentRef(savedPlan.documentRef, reviewDialogBinding.request.documentRef) ? openApprovalDialog : undefined}
               onReviewRules={() => {
                 const aggregate = normalizeRuntimeV2Checkpoint(runtimeV2Checkpoints[block.turnId])?.aggregate;
                 const draft = resolveRulesDraftReviewFromAggregate(aggregate);
                 if (draft?.documentRef.owner.sessionKey === activeSessionKey) useAppStore.setState({ rulesDraftReview: draft });
-              }} />
+              }} />}
             {visualContextProgress && (
               <VisualContextDeliveryBadge
                 progress={visualContextProgress}
@@ -3409,11 +3415,9 @@ export default function ChatArea({
       );
     };
     const turnIntent = resolveConversationTurnIntent(turn);
-    const displayTurnIntent = turn.displayIntent || turnIntent;
     const isChatIntent = turnIntent === "respond" || turnIntent === "discuss";
-    const isPlanRevision = turn.approvedPlanContinuation?.revise === true;
-    const shouldShowPlanBadge = isPlanRevision || displayTurnIntent === "plan";
     const isPlanTurn = turnIntent === "plan";
+    const isPlanHeader = isPlanTurn || turn.displayIntent === "plan" || turn.approvedPlanContinuation?.revise === true;
     const turnProgressSnapshot =
       planExecutionProgressSnapshot?.turnId === turn.id
         ? planExecutionProgressSnapshot
@@ -3591,22 +3595,6 @@ export default function ChatArea({
     const collapsedProcessCount = finalVisibleAgentBlock
       ? processArchive?.stepCount ?? blocks.filter((block, idx) => block.type !== "user" && idx !== finalVisibleAgentIndex).length
       : hiddenCount + (shouldShowTurnChanges ? 1 : 0);
-    const hasPlanContent = isPlanTurn && (
-      (hasReviewablePlanArtifact && turn.id === planArtifactOwnerTurnId) ||
-      hasGeneratedPlanContent(blocks)
-    );
-    // Only show the PlanShortcutCard when the plan is truly complete — not
-    // while it's still being generated. The card replaces all detailed blocks,
-    // so it must only appear once the model has finished working on this turn.
-    const planTurnFinished =
-      turnPresentation.lifecycle === "success" ||
-      turnPresentation.lifecycle === "partial" ||
-      turnPresentation.lifecycle === "blocked" ||
-      turnPresentation.lifecycle === "error" ||
-      turnPresentation.lifecycle === "canceled" ||
-      turnPresentation.lifecycle === "action_required" ||
-      isPlanApproved;
-    const hasCompletePlan = hasPlanContent && planTurnFinished;
     const finalAgentSummaryText = getLastAgentSummaryText(blocks);
     const planProgressSummary = turnProgressSnapshot
       ? summarizePlanExecutionProgressSnapshot(turnProgressSnapshot, language)
@@ -3997,6 +3985,7 @@ export default function ChatArea({
           <div
             data-testid="turn-state-anchor"
             role={canToggleProcess ? "button" : undefined}
+            aria-expanded={canToggleProcess ? isTurnExpanded : undefined}
             tabIndex={canToggleProcess ? 0 : undefined}
             onClick={canToggleProcess ? () => toggleConversationTurnCollapsed(turn.id) : undefined}
             onKeyDown={(event) => {
@@ -4005,18 +3994,16 @@ export default function ChatArea({
                 toggleConversationTurnCollapsed(turn.id);
               }
             }}
-            className={turnHeaderClass}
+            className={`${turnHeaderClass} ${isPlanHeader ? "!gap-2" : ""}`}
           >
+            {isPlanHeader && <span title={displayTurnTitle} className={`min-w-0 flex-1 truncate text-[13px] font-semibold ${turnTitleClass}`}>
+              {displayTurnTitle}
+            </span>}
             <div className="min-w-0 flex flex-wrap items-center gap-2">
-              {shouldShowPlanBadge && (
-                <span data-testid={isPlanRevision ? "turn-intent-badge-plan-revision" : "turn-intent-badge-plan"} className="theme-plan-pill rounded-full border px-2 py-0.5 text-[10px] uppercase tracking-[0.16em]">
-                  {isPlanRevision ? copy.planRevisionLabel : copy.planLabel}
-                </span>
-              )}
-              <span className={`rounded-full border px-2 py-0.5 text-[10px] ${getTurnStatusTone(turnPresentation.status)}`}>
+              <span className={`${isPlanHeader ? "whitespace-nowrap text-[var(--surface-text-muted)]" : `rounded-full border px-2 py-0.5 ${getTurnStatusTone(turnPresentation.status)}`} text-[10px]`}>
                 {turnPresentation.statusLabel}
               </span>
-              {!turnIsQueued && (
+              {!isPlanHeader && !turnIsQueued && (
                 <TurnTimer
                   turnId={turn.id}
                   status={turnPresentation.status}
@@ -4028,29 +4015,14 @@ export default function ChatArea({
                 />
               )}
             </div>
-            <div className="ml-auto flex min-w-0 flex-1 items-center justify-end gap-3">
+            {!isPlanHeader && <div className="ml-auto flex min-w-0 flex-1 items-center justify-end gap-3">
               <span className={`min-w-0 flex-1 break-words text-right text-[13px] font-semibold leading-5 ${turnTitleClass}`}>
                 {displayTurnTitle}
               </span>
-              <div className="flex flex-wrap items-center gap-2">
-                {isTurnExpanded && isPlanTurn && hasCompletePlan && (
-                  <button
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      openRightPanelTab("plan");
-                    }}
-                    className="theme-plan-button rounded-full border px-3 py-1 text-[11px] transition-colors"
-                  >
-                    {copy.viewPlan}
-                  </button>
-                )}
-              </div>
-              {canToggleProcess && (
-                <div className={`shrink-0 ${turnChevronClass}`}>
-                  {isTurnExpanded ? <IconChevronDown className="h-4 w-4" /> : <IconChevronRight className="h-4 w-4" />}
-                </div>
-              )}
-            </div>
+            </div>}
+            {canToggleProcess && <span className={`shrink-0 ${turnChevronClass}`} aria-hidden="true">
+              {isTurnExpanded ? <IconChevronDown className="h-4 w-4" /> : <IconChevronRight className="h-4 w-4" />}
+            </span>}
           </div>
         )}
 
@@ -4404,20 +4376,6 @@ export default function ChatArea({
     : commentaryPresentation?.history.publishedCurrent ? undefined : publicCommentary;
   const streamedChatReply = streamCommentaryInCapsule ? undefined : liveAssistantCommentary;
 
-  useEffect(() => {
-    if (!isAutoScroll) return;
-    const el = chatContainerRef.current;
-    if (!el) return;
-    const rafId = window.requestAnimationFrame(() => {
-      // A wheel or scrollbar move can land before React handles the scroll event.
-      if (performance.now() < pauseAutoScrollUntilRef.current) return;
-      if (el.scrollTop < lastScrollTopRef.current - 2 && getDistanceFromBottom(el.scrollTop, el.scrollHeight, el.clientHeight) > 1) return;
-      el.scrollTo({ top: el.scrollHeight, behavior: isStreaming ? "auto" : "smooth" });
-      lastScrollTopRef.current = el.scrollTop;
-    });
-    return () => window.cancelAnimationFrame(rafId);
-  }, [taskFlow, streamedChatReply, isAutoScroll, isStreaming]);
-
   const legacyTool = !rawCapsuleCheckpoint && capsuleIsRunActive && !hasBlockingCapsuleAction && capsuleActivityRunId
     ? [...capsuleTurnBlocks].reverse().find(block => block.type === "tool" && block.audience !== "internal" &&
         block.toolStatus === "running" && block.runId === capsuleActivityRunId &&
@@ -4494,20 +4452,32 @@ export default function ChatArea({
     baseActivityLine: capsuleActivityLine,
     statusLabel: capsuleStatusProjection.label,
   });
+  const compactPlanActivity = (capsuleAggregate?.strategy === "plan" || isPlanConversationTurn(capsuleTurn)) &&
+    !isPlanApproved && !capsulePlanExecutionSnapshot && !hasBlockingCapsuleAction;
+  const inlineCapsuleActivity = compactPlanActivity && requestStage
+    ? { ...capsuleDisplay.activityLine, detail: undefined, waitingSince: undefined }
+    : capsuleDisplay.activityLine;
 
   useEffect(() => {
     setIsCapsuleCollapsed(false);
     setCapsulePopover(null);
   }, [capsuleTurn?.id]);
 
-  const planReviewCapsuleControls = hasPlanReviewCapsule && planReviewActionRequest ? (
+  useEffect(() => {
+    if (hasPlanReviewCapsule) setCapsulePopover(null);
+  }, [hasPlanReviewCapsule]);
+
+  const planReviewCapsuleControls = reviewDialogBinding ? (
     <PlanReviewCapsule
-      request={planReviewActionRequest}
+      key={`${reviewDialogBinding.request.sessionKey}:${reviewDialogBinding.request.requestId}:${reviewDialogBinding.request.artifactHash}`}
+      request={reviewDialogBinding.request}
       language={language}
-      themeMode={effectiveThemeMode}
-      onOpenPlan={() => openRightPanelTab("plan")}
-      opensApprovalDialog={Boolean(openApprovalDialog)}
-      onApprove={openApprovalDialog || (() => approvePlan(undefined, planReviewActionRequest))}
+      onOpenReview={() => setApprovalDialogRequest(reviewDialogBinding.request)}
+      onRequestRevision={async (text) => getE2EQuickReplyHandler()?.(text, reviewDialogBinding.request.turnId) ||
+        requestPlanRevision(reviewDialogBinding.request, text)}
+      onReject={() => rejectPlan(reviewDialogBinding.request)}
+      onRejectAndDelete={planArtifacts.length || reviewDialogBinding.request.documentRef
+        ? () => rejectPlanAndDeleteFiles(reviewDialogBinding.request) : undefined}
     />
   ) : null;
 
@@ -4603,8 +4573,9 @@ export default function ChatArea({
   ) : null;
   const intentDecisionControls = pendingRunDecision ? (
     <div
+      ref={intentDecisionCapsuleRef}
       data-testid="intent-decision-checkpoint"
-      className="pointer-events-auto w-full max-w-3xl rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-elevated)] p-4 shadow-2xl"
+      className="pointer-events-auto w-full max-w-3xl overflow-y-auto rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-elevated)] p-4 shadow-2xl"
     >
       <ExecutionCapsule
         isRunActive={false}
@@ -4635,8 +4606,64 @@ export default function ChatArea({
     </div>
   ) : null;
   const hasExecutionCapsuleControls = !!executionCapsuleControls;
-  const showJumpToLatest = groupedTurns.length > 0 && !isAutoScroll;
-  const capsuleRightInset = showJumpToLatest ? "right-14" : "right-6";
+  const hasTranscript = groupedTurns.length > 0;
+  const hasIntentDecisionCapsule = Boolean(intentDecisionControls);
+  const showJumpToLatest = hasTranscript && !isAutoScroll;
+  const capsuleAvailableHeight = `max(0px, calc(var(--chat-visible-height, 100dvh) - ${capsuleBottom} - 48px))`;
+
+  useLayoutEffect(() => {
+    const area = chatAreaRef.current;
+    const container = chatContainerRef.current;
+    const composer = composerShellRef.current;
+    if (!area || !container || !composer) return;
+
+    const capsules = [mainCapsuleRef.current, intentDecisionCapsuleRef.current]
+      .filter((capsule): capsule is HTMLDivElement => capsule !== null);
+    const history = chatHistoryRef.current;
+    const followTranscriptTail = (viewportChanged = false) => {
+      if (!isAutoScroll || performance.now() < pauseAutoScrollUntilRef.current) return;
+      if (getDistanceFromBottom(container.scrollTop, container.scrollHeight, container.clientHeight) <= 1) return;
+      // Wheel and scrollbar input can land before React handles the scroll event.
+      if (!viewportChanged && container.scrollTop < lastScrollTopRef.current - 2) return;
+      container.scrollTop = container.scrollHeight;
+      lastScrollTopRef.current = container.scrollTop;
+    };
+    const updateLayout = () => {
+      const { bottom } = container.getBoundingClientRect();
+      const composerTop = composer.getBoundingClientRect().top;
+      const viewport = { width: container.clientWidth, height: container.clientHeight };
+      const previousViewport = chatViewportSizeRef.current;
+      const viewportChanged = viewport.width !== previousViewport?.width || viewport.height !== previousViewport?.height;
+      chatViewportSizeRef.current = viewport;
+      area.style.setProperty("--chat-visible-height", `${viewport.height}px`);
+      area.style.setProperty("--chat-composer-inset", `${Math.max(0, bottom - composerTop)}px`);
+
+      const dockTop = Math.min(composerTop, ...capsules.map(capsule => capsule.getBoundingClientRect().top));
+      area.style.setProperty("--chat-bottom-inset", `${Math.max(0, bottom - dockTop) + 12}px`);
+      followTranscriptTail(viewportChanged);
+    };
+
+    updateLayout();
+    let frame = 0;
+    const resizeObserver = new ResizeObserver((entries) => {
+      if (entries.every(entry => entry.target === history)) {
+        followTranscriptTail();
+        return;
+      }
+      if (frame) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        updateLayout();
+      });
+    });
+    for (const element of [container, history, composer, ...capsules]) {
+      if (element) resizeObserver.observe(element);
+    }
+    return () => {
+      resizeObserver.disconnect();
+      window.cancelAnimationFrame(frame);
+    };
+  }, [hasIntentDecisionCapsule, hasTranscript, isAutoScroll, shouldShowMainCapsule]);
 
   return (
     <div ref={chatAreaRef} className="relative flex min-w-0 flex-1 flex-col bg-[#000000]">
@@ -4723,16 +4750,19 @@ export default function ChatArea({
       <div
         ref={chatContainerRef}
         onWheel={(event) => {
-          if (!event.ctrlKey && event.deltaY < 0) pauseAutoScrollUntilRef.current = performance.now() + 100;
+          if (event.ctrlKey) return;
+          if (event.deltaY > 0) pauseAutoScrollUntilRef.current = 0;
+          if (event.deltaY >= 0 || event.currentTarget.scrollTop <= 1) return;
+          pauseAutoScrollUntilRef.current = performance.now() + 100;
+          if (event.deltaY < -2) setIsAutoScroll(false);
         }}
         onScroll={handleScroll}
         tabIndex={-1}
         data-testid="chat-scroll-container"
-        className="chat-transcript flex-1 overflow-y-auto px-5 pt-5 transition-[padding-bottom] duration-250 ease-out"
-        style={{ paddingBottom: `max(50vh, ${composerPaddingBottom}px)` }}
+        className="chat-transcript min-h-0 flex-1 overflow-y-auto px-5 pt-5"
       >
 
-        {groupedTurns.length === 0 ? (
+        {!hasTranscript ? (
           (
             <div
               data-testid="chat-empty-state"
@@ -4747,7 +4777,7 @@ export default function ChatArea({
             </div>
           )
         ) : (
-          <div className="space-y-5">
+          <div ref={chatHistoryRef} className="space-y-5">
             {onLoadOlderSessionHistory && (
               <div className="flex justify-center">
                 <button
@@ -4788,7 +4818,8 @@ export default function ChatArea({
             {groupedTurns.map((entry, index) => renderTurn(entry, index))}
           </div>
         )}
-        <div ref={endOfFlowRef} />
+        <div ref={endOfFlowRef} aria-hidden="true" data-testid="chat-transcript-end" />
+        {hasTranscript && <div aria-hidden="true" style={{ height: "var(--chat-bottom-inset, 0px)" }} />}
       </div>
 
       {showJumpToLatest && (
@@ -4799,7 +4830,7 @@ export default function ChatArea({
           title={copy.jumpToLatest}
           onClick={jumpToLatest}
           className="absolute right-3 z-20 grid size-8 cursor-pointer place-items-center rounded-full border border-[var(--surface-border)] bg-[var(--surface-elevated)] text-[var(--surface-text-muted)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--surface-3)] hover:text-[var(--surface-text-strong)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
-          style={{ bottom: capsuleBottom }}
+          style={{ bottom: "min(var(--chat-bottom-inset, 0px), calc(var(--chat-visible-height, 100dvh) - 40px))" }}
         >
           <IconArrowUp aria-hidden="true" className="size-4 rotate-180" />
         </button>
@@ -4808,21 +4839,19 @@ export default function ChatArea({
       {/* Execution capsule */}
       {intentDecisionControls && (
         <div
-          className={`absolute left-6 ${capsuleRightInset} z-40 flex justify-center`}
-          style={{ bottom: capsuleBottom }}
+          className="pointer-events-none absolute inset-x-6 z-40 flex justify-center"
+          style={{ bottom: capsuleBottom, maxHeight: capsuleAvailableHeight }}
         >
           {intentDecisionControls}
         </div>
       )}
       {shouldShowMainCapsule && (
         <div
-          className={`absolute left-6 ${capsuleRightInset} z-30 pointer-events-none flex flex-col transition-all duration-300 ease-out`}
+          className="pointer-events-none absolute inset-x-6 z-30 flex flex-col"
           style={{
             bottom: capsuleBottom,
-            "--capsule-available-height": `max(0px, calc(var(--chat-visible-height, 100dvh) - ${capsuleBottom} - 12px))`,
+            "--capsule-available-height": capsuleAvailableHeight,
             maxHeight: "var(--capsule-available-height)",
-            opacity: shouldShowMainCapsule ? 1 : 0,
-            transform: shouldShowMainCapsule ? "translateY(0)" : "translateY(8px)",
             alignItems: isCapsuleCollapsed ? "flex-start" : "center",
           } as React.CSSProperties}
         >
@@ -4833,6 +4862,7 @@ export default function ChatArea({
               onClose={() => setCapsulePopover(null)}
               language={language}
               history={capsuleFeedbackHistory}
+              activity={compactPlanActivity && requestStage ? capsuleActivityLine : undefined}
             />
           )}
           {showTasksPopover && !isCapsuleCollapsed && (
@@ -4929,6 +4959,7 @@ export default function ChatArea({
             const hasTypedCapsuleControls = hasExecutionCapsuleControls || !!planReviewCapsuleControls || !!userChoiceCapsuleControls;
             return (
               <div
+                ref={mainCapsuleRef}
                 data-testid="agent-explanation-capsule"
                 data-capsule-status={capsuleStatusProjection.kind}
                 data-guidance-source={capsuleGuidanceSource}
@@ -4953,11 +4984,11 @@ export default function ChatArea({
                 onClick={isCapsuleCollapsed ? () => setIsCapsuleCollapsed(false) : undefined}
                 title={isCapsuleCollapsed ? (language === "zh" ? "点击展开" : "Click to expand") : undefined}
               >
-                <div
+                {!planReviewCapsuleControls && <div
                   aria-hidden="true"
                   className="capsule-rotate-beam"
                   data-testid="capsule-rotate-beam"
-                />
+                />}
                 {isCapsuleCollapsed ? (
                   <div
                     className={`flex items-center justify-center w-full h-full ${"animate-pulse"}`}
@@ -4967,7 +4998,7 @@ export default function ChatArea({
                 ) : (
                   <div className="agent-explanation-scroll-container">
                     <div className="relative z-10 flex w-full flex-col items-start gap-3">
-                      <div className="flex items-start w-full justify-between">
+                      {planReviewCapsuleControls || <div className="flex items-start w-full justify-between">
                         <div className="flex items-start min-w-0 flex-1">
                           <button
                             ref={mButtonRef}
@@ -4988,7 +5019,7 @@ export default function ChatArea({
                           <div className="min-w-0 flex-1 text-left">
                             <div data-testid={!capsuleDisplay.primaryFeedback && ["action", "status"].includes(capsuleActivityKind) ? "capsule-status-label" : "capsule-guidance-label"}
                               className="min-w-0 text-[var(--surface-text-strong)]">
-                              <CapsuleActivityText line={capsuleDisplay.activityLine} feedback={capsuleDisplay.primaryFeedback} language={language} announce />
+                              <CapsuleActivityText line={inlineCapsuleActivity} feedback={capsuleDisplay.primaryFeedback} language={language} announce compact={compactPlanActivity} />
                             </div>
                             {showUnityFragmentNotice && (
                               <p role="status" data-testid="capsule-unity-fragment" className="mt-1 text-[11px] text-[var(--surface-text-muted)]">
@@ -5031,15 +5062,7 @@ export default function ChatArea({
                             </svg>
                           </button>
                         )}
-                      </div>
-
-                      {planReviewCapsuleControls && (
-                        <div className={`w-full border-t pt-3 ${
-                          isLightThemeMode ? "border-[#e4e4e7]" : "border-[#27272a]/60"
-                        }`}>
-                          {planReviewCapsuleControls}
-                        </div>
-                      )}
+                      </div>}
 
                       {userChoiceCapsuleControls && (
                         <div className={`w-full border-t pt-3 ${
@@ -5094,20 +5117,17 @@ export default function ChatArea({
         preferSubagents={preferSubagents}
         onTogglePreferSubagents={onTogglePreferSubagents}
         activeSessionKey={activeSessionKey}
-        onHeightChange={setComposerHeight}
+        composerShellRef={composerShellRef}
         chatFontSize={resolvedChatFontSize}
       />
       <UserImagePreviewModal
         item={previewImageItem}
         onClose={() => setPreviewImageItem(null)}
       />
-      {approvalDialogRequest && approvalDialogRequest === reviewDialogBinding?.request && (
+      {approvalDialogRequest && isApprovalDialogCurrent && reviewDialogBinding && (
         <PlanApprovalDialog request={approvalDialogRequest} markdown={reviewDialogBinding.markdown} language={language}
           onClose={() => setApprovalDialogRequest(null)}
-          onApprove={request => {
-            setApprovalDialogRequest(null);
-            approvePlan(undefined, request);
-          }} />
+          onApprove={request => approvePlan(undefined, request)} />
       )}
     </div>
   );

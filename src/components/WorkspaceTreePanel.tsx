@@ -316,14 +316,10 @@ export default function WorkspaceTreePanel({
     try {
       const result = await deletePersistedPlanFiles();
       await refreshLoadedDirectories();
-      const onlyProtectedRemaining =
-        !!result &&
-        result.removedDocumentIds.length === 0 &&
-        result.removedLegacyFiles === 0 &&
-        result.protectedTurnCount > 0;
+      const hasProtectedPlans = !!result && result.protectedPlanFiles > 0;
       setPlanCleanupByWorkspace((previous) => {
         const next = { ...previous };
-        if (onlyProtectedRemaining) {
+        if (hasProtectedPlans) {
           next[currentWorkspace] = "protected";
         } else {
           delete next[currentWorkspace];

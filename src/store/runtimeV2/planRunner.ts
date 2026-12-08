@@ -25,9 +25,9 @@ import { deriveReadOnlyRecoveryWindow } from "../../lib/runtime-v2/readOnlyProgr
 import { isRuntimeV2LifecycleDeadlineError, runtimeV2ProviderRecoveryStallExpired } from "../../lib/runtime-v2/lifecycle";
 import { upsertRuntimeV2ContextAnchor } from "./executionProviderHistory";
 import { runRuntimeV2PlanInterview } from "./planInterview";
-import { handlePlanQuestionTool, recoverPlanQuestion, rejectUnconfirmedPlanSubmission } from "./planQuestionControl";
+import { handlePlanQuestionTool, prioritizePlanQuestionTool, recoverPlanQuestion, rejectUnconfirmedPlanSubmission } from "./planQuestionControl";
 import { handleWorkPlanDraftRejection, maybeRecoverExhaustedPlanValidationDraft, prepareAdaptiveWorkPlanCandidate, resolvePlanVerificationPolicyResume } from "./planVerificationControl";
-import { ASK_PLAN_QUESTIONS, hasExecutablePlanChoice } from "./planQuestionTool";
+import { hasExecutablePlanChoice } from "./planQuestionTool";
 import { recoverPendingPlanReadBatch, replayPendingPlanReadBatch } from "./planReadRecovery";
 import { isPlanStreamRepetition, planRepetitionRecovery, restorePlanSynthesisTransport } from "./planRepetitionRecovery";
 import { planValidationRecovery } from "./planValidationRecovery";
@@ -436,8 +436,9 @@ export async function runSubmitRuntimeV2Plan(
         });
         continue;
       }
-      if (response.toolCalls.length === 1 && response.toolCalls[0]!.name === ASK_PLAN_QUESTIONS) {
-        const pause = await handlePlanQuestionTool({ runner: input, ledger, run: identity.run, call: response.toolCalls[0]!, messages,
+      const planQuestion = await prioritizePlanQuestionTool({ ledger, run: identity.run, calls: response.toolCalls, messages });
+      if (planQuestion) {
+        const pause = await handlePlanQuestionTool({ runner: input, ledger, run: identity.run, call: planQuestion, messages,
           receiptAlreadySettled: questionReceiptAlreadySettled,
           joinChildren: async () => !planCollaboration.activeChildCount() || planCollaboration.joinActive("plan_question_requires_joined_children", true),
         });

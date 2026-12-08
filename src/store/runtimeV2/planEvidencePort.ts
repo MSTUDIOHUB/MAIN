@@ -1,4 +1,4 @@
-import { knowledgeSearchTraceFields } from "../../lib/knowledgeReferences";
+import { knowledgeSearchTraceFields, knowledgeToolReceiptSummary } from "../../lib/knowledgeReferences";
 import type { AgentMessage } from "../../lib/agentMessages";
 import { getFileMetadata } from "../../lib/ipc";
 import { beginCapsuleToolActivity } from "../../lib/capsuleLiveActivity";
@@ -10,7 +10,7 @@ import { boundKnowledgeToolResult, normalizeKnowledgeReferences } from "../../li
 import { buildToolCatalog } from "../../lib/toolCatalog";
 import { TOOL_SEARCH_TOOL_NAME } from "../../lib/toolSearch";
 import { readOnlyEvidenceVersion, webEvidenceVersions } from "../../lib/runtime-v2/readOnlyProgress";
-import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES, RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES, RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES, UNITY_MCP_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { getToolTarget } from "../../lib/toolTarget";
 import { executeTool } from "../../lib/toolExecutor";
 import { isSourceNavigationResult, sourceReadIntent } from "../../lib/sourceNavigation";
@@ -70,6 +70,7 @@ export async function settlePlanTool(input: {
     readonly toolName: string;
     readonly target: string;
     readonly message?: string;
+    readonly receiptSummary?: string;
   };
 }): Promise<string> {
   const command = await schedulePlanTool(input.ledger, input.run, input.call);
@@ -286,9 +287,16 @@ export async function executeReadOnlyPlanTool(input: {
     // A successful HTTP reader response can still lack a usable source. Keep
     // its exact diagnostic receipt, without manufacturing Plan/source evidence.
     const knowledgeResult = knowledgeTool ? JSON.parse(content) : null;
+    const language = input.context.phaseLanguage;
+    const receiptSummary = knowledgeTool
+      ? knowledgeToolReceiptSummary(knowledgeResult, language)
+      : [UNITY_MCP_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL, "unity_mcp_scene"].includes(input.call.name)
+        ? language === "zh" ? "Unity MCP 已调用" : "Unity MCP called"
+        : undefined;
+    const presentation = receiptSummary ? { toolName: input.call.name, target, receiptSummary } : undefined;
     if ((networkTool && !webEvidenceVersions(input.call.name, output)?.length) || (knowledgeTool && (!knowledgeResult || (Array.isArray(knowledgeResult.hits) && !knowledgeResult.hits.length)))) {
       await settlePlanTool({ ledger: input.ledger, run: input.run, call: input.call,
-        status: "succeeded", evidence: [], modelContent: content, receiptOrigin: "executed" });
+        status: "succeeded", evidence: [], modelContent: content, receiptOrigin: "executed", presentation });
       appendPlanToolResult(input.messages, input.call.id, content);
       return;
     }
@@ -389,6 +397,7 @@ export async function executeReadOnlyPlanTool(input: {
       status: "succeeded",
       modelContent,
       receiptOrigin: "executed",
+      presentation,
       evidence: repeatedObservation ? [] : [{
         id: evidenceEntry.id,
         kind: input.call.name === "load_skill" || networkTool || knowledgeTool ? "tool" : "source",

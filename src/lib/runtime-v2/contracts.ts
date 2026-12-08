@@ -174,6 +174,7 @@ export interface RuntimeV2ToolPresentation {
   readonly target: string;
   readonly message?: string;
   readonly observationSummary?: string;
+  readonly receiptSummary?: string;
   readonly diff?: {
     readonly old: string;
     readonly new: string;

@@ -6,7 +6,7 @@ export default function KnowledgeEvidence({ packet, language }: { packet?: Knowl
   if (packet.state === "standby") {
     const manuals = packet.references.map(ref => ref.label || ref.kbId).join(" · ");
     return <p className="mt-2 text-xs" data-testid="knowledge-evidence" style={{ color: "var(--surface-text-muted)" }}>
-      {zh ? "按需查阅" : "Available on demand"} · {manuals}
+      {zh ? "手册已绑定，按需查阅" : "Manual bound, available on demand"} · {manuals}
     </p>;
   }
   const overview = packet.hits.some(hit => hit.retrievalKind === "source_overview");

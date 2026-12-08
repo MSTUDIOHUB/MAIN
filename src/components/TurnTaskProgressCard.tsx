@@ -39,7 +39,19 @@ export default function TurnTaskProgressCard({
     return null;
   }
 
-  const headerTitle = progressModel.overallStatus === "completed"
+  const progressedCount = progressModel.completedCount + progressModel.appliedCount;
+  const verificationLabel = language === "zh"
+    ? progressModel.isTerminal ? "验收未完成" : "待验收"
+    : progressModel.isTerminal ? "Verification incomplete" : "Verification pending";
+  const headerTitle = progressModel.appliedCount > 0
+    ? (!progressModel.isTerminal && progressModel.overallStatus === "in_progress"
+        ? (language === "zh"
+            ? `任务进度 · ${progressedCount}/${progressModel.totalCount}（${verificationLabel}）`
+            : `Task progress · ${progressedCount}/${progressModel.totalCount} (${verificationLabel.toLowerCase()})`)
+        : (language === "zh"
+            ? `改动已写入 ${progressedCount}/${progressModel.totalCount} · ${verificationLabel}`
+            : `${progressedCount}/${progressModel.totalCount} changes applied · ${verificationLabel}`))
+    : progressModel.overallStatus === "completed"
     ? (language === "zh"
         ? `已完成 ${progressModel.completedCount}/${progressModel.totalCount} 项任务`
         : `${progressModel.completedCount}/${progressModel.totalCount} tasks completed`)
@@ -120,6 +132,11 @@ export default function TurnTaskProgressCard({
                     >
                       {item.title}
                     </div>
+                    {item.status === "applied" && (
+                      <div className="mt-0.5 text-[10.5px] leading-4 text-[var(--surface-text-muted)]">
+                        {language === "zh" ? "改动已写入" : "Changes applied"}
+                      </div>
+                    )}
                     {item.validationStatus &&
                       item.validationStatus !== "none" &&
                       item.status !== "completed" && (

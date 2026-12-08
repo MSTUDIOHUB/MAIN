@@ -40,7 +40,7 @@ import {
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
 import { finiteValidationCommandRejection } from "./executionValidationCommand";
-import { validateRuntimeV2MutationLease } from "./correctiveMutationPolicy";
+import { approvedPlanMutationPostImages, validateRuntimeV2MutationLease } from "./correctiveMutationPolicy";
 import { runtimeV2MutationLeaseRejectionReason } from "./executionMutationRejection";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
@@ -61,7 +61,6 @@ import {
 } from "./executionAuthorizationContext";
 import { desktopControlPreapprovalRejection } from "./executionDesktopValidation";
 import {
-  requiresApprovedPlanRepairLease,
   validateRecordExecutionContractToolAuthorization,
   validateResolveReviewFindingToolAuthorization,
   validateToolAgainstApprovedPlan,
@@ -268,14 +267,14 @@ export function validateToolAgainstPhaseAndPlan(input: {
       };
     }
   }
-  const leaseRejection = (requireApprovedPlanSource = false) => {
+  const leaseRejection = (requireApprovedPlanSource = false, approvedPostImages?: ReadonlyMap<string, string>) => {
     // write_file is creation-capable, not create-only. Its operation and lease
     // requirement cannot be decided until trusted preflight observes the target.
     if (input.toolName === "write_file" && !input.writeFileTarget) return null;
     const lease = validateRuntimeV2MutationLease({
       ports: input.ports, toolCallId: String(input.command.payload.toolCallId || ""),
       toolName: input.toolName, args: input.args, target: input.target,
-      writeFileTarget: input.writeFileTarget, requireApprovedPlanSource,
+      writeFileTarget: input.writeFileTarget, requireApprovedPlanSource, approvedPostImages,
     });
     if (!lease || lease.allowed) return null;
     return {
@@ -333,14 +332,9 @@ export function validateToolAgainstPhaseAndPlan(input: {
   }
   const plan = validateToolAgainstApprovedPlan({ ...input, aggregate });
   if (!plan.allowed) return plan;
-  if (
-    input.command.kind === "execute_tool" &&
-    requiresApprovedPlanRepairLease(aggregate, input.toolName, input.args, input.target)
-  ) {
-    const rejected = leaseRejection(true);
-    if (rejected) return rejected;
-  }
-  return plan;
+  const postImages = input.command.kind === "execute_tool" &&
+    approvedPlanMutationPostImages(aggregate, input.toolName, input.args, input.target, input.writeFileTarget);
+  return postImages && leaseRejection(true, postImages) || plan;
 }
 
 export async function authorizeToolForCurrentTurn(

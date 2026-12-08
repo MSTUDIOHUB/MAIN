@@ -4,11 +4,14 @@ import { parseApplyPatch } from "../../lib/applyPatchTool";
 import {
   isWorkspaceMutationToolName,
   resolveWorkspaceMutationCreationTargets,
+  resolveWorkspaceMutationRequests,
   resolveWorkspaceMutationTargets,
 } from "../../lib/workspaceMutationTools";
 import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
+import type { TurnAggregateV1 } from "../../lib/runtime-v2";
 import { normalizeRuntimeV2WorkspacePath } from "./executionProviderContext";
 import { aggregateForCurrentTurn } from "./executionAggregate";
+import { approvedCrossFileUnityCorrectionVersion, requiresApprovedPlanRepairLease } from "./executionPlanAuthorization";
 import type {
   RuntimeV2ExecutionPortsInput,
   RuntimeV2MaterializedSourceCoverage,
@@ -25,6 +28,22 @@ export interface RuntimeV2MutationLease {
     readonly endLine: number;
     readonly content: string;
   }[];
+}
+
+export function approvedPlanMutationPostImages(
+  aggregate: TurnAggregateV1, toolName: string, args: Record<string, unknown>, target: string,
+  writeFileTarget?: WorkspaceWriteFileTargetFact,
+): ReadonlyMap<string, string> | null {
+  if (!isWorkspaceMutationToolName(toolName)) return null;
+  const requests = writeFileTarget
+    ? [{ target: writeFileTarget.path, operation: writeFileTarget.exists ? "modify" : "create" }]
+    : resolveWorkspaceMutationRequests(toolName, args, target);
+  const postImages = new Map(requests.flatMap(request => {
+    const version = request.operation === "modify" && approvedCrossFileUnityCorrectionVersion(aggregate, request.target);
+    return version ? [[normalizeRuntimeV2WorkspacePath(request.target, aggregate.turn.workspaceKey), version] as const] : [];
+  }));
+  return (toolName === "apply_patch" && requests.length > 1) || postImages.size > 0 ||
+    requiresApprovedPlanRepairLease(aggregate, toolName, args, target) ? postImages : null;
 }
 
 export interface RuntimeV2MutationRecoveryExcerpt {
@@ -526,6 +545,7 @@ export function validateRuntimeV2MutationLease(input: {
   readonly target: string;
   readonly writeFileTarget?: WorkspaceWriteFileTargetFact;
   readonly requireApprovedPlanSource?: boolean;
+  readonly approvedPostImages?: ReadonlyMap<string, string>;
 }): {
   readonly allowed: boolean;
   readonly lease: RuntimeV2MutationLease | null;
@@ -566,13 +586,25 @@ export function validateRuntimeV2MutationLease(input: {
   if (input.toolName === "write_file" && !input.writeFileTarget?.exists) {
     requestedTargets.forEach((target) => creationTargets.add(target));
   }
+  if (input.toolName === "apply_patch" && aggregate?.strategy === "plan" && input.requireApprovedPlanSource) {
+    // Patch preflight and create-new I/O independently verify absence. Other
+    // patch targets still require current source from the provider request.
+    for (const request of resolveWorkspaceMutationRequests(input.toolName, input.args, input.target)) {
+      if (request.operation === "create") creationTargets.add(normalizeRuntimeV2WorkspacePath(request.target, workspace));
+    }
+  }
   const leasesByTarget = new Map(
     leases.map((lease) => [lease.target, lease]),
   );
+  const hasMatchingApprovedVersion = (target: string) => {
+    const version = input.approvedPostImages?.get(target);
+    return !version || leasesByTarget.get(target)?.version === version;
+  };
   const requiresLeasedRecoveryMutation =
     input.ports.live.latestProviderActionWindow !== null;
   const unexpectedTargets = requestedTargets.filter(
     (target) => {
+      if (!hasMatchingApprovedVersion(target)) return true;
       if (
         creationTargets.has(target) &&
         !leasesByTarget.has(target) &&
@@ -604,7 +636,7 @@ export function validateRuntimeV2MutationLease(input: {
   const sourceTextMismatch = !!searchText &&
     input.toolName === "replace_in_file" &&
     unexpectedTargets.length > 0 &&
-    unexpectedTargets.every((target) => leasesByTarget.has(target));
+    unexpectedTargets.every((target) => leasesByTarget.has(target) && hasMatchingApprovedVersion(target));
   const mismatchLease = sourceTextMismatch
     ? unexpectedTargets
         .map((target) => leasesByTarget.get(target))

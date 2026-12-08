@@ -15,16 +15,19 @@ export function appendPlanToolResult(messages: AgentMessage[], callId: string, c
     const providerToolCallId = providerToolResultId(parent, callId);
     const result: AgentMessage = { role: "tool", tool_call_id: callId, content,
       ...(providerToolCallId ? { providerToolCallId } : {}) };
-    const groupIds = new Set(parent.tool_calls.map(call => call.id));
+    const groupOrder = new Map(parent.tool_calls.map((call, index) => [call.id, index]));
+    const callOrder = groupOrder.get(callId)!;
+    let insertion: number | undefined;
     let end = i + 1;
-    while (messages[end]?.role === "tool" && groupIds.has(messages[end]!.tool_call_id!)) {
+    while (messages[end]?.role === "tool" && groupOrder.has(messages[end]!.tool_call_id!)) {
       if (messages[end]!.tool_call_id === callId) {
         messages[end] = result;
         return;
       }
+      if (groupOrder.get(messages[end]!.tool_call_id!)! > callOrder) insertion ??= end;
       end++;
     }
-    messages.splice(end, 0, result);
+    messages.splice(insertion ?? end, 0, result);
     return;
   }
   messages.push({ role: "tool", tool_call_id: callId, content });

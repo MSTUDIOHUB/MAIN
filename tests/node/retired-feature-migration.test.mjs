@@ -153,3 +153,44 @@ test("legacy Goal ownership without an intent tag or Run receipt is archived wit
   assert.equal(result.conversationTurns[0].runtimeOutcome.runId, undefined);
   assert.deepEqual(retireRemovedFeatures(result), result);
 });
+
+test("native snapshot revision_conflict triggers bounded re-read and succeeds against concurrent session saves", async () => {
+  let currentRevision = 254;
+  let currentSnapshot = { id: "1", imageStudio: {}, messages: [{ type: "user", content: "hi" }] };
+  let listCalls = 0;
+  let casAttempts = 0;
+  let cleanup = 0;
+
+  const result = await migrateRetiredFeatureSnapshots({
+    listLegacyFiles: async () => [],
+    compareAndSwapLegacyFile: async () => {},
+    finalizeLegacyCopy: async () => {},
+    list: async () => {
+      listCalls += 1;
+      if (listCalls === 2) {
+        currentRevision = 255;
+        currentSnapshot = { ...currentSnapshot, activeTurnId: "turn-fresh" };
+      }
+      return [{ workspace: "/ws", sessionId: "1796737084388", revision: currentRevision, snapshot: currentSnapshot }];
+    },
+    compareAndSwap: async (input) => {
+      casAttempts += 1;
+      if (casAttempts === 1) {
+        assert.equal(input.expectedRevision, 254);
+        throw new Error('{"code":"revision_conflict","message":"Session snapshot revision no longer matches"}');
+      }
+      assert.equal(input.expectedRevision, 255);
+      assert.equal("imageStudio" in input.snapshot, false);
+      assert.equal(input.snapshot.activeTurnId, "turn-fresh");
+      return { revision: 256, snapshot: input.snapshot };
+    },
+    cleanupOutputs: async () => {
+      cleanup += 1;
+    },
+  });
+
+  assert.equal(casAttempts, 2);
+  assert.equal(listCalls, 2);
+  assert.equal(cleanup, 1);
+  assert.deepEqual(result, { scanned: 1, changed: 1 });
+});

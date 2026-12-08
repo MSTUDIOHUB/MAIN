@@ -15,7 +15,7 @@ import {
   type RuntimeV2Event,
   type TurnAggregateV1,
 } from "../../lib/runtime-v2";
-import { unresolvedUnityEditorCheck } from "../../lib/runtime-v2/unityCompilation";
+import { deriveUnityCompilation, unresolvedUnityEditorCheck } from "../../lib/runtime-v2/unityCompilation";
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
 import { analyzeValidationCommand } from "../../lib/validationContract";
 import { isProjectBaselineForWorkspace } from "../../lib/workspaceAdmission";
@@ -25,6 +25,7 @@ import {
 } from "./executionAggregate";
 import { RUNTIME_V2_CONTEXT_ANCHOR_PREFIX } from "./executionProviderAnchors";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
+import { approvedCrossFileUnityCorrectionVersion } from "./executionPlanAuthorization";
 import { resolveApprovedRuntimeV2WorkPlanFromAggregate } from "./workPlanAdapter";
 import type {
   RuntimeV2ExecutionPortsInput,
@@ -131,6 +132,9 @@ export function recordApprovedPlanContext(
   const coverage = deriveRuntimeV2PlanExecutionCoverage(aggregate);
   const reviewLedger = deriveRuntimeV2ReviewDispositionLedger(aggregate);
   const compileFailed = unresolvedUnityEditorCheck(aggregate)?.result.status === "failed";
+  const compilerRepairTargets = compileFailed
+    ? deriveUnityCompilation(aggregate)?.targets.filter(target => approvedCrossFileUnityCorrectionVersion(aggregate, target)) || []
+    : [];
   const manualVerificationOnly = !!frontier?.validationReady &&
     !!coverage &&
     coverage.missingRequiredValidationIndexes.length === 0 &&
@@ -162,22 +166,24 @@ export function recordApprovedPlanContext(
           unversionedTargets: freshness.unversionedTargets,
         } : null,
         executionFrontier: frontier ? {
-          completedStepIndexes: frontier.completedStepIndexes,
+          appliedStepIndexes: frontier.completedStepIndexes,
           readyStepIndexes: frontier.readyStepIndexes,
           blockedStepIndexes: frontier.blockedStepIndexes,
           readyMutationTargets: frontier.readyMutationTargets,
           delegableReadySteps,
+          ...(compilerRepairTargets.length > 0 ? { compilerRepairTargets } : {}),
           validationReady: frontier.validationReady && !compileFailed,
         } : null,
         ...(pendingBlockingFindings.length > 0 ? { pendingBlockingFindings } : {}),
       }),
-      compileFailed ? "Resolve the current compiler diagnostics before PlayMode."
+      "An applied step has recorded changes. The reviewed validation checks its behavior.",
+      compileFailed ? "Resolve the current compiler diagnostics before PlayMode. Use an independently ready approved target or a listed compiler repair target with current source."
         : pendingBlockingFindings.length > 0
         ? "Independently verify every pending [BLOCKING] review finding against current source or tests rather than agreeing blindly: repair confirmed defects within authorized scope (repaired) or refute false positives with evidence (falsified), and call resolve_review_finding before concluding."
         : manualVerificationOnly
-        ? "All planned mutations are complete and no required automated checks remain. Write the final summary clearly separating completed automated checks (if any) from the user-confirmed manual/external verification checklist; never claim automated tests passed when none ran."
+        ? "All planned file changes are applied and no required automated checks remain. Write the final summary clearly separating completed automated checks (if any) from the user-confirmed manual/external verification checklist; never claim automated tests passed when none ran."
         : frontier?.validationReady
-        ? "All mutation stages are complete. Run the planned validations."
+        ? "All planned file changes are applied. Run the planned validations."
         : "Follow the approved WorkPlan frontier and dependency order; independent ready steps may execute directly or via bounded implement subagents with exact non-overlapping targets.",
     ].join(" "),
   };

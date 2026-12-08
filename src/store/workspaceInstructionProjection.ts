@@ -163,6 +163,9 @@ export function buildWorkspaceInstructionConversationTurn(input: {
   const sourcePlanDraft = normalizePlanDraftRecord(input.instruction.payload.dispatchHints?.sourcePlanDraft);
   const boundSourcePlanDraft = sourcePlanDraft?.documentRef.owner.sessionKey === input.instruction.sessionKey &&
     sourcePlanDraft.documentRef.owner.sessionEpoch === input.instruction.sessionEpoch ? sourcePlanDraft : null;
+  const parentHint = input.instruction.payload.dispatchHints?.parentPlanTurnId;
+  const parentPlanTurnId = input.instruction.source === "plan_adjustment" && typeof parentHint === "string"
+    ? parentHint.trim() : "";
   // This projection is presentation-only: it grants no capability and the
   // dispatcher still owns authoritative intent resolution. An ordinary
   // workspace repair must nevertheless look like an Execute Turn immediately
@@ -183,6 +186,7 @@ export function buildWorkspaceInstructionConversationTurn(input: {
     id: input.receipt.turnId,
     clientSubmissionId: input.instruction.clientSubmissionId,
     ...(boundSourcePlanDraft ? { sourcePlanDraft: boundSourcePlanDraft } : {}),
+    ...(parentPlanTurnId && parentPlanTurnId !== input.receipt.turnId ? { parentPlanTurnId } : {}),
     runtimeEngineVersion: selectRuntimeEngineVersionForNewTurn(projectedIntent),
     networkRead: input.receipt.networkRead,
     workspaceInstructionReceiptId: input.receipt.receiptId,
@@ -221,6 +225,7 @@ function hasSameTurnProjectionMetadata(
 ): boolean {
   return turn.title === projected.title &&
     turn.intentSummary === projected.intentSummary &&
+    (!projected.parentPlanTurnId || turn.parentPlanTurnId === projected.parentPlanTurnId) &&
     turn.mode === projected.mode &&
     turn.intent === projected.intent &&
     turn.displayIntent === projected.displayIntent;
@@ -330,6 +335,9 @@ export function reconcileWorkspaceInstructionProjection(input: {
     receipt,
     language: input.language,
   });
+  if (projectedTurn.parentPlanTurnId && exactTurn?.parentPlanTurnId && exactTurn.parentPlanTurnId !== projectedTurn.parentPlanTurnId) {
+    return { disposition: "conflict", reason: "turn_id_collision" };
+  }
   const exactTurnBlockIds = exactTurn?.blockIds.includes(receipt.userBlockId)
     ? exactTurn.blockIds
     : exactTurn
@@ -352,6 +360,7 @@ export function reconcileWorkspaceInstructionProjection(input: {
             ? {
                 title: projectedTurn.title,
                 intentSummary: projectedTurn.intentSummary,
+                ...(projectedTurn.parentPlanTurnId ? { parentPlanTurnId: projectedTurn.parentPlanTurnId } : {}),
                 mode: projectedTurn.mode,
                 intent: projectedTurn.intent,
                 displayIntent: projectedTurn.displayIntent,

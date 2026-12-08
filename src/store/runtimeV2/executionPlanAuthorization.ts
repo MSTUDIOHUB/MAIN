@@ -8,6 +8,7 @@ import {
   validateResolveReviewFindingCall,
   validateRuntimeV2TurnTasksSubmission,
 } from "../../lib/runtime-v2";
+import { comparableMutationVersion, runtimeV2WorkspaceChangeReceipts } from "../../lib/runtime-v2/validationReceipt";
 import { getShellToolCwd } from "../../lib/toolExecutionContract";
 import { normalizeValidationWorkspaceCwd, unityValidationInvocations } from "../../lib/validationContract";
 import { isWorkspaceMutationToolName, resolveWorkspaceMutationRequests, UNITY_CREATE_SCENE_TOOL } from "../../lib/workspaceMutationTools";
@@ -19,11 +20,45 @@ import type {
 import { approvedPlanForCurrentTurn } from "./executionAggregate";
 import { validateRuntimeV2ExecutionContractSubmission } from "./executionContract";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
-import { deriveUnityCompilation, deriveUnityShaderImport, unityCompilationTarget, unityShaderImportTarget } from "../../lib/runtime-v2/unityCompilation";
+import { deriveUnityCompilation, deriveUnityShaderImport, unityCheckTargetInProject, unityCompilationTarget, unityShaderImportTarget } from "../../lib/runtime-v2/unityCompilation";
 
-/** Correct the exact compiler-diagnosed post-image created in this Run.
- * Carried files and previously preserved work require their own approval. */
+/** A failed C# check can implicate an approved dependency other than the file
+ * reporting the error. Both the compiler and this Run must own its current bytes. */
+export function approvedCrossFileUnityCorrectionVersion(aggregate: TurnAggregateV1, target: string): string | null {
+  if (aggregate.sealedWorkPlan?.draft.sameTurnDefectCorrection !== "authorized" ||
+      aggregate.workPlan?.status !== "approved" || !aggregate.run) return null;
+  const workspace = aggregate.turn.workspaceKey;
+  const path = unityCompilationTarget(target, workspace);
+  const check = deriveUnityCompilation(aggregate);
+  const result = check?.receipt?.result;
+  const root = result?.projectRoot;
+  if (!path || !root || result?.status !== "failed" || !unityCheckTargetInProject(path, root) ||
+      !result.diagnostics?.some(error => {
+        const diagnosticPath = error.file && unityCompilationTarget(error.file, workspace);
+        return diagnosticPath && unityCheckTargetInProject(diagnosticPath, root);
+      })) return null;
+  const version = check?.expectedVersions[path];
+  if (!version || !result.targets?.some(entry =>
+    unityCompilationTarget(entry.path, workspace) === path && comparableMutationVersion(entry.version) === version)) return null;
+  const approval = [...aggregate.events].reverse().find(event => event.type === "work_plan.approved");
+  if (!approval || !deriveRuntimeV2PlanExecutionFrontier(aggregate)?.steps.some(step =>
+    step.status === "completed" && (step.operation === "create" || step.operation === "modify") &&
+    (step.completionSequence ?? -1) > approval.sequence &&
+    step.targets.some(candidate => unityCompilationTarget(candidate, workspace) === path))) return null;
+  const receipts = runtimeV2WorkspaceChangeReceipts(aggregate);
+  for (let index = receipts.length - 1; index >= 0; index--) {
+    const event = receipts[index];
+    if (event.sequence <= approval.sequence) break;
+    if (event.run.runId !== aggregate.run.identity.runId) continue;
+    const mutation = event.evidence.find(item => item.kind === "mutation" && unityCompilationTarget(item.target, workspace) === path);
+    if (mutation) return comparableMutationVersion(mutation.version) === version ? version : null;
+  }
+  return null;
+}
+
+/** Preserve the exact diagnostic-path repair even for older approvals. */
 export function isApprovedUnityCorrection(aggregate: TurnAggregateV1, target: string): boolean {
+  if (approvedCrossFileUnityCorrectionVersion(aggregate, target)) return true;
   const workspace = aggregate.turn.workspaceKey;
   const shader = unityShaderImportTarget(target, workspace);
   const resolveTarget = shader ? unityShaderImportTarget : unityCompilationTarget;
@@ -36,6 +71,11 @@ export function isApprovedUnityCorrection(aggregate: TurnAggregateV1, target: st
     step.status === "completed" && step.operation !== "delete" && step.operation !== "preserve" &&
     (step.completionSequence ?? -1) > approval.sequence &&
     step.targets.some(target => resolveTarget(target, workspace) === path));
+}
+
+function isApprovedPlanRepair(aggregate: TurnAggregateV1, target: string): boolean {
+  return isApprovedUnityCorrection(aggregate, target) ||
+    isApprovedSameTurnDefectCorrection({ aggregate, targetPath: target, operation: "modify" });
 }
 
 export interface RuntimeV2PlanToolAuthorizationResult {
@@ -68,10 +108,14 @@ export function validateToolAgainstApprovedPlan(input: {
     };
   }
   const continued = approvedRuntimeV2PlanContinuation(input.aggregate.events);
-  if (continued && input.command.kind === "execute_tool" && isWorkspaceMutationToolName(input.toolName)) {
+  const patchRequests = input.toolName === "apply_patch"
+    ? resolveWorkspaceMutationRequests(input.toolName, input.args, input.target)
+    : undefined;
+  const multiTargetPatch = (patchRequests?.length ?? 0) > 1;
+  if ((continued || multiTargetPatch) && input.command.kind === "execute_tool" && isWorkspaceMutationToolName(input.toolName)) {
     const requests = input.writeFileTarget ? [{ target: input.writeFileTarget.path,
       operation: input.writeFileTarget.exists ? "modify" : "create" }] :
-      resolveWorkspaceMutationRequests(input.toolName, input.args, input.target);
+      patchRequests ?? resolveWorkspaceMutationRequests(input.toolName, input.args, input.target);
     const ready = deriveRuntimeV2PlanExecutionFrontier(input.aggregate)?.steps.filter(step => step.status === "ready") || [];
     const workspace = input.aggregate.turn.workspaceKey;
     const unresolvedWrite = input.toolName === "write_file" && !input.writeFileTarget;
@@ -80,17 +124,16 @@ export function validateToolAgainstApprovedPlan(input: {
       return target !== null && target !== "." && (ready.some(step =>
         (unresolvedWrite ? step.operation === "create" || step.operation === "modify" : step.operation === request.operation) &&
         step.targets.some(path => normalizeValidationWorkspaceCwd(path, workspace) === target)) ||
-        (request.operation === "modify" || unresolvedWrite) && (
-          isApprovedUnityCorrection(input.aggregate, target) ||
-          isApprovedSameTurnDefectCorrection({
-            aggregate: input.aggregate,
-            targetPath: target,
-            operation: "modify",
-          })
-        ));
+        (request.operation === "modify" || unresolvedWrite) && isApprovedPlanRepair(input.aggregate, target));
     });
-    if (!scoped) return { allowed: false, reason: "A continued Plan allows only the exact pending, dependency-ready file operations in its approval.",
-      failureKind: "not_authorized", reasonCode: "continued_plan_mutation_scope" };
+    if (!scoped) return {
+      allowed: false,
+      reason: continued
+        ? "A continued Plan allows only the exact pending, dependency-ready file operations in its approval."
+        : "Each file operation in the patch needs a dependency-ready WorkPlan step or a current approved repair.",
+      failureKind: "not_authorized",
+      reasonCode: continued ? "continued_plan_mutation_scope" : "approved_plan_mutation_scope",
+    };
   }
   if (continued && ["run_command", "execute_command", "send_pty_input"].includes(input.toolName)) {
     const command = typeof input.args.command === "string" ? input.args.command.trim() : "";
@@ -137,14 +180,7 @@ export function validateToolAgainstApprovedPlan(input: {
       requestedTargets: [input.writeFileTarget.path],
       requestedMutations: [{ target: input.writeFileTarget.path, operation: input.writeFileTarget.exists ? "modify" : "create" }],
     });
-    if (!scope.allowed && !(input.writeFileTarget.exists && (
-      isApprovedUnityCorrection(input.aggregate, input.writeFileTarget.path) ||
-      isApprovedSameTurnDefectCorrection({
-        aggregate: input.aggregate,
-        targetPath: input.writeFileTarget.path,
-        operation: "modify",
-      })
-    ))) return {
+    if (!scope.allowed && !(input.writeFileTarget.exists && isApprovedPlanRepair(input.aggregate, input.writeFileTarget.path))) return {
       allowed: false, reason: "The actual write_file operation does not match the approved Plan's exact target and create/modify scope.",
       failureKind: "not_authorized", reasonCode: "approved_plan_write_file_operation_scope",
     };
@@ -152,7 +188,7 @@ export function validateToolAgainstApprovedPlan(input: {
   const hasFailedUnityCheck = [deriveUnityCompilation(input.aggregate), deriveUnityShaderImport(input.aggregate)]
     .some(check => check?.receipt?.result.status === "failed");
   const hasReviewFindings = deriveRuntimeV2ReviewDispositionLedger(input.aggregate).findings.length > 0;
-  if (!continued && input.toolName !== "write_file" && input.command.kind === "execute_tool" &&
+  if (!continued && !multiTargetPatch && input.toolName !== "write_file" && input.command.kind === "execute_tool" &&
       isWorkspaceMutationToolName(input.toolName) &&
       (hasFailedUnityCheck || hasReviewFindings)) {
     const workspace = input.aggregate.turn.workspaceKey;
@@ -165,14 +201,7 @@ export function validateToolAgainstApprovedPlan(input: {
       aggregate: input.aggregate,
       requestedTargets: [request.target],
       requestedMutations: [request],
-    }).allowed || (request.operation === "modify" && (
-      isApprovedUnityCorrection(input.aggregate, request.target) ||
-      isApprovedSameTurnDefectCorrection({
-        aggregate: input.aggregate,
-        targetPath: request.target,
-        operation: "modify",
-      })
-    )))) {
+    }).allowed || (request.operation === "modify" && isApprovedPlanRepair(input.aggregate, request.target)))) {
       return { allowed: false, reason: "Fixes must stay within the exact reviewed Plan changes or pre-authorized same-turn repair scope.",
         failureKind: "not_authorized", reasonCode: "approved_plan_mutation_scope" };
     }
@@ -263,10 +292,6 @@ export function requiresApprovedPlanRepairLease(
   target: string,
 ): boolean {
   return isWorkspaceMutationToolName(toolName) &&
-    resolveWorkspaceMutationRequests(toolName, { ...args }, target).some((request) =>
-      request.operation === "modify" && (
-        isApprovedUnityCorrection(aggregate, request.target) ||
-        isApprovedSameTurnDefectCorrection({ aggregate, targetPath: request.target, operation: "modify" })
-      ),
-    );
+    resolveWorkspaceMutationRequests(toolName, { ...args }, target).some(request =>
+      request.operation === "modify" && isApprovedPlanRepair(aggregate, request.target));
 }

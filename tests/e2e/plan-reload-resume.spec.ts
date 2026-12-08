@@ -1,15 +1,8 @@
 import { expect, test } from "@playwright/test";
-
-test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => {
-    if (!window.sessionStorage.getItem("__CODELY_E2E_STORAGE_RESET__")) {
-      window.localStorage.clear();
-      window.sessionStorage.setItem("__CODELY_E2E_STORAGE_RESET__", "1");
-    }
-  });
-});
+import { installCapsuleFixtureStartup } from "./capsuleFixtureStartup";
 
 test("plan runtime survives reload and can resume execution", async ({ page }) => {
+  await installCapsuleFixtureStartup(page);
   await page.goto("/?e2eScenario=plan-reload-resume");
 
   await expect(page.getByTestId("plan-stage-badge")).toContainText("已暂停");
