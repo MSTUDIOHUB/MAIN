@@ -75,7 +75,8 @@ test("Capsule status projection exposes only structured high-level lifecycle cop
     path.join(workspaceRoot, "src/components/ExecutionCapsule.tsx"),
     "utf8",
   );
-  assert.match(chatAreaSource, /<CapsuleActivityText\s+line=\{capsuleDisplay\.activityLine\}\s+feedback=\{capsuleDisplay\.primaryFeedback\}/);
+  assert.match(chatAreaSource, /const inlineCapsuleActivity = compactPlanActivity && requestStage\s*\? \{ \.\.\.capsuleDisplay\.activityLine, detail: undefined, waitingSince: undefined \}\s*: capsuleDisplay\.activityLine/);
+  assert.match(chatAreaSource, /<CapsuleActivityText\s+line=\{inlineCapsuleActivity\}\s+feedback=\{capsuleDisplay\.primaryFeedback\}/);
   assert.match(chatAreaSource, /history=\{capsuleFeedbackHistory\}/);
   assert.match(chatAreaSource, /collectTurnModelFeedbackHistory\(\{/);
   assert.doesNotMatch(chatAreaSource, /data-testid="capsule-activity-label"/);
