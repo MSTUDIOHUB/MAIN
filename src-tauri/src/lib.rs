@@ -37,6 +37,8 @@ use std::os::raw::c_int;
 use std::os::unix::process::CommandExt;
 
 mod agent_skills;
+mod canvas_assets;
+mod canvas_store;
 pub mod code_ast;
 pub mod critic;
 pub mod eval;
@@ -13456,9 +13458,11 @@ fn delete_plan_files(
     workspace: Option<String>,
     chat_temp_session_key: Option<String>,
     protected_turn_ids: Option<Vec<String>>,
+    protect_legacy_files: Option<bool>,
 ) -> Result<plan_documents::PlanFileCleanup, String> {
     let _lock = get_workspace_write_lock().lock().unwrap();
     let protected = protected_turn_ids.as_deref().unwrap_or_default();
+    let protect_legacy_files = protect_legacy_files.unwrap_or_default();
     if let Some(session_key) = chat_temp_session_key {
         if workspace.is_some()
             || !session_key
@@ -13484,9 +13488,14 @@ fn delete_plan_files(
             &session_key,
             &legacy_plans,
             protected,
+            protect_legacy_files,
         );
     }
-    plan_documents::cleanup_workspace(&resolve_workspace_root(&state, workspace)?, protected)
+    plan_documents::cleanup_workspace(
+        &resolve_workspace_root(&state, workspace)?,
+        protected,
+        protect_legacy_files,
+    )
 }
 
 // endregion
@@ -14305,6 +14314,11 @@ pub fn run() {
             create_multi_agent_plan,
             list_mcp_tools,
             call_mcp_tool,
+            mcp::stdio_manager::mcp_stdio_list_tools,
+            mcp::stdio_manager::mcp_stdio_call_tool,
+            mcp::stdio_manager::mcp_stdio_test_server,
+            mcp::stdio_manager::mcp_stdio_stop_server,
+            mcp::stdio_manager::mcp_probe_executables,
             execute_task_graph,
             review_task_graph_execution,
             get_git_status,
@@ -14331,6 +14345,13 @@ pub fn run() {
             analyze_tabular_document,
             query_tabular_document,
             index_workspace_documents,
+            canvas_store::load_canvas_board,
+            canvas_store::save_canvas_board,
+            canvas_store::read_canvas_image,
+            canvas_assets::ingest_canvas_asset_file,
+            canvas_assets::ingest_canvas_asset_bytes,
+            canvas_assets::read_canvas_asset_content,
+            canvas_assets::promote_canvas_asset_to_workspace,
             save_plan_document,
             read_plan_document,
             list_plan_documents,
@@ -15379,7 +15400,7 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
         }
         fs::write(plans_dir.join("notes.md"), "# keep").unwrap();
 
-        let removed = super::plan_documents::cleanup_workspace(&workspace, &[]).unwrap();
+        let removed = super::plan_documents::cleanup_workspace(&workspace, &[], false).unwrap();
         assert_eq!(removed.removed_legacy_files, 5);
 
         for name in [

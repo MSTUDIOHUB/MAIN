@@ -2,7 +2,7 @@ import type { ToolDefinition } from "../../lib/toolSchemas";
 import type { RuntimeV2NormalizedProviderResult, TurnAggregateV1 } from "../../lib/runtime-v2";
 
 export const ASK_PLAN_QUESTIONS = "ask_plan_questions";
-export const PLAN_CLARIFICATION_GUIDANCE = "Keep clarifying throughout planning, including after earlier answers, during synthesis, and when revising a draft. If a new decision owned by the user would materially change the scope, method, or acceptance checks, use ask_plan_questions with the specific question, why it matters, and 2-3 concrete options with concise tradeoffs (recommended choice first) when alternatives exist. Flag oversized multi-subsystem scopes for splitting rather than bundling unrelated deliverables. Resolve facts you can discover with safe reads. Treat explicit requirements in the original request and confirmed answers as resolved decisions. Continue directly when there is no unresolved user decision. Answers never approve execution.";
+export const PLAN_CLARIFICATION_GUIDANCE = "Inspect only enough to distinguish plausible choices. As soon as an unresolved choice would materially change user-visible behavior, scope, or what passes acceptance, use ask_plan_questions in a single focused round before drafting the implementation or detailed validation. Ask only about decisions that the request, confirmed answers, and safe reads cannot settle. Explain why they matter and give 2-3 concrete options when available (recommended first). Continue directly for routine implementation defaults that preserve the requested outcomes. Apply this through discovery, synthesis, and revision. Answers never approve execution.";
 export const REQUIRED_PLAN_INTERVIEW_GUIDANCE = "The user selected both Plan and Ask. Use ask_plan_questions and receive an answer before submitting the plan. Ask about the highest-impact decision the user owns, use safe reads to resolve facts, and use the confirmed answer in the plan. The Plan selection already determines the deliverable.";
 
 export function hasExecutablePlanChoice(aggregate: TurnAggregateV1): boolean {
@@ -47,7 +47,7 @@ export const PLAN_QUESTION_TOOL: ToolDefinition = {
   type: "function",
   function: {
     name: ASK_PLAN_QUESTIONS,
-    description: "Pause for a consequential user decision at any Plan stage, including after earlier answers. Ask about the decision and why it matters. Always include options: single/multiple need at least one explicit {id,label}; text uses []. Answers provide information, never execution approval.",
+    description: "Ask the user to resolve material choices before drafting the implementation and detailed validation. Group current unresolved decisions in one round. Ask about each choice and why it matters. For a freely configurable value, accept the user's exact value. Always include options: single/multiple need at least one explicit {id,label}; text uses []. Answers provide information, never execution approval.",
     parameters: {
       type: "object",
       properties: {

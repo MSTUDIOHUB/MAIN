@@ -130,7 +130,9 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
   };
   const rejectOptional = (command: Parameters<SchedulerPort["execute"]>[0]["command"], reason: string): never => {
     const code = "subagent_optional_proposal_rejected";
-    const detail = "Continue the parent task directly. An optional child needs independent work on both sides, current primary evidence, a specific deliverable, and spare capacity.";
+    const detail = reason === "proposal_scope_mismatch"
+      ? "The requested paths, task kind or evidence did not match an offered planning scope. Continue the parent task directly and use authorized reads for any missing facts."
+      : "Continue the parent task directly. An optional child needs independent work on both sides, current primary evidence, a specific deliverable, and spare capacity.";
     closeCollaborationToolCall(input, command, `SUBAGENT_SCHEDULE_REJECTED [code=${code}] [reason=${reason}]: ${detail}`);
     input.logStoreEvent("runtime_v2_subagent_schedule_rejected", {
       turnId: command.run.turnId, runId: command.run.runId, reason, reasonCode: code,

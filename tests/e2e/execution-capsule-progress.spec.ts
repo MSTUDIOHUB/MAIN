@@ -844,7 +844,7 @@ async function prepareFormalPlanReview(
   await expect(page.getByTestId("execution-capsule-tool-review")).toHaveCount(0);
   await expect(page.getByTestId("plan-review-capsule")).toBeVisible();
   await expect(page.getByTestId("plan-review-panel")).toBeVisible();
-  await expect(page.getByTestId("plan-approve-button")).toBeVisible();
+  await expect(page.getByTestId("plan-review-capsule-approve")).toBeVisible();
 }
 
 async function installTauriSessionPersistenceMock(page: Page, trackNativeExecution = false) {
@@ -883,7 +883,7 @@ test("typed Plan review Capsule preserves the exact request and artifact identit
     reset: false,
   });
 
-  await expect(page.getByTestId("plan-review-panel")).toContainText("ExecutionCapsule 面板稳定回归");
+  await expect(page.getByTestId("plan-review-panel")).toContainText("ExecutionCapsule 面板稳定设计");
   const capsule = page.getByTestId("plan-review-capsule");
   await expect(capsule).toHaveAttribute("data-action-kind", "plan_review");
   await expect(capsule).toHaveAttribute("data-turn-id", "e2e-execution-capsule-panel-stability-turn");
@@ -891,8 +891,8 @@ test("typed Plan review Capsule preserves the exact request and artifact identit
   await expect(capsule).toHaveAttribute("data-request-id", "request-e2e-plan-review");
   await expect(capsule).toHaveAttribute("data-plan-revision", "1");
   await expect(capsule).toHaveAttribute("data-artifact-hash", /.+/);
-  await expect(page.getByTestId("plan-review-capsule-open")).toContainText("审阅计划");
-  await expect(page.getByTestId("plan-review-capsule-approve")).toContainText("批准执行");
+  await expect(capsule.getByTestId("plan-review-capsule-approve")).toHaveText("审阅并批准");
+  await expect(page.getByTestId("plan-review-panel").getByTestId("plan-approve-button")).toHaveCount(0);
   const milestone = page.locator(
     '[data-testid="assistant-update"][data-turn-id="e2e-execution-capsule-panel-stability-turn"]',
   );
@@ -987,22 +987,18 @@ async function getPanelSnapshot(page: Page) {
 }
 
 for (const mode of panelModes) {
-  test(`Plan review Capsule remains visible and opens PlanPanel from: ${mode}`, async ({ page }) => {
+  test(`Plan review Capsule opens exact approval without changing the panel: ${mode}`, async ({ page }) => {
     await page.goto("/?e2eScenario=execution-capsule-panel-stability");
     await prepareFormalPlanReview(page);
     await page.evaluate((nextMode) => (window as any).__CODELY_E2E__?.setPanelMode?.(nextMode), mode);
 
     await expect(page.getByTestId("plan-review-capsule")).toBeVisible();
     await expect(page.getByTestId("plan-review-capsule")).toHaveAttribute("data-action-kind", "plan_review");
-    if (mode !== "plan") {
-      await page.getByTestId("plan-review-capsule-open").click();
-    }
-
     await expect(page.getByTestId("execution-capsule-shell")).toHaveCount(0);
-    await expect(page.getByTestId("plan-review-panel")).toBeVisible();
-    await expect(page.getByTestId("plan-approve-button")).toBeVisible();
     const before = await getPanelSnapshot(page);
-
+    await page.getByTestId("plan-review-capsule-approve").click();
+    await expect(page.getByTestId("plan-approval-dialog")).toBeVisible();
+    expect(await getPanelSnapshot(page)).toEqual(before);
     await page.getByTestId("plan-approve-button").click();
     await expect.poll(async () => (
       page.evaluate(() => (window as any).__CODELY_E2E__?.getSnapshot?.().isPlanApproved ?? false)
@@ -1043,6 +1039,8 @@ test("Plan review Capsule approves the exact request while the right panel is cl
     "request-e2e-plan-review-capsule",
   );
   await page.getByTestId("plan-review-capsule-approve").click();
+  await expect(page.getByTestId("plan-approval-dialog")).toHaveAttribute("data-request-id", "request-e2e-plan-review-capsule");
+  await page.getByTestId("plan-approve-button").click();
 
   await expect.poll(async () => (
     page.evaluate(() => (window as any).__CODELY_E2E__?.getSnapshot?.().isPlanApproved ?? false)
@@ -1051,10 +1049,11 @@ test("Plan review Capsule approves the exact request while the right panel is cl
   await expect(page.getByTestId("execution-capsule-tool-review")).toHaveCount(0);
 });
 
-test("double-clicking PlanPanel approval remains one same-Turn ActionDecision", async ({ page }) => {
+test("double-clicking confirmation remains one same-Turn ActionDecision", async ({ page }) => {
   await page.goto("/?e2eScenario=execution-capsule-panel-stability");
   await prepareFormalPlanReview(page);
 
+  await page.getByTestId("plan-review-capsule-approve").click();
   const approve = page.getByTestId("plan-approve-button");
   await expect(approve).toBeVisible();
   await approve.evaluate((button) => {
@@ -1107,6 +1106,7 @@ test("plan approval without a live loop restarts execution on the same conversat
   await prepareFormalPlanReview(page);
   await page.evaluate(() => (window as any).__CODELY_E2E__?.dropPlanRunOwner?.());
 
+  await page.getByTestId("plan-review-capsule-approve").click();
   await page.getByTestId("plan-approve-button").click();
 
   await expect
@@ -1176,6 +1176,7 @@ test("failed same-turn execution submission rolls back the started marker and pr
   await page.evaluate(() => (window as any).__CODELY_E2E__?.dropPlanRunOwner?.());
   await page.evaluate(() => (window as any).__CODELY_E2E__?.failNextPlanExecutionSubmission?.());
 
+  await page.getByTestId("plan-review-capsule-approve").click();
   await page.getByTestId("plan-approve-button").click();
 
   await expect
@@ -1242,8 +1243,8 @@ test("plan UI accents follow a non-purple theme across appearance modes", async 
 
   await expect(page.getByTestId("execution-capsule-shell")).toHaveCount(0);
   await expect(page.getByTestId("plan-review-capsule")).toBeVisible();
-  await expect(page.getByTestId("plan-approve-button")).toBeVisible();
-  await expect(page.locator("blockquote.theme-plan-surface").first()).toBeVisible();
+  await expect(page.getByTestId("plan-review-capsule-approve")).toBeVisible();
+  await expect(page.getByTestId("plan-panel-scroll")).toContainText("ExecutionCapsule 面板稳定设计");
 
   for (const mode of ["light", "dark", "black"] as const) {
     await page.evaluate((themeMode) => (window as any).__CODELY_E2E__?.setThemeMode?.(themeMode), mode);
@@ -1252,23 +1253,20 @@ test("plan UI accents follow a non-purple theme across appearance modes", async 
     )).toBe(mode);
 
     const styles = await page.evaluate(() => {
-      const planSurface = document.querySelector<HTMLElement>(".theme-plan-surface");
-      const quote = document.querySelector<HTMLElement>("blockquote.theme-plan-surface");
-      const primary = document.querySelector<HTMLElement>("[data-testid='plan-approve-button']");
+      const planSurface = document.querySelector<HTMLElement>("[data-testid='plan-review-panel']");
+      const primaryIcon = document.querySelector<HTMLElement>("[data-testid='plan-review-capsule-approve'] svg");
       const rootStyle = getComputedStyle(document.documentElement);
       return {
         accent: rootStyle?.getPropertyValue("--accent").trim() || "",
         contrast: rootStyle?.getPropertyValue("--accent-contrast").trim() || "",
         surfaceBorder: planSurface ? getComputedStyle(planSurface).borderTopColor : "",
-        quoteBorder: quote ? getComputedStyle(quote).borderLeftColor : "",
-        primaryColor: primary ? getComputedStyle(primary).color : "",
+        primaryIconColor: primaryIcon ? getComputedStyle(primaryIcon).color : "",
       };
     });
 
     expect(styles.accent).toBe("#059669");
     expect(styles.contrast).toBe("#ffffff");
-    expect(styles.primaryColor).toBe("rgb(255, 255, 255)");
+    expect(styles.primaryIconColor).toBe("rgb(5, 150, 105)");
     expect(styles.surfaceBorder).not.toBe("rgb(147, 51, 234)");
-    expect(styles.quoteBorder).not.toBe("rgb(147, 51, 234)");
   }
 });

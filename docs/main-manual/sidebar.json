@@ -96,6 +96,13 @@
           "description": "管理工作区、历史会话和可恢复的任务回合。"
         },
         {
+          "slug": "canvas",
+          "path": "canvas.md",
+          "title": "MAIN Canvas 使用指南",
+          "sidebarTitle": "Canvas 画布",
+          "description": "用 Canvas 整理对话与资料、生成表格、连接节点和运行外部工具。"
+        },
+        {
           "slug": "coding-workflows",
           "path": "coding-workflows.md",
           "title": "代码工作流",

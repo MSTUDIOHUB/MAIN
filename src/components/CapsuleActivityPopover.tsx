@@ -21,11 +21,13 @@ export function CapsuleActivityText({
   feedback,
   language,
   announce,
+  compact,
 }: {
   line: CapsuleActivityLine;
   feedback?: CapsuleModelFeedbackItem;
   language: Language;
   announce?: boolean;
+  compact?: boolean;
 }) {
   const action = (
     <>
@@ -46,7 +48,7 @@ export function CapsuleActivityText({
         data-testid={feedback ? "capsule-primary-feedback" : "capsule-primary-status"}
         aria-live={announce ? "polite" : undefined}
         aria-atomic={announce || undefined}
-        className="min-w-0 whitespace-pre-wrap font-medium [overflow-wrap:anywhere]"
+        className={`min-w-0 whitespace-pre-wrap font-medium [overflow-wrap:anywhere] ${compact && feedback ? "line-clamp-2" : ""}`}
       >
         {feedback ? renderCompactMarkdownText(feedback.content) : line.statusTitle || action}
       </div>
@@ -75,12 +77,14 @@ export default function CapsuleActivityPopover({
   onClose,
   language,
   history,
+  activity,
 }: {
   dialogRef: Ref<HTMLDivElement>;
   closeRef: Ref<HTMLButtonElement>;
   onClose: () => void;
   language: Language;
   history: readonly CapsuleModelFeedbackItem[];
+  activity?: CapsuleActivityLine;
 }) {
   const listRef = useRef<HTMLOListElement>(null);
   const latestFeedback = history[history.length - 1];
@@ -120,6 +124,9 @@ export default function CapsuleActivityPopover({
           <IconClose className="h-4 w-4" />
         </button>
       </div>
+      {activity && <div data-testid="capsule-plan-activity-details" className="mb-3 border-b border-[var(--surface-border-soft)] pb-2">
+        <CapsuleActivityText line={activity} language={language} />
+      </div>}
       {history.length ? (
         <ol
           ref={listRef}

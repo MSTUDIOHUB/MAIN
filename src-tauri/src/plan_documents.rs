@@ -72,6 +72,7 @@ pub struct PlanDocumentContent {
 pub struct PlanFileCleanup {
     pub removed_document_ids: Vec<String>,
     pub removed_legacy_files: usize,
+    pub protected_plan_files: usize,
 }
 
 fn hash(text: &str) -> String {
@@ -365,10 +366,11 @@ fn remove_versioned_plans(
     workspace: Option<&str>,
     session_key: Option<&str>,
     protected_turn_ids: &[String],
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, usize), String> {
     let mut removed = Vec::new();
+    let mut protected = 0;
     if !check_directory(plans, false)? {
-        return Ok(removed);
+        return Ok((removed, protected));
     }
     let owner_prefix = format!("{}:", workspace.unwrap_or(GLOBAL_CHAT_KEY));
     for entry in fs::read_dir(plans).map_err(|error| error.to_string())? {
@@ -396,8 +398,11 @@ fn remove_versioned_plans(
             || manifest.owner.session_epoch.trim().is_empty()
             || manifest.owner.turn_id.trim().is_empty()
             || session_key.is_some_and(|key| key != manifest.owner.session_key)
-            || protected_turn_ids.contains(&manifest.owner.turn_id)
         {
+            continue;
+        }
+        if protected_turn_ids.contains(&manifest.owner.turn_id) {
+            protected += 1;
             continue;
         }
 
@@ -433,23 +438,34 @@ fn remove_versioned_plans(
         removed.push(id.to_owned());
     }
     removed.sort();
-    Ok(removed)
+    Ok((removed, protected))
 }
 
-fn remove_legacy_plans(plans: &Path) -> Result<usize, String> {
+fn remove_legacy_plans(plans: &Path, protect: bool) -> Result<(usize, usize), String> {
     if !check_directory(plans, false)? {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let mut removed = 0;
+    let mut protected = 0;
     for name in LEGACY_PLAN_FILES {
-        removed += usize::from(remove_regular_file(&plans.join(name))?);
+        let path = plans.join(name);
+        if protect {
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => protected += usize::from(metadata.is_file()),
+                Err(error) if error.kind() == ErrorKind::NotFound => (),
+                Err(error) => return Err(error.to_string()),
+            }
+        } else {
+            removed += usize::from(remove_regular_file(&path)?);
+        }
     }
-    Ok(removed)
+    Ok((removed, protected))
 }
 
 pub fn cleanup_workspace(
     workspace: &Path,
     protected_turn_ids: &[String],
+    protect_legacy_files: bool,
 ) -> Result<PlanFileCleanup, String> {
     let _guard = DOCUMENT_WRITER
         .lock()
@@ -460,14 +476,14 @@ pub fn cleanup_workspace(
     let workspace =
         normalized_workspace(Some(workspace))?.ok_or("PLAN_DOCUMENT_WORKSPACE_MISSING")?;
     let plans = Path::new(&workspace).join(".MAIN").join("plans");
+    let (removed_document_ids, protected_documents) =
+        remove_versioned_plans(&plans, Some(&workspace), None, protected_turn_ids)?;
+    let (removed_legacy_files, protected_legacy_files) =
+        remove_legacy_plans(&plans, protect_legacy_files)?;
     Ok(PlanFileCleanup {
-        removed_document_ids: remove_versioned_plans(
-            &plans,
-            Some(&workspace),
-            None,
-            protected_turn_ids,
-        )?,
-        removed_legacy_files: remove_legacy_plans(&plans)?,
+        removed_document_ids,
+        removed_legacy_files,
+        protected_plan_files: protected_documents + protected_legacy_files,
     })
 }
 
@@ -476,17 +492,24 @@ pub fn cleanup_global_session(
     session_key: &str,
     legacy_plans: &Path,
     protected_turn_ids: &[String],
+    protect_legacy_files: bool,
 ) -> Result<PlanFileCleanup, String> {
     let _guard = DOCUMENT_WRITER
         .lock()
         .map_err(|_| "PLAN_DOCUMENT_LOCK_POISONED".to_string())?;
-    let removed_document_ids = match root(app_data, None, session_key, false)? {
-        Some(plans) => remove_versioned_plans(&plans, None, Some(session_key), protected_turn_ids)?,
-        None => Vec::new(),
-    };
+    let (removed_document_ids, protected_documents) =
+        match root(app_data, None, session_key, false)? {
+            Some(plans) => {
+                remove_versioned_plans(&plans, None, Some(session_key), protected_turn_ids)?
+            }
+            None => (Vec::new(), 0),
+        };
+    let (removed_legacy_files, protected_legacy_files) =
+        remove_legacy_plans(legacy_plans, protect_legacy_files)?;
     Ok(PlanFileCleanup {
         removed_document_ids,
-        removed_legacy_files: remove_legacy_plans(legacy_plans)?,
+        removed_legacy_files,
+        protected_plan_files: protected_documents + protected_legacy_files,
     })
 }
 
@@ -600,12 +623,13 @@ mod tests {
         fs::write(plans.join("notes.md"), "keep").unwrap();
 
         let removed =
-            cleanup_workspace(workspace.path(), &[protected.owner.turn_id.clone()]).unwrap();
+            cleanup_workspace(workspace.path(), &[protected.owner.turn_id.clone()], false).unwrap();
         assert_eq!(
             removed.removed_document_ids,
             ["doc-1", "other-session-plan"]
         );
         assert_eq!(removed.removed_legacy_files, 1);
+        assert_eq!(removed.protected_plan_files, 1);
         assert!(read(app.path(), second).is_err());
         assert_eq!(
             read(app.path(), first.clone()).unwrap_err(),
@@ -647,7 +671,8 @@ mod tests {
             &missing_app_data,
             &first.owner.session_key,
             &legacy_plans,
-            &[]
+            &[],
+            false,
         )
         .unwrap()
         .removed_document_ids
@@ -662,13 +687,20 @@ mod tests {
         fs::create_dir_all(&legacy_plans).unwrap();
         fs::write(legacy_plans.join("plan.md"), "legacy plan").unwrap();
         fs::write(legacy_plans.join("notes.md"), "keep").unwrap();
-        let removed =
-            cleanup_global_session(app.path(), &original.owner.session_key, &legacy_plans, &[])
-                .unwrap();
+        let removed = cleanup_global_session(
+            app.path(),
+            &original.owner.session_key,
+            &legacy_plans,
+            &[],
+            true,
+        )
+        .unwrap();
         assert_eq!(removed.removed_document_ids, ["doc-1"]);
-        assert_eq!(removed.removed_legacy_files, 1);
+        assert_eq!(removed.removed_legacy_files, 0);
+        assert_eq!(removed.protected_plan_files, 1);
         assert!(read(app.path(), original).is_err());
         assert!(read(app.path(), other_document).is_ok());
+        assert!(legacy_plans.join("plan.md").is_file());
         assert!(legacy_plans.join("notes.md").is_file());
     }
 
@@ -684,7 +716,7 @@ mod tests {
             .unwrap_err()
             .contains("UNTRUSTED_PATH"));
         fs::write(outside.path().join("plan.md"), "keep").unwrap();
-        assert!(cleanup_workspace(workspace.path(), &[])
+        assert!(cleanup_workspace(workspace.path(), &[], false)
             .unwrap_err()
             .contains("UNTRUSTED_PATH"));
         assert!(outside.path().join("plan.md").is_file());
@@ -708,7 +740,7 @@ mod tests {
         symlink(outside.path(), plans.join("outside-folder")).unwrap();
         symlink(&outside_file, plans.join("plan.md")).unwrap();
 
-        let removed = cleanup_workspace(workspace.path(), &[]).unwrap();
+        let removed = cleanup_workspace(workspace.path(), &[], false).unwrap();
         assert_eq!(removed.removed_document_ids, ["doc-1"]);
         assert_eq!(removed.removed_legacy_files, 0);
         assert_eq!(fs::read_to_string(&outside_file).unwrap(), "keep");

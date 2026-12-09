@@ -12,13 +12,15 @@ import type { ConversationTurn } from "./workflowModels";
 export function resolveSessionPlanDocument(turns: readonly ConversationTurn[], owner: {
   sessionKey: string | null | undefined;
   sessionEpoch: string | null | undefined;
+  isDocumentAvailable?: (reference: PlanDocumentRef) => boolean;
 }): ConversationTurn | null {
   if (!owner.sessionKey || !owner.sessionEpoch) return null;
   for (let index = turns.length - 1; index >= 0; index--) {
     const turn = turns[index];
     const ref = turn.uiVisibility !== "internal" && normalizePlanDocumentRef(turn.planDocument);
     if (ref && ref.kind === "plan" && ref.owner.turnId === turn.id &&
-      ref.owner.sessionKey === owner.sessionKey && ref.owner.sessionEpoch === owner.sessionEpoch) return turn;
+      ref.owner.sessionKey === owner.sessionKey && ref.owner.sessionEpoch === owner.sessionEpoch &&
+      owner.isDocumentAvailable?.(ref) !== false) return turn;
   }
   return null;
 }

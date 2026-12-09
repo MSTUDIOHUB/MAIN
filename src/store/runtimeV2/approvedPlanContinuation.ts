@@ -1,5 +1,6 @@
 import { getFileMetadata, readFileWindow, readPlanDocument } from "../../lib/ipc";
 import { samePlanDocumentRef } from "../../lib/planDocuments";
+import { isPlanDocumentAvailable } from "../../lib/planFileAvailability";
 import type { PlanContinuationCandidate } from "../../lib/runIntent";
 import {
   deriveRuntimeV2PlanExecutionCoverage,
@@ -35,7 +36,8 @@ export function getApprovedWorkPlanContinuationCandidates(state: any): PlanConti
       workspaceKey: scope, sessionKey, sessionEpoch, turnId: turn.id,
     })?.aggregate;
     const workPlan = aggregate?.workPlan;
-    if (!aggregate || !workPlan || seen.has(workPlan.id)) return [];
+    if (!aggregate || !workPlan || seen.has(workPlan.id) || state.planFileAvailability &&
+        !isPlanDocumentAvailable(state.planFileAvailability, aggregate.planReviewCommit?.artifact.documentRef)) return [];
     seen.add(workPlan.id);
     const status = workPlan.status === "pending_review" ? "review"
       : workPlan.status !== "approved" ? "draft"
@@ -85,7 +87,8 @@ function sourceForOwner(state: any, owner: RuntimeV2TurnIdentity, targetTurnId?:
   const aggregate = checkpoint?.aggregate;
   if (!checkpoint || !aggregate?.run) return null;
   const historical = resolveHistoricalRuntimeV2ApprovedWorkPlan(aggregate);
-  if (!historical) return null;
+  if (!historical || state.planFileAvailability &&
+      !isPlanDocumentAvailable(state.planFileAvailability, historical.commit.artifact.documentRef)) return null;
   const coverage = deriveRuntimeV2PlanExecutionCoverage(aggregate);
   if (!coverage || (coverage.allMutationTargetsCovered && coverage.allRequiredValidationsPassed &&
       !unresolvedUnityEditorCheck(aggregate) && !approvedPlanExecutionRepair(aggregate))) return null;

@@ -240,6 +240,12 @@ export function cleanLegacySessionFiles(files: readonly LegacyMigrationFile[]): 
 /** Output cleanup is unreachable until every enumerated snapshot has committed.
  * A CAS conflict aborts the pass; the next pass re-enumerates current revisions.
  */
+function isRevisionConflictError(error: unknown): boolean {
+  return String(error instanceof Error ? error.message : error).includes("revision_conflict");
+}
+
+const MAX_REVISION_CONFLICT_RETRIES = 2;
+
 export async function migrateRetiredFeatureSnapshots(port: RetiredFeatureMigrationPort): Promise<SessionMigrationResult> {
   const snapshots = await withSessionMigrationStage("list_native_snapshots", () => port.list());
   const legacyFiles = await withSessionMigrationStage("list_legacy_copies", () => port.listLegacyFiles());
@@ -276,13 +282,50 @@ export async function migrateRetiredFeatureSnapshots(port: RetiredFeatureMigrati
   let changed = 0;
   for (const [entry, redacted] of nativeCandidates) {
     if (deferredOwners.has(ownerKey(entry))) continue;
-    const snapshot = retireRemovedFeatures(redacted);
-    if (JSON.stringify(snapshot) === JSON.stringify(entry.snapshot)) { committed.push(entry); continue; }
-    const saved = await withSessionMigrationStage("rewrite_native_snapshot", () => port.compareAndSwap({
-      workspace: entry.workspace, sessionId: entry.sessionId, expectedRevision: entry.revision, snapshot,
-    }), `${entry.workspace}:${entry.sessionId}@${entry.revision}`);
-    committed.push({ ...entry, revision: saved.revision, snapshot: saved.snapshot });
-    changed++;
+    let currentEntry = entry;
+    let currentRedacted = redacted;
+    for (let attempt = 0; attempt <= MAX_REVISION_CONFLICT_RETRIES; attempt++) {
+      const snapshot = retireRemovedFeatures(currentRedacted);
+      if (JSON.stringify(snapshot) === JSON.stringify(currentEntry.snapshot)) {
+        committed.push(currentEntry);
+        break;
+      }
+      try {
+        const saved = await withSessionMigrationStage("rewrite_native_snapshot", () => port.compareAndSwap({
+          workspace: currentEntry.workspace, sessionId: currentEntry.sessionId, expectedRevision: currentEntry.revision, snapshot,
+        }), `${currentEntry.workspace}:${currentEntry.sessionId}@${currentEntry.revision}`);
+        committed.push({ ...currentEntry, revision: saved.revision, snapshot: saved.snapshot });
+        changed++;
+        break;
+      } catch (error) {
+        if (!isRevisionConflictError(error) || attempt >= MAX_REVISION_CONFLICT_RETRIES) {
+          throw error;
+        }
+        const latestSnapshots = await withSessionMigrationStage("list_native_snapshots", () => port.list());
+        const fresh = latestSnapshots.find((item) =>
+          item.workspace === entry.workspace && item.sessionId === entry.sessionId,
+        );
+        if (!fresh) {
+          break;
+        }
+        const owner = ownerKey(fresh);
+        if (port.planTerminalCredentialCleanup) {
+          const priorEvidence = evidenceByOwner.get(owner) || [];
+          const refreshedEvidence = [fresh.snapshot, ...priorEvidence.filter((item) => item !== currentEntry.snapshot)];
+          evidenceByOwner.set(owner, refreshedEvidence);
+          const candidate = port.planTerminalCredentialCleanup(fresh.snapshot, refreshedEvidence);
+          if (candidate?.disposition === "deferred") {
+            deferredOwners.add(owner);
+            break;
+          }
+          currentEntry = fresh;
+          currentRedacted = candidate?.snapshot ?? fresh.snapshot;
+        } else {
+          currentEntry = fresh;
+          currentRedacted = fresh.snapshot;
+        }
+      }
+    }
   }
   for (const [index, candidate] of legacyCandidates.entries()) {
     if (deferredOwners.has(ownerKey(candidate))) continue;

@@ -1,7 +1,6 @@
 import { buildCommentaryLanguageAnchor, shouldPublishPublicCommentary } from "../../lib/languageContract";
 import { upsertRuntimeV2ContextAnchor } from "./executionProviderHistory";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
-import { runtimeV2CanAdvertiseSubagentSpawn } from "../../lib/runtime-v2/collaborationDecision";
 import { createTerminalCredentialProjection, projectTerminalCredentialModelMessages } from "../../lib/terminalCredentialHistory";
 import type { AgentMessage } from "../../lib/agentMessages";
 import { buildPlanDecisionJournal } from "../../lib/planDecisionJournal";
@@ -56,6 +55,7 @@ import { buildPlanToolAdmissionRejectionMessages, replaceTrailingPlanAdmissionRe
 import { executePlanProviderStream, type PlanProviderStreamMetrics } from "./planProviderStream";
 import { runtimeV2ProviderContextAudit } from "./providerContextAudit";
 import { settleFailedPlanProviderRequest } from "./planProviderFailure";
+import { planDelegationOffer } from "./planDelegationOffer";
 type StoreGet = () => any;
 type RuntimeV2PlanLog = (event: string, data?: Record<string, unknown>) => void;
 const PLAN_REASONING_ONLY_TIMEOUT_MS = 60_000;
@@ -126,11 +126,12 @@ export async function requestPlanModel(input: {
   const activeSubagents = Array.isArray(input.collaboration.activeSubagents) ? input.collaboration.activeSubagents : [];
   const remainingSubagentCapacity = Math.max(0, Math.floor(Number(input.collaboration.remainingSubagentCapacity) || 0));
   const collaborationAllowed = input.collaboration.collaborationAllowed === true;
+  const delegation = planDelegationOffer(input.ledger.snapshot(), input.run.runId, input.collaboration);
   const planTools = selectPlanModelTools({
     submissionStage,
     submissionRepairPending: input.submissionRepairPending,
     collaborationAllowed,
-    spawnAllowed: runtimeV2CanAdvertiseSubagentSpawn(input.collaboration),
+    spawnAllowed: !structuredResponse && delegation.spawnAllowed,
     collaborationRequired,
     collaborationRequirementMet,
     remainingSubagentCapacity,
@@ -169,6 +170,7 @@ export async function requestPlanModel(input: {
     submissionRepairPending: input.submissionRepairPending,
     compactRecovery: !!input.compactRecovery,
     ...input.collaboration,
+    delegationHints: advertisedToolNames.includes("spawn_subagent") ? delegation.hints : [],
     requiredSpawn,
     ...(input.explicitFallback ? { planExplicitFallback: true } : {}),
     ...(input.repetitionFallback ? { planRepetitionFallback: true } : {}),
@@ -228,10 +230,8 @@ export async function requestPlanModel(input: {
     if (useJsonObject && jsonObjectFallbackInstruction) {
       planRequestMessages.push({ role: "system", content: jsonObjectFallbackInstruction });
     }
-    const delegationHints = input.collaboration.delegationHints;
-    if (!collaborationRequired && advertisedToolNames.includes("spawn_subagent") && Array.isArray(delegationHints) && delegationHints.length) {
-      planRequestMessages.push({ role: "system", content:
-        `Independent planning work backed by the Run ledger: ${JSON.stringify(delegationHints.slice(0, 4))}. Propose an actionable success_criteria with required_paths and matching evidence_refs. Name the independent parent_work you can do now. Only wait for a result needed by a specific plan decision and describe that action in dependency.` });
+    if (!collaborationRequired && advertisedToolNames.includes("spawn_subagent") && delegation.guidance) {
+      planRequestMessages.push({ role: "system", content: delegation.guidance });
     }
     const projectHistory = createTerminalCredentialProjection({ events: input.ledger.snapshot()?.events, agentMessages: planRequestMessages });
     const safeRequestMessages = projectTerminalCredentialModelMessages(planRequestMessages, projectHistory);
@@ -270,6 +270,7 @@ export async function requestPlanModel(input: {
       collaborationPreferred: input.collaboration.collaborationPreferred === true,
       focusedRevision: input.focusedRevision === true,
       proactiveSkipReason: input.collaboration.proactiveSkipReason ?? null,
+      optionalDelegationOfferRejected: delegation.rejected,
       collaborationAllowed,
       activeSubagentCount: activeSubagents.length,
       spawnAdvertised: advertisedToolNames.includes("spawn_subagent"),

@@ -6,7 +6,7 @@ import { formatPlanSubmissionDiagnostics, formatSavedPlanDraftForDisplay, type P
 import MarkdownRenderer from "./MarkdownRenderer";
 
 
-export default function PlanDocumentCard({ reference, draft, language, inlineMarkdown, onReviewRules, onReviewPlan, onCompleteValidation, continuationDisabled = false }: {
+export default function PlanDocumentCard({ reference, draft, language, inlineMarkdown, onReviewRules, onCompleteValidation, continuationDisabled = false }: {
   reference?: PlanDocumentRef | null;
   draft?: PlanDraftRecord | null;
   language: "zh" | "en";
@@ -14,7 +14,6 @@ export default function PlanDocumentCard({ reference, draft, language, inlineMar
   onCompleteValidation?: (supplement?: string) => Promise<boolean>;
   continuationDisabled?: boolean;
   onReviewRules?: () => void;
-  onReviewPlan?: () => void;
 }) {
   const zh = language === "zh";
   const [opened, setOpened] = useState(false);
@@ -75,9 +74,7 @@ export default function PlanDocumentCard({ reference, draft, language, inlineMar
     <div data-testid="plan-document-card" data-plan-readiness={draft ? "draft" : "document"} className="mt-3 rounded-lg border px-3 py-2 text-left text-xs" style={{ borderColor: "var(--surface-border)", color: "var(--surface-text)", background: "var(--surface-1)" }}>
       <div className="flex flex-wrap items-center gap-2">
         <span className="min-w-0 flex-1 truncate">{reference.title} · v{reference.revision}</span>
-        {!draft && onReviewPlan ? (
-          <button type="button" className={`${buttonClass} theme-plan-primary`} style={buttonStyle} onClick={onReviewPlan}>{zh ? "审阅并批准" : "Review & approve"}</button>
-        ) : !inlineMarkdown && (
+        {!inlineMarkdown && (
           <button type="button" className={buttonClass} style={buttonStyle} onClick={() => void open()}>{zh ? "查看文档" : "View document"}</button>
         )}
         {draft && onCompleteValidation && <button type="button" className={buttonClass} style={buttonStyle} disabled={completing || continuationDisabled}

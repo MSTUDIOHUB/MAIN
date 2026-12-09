@@ -94,8 +94,15 @@ test("release:mac prefers an explicit version argument", async () => {
 
 test("syncReleaseVersions updates all version sources", async () => {
   const rootDir = await createTempWorkspace();
+  const cargoLockPath = path.join(rootDir, "src-tauri", "Cargo.lock");
+  const originalLock = `version = 4\n\n[[package]]\nname = "main"\nversion = "1.1.1"\n\n[[package]]\nname = "main"\nversion = "0.1.0"\nsource = "registry+https://example.invalid/index"\n`;
+  await fs.writeFile(cargoLockPath, originalLock);
+
+  await assert.rejects(syncReleaseVersions({ rootDir, version: "1.2.0-beta.2", checkOnly: true }), /does not match.*Cargo.lock/);
+  assert.equal(await fs.readFile(cargoLockPath, "utf8"), originalLock);
 
   await syncReleaseVersions({ rootDir, version: "1.2.0-beta.2" });
+  await syncReleaseVersions({ rootDir, version: "1.2.0-beta.2", checkOnly: true });
 
   const packageJson = JSON.parse(await fs.readFile(path.join(rootDir, "package.json"), "utf8"));
   const packageLock = JSON.parse(await fs.readFile(path.join(rootDir, "package-lock.json"), "utf8"));
@@ -111,6 +118,7 @@ test("syncReleaseVersions updates all version sources", async () => {
   assert.equal(tauriMacConfig.bundle.macOS.bundleVersion, "1.2.0");
   assert.equal(tauriWindowsConfig.bundle.windows.wix.version, "1.2.0.2");
   assert.match(cargoToml, /^version = "1.2.0-beta.2"$/m);
+  assert.equal(await fs.readFile(cargoLockPath, "utf8"), originalLock.replace('version = "1.1.1"', 'version = "1.2.0-beta.2"'));
 });
 
 test("collectPublicReleaseArtifacts discovers Apple Silicon and Windows assets from supported targets", async () => {

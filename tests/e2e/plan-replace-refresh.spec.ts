@@ -1,12 +1,8 @@
 import { expect, test } from "@playwright/test";
+import { installCapsuleFixtureStartup } from "./capsuleFixtureStartup";
 
 test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => {
-    if (!window.sessionStorage.getItem("__CODELY_E2E_STORAGE_RESET__")) {
-      window.localStorage.clear();
-      window.sessionStorage.setItem("__CODELY_E2E_STORAGE_RESET__", "1");
-    }
-  });
+  await installCapsuleFixtureStartup(page);
 });
 
 test("plan panel refreshes when tasks.md is updated through replace_in_file", async ({ page }) => {
@@ -14,6 +10,9 @@ test("plan panel refreshes when tasks.md is updated through replace_in_file", as
 
   await expect(page.getByTestId("plan-stage-badge")).toContainText("已暂停");
   await expect(page.getByText("1/3", { exact: true })).toBeVisible();
+  const documents = page.getByRole("group", { name: "计划文档" });
+  await expect(documents.getByRole("button", { name: "Design", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await documents.getByRole("button", { name: "Tasks", exact: true }).click();
   await expect(page.getByTestId("markdown-table").locator("table")).toBeVisible();
   await expect(page.getByRole("columnheader", { name: "验证项" })).toBeVisible();
   await expect(page.getByRole("cell", { name: "PlanPanel 表格" })).toBeVisible();
@@ -61,6 +60,7 @@ test("plan panel refreshes when tasks.md is updated through replace_in_file", as
 
 test("plan panel markdown tables stay visible across light dark and black themes", async ({ page }) => {
   await page.goto("/?e2eScenario=plan-replace-refresh");
+  await page.getByRole("group", { name: "计划文档" }).getByRole("button", { name: "Tasks", exact: true }).click();
 
   for (const theme of ["light", "dark", "black"]) {
     await page.evaluate((nextTheme) => (window as any).__CODELY_E2E__?.setThemeMode?.(nextTheme), theme);

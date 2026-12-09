@@ -1,7 +1,7 @@
 {
   "name": "main-local-agent",
   "private": true,
-  "version": "2.5.2",
+  "version": "2.6.0",
   "description": "An open-source, local-first desktop agent workbench for building and operating model-agnostic AI agents.",
   "license": "Apache-2.0",
   "repository": {
@@ -32,6 +32,7 @@
     "test:workflow-assets": "node --test tests/node/*.test.mjs",
     "release:bump": "node scripts/release-bump.mjs",
     "release:desktop": "node scripts/release-desktop.mjs",
+    "release:local:desktop": "node scripts/release-local.mjs desktop",
     "release:local:mac": "node scripts/release-local.mjs mac",
     "release:local:windows": "node scripts/release-local.mjs windows",
     "release:mac:upload": "node scripts/release-local.mjs mac",
@@ -51,6 +52,7 @@
     "@tauri-apps/plugin-updater": "^2.10.1",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
+    "@xyflow/react": "^12.12.1",
     "mermaid": "^11.14.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

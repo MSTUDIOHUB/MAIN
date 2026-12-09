@@ -1,6 +1,6 @@
 import { compactDebugString } from "../../lib/debugLog";
 import { classifyWorkspaceReadFailure, describeWorkspaceToolFailure } from "../../lib/workspaceToolFailure";
-import { knowledgeSearchTraceFields } from "../../lib/knowledgeReferences";
+import { knowledgeSearchTraceFields, knowledgeToolReceiptSummary } from "../../lib/knowledgeReferences";
 import {
   runtimeV2ApprovalRequiredCapabilities, runtimeV2CapabilityRestrictions, runtimeV2KnowledgeMayFetch,
 } from "./executionCapabilityRestrictions";
@@ -401,6 +401,15 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           diffPreview,
           outcome.failureReasonCode,
         );
+        const language = input.context.phaseLanguage;
+        const receiptSummary = toolName === "knowledge_search" || toolName === "knowledge_get_excerpt"
+          ? outcome.status === "succeeded" ? knowledgeToolReceiptSummary(content, language) : undefined
+          : editorObservation && toolName !== UNITY_CLI_CONSOLE_TOOL
+            ? language === "zh" ? "Unity MCP 已调用" : "Unity MCP called"
+            : undefined;
+        if (completion.type === "tool.completed" && completion.presentation && receiptSummary) {
+          completion = { ...completion, presentation: { ...completion.presentation, receiptSummary } };
+        }
         if (recordedContract && completion.type === "tool.completed" && completion.status === "succeeded") {
           completion = { ...completion, executionContractReceipt: recordedContract.receipt };
         }

@@ -460,12 +460,40 @@ test("chat history stays in place while reading and returns to the latest reply 
   await page.goto("/?e2eScenario=streaming-responsiveness");
 
   const scroller = page.getByTestId("chat-scroll-container");
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  const composer = page.getByTestId("composer-shell");
   const jumpToLatest = page.getByRole("button", { name: "返回对话底部" });
+  const readGeometry = () => scroller.evaluate((el) => {
+    const rect = (id: string) => document.querySelector(`[data-testid="${id}"]`)?.getBoundingClientRect();
+    const tail = rect("chat-transcript-end")!;
+    const capsule = rect("agent-explanation-capsule");
+    const composer = rect("composer-shell")!;
+    const { x, y, width, height } = el.getBoundingClientRect();
+    const dockTop = Math.min(capsule?.top ?? composer.top, composer.top);
+    return {
+      dockGap: Math.round(dockTop - tail.bottom),
+      distance: el.scrollHeight - el.scrollTop - el.clientHeight,
+      capsule: capsule?.toJSON(),
+      composer: composer.toJSON(),
+      viewport: { x, y, width, height },
+    };
+  });
+  const expectLatestAtDock = async () => {
+    await expect.poll(async () => {
+      const { dockGap, distance } = await readGeometry();
+      return { dockGap, atBottom: distance < 3 };
+    }).toEqual({ dockGap: 12, atBottom: true });
+  };
+  const readLayout = async () => {
+    const { capsule, composer, viewport } = await readGeometry();
+    return { capsule, composer, viewport };
+  };
   await expect(
     page.locator("section[data-turn-id='e2e-responsive-active-turn']").getByTestId("turn-state-anchor"),
   ).toContainText("流式滚动回归");
   await expect(page.getByText("请持续输出，同时保持历史滚动流畅。")).toBeAttached();
   await expect(page.getByTestId("composer-stop-button")).toBeVisible();
+  await expect(capsule).toBeVisible();
 
   await scroller.evaluate((el) => {
     el.scrollTop = el.scrollHeight;
@@ -477,22 +505,42 @@ test("chat history stays in place while reading and returns to the latest reply 
     .toBeGreaterThan(5);
 
   for (const theme of ["light", "dark", "black"] as const) {
+    if (theme === "black") await page.setViewportSize({ width: 980, height: 720 });
     await page.evaluate((mode) => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
-    await expect.poll(() => scroller.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(3);
-    const bottom = await scroller.evaluate((el) => el.scrollTop);
+    await expectLatestAtDock();
+    const layoutAtBottom = await readLayout();
     await scroller.hover({ position: { x: 40, y: 100 } });
+    const bottom = await scroller.evaluate((el) => el.scrollTop);
     await page.mouse.wheel(0, -900);
     await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBeLessThan(bottom - 100);
     await expect(jumpToLatest).toBeVisible({ timeout: 2500 });
+    await expect.poll(readLayout).toEqual(layoutAtBottom);
     await jumpToLatest.screenshot({ path: testInfo.outputPath(`jump-to-latest-${theme}.png`) });
 
     if (theme === "light") await jumpToLatest.click();
-    else await jumpToLatest.press("Enter");
+    else {
+      await jumpToLatest.press("Enter");
+      await expect(scroller).toBeFocused();
+    }
 
     await expect(jumpToLatest).toHaveCount(0);
-    await expect.poll(() => scroller.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(3);
+    await expectLatestAtDock();
+    await expect.poll(readLayout).toEqual(layoutAtBottom);
   }
+
+  await capsule.getByTitle("隐藏", { exact: true }).click();
+  await expect(capsule).toHaveClass(/collapsed-ring/);
+  await expectLatestAtDock();
+  await capsule.click();
+  await expect(capsule).not.toHaveClass(/collapsed-ring/);
+  await expectLatestAtDock();
+
+  const initialComposerHeight = (await composer.boundingBox())!.height;
+  await page.getByTestId("composer-textarea").fill("增加输入区高度，检查聊天末尾定位。\n".repeat(12));
+  await expect.poll(async () => (await composer.boundingBox())!.height).toBeGreaterThan(initialComposerHeight);
+  await expectLatestAtDock();
+  await expect(jumpToLatest).toHaveCount(0);
 });
 
 test("queued plain text is shown as waiting and can guide the exact v2 Turn", async ({ page }, testInfo) => {

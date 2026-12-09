@@ -5,13 +5,15 @@ import {
   type RuntimeV2Event,
 } from "../../lib/runtime-v2";
 import { samePlanDocumentRef } from "../../lib/planDocuments";
-import type {
-  PlanReviewActionRequest,
-  PlanReviewResolutionIdentity,
+import {
+  isExactPlanReviewResolutionIdentity,
+  type PlanReviewActionRequest,
+  type PlanReviewResolutionIdentity,
 } from "../../lib/actionRequest";
 import {
   resolveRuntimeV2PlanReviewFromAggregate,
   validateRuntimeV2PlanReviewBinding,
+  type RuntimeV2PlanReviewCommit,
 } from "./workPlanAdapter";
 
 export type RuntimeV2PlanApprovalFailure =
@@ -34,21 +36,22 @@ export type RuntimeV2PlanApprovalResult =
       readonly detail?: string;
     };
 
-function sameExpectedIdentity(
+export function matchesRuntimeV2PlanReviewRequest(
   request: PlanReviewActionRequest,
-  expected: PlanReviewResolutionIdentity | null | undefined,
+  commit: RuntimeV2PlanReviewCommit,
 ): boolean {
-  return !expected || (
-    expected.requestId === request.requestId &&
-    expected.sessionKey === request.sessionKey &&
-    (expected.sessionEpoch || null) === (request.sessionEpoch || null) &&
-    expected.turnId === request.turnId &&
-    expected.runId === request.runId &&
-    (expected.parentRunId || null) === (request.parentRunId || null) &&
-    expected.planRevision === request.planRevision &&
-    samePlanDocumentRef(expected.documentRef, request.documentRef) &&
-    expected.artifactHash === request.artifactHash
-  );
+  return request.status === "pending" &&
+    request.requestId === commit.review.requestId &&
+    request.sessionKey === commit.review.sessionKey &&
+    request.sessionEpoch === commit.review.sessionEpoch &&
+    request.turnId === commit.review.turnId &&
+    request.runId === commit.review.runId &&
+    (request.parentRunId || null) === commit.review.parentRunId &&
+    request.planRevision === commit.authority.revision &&
+    request.artifactHash === commit.authority.projectionHash &&
+    request.artifactPaths.length === 1 &&
+    request.artifactPaths[0] === commit.artifact.path &&
+    samePlanDocumentRef(request.documentRef, commit.artifact.documentRef);
 }
 
 /**
@@ -68,26 +71,11 @@ export async function approveRuntimeV2PlanReviewCheckpoint(input: {
   if (!resolved) return { ok: false, reason: "runtime_v2_plan_review_missing" };
   if (!resolved.pending) return { ok: false, reason: "runtime_v2_plan_review_not_pending" };
   const request = input.request;
-  if (!request || request.kind !== "plan_review" || request.status !== "pending") {
-    return { ok: false, reason: "runtime_v2_plan_request_mismatch" };
-  }
   const commit = resolved.commit;
-  if (
-    request.requestId !== commit.review.requestId ||
-    request.sessionKey !== commit.review.sessionKey ||
-    request.sessionEpoch !== commit.review.sessionEpoch ||
-    request.turnId !== commit.review.turnId ||
-    request.runId !== commit.review.runId ||
-    (request.parentRunId || null) !== commit.review.parentRunId ||
-    request.planRevision !== commit.authority.revision ||
-    request.artifactHash !== commit.authority.projectionHash ||
-    request.artifactPaths.length !== 1 ||
-    request.artifactPaths[0] !== commit.artifact.path
-    || !samePlanDocumentRef(request.documentRef, commit.artifact.documentRef)
-  ) {
+  if (request?.kind !== "plan_review" || !matchesRuntimeV2PlanReviewRequest(request, commit)) {
     return { ok: false, reason: "runtime_v2_plan_request_mismatch" };
   }
-  if (!sameExpectedIdentity(request, input.expected)) {
+  if (input.expected && !isExactPlanReviewResolutionIdentity(request, input.expected)) {
     return { ok: false, reason: "runtime_v2_plan_expected_identity_mismatch" };
   }
   const run = input.checkpoint.aggregate.run?.identity;

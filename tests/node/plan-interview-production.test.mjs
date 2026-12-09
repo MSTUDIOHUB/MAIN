@@ -554,6 +554,41 @@ test("workspace Plan plus Ask rejects premature submissions and resumes ordinary
   assert.match(rejected.modelContent, /requested interview needs a confirmed user answer/);
 });
 
+for (const clarify of [true, false]) test(`ordinary workspace Plan ${clarify ? "pauses for a material choice" : "reviews without an interview for an explicit requirement"}`, async () => {
+  const question = "Should the collection limit apply per workspace or across all workspaces?";
+  const confirmed = "Apply the limit per workspace.";
+  const h = harness({ workspace: "/fixture", purpose: null, versionedReads: true, responses: [
+    ...(clarify ? [followupQuestionCall(question)] : []),
+    { content: "", toolCalls: [readinessRead("collection-source", "src/main.js")], protocolViolation: null },
+    readinessSubmission("collection-plan", executableReadinessCheck),
+  ] });
+  h.context.allowVoluntaryPlanQuestions = true;
+  const [turn] = h.get().conversationTurns;
+  h.set({ conversationTurns: [{ ...turn, userPrompt: clarify
+    ? "Add a limit to the number of records in the offline collector."
+    : "Limit the offline collector to three records per workspace." }] });
+
+  assert.equal((await h.run()).outcome.status, "paused");
+  const [messages, , , , offeredTools] = h.calls[0];
+  assert.ok(offeredTools.some(tool => tool.function.name === "ask_plan_questions"));
+  assert.match(messages[0].content, /materially change user-visible behavior/);
+  if (clarify) {
+    const pending = h.get().runtimeV2Checkpoints[h.context.turnId].aggregate;
+    assert.equal(pending.sealedWorkPlan, null);
+    assert.deepEqual(h.get().activeActionRequest.questionnaire.questions.map(item => item.prompt), [question]);
+    assert.equal(h.saves.length, 0);
+    assert.equal((await h.answer("executable", undefined, confirmed)).ok, true);
+    assert.equal((await h.run()).outcome.status, "paused");
+    const resumed = h.get().runtimeV2Checkpoints[h.context.turnId].aggregate;
+    assert.deepEqual(resumed.run.identity, pending.run.identity);
+    assert.ok(resumed.sealedWorkPlan.decisionJournal.includes(confirmed));
+  }
+  assert.equal(h.get().activeActionRequest.kind, "plan_review");
+  const { events } = h.get().runtimeV2Checkpoints[h.context.turnId].aggregate;
+  assert.equal(events.filter(event => event.type === "run.paused" && event.blocker.questionnaire).length, clarify ? 1 : 0);
+  assert.equal(events.some(event => event.type === "work_plan.approved"), false);
+});
+
 for (const corrected of [true, false]) test(`a repeated identical candidate gets one validation-only repair (${corrected ? "review" : "exhaustion"})`, async () => {
   const invalid = { kind: "finite_command", command: "unity command console get --level error", expectedOutcome: "The console is clear." };
   const h = harness({ workspace: "/fixture", responses: [questionCall(),
@@ -962,6 +997,77 @@ for (const boundaryKind of ["provider.responded", "command.scheduled", "tool.com
   const recovered = h.get().runtimeV2Checkpoints[h.context.turnId].aggregate;
   assert.equal(recovered.pendingToolCalls.length, 0);
   assert.equal(recovered.events.filter(event => event.type === "tool.completed" && event.status === "succeeded" && event.sequence > provider.sequence).length, 1);
+});
+
+for (const spawnFirst of [false, true]) test(`ordinary Plan pauses once for a valid question batched ${spawnFirst ? "after" : "before"} an optional child`, async () => {
+  const h = harness({ workspace: "/fixture", purpose: null, versionedReads: true, responses: [
+    followupQuestionCall(),
+    { content: "", toolCalls: [readinessRead("after-question-source", "src/main.js")], protocolViolation: null },
+    readinessSubmission("after-question-plan", executableReadinessCheck),
+  ] });
+  h.context.allowVoluntaryPlanQuestions = true;
+  assert.equal((await h.run()).outcome.status, "paused");
+  const checkpoint = () => h.get().runtimeV2Checkpoints[h.context.turnId].aggregate;
+  const original = checkpoint();
+  const offered = original.events.find(event => event.type === "provider.responded");
+  const ask = offered.result.toolCalls[0];
+  const spawn = { id: "optional-child", name: "spawn_subagent", arguments: { task_kind: "explore", required_paths: "src/main.js" } };
+  const batch = spawnFirst ? [spawn, ask] : [ask, spawn];
+  rewindTo(h, offered, event => event.eventId === offered.eventId
+    ? { ...event, result: { ...event.result, toolCalls: batch } } : event);
+
+  assert.equal((await h.run()).outcome.status, "paused");
+  const settled = h.get().runtimeV2Checkpoints[h.context.turnId];
+  const receiptForCall = call => {
+    const events = checkpoint().events;
+    const commands = events.filter(event => event.type === "command.scheduled" && event.command.payload.toolCallId === call.id);
+    assert.equal(commands.length, 1);
+    const receipts = events.filter(event => event.type === "tool.completed" && event.idempotencyKey === commands[0].command.idempotencyKey);
+    assert.equal(receipts.length, 1);
+    return receipts[0];
+  };
+  const companion = receiptForCall(spawn);
+  const question = receiptForCall(ask);
+  const assertSamePause = () => {
+    assert.equal(h.get().activeActionRequest.questionnaire.revision, 1);
+    assert.deepEqual(checkpoint().run.identity, original.run.identity);
+    assert.deepEqual(checkpoint().pendingToolCalls, []);
+    assert.equal(checkpoint().events.filter(event => event.type === "run.paused").length, 1);
+    assert.equal(receiptForCall(spawn).status, "blocked");
+    assert.equal(receiptForCall(spawn).failureReasonCode, "plan_question_before_optional_spawn");
+    assert.equal(receiptForCall(ask).status, "succeeded");
+    assert.equal(h.calls.length, 1, "recovery does not ask the model to reissue the question");
+    assert.equal(checkpoint().subagents.length, 0);
+  };
+  assert.ok(companion.sequence < question.sequence);
+  assertSamePause();
+  for (const boundary of [companion, question]) {
+    h.set({ runtimeV2Checkpoints: { [h.context.turnId]: settled } });
+    rewindTo(h, boundary);
+    assert.equal((await h.run()).outcome.status, "paused");
+    assertSamePause();
+    assert.equal(receiptForCall(spawn).eventId, companion.eventId);
+    if (boundary === question) assert.equal(receiptForCall(ask).eventId, question.eventId);
+  }
+  assert.equal((await h.answer("executable", undefined, "Cover offline use.")).ok, true);
+  assert.equal((await h.run()).outcome.status, "paused");
+  assert.equal(h.get().activeActionRequest.kind, "plan_review");
+  const messages = h.calls[1][0];
+  const assistantIndex = messages.findIndex(message => message.role === "assistant" && message.tool_calls?.some(call => call.id === ask.id));
+  assert.deepEqual(messages.slice(assistantIndex + 1, assistantIndex + 3).map(message => message.tool_call_id), batch.map(call => call.id));
+});
+
+test("question priority does not select invalid, mixed-control, or required-child batches", () => {
+  const { planQuestionForProviderCalls } = loader()("src/store/runtimeV2/planQuestionControl.ts");
+  const ask = { id: "ask", name: "ask_plan_questions", arguments: JSON.parse(questionCall().toolCalls[0].arguments) };
+  const spawn = { id: "subagent", name: "spawn_subagent", arguments: {} };
+  const submit = { id: "submit", name: "submit_runtime_v2_work_plan", arguments: {} };
+  const aggregate = { events: [], subagentRequirement: "optional" };
+  assert.equal(planQuestionForProviderCalls(aggregate, [spawn, ask]), ask);
+  assert.equal(planQuestionForProviderCalls({ ...aggregate, subagentRequirement: "required" }, [ask, spawn]), undefined);
+  assert.equal(planQuestionForProviderCalls(aggregate, [ask, spawn, submit]), undefined);
+  assert.equal(planQuestionForProviderCalls(aggregate, [ask, { ...ask, id: "other" }]), undefined);
+  assert.equal(planQuestionForProviderCalls(aggregate, [{ ...ask, arguments: {} }, spawn]), undefined);
 });
 
 test("cold executable Plan returns one repair receipt for a malformed late question", async () => {

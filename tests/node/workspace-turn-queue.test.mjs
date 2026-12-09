@@ -67,6 +67,18 @@ const {
 } = loadTranspiledModuleSync(
   path.join(workspaceRoot, "src/store/workspaceInstructionApproval.ts"),
 );
+const { acceptWorkspaceComposerInstruction } = loadTranspiledModuleSync(
+  path.join(workspaceRoot, "src/store/workspaceComposerIntentAdmission.ts"),
+);
+const { createCanvasBoard, getCanvasNoteFiles } = loadTranspiledModuleSync(
+  path.join(workspaceRoot, "src/lib/canvasBoard.ts"),
+);
+const { createAttachedFileDescriptor } = loadTranspiledModuleSync(
+  path.join(workspaceRoot, "src/lib/attachments.ts"),
+);
+const { CANVAS_FILE_REFERENCE_ID_PREFIX } = loadTranspiledModuleSync(
+  path.join(workspaceRoot, "src/lib/canvasFileReference.ts"),
+);
 
 const sessionKey = "/repo::session-7";
 const sessionEpoch = "session-epoch-7";
@@ -173,6 +185,63 @@ function ownerForEntry(entry, overrides = {}) {
     ...overrides,
   };
 }
+
+test("Canvas links become an immutable workspace instruction across queue restore and dispatch", async () => {
+  const workspace = "/repo";
+  const noteId = "draft-note";
+  const linkedPaths = ["brief/overview.md", "archive/overview.md", "data/stages.csv"];
+  const unlinkedPath = "notes/private.md";
+  const board = createCanvasBoard();
+  board.nodes = [
+    { kind: "note", id: noteId, title: "Brief", markdown: "Summarize the linked sources.", x: 10, y: 10 },
+    ...[...linkedPaths, unlinkedPath].map((filePath, index) => ({
+      kind: "file", id: `file-${index}`, title: path.basename(filePath), path: filePath, x: index * 180, y: 220,
+    })),
+  ];
+  board.edges = linkedPaths.map((_, index) => ({ id: `edge-${index}`, source: `file-${index}`, target: noteId }));
+  const descriptor = filePath => ({
+    ...createAttachedFileDescriptor(filePath),
+    id: `${CANVAS_FILE_REFERENCE_ID_PREFIX}${filePath}`,
+    workspace,
+    readable: true,
+  });
+  const draftAttachments = getCanvasNoteFiles(board, noteId).map(node => descriptor(node.path));
+  const clientSubmissionId = "canvas-draft";
+  const acceptedReceipt = receipt(clientSubmissionId, 10);
+  let state = createWorkspaceTurnQueueState({ sessionKey, sessionEpoch });
+  const acceptance = await acceptWorkspaceComposerInstruction({
+    text: board.nodes[0].markdown,
+    language: "en",
+    intentSnapshot: { mainModeKey: "main_mode", lockedComposerIntent: null, subagentPreference: "unspecified" },
+    payloadSnapshot: { contextMentions: [], attachedFiles: draftAttachments },
+    async acceptWorkspaceInstruction({ source, ...payload }) {
+      state = apply(state, {
+        type: "append", expectedVersion: state.version, at: 10,
+        instruction: instruction(clientSubmissionId, 10, { source, payload }), receipt: acceptedReceipt,
+      });
+      state = commit(state, clientSubmissionId, 11);
+      return { accepted: true, receipt: acceptedReceipt };
+    },
+  });
+  assert.deepEqual(acceptance, { accepted: true, receipt: acceptedReceipt });
+
+  board.edges.splice(0, 1);
+  draftAttachments[0].path = unlinkedPath;
+  draftAttachments.splice(1, 2, descriptor(unlinkedPath));
+  assert.deepEqual(getCanvasNoteFiles(board, noteId).map(node => node.path), linkedPaths.slice(1));
+
+  const claimed = claim(state, "canvas-first-dispatch", 12);
+  const restored = reconcileWorkspaceTurnQueueOnRestore({
+    snapshot: JSON.parse(JSON.stringify(claimed)), sessionKey, sessionEpoch, at: 13,
+  });
+  assert.equal(restored.entries[0].status, "queued");
+  const dispatched = claim(restored, "canvas-restored-dispatch", 14).entries[0];
+  assert.equal(dispatched.status, "dispatching");
+  assert.equal(dispatched.receipt.turnId, acceptedReceipt.turnId);
+  assert.deepEqual(dispatched.instruction.payload.attachedFiles, linkedPaths.map(descriptor));
+  assert.ok(Object.isFrozen(dispatched.instruction.payload.attachedFiles));
+  assert.ok(dispatched.instruction.payload.attachedFiles.every(Object.isFrozen));
+});
 
 test("semantic preflight remains on the same claim and its result consumes the phase once", () => {
   let state = claim(commit(append(createWorkspaceTurnQueueState({ sessionKey, sessionEpoch }), "preflight", 10), "preflight", 11), "claim-preflight", 12);
@@ -800,6 +869,26 @@ test("initial and restored Turn projections preserve validated intent metadata c
   assert.equal(restored.turn.intent, "plan");
   assert.equal(restored.turn.title, initialTurn.title);
   assert.equal(restored.turn.intentSummary, initialTurn.intentSummary);
+});
+
+test("Plan adjustment projection recovers the exact parent from a legacy queued Turn", () => {
+  const admittedInstruction = instruction("feedback", 145, {
+    source: "plan_adjustment", payload: { text: "Keep other confirmed choices.",
+      dispatchHints: { resolvedIntent: "plan", parentPlanTurnId: "reviewed-plan" } },
+  });
+  const admittedReceipt = receipt("feedback", 145);
+  const input = { instruction: admittedInstruction, receipt: admittedReceipt, language: "en" };
+  const projected = buildWorkspaceInstructionConversationTurn(input);
+  assert.equal(projected.parentPlanTurnId, "reviewed-plan");
+  const entry = { instruction: admittedInstruction, receipt: admittedReceipt, status: "queued", claim: null,
+    enqueuedAt: 145, persistedAt: 146, updatedAt: 146 };
+  const legacy = { ...projected, parentPlanTurnId: undefined };
+  const reconcile = turn => reconcileWorkspaceInstructionProjection({ entry, taskFlow: [], conversationTurns: [turn], language: "en" });
+  const restored = reconcile(legacy);
+  assert.equal(restored.disposition, "ready");
+  assert.equal(restored.turn.parentPlanTurnId, "reviewed-plan");
+  assert.equal(reconcile({ ...legacy, parentPlanTurnId: "another-review" }).disposition, "conflict");
+  assert.equal(buildWorkspaceInstructionConversationTurn({ ...input, instruction: { ...admittedInstruction, source: "composer" } }).parentPlanTurnId, undefined);
 });
 
 test("Turn projection rejects unknown intent strings without granting a runtime mode", () => {

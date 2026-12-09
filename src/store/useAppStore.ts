@@ -1,4 +1,7 @@
 import { resolvePlanDocumentFromAggregate, resolvePlanDraftFromAggregate, resolveSessionPlanDocument } from "../lib/planDocumentRecords";
+import { normalizePlanDocumentRef, samePlanDocumentRef, type PlanDocumentRef } from "../lib/planDocuments";
+import { createPlanFileAvailability, isPlanCleanupPending, isPlanDocumentAvailable, isPlanPreviewAvailable, planCleanupScope, planFileKey, planFileRevisionKey, planPreviewKey, type PlanFileAvailability } from "../lib/planFileAvailability";
+import { selectLatestPlanCandidatePreview } from "../lib/chat/chatBlockVisibility";
 import { normalizePlanDraftRecord } from "../lib/planDrafts";
 import { resolvePlanDraftContinuationSource } from "./planDraftContinuation";
 import {
@@ -41,7 +44,9 @@ import {
   deletePlanFiles,
   deleteWorkspacePath,
   filterReturnedWorkspaceTranscript,
+  getFileMetadata,
   getProjectSkeleton,
+  globSearch,
   ingestAttachmentFile,
   listDirectory,
   loadProjectSession,
@@ -49,6 +54,7 @@ import {
   readDocument,
   readFile,
   readFileWindow,
+  readPlanDocument,
   saveProjectSession,
   writeChatTempFile,
   writeFile,
@@ -76,7 +82,14 @@ import {
   type HarnessRunMarker,
 } from "../lib/harnessCrashTelemetry";
 import { normalizeContextMemoryState, type ContextMemoryState } from "../lib/contextMemory";
-import { discoverAllMcpTools, setMcpToolServerMap, type MCPServer, type MCPTool } from "../lib/mcpClient";
+import {
+  discoverAllMcpTools,
+  registerStdioMcpServers,
+  setMcpToolServerMap,
+  stdioServerUrl,
+  type MCPServer,
+  type MCPTool,
+} from "../lib/mcpClient";
 import { inspectGlobalSkillPackage, promoteLegacySkillPackage } from "../lib/ipc";
 import { globalSkillPackageId, migrateLegacySkillRegistrations, upsertGlobalSkillRegistration } from "../lib/globalSkillPackages";
 import { applyGithubSkillPackageCandidate, type GithubSkillUpdateCandidate, type GithubSkillUpdateResult } from "../lib/githubSkillUpdates";
@@ -172,6 +185,7 @@ import { createRuntimeV2ProjectionPort } from "./runtimeV2/projectionPort";
 import {
   approveAndDispatchRuntimeV2Plan,
 } from "./runtimeV2/planHandoff";
+import { matchesRuntimeV2PlanReviewRequest } from "./runtimeV2/planApproval";
 import { resolveRuntimeV2PlanReviewFromAggregate } from "./runtimeV2/workPlanAdapter";
 import {
   normalizeSubagentClosureReceiptLedger,
@@ -279,6 +293,7 @@ import { serializeDurableTurnContextForModel } from "../lib/durableTurnContext";
 import {
   buildPendingPlanToolPermissionInvalidation,
   buildPlanReviewActionRequest,
+  isExactPlanReviewResolutionIdentity,
   isExactToolPermissionResolutionIdentity,
   requiresPerCallToolPermissionApproval,
   isToolPermissionPlanExecutionIdentityCurrent,
@@ -290,6 +305,7 @@ import {
   type ToolPermissionResolutionIdentity,
   type ToolPermissionActionRequest,
   type UserChoiceResolutionIdentity,
+  type PlanReviewActionRequest,
   type PlanReviewResolutionIdentity
 } from "../lib/actionRequest";
 import { isExactPendingToolReviewOwner } from "../lib/pendingToolReview";
@@ -300,7 +316,7 @@ import {
   restorePendingActionRequest,
   stripRestoredUserChoiceControlText,
 } from "../lib/actionRequestRestore";
-import { getFilePreviewStrategy } from "../lib/filePreviewStrategy";
+import { getFilePreviewExtension, getFilePreviewStrategy, IMAGE_FILE_EXTENSIONS } from "../lib/filePreviewStrategy";
 import { normalizeExternalSkillSelections, type ExternalSkillSelection } from "../lib/externalSkillSelections";
 import { normalizeExternalSkillSources, type ExternalSkillSource, type ExternalSkillSources } from "../lib/externalSkillSources";
 import {
@@ -1242,7 +1258,7 @@ export interface AppState {
   selectedSubagentId: string | null;
   gitDiffPreview: GitDiffPreviewState | null;
   openFileTreePanel: () => void;
-  openFileViewer: (path: string, workspace?: string) => Promise<void>;
+  openFileViewer: (path: string, workspace?: string, startLine?: number) => Promise<void>;
   loadNextFileViewerWindow: () => Promise<void>;
   clearFileViewer: () => void;
   closeFilePanel: () => void;
@@ -1452,11 +1468,16 @@ export interface AppState {
   setPlanStage: (stage: PlanStage) => void;
   upsertPlanArtifact: (artifact: PlanArtifact) => void;
   clearPlanArtifacts: () => void;
-  deletePersistedPlanFiles: () => Promise<{ removedDocumentIds: string[]; removedLegacyFiles: number; protectedTurnCount: number } | null>;
+  planFileAvailability: PlanFileAvailability;
+  verifyPlanDocumentAvailable: (reference: PlanDocumentRef) => Promise<boolean>;
+  reconcileCurrentPlanFiles: () => Promise<void>;
+  deletePersistedPlanFiles: () => Promise<{ removedDocumentIds: string[]; removedLegacyFiles: number; protectedPlanFiles: number } | null>;
   deleteBrowserValidationArtifacts: () => Promise<void>;
   setPlanTasks: (tasks: PlanTask[]) => void;
   setNormalizedStreamState: (state: NormalizedStreamState) => void;
-  approvePlan: (approvalChoice?: string, expected?: PlanReviewResolutionIdentity) => void;
+  approvePlan: (approvalChoice?: string, expected?: PlanReviewResolutionIdentity) => Promise<boolean>;
+  requestPlanRevision: (request: PlanReviewActionRequest, text: string) => Promise<boolean>;
+  isPlanReviewDecisionPending: (sessionKey: string) => boolean;
   resumePlanExecution: (instruction: string) => boolean;
   continueApprovedWorkPlan: (sourceTurnId: string, authority: RuntimeV2PlanAuthority) => Promise<boolean>;
   reviseApprovedWorkPlan: (sourceTurnId: string, authority: RuntimeV2PlanAuthority) => Promise<boolean>;
@@ -1819,15 +1840,58 @@ function normalizeAppIconVariant(value: unknown): AppConfig["appIconVariant"] {
 }
 
 function normalizeMcpServers(servers: unknown): MCPServer[] {
-  if (!Array.isArray(servers)) return DEFAULT_MCP_SERVERS;
-  return servers
-    .map((server: any) => ({
-      name: String(server?.name || "").trim(),
-      type: "http" as const,
-      url: String(server?.url || "").trim(),
-      enabled: server?.enabled !== false,
-    }))
-    .filter((server) => server.name && server.url);
+  if (!Array.isArray(servers)) {
+    registerStdioMcpServers(DEFAULT_MCP_SERVERS);
+    return DEFAULT_MCP_SERVERS;
+  }
+  const result: MCPServer[] = [];
+  for (const server of servers as any[]) {
+    const name = String(server?.name || "").trim();
+    if (!name) continue;
+    const type = server?.type === "stdio" ? ("stdio" as const) : ("http" as const);
+    const enabled = server?.enabled !== false;
+    if (type === "http") {
+      const url = String(server?.url || "").trim();
+      if (!url) continue;
+      result.push({ name, type: "http", url, enabled });
+      continue;
+    }
+    const url = String(server?.url || "").trim() || stdioServerUrl(name);
+    const command = typeof server?.command === "string" ? server.command.trim() : "";
+    const args = Array.isArray(server?.args)
+      ? server.args.map((arg: unknown) => String(arg ?? ""))
+      : undefined;
+    let env: Record<string, string> | undefined;
+    if (server?.env && typeof server.env === "object" && !Array.isArray(server.env)) {
+      const normalizedEnv: Record<string, string> = {};
+      for (const [rawKey, rawVal] of Object.entries(server.env)) {
+        const key = String(rawKey).trim();
+        if (key) normalizedEnv[key] = String(rawVal ?? "");
+      }
+      if (Object.keys(normalizedEnv).length > 0) env = normalizedEnv;
+    }
+    const cwd = typeof server?.cwd === "string" && server.cwd.trim() ? server.cwd.trim() : undefined;
+    const presetId =
+      typeof server?.presetId === "string" && server.presetId.trim() ? server.presetId.trim() : undefined;
+    const approvedCommandDigest =
+      typeof server?.approvedCommandDigest === "string" && server.approvedCommandDigest.trim()
+        ? server.approvedCommandDigest.trim()
+        : undefined;
+    result.push({
+      name,
+      type: "stdio",
+      url,
+      enabled,
+      ...(command ? { command } : {}),
+      ...(args ? { args } : {}),
+      ...(env ? { env } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(presetId ? { presetId } : {}),
+      ...(approvedCommandDigest ? { approvedCommandDigest } : {}),
+    });
+  }
+  registerStdioMcpServers(result);
+  return result;
 }
 
 function filterMcpDiscoveryForServers(
@@ -3974,6 +4038,24 @@ export function normalizeSessionRuntimeSnapshot(
   } else if (originalActionRequest?.kind === "user_choice" && originalActionRequest.executionBlocker) {
     originalActionRequest = null;
   }
+  const pendingV2ReviewAggregate = options?.coldRestore && originalActionRequest?.kind === "plan_review"
+    ? restoredRuntimeV2Checkpoints[originalActionRequest.turnId]?.aggregate
+    : null;
+  const pendingV2Review = resolveRuntimeV2PlanReviewFromAggregate(pendingV2ReviewAggregate);
+  const restoredV2ReviewRequest = pendingV2Review?.pending &&
+    originalActionRequest?.kind === "plan_review" &&
+    !!suppliedLifecycleSessionEpoch &&
+    originalActionRequest.sessionKey === expectedContainerSessionKey &&
+    originalActionRequest.sessionEpoch === suppliedLifecycleSessionEpoch &&
+    originalActionRequest.turnId === snapshot.currentTurnId &&
+    unapprovedPlanTurnIds.includes(originalActionRequest.turnId) &&
+    normalizedHarnessRunMarker?.status === "paused" &&
+    normalizedHarnessRunMarker.sessionKey === originalActionRequest.sessionKey &&
+    normalizedHarnessRunMarker.turnId === originalActionRequest.turnId &&
+    restoredActionRunId === originalActionRequest.runId &&
+    restoredActionParentRunId === (originalActionRequest.parentRunId || null) &&
+    matchesRuntimeV2PlanReviewRequest(originalActionRequest, pendingV2Review.commit)
+    ? originalActionRequest : null;
   const restoredActionRequestCandidate = restorePendingActionRequest({
         request: originalActionRequest,
         runOwner: restoredHarnessRunMarker,
@@ -3984,7 +4066,8 @@ export function normalizeSessionRuntimeSnapshot(
         unapprovedPlanTurnIds: restoredIsPlanApproved ? [] : unapprovedPlanTurnIds,
       });
   const lifecycleReview = candidateRestoredPlanLifecycle.reviewIdentity;
-  const restoredActionRequest = restoredActionRequestCandidate?.kind === "plan_review"
+  const restoredActionRequest = pendingV2ReviewAggregate?.planReviewCommit ? restoredV2ReviewRequest
+    : restoredActionRequestCandidate?.kind === "plan_review"
     ? candidateRestoredPlanLifecycle.status === "awaiting_approval" &&
         !!lifecycleReview &&
         lifecycleReview.sessionKey === restoredActionRequestCandidate.sessionKey &&
@@ -5209,9 +5292,11 @@ export function normalizeSessionRuntimeSnapshot(
   );
   const checkpointBackedActionRequest =
     reconciledRestoredActionRequest?.kind === "plan_review" &&
+    reconciledRestoredActionRequest !== restoredV2ReviewRequest &&
     !restoredTurnRuntimeCheckpoints[reconciledRestoredActionRequest.turnId]
       ? null
       : reconciledRestoredActionRequest;
+  const hasRestoredV2Review = restoredV2ReviewRequest !== null && checkpointBackedActionRequest === restoredV2ReviewRequest;
   let checkpointBackedPlanLifecycle = restoredPlanLifecycle;
   if (
     reconciledRestoredActionRequest?.kind === "plan_review" &&
@@ -5304,7 +5389,7 @@ export function normalizeSessionRuntimeSnapshot(
         })()
       : null,
     planLifecycle: checkpointBackedPlanLifecycle,
-    planStage: restoredPlanStage,
+    planStage: hasRestoredV2Review ? "ready_to_execute" : restoredPlanStage,
     isPlanApproved: restoredIsPlanApproved,
     planApprovalChoice: hasExactRestoredPlanApprovalCapability
       ? normalizePlanApprovalChoice(snapshot.planApprovalChoice)
@@ -5312,7 +5397,7 @@ export function normalizeSessionRuntimeSnapshot(
     pendingPlanApprovalHandoff: null,
     planApprovalExecutionStartedForTurnId: null,
     clearedPlanTurnId: typeof snapshot.clearedPlanTurnId === "string" ? snapshot.clearedPlanTurnId : null,
-    showPlanPanel: restoredPlanArtifacts.artifacts.length > 0 && (snapshot.showPlanPanel ?? false),
+    showPlanPanel: (hasRestoredV2Review || restoredPlanArtifacts.artifacts.length > 0) && (snapshot.showPlanPanel ?? false),
     showDiff: snapshot.showDiff ?? false,
     showTerminal: snapshot.showTerminal ?? false,
     showFilePanel: snapshot.showFilePanel ?? false,
@@ -6347,10 +6432,13 @@ export function buildRestoredSessionRuntimePatch(input: {
   const restoredReviewCheckpoint = restoredReviewTurnId
     ? normalized.turnRuntimeCheckpoints?.[restoredReviewTurnId]
     : null;
+  const restoredV2Review = restoredReviewTurnId
+    ? normalizeRuntimeV2Checkpoint(normalized.runtimeV2Checkpoints?.[restoredReviewTurnId])?.aggregate.planReviewCommit
+    : null;
   const restoredAgentStatus: AgentStatus =
-    restoredReviewCheckpoint?.canonical.planReviewStatus === "pending" &&
+    restoredV2Review || (restoredReviewCheckpoint?.canonical.planReviewStatus === "pending" &&
     restoredReviewCheckpoint.canonical.run?.status === "paused" &&
-    restoredReviewCheckpoint.canonical.run.pause?.subject === "plan"
+    restoredReviewCheckpoint.canonical.run.pause?.subject === "plan")
       ? "pending_review"
       : "idle";
   const parsedExpectedOwner = parseSessionRuntimeKey(input.expectedSessionKey);
@@ -6473,10 +6561,30 @@ const workspaceClearSubmissionReplayAttempts = new Map<string, {
 const workspaceClearSubmissionReplayNotReady = new Set<string>();
 const workspaceClearSubmissionReplayReadySessionKeys = new Map<string, string | null>();
 const workspaceClearTransactions = new Map<string, Promise<void>>();
+const planFileCleanupTransactions = new Map<string, ReturnType<AppState["deletePersistedPlanFiles"]>>();
 const invalidatedWorkspaceClearTransactions = new WeakSet<Promise<void>>();
 const WORKSPACE_CLEAR_SUBMISSION_MAX_AUTO_REPLAYS = 3;
 let planDiffRevertResetGeneration = 0;
 let planDiffRevertOperationCounter = 0;
+
+export function planFileReferencesForSession(state: Pick<SessionRuntimeState, "conversationTurns" | "runtimeV2Checkpoints" | "activeActionRequest">, sessionKey: string, sessionEpoch: string) {
+  const refs = new Map<string, PlanDocumentRef>();
+  const add = (value: unknown) => {
+    const ref = normalizePlanDocumentRef(value);
+    if (ref?.kind === "plan" && ref.owner.sessionKey === sessionKey && ref.owner.sessionEpoch === sessionEpoch) {
+      refs.set(planFileRevisionKey(ref), ref);
+    }
+  };
+  for (const turn of state.conversationTurns) add(turn.planDocument);
+  for (const checkpoint of Object.values(state.runtimeV2Checkpoints || {})) {
+    const aggregate = normalizeRuntimeV2Checkpoint(checkpoint)?.aggregate;
+    if (!aggregate) continue;
+    add(aggregate.planReviewCommit?.artifact.documentRef);
+    add(aggregate.planContinuation?.source.documentRef);
+  }
+  if (state.activeActionRequest?.kind === "plan_review") add(state.activeActionRequest.documentRef);
+  return [...refs.values()];
+}
 
 function discardWorkspaceClearSubmissionReplayState(workspaceKeyInput: string): void {
   const workspaceKey = resolveSessionWorkspaceKey(workspaceKeyInput);
@@ -8206,8 +8314,32 @@ function enqueueWorkspaceInstructionAdmission<T>(
 
 // ── The Store ─────────────────────────────────────────────────────────
 
-const pendingApprovedPlanFollowups = new Set<string>();
+const pendingApprovedPlanFollowups = new Map<string, { sessionKey: string; turnId: string }>();
+const pendingPlanReviewDecisions = new Set<string>();
 const pendingWorkspaceGuidance = new Set<string>();
+
+function isCurrentPlanReview(state: AppState, expected: PlanReviewResolutionIdentity): boolean {
+  const request = state.activeActionRequest;
+  const marker = state.harnessRunMarker;
+  return request?.kind === "plan_review" && request.status === "pending" &&
+    isExactPlanReviewResolutionIdentity(request, expected) &&
+    isSessionRuntimeActive(state, request.sessionKey) &&
+    (!request.sessionEpoch || resolveActiveSessionPlanLifecycleEpoch(state, request.sessionKey) === request.sessionEpoch) &&
+    state.currentTurnId === request.turnId && marker?.status === "paused" &&
+    marker.sessionKey === request.sessionKey && marker.turnId === request.turnId &&
+    getHarnessActionRunId(marker) === request.runId &&
+    (marker.parentRunId || null) === (request.parentRunId || null);
+}
+
+function hasQueuedPlanReviewRevision(state: AppState, request: PlanReviewActionRequest): boolean {
+  return state.workspaceTurnQueue?.entries.some(({ instruction, status }) =>
+    status === "queued" && instruction.source === "plan_adjustment" &&
+    instruction.sessionKey === request.sessionKey &&
+    (!request.sessionEpoch || instruction.sessionEpoch === request.sessionEpoch) &&
+    isExactPlanReviewResolutionIdentity(request,
+      instruction.payload.dispatchHints?.replacePlanReview as unknown as PlanReviewResolutionIdentity | undefined),
+  ) ?? false;
+}
 
 async function submitApprovedWorkPlanFollowup(
   get: () => AppState,
@@ -8217,14 +8349,19 @@ async function submitApprovedWorkPlanFollowup(
 ): Promise<boolean> {
   const state = get();
   const source = getContinuableApprovedWorkPlan(state, sourceTurnId);
+  const sessionKey = source?.reference.turn.sessionKey;
   if (!source || !sameWorkPlanAuthority(source.reference.authority, authority) ||
+      isPlanCleanupPending(state.planFileAvailability, sessionKey) ||
       state.isGenerating || state.abortController || state.activeActionRequest?.status === "pending" ||
       state.workspaceTurnQueue?.entries.length || !["idle", "error"].includes(state.agentStatus)) return false;
   const key = source.reference.approvalEventId;
   if (pendingApprovedPlanFollowups.has(key)) return false;
   const en = state.config.language === "en";
-  pendingApprovedPlanFollowups.add(key);
+  pendingApprovedPlanFollowups.set(key, { sessionKey: source.reference.turn.sessionKey, turnId: sourceTurnId });
   try {
+    const reference = source.commit.artifact.documentRef;
+    if (reference && !await state.verifyPlanDocumentAvailable(reference)) return false;
+    if (get().getCurrentSessionKey() !== sessionKey) return false;
     const result = await state.acceptWorkspaceInstruction({
       text: intent === "execute" ? (en ? "Continue the approved plan" : "继续完成计划方案")
         : (en ? "Review and revise the approved plan" : "复核变化并修订原计划"),
@@ -8356,6 +8493,8 @@ function buildRefreshWorkspaceAdmission(
     };
   };
 }
+
+let fileViewerRequestId = 0;
 
 export const useAppStore = create<AppState>()(
   persist(
@@ -8622,8 +8761,17 @@ export const useAppStore = create<AppState>()(
     fileViewerError: "",
     fileViewerLoading: false,
   }),
-  openFileViewer: async (path, workspace) => {
-    const targetWorkspace = workspace ?? get().currentWorkspace;
+  openFileViewer: async (path, workspace, startLine) => {
+    const { currentWorkspace, currentSessionId } = get();
+    const targetWorkspace = workspace ?? currentWorkspace;
+    if (!targetWorkspace || targetWorkspace !== currentWorkspace) return;
+    const requestId = ++fileViewerRequestId;
+    const requestedLine = startLine && Number.isSafeInteger(startLine) && startLine > 0 ? startLine : undefined;
+    const isCurrent = () => {
+      const state = get();
+      return fileViewerRequestId === requestId && state.showFilePanel && state.fileViewerPath === path &&
+        state.currentWorkspace === targetWorkspace && state.currentSessionId === currentSessionId;
+    };
     set({
       showFilePanel: true,
       fileViewerPath: path,
@@ -8638,16 +8786,48 @@ export const useAppStore = create<AppState>()(
       return;
     }
     try {
-      const windowResult = await readFileWindow(path, targetWorkspace, undefined, undefined, 240, 12000);
-      if (get().fileViewerPath !== path || get().currentWorkspace !== targetWorkspace) return;
+      const isImage = IMAGE_FILE_EXTENSIONS.has(getFilePreviewExtension(path));
+      const loadPreview = async (file: string) => {
+        if (isImage) {
+          const metadata = await getFileMetadata(file, targetWorkspace);
+          return { path: metadata.path, window: null };
+        }
+        let window = await readFileWindow(file, targetWorkspace, requestedLine, undefined, 240, 12000);
+        if (requestedLine && window.totalLines > 0 && requestedLine > window.totalLines && isCurrent()) {
+          window = await readFileWindow(file, targetWorkspace, undefined, undefined, 240, 12000);
+        }
+        return { path: file, window };
+      };
+      let preview: Awaited<ReturnType<typeof loadPreview>>;
+      try {
+        preview = await loadPreview(path);
+      } catch (error) {
+        if (!isCurrent()) return;
+        const message = error instanceof Error ? error.message : String(error);
+        if (!message.startsWith(isImage ? "FILE_METADATA_NOT_FOUND:" : "READ_TARGET_NOT_FOUND:") ||
+          !/^[\p{L}\p{M}\p{N}_. -]+$/u.test(path) || path === "." || path === "..") throw error;
+        const matches = (await globSearch(`**/${path}`, targetWorkspace, true)).filter((candidate) =>
+          candidate !== path && candidate.split("/").pop() === path,
+        );
+        if (!isCurrent()) return;
+        if (!matches.length) throw error;
+        if (matches.length > 1) {
+          throw new Error(get().config.language === "en"
+            ? `Several workspace files are named ${path}. Use the full path.`
+            : `工作区中有多个名为 ${path} 的文件，请使用完整路径。`);
+        }
+        preview = await loadPreview(matches[0]);
+      }
+      if (!isCurrent()) return;
       set({
-        fileViewerContent: windowResult.content,
-        fileViewerWindow: windowResult,
+        fileViewerPath: preview.path,
+        fileViewerContent: preview.window?.content ?? "",
+        fileViewerWindow: preview.window,
         fileViewerError: "",
         fileViewerLoading: false,
       });
     } catch (error) {
-      if (get().fileViewerPath !== path || get().currentWorkspace !== targetWorkspace) return;
+      if (!isCurrent()) return;
       set({
         fileViewerContent: "",
         fileViewerWindow: null,
@@ -8662,10 +8842,16 @@ export const useAppStore = create<AppState>()(
     const targetWorkspace = state.currentWorkspace;
     const nextStartLine = state.fileViewerWindow?.nextStartLine;
     if (!path || !targetWorkspace || !nextStartLine || state.fileViewerLoading) return;
+    const requestId = fileViewerRequestId;
+    const isCurrent = () => {
+      const latest = get();
+      return fileViewerRequestId === requestId && latest.showFilePanel && latest.fileViewerPath === path &&
+        latest.currentWorkspace === targetWorkspace && latest.currentSessionId === state.currentSessionId;
+    };
     set({ fileViewerLoading: true, fileViewerError: "" });
     try {
       const windowResult = await readFileWindow(path, targetWorkspace, nextStartLine, undefined, 240, 12000);
-      if (get().fileViewerPath !== path || get().currentWorkspace !== targetWorkspace) return;
+      if (!isCurrent()) return;
       set((s) => ({
         fileViewerContent: [s.fileViewerContent, windowResult.content].filter(Boolean).join("\n"),
         fileViewerWindow: {
@@ -8679,7 +8865,7 @@ export const useAppStore = create<AppState>()(
         fileViewerLoading: false,
       }));
     } catch (error) {
-      if (get().fileViewerPath !== path || get().currentWorkspace !== targetWorkspace) return;
+      if (!isCurrent()) return;
       set({
         fileViewerError: error instanceof Error ? error.message : String(error),
         fileViewerLoading: false,
@@ -8737,6 +8923,9 @@ export const useAppStore = create<AppState>()(
       state,
       hydrationSessionKey,
     );
+    const cleanupScope = planCleanupScope(hydrationSessionKey) || hydrationWorkspace;
+    const cleanupGeneration = state.planFileAvailability.cleanupGenerations.get(cleanupScope);
+    if (state.planFileAvailability.pendingScopes.has(cleanupScope)) return false;
     const language = state.config.language === "en" ? "en" : "zh";
     const alreadyHasPlanState =
       state.planArtifacts.length > 0 ||
@@ -8756,14 +8945,28 @@ export const useAppStore = create<AppState>()(
     const sessionDocument = resolveSessionPlanDocument(state.conversationTurns, {
       sessionKey: hydrationSessionKey,
       sessionEpoch: hydrationSessionEpoch,
+      isDocumentAvailable: reference => isPlanDocumentAvailable(state.planFileAvailability, reference),
     });
-    if (alreadyHasPlanState || sessionDocument) {
+    const currentTurn = state.conversationTurns.find(turn => turn.id === state.currentTurnId) ||
+      state.conversationTurns[state.conversationTurns.length - 1];
+    const hasLivePreview = options.openPanel && currentTurn && isPlanConversationTurn(currentTurn) &&
+      currentTurn.id !== state.clearedPlanTurnId && isPlanDocumentAvailable(state.planFileAvailability, currentTurn.planDocument) &&
+      isPlanPreviewAvailable(state.planFileAvailability, hydrationSessionKey, hydrationSessionEpoch, currentTurn.id) &&
+      selectLatestPlanCandidatePreview(state.taskFlow.filter(block => block.turnId === currentTurn.id));
+    if (alreadyHasPlanState || sessionDocument || hasLivePreview) {
+      if (options.openPanel && sessionDocument?.planDocument && !await state.verifyPlanDocumentAvailable(sessionDocument.planDocument)) {
+        if (get().getCurrentSessionKey() === hydrationSessionKey) await get().reconcileCurrentPlanFiles();
+        return false;
+      }
+      const latest = get();
+      if (latest.getCurrentSessionKey() !== hydrationSessionKey ||
+          resolveActiveSessionPlanLifecycleEpoch(latest, hydrationSessionKey) !== hydrationSessionEpoch ||
+          latest.planFileAvailability.cleanupGenerations.get(cleanupScope) !== cleanupGeneration) return false;
       if (options.openPanel) set(openPanelPatch);
       return true;
     }
 
     if (!state.currentWorkspace.trim()) {
-      if (options.openPanel) set(openPanelPatch);
       return false;
     }
 
@@ -8786,7 +8989,8 @@ export const useAppStore = create<AppState>()(
       stateAfterHydrationRead.currentWorkspace !== hydrationWorkspace ||
       liveSessionKey !== hydrationSessionKey ||
       !hydrationSessionEpoch ||
-      liveSessionEpoch !== hydrationSessionEpoch
+      liveSessionEpoch !== hydrationSessionEpoch ||
+      stateAfterHydrationRead.planFileAvailability.cleanupGenerations.get(cleanupScope) !== cleanupGeneration
     ) {
       logStoreEvent("plan_workspace_hydration_skipped_stale_owner", {
         workspace: hydrationWorkspace || null,
@@ -8802,7 +9006,6 @@ export const useAppStore = create<AppState>()(
 
     const hasHydratedData = !!hydrated && (hydrated.artifacts.length > 0 || hydrated.tasks.length > 0);
     if (!hydrated || !hasHydratedData) {
-      if (options.openPanel) set(openPanelPatch);
       logStoreEvent("plan_workspace_hydration_empty", {
         workspace: state.currentWorkspace || null,
         reason: options.reason || "open_plan_panel",
@@ -8821,7 +9024,8 @@ export const useAppStore = create<AppState>()(
         s.currentWorkspace !== hydrationWorkspace ||
         scopedSessionKey !== hydrationSessionKey ||
         !hydrationSessionEpoch ||
-        scopedSessionEpoch !== hydrationSessionEpoch
+        scopedSessionEpoch !== hydrationSessionEpoch ||
+        s.planFileAvailability.cleanupGenerations.get(cleanupScope) !== cleanupGeneration
       ) {
         return {};
       }
@@ -9202,6 +9406,7 @@ export const useAppStore = create<AppState>()(
   setMcpServers: (servers) => {
     set((s) => {
       const normalizedServers = normalizeMcpServers(servers);
+      registerStdioMcpServers(normalizedServers);
       const filtered = filterMcpDiscoveryForServers(s.mcpDiscoveredTools, s.mcpToolServerMap, normalizedServers);
       setMcpToolServerMap(filtered.toolServerMap);
       return {
@@ -11464,7 +11669,8 @@ export const useAppStore = create<AppState>()(
         planApprovalExecutionStartedForTurnId: null,
         ...(clearsPlanReviewRequest ? { activeActionRequest: null } : {}),
         ...(planToolInvalidation?.patch || {}),
-        clearedPlanTurnId: s.currentTurnId || s.conversationTurns.find((turn) => isPlanConversationTurn(turn) && turn.status !== "done" && turn.status !== "completed_with_changes")?.id || null,
+        clearedPlanTurnId: s.conversationTurns.find((turn) => turn.id === s.currentTurnId && isPlanConversationTurn(turn))?.id ||
+          [...s.conversationTurns].reverse().find(isPlanConversationTurn)?.id || null,
         isPlanApproved: false,
         showPlanPanel: false,
         rightPanelTab: nextRightPanelTab,
@@ -11516,89 +11722,195 @@ export const useAppStore = create<AppState>()(
       }
     }
   },
-  deletePersistedPlanFiles: async () => {
+  planFileAvailability: createPlanFileAvailability(),
+  verifyPlanDocumentAvailable: async (reference) => {
+    if (reference.kind !== "plan") return true;
+    const availability = get().planFileAvailability;
+    const scope = planCleanupScope(reference.owner.sessionKey);
+    if (!scope || isPlanCleanupPending(availability, reference.owner.sessionKey) ||
+        !isPlanDocumentAvailable(availability, reference)) return false;
+    const generation = availability.cleanupGenerations.get(scope);
+    try {
+      const saved = await readPlanDocument(reference);
+      if (!saved || !samePlanDocumentRef(saved, reference)) return false;
+    } catch (error) {
+      const latest = get().planFileAvailability;
+      if (latest.cleanupGenerations.get(scope) === generation &&
+          String(error).includes("PLAN_DOCUMENT_NOT_FOUND")) {
+        const owner = reference.owner;
+        set({ planFileAvailability: {
+          ...latest,
+          missingRevisions: new Set([...latest.missingRevisions, planFileRevisionKey(reference)]),
+          unavailablePreviews: new Set([...latest.unavailablePreviews, planPreviewKey(owner.sessionKey, owner.sessionEpoch, owner.turnId)]),
+        } });
+      }
+      return false;
+    }
+    const latest = get().planFileAvailability;
+    return latest.cleanupGenerations.get(scope) === generation && isPlanDocumentAvailable(latest, reference);
+  },
+  reconcileCurrentPlanFiles: async () => {
+    const captured = get();
+    const sessionKey = captured.getCurrentSessionKey();
+    const sessionEpoch = resolveActiveSessionPlanLifecycleEpoch(captured, sessionKey);
+    const scope = planCleanupScope(sessionKey);
+    if (!sessionKey || !sessionEpoch || !scope || isPlanCleanupPending(captured.planFileAvailability, sessionKey)) return;
+    const references = planFileReferencesForSession(captured, sessionKey, sessionEpoch);
+    const legacyArtifacts = captured.planArtifacts.length > 0 && captured.planArtifacts.every(artifact =>
+      PLAN_ARTIFACT_PATHS.some(path => canonicalizePlanArtifactPath(path) === canonicalizePlanArtifactPath(artifact.path)))
+      ? captured.planArtifacts : null;
+    const checkLegacyFiles = legacyArtifacts && references.length === 0 && !captured.isGenerating && captured.agentStatus !== "running" &&
+      captured.currentWorkspace.trim() && !captured.planFileAvailability.clearedLegacyAt.has(scope);
+    const [, legacyMissingResults] = await Promise.all([
+      Promise.all(references.map(reference => captured.verifyPlanDocumentAvailable(reference))),
+      checkLegacyFiles ? Promise.all(legacyArtifacts.map(async artifact => {
+        try {
+          await getFileMetadata(artifact.path, captured.currentWorkspace);
+          return false;
+        } catch (error) {
+          return String(error).includes("FILE_METADATA_NOT_FOUND");
+        }
+      })) : [],
+    ]);
+    const latest = get();
+    const availability = latest.planFileAvailability;
+    if (latest.getCurrentSessionKey() !== sessionKey ||
+        resolveActiveSessionPlanLifecycleEpoch(latest, sessionKey) !== sessionEpoch ||
+        availability.cleanupGenerations.get(scope) !== captured.planFileAvailability.cleanupGenerations.get(scope) ||
+        isPlanCleanupPending(availability, sessionKey)) return;
+    const survivingRefs = planFileReferencesForSession(latest, sessionKey, sessionEpoch);
+    const missingRefs = survivingRefs.filter(reference => !isPlanDocumentAvailable(availability, reference));
+    if (missingRefs.length) {
+      const unavailablePreviews = new Set(availability.unavailablePreviews);
+      for (const { owner } of missingRefs) {
+        unavailablePreviews.add(planPreviewKey(owner.sessionKey, owner.sessionEpoch, owner.turnId));
+      }
+      if (unavailablePreviews.size !== availability.unavailablePreviews.size) {
+        set({ planFileAvailability: { ...availability, unavailablePreviews } });
+      }
+    }
+    const request = latest.activeActionRequest;
+    const reviewMissing = request?.kind === "plan_review" && request.sessionKey === sessionKey &&
+      !isPlanDocumentAvailable(availability, request.documentRef);
+    const clearedLegacyAt = availability.clearedLegacyAt.get(scope);
+    const legacyCleared = legacyArtifacts === latest.planArtifacts && (
+      (clearedLegacyAt !== undefined && legacyArtifacts.every(artifact => artifact.updatedAt <= clearedLegacyAt)) ||
+      (legacyMissingResults.length > 0 && legacyMissingResults.every(Boolean))
+    );
+    const ownedDocument = resolveSessionPlanDocument(latest.conversationTurns, { sessionKey, sessionEpoch })?.planDocument;
+    const visiblePlanMissing = ownedDocument && !isPlanDocumentAvailable(availability, ownedDocument);
+    if (latest.isGenerating || latest.agentStatus === "running" || latest.abortController?.signal.aborted === false) return;
+    if (reviewMissing || legacyCleared && request?.kind === "plan_review" && !request.documentRef && request.sessionKey === sessionKey) {
+      latest.closeTurnAsCanceled(request.turnId, {
+        reason: "plan_files_cleared",
+        message: latest.config.language === "en" ? "Plan files were cleared." : "计划文件已清理。",
+      });
+    } else if (request?.status === "pending") {
+      return;
+    }
+    if (reviewMissing || legacyCleared || visiblePlanMissing && !survivingRefs.some(reference => isPlanDocumentAvailable(availability, reference))) {
+      get().clearPlanArtifacts();
+    }
+  },
+  deletePersistedPlanFiles: () => {
     const state = get();
     const workspace = state.currentWorkspace.trim();
     const chatTempSessionKey = workspace ? null : resolveGlobalChatSessionKey(state.currentSessionId);
     const scope = workspace ? { workspace } : chatTempSessionKey ? { chatTempSessionKey } : null;
-    if (!scope) return null;
+    const scopeKey = workspace || chatTempSessionKey;
+    if (!scope || !scopeKey) return Promise.resolve(null);
+    const existing = planFileCleanupTransactions.get(scopeKey);
+    if (existing) return existing;
     const runtimeSessionKey = state.getCurrentSessionKey();
-    const sessionEpoch = runtimeSessionKey && resolveActiveSessionPlanLifecycleEpoch(state, runtimeSessionKey);
     const before = summarizePlanWorkspaceStateForLog(state);
     const protectedTurnIds = new Set<string>();
-    const collectLivePlanTurns = (runtime: Pick<SessionRuntimeState, "activeActionRequest" | "conversationTurns" | "currentTurnId" | "isGenerating">) => {
-      // Only protect turns currently generating or executing so user-initiated
-      // cleanup can delete idle/paused/awaiting-review plans on disk.
-      if (runtime.isGenerating && runtime.currentTurnId) protectedTurnIds.add(runtime.currentTurnId);
+    let protectLegacyFiles = false;
+    const collectLivePlanTurns = (sessionKey: string | null, runtime: SessionRuntimeState | AppState) => {
+      const active = runtime.isGenerating || runtime.agentStatus === "running" || runtime.harnessRunMarker?.status === "running";
+      const review = runtime.activeActionRequest?.kind === "plan_review" ? runtime.activeActionRequest : null;
+      const reviewInFlight = !!sessionKey && state.isPlanReviewDecisionPending?.(sessionKey) && review;
+      if (reviewInFlight) protectedTurnIds.add(reviewInFlight.turnId);
+      if (runtime.pendingPlanApprovalHandoff) protectedTurnIds.add(runtime.pendingPlanApprovalHandoff.planTurnId);
       for (const turn of runtime.conversationTurns) {
-        if (turn.planDocument?.kind === "plan" && !isConversationTurnRuntimeClosed(turn.runtimeOutcome) &&
-          turn.status === "executing") {
+        if (!isConversationTurnRuntimeClosed(turn.runtimeOutcome) &&
+            (turn.planDocument?.kind === "plan" || isPlanConversationTurn(turn) || turn.approvedPlanContinuation) &&
+            (turn.status === "executing" || active && turn.id === runtime.currentTurnId)) {
           protectedTurnIds.add(turn.id);
+          if (turn.approvedPlanContinuation) protectedTurnIds.add(turn.approvedPlanContinuation.turn.turnId);
         }
       }
+      if ((active || reviewInFlight || runtime.pendingPlanApprovalHandoff) && runtime.planArtifacts.some(artifact =>
+        PLAN_ARTIFACT_PATHS.some(path => canonicalizePlanArtifactPath(path) === canonicalizePlanArtifactPath(artifact.path)))) {
+        protectLegacyFiles = true;
+      }
     };
-    collectLivePlanTurns(state);
-    const currentPlanProtected = protectedTurnIds.size > 0;
+    collectLivePlanTurns(runtimeSessionKey, state);
+    for (const owner of pendingApprovedPlanFollowups.values()) {
+      if (planCleanupScope(owner.sessionKey) === scopeKey) protectedTurnIds.add(owner.turnId);
+    }
     if (workspace) {
       for (const [key, runtime] of Object.entries(state.runtimeBySessionKey)) {
-        if (key !== runtimeSessionKey && key.startsWith(`${workspace}:`)) collectLivePlanTurns(runtime);
+        if (key !== runtimeSessionKey && planCleanupScope(key) === scopeKey) collectLivePlanTurns(key, runtime);
       }
     }
-    try {
-      const result = await deletePlanFiles({
-        ...scope,
-        ...(protectedTurnIds.size ? { protectedTurnIds: [...protectedTurnIds] } : {}),
-      });
-      const removedDocumentIds = result?.removedDocumentIds || [];
-      const removedLegacyFiles = result?.removedLegacyFiles || 0;
-      const removedIds = new Set(removedDocumentIds);
-      const latest = get();
-      const reviewDocId = latest.activeActionRequest?.kind === "plan_review"
-        ? latest.activeActionRequest.documentRef?.documentId
-        : undefined;
-      const sameOwner =
-        latest.currentWorkspace.trim() === workspace &&
-        latest.getCurrentSessionKey() === runtimeSessionKey &&
-        (!runtimeSessionKey || resolveActiveSessionPlanLifecycleEpoch(latest, runtimeSessionKey) === sessionEpoch);
-      const clearedReviewRequest = Boolean(sameOwner && reviewDocId && removedIds.has(reviewDocId));
-      if (clearedReviewRequest) {
-        set({ activeActionRequest: null });
+    const startedAt = Date.now();
+    const availability = state.planFileAvailability;
+    const cleanupGenerations = new Map(availability.cleanupGenerations);
+    cleanupGenerations.set(scopeKey, (cleanupGenerations.get(scopeKey) || 0) + 1);
+    const transaction = Promise.resolve().then(async () => {
+      try {
+        const result = await deletePlanFiles({
+          ...scope,
+          ...(protectedTurnIds.size ? { protectedTurnIds: [...protectedTurnIds] } : {}),
+          ...(protectLegacyFiles ? { protectLegacyFiles } : {}),
+        });
+        const { removedDocumentIds, removedLegacyFiles } = result;
+        const protectedPlanFiles = result.protectedPlanFiles ?? protectedTurnIds.size;
+        set((latest) => {
+          const availability = latest.planFileAvailability;
+          const removedDocuments = new Set(availability.removedDocuments);
+          const clearedLegacyAt = new Map(availability.clearedLegacyAt);
+          for (const id of removedDocumentIds) removedDocuments.add(planFileKey(scopeKey, id));
+          if (removedLegacyFiles) clearedLegacyAt.set(scopeKey, startedAt);
+          return { planFileAvailability: { ...availability, removedDocuments, clearedLegacyAt } };
+        });
+        logStoreEvent("planFilesCleared", {
+          path: ".MAIN/plans",
+          workspace: workspace || null,
+          chatTempSessionKey,
+          runtimeSessionKey,
+          removedDocumentCount: removedDocumentIds.length,
+          removedLegacyFiles,
+          protectedPlanFiles,
+          before,
+        });
+        return { removedDocumentIds, removedLegacyFiles, protectedPlanFiles };
+      } catch (error) {
+        logStoreEvent("planFilesClearFailed", {
+          workspace: workspace || null,
+          chatTempSessionKey,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      } finally {
+        set((latest) => {
+          const availability = latest.planFileAvailability;
+          const pendingScopes = new Set(availability.pendingScopes);
+          pendingScopes.delete(scopeKey);
+          return { planFileAvailability: { ...availability, pendingScopes } };
+        });
+        invalidateWorkspaceTreeCache();
+        get().bumpWorkspaceContentVersion();
+        try {
+          if (planCleanupScope(get().getCurrentSessionKey()) === scopeKey) await get().reconcileCurrentPlanFiles();
+        } finally {
+          planFileCleanupTransactions.delete(scopeKey);
+        }
       }
-      const afterClear = get();
-      if ((!currentPlanProtected || clearedReviewRequest) && !afterClear.isGenerating &&
-        afterClear.currentWorkspace.trim() === workspace && afterClear.getCurrentSessionKey() === runtimeSessionKey &&
-        (!runtimeSessionKey || resolveActiveSessionPlanLifecycleEpoch(afterClear, runtimeSessionKey) === sessionEpoch) &&
-        afterClear.currentTurnId === state.currentTurnId &&
-        afterClear.activeActionRequest === (clearedReviewRequest ? null : state.activeActionRequest)) {
-        afterClear.clearPlanArtifacts();
-      }
-      logStoreEvent("planFilesCleared", {
-        path: ".MAIN/plans",
-        workspace: workspace || null,
-        chatTempSessionKey,
-        runtimeSessionKey,
-        removedDocumentCount: removedDocumentIds.length,
-        removedLegacyFiles,
-        protectedTurnCount: protectedTurnIds.size,
-        before,
-        after: summarizePlanWorkspaceStateForLog(get()),
-      });
-      return {
-        removedDocumentIds,
-        removedLegacyFiles,
-        protectedTurnCount: protectedTurnIds.size,
-      };
-    } catch (error) {
-      logStoreEvent("planFilesClearFailed", {
-        workspace: workspace || null,
-        chatTempSessionKey,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      throw error;
-    } finally {
-      invalidateWorkspaceTreeCache();
-      get().bumpWorkspaceContentVersion();
-    }
+    });
+    planFileCleanupTransactions.set(scopeKey, transaction);
+    set({ planFileAvailability: { ...availability, cleanupGenerations, pendingScopes: new Set([...availability.pendingScopes, scopeKey]) } });
+    return transaction;
   },
   deleteBrowserValidationArtifacts: async () => {
     const state = get();
@@ -11628,8 +11940,46 @@ export const useAppStore = create<AppState>()(
     ),
   })),
   setNormalizedStreamState: (state) => set({ normalizedStreamState: state }),
-  approvePlan: (approvalChoice, expectedIdentity) =>
-    (() => {
+  isPlanReviewDecisionPending: (sessionKey) => pendingPlanReviewDecisions.has(sessionKey),
+  requestPlanRevision: async (request, feedback) => {
+    const text = feedback.trim();
+    const state = get();
+    if (!text || !isCurrentPlanReview(state, request) || hasQueuedPlanReviewRevision(state, request) ||
+        pendingPlanReviewDecisions.has(request.sessionKey) || isPlanCleanupPending(state.planFileAvailability, request.sessionKey)) return false;
+    pendingPlanReviewDecisions.add(request.sessionKey);
+    try {
+      if (request.documentRef && !await get().verifyPlanDocumentAvailable(request.documentRef)) return false;
+      if (!isCurrentPlanReview(get(), request)) return false;
+      const accepted = await get().acceptWorkspaceInstruction({
+        text,
+        source: "plan_adjustment",
+        contextMentions: [],
+        attachedFiles: [],
+        dispatchHints: {
+          resolvedIntent: "plan",
+          runtimeIntentOverride: "plan",
+          skipIntentResolution: true,
+          preservePlanState: true,
+          parentPlanTurnId: request.turnId,
+          replacePlanReview: JSON.parse(JSON.stringify(request)),
+        },
+      });
+      if (!accepted.accepted || (accepted.durability === "memory" && accepted.queuePosition === 0)) return false;
+      get().dispatchNextWorkspaceInstruction(request.sessionKey);
+      return true;
+    } finally {
+      pendingPlanReviewDecisions.delete(request.sessionKey);
+    }
+  },
+  approvePlan: async (approvalChoice, expectedIdentity) => {
+    const initial = get();
+    const request = initial.activeActionRequest?.kind === "plan_review" ? initial.activeActionRequest : null;
+    if (expectedIdentity && (!request || !isCurrentPlanReview(initial, expectedIdentity))) return false;
+    if (request && (pendingPlanReviewDecisions.has(request.sessionKey) || hasQueuedPlanReviewRevision(initial, request) ||
+        isPlanCleanupPending(initial.planFileAvailability, request.sessionKey))) return false;
+    if (request) pendingPlanReviewDecisions.add(request.sessionKey);
+    try {
+      if (request?.documentRef && (!await get().verifyPlanDocumentAvailable(request.documentRef) || !isCurrentPlanReview(get(), request))) return false;
       const state = get();
       const approvedTurnId = state.currentTurnId;
       const runtimeV2Checkpoint = approvedTurnId
@@ -11650,7 +12000,7 @@ export const useAppStore = create<AppState>()(
           reason: "runtime_v2_plan_review_authority_invalid",
           planTurnId: approvedTurnId,
         });
-        return;
+        return false;
       }
       if (runtimeV2Checkpoint && runtimeV2Review && !runtimeV2Review.pending) {
         logStoreEvent("runtime_v2_plan_approval_deduped", {
@@ -11659,7 +12009,7 @@ export const useAppStore = create<AppState>()(
           runId: runtimeV2Review.commit.review.runId,
           requestId: runtimeV2Review.commit.review.requestId,
         });
-        return;
+        return false;
       }
       if (runtimeV2Checkpoint && runtimeV2Review?.pending) {
         const runtimeV2PlanTurnId = runtimeV2Review.commit.review.turnId;
@@ -11680,7 +12030,7 @@ export const useAppStore = create<AppState>()(
             planTurnId: runtimeV2PlanTurnId,
             requestId: pendingRequest?.requestId || null,
           });
-          return;
+          return false;
         }
         const {
           sessionGet,
@@ -11718,7 +12068,7 @@ export const useAppStore = create<AppState>()(
           language: sessionGet().config.language === "en" ? "en" : "zh",
           logStoreEvent,
         });
-        void approveAndDispatchRuntimeV2Plan({
+        return await approveAndDispatchRuntimeV2Plan({
           checkpoint: runtimeV2Checkpoint,
           checkpointPort: port,
           projectionPort,
@@ -11777,8 +12127,8 @@ export const useAppStore = create<AppState>()(
             requestId: pendingRequest?.requestId || null,
             error: error instanceof Error ? error.message : String(error),
           });
+          return false;
         });
-        return;
       }
       if (state.isPlanApproved && isPlanApprovalLeaseBoundToState(state.planLifecycle)) {
         logStoreEvent("plan_approval_handoff_deduped", {
@@ -11790,7 +12140,7 @@ export const useAppStore = create<AppState>()(
           planApprovalExecutionStartedForTurnId: state.planApprovalExecutionStartedForTurnId,
           conversationTurns: state.conversationTurns.length,
         });
-        return;
+        return false;
       }
 
       const approvalIdentity = buildTypedPlanApprovalIdentity(state.planArtifacts);
@@ -11840,7 +12190,7 @@ export const useAppStore = create<AppState>()(
           planStage: state.planStage,
           artifactCount: state.planArtifacts.length,
         });
-        return;
+        return false;
       }
 
       const reviewRequest = state.activeActionRequest;
@@ -11877,7 +12227,7 @@ export const useAppStore = create<AppState>()(
           actionRunId: reviewRequest?.runId || null,
           harnessRunId: state.harnessRunMarker?.runId || null,
         });
-        return;
+        return false;
       }
 
       if (
@@ -11914,7 +12264,7 @@ export const useAppStore = create<AppState>()(
           currentRevision: approvalIdentity.revision,
           currentArtifactHash: approvalIdentity.artifactHash,
         });
-        return;
+        return false;
       }
 
       const normalizedApprovalChoice = normalizePlanApprovalChoice(approvalChoice);
@@ -11988,7 +12338,7 @@ export const useAppStore = create<AppState>()(
           concreteMutationTaskCount: executionReadiness.concreteMutationTaskCount,
           executableValidationTaskCount: executionReadiness.executableValidationTaskCount,
         });
-        return;
+        return false;
       }
       const currentTurn = approvedTurnId
         ? state.conversationTurns.find((turn) => turn.id === approvedTurnId)
@@ -12013,7 +12363,7 @@ export const useAppStore = create<AppState>()(
           planApprovalExecutionStartedForTurnId: state.planApprovalExecutionStartedForTurnId,
           conversationTurns: state.conversationTurns.length,
         });
-        return;
+        return false;
       }
 
       const executionPrompt = buildApprovedPlanExecutionPrompt({
@@ -12044,7 +12394,7 @@ export const useAppStore = create<AppState>()(
           requestId: reviewRequest.requestId,
           planRevision: approvalIdentity.revision,
         });
-        return;
+        return false;
       }
       const approvalLease: PlanApprovalLease = Object.freeze({
         schemaVersion: PLAN_LIFECYCLE_SCHEMA_VERSION,
@@ -12106,7 +12456,7 @@ export const useAppStore = create<AppState>()(
           requestId: reviewRequest.requestId,
           lifecycleVersion: reviewLifecycle.version,
         });
-        return;
+        return false;
       }
       const approvedPlanLifecycle = approvalTransition.state;
       const pendingHandoffPatch: PlanApprovalHandoff = {
@@ -12195,7 +12545,11 @@ export const useAppStore = create<AppState>()(
           });
         });
       }
-    })(),
+      return true;
+    } finally {
+      if (request) pendingPlanReviewDecisions.delete(request.sessionKey);
+    }
+  },
   continueApprovedWorkPlan: (sourceTurnId, authority) =>
     submitApprovedWorkPlanFollowup(get, sourceTurnId, authority, "execute"),
   reviseApprovedWorkPlan: (sourceTurnId, authority) =>
@@ -12208,6 +12562,7 @@ export const useAppStore = create<AppState>()(
       resolveSessionWorkspaceKey(state.currentWorkspace),
       state.currentSessionId,
     );
+    if (isPlanCleanupPending(state.planFileAvailability, sessionKey)) return false;
     const planTurnAlreadyTerminal = !!sessionKey &&
       !!lifecycle.planTurnId &&
       state.runtimeEvents.some((event) =>
@@ -12431,21 +12786,12 @@ export const useAppStore = create<AppState>()(
   },
   rejectPlan: (expectedIdentity) => {
     const state = get();
+    if (state.activeActionRequest?.kind === "plan_review" &&
+        (pendingPlanReviewDecisions.has(state.activeActionRequest.sessionKey) ||
+          isPlanCleanupPending(state.planFileAvailability, state.activeActionRequest.sessionKey))) return false;
     if (expectedIdentity) {
       const request = state.activeActionRequest;
-      const matches = request?.kind === "plan_review" &&
-        request.status === "pending" &&
-        state.harnessRunMarker?.status === "paused" &&
-        state.harnessRunMarker.sessionKey === request.sessionKey &&
-        state.harnessRunMarker.turnId === request.turnId &&
-        getHarnessActionRunId(state.harnessRunMarker) === request.runId &&
-        request.requestId === expectedIdentity.requestId &&
-        request.sessionKey === expectedIdentity.sessionKey &&
-        request.turnId === expectedIdentity.turnId &&
-        request.runId === expectedIdentity.runId &&
-        request.planRevision === expectedIdentity.planRevision &&
-        request.artifactHash === expectedIdentity.artifactHash;
-      if (!matches) {
+      if (!isCurrentPlanReview(state, expectedIdentity)) {
         logStoreEvent("plan_rejection_identity_mismatch", {
           expectedRequestId: expectedIdentity.requestId,
           activeRequestId: request?.requestId || null,
@@ -14214,6 +14560,16 @@ export const useAppStore = create<AppState>()(
     // durable. Keep the exact FIFO head queued; it must never become a second
     // owner or fall back to the legacy latest-wins message slot.
     if (deferDispatchUntilCancellationSettles("before_claim")) return false;
+    const review = state.activeActionRequest;
+    if (review?.kind === "plan_review" && isCurrentPlanReview(state, review) && hasQueuedPlanReviewRevision(state, review)) {
+      if (state.closeTurnAsCanceled(review.turnId, {
+        reason: "plan_revision_requested",
+        message: state.config.language === "en"
+          ? "Review closed. The plan was kept for the requested revision."
+          : "已结束此版审批，保留原计划供修订。",
+      })) deferDispatchUntilCancellationSettles("before_claim");
+      return false;
+    }
     const candidateCancellationFailure =
       workspaceInstructionCancellationFailureBySession.get(sessionKey) || null;
     const cancellationFailure =

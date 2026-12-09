@@ -1758,7 +1758,8 @@ export function deletePlanFiles(scope: {
   workspace?: string;
   chatTempSessionKey?: string;
   protectedTurnIds?: string[];
-}): Promise<{ removedDocumentIds: string[]; removedLegacyFiles: number }> {
+  protectLegacyFiles?: boolean;
+}): Promise<{ removedDocumentIds: string[]; removedLegacyFiles: number; protectedPlanFiles?: number }> {
   return invoke("delete_plan_files", scope);
 }
 

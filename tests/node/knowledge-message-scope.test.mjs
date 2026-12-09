@@ -53,6 +53,14 @@ test("reference anchors identify untrusted data and only supplied citations", ()
   assert.equal(refs.renderKnowledgeContextAnchor(undefined), "");
 });
 
+test("knowledge activity distinguishes bound catalogs from actual source excerpts", () => {
+  assert.equal(refs.knowledgeToolReceiptSummary({ references: [source], state: "standby" }, "zh"), undefined);
+  assert.equal(refs.knowledgeToolReceiptSummary({ hits: [], catalogMatches: [source] }, "zh"), "已检索资料，未返回正文片段");
+  const hit = { text: "Editor API excerpt", citation: { chunkId: "chunk-1", sourceTitle: "Unity API Reference" } };
+  assert.equal(refs.knowledgeToolReceiptSummary(JSON.stringify({ hits: [hit] }), "zh"),
+    "已检索资料 · 1 个带出处的片段 · Unity API Reference");
+});
+
 test("hash completion does not interpret Markdown or ordinary text as selection", () => {
   assert.deepEqual(picker.getKnowledgePickerSession("依据 #资料", 6), { anchor: 3, query: "资料" });
   for (const value of ["# 标题", "## 标题", "word#ref", "\\#资料", "#资料 后文", "#资料\n"]) {

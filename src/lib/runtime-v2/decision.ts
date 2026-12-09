@@ -3,7 +3,7 @@ import type { RuntimeV2ProviderRecoveryPressure, RuntimeV2ProviderRecoveryWindow
 export type { RuntimeV2ProviderRecoveryPressure, RuntimeV2ProviderRecoveryWindow } from "./providerRecovery";
 import type { TurnAggregateV1 } from "./aggregate";
 import { runtimeV2DelegationHints, runtimeV2DelegationRequiresProposal, runtimeV2DirectContractReviewPayload, runtimeV2OptionalDelegationProposal, type RuntimeV2ProactiveCollaboration } from "./collaborationDecision";
-import { deriveUnityCompilation, deriveUnityShaderImport, nextUnityEditorCheck, unresolvedUnityEditorCheck, UNITY_COMPILE_PROJECT_TOOL } from "./unityCompilation";
+import { deriveUnityCompilation, deriveUnityShaderImport, nextUnityEditorCheck, requiresCurrentUnityCompilation, unresolvedUnityEditorCheck, UNITY_COMPILE_PROJECT_TOOL } from "./unityCompilation";
 import { nextRuntimeV2UnityRepairStep } from "./unityRepairLoop";
 import { nextRuntimeV2UnityPlayModeValidation } from "./unityPlayMode";
 import { runtimeV2NovelExecutionObservationSequences } from "./executionObservationProgress";
@@ -11,9 +11,9 @@ import { analyzeValidationCommand } from "../validationContract";
 import { deriveReadOnlyRecoveryWindow } from "./readOnlyProgress";
 import { exhaustedRuntimeV2ResultKind } from "./completion";
 import { runtimeV2ProviderAnswerText } from "./providerAnswer";
-import type { RuntimeV2Command, RuntimeV2CommandKind, RuntimeV2ExecutionValidationAuthority, RuntimeV2ResultKind } from "./contracts";
+import type { RuntimeV2Command, RuntimeV2ExecutionValidationAuthority, RuntimeV2ResultKind } from "./contracts";
 import type { RuntimeV2Event } from "./events";
-import { runtimeV2ActionFingerprint } from "./recovery";
+import { boundedCommand, makeCommand } from "./decisionCommand";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { directContractValidationAuthority, nextDirectContractValidation } from "./executionContractScheduling";
@@ -158,81 +158,6 @@ export function runtimeV2CollaborationPayload(
     // capacity, and the lane admits only as many streams as it can run.
     remainingSubagentCapacity: maxActiveSubagents,
   };
-}
-
-function actionFingerprint(
-  state: TurnAggregateV1,
-  kind: RuntimeV2CommandKind,
-  payload: Readonly<Record<string, unknown>>,
-): string {
-  if (state.phase === "completed") {
-    throw new Error("Cannot fingerprint a command for a completed Runtime v2 Run.");
-  }
-  return runtimeV2ActionFingerprint({
-    kind,
-    phase: state.phase,
-    payload,
-  });
-}
-
-function actionAttemptCount(state: TurnAggregateV1, fingerprint: string): number {
-  // `completedCommands` is a bounded replay cache. Command identity must be
-  // derived from the canonical ledger or its attempt number can roll back
-  // when an old receipt leaves that cache.
-  return state.events.filter((event) =>
-    event.type === "command.scheduled" &&
-    runtimeV2ActionFingerprint(event.command) === fingerprint
-  ).length;
-}
-
-function deterministicCommandKey(
-  state: TurnAggregateV1,
-  kind: RuntimeV2CommandKind,
-  fingerprint: string,
-  attempt: number,
-): string {
-  const run = state.run;
-  if (!run) throw new Error("A Runtime v2 command requires an active run.");
-  return [
-    run.identity.runId,
-    state.phase,
-    kind,
-    `attempt-${attempt}`,
-    fingerprint,
-  ].join(":");
-}
-
-function makeCommand(
-  state: TurnAggregateV1,
-  kind: RuntimeV2CommandKind,
-  payload: Readonly<Record<string, unknown>> = {},
-): RuntimeV2Command {
-  if (!state.run || state.phase === "completed") {
-    throw new Error("Cannot decide a command without an active Runtime v2 run.");
-  }
-  const guidance = kind === "request_model" ? runtimeV2PendingGuidance(state) : undefined;
-  const commandPayload = guidance ? { ...payload, guidanceId: guidance.eventId } : payload;
-  const fingerprint = actionFingerprint(state, kind, commandPayload);
-  const attempt = actionAttemptCount(state, fingerprint) + 1;
-  return {
-    idempotencyKey: deterministicCommandKey(state, kind, fingerprint, attempt),
-    kind,
-    run: state.run.identity,
-    phase: state.phase,
-    payload: {
-      ...commandPayload,
-      actionFingerprint: fingerprint,
-      attempt,
-    },
-  };
-}
-
-function boundedCommand(
-  state: TurnAggregateV1,
-  kind: Exclude<RuntimeV2CommandKind, "finalize_turn">,
-  payload: Readonly<Record<string, unknown>> = {},
-): RuntimeV2Command {
-  return makeCommand(state, kind, payload);
 }
 
 function executeReadyForConclusion(state: TurnAggregateV1): boolean {
@@ -567,6 +492,18 @@ function finalJoinActiveSubagentsCommand(state: TurnAggregateV1): RuntimeV2Comma
     : null;
 }
 
+function runtimeV2UnityEditorCheckCommand(state: TurnAggregateV1, flush = false) {
+  const compilation = nextUnityEditorCheck(state, { flush });
+  return compilation ? boundedCommand(state, "execute_tool", {
+    toolName: UNITY_COMPILE_PROJECT_TOOL,
+    runtimeOwnedUnityCompile: true,
+    editorCheckKind: compilation.kind,
+    ...(compilation.importTargets ? { shaderImportTargets: compilation.importTargets } : {}),
+    mutationSequence: compilation.sequence,
+    target: compilation.targets.join(", "),
+  }) : null;
+}
+
 /**
  * Pure next-command policy. It never chooses an outcome from model prose and
  * it never hides an Execute tool because the current phase looks inconvenient.
@@ -598,6 +535,10 @@ export function decideNextCommands(
     }
     const finalJoin = finalJoinActiveSubagentsCommand(state);
     if (finalJoin) return [finalJoin];
+    if (state.strategy === "plan" && state.workPlan?.status === "approved" && (input.resultKind === "success" || input.resultKind === "partial")) {
+      const check = runtimeV2UnityEditorCheckCommand(state, true);
+      if (check) return [check];
+    }
     return [makeCommand(state, "finalize_turn", {
       resultKind: input.resultKind,
       resultReason: input.resultReason,
@@ -609,30 +550,29 @@ export function decideNextCommands(
   if (state.recovery.exhausted) {
     const finalJoin = finalJoinActiveSubagentsCommand(state);
     if (finalJoin) return [finalJoin];
+    const resultKind = state.recovery.exhausted.scope === "transport" && state.recovery.exhausted.reason !== PROVIDER_REQUEST_REJECTED
+      ? "error" : exhaustedRuntimeV2ResultKind(state);
+    if (state.strategy === "plan" && state.workPlan?.status === "approved" && resultKind === "partial") {
+      const check = runtimeV2UnityEditorCheckCommand(state, true);
+      if (check) return [check];
+    }
     return [makeCommand(state, "finalize_turn", {
-      resultKind: state.recovery.exhausted.scope === "transport" && state.recovery.exhausted.reason !== PROVIDER_REQUEST_REJECTED
-        ? "error"
-        : exhaustedRuntimeV2ResultKind(state),
+      resultKind,
       resultReason: state.recovery.exhausted.reason,
     })];
   }
   if (input.checkUnityCompilation) {
-    const compilation = nextUnityEditorCheck(state);
-    if (compilation) {
-      return [boundedCommand(state, "execute_tool", {
-        toolName: UNITY_COMPILE_PROJECT_TOOL,
-        runtimeOwnedUnityCompile: true,
-        editorCheckKind: compilation.kind,
-        ...(compilation.importTargets ? { shaderImportTargets: compilation.importTargets } : {}),
-        mutationSequence: compilation.sequence,
-        target: compilation.targets.join(", "),
-      })];
-    }
+    const check = runtimeV2UnityEditorCheckCommand(state);
+    if (check) return [check];
     const repair = nextRuntimeV2UnityRepairStep(state);
     return repair ? [boundedCommand(state, "execute_tool", { ...repair, target: repair.sourcePaths.join(", ") })] : [];
   }
   if (state.pendingToolCalls.length > 0) {
     const toolCall = state.pendingToolCalls[0];
+    if (state.strategy === "plan" && state.workPlan?.status === "approved" && requiresCurrentUnityCompilation(toolCall)) {
+      const check = runtimeV2UnityEditorCheckCommand(state, true);
+      if (check) return [check];
+    }
     if (toolCall.name === "spawn_subagent") {
       const collaboration = runtimeV2CollaborationPayload(state, input);
       const proposal = runtimeV2DelegationRequiresProposal(input.subagentPreference, state.subagentRequirement)

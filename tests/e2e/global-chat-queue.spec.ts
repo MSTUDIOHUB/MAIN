@@ -26,6 +26,7 @@ test.beforeEach(async ({ page }) => {
         if (command === "get_chat_temp_root") return "/tmp/e2e-chat-queue";
         if (command === "set_workspace_root") return args.path;
         if (command === "save_project_session") return args.session;
+        if (command === "save_canvas_board") return Number(args.expectedRevision) + 1;
         if (command === "knowledge_list_bases") return [{
           id: "greeting-notes", name: knowledgeName, description: "", enabled: true, sourceCount: 1,
           indexStatus: "ready", indexRevision: "fixture-v1", embeddingProfile: "fts5_cjk_bigram_v2",
@@ -99,6 +100,37 @@ async function queueFollowUp(page: Page, withAttachment = false) {
   await expect(textarea).toHaveValue("");
   return textarea;
 }
+
+test("switching to Canvas preserves an in-flight Chat turn and its draft", async ({ page }) => {
+  const textarea = await startChatTurn(page);
+  const draft = "这条草稿还未发送。";
+  const reply = "您好，欢迎回来！";
+  await textarea.fill(draft);
+
+  const viewMenu = page.getByTestId("workbench-surface-menu-button");
+  await viewMenu.click();
+  await page.getByRole("menuitemradio", { name: "MAIN Canvas", exact: true }).click();
+  const canvas = page.getByTestId("canvas-workspace");
+  await expect(canvas).toBeVisible();
+  await expect(page.getByTestId("composer-stop-button")).toBeVisible();
+  await expect(textarea).toHaveValue(draft);
+  await waitForModelCalls(page, 1);
+
+  await finishModelCall(page, 0, reply);
+  const final = page.getByTestId("assistant-final");
+  await expect(final).toContainText(reply);
+  await final.getByRole("button", { name: "加入画布", exact: true }).click();
+  await expect(canvas.getByTestId("canvas-note-card")).toContainText(reply);
+  await expect(canvas.getByRole("status")).toHaveText("已保存");
+
+  await viewMenu.click();
+  await page.getByRole("menuitemradio", { name: "MAIN", exact: true }).click();
+  await expect(canvas).toHaveCount(0);
+  await expect(final).toContainText(reply);
+  await expect(textarea).toHaveValue(draft);
+  await waitForModelCalls(page, 1);
+  expect(await visibleTurns(page)).toHaveLength(1);
+});
 
 test("a queued Chat message guides the same Turn's next model request", async ({ page }) => {
   await queueFollowUp(page);

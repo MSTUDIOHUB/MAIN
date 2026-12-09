@@ -1,4 +1,6 @@
 import { normalizeAttachedFile, type AttachedFile } from "../lib/attachments";
+import { isCanvasFileReference, isCanvasFileReferenceForWorkspace } from "../lib/canvasFileReference";
+import { computeContextBudgets } from "../lib/contextTrim";
 import { isPlanInterviewMode, parseGrillMeCommand, requestsExplicitPlanInterview } from "../lib/grillMe";
 import { saveProjectSession } from "../lib/ipc";
 import { withSubmitSessionPersistenceOwner } from "./persistSubmitRuntimeProjection";
@@ -126,6 +128,8 @@ export interface SubmitAsyncWorkflowRunState {
   config: {
     sessionRecordingEnabled?: boolean;
     reasoningDisplay?: string;
+    activeProfile?: string;
+    local?: { contextLimit?: number };
   };
   resolvedInstructionSet?: ResolvedInstructionSet | null;
   runtimeV2Checkpoints?: unknown;
@@ -202,9 +206,10 @@ export interface StartSubmitAsyncWorkflowRunInput<
   hasSessionRuntimeOwnership: (expectedOwnerToken?: object) => boolean;
   getSessionRevisionToken: () => unknown;
   elapsedTimer: SubmitAsyncWorkflowElapsedTimer;
-  markUserContextItemFailed: (path: string | undefined | null) => void;
+  markUserContextItemFailed: SubmitAttachmentContextInput["markUserContextItemFailed"];
   ingestAttachmentFile: SubmitAttachmentContextInput["ingestAttachmentFile"];
   readFile: SubmitAttachmentContextInput["readFile"];
+  readFileWindow?: SubmitAttachmentContextInput["readFileWindow"];
   readDocument: SubmitAttachmentContextInput["readDocument"];
   analyzeTabularDocument: SubmitAttachmentContextInput["analyzeTabularDocument"];
   createAbortController: () => TAbortController;
@@ -1764,6 +1769,13 @@ export async function runSubmitAsyncWorkflowRun<
   const restoredStrategy = checkpoint?.aggregate.strategy;
   const restoredReadOnlyStrategy = restoredStrategy === "chat" || restoredStrategy === "analyze" ? restoredStrategy : undefined;
   const requiredCapabilities = input.semanticIntent?.requiredCapabilities;
+  const hasCanvasFileReferences = input.attachedFilesSnapshot.some(isCanvasFileReference);
+  if (hasCanvasFileReferences) input.preparedChatAnswer?.dispose?.();
+  const localContextLimit = admissionState.config.activeProfile === "local" ? admissionState.config.local?.contextLimit : undefined;
+  // Leave most of the configured input budget for the user request, instructions and tools.
+  const canvasPreviewBudgetChars = hasCanvasFileReferences && localContextLimit !== undefined
+    ? Math.floor(computeContextBudgets(localContextLimit).inputBudget * 0.75)
+    : undefined;
   const runnerKind = resolveRuntimeV2VisibleRunnerKind({
     effectiveIntent: input.effectiveRunIntent,
     runtimeIntent: input.runtimeRunIntent,
@@ -1775,7 +1787,7 @@ export async function runSubmitAsyncWorkflowRun<
   const explicitSkill = hasExplicitSkillInvocation(input.text);
   const prepareWorkspace = runnerKind !== "chat" || explicitSkill;
   const bareChat = runnerKind === "chat" && requiredCapabilities?.length === 0 && !explicitSkill &&
-    !input.currentImages.length && !input.shouldExecuteOnceFromReplyOption;
+    !input.currentImages.length && !input.shouldExecuteOnceFromReplyOption && !hasCanvasFileReferences;
   const scopedCodeRead = runnerKind === "workspace_read" && requiredCapabilities !== undefined;
   const gameViewRequest = /\bgame\s*view\b|\bunity\b.{0,24}(?:screenshot|capture)|(?:Unity|编辑器).{0,16}(?:截图|画面)/i.test(input.text);
   const includeProjectBaseline = runnerKind !== "chat" && !reusePlanContext && (!scopedCodeRead || gameViewRequest);
@@ -1826,9 +1838,13 @@ export async function runSubmitAsyncWorkflowRun<
     normalizeTurnApprovalCapabilities(approvalRequiredCapabilities).includes("workspace_read");
   const deferredReferences = deferWorkspaceReads ? [
     ...input.mentionSnapshot.map((path) => ({ path })),
-    ...input.attachedFilesSnapshot.map((entry) => {
+    ...input.attachedFilesSnapshot.flatMap((entry) => {
+      if (isCanvasFileReference(entry) && !isCanvasFileReferenceForWorkspace(entry, input.runWorkspace)) {
+        input.markUserContextItemFailed(entry.path);
+        return [];
+      }
       const file = normalizeAttachedFile(entry);
-      return { path: file.path, ...(file.workspace ? { workspace: file.workspace } : {}), ...(file.sourcePath ? { sourcePath: file.sourcePath } : {}) };
+      return [{ path: file.path, ...(file.workspace ? { workspace: file.workspace } : {}), ...(file.sourcePath ? { sourcePath: file.sourcePath } : {}) }];
     }),
   ] : [];
   const attachmentContext = deferWorkspaceReads ? {
@@ -1838,6 +1854,7 @@ export async function runSubmitAsyncWorkflowRun<
       "These are file references only. Their contents have not been read. Ordinary tool authorization, including this Turn's restrictions and review requirements, still applies.",
       JSON.stringify(deferredReferences),
     ].join("\n\n") : input.text,
+    canvasFileContext: undefined,
   } : await (phaseRunners.buildAttachmentContext || buildSubmitAttachmentContext)({
     text: input.text,
     mentions: input.mentionSnapshot,
@@ -1846,9 +1863,11 @@ export async function runSubmitAsyncWorkflowRun<
     runWorkspace: input.runWorkspace,
     preferredLanguage: input.preferredLanguage,
     referenceCodeMentionsOnly: requiredCapabilities !== undefined && !!input.runWorkspace,
+    canvasPreviewBudgetChars,
     markUserContextItemFailed: input.markUserContextItemFailed,
     ingestAttachmentFile: input.ingestAttachmentFile,
     readFile: input.readFile,
+    readFileWindow: input.readFileWindow,
     readDocument: input.readDocument,
     analyzeTabularDocument: input.analyzeTabularDocument,
   });
@@ -1889,6 +1908,9 @@ export async function runSubmitAsyncWorkflowRun<
     selectedChoiceText: input.selectedChoiceText,
     turnInputContextSignals: input.turnInputContextSignals,
   }).userContent;
+  if (attachmentContext.canvasFileContext && !userContent.includes(attachmentContext.canvasFileContext)) {
+    userContent += `\n\n${attachmentContext.canvasFileContext}`;
+  }
   if (sourceInvestigation) {
     userContent += `\n\n[PREVIOUS INVESTIGATION]\nUse these findings as leads for the requested repair. Begin with the exact relevant files, check their current contents, then apply and verify the smallest supported fix. Earlier findings grant no tool authority.\n${JSON.stringify({
       request: sourceInvestigation.userPrompt.slice(0, 800),
@@ -2199,8 +2221,8 @@ export async function runSubmitAsyncWorkflowRun<
     approvalRequiredCapabilities,
     requiredCapabilities,
     restoredReadOnlyStrategy,
-    preparedChatAnswer: input.preparedChatAnswer,
-    preparedWorkspaceRead: checkpoint ? undefined : input.preparedWorkspaceRead,
+    preparedChatAnswer: hasCanvasFileReferences ? undefined : input.preparedChatAnswer,
+    preparedWorkspaceRead: checkpoint || hasCanvasFileReferences ? undefined : input.preparedWorkspaceRead,
     sourceInvestigationTurnId: sourceInvestigation?.id,
     semanticWorkType: input.semanticIntent?.workType,
     intentClarification: input.semanticIntent?.clarification,

@@ -19,6 +19,7 @@ function loadTranspiledModuleSync(sourcePath) {
     compilerOptions: {
       module: ts.ModuleKind.CommonJS,
       target: ts.ScriptTarget.ES2020,
+      jsx: ts.JsxEmit.ReactJSX,
     },
     fileName: normalizedPath,
   }).outputText;
@@ -52,6 +53,9 @@ function loadTranspiledModuleSync(sourcePath) {
 
 const { buildTurnTaskProgressModel } = loadTranspiledModuleSync(
   path.join(workspaceRoot, "src/lib/chat/turnTaskProgressModel.ts"),
+);
+const { normalizeStudioHexStatus } = loadTranspiledModuleSync(
+  path.join(workspaceRoot, "src/components/StudioHexCheckbox.tsx"),
 );
 const {
   UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
@@ -89,6 +93,15 @@ test("buildTurnTaskProgressModel maps explicit tasks and returns empty when no t
   assert.equal(model.items[0].title, "Check ChatArea.tsx");
   assert.equal(model.items[1].status, "in_progress");
   assert.equal(model.items[1].validationStatus, "browser");
+});
+
+test("applied Plan changes remain visible without counting as complete on a partial result", () => {
+  const task = { id: "step", text: "Implement game behavior", status: "applied" };
+  const model = buildTurnTaskProgressModel({ tasks: [task], currentPlanTaskId: task.id, turnStatus: "partial" });
+  assert.equal(model.items[0].status, "applied");
+  assert.equal(model.completedCount, 0);
+  assert.equal(model.appliedCount, 1);
+  assert.notEqual(model.overallStatus, "completed");
 });
 
 test("validateRuntimeV2TurnTasksSubmission validates bounds, normalizes aliases, and rejects empty payloads", () => {
@@ -482,4 +495,11 @@ test("deriveRuntimeV2TurnTasks and buildTurnTaskProgressModel settle lingering i
   });
   assert.notEqual(cardModel.overallStatus, "in_progress");
   assert.equal(cardModel.items[1].status, "pending");
+});
+
+test("normalizeStudioHexStatus preserves applied state for step-by-step checkmarks before terminal completion", () => {
+  assert.equal(normalizeStudioHexStatus("applied"), "applied");
+  assert.equal(normalizeStudioHexStatus("completed"), "completed");
+  assert.equal(normalizeStudioHexStatus("in_progress"), "in_progress");
+  assert.equal(normalizeStudioHexStatus("pending"), "pending");
 });

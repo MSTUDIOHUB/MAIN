@@ -1,13 +1,13 @@
 # MAIN 桌面打包与公开发布指南
 
 > 状态：现行规范
-> 事实源：`package.json`、`scripts/release-desktop.mjs`、`scripts/release-local.mjs`、`scripts/release_tools.mjs` 与 `.github/workflows/build-desktop.yml`。脚本的 `--help` 和当前 workflow 是最终执行事实；本文不能覆盖代码。
+> 事实源：`package.json`、`scripts/release-desktop.mjs`、`scripts/release-local.mjs`、`scripts/release-windows-cross.mjs`、`scripts/release-desktop-publish.mjs`、`scripts/release_tools.mjs` 与 `.github/workflows/build-desktop.yml`。以脚本的 `--help` 和当前 workflow 为准。
 
 ## 仓库与密钥边界
 
 源码、安装包和更新资产集中在 [MSTUDIOHUB/MAIN](https://github.com/MSTUDIOHUB/MAIN)。安装包和签名更新资产上传至对应版本的 GitHub Release。GitHub Actions 使用加密存储的 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，发布任务通过具备 `contents: write` 权限的内置 `GITHUB_TOKEN` 上传资产。Secrets、签名私钥、证书和本地运行状态始终留在仓库内容之外。
 
-旧版客户端通过 `MAIN-UpdateFeed` 上的 2.5.1 过渡清单取得 MAIN Releases 中的签名更新包。安装 2.5.1 后，客户端会直接查询 MAIN Releases。
+归档的 [`MAIN-Releases`](https://github.com/MSTUDIOHUB/MAIN-Releases) 保留历史下载链接。归档的 [`MAIN-UpdateFeed`](https://github.com/MSTUDIOHUB/MAIN-UpdateFeed) 保留 2.5.1 过渡清单。仍使用旧更新地址的客户端依靠该清单下载 MAIN Releases 中的签名更新包，安装 2.5.1 后直接查询 MAIN Releases。移除旧更新源或过渡清单会中断这些客户端的自动升级。
 
 Apple Developer 与 Windows Authenticode 签名是分发身份；Tauri updater 签名是更新完整性校验。二者职责不同，不能互相替代。
 
@@ -21,13 +21,13 @@ Apple Developer 与 Windows Authenticode 签名是分发身份；Tauri updater �
 npm run release:bump -- <version>
 ```
 
-它同步修改 `package.json`、`package-lock.json`、Tauri 通用/macOS/Windows 配置和 `src-tauri/Cargo.toml`。不要手工只改其中一个文件。
+它同步修改 `package.json`、`package-lock.json`、Tauri 通用/macOS/Windows 配置、`src-tauri/Cargo.toml` 和 `src-tauri/Cargo.lock`。
 
-`release:desktop` 的 workflow 与本地 `release:mac:upload` / `release:windows:x64` 会在自己的流程中调用同一版本同步逻辑，因此不要求预先单独执行 `release:bump`。云端发布命令反而要求当前工作树干净且 HEAD 已推送到 `origin/main`。
+走 Apple Silicon 本地双平台发布时，先同步版本并将源码提交推送到 `origin/main`。`release:desktop` 的 workflow 与本地分平台脚本 `release:mac:upload`、`release:windows:x64` 会在构建时同步版本。
 
 ## 路径 A：GitHub Actions 双平台发布
 
-这是同时发布 macOS 与 Windows 的推荐路径：
+使用 GitHub 托管 runner 构建并发布两个平台。
 
 ```bash
 npm run release:desktop -- <version>
@@ -54,7 +54,39 @@ workflow `build-desktop.yml` 在隔离 runner 中构建 macOS Apple Silicon 与 
 
 如果同版本 Release 已存在，`release:desktop` 会在触发前拒绝。需要重发时应使用新版本；不要把公开过的版本号静默替换成另一组二进制。
 
-## 路径 B：本地分平台发布
+## 路径 B：在 Apple Silicon Mac 上本地构建并发布两个平台
+
+同一台 Mac 可以构建 Apple Silicon 应用包，并用 `cargo-xwin` 交叉构建 Windows x64 的 NSIS 更新安装包和便携 ZIP。该命令在本机顺序构建与核验两个平台，随后直接上传 GitHub Release。Windows MSI 可使用后面的 Windows 原生构建路径。[Tauri 的 Windows 交叉构建说明](https://v2.tauri.app/distribute/windows-installer/#build-windows-apps-on-linux-and-macos)
+
+### 准备工具和源码
+
+安装 Xcode 命令行工具、Node.js、Rust stable、Python 3 和 Homebrew。要上传至 GitHub，还需安装 `gh` 并登录有 MAIN 仓库写权限的账号。
+
+```bash
+brew install llvm lld makensis sevenzip minisign
+rustup target add aarch64-apple-darwin x86_64-pc-windows-msvc
+cargo install --locked cargo-xwin
+npm ci
+```
+
+复用下文所述的 Tauri 更新签名密钥。先用 `npm run release:bump` 同步目标版本，并编写 `docs/releases/Release_Notes_<version>_ZH.md`。上传模式要求工作树干净，当前提交与 `MSTUDIOHUB/MAIN` 的 `main` 分支一致。
+
+### 构建、检查和发布
+
+```bash
+npm run release:local:desktop -- <version> --no-upload
+npm run release:local:desktop -- <version>
+```
+
+`--no-upload` 在本机生成并核验两套发布包、签名、说明和合并后的 `latest.json`。每次构建的产物都有独立路径 `release-output/local/desktop/v<version>-<后缀>/assets/`。正式上传时，脚本先创建草稿，确认八个远端资产的 SHA-256 与本地一致，然后公开发布。加 `--draft` 保持草稿，加 `--prerelease` 发布预发布版本。带版本后缀的版本号也会作为预发布处理。
+
+同版本已有 Release 或草稿时，命令会停止并提示检查。如上传中断，先在 GitHub 检查草稿，再决定是否保留或删除草稿后重试。正式版本需高于已有的正式版本。
+
+同一个检出目录一次只允许一个本地发布流程。如果上次构建被强制结束，确认没有发布进程仍在运行后，可清理 `release-output/local/.build-lock` 再重试。
+
+交叉构建可以检查 Windows 二进制与包内容。安装、启动和应用内升级需要在 Windows 上验收。
+
+## 路径 C：本地分平台发布
 
 GitHub Actions 不可用时，可以在对应原生系统上构建。两个平台脚本都会同步版本、清理 `tauri-app` 构建缓存、核验产物版本、生成 updater 签名与 manifest；`--skip-build` 会复用现有产物，只适合已经确认产物与版本完全匹配的恢复场景。
 
@@ -67,7 +99,7 @@ GitHub Actions 不可用时，可以在对应原生系统上构建。两个平�
 ~/.config/main/tauri-updater.pwd
 ```
 
-也可以使用 `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PATH`，或传 `--signing-key-file`。如果同目录存在 `.pub` 文件，脚本会核对它与 `src-tauri/tauri.conf.json` 中的 updater 公钥。
+可通过 `TAURI_SIGNING_PRIVATE_KEY_PATH` 或 `--signing-key-file` 指定密钥文件，也可通过 `TAURI_SIGNING_PRIVATE_KEY` 提供密钥内容。如果存在同名 `.key.pub` 文件，脚本会核对配置中的 updater 公钥。本地双平台命令还会用配置公钥验签两个更新包。
 
 执行：
 
@@ -110,7 +142,7 @@ release-output/local/v<version>/assets/
 
 应用「系统设置 → 关于」读取 MAIN Releases 的 `latest.json`，展示其中的 `notes`，并链接到对应版本的 Release。修正发布文案时，应同步更新 GitHub Release 正文、发布说明资产和 `latest.json`。
 
-## 路径 C：仅生成本机测试包
+## 路径 D：仅生成本机测试包
 
 这些命令不发布 GitHub，也不生成一套可直接用于应用内更新的双平台 feed：
 
@@ -137,7 +169,7 @@ macOS Apple Silicon 和 Windows x64 的桌面包默认携带 Playwright Core 和
 
 ## 公开资产契约
 
-MAIN 的每个正式桌面版本包含以下资产。
+GitHub Actions 双平台发布与本地双平台发布均上传以下八个资产。
 
 ```text
 MAIN_<version>_macOS_apple_silicon.zip
@@ -149,6 +181,8 @@ MAIN_<version>_updater_windows_x86_64.exe
 MAIN_<version>_updater_windows_x86_64.exe.sig
 latest.json
 ```
+
+GitHub 还会根据发布标签生成页面上的 `Source code (zip)` 和 `Source code (tar.gz)`。两条发布路径的源码归档遵循同样的机制。[GitHub Release 源码归档说明](https://docs.github.com/en/repositories/working-with-files/using-files/downloading-source-code-archives)
 
 发布说明可以包含源码仓库链接、commit 摘要与变更文件名，但不能包含 Secrets、签名材料、个人会话或私有构建日志。
 

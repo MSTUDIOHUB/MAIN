@@ -33,6 +33,8 @@ export const OFFICE_FILE_EXTENSIONS = new Set([
   "pptm",
 ]);
 
+export const IMAGE_FILE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif"]);
+
 export const UNSUPPORTED_BINARY_FILE_EXTENSIONS = new Set([
   "exe", "dll", "so", "dylib", "bin", "dat",
   "zip", "tar", "gz", "rar", "7z", "bz2", "xz", "zst", "tgz",

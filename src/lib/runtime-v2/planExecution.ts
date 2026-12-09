@@ -246,6 +246,7 @@ export function deriveRuntimeV2PlanExecutionFrontier(
   const receipts = successfulPlanMutationReceipts(aggregate);
   const consumed = new Set<string>();
   const steps: RuntimeV2PlanExecutionFrontierStep[] = [];
+  const readyMutationTargets: string[] = [];
 
   for (const [stepIndex, step] of plan.draft.steps.entries()) {
     const unsatisfiedDependencyIndexes = step.dependsOn.filter((dependency) =>
@@ -282,7 +283,7 @@ export function deriveRuntimeV2PlanExecutionFrontier(
 
     const matchedKeys: string[] = [];
     const matchedSequences: number[] = [];
-    let complete = true;
+    const unmatchedTargets: string[] = [];
     for (const target of uniquePaths(step.targets)) {
       let matchKey = "";
       let matchSequence = -1;
@@ -305,13 +306,13 @@ export function deriveRuntimeV2PlanExecutionFrontier(
         if (matchKey) break;
       }
       if (!matchKey) {
-        complete = false;
-        break;
+        unmatchedTargets.push(target);
+        continue;
       }
       matchedKeys.push(matchKey);
       matchedSequences.push(matchSequence);
     }
-    if (complete && matchedKeys.length > 0) {
+    if (unmatchedTargets.length === 0 && matchedKeys.length > 0) {
       for (const key of matchedKeys) consumed.add(key);
       steps.push({
         stepIndex,
@@ -322,6 +323,7 @@ export function deriveRuntimeV2PlanExecutionFrontier(
         unsatisfiedDependencyIndexes: [],
       });
     } else {
+      readyMutationTargets.push(...unmatchedTargets);
       steps.push({
         stepIndex,
         operation: step.operation,
@@ -351,9 +353,7 @@ export function deriveRuntimeV2PlanExecutionFrontier(
     completedStepIndexes,
     readyStepIndexes,
     blockedStepIndexes,
-    readyMutationTargets: uniquePaths(executableSteps.flatMap((step) =>
-      step.status === "ready" ? [...step.targets] : []
-    )),
+    readyMutationTargets: uniquePaths(readyMutationTargets),
     allExecutableStepsCompleted,
     validationReady: allExecutableStepsCompleted,
   };

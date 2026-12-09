@@ -1,0 +1,420 @@
+import type { AttachedFile } from "./attachments";
+
+export interface CanvasDraftRequest {
+  id: string;
+  workspace: string;
+  sessionId: number | null;
+  prompt: string;
+  files: AttachedFile[];
+  images: Array<{ path: string; dataUrl: string }>;
+  unavailable: string[];
+}
+
+export interface CanvasViewport {
+  x: number;
+  y: number;
+  zoom: number;
+}
+
+interface CanvasNodeBase {
+  id: string;
+  x: number;
+  y: number;
+  title: string;
+  width?: number;
+  height?: number;
+}
+
+export interface CanvasReplySource {
+  sessionKey: string;
+  turnId?: string;
+  messageId: string;
+}
+
+export interface CanvasNoteNode extends CanvasNodeBase {
+  kind: "note";
+  markdown: string;
+  source?: CanvasReplySource;
+  prompt?: string;
+  modelRef?: string;
+  lastRunAt?: number;
+  lastError?: string;
+}
+
+export interface CanvasFileNode extends CanvasNodeBase {
+  kind: "file";
+  path: string;
+}
+
+export interface CanvasTableColumn {
+  id: string;
+  name: string;
+  type?: "text" | "number" | "boolean";
+}
+
+export interface CanvasTableRow {
+  id: string;
+  cells: Record<string, string>;
+}
+
+export interface CanvasTableBinding {
+  /** Workspace-relative path of the synced file. */
+  path: string;
+  format: "json" | "csv";
+  lastSyncedAt?: number;
+}
+
+export interface CanvasTableNode extends CanvasNodeBase {
+  kind: "table";
+  columns: CanvasTableColumn[];
+  rows: CanvasTableRow[];
+  prompt?: string;
+  modelRef?: string;
+  binding?: CanvasTableBinding;
+  lastRunAt?: number;
+  lastError?: string;
+}
+
+export type CanvasAssetKind = "image" | "text" | "tabular" | "document";
+
+export interface CanvasAssetMeta {
+  assetId: string;
+  fileName: string;
+  mime: string;
+  assetKind: CanvasAssetKind;
+  sizeBytes: number;
+  previewText?: string | null;
+}
+
+export interface CanvasAssetNode extends CanvasNodeBase {
+  kind: "asset";
+  assetId: string;
+  fileName: string;
+  mime: string;
+  assetKind: CanvasAssetKind;
+  sizeBytes: number;
+  previewText?: string | null;
+}
+
+export interface CanvasWebNode extends CanvasNodeBase {
+  kind: "web";
+  url: string;
+  fetchedTitle?: string;
+  markdown: string;
+  fetchedAt?: number;
+  status: "idle" | "loading" | "ready" | "error";
+  error?: string;
+}
+
+export interface CanvasToolNode extends CanvasNodeBase {
+  kind: "tool";
+  serverName: string;
+  toolName?: string;
+  arguments?: string;
+  prompt?: string;
+  modelRef?: string;
+  outputDir?: string;
+  lastOutput?: string;
+  lastRunAt?: number;
+  lastError?: string;
+}
+
+export type CanvasNode =
+  | CanvasNoteNode
+  | CanvasFileNode
+  | CanvasTableNode
+  | CanvasAssetNode
+  | CanvasWebNode
+  | CanvasToolNode;
+
+export interface CanvasEdge {
+  id: string;
+  source: string;
+  target: string;
+}
+
+export interface CanvasBoard {
+  schemaVersion: 1 | 2;
+  nodes: CanvasNode[];
+  edges: CanvasEdge[];
+  viewport: CanvasViewport;
+}
+
+export function createCanvasBoard(): CanvasBoard {
+  return { schemaVersion: 2, nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } };
+}
+
+function normalizeToolNode(node: CanvasToolNode): CanvasToolNode {
+  const title = typeof node.title === "string" ? node.title : "External Tool";
+  const serverName = typeof node.serverName === "string" ? node.serverName : "";
+  const optStr = (value: unknown): string | undefined =>
+    typeof value === "string" ? value : undefined;
+  const toolName = optStr(node.toolName);
+  const args = optStr(node.arguments);
+  const prompt = optStr(node.prompt);
+  const modelRef = optStr(node.modelRef);
+  const outputDir = optStr(node.outputDir);
+  const lastOutput = optStr(node.lastOutput);
+  const lastError = optStr(node.lastError);
+  if (
+    title === node.title &&
+    serverName === node.serverName &&
+    toolName === node.toolName &&
+    args === node.arguments &&
+    prompt === node.prompt &&
+    modelRef === node.modelRef &&
+    outputDir === node.outputDir &&
+    lastOutput === node.lastOutput &&
+    lastError === node.lastError
+  ) {
+    return node;
+  }
+  return {
+    ...node,
+    title,
+    serverName,
+    toolName,
+    arguments: args,
+    prompt,
+    modelRef,
+    outputDir,
+    lastOutput,
+    lastError,
+  };
+}
+
+/** Upgrades a stored board to schema v2 without altering valid node data. */
+export function normalizeCanvasBoard(board: CanvasBoard): CanvasBoard {
+  const viewport = board.viewport;
+  const viewportOk = !!viewport && Number.isFinite(viewport.x) && Number.isFinite(viewport.y) &&
+    Number.isFinite(viewport.zoom) && viewport.zoom > 0;
+  const rawNodes = Array.isArray(board.nodes) ? board.nodes : [];
+  let nodesChanged = !Array.isArray(board.nodes);
+  const nodes = rawNodes.map(node => {
+    if (node.kind === "tool") {
+      const normalized = normalizeToolNode(node);
+      if (normalized !== node) nodesChanged = true;
+      return normalized;
+    }
+    return node;
+  });
+  if (board.schemaVersion === 2 && !nodesChanged && Array.isArray(board.edges) && viewportOk) return board;
+  const ids = new Set(nodes.map(node => node.id));
+  const edges = (Array.isArray(board.edges) ? board.edges : [])
+    .filter(edge => ids.has(edge.source) && ids.has(edge.target));
+  return {
+    ...board,
+    schemaVersion: 2,
+    nodes,
+    edges,
+    viewport: viewportOk ? viewport : { x: 0, y: 0, zoom: 1 },
+  };
+}
+
+export function createCanvasNodeId(): string {
+  return globalThis.crypto?.randomUUID?.() ?? `canvas-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+export function getCanvasNoteFiles(board: CanvasBoard, noteId: string): CanvasFileNode[] {
+  const sources = new Set(board.edges.filter(edge => edge.target === noteId).map(edge => edge.source));
+  const paths = new Set<string>();
+  return board.nodes.filter((node): node is CanvasFileNode => {
+    if (node.kind !== "file" || !sources.has(node.id) || paths.has(node.path)) return false;
+    paths.add(node.path);
+    return true;
+  });
+}
+
+/** True when adding source -> target would close a loop (a self-loop counts). */
+export function wouldCreateCanvasCycle(board: CanvasBoard, sourceId: string, targetId: string): boolean {
+  if (sourceId === targetId) return true;
+  const outgoing = new Map<string, string[]>();
+  for (const edge of board.edges) {
+    const list = outgoing.get(edge.source);
+    if (list) list.push(edge.target); else outgoing.set(edge.source, [edge.target]);
+  }
+  const seen = new Set<string>([targetId]);
+  const stack = [targetId];
+  while (stack.length) {
+    const current = stack.pop() as string;
+    for (const next of outgoing.get(current) ?? []) {
+      if (next === sourceId) return true;
+      if (!seen.has(next)) { seen.add(next); stack.push(next); }
+    }
+  }
+  return false;
+}
+
+export function canConnectCanvasNodes(board: CanvasBoard, sourceId: string, targetId: string): boolean {
+  if (sourceId === targetId) return false;
+  const ids = new Set(board.nodes.map(node => node.id));
+  if (!ids.has(sourceId) || !ids.has(targetId)) return false;
+  if (board.edges.some(edge => edge.source === sourceId && edge.target === targetId)) return false;
+  return !wouldCreateCanvasCycle(board, sourceId, targetId);
+}
+
+export function addCanvasEdge(board: CanvasBoard, sourceId: string, targetId: string): CanvasBoard {
+  if (!canConnectCanvasNodes(board, sourceId, targetId)) return board;
+  return { ...board, edges: [...board.edges, { id: createCanvasNodeId(), source: sourceId, target: targetId }] };
+}
+
+/** Connects every valid source to the target; invalid or duplicate links are skipped. */
+export function addCanvasConnections(board: CanvasBoard, sourceIds: readonly string[], targetId: string): CanvasBoard {
+  let next = board;
+  for (const sourceId of new Set(sourceIds)) next = addCanvasEdge(next, sourceId, targetId);
+  return next;
+}
+
+export function getCanvasIncomingNodes(board: CanvasBoard, targetId: string): CanvasNode[] {
+  const sources = new Set(board.edges.filter(edge => edge.target === targetId).map(edge => edge.source));
+  return board.nodes.filter(node => sources.has(node.id));
+}
+
+interface CanvasPoint { x: number; y: number }
+
+export function createDefaultTableNode(position: CanvasPoint, title = "Table"): CanvasTableNode {
+  const columns: CanvasTableColumn[] = ["Name", "Value", "Notes"]
+    .map(name => ({ id: createCanvasNodeId(), name, type: "text" as const }));
+  const rows: CanvasTableRow[] = [0, 1, 2].map(() => ({
+    id: createCanvasNodeId(),
+    cells: Object.fromEntries(columns.map(column => [column.id, ""])),
+  }));
+  return { id: createCanvasNodeId(), kind: "table", x: position.x, y: position.y, title, columns, rows };
+}
+
+export function createWebNode(position: CanvasPoint, url: string): CanvasWebNode {
+  let title = url;
+  try { title = new URL(url).hostname || url; } catch { /* keep raw url */ }
+  return { id: createCanvasNodeId(), kind: "web", x: position.x, y: position.y, title, url, markdown: "", status: "idle" };
+}
+
+export function createDefaultToolNode(position: CanvasPoint, title = "External Tool"): CanvasToolNode {
+  return {
+    id: createCanvasNodeId(),
+    kind: "tool",
+    x: position.x,
+    y: position.y,
+    width: 340,
+    title,
+    serverName: "",
+  };
+}
+
+export function createAssetNode(position: CanvasPoint, meta: CanvasAssetMeta): CanvasAssetNode {
+  return {
+    id: createCanvasNodeId(),
+    kind: "asset",
+    x: position.x,
+    y: position.y,
+    title: meta.fileName,
+    assetId: meta.assetId,
+    fileName: meta.fileName,
+    mime: meta.mime,
+    assetKind: meta.assetKind,
+    sizeBytes: meta.sizeBytes,
+    previewText: meta.previewText ?? null,
+  };
+}
+
+/** Clones a node (fresh ids, offset position, no incoming/outgoing edges). */
+export function duplicateCanvasNode(board: CanvasBoard, nodeId: string): { board: CanvasBoard; duplicatedId: string | null } {
+  const node = board.nodes.find(candidate => candidate.id === nodeId);
+  if (!node) return { board, duplicatedId: null };
+  const id = createCanvasNodeId();
+  const base = { ...node, id, x: node.x + 32, y: node.y + 32 };
+  let copy: CanvasNode = base;
+  if (base.kind === "note") {
+    const { source: _source, ...rest } = base;
+    copy = rest;
+  } else if (base.kind === "table") {
+    const columnIds = new Map(base.columns.map(column => [column.id, createCanvasNodeId()]));
+    const { binding: _binding, ...rest } = base;
+    copy = {
+      ...rest,
+      columns: base.columns.map(column => ({ ...column, id: columnIds.get(column.id) as string })),
+      rows: base.rows.map(row => ({
+        id: createCanvasNodeId(),
+        cells: Object.fromEntries(Object.entries(row.cells).map(([key, value]) => [columnIds.get(key) ?? key, value])),
+      })),
+    };
+  } else if (base.kind === "tool") {
+    const { lastOutput: _lastOutput, lastRunAt: _lastRunAt, lastError: _lastError, ...rest } = base;
+    copy = rest;
+  }
+  return { board: { ...board, nodes: [...board.nodes, copy] }, duplicatedId: id };
+}
+
+/** Shallow-patches one node (id and kind are immutable); returns the same board when nothing changes. */
+export function updateCanvasNode(
+  board: CanvasBoard,
+  nodeId: string,
+  patch:
+    | Partial<CanvasNoteNode>
+    | Partial<CanvasTableNode>
+    | Partial<CanvasWebNode>
+    | Partial<CanvasAssetNode>
+    | Partial<CanvasFileNode>
+    | Partial<CanvasToolNode>,
+): CanvasBoard {
+  const index = board.nodes.findIndex(node => node.id === nodeId);
+  if (index < 0) return board;
+  const { id: _id, kind: _kind, ...rest } = patch as Record<string, unknown>;
+  const node = board.nodes[index];
+  if (Object.entries(rest).every(([key, value]) => (node as unknown as Record<string, unknown>)[key] === value)) return board;
+  const nodes = board.nodes.slice();
+  const nextNode: Record<string, unknown> = { ...node, ...rest };
+  for (const [key, value] of Object.entries(rest)) {
+    if (value === undefined) delete nextNode[key];
+  }
+  nodes[index] = nextNode as unknown as CanvasNode;
+  return { ...board, nodes };
+}
+
+export function removeCanvasNodes(board: CanvasBoard, nodeIds: readonly string[]): CanvasBoard {
+  const removed = new Set(nodeIds);
+  const nodes = board.nodes.filter(node => !removed.has(node.id));
+  if (nodes.length === board.nodes.length) return board;
+  return { ...board, nodes, edges: board.edges.filter(edge => !removed.has(edge.source) && !removed.has(edge.target)) };
+}
+
+export function canvasFileTitle(path: string): string {
+  return path.split("/").pop() || path;
+}
+
+export function canvasRelativeFilePath(workspace: string, absolutePath: string): string | null {
+  const windows = /^[a-z]:[\\/]|^\\\\/i.test(workspace);
+  if (!windows && absolutePath.includes("\\")) return null;
+  const root = workspace.replace(/\\/g, "/").replace(/\/+$/, "");
+  const path = absolutePath.replace(/\\/g, "/");
+  // Windows' file picker can use a different case for the root or omit its
+  // extended-length prefix. Preserve the project-relative filename itself.
+  const stripWindowsPrefix = (value: string) => value.replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "");
+  const base = stripWindowsPrefix(root);
+  const candidate = stripWindowsPrefix(path);
+  const prefix = `${base}/`;
+  if (!workspace || !(windows
+    ? candidate.toLowerCase().startsWith(prefix.toLowerCase())
+    : candidate.startsWith(prefix))) return null;
+  const relative = candidate.slice(prefix.length);
+  return relative && relative.split("/").every(part => part && part !== "." && part !== "..") ? relative : null;
+}
+
+export function addCanvasReply(
+  board: CanvasBoard,
+  title: string,
+  markdown: string,
+  source: CanvasReplySource,
+): CanvasBoard {
+  if (board.nodes.some(node => node.kind === "note" && node.source?.sessionKey === source.sessionKey &&
+      node.source.messageId === source.messageId && node.source.turnId === source.turnId)) return board;
+  const { x, y, zoom } = board.viewport;
+  const start = { x: (52 - x) / zoom, y: (76 - y) / zoom };
+  let position = start;
+  while (board.nodes.some(node => Math.abs(node.x - position.x) < 274 && Math.abs(node.y - position.y) < 148)) {
+    position = { x: start.x, y: position.y + 160 };
+  }
+  return {
+    ...board,
+    nodes: [...board.nodes, { id: createCanvasNodeId(), kind: "note", ...position, title, markdown, source }],
+  };
+}

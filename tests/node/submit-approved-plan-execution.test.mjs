@@ -1242,7 +1242,7 @@ test("approval readiness rejects a design-only supporting artifact without a pri
 
 test("approvePlan applies readiness failure before queuing a same-turn child run", () => {
   const storeSource = fsSync.readFileSync(path.join(workspaceRoot, "src/store/useAppStore.ts"), "utf8");
-  const approveStart = storeSource.indexOf("approvePlan: (approvalChoice, expectedIdentity) =>");
+  const approveStart = storeSource.indexOf("approvePlan: async (approvalChoice, expectedIdentity) =>");
   const approveEnd = storeSource.indexOf("rejectPlan: (expectedIdentity) =>", approveStart);
   const approvePlanMethod = storeSource.slice(approveStart, approveEnd);
   const readinessIndex = approvePlanMethod.indexOf("evaluateApprovedPlanExecutionReadiness");
@@ -1263,7 +1263,7 @@ test("approvePlan issues an immutable attempt lease and defers execution authori
     path.join(workspaceRoot, "src/store/submitAsyncWorkflowRun.ts"),
     "utf8",
   );
-  const approveStart = storeSource.indexOf("approvePlan: (approvalChoice, expectedIdentity) =>");
+  const approveStart = storeSource.indexOf("approvePlan: async (approvalChoice, expectedIdentity) =>");
   const approveEnd = storeSource.indexOf("rejectPlan: (expectedIdentity) =>", approveStart);
   const approvePlanMethod = storeSource.slice(approveStart, approveEnd);
   const admissionStart = asyncRunSource.indexOf("export function commitPlanExecutionRunAdmission");

@@ -1443,6 +1443,45 @@ export function looksLikeExistingPlanExecutionRequest(input: string): boolean {
   return matchesAny(normalizedInput, EXISTING_PLAN_EXECUTION_PATTERNS);
 }
 
+const CONCISE_META_PLAN_RESUME_PATTERNS = [
+  /^(?:please\s+)?(?:continue|resume|finish)\s+(?:the\s+|this\s+|that\s+)?(?:selected\s+|current\s+|approved\s+)?plan[.!！\s]*$/i,
+  /^(?:请)?(?:继续|恢复|接着)(?:执行|完成|推进)?(?:这份|当前|所选|上述|该)?(?:计划|方案)[。.!！\s]*$/i,
+];
+
+/**
+ * Returns true only when the input is a bare plan-continuation meta-request
+ * without concrete new diagnostic, implementation, or operational work.
+ */
+export function isPurePlanResumeMetaRequest(
+  input: string,
+  semantic?: Pick<SemanticTaskIntent, "workType" | "requiredCapabilities"> | null,
+): boolean {
+  const normalizedInput = normalizeInput(input);
+  if (!normalizedInput) return true;
+  if (
+    matchesAny(normalizedInput, RESUME_PLAN_PATTERNS) ||
+    matchesAny(normalizedInput, EXISTING_PLAN_EXECUTION_PATTERNS) ||
+    matchesAny(normalizedInput, PREVIOUS_TURN_CONTINUATION_PATTERNS) ||
+    matchesAny(normalizedInput, CONCISE_META_PLAN_RESUME_PATTERNS)
+  ) {
+    return true;
+  }
+  if (!semantic) return false;
+  const hasActionableWork =
+    (semantic.workType === "implement" ||
+      semantic.workType === "investigate" ||
+      semantic.workType === "operate") &&
+    semantic.requiredCapabilities.some(
+      (cap) =>
+        cap === "workspace_read" ||
+        cap === "workspace_write" ||
+        cap === "command" ||
+        cap === "external_interaction" ||
+        cap === "network",
+    );
+  return !hasActionableWork;
+}
+
 export function isResumablePreviousTurnStatus(status?: string | null): boolean {
   return !!status && RESUMABLE_PREVIOUS_TURN_STATUSES.has(status);
 }

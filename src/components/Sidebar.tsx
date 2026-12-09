@@ -18,6 +18,7 @@ import {
   IconZap,
 } from "./Icons";
 import { createPortal } from "react-dom";
+import CanvasSidebar from "./canvas/CanvasSidebar";
 import { GLOBAL_CHAT_KEY, resolveSessionWorkspaceKey, useAppStore, type WorkspaceEntry } from "../store/useAppStore";
 import { useEffectiveThemeMode } from "./useThemePalette";
 import { looksLikeReasoningLeakTitle, normalizeConversationDisplayTitle } from "../lib/workflowModels";
@@ -111,6 +112,8 @@ interface SidebarProps {
   currentSessionId: number | null;
   activeSessionByWorkspace?: Record<string, number | null>;
   sidebarWidth: number;
+  canvasMode?: boolean;
+  onSelectWorkbenchSurface?: (canvas: boolean) => void;
   workspaceStatuses?: Record<string, string>;
   sessionStatuses?: Record<string, string>;
   isWorkspaceDropActive?: boolean;
@@ -123,6 +126,7 @@ interface SidebarProps {
   onAddWorkspace: () => void;
   onSelectWorkspace: () => void;
   onSelectWorkspaceRoot?: (path: string) => void;
+  onOpenGlobalChat?: () => void;
   onSetWorkspacePinned: (path: string, pinned: boolean) => void;
   onRemoveWorkspaceEntry: (path: string) => void;
   onClearWorkspaceSessions: (path: string) => void;
@@ -195,6 +199,8 @@ export default function Sidebar({
   currentSessionId = null,
   activeSessionByWorkspace = {},
   sidebarWidth = 260,
+  canvasMode = false,
+  onSelectWorkbenchSurface,
   workspaceStatuses = {},
   sessionStatuses = {},
   isWorkspaceDropActive = false,
@@ -206,6 +212,7 @@ export default function Sidebar({
   onAddWorkspace,
   onSelectWorkspace,
   onSelectWorkspaceRoot,
+  onOpenGlobalChat,
   onCreateSession,
   onSelectSession,
   onDeleteSession,
@@ -215,6 +222,30 @@ export default function Sidebar({
   onStartResizing,
 }: SidebarProps) {
   const sidebarRef = useRef<HTMLDivElement | null>(null);
+  const surfaceMenuRef = useRef<HTMLDivElement>(null);
+  const surfaceMenuTriggerRef = useRef<HTMLButtonElement>(null);
+  const surfaceMenuPanelRef = useRef<HTMLDivElement>(null);
+  const [surfaceMenuOpen, setSurfaceMenuOpen] = useState(false);
+  useEffect(() => {
+    if (!surfaceMenuOpen) return;
+    const closeOutside = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (!surfaceMenuRef.current?.contains(target) && !surfaceMenuPanelRef.current?.contains(target)) setSurfaceMenuOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      setSurfaceMenuOpen(false);
+      surfaceMenuTriggerRef.current?.focus();
+    };
+    surfaceMenuPanelRef.current?.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus();
+    document.addEventListener("pointerdown", closeOutside);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [surfaceMenuOpen]);
   const sidebarSplitContainerRef = useRef<HTMLDivElement | null>(null);
   const gitMenuRef = useRef<HTMLDivElement | null>(null);
   const workspaceMenuRef = useRef<HTMLDivElement | null>(null);
@@ -914,6 +945,113 @@ export default function Sidebar({
     };
   }, [isBlackTheme, isLightTheme]);
 
+  const surfaceMenuAnchor = canvasMode ? surfaceMenuTriggerRef.current?.getBoundingClientRect() : undefined;
+  const surfaceMenuRailEdge = canvasMode ? surfaceMenuTriggerRef.current?.closest(".canvas-sidebar")?.getBoundingClientRect().right : undefined;
+  const surfaceMenu = surfaceMenuOpen && (
+    <div
+      ref={surfaceMenuPanelRef}
+      role="menu"
+      aria-label={config.language === "en" ? "Workbench view" : "工作台视图"}
+      className={`canvas-surface-menu${canvasMode ? " canvas-rail-surface-menu" : ""}`}
+      style={surfaceMenuAnchor ? { position: "fixed", left: (surfaceMenuRailEdge ?? surfaceMenuAnchor.right) + 8, top: surfaceMenuAnchor.top, zIndex: 72 } : undefined}
+      onBlur={event => {
+        const target = event.relatedTarget as Node | null;
+        // WebKit can blur the focused item before a pointer click on another
+        // button without moving focus to that button. Outside clicks are
+        // handled by the document pointer listener.
+        if (target && !surfaceMenuRef.current?.contains(target) && !event.currentTarget.contains(target)) {
+          setSurfaceMenuOpen(false);
+        }
+      }}
+      onKeyDown={event => {
+        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+        event.preventDefault();
+        const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button")];
+        items.find(item => item !== document.activeElement)?.focus();
+      }}
+    >
+      {[false, true].map(showCanvas => (
+        <button
+          key={String(showCanvas)}
+          role="menuitemradio"
+          type="button"
+          aria-checked={showCanvas === canvasMode}
+          onClick={() => {
+            onSelectWorkbenchSurface?.(showCanvas);
+            setSurfaceMenuOpen(false);
+            requestAnimationFrame(() => surfaceMenuTriggerRef.current?.focus());
+          }}
+        >
+          <span>{showCanvas ? "MAIN Canvas" : "MAIN"}</span>
+          {showCanvas === canvasMode && <span aria-hidden="true" className="theme-text">✓</span>}
+        </button>
+      ))}
+    </div>
+  );
+  const surfaceSwitcher = (
+    <div className="relative shrink-0" ref={surfaceMenuRef}>
+      <button
+        ref={surfaceMenuTriggerRef}
+        type="button"
+        aria-label={canvasMode ? "MAIN Canvas" : "MAIN"}
+        aria-haspopup="menu"
+        aria-expanded={surfaceMenuOpen}
+        title={canvasMode ? "MAIN Canvas" : "MAIN"}
+        data-testid="workbench-surface-menu-button"
+        className={`canvas-surface-trigger${canvasMode ? " canvas-rail-mode" : ""}`}
+        onClick={() => setSurfaceMenuOpen(value => !value)}
+        onKeyDown={event => {
+          if (event.key !== "ArrowDown") return;
+          event.preventDefault();
+          setSurfaceMenuOpen(true);
+        }}
+      >
+        <IconLogoM className="h-[18px] w-[18px] theme-text" aria-hidden="true" />
+        {!canvasMode && <span className="canvas-surface-brand">AIN</span>}
+        <IconChevronDown className={canvasMode ? "h-2.5 w-2.5" : "ml-1 h-3 w-3"} aria-hidden="true" />
+      </button>
+      {canvasMode ? surfaceMenu && createPortal(surfaceMenu, document.body) : surfaceMenu}
+    </div>
+  );
+
+  if (canvasMode) {
+    return (
+      <CanvasSidebar
+        width={sidebarWidth}
+        language={config.language === "en" ? "en" : "zh"}
+        activeScope={activeScopeKey}
+        activeSessionId={currentSessionId}
+        globalScope={GLOBAL_CHAT_KEY}
+        workspaces={workspaceEntries.map(workspace => ({
+          path: workspace.path,
+          name: workspace.name || getWorkspaceName(workspace.path),
+          status: workspaceStatuses[workspace.path],
+        }))}
+        getSessions={scope => (scope === GLOBAL_CHAT_KEY ? sortedGlobalSessions : sortSessions(sessionsByWorkspace[scope] || []))
+          .map(session => ({
+            id: session.id,
+            title: resolveSessionDisplayTitle(session),
+            date: formatDate(session.updatedAt || session.date),
+            status: sessionStatuses[`${scope}:${session.id}`] || "idle",
+          }))}
+        isWorkspaceDropActive={isWorkspaceDropActive}
+        surfaceSwitcher={surfaceSwitcher}
+        onAddWorkspace={onAddWorkspace || onSelectWorkspace}
+        onSelectWorkspace={path => onSelectWorkspaceRoot?.(path)}
+        onSelectGlobalChat={() => { onOpenGlobalChat?.(); }}
+        onCreateSession={onCreateSession}
+        onSelectSession={onSelectSession}
+        onDeleteSession={onDeleteSession}
+        onOpenSkills={config.onOpenSkills}
+        onOpenKnowledge={config.onOpenKnowledge}
+        onOpenSettings={config.onOpenSettings}
+        update={showUpdateButton && onInstallUpdate
+          ? { label: updateButtonTitle || updateButtonText, disabled: updateInProgress, install: onInstallUpdate }
+          : undefined}
+      />
+    );
+  }
+
   return (
     <div
       ref={sidebarRef}
@@ -932,15 +1070,8 @@ export default function Sidebar({
         }`}
       >
         <div className="mb-4 flex items-center justify-between gap-2 select-none">
-          <div className="flex min-w-0 flex-1 items-center gap-[2px]" data-tauri-drag-region>
-            <IconLogoM className="h-[18px] w-[18px] theme-text drop-shadow-[0_0_8px_var(--accent-subtle)] pointer-events-none" />
-            <span
-              className="pointer-events-none text-[12px] font-black leading-none tracking-widest text-[#e4e4e7]"
-              style={{ fontFamily: "var(--font-sans)" }}
-            >
-              AIN
-            </span>
-          </div>
+          {surfaceSwitcher}
+          <div className="min-w-0 flex-1 self-stretch" data-tauri-drag-region />
           {showUpdateButton && (
             <button
               type="button"

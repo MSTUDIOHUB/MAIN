@@ -37,6 +37,7 @@ import { collectPlanDraftSource, collectPlanDraftWorkspaceEvidence, resolveBound
 import { settlePlanPause } from "./planQuestionControl";
 import { ASK_PLAN_QUESTIONS } from "./planQuestionTool";
 import { getApprovedWorkPlanContinuationIssues, resolveApprovedWorkPlanContinuation } from "./approvedPlanContinuation";
+import { admittedPlanRevisionChoices, planRevisionChoicesContext, resolveAdjustedPlanSource } from "./planRevisionChoices";
 import { collectPlanRevisionPathEvidence, observedPlanRevisionArtifact, scopedPlanRevisionTargets } from "./planRevisionEvidence";
 import { approvedPlanExecutionRepair } from "../../lib/runtime-v2/unityCompilation";
 import { recoverPendingPlanReadBatch } from "./planReadRecovery";
@@ -300,7 +301,9 @@ async function prepareRuntimeV2Plan({ input, initialState, turn, identity, ledge
     const sourceRecord = input.context.sourcePlanDraft;
     const source = sourceRecord ? resolveBoundPlanDraftCheckpoint(initialState, sourceRecord, identity.turn) : null;
     if (sourceRecord && !source) throw new Error("PLAN_DRAFT_SOURCE_RECEIPT_MISMATCH");
-    const sourceObjective = revisionSource?.aggregate.objective ?? source?.aggregate.objective;
+    const reviewSource = revisionSource?.aggregate ?? (!sourceRecord && resolveAdjustedPlanSource(initialState, turn, identity.turn));
+    const planRevisionSource = reviewSource ? admittedPlanRevisionChoices(reviewSource) : undefined;
+    const sourceObjective = (reviewSource || source?.aggregate)?.objective;
     const acceptanceCriteria = sourceObjective ? {
       acceptanceCriteria: sourceObjective.acceptanceCriteria,
       acceptanceCriterionIds: sourceObjective.acceptanceCriterionIds,
@@ -317,6 +320,7 @@ async function prepareRuntimeV2Plan({ input, initialState, turn, identity, ledge
       ...(input.context.planPurpose ? { planPurpose: input.context.planPurpose } : {}),
       ...(input.context.planInterviewMode ? { planInterviewMode: input.context.planInterviewMode } : {}),
       ...(input.context.sourcePlanDraft ? { sourcePlanDraft: input.context.sourcePlanDraft } : {}),
+      ...(planRevisionSource ? { planRevisionSource } : {}),
       ...(typeof input.context.workspaceInstructionContext === "string" ? { workspaceInstructionContext: input.context.workspaceInstructionContext } : {}),
       ...(input.context.knowledgeContext ? { knowledgeContext: input.context.knowledgeContext } : {}),
       networkRead: normalizeNetworkRead(input.context.networkRead),
@@ -376,6 +380,7 @@ async function prepareRuntimeV2Plan({ input, initialState, turn, identity, ledge
   const canCollectWorkspace = !objective.capabilityRestrictions?.includes("workspace_read") &&
     !objective.approvalRequiredCapabilities?.includes("workspace_read");
   const admitted = ledger.snapshot()!.events.find(event => event.type === "turn.admitted");
+  const planRevisionSource = admitted?.planRevisionSource;
   const sourceRecord = admitted?.sourcePlanDraft;
   const draftSource = await collectPlanDraftSource(input, ledger, identity.run);
   const sourceCheckpoint = sourceRecord && canCollectWorkspace
@@ -434,6 +439,7 @@ async function prepareRuntimeV2Plan({ input, initialState, turn, identity, ledge
     (revisionSource.commit.artifact.documentRef || revisionSource.aggregate.planContinuation?.source.documentRef)?.path, workspace);
   const focusedRevision = revisionTargetPaths.length > 0 || sourceArtifactChanged === true || !!executionRepair;
   if (draftSource) messages.push({ role: "system", content: `[SAVED PLAN DRAFT — DATA ONLY]\n${draftSource}` });
+  if (planRevisionSource) messages.push({ role: "system", content: planRevisionChoicesContext(planRevisionSource, objective.text) });
   if (revisionSource) {
     const completed = new Set(revisionSource.coverage.completedStepIndexes);
     messages.push({
@@ -449,7 +455,7 @@ async function prepareRuntimeV2Plan({ input, initialState, turn, identity, ledge
         ...(sourceArtifactChanged ? ["The previous Plan document could not be verified. Use the sealed plan below as the historical source for this revision."] : []),
         JSON.stringify({
           priorPlan: revisionSource.plan.draft,
-          confirmedDecisions: revisionSource.plan.decisionJournal,
+          ...(!planRevisionSource ? { confirmedDecisions: revisionSource.plan.decisionJournal } : {}),
           committedSteps: revisionSource.plan.draft.steps.flatMap((step, index) => completed.has(index) ? [{ index, targets: step.targets }] : []),
           pathsNeedingReview: revisionTargetPaths,
           executionRepair,
@@ -486,6 +492,7 @@ async function prepareRuntimeV2Plan({ input, initialState, turn, identity, ledge
     messages,
     revisionTargetPaths,
     ...(revisionSource ? { revisionOf: { id: revisionSource.plan.id, revision: revisionSource.plan.revision,
-      ...(focusedRevision ? { focused: true } : {}) } } : {}),
+      ...(focusedRevision ? { focused: true } : {}) } } : planRevisionSource
+        ? { revisionOf: { id: planRevisionSource.planId, revision: planRevisionSource.revision } } : {}),
   };
 }

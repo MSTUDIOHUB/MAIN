@@ -135,6 +135,19 @@ export function isValidRuntimeV2PlanDraftSourceAdmission(event: Extract<RuntimeV
     record.documentRef.owner.turnId !== event.turn.turnId && resolveSessionWorkspaceKey(record.documentRef.owner.workspace) === event.turn.workspaceKey;
 }
 
+export function isValidRuntimeV2PlanRevisionAdmission(event: Extract<RuntimeV2Event, { type: "turn.admitted" }>): boolean {
+  const source = event.planRevisionSource;
+  if (source === undefined) return true;
+  return !!source?.turn && event.strategy === "plan" && event.planPurpose !== "rules" && event.sourcePlanDraft === undefined &&
+    source.turn.workspaceKey === event.turn.workspaceKey && source.turn.sessionKey === event.turn.sessionKey &&
+    source.turn.sessionEpoch === event.turn.sessionEpoch && source.turn.turnId !== event.turn.turnId &&
+    typeof source.turn.turnId === "string" && !!source.turn.turnId.trim() &&
+    typeof source.turn.clientSubmissionId === "string" && !!source.turn.clientSubmissionId.trim() &&
+    typeof source.planId === "string" && !!source.planId.trim() && Number.isSafeInteger(source.revision) && source.revision > 0 &&
+    typeof source.digest === "string" && /^work-plan-sha256-[a-f0-9]{64}$/.test(source.digest) &&
+    (source.confirmedChoices === undefined || typeof source.confirmedChoices === "string" && !!source.confirmedChoices.trim());
+}
+
 /** Only a runtime-authored exact-document observation can satisfy a selected
  * draft's information-confirmation boundary. It grants no approval. */
 export function isValidRuntimeV2PlanDraftSourceObservation(state: TurnAggregateV1,
@@ -184,14 +197,16 @@ export function hasMatchingRuntimeV2SealedPlanAuthority(input: {
     } catch { return false; }
   });
   const journal = buildPlanDecisionJournal(state);
+  const planRevision = state.events.find(event => event.type === "turn.admitted")?.planRevisionSource;
   const requiredInterview = state.planInterviewMode === "grill_then_plan";
-  const journalMatches = derivedFrom ? plan.decisionJournal === journal :
+  const journalMatches = derivedFrom || planRevision ? plan.decisionJournal === journal :
     plan.decisionJournal === undefined && state.planPurpose === undefined && !requiredInterview ||
     typeof plan.decisionJournal === "string" && plan.decisionJournal === journal;
   const ready = (event.continuation !== undefined
     ? isValidRuntimeV2PlanContinuation(state, event)
     : interviewed && journalMatches && savedDocument) && (!requiredInterview || hasConfirmedPlanInterview(state));
-  return ready && plan.status === "pending_review" &&
+  return ready && (!planRevision || plan.id === planRevision.planId && plan.revision === planRevision.revision + 1) &&
+    plan.status === "pending_review" &&
     event.workPlan.id === plan.id &&
     event.workPlan.revision === plan.revision &&
     event.workPlan.digest === plan.digest &&

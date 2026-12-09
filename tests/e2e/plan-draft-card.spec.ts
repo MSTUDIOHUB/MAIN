@@ -128,12 +128,10 @@ test("a late completion result does not change the replacement draft", async ({ 
 
 test("plan workspace opens the latest owned revision instead of a legacy workspace plan", async ({ page }) => {
   await initializePlanFixture(page, "dark", "/?e2eScenario=awaiting-choice");
-  await expect.poll(() => page.evaluate(async () => {
-    const { useAppStore } = await import("/src/store/useAppStore.ts");
-    return useAppStore.getState().harnessRunMarker?.runId;
-  })).toBe("run-e2e-awaiting-choice");
+  await expect(page.getByTestId("execution-capsule-awaiting-choice")).toBeVisible();
   await page.evaluate(async () => {
-    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    const storeUrl = performance.getEntriesByType("resource").filter(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts").at(-1)?.name ?? "/src/store/useAppStore.ts";
+    const { useAppStore } = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
     const { createPlanLifecycleState } = await import("/src/lib/planLifecycle.ts");
     window.history.replaceState(null, "", "/?e2eScenario=versioned-plan-workspace");
     const state = useAppStore.getState();
@@ -160,10 +158,77 @@ test("plan workspace opens the latest owned revision instead of a legacy workspa
   await expect(preview).toContainText("保留已确认的新 Input System。");
   await expect(preview).toContainText("/app-data/plans/draft-collector/rev-2.md");
   const commandLog = await page.evaluate(() => (window as any).__PLAN_FIXTURE_COMMANDS__);
-  expect(commandLog.filter((entry: any) => entry.command === "read_plan_document")).toEqual([
-    expect.objectContaining({ args: { reference: expect.objectContaining({ revision: 2, contentHash: "a".repeat(64) }) } }),
-  ]);
+  const reads = commandLog.filter((entry: any) => entry.command === "read_plan_document");
+  expect(reads.length).toBeGreaterThan(0);
+  for (const entry of reads) expect(entry.args.reference).toMatchObject({ revision: 2, contentHash: "a".repeat(64) });
   expect(commandLog.some((entry: any) => JSON.stringify(entry).includes("/.MAIN/plans/plan.md"))).toBe(false);
+});
+
+test("clearing a versioned plan removes its entry after cleanup and cold restore, and allows a new plan", async ({ page }) => {
+  await initializePlanFixture(page, "dark", "/?e2eScenario=awaiting-choice");
+  await expect(page.getByTestId("execution-capsule-awaiting-choice")).toBeVisible();
+  await page.evaluate(async () => {
+    const storeUrl = performance.getEntriesByType("resource").filter(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts").at(-1)?.name ?? "/src/store/useAppStore.ts";
+    const { useAppStore, buildRestoredSessionRuntimePatch, buildSessionRuntimeSnapshotFromStoreState } = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
+    const { createPlanFileAvailability } = await import("/src/lib/planFileAvailability.ts");
+    const { createPlanLifecycleState } = await import("/src/lib/planLifecycle.ts");
+    window.history.replaceState(null, "", "/?e2eScenario=versioned-plan-cleanup");
+    const state = useAppStore.getState();
+    const workspace = state.currentWorkspace;
+    const sessionKey = state.harnessRunMarker!.sessionKey;
+    const sessionEpoch = state.sessionsByWorkspace[workspace].find(item => item.id === state.currentSessionId)!.planLifecycleEpoch!;
+    const reference = { owner: { workspace, sessionKey, sessionEpoch, turnId: "cleanup-plan-turn" },
+      documentId: "cleanup-plan", revision: 1, contentHash: "a".repeat(64),
+      path: `${workspace}/.MAIN/plans/cleanup-plan/rev-1.md`, title: "可清理版本计划", kind: "plan" as const };
+    const turn = { id: reference.owner.turnId, userPrompt: "请生成计划", title: "请生成计划", intent: "plan" as const,
+      mode: "plan" as const, status: "done" as const, summary: "", blockIds: [1000], collapsed: false,
+      createdAt: 1, planDocument: reference };
+    const files = new Set([reference.documentId]);
+    const ipc = (window as any).__TAURI_INTERNALS__;
+    const invoke = ipc.invoke;
+    ipc.invoke = async (command: string, args: any) => {
+      if (command === "read_plan_document" && !files.has(args.reference.documentId)) throw new Error("PLAN_DOCUMENT_NOT_FOUND");
+      if (command === "delete_plan_files") {
+        if (args.workspace !== workspace) throw new Error("Incorrect workspace for cleanup");
+        return { removedDocumentIds: files.delete(reference.documentId) ? [reference.documentId] : [], removedLegacyFiles: 0, protectedPlanFiles: 0 };
+      }
+      return invoke(command, args);
+    };
+    useAppStore.setState({ currentTurnId: turn.id, conversationTurns: [turn],
+      taskFlow: [{ id: 1000, type: "user", content: "请生成计划", turnId: turn.id }],
+      showPlanPanel: false, planArtifacts: [], planTasks: [], runtimeV2Checkpoints: {},
+      activeActionRequest: null, harnessRunMarker: null, agentStatus: "idle", isGenerating: false, abortController: null,
+      planStage: "idle", planLifecycle: createPlanLifecycleState({ sessionKey, sessionEpoch }) });
+    const snapshot = buildSessionRuntimeSnapshotFromStoreState(useAppStore.getState());
+    (window as any).__VERSIONED_PLAN_CLEANUP__ = {
+      async restore() {
+        useAppStore.setState({ ...buildRestoredSessionRuntimePatch({ snapshot, fallbackState: useAppStore.getState(),
+          workspacePath: workspace, expectedSessionKey: sessionKey, expectedSessionEpoch: sessionEpoch, resetPanels: true }),
+          planFileAvailability: createPlanFileAvailability() });
+        await useAppStore.getState().reconcileCurrentPlanFiles();
+      },
+      publishNewPlan() {
+        const next = { ...reference, documentId: "new-plan", title: "新版本计划", owner: { ...reference.owner, turnId: "new-plan-turn" } };
+        files.add(next.documentId);
+        useAppStore.setState({ currentTurnId: next.owner.turnId, conversationTurns: [turn, { ...turn, id: next.owner.turnId, planDocument: next }] });
+      },
+    };
+  });
+
+  const toolbar = page.getByTestId("top-plan-panel-button");
+  await toolbar.click();
+  await expect(page.getByTestId("versioned-plan-panel")).toContainText("可清理版本计划");
+  await page.getByRole("button", { name: "文件", exact: true }).click();
+  await page.getByTestId("workspace-clear-plan-files-button").click();
+  await expect(toolbar).toHaveCount(0);
+  await expect(page.getByTestId("versioned-plan-panel")).toHaveCount(0);
+
+  await page.evaluate(async () => (window as any).__VERSIONED_PLAN_CLEANUP__.restore());
+  await expect(toolbar).toHaveCount(0);
+  await expect(page.getByText("请生成计划", { exact: true }).last()).toBeVisible();
+  await page.evaluate(() => (window as any).__VERSIONED_PLAN_CLEANUP__.publishNewPlan());
+  await toolbar.click();
+  await expect(page.getByTestId("versioned-plan-panel")).toContainText("新版本计划");
 });
 
 for (const theme of ["light", "dark", "black"]) test(`${theme}: approval dialog reviews the sealed body and passes the exact displayed request`, async ({ page }, testInfo) => {
@@ -203,7 +268,7 @@ for (const theme of ["light", "dark", "black"]) test(`${theme}: approval dialog 
   await expect(open).toBeFocused();
   expect(await page.evaluate(() => (window as any).__APPROVAL_DIALOG__.approved)).toEqual([]);
   await open.click();
-  await dialog.getByRole("button", { name: "批准执行" }).click();
+  await dialog.getByRole("button", { name: "确认并执行" }).click();
   await expect(dialog).toHaveCount(0);
   expect(await page.evaluate(() => (window as any).__APPROVAL_DIALOG__.approved)).toEqual([
     expect.objectContaining({ same: true, requestId: "plan-review-fixture", sessionEpoch: "epoch-1", planRevision: 2, artifactHash: "d".repeat(64) }),

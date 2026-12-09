@@ -876,6 +876,10 @@ for (const constraint of ["approvalRequiredCapabilities", "forbiddenCapabilities
       };
       const harness = createHarness({ input: {
         text: "Review the selected files under the current constraints.",
+        attachedFilesSnapshot: ["/tmp/a.txt", {
+          id: "canvas-file:design/source.md", path: "design/source.md", sourcePath: "design/source.md",
+          displayName: "source.md", kind: "text", workspace: "/tmp/workspace", readable: true,
+        }],
         semanticIntent: { objective: "Review files", workType: "investigate", answerFormat: "report", requiredCapabilities: ["workspace_read"], forbiddenCapabilities: [], approvalRequiredCapabilities: [], [constraint]: ["workspace_read"] },
         ...(admission === "composite" ? { refreshWorkspaceAdmission: refresh } : { refreshWorkspaceContext: refresh }),
         refreshProjectBaseline: async () => { reads.push("baseline"); return null; },
@@ -896,6 +900,7 @@ for (const constraint of ["approvalRequiredCapabilities", "forbiddenCapabilities
       assert.equal(captured.attachedFilesSnapshot, harness.input.attachedFilesSnapshot);
       assert.match(prompt, /src\/App\.tsx/);
       assert.match(prompt, /\/tmp\/a\.txt/);
+      assert.match(prompt, /design\/source\.md/);
       assert.doesNotMatch(prompt, /PRIVATE_UNREVIEWED_FILE_CONTENT/);
     });
   }
@@ -921,6 +926,59 @@ test("manual command review does not suppress unrelated workspace admission", as
   assert.equal(attachmentBuilds, 1);
   assert.equal(captured.projectBaselineContext, baseline);
   assert.equal(harness.calls.some(([name, event]) => name === "log" && event === "workspace_read_bootstrap_deferred"), false);
+});
+
+test("an admitted Canvas file reaches the provider history from its captured workspace", async () => {
+  const { providerHistory } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderHistory.ts"));
+  const reference = Object.freeze({
+    id: "canvas-file:design/source.md", path: "design/source.md", sourcePath: "design/source.md",
+    displayName: "source.md", kind: "text", workspace: "/tmp/workspace", readable: true,
+  });
+  const files = Object.freeze([reference]);
+  const reads = [];
+  let preparedAnswerDisposed = false;
+  let providerMessage;
+  const harness = createHarness({
+    state: {
+      workspace: "/tmp/different-visible-workspace",
+      config: { sessionRecordingEnabled: true, reasoningDisplay: "shown", activeProfile: "local", local: { contextLimit: 6144 } },
+    },
+    input: {
+      text: "Summarize this Canvas reference",
+      mentionSnapshot: [],
+      attachedFilesSnapshot: files,
+      turnInputContextSignals: { imageParts: 0, mentionedFilePaths: [], attachedFilePaths: [reference.path] },
+      effectiveRunIntent: "respond",
+      runtimeRunIntent: "respond",
+      effectiveWorkflowMode: "chat",
+      effectiveCommandDirective: null,
+      shouldContinuePreviousTurnIntent: false,
+      shouldExecuteOnceFromReplyOption: false,
+      semanticIntent: { objective: "Summarize this Canvas reference", workType: "answer", answerFormat: "answer", requiredCapabilities: [] },
+      preparedChatAnswer: { dispose: () => { preparedAnswerDisposed = true; } },
+      preparedWorkspaceRead: { toolCalls: [{ name: "read_file", arguments: { path: "unrelated.md" } }] },
+      async readFileWindow(filePath, workspace, startLine, endLine, maxLines, maxChars) {
+        reads.push({ filePath, workspace, maxChars });
+        return { content: "UNIQUE_CAPTURED_CANVAS_SOURCE", truncated: false };
+      },
+      phaseRunners: {
+        startStreamingUi: () => {},
+        async runRuntime(input) {
+          assert.equal(input.context.preparedChatAnswer, undefined);
+          assert.equal(input.context.preparedWorkspaceRead, undefined);
+          const { messages } = providerHistory({ messages: [] }, { get: harness.input.sessionGet, context: input.context });
+          providerMessage = messages.findLast(message => message.role === "user");
+          return true;
+        },
+      },
+    },
+  });
+  await runSubmitAsyncWorkflowRun(harness.input);
+  assert.equal(preparedAnswerDisposed, true);
+  assert.deepEqual(reads, [{ filePath: reference.path, workspace: reference.workspace, maxChars: 1536 }]);
+  assert.match(providerMessage?.content, /UNIQUE_CAPTURED_CANVAS_SOURCE/);
+  assert.match(providerMessage?.content, /Summarize this Canvas reference/);
+  assert.equal(files[0], reference);
 });
 
 for (const constraint of ["approvalRequiredCapabilities", "capabilityRestrictions"]) {

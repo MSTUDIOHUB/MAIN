@@ -933,7 +933,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "apply_patch",
-      description: "Apply a structured workspace patch and return changed paths plus diff evidence. Prefer Codex patch syntax with exactly one *** Begin Patch and one *** End Patch wrapper; put no stray patch markers outside that wrapper.",
+      description: "Apply a structured workspace patch and return changed paths plus diff evidence. In an approved WorkPlan, combine related, dependency-ready changes when each existing file has current exact source. Prefer Codex patch syntax with one *** Begin Patch and *** End Patch wrapper and no markers outside.",
       parameters: {
         type: "object",
         properties: {

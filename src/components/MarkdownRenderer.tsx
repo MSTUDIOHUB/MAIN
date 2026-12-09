@@ -5,7 +5,9 @@ import remarkGfm from "remark-gfm";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 import { oneLight, vscDarkPlus } from "react-syntax-highlighter/dist/esm/styles/prism";
 import { IconClose, IconExpand } from "./Icons";
+import ChatFileLink from "./ChatFileLink";
 import MermaidBlock from "./MermaidBlock";
+import { linkWorkspaceFilesInMarkdown } from "../lib/chat/rehypeWorkspaceFileLinks";
 import { useAppStore } from "../store/useAppStore";
 import { useActiveThemePalette } from "./useThemePalette";
 import {
@@ -598,14 +600,18 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
   baseFontSize = 13,
   sourceId,
   presentation = "document",
+  linkWorkspaceFiles = false,
 }: {
   content: string;
   baseFontSize?: number;
   sourceId?: string;
   presentation?: "document" | "assistant_update";
+  linkWorkspaceFiles?: boolean;
 }) {
   const normalized = useMemo(() => normalizeMarkdownForDisplay(content), [content]);
   const compact = presentation === "assistant_update";
+  const workspace = useAppStore((state) => linkWorkspaceFiles ? state.currentWorkspace : "");
+  const fileLinkPlugins = useMemo(() => workspace ? [linkWorkspaceFilesInMarkdown(workspace)] : undefined, [workspace]);
 
   const components = useMemo(() => ({
     code: (props: any) => <CodeBlock {...props} baseFontSize={baseFontSize} />,
@@ -625,11 +631,19 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
         {children}
       </p>
     ),
-    a: ({ href, children }: any) => (
-      <a href={href} target="_blank" rel="noopener noreferrer" className="theme-text underline underline-offset-4 transition-opacity hover:opacity-80" style={{ textDecorationColor: "var(--accent-subtle-border)" }}>
-        {children}
-      </a>
-    ),
+    a: ({ href, children, node }: any) => {
+      const path = node?.properties["data-workspace-file-path"];
+      if (workspace && typeof path === "string") {
+        const line = node.properties["data-workspace-file-line"] as number | undefined;
+        const column = node.properties["data-workspace-file-column"] as number | undefined;
+        return <ChatFileLink workspace={workspace} link={{ path, line, column, label: path.split("/").pop() || path }}>{children}</ChatFileLink>;
+      }
+      return (
+        <a href={href} target="_blank" rel="noopener noreferrer" className="theme-text underline underline-offset-4 transition-opacity hover:opacity-80" style={{ textDecorationColor: "var(--accent-subtle-border)" }}>
+          {children}
+        </a>
+      );
+    },
     ul: ({ children }: any) => <ul className={`ml-5 list-disc ${compact ? "mb-2 space-y-1" : "mb-3 space-y-1.5"}`}>{children}</ul>,
     ol: ({ children }: any) => <ol className={`ml-5 list-decimal ${compact ? "mb-2 space-y-1" : "mb-3 space-y-1.5"}`}>{children}</ol>,
     li: ({ children }: any) => (
@@ -671,7 +685,7 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
         </span>
       );
     },
-  }), [baseFontSize, compact, normalized, sourceId]);
+  }), [baseFontSize, compact, normalized, sourceId, workspace]);
 
   if (!normalized) return null;
 
@@ -686,6 +700,7 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
     >
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
+        rehypePlugins={fileLinkPlugins}
         components={components}
       >
         {normalized}

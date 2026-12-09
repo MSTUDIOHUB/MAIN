@@ -13,6 +13,7 @@ export const RUNTIME_V2_TURN_TASKS_RECEIPT_SCHEMA_VERSION = "runtime-v2-turn-tas
 export type RuntimeV2TurnTaskStatus =
   | "pending"
   | "in_progress"
+  | "applied"
   | "completed"
   | "skipped"
   | "failed";
@@ -246,6 +247,63 @@ export function formatRuntimeV2TurnTasksAnchor(
   return `[turn_tasks_v1] Active task checklist (${completedCount}/${explicit.length} done): ${JSON.stringify(explicit)}. Complete all remaining implementation tasks before concluding, and call update_tasks alongside your progress to mark finished tasks completed.`;
 }
 
+function collectActiveExecutionTargets(aggregate: TurnAggregateV1): string[] {
+  const targets: string[] = [];
+  const pushTarget = (value: unknown) => {
+    if (typeof value === "string" && value.trim()) {
+      targets.push(value.trim());
+    }
+  };
+  for (const command of aggregate.scheduledCommands) {
+    if (command.kind !== "execute_tool") continue;
+    const payload = command.payload;
+    pushTarget(payload.target);
+    const args = payload.arguments;
+    if (args && typeof args === "object" && !Array.isArray(args)) {
+      const record = args as Record<string, unknown>;
+      pushTarget(record.path);
+      pushTarget(record.file_path);
+    }
+    if (Array.isArray(payload.sourcePaths)) {
+      for (const path of payload.sourcePaths) pushTarget(path);
+    }
+  }
+  const activeRunId = aggregate.run?.identity.runId;
+  for (const job of aggregate.subagents) {
+    if (job.status !== "queued" && job.status !== "running") continue;
+    if (activeRunId && job.run.runId !== activeRunId) continue;
+    for (const path of job.allowedPaths || []) pushTarget(path);
+  }
+  return targets;
+}
+
+function resolveActiveWorkPlanReadyStepIndexes(
+  aggregate: TurnAggregateV1,
+  readyStepIndexes: readonly number[],
+): ReadonlySet<number> {
+  if (aggregate.run?.status !== "running" || readyStepIndexes.length === 0) {
+    return new Set();
+  }
+  if (readyStepIndexes.length === 1) {
+    return new Set(readyStepIndexes);
+  }
+  const steps = aggregate.sealedWorkPlan?.draft.steps || [];
+  const activeTargets = collectActiveExecutionTargets(aggregate);
+  if (activeTargets.length > 0) {
+    const matched = readyStepIndexes.filter((idx) =>
+      (steps[idx]?.targets || []).some((stepTarget) =>
+        activeTargets.some((activeTarget) =>
+          workspacePathsReferToSameFile(activeTarget, stepTarget),
+        ),
+      ),
+    );
+    if (matched.length > 0) {
+      return new Set(matched);
+    }
+  }
+  return new Set([readyStepIndexes[0]!]);
+}
+
 export function deriveRuntimeV2TurnTasks(
   aggregate: TurnAggregateV1 | null | undefined,
   language: "zh" | "en" = "zh",
@@ -331,18 +389,25 @@ export function deriveRuntimeV2TurnTasks(
     const planSucceeded =
       aggregate.run?.status === "completed" &&
       aggregate.terminalOutcome?.resultKind === "success";
-    return aggregate.sealedWorkPlan.draft.steps.map((step, idx) => {
+    const activeReadySteps = resolveActiveWorkPlanReadyStepIndexes(
+      aggregate,
+      coverage?.readyStepIndexes ?? [],
+    );
+    return aggregate.sealedWorkPlan.draft.steps.flatMap((step, idx) => {
+      if (step.operation === "preserve") return [];
       let status: RuntimeV2TurnTaskStatus = "pending";
-      if (planSucceeded || coverage?.completedStepIndexes.includes(idx)) {
+      if (planSucceeded) {
         status = "completed";
-      } else if (coverage?.readyStepIndexes.includes(idx) && aggregate.run?.status === "running") {
+      } else if (coverage?.completedStepIndexes.includes(idx)) {
+        status = "applied";
+      } else if (activeReadySteps.has(idx)) {
         status = "in_progress";
       }
-      return {
+      return [{
         id: `workplan-step-${idx + 1}`,
         title: stripTaskMarkdown(step.title) || summarizeSentence(step.change),
         status,
-      };
+      }];
     });
   }
 

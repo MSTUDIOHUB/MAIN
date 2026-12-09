@@ -7,6 +7,7 @@ import { projectEditorPlayModeFilter } from "../unityValidation";
 import { normalizePlanDocumentRef, type PlanDocumentRef } from "../planDocuments";
 
 export const WORK_PLAN_V1_SCHEMA_VERSION = "work-plan.v1" as const;
+export const WORK_PLAN_SIZE_LIMIT_CODE = "plan_structure_size_limit" as const;
 
 export type WorkPlanOperation = "modify" | "create" | "delete" | "preserve";
 export type WorkPlanValidationKind =
@@ -161,6 +162,7 @@ export interface RuntimeV2PlanReviewCommit {
 }
 
 export interface WorkPlanValidationIssue {
+  readonly code?: typeof WORK_PLAN_SIZE_LIMIT_CODE;
   readonly path: string;
   readonly message: string;
 }
@@ -237,6 +239,7 @@ export function validateWorkPlanDraftV1(
   }
   if (JSON.stringify(draft).length > 14_000) {
     issues.push({
+      code: WORK_PLAN_SIZE_LIMIT_CODE,
       path: "$",
       message: "A WorkPlan must fit the bounded 14,000-character execution contract.",
     });

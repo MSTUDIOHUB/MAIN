@@ -330,3 +330,81 @@ test("hidden skip-intent control prompts do not infer shell directives from embe
   assert.equal(result.effectiveCommandDirective, null);
   assert.deepEqual(harness.calls.preflights, []);
 });
+
+test("post-completion bugfix requests referencing the same feature are never blocked by completed plan continuation", () => {
+  const planContinuationCandidates = [
+    {
+      id: "turn-powerup",
+      title: "Breakout PowerUp",
+      objective: "Implement Breakout PowerUp system",
+      status: "completed",
+    },
+  ];
+  const bugfixInput = "PowerUp有问题，查看console里的错误修复问题";
+  const harness = createHarness({
+    text: bugfixInput,
+    preferredLanguage: "zh",
+    hasWorkspace: true,
+    hasPlanArtifacts: true,
+    planContinuationCandidates,
+    currentTurn: { userPrompt: "Implement PowerUp", status: "done", intent: "plan" },
+  });
+  assert.deepEqual(harness.resolve(), { handled: true, returnValue: true });
+
+  const action = resolveSubmitPreflightEffectAction({
+    effect: harness.calls.preflights[0],
+    preflight: {
+      intent: "execute",
+      confidence: 0.92,
+      semantic: {
+        objective: "排查 Console 报错并修复 PowerUp 问题",
+        workType: "implement",
+        answerFormat: "answer",
+        requiredCapabilities: ["workspace_read", "workspace_write"],
+        forbiddenCapabilities: [],
+        approvalRequiredCapabilities: [],
+      },
+      planContinuation: { kind: "continue", candidateId: "turn-powerup" },
+    },
+    latestInput: bugfixInput,
+    latestMainModeKey: "main_mode",
+    isOriginSessionActive: true,
+    isOriginOwnerCurrent: true,
+  });
+
+  assert.equal(action.kind, "resume");
+  assert.equal(action.options.resolvedIntent, "execute");
+  assert.equal(action.options.planContinuation, undefined);
+
+  const metaContinueHarness = createHarness({
+    text: "继续执行计划",
+    preferredLanguage: "zh",
+    hasWorkspace: true,
+    hasPlanArtifacts: true,
+    planContinuationCandidates,
+  });
+  assert.deepEqual(metaContinueHarness.resolve(), { handled: true, returnValue: true });
+  const metaContinueAction = resolveSubmitPreflightEffectAction({
+    effect: metaContinueHarness.calls.preflights[0],
+    preflight: {
+      intent: "execute",
+      confidence: 0.9,
+      semantic: {
+        objective: "继续执行计划",
+        workType: "implement",
+        answerFormat: "answer",
+        requiredCapabilities: ["workspace_read", "workspace_write"],
+        forbiddenCapabilities: [],
+        approvalRequiredCapabilities: [],
+      },
+      planContinuation: { kind: "continue", candidateId: "turn-powerup" },
+    },
+    latestInput: "继续执行计划",
+    latestMainModeKey: "main_mode",
+    isOriginSessionActive: true,
+    isOriginOwnerCurrent: true,
+  });
+  assert.equal(metaContinueAction.kind, "conclude_without_execution");
+  assert.equal(metaContinueAction.resultKind, "blocked");
+  assert.match(metaContinueAction.summary, /没有可续跑的剩余工作/);
+});

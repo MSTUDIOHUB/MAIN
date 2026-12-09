@@ -51,6 +51,7 @@ MAIN 根据实际修改和验证结果汇总交付情况，包括测试、编译
 | 能力 | 使用方式 |
 | --- | --- |
 | 文件、Git 与终端 | 搜索和编辑项目文件，查看 Git 状态与 Diff。用 Shell 运行测试或构建，用交互式终端（PTY）运行开发服务器等长驻进程。[Git 工作流](docs/main-manual/git-workflows.md) · [终端与工具](docs/main-manual/terminal-and-tools.md) |
+| MAIN Canvas | 从左上角切换到 Canvas，将对话回复、项目文件、素材与网页整理成卡片。用连线为笔记、表格和外部工具指定上游资料。[Canvas 使用指南](docs/main-manual/canvas.md) |
 | 浏览器验证 | 检查可访问页面的 DOM、控制台和交互结果，配合项目命令验证 Web 改动。[工具参考](docs/main-manual/tools-reference.md) |
 | 知识库 | 输入 `#` 为当前消息选择个人资料。通过输入框下方的「引擎 API」给工作区关联手册并查看官方正文、来源和文档版本。[知识库](docs/main-manual/knowledge-base.md) |
 | Skills 与 MCP | 关联本地 `SKILL.md`，或从 ZIP、GitHub 添加技能包。输入 `$` 为当前消息选择技能。配置 MCP 服务器接入外部工具。[技能与协议包](docs/main-manual/skills-and-protocols.md) · [MCP 服务器](docs/main-manual/mcp.md) |

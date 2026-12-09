@@ -1,5 +1,6 @@
 export type StudioHexCheckboxStatus =
   | "completed"
+  | "applied"
   | "done"
   | "skipped"
   | "in_progress"
@@ -12,6 +13,7 @@ export type StudioHexCheckboxStatus =
 
 export type NormalizedStudioHexStatus =
   | "completed"
+  | "applied"
   | "in_progress"
   | "pending"
   | "failed"
@@ -39,6 +41,9 @@ export function normalizeStudioHexStatus(
   const value = String(status || "").toLowerCase();
   if (value === "completed" || value === "done" || value === "skipped") {
     return "completed";
+  }
+  if (value === "applied") {
+    return "applied";
   }
   if (value === "in_progress" || value === "running") {
     return "in_progress";
@@ -80,6 +85,29 @@ export default function StudioHexCheckbox({
         className={`shrink-0 theme-text ${sizeClass} ${className}`.trim()}
       >
         <path d={STUDIO_HEX_CAVITY_PATH} fill="currentColor" fillOpacity={0.18} />
+        <path d={STUDIO_HEX_OUTLINE_PATH} fill="currentColor" />
+        <polyline
+          points="204 261 243 299 316 221"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="30"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+
+  if (normalizedStatus === "applied") {
+    return (
+      <svg
+        viewBox="104 74 310 370"
+        aria-hidden="true"
+        data-testid="studio-hex-checkbox"
+        data-hex-status="applied"
+        className={`shrink-0 theme-text ${sizeClass} ${className}`.trim()}
+      >
+        <path d={STUDIO_HEX_CAVITY_PATH} fill="currentColor" fillOpacity={0.1} />
         <path d={STUDIO_HEX_OUTLINE_PATH} fill="currentColor" />
         <polyline
           points="204 261 243 299 316 221"

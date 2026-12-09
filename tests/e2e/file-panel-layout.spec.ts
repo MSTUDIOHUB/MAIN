@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 test.use({ viewport: { width: 1500, height: 900 } });
 
@@ -30,6 +30,9 @@ test.beforeEach(async ({ page }) => {
     };
     const openExternalCalls: string[] = [];
     const openExternalFailures: Record<string, string> = {};
+    const fileReads: Array<{ path: string; startLine: number }> = [];
+    let releaseFirstFileRead: (() => void) | undefined;
+    let holdFirstFileRead = false;
     const plansPath = `${workspace}/.MAIN/plans`;
     const planName = "plan-248825707b4d324172618f22";
     const planPath = `${plansPath}/${planName}`;
@@ -52,6 +55,13 @@ test.beforeEach(async ({ page }) => {
 
     (window as any).__FILE_PANEL_TEST__ = {
       deleteCalls,
+      fileReads,
+      holdFirstFileRead() {
+        holdFirstFileRead = true;
+      },
+      releaseFirstFileRead() {
+        releaseFirstFileRead?.();
+      },
       addRootFile(name: string, content = "generated\n") {
         const path = `${workspace}/${name}`;
         files[path] = content;
@@ -77,7 +87,8 @@ test.beforeEach(async ({ page }) => {
         openExternalFailures[path] = message;
       },
       addPlanDocument() {
-        rootNodes.push({ name: ".MAIN", path: `${workspace}/.MAIN`, is_dir: true });
+        const mainPath = `${workspace}/.MAIN`;
+        if (!rootNodes.some(node => node.path === mainPath)) rootNodes.push({ name: ".MAIN", path: mainPath, is_dir: true });
         childNodes[`${workspace}/.MAIN`] = [{ name: "plans", path: plansPath, is_dir: true }];
         childNodes[plansPath] = [
           { name: planName, path: planPath, is_dir: true },
@@ -154,21 +165,32 @@ test.beforeEach(async ({ page }) => {
         throw new Error(`ENOENT: ${path}`);
       }
       if (cmd === "get_file_metadata") {
-        const path = String(args?.path ?? "");
-        if (!Object.prototype.hasOwnProperty.call(files, path)) throw new Error(`ENOENT: ${path}`);
+        const requestedPath = String(args?.path ?? "");
+        const path = requestedPath.startsWith("/") ? requestedPath : `${args?.workspace}/${requestedPath}`;
+        if (!Object.prototype.hasOwnProperty.call(files, path)) throw new Error(`FILE_METADATA_NOT_FOUND: ${path}`);
         return {
           path,
           sizeBytes: files[path].length,
           modifiedMs: Date.now(),
         };
       }
+      if (cmd === "glob_search" && args?.workspace === workspace && args?.pattern === "**/helper.ts") {
+        return ["src/utils/helper.ts"];
+      }
       if (cmd === "read_file_window") {
-        const path = String(args?.path ?? "");
+        const requestedPath = String(args?.path ?? "");
+        const path = requestedPath.startsWith("/") ? requestedPath : `${args?.workspace}/${requestedPath}`;
+        if (requestedPath === "helper.ts") throw new Error(`READ_TARGET_NOT_FOUND: ${path}`);
         if (!Object.prototype.hasOwnProperty.call(files, path)) throw new Error(`ENOENT: ${path}`);
         const content = files[path];
         const lines = content.split(/\r?\n/);
         if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
         const startLine = Math.max(1, Number(args?.startLine ?? 1) || 1);
+        fileReads.push({ path, startLine });
+        if (holdFirstFileRead) {
+          holdFirstFileRead = false;
+          await new Promise<void>(resolve => { releaseFirstFileRead = resolve; });
+        }
         const maxLines = Math.max(1, Number(args?.maxLines ?? 240) || 240);
         const maxChars = Math.max(1, Number(args?.maxChars ?? 12000) || 12000);
         const requestedEndLine = Math.min(lines.length, startLine + maxLines - 1);
@@ -230,6 +252,112 @@ test.beforeEach(async ({ page }) => {
       return null;
     };
   });
+});
+
+async function showAssistantMarkdown(page: Page, markdown: string, userText?: string) {
+  await page.goto("/?e2eScenario=diff-reload-summary");
+  const chat = page.getByTestId("chat-scroll-container");
+  await expect(chat.getByText("已完成三个文件的修改，你可以在摘要卡中查看每个文件的 Diff。")).toBeVisible();
+  await page.evaluate(async ({ content, prompt }) => {
+    const storeUrl = performance.getEntriesByType("resource")
+      .filter(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts").at(-1)?.name ?? "/src/store/useAppStore.ts";
+    const { useAppStore } = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
+    useAppStore.setState(state => ({
+      taskFlow: state.taskFlow.map(block => {
+        if (block.type === "agent") return { ...block, content };
+        if (block.type === "user" && prompt) return { ...block, content: prompt };
+        return block;
+      }),
+    }));
+  }, { content: markdown, prompt: userText });
+  return chat;
+}
+
+test("chat file references use short links and open the right-side file preview", async ({ page }, testInfo) => {
+  const chat = await showAssistantMarkdown(page, [
+    "已修改`src/main.ts:2`、src/utils/helper.ts。详见[项目说明](README.md)和[外部文档](https://example.com/docs)。",
+    "另有 helper.ts 可供检查。",
+    "",
+    "```text",
+    "src/server/fenced.ts",
+    "```",
+  ].join("\n"), "请检查src/generated.ts。谢谢");
+
+  const links = chat.getByTestId("chat-file-link");
+  await expect(links).toHaveCount(5);
+  const userMessage = chat.getByTestId("user-message-content");
+  const userLink = userMessage.getByRole("link", { name: "generated.ts" });
+  await expect(userLink).toHaveAttribute("data-file-path", "src/generated.ts");
+  await expect(userMessage).toHaveText("请检查generated.ts。谢谢");
+  const entry = links.filter({ hasText: /^main\.ts(?::2)?$/ });
+  const helper = links.and(chat.locator('[data-file-path="src/utils/helper.ts"]'));
+  const shortHelper = links.and(chat.locator('[data-file-path="helper.ts"]'));
+  const readme = links.filter({ hasText: /^项目说明$/ });
+  await expect(entry).toHaveAttribute("data-file-path", "src/main.ts");
+  await expect(entry).toHaveAttribute("title", /^src\/main\.ts(?:[:#].*)?$/);
+  await expect(helper).toHaveText("helper.ts");
+  await expect(shortHelper).toHaveText("helper.ts");
+  await expect(readme).toHaveAttribute("data-file-path", "README.md");
+  await expect(chat.getByRole("link", { name: "外部文档" })).toHaveAttribute("href", "https://example.com/docs");
+  await expect(chat.locator("[data-file-path='src/server/fenced.ts']")).toHaveCount(0);
+  await expect(chat.getByText("src/server/fenced.ts")).toBeVisible();
+
+  for (const mode of ["light", "dark", "black"] as const) {
+    await page.evaluate((theme) => (window as any).__CODELY_E2E__.setThemeMode(theme), mode);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", mode);
+    await expect(entry).toBeVisible();
+    const highlight = await entry.evaluate(element => getComputedStyle(element).color !== getComputedStyle(element.parentElement!).color);
+    expect(highlight).toBe(true);
+    await entry.locator("..").screenshot({ path: testInfo.outputPath(`chat-file-links-${mode}.png`) });
+  }
+
+  await entry.press("Enter");
+  const panel = page.getByTestId("file-panel");
+  await expect(panel.getByText(/第 2-\d+ 行/)).toBeVisible();
+  await expect(panel.getByText(/new main/)).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__FILE_PANEL_TEST__.fileReads)).toContainEqual({
+    path: "/tmp/e2e-diff-reload/src/main.ts", startLine: 2,
+  });
+  await shortHelper.click();
+  await expect(panel.getByText(/after/)).toBeVisible();
+  await panel.getByRole("button", { name: "关闭文件面板" }).click();
+
+  await page.setViewportSize({ width: 1000, height: 900 });
+  await readme.click();
+  await expect(panel).toBeVisible();
+  await expect(panel).toHaveCSS("position", "fixed");
+  await expect(panel.getByText("Initial workspace note.")).toBeVisible();
+  await expect(page).toHaveURL(/e2eScenario=diff-reload-summary/);
+});
+
+test("a late file preview response leaves the latest chat link's line selected", async ({ page }) => {
+  const chat = await showAssistantMarkdown(page, "[声明](src/main.ts:1) 和 [返回值](src/main.ts:2)");
+  await page.evaluate(() => (window as any).__FILE_PANEL_TEST__.holdFirstFileRead());
+  await chat.getByRole("link", { name: "声明", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__FILE_PANEL_TEST__.fileReads)).toContainEqual({
+    path: "/tmp/e2e-diff-reload/src/main.ts", startLine: 1,
+  });
+  await chat.getByRole("link", { name: "返回值", exact: true }).click();
+  const panel = page.getByTestId("file-panel");
+  const secondLineWindow = panel.getByText(/第 2-\d+ 行/);
+  await expect(secondLineWindow).toBeVisible();
+
+  await page.evaluate(async () => {
+    (window as any).__FILE_PANEL_TEST__.releaseFirstFileRead();
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+  });
+  await expect(secondLineWindow).toBeVisible();
+  await expect(panel.getByText(/function main/)).toHaveCount(0);
+});
+
+test("a chat image reference uses the workspace-verified asset path", async ({ page }) => {
+  const chat = await showAssistantMarkdown(page, "截图见 `overview.png`。");
+  const imagePath = await page.evaluate(() => (window as any).__FILE_PANEL_TEST__.addRootFile("overview.png", "mock image bytes"));
+  await chat.getByRole("link", { name: "overview.png", exact: true }).click();
+  const preview = page.getByTestId("file-panel").locator('img[alt="overview.png"]');
+  await expect(preview).toHaveAttribute("src", `asset://localhost/${imagePath}`);
+  expect(await page.evaluate(() => (window as any).__FILE_PANEL_TEST__.fileReads)).not.toContainEqual({ path: imagePath, startLine: 1 });
 });
 
 test("large file viewer renders a bounded window and loads the next window on demand", async ({ page }) => {
@@ -424,8 +552,10 @@ test("file viewer wrap switch supports Space and Enter while changing long-line 
 
 test("paused unapproved plan turns do not block plan file cleanup while actively executing turns show notice", async ({ page }) => {
   await page.goto("/?e2eScenario=diff-reload-summary");
-  await page.evaluate(async () => {
-    const store = await import("/src/store/useAppStore.ts");
+  const storeUrl = await page.evaluate(() => performance.getEntriesByType("resource")
+    .filter(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts").at(-1)?.name ?? "/src/store/useAppStore.ts");
+  await page.evaluate(async storeUrl => {
+    const store = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
     const state = store.useAppStore.getState();
     (window as any).__FILE_PANEL_TEST__.addPlanDocument();
     store.useAppStore.setState({
@@ -448,7 +578,7 @@ test("paused unapproved plan turns do not block plan file cleanup while actively
     });
     expectTruthy(state.currentWorkspace);
     function expectTruthy(v: unknown) { if (!v) throw new Error("missing workspace"); }
-  });
+  }, storeUrl);
 
   await page.getByRole("button", { name: "文件", exact: true }).click();
   const panel = page.getByTestId("file-panel");
@@ -465,8 +595,8 @@ test("paused unapproved plan turns do not block plan file cleanup while actively
   expect(calls).toHaveLength(1);
   expect(calls[0].protectedTurnIds).toBeUndefined();
 
-  await page.evaluate(async () => {
-    const store = await import("/src/store/useAppStore.ts");
+  await page.evaluate(async storeUrl => {
+    const store = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
     (window as any).__FILE_PANEL_TEST__.addPlanDocument();
     store.useAppStore.setState({
       isGenerating: true,
@@ -478,7 +608,7 @@ test("paused unapproved plan turns do not block plan file cleanup while actively
         planDocument: { kind: "plan", documentId: "plan-248825707b4d324172618f22" },
       }] as any,
     });
-  });
+  }, storeUrl);
   await panel.getByRole("button", { name: "刷新", exact: true }).click();
   await expect(plan).toBeVisible();
   await cleanup.click();

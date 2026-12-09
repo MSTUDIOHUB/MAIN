@@ -243,3 +243,29 @@ export function knowledgeSearchTraceFields(output: unknown) {
     hydratedCount: Number.isSafeInteger(result.hydratedCount) ? result.hydratedCount : 0,
   };
 }
+
+/** Describe the excerpts delivered in this receipt, independently of a bound
+ * manual, catalog pointers, or whether the final answer cites the excerpts. */
+export function knowledgeToolReceiptSummary(output: unknown, language: "zh" | "en"): string | undefined {
+  let result = output;
+  if (typeof result === "string") {
+    try { result = JSON.parse(result) as unknown; }
+    catch { return; }
+  }
+  if (!result || typeof result !== "object" || Array.isArray(result)) return;
+  const record = result as { hits?: unknown[]; citation?: unknown };
+  const hits = (Array.isArray(record.hits) ? record.hits : [record]).filter((hit): hit is KnowledgeContextHit =>
+    !!hit && typeof hit === "object" && "citation" in hit &&
+    !!hit.citation && typeof hit.citation === "object" && "chunkId" in hit.citation &&
+    typeof hit.citation.chunkId === "string" && !!hit.citation.chunkId &&
+    "text" in hit && typeof hit.text === "string" && !!hit.text.trim());
+  const zh = language === "zh";
+  if (!hits.length) return Array.isArray(record.hits)
+    ? (zh ? "已检索资料，未返回正文片段" : "Sources searched, no excerpts returned")
+    : undefined;
+  const titles = [...new Set(hits.map(({ citation }) => citation.sourceTitle)
+    .filter((title): title is string => typeof title === "string" && !!title.trim())
+    .map(title => title.replace(/\s+/g, " ").trim().slice(0, 100)))].slice(0, 2);
+  const label = zh ? `已检索资料 · ${hits.length} 个带出处的片段` : `Sources retrieved · ${hits.length} excerpt(s) with citations`;
+  return [label, ...titles].join(" · ");
+}

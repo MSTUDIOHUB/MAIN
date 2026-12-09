@@ -1,0 +1,948 @@
+use crate::{
+    canonicalize_workspace_dir, encode_base64, image_attachment_mime,
+    is_supported_image_attachment_path, open_regular_workspace_file, run_file_read_io,
+};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tauri::{AppHandle, Manager};
+
+const GLOBAL_SCOPE: &str = "__MAIN_GLOBAL_CHAT__";
+const MIN_BOARD_SCHEMA_VERSION: u32 = 1;
+const BOARD_SCHEMA_VERSION: u32 = 2;
+const MAX_NODE_DIMENSION: f64 = 20_000.0;
+const MAX_TABLE_COLUMNS: usize = 64;
+const MAX_TABLE_ROWS: usize = 2000;
+const MAX_BOARD_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_JS_REVISION: i64 = (1 << 53) - 1;
+
+#[derive(Serialize)]
+pub(crate) struct StoredCanvasBoard {
+    revision: i64,
+    board: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Board {
+    schema_version: u32,
+    nodes: Vec<Node>,
+    edges: Vec<Edge>,
+    viewport: Viewport,
+}
+
+#[derive(Deserialize)]
+struct Viewport {
+    x: f64,
+    y: f64,
+    zoom: f64,
+}
+
+#[derive(Deserialize)]
+struct Node {
+    id: String,
+    x: f64,
+    y: f64,
+    #[serde(default)]
+    width: Option<f64>,
+    #[serde(default)]
+    height: Option<f64>,
+    #[serde(rename = "title")]
+    _title: String,
+    #[serde(flatten)]
+    content: NodeContent,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum NodeContent {
+    Note {
+        #[serde(rename = "markdown")]
+        _markdown: String,
+        source: Option<NoteSource>,
+        #[serde(default, rename = "prompt")]
+        _prompt: Option<String>,
+        #[serde(default, rename = "modelRef")]
+        _model_ref: Option<String>,
+    },
+    File {
+        path: String,
+    },
+    Table {
+        columns: Vec<TableColumn>,
+        rows: Vec<TableRow>,
+        #[serde(default, rename = "prompt")]
+        _prompt: Option<String>,
+        #[serde(default, rename = "modelRef")]
+        _model_ref: Option<String>,
+        #[serde(default)]
+        binding: Option<TableBinding>,
+    },
+    Asset {
+        #[serde(rename = "assetId")]
+        asset_id: String,
+        #[serde(rename = "fileName")]
+        file_name: String,
+        #[serde(rename = "mime")]
+        _mime: String,
+        #[serde(rename = "assetKind")]
+        asset_kind: String,
+        #[serde(rename = "sizeBytes")]
+        _size_bytes: u64,
+    },
+    Web {
+        url: String,
+        #[serde(default, rename = "fetchedTitle")]
+        _fetched_title: Option<String>,
+        #[serde(default, rename = "markdown")]
+        _markdown: String,
+    },
+    #[serde(rename = "tool")]
+    Tool {
+        #[serde(default, rename = "serverName")]
+        _server_name: String,
+        #[serde(default, rename = "toolName")]
+        _tool_name: Option<String>,
+        #[serde(default)]
+        arguments: Option<String>,
+        #[serde(default, rename = "prompt")]
+        _prompt: Option<String>,
+        #[serde(default, rename = "modelRef")]
+        _model_ref: Option<String>,
+        #[serde(default, rename = "outputDir")]
+        output_dir: Option<String>,
+        #[serde(default, rename = "lastOutput")]
+        _last_output: Option<String>,
+    },
+}
+
+#[derive(Deserialize)]
+struct TableColumn {
+    id: String,
+    #[serde(rename = "name")]
+    _name: String,
+}
+
+#[derive(Deserialize)]
+struct TableRow {
+    id: String,
+    #[serde(rename = "cells")]
+    _cells: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct TableBinding {
+    path: String,
+    format: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoteSource {
+    session_key: String,
+    turn_id: Option<String>,
+    message_id: String,
+}
+
+#[derive(Deserialize)]
+struct Edge {
+    id: String,
+    source: String,
+    target: String,
+}
+
+struct CanvasStore(Connection);
+
+impl CanvasStore {
+    fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| format!("CANVAS_STORAGE: {error}"))?;
+        }
+        let connection = Connection::open(path).map_err(database_error)?;
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(database_error)?;
+        connection
+            .execute(
+                "CREATE TABLE IF NOT EXISTS canvas_boards (
+                    scope TEXT PRIMARY KEY NOT NULL,
+                    revision INTEGER NOT NULL CHECK (revision > 0),
+                    document TEXT NOT NULL
+                )",
+                [],
+            )
+            .map_err(database_error)?;
+        Ok(Self(connection))
+    }
+
+    fn load(&self, scope: &str) -> Result<Option<StoredCanvasBoard>, String> {
+        validate_scope(scope)?;
+        let row = self
+            .0
+            .query_row(
+                "SELECT revision, document FROM canvas_boards WHERE scope = ?1",
+                [scope],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(database_error)?;
+        let Some((revision, json)) = row else {
+            return Ok(None);
+        };
+        if !(1..=MAX_JS_REVISION).contains(&revision) || json.len() > MAX_BOARD_BYTES {
+            return Err("CANVAS_INVALID_BOARD: Invalid stored revision or document size.".into());
+        }
+        let board = serde_json::from_str(&json)
+            .map_err(|error| format!("CANVAS_INVALID_BOARD: {error}"))?;
+        validate_board(scope, &board)?;
+        Ok(Some(StoredCanvasBoard { revision, board }))
+    }
+
+    fn save(&mut self, scope: &str, expected_revision: i64, board: Value) -> Result<i64, String> {
+        validate_scope(scope)?;
+        let revision = expected_revision
+            .checked_add(1)
+            .filter(|revision| (1..=MAX_JS_REVISION).contains(revision))
+            .ok_or("CANVAS_INVALID_BOARD: Revision cannot be incremented.")?;
+        let document = serde_json::to_string(&board)
+            .map_err(|error| format!("CANVAS_INVALID_BOARD: {error}"))?;
+        if document.len() > MAX_BOARD_BYTES {
+            return Err("CANVAS_INVALID_BOARD: Board exceeds 8 MiB.".into());
+        }
+        validate_board(scope, &board)?;
+
+        let transaction = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        let current = transaction
+            .query_row(
+                "SELECT revision FROM canvas_boards WHERE scope = ?1",
+                [scope],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(database_error)?
+            .unwrap_or(0);
+        if current != expected_revision {
+            return Err(format!(
+                "CANVAS_REVISION_CONFLICT: Expected revision {expected_revision}, found {current}."
+            ));
+        }
+        transaction
+            .execute(
+                "INSERT INTO canvas_boards (scope, revision, document) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (scope) DO UPDATE
+                 SET revision = excluded.revision, document = excluded.document",
+                params![scope, revision, document],
+            )
+            .map_err(database_error)?;
+        transaction.commit().map_err(database_error)?;
+        Ok(revision)
+    }
+}
+
+fn database_error(error: rusqlite::Error) -> String {
+    format!("CANVAS_STORAGE: {error}")
+}
+
+fn validate_scope(scope: &str) -> Result<(), String> {
+    if scope == GLOBAL_SCOPE || Path::new(scope).is_absolute() && !scope.contains('\0') {
+        return Ok(());
+    }
+    Err("CANVAS_INVALID_SCOPE: A project root or the global scope is required.".into())
+}
+
+pub(crate) fn validate_file_path(path: &str) -> Result<(), String> {
+    let has_drive_prefix = path.as_bytes().get(1) == Some(&b':');
+    if path.trim().is_empty()
+        || path.starts_with(['/', '\\'])
+        || has_drive_prefix
+        || path.chars().any(char::is_control)
+        || path
+            .split(['/', '\\'])
+            .any(|part| matches!(part, "" | "." | ".."))
+        || cfg!(windows) && path.contains(':')
+    {
+        return Err("CANVAS_INVALID_PATH: A project-relative file path is required.".into());
+    }
+    Ok(())
+}
+
+fn valid_identity(value: &str) -> bool {
+    !value.trim().is_empty() && !value.chars().any(char::is_control)
+}
+
+fn validate_dimension(value: Option<f64>) -> bool {
+    value.is_none_or(|value| value.is_finite() && value > 0.0 && value <= MAX_NODE_DIMENSION)
+}
+
+fn invalid_board(message: &str) -> String {
+    format!("CANVAS_INVALID_BOARD: {message}")
+}
+
+fn validate_node_content(scope: &str, content: &NodeContent) -> Result<(), String> {
+    match content {
+        NodeContent::File { path } => {
+            if scope == GLOBAL_SCOPE {
+                return Err(invalid_board("A global board cannot contain project files."));
+            }
+            validate_file_path(path)?;
+        }
+        NodeContent::Note {
+            source: Some(source),
+            ..
+        } if !valid_identity(&source.session_key)
+            || !valid_identity(&source.message_id)
+            || source
+                .turn_id
+                .as_deref()
+                .is_some_and(|id| !valid_identity(id)) =>
+        {
+            return Err(invalid_board("Invalid note source."));
+        }
+        NodeContent::Note { .. } => {}
+        NodeContent::Table {
+            columns,
+            rows,
+            binding,
+            ..
+        } => {
+            if columns.is_empty() || columns.len() > MAX_TABLE_COLUMNS || rows.len() > MAX_TABLE_ROWS
+            {
+                return Err(invalid_board("Invalid table dimensions."));
+            }
+            let mut column_ids = HashSet::new();
+            if columns
+                .iter()
+                .any(|column| !valid_identity(&column.id) || !column_ids.insert(column.id.as_str()))
+            {
+                return Err(invalid_board("Invalid or duplicate table column."));
+            }
+            let mut row_ids = HashSet::new();
+            if rows
+                .iter()
+                .any(|row| !valid_identity(&row.id) || !row_ids.insert(row.id.as_str()))
+            {
+                return Err(invalid_board("Invalid or duplicate table row."));
+            }
+            if let Some(binding) = binding {
+                if scope == GLOBAL_SCOPE {
+                    return Err(invalid_board(
+                        "A global board cannot bind tables to project files.",
+                    ));
+                }
+                validate_file_path(&binding.path)?;
+                if !matches!(binding.format.as_str(), "json" | "csv") {
+                    return Err(invalid_board("Invalid table binding format."));
+                }
+            }
+        }
+        NodeContent::Asset {
+            asset_id,
+            file_name,
+            asset_kind,
+            ..
+        } => {
+            if !crate::canvas_assets::is_valid_asset_id(asset_id)
+                || !valid_identity(file_name)
+                || !matches!(
+                    asset_kind.as_str(),
+                    "image" | "text" | "tabular" | "document"
+                )
+            {
+                return Err(invalid_board("Invalid asset reference."));
+            }
+        }
+        NodeContent::Web { url, .. } => {
+            let valid = url::Url::parse(url)
+                .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
+            if !valid {
+                return Err(invalid_board("Web nodes require an http or https URL."));
+            }
+        }
+        NodeContent::Tool {
+            arguments,
+            output_dir,
+            ..
+        } => {
+            if let Some(dir) = output_dir.as_deref().filter(|dir| !dir.trim().is_empty()) {
+                if scope == GLOBAL_SCOPE {
+                    return Err(invalid_board(
+                        "A global board cannot target project output directories.",
+                    ));
+                }
+                validate_file_path(dir)?;
+            }
+            if let Some(raw) = arguments.as_deref().filter(|raw| !raw.trim().is_empty()) {
+                let parsed: Value = serde_json::from_str(raw)
+                    .map_err(|_| invalid_board("Tool arguments must be a valid JSON object."))?;
+                if !parsed.is_object() {
+                    return Err(invalid_board(
+                        "Tool arguments must be a valid JSON object.",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_board(scope: &str, value: &Value) -> Result<(), String> {
+    let board: Board =
+        Board::deserialize(value).map_err(|error| format!("CANVAS_INVALID_BOARD: {error}"))?;
+    if !(MIN_BOARD_SCHEMA_VERSION..=BOARD_SCHEMA_VERSION).contains(&board.schema_version) {
+        return Err(invalid_board("Unsupported board schema version."));
+    }
+    if !board.viewport.x.is_finite()
+        || !board.viewport.y.is_finite()
+        || !(0.1..=5.0).contains(&board.viewport.zoom)
+    {
+        return Err(invalid_board("Invalid viewport."));
+    }
+    let mut node_ids = HashSet::new();
+    for node in &board.nodes {
+        if !valid_identity(&node.id)
+            || !node.x.is_finite()
+            || !node.y.is_finite()
+            || !validate_dimension(node.width)
+            || !validate_dimension(node.height)
+        {
+            return Err(invalid_board("Invalid node identity, position or size."));
+        }
+        if !node_ids.insert(node.id.as_str()) {
+            return Err(invalid_board("Duplicate node identity."));
+        }
+        validate_node_content(scope, &node.content)?;
+    }
+    let mut edge_ids = HashSet::new();
+    let mut pairs = HashSet::new();
+    for edge in &board.edges {
+        if !valid_identity(&edge.id)
+            || !edge_ids.insert(edge.id.as_str())
+            || !pairs.insert((edge.source.as_str(), edge.target.as_str()))
+            || edge.source == edge.target
+            || !node_ids.contains(edge.source.as_str())
+            || !node_ids.contains(edge.target.as_str())
+        {
+            return Err(invalid_board(
+                "Edges must be unique, connect two distinct existing nodes.",
+            ));
+        }
+    }
+    // Kahn's algorithm: every node must be removable, otherwise there is a cycle.
+    let mut in_degree: HashMap<&str, usize> = node_ids.iter().map(|id| (*id, 0)).collect();
+    let mut outgoing: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in &board.edges {
+        *in_degree.entry(edge.target.as_str()).or_default() += 1;
+        outgoing
+            .entry(edge.source.as_str())
+            .or_default()
+            .push(edge.target.as_str());
+    }
+    let mut ready: Vec<&str> = in_degree
+        .iter()
+        .filter(|(_, degree)| **degree == 0)
+        .map(|(id, _)| *id)
+        .collect();
+    let mut visited = 0;
+    while let Some(id) = ready.pop() {
+        visited += 1;
+        for target in outgoing.get(id).into_iter().flatten() {
+            let degree = in_degree.entry(target).or_default();
+            *degree -= 1;
+            if *degree == 0 {
+                ready.push(target);
+            }
+        }
+    }
+    if visited != node_ids.len() {
+        return Err(invalid_board("Graph edges cannot form a cycle."));
+    }
+    Ok(())
+}
+
+pub(crate) fn storage_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let app_data = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("CANVAS_STORAGE: {error}"))?;
+    Ok(app_data.join("canvas").join("canvas-store.sqlite3"))
+}
+
+pub(crate) async fn run_storage_io<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(operation)
+        .await
+        .map_err(|error| format!("CANVAS_STORAGE: {error}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn load_canvas_board(
+    app: AppHandle,
+    scope: String,
+) -> Result<Option<StoredCanvasBoard>, String> {
+    let path = storage_path(&app)?;
+    run_storage_io(move || CanvasStore::open(&path)?.load(&scope)).await
+}
+
+#[tauri::command]
+pub(crate) async fn save_canvas_board(
+    app: AppHandle,
+    scope: String,
+    expected_revision: i64,
+    board: Value,
+) -> Result<i64, String> {
+    let path = storage_path(&app)?;
+    run_storage_io(move || CanvasStore::open(&path)?.save(&scope, expected_revision, board)).await
+}
+
+fn read_canvas_image_in_workspace(path: &str, workspace: &Path) -> Result<String, String> {
+    validate_file_path(path)?;
+    let image_path = Path::new(path);
+    if !is_supported_image_attachment_path(image_path) {
+        return Err("CANVAS_IMAGE_UNSUPPORTED: Only PNG and JPEG are supported.".into());
+    }
+    let mut bytes = Vec::new();
+    open_regular_workspace_file(path, workspace)?
+        .take(MAX_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("CANVAS_IMAGE_READ: {error}"))?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err("CANVAS_IMAGE_READ: Image exceeds 16 MiB.".into());
+    }
+    let mime = image_attachment_mime(image_path);
+    let signature: &[u8] = match mime {
+        "image/png" => b"\x89PNG\r\n\x1a\n",
+        _ => b"\xff\xd8\xff",
+    };
+    if !bytes.starts_with(signature) {
+        return Err(
+            "CANVAS_IMAGE_UNSUPPORTED: The image contents do not match its file type.".into(),
+        );
+    }
+    Ok(format!("data:{mime};base64,{}", encode_base64(&bytes)))
+}
+
+#[tauri::command]
+pub(crate) async fn read_canvas_image(scope: String, path: String) -> Result<String, String> {
+    validate_scope(&scope)?;
+    if scope == GLOBAL_SCOPE {
+        return Err("CANVAS_INVALID_SCOPE: A project root is required to read an image.".into());
+    }
+    run_file_read_io(move || {
+        let workspace = canonicalize_workspace_dir(&scope)?;
+        read_canvas_image_in_workspace(&path, &workspace)
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn note(id: &str) -> Value {
+        json!({
+            "id": id, "kind": "note", "title": "Draft", "x": 4.5, "y": -6,
+            "markdown": "# Draft",
+            "source": {"sessionKey": "session", "turnId": "turn", "messageId": "message"}
+        })
+    }
+
+    fn file(id: &str, path: &str) -> Value {
+        json!({"id": id, "kind": "file", "title": "Source", "x": 0, "y": 0, "path": path})
+    }
+
+    fn board(nodes: Vec<Value>, edges: Vec<Value>) -> Value {
+        json!({
+            "schemaVersion": 1,
+            "nodes": nodes,
+            "edges": edges,
+            "viewport": {"x": 0, "y": 0, "zoom": 1}
+        })
+    }
+
+    #[test]
+    fn isolates_scopes_and_rejects_stale_writers_across_connections() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("canvas").join("state.sqlite3");
+        let workspace = temp.path().join("project");
+        let workspace_scope = workspace.to_str().unwrap();
+        let sibling = temp.path().join("other");
+        let mut first = CanvasStore::open(&database).unwrap();
+        let mut second = CanvasStore::open(&database).unwrap();
+        let global_board = board(vec![note("n1")], vec![]);
+        let project_board = board(
+            vec![file("f1", "src/config.ts"), note("n1")],
+            vec![json!({"id": "e1", "source": "f1", "target": "n1"})],
+        );
+
+        assert!(first.load(workspace_scope).unwrap().is_none());
+        assert_eq!(
+            first.save(GLOBAL_SCOPE, 0, global_board.clone()).unwrap(),
+            1
+        );
+        assert_eq!(
+            first
+                .save(workspace_scope, 0, project_board.clone())
+                .unwrap(),
+            1
+        );
+        let error = second
+            .save(workspace_scope, 0, board(vec![], vec![]))
+            .unwrap_err();
+        assert!(error.starts_with("CANVAS_REVISION_CONFLICT:"));
+        let saved = second.load(workspace_scope).unwrap().unwrap();
+        assert_eq!(saved.revision, 1);
+        assert_eq!(saved.board, project_board);
+        assert_eq!(
+            second
+                .save(workspace_scope, 1, board(vec![], vec![]))
+                .unwrap(),
+            2
+        );
+
+        drop(first);
+        drop(second);
+        let reopened = CanvasStore::open(&database).unwrap();
+        assert_eq!(reopened.load(workspace_scope).unwrap().unwrap().revision, 2);
+        assert_eq!(
+            reopened.load(GLOBAL_SCOPE).unwrap().unwrap().board,
+            global_board
+        );
+        assert!(reopened.load(sibling.to_str().unwrap()).unwrap().is_none());
+    }
+
+    fn board_v2(nodes: Vec<Value>, edges: Vec<Value>) -> Value {
+        let mut value = board(nodes, edges);
+        value["schemaVersion"] = json!(2);
+        value
+    }
+
+    fn edge(id: &str, source: &str, target: &str) -> Value {
+        json!({"id": id, "source": source, "target": target})
+    }
+
+    fn table(id: &str) -> Value {
+        json!({
+            "id": id, "kind": "table", "title": "Table", "x": 0, "y": 0,
+            "columns": [{"id": "c1", "name": "Name"}, {"id": "c2", "name": "Qty"}],
+            "rows": [{"id": "r1", "cells": {"c1": "a", "c2": "1"}}],
+            "prompt": "Summarize", "modelRef": "model-1"
+        })
+    }
+
+    fn web(id: &str, url: &str) -> Value {
+        json!({
+            "id": id, "kind": "web", "title": "Page", "x": 0, "y": 0,
+            "url": url, "fetchedTitle": "Example", "markdown": "# Example"
+        })
+    }
+
+    fn asset(id: &str, asset_id: &str) -> Value {
+        json!({
+            "id": id, "kind": "asset", "title": "Image", "x": 0, "y": 0,
+            "width": 320.5, "height": 240,
+            "assetId": asset_id, "fileName": "shot.png", "mime": "image/png",
+            "assetKind": "image", "sizeBytes": 1234
+        })
+    }
+
+    #[test]
+    fn rejects_malformed_graphs_without_overwriting_current_board() {
+        let temp = tempfile::tempdir().unwrap();
+        let scope = temp.path().to_str().unwrap();
+        let mut store = CanvasStore::open(&temp.path().join("state.sqlite3")).unwrap();
+        let valid = board(vec![note("n1")], vec![]);
+        assert_eq!(store.save(scope, 0, valid.clone()).unwrap(), 1);
+        let duplicate_node = board(vec![note("n1"), note("n1")], vec![]);
+        let missing_node = board(
+            vec![file("f1", "docs/spec.md")],
+            vec![edge("e1", "f1", "n1")],
+        );
+        let self_loop = board_v2(vec![note("n1")], vec![edge("e1", "n1", "n1")]);
+        let cycle = board_v2(
+            vec![note("n1"), note("n2"), note("n3")],
+            vec![edge("e1", "n1", "n2"), edge("e2", "n2", "n3"), edge("e3", "n3", "n1")],
+        );
+        let two_cycle = board_v2(
+            vec![note("n1"), file("f1", "a.md")],
+            vec![edge("e1", "n1", "f1"), edge("e2", "f1", "n1")],
+        );
+        let duplicate_edge = board(
+            vec![file("f1", "docs/spec.md"), note("n1")],
+            vec![edge("e1", "f1", "n1"), edge("e2", "f1", "n1")],
+        );
+        let duplicate_edge_id = board(
+            vec![file("f1", "docs/spec.md"), note("n1"), note("n2")],
+            vec![edge("e1", "f1", "n1"), edge("e1", "f1", "n2")],
+        );
+        let invalid_path = board(vec![file("f1", "../spec.md")], vec![]);
+        let mut table_bad_binding = table("t1");
+        table_bad_binding["binding"] = json!({"path": "../data.csv", "format": "csv"});
+        let mut table_bad_format = table("t1");
+        table_bad_format["binding"] = json!({"path": "data.xml", "format": "xml"});
+        let mut table_dup_column = table("t1");
+        table_dup_column["columns"] = json!([{"id": "c1", "name": "A"}, {"id": "c1", "name": "B"}]);
+        let mut table_no_columns = table("t1");
+        table_no_columns["columns"] = json!([]);
+        let mut table_dup_row = table("t1");
+        table_dup_row["rows"] = json!([
+            {"id": "r1", "cells": {}}, {"id": "r1", "cells": {}}
+        ]);
+        let mut bad_width = note("n1");
+        bad_width["width"] = json!(0);
+        let mut huge_height = note("n1");
+        huge_height["height"] = json!(20_001);
+        let bad_asset = board_v2(vec![asset("a1", &"A".repeat(64))], vec![]);
+        let short_asset = board_v2(vec![asset("a1", "abc")], vec![]);
+        let ftp_web = board_v2(vec![web("w1", "ftp://example.com/a")], vec![]);
+        let junk_web = board_v2(vec![web("w1", "not a url")], vec![]);
+        let mut unknown_version = valid.clone();
+        unknown_version["schemaVersion"] = json!(3);
+        let mut zero_version = valid.clone();
+        zero_version["schemaVersion"] = json!(0);
+        for bad_board in [
+            duplicate_node,
+            missing_node,
+            self_loop,
+            cycle,
+            two_cycle,
+            duplicate_edge,
+            duplicate_edge_id,
+            invalid_path,
+            board_v2(vec![table_bad_binding], vec![]),
+            board_v2(vec![table_bad_format], vec![]),
+            board_v2(vec![table_dup_column], vec![]),
+            board_v2(vec![table_no_columns], vec![]),
+            board_v2(vec![table_dup_row], vec![]),
+            board_v2(vec![bad_width], vec![]),
+            board_v2(vec![huge_height], vec![]),
+            bad_asset,
+            short_asset,
+            ftp_web,
+            junk_web,
+            unknown_version,
+            zero_version,
+        ] {
+            assert!(store.save(scope, 1, bad_board.clone()).is_err(), "{bad_board}");
+        }
+        let error = store
+            .save(
+                scope,
+                1,
+                board_v2(
+                    vec![note("n1"), note("n2")],
+                    vec![edge("e1", "n1", "n2"), edge("e2", "n2", "n1")],
+                ),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "CANVAS_INVALID_BOARD: Graph edges cannot form a cycle."
+        );
+        // Global scope rejects project files and file-bound tables.
+        assert!(store
+            .save(GLOBAL_SCOPE, 0, board(vec![file("f1", "spec.md")], vec![]))
+            .is_err());
+        let mut bound = table("t1");
+        bound["binding"] = json!({"path": "data.csv", "format": "csv"});
+        assert!(store
+            .save(GLOBAL_SCOPE, 0, board_v2(vec![bound], vec![]))
+            .is_err());
+        assert!(store.load("relative/project").is_err());
+        let saved = store.load(scope).unwrap().unwrap();
+        assert_eq!(saved.revision, 1);
+        assert_eq!(saved.board, valid);
+    }
+
+    #[test]
+    fn accepts_multi_hop_dag_and_v1_boards() {
+        let temp = tempfile::tempdir().unwrap();
+        let scope = temp.path().to_str().unwrap();
+        let mut store = CanvasStore::open(&temp.path().join("state.sqlite3")).unwrap();
+        let mut bound = table("t1");
+        bound["binding"] = json!({"path": "data/items.csv", "format": "csv"});
+        // web -> note -> table, plus a diamond via asset and file.
+        let dag = board_v2(
+            vec![
+                web("w1", "https://example.com/page"),
+                note("n1"),
+                bound,
+                asset("a1", &"0123456789abcdef".repeat(4)),
+                file("f1", "src/main.ts"),
+            ],
+            vec![
+                edge("e1", "w1", "n1"),
+                edge("e2", "n1", "t1"),
+                edge("e3", "a1", "n1"),
+                edge("e4", "f1", "t1"),
+                edge("e5", "w1", "t1"),
+            ],
+        );
+        assert_eq!(store.save(scope, 0, dag.clone()).unwrap(), 1);
+        assert_eq!(store.load(scope).unwrap().unwrap().board, dag);
+
+        // v1 boards (file -> note) and a v2 board mixing old nodes still load and save.
+        let v1 = board(
+            vec![file("f1", "src/config.ts"), note("n1")],
+            vec![edge("e1", "f1", "n1")],
+        );
+        assert_eq!(store.save(scope, 1, v1.clone()).unwrap(), 2);
+        assert_eq!(store.load(scope).unwrap().unwrap().board, v1);
+        // Note -> file is now a legal direction.
+        let reversed = board_v2(
+            vec![file("f1", "docs/spec.md"), note("n1")],
+            vec![edge("e1", "n1", "f1")],
+        );
+        assert_eq!(store.save(scope, 2, reversed).unwrap(), 3);
+    }
+
+    #[test]
+    fn global_scope_allows_asset_web_and_table_but_not_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = CanvasStore::open(&temp.path().join("state.sqlite3")).unwrap();
+        let global = board_v2(
+            vec![
+                asset("a1", &"ab".repeat(32)),
+                web("w1", "http://localhost:3000/docs"),
+                table("t1"),
+                note("n1"),
+            ],
+            vec![edge("e1", "a1", "n1"), edge("e2", "w1", "n1"), edge("e3", "n1", "t1")],
+        );
+        assert_eq!(store.save(GLOBAL_SCOPE, 0, global.clone()).unwrap(), 1);
+        assert_eq!(store.load(GLOBAL_SCOPE).unwrap().unwrap().board, global);
+        let with_file = board_v2(vec![file("f1", "a.md")], vec![]);
+        assert!(store.save(GLOBAL_SCOPE, 1, with_file).is_err());
+    }
+
+    #[test]
+    fn reads_png_and_jpeg_and_rejects_invalid_image_references() {
+        let project = tempfile::tempdir().unwrap();
+        fs::write(project.path().join("image.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(project.path().join("image.JPG"), b"\xff\xd8\xff\xd9").unwrap();
+        fs::write(project.path().join("plain.png"), b"plain text").unwrap();
+        assert!(read_canvas_image_in_workspace("image.png", project.path())
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert!(read_canvas_image_in_workspace("image.JPG", project.path())
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,"));
+        assert!(read_canvas_image_in_workspace("plain.png", project.path()).is_err());
+        assert!(read_canvas_image_in_workspace("missing.gif", project.path()).is_err());
+        assert!(read_canvas_image_in_workspace("../image.png", project.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_image_symlinks_that_leave_the_workspace() {
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_image = outside.path().join("outside.png");
+        fs::write(&outside_image, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::os::unix::fs::symlink(outside_image, project.path().join("external.png")).unwrap();
+        assert!(read_canvas_image_in_workspace("external.png", project.path()).is_err());
+    }
+
+    fn tool(id: &str) -> Value {
+        json!({
+            "id": id,
+            "kind": "tool",
+            "title": "Blender MCP",
+            "x": 120,
+            "y": 40,
+            "width": 340,
+            "height": 230,
+            "serverName": "blender-mcp",
+            "toolName": "export_glb",
+            "arguments": "{\"format\":\"glb\"}",
+            "prompt": "Export low-poly hero prop",
+            "modelRef": "active",
+            "outputDir": "assets/models",
+            "lastOutput": "assets/models/hero.glb"
+        })
+    }
+
+    #[test]
+    fn validates_tool_nodes_in_project_and_global_boards() {
+        let temp = tempfile::tempdir().unwrap();
+        let scope = temp.path().to_str().unwrap();
+        let mut store = CanvasStore::open(&temp.path().join("state.sqlite3")).unwrap();
+
+        let asset_id = "0123456789abcdef".repeat(4);
+        let mut project_tool = tool("tool1");
+        project_tool["lastRunAt"] = json!(1_700_000_000_000i64);
+        let project_board = board_v2(
+            vec![asset("a1", &asset_id), project_tool, table("t1")],
+            vec![edge("e1", "a1", "tool1"), edge("e2", "tool1", "t1")],
+        );
+        assert_eq!(store.save(scope, 0, project_board.clone()).unwrap(), 1);
+        assert_eq!(store.load(scope).unwrap().unwrap().board, project_board);
+
+        let mut global_tool = tool("tool1");
+        global_tool["outputDir"] = json!("   ");
+        global_tool["arguments"] = json!("   ");
+        let global_board = board_v2(
+            vec![asset("a1", &asset_id), global_tool, table("t1")],
+            vec![edge("e1", "a1", "tool1"), edge("e2", "tool1", "t1")],
+        );
+        assert_eq!(store.save(GLOBAL_SCOPE, 0, global_board.clone()).unwrap(), 1);
+        assert_eq!(
+            store.load(GLOBAL_SCOPE).unwrap().unwrap().board,
+            global_board
+        );
+
+        let minimal_tool = json!({
+            "id": "tool2", "kind": "tool", "title": "External Tool", "x": 10, "y": 20
+        });
+        assert_eq!(
+            store
+                .save(GLOBAL_SCOPE, 1, board_v2(vec![minimal_tool], vec![]))
+                .unwrap(),
+            2
+        );
+
+        let global_with_output_dir = tool("tool3");
+        assert!(store
+            .save(
+                GLOBAL_SCOPE,
+                2,
+                board_v2(vec![global_with_output_dir], vec![])
+            )
+            .is_err());
+
+        let mut bad_rel_output = tool("tool4");
+        bad_rel_output["outputDir"] = json!("../outside");
+        assert!(store
+            .save(scope, 1, board_v2(vec![bad_rel_output], vec![]))
+            .is_err());
+
+        let mut bad_abs_output = tool("tool5");
+        bad_abs_output["outputDir"] = json!("/tmp/renders");
+        assert!(store
+            .save(scope, 1, board_v2(vec![bad_abs_output], vec![]))
+            .is_err());
+
+        for bad_args in ["{not-json", "[1, 2]", "\"text\"", "42", "null"] {
+            let mut bad_tool = tool("tool6");
+            bad_tool["arguments"] = json!(bad_args);
+            assert!(
+                store
+                    .save(scope, 1, board_v2(vec![bad_tool], vec![]))
+                    .is_err(),
+                "expected rejection for arguments={bad_args}"
+            );
+        }
+    }
+}

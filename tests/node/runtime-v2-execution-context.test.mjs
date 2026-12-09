@@ -4773,8 +4773,10 @@ test("repeated corrective failures remain soft while the real no-progress lease 
   assert.equal(runtime.runtimeV2ProviderRecoveryStallExpired(lease, lease.startedAt + runtime.RUNTIME_V2_PROVIDER_RECOVERY_STALL_MS), true);
   assert.equal(runtime.advanceRuntimeV2ProviderRecoveryStallLease({ current: lease, pressure: null, now: now + 100 }), null, "real actionable progress clears the recovery lease");
   const runner = fs.readFileSync(path.join(workspaceRoot, "src/store/runtimeV2/executeRunner.ts"), "utf8");
-  assert.doesNotMatch(runner, /CorrectiveMutationFailureLimitReached|stalledValidationCount\s*>=/);
-  assert.match(runner, /runtimeV2ProviderRecoveryStallExpired/);
+  const recovery = fs.readFileSync(path.join(workspaceRoot, "src/store/runtimeV2/executionOutcome.ts"), "utf8");
+  assert.doesNotMatch(runner + recovery, /CorrectiveMutationFailureLimitReached|stalledValidationCount\s*>=/);
+  assert.match(runner, /runtimeV2ExecutionRecoveryBlocker\(/);
+  assert.match(recovery, /runtimeV2ProviderRecoveryStallExpired\(/);
 });
 
 test("many rejected edits cannot manufacture success, and lease exhaustion reports actual effects truthfully", () => {

@@ -16,6 +16,7 @@ const gates = load("src/store/runtimeV2/executionToolGateReceipt.ts");
 const shellBatch = load("src/store/runtimeV2/executionSequentialShellBatch.ts");
 const contractCoverage = load("src/lib/runtime-v2/executionContractCoverage.ts");
 const { createRuntimeV2LiveExecutionState } = load("src/store/runtimeV2/executionTypes.ts");
+const { runtimeV2ProviderToolCallIdentity } = load("src/store/runtimeV2/providerToolSurface.ts");
 
 const turn = { workspaceKey: "/fixture", sessionKey: "session", sessionEpoch: "epoch", turnId: "turn", clientSubmissionId: "submit" };
 const run = { sessionKey: turn.sessionKey, sessionEpoch: turn.sessionEpoch, turnId: turn.turnId, runId: "run", attemptId: "attempt", parentRunId: null };
@@ -317,6 +318,38 @@ function rejectedReceipt(identity, reasonCode = "already_rejected", name = "repl
 function reject(fixture, ...actionReceipts) {
   return fixture.respond({ actionReceipts, diagnostics: [{ code: "repeated_action_rejected", message: "No effects executed", retryable: true }] });
 }
+
+test("Unity activity reports only the check route that supplied a result", () => {
+  const describe = compiler.unityEditorCheckSourceSummary;
+  assert.equal(describe({ status: "passed", editor: "connected" }, "zh"), undefined,
+    "old receipts cannot be used to infer which connector ran");
+  assert.equal(describe({ status: "passed", source: "unity_cli" }, "zh"), "Unity CLI 已验证");
+  assert.equal(describe({ status: "failed", source: "unity_cli" }, "zh"), "Unity CLI 检查未通过");
+  assert.equal(describe({ status: "passed", source: "unity_editor_batch" }, "zh"), "Unity 批处理 已验证");
+  assert.equal(describe({ status: "unavailable", source: "unity_mcp" }, "zh"), "Unity MCP 已调用");
+});
+
+test("an approved Plan scope denial stops an observed repeated mutation at the same boundary", () => {
+  const f = fixture();
+  const args = { path: target };
+  const identity = runtimeV2ProviderToolCallIdentity({ name: "replace_in_file", arguments: args });
+  const denied = f.submitTool("replace_in_file", args);
+  f.append("tool.completed", {
+    idempotencyKey: denied.idempotencyKey, status: "blocked", evidence: [],
+    failureKind: "not_authorized", failureReasonCode: "approved_plan_mutation_scope",
+    presentation: { toolName: "replace_in_file", target },
+  });
+  const repeatedBlock = () => outcome.runtimeV2RepeatedPlanScopeBlocker({
+    ...f.state, workPlan: { status: "approved" },
+  });
+  reject(f, rejectedReceipt(identity, "already_rejected", "replace_in_file", false));
+  assert.equal(repeatedBlock(), undefined);
+  reject(f, rejectedReceipt(identity));
+  assert.deepEqual(repeatedBlock(), { target, actionIdentity: identity, reasonCode: "approved_plan_mutation_scope" });
+  f.commitEdit("a");
+  reject(f, rejectedReceipt(identity));
+  assert.equal(repeatedBlock(), undefined, "a prior denial cannot pause a new mutation boundary");
+});
 
 test("only an identical rejected action that repeats an actual alternative request can pause early", () => {
   const f = fixture();

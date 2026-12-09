@@ -6,6 +6,8 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { APP_NAME, UPDATER_PLATFORM_ASSETS, parseAppVersion, readArchivedReleaseNotes, syncReleaseVersions, writeUpdaterManifest, toWindowsWixVersion } from "./release_tools.mjs";
+import { prepareDesktopPublication, publishDesktopRelease, verifyDesktopAssets } from "./release-desktop-publish.mjs";
+import { buildWindowsCrossAssets, ensureWindowsCrossTools } from "./release-windows-cross.mjs";
 
 const DEFAULT_RELEASE_REPO = "MSTUDIOHUB/MAIN";
 const MAC_ARM64_TARGET = "aarch64-apple-darwin";
@@ -14,6 +16,7 @@ const RELEASE_NOTES_FILE_NAME = "release_notes.md";
 
 function printHelp() {
   console.log(`Usage:
+  npm run release:local:desktop -- <version> [--no-upload|--draft|--prerelease]
   npm run release:local:mac -- <version> [options]
   npm run release:local:windows -- <version> [options]
   npm run release:mac:upload -- <version> [options]
@@ -44,15 +47,16 @@ Windows:
   Windows release builds always target ${WINDOWS_X64_TARGET}, so running inside a Windows
   ARM VM still produces packages for Windows 11 x64 users.
   Install Visual Studio Build Tools with the C++ desktop and MSVC x64 toolchain in the VM.
+
+Desktop on Apple Silicon:
+  Builds macOS and Windows x64 locally and publishes one GitHub Release.
+  Prepare the version with release:bump first. Publishing uses the clean MAIN main commit.
+  Split repositories, --skip-build, and the existing-asset options apply only to single-platform releases.
 `);
 }
 
 function fail(message, details = "") {
-  console.error(`Error: ${message}`);
-  if (details) {
-    console.error(details.trim());
-  }
-  process.exit(1);
+  throw new Error(details.trim() ? `${message}\n${details.trim()}` : message);
 }
 
 function parseArgs(argv) {
@@ -161,7 +165,7 @@ function parseArgs(argv) {
 }
 
 function validateOptions(options) {
-  if (!["mac", "windows"].includes(options.platform)) {
+  if (!["desktop", "mac", "windows"].includes(options.platform)) {
     fail(`Unsupported local release platform: ${options.platform || "(missing)"}`);
   }
 
@@ -174,7 +178,9 @@ function validateOptions(options) {
   }
 
   try {
-    parseAppVersion(options.version);
+    const parsed = parseAppVersion(options.version);
+    options.version = parsed.raw;
+    if (options.platform === "desktop" && parsed.prerelease) options.prerelease = true;
   } catch (error) {
     fail(error.message);
   }
@@ -187,12 +193,21 @@ function validateOptions(options) {
     fail(`Invalid updater repo: ${options.updateRepo}`);
   }
 
-  if (options.platform === "mac" && (process.platform !== "darwin" || process.arch !== "arm64")) {
+  if (options.platform !== "windows" && (process.platform !== "darwin" || process.arch !== "arm64")) {
     fail("macOS local release assets require Apple Silicon and an arm64 Node.js runtime.");
   }
 
   if (options.platform === "windows" && process.platform !== "win32") {
     fail("Windows local release assets should be built inside a Windows VM or Windows machine.");
+  }
+
+  if (options.platform === "desktop") {
+    if ([options.releaseRepo, options.updateRepo].some(repo => repo.toLowerCase() !== DEFAULT_RELEASE_REPO.toLowerCase())) {
+      fail(`The combined desktop release publishes to ${DEFAULT_RELEASE_REPO}.`);
+    }
+    if (options.skipBuild || !options.mergeExistingLatest || options.releaseNotesMode !== "auto") {
+      fail("The combined desktop release builds both platforms and generates a new manifest and release notes.");
+    }
   }
 
   if (!process.env.TAURI_SIGNING_PRIVATE_KEY) {
@@ -221,7 +236,7 @@ function run(command, args, options = {}) {
   }
 
   if (result.status !== 0 && !options.allowFailure) {
-    fail(`Command failed: ${[command, ...args].join(" ")}`);
+    fail(`Command failed: ${[command, ...args].join(" ")}`, result.stderr || "");
   }
 
   return {
@@ -404,12 +419,13 @@ async function signMacAppIfNeeded(appPath) {
   run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath]);
 }
 
-function buildMacTarget(rootDir) {
+function buildMacTarget(rootDir, locked, env) {
   const args = ["run", "tauri", "build", "--", "--target", MAC_ARM64_TARGET, "--bundles", "app"];
   if (!hasAppleSigningIdentity()) {
     args.push("--no-sign");
   }
-  run(npmCommand(), args, { cwd: rootDir });
+  if (locked) args.push("--", "--locked");
+  run(npmCommand(), args, { cwd: rootDir, env });
 }
 
 function ensureRustTargets(rootDir, targets) {
@@ -530,7 +546,7 @@ async function verifyMacAppVersion(appPath, expectedVersion) {
   }
 }
 
-async function buildMacAssets({ rootDir, version, assetsDir, skipBuild }) {
+async function buildMacAssets({ rootDir, version, assetsDir, skipBuild, locked = false }) {
   cleanXattrs(
     [
       path.join(rootDir, "public", "LogoM.png"),
@@ -543,9 +559,10 @@ async function buildMacAssets({ rootDir, version, assetsDir, skipBuild }) {
 
   if (!skipBuild) {
     ensureRustTargets(rootDir, [MAC_ARM64_TARGET]);
-    run("cargo", ["clean", "-p", "tauri-app", "--target", MAC_ARM64_TARGET, "--manifest-path", path.join(rootDir, "src-tauri", "Cargo.toml")], { cwd: rootDir });
+    const env = locked ? { ...process.env, CARGO_TARGET_DIR: path.join(rootDir, "src-tauri", "target") } : undefined;
+    run("cargo", ["clean", "-p", "tauri-app", "--target", MAC_ARM64_TARGET, "--manifest-path", path.join(rootDir, "src-tauri", "Cargo.toml")], { cwd: rootDir, env });
     run(npmCommand(), ["run", "icon:app"], { cwd: rootDir });
-    buildMacTarget(rootDir);
+    buildMacTarget(rootDir, locked, env);
   }
 
   const appPath = path.join(rootDir, "src-tauri", "target", MAC_ARM64_TARGET, "release", "bundle", "macos", `${APP_NAME}.app`);
@@ -946,6 +963,54 @@ async function stageManifestOnly({ rootDir, assetsDir, notesPath, options }) {
   });
 }
 
+async function buildDesktopRelease(rootDir, options) {
+  const { version, upload, draft, prerelease } = options;
+  await syncReleaseVersions({ rootDir, version, checkOnly: true });
+  const repo = DEFAULT_RELEASE_REPO;
+  const tag = `v${version}`;
+  const sourceSha = upload ? prepareDesktopPublication({ rootDir, repo, tag, draft, prerelease, run }) : null;
+  const crossEnv = ensureWindowsCrossTools({ rootDir, run });
+  ensureRustTargets(rootDir, [MAC_ARM64_TARGET, WINDOWS_X64_TARGET]);
+  run("minisign", ["-v"], { stdio: "pipe" });
+
+  const stageRoot = path.join(rootDir, "release-output", "local", "desktop");
+  await fs.mkdir(stageRoot, { recursive: true });
+  const stageDir = await fs.mkdtemp(path.join(stageRoot, `${tag}-`));
+  const assetsDir = path.join(stageDir, "assets");
+  const notesPath = path.join(assetsDir, RELEASE_NOTES_FILE_NAME);
+  await fs.mkdir(assetsDir);
+
+  console.log(`Building ${APP_NAME} ${version} for macOS Apple Silicon and Windows x64.`);
+  await buildMacAssets({ rootDir, version, assetsDir, locked: true });
+  await buildWindowsCrossAssets({ rootDir, version, assetsDir, run, crossEnv, signUpdaterArtifact });
+  await writeReleaseNotes({ rootDir, version, outputPath: notesPath });
+  const { discoveredPlatformIds } = await writeUpdaterManifest({ rootDir, assetsDir, version, updateRepo: repo, notesPath });
+  if (discoveredPlatformIds.length !== UPDATER_PLATFORM_ASSETS.length) {
+    fail("The combined updater manifest must contain both platforms.");
+  }
+  const assets = await verifyDesktopAssets({ rootDir, assetsDir, version, run });
+  console.log(`Verified both platforms. Release assets: ${assetsDir}`);
+  if (upload) await publishDesktopRelease({ rootDir, repo, tag, version, sourceSha, assets, notesPath, draft, prerelease, run });
+  printLocalSummary({ stageDir, assetsDir, options, tag, uploaded: upload });
+}
+
+async function withReleaseBuildLock(rootDir, build) {
+  const localReleaseDir = path.join(rootDir, "release-output", "local");
+  const lockPath = path.join(localReleaseDir, ".build-lock");
+  await fs.mkdir(localReleaseDir, { recursive: true });
+  const lock = await fs.open(lockPath, "wx").catch(error => {
+    if (error.code === "EEXIST") fail(`A release build already holds ${lockPath}.`);
+    throw error;
+  });
+  try {
+    await lock.writeFile(`${process.pid}\n`);
+    await build();
+  } finally {
+    await lock.close();
+    await fs.unlink(lockPath);
+  }
+}
+
 function printLocalSummary({ stageDir, assetsDir, options, tag, uploaded }) {
   console.log("");
   console.log(`Local ${options.platform} release assets are ready.`);
@@ -960,18 +1025,7 @@ function printLocalSummary({ stageDir, assetsDir, options, tag, uploaded }) {
   }
 }
 
-async function main() {
-  const options = parseArgs(process.argv.slice(2));
-  if (options.help) {
-    printHelp();
-    return;
-  }
-
-  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  await loadSigningEnvironment(options, rootDir);
-  validateOptions(options);
-  await ensureUpdaterPublicKeyMatches(options, rootDir);
-
+async function buildSinglePlatformRelease(rootDir, options) {
   const stageDir = path.join(rootDir, "release-output", "local", `v${options.version}`);
   const assetsDir = path.join(stageDir, "assets");
   const notesPath = path.join(stageDir, RELEASE_NOTES_FILE_NAME);
@@ -1005,6 +1059,26 @@ async function main() {
   printLocalSummary({ stageDir, assetsDir, options, tag, uploaded: options.upload });
 }
 
+async function main() {
+  const options = parseArgs(process.argv.slice(2));
+  if (options.help) {
+    printHelp();
+    return;
+  }
+
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  await loadSigningEnvironment(options, rootDir);
+  validateOptions(options);
+  await ensureUpdaterPublicKeyMatches(options, rootDir);
+  const build = options.platform === "desktop" ? buildDesktopRelease : buildSinglePlatformRelease;
+  await withReleaseBuildLock(rootDir, () => build(rootDir, options));
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  await main();
+  try {
+    await main();
+  } catch (error) {
+    console.error(`Error: ${error.message}`);
+    process.exitCode = 1;
+  }
 }

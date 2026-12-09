@@ -29,6 +29,7 @@ import {
 import type { MainModeKey } from "../mainModes";
 import {
   isMainIntentShortcutAllowedInMainMode,
+  isPurePlanResumeMetaRequest,
   isResumablePreviousTurnStatus,
   looksLikeExistingPlanExecutionRequest,
   looksLikePlanContinuationOrApprovalInput,
@@ -1796,6 +1797,15 @@ export function resolveSubmitPreflightEffectAction<
         // An explicit Plan may use the regular review path for a new revision.
         // Do not pass an unavailable execution source to the store.
         planContinuation = undefined;
+      } else if (
+        kind === "continue" &&
+        selected.status === "completed" &&
+        !isPurePlanResumeMetaRequest(params.effect.originalText, params.preflight?.semantic)
+      ) {
+        // The referenced plan has already finished all planned work, and the user
+        // described concrete new diagnostic/implementation/operation work rather
+        // than a bare "continue the plan" meta-request. Route as a fresh turn.
+        planContinuation = undefined;
       } else {
         const summary = kind === "continue" ? PLAN_CONTINUATION_STATUS_GUIDANCE[selected.status][language]
           : language === "en" ? "To revise this plan, select Plan mode and describe the changes."
@@ -2157,6 +2167,8 @@ export function buildSubmitVisibleTurnPatch(
           ...(isAdoptedTurn
             ? {
                 title: params.turnTitle,
+                ...(turn.workspaceInstructionSource === "plan_adjustment" && !turn.parentPlanTurnId &&
+                    params.parentPlanTurnId && params.parentPlanTurnId !== turn.id ? { parentPlanTurnId: params.parentPlanTurnId } : {}),
               }
             : {}),
           status: params.initialTurnStatus,

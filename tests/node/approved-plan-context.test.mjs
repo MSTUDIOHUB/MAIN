@@ -186,11 +186,11 @@ test('approved handoff projects only relevant exact Plan reads and keeps its sta
   assert.ok(retained[0].content.includes(parserSource), 'exact CRLF bytes survive the legacy header');
   assert.deepEqual(before.messages.flatMap(message => message.tool_calls?.map(call => call.id) || []), ['kept']);
   assert.doesNotMatch(JSON.stringify(before.messages), /OLD_|submit_runtime_v2_work_plan/);
-  assert.match(before.messages.at(-1).content, /"completedStepIndexes":\[\]/);
+  assert.match(before.messages.at(-1).content, /"appliedStepIndexes":\[\]/);
   f.commitMutation();
   const after = await f.wire();
   assert.deepEqual(after.messages.slice(0, -1), before.messages.slice(0, -1));
-  assert.match(after.messages.at(-1).content, /"completedStepIndexes":\[0\]/);
+  assert.match(after.messages.at(-1).content, /"appliedStepIndexes":\[0\]/);
 });
 
 test('approved continuation starts with the exact plan and Skill receipt instead of past conversational failures', async () => {

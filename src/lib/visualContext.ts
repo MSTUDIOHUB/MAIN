@@ -1,5 +1,7 @@
 import { sha256Hex } from "./sha256";
 
+export const MAX_TURN_IMAGE_PARTS = 4;
+
 export type VisualContextDeliveryStatus =
   | "none"
   | "queued"
