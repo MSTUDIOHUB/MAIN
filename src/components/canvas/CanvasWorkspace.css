@@ -32,13 +32,16 @@
   min-height: 48px;
   flex: none;
   justify-content: space-between;
-  gap: 12px;
-  padding: 0 12px 0 16px;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  column-gap: 10px;
+  padding: 6px 12px 6px 16px;
   border-bottom: 1px solid var(--surface-border);
   background: var(--surface-1);
 }
 
 .canvas-heading {
+  flex: 1 1 180px;
   min-width: 0;
   gap: 9px;
 }
@@ -65,6 +68,7 @@
 .canvas-heading h2,
 .canvas-card-heading h3 {
   overflow: hidden;
+  min-width: 0;
   margin: 0;
   color: var(--surface-text-strong);
   font-size: 13px;
@@ -74,6 +78,7 @@
 }
 
 .canvas-save-status {
+  flex: none;
   color: var(--surface-text-subtle);
   font-size: 11px;
   white-space: nowrap;
@@ -85,7 +90,26 @@
 
 .canvas-topbar-actions {
   flex: none;
-  gap: 6px;
+  gap: 4px;
+}
+
+.canvas-topbar-icon-btn {
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 7px;
+  flex: none;
+  color: var(--surface-text-muted);
+}
+
+.canvas-topbar-icon-btn:hover:not(:disabled) {
+  color: var(--surface-text-strong);
+}
+
+.canvas-topbar-icon-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .canvas-button,
@@ -268,6 +292,49 @@
 .canvas-file-path {
   -webkit-line-clamp: 2;
   color: var(--surface-text-subtle);
+}
+
+.canvas-note-card {
+  min-width: 240px;
+  min-height: 140px;
+}
+
+.canvas-note-card .canvas-card-body {
+  display: block;
+  flex: 1 1 auto;
+  min-height: 44px;
+  overflow-y: auto;
+  -webkit-line-clamp: unset;
+}
+
+.canvas-note-body-editable {
+  margin: 7px -2px 2px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: text;
+  transition: background-color 0.14s ease;
+}
+
+.canvas-note-body-editable:hover {
+  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+}
+
+.canvas-note-body-input {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 76px;
+  margin: 7px 0 2px;
+  padding: 5px 7px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--surface-text);
+  font: inherit;
+  font-size: 12px;
+  line-height: 17px;
+  resize: none;
+  outline: none;
+  box-sizing: border-box;
 }
 
 .canvas-card-actions {
@@ -1458,26 +1525,21 @@
   font-size: 12px;
 }
 
-/* ── WebGame Node Card ────────────────────────────────────────────── */
+/* ── External Tool Node Card ──────────────────────────────────────── */
 
-.canvas-webgame-card {
-  min-width: 300px;
-  min-height: 200px;
-  padding-bottom: 6px;
+.canvas-tool-card {
+  min-width: 320px;
+  min-height: 210px;
+  padding-bottom: 8px;
+  overflow: hidden;
 }
 
-.canvas-webgame-card[data-preview-active="true"] {
-  border-color: color-mix(in srgb, #10b981 55%, var(--surface-border));
-  box-shadow: 0 0 0 1px color-mix(in srgb, #10b981 35%, transparent), var(--canvas-card-shadow);
+.canvas-card-icon-tool {
+  color: color-mix(in srgb, #f59e0b 84%, var(--surface-text-strong));
+  background: color-mix(in srgb, #f59e0b 15%, var(--surface-3));
 }
 
-.canvas-card-icon-webgame {
-  color: color-mix(in srgb, #8b5cf6 82%, var(--surface-text-strong));
-  background: color-mix(in srgb, #8b5cf6 15%, var(--surface-3));
-}
-
-.canvas-webgame-framework-badge,
-.canvas-webgame-active-badge {
+.canvas-tool-status-badge {
   flex: none;
   padding: 1px 6px;
   border: 1px solid var(--surface-border);
@@ -1489,107 +1551,236 @@
   line-height: 1.5;
 }
 
-.canvas-webgame-active-badge {
+.canvas-tool-status-badge[data-status="ready"] {
   border-color: color-mix(in srgb, #10b981 48%, var(--surface-border));
-  background: color-mix(in srgb, #10b981 14%, var(--surface-2));
+  background: color-mix(in srgb, #10b981 13%, var(--surface-2));
   color: color-mix(in srgb, #10b981 85%, var(--surface-text-strong));
 }
 
-.canvas-webgame-body {
-  flex: 1;
-  min-height: 0;
-  margin-top: 8px;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 8px;
+.canvas-tool-status-badge[data-status="connecting"] {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--surface-border));
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface-2));
+  color: var(--surface-text-strong);
 }
 
-.canvas-webgame-summary {
-  margin: 0;
+.canvas-tool-status-badge[data-status="error"] {
+  border-color: color-mix(in srgb, #ef4444 48%, var(--surface-border));
+  background: color-mix(in srgb, #ef4444 13%, var(--surface-2));
+  color: color-mix(in srgb, #ef4444 85%, var(--surface-text-strong));
+}
+
+.canvas-tool-status-badge[data-status="approval"] {
+  border-color: color-mix(in srgb, #f59e0b 52%, var(--surface-border));
+  background: color-mix(in srgb, #f59e0b 15%, var(--surface-2));
+  color: color-mix(in srgb, #f59e0b 88%, var(--surface-text-strong));
+}
+
+.canvas-tool-status-badge[data-status="disabled"] {
+  border-color: var(--surface-border);
+  background: var(--surface-2);
   color: var(--surface-text-subtle);
-  font-size: 12px;
-  line-height: 1.45;
+}
+
+.canvas-tool-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin-top: 8px;
+  padding-right: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.canvas-tool-row {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 4px;
+}
+
+.canvas-tool-select,
+.canvas-tool-input,
+.canvas-tool-args {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--surface-border);
+  border-radius: 7px;
+  background: var(--surface-1);
+  color: var(--surface-text-strong);
+  font: inherit;
+  font-size: 11px;
+  box-sizing: border-box;
+}
+
+.canvas-tool-select {
+  flex: 1;
+  height: 28px;
+  padding: 0 7px;
+  cursor: pointer;
+}
+
+.canvas-tool-input {
+  height: 28px;
+  padding: 0 7px;
+}
+
+.canvas-tool-args {
+  min-height: 54px;
+  max-height: 140px;
+  padding: 5px 7px;
+  resize: vertical;
+  font-family: ui-monospace, monospace;
+  line-height: 1.4;
+}
+
+.canvas-tool-select:focus-visible,
+.canvas-tool-input:focus-visible,
+.canvas-tool-args:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.canvas-tool-refresh[data-loading="true"] svg {
+  animation: canvas-spin 0.9s linear infinite;
+}
+
+@keyframes canvas-spin {
+  to { transform: rotate(360deg); }
+}
+
+.canvas-tool-settings-btn {
+  flex: none;
+  height: 28px;
+  padding: 0 7px;
+}
+
+.canvas-tool-discover-error,
+.canvas-tool-field-error {
+  flex-shrink: 0;
+  margin: 0;
+  color: color-mix(in srgb, #ef4444 85%, var(--surface-text-strong));
+  font-size: 10.5px;
+  line-height: 1.35;
   overflow-wrap: anywhere;
 }
 
-.canvas-webgame-summary[data-linked="true"] {
-  color: var(--surface-text);
-  font-weight: 500;
-}
-
-.canvas-webgame-export-pill {
+.canvas-tool-advanced-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  max-width: 100%;
+  flex-shrink: 0;
+  gap: 4px;
   align-self: flex-start;
-  padding: 2px 7px;
-  border: 1px solid var(--surface-border-soft);
-  border-radius: 6px;
-  background: var(--surface-1);
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
   color: var(--surface-text-muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.canvas-tool-advanced-toggle:hover {
+  background: var(--surface-2);
+  color: var(--surface-text-strong);
+}
+
+.canvas-tool-advanced {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  gap: 5px;
+}
+
+.canvas-tool-field {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  gap: 3px;
+  color: var(--surface-text-muted);
+  font-size: 10.5px;
+}
+
+.canvas-tool-output {
+  flex: 1;
+  min-height: 44px;
+  max-height: 130px;
+  overflow: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--surface-border);
+  border-radius: 7px;
+  background: var(--surface-1);
+}
+
+.canvas-tool-output[data-error="true"] {
+  border-color: color-mix(in srgb, #ef4444 48%, var(--surface-border));
+  background: color-mix(in srgb, #ef4444 8%, var(--surface-1));
+}
+
+.canvas-tool-output-error {
+  margin: 0 0 4px;
+  color: color-mix(in srgb, #ef4444 88%, var(--surface-text-strong));
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.canvas-tool-output-text {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--surface-text);
   font-family: ui-monospace, monospace;
-  font-size: 10px;
+  font-size: 11px;
+  line-height: 1.45;
 }
 
-.canvas-webgame-export-pill > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.canvas-tool-footer {
+  flex: none;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--surface-border) 65%, transparent);
 }
 
-.canvas-webgame-play-btn {
+.canvas-tool-chat-btn {
+  margin-right: auto;
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+.canvas-tool-run-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  width: 100%;
-  min-height: 34px;
-  padding: 6px 12px;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
   border: 1px solid color-mix(in srgb, var(--accent) 60%, var(--surface-border));
-  border-radius: 8px;
+  border-radius: 7px;
   background: var(--accent);
   color: #ffffff;
   font: inherit;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
 }
 
-.canvas-webgame-play-btn:hover {
+.canvas-tool-run-btn:hover:not(:disabled) {
   background: var(--accent-hover, var(--accent));
 }
 
-.canvas-webgame-play-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
+.canvas-tool-run-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
-.canvas-webgame-footer {
-  justify-content: space-between;
-  margin-top: 6px;
-  gap: 6px;
-}
-
-.canvas-webgame-footer-left {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.canvas-webgame-chat-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-  height: 24px;
-  padding: 0 7px;
-  font-size: 11px;
-}
-
-.canvas-webgame-code-editor {
-  min-height: 300px;
-  max-height: 52vh;
-  font-size: 12px;
+.canvas-tool-run-btn[data-running="true"] {
+  border-color: color-mix(in srgb, #ef4444 60%, var(--surface-border));
+  background: #dc2626;
 }

@@ -83,6 +83,7 @@ html[data-theme="light"] img[src="/engine-logos/unity.svg"] {
 }
 
 .canvas-surface-brand {
+  margin-inline-start: 4px;
   margin-right: 0.3rem;
   font-weight: 800;
   letter-spacing: 0.075em;

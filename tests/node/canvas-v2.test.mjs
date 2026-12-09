@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fsSync from "node:fs";
 import path from "node:path";
-import vm from "node:vm";
 import { createRequire } from "node:module";
 
 import ts from "typescript";
@@ -54,12 +53,14 @@ const board$ = lib("canvasBoard");
 const table$ = lib("canvasTable");
 const graph$ = lib("canvasGraph");
 const runner$ = lib("canvasRunner");
-const bridge$ = lib("canvasWebGameBridge");
+const mcp$ = lib("mcpClient");
+const presets$ = lib("externalToolPresets");
+const toolRunner$ = lib("canvasToolRunner");
 
 const {
   createCanvasBoard, normalizeCanvasBoard, wouldCreateCanvasCycle, canConnectCanvasNodes, addCanvasEdge,
   addCanvasConnections, getCanvasIncomingNodes, getCanvasNoteFiles, createDefaultTableNode, createWebNode,
-  createAssetNode, createDefaultWebGameNode, duplicateCanvasNode, removeCanvasNodes, updateCanvasNode,
+  createAssetNode, createDefaultToolNode, duplicateCanvasNode, removeCanvasNodes, updateCanvasNode,
 } = board$;
 
 function note(id, x = 0, y = 0, extra = {}) {
@@ -161,6 +162,13 @@ test("removeCanvasNodes and updateCanvasNode keep working on v2 nodes", () => {
   assert.equal(updateCanvasNode(board, "a", { markdown: "md a" }), board);
   assert.equal(updateCanvasNode(board, "a", { markdown: "new" }).nodes[0].markdown, "new");
   assert.equal(updateCanvasNode(board, "zzz", { markdown: "x" }), board);
+
+  const sized = updateCanvasNode(board, "a", { width: 340, height: 420 });
+  assert.equal(sized.nodes[0].height, 420);
+  const autoSized = updateCanvasNode(sized, "a", { height: undefined });
+  assert.equal("height" in autoSized.nodes[0], false);
+  assert.equal(autoSized.nodes[0].width, 340);
+  assert.equal(updateCanvasNode(autoSized, "a", { height: undefined }), autoSized);
 });
 
 // ── canvasTable ─────────────────────────────────────────────────────
@@ -544,382 +552,346 @@ test("runCanvasCascade stops at the first failure and records lastError", async 
   assert.equal(board.nodes.find(node => node.id === "C").lastError, undefined);
 });
 
-// ── canvasWebGameBridge & WebGame phase 2 ───────────────────────────
+// ── Phase 3: Stdio MCP, external tool presets, tool node & runner ──
 
-function runInjectedBridgeInVm(compiledHtml, canvases = []) {
-  const scriptMatch = compiledHtml.match(/<script>\s*([\s\S]*?)\s*<\/script>/i);
-  assert.ok(scriptMatch, "expected injected bridge <script>");
-  const listeners = new Map();
-  const posted = [];
-  const dispatched = [];
-  const consoleCalls = { log: [], warn: [], error: [] };
+test("stdioServerUrl, computeStdioCommandDigest, and isStdioServerApproved enforce command integrity", () => {
+  assert.equal(mcp$.stdioServerUrl("aseprite-mcp"), "stdio:aseprite-mcp");
+  assert.equal(mcp$.stdioServerUrl("Blender MCP"), "stdio:blender-mcp");
+  assert.equal(mcp$.stdioServerUrl("   "), "stdio:server");
 
-  class MockCustomEvent {
-    constructor(type, init = {}) {
-      this.type = type;
-      this.detail = init.detail;
+  const a = { command: " uvx ", args: ["aseprite-mcp", "--stdio"], env: { B: "2", A: "1" }, cwd: " /tmp/work " };
+  const b = { command: "uvx", args: ["aseprite-mcp", "--stdio"], env: { A: "1", B: "2" }, cwd: "/tmp/work" };
+  const digestA = mcp$.computeStdioCommandDigest(a);
+  const digestB = mcp$.computeStdioCommandDigest(b);
+  assert.equal(digestA, digestB);
+  assert.match(digestA, /^[a-f0-9]{64}$/);
+
+  const changedArg = mcp$.computeStdioCommandDigest({ ...b, args: ["aseprite-mcp"] });
+  assert.notEqual(changedArg, digestA);
+
+  const approved = { name: "aseprite-mcp", type: "stdio", url: "stdio:aseprite-mcp", enabled: true, ...b, approvedCommandDigest: digestA };
+  assert.equal(mcp$.isStdioServerApproved(approved), true);
+  assert.equal(mcp$.isStdioServerApproved({ ...approved, args: ["other"] }), false);
+  assert.equal(mcp$.isStdioServerApproved({ ...approved, approvedCommandDigest: undefined }), false);
+  assert.equal(mcp$.isStdioServerApproved({ ...approved, command: "   " }), false);
+  assert.equal(mcp$.isStdioServerApproved({ ...approved, type: "http", url: "http://localhost:8080/mcp" }), false);
+});
+
+test("discoverAllMcpTools, testMcpServer, and executeMcpTool gate stdio servers on approval", async t => {
+  mcp$.__clearMcpDiscoveryFailureCacheForTests();
+  t.after(() => {
+    mcp$.__clearMcpDiscoveryFailureCacheForTests();
+    mcp$.__setMcpInvokeForTests(null);
+  });
+
+  const invokeCalls = [];
+  mcp$.__setMcpInvokeForTests(async (command, payload) => {
+    invokeCalls.push({ command, payload });
+    if (command === "mcp_stdio_list_tools" || command === "mcp_stdio_test_server") {
+      return {
+        serverName: "BlenderMCP",
+        serverVersion: "1.0.0",
+        tools: [{ name: "export_glb", description: "Export scene as GLB", inputSchema: { type: "object", properties: { path: { type: "string" } } } }],
+      };
     }
-  }
-
-  const mockWindow = {
-    parent: { postMessage: (msg, origin) => posted.push({ msg, origin }) },
-    addEventListener: (type, fn) => {
-      if (!listeners.has(type)) listeners.set(type, []);
-      listeners.get(type).push(fn);
-    },
-    dispatchEvent: (event) => {
-      dispatched.push(event);
-      for (const fn of listeners.get(event.type) ?? []) fn(event);
-    },
-    onerror: null,
-    onunhandledrejection: null,
-  };
-  const context = vm.createContext({
-    window: mockWindow,
-    document: { querySelectorAll: (sel) => (sel === "canvas" ? canvases : []) },
-    CustomEvent: MockCustomEvent,
-    console: {
-      log: (...a) => consoleCalls.log.push(a),
-      warn: (...a) => consoleCalls.warn.push(a),
-      error: (...a) => consoleCalls.error.push(a),
-    },
-    Error,
-    WeakSet,
-    Set,
-    Array,
-    Object,
-    String,
-    Number,
-    Date,
-    JSON,
+    if (command === "mcp_stdio_call_tool") {
+      return { content: [{ type: "text", text: JSON.stringify({ glbPath: "/tmp/hero.glb" }) }] };
+    }
+    if (command === "mcp_stdio_stop_server") return true;
+    if (command === "mcp_probe_executables") {
+      return payload.executables.map(executable => ({ executable, found: executable === "uvx", resolvedPath: executable === "uvx" ? "/opt/homebrew/bin/uvx" : null }));
+    }
+    throw new Error(`Unexpected command: ${command}`);
   });
-  vm.runInContext(scriptMatch[1], context);
-  return {
-    window: mockWindow,
-    posted,
-    dispatched,
-    console: context.console,
-    consoleCalls,
-    emit: (type, payload) => {
-      for (const fn of listeners.get(type) ?? []) fn(payload);
-    },
+
+  const baseServer = {
+    name: "blender-mcp",
+    type: "stdio",
+    url: "stdio:blender-mcp",
+    enabled: true,
+    command: "uvx",
+    args: ["blender-mcp"],
   };
-}
 
-test("createDefaultWebGameNode, normalizeCanvasBoard, and duplicateCanvasNode for webgame", () => {
-  const game = createDefaultWebGameNode({ x: 40, y: 80 });
-  assert.equal(game.kind, "webgame");
-  assert.equal(game.width, 360);
-  assert.equal(game.height, 240);
-  assert.equal(game.framework, "html5");
-  assert.equal(game.title, "Web Game");
-  assert.match(game.html, /<!DOCTYPE html>/i);
-  assert.match(game.html, /__CANVAS_DATA__/);
-  assert.match(game.html, /onCanvasDataUpdate/);
-  assert.match(game.html, /arrowup|wasd/i);
+  // Unapproved enabled stdio server never spawns a child process.
+  const unapprovedDiscovery = await mcp$.discoverAllMcpTools([baseServer]);
+  assert.equal(invokeCalls.length, 0);
+  assert.equal(unapprovedDiscovery.tools.length, 0);
+  assert.deepEqual(unapprovedDiscovery.serverStatuses[0], {
+    serverName: "blender-mcp",
+    url: "stdio:blender-mcp",
+    enabled: true,
+    status: "disabled",
+    toolCount: 0,
+    category: "ok",
+    message: "Requires explicit approval before launching local command.",
+  });
 
-  const validBoard = boardOf([game]);
-  assert.equal(normalizeCanvasBoard(validBoard), validBoard, "normalized v2 webgame board keeps identity");
+  const unapprovedTest = await mcp$.testMcpServer(baseServer);
+  assert.equal(unapprovedTest.ok, false);
+  assert.equal(invokeCalls.length, 0);
 
-  const rawBoard = {
-    schemaVersion: 2,
-    nodes: [{ id: "g1", kind: "webgame", x: 1, y: 2, title: "G", framework: "bad-fw" }],
-    edges: [],
-    viewport: { x: 0, y: 0, zoom: 1 },
-  };
-  const normalized = normalizeCanvasBoard(rawBoard);
-  assert.equal(normalized.nodes[0].html, "");
-  assert.equal(normalized.nodes[0].framework, "html5");
+  mcp$.registerStdioMcpServers([baseServer]);
+  await assert.rejects(() => mcp$.executeMcpTool("stdio:blender-mcp", "export_glb", {}), /APPROVAL_REQUIRED/);
+  assert.equal(invokeCalls.length, 0);
 
-  const withMeta = {
-    ...boardOf([{ ...game, exportPath: "out/game.html", prompt: "Make shooter", modelRef: "local", lastRunAt: 123, lastError: "old err" }]),
-  };
-  const { board: dupBoard, duplicatedId } = duplicateCanvasNode(withMeta, game.id);
-  const copy = dupBoard.nodes.find(node => node.id === duplicatedId);
-  assert.ok(copy);
-  assert.equal(copy.x, game.x + 32);
-  assert.equal(copy.y, game.y + 32);
-  assert.equal(copy.html, game.html);
-  assert.equal(copy.prompt, "Make shooter");
-  assert.equal(copy.modelRef, "local");
-  assert.equal(copy.exportPath, undefined);
-  assert.equal(copy.lastRunAt, undefined);
-  assert.equal(copy.lastError, undefined);
-});
+  // Approved stdio server discovers, tests, and executes cleanly (and official unity server is excluded).
+  const approvedServer = { ...baseServer, approvedCommandDigest: mcp$.computeStdioCommandDigest(baseServer) };
+  const unityOfficial = { name: "Unity Official MCP", type: "stdio", url: "stdio:unity-official-mcp", enabled: true };
+  const discovery = await mcp$.discoverAllMcpTools([approvedServer, unityOfficial]);
+  assert.equal(discovery.serverStatuses.length, 1);
+  assert.equal(discovery.serverStatuses[0].status, "connected");
+  assert.equal(discovery.tools.length, 1);
+  assert.deepEqual(discovery.tools[0]._mainMcpOrigin, {
+    serverName: "blender-mcp",
+    serverUrl: "stdio:blender-mcp",
+    remoteName: "export_glb",
+  });
+  assert.equal(discovery.toolServerMap.export_glb, "stdio:blender-mcp");
 
-test("extractWebGameHtml handles fences, prose, fragments, and invalid inputs", () => {
-  const full = "<!DOCTYPE html><html><head></head><body><canvas></canvas></body></html>";
-  assert.equal(bridge$.extractWebGameHtml("Here is your game:\n```html\n" + full + "\n```\nEnjoy!"), full);
-  assert.equal(bridge$.extractWebGameHtml("Prose before\n<html><body><canvas></canvas></body></html>\nProse after"), "<html><body><canvas></canvas></body></html>");
+  const testResult = await mcp$.testMcpServer(approvedServer);
+  assert.equal(testResult.ok, true);
+  assert.equal(testResult.toolCount, 1);
 
-  const fromBody = bridge$.extractWebGameHtml("<body><canvas id='c'></canvas></body>");
-  assert.match(fromBody, /^<!DOCTYPE html>/i);
-  assert.match(fromBody, /<body><canvas id='c'><\/canvas><\/body>/i);
-
-  const fromCanvas = bridge$.extractWebGameHtml("Intro:\n<canvas id='g'></canvas><script>draw()</script>\nDone!");
-  assert.match(fromCanvas, /^<!DOCTYPE html>/i);
-  assert.match(fromCanvas, /<body>\s*<canvas id='g'><\/canvas><script>draw\(\)<\/script>\s*<\/body>/i);
-
-  assert.throws(() => bridge$.extractWebGameHtml(""), /empty/);
-  assert.throws(() => bridge$.extractWebGameHtml("Sure, build a <canvas> game using requestAnimationFrame."), /Could not extract/);
-});
-
-test("compileWebGameSrcdoc escapes </script>, enforces token isolation, updates data, captures screenshots, and forwards console", () => {
-  const initialData = {
-    updatedAt: 100,
-    tables: { Enemies: [{ Name: "Slime", EvilScript: "</script><script>alert(1)</script>" }] },
-    tableList: [{ nodeId: "t1", title: "Enemies", columns: ["Name", "EvilScript"], rows: [{ Name: "Slime", EvilScript: "</script><script>alert(1)</script>" }] }],
-    assets: {},
-  };
-  const compiled = bridge$.compileWebGameSrcdoc(
-    "<!DOCTYPE html><html><head><title>Test</title></head><body><canvas></canvas></body></html>",
-    initialData,
-    "tok-secret",
+  mcp$.registerStdioMcpServers([approvedServer]);
+  const output = await mcp$.executeMcpTool("stdio:blender-mcp", "export_glb", { path: "/tmp/hero.glb" });
+  assert.match(output, /hero\.glb/);
+  assert.deepEqual(
+    invokeCalls.map(c => c.command),
+    ["mcp_stdio_list_tools", "mcp_stdio_test_server", "mcp_stdio_call_tool"],
   );
-  // Ensure the injected JSON escaped </script> so the script block closes only once (at the end of the bridge script).
-  const scriptCount = (compiled.match(/<\/script>/gi) || []).length;
-  assert.equal(scriptCount, 1);
-  assert.ok(compiled.includes("<\\/script>"));
+  assert.equal(invokeCalls[2].payload.approved, true);
+  assert.equal(invokeCalls[2].payload.toolName, "export_glb");
 
-  const noHeadCompiled = bridge$.compileWebGameSrcdoc("<!DOCTYPE html><html><body></body></html>", initialData, "tok-secret");
-  assert.ok(noHeadCompiled.indexOf("<script>") < noHeadCompiled.indexOf("<html>"));
+  // Disabled server in registry is blocked.
+  mcp$.registerStdioMcpServers([{ ...approvedServer, enabled: false }]);
+  await assert.rejects(() => mcp$.executeMcpTool("stdio:blender-mcp", "export_glb", {}), /disabled/);
 
-  const canvases = [
-    { width: 100, height: 100, getBoundingClientRect: () => ({ width: 100, height: 100 }), toDataURL: () => "data:image/png;base64,SMALL" },
-    { width: 640, height: 480, getBoundingClientRect: () => ({ width: 640, height: 480 }), toDataURL: () => "data:image/png;base64,LARGE" },
-  ];
-  const env = runInjectedBridgeInVm(compiled, canvases);
-  assert.equal(env.window.__CANVAS_DATA__.tables.Enemies[0].EvilScript, "</script><script>alert(1)</script>");
+  assert.equal(await mcp$.stopStdioMcpServer("blender-mcp"), true);
+  const probes = await mcp$.probeLocalExecutables(["uvx", "blender"]);
+  assert.deepEqual(probes, [
+    { executable: "uvx", found: true, resolvedPath: "/opt/homebrew/bin/uvx" },
+    { executable: "blender", found: false, resolvedPath: null },
+  ]);
 
-  const updates = [];
-  const unsub = env.window.onCanvasDataUpdate(data => updates.push(data));
-  // Wrong token & wrong channel must be ignored.
-  env.emit("message", { data: { channel: bridge$.WEB_GAME_BRIDGE_CHANNEL, token: "wrong", type: "canvas:data-update", data: { updatedAt: 1 } } });
-  env.emit("message", { data: { channel: "other-channel", token: "tok-secret", type: "canvas:data-update", data: { updatedAt: 1 } } });
-  assert.equal(updates.length, 0);
-
-  const nextData = { updatedAt: 200, tables: { Enemies: [{ Name: "Boss" }] }, tableList: [], assets: {} };
-  env.emit("message", { data: { channel: bridge$.WEB_GAME_BRIDGE_CHANNEL, token: "tok-secret", type: "canvas:data-update", data: nextData } });
-  assert.equal(updates.length, 1);
-  assert.equal(env.window.__CANVAS_DATA__.updatedAt, 200);
-  assert.equal(env.dispatched.length, 1);
-  assert.equal(env.dispatched[0].type, "canvas:data-update");
-  assert.equal(env.dispatched[0].detail.updatedAt, 200);
-
-  unsub();
-  env.emit("message", { data: { channel: bridge$.WEB_GAME_BRIDGE_CHANNEL, token: "tok-secret", type: "canvas:data-update", data: { updatedAt: 300 } } });
-  assert.equal(updates.length, 1, "unsubscribed callback should not run");
-
-  // Screenshot picks largest canvas.
-  env.emit("message", { data: { channel: bridge$.WEB_GAME_BRIDGE_CHANNEL, token: "tok-secret", type: "canvas:capture-screenshot", requestId: "req-1" } });
-  const shot = env.posted.find(p => p.msg.type === "canvas:screenshot")?.msg;
-  assert.equal(shot.requestId, "req-1");
-  assert.equal(shot.dataUrl, "data:image/png;base64,LARGE");
-
-  // Circular object in console.log + console.warn + window.onerror.
-  const circular = { name: "loop" };
-  circular.self = circular;
-  env.console.log("hello", circular);
-  env.console.warn("careful");
-  const errObj = new Error("kaboom");
-  env.window.onerror("kaboom", "game.js", 10, 2, errObj);
-  env.emit("error", { error: errObj, message: "kaboom" }); // deduped same error object
-  env.window.onunhandledrejection({ reason: new Error("async fail") });
-
-  const consoleMsgs = env.posted.map(p => p.msg).filter(m => m.type === "canvas:console");
-  assert.equal(consoleMsgs.length, 4);
-  assert.equal(consoleMsgs[0].level, "log");
-  assert.match(consoleMsgs[0].message, /\[Circular\]/);
-  assert.equal(consoleMsgs[1].level, "warn");
-  assert.equal(consoleMsgs[2].level, "error");
-  assert.match(consoleMsgs[2].message, /kaboom/);
-  assert.equal(consoleMsgs[3].level, "error");
-  assert.match(consoleMsgs[3].message, /async fail/);
-
-  // Missing / tainted canvas error cases.
-  const noCanvasEnv = runInjectedBridgeInVm(compiled, []);
-  noCanvasEnv.emit("message", { data: { channel: bridge$.WEB_GAME_BRIDGE_CHANNEL, token: "tok-secret", type: "canvas:capture-screenshot", requestId: "req-2" } });
-  assert.match(noCanvasEnv.posted[0].msg.error, /No <canvas>/);
-
-  const taintedEnv = runInjectedBridgeInVm(compiled, [{ width: 10, height: 10, toDataURL: () => { throw new Error("SecurityError"); } }]);
-  taintedEnv.emit("message", { data: { channel: bridge$.WEB_GAME_BRIDGE_CHANNEL, token: "tok-secret", type: "canvas:capture-screenshot", requestId: "req-3" } });
-  assert.match(taintedEnv.posted[0].msg.error, /SecurityError/);
+  mcp$.__setMcpInvokeForTests(null);
+  assert.deepEqual(await mcp$.probeLocalExecutables(["uvx"]), [{ executable: "uvx", found: false, resolvedPath: null }]);
 });
 
-test("compileStandaloneExportHtml embeds data safely without parent bridge", () => {
-  const html = bridge$.compileStandaloneExportHtml(
-    "<!DOCTYPE html><html><head></head><body><canvas></canvas></body></html>",
-    { updatedAt: 42, tables: { Items: [{ tag: "</script>" }] }, tableList: [], assets: {} },
-  );
-  assert.equal((html.match(/<\/script>/gi) || []).length, 1);
-  assert.ok(html.includes("<\\/script>"));
-  assert.ok(!html.includes("window.parent"));
-  assert.ok(!html.includes(bridge$.WEB_GAME_BRIDGE_CHANNEL));
-  const env = runInjectedBridgeInVm(html);
-  assert.equal(env.window.__CANVAS_DATA__.updatedAt, 42);
-  const unsub = env.window.onCanvasDataUpdate(() => {});
-  assert.equal(typeof unsub, "function");
-  unsub();
+test("EXTERNAL_TOOL_PRESETS builds unapproved/approved MCP servers and companion skills", () => {
+  const ids = presets$.EXTERNAL_TOOL_PRESETS.map(p => p.id);
+  assert.deepEqual(ids, ["blender-mcp", "aseprite-mcp", "tiled-mcp", "godot-mcp"]);
+
+  const aseprite = presets$.getExternalToolPresetById("aseprite-mcp");
+  assert.equal(aseprite.command, "uvx");
+  assert.deepEqual(aseprite.args, ["aseprite-mcp"]);
+  assert.deepEqual(aseprite.requiredExecutables, ["uvx", "aseprite"]);
+  assert.deepEqual(aseprite.envHint, { ASEPRITE_MCP_TOOL_PROFILE: "cli", ASEPRITE_PATH: "" });
+  assert.ok(aseprite.name.zh && aseprite.name.en);
+  assert.ok(aseprite.setupGuide.zh && aseprite.setupGuide.en);
+
+  const unapprovedServer = presets$.buildMcpServerFromPreset(aseprite);
+  assert.equal(unapprovedServer.url, "stdio:aseprite-mcp");
+  assert.equal(unapprovedServer.type, "stdio");
+  assert.equal(unapprovedServer.presetId, "aseprite-mcp");
+  assert.equal(mcp$.isStdioServerApproved(unapprovedServer), false);
+
+  const approvedServer = presets$.buildMcpServerFromPreset(aseprite, {
+    env: { ASEPRITE_PATH: "/Applications/Aseprite.app/Contents/MacOS/aseprite" },
+    cwd: "/tmp/sprites",
+    approved: true,
+  });
+  assert.equal(mcp$.isStdioServerApproved(approvedServer), true);
+  assert.equal(approvedServer.env.ASEPRITE_PATH, "/Applications/Aseprite.app/Contents/MacOS/aseprite");
+  assert.equal(approvedServer.cwd, "/tmp/sprites");
+
+  const blenderSkill = presets$.buildCompanionSkillFromPreset(presets$.getExternalToolPresetById("blender-mcp"));
+  assert.equal(blenderSkill.type, "instruction");
+  assert.match(blenderSkill.content, /\.glb/);
+  assert.match(blenderSkill.content, /PBR/i);
+  const asepriteSkill = presets$.buildCompanionSkillFromPreset(aseprite);
+  assert.match(asepriteSkill.content, /spritesheet/i);
+  assert.match(asepriteSkill.content, /tag/i);
 });
 
-test("buildLiveGameDataPayload gathers deduplicated upstream tables and capped image assets", async () => {
-  const t1 = { ...createDefaultTableNode({ x: 0, y: 0 }, "Items"), id: "t1" };
-  t1.columns = [{ id: "c1", name: "Name" }];
-  t1.rows = [{ id: "r1", cells: { c1: "Sword" } }];
-  const t2 = { ...createDefaultTableNode({ x: 0, y: 100 }, "Items"), id: "t2" };
-  t2.columns = [{ id: "c1", name: "Name" }];
-  t2.rows = [{ id: "r1", cells: { c1: "Shield" } }];
+test("CanvasToolNode normalize, duplicate, and graph downstream planning/context", async () => {
+  const toolNode = {
+    ...board$.createDefaultToolNode({ x: 100, y: 120 }, "Blender Builder"),
+    serverName: "blender-mcp",
+    toolName: "export_glb",
+    arguments: '{"format":"glb"}',
+    prompt: "Build crate",
+    modelRef: "local",
+    outputDir: "assets/models",
+    lastOutput: "Exported assets/models/crate.glb",
+    lastRunAt: 123,
+    lastError: "old error",
+  };
+  assert.deepEqual([toolNode.kind, toolNode.width, toolNode.height], ["tool", 340, undefined]);
 
-  const imgAssets = Array.from({ length: 9 }, (_, i) => ({
-    ...createAssetNode({ x: 0, y: i * 10 }, {
-      assetId: `a${i}`, fileName: `sprite-${i}.png`, mime: "image/png", assetKind: "image", sizeBytes: 10,
+  const noteNode = note("n1", 0, 0, { prompt: "Inspect tool" });
+  const endNote = note("n2", 240, 120, { prompt: "Summarize" });
+  const v2Board = boardOf([noteNode, toolNode, endNote], [["n1", toolNode.id], [toolNode.id, "n2"]]);
+  assert.equal(normalizeCanvasBoard(v2Board), v2Board);
+
+  // Rust serde nulls on optional tool fields are normalized cleanly.
+  const rustBoard = boardOf([{ ...toolNode, toolName: null, outputDir: null, lastError: null }]);
+  const normalizedRust = normalizeCanvasBoard(rustBoard);
+  assert.equal(normalizedRust.nodes[0].toolName, undefined);
+  assert.equal(normalizedRust.nodes[0].outputDir, undefined);
+
+  const { board: dupBoard, duplicatedId } = duplicateCanvasNode(v2Board, toolNode.id);
+  const copied = dupBoard.nodes.find(n => n.id === duplicatedId);
+  assert.equal(copied.serverName, "blender-mcp");
+  assert.equal(copied.toolName, "export_glb");
+  assert.equal(copied.arguments, '{"format":"glb"}');
+  assert.equal(copied.outputDir, "assets/models");
+  assert.equal(copied.lastOutput, undefined);
+  assert.equal(copied.lastRunAt, undefined);
+  assert.equal(copied.lastError, undefined);
+
+  assert.deepEqual(graph$.planDownstreamExecution(v2Board, "n1"), [toolNode.id, "n2"]);
+  const downstreamCtx = await graph$.collectUpstreamContext(v2Board, "n2", { deps: fakeDeps().deps });
+  assert.match(downstreamCtx.promptSection, /External Tool: Blender Builder/);
+  assert.match(downstreamCtx.promptSection, /Server: blender-mcp/);
+  assert.match(downstreamCtx.promptSection, /Exported assets\/models\/crate\.glb/);
+});
+
+test("extractProducedArtifactPaths parses JSON artifact keys and text extensions without URLs", () => {
+  const raw = [
+    JSON.stringify({
+      glbPath: "/ws/assets/crate.glb",
+      sheetPath: "/tmp/out/hero_sheet.png",
+      files: ["exports/map.tmj", { path: "/tmp/out/hero_sheet.json" }],
+      output: "Success",
     }),
-    id: `asset-${i}`,
-    title: `Sprite ${i}`,
-  }));
-  const imgFile = { id: "f-img", kind: "file", x: 0, y: 200, title: "Hero", path: "art/hero.png" };
-  const brokenFile = { id: "f-bad", kind: "file", x: 0, y: 210, title: "Broken", path: "art/missing.png" };
-  const game = createDefaultWebGameNode({ x: 400, y: 0 });
-  const edges = [
-    ["t1", game.id],
-    ["t2", game.id],
-    ...imgAssets.map(a => [a.id, game.id]),
-    ["f-img", game.id],
-    ["f-bad", game.id],
+    "Also wrote `/ws/audio/hit.wav` and ignored https://example.com/preview.png.",
+  ].join("\n");
+
+  const paths = toolRunner$.extractProducedArtifactPaths(raw);
+  assert.deepEqual(paths, [
+    "/ws/assets/crate.glb",
+    "/tmp/out/hero_sheet.png",
+    "exports/map.tmj",
+    "/tmp/out/hero_sheet.json",
+    "/ws/audio/hit.wav",
+  ]);
+});
+
+test("runCanvasToolNode executes direct and AI-planned modes and attaches only verified project outputs", async () => {
+  const workspace = "/Users/dev/game";
+  const server = presets$.buildMcpServerFromPreset(presets$.getExternalToolPresetById("aseprite-mcp"), { approved: true });
+  const tools = [
+    {
+      name: "export_sheet",
+      description: "Export sprite sheet",
+      inputSchema: { type: "object", properties: { name: { type: "string" }, outDir: { type: "string" } } },
+    },
   ];
-  const board = boardOf([t1, t2, ...imgAssets, imgFile, brokenFile, game], edges);
 
-  const payload = await bridge$.buildLiveGameDataPayload(board, game.id, {
-    workspace: "/ws",
-    deps: {
-      readCanvasAssetContent: async (assetId) => ({
-        assetId, assetKind: "image", mime: "image/png", dataUrl: `data:image/png;base64,${assetId}`, truncated: false,
-      }),
-      readCanvasImage: async (_ws, filePath) => {
-        if (filePath.includes("missing")) throw new Error("not found");
-        return `data:image/png;base64,${filePath}`;
-      },
-    },
-  });
+  // 1. Unapproved stdio server is blocked.
+  const unapprovedServer = presets$.buildMcpServerFromPreset(presets$.getExternalToolPresetById("aseprite-mcp"));
+  const directNode = {
+    ...createDefaultToolNode({ x: 50, y: 50 }, "Sprite Exporter"),
+    id: "tool-1",
+    serverName: "aseprite-mcp",
+    toolName: "export_sheet",
+    arguments: '{"name":"slime"}',
+    outputDir: "assets/sprites",
+  };
+  const board = boardOf([note("n-in", 0, 0), directNode], [["n-in", "tool-1"]]);
 
-  assert.equal(payload.tableList.length, 2);
-  assert.deepEqual(payload.tableList.map(t => t.title), ["Items", "Items (2)"]);
-  assert.deepEqual(payload.tables.Items, [{ Name: "Sword" }]);
-  assert.deepEqual(payload.tables["Items (2)"], [{ Name: "Shield" }]);
-  assert.equal(payload.assets.Hero, "data:image/png;base64,art/hero.png");
-  assert.equal(payload.assets["hero.png"], "data:image/png;base64,art/hero.png");
-  // Closest 8 unique image sources (1 file + 7 assets -> 16 keys total, 8 distinct images loaded).
-  assert.equal(new Set(Object.values(payload.assets)).size, 8);
-});
-
-test("validateLocalPreviewUrl normalizes localhost hosts and blocks external/unsafe URLs", () => {
-  assert.deepEqual(bridge$.validateLocalPreviewUrl("localhost:5173"), { ok: true, url: "http://localhost:5173/" });
-  assert.deepEqual(bridge$.validateLocalPreviewUrl("127.0.0.1:8080/game?v=1"), { ok: true, url: "http://127.0.0.1:8080/game?v=1" });
-  assert.deepEqual(bridge$.validateLocalPreviewUrl("[::1]:3000"), { ok: true, url: "http://[::1]:3000/" });
-  assert.deepEqual(bridge$.validateLocalPreviewUrl("https://localhost:8443/app"), { ok: true, url: "https://localhost:8443/app" });
-
-  for (const bad of [
-    "",
-    "https://example.com",
-    "http://localhost.evil.com:3000",
-    "javascript:alert(1)",
-    "file:///etc/passwd",
-    "data:text/html,<script>alert(1)</script>",
-    "http://user@localhost:3000",
-  ]) {
-    assert.equal(bridge$.validateLocalPreviewUrl(bad).ok, false, `expected reject for ${bad}`);
-  }
-});
-
-test("exportWebGameToWorkspace compiles standalone HTML and calls writeFile", async () => {
-  const t = { ...createDefaultTableNode({ x: 0, y: 0 }, "Levels"), id: "t1" };
-  t.columns = [{ id: "c1", name: "Level" }];
-  t.rows = [{ id: "r1", cells: { c1: "1" } }];
-  const game = createDefaultWebGameNode({ x: 200, y: 0 });
-  const board = boardOf([t, game], [["t1", game.id]]);
-  const written = [];
-  const res = await bridge$.exportWebGameToWorkspace(game, board, "/ws", "exports/game.html", {
-    writeFile: async (filePath, content, ws) => { written.push({ filePath, content, ws }); },
-  });
-  assert.equal(res.path, "exports/game.html");
-  assert.equal(written.length, 1);
-  assert.equal(written[0].ws, "/ws");
-  assert.equal(written[0].filePath, "exports/game.html");
-  assert.ok(written[0].content.includes("Levels"));
-  assert.ok(!written[0].content.includes("window.parent"));
-  await assert.rejects(() => bridge$.exportWebGameToWorkspace(game, board, "/ws", "../bad.html", { writeFile: async () => {} }), /relative/);
-});
-
-test("planDownstreamExecution, collectUpstreamContext, and runCanvasNodeGeneration support webgame", async () => {
-  const t = { ...createDefaultTableNode({ x: 0, y: 0 }, "Stats"), id: "t1", prompt: "Build stats" };
-  const game = { ...createDefaultWebGameNode({ x: 200, y: 0 }), prompt: "Build RPG", exportPath: "dist/rpg.html" };
-  const downstreamNote = note("n-down", 400, 0, { prompt: "Summarize game" });
-  let board = boardOf([t, game, downstreamNote], [["t1", game.id], [game.id, downstreamNote.id]]);
-
-  assert.deepEqual(graph$.planDownstreamExecution(board, "t1"), [game.id, downstreamNote.id]);
-
-  const noteCtx = await graph$.collectUpstreamContext(board, downstreamNote.id, { deps: fakeDeps().deps });
-  assert.equal(noteCtx.sources.length, 2);
-  assert.match(noteCtx.promptSection, /WebGame: Web Game/);
-  assert.match(noteCtx.promptSection, /Framework: html5/);
-  assert.match(noteCtx.promptSection, /Export path: dist\/rpg\.html/);
-
-  const seen = [];
-  const gen = await runner$.runCanvasNodeGeneration({
+  await assert.rejects(() => toolRunner$.runCanvasToolNode({
     board,
-    nodeId: game.id,
-    instruction: "Create space shooter",
+    nodeId: "tool-1",
+    server: unapprovedServer,
+    availableTools: tools,
     config: appConfig(),
+    workspace,
+    language: "en",
+  }), /APPROVAL_REQUIRED/);
+
+  // 2. Direct mode bypasses the model and verifies project outputs through the native metadata boundary.
+  const directStreams = [];
+  const metadataPaths = new Set();
+  let execSeen = null;
+  const directResult = await toolRunner$.runCanvasToolNode({
+    board,
+    nodeId: "tool-1",
+    server,
+    availableTools: tools,
+    config: appConfig(),
+    workspace,
     language: "en",
     deps: {
-      stream: fakeStream('```html\n<!DOCTYPE html><html><head><title>Space Shooter</title></head><body><canvas id="c"></canvas></body></html>\n```', seen),
       collectContext: (b, id, o) => graph$.collectUpstreamContext(b, id, { ...o, deps: fakeDeps().deps }),
-    },
-  });
-  assert.equal(gen.kind, "webgame");
-  assert.equal(gen.title, "Space Shooter");
-  assert.match(gen.html, /^<!DOCTYPE html>/i);
-  assert.ok(gen.rawText.includes("```html"));
-  assert.ok(Array.isArray(gen.upstreamSources));
-  assert.equal(seen[0].options.responseFormat, undefined);
-  assert.match(seen[0].messages[0].content, /onCanvasDataUpdate/);
-
-  const patch = runner$.canvasRunResultToPatch(gen, game, 999);
-  assert.equal(patch.html, gen.html);
-  assert.equal(patch.title, "Space Shooter");
-  assert.equal(patch.lastRunAt, 999);
-  assert.equal(patch.lastError, undefined);
-
-  await assert.rejects(() => runner$.runCanvasNodeGeneration({
-    board, nodeId: game.id, instruction: "Make game", config: appConfig(), language: "en",
-    deps: { stream: fakeStream("Sorry, I cannot build that.") },
-  }), /Could not extract/);
-
-  // Cascade from t1 -> game -> downstreamNote.
-  const cascade = await runner$.runCanvasCascade({
-    getBoard: () => board,
-    applyNodeUpdate: (id, nodePatch) => { board = board$.updateCanvasNode(board, id, nodePatch); },
-    startNodeId: "t1",
-    includeSelf: false,
-    config: appConfig(),
-    language: "en",
-    deps: {
-      runNode: async ({ nodeId }) => {
-        if (nodeId === game.id) {
-          return {
-            nodeId,
-            kind: "webgame",
-            text: "<!DOCTYPE html><html><body><canvas></canvas></body></html>",
-            html: "<!DOCTYPE html><html><body><canvas></canvas></body></html>",
-            title: "Cascade Game",
-            unavailable: [],
-            imageCount: 0,
-          };
-        }
-        return { nodeId, kind: "note", text: "done", markdown: "done", unavailable: [], imageCount: 0 };
+      stream: fakeStream("should not be called", directStreams),
+      executeMcpTool: async (url, toolName, args) => {
+        execSeen = { url, toolName, args };
+        return JSON.stringify({
+          sheetPath: "./assets/sprites/slime.png",
+          outputPath: "/tmp/external/slime_preview.gif",
+          files: ["assets/sprites/missing.png", "../other-project/slime.png"],
+        });
+      },
+      getFileMetadata: async (relPath, reportedWorkspace) => {
+        assert.equal(reportedWorkspace, workspace);
+        metadataPaths.add(relPath);
+        if (relPath !== "assets/sprites/slime.png") throw new Error("ENOENT");
+        return { path: relPath, sizeBytes: 120, modifiedMs: 1 };
       },
     },
   });
-  assert.deepEqual(cascade.completed, [game.id, downstreamNote.id]);
-  assert.equal(board.nodes.find(n => n.id === game.id).title, "Cascade Game");
+  assert.equal(directStreams.length, 0);
+  assert.deepEqual(execSeen, { url: "stdio:aseprite-mcp", toolName: "export_sheet", args: { name: "slime" } });
+  assert.equal(directResult.toolName, "export_sheet");
+  assert.deepEqual(directResult.argsUsed, { name: "slime" });
+  assert.deepEqual(directResult.producedArtifacts, [
+    { kind: "file", path: "assets/sprites/slime.png", title: "slime.png" },
+  ]);
+  assert.deepEqual([...metadataPaths].sort(), ["assets/sprites/missing.png", "assets/sprites/slime.png"]);
+  assert.match(directResult.summary, /\/tmp\/external\/slime_preview\.gif/);
+
+  // 3. AI-assisted mode plans toolName + arguments with JSON object options and executes tool.
+  const aiNode = {
+    ...createDefaultToolNode({ x: 50, y: 50 }, "AI Sprite Tool"),
+    id: "tool-ai",
+    serverName: "aseprite-mcp",
+    outputDir: "assets/sprites",
+  };
+  const aiBoard = boardOf([note("n-in", 0, 0), aiNode], [["n-in", "tool-ai"]]);
+  const seenStreams = [];
+  let aiExecSeen = null;
+  const aiResult = await toolRunner$.runCanvasToolNode({
+    board: aiBoard,
+    nodeId: "tool-ai",
+    instruction: "Generate slime sprite sheet into assets/sprites",
+    server,
+    availableTools: tools,
+    config: appConfig(),
+    workspace,
+    language: "en",
+    deps: {
+      collectContext: (b, id, o) => graph$.collectUpstreamContext(b, id, { ...o, deps: fakeDeps().deps }),
+      stream: fakeStream('```json\n{"toolName":"export_sheet","arguments":{"name":"hero","outDir":"/Users/dev/game/assets/sprites"}}\n```', seenStreams),
+      executeMcpTool: async (url, toolName, args) => {
+        aiExecSeen = { url, toolName, args };
+        return "Saved /Users/dev/game/assets/sprites/hero.png";
+      },
+      getFileMetadata: async (relPath) => ({ path: relPath, sizeBytes: 64, modifiedMs: 1 }),
+    },
+  });
+  assert.equal(seenStreams.length, 1);
+  assert.deepEqual(seenStreams[0].options.responseFormat, { type: "json_object" });
+  assert.match(seenStreams[0].messages[0].content, /\/Users\/dev\/game\/assets\/sprites/);
+  assert.match(seenStreams[0].messages[1].content, /export_sheet/);
+  assert.match(seenStreams[0].messages[1].content, /md n-in/);
+  assert.deepEqual(aiExecSeen, {
+    url: "stdio:aseprite-mcp",
+    toolName: "export_sheet",
+    args: { name: "hero", outDir: "/Users/dev/game/assets/sprites" },
+  });
+  assert.deepEqual(aiResult.producedArtifacts, [
+    { kind: "file", path: "assets/sprites/hero.png", title: "hero.png" },
+  ]);
 });

@@ -169,6 +169,58 @@ test.beforeEach(async ({ page }) => {
             case "get_file_metadata":
               metadataCalls.push({ workspace, path: args.path });
               return { path: `${workspace}/${args.path}`, sizeBytes: 64, modifiedMs: now };
+            case "read_canvas_image":
+              if (args.path === "assets/hero_sheet.png") return tinyPngDataUrl;
+              return null;
+            case "mcp_probe_executables": {
+              const foundSet = new Set(["uvx", "aseprite"]);
+              const executables: string[] = Array.isArray(args.executables) ? args.executables : [];
+              return executables.map(executable => {
+                const name = String(executable ?? "");
+                const found = foundSet.has(name);
+                return {
+                  executable: name,
+                  found,
+                  resolvedPath: found ? `/usr/local/bin/${name}` : null,
+                };
+              });
+            }
+            case "mcp_stdio_list_tools":
+            case "mcp_stdio_test_server": {
+              if (args.approved !== true) {
+                throw new Error("MCP_STDIO_APPROVAL_REQUIRED: Stdio MCP server requires explicit approval.");
+              }
+              if (args.config?.name === "aseprite-mcp") {
+                return {
+                  serverName: "aseprite-mcp",
+                  serverVersion: "1.0.0",
+                  tools: [
+                    {
+                      name: "export_spritesheet",
+                      description: "Export pixel art sprite sheet",
+                      inputSchema: { type: "object", properties: { prompt: { type: "string" } } },
+                    },
+                  ],
+                };
+              }
+              return { serverName: String(args.config?.name ?? "stdio-mcp"), serverVersion: "1.0.0", tools: [] };
+            }
+            case "mcp_stdio_call_tool": {
+              if (args.approved !== true) {
+                throw new Error("MCP_STDIO_APPROVAL_REQUIRED: Stdio MCP server requires explicit approval.");
+              }
+              if (args.toolName === "export_spritesheet") {
+                const payload = { status: "ok", outputPath: `${studio}/assets/hero_sheet.png` };
+                return {
+                  content: [{ type: "text", text: JSON.stringify(payload) }],
+                  structuredContent: payload,
+                  isError: false,
+                };
+              }
+              return { content: [{ type: "text", text: JSON.stringify({ status: "ok" }) }], isError: false };
+            }
+            case "mcp_stdio_stop_server":
+              return true;
             case "read_file_window": {
               if (workspace !== studio || args.path !== "notes/backlog.md") throw new Error("Unexpected preview request.");
               const content = "# Project backlog preview";
@@ -305,11 +357,32 @@ async function selectSurface(page: Page, name: "MAIN" | "MAIN Canvas") {
 }
 
 async function addNote(page: Page, title: string, markdown: string) {
+  const notes = page.getByTestId("canvas-note-card");
+  const beforeCount = await notes.count();
   await page.getByRole("button", { name: "New note", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "New note", exact: true });
-  await dialog.getByLabel("Title", { exact: true }).fill(title);
-  await dialog.getByLabel("Markdown body", { exact: true }).fill(markdown);
-  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "New note", exact: true })).toHaveCount(0);
+  await expect(notes).toHaveCount(beforeCount + 1);
+  const card = notes.nth(beforeCount);
+
+  await card.locator(".canvas-card-heading h3").dblclick();
+  const titleInput = card.getByTestId("canvas-note-title-input");
+  await expect(titleInput).toBeVisible();
+  await titleInput.fill(title);
+  await titleInput.press("Enter");
+
+  const bodyInput = card.getByTestId("canvas-note-body-input");
+  if (!(await bodyInput.isVisible())) {
+    await card.getByTestId("canvas-note-body").click();
+  }
+  await expect(bodyInput).toBeVisible();
+  await bodyInput.fill(markdown);
+  await bodyInput.blur();
+  await expect(card.getByTestId("canvas-note-body")).toContainText(markdown);
+
+  if ((await card.getAttribute("data-selected")) === "true") {
+    await card.getByRole("button", { name: `Select ${title}`, exact: true }).click();
+    await expect(card).toHaveAttribute("data-selected", "false");
+  }
 }
 
 function readFixtureBoard(page: Page, scope: string): Promise<StoredCanvasBoard | null> {
@@ -409,6 +482,26 @@ test("keeps a Canvas draft and its exact file references when changing links and
   await draft.fill("Keep this existing draft.");
   await selectSurface(page, "MAIN Canvas");
   await expect(canvas.getByText("Your canvas is empty")).toBeVisible();
+  const topbarButtons = await canvas
+    .locator(".canvas-topbar-actions button")
+    .evaluateAll(buttons => buttons.map(button => ({
+      text: (button.textContent ?? "").trim(),
+      label: button.getAttribute("aria-label") ?? "",
+    })));
+  expect(topbarButtons.length).toBe(6);
+  expect(topbarButtons.every(button => button.text === "")).toBe(true);
+  expect(topbarButtons.map(button => button.label)).toEqual([
+    "New note",
+    "New table",
+    "New external tool",
+    "Add asset",
+    "Add web",
+    "Add files",
+  ]);
+  await expect(page.getByTestId("canvas-workbench-shell")).toHaveCount(0);
+  await expect(page.locator('[data-testid^="workbench-view"]')).toHaveCount(0);
+  await expect(page.getByTestId("local-game-preview-pane")).toHaveCount(0);
+  await expect(page.locator('[data-testid^="canvas-web"][data-testid$="game-card"]')).toHaveCount(0);
   await expect.poll(() => sidebar.evaluate(element => element.getBoundingClientRect().width)).toBeLessThanOrEqual(68);
   expect(await sidebar.evaluate(element => element.getBoundingClientRect().width)).toBeGreaterThanOrEqual(60);
   await expect(sidebar.getByTestId("canvas-sidebar-workspace")).toHaveCount(2);
@@ -538,6 +631,7 @@ test("creates, edits, AI-generates, and undoes a Canvas table node via context m
   await page.getByTestId("canvas-viewport").click({ button: "right", position: { x: 420, y: 280 } });
   const contextMenu = page.getByTestId("canvas-context-menu");
   await expect(contextMenu).toBeVisible();
+  expect(await readFixtureBoard(page, studio)).toBeNull();
   await contextMenu.getByRole("menuitem", { name: "New table", exact: true }).click();
 
   const tableCard = canvas.getByTestId("canvas-table-card");
@@ -637,131 +731,140 @@ test("supports Web and External Asset nodes in Global canvas with multi-hop DAG 
   await expect(draft).toHaveValue(/Combat Balance Wiki[\s\S]+https:\/\/wiki\.example\.test\/combat-balance[\s\S]+Slime has 30 HP/);
 });
 
-test("connects Table to WebGame and hot-injects live data into split preview without reloading iframe", async ({ page }) => {
+test("configures a Stdio MCP preset in Settings and runs a Canvas tool node producing a wired file artifact", async ({ page }) => {
+  await page.getByRole("button", { name: /^(Settings|系统设置)$/ }).click();
+  await page.getByTestId("settings-tab-mcp").click();
+
+  const presets = page.getByTestId("mcp-tool-presets");
+  await expect(presets).toBeVisible();
+  const blenderPreset = presets.getByTestId("mcp-preset-card-blender-mcp");
+  const asepritePreset = presets.getByTestId("mcp-preset-card-aseprite-mcp");
+  await expect(blenderPreset).toBeVisible();
+  await expect(asepritePreset).toBeVisible();
+
+  await expect(blenderPreset.getByTestId("mcp-preset-probe-blender-mcp-uvx")).toContainText(/Installed|已安装/);
+  await expect(blenderPreset.getByTestId("mcp-preset-probe-blender-mcp-blender")).toContainText(/Missing|缺失/);
+  await expect(asepritePreset.getByTestId("mcp-preset-probe-aseprite-mcp-uvx")).toContainText(/Installed|已安装/);
+  await expect(asepritePreset.getByTestId("mcp-preset-probe-aseprite-mcp-aseprite")).toContainText(/Installed|已安装/);
+
+  const skillButton = asepritePreset.getByTestId("mcp-preset-skill-aseprite-mcp");
+  await skillButton.click();
+  await expect(skillButton).toHaveText(/Installed|已安装/);
+  await expect(skillButton).toBeDisabled();
+
+  await asepritePreset.getByTestId("mcp-preset-add-aseprite-mcp").click();
+  const addForm = page.locator("#mcp-add-server");
+  await expect(addForm).toBeVisible();
+  await expect(addForm.getByTestId("mcp-stdio-command")).toHaveValue("uvx");
+  await expect(addForm.getByTestId("mcp-stdio-args")).toHaveValue("aseprite-mcp");
+
+  const approveCheckbox = addForm.getByTestId("mcp-stdio-approve-checkbox");
+  await expect(approveCheckbox).not.toBeChecked();
+  await approveCheckbox.check();
+  await addForm.getByRole("button", { name: /^(Add|添加)$/ }).click();
+  await expect(addForm).toHaveCount(0);
+
+  await page.getByTestId("mcp-test-aseprite-mcp").click();
+  await expect(page.getByText(/Connected[\s\S]*1 tool|连接成功，发现 1 个工具/)).toBeVisible();
+
+  await page.getByTestId("settings-close").click();
+  await expect(page.getByTestId("settings-tab-mcp")).toHaveCount(0);
+
   const canvas = page.getByTestId("canvas-workspace");
   await selectSurface(page, "MAIN Canvas");
   await expect(canvas).toBeVisible();
 
-  await canvas.getByRole("button", { name: "New table", exact: true }).click();
-  const tableCard = canvas.getByTestId("canvas-table-card");
-  await expect(tableCard).toHaveCount(1);
-  await tableCard.getByTestId("canvas-table-cell").first().fill("Slime");
+  await addNote(page, "Hero Sprite Spec", "Create a 32x32 pixel knight sprite sheet with idle and walk tags.");
+  const noteCard = canvas.getByTestId("canvas-note-card").filter({ hasText: "Hero Sprite Spec" });
+  await expect(noteCard).toHaveCount(1);
 
-  await canvas.getByRole("button", { name: "New game", exact: true }).click();
-  const gameCard = canvas.getByTestId("canvas-webgame-card");
-  await expect(gameCard).toHaveCount(1);
+  await canvas.getByTestId("canvas-new-tool").click();
+  const toolCard = canvas.getByTestId("canvas-tool-card");
+  await expect(toolCard).toHaveCount(1);
 
   await canvas.getByRole("button", { name: "Fit canvas" }).click();
   await page.waitForTimeout(260);
-  await connectCanvasNodes(page, studio, tableCard, gameCard);
+  await connectCanvasNodes(page, studio, noteCard, toolCard);
 
-  await gameCard.getByTestId("canvas-webgame-play").click();
-  await expect(page.getByTestId("workbench-view-split")).toHaveAttribute("aria-selected", "true");
-  const previewPane = page.getByTestId("local-game-preview-pane");
-  await expect(previewPane).toBeVisible();
-  const iframe = previewPane.getByTestId("preview-sandbox-iframe");
-  await expect(iframe).toBeVisible();
+  const serverSelect = toolCard.getByTestId("canvas-tool-server");
+  await expect(serverSelect.locator('option[value="aseprite-mcp"]')).toHaveCount(1);
+  await serverSelect.selectOption("aseprite-mcp");
 
-  const frame = page.frameLocator('[data-testid="preview-sandbox-iframe"]');
-  await expect(frame.locator("canvas")).toBeVisible();
-  await expect.poll(async () =>
-    frame.locator("body").evaluate(() => {
-      const win = window as unknown as {
-        __E2E_INSTANCE_ID__?: string;
-        __CANVAS_DATA__?: { tableList?: unknown[] };
-      };
-      if (!win.__E2E_INSTANCE_ID__) win.__E2E_INSTANCE_ID__ = "alive-1";
-      return JSON.stringify(win.__CANVAS_DATA__?.tableList ?? []);
-    }),
-  ).toContain("Slime");
+  const actionSelect = toolCard.getByTestId("canvas-tool-action");
+  await expect(actionSelect.locator('option[value="export_spritesheet"]')).toHaveCount(1);
+  await actionSelect.selectOption("export_spritesheet");
 
-  await tableCard.getByTestId("canvas-table-cell").first().fill("Dragon");
+  const argsToggle = toolCard.getByTestId("canvas-tool-args-toggle");
+  const collapsedBefore = await waitForStableBox(page, toolCard);
 
-  await expect.poll(async () =>
-    frame.locator("body").evaluate(() => {
-      const win = window as unknown as {
-        __E2E_INSTANCE_ID__?: string;
-        __CANVAS_DATA__?: { tableList?: unknown[] };
-      };
-      return {
-        instanceId: win.__E2E_INSTANCE_ID__ ?? null,
-        hasDragon: JSON.stringify(win.__CANVAS_DATA__?.tableList ?? []).includes("Dragon"),
-      };
-    }),
-  ).toEqual({ instanceId: "alive-1", hasDragon: true });
-});
+  await argsToggle.click();
+  const toolArgs = toolCard.getByTestId("canvas-tool-args");
+  const toolOutputDir = toolCard.getByTestId("canvas-tool-output-dir");
+  const toolRunBtn = toolCard.getByTestId("canvas-tool-run");
+  await expect(toolArgs).toBeVisible();
+  await expect(toolOutputDir).toBeVisible();
 
-test("captures sandbox runtime errors for chat fix and validates localhost preview URLs", async ({ page }) => {
-  const errorGameHtml = `<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="UTF-8" /></head>
-<body>
-  <button id="crash-btn" type="button">Trigger Crash</button>
-  <script>
-    document.getElementById("crash-btn").addEventListener("click", function () {
-      console.error("Simulated game crash");
-    });
-  </script>
-</body>
-</html>`;
+  const cardBox = await waitForStableBox(page, toolCard);
+  const argsBox = await toolArgs.boundingBox();
+  const outputBox = await toolOutputDir.boundingBox();
+  const runBox = await toolRunBtn.boundingBox();
+  expect(cardBox && argsBox && outputBox && runBox).toBeTruthy();
+  expect(cardBox.height).toBeGreaterThan(collapsedBefore.height + 60);
+  expect(argsBox!.y + argsBox!.height).toBeLessThanOrEqual(outputBox!.y + 1);
+  expect(outputBox!.y + outputBox!.height).toBeLessThanOrEqual(runBox!.y + 1);
+  expect(runBox!.y + runBox!.height).toBeLessThanOrEqual(cardBox.y + cardBox.height + 1);
 
-  await page.evaluate(({ key, html }) => {
-    const stored: StoredCanvasBoard = {
-      revision: 1,
-      board: {
-        schemaVersion: 2,
-        viewport: { x: 0, y: 0, zoom: 1 },
-        edges: [],
-        nodes: [
-          {
-            id: "node-error-game",
-            kind: "webgame",
-            x: 120,
-            y: 100,
-            width: 360,
-            height: 240,
-            title: "Crash Lab",
-            framework: "html5",
-            html,
-          },
-        ],
-      },
-    };
-    sessionStorage.setItem(key, JSON.stringify(stored));
-  }, { key: storagePrefix + studio, html: errorGameHtml });
+  await argsToggle.click();
+  await expect(toolArgs).toHaveCount(0);
+  const collapsedAfter = await waitForStableBox(page, toolCard);
+  expect(collapsedAfter.height).toBeLessThan(cardBox.height - 60);
+  expect(collapsedAfter.height).toBeLessThanOrEqual(collapsedBefore.height + 8);
 
-  await selectSurface(page, "MAIN Canvas");
-  await expect(page.getByTestId("canvas-workbench-shell")).toBeVisible();
-  await page.getByTestId("workbench-view-split").click();
+  const toolNodeId = await getFlowNodeId(toolCard);
+  await clickCardHeader(toolCard, "left");
+  const resizeHandle = page.locator(`.react-flow__node[data-id="${toolNodeId}"] .react-flow__resize-control.bottom.right`);
+  await expect(resizeHandle).toBeVisible();
+  const handleBox = await waitForStableBox(page, resizeHandle);
+  const startX = handleBox.x + handleBox.width / 2;
+  const startY = handleBox.y + handleBox.height / 2;
+  await page.mouse.move(startX, startY);
+  await page.mouse.down();
+  await page.mouse.move(startX, startY + 180, { steps: 10 });
+  await page.mouse.up();
 
-  const previewPane = page.getByTestId("local-game-preview-pane");
-  await expect(previewPane).toBeVisible();
-  await expect(previewPane.getByTestId("preview-sandbox-iframe")).toBeVisible();
-  await expect(previewPane.getByTestId("preview-error-count")).toHaveText("0");
+  await expect.poll(async () => {
+    const stored = await readFixtureBoard(page, studio);
+    return stored?.board.nodes.find(node => node.id === toolNodeId)?.height;
+  }).toBeGreaterThan(collapsedBefore.height + 60);
 
-  const frame = page.frameLocator('[data-testid="preview-sandbox-iframe"]');
-  await frame.locator("#crash-btn").click();
+  await argsToggle.click();
+  await expect(toolArgs).toBeVisible();
+  await argsToggle.click();
+  await expect(toolArgs).toHaveCount(0);
 
-  await expect(previewPane.getByTestId("preview-error-count")).toHaveText("1");
-  const consolePanel = previewPane.getByTestId("preview-console-panel");
-  await expect(consolePanel).toBeVisible();
-  await expect(consolePanel).toContainText("Simulated game crash");
+  await expect.poll(async () => {
+    const stored = await readFixtureBoard(page, studio);
+    return stored?.board.nodes.find(node => node.id === toolNodeId)?.height;
+  }).toBeUndefined();
 
-  await consolePanel.getByTestId("preview-fix-chat").click();
-  await expect(page.getByTestId("composer-textarea")).toHaveValue(/Crash Lab[\s\S]+Simulated game crash/);
+  const recoveredBox = await waitForStableBox(page, toolCard);
+  expect(recoveredBox.height).toBeLessThanOrEqual(collapsedBefore.height + 8);
 
-  await previewPane.getByTestId("preview-source-url").click();
-  const urlInput = previewPane.getByTestId("preview-url-input");
-  const urlGo = previewPane.getByTestId("preview-url-go");
+  await toolRunBtn.click();
+  await expect(toolCard.getByTestId("canvas-tool-output")).toContainText("hero_sheet.png");
 
-  await urlInput.fill("https://example.com");
-  await urlGo.click();
-  await expect(previewPane.getByRole("alert")).toContainText(/localhost|127\.0\.0\.1/i);
-  await expect(previewPane.getByTestId("preview-url-iframe")).toHaveCount(0);
+  const outputFileCard = canvas.getByTestId("canvas-file-card").filter({ hasText: "assets/hero_sheet.png" });
+  await expect(outputFileCard).toHaveCount(1);
 
-  await urlInput.fill("http://localhost:5173");
-  await urlGo.click();
-  const urlIframe = previewPane.getByTestId("preview-url-iframe");
-  await expect(urlIframe).toBeVisible();
-  await expect(urlIframe).toHaveAttribute("src", "http://localhost:5173/");
+  const outputFileNodeId = await getFlowNodeId(outputFileCard);
+  await expect.poll(async () => {
+    const stored = await readFixtureBoard(page, studio);
+    const hasFileNode = stored?.board.nodes.some(
+      node => node.kind === "file" && node.id === outputFileNodeId && node.path === "assets/hero_sheet.png",
+    );
+    const hasEdge = stored?.board.edges.some(
+      edge => edge.source === toolNodeId && edge.target === outputFileNodeId,
+    );
+    return Boolean(hasFileNode && hasEdge);
+  }).toBe(true);
 });

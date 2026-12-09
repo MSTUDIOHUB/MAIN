@@ -18,14 +18,12 @@ import SkillsModal from "./components/SkillsModal";
 import KnowledgeModal from "./components/KnowledgeModal";
 import ThemeStyles from "./components/ThemeStyles";
 import CanvasDivider, { CANVAS_SURFACE_KEY, readCanvasRatio, storeCanvasRatio } from "./components/canvas/CanvasDivider";
-import type { LocalGamePreviewChatPayload } from "./components/canvas/LocalGamePreviewPane";
 import { useCanvasBoard } from "./components/canvas/useCanvasBoard";
 import { addCanvasReply, canvasRelativeFilePath, getCanvasNoteFiles, type CanvasAssetMeta, type CanvasDraftRequest, type CanvasReplySource } from "./lib/canvasBoard";
 import { CANVAS_FILE_REFERENCE_ID_PREFIX } from "./lib/canvasFileReference";
 import { collectUpstreamContext, collectUpstreamNodesInOrder } from "./lib/canvasGraph";
 import { ingestCanvasAssetFile, readCanvasAssetContent, readCanvasImage } from "./lib/canvasStorage";
 import { tableToJson, tableToMarkdown } from "./lib/canvasTable";
-import { extractLocalDevServerUrls } from "./lib/devServerRuntime";
 import { MAX_TURN_IMAGE_PARTS } from "./lib/visualContext";
 import { compressImage } from "./utils/imageUtils";
 import WorkspaceActionDialog, { type WorkspaceDestructiveAction } from "./components/WorkspaceActionDialog";
@@ -131,7 +129,7 @@ import {
   type FeishuInboundMessage,
 } from "./lib/imAdapters";
 
-const CanvasWorkbenchShell = lazy(() => import("./components/canvas/CanvasWorkbenchShell"));
+const CanvasWorkspace = lazy(() => import("./components/canvas/CanvasWorkspace"));
 const CANVAS_SIDEBAR_WIDTH = 64;
 
 function normalizeStoredRightPanelTab(value: unknown): RightPanelTab {
@@ -822,36 +820,6 @@ export default function App() {
     setCanvasDraft(null);
   }, [activeSessionScope, currentSessionId]);
 
-  const suggestedLocalUrls = useMemo(() => {
-    const seen = new Set<string>();
-    const urls: string[] = [];
-    const collect = (text: string | undefined) => {
-      if (!text) return;
-      for (const url of extractLocalDevServerUrls(text)) {
-        if (seen.has(url)) continue;
-        seen.add(url);
-        urls.push(url);
-      }
-    };
-    for (let index = taskFlow.length - 1; index >= 0; index -= 1) {
-      const block = taskFlow[index];
-      if (block.type === "agent" || block.type === "user" || block.type === "system") {
-        collect(block.content);
-      } else if (block.type === "tool") {
-        collect(block.target);
-        collect(block.message);
-        collect(block.evidence);
-        collect(block.observationSummary);
-      } else if (block.type === "progress") {
-        collect(block.target);
-        collect(block.evidence);
-        collect(block.evidenceExcerpt);
-        collect(block.observedFact);
-      }
-    }
-    return urls.slice(0, 8);
-  }, [taskFlow]);
-
   const importCanvasFiles = useCallback(async () => {
     if (!currentWorkspace) return [];
     const selected = await open({
@@ -1082,29 +1050,33 @@ export default function App() {
         }
         break;
       }
-      case "webgame": {
-        const displayTitle = node.title || (canvasLanguage === "en" ? "Web Game" : "网页游戏");
+      case "tool": {
+        const displayTitle = node.title || (canvasLanguage === "en" ? "External Tool" : "外部工具");
         instruction = canvasLanguage === "en"
-          ? `Use the canvas Web Game prototype “${displayTitle}” and its upstream references below in your reply.`
-          : `请结合下面的画布网页游戏原型《${displayTitle}》及其上游引用资料在回复中进行起草、优化或调试。`;
-        const gameParts = [
-          `## ${canvasLanguage === "en" ? "Web Game" : "网页游戏"}: ${displayTitle}`,
-          `${canvasLanguage === "en" ? "Framework" : "框架"}: ${node.framework || "html5"}`,
+          ? `Use the external tool node “${displayTitle}” and its upstream references below in your reply.`
+          : `请结合下面的画布外部工具节点《${displayTitle}》及其上游引用资料在回复中进行起草、分析或继续处理。`;
+        const toolParts = [
+          `## ${canvasLanguage === "en" ? "External Tool" : "外部工具"}: ${displayTitle}`,
+          `${canvasLanguage === "en" ? "Server" : "MCP 服务"}: ${node.serverName?.trim() || (canvasLanguage === "en" ? "(unconfigured)" : "（未配置）")}`,
         ];
-        if (node.exportPath?.trim()) {
-          gameParts.push(`${canvasLanguage === "en" ? "Export path" : "导出路径"}: ${node.exportPath.trim()}`);
+        if (node.toolName?.trim()) {
+          toolParts.push(`${canvasLanguage === "en" ? "Tool" : "工具"}: ${node.toolName.trim()}`);
+        }
+        if (node.outputDir?.trim()) {
+          toolParts.push(`${canvasLanguage === "en" ? "Output dir" : "输出目录"}: ${node.outputDir.trim()}`);
+        }
+        if (node.arguments?.trim()) {
+          toolParts.push(`${canvasLanguage === "en" ? "Arguments" : "参数"}:\n\`\`\`json\n${node.arguments.trim()}\n\`\`\``);
         }
         if (node.prompt?.trim()) {
-          gameParts.push(`${canvasLanguage === "en" ? "Prompt" : "提示词"}: ${node.prompt.trim()}`);
+          toolParts.push(`${canvasLanguage === "en" ? "Prompt" : "提示词"}: ${node.prompt.trim()}`);
         }
-        const trimmedHtml = node.html.trim();
-        if (trimmedHtml) {
-          const snippet = trimmedHtml.length > 12000 ? `${trimmedHtml.slice(0, 12000)}\n<!-- truncated -->` : trimmedHtml;
-          gameParts.push(`\`\`\`html\n${snippet}\n\`\`\``);
-        } else {
-          unavailableSet.add(`${displayTitle}: empty HTML`);
+        if (node.lastOutput?.trim()) {
+          const trimmedOutput = node.lastOutput.trim();
+          const snippet = trimmedOutput.length > 12000 ? `${trimmedOutput.slice(0, 12000)}\n...[truncated]` : trimmedOutput;
+          toolParts.push(`${canvasLanguage === "en" ? "Last output" : "最近输出"}:\n\`\`\`\n${snippet}\n\`\`\``);
         }
-        targetSection = gameParts.join("\n\n");
+        targetSection = toolParts.join("\n\n");
         break;
       }
       case "file": {
@@ -1158,35 +1130,6 @@ export default function App() {
       unavailable: Array.from(unavailableSet),
     });
   }, [canvas.board, canvasLanguage, currentSessionId, currentWorkspace]);
-
-  const sendPreviewFeedbackToChat = useCallback(async (payload: LocalGamePreviewChatPayload) => {
-    const owner = useAppStore.getState();
-    if (owner.currentWorkspace !== currentWorkspace || owner.currentSessionId !== currentSessionId) return;
-    const requestId = ++canvasDraftRequestId.current;
-    const images: CanvasDraftRequest["images"] = [];
-    if (payload.screenshotDataUrl) {
-      const compressed = await compressImage(payload.screenshotDataUrl).catch(() => payload.screenshotDataUrl!);
-      const latest = useAppStore.getState();
-      if (canvasDraftRequestId.current !== requestId ||
-          latest.currentWorkspace !== currentWorkspace || latest.currentSessionId !== currentSessionId) return;
-      images.push({
-        path: `preview:${payload.title || "webgame"}.png`,
-        dataUrl: compressed,
-      });
-    }
-    const latest = useAppStore.getState();
-    if (canvasDraftRequestId.current !== requestId ||
-        latest.currentWorkspace !== currentWorkspace || latest.currentSessionId !== currentSessionId) return;
-    setCanvasDraft({
-      id: String(requestId),
-      workspace: currentWorkspace,
-      sessionId: currentSessionId,
-      prompt: payload.prompt,
-      files: [],
-      images,
-      unavailable: [],
-    });
-  }, [currentSessionId, currentWorkspace]);
 
   const saveCanvasReply = useCallback((value: { markdown: string; source: CanvasReplySource }) => {
     const owner = useAppStore.getState();
@@ -4540,7 +4483,7 @@ export default function App() {
         <CanvasDivider language={canvasLanguage} ratio={canvasChatRatio} onResize={setCanvasChatRatio} onCommit={storeCanvasRatio} />
         <div className="canvas-workbench-pane">
           <Suspense fallback={<p role="status" className="canvas-workbench-loading">{canvasLanguage === "en" ? "Loading canvas…" : "正在加载画布…"}</p>}>
-            <CanvasWorkbenchShell
+            <CanvasWorkspace
               key={activeSessionScope}
               board={canvas.board}
               boardName={currentWorkspace
@@ -4558,8 +4501,9 @@ export default function App() {
               onImportExternalAssets={importCanvasExternalAssets}
               onPreviewFile={previewCanvasFile}
               onDraftFromNote={draftFromCanvasNote}
-              suggestedLocalUrls={suggestedLocalUrls}
-              onSendPreviewToChat={sendPreviewFeedbackToChat}
+              mcpServers={mcpServers}
+              mcpDiscoveredTools={mcpDiscoveredTools}
+              onOpenMcpSettings={() => { setSettingsTab("mcp"); setIsSettingsOpen(true); }}
             />
           </Suspense>
         </div>

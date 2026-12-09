@@ -6,16 +6,13 @@ import type {
   CanvasTableColumn,
   CanvasTableNode,
   CanvasTableRow,
-  CanvasWebGameNode,
 } from "./canvasBoard";
 import {
   collectUpstreamContext,
   planDownstreamExecution,
   type CanvasUpstreamContext,
-  type CanvasUpstreamSource,
 } from "./canvasGraph";
 import { parseAiTableOutput, tableToJson } from "./canvasTable";
-import { extractWebGameHtml } from "./canvasWebGameBridge";
 import { cloudConfigFromServer } from "./cloudServers";
 import { deriveStreamSettings } from "./providerLaneSettings";
 import type { StreamResult, StreamSettings, streamChatCompletion, resolveJsonObjectOutputOptions } from "./streaming";
@@ -74,13 +71,10 @@ export function resolveCanvasStreamSettings(config: AppConfig, modelRef?: string
 
 export interface CanvasNodeRunResult {
   nodeId: string;
-  kind: "note" | "table" | "webgame";
-  /** Final note Markdown, table JSON text, or extracted WebGame HTML. */
+  kind: "note" | "table";
+  /** Final note Markdown or table JSON text. */
   text: string;
   markdown?: string;
-  html?: string;
-  rawText?: string;
-  upstreamSources?: CanvasUpstreamSource[];
   title?: string;
   columns?: CanvasTableColumn[];
   rows?: CanvasTableRow[];
@@ -112,7 +106,7 @@ async function loadStreamModule(deps?: CanvasRunnerDeps): Promise<StreamModule> 
   return deps?.stream ?? await import("./streaming");
 }
 
-type RunnableCanvasNode = CanvasNoteNode | CanvasTableNode | CanvasWebGameNode;
+type RunnableCanvasNode = CanvasNoteNode | CanvasTableNode;
 
 function systemPromptFor(node: RunnableCanvasNode, language: "zh" | "en"): string {
   const respond = language === "zh" ? "Respond in Simplified Chinese unless the instruction says otherwise." : "Respond in English unless the instruction says otherwise.";
@@ -121,20 +115,6 @@ function systemPromptFor(node: RunnableCanvasNode, language: "zh" | "en"): strin
       "You fill a data table on a canvas. Use the upstream context as ground truth; never invent facts it does not support, and leave a cell empty when unknown.",
       'Return exactly one JSON object and nothing else (no prose, no code fences): {"title": string, "columns": [string, ...], "rows": [[string, ...], ...]}.',
       "Every row must have exactly as many cells as columns; all cell values are strings.",
-      respond,
-    ].join("\n");
-  }
-  if (node.kind === "webgame") {
-    const frameworkHint = node.framework && node.framework !== "html5"
-      ? `Target framework: ${node.framework}.`
-      : "Build a zero-dependency HTML5 Canvas game with inline CSS and JavaScript.";
-    return [
-      "You generate a complete, responsive, self-contained HTML5 game for a canvas node.",
-      frameworkHint,
-      "Read linked upstream tables and image assets from `window.__CANVAS_DATA__?.tables` (or `window.__CANVAS_DATA__?.tableList`) and `window.__CANVAS_DATA__?.assets`.",
-      "Subscribe to live upstream edits via `window.onCanvasDataUpdate?.((data) => { ... })` so data updates apply immediately without reloading.",
-      "Render a clean full-viewport layout with responsive sizing, keyboard/pointer controls, and a crisp HUD.",
-      "Return only the complete HTML5 document (`<!DOCTYPE html>...</html>`), with no surrounding prose.",
       respond,
     ].join("\n");
   }
@@ -151,16 +131,9 @@ function buildUserContent(
   context: CanvasUpstreamContext,
 ): ChatMessage["content"] {
   const parts = [`## Instruction\n${instruction.trim()}`];
-  if (node.kind === "webgame" && node.framework) {
-    parts.push(`## Target framework\n${node.framework}`);
-  }
   if (context.promptSection) parts.push(context.promptSection);
   if (context.unavailable.length) parts.push(`## Unavailable references\n${context.unavailable.map(item => `- ${item}`).join("\n")}`);
-  const existing = node.kind === "table"
-    ? (node.rows.length ? tableToJson(node) : "")
-    : node.kind === "webgame"
-      ? node.html.trim()
-      : node.markdown.trim();
+  const existing = node.kind === "table" ? (node.rows.length ? tableToJson(node) : "") : node.markdown.trim();
   if (existing) {
     const clipped = existing.length > EXISTING_CONTENT_CHARS ? `${existing.slice(0, EXISTING_CONTENT_CHARS)}\n…[truncated]` : existing;
     parts.push(`## Current content of "${node.title}" (revise or replace as the instruction requires)\n${clipped}`);
@@ -185,8 +158,8 @@ function abortError(): Error {
 export async function runCanvasNodeGeneration(params: RunCanvasNodeParams): Promise<CanvasNodeRunResult> {
   const { board, nodeId, config, signal } = params;
   const node = board.nodes.find(candidate => candidate.id === nodeId);
-  if (!node || (node.kind !== "note" && node.kind !== "table" && node.kind !== "webgame")) {
-    throw new Error("Only note, table, and webgame nodes can be generated.");
+  if (!node || (node.kind !== "note" && node.kind !== "table")) {
+    throw new Error("Only note and table nodes can be generated.");
   }
   if (!params.instruction.trim()) throw new Error("Write an instruction for this node first.");
   if (signal?.aborted) throw abortError();
@@ -236,39 +209,15 @@ export async function runCanvasNodeGeneration(params: RunCanvasNodeParams): Prom
   if (node.kind === "note") {
     return { ...base, kind: "note", text: raw, markdown: raw };
   }
-  if (node.kind === "webgame") {
-    const html = extractWebGameHtml(raw);
-    const titleMatch = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
-    const parsedTitle = titleMatch?.[1]?.replace(/\s+/g, " ").trim();
-    const title = parsedTitle && parsedTitle !== "Web Game" ? parsedTitle : undefined;
-    return {
-      ...base,
-      kind: "webgame",
-      text: html,
-      html,
-      title,
-      upstreamSources: context.sources,
-      rawText: raw,
-    };
-  }
   const parsed = parseAiTableOutput(raw, node);
   return { ...base, kind: "table", text: raw, title: parsed.title, columns: parsed.columns, rows: parsed.rows };
 }
 
-export type CanvasNodePatch = Partial<CanvasNoteNode> | Partial<CanvasTableNode> | Partial<CanvasWebGameNode>;
+export type CanvasNodePatch = Partial<CanvasNoteNode> | Partial<CanvasTableNode>;
 
 /** Converts a run result into the patch to apply onto the node (clears lastError). */
 export function canvasRunResultToPatch(result: CanvasNodeRunResult, node?: CanvasNode, now = Date.now()): CanvasNodePatch {
   if (result.kind === "note") return { markdown: result.markdown ?? result.text, lastRunAt: now, lastError: undefined };
-  if (result.kind === "webgame") {
-    const retitle = result.title && (!node || !node.title.trim() || node.title === "Web Game");
-    return {
-      html: result.html ?? result.text,
-      ...(retitle ? { title: result.title } : {}),
-      lastRunAt: now,
-      lastError: undefined,
-    };
-  }
   const retitle = result.title && (!node || !node.title.trim() || node.title === "Table");
   return {
     columns: result.columns,
@@ -296,7 +245,7 @@ export interface RunCanvasCascadeParams {
 }
 
 /**
- * Runs downstream table/note/webgame nodes in topological order. Nodes with an empty
+ * Runs downstream table/note nodes in topological order. Nodes with an empty
  * `prompt` are treated as manual content and skipped. Stops at the first failure.
  */
 export async function runCanvasCascade(
@@ -310,7 +259,7 @@ export async function runCanvasCascade(
     if (params.signal?.aborted) return { completed, skipped, failed: { nodeId, error: "cancelled" } };
     const board = params.getBoard();
     const node = board.nodes.find(candidate => candidate.id === nodeId);
-    if (!node || (node.kind !== "note" && node.kind !== "table" && node.kind !== "webgame")) continue;
+    if (!node || (node.kind !== "note" && node.kind !== "table")) continue;
     const instruction = node.prompt?.trim() ?? "";
     if (!instruction) {
       skipped.push(nodeId);

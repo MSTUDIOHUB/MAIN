@@ -105,18 +105,22 @@ enum NodeContent {
         #[serde(default, rename = "markdown")]
         _markdown: String,
     },
-    #[serde(rename = "webgame")]
-    WebGame {
-        #[serde(default, rename = "html")]
-        _html: String,
+    #[serde(rename = "tool")]
+    Tool {
+        #[serde(default, rename = "serverName")]
+        _server_name: String,
+        #[serde(default, rename = "toolName")]
+        _tool_name: Option<String>,
         #[serde(default)]
-        framework: Option<String>,
+        arguments: Option<String>,
         #[serde(default, rename = "prompt")]
         _prompt: Option<String>,
         #[serde(default, rename = "modelRef")]
         _model_ref: Option<String>,
-        #[serde(default, rename = "exportPath")]
-        export_path: Option<String>,
+        #[serde(default, rename = "outputDir")]
+        output_dir: Option<String>,
+        #[serde(default, rename = "lastOutput")]
+        _last_output: Option<String>,
     },
 }
 
@@ -365,23 +369,27 @@ fn validate_node_content(scope: &str, content: &NodeContent) -> Result<(), Strin
                 return Err(invalid_board("Web nodes require an http or https URL."));
             }
         }
-        NodeContent::WebGame {
-            framework,
-            export_path,
+        NodeContent::Tool {
+            arguments,
+            output_dir,
             ..
         } => {
-            if let Some(framework) = framework {
-                if !matches!(framework.as_str(), "html5" | "phaser" | "threejs" | "custom") {
-                    return Err(invalid_board("Invalid webgame framework."));
-                }
-            }
-            if let Some(path) = export_path.as_deref().filter(|path| !path.trim().is_empty()) {
+            if let Some(dir) = output_dir.as_deref().filter(|dir| !dir.trim().is_empty()) {
                 if scope == GLOBAL_SCOPE {
                     return Err(invalid_board(
-                        "A global board cannot export webgames to project files.",
+                        "A global board cannot target project output directories.",
                     ));
                 }
-                validate_file_path(path)?;
+                validate_file_path(dir)?;
+            }
+            if let Some(raw) = arguments.as_deref().filter(|raw| !raw.trim().is_empty()) {
+                let parsed: Value = serde_json::from_str(raw)
+                    .map_err(|_| invalid_board("Tool arguments must be a valid JSON object."))?;
+                if !parsed.is_object() {
+                    return Err(invalid_board(
+                        "Tool arguments must be a valid JSON object.",
+                    ));
+                }
             }
         }
     }
@@ -650,17 +658,6 @@ mod tests {
         })
     }
 
-    fn webgame(id: &str) -> Value {
-        json!({
-            "id": id, "kind": "webgame", "title": "Web Game", "x": 0, "y": 0,
-            "width": 360, "height": 240,
-            "html": "<!DOCTYPE html><html><body><canvas></canvas></body></html>",
-            "framework": "html5",
-            "prompt": "Build an arcade game",
-            "modelRef": "active"
-        })
-    }
-
     #[test]
     fn rejects_malformed_graphs_without_overwriting_current_board() {
         let temp = tempfile::tempdir().unwrap();
@@ -858,28 +855,47 @@ mod tests {
         assert!(read_canvas_image_in_workspace("external.png", project.path()).is_err());
     }
 
+    fn tool(id: &str) -> Value {
+        json!({
+            "id": id,
+            "kind": "tool",
+            "title": "Blender MCP",
+            "x": 120,
+            "y": 40,
+            "width": 340,
+            "height": 230,
+            "serverName": "blender-mcp",
+            "toolName": "export_glb",
+            "arguments": "{\"format\":\"glb\"}",
+            "prompt": "Export low-poly hero prop",
+            "modelRef": "active",
+            "outputDir": "assets/models",
+            "lastOutput": "assets/models/hero.glb"
+        })
+    }
+
     #[test]
-    fn validates_webgame_nodes_in_project_and_global_boards() {
+    fn validates_tool_nodes_in_project_and_global_boards() {
         let temp = tempfile::tempdir().unwrap();
         let scope = temp.path().to_str().unwrap();
         let mut store = CanvasStore::open(&temp.path().join("state.sqlite3")).unwrap();
 
-        let mut project_game = webgame("g1");
-        project_game["exportPath"] = json!("games/arena.html");
-        project_game["lastRunAt"] = json!(1_700_000_000_000i64);
+        let asset_id = "0123456789abcdef".repeat(4);
+        let mut project_tool = tool("tool1");
+        project_tool["lastRunAt"] = json!(1_700_000_000_000i64);
         let project_board = board_v2(
-            vec![table("t1"), project_game],
-            vec![edge("e1", "t1", "g1")],
+            vec![asset("a1", &asset_id), project_tool, table("t1")],
+            vec![edge("e1", "a1", "tool1"), edge("e2", "tool1", "t1")],
         );
         assert_eq!(store.save(scope, 0, project_board.clone()).unwrap(), 1);
         assert_eq!(store.load(scope).unwrap().unwrap().board, project_board);
 
-        let mut global_game = webgame("g1");
-        global_game["framework"] = json!("threejs");
-        global_game["exportPath"] = json!("   ");
+        let mut global_tool = tool("tool1");
+        global_tool["outputDir"] = json!("   ");
+        global_tool["arguments"] = json!("   ");
         let global_board = board_v2(
-            vec![table("t1"), global_game],
-            vec![edge("e1", "t1", "g1")],
+            vec![asset("a1", &asset_id), global_tool, table("t1")],
+            vec![edge("e1", "a1", "tool1"), edge("e2", "tool1", "t1")],
         );
         assert_eq!(store.save(GLOBAL_SCOPE, 0, global_board.clone()).unwrap(), 1);
         assert_eq!(
@@ -887,38 +903,46 @@ mod tests {
             global_board
         );
 
-        let minimal_game = json!({
-            "id": "g2", "kind": "webgame", "title": "Minimal", "x": 10, "y": 20
+        let minimal_tool = json!({
+            "id": "tool2", "kind": "tool", "title": "External Tool", "x": 10, "y": 20
         });
         assert_eq!(
             store
-                .save(GLOBAL_SCOPE, 1, board_v2(vec![minimal_game], vec![]))
+                .save(GLOBAL_SCOPE, 1, board_v2(vec![minimal_tool], vec![]))
                 .unwrap(),
             2
         );
 
-        let mut global_export = webgame("g3");
-        global_export["exportPath"] = json!("dist/game.html");
+        let global_with_output_dir = tool("tool3");
         assert!(store
-            .save(GLOBAL_SCOPE, 2, board_v2(vec![global_export], vec![]))
+            .save(
+                GLOBAL_SCOPE,
+                2,
+                board_v2(vec![global_with_output_dir], vec![])
+            )
             .is_err());
 
-        let mut bad_framework = webgame("g4");
-        bad_framework["framework"] = json!("unity");
+        let mut bad_rel_output = tool("tool4");
+        bad_rel_output["outputDir"] = json!("../outside");
         assert!(store
-            .save(scope, 1, board_v2(vec![bad_framework], vec![]))
+            .save(scope, 1, board_v2(vec![bad_rel_output], vec![]))
             .is_err());
 
-        let mut empty_framework = webgame("g5");
-        empty_framework["framework"] = json!("");
+        let mut bad_abs_output = tool("tool5");
+        bad_abs_output["outputDir"] = json!("/tmp/renders");
         assert!(store
-            .save(scope, 1, board_v2(vec![empty_framework], vec![]))
+            .save(scope, 1, board_v2(vec![bad_abs_output], vec![]))
             .is_err());
 
-        let mut bad_export_path = webgame("g6");
-        bad_export_path["exportPath"] = json!("../escape.html");
-        assert!(store
-            .save(scope, 1, board_v2(vec![bad_export_path], vec![]))
-            .is_err());
+        for bad_args in ["{not-json", "[1, 2]", "\"text\"", "42", "null"] {
+            let mut bad_tool = tool("tool6");
+            bad_tool["arguments"] = json!(bad_args);
+            assert!(
+                store
+                    .save(scope, 1, board_v2(vec![bad_tool], vec![]))
+                    .is_err(),
+                "expected rejection for arguments={bad_args}"
+            );
+        }
     }
 }

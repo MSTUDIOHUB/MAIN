@@ -8,6 +8,18 @@ export interface MCPServer {
   type: "http" | "stdio";
   url: string;
   enabled?: boolean;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+  presetId?: string;
+  approvedCommandDigest?: string;
+}
+
+export interface StdioMcpProbeResult {
+  executable: string;
+  found: boolean;
+  resolvedPath?: string | null;
 }
 
 export interface MCPTool {
@@ -175,6 +187,123 @@ const MCP_DISCOVERY_FAILURE_BACKOFF_CATEGORIES = new Set<MCPDiagnosticCategory>(
   "invalid_response",
 ]);
 const mcpDiscoveryFailureCache = new Map<string, { snapshot: MCPServerStatusSnapshot; expiresAt: number }>();
+const stdioServerRegistry = new Map<string, MCPServer>();
+
+const STDIO_DIGEST_SHA256_INIT = [
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+] as const;
+
+const STDIO_DIGEST_SHA256_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+] as const;
+
+function rotr32(value: number, bits: number): number {
+  return (value >>> bits) | (value << (32 - bits));
+}
+
+function sha256HexSync(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  const paddedLength = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLength);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const bitLength = bytes.length * 8;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLength - 8, Math.floor(bitLength / 0x1_0000_0000), false);
+  view.setUint32(paddedLength - 4, bitLength >>> 0, false);
+
+  const state: number[] = [...STDIO_DIGEST_SHA256_INIT];
+  const schedule = new Uint32Array(64);
+  for (let offset = 0; offset < paddedLength; offset += 64) {
+    for (let i = 0; i < 16; i += 1) schedule[i] = view.getUint32(offset + i * 4, false);
+    for (let i = 16; i < 64; i += 1) {
+      const p15 = schedule[i - 15]!;
+      const p2 = schedule[i - 2]!;
+      const s0 = rotr32(p15, 7) ^ rotr32(p15, 18) ^ (p15 >>> 3);
+      const s1 = rotr32(p2, 17) ^ rotr32(p2, 19) ^ (p2 >>> 10);
+      schedule[i] = (schedule[i - 16]! + s0 + schedule[i - 7]! + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = state;
+    for (let i = 0; i < 64; i += 1) {
+      const s1 = rotr32(e!, 6) ^ rotr32(e!, 11) ^ rotr32(e!, 25);
+      const ch = (e! & f!) ^ (~e! & g!);
+      const t1 = (h! + s1 + ch + STDIO_DIGEST_SHA256_K[i]! + schedule[i]!) >>> 0;
+      const s0 = rotr32(a!, 2) ^ rotr32(a!, 13) ^ rotr32(a!, 22);
+      const maj = (a! & b!) ^ (a! & c!) ^ (b! & c!);
+      const t2 = (s0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d! + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    state[0] = (state[0]! + a!) >>> 0;
+    state[1] = (state[1]! + b!) >>> 0;
+    state[2] = (state[2]! + c!) >>> 0;
+    state[3] = (state[3]! + d!) >>> 0;
+    state[4] = (state[4]! + e!) >>> 0;
+    state[5] = (state[5]! + f!) >>> 0;
+    state[6] = (state[6]! + g!) >>> 0;
+    state[7] = (state[7]! + h!) >>> 0;
+  }
+  return state.map((word) => word.toString(16).padStart(8, "0")).join("");
+}
+
+export function stdioServerUrl(name: string): string {
+  const slug = String(name || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "server";
+  return `stdio:${slug}`;
+}
+
+export function computeStdioCommandDigest(
+  server: Pick<MCPServer, "command" | "args" | "env" | "cwd">,
+): string {
+  const command = String(server.command || "").trim();
+  const args = Array.isArray(server.args) ? server.args.map((arg) => String(arg ?? "")) : [];
+  const envEntries = server.env && typeof server.env === "object"
+    ? Object.entries(server.env)
+        .map(([key, value]) => [String(key), String(value ?? "")] as const)
+        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    : [];
+  const cwd = String(server.cwd || "").trim();
+  return sha256HexSync(JSON.stringify({ command, args, env: envEntries, cwd }));
+}
+
+export function isStdioServerApproved(server: MCPServer): boolean {
+  if (server.type !== "stdio") return false;
+  if (!String(server.command || "").trim()) return false;
+  const approvedDigest = String(server.approvedCommandDigest || "").trim();
+  if (!approvedDigest) return false;
+  return approvedDigest === computeStdioCommandDigest(server);
+}
+
+function isGenericStdioServer(server: MCPServer): boolean {
+  return server.type === "stdio" && server.url !== "stdio:unity-official-mcp";
+}
+
+function normalizeStdioRegistryEntry(server: MCPServer): MCPServer {
+  const name = String(server.name || "").trim();
+  const url = String(server.url || "").trim() || stdioServerUrl(name);
+  return { ...server, name, url, type: "stdio" };
+}
+
+export function registerStdioMcpServers(servers: readonly MCPServer[]): void {
+  stdioServerRegistry.clear();
+  for (const server of servers) {
+    if (!server || !isGenericStdioServer(server)) continue;
+    const entry = normalizeStdioRegistryEntry(server);
+    if (!entry.name || !entry.url || entry.url === "stdio:unity-official-mcp") continue;
+    stdioServerRegistry.set(entry.url, entry);
+  }
+}
 
 let toolServerMap: Record<string, string> = {};
 
@@ -201,10 +330,15 @@ export function __setMcpInvokeForTests(invoke: InvokeFn | null): void {
 export function __clearMcpDiscoveryFailureCacheForTests(): void {
   mcpDiscoveryFailureCache.clear();
   mcpSessions.clear();
+  stdioServerRegistry.clear();
   rpcIdCounter = 0;
 }
 
 function getMcpDiscoveryFailureCacheKey(server: MCPServer): string {
+  if (isGenericStdioServer(server)) {
+    const url = server.url || stdioServerUrl(server.name);
+    return `${server.name}\u0000${url}\u0000${computeStdioCommandDigest(server)}\u0000${server.approvedCommandDigest || ""}`;
+  }
   return `${server.name}\u0000${server.url}`;
 }
 
@@ -582,7 +716,123 @@ function toMcpDiagnostic(err: unknown): MCPDiagnostic {
   };
 }
 
+interface StdioMcpListResponse {
+  serverName?: string | null;
+  serverVersion?: string | null;
+  tools?: MCPTool[];
+}
+
+function toStdioMcpConfig(server: MCPServer) {
+  const cwd = String(server.cwd || "").trim();
+  return {
+    name: String(server.name || "").trim(),
+    command: String(server.command || "").trim(),
+    args: Array.isArray(server.args) ? server.args.map((arg) => String(arg ?? "")) : [],
+    env: server.env && typeof server.env === "object" ? { ...server.env } : {},
+    cwd: cwd || null,
+  };
+}
+
+function normalizeDiscoveredStdioTools(rawTools: unknown): MCPTool[] {
+  if (!Array.isArray(rawTools)) return [];
+  return rawTools
+    .filter((tool): tool is Record<string, unknown> => isPlainObject(tool) && typeof tool.name === "string" && tool.name.trim().length > 0)
+    .map((tool) => ({
+      ...tool,
+      name: String(tool.name).trim(),
+      description: typeof tool.description === "string" ? tool.description : "",
+      inputSchema: tool.inputSchema ?? { type: "object", properties: {} },
+    }));
+}
+
+function toStdioInvokeError(err: unknown, url: string): MCPRequestError {
+  if (err instanceof MCPRequestError) return err;
+  const message = err instanceof Error && err.message ? err.message : String(err);
+  const category: Exclude<MCPDiagnosticCategory, "ok" | "empty_tools"> =
+    /MCP_STDIO_RPC_ERROR|JSON-RPC|rpc_error/i.test(message) ? "rpc_error" : "unreachable";
+  return new MCPRequestError({ category, message, url });
+}
+
+async function invokeStdioListCommand(
+  command: "mcp_stdio_list_tools" | "mcp_stdio_test_server",
+  server: MCPServer,
+): Promise<MCPTool[]> {
+  const url = server.url || stdioServerUrl(server.name);
+  if (!isStdioServerApproved(server)) {
+    throw new MCPRequestError({
+      category: "unreachable",
+      message: "Requires explicit approval before launching local command.",
+      url,
+    });
+  }
+  const invoke = await getInvoke();
+  if (!invoke) {
+    throw new MCPRequestError({
+      category: "unreachable",
+      message: "Stdio MCP runner unavailable in current runtime.",
+      url,
+    });
+  }
+  try {
+    const response = await invoke<StdioMcpListResponse | MCPTool[]>(command, {
+      config: toStdioMcpConfig(server),
+      approved: true,
+    });
+    const tools = Array.isArray(response) ? response : response?.tools;
+    return normalizeDiscoveredStdioTools(tools);
+  } catch (err) {
+    throw toStdioInvokeError(err, url);
+  }
+}
+
+export async function stopStdioMcpServer(name: string): Promise<boolean> {
+  const trimmed = String(name || "").trim();
+  if (!trimmed) return false;
+  const invoke = await getInvoke();
+  if (!invoke) return false;
+  try {
+    return Boolean(await invoke<boolean>("mcp_stdio_stop_server", { name: trimmed }));
+  } catch {
+    return false;
+  }
+}
+
+export async function probeLocalExecutables(executables: string[]): Promise<StdioMcpProbeResult[]> {
+  const normalized = Array.isArray(executables)
+    ? executables.map((entry) => String(entry || "").trim()).filter(Boolean)
+    : [];
+  if (normalized.length === 0) return [];
+  const fallback = (): StdioMcpProbeResult[] =>
+    normalized.map((executable) => ({ executable, found: false, resolvedPath: null }));
+  const invoke = await getInvoke();
+  if (!invoke) return fallback();
+  try {
+    const response = await invoke<StdioMcpProbeResult[]>("mcp_probe_executables", {
+      executables: normalized,
+    });
+    if (!Array.isArray(response)) return fallback();
+    return response.map((item, index) => ({
+      executable: String(item?.executable || normalized[index] || ""),
+      found: Boolean(item?.found),
+      resolvedPath: item?.resolvedPath ?? null,
+    }));
+  } catch {
+    return fallback();
+  }
+}
+
 export async function discoverMcpTools(server: MCPServer): Promise<MCPTool[]> {
+  if (server.type === "stdio") {
+    if (server.url === "stdio:unity-official-mcp") {
+      throw new MCPRequestError({
+        category: "unreachable",
+        message: "Unity Official MCP uses dedicated workspace discovery.",
+        url: server.url,
+      });
+    }
+    return invokeStdioListCommand("mcp_stdio_list_tools", server);
+  }
+
   const session = getSession(server.url);
   await ensureMcpInitialized(server, session);
 
@@ -609,12 +859,37 @@ export async function discoverMcpTools(server: MCPServer): Promise<MCPTool[]> {
 }
 
 export async function testMcpServer(server: MCPServer): Promise<MCPServerTestResult> {
+  const targetUrl = server.url || (server.type === "stdio" ? stdioServerUrl(server.name) : "");
   try {
-    const tools = await discoverMcpTools(server);
+    if (server.type === "stdio") {
+      if (server.url === "stdio:unity-official-mcp") {
+        return {
+          serverName: server.name,
+          url: targetUrl,
+          ok: false,
+          toolCount: 0,
+          category: "unreachable",
+          message: "Unity Official MCP uses dedicated workspace discovery.",
+        };
+      }
+      if (!isStdioServerApproved(server)) {
+        return {
+          serverName: server.name,
+          url: targetUrl,
+          ok: false,
+          toolCount: 0,
+          category: "unreachable",
+          message: "Requires explicit approval before launching local command.",
+        };
+      }
+    }
+    const tools = server.type === "stdio"
+      ? await invokeStdioListCommand("mcp_stdio_test_server", server)
+      : await discoverMcpTools(server);
     if (tools.length === 0) {
       return {
         serverName: server.name,
-        url: server.url,
+        url: targetUrl,
         ok: false,
         toolCount: 0,
         category: "empty_tools",
@@ -623,7 +898,7 @@ export async function testMcpServer(server: MCPServer): Promise<MCPServerTestRes
     }
     return {
       serverName: server.name,
-      url: server.url,
+      url: targetUrl,
       ok: true,
       toolCount: tools.length,
       category: "ok",
@@ -633,7 +908,7 @@ export async function testMcpServer(server: MCPServer): Promise<MCPServerTestRes
     const diagnostic = toMcpDiagnostic(err);
     return {
       serverName: server.name,
-      url: server.url,
+      url: targetUrl,
       ok: false,
       toolCount: 0,
       ...diagnostic,
@@ -652,16 +927,28 @@ export async function discoverAllMcpTools(
   const allTools: MCPTool[] = [];
   const map: Record<string, string> = {};
   const statusSnapshots: MCPServerStatusSnapshot[] = [];
-  const httpServers = servers.filter((s) => s.type === "http");
-  const statusOrder = new Map(httpServers.map((server, index) => [`${server.name}\u0000${server.url}`, index]));
+  const targetServers = servers.filter((s) => s.type === "http" || isGenericStdioServer(s));
+  const resolvedServerUrl = (server: MCPServer): string =>
+    server.url || (isGenericStdioServer(server) ? stdioServerUrl(server.name) : "");
+  const statusOrder = new Map(
+    targetServers.map((server, index) => [`${server.name}\u0000${resolvedServerUrl(server)}`, index]),
+  );
 
   const results = await Promise.allSettled(
-    httpServers.map(async (server) => {
+    targetServers.map(async (rawServer) => {
+      const serverUrl = resolvedServerUrl(rawServer);
+      const server = isGenericStdioServer(rawServer)
+        ? normalizeStdioRegistryEntry({ ...rawServer, url: serverUrl })
+        : rawServer;
+      if (isGenericStdioServer(server) && server.name && serverUrl && serverUrl !== "stdio:unity-official-mcp") {
+        stdioServerRegistry.set(serverUrl, server);
+      }
+
       if (server.enabled === false) {
         mcpDiscoveryFailureCache.delete(getMcpDiscoveryFailureCacheKey(server));
         statusSnapshots.push({
           serverName: server.name,
-          url: server.url,
+          url: serverUrl,
           enabled: false,
           status: "disabled",
           toolCount: 0,
@@ -670,6 +957,21 @@ export async function discoverAllMcpTools(
         });
         return;
       }
+
+      if (isGenericStdioServer(server) && !isStdioServerApproved(server)) {
+        mcpDiscoveryFailureCache.delete(getMcpDiscoveryFailureCacheKey(server));
+        statusSnapshots.push({
+          serverName: server.name,
+          url: serverUrl,
+          enabled: true,
+          status: "disabled",
+          toolCount: 0,
+          category: "ok",
+          message: "Requires explicit approval before launching local command.",
+        });
+        return;
+      }
+
       const cachedFailure = getCachedMcpDiscoveryFailure(server, options);
       if (cachedFailure) {
         statusSnapshots.push(cachedFailure);
@@ -678,21 +980,22 @@ export async function discoverAllMcpTools(
       try {
         const tools = await discoverMcpTools(server);
         mcpDiscoveryFailureCache.delete(getMcpDiscoveryFailureCacheKey(server));
+        const isUnityHttp = server.type === "http" && getSession(serverUrl).serverName === "mcp-for-unity-server";
         for (const tool of tools) {
           allTools.push({
             ...tool,
             _mainMcpOrigin: {
               serverName: server.name,
-              serverUrl: server.url,
+              serverUrl,
               remoteName: tool.name,
-              ...(getSession(server.url).serverName === "mcp-for-unity-server" ? { connector: "unity" as const } : {}),
+              ...(isUnityHttp ? { connector: "unity" as const } : {}),
             },
           });
-          map[tool.name] = server.url;
+          map[tool.name] = serverUrl;
         }
         statusSnapshots.push({
           serverName: server.name,
-          url: server.url,
+          url: serverUrl,
           enabled: true,
           status: "connected",
           toolCount: tools.length,
@@ -705,7 +1008,7 @@ export async function discoverAllMcpTools(
         const diagnostic = toMcpDiagnostic(err);
         const failureSnapshot: MCPServerStatusSnapshot = {
           serverName: server.name,
-          url: server.url,
+          url: serverUrl,
           enabled: true,
           status: "failed",
           toolCount: 0,
@@ -816,6 +1119,47 @@ async function selectUnityMcpWorkspace(
   }
 }
 
+async function callStdioMcpTool(
+  serverUrl: string,
+  toolName: string,
+  args: Record<string, unknown>,
+  assertDispatchAllowed?: () => void,
+): Promise<string> {
+  assertDispatchAllowed?.();
+  const server = stdioServerRegistry.get(serverUrl);
+  if (!server) {
+    throw new Error(`MCP_CALL_FAILURE[unreachable] Stdio MCP server "${serverUrl}" is not registered.`);
+  }
+  if (server.enabled === false) {
+    throw new Error(`MCP_CALL_FAILURE[disabled] Stdio MCP server "${server.name}" is disabled.`);
+  }
+  if (!isStdioServerApproved(server)) {
+    throw new Error(
+      `MCP_STDIO_APPROVAL_REQUIRED: Stdio MCP server "${server.name}" requires explicit approval before launching local command.`,
+    );
+  }
+  const invoke = await getInvoke();
+  if (!invoke) {
+    throw new Error("MCP_CALL_FAILURE[unreachable] Stdio MCP runner unavailable in current runtime.");
+  }
+  assertDispatchAllowed?.();
+  let result: unknown;
+  try {
+    result = await invoke("mcp_stdio_call_tool", {
+      config: toStdioMcpConfig(server),
+      approved: true,
+      toolName,
+      arguments: args,
+    });
+  } catch (err) {
+    const message = err instanceof Error && err.message ? err.message : String(err);
+    if (/MCP_STDIO_APPROVAL_REQUIRED/.test(message)) throw new Error(message);
+    const diagnostic = toMcpDiagnostic(toStdioInvokeError(err, serverUrl));
+    throw new Error(`MCP_CALL_FAILURE[${diagnostic.category}] ${diagnostic.message}`);
+  }
+  return formatMcpToolCallResult(toolName, result);
+}
+
 export async function executeMcpTool(
   serverUrl: string,
   toolName: string,
@@ -823,6 +1167,14 @@ export async function executeMcpTool(
   binding?: UnityMcpWorkspaceBinding,
   assertDispatchAllowed?: () => void,
 ): Promise<string> {
+  if (serverUrl.startsWith("stdio:") && serverUrl !== "stdio:unity-official-mcp") {
+    if (binding) {
+      throw new Error("MCP_UNITY_WORKSPACE_SCOPE_MISMATCH");
+    }
+    return serializeUnityMcpRequest(serverUrl, () =>
+      callStdioMcpTool(serverUrl, toolName, args, assertDispatchAllowed),
+    );
+  }
   if (binding && (binding.serverUrl !== serverUrl || toolName === "set_active_instance")) {
     throw new Error("MCP_UNITY_WORKSPACE_SCOPE_MISMATCH");
   }

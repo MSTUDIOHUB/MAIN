@@ -82,7 +82,14 @@ import {
   type HarnessRunMarker,
 } from "../lib/harnessCrashTelemetry";
 import { normalizeContextMemoryState, type ContextMemoryState } from "../lib/contextMemory";
-import { discoverAllMcpTools, setMcpToolServerMap, type MCPServer, type MCPTool } from "../lib/mcpClient";
+import {
+  discoverAllMcpTools,
+  registerStdioMcpServers,
+  setMcpToolServerMap,
+  stdioServerUrl,
+  type MCPServer,
+  type MCPTool,
+} from "../lib/mcpClient";
 import { inspectGlobalSkillPackage, promoteLegacySkillPackage } from "../lib/ipc";
 import { globalSkillPackageId, migrateLegacySkillRegistrations, upsertGlobalSkillRegistration } from "../lib/globalSkillPackages";
 import { applyGithubSkillPackageCandidate, type GithubSkillUpdateCandidate, type GithubSkillUpdateResult } from "../lib/githubSkillUpdates";
@@ -1833,15 +1840,58 @@ function normalizeAppIconVariant(value: unknown): AppConfig["appIconVariant"] {
 }
 
 function normalizeMcpServers(servers: unknown): MCPServer[] {
-  if (!Array.isArray(servers)) return DEFAULT_MCP_SERVERS;
-  return servers
-    .map((server: any) => ({
-      name: String(server?.name || "").trim(),
-      type: "http" as const,
-      url: String(server?.url || "").trim(),
-      enabled: server?.enabled !== false,
-    }))
-    .filter((server) => server.name && server.url);
+  if (!Array.isArray(servers)) {
+    registerStdioMcpServers(DEFAULT_MCP_SERVERS);
+    return DEFAULT_MCP_SERVERS;
+  }
+  const result: MCPServer[] = [];
+  for (const server of servers as any[]) {
+    const name = String(server?.name || "").trim();
+    if (!name) continue;
+    const type = server?.type === "stdio" ? ("stdio" as const) : ("http" as const);
+    const enabled = server?.enabled !== false;
+    if (type === "http") {
+      const url = String(server?.url || "").trim();
+      if (!url) continue;
+      result.push({ name, type: "http", url, enabled });
+      continue;
+    }
+    const url = String(server?.url || "").trim() || stdioServerUrl(name);
+    const command = typeof server?.command === "string" ? server.command.trim() : "";
+    const args = Array.isArray(server?.args)
+      ? server.args.map((arg: unknown) => String(arg ?? ""))
+      : undefined;
+    let env: Record<string, string> | undefined;
+    if (server?.env && typeof server.env === "object" && !Array.isArray(server.env)) {
+      const normalizedEnv: Record<string, string> = {};
+      for (const [rawKey, rawVal] of Object.entries(server.env)) {
+        const key = String(rawKey).trim();
+        if (key) normalizedEnv[key] = String(rawVal ?? "");
+      }
+      if (Object.keys(normalizedEnv).length > 0) env = normalizedEnv;
+    }
+    const cwd = typeof server?.cwd === "string" && server.cwd.trim() ? server.cwd.trim() : undefined;
+    const presetId =
+      typeof server?.presetId === "string" && server.presetId.trim() ? server.presetId.trim() : undefined;
+    const approvedCommandDigest =
+      typeof server?.approvedCommandDigest === "string" && server.approvedCommandDigest.trim()
+        ? server.approvedCommandDigest.trim()
+        : undefined;
+    result.push({
+      name,
+      type: "stdio",
+      url,
+      enabled,
+      ...(command ? { command } : {}),
+      ...(args ? { args } : {}),
+      ...(env ? { env } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(presetId ? { presetId } : {}),
+      ...(approvedCommandDigest ? { approvedCommandDigest } : {}),
+    });
+  }
+  registerStdioMcpServers(result);
+  return result;
 }
 
 function filterMcpDiscoveryForServers(
@@ -9356,6 +9406,7 @@ export const useAppStore = create<AppState>()(
   setMcpServers: (servers) => {
     set((s) => {
       const normalizedServers = normalizeMcpServers(servers);
+      registerStdioMcpServers(normalizedServers);
       const filtered = filterMcpDiscoveryForServers(s.mcpDiscoveredTools, s.mcpToolServerMap, normalizedServers);
       setMcpToolServerMap(filtered.toolServerMap);
       return {

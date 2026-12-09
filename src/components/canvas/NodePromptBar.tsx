@@ -1,7 +1,12 @@
 import { NodeToolbar, Position } from "@xyflow/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { AppConfig } from "../../lib/appTypes";
-import type { CanvasNode, CanvasNoteNode, CanvasTableNode, CanvasWebGameNode } from "../../lib/canvasBoard";
+import type {
+  CanvasNode,
+  CanvasNoteNode,
+  CanvasTableNode,
+  CanvasToolNode,
+} from "../../lib/canvasBoard";
 import { listCanvasModelOptions } from "../../lib/canvasRunner";
 import { IconArrowUp, IconExpand, IconStop, IconZap } from "../Icons";
 
@@ -11,7 +16,7 @@ export interface UpstreamNodeRef {
 }
 
 interface NodePromptBarProps {
-  node: CanvasNoteNode | CanvasTableNode | CanvasWebGameNode;
+  node: CanvasNoteNode | CanvasTableNode | CanvasToolNode;
   selected: boolean;
   upstreamNodes: UpstreamNodeRef[];
   config: AppConfig;
@@ -35,7 +40,7 @@ const PROMPT_COPY = {
     undo: "撤销",
     tablePlaceholder: "描述要创建或修改的表格",
     notePlaceholder: "描述要起草或改写的内容",
-    webgamePlaceholder: "描述要生成或修改的网页游戏玩法、画面与操作",
+    toolPlaceholder: "描述要让外部工具执行的操作（或留空直接按上方所选工具执行）",
     expand: "展开提示词编辑框",
     modelLabel: "选择模型",
     run: "运行 AI",
@@ -49,7 +54,7 @@ const PROMPT_COPY = {
       table: "表格",
       asset: "素材",
       web: "网页",
-      webgame: "网页游戏",
+      tool: "外部工具",
     } as Record<CanvasNode["kind"], string>,
   },
   en: {
@@ -58,7 +63,7 @@ const PROMPT_COPY = {
     undo: "Undo",
     tablePlaceholder: "Describe the table to create or edit",
     notePlaceholder: "Describe content to draft or rewrite",
-    webgamePlaceholder: "Describe the web game mechanics, visuals, or fixes",
+    toolPlaceholder: "Describe what the external tool should build or export",
     expand: "Expand prompt editor",
     modelLabel: "Select model",
     run: "Run AI",
@@ -72,7 +77,7 @@ const PROMPT_COPY = {
       table: "Table",
       asset: "Asset",
       web: "Web",
-      webgame: "Web Game",
+      tool: "External Tool",
     } as Record<CanvasNode["kind"], string>,
   },
 };
@@ -99,6 +104,7 @@ export default function NodePromptBar({
   const popoverRef = useRef<HTMLDivElement>(null);
   const options = useMemo(() => listCanvasModelOptions(config), [config]);
   const prompt = node.prompt ?? "";
+  const canRun = Boolean(prompt.trim() || (node.kind === "tool" && node.toolName?.trim()));
   const selectedModel = node.modelRef || "active";
   const hasSelectedOption = options.some(opt => opt.ref === selectedModel);
 
@@ -187,8 +193,8 @@ export default function NodePromptBar({
             placeholder={
               node.kind === "table"
                 ? copy.tablePlaceholder
-                : node.kind === "webgame"
-                  ? copy.webgamePlaceholder
+                : node.kind === "tool"
+                  ? copy.toolPlaceholder
                   : copy.notePlaceholder
             }
             onChange={event => onPromptChange(node.id, event.target.value)}
@@ -196,7 +202,7 @@ export default function NodePromptBar({
               event.stopPropagation();
               if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
                 event.preventDefault();
-                if (!running && prompt.trim()) onRun(node.id);
+                if (!running && canRun) onRun(node.id);
               }
             }}
           />
@@ -248,7 +254,7 @@ export default function NodePromptBar({
               data-running={running}
               aria-label={running ? copy.abort : copy.run}
               title={running ? copy.abort : copy.run}
-              disabled={!running && !prompt.trim()}
+              disabled={!running && !canRun}
               onClick={() => (running ? onAbort(node.id) : onRun(node.id))}
             >
               {running

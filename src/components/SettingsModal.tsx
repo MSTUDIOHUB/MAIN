@@ -9,10 +9,22 @@ import {
   type MCPServer,
   type MCPServerTestResult,
   type MCPTool,
+  type StdioMcpProbeResult,
+  computeStdioCommandDigest,
   discoverAllMcpTools,
   getMcpToolOrigin,
+  isStdioServerApproved,
+  probeLocalExecutables,
+  stdioServerUrl,
+  stopStdioMcpServer,
   testMcpServer,
 } from "../lib/mcpClient";
+import {
+  type ExternalToolPreset,
+  EXTERNAL_TOOL_PRESETS,
+  buildCompanionSkillFromPreset,
+  getExternalToolPresetById,
+} from "../lib/externalToolPresets";
 import { applyUnityCliUpdate, checkUnityCliUpdate, scanWorkspaceUnityOfficialMcp, type UnityCliUpdateStatus } from "../lib/unityOfficialMcp";
 import {
   buildOpenAiResponsesProbeRequestCandidates,
@@ -182,7 +194,7 @@ const SETTINGS_COPY = {
     mcpServerTitle: "MCP 服务器",
     mcpScanTools: "扫描工具",
     mcpScanning: "扫描中...",
-    mcpDescription: "扫描已启用的 Unity 官方 MCP 和 HTTP MCP 服务。",
+    mcpDescription: "扫描已启用的 Unity 官方 MCP、HTTP MCP 与本地 Stdio MCP 服务。",
     unityOfficialMcp: "Unity 官方 MCP",
     unityOfficialMcpDetail: "通过 Unity CLI 1.0 正式版或更新版本连接 Unity 6 工作区。",
     unityOfficialMcpWorkspace: "扫描工作区",
@@ -233,6 +245,33 @@ const SETTINGS_COPY = {
     mcpTestHttpError: (status: number) => `服务器返回 HTTP ${status} 错误。`,
     mcpTestInvalidResponse: "服务器返回了不可解析的响应，请检查 MCP 实现或代理配置。",
     mcpTestFailed: (message: string) => `测试失败: ${message}`,
+    mcpTransportLabel: "传输方式",
+    mcpTransportHttp: "HTTP",
+    mcpTransportStdio: "本地进程 (Stdio)",
+    mcpStdioCommand: "启动命令",
+    mcpStdioCommandPlaceholder: "例如 uvx、npx、python3",
+    mcpStdioArgs: "命令参数",
+    mcpStdioArgsPlaceholder: "空格分隔或 JSON 数组，如 aseprite-mcp",
+    mcpStdioEnv: "环境变量 (每行 KEY=VALUE，可选)",
+    mcpStdioEnvPlaceholder: "ASEPRITE_PATH=/path/to/aseprite",
+    mcpStdioCwd: "工作目录 (可选)",
+    mcpStdioCwdPlaceholder: "留空则使用默认目录",
+    mcpStdioApproveLabel: "我信任并授权通过本地 Stdio MCP 启动此命令",
+    mcpNeedsApproval: "待授权",
+    mcpApprove: "授权",
+    mcpStopServer: "停止",
+    mcpStdioStopped: "已停止本地进程。",
+    mcpPresetsTitle: "本地外部工具预设",
+    mcpPresetsDesc: "预置常用游戏与创作软件 Stdio MCP 配置及配套工作流 Skill（添加本地命令前需显式授权）。",
+    mcpPresetsRecheck: "重新检测",
+    mcpPresetsRechecking: "检测中...",
+    mcpPresetExeInstalled: "已安装",
+    mcpPresetExeMissing: "缺失",
+    mcpPresetExeChecking: "检测中",
+    mcpPresetConfigureAdd: "一键配置",
+    mcpPresetAdded: "已添加",
+    mcpPresetInstallSkill: "安装配套 Skill",
+    mcpPresetSkillInstalled: "已安装",
 
     dataPanelDesc: "管理本地数据。设置与会话索引保存在 localStorage，完整会话记录保存在 MAIN 应用数据目录，不写入项目的 .MAIN 目录。",
     dataTip: "所有数据保存在浏览器本地存储中。重置设置不会删除已解压到 .protocols/ 目录的协议包文件，如需彻底清理请手动删除该目录。",
@@ -428,7 +467,7 @@ const SETTINGS_COPY = {
     mcpServerTitle: "MCP Servers",
     mcpScanTools: "Scan Tools",
     mcpScanning: "Scanning...",
-    mcpDescription: "Scan enabled Unity Official MCP and HTTP MCP services.",
+    mcpDescription: "Scan enabled Unity Official MCP, HTTP MCP, and local Stdio MCP services.",
     unityOfficialMcp: "Unity Official MCP",
     unityOfficialMcpDetail: "Connect to a Unity 6 workspace with Unity CLI 1.0 stable or later.",
     unityOfficialMcpWorkspace: "Workspace to scan",
@@ -479,6 +518,33 @@ const SETTINGS_COPY = {
     mcpTestHttpError: (status: number) => `Server returned HTTP ${status}.`,
     mcpTestInvalidResponse: "Server returned an unparsable response. Check MCP implementation or proxy behavior.",
     mcpTestFailed: (message: string) => `Test failed: ${message}`,
+    mcpTransportLabel: "Transport",
+    mcpTransportHttp: "HTTP",
+    mcpTransportStdio: "Stdio",
+    mcpStdioCommand: "Command",
+    mcpStdioCommandPlaceholder: "e.g. uvx, npx, python3",
+    mcpStdioArgs: "Arguments",
+    mcpStdioArgsPlaceholder: "Space-separated or JSON array, e.g. aseprite-mcp",
+    mcpStdioEnv: "Environment (KEY=VALUE per line, optional)",
+    mcpStdioEnvPlaceholder: "ASEPRITE_PATH=/path/to/aseprite",
+    mcpStdioCwd: "Working Directory (optional)",
+    mcpStdioCwdPlaceholder: "Leave blank for default directory",
+    mcpStdioApproveLabel: "I trust this local command and approve launching it via Stdio MCP",
+    mcpNeedsApproval: "Needs approval",
+    mcpApprove: "Approve",
+    mcpStopServer: "Stop",
+    mcpStdioStopped: "Local process stopped.",
+    mcpPresetsTitle: "External Tool Presets",
+    mcpPresetsDesc: "One-click Stdio MCP configs and companion workflow skills for creative tools (explicit launch approval required).",
+    mcpPresetsRecheck: "Re-check",
+    mcpPresetsRechecking: "Checking...",
+    mcpPresetExeInstalled: "Installed",
+    mcpPresetExeMissing: "Missing",
+    mcpPresetExeChecking: "Checking",
+    mcpPresetConfigureAdd: "Configure & Add",
+    mcpPresetAdded: "Added",
+    mcpPresetInstallSkill: "Install Skill",
+    mcpPresetSkillInstalled: "Installed",
 
     dataPanelDesc: "Manage local data. Settings and session indexes are stored in localStorage; full conversations are stored in MAIN app data and are not written into the project's .MAIN folder.",
     dataTip: "All data is stored locally in the browser. Resetting settings will not delete protocol packages extracted into .protocols/. Delete that folder manually for a full cleanup.",
@@ -654,6 +720,79 @@ const SETTINGS_COPY = {
 
 // ── MCP Server Management Panel ──────────────────────────────────────────
 
+function parseStdioArgs(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.map((item) => String(item ?? ""));
+      }
+    } catch {
+      // Fall back to shell-like whitespace splitting below.
+    }
+  }
+  const tokens: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let inToken = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!;
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < trimmed.length) {
+        current += trimmed[i + 1];
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      inToken = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = "";
+        inToken = false;
+      }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < trimmed.length && /\s/.test(trimmed[i + 1]!)) {
+      current += trimmed[i + 1];
+      i += 1;
+      inToken = true;
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+  if (inToken) tokens.push(current);
+  return tokens;
+}
+
+function parseStdioEnvLines(raw: string): Record<string, string> | undefined {
+  const env: Record<string, string> = {};
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eqIdx = line.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = line.slice(0, eqIdx).trim();
+    const value = line.slice(eqIdx + 1).trim();
+    if (key && value) {
+      env[key] = value;
+    }
+  }
+  return Object.keys(env).length > 0 ? env : undefined;
+}
+
 function formatMcpTemplate(template: string | undefined, values: Record<string, string | number>) {
   if (!template) return "";
   return template.replace(/\{(\w+)\}/g, (_match, key) => String(values[key] ?? `{${key}}`));
@@ -752,16 +891,41 @@ function McpServerPanel({
   const scanWorkspace = useRef(workspace);
   scanWorkspace.current = workspace;
   const [testStateByServer, setTestStateByServer] = useState<Record<string, McpTestUiState>>({});
+  const [stoppingByServer, setStoppingByServer] = useState<Record<string, boolean>>({});
+  const skills = useAppStore((state) => state.skills);
+  const installedSkillNames = useMemo(() => new Set(skills.map((skill) => skill.name)), [skills]);
+  const allRequiredExecutables = useMemo(
+    () => Array.from(new Set(EXTERNAL_TOOL_PRESETS.flatMap((preset) => preset.requiredExecutables).filter(Boolean))),
+    [],
+  );
+  const [probeByExe, setProbeByExe] = useState<Record<string, StdioMcpProbeResult>>({});
+  const [isProbingExecutables, setIsProbingExecutables] = useState(false);
+  const probeRequestRef = useRef(0);
   // Form state for adding a new server
+  const [newTransport, setNewTransport] = useState<"http" | "stdio">("http");
   const [newName, setNewName] = useState("");
   const [newUrl, setNewUrl] = useState("http://localhost:8080/mcp");
+  const [newCommand, setNewCommand] = useState("");
+  const [newArgs, setNewArgs] = useState("");
+  const [newEnv, setNewEnv] = useState("");
+  const [newCwd, setNewCwd] = useState("");
+  const [newPresetId, setNewPresetId] = useState<string | undefined>(undefined);
+  const [approveOnAdd, setApproveOnAdd] = useState(false);
   const [addServerOpen, setAddServerOpen] = useState(false);
   const addServerTrigger = useRef<HTMLButtonElement>(null);
   const addServerForm = useRef<HTMLFormElement>(null);
   const newServerNameInput = useRef<HTMLInputElement>(null);
-  const duplicateServerName = mcpServers.some(server => server.name === newName.trim());
-  const hasEnabledHttp = mcpServers.some((server) => server.type === "http" && server.enabled !== false);
-  const showDiscoverMsg = discoverMsg && (discoverMsg.kind === "noServers" ? !hasEnabledHttp && !unityOfficialMcpEnabled : hasEnabledHttp);
+  const trimmedNewName = newName.trim();
+  const duplicateServerName = mcpServers.some(server => server.name === trimmedNewName);
+  const duplicateStdioUrl = newTransport === "stdio" && Boolean(trimmedNewName)
+    && mcpServers.some(server => server.type === "stdio" && (server.url || stdioServerUrl(server.name)) === stdioServerUrl(trimmedNewName));
+  const activePreset = newPresetId ? getExternalToolPresetById(newPresetId) : undefined;
+  const hasEnabledManual = mcpServers.some((server) => {
+    if (server.enabled === false) return false;
+    if (server.type === "http") return true;
+    return server.type === "stdio" && server.url !== "stdio:unity-official-mcp" && isStdioServerApproved(server);
+  });
+  const showDiscoverMsg = discoverMsg && (discoverMsg.kind === "noServers" ? !hasEnabledManual && !unityOfficialMcpEnabled : hasEnabledManual);
   const officialScan = unityOfficialMcpEnabled && unityOfficialScan?.workspace === workspace ? unityOfficialScan : null;
   const discoveredTools = officialScan?.phase === "success" ? [...officialScan.tools, ...mcpDiscoveredTools] : mcpDiscoveredTools;
   const canUpdateCli = cliStatus?.updateAvailable && cliStatus.latestVersion && !cliStatus.packageManagerCommand;
@@ -838,11 +1002,68 @@ function McpServerPanel({
     });
   }, [mcpServers]);
 
-  const closeAddServer = useCallback((restoreFocus: boolean) => {
-    setAddServerOpen(false);
+  const runExecutableProbe = useCallback(async () => {
+    const requestId = ++probeRequestRef.current;
+    setIsProbingExecutables(true);
+    try {
+      const results = await probeLocalExecutables(allRequiredExecutables);
+      if (probeRequestRef.current !== requestId) return;
+      const next: Record<string, StdioMcpProbeResult> = {};
+      for (const item of results) {
+        if (item.executable) next[item.executable] = item;
+      }
+      setProbeByExe(next);
+    } finally {
+      if (probeRequestRef.current === requestId) setIsProbingExecutables(false);
+    }
+  }, [allRequiredExecutables]);
+
+  useEffect(() => {
+    void runExecutableProbe();
+    return () => {
+      probeRequestRef.current += 1;
+    };
+  }, [runExecutableProbe]);
+
+  const resetAddServerFields = useCallback(() => {
+    setNewTransport("http");
     setNewName("");
     setNewUrl("http://localhost:8080/mcp");
+    setNewCommand("");
+    setNewArgs("");
+    setNewEnv("");
+    setNewCwd("");
+    setNewPresetId(undefined);
+    setApproveOnAdd(false);
+  }, []);
+
+  const closeAddServer = useCallback((restoreFocus: boolean) => {
+    setAddServerOpen(false);
+    resetAddServerFields();
     if (restoreFocus) addServerTrigger.current?.focus();
+  }, [resetAddServerFields]);
+
+  const openBlankAddServer = useCallback(() => {
+    resetAddServerFields();
+    setAddServerOpen(true);
+  }, [resetAddServerFields]);
+
+  const handleOpenPresetAdd = useCallback((preset: ExternalToolPreset) => {
+    const envLines = preset.envHint
+      ? Object.entries(preset.envHint)
+          .map(([key, value]) => `${key}=${value}`)
+          .join("\n")
+      : "";
+    setNewTransport("stdio");
+    setNewName(preset.serverName || preset.id);
+    setNewUrl(stdioServerUrl(preset.serverName || preset.id));
+    setNewCommand(preset.command);
+    setNewArgs(preset.args.join(" "));
+    setNewEnv(envLines);
+    setNewCwd("");
+    setNewPresetId(preset.id);
+    setApproveOnAdd(false);
+    setAddServerOpen(true);
   }, []);
 
   useEffect(() => {
@@ -855,8 +1076,15 @@ function McpServerPanel({
       closeAddServer(true);
     };
     const onPointerDown = (event: PointerEvent) => {
-      if (event.target instanceof Node && !addServerForm.current?.contains(event.target)
-        && !addServerTrigger.current?.contains(event.target)) closeAddServer(false);
+      const target = event.target;
+      if (
+        target instanceof Node &&
+        !addServerForm.current?.contains(target) &&
+        !addServerTrigger.current?.contains(target) &&
+        !(target instanceof Element && target.closest("[data-mcp-preset-add]"))
+      ) {
+        closeAddServer(false);
+      }
     };
     document.addEventListener("keydown", onKeyDown);
     document.addEventListener("pointerdown", onPointerDown);
@@ -866,7 +1094,7 @@ function McpServerPanel({
     };
   }, [addServerOpen, closeAddServer]);
 
-  const scanHttpMcp = async () => {
+  const scanManualMcp = async () => {
     try {
       const { tools, toolServerMap, serverStatuses } = await discoverAllMcpTools(mcpServers, { forceRefresh: true });
       if (useAppStore.getState().mcpServers !== mcpServers) return;
@@ -927,7 +1155,7 @@ function McpServerPanel({
   };
 
   const handleDiscover = async () => {
-    if (!hasEnabledHttp && !unityOfficialMcpEnabled) {
+    if (!hasEnabledManual && !unityOfficialMcpEnabled) {
       setDiscoverMsg({ kind: "noServers", type: "info" });
       return;
     }
@@ -935,7 +1163,7 @@ function McpServerPanel({
     setDiscoverMsg(null);
     try {
       await Promise.all([
-        hasEnabledHttp && scanHttpMcp(),
+        hasEnabledManual && scanManualMcp(),
         unityOfficialMcpEnabled && scanOfficialMcp(),
       ]);
     } finally {
@@ -946,14 +1174,77 @@ function McpServerPanel({
   const handleAddServer = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const name = newName.trim();
-    const url = newUrl.trim();
-    if (!name || !url || duplicateServerName) return;
-    setMcpServers([...mcpServers, { name, type: "http", url, enabled: true }]);
+    if (!name || duplicateServerName || duplicateStdioUrl) return;
+    if (newTransport === "http") {
+      const url = newUrl.trim();
+      if (!url) return;
+      setMcpServers([...mcpServers, { name, type: "http", url, enabled: true }]);
+      closeAddServer(true);
+      return;
+    }
+    const command = newCommand.trim();
+    if (!command) return;
+    const args = parseStdioArgs(newArgs);
+    const env = parseStdioEnvLines(newEnv);
+    const cwd = newCwd.trim() || undefined;
+    const url = stdioServerUrl(name);
+    const baseServer: MCPServer = {
+      name,
+      type: "stdio",
+      url,
+      enabled: true,
+      command,
+      args,
+      ...(env ? { env } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(newPresetId ? { presetId: newPresetId } : {}),
+    };
+    const server: MCPServer = approveOnAdd
+      ? { ...baseServer, approvedCommandDigest: computeStdioCommandDigest(baseServer) }
+      : baseServer;
+    setMcpServers([...mcpServers, server]);
     closeAddServer(true);
   };
 
   const handleToggleServer = (name: string, enabled: boolean) => {
+    const target = mcpServers.find((server) => server.name === name);
+    if (!enabled && target?.type === "stdio") {
+      void stopStdioMcpServer(name);
+    }
     setMcpServers(mcpServers.map((server) => server.name === name ? { ...server, enabled } : server));
+  };
+
+  const handleApproveStdioServer = (name: string) => {
+    setMcpServers(
+      mcpServers.map((server) => {
+        if (server.name !== name || server.type !== "stdio") return server;
+        if (!String(server.command || "").trim()) return server;
+        return {
+          ...server,
+          url: server.url || stdioServerUrl(server.name),
+          approvedCommandDigest: computeStdioCommandDigest(server),
+        };
+      }),
+    );
+  };
+
+  const handleStopStdioServer = async (name: string) => {
+    setStoppingByServer((prev) => ({ ...prev, [name]: true }));
+    try {
+      const stopped = await stopStdioMcpServer(name);
+      if (stopped) {
+        setTestStateByServer((prev) => ({
+          ...prev,
+          [name]: {
+            phase: "testing",
+            message: copy.mcpStdioStopped,
+            toolCount: prev[name]?.toolCount ?? 0,
+          },
+        }));
+      }
+    } finally {
+      setStoppingByServer((prev) => ({ ...prev, [name]: false }));
+    }
   };
 
   const handleTestServer = async (server: MCPServer) => {
@@ -985,6 +1276,10 @@ function McpServerPanel({
   };
 
   const handleRemoveServer = (name: string) => {
+    const target = mcpServers.find((server) => server.name === name);
+    if (target?.type === "stdio") {
+      void stopStdioMcpServer(name);
+    }
     setMcpServers(mcpServers.filter(s => s.name !== name));
     setTestStateByServer((prev) => {
       if (!(name in prev)) return prev;
@@ -1014,7 +1309,7 @@ function McpServerPanel({
             aria-expanded={addServerOpen}
             aria-controls={addServerOpen ? "mcp-add-server" : undefined}
             title={copy.addServer}
-            onClick={() => addServerOpen ? closeAddServer(true) : setAddServerOpen(true)}
+            onClick={() => addServerOpen ? closeAddServer(true) : openBlankAddServer()}
             className={`flex size-8 items-center justify-center rounded-md border border-[var(--surface-border)] bg-[var(--surface-2)] text-[var(--surface-text)] transition-colors hover:bg-[var(--surface-1)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${addServerOpen ? "theme-subtle-border theme-subtle-bg" : ""}`}
           >
             <IconPlus className="size-4" aria-hidden="true" />
@@ -1027,26 +1322,129 @@ function McpServerPanel({
             role="dialog"
             aria-labelledby="mcp-add-server-title"
             onSubmit={handleAddServer}
-            className="absolute right-0 top-full z-20 mt-2 w-full max-w-[21rem] space-y-3 rounded-xl border border-[var(--surface-border)] bg-[var(--surface-1)] p-4 text-[var(--surface-text)] shadow-xl"
+            className="absolute right-0 top-full z-20 mt-2 max-h-[calc(100vh-140px)] w-full max-w-[26rem] space-y-3 overflow-y-auto rounded-xl border border-[var(--surface-border)] bg-[var(--surface-1)] p-4 text-[var(--surface-text)] shadow-xl"
           >
             <h4 id="mcp-add-server-title" className="text-[13px] font-semibold text-[var(--surface-text-strong)]">{copy.addServer}</h4>
+            <div className="space-y-1">
+              <span className="block text-[11px] font-medium text-[var(--surface-text-subtle)]">{copy.mcpTransportLabel}</span>
+              <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-[var(--surface-border)] bg-[var(--surface-2)] p-1">
+                <button
+                  type="button"
+                  data-testid="mcp-transport-http"
+                  aria-pressed={newTransport === "http"}
+                  onClick={() => {
+                    setNewTransport("http");
+                    setNewPresetId(undefined);
+                  }}
+                  className={`rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                    newTransport === "http"
+                      ? "theme-bg text-white shadow-sm"
+                      : "text-[var(--surface-text)] hover:bg-[var(--surface-1)]"
+                  }`}
+                >
+                  {copy.mcpTransportHttp}
+                </button>
+                <button
+                  type="button"
+                  data-testid="mcp-transport-stdio"
+                  aria-pressed={newTransport === "stdio"}
+                  onClick={() => setNewTransport("stdio")}
+                  className={`rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                    newTransport === "stdio"
+                      ? "theme-bg text-white shadow-sm"
+                      : "text-[var(--surface-text)] hover:bg-[var(--surface-1)]"
+                  }`}
+                >
+                  {copy.mcpTransportStdio}
+                </button>
+              </div>
+            </div>
             <label className="block space-y-1 text-[12px]">
               <span>{copy.mcpServerName}</span>
               <input ref={newServerNameInput} value={newName} onChange={(event) => setNewName(event.target.value)}
-                placeholder={copy.serverNamePlaceholder} aria-invalid={duplicateServerName || undefined}
+                placeholder={copy.serverNamePlaceholder} aria-invalid={duplicateServerName || duplicateStdioUrl || undefined}
                 className={mcpServerFieldClass} />
             </label>
-            <label className="block space-y-1 text-[12px]">
-              <span>{copy.mcpServerAddress}</span>
-              <input type="url" value={newUrl} onChange={(event) => setNewUrl(event.target.value)}
-                placeholder="http://localhost:8080/mcp" className={`${mcpServerFieldClass} font-mono`} />
-            </label>
-            {duplicateServerName && <p role="status" className="text-[11px] text-[#f48771]">{copy.mcpDuplicateServer}</p>}
+            {newTransport === "http" ? (
+              <label className="block space-y-1 text-[12px]">
+                <span>{copy.mcpServerAddress}</span>
+                <input type="url" value={newUrl} onChange={(event) => setNewUrl(event.target.value)}
+                  placeholder="http://localhost:8080/mcp" className={`${mcpServerFieldClass} font-mono`} />
+              </label>
+            ) : (
+              <>
+                <label className="block space-y-1 text-[12px]">
+                  <span>{copy.mcpStdioCommand}</span>
+                  <input
+                    data-testid="mcp-stdio-command"
+                    value={newCommand}
+                    onChange={(event) => setNewCommand(event.target.value)}
+                    placeholder={copy.mcpStdioCommandPlaceholder}
+                    className={`${mcpServerFieldClass} font-mono`}
+                  />
+                </label>
+                <label className="block space-y-1 text-[12px]">
+                  <span>{copy.mcpStdioArgs}</span>
+                  <input
+                    data-testid="mcp-stdio-args"
+                    value={newArgs}
+                    onChange={(event) => setNewArgs(event.target.value)}
+                    placeholder={copy.mcpStdioArgsPlaceholder}
+                    className={`${mcpServerFieldClass} font-mono`}
+                  />
+                </label>
+                <label className="block space-y-1 text-[12px]">
+                  <span>{copy.mcpStdioEnv}</span>
+                  <textarea
+                    rows={2}
+                    value={newEnv}
+                    onChange={(event) => setNewEnv(event.target.value)}
+                    placeholder={copy.mcpStdioEnvPlaceholder}
+                    className="w-full rounded-md border border-[var(--surface-border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-[12px] font-mono text-[var(--surface-text)] outline-none placeholder:text-[var(--surface-text-subtle)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent-light)]"
+                  />
+                </label>
+                <label className="block space-y-1 text-[12px]">
+                  <span>{copy.mcpStdioCwd}</span>
+                  <input
+                    value={newCwd}
+                    onChange={(event) => setNewCwd(event.target.value)}
+                    placeholder={copy.mcpStdioCwdPlaceholder}
+                    className={`${mcpServerFieldClass} font-mono`}
+                  />
+                </label>
+                {activePreset && (
+                  <p className="rounded-md border border-[var(--surface-border)] bg-[var(--surface-2)] px-2.5 py-2 text-[11px] leading-relaxed text-[var(--surface-text-subtle)]">
+                    {activePreset.setupGuide[language]}
+                  </p>
+                )}
+                <label className="flex cursor-pointer items-start gap-2 rounded-md border border-[var(--surface-border)] bg-[var(--surface-2)] px-2.5 py-2 text-[11.5px] leading-snug">
+                  <input
+                    type="checkbox"
+                    data-testid="mcp-stdio-approve-checkbox"
+                    checked={approveOnAdd}
+                    onChange={(event) => setApproveOnAdd(event.target.checked)}
+                    className="mt-0.5 shrink-0 accent-[var(--accent)]"
+                  />
+                  <span>{copy.mcpStdioApproveLabel}</span>
+                </label>
+              </>
+            )}
+            {(duplicateServerName || duplicateStdioUrl) && <p role="status" className="text-[11px] text-[#f48771]">{copy.mcpDuplicateServer}</p>}
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => closeAddServer(true)}
                 className="rounded-md px-3 py-1.5 text-[12px] hover:bg-[var(--surface-2)]">{copy.cancel}</button>
-              <button type="submit" disabled={!newName.trim() || !newUrl.trim() || duplicateServerName}
-                className="rounded-md theme-bg theme-bg-hover px-3 py-1.5 text-[12px] font-semibold text-white disabled:opacity-40">{copy.add}</button>
+              <button
+                type="submit"
+                disabled={
+                  !trimmedNewName
+                  || duplicateServerName
+                  || duplicateStdioUrl
+                  || (newTransport === "http" ? !newUrl.trim() : !newCommand.trim())
+                }
+                className="rounded-md theme-bg theme-bg-hover px-3 py-1.5 text-[12px] font-semibold text-white disabled:opacity-40"
+              >
+                {copy.add}
+              </button>
             </div>
           </form>
         )}
@@ -1130,23 +1528,45 @@ function McpServerPanel({
         ) : (
           mcpServers.map((server) => {
             const enabled = server.enabled !== false;
+            const isStdio = server.type === "stdio";
+            const stdioApproved = isStdio ? isStdioServerApproved(server) : true;
             const serverTestState = testStateByServer[server.name];
             const isTestingServer = serverTestState?.phase === "testing";
+            const isStoppingServer = Boolean(stoppingByServer[server.name]);
+            const stdioSummary = isStdio
+              ? [server.command || "", ...(server.args || [])].filter(Boolean).join(" ") || server.url
+              : server.url;
+            const statusDotClass = !enabled
+              ? "bg-[#3f3f46]"
+              : isStdio && !stdioApproved
+                ? "bg-[#f59e0b]"
+                : "bg-[#22c55e]";
             return (
             <div
               key={server.name}
+              data-mcp-server-card={server.name}
               className="bg-[#000000] border border-[#27272a] rounded-lg p-4 flex items-center justify-between group"
             >
               <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className={`inline-block w-2 h-2 rounded-full shrink-0 ${enabled ? "bg-[#22c55e]" : "bg-[#3f3f46]"}`} title="HTTP" />
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={`inline-block w-2 h-2 rounded-full shrink-0 ${statusDotClass}`} title={isStdio ? "STDIO" : "HTTP"} />
                   <span className="text-[13px] font-bold text-[#e4e4e7] truncate">{server.name}</span>
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#18181b] text-[#71717a] border border-[#27272a] uppercase font-mono">HTTP</span>
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#18181b] text-[#71717a] border border-[#27272a] uppercase font-mono">
+                    {isStdio ? "STDIO" : "HTTP"}
+                  </span>
                   <span className={`text-[10px] px-1.5 py-0.5 rounded border font-bold ${enabled ? "theme-subtle-border theme-subtle-bg" : "border-[#27272a] bg-[#09090b] text-[#71717a]"}`}>
                     {enabled ? copy.mcpEnabled : copy.mcpDisabled}
                   </span>
+                  {isStdio && !stdioApproved && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded border border-[#78350f] bg-[#1c1306] text-[#fbbf24] font-bold">
+                      {copy.mcpNeedsApproval}
+                    </span>
+                  )}
                 </div>
-                <p className="text-[11px] text-[#71717a] font-mono mt-1 truncate">{server.url}</p>
+                <p className="text-[11px] text-[#71717a] font-mono mt-1 truncate" title={stdioSummary}>
+                  {stdioSummary}
+                  {isStdio && server.cwd ? ` · cwd: ${server.cwd}` : ""}
+                </p>
                 {serverTestState && (
                   <p
                     className={`mt-1 text-[11px] ${
@@ -1161,7 +1581,30 @@ function McpServerPanel({
                   </p>
                 )}
               </div>
-              <div className="ml-4 flex shrink-0 items-center gap-3">
+              <div className="ml-4 flex shrink-0 items-center gap-2">
+                {isStdio && !stdioApproved && (
+                  <button
+                    type="button"
+                    onClick={() => handleApproveStdioServer(server.name)}
+                    data-testid={`mcp-server-approve-${server.name}`}
+                    className="h-7 rounded-md border border-[#78350f] bg-[#1c1306] px-2.5 text-[11px] font-bold text-[#fbbf24] transition-colors hover:bg-[#2a1c08] hover:text-white"
+                  >
+                    {copy.mcpApprove}
+                  </button>
+                )}
+                {isStdio && enabled && stdioApproved && (
+                  <button
+                    type="button"
+                    onClick={() => void handleStopStdioServer(server.name)}
+                    disabled={isStoppingServer}
+                    data-testid={`mcp-server-stop-${server.name}`}
+                    className="h-7 rounded-md border border-[#27272a] bg-[#18181b] px-2.5 text-[11px] font-bold text-[#a1a1aa] transition-colors hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                    title={copy.mcpStopServer}
+                    aria-label={`${copy.mcpStopServer} ${server.name}`}
+                  >
+                    {copy.mcpStopServer}
+                  </button>
+                )}
                 <ToggleSwitch
                   checked={enabled}
                   aria-label={`${server.name} ${enabled ? copy.mcpEnabled : copy.mcpDisabled}`}
@@ -1224,6 +1667,120 @@ function McpServerPanel({
           </div>
         </div>
       )}
+
+      {/* ── External tool presets ──────────────────────────── */}
+      <section data-testid="mcp-tool-presets" className="space-y-3 border-t border-[#27272a] pt-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h4 className="text-[12px] font-bold text-[#a1a1aa] uppercase tracking-wider">{copy.mcpPresetsTitle}</h4>
+            <p className="mt-1 text-[11px] text-[#71717a]">{copy.mcpPresetsDesc}</p>
+          </div>
+          <button
+            type="button"
+            data-testid="mcp-presets-recheck"
+            onClick={() => void runExecutableProbe()}
+            disabled={isProbingExecutables}
+            className="h-7 rounded-md border border-[#27272a] bg-[#18181b] px-2.5 text-[11px] font-medium text-[#e4e4e7] transition-colors hover:bg-[#27272a] disabled:opacity-50"
+          >
+            {isProbingExecutables ? copy.mcpPresetsRechecking : copy.mcpPresetsRecheck}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          {EXTERNAL_TOOL_PRESETS.map((preset) => {
+            const existingServer = mcpServers.find(
+              (server) => server.name === preset.serverName || server.presetId === preset.id,
+            );
+            const isAdded = Boolean(existingServer);
+            const isSkillInstalled = installedSkillNames.has(preset.companionSkill.name);
+            const commandText = [preset.command, ...preset.args].join(" ");
+            return (
+              <div
+                key={preset.id}
+                data-testid={`mcp-preset-card-${preset.id}`}
+                className="flex flex-col justify-between gap-3 rounded-lg border border-[#27272a] bg-[#000000] p-4"
+              >
+                <div className="space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-bold text-[#e4e4e7]">{preset.name[language]}</div>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-[#71717a]">{preset.description[language]}</p>
+                    </div>
+                  </div>
+                  <div className="rounded border border-[#27272a] bg-[#09090b] px-2 py-1 text-[11px] font-mono text-[#a1a1aa] truncate" title={commandText}>
+                    {commandText}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {preset.requiredExecutables.map((exe) => {
+                      const probe = probeByExe[exe];
+                      const found = Boolean(probe?.found);
+                      const statusLabel = !probe && isProbingExecutables
+                        ? copy.mcpPresetExeChecking
+                        : found
+                          ? copy.mcpPresetExeInstalled
+                          : copy.mcpPresetExeMissing;
+                      const badgeClass = !probe && isProbingExecutables
+                        ? "border-[#27272a] bg-[#09090b] text-[#a1a1aa]"
+                        : found
+                          ? "border-[#14532d] bg-[#052e16] text-[#86efac]"
+                          : "border-[#3f3f46] bg-[#18181b] text-[#a1a1aa]";
+                      return (
+                        <span
+                          key={exe}
+                          data-testid={`mcp-preset-probe-${preset.id}-${exe}`}
+                          data-probe-status={!probe && isProbingExecutables ? "probing" : found ? "found" : "missing"}
+                          title={probe?.resolvedPath || statusLabel}
+                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-mono ${badgeClass}`}
+                        >
+                          <span>{exe}</span>
+                          <span>·</span>
+                          <span>{statusLabel}</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[#18181b] pt-2.5">
+                  <button
+                    type="button"
+                    data-testid={`mcp-preset-skill-${preset.id}`}
+                    disabled={isSkillInstalled}
+                    onClick={() => {
+                      if (installedSkillNames.has(preset.companionSkill.name)) return;
+                      useAppStore.getState().addSkill(buildCompanionSkillFromPreset(preset, language));
+                    }}
+                    className={`h-7 rounded-md border px-2.5 text-[11px] font-semibold transition-colors ${
+                      isSkillInstalled
+                        ? "border-[#14532d] bg-[#052e16] text-[#86efac] cursor-default"
+                        : "border-[#27272a] bg-[#18181b] text-[#e4e4e7] hover:bg-[#27272a]"
+                    }`}
+                  >
+                    {isSkillInstalled ? copy.mcpPresetSkillInstalled : copy.mcpPresetInstallSkill}
+                  </button>
+                  <button
+                    type="button"
+                    data-mcp-preset-add="true"
+                    data-testid={`mcp-preset-add-${preset.id}`}
+                    disabled={isAdded}
+                    onClick={() => {
+                      if (isAdded) return;
+                      handleOpenPresetAdd(preset);
+                    }}
+                    className={`h-7 rounded-md px-2.5 text-[11px] font-semibold transition-colors ${
+                      isAdded
+                        ? "border border-[#27272a] bg-[#09090b] text-[#71717a] cursor-default"
+                        : "theme-bg theme-bg-hover text-white"
+                    }`}
+                  >
+                    {isAdded ? copy.mcpPresetAdded : copy.mcpPresetConfigureAdd}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
     </div>
   );
 }

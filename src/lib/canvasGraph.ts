@@ -127,16 +127,17 @@ async function readNodeSource(
       if (!markdown) return { unavailable: `${node.title}: web page not fetched` };
       return { text: [`Web page: ${node.fetchedTitle || node.title}`, `URL: ${node.url}`, "", markdown].join("\n") };
     }
-    case "webgame": {
-      const html = node.html.trim();
-      if (!html && !node.exportPath) return null;
+    case "tool": {
+      const output = node.lastOutput?.trim() ?? "";
+      if (!output && !node.serverName && !node.toolName) return null;
       const header = [
-        `WebGame: ${node.title}`,
-        node.framework ? `Framework: ${node.framework}` : "",
-        node.exportPath ? `Export path: ${node.exportPath}` : "",
+        `External Tool: ${node.title}`,
+        node.serverName ? `Server: ${node.serverName}` : "",
+        node.toolName ? `Tool: ${node.toolName}` : "",
+        node.outputDir ? `Output dir: ${node.outputDir}` : "",
       ].filter(Boolean);
-      if (!html) return { text: header.join("\n") };
-      return { text: [...header, "", "```html", clip(html, 2000).text, "```"].join("\n") };
+      if (!output) return { text: header.join("\n") };
+      return { text: [...header, "", output].join("\n") };
     }
     case "file": {
       if (!workspace) return { unavailable: `${node.path}: no workspace` };
@@ -258,7 +259,7 @@ export async function collectUpstreamContext(
 }
 
 /**
- * Downstream table/note/webgame nodes reachable from `startNodeId`, topologically ordered
+ * Downstream table/note/tool nodes reachable from `startNodeId`, topologically ordered
  * (every node runs after all of its reachable upstream nodes).
  */
 export function planDownstreamExecution(board: CanvasBoard, startNodeId: string, includeSelf = false): string[] {
@@ -296,6 +297,6 @@ export function planDownstreamExecution(board: CanvasBoard, startNodeId: string,
   return order.filter(id => {
     const node = byId.get(id) as CanvasNode;
     if (id === startNodeId && !includeSelf) return false;
-    return node.kind === "table" || node.kind === "note" || node.kind === "webgame";
+    return node.kind === "table" || node.kind === "note" || node.kind === "tool";
   });
 }

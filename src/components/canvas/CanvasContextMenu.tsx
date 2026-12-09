@@ -2,9 +2,9 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { XYPosition } from "@xyflow/react";
 import type { CanvasNode } from "../../lib/canvasBoard";
 import {
-  IconChat, IconCode, IconExternalLink, IconFile, IconFileJson, IconFileTable, IconFileText,
-  IconFolderPlus, IconGlobe, IconImageIcon, IconPlus, IconRefresh, IconSave,
-  IconTrash, IconZap,
+  IconChat, IconExternalLink, IconFile, IconFileJson, IconFileTable, IconFileText,
+  IconFolderPlus, IconGlobe, IconImageIcon, IconPlus, IconRefresh, IconSave, IconSettings,
+  IconTool, IconTrash, IconZap,
 } from "../Icons";
 
 export type CanvasContextMenuTarget =
@@ -14,17 +14,13 @@ export type CanvasContextMenuTarget =
 export type CanvasContextMenuAction =
   | { type: "new-table"; flowPosition: XYPosition }
   | { type: "new-note"; flowPosition: XYPosition }
-  | { type: "new-webgame"; flowPosition: XYPosition }
+  | { type: "new-tool"; flowPosition: XYPosition }
   | { type: "add-web"; flowPosition: XYPosition }
   | { type: "import-asset"; flowPosition: XYPosition }
   | { type: "add-file"; flowPosition: XYPosition }
   | { type: "run-node"; nodeId: string }
   | { type: "run-cascade"; nodeId: string }
   | { type: "send-to-chat"; nodeId: string }
-  | { type: "play-webgame"; nodeId: string }
-  | { type: "edit-webgame-code"; nodeId: string }
-  | { type: "export-webgame-html"; nodeId: string }
-  | { type: "export-webgame-workspace"; nodeId: string }
   | { type: "bind-table"; nodeId: string }
   | { type: "sync-table"; nodeId: string }
   | { type: "reload-table"; nodeId: string }
@@ -33,6 +29,7 @@ export type CanvasContextMenuAction =
   | { type: "promote-asset"; nodeId: string }
   | { type: "refresh-web"; nodeId: string }
   | { type: "open-web"; nodeId: string }
+  | { type: "open-mcp-settings" }
   | { type: "duplicate-node"; nodeId: string }
   | { type: "delete-node"; nodeId: string };
 
@@ -52,17 +49,15 @@ const MENU_COPY = {
     menuLabel: "画布操作菜单",
     newTable: "新建表格",
     newNote: "新建笔记",
-    newWebGame: "新建网页游戏",
+    newTool: "新建外部工具",
     addWeb: "添加网页链接",
     importAsset: "导入外部素材",
     addFile: "添加项目文件",
     runNode: "运行此节点 AI",
+    runTool: "运行工具",
     runCascade: "沿连线级联运行下游",
+    openMcpSettings: "MCP 工具设置",
     sendToChat: "发送到主对话",
-    playWebGame: "在试玩窗打开",
-    editWebGameCode: "查看/编辑源码",
-    exportWebGameHtml: "导出 HTML",
-    exportWebGameWorkspace: "导出到项目",
     bindTable: "绑定项目文件",
     syncTable: "同步到文件",
     reloadTable: "从文件重新加载",
@@ -78,17 +73,15 @@ const MENU_COPY = {
     menuLabel: "Canvas context menu",
     newTable: "New table",
     newNote: "New note",
-    newWebGame: "New web game",
+    newTool: "New external tool",
     addWeb: "Add web link",
     importAsset: "Import external asset",
     addFile: "Add project file",
     runNode: "Run AI on node",
+    runTool: "Run tool",
     runCascade: "Run downstream cascade",
+    openMcpSettings: "MCP settings",
     sendToChat: "Send to Chat",
-    playWebGame: "Play in Preview",
-    editWebGameCode: "View / Edit HTML",
-    exportWebGameHtml: "Export HTML",
-    exportWebGameWorkspace: "Export to project",
     bindTable: "Bind workspace file",
     syncTable: "Sync to file",
     reloadTable: "Reload from file",
@@ -101,26 +94,6 @@ const MENU_COPY = {
     delete: "Delete",
   },
 };
-
-function GamepadMenuIcon() {
-  return (
-    <svg className="canvas-glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <line x1="6" y1="12" x2="10" y2="12" />
-      <line x1="8" y1="10" x2="8" y2="14" />
-      <line x1="15" y1="13" x2="15.01" y2="13" />
-      <line x1="18" y1="11" x2="18.01" y2="11" />
-      <rect x="2" y="6" width="20" height="12" rx="4" />
-    </svg>
-  );
-}
-
-function PlayMenuIcon() {
-  return (
-    <svg className="canvas-glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <polygon points="6 4 20 12 6 20 6 4" />
-    </svg>
-  );
-}
 
 export default function CanvasContextMenu({
   x,
@@ -195,9 +168,9 @@ export default function CanvasContextMenu({
             <span>{copy.newNote}</span>
           </button>
           <button type="button" role="menuitem" className="canvas-context-item"
-            onClick={() => fire({ type: "new-webgame", flowPosition: target.flowPosition })}>
-            <GamepadMenuIcon />
-            <span>{copy.newWebGame}</span>
+            onClick={() => fire({ type: "new-tool", flowPosition: target.flowPosition })}>
+            <IconTool className="canvas-glyph" aria-hidden="true" />
+            <span>{copy.newTool}</span>
           </button>
           <button type="button" role="menuitem" className="canvas-context-item"
             onClick={() => fire({ type: "add-web", flowPosition: target.flowPosition })}>
@@ -222,11 +195,11 @@ export default function CanvasContextMenu({
         </>
       ) : (
         <>
-          {(target.node.kind === "table" || target.node.kind === "note" || target.node.kind === "webgame") && (
+          {(target.node.kind === "table" || target.node.kind === "note" || target.node.kind === "tool") && (
             <button type="button" role="menuitem" className="canvas-context-item"
               onClick={() => fire({ type: "run-node", nodeId: target.node.id })}>
               <IconZap className="canvas-glyph" aria-hidden="true" />
-              <span>{copy.runNode}</span>
+              <span>{target.node.kind === "tool" ? copy.runTool : copy.runNode}</span>
             </button>
           )}
           {hasDownstream && (
@@ -308,31 +281,14 @@ export default function CanvasContextMenu({
             </>
           )}
 
-          {target.node.kind === "webgame" && (
+          {target.node.kind === "tool" && (
             <>
               <div className="canvas-context-divider" role="separator" />
               <button type="button" role="menuitem" className="canvas-context-item"
-                onClick={() => fire({ type: "play-webgame", nodeId: target.node.id })}>
-                <PlayMenuIcon />
-                <span>{copy.playWebGame}</span>
+                onClick={() => fire({ type: "open-mcp-settings" })}>
+                <IconSettings className="canvas-glyph" aria-hidden="true" />
+                <span>{copy.openMcpSettings}</span>
               </button>
-              <button type="button" role="menuitem" className="canvas-context-item"
-                onClick={() => fire({ type: "edit-webgame-code", nodeId: target.node.id })}>
-                <IconCode className="canvas-glyph" aria-hidden="true" />
-                <span>{copy.editWebGameCode}</span>
-              </button>
-              <button type="button" role="menuitem" className="canvas-context-item"
-                onClick={() => fire({ type: "export-webgame-html", nodeId: target.node.id })}>
-                <IconSave className="canvas-glyph" aria-hidden="true" />
-                <span>{copy.exportWebGameHtml}</span>
-              </button>
-              {canImportFiles && (
-                <button type="button" role="menuitem" className="canvas-context-item"
-                  onClick={() => fire({ type: "export-webgame-workspace", nodeId: target.node.id })}>
-                  <IconFolderPlus className="canvas-glyph" aria-hidden="true" />
-                  <span>{copy.exportWebGameWorkspace}</span>
-                </button>
-              )}
             </>
           )}
 

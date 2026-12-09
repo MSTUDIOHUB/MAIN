@@ -8,12 +8,13 @@ interface BoardEntry {
   saved: CanvasBoard | null;
   revision: number;
   loading: boolean;
+  savingInFlight: boolean;
   saving: boolean;
   error: string | null;
 }
 
 function newEntry(): BoardEntry {
-  return { board: null, saved: null, revision: 0, loading: false, saving: false, error: null };
+  return { board: null, saved: null, revision: 0, loading: false, savingInFlight: false, saving: false, error: null };
 }
 
 async function loadBoard(scope: string, entry: BoardEntry, notify: () => void) {
@@ -35,9 +36,13 @@ async function loadBoard(scope: string, entry: BoardEntry, notify: () => void) {
 }
 
 async function saveBoard(scope: string, entry: BoardEntry, notify: () => void) {
-  if (entry.saving || !entry.board || entry.saved === entry.board || entry.error) return;
-  entry.saving = true;
-  notify();
+  if (entry.savingInFlight || !entry.board || entry.saved === entry.board || entry.error) return;
+  entry.savingInFlight = true;
+  const timer = globalThis.setTimeout(() => {
+    if (!entry.savingInFlight) return;
+    entry.saving = true;
+    notify();
+  }, 250);
   try {
     while (entry.board && entry.board !== entry.saved) {
       const board = entry.board;
@@ -47,8 +52,11 @@ async function saveBoard(scope: string, entry: BoardEntry, notify: () => void) {
   } catch (error) {
     entry.error = String(error);
   } finally {
+    globalThis.clearTimeout(timer);
+    const wasVisibleSaving = entry.saving;
+    entry.savingInFlight = false;
     entry.saving = false;
-    notify();
+    if (wasVisibleSaving || entry.error) notify();
   }
 }
 
@@ -75,7 +83,7 @@ export function useCanvasBoard(scope: string, enabled: boolean, language: "zh" |
 
   const retry = useCallback(async () => {
     const entry = entries.current.get(scope);
-    if (!entry || entry.loading || entry.saving) return;
+    if (!entry || entry.loading || entry.savingInFlight) return;
     if (entry.error?.includes("CANVAS_REVISION_CONFLICT:")) {
       const reload = await safeConfirmAsync(
         language === "en"

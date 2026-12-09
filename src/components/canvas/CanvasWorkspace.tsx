@@ -11,16 +11,18 @@ import {
 import { createDefaultAppConfig } from "../../lib/appConfig";
 import type { AppConfig } from "../../lib/appTypes";
 import {
-  addCanvasConnections, canConnectCanvasNodes, canvasFileTitle, canvasRelativeFilePath,
-  createAssetNode, createCanvasNodeId, createDefaultTableNode, createDefaultWebGameNode, createWebNode,
-  duplicateCanvasNode, getCanvasIncomingNodes, removeCanvasNodes, updateCanvasNode,
+  addCanvasConnections, addCanvasEdge, canConnectCanvasNodes, canvasFileTitle, canvasRelativeFilePath,
+  createAssetNode, createCanvasNodeId, createDefaultTableNode, createDefaultToolNode,
+  createWebNode, duplicateCanvasNode, getCanvasIncomingNodes,
+  removeCanvasNodes, updateCanvasNode,
   type CanvasAssetMeta, type CanvasAssetNode, type CanvasBoard, type CanvasFileNode,
   type CanvasNode, type CanvasNoteNode, type CanvasTableColumn, type CanvasTableNode,
-  type CanvasTableRow, type CanvasWebGameFramework, type CanvasWebGameNode, type CanvasWebNode,
+  type CanvasTableRow, type CanvasToolNode,
+  type CanvasWebNode,
 } from "../../lib/canvasBoard";
 import { collectUpstreamNodesInOrder, planDownstreamExecution } from "../../lib/canvasGraph";
 import {
-  canvasRunResultToPatch, runCanvasCascade, runCanvasNodeGeneration,
+  canvasRunResultToPatch, runCanvasNodeGeneration,
   type CanvasNodePatch,
 } from "../../lib/canvasRunner";
 import {
@@ -30,13 +32,15 @@ import {
 import {
   reloadTableFromWorkspaceFile, syncTableToWorkspaceFile, tableToCsv, tableToJson,
 } from "../../lib/canvasTable";
+import { runCanvasToolNode, type CanvasToolRunResult } from "../../lib/canvasToolRunner";
 import {
-  buildLiveGameDataPayload, compileStandaloneExportHtml, exportWebGameToWorkspace,
-} from "../../lib/canvasWebGameBridge";
+  discoverMcpTools, getMcpToolOrigin, getMcpToolRemoteName, isStdioServerApproved,
+  registerStdioMcpServers, type MCPServer, type MCPTool,
+} from "../../lib/mcpClient";
 import {
-  IconCheck, IconClose, IconCode, IconColumns, IconEdit, IconExpand, IconExternalLink, IconFile,
-  IconFileTable, IconFileText, IconFolderPlus, IconGlobe, IconImageIcon, IconPlus,
-  IconStop, IconTrash,
+  IconCheck, IconClose, IconColumns, IconEdit, IconExpand, IconExternalLink, IconFile,
+  IconFileTable, IconFileText, IconGlobe, IconImageIcon, IconPlus,
+  IconStop, IconTool, IconTrash,
 } from "../Icons";
 import MarkdownRenderer from "../MarkdownRenderer";
 import { useEffectiveThemeMode } from "../useThemePalette";
@@ -46,7 +50,9 @@ import CanvasContextMenu, {
 } from "./CanvasContextMenu";
 import NodePromptBar, { type UpstreamNodeRef } from "./NodePromptBar";
 import TableNodeCard from "./TableNodeCard";
-import WebGameNodeCard from "./WebGameNodeCard";
+import ToolNodeCard, {
+  isValidProjectRelativePath, matchToolsForMcpServer, resolveMcpServerUrl,
+} from "./ToolNodeCard";
 import WebNodeCard, { openExternalWebUrl } from "./WebNodeCard";
 import "@xyflow/react/dist/style.css";
 import "./CanvasWorkspace.css";
@@ -66,17 +72,19 @@ export interface CanvasWorkspaceProps {
   onImportExternalAssets?: () => Promise<CanvasAssetMeta[]>;
   onPreviewFile: (path: string) => void;
   onDraftFromNote: (nodeId: string) => void;
-  activePreviewNodeId?: string | null;
-  onOpenWebGamePreview?: (nodeId: string) => void;
-  externalRunRequest?: { id: string; nodeId: string; instruction: string } | null;
+  mcpServers?: MCPServer[];
+  mcpDiscoveredTools?: MCPTool[];
+  onOpenMcpSettings?: () => void;
 }
 
 const labels = {
   zh: {
-    canvas: "画布", newNote: "新建笔记", newTable: "新建表格", newWebGame: "新建游戏", addAsset: "导入素材",
+    canvas: "画布", newNote: "新建笔记", newTable: "新建表格", newTool: "新建外部工具", addAsset: "导入素材",
     addWeb: "添加网页", addFiles: "添加文件", title: "标题",
-    note: "笔记", file: "项目文件", table: "表格", asset: "素材", web: "网页", webgame: "网页游戏",
-    noteTitle: "未命名笔记", tableDefaultTitle: "表格", webGameDefaultTitle: "网页游戏", noBody: "双击编辑笔记",
+    note: "笔记", file: "项目文件", table: "表格", asset: "素材", web: "网页", tool: "外部工具",
+    noteTitle: "未命名笔记", tableDefaultTitle: "表格", toolDefaultTitle: "外部工具", noBody: "点击输入笔记内容…",
+    noteBodyPlaceholder: "输入笔记内容（支持 Markdown）…", doubleClickRename: "双击重命名",
+    toolServerRequired: "请先为外部工具节点选择 MCP 服务。",
     emptyTitle: "画布还是空的", emptyDescription: "创建笔记或表格，或把文件、素材与网页加入画布。",
     emptyGlobalDescription: "创建笔记或表格，添加网页与外部素材，或把对话回复加入画布。",
     select: "选择", edit: "编辑", rename: "重命名", preview: "预览", close: "关闭",
@@ -106,16 +114,14 @@ const labels = {
       `级联运行中 (${done}/${total})${title ? ` · ${title}` : ""}`,
     generating: "AI 正在生成…",
     addRow: "+ 行", addCol: "+ 列", colDefault: (idx: number) => `列 ${idx}`,
-    editWebGameCodeTitle: "查看 / 编辑源码", frameworkLabel: "引擎 / 框架",
-    htmlSourceLabel: "HTML 源码", htmlEmptyError: "HTML 源码不能为空。",
-    exportWebGameTitle: "导出网页游戏", exportPathLabel: "导出相对路径",
-    downloadHtml: "下载 .html", exportToProject: "导出到项目", exporting: "正在导出…",
   },
   en: {
-    canvas: "Canvas", newNote: "New note", newTable: "New table", newWebGame: "New game", addAsset: "Add asset",
+    canvas: "Canvas", newNote: "New note", newTable: "New table", newTool: "New external tool", addAsset: "Add asset",
     addWeb: "Add web", addFiles: "Add files", title: "Title",
-    note: "Note", file: "Project file", table: "Table", asset: "Asset", web: "Web page", webgame: "Web Game",
-    noteTitle: "Untitled note", tableDefaultTitle: "Table", webGameDefaultTitle: "Web Game", noBody: "Double-click to edit",
+    note: "Note", file: "Project file", table: "Table", asset: "Asset", web: "Web page", tool: "External Tool",
+    noteTitle: "Untitled note", tableDefaultTitle: "Table", toolDefaultTitle: "External Tool", noBody: "Click to write note…",
+    noteBodyPlaceholder: "Write note content (Markdown)…", doubleClickRename: "Double-click to rename",
+    toolServerRequired: "Select an MCP server for this tool node first.",
     emptyTitle: "Your canvas is empty", emptyDescription: "Create a note or table, or add files, assets, and web links.",
     emptyGlobalDescription: "Create a note or table, add web links or external assets, or add a reply from chat.",
     select: "Select", edit: "Edit", rename: "Rename", preview: "Preview", close: "Close",
@@ -145,10 +151,6 @@ const labels = {
       `Running cascade (${done}/${total})${title ? ` · ${title}` : ""}`,
     generating: "Generating…",
     addRow: "+ Row", addCol: "+ Column", colDefault: (idx: number) => `Col ${idx}`,
-    editWebGameCodeTitle: "View / Edit HTML", frameworkLabel: "Framework",
-    htmlSourceLabel: "HTML source", htmlEmptyError: "HTML source cannot be empty.",
-    exportWebGameTitle: "Export Web Game", exportPathLabel: "Project-relative export path",
-    downloadHtml: "Download .html", exportToProject: "Export to project", exporting: "Exporting…",
   },
 };
 
@@ -157,7 +159,7 @@ type Copy = typeof labels.en;
 type NodeUndoSnapshot =
   | { kind: "table"; title: string; columns: CanvasTableColumn[]; rows: CanvasTableRow[] }
   | { kind: "note"; title: string; markdown: string }
-  | { kind: "webgame"; title: string; html: string; framework?: CanvasWebGameFramework };
+  | { kind: "tool"; title: string; lastOutput?: string; lastRunAt?: number; lastError?: string };
 
 interface FlowNodeData extends Record<string, unknown> {
   node: CanvasNode;
@@ -182,9 +184,7 @@ type Modal =
   | { type: "expand-prompt"; nodeId: string }
   | { type: "preview-asset"; node: CanvasAssetNode; content: CanvasAssetContent | null }
   | { type: "preview-web"; node: CanvasWebNode }
-  | { type: "promote-asset"; nodeId: string }
-  | { type: "edit-webgame-code"; nodeId: string }
-  | { type: "export-webgame"; nodeId: string };
+  | { type: "promote-asset"; nodeId: string };
 
 interface ContextMenuState {
   x: number;
@@ -202,13 +202,17 @@ interface CascadeProgressState {
 type LoadedCanvasProps = CanvasWorkspaceProps & { board: CanvasBoard };
 
 const CARD_WIDTH = 256;
+const NOTE_DEFAULT_WIDTH = 280;
+const NOTE_DEFAULT_HEIGHT = 180;
 const TABLE_DEFAULT_WIDTH = 420;
 const TABLE_DEFAULT_HEIGHT = 260;
-const WEBGAME_DEFAULT_WIDTH = 360;
-const WEBGAME_DEFAULT_HEIGHT = 240;
+const TOOL_DEFAULT_WIDTH = 340;
+const TOOL_DEFAULT_HEIGHT = 230;
 const CARD_GAP = 34;
 const ROW_HEIGHT = 160;
-const SECONDARY_PAN_BUTTONS = [1, 2];
+const SECONDARY_PAN_BUTTONS = [1];
+const VIEWPORT_EPSILON = 0.5;
+const ZOOM_EPSILON = 0.001;
 const DEFAULT_IMPORT_ASSETS = async (): Promise<CanvasAssetMeta[]> => [];
 
 const GRAPH_LABELS_ZH: Partial<AriaLabelConfig> = {
@@ -281,16 +285,6 @@ function validateWebUrl(raw: string): string | null {
   }
 }
 
-function isValidProjectRelativePath(raw: string): boolean {
-  const path = raw.trim();
-  if (!path) return false;
-  if (path.startsWith("/") || path.startsWith("\\")) return false;
-  if (path.length >= 2 && path[1] === ":") return false;
-  if (/[\x00-\x1f\x7f]/.test(path)) return false;
-  if (path.split(/[/\\]/).some(part => part === "" || part === "." || part === "..")) return false;
-  return true;
-}
-
 function fileUriToPath(uri: string): string | null {
   try {
     const parsed = new URL(uri);
@@ -334,10 +328,12 @@ interface CardActionsValue {
   onRefreshWeb: (id: string) => void;
   onEditWebUrl: (node: CanvasWebNode) => void;
   onPreviewWeb: (node: CanvasWebNode) => void;
-  activePreviewNodeId: string | null;
-  onOpenWebGamePreview?: (nodeId: string) => void;
-  onEditWebGameCode: (nodeId: string) => void;
-  onExportWebGame: (nodeId: string) => void;
+  mcpServers: MCPServer[];
+  discoveredTools: MCPTool[];
+  onOpenMcpSettings?: () => void;
+  onToolsDiscovered: (server: MCPServer, tools: MCPTool[]) => void;
+  autoEditNoteId: string | null;
+  onConsumeAutoEdit: (id: string) => void;
 }
 
 const CardActions = createContext<CardActionsValue | null>(null);
@@ -435,10 +431,43 @@ const NoteCard = memo(function NoteCard({
   actions: CardActionsValue;
 }) {
   const {
-    copy, language, config, onSelect, onEdit, onDraft, onViewLinks, onResizeNode,
+    copy, language, config, onSelect, onEdit, onDraft, onViewLinks, onUpdateNode, onResizeNode,
     onPromptChange, onModelChange, onRunAi, onAbortAi, onCascadeFromBar, onUndoAi, onExpandPrompt,
+    autoEditNoteId, onConsumeAutoEdit,
   } = actions;
   const { linkedCount, allLinksAreFiles, upstreamNodes, hasDownstream, running, streamPreview, canUndo } = data;
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState(node.title);
+  const [editingBody, setEditingBody] = useState(false);
+  const bodyInputRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (!editingTitle) setTitleDraft(node.title);
+  }, [node.title, editingTitle]);
+
+  useEffect(() => {
+    if (autoEditNoteId !== node.id) return;
+    setEditingBody(true);
+    onConsumeAutoEdit(node.id);
+    requestAnimationFrame(() => {
+      bodyInputRef.current?.focus();
+    });
+  }, [autoEditNoteId, node.id, onConsumeAutoEdit]);
+
+  useEffect(() => {
+    if (!editingBody) return;
+    const frame = requestAnimationFrame(() => {
+      bodyInputRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [editingBody]);
+
+  const commitTitle = () => {
+    const next = titleDraft.trim();
+    setEditingTitle(false);
+    if (next && next !== node.title) onUpdateNode(node.id, { title: next });
+  };
+
   const title = `${copy.edit} ${node.title}`;
   const displayBody = running
     ? (streamPreview?.trim() || copy.generating)
@@ -449,7 +478,7 @@ const NoteCard = memo(function NoteCard({
       <NodeResizer
         isVisible={selected}
         minWidth={240}
-        minHeight={120}
+        minHeight={140}
         lineClassName="canvas-resizer-line"
         handleClassName="canvas-resizer-handle"
         onResizeEnd={(_event, params) => onResizeNode(node.id, Math.round(params.width), Math.round(params.height))}
@@ -460,7 +489,6 @@ const NoteCard = memo(function NoteCard({
         data-canvas-node={node.id}
         data-selected={selected}
         data-running={running}
-        onDoubleClick={() => onEdit(node)}
       >
         <Handle type="target" position={Position.Left} aria-hidden="true" />
         <Handle type="source" position={Position.Right} aria-hidden="true" />
@@ -468,7 +496,37 @@ const NoteCard = memo(function NoteCard({
           <span className="canvas-card-icon" title={copy.note} aria-hidden="true">
             <IconFileText className="canvas-glyph" aria-hidden="true" />
           </span>
-          <h3 title={node.title}>{node.title}</h3>
+          {editingTitle ? (
+            <input
+              type="text"
+              data-testid="canvas-note-title-input"
+              className="canvas-inline-title nodrag nopan nokey"
+              value={titleDraft}
+              autoFocus
+              onChange={event => setTitleDraft(event.target.value)}
+              onBlur={commitTitle}
+              onKeyDown={event => {
+                event.stopPropagation();
+                if (event.key === "Enter") commitTitle();
+                if (event.key === "Escape") {
+                  setTitleDraft(node.title);
+                  setEditingTitle(false);
+                }
+              }}
+              onClick={event => event.stopPropagation()}
+            />
+          ) : (
+            <h3
+              title={`${node.title} (${copy.doubleClickRename})`}
+              onDoubleClick={event => {
+                event.stopPropagation();
+                setTitleDraft(node.title);
+                setEditingTitle(true);
+              }}
+            >
+              {node.title}
+            </h3>
+          )}
           <span onDoubleClick={event => event.stopPropagation()}>
             <ActionButton label={`${copy.select} ${node.title}`} pressed={selected} onClick={() => onSelect(node.id)}>
               {selected ? <IconCheck className="canvas-glyph" aria-hidden="true" /> : <span className="canvas-check-outline" aria-hidden="true" />}
@@ -481,9 +539,37 @@ const NoteCard = memo(function NoteCard({
             <span className="canvas-running-text">{copy.generating}</span>
           </div>
         )}
-        <p className="canvas-card-body" data-empty={!displayBody}>
-          {displayBody.slice(0, 320) || copy.noBody}
-        </p>
+        {editingBody && !running ? (
+          <textarea
+            ref={bodyInputRef}
+            data-testid="canvas-note-body-input"
+            className="canvas-note-body-input nodrag nopan nokey"
+            placeholder={copy.noteBodyPlaceholder}
+            spellCheck={false}
+            value={node.markdown}
+            onChange={event => onUpdateNode(node.id, { markdown: event.target.value })}
+            onBlur={() => setEditingBody(false)}
+            onClick={event => event.stopPropagation()}
+            onKeyDown={event => {
+              event.stopPropagation();
+              if (event.key === "Escape") {
+                setEditingBody(false);
+              }
+            }}
+          />
+        ) : (
+          <p
+            data-testid="canvas-note-body"
+            className="canvas-card-body canvas-note-body-editable nodrag nopan"
+            data-empty={!displayBody}
+            onClick={event => {
+              event.stopPropagation();
+              if (!running) setEditingBody(true);
+            }}
+          >
+            {displayBody || copy.noBody}
+          </p>
+        )}
         <div className="canvas-card-actions" onDoubleClick={event => event.stopPropagation()}>
           {linkedCount > 0 && (
             <button type="button" className="canvas-card-primary canvas-card-links nodrag nopan nokey" aria-haspopup="dialog"
@@ -585,15 +671,16 @@ const FlowCard = memo(function FlowCard({ data, selected }: NodeProps<FlowNode>)
     );
   }
 
-  if (node.kind === "webgame") {
+  if (node.kind === "tool") {
     return (
-      <WebGameNodeCard
+      <ToolNodeCard
         node={node}
         selected={selected}
-        isPreviewActive={actions.activePreviewNodeId === node.id}
         language={actions.language}
         canImportFiles={actions.canImportFiles}
         config={actions.config}
+        mcpServers={actions.mcpServers}
+        discoveredTools={actions.discoveredTools}
         upstreamNodes={data.upstreamNodes}
         hasDownstream={data.hasDownstream}
         running={data.running}
@@ -608,11 +695,10 @@ const FlowCard = memo(function FlowCard({ data, selected }: NodeProps<FlowNode>)
         onAbort={actions.onAbortAi}
         onCascade={actions.onCascadeFromBar}
         onUndo={actions.onUndoAi}
-        onOpenPreview={actions.onOpenWebGamePreview}
-        onEditCode={actions.onEditWebGameCode}
-        onExport={actions.onExportWebGame}
-        onDraft={actions.onDraft}
         onExpandPrompt={actions.onExpandPrompt}
+        onDraft={actions.onDraft}
+        onOpenMcpSettings={actions.onOpenMcpSettings}
+        onToolsDiscovered={actions.onToolsDiscovered}
       />
     );
   }
@@ -752,7 +838,7 @@ function NodeSourceIcon({ node }: { node: CanvasNode }) {
   if (node.kind === "table") return <IconFileTable className="canvas-glyph" aria-hidden="true" />;
   if (node.kind === "asset") return <IconImageIcon className="canvas-glyph" aria-hidden="true" />;
   if (node.kind === "web") return <IconGlobe className="canvas-glyph" aria-hidden="true" />;
-  if (node.kind === "webgame") return <IconCode className="canvas-glyph" aria-hidden="true" />;
+  if (node.kind === "tool") return <IconTool className="canvas-glyph" aria-hidden="true" />;
   return <IconFileText className="canvas-glyph" aria-hidden="true" />;
 }
 
@@ -761,7 +847,7 @@ function sourceSubtitle(node: CanvasNode, copy: Copy): string {
   if (node.kind === "web") return node.url;
   if (node.kind === "asset") return `${node.fileName} · ${formatAssetBytes(node.sizeBytes)}`;
   if (node.kind === "table") return `${copy.table} · ${node.rows.length}×${node.columns.length}`;
-  if (node.kind === "webgame") return `${copy.webgame}${node.framework ? ` · ${node.framework.toUpperCase()}` : ""}`;
+  if (node.kind === "tool") return `${copy.tool}${node.serverName ? ` · ${node.serverName}` : ""}`;
   return copy.note;
 }
 
@@ -1022,12 +1108,13 @@ function ExpandTableDialog({ node, copy, onClose, onUpdate }: {
 }
 
 function ExpandPromptDialog({ node, copy, onClose, onSave }: {
-  node: CanvasTableNode | CanvasNoteNode | CanvasWebGameNode;
+  node: CanvasTableNode | CanvasNoteNode | CanvasToolNode;
   copy: Copy;
   onClose: () => void;
   onSave: (prompt: string, runAfter: boolean) => void;
 }) {
   const [prompt, setPrompt] = useState(node.prompt ?? "");
+  const canRunAfter = Boolean(prompt.trim() || (node.kind === "tool" && node.toolName?.trim()));
   return (
     <CanvasDialog title={`${copy.expandPromptTitle} · ${node.title}`} copy={copy} onClose={onClose}>
       <form
@@ -1049,7 +1136,7 @@ function ExpandPromptDialog({ node, copy, onClose, onSave }: {
           <button
             type="button"
             className="canvas-button canvas-button-primary"
-            disabled={!prompt.trim()}
+            disabled={!canRunAfter}
             onClick={() => onSave(prompt, true)}
           >
             {copy.saveAndRun}
@@ -1145,170 +1232,28 @@ function PromoteAssetDialog({ node, copy, onClose, onPromote }: {
   );
 }
 
-function WebGameCodeDialog({ node, copy, onClose, onSave }: {
-  node: CanvasWebGameNode;
-  copy: Copy;
-  onClose: () => void;
-  onSave: (patch: Partial<CanvasWebGameNode>) => void;
-}) {
-  const [title, setTitle] = useState(node.title);
-  const [framework, setFramework] = useState<CanvasWebGameFramework>(node.framework ?? "html5");
-  const [html, setHtml] = useState(node.html);
-  const [err, setErr] = useState("");
-  const titleId = useId();
-  const frameworkId = useId();
-  const htmlId = useId();
-
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    if (!html.trim()) {
-      setErr(copy.htmlEmptyError);
-      return;
-    }
-    onSave({
-      title: title.trim() || node.title,
-      framework,
-      html,
-    });
-  };
-
-  return (
-    <CanvasDialog title={`${copy.editWebGameCodeTitle} · ${node.title}`} copy={copy} onClose={onClose} wide>
-      <form className="canvas-dialog-form" data-testid="canvas-webgame-code-dialog" onSubmit={submit}>
-        <label htmlFor={titleId}>{copy.title}</label>
-        <input
-          id={titleId}
-          className="canvas-input"
-          value={title}
-          onChange={event => setTitle(event.target.value)}
-        />
-        <label htmlFor={frameworkId}>{copy.frameworkLabel}</label>
-        <select
-          id={frameworkId}
-          className="canvas-input"
-          value={framework}
-          onChange={event => setFramework(event.target.value as CanvasWebGameFramework)}
-        >
-          <option value="html5">HTML5</option>
-          <option value="phaser">Phaser</option>
-          <option value="threejs">Three.js</option>
-          <option value="custom">Custom</option>
-        </select>
-        <label htmlFor={htmlId}>{copy.htmlSourceLabel}</label>
-        <textarea
-          id={htmlId}
-          className="canvas-input canvas-editor canvas-webgame-code-editor"
-          data-initial-focus
-          spellCheck={false}
-          value={html}
-          onChange={event => {
-            setHtml(event.target.value);
-            if (err) setErr("");
-          }}
-        />
-        {err && <p className="canvas-inline-error" role="alert">{err}</p>}
-        <footer className="canvas-dialog-footer">
-          <button type="button" className="canvas-button" onClick={onClose}>{copy.cancel}</button>
-          <button type="submit" className="canvas-button canvas-button-primary">{copy.save}</button>
-        </footer>
-      </form>
-    </CanvasDialog>
-  );
-}
-
-function ExportWebGameDialog({ node, copy, onClose, onExportToWorkspace, onDownloadHtml }: {
-  node: CanvasWebGameNode;
-  copy: Copy;
-  onClose: () => void;
-  onExportToWorkspace: (relativePath: string) => Promise<void>;
-  onDownloadHtml: () => Promise<void>;
-}) {
-  const [relativePath, setRelativePath] = useState(
-    node.exportPath?.trim() || `prototypes/${slugifyFilename(node.title, "web-game")}.html`,
-  );
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState("");
-  const inputId = useId();
-
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    if (busy) return;
-    const trimmed = relativePath.trim();
-    if (!isValidProjectRelativePath(trimmed)) {
-      setErr(copy.invalidRelativePath);
-      return;
-    }
-    setBusy(true);
-    setErr("");
-    try {
-      await onExportToWorkspace(trimmed);
-      onClose();
-    } catch (error) {
-      setErr(error instanceof Error ? error.message : String(error));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <CanvasDialog title={`${copy.exportWebGameTitle} · ${node.title}`} copy={copy} onClose={onClose}>
-      <form className="canvas-dialog-form" data-testid="canvas-webgame-export-dialog" onSubmit={submit}>
-        <label htmlFor={inputId}>{copy.exportPathLabel}</label>
-        <input
-          id={inputId}
-          className="canvas-input"
-          data-initial-focus
-          value={relativePath}
-          placeholder="prototypes/web-game.html"
-          onChange={event => {
-            setRelativePath(event.target.value);
-            if (err) setErr("");
-          }}
-        />
-        {err && <p className="canvas-inline-error" role="alert">{err}</p>}
-        <footer className="canvas-dialog-footer">
-          <button
-            type="button"
-            className="canvas-button"
-            disabled={busy}
-            onClick={() => {
-              setErr("");
-              void onDownloadHtml().catch(error => {
-                setErr(error instanceof Error ? error.message : String(error));
-              });
-            }}
-          >
-            {copy.downloadHtml}
-          </button>
-          <span className="canvas-spacer" />
-          <button type="button" className="canvas-button" onClick={onClose}>{copy.cancel}</button>
-          <button type="submit" className="canvas-button canvas-button-primary" disabled={!relativePath.trim() || busy}>
-            {busy ? copy.exporting : copy.exportToProject}
-          </button>
-        </footer>
-      </form>
-    </CanvasDialog>
-  );
-}
-
 interface CardSize {
   width: number;
   height: number;
 }
 
+function defaultCardWidthFor(kind: CanvasNode["kind"]): number | undefined {
+  if (kind === "table") return TABLE_DEFAULT_WIDTH;
+  if (kind === "tool") return TOOL_DEFAULT_WIDTH;
+  if (kind === "note") return NOTE_DEFAULT_WIDTH;
+  return undefined;
+}
+
 function getCanvasNodeSize(node: CanvasNode): CardSize {
-  const defaultWidth =
-    node.kind === "table"
-      ? TABLE_DEFAULT_WIDTH
-      : node.kind === "webgame"
-        ? WEBGAME_DEFAULT_WIDTH
-        : CARD_WIDTH;
+  const defaultWidth = defaultCardWidthFor(node.kind) ?? CARD_WIDTH;
   const defaultHeight =
     node.kind === "table"
       ? TABLE_DEFAULT_HEIGHT
-      : node.kind === "webgame"
-        ? WEBGAME_DEFAULT_HEIGHT
-        : ROW_HEIGHT;
+      : node.kind === "tool"
+        ? TOOL_DEFAULT_HEIGHT
+        : node.kind === "note"
+          ? NOTE_DEFAULT_HEIGHT
+          : ROW_HEIGHT;
   return {
     width: node.width ?? defaultWidth,
     height: node.height ?? defaultHeight,
@@ -1427,10 +1372,51 @@ function computeConnectedEdgeSets(board: CanvasBoard, selectedIds: string[]): {
   return { upstreamEdgeIds, downstreamEdgeIds };
 }
 
+function applyToolRunResult(
+  board: CanvasBoard,
+  toolNodeId: string,
+  result: CanvasToolRunResult,
+  runAt: number,
+  artifactIds: readonly string[],
+): CanvasBoard {
+  let nextBoard = updateCanvasNode(board, toolNodeId, {
+    lastOutput: result.summary || result.rawOutput,
+    lastRunAt: runAt,
+    lastError: undefined,
+  });
+  if (!result.producedArtifacts.length) return nextBoard;
+  const toolNode = nextBoard.nodes.find(n => n.id === toolNodeId);
+  const toolSize = toolNode ? getCanvasNodeSize(toolNode) : { width: TOOL_DEFAULT_WIDTH, height: TOOL_DEFAULT_HEIGHT };
+  const anchor: XYPosition = toolNode
+    ? { x: toolNode.x + toolSize.width + CARD_GAP * 1.5, y: toolNode.y }
+    : { x: 400, y: 80 };
+
+  result.producedArtifacts.forEach((artifact, index) => {
+    const existing = nextBoard.nodes.find(
+      (n): n is CanvasFileNode => n.kind === "file" && n.path === artifact.path,
+    );
+    const targetId = existing?.id ?? artifactIds[index] ?? createCanvasNodeId();
+    if (!existing) {
+      const pos = placeCard(nextBoard.nodes, anchor, 1, 0, { width: CARD_WIDTH, height: ROW_HEIGHT });
+      const newNode: CanvasFileNode = {
+        id: targetId,
+        kind: "file",
+        title: artifact.title,
+        path: artifact.path,
+        ...pos,
+      };
+      nextBoard = { ...nextBoard, nodes: [...nextBoard.nodes, newNode] };
+    }
+    nextBoard = addCanvasEdge(nextBoard, toolNodeId, targetId);
+  });
+
+  return nextBoard;
+}
+
 function CanvasSurface({
   board, boardName, workspace = "", config, language, canImportFiles, saving, error, onRetry,
   onChange, onImportFiles, onImportExternalAssets = DEFAULT_IMPORT_ASSETS, onPreviewFile, onDraftFromNote,
-  activePreviewNodeId = null, onOpenWebGamePreview, externalRunRequest = null,
+  mcpServers, mcpDiscoveredTools, onOpenMcpSettings,
 }: LoadedCanvasProps) {
   const copy = labels[language];
   const resolvedConfig = useMemo(() => config ?? createDefaultAppConfig(), [config]);
@@ -1449,12 +1435,37 @@ function CanvasSurface({
   const [streamPreviews, setStreamPreviews] = useState<Record<string, string>>({});
   const [undoSnapshots, setUndoSnapshots] = useState<Record<string, NodeUndoSnapshot>>({});
   const [cascadeProgress, setCascadeProgress] = useState<CascadeProgressState | null>(null);
+  const [localToolsByServer, setLocalToolsByServer] = useState<Record<string, MCPTool[]>>({});
+  const [autoEditNoteId, setAutoEditNoteId] = useState<string | null>(null);
+  const onConsumeAutoEdit = useCallback((id: string) => {
+    setAutoEditNoteId(current => (current === id ? null : current));
+  }, []);
+
+  const resolvedMcpServers = useMemo(() => mcpServers ?? [], [mcpServers]);
+  useEffect(() => {
+    if (mcpServers !== undefined) registerStdioMcpServers(mcpServers);
+  }, [mcpServers]);
+
+  const onToolsDiscovered = useCallback((server: MCPServer, tools: MCPTool[]) => {
+    const key = `${server.name}\u0000${resolveMcpServerUrl(server)}`;
+    setLocalToolsByServer(prev => ({ ...prev, [key]: tools }));
+  }, []);
+
+  const mergedDiscoveredTools = useMemo(() => {
+    const combined: MCPTool[] = [];
+    for (const tools of Object.values(localToolsByServer)) {
+      combined.push(...tools);
+    }
+    if (mcpDiscoveredTools?.length) {
+      combined.push(...mcpDiscoveredTools);
+    }
+    return combined;
+  }, [localToolsByServer, mcpDiscoveredTools]);
 
   const fileImport = useRef<AbortController | null>(null);
   const assetImport = useRef<AbortController | null>(null);
   const runControllersRef = useRef(new Map<string, AbortController>());
   const cascadeControllerRef = useRef<AbortController | null>(null);
-  const rightPointerDownRef = useRef<{ x: number; y: number } | null>(null);
 
   const [nodes, setNodes] = useState<FlowNode[]>([]);
   const [selectedEdges, setSelectedEdges] = useState(new Set<string>());
@@ -1478,7 +1489,13 @@ function CanvasSurface({
   useLayoutEffect(() => {
     const current = getViewport();
     const target = board.viewport;
-    if (current.x !== target.x || current.y !== target.y || current.zoom !== target.zoom) void setViewport(target);
+    if (
+      Math.abs(current.x - target.x) >= VIEWPORT_EPSILON ||
+      Math.abs(current.y - target.y) >= VIEWPORT_EPSILON ||
+      Math.abs(current.zoom - target.zoom) >= ZOOM_EPSILON
+    ) {
+      void setViewport(target);
+    }
   }, [board.viewport, getViewport, setViewport]);
 
   const kindLabel = useCallback((kind: CanvasNode["kind"]) => {
@@ -1486,7 +1503,7 @@ function CanvasSurface({
     if (kind === "file") return copy.file;
     if (kind === "table") return copy.table;
     if (kind === "asset") return copy.asset;
-    if (kind === "webgame") return copy.webgame;
+    if (kind === "tool") return copy.tool;
     return copy.web;
   }, [copy]);
 
@@ -1500,7 +1517,7 @@ function CanvasSurface({
     for (const node of board.nodes) {
       const incoming = getCanvasIncomingNodes(board, node.id);
       const allLinksAreFiles = incoming.length > 0 && incoming.every(item => item.kind === "file");
-      const upstreamNodes = (node.kind === "table" || node.kind === "note" || node.kind === "webgame")
+      const upstreamNodes = (node.kind === "table" || node.kind === "note" || node.kind === "tool")
         ? collectUpstreamNodesInOrder(board, node.id)
         : [];
       const hasDownstream = planDownstreamExecution(board, node.id, false).length > 0;
@@ -1525,24 +1542,17 @@ function CanvasSurface({
         const canUndo = Boolean(undoSnapshots[node.id]);
         const ariaLabel = `${kindLabel(node.kind)}: ${node.title}`;
 
+        const defaultWidth = defaultCardWidthFor(node.kind);
         const nextStyle = previous?.resizing
           ? previous.style
           : node.width || node.height
             ? {
-                ...(node.width
-                  ? { width: node.width }
-                  : node.kind === "table"
-                    ? { width: TABLE_DEFAULT_WIDTH }
-                    : node.kind === "webgame"
-                      ? { width: WEBGAME_DEFAULT_WIDTH }
-                      : {}),
+                ...(node.width ? { width: node.width } : defaultWidth ? { width: defaultWidth } : {}),
                 ...(node.height ? { height: node.height } : {}),
               }
-            : node.kind === "table"
-              ? { width: TABLE_DEFAULT_WIDTH }
-              : node.kind === "webgame"
-                ? { width: WEBGAME_DEFAULT_WIDTH }
-                : undefined;
+            : defaultWidth
+              ? { width: defaultWidth }
+              : undefined;
 
         if (
           previous
@@ -1563,6 +1573,7 @@ function CanvasSurface({
           id: node.id,
           type: "canvas-card",
           position: previous?.dragging ? previous.position : { x: node.x, y: node.y },
+          ...(previous?.resizing ? {} : { width: node.width, height: node.height }),
           style: nextStyle,
           data: {
             node,
@@ -1694,14 +1705,15 @@ function CanvasSurface({
           markdown: node.markdown,
         },
       }));
-    } else if (node.kind === "webgame") {
+    } else if (node.kind === "tool") {
       setUndoSnapshots(prev => ({
         ...prev,
         [node.id]: {
-          kind: "webgame",
+          kind: "tool",
           title: node.title,
-          html: node.html,
-          framework: node.framework,
+          lastOutput: node.lastOutput,
+          lastRunAt: node.lastRunAt,
+          lastError: node.lastError,
         },
       }));
     }
@@ -1719,12 +1731,12 @@ function CanvasSurface({
       };
       boardRef.current = updateCanvasNode(boardRef.current, nodeId, patch);
       onChange(current => updateCanvasNode(current, nodeId, patch));
-    } else if (snapshot.kind === "webgame") {
+    } else if (snapshot.kind === "tool") {
       const patch = {
         title: snapshot.title,
-        html: snapshot.html,
-        framework: snapshot.framework,
-        lastError: undefined,
+        lastOutput: snapshot.lastOutput,
+        lastRunAt: snapshot.lastRunAt,
+        lastError: snapshot.lastError,
       };
       boardRef.current = updateCanvasNode(boardRef.current, nodeId, patch);
       onChange(current => updateCanvasNode(current, nodeId, patch));
@@ -1744,20 +1756,79 @@ function CanvasSurface({
     });
   }, [undoSnapshots, onChange]);
 
-  const startNodeRun = useCallback((nodeId: string, instructionOverride?: string) => {
-    if (runControllersRef.current.has(nodeId)) return;
+  const executeSingleGraphNode = useCallback(async (
+    nodeId: string,
+    signal: AbortSignal,
+    instructionOverride?: string,
+  ): Promise<boolean> => {
     const target = boardRef.current.nodes.find(n => n.id === nodeId);
-    if (!target || (target.kind !== "table" && target.kind !== "note" && target.kind !== "webgame")) return;
+    if (!target) return false;
+
+    if (target.kind === "tool") {
+      const instruction = (instructionOverride ?? target.prompt ?? "").trim();
+      if (!instruction && !target.toolName?.trim()) return false;
+      const server = resolvedMcpServers.find(s => s.name === target.serverName);
+      if (!target.serverName?.trim() || !server) {
+        throw new Error(copy.toolServerRequired);
+      }
+      if (mcpServers !== undefined) {
+        registerStdioMcpServers(mcpServers);
+      }
+      let availableTools = matchToolsForMcpServer(server, mergedDiscoveredTools);
+      if (
+        availableTools.length === 0 &&
+        server.enabled !== false &&
+        (server.type !== "stdio" || (server.url !== "stdio:unity-official-mcp" && isStdioServerApproved(server)))
+      ) {
+        try {
+          const rawTools = await discoverMcpTools(server);
+          const serverUrl = resolveMcpServerUrl(server);
+          const tagged: MCPTool[] = rawTools.map(tool => ({
+            ...tool,
+            _mainMcpOrigin: getMcpToolOrigin(tool) ?? {
+              serverName: server.name,
+              serverUrl,
+              remoteName: getMcpToolRemoteName(tool) || tool.name,
+            },
+          }));
+          onToolsDiscovered(server, tagged);
+          availableTools = tagged;
+        } catch {
+          // Let runCanvasToolNode report concrete discovery or execution errors.
+        }
+      }
+      if (signal.aborted) return false;
+
+      const result = await runCanvasToolNode({
+        board: boardRef.current,
+        nodeId,
+        instruction,
+        server,
+        availableTools,
+        config: resolvedConfig,
+        workspace,
+        language,
+        signal,
+        onStreamText: text => setStreamPreviews(prev => ({ ...prev, [nodeId]: text })),
+      });
+      if (signal.aborted) return false;
+
+      const latestNode = boardRef.current.nodes.find(n => n.id === nodeId);
+      if (latestNode) saveUndoSnapshot(latestNode);
+      const runAt = Date.now();
+      const artifactIds = result.producedArtifacts.map(() => createCanvasNodeId());
+      boardRef.current = applyToolRunResult(boardRef.current, nodeId, result, runAt, artifactIds);
+      onChange(current => applyToolRunResult(current, nodeId, result, runAt, artifactIds));
+      return true;
+    }
+
+    if (target.kind !== "table" && target.kind !== "note") {
+      return false;
+    }
     const instruction = (instructionOverride ?? target.prompt ?? "").trim();
-    if (!instruction) return;
+    if (!instruction) return false;
 
-    const controller = new AbortController();
-    runControllersRef.current.set(nodeId, controller);
-    setRunningNodes(prev => ({ ...prev, [nodeId]: true }));
-    setStreamPreviews(prev => ({ ...prev, [nodeId]: "" }));
-    onChange(current => updateCanvasNode(current, nodeId, { lastError: undefined }));
-
-    void runCanvasNodeGeneration({
+    const result = await runCanvasNodeGeneration({
       board: boardRef.current,
       nodeId,
       instruction,
@@ -1765,35 +1836,53 @@ function CanvasSurface({
       config: resolvedConfig,
       workspace,
       language,
-      signal: controller.signal,
+      signal,
       onStreamText: text => setStreamPreviews(prev => ({ ...prev, [nodeId]: text })),
-    })
-      .then(result => {
-        const latestNode = boardRef.current.nodes.find(n => n.id === nodeId);
-        if (latestNode) saveUndoSnapshot(latestNode);
-        const patch = canvasRunResultToPatch(result, latestNode);
-        if (
-          result.kind === "table"
-          && result.title
-          && latestNode?.kind === "table"
-          && latestNode.title === labels.zh.tableDefaultTitle
-        ) {
-          (patch as Partial<CanvasTableNode>).title = result.title;
-        }
-        if (
-          result.kind === "webgame"
-          && result.title
-          && latestNode?.kind === "webgame"
-          && latestNode.title === labels.zh.webGameDefaultTitle
-        ) {
-          (patch as Partial<CanvasWebGameNode>).title = result.title;
-        }
-        boardRef.current = updateCanvasNode(boardRef.current, nodeId, patch);
-        onChange(current => updateCanvasNode(current, nodeId, patch));
-      })
+    });
+    if (signal.aborted) return false;
+
+    const latestNode = boardRef.current.nodes.find(n => n.id === nodeId);
+    if (latestNode) saveUndoSnapshot(latestNode);
+    const patch = canvasRunResultToPatch(result, latestNode);
+    if (
+      result.kind === "table" &&
+      result.title &&
+      latestNode?.kind === "table" &&
+      latestNode.title === labels.zh.tableDefaultTitle
+    ) {
+      (patch as Partial<CanvasTableNode>).title = result.title;
+    }
+    boardRef.current = updateCanvasNode(boardRef.current, nodeId, patch);
+    onChange(current => updateCanvasNode(current, nodeId, patch));
+    return true;
+  }, [
+    resolvedMcpServers, mcpServers, mergedDiscoveredTools, onToolsDiscovered,
+    resolvedConfig, workspace, language, copy.toolServerRequired, saveUndoSnapshot, onChange,
+  ]);
+
+  const startNodeRun = useCallback((nodeId: string, instructionOverride?: string) => {
+    if (runControllersRef.current.has(nodeId)) return;
+    const target = boardRef.current.nodes.find(n => n.id === nodeId);
+    if (!target) return;
+    const instruction = (instructionOverride ?? ("prompt" in target ? target.prompt : "") ?? "").trim();
+    const runnable =
+      target.kind === "tool"
+        ? Boolean(instruction || target.toolName?.trim())
+        : (target.kind === "table" || target.kind === "note") && Boolean(instruction);
+    if (!runnable) return;
+
+    const controller = new AbortController();
+    runControllersRef.current.set(nodeId, controller);
+    setRunningNodes(prev => ({ ...prev, [nodeId]: true }));
+    setStreamPreviews(prev => ({ ...prev, [nodeId]: "" }));
+    boardRef.current = updateCanvasNode(boardRef.current, nodeId, { lastError: undefined });
+    onChange(current => updateCanvasNode(current, nodeId, { lastError: undefined }));
+
+    void executeSingleGraphNode(nodeId, controller.signal, instructionOverride)
       .catch(err => {
         if (err instanceof Error && err.name === "AbortError") return;
         const message = err instanceof Error ? err.message : String(err);
+        boardRef.current = updateCanvasNode(boardRef.current, nodeId, { lastError: message });
         onChange(current => updateCanvasNode(current, nodeId, { lastError: message }));
       })
       .finally(() => {
@@ -1809,33 +1898,11 @@ function CanvasSurface({
           return next;
         });
       });
-  }, [resolvedConfig, workspace, language, onChange, saveUndoSnapshot]);
+  }, [executeSingleGraphNode, onChange]);
 
   const onRunAi = useCallback((nodeId: string) => {
     startNodeRun(nodeId);
   }, [startNodeRun]);
-
-  const handledExternalRunIdRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!externalRunRequest) return;
-    if (handledExternalRunIdRef.current === externalRunRequest.id) return;
-    const target = boardRef.current.nodes.find(n => n.id === externalRunRequest.nodeId);
-    if (!target || (target.kind !== "table" && target.kind !== "note" && target.kind !== "webgame")) return;
-    const instruction = externalRunRequest.instruction.trim();
-    if (!instruction) return;
-    handledExternalRunIdRef.current = externalRunRequest.id;
-
-    boardRef.current = updateCanvasNode(boardRef.current, target.id, {
-      prompt: instruction,
-      lastError: undefined,
-    });
-    onChange(current => updateCanvasNode(current, target.id, {
-      prompt: instruction,
-      lastError: undefined,
-    }));
-    setNodes(current => current.map(n => ({ ...n, selected: n.id === target.id })));
-    startNodeRun(target.id, instruction);
-  }, [externalRunRequest, onChange, startNodeRun]);
 
   const onAbortAi = useCallback((nodeId: string) => {
     runControllersRef.current.get(nodeId)?.abort();
@@ -1860,62 +1927,69 @@ function CanvasSurface({
       currentTitle: titleOf(plan[0]),
     });
 
-    void runCanvasCascade({
-      getBoard: () => boardRef.current,
-      applyNodeUpdate: (id, patch) => {
-        const currentNode = boardRef.current.nodes.find(n => n.id === id);
-        if (currentNode && !("lastError" in patch && patch.lastError)) {
-          saveUndoSnapshot(currentNode);
+    void (async () => {
+      for (const nodeId of plan) {
+        if (controller.signal.aborted) break;
+        const node = boardRef.current.nodes.find(candidate => candidate.id === nodeId);
+        if (!node) continue;
+        const runnable =
+          node.kind === "tool"
+            ? Boolean(node.prompt?.trim() || node.toolName?.trim())
+            : (node.kind === "note" || node.kind === "table") && Boolean(node.prompt?.trim());
+        if (!runnable) {
+          finished += 1;
+          setCascadeProgress(prev => prev ? { ...prev, completed: finished } : null);
+          continue;
         }
-        boardRef.current = updateCanvasNode(boardRef.current, id, patch);
-        onChange(current => updateCanvasNode(current, id, patch));
-      },
-      startNodeId,
-      includeSelf,
-      config: resolvedConfig,
-      workspace,
-      language,
-      signal: controller.signal,
-      onNodeStatus: (id, status) => {
-        if (status === "running") {
-          setRunningNodes(prev => ({ ...prev, [id]: true }));
-          setStreamPreviews(prev => ({ ...prev, [id]: "" }));
-          setCascadeProgress({
-            total: plan.length,
-            completed: finished,
-            currentNodeId: id,
-            currentTitle: titleOf(id),
-          });
-        } else {
-          if (status === "done" || status === "skipped") finished += 1;
+        setRunningNodes(prev => ({ ...prev, [nodeId]: true }));
+        setStreamPreviews(prev => ({ ...prev, [nodeId]: "" }));
+        setCascadeProgress({
+          total: plan.length,
+          completed: finished,
+          currentNodeId: nodeId,
+          currentTitle: titleOf(nodeId),
+        });
+        boardRef.current = updateCanvasNode(boardRef.current, nodeId, { lastError: undefined });
+        onChange(current => updateCanvasNode(current, nodeId, { lastError: undefined }));
+        try {
+          await executeSingleGraphNode(nodeId, controller.signal);
+          finished += 1;
+          setCascadeProgress(prev => prev ? { ...prev, completed: finished } : null);
+        } catch (err) {
+          if (!(err instanceof Error && err.name === "AbortError")) {
+            const message = err instanceof Error ? err.message : String(err);
+            boardRef.current = updateCanvasNode(boardRef.current, nodeId, { lastError: message });
+            onChange(current => updateCanvasNode(current, nodeId, { lastError: message }));
+          }
+          break;
+        } finally {
           setRunningNodes(prev => {
             const next = { ...prev };
-            delete next[id];
+            delete next[nodeId];
             return next;
           });
           setStreamPreviews(prev => {
             const next = { ...prev };
-            delete next[id];
+            delete next[nodeId];
             return next;
           });
-          setCascadeProgress(prev => prev ? { ...prev, completed: finished } : null);
         }
-      },
-      onNodeStreamText: (id, text) => {
-        setStreamPreviews(prev => ({ ...prev, [id]: text }));
-      },
-    }).finally(() => {
+      }
+    })().finally(() => {
       if (cascadeControllerRef.current === controller) {
         cascadeControllerRef.current = null;
         setCascadeProgress(null);
       }
     });
-  }, [resolvedConfig, workspace, language, onChange, saveUndoSnapshot]);
+  }, [executeSingleGraphNode, onChange]);
 
   const onCascadeFromBar = useCallback((nodeId: string) => {
     const target = boardRef.current.nodes.find(n => n.id === nodeId);
     const hasPrompt = Boolean(
-      target && (target.kind === "table" || target.kind === "note" || target.kind === "webgame") && target.prompt?.trim(),
+      target && (
+        ((target.kind === "table" || target.kind === "note") && target.prompt?.trim()) ||
+        (target.kind === "tool" && (target.prompt?.trim() || target.toolName?.trim()))
+      ),
     );
     runCascade(nodeId, hasPrompt);
   }, [runCascade]);
@@ -2019,31 +2093,6 @@ function CanvasSurface({
     setModal({ type: "preview-web", node });
   }, []);
 
-  const onEditWebGameCode = useCallback((nodeId: string) => {
-    setModal({ type: "edit-webgame-code", nodeId });
-  }, []);
-
-  const exportWebGameHtmlDownload = useCallback(async (nodeId: string) => {
-    const node = boardRef.current.nodes.find(n => n.id === nodeId);
-    if (!node || node.kind !== "webgame") return;
-    setImportError("");
-    try {
-      const initialData = await buildLiveGameDataPayload(boardRef.current, node.id, { workspace });
-      const html = compileStandaloneExportHtml(node.html, initialData);
-      downloadTextFile(`${slugifyFilename(node.title, "web-game")}.html`, html, "text/html;charset=utf-8");
-    } catch (err) {
-      setImportError(err instanceof Error ? err.message : String(err));
-    }
-  }, [workspace]);
-
-  const onExportWebGame = useCallback((nodeId: string) => {
-    if (canImportFiles) {
-      setModal({ type: "export-webgame", nodeId });
-    } else {
-      void exportWebGameHtmlDownload(nodeId);
-    }
-  }, [canImportFiles, exportWebGameHtmlDownload]);
-
   const cardActions = useMemo<CardActionsValue>(() => ({
     copy, language, workspace, config: resolvedConfig, canImportFiles,
     onSelect, onEdit, onPreview: onPreviewFile, onDraft: onDraftFromNote, onViewLinks,
@@ -2052,7 +2101,8 @@ function CanvasSurface({
     onExportTableJson, onExportTableCsv, onBindTable, onSyncTable, onReloadTable,
     onExpandTable, onExpandPrompt, onPreviewAsset, onPromoteAsset,
     onRefreshWeb: fetchWebNode, onEditWebUrl, onPreviewWeb,
-    activePreviewNodeId, onOpenWebGamePreview, onEditWebGameCode, onExportWebGame,
+    mcpServers: resolvedMcpServers, discoveredTools: mergedDiscoveredTools, onOpenMcpSettings, onToolsDiscovered,
+    autoEditNoteId, onConsumeAutoEdit,
   }), [
     copy, language, workspace, resolvedConfig, canImportFiles,
     onSelect, onEdit, onPreviewFile, onDraftFromNote, onViewLinks,
@@ -2061,13 +2111,16 @@ function CanvasSurface({
     onExportTableJson, onExportTableCsv, onBindTable, onSyncTable, onReloadTable,
     onExpandTable, onExpandPrompt, onPreviewAsset, onPromoteAsset,
     fetchWebNode, onEditWebUrl, onPreviewWeb,
-    activePreviewNodeId, onOpenWebGamePreview, onEditWebGameCode, onExportWebGame,
+    resolvedMcpServers, mergedDiscoveredTools, onOpenMcpSettings, onToolsDiscovered,
+    autoEditNoteId, onConsumeAutoEdit,
   ]);
 
   const moveEnd = useCallback((_event: unknown, viewport: Viewport) => {
     onChange(current => {
       const previous = current.viewport;
-      return previous.x === viewport.x && previous.y === viewport.y && previous.zoom === viewport.zoom
+      return Math.abs(previous.x - viewport.x) < VIEWPORT_EPSILON &&
+        Math.abs(previous.y - viewport.y) < VIEWPORT_EPSILON &&
+        Math.abs(previous.zoom - viewport.zoom) < ZOOM_EPSILON
         ? current : { ...current, viewport };
     });
   }, [onChange]);
@@ -2174,18 +2227,18 @@ function CanvasSurface({
     });
   }, [getPlacement, copy.tableDefaultTitle, onChange]);
 
-  const createWebGameAt = useCallback((atPosition?: XYPosition) => {
+  const createToolAt = useCallback((atPosition?: XYPosition) => {
     const { origin, columns } = getPlacement(false);
     const pos = atPosition ?? placeCard(boardRef.current.nodes, origin, columns, 0, {
-      width: WEBGAME_DEFAULT_WIDTH,
-      height: WEBGAME_DEFAULT_HEIGHT,
+      width: TOOL_DEFAULT_WIDTH,
+      height: TOOL_DEFAULT_HEIGHT,
     });
-    const newGame = createDefaultWebGameNode(pos, copy.webGameDefaultTitle);
-    onChange(current => ({ ...current, nodes: [...current.nodes, newGame] }));
+    const newTool = createDefaultToolNode(pos, copy.toolDefaultTitle);
+    onChange(current => ({ ...current, nodes: [...current.nodes, newTool] }));
     requestAnimationFrame(() => {
-      setNodes(current => current.map(n => ({ ...n, selected: n.id === newGame.id })));
+      setNodes(current => current.map(n => ({ ...n, selected: n.id === newTool.id })));
     });
-  }, [getPlacement, copy.webGameDefaultTitle, onChange]);
+  }, [getPlacement, copy.toolDefaultTitle, onChange]);
 
   const addWebAt = useCallback((url: string, atPosition?: XYPosition) => {
     const { origin, columns } = getPlacement(false);
@@ -2197,7 +2250,27 @@ function CanvasSurface({
     fetchWebNode(newWeb.id, url);
   }, [getPlacement, onChange, fetchWebNode]);
 
-  const startNote = (position?: XYPosition) => setModal({ type: "edit", node: null, position });
+  const createNoteAt = useCallback((atPosition?: XYPosition) => {
+    const { origin, columns } = getPlacement(false);
+    const pos = atPosition ?? placeCard(boardRef.current.nodes, origin, columns, 0, {
+      width: NOTE_DEFAULT_WIDTH,
+      height: NOTE_DEFAULT_HEIGHT,
+    });
+    const newNote: CanvasNoteNode = {
+      id: createCanvasNodeId(),
+      kind: "note",
+      title: copy.noteTitle,
+      markdown: "",
+      width: NOTE_DEFAULT_WIDTH,
+      height: NOTE_DEFAULT_HEIGHT,
+      ...pos,
+    };
+    onChange(current => ({ ...current, nodes: [...current.nodes, newNote] }));
+    setAutoEditNoteId(newNote.id);
+    requestAnimationFrame(() => {
+      setNodes(current => current.map(n => ({ ...n, selected: n.id === newNote.id })));
+    });
+  }, [getPlacement, copy.noteTitle, onChange]);
 
   const startPicker = useCallback(async (atPosition?: XYPosition) => {
     if (fileImport.current) return;
@@ -2239,10 +2312,10 @@ function CanvasSurface({
         createTableAt(action.flowPosition);
         break;
       case "new-note":
-        startNote(action.flowPosition);
+        createNoteAt(action.flowPosition);
         break;
-      case "new-webgame":
-        createWebGameAt(action.flowPosition);
+      case "new-tool":
+        createToolAt(action.flowPosition);
         break;
       case "add-web":
         setModal({ type: "web", node: null, position: action.flowPosition });
@@ -2261,18 +2334,6 @@ function CanvasSurface({
         break;
       case "send-to-chat":
         onDraftFromNote(action.nodeId);
-        break;
-      case "play-webgame":
-        onOpenWebGamePreview?.(action.nodeId);
-        break;
-      case "edit-webgame-code":
-        onEditWebGameCode(action.nodeId);
-        break;
-      case "export-webgame-html":
-        void exportWebGameHtmlDownload(action.nodeId);
-        break;
-      case "export-webgame-workspace":
-        setModal({ type: "export-webgame", nodeId: action.nodeId });
         break;
       case "bind-table":
         onBindTable(action.nodeId);
@@ -2300,6 +2361,9 @@ function CanvasSurface({
         if (node?.kind === "web") openExternalWebUrl(node.url);
         break;
       }
+      case "open-mcp-settings":
+        onOpenMcpSettings?.();
+        break;
       case "duplicate-node": {
         onChange(current => duplicateCanvasNode(current, action.nodeId).board);
         break;
@@ -2310,39 +2374,34 @@ function CanvasSurface({
       }
     }
   }, [
-    createTableAt, createWebGameAt, startAssetPicker, startPicker, onRunAi, runCascade, onDraftFromNote,
-    onOpenWebGamePreview, onEditWebGameCode, exportWebGameHtmlDownload,
+    createTableAt, createToolAt, startAssetPicker, startPicker, onRunAi, runCascade, onDraftFromNote,
     onBindTable, onSyncTable, onReloadTable, onExportTableJson, onExportTableCsv,
-    onPromoteAsset, fetchWebNode, onChange,
+    onPromoteAsset, fetchWebNode, onOpenMcpSettings, onChange,
   ]);
-
-  const openContextMenuIfNotDragged = useCallback((
-    clientX: number,
-    clientY: number,
-    target: CanvasContextMenuTarget,
-  ) => {
-    const start = rightPointerDownRef.current;
-    const distance = start ? Math.hypot(clientX - start.x, clientY - start.y) : 0;
-    if (distance <= 5) {
-      setContextMenu({ x: clientX, y: clientY, target });
-    }
-  }, []);
 
   const handlePaneContextMenu = useCallback((event: MouseEvent | React.MouseEvent) => {
     event.preventDefault();
+    if ("stopPropagation" in event && typeof event.stopPropagation === "function") {
+      event.stopPropagation();
+    }
     const flowPosition = screenToFlowPosition({ x: event.clientX, y: event.clientY });
-    openContextMenuIfNotDragged(event.clientX, event.clientY, { type: "pane", flowPosition });
-  }, [screenToFlowPosition, openContextMenuIfNotDragged]);
+    setContextMenu({ x: event.clientX, y: event.clientY, target: { type: "pane", flowPosition } });
+  }, [screenToFlowPosition]);
 
   const handleNodeContextMenu = useCallback((event: React.MouseEvent, flowNode: FlowNode) => {
     event.preventDefault();
+    event.stopPropagation();
     const flowPosition = screenToFlowPosition({ x: event.clientX, y: event.clientY });
-    openContextMenuIfNotDragged(event.clientX, event.clientY, {
-      type: "node",
-      node: flowNode.data.node,
-      flowPosition,
+    setContextMenu({
+      x: event.clientX,
+      y: event.clientY,
+      target: {
+        type: "node",
+        node: flowNode.data.node,
+        flowPosition,
+      },
     });
-  }, [screenToFlowPosition, openContextMenuIfNotDragged]);
+  }, [screenToFlowPosition]);
 
   const handleViewportDragOver = useCallback((event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -2477,17 +2536,11 @@ function CanvasSurface({
     ? board.nodes.find((n): n is CanvasTableNode => n.id === modal.nodeId && n.kind === "table") ?? null
     : null;
   const activeModalPromptNode = modal?.type === "expand-prompt"
-    ? board.nodes.find((n): n is CanvasTableNode | CanvasNoteNode | CanvasWebGameNode =>
-        n.id === modal.nodeId && (n.kind === "table" || n.kind === "note" || n.kind === "webgame")) ?? null
+    ? board.nodes.find((n): n is CanvasTableNode | CanvasNoteNode | CanvasToolNode =>
+        n.id === modal.nodeId && (n.kind === "table" || n.kind === "note" || n.kind === "tool")) ?? null
     : null;
   const activeModalPromoteAsset = modal?.type === "promote-asset"
     ? board.nodes.find((n): n is CanvasAssetNode => n.id === modal.nodeId && n.kind === "asset") ?? null
-    : null;
-  const activeModalWebGameCode = modal?.type === "edit-webgame-code"
-    ? board.nodes.find((n): n is CanvasWebGameNode => n.id === modal.nodeId && n.kind === "webgame") ?? null
-    : null;
-  const activeModalWebGameExport = modal?.type === "export-webgame"
-    ? board.nodes.find((n): n is CanvasWebGameNode => n.id === modal.nodeId && n.kind === "webgame") ?? null
     : null;
 
   const modalLinks = useMemo(() => {
@@ -2506,36 +2559,70 @@ function CanvasSurface({
       <header className="canvas-topbar">
         <CanvasStatus boardName={boardName} copy={copy} saving={saving} error={!!error} />
         <div className="canvas-topbar-actions">
-          <button type="button" className="canvas-button canvas-button-subtle" onClick={() => startNote()}>
-            <IconPlus className="canvas-glyph" aria-hidden="true" /> {copy.newNote}
-          </button>
-          <button type="button" className="canvas-button canvas-button-subtle" onClick={() => createTableAt()}>
-            <IconFileTable className="canvas-glyph" aria-hidden="true" /> {copy.newTable}
+          <button
+            type="button"
+            className="canvas-button canvas-button-subtle canvas-topbar-icon-btn"
+            aria-label={copy.newNote}
+            title={copy.newNote}
+            onClick={() => createNoteAt()}
+          >
+            <IconEdit className="canvas-glyph" aria-hidden="true" />
           </button>
           <button
             type="button"
-            className="canvas-button canvas-button-subtle"
-            data-testid="canvas-new-webgame"
-            onClick={() => createWebGameAt()}
+            className="canvas-button canvas-button-subtle canvas-topbar-icon-btn"
+            aria-label={copy.newTable}
+            title={copy.newTable}
+            onClick={() => createTableAt()}
           >
             <svg className="canvas-glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <line x1="6" y1="12" x2="10" y2="12" />
-              <line x1="8" y1="10" x2="8" y2="14" />
-              <line x1="15" y1="13" x2="15.01" y2="13" />
-              <line x1="18" y1="11" x2="18.01" y2="11" />
-              <rect x="2" y="6" width="20" height="12" rx="4" />
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <line x1="3" y1="9" x2="21" y2="9" />
+              <line x1="3" y1="15" x2="21" y2="15" />
+              <line x1="12" y1="3" x2="12" y2="21" />
             </svg>
-            {copy.newWebGame}
           </button>
-          <button type="button" className="canvas-button canvas-button-subtle" onClick={() => void startAssetPicker()} disabled={importingAssets}>
-            <IconImageIcon className="canvas-glyph" aria-hidden="true" /> {importingAssets ? copy.loadingAssets : copy.addAsset}
+          <button
+            type="button"
+            className="canvas-button canvas-button-subtle canvas-topbar-icon-btn"
+            data-testid="canvas-new-tool"
+            aria-label={copy.newTool}
+            title={copy.newTool}
+            onClick={() => createToolAt()}
+          >
+            <IconTool className="canvas-glyph" aria-hidden="true" />
           </button>
-          <button type="button" className="canvas-button canvas-button-subtle" onClick={() => setModal({ type: "web", node: null })}>
-            <IconGlobe className="canvas-glyph" aria-hidden="true" /> {copy.addWeb}
+          <button
+            type="button"
+            className="canvas-button canvas-button-subtle canvas-topbar-icon-btn"
+            aria-label={importingAssets ? copy.loadingAssets : copy.addAsset}
+            title={importingAssets ? copy.loadingAssets : copy.addAsset}
+            onClick={() => void startAssetPicker()}
+            disabled={importingAssets}
+          >
+            <IconImageIcon className="canvas-glyph" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="canvas-button canvas-button-subtle canvas-topbar-icon-btn"
+            aria-label={copy.addWeb}
+            title={copy.addWeb}
+            onClick={() => setModal({ type: "web", node: null })}
+          >
+            <IconGlobe className="canvas-glyph" aria-hidden="true" />
           </button>
           {canImportFiles && (
-            <button type="button" className="canvas-button canvas-button-subtle" onClick={() => void startPicker()} disabled={importing}>
-              <IconFolderPlus className="canvas-glyph" aria-hidden="true" /> {importing ? copy.loadingFiles : copy.addFiles}
+            <button
+              type="button"
+              className="canvas-button canvas-button-subtle canvas-topbar-icon-btn"
+              aria-label={importing ? copy.loadingFiles : copy.addFiles}
+              title={importing ? copy.loadingFiles : copy.addFiles}
+              onClick={() => void startPicker()}
+              disabled={importing}
+            >
+              <svg className="canvas-glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+              </svg>
             </button>
           )}
         </div>
@@ -2557,25 +2644,6 @@ function CanvasSurface({
         className="canvas-viewport"
         data-testid="canvas-viewport"
         tabIndex={-1}
-        onPointerDownCapture={event => {
-          if (event.button === 2) {
-            rightPointerDownRef.current = { x: event.clientX, y: event.clientY };
-          }
-        }}
-        onPointerMoveCapture={event => {
-          if ((event.buttons & 2) !== 0 && rightPointerDownRef.current) {
-            const moved = Math.hypot(
-              event.clientX - rightPointerDownRef.current.x,
-              event.clientY - rightPointerDownRef.current.y,
-            );
-            if (moved > 5 && contextMenu) setContextMenu(null);
-          }
-        }}
-        onPointerUpCapture={event => {
-          if (event.button === 2) {
-            window.setTimeout(() => { rightPointerDownRef.current = null; }, 0);
-          }
-        }}
         onDragOver={handleViewportDragOver}
         onDrop={event => void handleViewportDrop(event)}
         onPaste={event => void handleViewportPaste(event)}
@@ -2824,39 +2892,6 @@ function CanvasSurface({
             );
             const rel = canvasRelativeFilePath(workspace, savedPath) ?? relativePath;
             addFiles([rel], { x: activeModalPromoteAsset.x + 290, y: activeModalPromoteAsset.y });
-          }}
-        />
-      )}
-      {modal?.type === "edit-webgame-code" && activeModalWebGameCode && (
-        <WebGameCodeDialog
-          node={activeModalWebGameCode}
-          copy={copy}
-          onClose={closeModal}
-          onSave={patch => {
-            onUpdateNode(activeModalWebGameCode.id, patch);
-            closeModal();
-          }}
-        />
-      )}
-      {modal?.type === "export-webgame" && activeModalWebGameExport && workspace && (
-        <ExportWebGameDialog
-          node={activeModalWebGameExport}
-          copy={copy}
-          onClose={closeModal}
-          onDownloadHtml={() => exportWebGameHtmlDownload(activeModalWebGameExport.id)}
-          onExportToWorkspace={async relativePath => {
-            const result = await exportWebGameToWorkspace(
-              activeModalWebGameExport,
-              boardRef.current,
-              workspace,
-              relativePath,
-            );
-            boardRef.current = updateCanvasNode(boardRef.current, activeModalWebGameExport.id, {
-              exportPath: result.path,
-            });
-            onChange(current => updateCanvasNode(current, activeModalWebGameExport.id, {
-              exportPath: result.path,
-            }));
           }}
         />
       )}
