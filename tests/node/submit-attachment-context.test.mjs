@@ -56,6 +56,9 @@ const {
 } = loadTranspiledModuleSync(
   path.join(workspaceRoot, "src/store/submitAttachmentContext.ts"),
 );
+const { CANVAS_FILE_REFERENCE_ID_PREFIX } = loadTranspiledModuleSync(
+  path.join(workspaceRoot, "src/lib/canvasFileReference.ts"),
+);
 
 function createDeps(overrides = {}) {
   const calls = {
@@ -233,4 +236,96 @@ test("submit attachment context extension routing matches document and tabular s
   assert.equal(shouldUseDocumentReader("notes.md"), false);
   assert.equal(shouldUseTabularAnalyzer("sheet.XLSX"), true);
   assert.equal(shouldUseTabularAnalyzer("brief.pdf"), false);
+});
+
+function canvasReference(filePath, overrides = {}) {
+  return Object.freeze({
+    id: `${CANVAS_FILE_REFERENCE_ID_PREFIX}${filePath}`,
+    path: filePath,
+    sourcePath: filePath,
+    displayName: path.basename(filePath),
+    kind: "text",
+    workspace: "/repo",
+    readable: true,
+    ...overrides,
+  });
+}
+
+test("Canvas references read exact same-workspace files as bounded source data", async () => {
+  const deps = createDeps();
+  const reads = [];
+  const status = [];
+  const result = await buildSubmitAttachmentContext(baseInput(deps, {
+    preferredLanguage: "en",
+    files: Object.freeze([
+      canvasReference("notes/brief.md"),
+      canvasReference("data/results.csv", { kind: "tabular" }),
+      canvasReference("missing.txt"),
+      canvasReference("../private.txt"),
+      canvasReference("other.txt", { workspace: "/other" }),
+      canvasReference("changed.txt", { id: `${CANVAS_FILE_REFERENCE_ID_PREFIX}different.txt` }),
+    ]),
+    mentions: ["notes/brief.md"],
+    async readFileWindow(filePath, workspace, startLine, endLine, maxLines, maxChars) {
+      reads.push({ filePath, workspace, startLine, maxChars });
+      if (filePath === "missing.txt") throw new Error("READ_TARGET_NOT_FOUND: missing.txt");
+      return { content: "Unique brief marker", truncated: true };
+    },
+    markUserContextItemFailed: (filePath, next = "failed") => status.push([filePath, next]),
+  }));
+
+  assert.deepEqual(reads, [
+    { filePath: "notes/brief.md", workspace: "/repo", startLine: 1, maxChars: 3000 },
+    { filePath: "missing.txt", workspace: "/repo", startLine: 1, maxChars: 3000 },
+  ]);
+  assert.deepEqual(deps.calls.ingested, []);
+  assert.deepEqual(deps.calls.readFiles, []);
+  assert.deepEqual(deps.calls.analyzed, []);
+  assert.equal(deps.calls.readDocuments[0].path, "data/results.csv");
+  assert.equal(deps.calls.readDocuments[0].workspace, "/repo");
+  assert.deepEqual(status, [
+    ["notes/brief.md", "partial"], ["missing.txt", "missing"], ["../private.txt", "failed"],
+    ["other.txt", "failed"], ["changed.txt", "failed"],
+  ]);
+  assert.equal(result.failedAttachmentCount, 4);
+  assert.match(result.userContent, /"path":"notes\/brief\.md","status":"partial","content":"Unique brief marker"/);
+  assert.match(result.userContent, /"path":"data\/results\.csv","status":"ready","content":"DOC:data\/results\.csv"/);
+  assert.match(result.userContent, /"path":"missing\.txt","status":"missing"/);
+  assert.match(result.userContent, /hello$/);
+});
+
+test("Canvas preview budget leaves excess source identities visible and unread", async () => {
+  const deps = createDeps();
+  const reads = [];
+  const status = [];
+  const result = await buildSubmitAttachmentContext(baseInput(deps, {
+    canvasPreviewBudgetChars: 600,
+    files: ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"].map(filePath => canvasReference(filePath)),
+    async readFileWindow(filePath, workspace, startLine, endLine, maxLines, maxChars) {
+      reads.push(filePath);
+      return { content: "字".repeat(maxChars + 1), truncated: false };
+    },
+    markUserContextItemFailed: (filePath, next) => status.push([filePath, next]),
+  }));
+  assert.deepEqual(reads, ["a.txt", "b.txt", "c.txt"]);
+  assert.deepEqual(status, [
+    ["a.txt", "partial"], ["b.txt", "partial"], ["c.txt", "partial"], ["d.txt", "omitted"], ["e.txt", "omitted"],
+  ]);
+  assert.equal(result.userContent.match(/字/g).length, 600);
+  assert.match(result.userContent, /"path":"d\.txt","status":"omitted"/);
+  assert.match(result.userContent, /"path":"e\.txt","status":"omitted"/);
+});
+
+test("Canvas divides a constrained preview across all selected sources", async () => {
+  const result = await buildSubmitAttachmentContext(baseInput(createDeps(), {
+    canvasPreviewBudgetChars: 900,
+    files: ["a/rules.txt", "b/rules.txt", "c/rules.txt"].map(filePath => canvasReference(filePath)),
+    async readFileWindow(filePath, workspace, startLine, endLine, maxLines, maxChars) {
+      assert.equal(maxChars, 300);
+      return { content: filePath.padEnd(maxChars, "."), truncated: true };
+    },
+  }));
+  for (const directory of ["a", "b", "c"]) {
+    assert.ok(result.userContent.includes(`"path":"${directory}/rules.txt","status":"partial","content":"${directory}/rules.txt`));
+  }
 });

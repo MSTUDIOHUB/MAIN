@@ -46,6 +46,7 @@ import {
   filterReturnedWorkspaceTranscript,
   getFileMetadata,
   getProjectSkeleton,
+  globSearch,
   ingestAttachmentFile,
   listDirectory,
   loadProjectSession,
@@ -308,7 +309,7 @@ import {
   restorePendingActionRequest,
   stripRestoredUserChoiceControlText,
 } from "../lib/actionRequestRestore";
-import { getFilePreviewStrategy } from "../lib/filePreviewStrategy";
+import { getFilePreviewExtension, getFilePreviewStrategy, IMAGE_FILE_EXTENSIONS } from "../lib/filePreviewStrategy";
 import { normalizeExternalSkillSelections, type ExternalSkillSelection } from "../lib/externalSkillSelections";
 import { normalizeExternalSkillSources, type ExternalSkillSource, type ExternalSkillSources } from "../lib/externalSkillSources";
 import {
@@ -1250,7 +1251,7 @@ export interface AppState {
   selectedSubagentId: string | null;
   gitDiffPreview: GitDiffPreviewState | null;
   openFileTreePanel: () => void;
-  openFileViewer: (path: string, workspace?: string) => Promise<void>;
+  openFileViewer: (path: string, workspace?: string, startLine?: number) => Promise<void>;
   loadNextFileViewerWindow: () => Promise<void>;
   clearFileViewer: () => void;
   closeFilePanel: () => void;
@@ -8443,6 +8444,8 @@ function buildRefreshWorkspaceAdmission(
   };
 }
 
+let fileViewerRequestId = 0;
+
 export const useAppStore = create<AppState>()(
   persist(
     sessionSyncMiddleware((set, get) => ({
@@ -8708,8 +8711,17 @@ export const useAppStore = create<AppState>()(
     fileViewerError: "",
     fileViewerLoading: false,
   }),
-  openFileViewer: async (path, workspace) => {
-    const targetWorkspace = workspace ?? get().currentWorkspace;
+  openFileViewer: async (path, workspace, startLine) => {
+    const { currentWorkspace, currentSessionId } = get();
+    const targetWorkspace = workspace ?? currentWorkspace;
+    if (!targetWorkspace || targetWorkspace !== currentWorkspace) return;
+    const requestId = ++fileViewerRequestId;
+    const requestedLine = startLine && Number.isSafeInteger(startLine) && startLine > 0 ? startLine : undefined;
+    const isCurrent = () => {
+      const state = get();
+      return fileViewerRequestId === requestId && state.showFilePanel && state.fileViewerPath === path &&
+        state.currentWorkspace === targetWorkspace && state.currentSessionId === currentSessionId;
+    };
     set({
       showFilePanel: true,
       fileViewerPath: path,
@@ -8724,16 +8736,48 @@ export const useAppStore = create<AppState>()(
       return;
     }
     try {
-      const windowResult = await readFileWindow(path, targetWorkspace, undefined, undefined, 240, 12000);
-      if (get().fileViewerPath !== path || get().currentWorkspace !== targetWorkspace) return;
+      const isImage = IMAGE_FILE_EXTENSIONS.has(getFilePreviewExtension(path));
+      const loadPreview = async (file: string) => {
+        if (isImage) {
+          const metadata = await getFileMetadata(file, targetWorkspace);
+          return { path: metadata.path, window: null };
+        }
+        let window = await readFileWindow(file, targetWorkspace, requestedLine, undefined, 240, 12000);
+        if (requestedLine && window.totalLines > 0 && requestedLine > window.totalLines && isCurrent()) {
+          window = await readFileWindow(file, targetWorkspace, undefined, undefined, 240, 12000);
+        }
+        return { path: file, window };
+      };
+      let preview: Awaited<ReturnType<typeof loadPreview>>;
+      try {
+        preview = await loadPreview(path);
+      } catch (error) {
+        if (!isCurrent()) return;
+        const message = error instanceof Error ? error.message : String(error);
+        if (!message.startsWith(isImage ? "FILE_METADATA_NOT_FOUND:" : "READ_TARGET_NOT_FOUND:") ||
+          !/^[\p{L}\p{M}\p{N}_. -]+$/u.test(path) || path === "." || path === "..") throw error;
+        const matches = (await globSearch(`**/${path}`, targetWorkspace, true)).filter((candidate) =>
+          candidate !== path && candidate.split("/").pop() === path,
+        );
+        if (!isCurrent()) return;
+        if (!matches.length) throw error;
+        if (matches.length > 1) {
+          throw new Error(get().config.language === "en"
+            ? `Several workspace files are named ${path}. Use the full path.`
+            : `工作区中有多个名为 ${path} 的文件，请使用完整路径。`);
+        }
+        preview = await loadPreview(matches[0]);
+      }
+      if (!isCurrent()) return;
       set({
-        fileViewerContent: windowResult.content,
-        fileViewerWindow: windowResult,
+        fileViewerPath: preview.path,
+        fileViewerContent: preview.window?.content ?? "",
+        fileViewerWindow: preview.window,
         fileViewerError: "",
         fileViewerLoading: false,
       });
     } catch (error) {
-      if (get().fileViewerPath !== path || get().currentWorkspace !== targetWorkspace) return;
+      if (!isCurrent()) return;
       set({
         fileViewerContent: "",
         fileViewerWindow: null,
@@ -8748,10 +8792,16 @@ export const useAppStore = create<AppState>()(
     const targetWorkspace = state.currentWorkspace;
     const nextStartLine = state.fileViewerWindow?.nextStartLine;
     if (!path || !targetWorkspace || !nextStartLine || state.fileViewerLoading) return;
+    const requestId = fileViewerRequestId;
+    const isCurrent = () => {
+      const latest = get();
+      return fileViewerRequestId === requestId && latest.showFilePanel && latest.fileViewerPath === path &&
+        latest.currentWorkspace === targetWorkspace && latest.currentSessionId === state.currentSessionId;
+    };
     set({ fileViewerLoading: true, fileViewerError: "" });
     try {
       const windowResult = await readFileWindow(path, targetWorkspace, nextStartLine, undefined, 240, 12000);
-      if (get().fileViewerPath !== path || get().currentWorkspace !== targetWorkspace) return;
+      if (!isCurrent()) return;
       set((s) => ({
         fileViewerContent: [s.fileViewerContent, windowResult.content].filter(Boolean).join("\n"),
         fileViewerWindow: {
@@ -8765,7 +8815,7 @@ export const useAppStore = create<AppState>()(
         fileViewerLoading: false,
       }));
     } catch (error) {
-      if (get().fileViewerPath !== path || get().currentWorkspace !== targetWorkspace) return;
+      if (!isCurrent()) return;
       set({
         fileViewerError: error instanceof Error ? error.message : String(error),
         fileViewerLoading: false,

@@ -1,0 +1,564 @@
+.canvas-workspace {
+  --canvas-grid: color-mix(in srgb, var(--surface-text-subtle) 24%, transparent);
+  --canvas-link: color-mix(in srgb, var(--accent) 44%, var(--surface-text-subtle));
+  --canvas-card-shadow: 0 8px 24px rgb(0 0 0 / 10%);
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  color: var(--surface-text);
+  background: var(--surface-0);
+}
+
+.canvas-topbar,
+.canvas-heading,
+.canvas-topbar-actions,
+.canvas-card-heading,
+.canvas-card-actions,
+.canvas-dialog-heading,
+.canvas-dialog-footer,
+.canvas-editor-switch,
+.canvas-dock,
+.canvas-dock-selection,
+.canvas-dock-viewport,
+.canvas-error-banner {
+  display: flex;
+  align-items: center;
+}
+
+.canvas-topbar {
+  min-height: 48px;
+  flex: none;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 12px 0 16px;
+  border-bottom: 1px solid var(--surface-border);
+  background: var(--surface-1);
+}
+
+.canvas-heading {
+  min-width: 0;
+  gap: 9px;
+}
+
+.canvas-heading-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--surface-border);
+  border-radius: 7px;
+  color: var(--surface-text-muted);
+  background: var(--surface-2);
+}
+
+.canvas-heading-icon svg,
+.canvas-button svg,
+.canvas-icon-button svg {
+  width: 15px;
+  height: 15px;
+}
+
+.canvas-heading h2,
+.canvas-card-heading h3 {
+  overflow: hidden;
+  margin: 0;
+  color: var(--surface-text-strong);
+  font-size: 13px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.canvas-save-status {
+  color: var(--surface-text-subtle);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.canvas-save-status[data-error="true"] {
+  color: var(--surface-text-strong);
+}
+
+.canvas-topbar-actions {
+  flex: none;
+  gap: 6px;
+}
+
+.canvas-button,
+.canvas-icon-button,
+.canvas-card-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 29px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--surface-text);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.canvas-button:hover,
+.canvas-icon-button:hover,
+.canvas-card-primary:hover {
+  color: var(--surface-text-strong);
+  background: var(--surface-3);
+}
+
+.canvas-button:focus-visible,
+.canvas-icon-button:focus-visible,
+.canvas-card-primary:focus-visible,
+.canvas-input:focus-visible,
+.canvas-picker-row input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.canvas-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+  background: transparent;
+}
+
+.canvas-button-subtle {
+  border-color: var(--surface-border);
+  background: var(--surface-2);
+}
+
+.canvas-button-primary,
+.canvas-button[aria-pressed="true"],
+.canvas-icon-button[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--surface-border));
+  color: var(--surface-text-strong);
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface-2));
+}
+
+.canvas-button-primary:hover,
+.canvas-button[aria-pressed="true"]:hover,
+.canvas-icon-button[aria-pressed="true"]:hover {
+  background: color-mix(in srgb, var(--accent) 24%, var(--surface-2));
+}
+
+.canvas-icon-button {
+  width: 28px;
+  padding: 0;
+  color: var(--surface-text-muted);
+  font-size: 16px;
+  flex: none;
+}
+
+.canvas-viewport {
+  position: relative;
+  isolation: isolate;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.canvas-workspace .react-flow {
+  --xy-background-color: transparent;
+  --xy-edge-stroke-default: var(--canvas-link);
+  --xy-edge-stroke-selected-default: var(--accent);
+  --xy-edge-stroke-width-default: 1.5;
+  --xy-connectionline-stroke-default: var(--accent);
+  --xy-selection-background-color-default: color-mix(in srgb, var(--accent) 12%, transparent);
+  --xy-selection-border-default: 1px solid var(--accent);
+}
+
+.canvas-workspace .react-flow__edge:focus-visible .react-flow__edge-path {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+
+.canvas-workspace .react-flow__node-canvas-card:focus-visible {
+  border-radius: 11px;
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.canvas-card {
+  width: 256px;
+  min-height: 100px;
+  padding: 10px 10px 6px;
+  border: 1px solid var(--surface-border);
+  border-radius: 11px;
+  color: var(--surface-text);
+  background: var(--surface-elevated);
+  box-shadow: var(--canvas-card-shadow);
+}
+
+.canvas-card[data-selected="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent), var(--canvas-card-shadow);
+}
+
+.canvas-card-heading {
+  gap: 7px;
+}
+
+.canvas-card-heading h3 {
+  flex: 1;
+}
+
+.canvas-card-icon {
+  display: grid;
+  width: 26px;
+  height: 26px;
+  place-items: center;
+  flex: none;
+  border-radius: 7px;
+  color: var(--surface-text-strong);
+  background: var(--surface-4);
+}
+
+.canvas-card-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.canvas-check-outline {
+  width: 13px;
+  height: 13px;
+  border: 1px solid var(--surface-text-subtle);
+  border-radius: 4px;
+}
+
+.canvas-card-body,
+.canvas-file-path {
+  display: -webkit-box;
+  max-width: 100%;
+  margin: 9px 0 2px;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  color: var(--surface-text-muted);
+  font-size: 12px;
+  line-height: 17px;
+  white-space: pre-wrap;
+}
+
+.canvas-card-body[data-empty="true"],
+.canvas-file-path {
+  -webkit-line-clamp: 2;
+  color: var(--surface-text-subtle);
+}
+
+.canvas-card-actions {
+  justify-content: flex-end;
+  gap: 3px;
+  min-height: 31px;
+  margin-top: 4px;
+}
+
+.canvas-card-links {
+  margin-right: auto;
+  padding: 0 4px;
+  overflow: hidden;
+  font-size: 10px;
+  text-overflow: ellipsis;
+}
+
+.canvas-card-primary {
+  color: var(--surface-text-muted);
+}
+
+.canvas-workspace .react-flow__handle {
+  width: 8px;
+  height: 8px;
+  border: 1px solid var(--surface-elevated);
+  background: var(--canvas-link);
+}
+
+.canvas-workspace .react-flow__handle:hover,
+.canvas-workspace .react-flow__handle.connectingfrom,
+.canvas-workspace .react-flow__handle.connectingto {
+  background: var(--accent);
+}
+
+.canvas-empty,
+.canvas-load-state {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 7px;
+  padding: 24px;
+  text-align: center;
+}
+
+.canvas-empty {
+  position: absolute;
+  inset: 0 0 38px;
+  pointer-events: none;
+}
+
+.canvas-load-state {
+  flex: 1;
+  color: var(--surface-text-muted);
+}
+
+.canvas-empty-mark {
+  display: grid;
+  width: 45px;
+  height: 45px;
+  margin-bottom: 5px;
+  place-items: center;
+  border: 1px solid var(--surface-border);
+  border-radius: 13px;
+  color: var(--surface-text-muted);
+  background: var(--surface-2);
+  box-shadow: var(--canvas-card-shadow);
+}
+
+.canvas-empty-mark svg {
+  width: 21px;
+  height: 21px;
+}
+
+.canvas-empty h3,
+.canvas-load-state h3,
+.canvas-dialog-heading h3 {
+  margin: 0;
+  color: var(--surface-text-strong);
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.canvas-empty p,
+.canvas-load-state p {
+  max-width: 320px;
+  margin: 0;
+  color: var(--surface-text-muted);
+  font-size: 12px;
+}
+
+.canvas-error-banner {
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 12px;
+  border-bottom: 1px solid var(--surface-border);
+  background: var(--surface-2);
+}
+
+.canvas-error-banner > span {
+  overflow: hidden;
+  color: var(--surface-text-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.canvas-dock {
+  position: absolute;
+  z-index: 6;
+  right: 12px;
+  bottom: 15px;
+  left: 12px;
+  justify-content: center;
+  flex-wrap: wrap-reverse;
+  gap: 7px;
+  pointer-events: none;
+}
+
+.canvas-dock-selection,
+.canvas-dock-viewport {
+  gap: 3px;
+  min-height: 39px;
+  padding: 3px 5px;
+  border: 1px solid var(--surface-border);
+  border-radius: 10px;
+  background: var(--surface-elevated);
+  box-shadow: var(--canvas-card-shadow);
+  pointer-events: auto;
+}
+
+.canvas-dock-selection > span,
+.canvas-zoom {
+  padding: 0 5px;
+  color: var(--surface-text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.canvas-zoom {
+  min-width: 40px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.canvas-dialog {
+  max-width: min(500px, calc(100vw - 40px));
+  max-height: min(600px, calc(100vh - 48px));
+  width: 100%;
+  margin: auto;
+  padding: 0;
+  overflow: auto;
+  border: 1px solid var(--surface-border);
+  border-radius: 13px;
+  color: var(--surface-text);
+  background: var(--surface-elevated);
+  box-shadow: 0 22px 70px rgb(0 0 0 / 22%);
+}
+
+.canvas-dialog::backdrop {
+  background: rgb(0 0 0 / 36%);
+}
+
+.canvas-dialog-surface {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px 16px;
+}
+
+.canvas-dialog-heading {
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.canvas-dialog-form {
+  display: grid;
+  gap: 9px;
+}
+
+.canvas-dialog-form > label {
+  color: var(--surface-text-muted);
+  font-size: 12px;
+}
+
+.canvas-input {
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 8px;
+  border: 1px solid var(--surface-border);
+  border-radius: 7px;
+  color: var(--surface-text-strong);
+  background: var(--surface-1);
+  font-size: 13px;
+}
+
+.canvas-input::placeholder {
+  color: var(--surface-text-subtle);
+}
+
+.canvas-editor-switch {
+  gap: 2px;
+}
+
+.canvas-editor,
+.canvas-markdown-preview {
+  min-height: 216px;
+  max-height: 40vh;
+  padding: 11px;
+  overflow: auto;
+}
+
+.canvas-editor {
+  resize: vertical;
+  font-family: ui-monospace, monospace;
+  line-height: 1.55;
+}
+
+.canvas-markdown-preview {
+  border: 1px solid var(--surface-border);
+  border-radius: 7px;
+  color: var(--surface-text-muted);
+  background: var(--surface-1);
+  font-size: 13px;
+}
+
+.canvas-dialog-footer {
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+.canvas-picker-list {
+  max-height: 340px;
+  overflow-y: auto;
+  border: 1px solid var(--surface-border);
+  border-radius: 8px;
+  background: var(--surface-1);
+}
+
+.canvas-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 9px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.canvas-picker-row + .canvas-picker-row {
+  border-top: 1px solid var(--surface-border-soft);
+}
+
+.canvas-picker-row:hover {
+  background: var(--surface-2);
+}
+
+.canvas-picker-row > .canvas-glyph {
+  width: 16px;
+  height: 16px;
+  color: var(--surface-text-muted);
+}
+
+.canvas-picker-row input {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  accent-color: var(--accent);
+  appearance: auto;
+}
+
+.canvas-picker-file {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.canvas-linked-file {
+  flex: 1;
+  min-width: 0;
+}
+
+.canvas-linked-file span,
+.canvas-linked-file small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.canvas-linked-file small {
+  color: var(--surface-text-subtle);
+  font-size: 11px;
+}
+
+.canvas-picker-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0;
+  padding: 12px;
+  color: var(--surface-text-muted);
+  font-size: 12px;
+}
+
+@media (max-width: 1220px) {
+  .canvas-save-status:not([data-error="true"]) {
+    display: none;
+  }
+}

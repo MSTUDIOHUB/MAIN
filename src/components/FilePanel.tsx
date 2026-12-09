@@ -19,7 +19,7 @@ import WorkspaceTreePanel from "./WorkspaceTreePanel";
 import ToggleSwitch from "./ToggleSwitch";
 import { useAppStore } from "../store/useAppStore";
 import { useEffectiveThemeMode } from "./useThemePalette";
-import { getFilePreviewStrategy } from "../lib/filePreviewStrategy";
+import { getFilePreviewStrategy, IMAGE_FILE_EXTENSIONS } from "../lib/filePreviewStrategy";
 import { getFileMetadata } from "../lib/ipc";
 import { useExternalFileOpen } from "../lib/useExternalFileOpen";
 
@@ -60,7 +60,6 @@ const EXT_LANG_MAP: Record<string, string> = {
   lock: "json",
 };
 
-const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif"]);
 const JSON_EXTS = new Set(["json", "jsonc"]);
 const TABLE_EXTS = new Set(["csv", "tsv"]);
 const UNITY_EXTS = new Set(["asset", "prefab", "meta", "unity"]);
@@ -108,7 +107,7 @@ function getLanguageFromPath(path: string): string {
 }
 
 function isImageFile(path: string): boolean {
-  return IMAGE_EXTS.has(getFileExtension(path));
+  return IMAGE_FILE_EXTENSIONS.has(getFileExtension(path));
 }
 
 function isBinaryFile(path: string): boolean {
@@ -535,7 +534,8 @@ function FileViewerPanel({
   const jsonPreview = useMemo(() => fileCategory === "json" ? getJsonPreview(fileContent, filePath) : null, [fileCategory, fileContent, filePath]);
   const tablePreview = useMemo(() => fileCategory === "table" ? getTablePreview(fileContent, filePath) : null, [fileCategory, fileContent, filePath]);
   const syntaxTheme = isLight ? oneLight : vscDarkPlus;
-  const hasPreviewToggle = fileCategory === "json" || fileCategory === "table";
+  const firstSourceLine = fileWindow?.startLine || 1;
+  const hasPreviewToggle = firstSourceLine === 1 && (fileCategory === "json" || fileCategory === "table");
   const showPreview = hasPreviewToggle && viewMode === "preview";
   const BadgeIcon = langBadge.Icon;
   const hasMoreFileContent = !!fileWindow?.truncated && !!fileWindow.nextStartLine;
@@ -604,6 +604,7 @@ function FileViewerPanel({
         language={language}
         PreTag="div"
         showLineNumbers
+        startingLineNumber={firstSourceLine}
         wrapLongLines={wrapLines}
         lineNumberStyle={{ color: palette.lineNumber, minWidth: "3em", paddingRight: "1em" }}
         customStyle={{
@@ -881,7 +882,7 @@ function FileViewerPanel({
           >
             {fileError}
           </div>
-        ) : fileCategory === "markdown" ? (
+        ) : fileCategory === "markdown" && firstSourceLine === 1 ? (
           <div
             className="overflow-hidden rounded-2xl border"
             style={{ borderColor: palette.surfaceBorder, backgroundColor: palette.surfaceBg }}
@@ -965,12 +966,12 @@ export default function FilePanel({ width, onStartResizing }: FilePanelProps) {
       previousContentVersionRef.current = workspaceContentVersion;
       return;
     }
-    if (previousContentVersionRef.current === workspaceContentVersion) return;
+    if (previousContentVersionRef.current === workspaceContentVersion || fileViewerLoading) return;
     previousContentVersionRef.current = workspaceContentVersion;
     if (fileViewerPath && currentWorkspace) {
-      void openFileViewer(fileViewerPath, currentWorkspace);
+      void openFileViewer(fileViewerPath, currentWorkspace, fileViewerWindow?.startLine);
     }
-  }, [currentWorkspace, fileViewerPath, openFileViewer, showFilePanel, workspaceContentVersion]);
+  }, [currentWorkspace, fileViewerLoading, fileViewerPath, fileViewerWindow?.startLine, openFileViewer, showFilePanel, workspaceContentVersion]);
 
   if (!showFilePanel) return null;
 
@@ -980,14 +981,14 @@ export default function FilePanel({ width, onStartResizing }: FilePanelProps) {
   return (
     <>
       <div
-        className="w-1 cursor-col-resize hover:bg-[#3f3f46] active:bg-[#555] z-20 transition-colors max-[1119px]:hidden"
+        className="file-panel-resizer w-1 cursor-col-resize hover:bg-[#3f3f46] active:bg-[#555] z-20 transition-colors"
         onMouseDown={onStartResizing}
       />
       <aside
         data-testid="file-panel"
         data-workbench-panel="files"
-        className="bg-[#000000] flex min-w-0 shrink-0 flex-col border-l border-r border-[#27272a] z-10 max-[1119px]:hidden"
-        style={{ width: `var(--panel-drag-width, ${width}px)` }}
+        className="file-panel-shell bg-[#000000] flex min-w-0 shrink-0 flex-col border-l border-r border-[#27272a] z-10"
+        style={{ "--file-panel-width": `${width}px` } as React.CSSProperties}
       >
         <div className="min-h-[56px] shrink-0 border-b border-[#27272a] bg-[#09090b] px-3 py-2 flex items-center justify-between gap-3">
           <div className="min-w-0 flex items-center gap-3">

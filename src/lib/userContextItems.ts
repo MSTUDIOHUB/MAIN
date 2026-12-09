@@ -4,9 +4,10 @@ import {
   MAX_PERSISTED_IMAGE_THUMBNAIL_CHARS,
 } from "../utils/imageUtils";
 import { relativizeToWorkspacePath } from "./workspacePaths";
+import { isCanvasFileReference } from "./canvasFileReference";
 
 export type UserContextItemKind = "mention" | "attachment" | "image" | "knowledge";
-export type UserContextItemStatus = "ready" | "failed";
+export type UserContextItemStatus = "ready" | "missing" | "failed" | "partial" | "omitted";
 
 export interface UserContextItem {
   id: string;
@@ -82,7 +83,7 @@ export function buildUserContextItems(input: {
     items.push({
       id,
       kind: "attachment",
-      label: file.displayName || formatUserContextPathLabel(path, input.workspace),
+      label: isCanvasFileReference(file) ? file.path : file.displayName || formatUserContextPathLabel(path, input.workspace),
       path,
       status: "ready",
     });
@@ -116,7 +117,8 @@ export function sanitizeUserContextItemsForPersist(items: unknown): UserContextI
       if (!kind) return null;
       const label = String(raw.label || (kind === "image" ? `Image ${index + 1}` : raw.path || "attachment")).trim();
       if (!label) return null;
-      const status = raw.status === "failed" ? "failed" : raw.status === "ready" ? "ready" : undefined;
+      const status = raw.status === "failed" || raw.status === "ready" || raw.status === "missing" ||
+        raw.status === "partial" || raw.status === "omitted" ? raw.status : undefined;
       const thumbnailDataUrl = kind === "image" &&
         typeof raw.thumbnailDataUrl === "string" &&
         raw.thumbnailDataUrl.startsWith("data:image/") &&

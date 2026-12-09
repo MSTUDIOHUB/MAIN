@@ -8,6 +8,7 @@ import { captureNetworkRead } from "../lib/networkRead";
 import type { UserChoiceResolutionIdentity } from "../lib/actionRequest";
 import type { ConversationTurnStatus } from "../lib/workflowModels";
 import type { CommandDirective, LegacyWorkflowMode, ResolvedRunIntent } from "../lib/runIntent";
+import type { UserContextItemStatus } from "../lib/userContextItems";
 
 type SubmitVisibleTurnSessionGet = () => any;
 type SubmitVisibleTurnSessionSet = (patch: any) => void;
@@ -59,7 +60,7 @@ export interface ApplySubmitVisibleTurnInput {
 export interface ApplySubmitVisibleTurnResult {
   selectedChoiceText: string;
   adoptionDecision: SubmitExistingTurnAdoptionDecision;
-  markUserContextItemFailed: (path: string | undefined | null) => void;
+  markUserContextItemFailed: (path: string | undefined | null, status?: Exclude<UserContextItemStatus, "ready">) => void;
 }
 
 export function markSubmitUserContextItemFailed(input: {
@@ -67,6 +68,7 @@ export function markSubmitUserContextItemFailed(input: {
   turnId: string;
   userContextItems: Extract<TaskBlock, { type: "user" }>["contextItems"];
   path: string | undefined | null;
+  status?: Exclude<UserContextItemStatus, "ready">;
 }): void {
   const failedPath = String(input.path || "").trim();
   if (!failedPath || (input.userContextItems || []).length === 0) return;
@@ -76,7 +78,7 @@ export function markSubmitUserContextItemFailed(input: {
       return {
         ...block,
         contextItems: block.contextItems.map((item) =>
-          item.path === failedPath ? { ...item, status: "failed" as const } : item
+          item.path === failedPath ? { ...item, status: input.status ?? "failed" } : item
         ),
       };
     }),
@@ -209,12 +211,13 @@ export function applySubmitVisibleTurn(
   return {
     selectedChoiceText,
     adoptionDecision: visibleTurnPatch.adoptionDecision,
-    markUserContextItemFailed: (path) =>
+    markUserContextItemFailed: (path, status) =>
       markSubmitUserContextItemFailed({
         sessionSet: input.sessionSet,
         turnId: input.turnId,
         userContextItems: input.userContextItems,
         path,
+        status,
       }),
   };
 }

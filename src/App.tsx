@@ -2,7 +2,7 @@ import { shareSessionStartupMigration, mergeCommittedStartupSessions } from "./l
 import { ensureRetiredFeatureMigration, importLocalStartupSession } from "./lib/retiredFeatureMigrationIpc";
 import { createTerminalCredentialProjection } from "./lib/terminalCredentialHistory";
 import { resolveSessionModeAffinity, type SessionModeAffinityLike, type SessionModeAffinity } from "./lib/mainModes";
-import { useRef, useEffect, useCallback, useMemo, useState } from "react";
+import { lazy, Suspense, useRef, useEffect, useCallback, useMemo, useState, type CSSProperties } from "react";
 import { open } from '@tauri-apps/plugin-dialog';
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -17,6 +17,13 @@ import SettingsModal from "./components/SettingsModal";
 import SkillsModal from "./components/SkillsModal";
 import KnowledgeModal from "./components/KnowledgeModal";
 import ThemeStyles from "./components/ThemeStyles";
+import CanvasDivider, { CANVAS_SURFACE_KEY, readCanvasRatio, storeCanvasRatio } from "./components/canvas/CanvasDivider";
+import { useCanvasBoard } from "./components/canvas/useCanvasBoard";
+import { addCanvasReply, canvasRelativeFilePath, getCanvasNoteFiles, type CanvasDraftRequest, type CanvasReplySource } from "./lib/canvasBoard";
+import { CANVAS_FILE_REFERENCE_ID_PREFIX } from "./lib/canvasFileReference";
+import { readCanvasImage } from "./lib/canvasStorage";
+import { MAX_TURN_IMAGE_PARTS } from "./lib/visualContext";
+import { compressImage } from "./utils/imageUtils";
 import WorkspaceActionDialog, { type WorkspaceDestructiveAction } from "./components/WorkspaceActionDialog";
 import {
   useAppStore,
@@ -48,6 +55,7 @@ import {
   deleteChatSessionTempFiles,
   deleteProjectSession,
   filterReturnedWorkspaceTranscript,
+  getFileMetadata,
   listProjectSessions,
   loadProjectSession,
   loadProjectSessionMeta,
@@ -118,6 +126,9 @@ import {
   type FeishuCardActionEvent,
   type FeishuInboundMessage,
 } from "./lib/imAdapters";
+
+const CanvasWorkspace = lazy(() => import("./components/canvas/CanvasWorkspace"));
+const CANVAS_SIDEBAR_WIDTH = 64;
 
 function normalizeStoredRightPanelTab(value: unknown): RightPanelTab {
   return value === "diff" || value === "terminal" || value === "plan"
@@ -792,6 +803,121 @@ export default function App() {
     () => resolveSessionRuntimeKey(activeSessionScope, currentSessionId),
     [activeSessionScope, currentSessionId],
   );
+  const canvasLanguage = config.language === "en" ? "en" : "zh";
+  const [canvasMode, setCanvasMode] = useState(() => localStorage.getItem(CANVAS_SURFACE_KEY) === "canvas");
+  const [canvasChatRatio, setCanvasChatRatio] = useState(readCanvasRatio);
+  const [canvasDraft, setCanvasDraft] = useState<CanvasDraftRequest | null>(null);
+  const canvasDraftRequestId = useRef(0);
+  const canvas = useCanvasBoard(activeSessionScope, canvasMode && sessionMigrationReady, canvasLanguage);
+  const selectWorkbenchSurface = useCallback((nextCanvasMode: boolean) => {
+    localStorage.setItem(CANVAS_SURFACE_KEY, nextCanvasMode ? "canvas" : "main");
+    setCanvasMode(nextCanvasMode);
+  }, []);
+  useEffect(() => {
+    canvasDraftRequestId.current++;
+    setCanvasDraft(null);
+  }, [activeSessionScope, currentSessionId]);
+
+  const importCanvasFiles = useCallback(async () => {
+    if (!currentWorkspace) return [];
+    const selected = await open({
+      defaultPath: currentWorkspace,
+      multiple: true,
+      directory: false,
+      title: canvasLanguage === "en" ? "Add project files to canvas" : "添加项目文件到画布",
+    });
+    const paths = !selected ? [] : Array.isArray(selected) ? selected : [selected];
+    const validPaths = await Promise.allSettled(paths.map(async path => {
+      const relative = canvasRelativeFilePath(currentWorkspace, path);
+      if (!relative) throw new Error(path);
+      await getFileMetadata(relative, currentWorkspace);
+      return relative;
+    }));
+    if (useAppStore.getState().currentWorkspace !== currentWorkspace) return [];
+    const result = validPaths.flatMap(item => item.status === "fulfilled" ? [item.value] : []);
+    if (paths.length && !result.length) {
+      throw new Error(canvasLanguage === "en"
+        ? "Select readable files inside this project."
+        : "请选择此项目内可读取的文件。");
+    }
+    return [...new Set(result)];
+  }, [canvasLanguage, currentWorkspace]);
+
+  const previewCanvasFile = useCallback((path: string) => {
+    const state = useAppStore.getState();
+    if (currentWorkspace && state.currentWorkspace === currentWorkspace) {
+      state.closeRightPanel();
+      const exactPath = path.includes("/") ? path : `./${path}`;
+      void state.openFileViewer(exactPath, currentWorkspace);
+    }
+  }, [currentWorkspace]);
+
+  const draftFromCanvasNote = useCallback(async (noteId: string) => {
+    const board = canvas.board;
+    const note = board?.nodes.find(node => node.id === noteId);
+    if (!board || note?.kind !== "note") return;
+    const owner = useAppStore.getState();
+    if (owner.currentWorkspace !== currentWorkspace || owner.currentSessionId !== currentSessionId) return;
+    const requestId = ++canvasDraftRequestId.current;
+    const files: AttachedFile[] = [];
+    const imagePaths: string[] = [];
+    const unavailable: string[] = [];
+    for (const file of getCanvasNoteFiles(board, note.id)) {
+      if (classifyAttachment(file.path) === "image") {
+        imagePaths.push(file.path);
+        continue;
+      }
+      const attachment = createAttachedFileDescriptor(file.path);
+      if (!attachment) {
+        unavailable.push(file.path);
+        continue;
+      }
+      files.push({
+        ...attachment,
+        id: CANVAS_FILE_REFERENCE_ID_PREFIX + file.path,
+        readable: true,
+        workspace: currentWorkspace,
+      });
+    }
+    const images: CanvasDraftRequest["images"] = [];
+    for (const path of imagePaths) {
+      if (canvasDraftRequestId.current !== requestId) return;
+      if (images.length >= MAX_TURN_IMAGE_PARTS) {
+        unavailable.push(path);
+        continue;
+      }
+      try {
+        const dataUrl = await readCanvasImage(currentWorkspace, path);
+        images.push({ path, dataUrl: await compressImage(dataUrl).catch(() => dataUrl) });
+      } catch {
+        unavailable.push(path);
+      }
+    }
+    const latest = useAppStore.getState();
+    if (canvasDraftRequestId.current !== requestId ||
+        latest.currentWorkspace !== currentWorkspace || latest.currentSessionId !== currentSessionId) return;
+    const instruction = canvasLanguage === "en"
+      ? `Draft “${note.title}” directly in your reply. Follow the requirements below and use the attached references as sources. Identify any unavailable or partially read reference and any relevant conflict between sources.`
+      : `请在回复中起草《${note.title}》。遵循下面的要求，并以本条消息附带的文件为资料。请指出影响结果的资料冲突，以及无法读取或只读到部分内容的引用。`;
+    setCanvasDraft({
+      id: String(requestId),
+      workspace: currentWorkspace,
+      sessionId: currentSessionId,
+      prompt: [instruction, note.markdown.trim()].filter(Boolean).join("\n\n"),
+      files,
+      images,
+      unavailable,
+    });
+  }, [canvas.board, canvasLanguage, currentSessionId, currentWorkspace]);
+
+  const saveCanvasReply = useCallback((value: { markdown: string; source: CanvasReplySource }) => {
+    const owner = useAppStore.getState();
+    if (!activeSessionKey || value.source.sessionKey !== activeSessionKey ||
+        owner.currentWorkspace !== currentWorkspace || owner.currentSessionId !== currentSessionId) return;
+    const heading = /^#{1,6}\s+(.+)$/m.exec(value.markdown)?.[1]?.trim();
+    const title = heading || (canvasLanguage === "en" ? "Model reply" : "模型回复");
+    canvas.update(board => addCanvasReply(board, title.slice(0, 160), value.markdown, value.source));
+  }, [activeSessionKey, canvas.update, canvasLanguage, currentSessionId, currentWorkspace]);
   useEffect(() => {
     if (!activeSessionKey || activeSessionScope === GLOBAL_CHAT_KEY) return;
     scheduleRuntimeTask(() => {
@@ -917,6 +1043,7 @@ export default function App() {
   // ── Layout State ──────────────────────────────────────────────────────
   const rightPanelWidth = useAppStore((s) => s.rightPanelWidth);
   const sidebarWidth = useAppStore((s) => s.sidebarWidth);
+  const activeSidebarWidth = canvasMode ? CANVAS_SIDEBAR_WIDTH : sidebarWidth;
   const filePanelWidth = useAppStore((s) => s.workspaceTreePanelWidth);
   const setRightPanelWidth = useAppStore((s) => s.setRightPanelWidth);
   const setFilePanelWidth = useAppStore((s) => s.setWorkspaceTreePanelWidth);
@@ -3634,8 +3761,9 @@ export default function App() {
     const preview = () => {
       frame = null;
       const current = useAppStore.getState();
-      const files = current.showFilePanel ? current.workspaceTreePanelWidth : 0;
-      const right = (current.showPlanPanel || current.showDiff || current.showTerminal || current.rightPanelTab === "subagents")
+      const panelsDocked = !canvasMode && window.innerWidth > 1219;
+      const files = panelsDocked && current.showFilePanel ? current.workspaceTreePanelWidth : 0;
+      const right = panelsDocked && (current.showPlanPanel || current.showDiff || current.showTerminal || current.rightPanelTab === "subagents")
         ? current.rightPanelWidth : 0;
       const reserved = panel === "sidebar" ? files + right : current.sidebarWidth + (panel === "right" ? files : right);
       const minimum = panel === "sidebar" ? 220 : panel === "files" ? 260 : 340;
@@ -3673,16 +3801,16 @@ export default function App() {
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", finish);
     window.addEventListener("blur", finish);
-  }, []);
-  useEffect(() => () => cancelPanelResizeRef.current?.(), [activeSessionKey, isFilePanelVisible, isRightPanelVisible]);
+  }, [canvasMode]);
+  useEffect(() => () => cancelPanelResizeRef.current?.(), [activeSessionKey, canvasMode, isFilePanelVisible, isRightPanelVisible]);
 
-  const sidebarWidthRef = useRef(sidebarWidth);
+  const sidebarWidthRef = useRef(activeSidebarWidth);
   const languageRef = useRef(config.language);
   const handleOpenWorkspacePathRef = useRef(handleOpenWorkspacePath);
 
   useEffect(() => {
-    sidebarWidthRef.current = sidebarWidth;
-  }, [sidebarWidth]);
+    sidebarWidthRef.current = activeSidebarWidth;
+  }, [activeSidebarWidth]);
 
   useEffect(() => {
     languageRef.current = config.language;
@@ -3854,6 +3982,7 @@ export default function App() {
   }, [availableMainUpdate, mainUpdateStatus]);
 
   useEffect(() => {
+    if (canvasMode) return;
     const MIN_CENTER_WIDTH = 368;
     const MIN_SIDEBAR_WIDTH = 220;
     const MIN_RIGHT_PANEL_WIDTH = 340;
@@ -3862,6 +3991,11 @@ export default function App() {
 
     const clampLayout = () => {
       const totalWidth = window.innerWidth;
+      if (totalWidth <= 1219) {
+        const nextSidebar = Math.min(sidebarWidth, Math.max(MIN_SIDEBAR_WIDTH, totalWidth - MIN_CENTER_WIDTH));
+        if (nextSidebar !== sidebarWidth) setSidebarWidth(nextSidebar);
+        return;
+      }
       let rightWidth = isRightPanelVisible ? rightPanelWidth : 0;
       let fileWidth = isFilePanelVisible ? filePanelWidth : 0;
 
@@ -3908,6 +4042,7 @@ export default function App() {
     window.addEventListener("resize", clampLayout);
     return () => window.removeEventListener("resize", clampLayout);
   }, [
+    canvasMode,
     closeFilePanel,
     closeRightPanel,
     filePanelWidth,
@@ -4041,7 +4176,15 @@ export default function App() {
     </div>
   );
   return (
-    <div ref={layoutRef} className="flex h-screen w-full bg-[#000000] text-[#e4e4e7] font-sans text-sm overflow-hidden md:flex-row flex-col relative">
+    <div
+      ref={layoutRef}
+      data-workbench-surface={canvasMode ? "canvas" : "main"}
+      className="flex h-screen w-full bg-[#000000] text-[#e4e4e7] font-sans text-sm overflow-hidden md:flex-row flex-col relative"
+      style={canvasMode ? {
+        "--canvas-chat-ratio": canvasChatRatio,
+        "--canvas-sidebar-width": `${activeSidebarWidth}px`,
+      } as CSSProperties : undefined}
+    >
       <ThemeStyles />
       <Sidebar
         config={{
@@ -4058,7 +4201,9 @@ export default function App() {
         globalSessions={globalSessions}
         currentSessionId={currentSessionId}
         activeSessionByWorkspace={activeSessionByWorkspace}
-        sidebarWidth={sidebarWidth}
+        sidebarWidth={activeSidebarWidth}
+        canvasMode={canvasMode}
+        onSelectWorkbenchSurface={selectWorkbenchSurface}
         workspaceStatuses={workspaceStatuses}
         sessionStatuses={sessionStatuses}
         isWorkspaceDropActive={isWorkspaceDropActive}
@@ -4072,6 +4217,7 @@ export default function App() {
         onAddWorkspace={handleSelectWorkspace}
         onSelectWorkspace={handleSelectWorkspace}
         onSelectWorkspaceRoot={(path) => void handleOpenWorkspacePath(path, { selectFirstSession: true, existingOnly: true })}
+        onOpenGlobalChat={handleOpenGlobalChat}
         onSetWorkspacePinned={setWorkspacePinned}
         onRemoveWorkspaceEntry={(path) => requestWorkspaceAction("remove", path)}
         onClearWorkspaceSessions={(path) => requestWorkspaceAction("clear-sessions", path)}
@@ -4079,7 +4225,62 @@ export default function App() {
         onSelectSession={handleSelectSession}
         onDeleteSession={handleDeleteSession}
       />
-      <ChatArea taskFlow={taskFlow} t={t} config={config} setSettingsTab={setSettingsTab} setIsSettingsOpen={setIsSettingsOpen} activeDiffTask={activeDiffTask} endOfFlowRef={endOfFlowRef} isStreaming={isStreaming} activeSessionKey={activeSessionKey} onStopGeneration={handleStopGeneration} onLoadOlderSessionHistory={getCachedSessionTranscript(activeSessionKey)?.hasMore ? handleLoadOlderSessionHistory : undefined} allowToolAction={allowToolAction} rejectToolAction={rejectToolAction} autoApproveTools={autoApproveTools} onToggleAutoApprove={setAutoApproveTools} preferSubagents={preferSubagents} onTogglePreferSubagents={setPreferSubagents} contextMentions={contextMentions} setContextMentions={setContextMentions} attachedFiles={attachedFiles} setAttachedFiles={setAttachedFiles} onAttachFile={handleAttachFile}   currentWorkspace={currentWorkspace} handleAcceptInline={handleAcceptInline} handleRejectInline={handleRejectInline} onSendMessage={handleSendMessage} onQuickReply={handleQuickReply} onOpenSkills={() => setIsSkillsOpen(true)} />
+      <ChatArea
+        taskFlow={taskFlow}
+        t={t}
+        config={config}
+        setSettingsTab={setSettingsTab}
+        setIsSettingsOpen={setIsSettingsOpen}
+        activeDiffTask={activeDiffTask}
+        endOfFlowRef={endOfFlowRef}
+        isStreaming={isStreaming}
+        activeSessionKey={activeSessionKey}
+        onStopGeneration={handleStopGeneration}
+        onLoadOlderSessionHistory={getCachedSessionTranscript(activeSessionKey)?.hasMore ? handleLoadOlderSessionHistory : undefined}
+        allowToolAction={allowToolAction}
+        rejectToolAction={rejectToolAction}
+        autoApproveTools={autoApproveTools}
+        onToggleAutoApprove={setAutoApproveTools}
+        preferSubagents={preferSubagents}
+        onTogglePreferSubagents={setPreferSubagents}
+        contextMentions={contextMentions}
+        setContextMentions={setContextMentions}
+        attachedFiles={attachedFiles}
+        setAttachedFiles={setAttachedFiles}
+        onAttachFile={handleAttachFile}
+        currentWorkspace={currentWorkspace}
+        handleAcceptInline={handleAcceptInline}
+        handleRejectInline={handleRejectInline}
+        onSendMessage={handleSendMessage}
+        onQuickReply={handleQuickReply}
+        onOpenSkills={() => setIsSkillsOpen(true)}
+        canvasMode={canvasMode}
+        canvasDraft={canvasDraft}
+        onSaveCanvasReply={canvasMode && canvas.board ? saveCanvasReply : undefined}
+      />
+      {canvasMode && <>
+        <CanvasDivider language={canvasLanguage} ratio={canvasChatRatio} onResize={setCanvasChatRatio} onCommit={storeCanvasRatio} />
+        <div className="canvas-workbench-pane">
+          <Suspense fallback={<p role="status" className="canvas-workbench-loading">{canvasLanguage === "en" ? "Loading canvas…" : "正在加载画布…"}</p>}>
+            <CanvasWorkspace
+              key={activeSessionScope}
+              board={canvas.board}
+              boardName={currentWorkspace
+                ? getWorkspaceDeleteLabel(activeSessionScope, workspaces, canvasLanguage)
+                : canvasLanguage === "en" ? "Global draft board" : "全局草稿板"}
+              language={canvasLanguage}
+              canImportFiles={!!currentWorkspace}
+              saving={canvas.saving}
+              error={canvas.error}
+              onRetry={canvas.retry}
+              onChange={canvas.update}
+              onImportFiles={importCanvasFiles}
+              onPreviewFile={previewCanvasFile}
+              onDraftFromNote={draftFromCanvasNote}
+            />
+          </Suspense>
+        </div>
+      </>}
       <FilePanel width={filePanelWidth} onStartResizing={(event) => startPanelResize(event, "files")} />
       <RightPanel activeDiffTask={activeDiffTask} rightPanelWidth={rightPanelWidth} startResizing={(event) => startPanelResize(event, "right")} />
       {pendingWorkspaceAction && (

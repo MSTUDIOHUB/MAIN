@@ -51,6 +51,9 @@ import {
   type SkillPickerCandidate,
 } from "../lib/skillPicker";
 import { decodeSkillDraft, displaySkillMentions, encodeSkillDraft } from "../lib/skillMentions";
+import type { CanvasDraftRequest } from "../lib/canvasBoard";
+import { CANVAS_FILE_REFERENCE_ID_PREFIX } from "../lib/canvasFileReference";
+import { MAX_TURN_IMAGE_PARTS } from "../lib/visualContext";
 
 export const COMPOSER_BOTTOM_EXTENSION_PX = 6;
 
@@ -171,6 +174,7 @@ export default function Composer({
   activeSessionKey,
   chatFontSize,
   onOpenSkills,
+  canvasDraft,
 }) {
   // ── Mention (file search) state ──
   const [showMentionMenu, setShowMentionMenu] = useState(false);
@@ -242,6 +246,9 @@ export default function Composer({
 
   // ── Image paste/drop state (local to avoid large base64 in global store) ──
   const [pendingImages, setPendingImages] = useState<string[]>([]);
+  const appliedCanvasDraft = useRef<string | null>(null);
+  const canvasPrompt = useRef("");
+  const canvasImageRefs = useRef<string[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
   const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
 
@@ -541,6 +548,8 @@ export default function Composer({
     const ownerChanged = draftOwnerKey !== knowledgeOwnerKey;
     if (ownerChanged) {
       setDraftOwnerKey(knowledgeOwnerKey);
+      canvasPrompt.current = "";
+      canvasImageRefs.current = [];
       setPendingImages([]);
     } else {
       if (composerRunActive || queuedChatMessage || workspaceDraftsReady) return;
@@ -549,6 +558,45 @@ export default function Composer({
     lastSyncedStoreInput.current = storeInput;
     setEncodedDraft(storeInput || "");
   }, [composerRunActive, draftOwnerKey, knowledgeOwnerKey, queuedChatMessage, storeInput, workspaceDraftsReady]);
+
+  useEffect(() => {
+    const request = canvasDraft as CanvasDraftRequest | null | undefined;
+    if (!request || appliedCanvasDraft.current === request.id || draftOwnerKey !== knowledgeOwnerKey || isSubmitPending) return;
+    const state = useAppStore.getState();
+    if (state.currentWorkspace !== request.workspace || state.currentSessionId !== request.sessionId) return;
+    appliedCanvasDraft.current = request.id;
+
+    const draft = decodeSkillDraft(encodedDraft);
+    const retainedImages = pendingImages.filter(image => !canvasImageRefs.current.includes(image));
+    const slots = Math.max(0, MAX_TURN_IMAGE_PARTS - retainedImages.length);
+    const availableImages = request.images.slice(0, slots);
+    const unavailable = [...request.unavailable, ...request.images.slice(slots).map(image => image.path)];
+    const missingList = unavailable.length
+      ? [language === "en" ? "Unavailable references for this draft" : "本次无法加入的引用",
+        ...unavailable.map(path => `- ${path}`)].join("\n")
+      : "";
+    const prompt = [request.prompt, missingList].filter(Boolean).join("\n\n");
+    const previousPrompt = canvasPrompt.current;
+    const base = previousPrompt && draft.text.endsWith(previousPrompt)
+      ? draft.text.slice(0, -previousPrompt.length).trimEnd()
+      : draft.text;
+    canvasPrompt.current = prompt;
+    const text = [base, prompt].filter(Boolean).join("\n\n");
+    const next = encodeSkillDraft(text, draft.skills);
+    lastSyncedStoreInput.current = next;
+    setEncodedDraft(next);
+    setStoreInput(next, { preserveLockedComposerIntent: true });
+
+    // Replace references from the previous canvas task and keep other attachments.
+    const marked = state.attachedFiles.filter(file => !normalizeAttachedFile(file).id.startsWith(CANVAS_FILE_REFERENCE_ID_PREFIX));
+    setAttachedFiles(mergeAttachedFiles(request.files, marked));
+    canvasImageRefs.current = availableImages.map(image => image.dataUrl);
+    setPendingImages([...retainedImages, ...canvasImageRefs.current]);
+    setAttachmentNotice(unavailable.length
+      ? (language === "en" ? "Unavailable references: " : "无法加入的引用：") + unavailable.join(", ")
+      : null);
+    textareaRef.current?.focus();
+  }, [canvasDraft, draftOwnerKey, encodedDraft, isSubmitPending, knowledgeOwnerKey, language, pendingImages, setAttachedFiles, setStoreInput]);
 
   useEffect(() => {
     if (!workspaceDraftsReady || !workspaceTurnQueue || isSubmitPending || draftOwnerKey !== knowledgeOwnerKey) return;
@@ -1860,12 +1908,17 @@ export default function Composer({
           {/* Attached files tags */}
           {attachedFiles.length > 0 && (
             <div className="flex flex-wrap gap-2 px-4 pt-3">
-              {attachedFiles.map((filePath: any) => (
-                <div key={attachmentIdentity(filePath)} className="flex items-center gap-1.5 bg-[#000000] border border-[var(--accent-subtle-border,#27272a)] text-[var(--accent-light,#a855f7)] text-[11px] font-mono px-2 py-1 rounded-md">
-                  <IconFile className="w-3.5 h-3.5" /> {displayName(filePath)}
-                  <button onClick={() => handleRemoveAttachedFile(filePath)} className="text-[#a1a1aa] hover:text-white ml-1"><IconClose className="w-3 h-3" /></button>
-                </div>
-              ))}
+              {attachedFiles.map((filePath: any) => {
+                const file = normalizeAttachedFile(filePath);
+                const canvasReference = file.id.startsWith(CANVAS_FILE_REFERENCE_ID_PREFIX);
+                const label = canvasReference ? file.path : displayName(filePath);
+                return (
+                  <div key={attachmentIdentity(filePath)} title={label} data-testid={canvasReference ? "composer-canvas-reference" : undefined} className="flex min-w-0 max-w-full items-center gap-1.5 bg-[#000000] border border-[var(--accent-subtle-border,#27272a)] text-[var(--accent-light,#a855f7)] text-[11px] font-mono px-2 py-1 rounded-md">
+                    <IconFile className="w-3.5 h-3.5 shrink-0" /> <span className="truncate">{label}</span>
+                    <button type="button" aria-label={language === "en" ? `Remove ${label}` : `移除 ${label}`} onClick={() => handleRemoveAttachedFile(filePath)} className="text-[#a1a1aa] hover:text-white ml-1"><IconClose className="w-3 h-3" /></button>
+                  </div>
+                );
+              })}
             </div>
           )}
 

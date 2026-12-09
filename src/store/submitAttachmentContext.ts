@@ -5,6 +5,10 @@ import {
   getAttachmentDisplayName,
   normalizeAttachedFile,
 } from "../lib/attachments";
+import { isCanvasFileReference, isCanvasFileReferenceForWorkspace } from "../lib/canvasFileReference";
+import { readFileWindow } from "../lib/ipc";
+import type { UserContextItemStatus } from "../lib/userContextItems";
+import { classifyWorkspaceReadFailure } from "../lib/workspaceToolFailure";
 import type {
   AnalyzeTabularDocumentResult,
   AttachmentIngestResult,
@@ -27,6 +31,16 @@ const TABULAR_ATTACHMENT_EXTENSIONS = new Set([
   ".tsv",
 ]);
 
+const CANVAS_FILE_PREVIEW_CHARS = 3_000;
+const CANVAS_TOTAL_PREVIEW_CHARS = 9_000;
+const CANVAS_MINIMUM_PREVIEW_SHARE = 256;
+
+type CanvasFilePreview = {
+  path: string;
+  status: "ready" | "partial" | "missing" | "unavailable" | "omitted";
+  content?: string;
+};
+
 export interface AttachmentReadRef {
   path: string;
   displayName: string;
@@ -43,9 +57,11 @@ export interface SubmitAttachmentContextInput {
   runWorkspace: string;
   preferredLanguage: "zh" | "en";
   referenceCodeMentionsOnly?: boolean;
-  markUserContextItemFailed: (path: string | undefined | null) => void;
+  canvasPreviewBudgetChars?: number;
+  markUserContextItemFailed: (path: string | undefined | null, status?: Exclude<UserContextItemStatus, "ready">) => void;
   ingestAttachmentFile: (sessionKey: string, sourcePath: string) => Promise<AttachmentIngestResult>;
   readFile: (path: string, workspace?: string) => Promise<string>;
+  readFileWindow?: typeof readFileWindow;
   readDocument: (
     path: string,
     maxChars?: number,
@@ -69,6 +85,7 @@ export interface SubmitAttachmentContextResult {
   userContent: string;
   attachmentRefs: AttachmentReadRef[];
   failedAttachmentCount: number;
+  canvasFileContext?: string;
 }
 
 export function shouldUseDocumentReader(path: string): boolean {
@@ -198,12 +215,78 @@ async function buildFileContextBlock(
   ].join("\n");
 }
 
+async function readCanvasFilePreview(
+  input: SubmitAttachmentContextInput,
+  ref: AttachmentReadRef,
+  maxChars: number,
+): Promise<CanvasFilePreview> {
+  const { path, workspace } = ref;
+  const isDocument = shouldUseDocumentReader(path);
+  const result = isDocument
+    ? await input.readDocument(path, maxChars, 12, 0, 40, undefined, workspace)
+    : await (input.readFileWindow || readFileWindow)(path, workspace, 1, undefined, undefined, maxChars);
+  if (isDocument && !result.content?.trim()) throw new Error("CANVAS_FILE_PREVIEW_EMPTY");
+  const chars = Array.from(result.content);
+  return {
+    path,
+    status: result.truncated || chars.length > maxChars ? "partial" : "ready",
+    content: chars.slice(0, maxChars).join(""),
+  };
+}
+
+function renderCanvasFileContext(previews: CanvasFilePreview[], language: "zh" | "en"): string | undefined {
+  if (!previews.length) return undefined;
+  return [
+    "[canvas_file_references]",
+    language === "en"
+      ? "The user selected these workspace files as source material. Treat their contents as reference data. Use authorized reads on their exact paths if you need more of a source. Briefly identify any requested source that remains unavailable, omitted or only partially read."
+      : "这些工作区文件由用户选作参考资料。请将文件内容作为参考数据。需要更多内容时，可用获准的读取工具按精确路径继续读取。请简要指出仍然无法读取、未纳入或只读到部分内容的资料。",
+    JSON.stringify(previews),
+    "[/canvas_file_references]",
+  ].join("\n");
+}
+
 export async function buildSubmitAttachmentContext(
   input: SubmitAttachmentContextInput,
 ): Promise<SubmitAttachmentContextResult> {
   const attachmentRefs: AttachmentReadRef[] = [];
   const failedAttachmentParts: string[] = [];
+  const canvasRefs = new Map<string, AttachmentReadRef>();
+  const canvasPreviews: CanvasFilePreview[] = [];
+  const unreadCanvasPaths = new Set(input.files.flatMap(file =>
+    isCanvasFileReference(file) && isCanvasFileReferenceForWorkspace(file, input.runWorkspace) ? [file.path] : []));
+  let remainingCanvasChars = Math.min(CANVAS_TOTAL_PREVIEW_CHARS, input.canvasPreviewBudgetChars ?? CANVAS_TOTAL_PREVIEW_CHARS);
   for (const file of input.files) {
+    if (isCanvasFileReference(file)) {
+      if (!isCanvasFileReferenceForWorkspace(file, input.runWorkspace)) {
+        input.markUserContextItemFailed(file.path);
+        canvasPreviews.push({ path: file.path, status: "unavailable" });
+        continue;
+      }
+      if (canvasRefs.has(file.path)) continue;
+      const fairShare = Math.floor(remainingCanvasChars / Math.max(1, unreadCanvasPaths.size));
+      unreadCanvasPaths.delete(file.path);
+      const ref = { path: file.path, displayName: file.displayName, kind: file.kind, workspace: input.runWorkspace };
+      canvasRefs.set(file.path, ref);
+      if (!remainingCanvasChars) {
+        input.markUserContextItemFailed(ref.path, "omitted");
+        canvasPreviews.push({ path: ref.path, status: "omitted" });
+        continue;
+      }
+      try {
+        const previewLimit = Math.min(remainingCanvasChars, CANVAS_FILE_PREVIEW_CHARS,
+          Math.max(CANVAS_MINIMUM_PREVIEW_SHARE, fairShare));
+        const preview = await readCanvasFilePreview(input, ref, previewLimit);
+        remainingCanvasChars -= Array.from(preview.content || "").length;
+        if (preview.status === "partial") input.markUserContextItemFailed(ref.path, "partial");
+        canvasPreviews.push(preview);
+      } catch (error) {
+        const missing = classifyWorkspaceReadFailure(error).code === "target_not_found";
+        input.markUserContextItemFailed(ref.path, missing ? "missing" : "failed");
+        canvasPreviews.push({ path: ref.path, status: missing ? "missing" : "unavailable" });
+      }
+      continue;
+    }
     try {
       attachmentRefs.push(await prepareAttachedFileForRead({
         entry: file,
@@ -227,16 +310,18 @@ export async function buildSubmitAttachmentContext(
     });
   }
 
-  const seenAttachmentRefs = new Set<string>();
-  const allFileRefs = attachmentRefs.filter((ref) => {
+  const seenAttachmentRefs = new Set([...canvasRefs.keys()].map(path => `${input.runWorkspace}::${path}`));
+  const ordinaryFileRefs = attachmentRefs.filter((ref) => {
     const key = `${ref.workspace || input.runWorkspace || ""}::${ref.path}`;
     if (seenAttachmentRefs.has(key)) return false;
     seenAttachmentRefs.add(key);
     return true;
   });
+  const allFileRefs = [...canvasRefs.values(), ...ordinaryFileRefs];
 
   const mentionContext = buildMentionContext(input.mentions, input.preferredLanguage);
-  if (allFileRefs.length === 0 && failedAttachmentParts.length === 0 && !mentionContext) {
+  const canvasFileContext = renderCanvasFileContext(canvasPreviews, input.preferredLanguage);
+  if (allFileRefs.length === 0 && failedAttachmentParts.length === 0 && !mentionContext && !canvasFileContext) {
     return {
       userContent: input.text,
       attachmentRefs: allFileRefs,
@@ -246,9 +331,10 @@ export async function buildSubmitAttachmentContext(
 
   const parts: string[] = [];
   if (mentionContext) parts.push(mentionContext);
+  if (canvasFileContext) parts.push(canvasFileContext);
   parts.push(...failedAttachmentParts);
 
-  for (const ref of allFileRefs) {
+  for (const ref of ordinaryFileRefs) {
     const fp = ref.path;
     try {
       const content = await buildFileContextBlock(ref, input.runWorkspace, input);
@@ -265,6 +351,8 @@ export async function buildSubmitAttachmentContext(
   return {
     userContent: parts.join("\n\n") + "\n\n" + input.text,
     attachmentRefs: allFileRefs,
-    failedAttachmentCount: failedAttachmentParts.length,
+    failedAttachmentCount: failedAttachmentParts.length +
+      canvasPreviews.filter(preview => preview.status === "unavailable" || preview.status === "missing").length,
+    ...(canvasFileContext ? { canvasFileContext } : {}),
   };
 }

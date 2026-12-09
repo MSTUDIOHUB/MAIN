@@ -9,6 +9,7 @@ import TurnTaskProgressCard from "./TurnTaskProgressCard";
 import { renderCompactMarkdownInline, renderCompactMarkdownText } from "./compactMarkdown";
 import type { ExplicitTurnTaskInput } from "../lib/chat/turnTaskProgressModel";
 import ActionCard from "./ActionCard";
+import { renderChatFileReferences } from "./ChatFileLink";
 import Composer from "./Composer";
 import JobListCard from "./JobListCard";
 import MarkdownRenderer from "./MarkdownRenderer";
@@ -187,6 +188,9 @@ function UserContextPillRow({
 }) {
   const visibleItems = Array.isArray(items) ? items.filter((item) => item?.label) : [];
   if (visibleItems.length === 0) return null;
+  const statusLabels = language === "en"
+    ? { missing: "File missing", failed: "Read failed", partial: "Partially read", omitted: "Not included" }
+    : { missing: "文件缺失", failed: "读取失败", partial: "部分读取", omitted: "未纳入" };
 
   return (
     <div data-testid="user-context-pill-row" className="mt-2 flex flex-wrap justify-end gap-1.5">
@@ -198,9 +202,8 @@ function UserContextPillRow({
         const canPreview = isImage && !!fullPreviewDataUrl;
         const label = item.label || (language === "en" ? `Image ${index + 1}` : `截图 ${index + 1}`);
         const displayLabel = isMention ? String(label).replace(/^@\s*/, "") : label;
-        const statusTitle = item.status === "failed"
-          ? language === "en" ? "Read failed" : "读取失败"
-          : item.path || label;
+        const readStatus = statusLabels[item.status] ?? "";
+        const statusTitle = readStatus ? `${item.path || label} · ${readStatus}` : item.path || label;
         const content = (
           <>
             {isImage && thumbnailDataUrl ? (
@@ -218,14 +221,14 @@ function UserContextPillRow({
               <IconFile className="h-3.5 w-3.5" />
             )}
             <span className="max-w-[180px] truncate">{displayLabel}</span>
-            {item.status === "failed" && (
-              <span className="text-[#fbbf24]">{language === "en" ? "failed" : "失败"}</span>
+            {readStatus && (
+              <span>{readStatus}</span>
             )}
           </>
         );
         const className = [
           `inline-flex ${isImage && thumbnailDataUrl ? "h-10" : "h-7"} max-w-full items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-mono transition-colors`,
-          item.status === "failed"
+          readStatus
             ? "border-[rgba(251,191,36,0.28)] bg-[rgba(251,191,36,0.10)] text-[#fbbf24]"
             : "border-[#27272a] bg-[#09090b] text-[#d4d4d8]",
           canPreview ? "cursor-pointer hover:border-[#3f3f46] hover:bg-[#18181b] hover:text-white" : "cursor-default",
@@ -236,6 +239,7 @@ function UserContextPillRow({
             key={item.id || `${item.kind}-${index}`}
             type="button"
             data-testid="user-context-pill"
+            data-context-status={item.status}
             className={className}
             title={statusTitle}
             onClick={() => onPreviewImage(
@@ -248,6 +252,7 @@ function UserContextPillRow({
           <span
             key={item.id || `${item.kind}-${index}`}
             data-testid="user-context-pill"
+            data-context-status={item.status}
             className={className}
             title={statusTitle}
           >
@@ -710,6 +715,7 @@ function TurnActivityNotice({
             content={resolvedThoughtSummaryText}
             baseFontSize={chatFontSize}
             sourceId="turn-activity-thought-summary"
+            linkWorkspaceFiles
           />
         </div>
       )}
@@ -863,6 +869,7 @@ function ThoughtBlock({
           content={resolvedSummaryText}
           baseFontSize={chatFontSize}
           sourceId={`thought-${block.id ?? "current"}`}
+          linkWorkspaceFiles
         />
 
         {/* Accordion for Raw Reasoning */}
@@ -1816,10 +1823,12 @@ function AgentContentBlock({
   block,
   language,
   chatFontSize,
+  onSaveToCanvas,
 }: {
   block: any;
   language: "zh" | "en";
   chatFontSize: number;
+  onSaveToCanvas?: (markdown: string) => void;
 }) {
   const showReasoningDebug = useAppStore((s) => s.config.reasoningDisplay !== "hidden");
   const lastFailedAttempt = block.failedAttempts && block.failedAttempts.length > 0
@@ -1976,6 +1985,7 @@ function AgentContentBlock({
                 baseFontSize={chatFontSize}
                 sourceId={`agent-${block.id}-${segIdx}`}
                 presentation={block.visibility === "assistant_update" ? "assistant_update" : "document"}
+                linkWorkspaceFiles
               />
             );
           })
@@ -2080,6 +2090,21 @@ function AgentContentBlock({
         style={{ fontSize: `${chatFontSize}px` }}
       >
         {innerBody}
+        {onSaveToCanvas && <button
+          type="button"
+          className="canvas-add-reply"
+          onClick={() => {
+            const markdown = parseMessageContent(displaySourceContent)
+              .filter(segment => segment.type === "text")
+              .map(segment => sanitizeVisibleAssistantText(segment.content))
+              .filter(Boolean)
+              .join("\n\n")
+              .trim();
+            if (markdown) onSaveToCanvas(markdown);
+          }}
+        >
+          {language === "en" ? "Add to canvas" : "加入画布"}
+        </button>}
       </div>
     </div>
   );
@@ -2187,6 +2212,9 @@ export default function ChatArea({
   onSendMessage,
   onQuickReply,
   onOpenSkills,
+  canvasMode = false,
+  canvasDraft,
+  onSaveCanvasReply,
 }) {
   const language = config.language === "en" ? "en" : "zh";
   const effectiveThemeMode = useEffectiveThemeMode();
@@ -3043,15 +3071,17 @@ export default function ChatArea({
 
     if (tab === "file") {
       if (!currentWorkspace) return;
+      if (canvasMode) closeRightPanel();
       openFileTreePanel();
       return;
     }
+    if (canvasMode && showFilePanel) closeFilePanel();
     if (tab === "subagents") {
       openSubagentsPanel();
       return;
     }
     openRightPanelTab(tab);
-  }, [closeFilePanel, closeRightPanel, currentWorkspace, openFileTreePanel, openRightPanelTab, openSubagentsPanel, rightPanelTab, showDiff, showFilePanel, showPlanPanel, showTerminal]);
+  }, [canvasMode, closeFilePanel, closeRightPanel, currentWorkspace, openFileTreePanel, openRightPanelTab, openSubagentsPanel, rightPanelTab, showDiff, showFilePanel, showPlanPanel, showTerminal]);
 
   const renderBlock = (block, index) => {
     if (block.type === "user") {
@@ -3129,7 +3159,7 @@ export default function ChatArea({
                   lineHeight: `${Math.max(22, Math.round(resolvedChatFontSize * 1.7))}px`,
                 }}
               >
-                {displaySkillMentions(block.content)}
+                {renderChatFileReferences(displaySkillMentions(block.content), currentWorkspace)}
               </div>
             )}
             <UserContextPillRow
@@ -3212,6 +3242,7 @@ export default function ChatArea({
                 content={block.content}
                 baseFontSize={resolvedChatFontSize}
                 sourceId={`system-${block.id}`}
+                linkWorkspaceFiles
               />
             </div>
           </div>
@@ -3338,12 +3369,23 @@ export default function ChatArea({
       const finalDraft = block.visibility === "assistant_final" && !block.streaming
         ? resolvePlanDraftFromAggregate(checkpointAggregate)
         : null;
+      const legacyTurn = !block.visibility && onSaveCanvasReply && conversationTurns.find(turn => turn.id === block.turnId);
+      const legacyFinal = legacyTurn && !block.streaming && !block.hiddenProcess &&
+        (isConversationTurnRuntimeClosed(legacyTurn.runtimeOutcome) || legacyTurn.status === "done" || legacyTurn.status === "completed_with_changes") &&
+        [...taskFlow].reverse().find(item => item.turnId === block.turnId && item.type === "agent" &&
+          !item.streaming && !item.hiddenProcess && hasRenderableAgentBlock(item)) === block;
+      const canSaveCanvasReply = onSaveCanvasReply && activeSessionKey && !block.streaming &&
+        (block.visibility === "assistant_final" || legacyFinal) && hasRenderableAgentBlock(block);
       return (
         <AgentContentBlock
           key={`${block.id}-${index}`}
           block={finalDraft ? { ...block, content: formatSavedPlanDraftForDisplay(block.content, finalDraft) } : block}
           language={language}
           chatFontSize={resolvedChatFontSize}
+          onSaveToCanvas={canSaveCanvasReply ? markdown => onSaveCanvasReply({
+            markdown,
+            source: { sessionKey: activeSessionKey, turnId: block.turnId, messageId: String(block.id) },
+          }) : undefined}
         />
       );
     }
@@ -4666,7 +4708,7 @@ export default function ChatArea({
   }, [hasIntentDecisionCapsule, hasTranscript, isAutoScroll, shouldShowMainCapsule]);
 
   return (
-    <div ref={chatAreaRef} className="relative flex min-w-0 flex-1 flex-col bg-[#000000]">
+    <div ref={chatAreaRef} data-workbench-panel="chat" className="relative flex min-w-0 flex-1 flex-col bg-[#000000]">
       <div className="h-[48px] shrink-0 border-b border-[#27272a] bg-[#000000] px-4 flex items-center justify-between select-none" data-tauri-drag-region>
         <button data-testid={"model-settings-button"} onClick={() => {
 
@@ -4935,7 +4977,7 @@ export default function ChatArea({
                             <div className="flex items-start gap-2">
                               <span className="mt-[2px] shrink-0 text-[12px] font-medium">{index + 1}.</span>
                               <div className="min-w-0 flex-1 [&_.markdown-body]:text-[12px] [&_.markdown-body]:leading-6 [&_.markdown-body_p]:mb-0 [&_.markdown-body_p]:text-inherit [&_.markdown-body_strong]:text-inherit [&_.markdown-body_code]:align-baseline">
-                                <MarkdownRenderer content={task.text} baseFontSize={12} />
+                                <MarkdownRenderer content={task.text} baseFontSize={12} linkWorkspaceFiles />
                                 {capsuleProgressMode === "plan" && task.validationStatus !== "none" && !task.complete && (
                                   <div className={`mt-1 text-[10px] leading-4 ${
                                     task.validationStatus === "user" ? "text-[#fbbf24]" : "text-[#93c5fd]"
@@ -5119,6 +5161,7 @@ export default function ChatArea({
         activeSessionKey={activeSessionKey}
         composerShellRef={composerShellRef}
         chatFontSize={resolvedChatFontSize}
+        canvasDraft={canvasDraft}
       />
       <UserImagePreviewModal
         item={previewImageItem}

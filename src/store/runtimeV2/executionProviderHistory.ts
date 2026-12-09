@@ -14,6 +14,7 @@ import {
 } from "../../lib/agentSkills";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
 import { extractExactReadFileWindow } from "../../lib/readFileWindow";
+import { MAX_TURN_IMAGE_PARTS } from "../../lib/visualContext";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
 import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
 import { approvedContinuationSkillHistory } from "./executionSkillHistory";
@@ -603,7 +604,7 @@ function conversationContent(
       const text = conversationText(part.text);
       return text ? [{ type: "text", text }] : [];
     }
-    if (part.type === "image_url" && images < 4) {
+    if (part.type === "image_url" && images < MAX_TURN_IMAGE_PARTS) {
       images += 1;
       return [part];
     }
