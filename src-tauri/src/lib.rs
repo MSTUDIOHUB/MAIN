@@ -37,6 +37,7 @@ use std::os::raw::c_int;
 use std::os::unix::process::CommandExt;
 
 mod agent_skills;
+mod canvas_assets;
 mod canvas_store;
 pub mod code_ast;
 pub mod critic;
@@ -14342,6 +14343,10 @@ pub fn run() {
             canvas_store::load_canvas_board,
             canvas_store::save_canvas_board,
             canvas_store::read_canvas_image,
+            canvas_assets::ingest_canvas_asset_file,
+            canvas_assets::ingest_canvas_asset_bytes,
+            canvas_assets::read_canvas_asset_content,
+            canvas_assets::promote_canvas_asset_to_workspace,
             save_plan_document,
             read_plan_document,
             list_plan_documents,

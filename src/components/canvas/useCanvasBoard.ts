@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useReducer, useRef } from "react";
-import { createCanvasBoard, type CanvasBoard } from "../../lib/canvasBoard";
+import { createCanvasBoard, normalizeCanvasBoard, type CanvasBoard } from "../../lib/canvasBoard";
 import { loadCanvasBoard, saveCanvasBoard } from "../../lib/canvasStorage";
 import { safeConfirmAsync } from "../../lib/safeConfirm";
 
@@ -23,7 +23,7 @@ async function loadBoard(scope: string, entry: BoardEntry, notify: () => void) {
   notify();
   try {
     const loaded = await loadCanvasBoard(scope);
-    entry.board = loaded?.board ?? createCanvasBoard();
+    entry.board = loaded?.board ? normalizeCanvasBoard(loaded.board) : createCanvasBoard();
     entry.saved = entry.board;
     entry.revision = loaded?.revision ?? 0;
   } catch (error) {

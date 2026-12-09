@@ -956,7 +956,12 @@ export default function Sidebar({
       style={surfaceMenuAnchor ? { position: "fixed", left: (surfaceMenuRailEdge ?? surfaceMenuAnchor.right) + 8, top: surfaceMenuAnchor.top, zIndex: 72 } : undefined}
       onBlur={event => {
         const target = event.relatedTarget as Node | null;
-        if (!surfaceMenuRef.current?.contains(target) && !event.currentTarget.contains(target)) setSurfaceMenuOpen(false);
+        // WebKit can blur the focused item before a pointer click on another
+        // button without moving focus to that button. Outside clicks are
+        // handled by the document pointer listener.
+        if (target && !surfaceMenuRef.current?.contains(target) && !event.currentTarget.contains(target)) {
+          setSurfaceMenuOpen(false);
+        }
       }}
       onKeyDown={event => {
         if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
