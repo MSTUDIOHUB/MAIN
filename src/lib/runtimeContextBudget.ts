@@ -1,3 +1,14 @@
+import {
+  RUNTIME_CONTEXT_BUDGET_EXCEEDED,
+  RuntimeContextBudgetExceededError,
+  isRuntimeContextBudgetExceededError,
+} from "./runtimeContextBudgetError";
+export {
+  RUNTIME_CONTEXT_BUDGET_EXCEEDED,
+  RuntimeContextBudgetExceededError,
+  isRuntimeContextBudgetExceededError,
+};
+
 import { invoke } from "@tauri-apps/api/core";
 import type { AgentMessage } from "./agentMessages";
 import {
@@ -416,7 +427,9 @@ export function boundRuntimeMessageGroupsToInputBudget(
     result = result.filter((message) => !removed.has(message));
   }
   if (measureMessages(result) > budget) {
-    throw new Error("RUNTIME_CONTEXT_BUDGET_EXCEEDED: current objective, evidence and authority do not fit the Run input budget");
+    throw new RuntimeContextBudgetExceededError(
+      "RUNTIME_CONTEXT_BUDGET_EXCEEDED: current objective, evidence and authority do not fit the Run input budget",
+    );
   }
   return result;
 }

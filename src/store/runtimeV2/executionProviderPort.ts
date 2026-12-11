@@ -1,5 +1,6 @@
 import { runtimeV2ProviderOmittedKnowledgeCanReplay } from "./providerReadReceipts";
 import { parseSourceNavigationReceipt } from "../../lib/sourceNavigation";
+import { sha256Hex } from "../../lib/sha256";
 import { runtimeV2BoundEditorObservation } from "./executionAuthorizationContext";
 import { UNITY_GAME_VIEW_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { runtimeV2UnityGameViewMessage } from "./executionUnityGameView";
@@ -51,6 +52,10 @@ import {
 } from "./executionProviderRequest";
 import { runtimeV2ExecutionProviderDeadlineAt } from "./executionProviderRequestPolicy";
 import { normalizeRuntimeV2ProviderToolCalls } from "./executionProviderTools";
+import {
+  admitRuntimeV2BatchWithReadBudget,
+  resolvePreliminaryRuntimeV2ReadShare,
+} from "./executionBatchReadBudget";
 import {
   buildRuntimeV2RepeatedActionReceipts,
   runtimeV2DeferredToolReceipts,
@@ -153,7 +158,7 @@ export function createRuntimeV2ProviderPort(
         // Therefore the current supported transport is never interrupted by a
         // shorter adapter retry timer.
         try {
-          const { reasoningActionScope, ...providerResult } = await executeRuntimeV2ProviderWithDeadline<Awaited<ReturnType<typeof requestRuntimeV2ProviderOnce>>>({
+          const { reasoningActionScope, nextRequestReadBudget, ...providerResult } = await executeRuntimeV2ProviderWithDeadline<Awaited<ReturnType<typeof requestRuntimeV2ProviderOnce>>>({
             ports: input,
             command,
             requestDeadlineAt,
@@ -300,7 +305,11 @@ export function createRuntimeV2ProviderPort(
           );
           const schedulingCalls = result.toolCalls.map(call => runtimeV2BoundEditorObservation(input, call.name, call.arguments)
             ? { ...call, boundEditorObservation: true as const } : call);
-          const readShare = Math.floor((input.context.runtimeContextBudget?.readWindowChars ?? 12_000) / runtimeV2ParallelReadCount(schedulingCalls));
+          const staticReadWindowChars = input.context.runtimeContextBudget?.readWindowChars ?? 12_000;
+          const readShare = resolvePreliminaryRuntimeV2ReadShare({
+            schedulingCalls, coveredReadReceipts, providerResult, nextRequestReadBudget, staticReadWindowChars,
+            assistantReasoning: input.live.latestProviderAssistantReasoning,
+          });
           result = { ...result, toolCalls: schedulingCalls };
           const completedIdentities = new Set(
             completedRuntimeV2ProviderToolCallIdentities(
@@ -448,48 +457,30 @@ export function createRuntimeV2ProviderPort(
             });
             return result;
           }
-          const selectedCalls = batch.accepted;
-          const acceptedCalls = new Set(selectedCalls);
-          const discardedCalls = result.toolCalls.filter(
-            (call) => !acceptedCalls.has(call),
+          const { selectedCalls, discardedCalls, freshReadCallKeys } = admitRuntimeV2BatchWithReadBudget({
+            batchAccepted: batch.accepted, allCalls: schedulingCalls, batchFreshReadCalls: batch.freshReadCalls,
+            batchSelection: batch.selection, coveredReadReceipts, providerResult, nextRequestReadBudget,
+            staticReadWindowChars, turnId: command.run.turnId, runId: command.run.runId, logStoreEvent: input.logStoreEvent,
+            assistantReasoning: input.live.latestProviderAssistantReasoning,
+          });
+          const coveredReads = selectedCalls.map((call) =>
+            freshReadCallKeys.has(`${call.id}\u0000${call.name}`)
+              ? null
+              : coveredReadReceipts.get(runtimeV2ProviderToolCallIdentity(call)) ?? null,
           );
-          if (discardedCalls.length > 0) {
-            input.logStoreEvent("runtime_v2_provider_tool_batch_normalized", {
-              turnId: command.run.turnId,
-              runId: command.run.runId,
-              acceptedToolName: selectedCalls[0]?.name || null,
-              acceptedToolNames: selectedCalls.map((call) => call.name),
-              discardedToolNames: discardedCalls.map((call) => call.name),
-              batchSelection: batch.selection,
-            });
-          }
-          const freshReadCalls = new Set(batch.freshReadCalls);
-          const coveredReads = selectedCalls.map((call) => ({
-            receipt: freshReadCalls.has(call) ? null : coveredReadReceipts.get(
-              runtimeV2ProviderToolCallIdentity(call),
-            ) || null,
-          }));
-          const scopedCalls = scopeRuntimeV2ProviderToolCallIds(
-            selectedCalls,
-            () => input.nextId("provider-tool-call"),
-          );
+          const scopedCalls = scopeRuntimeV2ProviderToolCallIds(selectedCalls.map((call, index) => {
+            const receipt = coveredReads[index];
+            return receipt ? { ...call, reusedReadReceiptDigest: sha256Hex(receipt) } : call;
+          }), () => input.nextId("provider-tool-call"));
           if (!signal.aborted && scopedCalls.length > 0 && reasoningActionScope) {
             input.live.actionReasoningScope = reasoningActionScope;
           }
-          const parallelReadCount =
-            runtimeV2ParallelReadCount(scopedCalls);
-          scopedCalls.forEach((call) => {
-            input.live.parallelReadCountByToolCallId.set(
-              call.id,
-              parallelReadCount,
-            );
-          });
+          const parallelReadCount = runtimeV2ParallelReadCount(scopedCalls);
+          scopedCalls.forEach((call) => { input.live.parallelReadCountByToolCallId.set(call.id, parallelReadCount); });
           const deferredReceipts = discardedCalls.length
             ? runtimeV2DeferredToolReceipts({
-                calls: discardedCalls,
-                nextId: () => input.nextId("provider-deferred-tool-call"),
-                workspace: input.context.runWorkspace || "",
-                sourceAlreadyVisibleIdentities,
+                calls: discardedCalls, nextId: () => input.nextId("provider-deferred-tool-call"),
+                workspace: input.context.runWorkspace || "", sourceAlreadyVisibleIdentities,
                 observed: input.live.latestProviderRequestRejectedIdentities,
               })
             : undefined;
@@ -503,8 +494,7 @@ export function createRuntimeV2ProviderPort(
           }
           scopedCalls.forEach((call, index) => {
             const covered = coveredReads[index];
-            if (!covered?.receipt) return;
-            input.live.coveredReadToolResults.set(call.id, covered.receipt);
+            if (covered) input.live.coveredReadToolResults.set(call.id, covered);
           });
           rememberRuntimeV2ProviderResult(input, result, command, tools);
           input.logStoreEvent("runtime_v2_provider_result", {

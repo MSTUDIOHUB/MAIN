@@ -29,6 +29,7 @@ MAIN 的公开版本说明保存在 `docs/releases/`，网站手册可以把这�
 
 版本说明按新到旧排列。安装包是否已发布，以公开 Releases 页面为准：
 
+- [2.6.1](../releases/Release_Notes_2.6.1_ZH.md) · 长任务上下文预算与恢复、Plan 实时进度、Unity MCP 和 C# 验收。
 - [2.6.0](../releases/Release_Notes_2.6.0_ZH.md)
 - [2.5.2](../releases/Release_Notes_2.5.2_ZH.md)
 - [2.5.1](../releases/Release_Notes_2.5.1_ZH.md)

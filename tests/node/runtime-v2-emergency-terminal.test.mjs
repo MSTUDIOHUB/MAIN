@@ -61,6 +61,20 @@ const { PlanCheckpointTerminalReserveError, PlanLedger } = loadTs(
 const { recoverRuntimeV2PlanCheckpointBoundary, restoreRuntimeV2PlanEmergencyTerminal } = loadTs(
   path.join(workspaceRoot, "src/store/runtimeV2/planCheckpointRecovery.ts"),
 );
+const {
+  settleExecuteCheckpointBoundary,
+  restoreRuntimeV2ExecuteEmergencyTerminal,
+} = loadTs(
+  path.join(workspaceRoot, "src/store/runtimeV2/executeCheckpointRecovery.ts"),
+);
+const {
+  verifyRuntimeV2TerminalProjectionPublished,
+} = loadTs(
+  path.join(workspaceRoot, "src/store/runtimeV2/terminalViewPublication.ts"),
+);
+const { runSubmitRuntimeV2Execute } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executeRunner.ts"));
+const { commitCanceledTurn } = loadTs(path.join(workspaceRoot, "src/store/commitCanceledTurn.ts"));
+const { captureCanceledTurnControlPlaneFence } = loadTs(path.join(workspaceRoot, "src/lib/canceledTurnProjection.ts"));
 const { beginSessionCancellation } = loadTs(path.join(workspaceRoot, "src/store/sessionCancellationBarrier.ts"));
 
 const owner = {
@@ -76,7 +90,7 @@ const run = {
   turnId: owner.turnId,
   runId: "run-emergency",
   parentRunId: null,
-  attemptId: "attempt-emergency",
+  attemptId: "run-emergency",
 };
 let eventOrdinal = 0;
 
@@ -523,4 +537,443 @@ test("a full 2048-event ledger closes as error without raising the boundary", as
     ).disposition,
     "conflict",
   );
+});
+
+function fullExecuteAggregate(targetCount = runtime.MAX_RUNTIME_V2_CHECKPOINT_EVENTS) {
+  let aggregate = activeAggregate("execute");
+  while (aggregate.events.length < targetCount) {
+    const id = `exec-fill-${aggregate.nextSequence}`;
+    aggregate = runtime.transition(
+      aggregate,
+      nextEvent(aggregate, "projection.published", {
+        run,
+        audience: "timeline",
+        projectionId: id,
+        projection: {
+          id,
+          audience: "timeline",
+          markdown: id,
+          kind: "timeline",
+          dedupeKey: id,
+        },
+      }),
+    );
+  }
+  return aggregate;
+}
+
+function executeBoundaryHarness({
+  checkpoint = checkpointFor(activeAggregate("execute")),
+  persistFailure,
+  language = "zh",
+  markerRun = run,
+  abortCtrl = new AbortController(),
+  envelope,
+  initialTaskFlow = [],
+  initialRuntimeEvents = [],
+  projectionOverride,
+} = {}) {
+  const initial = recordedState(checkpoint);
+  let taskId = 100;
+  initial.config = {
+    ...initial.config,
+    language,
+    activeProfile: "local",
+    local: { provider: "fixture", model: "fixture" },
+  };
+  initial.harnessRunMarker = { ...markerRun, status: "running", instanceId: "fixture-instance", startedAt: 1 };
+  initial.currentTurnId = owner.turnId;
+  initial._nextTaskId = () => ++taskId;
+  initial.runtimeEvents = initialRuntimeEvents;
+  initial.conversationTurns = [{
+    id: owner.turnId,
+    clientSubmissionId: owner.clientSubmissionId,
+    userPrompt: "Repair the fixture",
+    title: "Emergency execute fixture",
+    status: "executing",
+    blockIds: initialTaskFlow.map((b) => b.id),
+    elapsedTime: 0,
+  }];
+  initial.taskFlow = initialTaskFlow;
+  initial.agentMessages = [];
+  initial.isGenerating = true;
+  initial.agentStatus = "running";
+  initial.abortController = abortCtrl;
+  initial.activeActionRequest = null;
+  initial.pendingToolCall = null;
+  if (envelope) {
+    initial.runtimeV2EmergencyTerminalEnvelopes[owner.turnId] = envelope;
+  }
+  const harness = adapterHarness({ state: initial, persistFailure });
+  const runner = {
+    get: harness.getState,
+    set: harness.setState,
+    context: {
+      runScopeKey: owner.workspaceKey,
+      runSessionId: 41,
+      runSessionKey: owner.sessionKey,
+      runSessionEpoch: owner.sessionEpoch,
+      runWorkspace: "",
+      turnId: owner.turnId,
+      uiDisplayTurnId: owner.turnId,
+      harnessRunId: run.runId,
+      phaseLanguage: language,
+      abortCtrl,
+      turnInputContextSignals: { imageParts: 0, mentionedFilePaths: [], attachedFilePaths: [], subagentPreference: "unspecified" },
+    },
+    getSessionRevisionToken: () => harness.getState().sessionRevisionToken,
+    sanitizeTaskBlocksForPersist: (blocks) => blocks,
+    buildSessionRuntimeSnapshot: (candidate) => ({
+      runtimeV2Checkpoints: candidate.runtimeV2Checkpoints,
+    }),
+    publishOwnerScopedRuntimeProjection: ({ projectedState, durableState }) => {
+      harness.setState(durableState || projectedState);
+      return { published: true, disposition: "published" };
+    },
+    persistSessionRecord: async (_scope, patch) => {
+      harness.persisted.push(patch);
+      const failure = typeof persistFailure === "function" ? persistFailure(patch) : persistFailure;
+      if (failure) throw failure;
+      return { ...patch, storageRevision: 3 };
+    },
+    logStoreEvent: (event, data) => harness.logs.push({ event, data }),
+  };
+  const baseProjection = createRuntimeV2ProjectionPort({
+    get: harness.getState,
+    set: harness.setState,
+    language,
+    nextTaskId: () => ++taskId,
+    logStoreEvent: runner.logStoreEvent,
+  });
+  const projectionPort = projectionOverride ? projectionOverride(baseProjection, harness) : baseProjection;
+  const recoveryInput = {
+    runner,
+    identity: { turn: owner, run },
+    checkpointPort: harness.port,
+    projectionPort,
+    cancellation: {
+      isPending: () => false,
+      waitForTerminal: async () => false,
+      dispose: () => {},
+    },
+  };
+  return { ...harness, runner, projectionPort, recoveryInput };
+}
+
+function stopExecuteHarness(harness) {
+  const { runner } = harness;
+  const target = { sessionKey: owner.sessionKey, turnId: owner.turnId, runId: run.runId };
+  return commitCanceledTurn({
+    ...target,
+    scopeKey: owner.workspaceKey,
+    sessionId: runner.context.runSessionId,
+    reason: "user_canceled",
+    message: "The user clicked Stop.",
+    controlPlaneFence: captureCanceledTurnControlPlaneFence({ ...target, state: runner.get() }),
+    nextTaskId: runner.get()._nextTaskId,
+    sessionGet: runner.get,
+    getSessionRevisionToken: runner.getSessionRevisionToken,
+    persistProjection: async (state) => state,
+    publishProjection: runner.publishOwnerScopedRuntimeProjection,
+  });
+}
+
+test("Execute 2048-event ledger saturation commits emergency terminal, publishes and verifies UI as error or partial", async () => {
+  // Error case (no verified mutations)
+  const errorCheckpoint = checkpointFor(fullExecuteAggregate());
+  const errorHarness = executeBoundaryHarness({ checkpoint: errorCheckpoint, language: "en" });
+  const errorSettlement = await runSubmitRuntimeV2Execute(errorHarness.runner);
+  assert.equal(errorSettlement.disposition, "projected");
+  assert.equal(errorSettlement.outcome.status, "completed");
+  assert.equal(errorSettlement.outcome.resultKind, "error");
+  const errorState = errorHarness.getState();
+  assert.equal(
+    verifyRuntimeV2TerminalProjectionPublished(errorState, run, { resultKind: "error" }),
+    true,
+    "UI store invariants must all pass before returning projected",
+  );
+  assert.equal(errorState.isGenerating, false);
+  assert.equal(errorState.agentStatus, "error");
+  assert.equal(errorState.abortController, null);
+  assert.equal(errorState.harnessRunMarker.status, "completed");
+  assert.equal(errorState.harnessRunMarker.terminalResultKind, "error");
+  assert.equal(errorState.conversationTurns[0].status, "error");
+  assert.equal(errorState.conversationTurns[0].runtimeOutcome.runId, run.runId);
+  assert.equal(
+    errorState.taskFlow.filter((b) => b.type === "agent" && b.turnId === owner.turnId && b.visibility === "assistant_final").length,
+    1,
+  );
+  assert.equal(errorState.runtimeEvents.filter((e) => e.type === "run.completed" && e.runId === run.runId).length, 1);
+  assert.equal(errorState.runtimeEvents.filter((e) => e.type === "turn.completed" && e.turnId === owner.turnId).length, 1);
+  assert.equal(errorState.runtimeV2Checkpoints[owner.turnId].events.length, 2048);
+
+  // Partial case (has verified net workspace edits)
+  const partialCheckpoint = checkpointFor(fullExecuteAggregate());
+  const partialHarness = executeBoundaryHarness({ checkpoint: partialCheckpoint, language: "zh" });
+  const partialSettlement = await settleExecuteCheckpointBoundary(partialHarness.recoveryInput, {
+    reasonCode: "checkpoint_event_budget_exceeded",
+    hasMutation: true,
+  });
+  assert.equal(partialSettlement.disposition, "projected");
+  assert.equal(partialSettlement.outcome.resultKind, "partial");
+  assert.equal(
+    verifyRuntimeV2TerminalProjectionPublished(partialHarness.getState(), run, { resultKind: "partial" }),
+    true,
+  );
+  assert.equal(partialHarness.getState().conversationTurns[0].status, "done");
+});
+
+function interruptedCanonicalCheckpoint(aggregate = activeAggregate("execute")) {
+  aggregate = runtime.transition(
+    aggregate,
+    nextEvent(aggregate, "phase.changed", {
+      run,
+      phase: "finalizing",
+      reason: "canonical verification finished",
+    }),
+  );
+  const outcome = {
+    resultKind: "success",
+    reason: "Canonical verification passed cleanly.",
+    completedAt: aggregate.updatedAt + 1,
+    finalProjectionId: "canonical-final-1",
+  };
+  aggregate = runtime.transition(aggregate, nextEvent(aggregate, "run.completed", { run, outcome }));
+  return { checkpoint: checkpointFor(aggregate), outcome };
+}
+
+test("Execute resumes the durable canonical terminal transaction when its ledger has room", async () => {
+  const { checkpoint, outcome } = interruptedCanonicalCheckpoint();
+  const harness = executeBoundaryHarness({ checkpoint, language: "en" });
+  const settlement = await runSubmitRuntimeV2Execute(harness.runner);
+  assert.equal(settlement.disposition, "projected");
+  assert.equal(settlement.outcome.resultKind, "success");
+  assert.equal(settlement.reason, "Canonical verification passed cleanly.");
+  assert.deepEqual(harness.getState().runtimeV2EmergencyTerminalEnvelopes, {});
+  assert.equal(
+    verifyRuntimeV2TerminalProjectionPublished(harness.getState(), run, outcome),
+    true,
+  );
+  const ledger = harness.getState().runtimeV2Checkpoints[owner.turnId].events;
+  assert.deepEqual(ledger.slice(-3).map((e) => e.type), ["run.completed", "projection.published", "turn.completed"]);
+  assert.equal(ledger.at(-2).projectionId, outcome.finalProjectionId);
+  assert.equal(ledger.at(-1).outcome.finalProjectionId, outcome.finalProjectionId);
+});
+
+test("Execute projects committed canonical success when a full ledger prevents its terminal acknowledgments", async () => {
+  const { checkpoint, outcome } = interruptedCanonicalCheckpoint(fullExecuteAggregate(runtime.MAX_RUNTIME_V2_CHECKPOINT_EVENTS - 2));
+  const harness = executeBoundaryHarness({ checkpoint, language: "en" });
+  const settlement = await runSubmitRuntimeV2Execute(harness.runner);
+  assert.equal(settlement.disposition, "projected");
+  assert.equal(settlement.outcome.resultKind, "success");
+  assert.equal(settlement.reason, outcome.reason);
+  assert.deepEqual(harness.getState().runtimeV2EmergencyTerminalEnvelopes, {});
+  assert.equal(verifyRuntimeV2TerminalProjectionPublished(harness.getState(), run, outcome), true);
+  assert.equal(harness.getState().runtimeV2Checkpoints[owner.turnId].events.length, 2048);
+  const terminalLog = harness.logs.find(
+    (entry) => entry.event === "runtime_v2_execute_checkpoint_terminal",
+  );
+  assert.equal(terminalLog?.data?.canonicalOutcome, true);
+  assert.equal(terminalLog?.data?.finalProjectionId, outcome.finalProjectionId);
+});
+
+test("Execute returns a scoped projection failure when emergency storage is unavailable", async () => {
+  const checkpoint = checkpointFor(fullExecuteAggregate());
+  const harness = executeBoundaryHarness({ checkpoint, persistFailure: Error("storage unavailable") });
+  const settlement = await runSubmitRuntimeV2Execute(harness.runner);
+  assert.equal(settlement.disposition, "projection_failed");
+  assert.equal(settlement.identity.runId, run.runId);
+  assert.equal(settlement.currentOwner.harnessRunId, run.runId);
+  assert.equal(harness.getState().harnessRunMarker.status, "running", "the outer owner must release the UI");
+  assert.deepEqual(harness.getState().runtimeV2EmergencyTerminalEnvelopes, {});
+  assert.deepEqual(harness.getState().taskFlow, []);
+  assert.equal(harness.getState().runtimeV2Checkpoints[owner.turnId].events.length, checkpoint.events.length);
+});
+
+test("Execute emergency storage failure does not settle a new owner", async () => {
+  const checkpoint = checkpointFor(fullExecuteAggregate());
+  const successor = { ...run, runId: "successor", status: "running" };
+  const harness = executeBoundaryHarness({
+    checkpoint,
+    persistFailure: (patch) => {
+      if (!patch.runtimeSnapshot?.runtimeV2EmergencyTerminalEnvelopes) return;
+      harness.setState({ harnessRunMarker: successor });
+      return Error("storage unavailable");
+    },
+  });
+  const settlement = await runSubmitRuntimeV2Execute(harness.runner);
+  assert.equal(settlement.disposition, "superseded");
+  assert.equal(settlement.currentOwner.harnessRunId, successor.runId);
+  assert.equal(harness.getState().harnessRunMarker, successor);
+  assert.equal(harness.getState().isGenerating, true);
+  assert.deepEqual(harness.getState().taskFlow, []);
+  assert.equal(harness.persisted.filter((patch) => patch.runtimeSnapshot?.runtimeV2EmergencyTerminalEnvelopes).length, 1);
+});
+
+test("Execute restart restoration publishes and verifies an already-persisted emergency terminal envelope", async () => {
+  const checkpoint = checkpointFor(fullExecuteAggregate());
+  const envelope = runtime.createRuntimeV2EmergencyTerminalEnvelope({
+    owner,
+    run,
+    resultKind: "partial",
+    reasonCode: "checkpoint_event_budget_exceeded",
+    language: "zh",
+    at: 1_800_000_000_001,
+    lastRevision: checkpoint.revision,
+    hasMutation: true,
+  });
+  const harness = executeBoundaryHarness({ checkpoint, envelope, language: "zh" });
+  // UI is still unprojected / spinning at restart entry
+  assert.equal(harness.getState().isGenerating, true);
+  assert.equal(harness.getState().runtimeEvents.length, 0);
+
+  const restored = await restoreRuntimeV2ExecuteEmergencyTerminal(harness.recoveryInput);
+  assert.ok(restored);
+  assert.equal(restored.disposition, "projected");
+  assert.equal(restored.outcome.resultKind, "partial");
+  assert.equal(
+    harness.logs.some((entry) => entry.event === "runtime_v2_execute_emergency_terminal_restored"),
+    true,
+  );
+  assert.equal(
+    verifyRuntimeV2TerminalProjectionPublished(harness.getState(), run, { resultKind: "partial" }),
+    true,
+  );
+  assert.equal(harness.getState().isGenerating, false);
+  assert.equal(harness.getState().abortController, null);
+});
+
+test("Silent owner_mismatch no-op from projection.publish() returns superseded and never projected", async () => {
+  const checkpoint = checkpointFor(fullExecuteAggregate());
+  const harness = executeBoundaryHarness({
+    checkpoint,
+    projectionOverride: (baseProjection, h) => ({
+      async publish(entry) {
+        // Simulate another run claiming the active UI owner right before publish checks ownership,
+        // causing projectionPort.publish() to silently return void without mutating the store.
+        h.setState({
+          harnessRunMarker: { ...run, runId: "newer-owner-run", status: "running" },
+        });
+        return baseProjection.publish(entry);
+      },
+    }),
+  });
+
+  const settlement = await settleExecuteCheckpointBoundary(harness.recoveryInput, {
+    reasonCode: "checkpoint_event_budget_exceeded",
+    hasMutation: false,
+  });
+  assert.equal(settlement.disposition, "superseded");
+  assert.equal(harness.getState().isGenerating, true, "superseded run must not hijack newer UI state");
+});
+
+test("Persistent projection failure returns projection_failed and re-entry replays persisted emergency terminal", async () => {
+  const checkpoint = checkpointFor(fullExecuteAggregate());
+  // Owner holds lock, emergency envelope commits, but projectionPort.publish() silently fails to update UI store
+  const failingHarness = executeBoundaryHarness({
+    checkpoint,
+    language: "en",
+    projectionOverride: () => ({
+      async publish() {
+        // Silent no-op while store stays unprojected and isGenerating remains true
+      },
+    }),
+  });
+
+  const failedSettlement = await settleExecuteCheckpointBoundary(failingHarness.recoveryInput, {
+    reasonCode: "checkpoint_event_budget_exceeded",
+    hasMutation: false,
+  });
+  assert.equal(failedSettlement.disposition, "projection_failed");
+  const committedEnvelope = failingHarness.getState().runtimeV2EmergencyTerminalEnvelopes[owner.turnId];
+  assert.ok(committedEnvelope, "emergency terminal envelope was durably committed before projection verification failed");
+
+  // On recovery / re-entry with a working projection port, the persisted terminal replays and unlocks UI
+  const replayHarness = executeBoundaryHarness({
+    checkpoint,
+    envelope: JSON.parse(JSON.stringify(committedEnvelope)),
+    language: "en",
+  });
+  const replayed = await restoreRuntimeV2ExecuteEmergencyTerminal(replayHarness.recoveryInput);
+  assert.ok(replayed);
+  assert.equal(replayed.disposition, "projected");
+  assert.equal(replayed.outcome.resultKind, committedEnvelope.resultKind);
+  assert.equal(
+    verifyRuntimeV2TerminalProjectionPublished(replayHarness.getState(), run, {
+      resultKind: committedEnvelope.resultKind,
+    }),
+    true,
+  );
+  assert.equal(replayHarness.getState().isGenerating, false);
+});
+
+test("Execute Stop race shares terminal builder and leaves a single assistant_final block", async () => {
+  const checkpoint = checkpointFor(fullExecuteAggregate());
+  const abortCtrl = new AbortController();
+  abortCtrl.abort();
+  const staleFinalBlock = {
+    id: 55,
+    turnId: owner.turnId,
+    type: "agent",
+    content: "Stale partial draft",
+    streaming: false,
+    hiddenProcess: false,
+    visibility: "assistant_final",
+    runtimeProjectionKey: "stale-final-key",
+  };
+  const harness = executeBoundaryHarness({
+    checkpoint,
+    abortCtrl,
+    language: "en",
+    initialTaskFlow: [staleFinalBlock],
+  });
+  const { cancellation } = beginSessionCancellation(owner.sessionKey, owner.turnId, async () => {
+    const stop = await stopExecuteHarness(harness);
+    assert.equal(stop.disposition, "committed_durable");
+    return { terminalSettled: stop.committed, queueDisposition: "dispatch", disposition: stop.disposition };
+  });
+  harness.recoveryInput.cancellation = {
+    isPending: () => true,
+    waitForTerminal: () => cancellation.promise.then((res) => res.terminalSettled, () => false),
+    dispose: () => {},
+  };
+
+  const settlement = await settleExecuteCheckpointBoundary(harness.recoveryInput, {
+    reasonCode: "checkpoint_event_budget_exceeded",
+    hasMutation: false,
+  });
+  await cancellation.promise;
+  assert.equal(settlement.disposition, "projected");
+  assert.equal(settlement.outcome.status, "aborted");
+  const state = harness.getState();
+  const finalBlocks = state.taskFlow.filter(
+    (b) => b.type === "agent" && b.turnId === owner.turnId && b.visibility === "assistant_final",
+  );
+  assert.equal(finalBlocks.length, 1, "stale assistant_final block must be demoted so only one remains");
+  assert.notEqual(finalBlocks[0].id, staleFinalBlock.id);
+  const demoted = state.taskFlow.find((b) => b.id === staleFinalBlock.id);
+  assert.equal(demoted.visibility, "assistant_update");
+  assert.equal(
+    verifyRuntimeV2TerminalProjectionPublished(state, run, { resultKind: "canceled" }),
+    true,
+  );
+});
+
+test("late Stop preserves the published projection of a committed Execute error", async () => {
+  const checkpoint = checkpointFor(fullExecuteAggregate());
+  const harness = executeBoundaryHarness({ checkpoint, language: "en" });
+  const settlement = await runSubmitRuntimeV2Execute(harness.runner);
+  assert.equal(settlement.disposition, "projected");
+  assert.equal(settlement.outcome.resultKind, "error");
+  const closed = harness.getState();
+  const expectedFinal = closed.taskFlow.find((block) => block.visibility === "assistant_final");
+  assert.equal(expectedFinal.content, settlement.reason);
+
+  const stop = await stopExecuteHarness(harness);
+  assert.equal(stop.disposition, "already_closed_durable");
+  const after = harness.getState();
+  assert.deepEqual(after.taskFlow.filter((block) => block.visibility === "assistant_final"), [expectedFinal]);
+  assert.equal(after.conversationTurns[0].runtimeOutcome.resultKind, "error");
+  assert.equal(after.conversationTurns[0].runtimeOutcome.reason, settlement.reason);
+  assert.equal(verifyRuntimeV2TerminalProjectionPublished(after, run, { resultKind: "error" }), true);
 });

@@ -201,7 +201,10 @@ export async function executeUnityCompilation(
     sessionKey: command.run.sessionKey, turnId: command.run.turnId, runId: command.run.runId,
     commandKey: command.idempotencyKey, mutationSequence: boundary.sequence,
     status: result.status, checkKind: kind, projectRoot: result.projectRoot ?? null, editor: result.editor ?? null, editorPid: result.editorPid ?? null, editorInstanceId: result.editorInstanceId ?? null, targets: boundary.targets,
-    errorCount: result.errorCount ?? result.diagnostics?.length ?? 0, source: result.source ?? null,
+    errorCount: result.status === "passed" ? result.errorCount ?? 0 :
+      result.status === "failed" ? result.errorCount ?? (result.diagnostics?.length || null) : null,
+    reasonCode: /^UNITY_[A-Z_]+(?=:)/.exec(result.message ?? "")?.[0] ?? null,
+    source: result.source ?? null,
   });
   return {
     type: "tool.completed", run: command.run, idempotencyKey: command.idempotencyKey,

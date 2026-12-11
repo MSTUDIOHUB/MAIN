@@ -11,7 +11,7 @@ import { analyzeValidationCommand } from "../validationContract";
 import { deriveReadOnlyRecoveryWindow } from "./readOnlyProgress";
 import { exhaustedRuntimeV2ResultKind } from "./completion";
 import { runtimeV2ProviderAnswerText } from "./providerAnswer";
-import type { RuntimeV2Command, RuntimeV2ExecutionValidationAuthority, RuntimeV2ResultKind } from "./contracts";
+import { RUNTIME_V2_PROVIDER_VISIBLE_TEXT_LIMIT, type RuntimeV2Command, type RuntimeV2ExecutionValidationAuthority, type RuntimeV2ResultKind } from "./contracts";
 import type { RuntimeV2Event } from "./events";
 import { boundedCommand, makeCommand } from "./decisionCommand";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
@@ -543,7 +543,7 @@ export function decideNextCommands(
       resultKind: input.resultKind,
       resultReason: input.resultReason,
       ...(typeof input.finalMarkdown === "string" && input.finalMarkdown.trim()
-        ? { finalMarkdown: input.finalMarkdown.trim().slice(0, 24_000) }
+        ? { finalMarkdown: input.finalMarkdown.trim().slice(0, RUNTIME_V2_PROVIDER_VISIBLE_TEXT_LIMIT) }
         : {}),
     })];
   }
@@ -658,6 +658,13 @@ export function decideNextCommands(
           ),
         )
       : toolCall.arguments;
+    const admittedReadWindowChars =
+      typeof toolCall.admittedReadWindowChars === "number" &&
+      Number.isFinite(toolCall.admittedReadWindowChars) &&
+      toolCall.admittedReadWindowChars > 0
+        ? Math.floor(toolCall.admittedReadWindowChars)
+        : undefined;
+    const reusedReadReceiptDigest = toolCall.reusedReadReceiptDigest;
     const collaboration = runtimeV2CollaborationPayload(state, input);
     const command = boundedCommand(state, kind, {
       toolCallId: toolCall.id,
@@ -667,6 +674,8 @@ export function decideNextCommands(
       collaborationAction: collaboration.collaborationAction,
       maxActiveSubagents: collaboration.maxActiveSubagents,
       maxChildRuns: collaboration.maxChildRuns,
+      ...(admittedReadWindowChars !== undefined ? { admittedReadWindowChars } : {}),
+      ...(reusedReadReceiptDigest ? { reusedReadReceiptDigest } : {}),
       ...(validationAuthority ? { validationAuthority } : {}),
     });
     return [command];

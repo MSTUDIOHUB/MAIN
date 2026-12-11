@@ -1,4 +1,5 @@
 import { compactDebugString } from "../../lib/debugLog";
+import { sha256Hex } from "../../lib/sha256";
 import { classifyWorkspaceReadFailure, describeWorkspaceToolFailure } from "../../lib/workspaceToolFailure";
 import { knowledgeSearchTraceFields, knowledgeToolReceiptSummary } from "../../lib/knowledgeReferences";
 import {
@@ -14,6 +15,7 @@ import {
 import { executeTool, type ToolExecutionOptions } from "../../lib/toolExecutor";
 import { isSourceNavigationResult, parseSourceNavigationReceipt, sourceReadIntent } from "../../lib/sourceNavigation";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
+import { RESERVED_READ_RECEIPT_UNAVAILABLE } from "../../lib/runtime-v2/toolReceipt";
 import {
   executeUpdateTurnTasksReceiptJson,
   isRuntimeV2LifecycleDeadlineError,
@@ -30,8 +32,11 @@ import {
   RUNTIME_V2_VALIDATION_TOOL_NAMES,
   aggregateForCurrentTurn,
   authorizationFor,
+  deriveRuntimeV2ProviderEffectFacts,
   toolResultStatusForCompletion,
   nextEvidenceId,
+  resolveRuntimeV2AdmittedReadWindowChars,
+  resolveRuntimeV2PostWriteMaxChars,
   recordToolResultHistory,
   runtimeV2ContextBoundToolArguments,
   stringValue,
@@ -46,6 +51,7 @@ import {
 } from "./executionToolDeadline";
 import { collectRuntimeV2WorkspaceObservation } from "./executionObservation";
 import {
+  runtimeV2ProviderReusableReadReceipt,
   runtimeV2ProviderToolCallIdentity,
 } from "./providerToolSurface";
 import { runtimeV2MutationFailureContextTarget } from "./correctiveMutationPolicy";
@@ -101,6 +107,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
       const toolCallId = String(command.payload.toolCallId || "");
       const parallelReadCount = input.live.parallelReadCountByToolCallId.get(toolCallId) || 1;
       input.live.parallelReadCountByToolCallId.delete(toolCallId);
+      const admittedReadWindowChars = resolveRuntimeV2AdmittedReadWindowChars(command.payload);
       // Attribute a target-less failed edit to its lease for recovery without changing the authorized arguments.
       const failureContextTarget = runtimeV2MutationFailureContextTarget({
         ports: input, toolCallId, toolName, requestedTarget: target,
@@ -110,15 +117,8 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
         rejectedUnityPlayModeBinding(input, command, args, target, playMode);
       if (blockedReceipt) return blockedReceipt;
       if (toolName === RUNTIME_V2_FILE_ASSERTION_TOOL_NAME) return executeRuntimeV2FileAssertions(input, command, signal);
-      const hasCoveredSourceReceipt =
-        !!toolCallId &&
-        input.live.coveredReadToolResults.has(toolCallId);
-      const cachedSourceReceipt = hasCoveredSourceReceipt
-        ? input.live.coveredReadToolResults.get(toolCallId) || null
-        : null;
-      if (hasCoveredSourceReceipt) {
-        input.live.coveredReadToolResults.delete(toolCallId);
-      }
+      const cachedReceipt = input.live.coveredReadToolResults.get(toolCallId) ?? null;
+      input.live.coveredReadToolResults.delete(toolCallId);
       if (!toolDefinitionExists(input, toolName)) {
         recordToolResultHistory({
           ports: input,
@@ -179,39 +179,37 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
       const effectGate = await resolveRuntimeV2ToolEffectGate(effectInput);
       if ("completion" in effectGate) return effectGate.completion;
       const { authorization, preparedDelete } = effectGate;
+      const receiptDigest = command.payload.reusedReadReceiptDigest;
+      const cachedSourceReceipt = cachedReceipt ?? (typeof receiptDigest === "string"
+        ? runtimeV2ProviderReusableReadReceipt(
+            { id: toolCallId, name: toolName, arguments: args },
+            input.live.messages,
+            deriveRuntimeV2ProviderEffectFacts(aggregateForCurrentTurn(input)),
+          )
+        : null);
+      if (typeof receiptDigest === "string" &&
+          (!cachedSourceReceipt || sha256Hex(cachedSourceReceipt) !== receiptDigest)) {
+        const message = "ACTION_NOT_EXECUTED: The reserved read receipt could not be restored. Request a focused read if this source is still needed.";
+        recordToolResultHistory({ ports: input, command, toolName, target, status: "blocked", content: message });
+        return toolCompletionFor(
+          input, command, toolName, args, target, message, "blocked", "not_executed",
+          undefined, undefined, RESERVED_READ_RECEIPT_UNAVAILABLE,
+        );
+      }
       if (cachedSourceReceipt) {
         const replayedActionIdentity = runtimeV2ProviderToolCallIdentity({ name: toolName, arguments: args });
         const navigation = parseSourceNavigationReceipt(cachedSourceReceipt);
-        const replayed = navigation ? runtimeV2ToolModelContent(input, toolName, navigation, { parallelReadCount }) : cachedSourceReceipt;
-        recordToolResultHistory({
-          ports: input,
-          command,
-          toolName,
-          target,
-          status: "succeeded",
-          content: replayed,
-        });
+        const replayed = navigation && !receiptDigest
+          ? runtimeV2ToolModelContent(input, toolName, navigation, { parallelReadCount, maxWindowChars: admittedReadWindowChars })
+          : cachedSourceReceipt;
+        recordToolResultHistory({ ports: input, command, toolName, target, status: "succeeded", content: replayed });
+        const replayedVersion = extractReadFileWindowMetadata(cachedSourceReceipt)?.contentVersion || null;
         input.logStoreEvent("runtime_v2_source_receipt_replayed", {
-          turnId: command.run.turnId,
-          runId: command.run.runId,
-          toolName,
-          target: target || null,
-          sourceVersion:
-            extractReadFileWindowMetadata(cachedSourceReceipt)
-              ?.contentVersion || null,
-          actionIdentity: replayedActionIdentity,
+          turnId: command.run.turnId, runId: command.run.runId, toolName, target: target || null,
+          sourceVersion: replayedVersion, actionIdentity: replayedActionIdentity,
         });
         const replayCompletion = toolCompletionFor(
-          input,
-          command,
-          toolName,
-          args,
-          target,
-          navigation ?? replayed,
-          "succeeded",
-          undefined,
-          extractReadFileWindowMetadata(cachedSourceReceipt)
-            ?.contentVersion,
+          input, command, toolName, args, target, navigation ?? replayed, "succeeded", undefined, replayedVersion || undefined,
         );
         return replayCompletion.type === "tool.completed"
           ? {
@@ -273,7 +271,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           toolName,
           unityTimeout ? { ...args, timeout_ms: unityTimeout } : args,
           input.context.runtimeContextBudget,
-          { parallelReadCount },
+          { parallelReadCount, maxWindowChars: admittedReadWindowChars },
         );
         const recordedContract = toolName === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME
           ? recordAdmittedRuntimeV2Contract(aggregateForCurrentTurn(input), executionArgs)
@@ -385,7 +383,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           ? await recoverRuntimeV2UnityConsole(input, toolName, String(connectorResult?.message || ""), signal) : undefined;
         if (unverified && unityConsoleSnapshot) signal.throwIfAborted();
         const consoleReceipt = consoleFallback ? `${receiptOutput}\nThe Editor Console is available through ${consoleFallback}.` : receiptOutput;
-        const content = runtimeV2ToolModelContent(input, toolName, consoleReceipt, { parallelReadCount });
+        const content = runtimeV2ToolModelContent(input, toolName, consoleReceipt, { parallelReadCount, maxWindowChars: admittedReadWindowChars });
         const output = consoleVerification?.message ?? (outcome.failureReasonCode === "unity_validation_verdict_unverified"
           ? `The project Editor did not return a verified compilation or test result.\n${content}` : content);
         let completion = toolCompletionFor(
@@ -453,7 +451,9 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
         const postWrite = applyRuntimeV2PostWriteSourceReceipt({
           toolName, completion, diffPreview,
           replaceText: typeof args.replace_text === "string" ? args.replace_text : typeof args.new_text === "string" ? args.new_text : "",
-          maxChars: input.context.runtimeContextBudget?.readWindowChars ?? 64_000, consoleReceipt: String(consoleReceipt ?? ""), output,
+          maxChars: resolveRuntimeV2PostWriteMaxChars(input.context.runtimeContextBudget, admittedReadWindowChars),
+          consoleReceipt: String(consoleReceipt ?? ""),
+          output,
         });
         completion = postWrite.completion;
         const modelReceiptText = completion.type === "tool.completed" && completion.observedAbsentDeleteTarget

@@ -6,6 +6,16 @@ import type {
 } from "./contracts";
 import { isRuntimeV2ProviderProtocolError } from "./providerLane";
 import { sha256Hex } from "../sha256";
+import {
+  RUNTIME_CONTEXT_BUDGET_EXCEEDED,
+  RuntimeContextBudgetExceededError,
+  isRuntimeContextBudgetExceededError,
+} from "../runtimeContextBudgetError";
+export {
+  RUNTIME_CONTEXT_BUDGET_EXCEEDED,
+  RuntimeContextBudgetExceededError,
+  isRuntimeContextBudgetExceededError,
+};
 
 /**
  * Bounded diagnostic receipt retention. Reaching these limits only coalesces
@@ -34,6 +44,9 @@ export function runtimeV2RecoveryScopeForCommandFailure(
   command: RuntimeV2Command,
   error: unknown,
 ): RuntimeV2RecoveryScope {
+  if (isRuntimeContextBudgetExceededError(error)) {
+    return "context";
+  }
   if (command.kind === "request_model") {
     return isRuntimeV2ProviderProtocolError(error)
       ? "diagnostic"
@@ -76,8 +89,9 @@ export function runtimeV2ActionFingerprint(command: Pick<RuntimeV2Command, "kind
   if (/^runtime-v2-action-sha256-[0-9a-f]{64}$/.test(explicit)) {
     return explicit;
   }
+  const { admittedReadWindowChars: _readWindow, reusedReadReceiptDigest: _receiptDigest, ...actionPayload } = command.payload;
   const identity = explicit ||
-    `${command.phase}:${command.kind}:${canonical(command.payload)}`;
+    `${command.phase}:${command.kind}:${canonical(actionPayload)}`;
   return `runtime-v2-action-sha256-${sha256Hex(identity)}`;
 }
 

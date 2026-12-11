@@ -72,6 +72,7 @@ export function restoreRuntimeV2ExecutionHistory(live: RuntimeV2LiveExecutionSta
     return exact?.metadata.contentVersion === source.version &&
       workspacePathsReferToSameFile(exact.metadata.path, source.target) ? [[id, body] as const] : [];
   }));
+  const pendingCallIds = new Set((aggregate.pendingToolCalls ?? []).map(call => call.id));
   const hasGuidance = aggregate.events.some(event => event.type === "guidance.admitted");
   for (const event of aggregate.events) {
     if (hasGuidance && event.type === "command.scheduled" && event.command.kind === "request_model") {
@@ -80,21 +81,26 @@ export function restoreRuntimeV2ExecutionHistory(live: RuntimeV2LiveExecutionSta
     const reply = runtimeV2ClarificationMessage(event);
     if (reply) live.messages.push(reply);
     if (event.type !== "provider.responded") continue;
-    if (event.run?.runId && event.run.runId === aggregate.run?.identity.runId &&
-        appendRuntimeV2ProviderNativeHistory(live, event.result)) {
+    const currentRun = event.run?.runId && event.run.runId === aggregate.run?.identity.runId;
+    if (currentRun && appendRuntimeV2ProviderNativeHistory(live, event.result)) {
       for (const call of event.result.toolCalls) {
         const content = results.get(call.id);
         if (content !== undefined) appendRuntimeV2ToolResultHistory(live, call.id, content);
       }
       continue;
     }
-    const calls = event.result.toolCalls.filter(call => results.has(call.id));
-    if (calls.length) {
-      appendRuntimeV2AssistantToolCallHistory(live, { ...event.result, toolCalls: calls });
-      for (const call of calls) appendRuntimeV2ToolResultHistory(live, call.id, results.get(call.id)!);
-    }
     if (!approval || event.sequence >= approval.sequence) {
       appendRuntimeV2RejectedToolCallBatchHistory(live, event.result.actionReceipts || []);
+    }
+    // Pending calls still need their assistant parent when the recovered tool
+    // port records the result. Only the current Run can own pending calls.
+    const calls = event.result.toolCalls.filter(call => results.has(call.id) || (currentRun && pendingCallIds.has(call.id)));
+    if (calls.length) {
+      appendRuntimeV2AssistantToolCallHistory(live, { ...event.result, toolCalls: calls });
+      for (const call of calls) {
+        const content = results.get(call.id);
+        if (content !== undefined) appendRuntimeV2ToolResultHistory(live, call.id, content);
+      }
     }
   }
   live.evidenceCounter = Math.max(0, ...aggregate.evidence.map(evidence => Number(/^E(\d+)$/.exec(evidence.id)?.[1]) || 0));

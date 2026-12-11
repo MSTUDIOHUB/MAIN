@@ -4,20 +4,19 @@ import type {
 } from "../../lib/canceledTurnProjection";
 import {
   appendRuntimeV2Checkpoint,
-  buildRuntimeV2FinalProjection,
   commitRuntimeV2EmergencyTerminalEnvelope,
   createRuntimeV2EmergencyTerminalEnvelope,
   normalizeRuntimeV2Checkpoint,
   normalizeRuntimeV2EmergencyTerminalEnvelope,
-  RUNTIME_V2_EVENT_SCHEMA_VERSION,
   runtimeV2CheckpointWriteFailureReason,
   sameRuntimeV2EmergencyTerminalRun,
   RuntimeV2Controller,
+  type RuntimeV2EmergencyTerminalEnvelopeV1,
   type RuntimeV2Ports,
   type RuntimeV2TerminalOutcome,
-  type TurnAggregateV1,
 } from "../../lib/runtime-v2";
 import { createRuntimeV2ProjectionPort } from "./projectionPort";
+import { buildRuntimeV2TerminalViewPublication } from "./terminalViewPublication";
 
 /** Prepare Stop in isolation, using the same controller and presentation
  * contracts as ordinary execution. The caller persists and publishes the
@@ -140,26 +139,12 @@ export async function projectRuntimeV2CanceledTurn<
   const unavailable = async (): Promise<never> => {
     throw new Error("Cancellation projection cannot execute effects.");
   };
-  const publishPresentation: RuntimeV2Ports["projection"]["publish"] = async (publication) => {
-    if (publication.audience === "final") {
-      projected = {
-        ...projected,
-        taskFlow: projected.taskFlow.map((block: any) =>
-          block.turnId === input.turnId && block.visibility === "assistant_final" &&
-            block.content !== publication.projection.markdown
-            ? { ...block, visibility: "assistant_update" }
-            : block
-        ),
-      };
-    }
-    await presentation.publish(publication);
-  };
   const controller = new RuntimeV2Controller({
     checkpoint: checkpointPort,
     provider: { request: unavailable },
     tool: { execute: unavailable },
     scheduler: { execute: unavailable },
-    projection: { publish: publishPresentation },
+    projection: presentation,
     clockId: {
       now: input.nowMs,
       nextId: (scope) => `${scope}-${globalThis.crypto.randomUUID()}`,
@@ -168,40 +153,6 @@ export async function projectRuntimeV2CanceledTurn<
   }, { aggregate: checkpoint.aggregate, revision: checkpoint.revision });
   const alreadyClosed = !!checkpoint.aggregate.terminalOutcome || !!existingEmergency;
   let outcome: RuntimeV2TerminalOutcome | null = null;
-  const publishTerminalView = async (terminal: RuntimeV2TerminalOutcome) => {
-    // This view derives only from a committed Run outcome or the typed
-    // emergency envelope. It never becomes a second persisted aggregate.
-    const aggregate: TurnAggregateV1 = {
-      ...sourceCheckpoint.aggregate,
-      phase: "completed",
-      terminalOutcome: terminal,
-      finalProjectionId: terminal.finalProjectionId,
-      run: { identity: run, status: "completed", phase: "completed", terminalOutcome: terminal },
-      scheduledCommands: [], pendingToolCalls: [],
-    };
-    const completed = sourceCheckpoint.aggregate.events.find((event) => event.type === "run.completed");
-    const published = sourceCheckpoint.aggregate.events.find((event) =>
-      event.type === "projection.published" && event.projectionId === terminal.finalProjectionId);
-    const finalized = [...sourceCheckpoint.aggregate.events].reverse().find((event) =>
-      event.type === "command.scheduled" && event.command.kind === "finalize_turn");
-    const existingFinal = [...source.taskFlow].reverse().find((block: any) =>
-      block.turnId === input.turnId && block.type === "agent" && block.visibility === "assistant_final");
-    const finalMarkdown = sourceCheckpoint.aggregate.terminalOutcome
-      ? finalized?.type === "command.scheduled"
-        ? String(finalized.command.payload.finalMarkdown || "")
-        : existingFinal?.type === "agent" ? existingFinal.content : undefined
-      : input.message;
-    const projection = completed?.type === "run.completed" && completed.finalProjection ||
-      published?.type === "projection.published" && published.projection ||
-      buildRuntimeV2FinalProjection(aggregate, terminal.finalProjectionId,
-        terminal.resultKind, terminal.reason, finalMarkdown);
-    await publishPresentation({ aggregate, audience: "final", projection, event: {
-      schemaVersion: RUNTIME_V2_EVENT_SCHEMA_VERSION,
-      sequence: aggregate.nextSequence, eventId: `terminal-view-${globalThis.crypto.randomUUID()}`,
-      at: terminal.completedAt, type: "projection.published", run,
-      audience: "final", projectionId: projection.id, projection,
-    } });
-  };
   try {
     if (existingEmergency) throw new Error("RUNTIME_V2_EXISTING_EMERGENCY_TERMINAL");
     if (!hadRun) await controller.startRun(run);
@@ -235,11 +186,8 @@ export async function projectRuntimeV2CanceledTurn<
       },
       runtimeV2Checkpoints: { ...source.runtimeV2Checkpoints, [input.turnId]: sourceCheckpoint },
     };
-    if (sourceCheckpoint.aggregate.terminalOutcome) {
-      // A completed successful Run remains authoritative even when there is
-      // no room left to append its presentation acknowledgment.
-      outcome = sourceCheckpoint.aggregate.terminalOutcome;
-    } else {
+    let sealedEnvelope: RuntimeV2EmergencyTerminalEnvelopeV1 | null = null;
+    if (!sourceCheckpoint.aggregate.terminalOutcome) {
       const envelope = existingEmergency || createRuntimeV2EmergencyTerminalEnvelope({
         owner: sourceCheckpoint.owner, run, resultKind: "canceled", reasonCode: reasonCode!,
         language: source.config?.language === "en" ? "en" : "zh", at: input.nowMs(),
@@ -250,13 +198,24 @@ export async function projectRuntimeV2CanceledTurn<
         owner: sourceCheckpoint.owner, run, expectedRevision: sourceCheckpoint.revision, envelope,
       });
       if (sealed.disposition === "conflict" || !sealed.envelope) throw error;
-      outcome = {
-        resultKind: sealed.envelope.resultKind, reason: sealed.envelope.reason,
-        completedAt: sealed.envelope.at,
-        finalProjectionId: `emergency-final-${run.runId}-${sealed.envelope.lastRevision}`,
-      };
+      sealedEnvelope = sealed.envelope;
     }
-    await publishTerminalView(outcome);
+    const existingFinal = [...source.taskFlow].reverse().find((block: any) =>
+      block.turnId === input.turnId && block.type === "agent" && block.visibility === "assistant_final");
+    const publication = buildRuntimeV2TerminalViewPublication({
+      checkpoint: sourceCheckpoint,
+      envelope: sealedEnvelope,
+      run,
+      existingFinalBlockMarkdown: existingFinal?.type === "agent" ? existingFinal.content : undefined,
+    });
+    if (!publication) throw error;
+    outcome = publication.outcome;
+    await presentation.publish({
+      aggregate: publication.aggregate,
+      audience: "final",
+      projection: publication.projection,
+      event: publication.event,
+    });
   }
   const harnessRunMarker = sourceMarker && markerOwnsTarget
     ? {

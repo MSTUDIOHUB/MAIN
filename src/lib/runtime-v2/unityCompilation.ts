@@ -1,13 +1,16 @@
-import { commandContainsShellExecutable, normalizeValidationWorkspaceCwd, unityValidationInvocations } from "../validationContract";
-import { unityCommandArguments } from "../unityValidation";
+import { canonicalJson } from "../canonicalJson";
+import { analyzeValidationCommand, commandContainsShellExecutable, normalizeValidationWorkspaceCwd, unityValidationInvocations } from "../validationContract";
+import { unityCommandArguments, unityValidationInvocation } from "../unityValidation";
 import { resolveWorkspaceMutationRequests, UNITY_CREATE_SCENE_TOOL } from "../workspaceMutationTools";
 import type { TurnAggregateV1 } from "./aggregate";
+import type { RuntimeV2ValidatedMutationVersion } from "./contracts";
 import { approvedRuntimeV2PlanContinuation } from "./planContinuationBaseline";
 import { freshRuntimeV2PipelineConsoleSample, runtimeV2EditorDiagnosticScope, isRuntimeV2EditorDiagnosticRepair, sameRuntimeV2ConsoleEditor, type RuntimeV2PipelineConsoleSample } from "./editorConsoleEvidence";
-import { isRuntimeV2FileVersion, runtimeV2DirectExecuteMutationTargets, runtimeV2ValidationBoundaryMatchesCurrent, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
+import { comparableMutationVersion, isRuntimeV2FileVersion, runtimeV2DirectExecuteMutationTargets, runtimeV2ValidationBoundaryMatchesCurrent, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
 import { extractExactReadFileWindow } from "../readFileWindow";
-import { deriveRuntimeV2ExecutionContract } from "./executionContract";
+import { deriveRuntimeV2ExecutionContract, scheduledCommandsByKey } from "./executionContract";
 import { deriveRuntimeV2PlanExecutionFrontier } from "./planExecution";
+import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "./workspaceReadPolicy";
 
 export const UNITY_COMPILE_PROJECT_TOOL = "unity_compile_project";
@@ -486,33 +489,70 @@ function unityFragmentBlocksAcceptance(aggregate: TurnAggregateV1): boolean {
     (aggregate.strategy === "execute" && !aggregate.workPlan && Boolean(deriveRuntimeV2ExecutionContract(aggregate)));
 }
 
+function unityValidationHasObservedDrift(
+  aggregate: TurnAggregateV1,
+  versions: readonly RuntimeV2ValidatedMutationVersion[],
+): boolean {
+  const pathFor = (target: string) => normalizeValidationWorkspaceCwd(target, aggregate.turn.workspaceKey);
+  const validated = new Map(versions.map(version => [pathFor(version.target), version]));
+  return aggregate.events.some(event => {
+    const evidence = event.type === "observation.recorded" ? [event.evidence] :
+      event.type === "tool.completed" && event.status === "succeeded" && event.receiptOrigin !== "replayed" ? event.evidence : [];
+    return evidence.some(item => {
+      if (item.kind !== "source" || !isRuntimeV2FileVersion(item.version)) return false;
+      const expected = validated.get(pathFor(item.target));
+      return expected !== undefined && event.sequence > expected.mutationSequence &&
+        comparableMutationVersion(item.version) !== comparableMutationVersion(expected.version);
+    });
+  });
+}
+
 /** A verified project-scoped compiler or Editor test can settle the compiler
  * operation after the same edit boundary. Generic shell success cannot. */
-export function unresolvedUnityCompilation(aggregate: TurnAggregateV1 | null) {
+export function runtimeV2UnityCompilationValidationFallback(aggregate: TurnAggregateV1 | null) {
+  if (!aggregate) return;
   const compilation = deriveUnityCompilation(aggregate);
   const receipt = compilation?.receipt;
+  if (!compilation || !receipt ||
+      (receipt.result.status !== "failed" && receipt.result.status !== "unavailable") ||
+      isRuntimeV2EditorDiagnosticRepair(aggregate)) return;
+  const commands = scheduledCommandsByKey(aggregate);
+  const workspace = aggregate.turn.workspaceKey;
+  const projectRoot = normalizeValidationWorkspaceCwd(receipt.result.projectRoot, workspace);
+  if (!projectRoot) return;
+  const latest = [...aggregate.events].reverse().find((event): event is Extract<typeof event, { type: "validation.completed" }> => {
+    if (!isRuntimeV2ValidationAttempt(event) || !event.authority ||
+        event.sequence <= receipt.sequence || event.run.runId !== aggregate.run?.identity.runId) return false;
+    const command = commands.get(event.idempotencyKey);
+    const args = command?.payload.arguments as Readonly<Record<string, unknown>> | undefined;
+    if (command?.kind !== "execute_validation" || command.run.runId !== event.run.runId ||
+        command.payload.toolName !== "run_command" ||
+        canonicalJson(command.payload.validationAuthority) !== canonicalJson(event.authority)) return false;
+    const text = String(args?.command || "");
+    const analysis = analyzeValidationCommand(text);
+    if (analysis.spec?.kind !== "finite_command" || analysis.segments.length !== 1) return false;
+    const invocation = unityValidationInvocation(text);
+    const cwd = normalizeValidationWorkspaceCwd(args?.cwd ?? args?.workdir, workspace);
+    const projectBound = cwd === projectRoot && invocation !== null &&
+      (invocation.kind !== "batch" || event.authority.useProjectEditor === true && projectRoot === ".");
+    const targetPaths = event.authority.targetPaths;
+    return projectBound &&
+      runtimeV2ValidationBoundaryMatchesCurrent({ aggregate, targetPaths,
+        mutationBoundarySequence: event.mutationBoundarySequence, validatedMutationVersions: event.validatedMutationVersions }) &&
+      compilation.targets.every(path => path in compilation.expectedVersions &&
+        targetPaths.some(target => normalizeValidationWorkspaceCwd(target, workspace) === path));
+  });
+  if (latest?.passed && !latest.failureKind && latest.evidence.some(item => item.kind === "validation") &&
+      !unityValidationHasObservedDrift(aggregate, latest.validatedMutationVersions ?? [])) return latest;
+}
+
+export function unresolvedUnityCompilation(aggregate: TurnAggregateV1 | null) {
+  const receipt = deriveUnityCompilation(aggregate)?.receipt;
   if (aggregate && receipt?.result.status === "project_fragment") {
     return unityFragmentBlocksAcceptance(aggregate) ? receipt : null;
   }
-  if (!aggregate || !compilation || !receipt ||
-      (receipt.result.status !== "failed" && receipt.result.status !== "unavailable")) return null;
-  const verified = aggregate.events.some(event => {
-    if (event.type !== "validation.completed" || !event.passed || !event.authority ||
-        event.sequence <= receipt.sequence || event.run.runId !== aggregate.run?.identity.runId) return false;
-    const command = aggregate.scheduledCommands.find(command => command.idempotencyKey === event.idempotencyKey);
-    const args = command?.payload.arguments as Readonly<Record<string, unknown>> | undefined;
-    if (command?.kind !== "execute_validation" || command.payload.toolName !== "run_command") return false;
-    const invocations = unityValidationInvocations(String(args?.command || ""));
-    const cwd = normalizeValidationWorkspaceCwd(args?.cwd ?? args?.workdir, aggregate.turn.workspaceKey);
-    const projectRoot = receipt.result.projectRoot || ".";
-    const projectBound = cwd === projectRoot && invocations.length === 1 &&
-      (invocations[0]?.kind !== "batch" || event.authority.useProjectEditor === true && projectRoot === ".");
-    return projectBound &&
-      runtimeV2ValidationBoundaryMatchesCurrent({ aggregate, targetPaths: event.authority.targetPaths,
-        mutationBoundarySequence: event.mutationBoundarySequence, validatedMutationVersions: event.validatedMutationVersions }) &&
-      compilation.targets.every(path => !(path in compilation.expectedVersions) || event.authority!.targetPaths.includes(path));
-  });
-  return verified ? null : receipt;
+  if (!receipt || (receipt.result.status !== "failed" && receipt.result.status !== "unavailable")) return null;
+  return runtimeV2UnityCompilationValidationFallback(aggregate) ? null : receipt;
 }
 
 export function unresolvedUnityShaderImport(aggregate: TurnAggregateV1 | null) {

@@ -196,14 +196,17 @@ const SETTINGS_COPY = {
     mcpScanning: "扫描中...",
     mcpDescription: "扫描已启用的 Unity 官方 MCP、HTTP MCP 与本地 Stdio MCP 服务。",
     unityOfficialMcp: "Unity 官方 MCP",
-    unityOfficialMcpDetail: "通过 Unity CLI 1.0 正式版或更新版本连接 Unity 6 工作区。",
+    unityOfficialMcpDetail: "通过 Unity CLI 1.0 正式版或更新版本和项目中的 Unity Pipeline 包连接 Editor。",
     unityOfficialMcpWorkspace: "扫描工作区",
     unityOfficialMcpSelectWorkspace: "选择已添加的工作区",
     unityOfficialMcpNoWorkspaces: "在左侧添加 Unity 6 工程目录后，即可在这里选择。",
     unityOfficialMcpScanning: "正在扫描 Unity 官方 MCP…",
     unityOfficialMcpWorkspaceRequired: "请选择本次扫描的工作区。",
     unityOfficialMcpProjectMismatch: "所选工作区未识别为 Unity 6 工程。请选择 Unity 6 工程目录。",
-    unityOfficialMcpEditorUnavailable: "无法连接所选工作区的 Editor。请在 Unity 中打开该项目并启动 Pipeline HTTP 服务。",
+    unityOfficialMcpEditorUnavailable: "找不到所选工作区的 Editor。请在 Unity 中打开该项目后重新扫描。",
+    unityOfficialMcpEditorStarting: "所选项目的 Editor 正在启动或加载 Unity Pipeline。等待 Unity 完成导入和编译后重新扫描。",
+    unityOfficialMcpPipelineMissing: "所选项目缺少 Unity Pipeline 包。在终端运行以下命令，等待 Unity 完成导入和编译后重新扫描。",
+    unityOfficialMcpPipelineUnavailable: "无法连接所选项目的 Unity Pipeline 服务。请在 Project Settings → Pipeline → Editor 检查服务后重新扫描。",
     unityOfficialMcpCliUnavailable: "找不到 Unity CLI。请确认 MAIN 能从登录 PATH 找到 unity 命令。",
     unityOfficialMcpCliTooOld: (version: string) => `MAIN 找到的 Unity CLI 是 ${version}。官方 MCP 需要 1.0 正式版或更新版本。`,
     unityOfficialMcpScanFailed: (code: string) => `官方 MCP 扫描失败（${code}）。`,
@@ -469,14 +472,17 @@ const SETTINGS_COPY = {
     mcpScanning: "Scanning...",
     mcpDescription: "Scan enabled Unity Official MCP, HTTP MCP, and local Stdio MCP services.",
     unityOfficialMcp: "Unity Official MCP",
-    unityOfficialMcpDetail: "Connect to a Unity 6 workspace with Unity CLI 1.0 stable or later.",
+    unityOfficialMcpDetail: "Connect to the Editor using Unity CLI 1.0 stable or later and the project's Unity Pipeline package.",
     unityOfficialMcpWorkspace: "Workspace to scan",
     unityOfficialMcpSelectWorkspace: "Choose a workspace",
     unityOfficialMcpNoWorkspaces: "Add a Unity 6 project folder in the sidebar to select it here.",
     unityOfficialMcpScanning: "Scanning Unity Official MCP…",
     unityOfficialMcpWorkspaceRequired: "Choose a workspace for this scan.",
     unityOfficialMcpProjectMismatch: "The selected workspace was not recognized as a Unity 6 project. Select a Unity 6 project folder.",
-    unityOfficialMcpEditorUnavailable: "Cannot reach the selected workspace's Editor. Open that project in Unity and start its Pipeline HTTP Service.",
+    unityOfficialMcpEditorUnavailable: "Could not find the selected workspace's Editor. Open that project in Unity and scan again.",
+    unityOfficialMcpEditorStarting: "The selected project's Editor is starting or loading Unity Pipeline. Wait for Unity to finish importing and compiling, then scan again.",
+    unityOfficialMcpPipelineMissing: "The selected project needs the Unity Pipeline package. Run this command in a terminal, then scan again after Unity finishes importing and compiling.",
+    unityOfficialMcpPipelineUnavailable: "Could not reach the selected project's Unity Pipeline service. Check the service under Project Settings → Pipeline → Editor, then scan again.",
     unityOfficialMcpCliUnavailable: "Unity CLI was unavailable. Make sure MAIN can find the unity command on the login PATH.",
     unityOfficialMcpCliTooOld: (version: string) => `MAIN found Unity CLI ${version}. Official MCP requires 1.0 stable or later.`,
     unityOfficialMcpScanFailed: (code: string) => `Official MCP scan failed (${code}).`,
@@ -810,7 +816,7 @@ type UnityOfficialScan = {
 } & (
   | { phase: "testing" }
   | { phase: "success"; tools: MCPTool[] }
-  | { phase: "error"; message: string }
+  | { phase: "error"; message: string; installCommand?: string }
 );
 
 type UnityCliUpdateNotice =
@@ -1124,10 +1130,16 @@ function McpServerPanel({
         UNITY_OFFICIAL_MCP_WORKSPACE_REQUIRED: copy.unityOfficialMcpWorkspaceRequired,
         UNITY_OFFICIAL_MCP_PROJECT_MISMATCH: copy.unityOfficialMcpProjectMismatch,
         UNITY_OFFICIAL_MCP_EDITOR_UNAVAILABLE: copy.unityOfficialMcpEditorUnavailable,
+        UNITY_OFFICIAL_MCP_EDITOR_STARTING: copy.unityOfficialMcpEditorStarting,
+        UNITY_OFFICIAL_MCP_PIPELINE_MISSING: copy.unityOfficialMcpPipelineMissing,
+        UNITY_OFFICIAL_MCP_PIPELINE_UNAVAILABLE: copy.unityOfficialMcpPipelineUnavailable,
         UNITY_CLI_UNAVAILABLE: copy.unityOfficialMcpCliUnavailable,
         UNITY_OFFICIAL_MCP_CLI_TOO_OLD: detail && copy.unityOfficialMcpCliTooOld(detail),
       }[code] || copy.unityOfficialMcpScanFailed(/^[A-Z0-9_]+$/.test(code) ? code : "MCP_UNAVAILABLE");
-      setUnityOfficialScan({ workspace, phase: "error", message });
+      const installCommand = code === "UNITY_OFFICIAL_MCP_PIPELINE_MISSING"
+        ? `unity pipeline install --project-path '${workspace.replace(/'/g, /^[a-z]:|^\\\\/i.test(workspace) ? "''" : "'\\''")}'`
+        : undefined;
+      setUnityOfficialScan({ workspace, phase: "error", message, installCommand });
       console.warn("[MCP] Unity Official MCP scan failed", { code });
     } finally {
       if (unityScanController.current === controller) unityScanController.current = null;
@@ -1484,11 +1496,18 @@ function McpServerPanel({
           </div>
         ) : <p className="text-[11px] text-[#a1a1aa]">{copy.unityOfficialMcpNoWorkspaces}</p>)}
         {officialScan && (
-          <p role="status" data-testid="unity-official-mcp-scan-status" className={`text-[11px] ${officialScan.phase === "success"
-            ? "text-[#86d9a3]" : officialScan.phase === "error" ? "text-[#f48771]" : "text-[#a1a1aa]"}`}>
-            {officialScan.phase === "success" ? copy.mcpTestSuccess(officialScan.tools.length)
-              : officialScan.phase === "error" ? officialScan.message : copy.unityOfficialMcpScanning}
-          </p>
+          <>
+            <p role="status" data-testid="unity-official-mcp-scan-status" className={`text-[11px] ${officialScan.phase === "success"
+              ? "text-[#86d9a3]" : officialScan.phase === "error" ? "text-[#f48771]" : "text-[#a1a1aa]"}`}>
+              {officialScan.phase === "success" ? copy.mcpTestSuccess(officialScan.tools.length)
+                : officialScan.phase === "error" ? officialScan.message : copy.unityOfficialMcpScanning}
+            </p>
+            {officialScan.phase === "error" && officialScan.installCommand && (
+              <code data-testid="unity-pipeline-install-command" className="block break-all text-[11px] text-[#e4e4e7]">
+                {officialScan.installCommand}
+              </code>
+            )}
+          </>
         )}
         {unityOfficialMcpEnabled && (
           <div className="space-y-2 border-t border-[#27272a] pt-3">

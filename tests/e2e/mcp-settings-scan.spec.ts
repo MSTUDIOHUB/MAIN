@@ -168,14 +168,23 @@ test("shows an official workspace prerequisite without masking HTTP discovery in
   expect(calls.some((call: { command: string }) => call.command === "unity_official_mcp")).toBe(false);
 });
 
-for (const [failure, message] of [
-  ["UNITY_OFFICIAL_MCP_CLI_TOO_OLD: 1.0.0-beta.14", "MAIN 找到的 Unity CLI 是 1.0.0-beta.14。官方 MCP 需要 1.0 正式版或更新版本。"],
-  ["UNITY_OFFICIAL_MCP_EDITOR_UNAVAILABLE", "无法连接所选工作区的 Editor。请在 Unity 中打开该项目并启动 Pipeline HTTP 服务。"],
-]) {
+for (const [failure, message, theme] of [
+  ["UNITY_OFFICIAL_MCP_CLI_TOO_OLD: 1.0.0-beta.14", "MAIN 找到的 Unity CLI 是 1.0.0-beta.14。官方 MCP 需要 1.0 正式版或更新版本。", "dark"],
+  ["UNITY_OFFICIAL_MCP_EDITOR_UNAVAILABLE", "找不到所选工作区的 Editor。请在 Unity 中打开该项目后重新扫描。", "dark"],
+  ["UNITY_OFFICIAL_MCP_EDITOR_STARTING", "所选项目的 Editor 正在启动或加载 Unity Pipeline。等待 Unity 完成导入和编译后重新扫描。", "black"],
+  ["UNITY_OFFICIAL_MCP_PIPELINE_UNAVAILABLE", "无法连接所选项目的 Unity Pipeline 服务。请在 Project Settings → Pipeline → Editor 检查服务后重新扫描。", "dark"],
+  ["UNITY_OFFICIAL_MCP_PIPELINE_MISSING", "所选项目缺少 Unity Pipeline 包。在终端运行以下命令，等待 Unity 完成导入和编译后重新扫描。", "light"],
+] as const) {
   test(`reports the exact official MCP scan failure ${failure}`, async ({ page }) => {
-    const { scan, officialStatus } = await openMcpSettings(page, "dark", false, workspace, failure);
+    const { scan, officialStatus, workspaceSelect } = await openMcpSettings(page, theme, false, workspace, failure);
     await scan.click();
     await expect(officialStatus).toHaveText(message);
+    const installCommand = page.getByTestId("unity-pipeline-install-command");
+    if (failure === "UNITY_OFFICIAL_MCP_PIPELINE_MISSING") {
+      await expect(installCommand).toHaveText(`unity pipeline install --project-path '${workspace}'`);
+      await workspaceSelect.selectOption(otherWorkspace);
+    }
+    await expect(installCommand).toHaveCount(0);
   });
 }
 

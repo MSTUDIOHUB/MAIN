@@ -1,6 +1,7 @@
 import { isNativeToolCompatibilityErrorMessage } from "../../lib/providerCompatibility";
 import { classifyProviderRequestFailure } from "../../lib/providerRequestFailure";
 import {
+  isRuntimeContextBudgetExceededError,
   isRuntimeV2ProviderProtocolError,
   RUNTIME_V2_PROVIDER_VISIBLE_STREAM_REPETITION,
   RuntimeV2ProviderProtocolError,
@@ -48,9 +49,12 @@ export function classifyAndRecordRuntimeV2ProviderAttemptError(input: {
     (input.error as Error & { code?: string }).code === "STREAM_VISIBLE_TEXT_REPETITION";
 
   const requestFailure = classifyProviderRequestFailure(input.error);
+  const contextBudgetExceeded = isRuntimeContextBudgetExceededError(input.error);
 
   let normalizedError: unknown;
-  if (requestTimedOut) {
+  if (contextBudgetExceeded) {
+    normalizedError = input.error;
+  } else if (requestTimedOut) {
     normalizedError = new Error("RUNTIME_V2_EXECUTION_PROVIDER_REQUEST_TIMEOUT");
   } else if (visibleRepetition) {
     for (let index = input.live.messages.length - 1; index >= 0; index -= 1) {
@@ -89,10 +93,12 @@ export function classifyAndRecordRuntimeV2ProviderAttemptError(input: {
           true,
     },
   );
-  const requestRejected = requestFailure?.kind === "rejected" && !protocolFallbackAllowed && !visibleRepetition;
+  const requestRejected = !contextBudgetExceeded && requestFailure?.kind === "rejected" && !protocolFallbackAllowed && !visibleRepetition;
   if (requestRejected) normalizedError = input.error;
   input.logStoreEvent(
-    requestRejected
+    contextBudgetExceeded
+      ? "runtime_v2_provider_context_budget_exceeded"
+      : requestRejected
       ? "runtime_v2_provider_request_rejected"
       : isRuntimeV2ProviderProtocolError(normalizedError)
       ? "runtime_v2_provider_protocol_failed"

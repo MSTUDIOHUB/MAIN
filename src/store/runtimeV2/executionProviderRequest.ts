@@ -24,15 +24,10 @@ import {
 } from "../../lib/streaming";
 import { runtimeV2ExecutionEditorGuidance } from "./executionEditorGuidance";
 import { runtimeV2UnityCompilerDecision } from "../../lib/runtime-v2/unityRepairLoop";
-import { runtimeV2DeclaredUnityPlayModeInstruction } from "../../lib/runtime-v2/unityPlayMode";
-import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES, UNITY_GAME_VIEW_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { runtimeV2GameViewRequestContext, withRuntimeV2GameViewFallback } from "./executionUnityGameView";
 import type { ToolDefinition } from "../../lib/toolSchemas";
-import { deriveUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
 import {
-  formatRuntimeV2TurnTasksAnchor,
   normalizeProviderResponseV1,
-  runtimeV2DirectExecuteContractCoverage,
   runtimeV2PublicProgressCommentary,
   latestRuntimeV2ProactiveSkipReason,
   type RuntimeV2Command,
@@ -53,6 +48,11 @@ import {
   type RuntimeV2ExecutionPortsInput,
   type RuntimeV2LiveExecutionState,
 } from "./executionContext";
+import type { RuntimeV2NextRequestReadBudgetContext } from "./executionBatchReadBudget";
+import {
+  buildRuntimeV2DecisionInstruction,
+  buildRuntimeV2NextRequestReadBudget,
+} from "./executionNextRequestBudget";
 import {
   prioritizeRuntimeV2ProviderToolDefinitions,
 } from "./executionProviderTools";
@@ -69,9 +69,6 @@ import {
   deriveRuntimeV2ValidationCorrectionWindow,
 } from "./executionValidationCorrection";
 import {
-  providerModeInstruction,
-} from "./executionProviderInstruction";
-import {
   RUNTIME_V2_EXECUTION_ACTIONLESS_CHAR_LIMIT,
   RUNTIME_V2_EXECUTION_REASONING_ONLY_CHAR_LIMIT,
   RUNTIME_V2_EXECUTION_REASONING_ONLY_TIMEOUT_MS,
@@ -80,7 +77,6 @@ import {
   buildRuntimeV2ConcludePrompt,
   canRuntimeV2RequestConcludeWithProse,
   providerMessageChars,
-  runtimeV2CurrentToolSurfaceInstruction,
   runtimeV2ExecutionEffectiveToolChoice,
   runtimeV2ExecutionProviderOutputTokenLimit,
   runtimeV2ExecutionReasoningRequest,
@@ -95,7 +91,8 @@ import {
   retryRuntimeV2ProviderLanguageMismatch,
   suppressMismatchedToolCommentary,
 } from "./executionProviderLanguageRetry";
-import { createRuntimeV2ExecuteRequestAssembler, runtimeV2ExecutionQuestionInstruction } from "./executionProviderRequestContext";
+import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { createRuntimeV2ExecuteRequestAssembler } from "./executionProviderRequestContext";
 
 export * from "./executionProviderRequestPolicy";
 
@@ -116,7 +113,10 @@ interface RuntimeV2ProviderRequestInput {
 type RuntimeV2ProviderRequestResult = RuntimeV2NormalizedProviderResult & {
   /** Consumed by the provider port after it admits the normalized tool call. */
   readonly reasoningActionScope?: string;
+  /** Process-local next-request budget snapshot used to size admitted tool batches. */
+  readonly nextRequestReadBudget?: RuntimeV2NextRequestReadBudgetContext;
 };
+
 export async function requestRuntimeV2ProviderOnce(
   input: RuntimeV2ProviderRequestInput,
 ): Promise<RuntimeV2ProviderRequestResult> {
@@ -283,68 +283,33 @@ async function performRuntimeV2ProviderRequest(
         reasoningRequest,
         preserveAssistantReasoning: false,
       };
-  const decisionInstructionFor = (coverage: typeof input.live.latestProviderRequestSourceCoverage) => ({
-    role: "system" as const,
-    runtimeSystemOrigin: "main_runtime_v2" as const,
-    content: [
-      approvedPlan?.frontierInstruction || "",
-      editorGuidance.instruction,
-      requestMode === "validate" ? runtimeV2DeclaredUnityPlayModeInstruction(aggregate) : "",
-      projectValidationReceipt,
-      runtimeV2ExecutionQuestionInstruction(toolNames),
-      aggregate?.strategy === "execute" && executionContract
-        ? `Execution contract coverage (current mutation boundary): ${JSON.stringify(runtimeV2DirectExecuteContractCoverage(aggregate))}. Complete the missing targets and declared checks before a success report.`
-        : "",
-      providerModeInstruction(input.command, preferredValidation, {
-        hasReadFile: toolNames.has("read_file"),
-        hasProjectSkeleton: toolNames.has("get_project_skeleton"),
-        editorDiagnosticRepair: editorRepair,
-        hasMutation: hasMutationTool,
-        hasCreateFile: toolNames.has("write_file"),
-        hasSpawnSubagent: toolNames.has("spawn_subagent"),
-        hasWaitSubagents: toolNames.has("wait_subagents"),
-        hasMaterializedSourceEvidence: coverage.length > 0,
-        sourceOnlyFrontier: effectPressure?.reason === "source_only_frontier" && coverage.length > 0,
-        materializedSourceCoverage: coverage,
-        actionWindow,
-        executionContract: validationCorrection.active ? null : executionContract,
-        executionContractAdvanceRequired: executionContractAdvance.required,
-        executionContractCommittedTargets: executionContractAdvance.committedTargets,
-        executionContractPendingTargets: executionContractAdvance.pendingTargets,
-        executionContractSourceReviewAvailable: executionContractAdvance.sourceReviewAvailable,
-        executionContractSourceReviewTargets: executionContractAdvance.sourceReviewTargets,
-        validationCorrectionActive: validationCorrection.active,
-        validationCommandUnavailable: validationCorrection.validationCommandUnavailable,
-        failedValidationCommand: validationCorrection.failedValidationCommand,
-        replacementValidationExhausted: validationCorrection.validationCommandUnavailable && validationCorrection.repeatedFailedValidations >= 1,
-        consecutiveFailedValidations: validationCorrection.consecutiveFailedValidations,
-        turnTasksAnchor: formatRuntimeV2TurnTasksAnchor(aggregate),
-        unityProjectFragment: deriveUnityCompilation(aggregate)?.receipt?.result.status === "project_fragment" && projectValidationCommands.length === 0,
-        responseLanguage: input.ports.context.phaseLanguage,
-      }),
-      projectValidationCommands.length
-        ? `Project validation commands from package.json: ${projectValidationCommands.map(option => JSON.stringify(option.command)).join(", ")}. Call run_command with a command that covers the outstanding check, then continue from its result.`
-        : "",
-      runtimeV2CurrentToolSurfaceInstruction(
-        providerTools,
-        structuredActionRequired,
-      ),
-      gameView.instruction(toolNames.has(UNITY_GAME_VIEW_TOOL)),
-    ].join(" "),
-  });
+  const decisionContextBase = {
+    aggregate,
+    preferredValidation,
+    approvedPlan,
+    editorInstruction: editorGuidance.instruction,
+    editorDiagnosticRepair: editorRepair,
+    projectValidationReceipt,
+    executionContract,
+    executionContractAdvance,
+    validationCorrection,
+    projectValidationCommands,
+    phaseLanguage: input.ports.context.phaseLanguage,
+    gameViewInstruction: gameView.instruction,
+  };
+  const decisionInstructionFor = (coverage: typeof input.live.latestProviderRequestSourceCoverage) =>
+    buildRuntimeV2DecisionInstruction({
+      ...decisionContextBase, command: input.command, tools: providerTools, coverage,
+      sourceOnlyFrontier: effectPressure?.reason === "source_only_frontier" && coverage.length > 0,
+      actionWindow, structuredActionRequired,
+    });
   const textEnvelopeInstructions = input.textEnvelope
-    ? [{
-        role: "system" as const,
-        runtimeSystemOrigin: "main_runtime_v2" as const,
-        content: containsProviderTextEnvelopePrompt(
-          input.ports.context.phaseLanguage,
-          structuredActionRequired,
-        ),
-      }, {
-        role: "system" as const,
-        runtimeSystemOrigin: "main_runtime_v2" as const,
-        content: compactTextEnvelopeCatalog(providerTools),
-      }]
+    ? [
+        { role: "system" as const, runtimeSystemOrigin: "main_runtime_v2" as const,
+          content: containsProviderTextEnvelopePrompt(input.ports.context.phaseLanguage, structuredActionRequired) },
+        { role: "system" as const, runtimeSystemOrigin: "main_runtime_v2" as const,
+          content: compactTextEnvelopeCatalog(providerTools) },
+      ]
     : [];
   const toolsClosed =
     requestMode === "conclude" ||
@@ -391,6 +356,13 @@ async function performRuntimeV2ProviderRequest(
     clearCoverage: () => { input.live.latestProviderRequestSourceCoverage = []; },
   });
   const executeRequest = readOnly ? null : assembleExecuteRequest(canonicalDecisionConversation);
+  const nextRequestReadBudget = buildRuntimeV2NextRequestReadBudget({
+    ports: input.ports, live: input.live, command: input.command, aggregate, providerTools,
+    canonicalDecisionConversation, providerEffectFacts, pruneStaleExamplesForAlternativeRecovery,
+    readOnly, preferredValidation, budget, inputBudget, maxOutputTokens, needsConcludePrompt,
+    toolSchemaTokens, textEnvelope: input.textEnvelope, concludeInstructions, gameView,
+    projectHistory, measureMessages, decisionBase: decisionContextBase, decisionInstructionFor,
+  });
   const standardConversation = executeRequest?.standard || canonicalDecisionConversation;
   const decisionInstruction = projectHistory(decisionInstructionFor(initialCoverage));
   const unboundedMessages = [
@@ -793,7 +765,11 @@ async function performRuntimeV2ProviderRequest(
     explicitActionMarkers: [...new Set(protocolContent.match(/<\/?(?:runtime-v2-tools|tool_call|function_call|tool_use|tool_code)\b/gi) || [])],
     visibleTextChars: normalized.visibleText?.length || 0,
   });
-  return carryReasoningFallback && normalized.toolCalls.length > 0 && !normalized.diagnostics.length
-    ? { ...providerResult, reasoningActionScope }
-    : providerResult;
+  return {
+    ...providerResult,
+    ...(carryReasoningFallback && normalized.toolCalls.length > 0 && !normalized.diagnostics.length
+      ? { reasoningActionScope }
+      : {}),
+    ...(nextRequestReadBudget ? { nextRequestReadBudget } : {}),
+  };
 }

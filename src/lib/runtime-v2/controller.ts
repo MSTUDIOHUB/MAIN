@@ -1,5 +1,5 @@
 import type { TurnAggregateV1 } from "./aggregate";
-import { runtimeV2TerminalProjection } from "./terminal";
+import { parseRuntimeV2FinalizationPayload, runtimeV2TerminalProjection } from "./terminal";
 import { normalizeTurnApprovalCapabilities, normalizeTurnCapabilityRestrictions } from "../turnCapabilities";
 import {
   RUNTIME_V2_EVENT_SCHEMA_VERSION,
@@ -506,12 +506,7 @@ export class RuntimeV2Controller {
       case "publish_projection":
         throw new Error("Projection commands are published through RuntimeV2Controller.publish.");
       case "finalize_turn": {
-        const resultKind = command.payload.resultKind as RuntimeV2ResultKind;
-        const reason = String(command.payload.resultReason || "").trim();
-        if (!resultKind || !reason) throw new Error("A finalization command requires a result kind and reason.");
-        const finalMarkdown = typeof command.payload.finalMarkdown === "string"
-          ? command.payload.finalMarkdown.trim().slice(0, 24_000)
-          : undefined;
+        const { resultKind, reason, finalMarkdown } = parseRuntimeV2FinalizationPayload(command.payload);
         await this.complete(command, resultKind, reason, finalMarkdown);
         return;
       }

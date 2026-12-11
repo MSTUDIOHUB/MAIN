@@ -9,7 +9,6 @@ import {
   createRuntimeV2EmergencyTerminalEnvelope,
   finishRuntimeV2CheckpointTerminal,
   runtimeV2TerminalEventReserve,
-  runtimeV2TerminalProjection,
   sameRuntimeV2EmergencyTerminalRun,
   shouldRecordRuntimeV2SoftSignal,
   runtimeV2SubagentHandoffApplicationDrafts,
@@ -30,6 +29,7 @@ import {
   type TurnAggregateV1,
 } from "../../lib/runtime-v2";
 import { summarizePlanRun } from "./planRunDiagnostics";
+import { buildRuntimeV2TerminalViewPublication } from "./terminalViewPublication";
 
 export class PlanCheckpointTerminalReserveError extends RuntimeV2CheckpointWriteBoundaryError {
   constructor() {
@@ -323,11 +323,8 @@ export class PlanLedger {
     const { checkpoint, run } = input;
     const checkpointRun = checkpoint.aggregate.run?.identity;
     if (!checkpointRun || !sameRuntimeV2EmergencyTerminalRun(checkpointRun, run)) return null;
-    let terminal = checkpoint.aggregate.terminalOutcome;
-    let aggregate = checkpoint.aggregate;
-    let projection = runtimeV2TerminalProjection(aggregate);
-    if (!terminal) {
-      let envelope = input.existingEnvelope;
+    let envelope = input.existingEnvelope;
+    if (!checkpoint.aggregate.terminalOutcome) {
       if (envelope && (envelope.lastRevision !== checkpoint.revision || !sameRuntimeV2EmergencyTerminalRun(envelope.run, run))) return null;
       if (!envelope) {
         const committed = await this.port.commitEmergencyTerminal({
@@ -349,51 +346,25 @@ export class PlanLedger {
         envelope = committed.envelope;
         if (!envelope) return null;
       }
-      terminal = {
-        resultKind: envelope.resultKind,
-        reason: envelope.reason,
-        completedAt: envelope.at,
-        finalProjectionId: `emergency-final-${run.runId}-${envelope.lastRevision}`,
-      };
-      aggregate = {
-        ...aggregate,
-        phase: "completed",
-        terminalOutcome: terminal,
-        finalProjectionId: terminal.finalProjectionId,
-        run: { identity: run, phase: "completed", status: "completed", terminalOutcome: terminal },
-        scheduledCommands: [],
-        pendingToolCalls: [],
-      };
-      projection = {
-        id: terminal.finalProjectionId,
-        audience: "final",
-        kind: "final",
-        markdown: envelope.reason,
-        dedupeKey: terminal.finalProjectionId,
-      };
     }
-    if (!projection) return null;
+    const publication = buildRuntimeV2TerminalViewPublication({
+      checkpoint,
+      envelope,
+      run,
+      strategy: "plan",
+    });
+    if (!publication) return null;
     // The canonical checkpoint or the emergency envelope already owns this
     // outcome. Only publish its final presentation, without appending events.
     await this.projection.publish({
-      aggregate,
+      aggregate: publication.aggregate,
       audience: "final",
-      projection,
-      event: {
-        schemaVersion: RUNTIME_V2_EVENT_SCHEMA_VERSION,
-        sequence: aggregate.nextSequence,
-        eventId: `${projection.id}:view`,
-        at: terminal.completedAt,
-        type: "projection.published",
-        run,
-        audience: "final",
-        projectionId: projection.id,
-        projection,
-      },
+      projection: publication.projection,
+      event: publication.event,
     });
     this.revision = checkpoint.revision;
     this.aggregate = checkpoint.aggregate;
     this.lastAt = checkpoint.aggregate.updatedAt;
-    return terminal;
+    return publication.outcome;
   }
 }

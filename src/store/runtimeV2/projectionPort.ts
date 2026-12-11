@@ -1,5 +1,4 @@
 import { getToolTarget } from "../../lib/toolTarget";
-import { buildDurableTurnContext } from "../../lib/durableTurnContext";
 import { shouldPublishPublicCommentary } from "../../lib/languageContract";
 import type { HarnessRunMarker } from "../../lib/harnessCrashTelemetry";
 import {
@@ -8,12 +7,10 @@ import {
   type MainThreadEvent,
 } from "../../lib/turnEvents";
 import type { ProgressTaskBlock, TaskBlock } from "../../lib/taskTypes";
-import { runtimeV2CompletedTurnElapsedSeconds } from "../../lib/runtime-v2/terminal";
 import {
   deriveTurnRuntimePhaseForTool,
 } from "../../lib/turnPhase";
 import {
-  isRuntimeV2FileVersion,
   runtimeV2StructuredActionMarkdown,
   UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
 } from "../../lib/runtime-v2";
@@ -22,7 +19,6 @@ import type {
   RuntimeV2Command,
   RuntimeV2Projection,
   RuntimeV2ProjectionAudience,
-  RuntimeV2ResultKind,
   TurnAggregateV1,
 } from "../../lib/runtime-v2";
 import { runtimeV2ExecutionContractLogFields } from "./executionContractAdvance";
@@ -30,7 +26,8 @@ import { reconcileRuntimeV2SubagentEvents } from "./subagentProjection";
 import { reconcileRuntimeV2TimelineBlocks } from "./projectionTimeline";
 import type { runtimeV2UnityGameViewAttachment } from "./executionUnityGameView";
 import {
-  localizedRuntimeV2FinalProjection,
+  closeRuntimeV2CapsuleEvents,
+  reconcileRuntimeV2FinalStoreProjection,
   syncRuntimeV2TerminalHarnessMarker,
 } from "./projectionTerminal";
 
@@ -282,10 +279,6 @@ function buildTimelineToolBlock(input: {
 }
 
 
-function terminalTurnStatus(resultKind: RuntimeV2ResultKind): "done" | "error" {
-  return resultKind === "error" ? "error" : "done";
-}
-
 function ensureRuntimeV2RunStartedEvent(
   events: readonly MainThreadEvent[],
   aggregate: TurnAggregateV1,
@@ -320,42 +313,6 @@ function ownsProjection(state: any, aggregate: TurnAggregateV1): boolean {
     marker.turnId === run.turnId &&
     marker.runId === run.runId &&
     (marker.status === "running" || marker.status === "paused" || marker.status === "completed");
-}
-
-function closeRuntimeV2CapsuleEvents(
-  events: readonly MainThreadEvent[],
-  aggregate: TurnAggregateV1,
-  timestampMs: number,
-): MainThreadEvent[] {
-  const run = aggregate.run?.identity;
-  if (!run) return [...events];
-  return events.map((event) =>
-    event.type === "progress.updated" &&
-    event.threadId === run.sessionKey &&
-    event.turnId === run.turnId &&
-    event.runId === run.runId &&
-    String(event.progress.dedupeKey || "").startsWith("runtime-v2:") &&
-    String(event.progress.status || "running") === "running"
-      ? withEventSchema({
-          ...event,
-          timestampMs,
-          progress: { ...event.progress, status: "done" },
-        })
-      : event,
-  );
-}
-
-function hasFinalProjectionBlock(
-  taskFlow: readonly TaskBlock[],
-  turnId: string,
-  projection: RuntimeV2Projection,
-): boolean {
-  return taskFlow.some((block) =>
-    block.turnId === turnId &&
-    block.type === "agent" &&
-    block.visibility === "assistant_final" &&
-    (block.runtimeProjectionKey === projection.dedupeKey || block.content === projection.markdown),
-  );
 }
 
 /**
@@ -534,175 +491,23 @@ export function createRuntimeV2ProjectionPort(
             storeDisposition = "deduped";
           }
         } else if (audience === "final") {
-          const visibleProjection = localizedRuntimeV2FinalProjection(
+          const reconciled = reconcileRuntimeV2FinalStoreProjection({
+            state,
             aggregate,
             projection,
-            input.language,
-          );
-          const alreadyVisible = hasFinalProjectionBlock(taskFlow, run.turnId, visibleProjection);
-          const runCompleted = runtimeEvents.some((event: MainThreadEvent) =>
-            event.type === "run.completed" && event.threadId === run.sessionKey &&
-            event.turnId === run.turnId && event.runId === run.runId,
-          );
-          const turnCompleted = runtimeEvents.some((event: MainThreadEvent) =>
-            event.type === "turn.completed" && event.threadId === run.sessionKey && event.turnId === run.turnId,
-          );
-          const elapsedTime = runtimeV2CompletedTurnElapsedSeconds(aggregate);
-          if (elapsedTime !== undefined) {
-            conversationTurns = conversationTurns.map((turn: any) =>
-              turn.id === run.turnId && turn.elapsedTime !== elapsedTime ? { ...turn, elapsedTime } : turn);
-          }
-          if (alreadyVisible && runCompleted && turnCompleted) {
-            storeDisposition = "deduped";
-            return { runtimeEvents, taskFlow, conversationTurns };
-          }
-          projectedFinal = true;
-          runtimeEvents = closeRuntimeV2CapsuleEvents(runtimeEvents, aggregate, timestampMs);
-          if (!alreadyVisible) {
-            const block: TaskBlock = {
-              id: input.nextTaskId(),
-              turnId: run.turnId,
-              type: "agent",
-              content: visibleProjection.markdown,
-              streaming: false,
-              hiddenProcess: false,
-              visibility: "assistant_final",
-              runtimeProjectionKey: visibleProjection.dedupeKey,
-            };
-            taskFlow = [...taskFlow, block];
-            conversationTurns = conversationTurns.map((turn: any) =>
-              turn.id === run.turnId
-                ? (() => {
-                    const nextTurn = {
-                      ...turn,
-                      status: terminalTurnStatus(
-                        aggregate.terminalOutcome?.resultKind || "partial",
-                      ),
-                      summary: visibleProjection.markdown,
-                      collapsed: false,
-                      processCollapsed: false,
-                      blockIds: turn.blockIds.includes(block.id)
-                        ? turn.blockIds
-                        : [...turn.blockIds, block.id],
-                      runtimeOutcome: {
-                        status: "completed" as const,
-                        reason:
-                          aggregate.terminalOutcome?.reason ||
-                          "runtime_v2_terminal",
-                        resultKind:
-                          aggregate.terminalOutcome?.resultKind || "partial",
-                        runId: run.runId,
-                        parentRunId: run.parentRunId,
-                        updatedAt: timestampMs,
-                      },
-                    };
-                    const inspectedFiles = aggregate.evidence
-                      .filter((evidence) => evidence.kind === "source" && isRuntimeV2FileVersion(evidence.version))
-                      .map((evidence) => evidence.target);
-                    const durableContext = buildDurableTurnContext({
-                      turnId: run.turnId,
-                      turnBlocks: taskFlow.filter(
-                        (candidate: TaskBlock) =>
-                          candidate.turnId === run.turnId,
-                      ),
-                      fallbackAssistantText: visibleProjection.markdown,
-                      inspectedFiles,
-                      now: timestampMs,
-                    });
-                    return durableContext
-                      ? { ...nextTurn, durableContext }
-                      : nextTurn;
-                  })()
-                : turn,
-            );
-          }
-          const resultKind = aggregate.terminalOutcome?.resultKind || "partial";
-          if (
-            resultKind === "canceled" &&
-            !runtimeEvents.some((event: MainThreadEvent) =>
-              event.type === "run.aborted" &&
-              event.threadId === run.sessionKey &&
-              event.turnId === run.turnId &&
-              event.runId === run.runId
-            )
-          ) {
-            runtimeEvents = appendRuntimeEvent(runtimeEvents, withEventSchema({
-              type: "run.aborted",
-              threadId: run.sessionKey,
-              turnId: run.turnId,
-              runId: run.runId,
-              parentRunId: run.parentRunId,
-              timestampMs,
-              reason: aggregate.terminalOutcome?.reason || "runtime_v2_canceled",
-              message: visibleProjection.markdown,
-            }));
-          }
-          if (!runCompleted) {
-            runtimeEvents = appendRuntimeEvent(runtimeEvents, withEventSchema({
-              type: "run.completed",
-              threadId: run.sessionKey,
-              turnId: run.turnId,
-              runId: run.runId,
-              parentRunId: run.parentRunId,
-              timestampMs,
-              resultKind,
-              summary: visibleProjection.markdown,
-            }));
-          }
-          if (!turnCompleted) {
-            runtimeEvents = appendRuntimeEvent(runtimeEvents, withEventSchema({
-              type: "turn.completed",
-              threadId: run.sessionKey,
-              turnId: run.turnId,
-              timestampMs,
-              resultKind,
-            }));
-          }
-          const existingAgentMessages = Array.isArray(state.agentMessages)
-            ? state.agentMessages
-            : [];
-          const agentMessages = existingAgentMessages.some((message: any) =>
-            message?.role === "assistant" &&
-            (
-              String(message.runtimeTurnId || "").trim() === run.turnId ||
-              String(message.content || "").trim() ===
-                visibleProjection.markdown.trim()
-            )
-          )
-            ? existingAgentMessages
-            : [
-                ...existingAgentMessages,
-                {
-                  role: "assistant" as const,
-                  content: visibleProjection.markdown,
-                  runtimeTurnId: run.turnId,
-                },
-              ];
-          const marker = state.harnessRunMarker;
-          return {
             runtimeEvents,
             taskFlow,
             conversationTurns,
-            agentMessages,
-            harnessRunMarker: marker?.runId === run.runId
-              ? {
-                  ...marker,
-                  status: "completed",
-                  terminalResultKind: resultKind,
-                  closeReason: resultKind === "canceled"
-                    ? aggregate.terminalOutcome?.reason || "runtime_v2_canceled"
-                    : "runtime_v2_terminal",
-                  closedAt: timestampMs,
-                  updatedAt: timestampMs,
-                }
-              : marker,
-            currentTurnExecutionConsent: { turnId: null, granted: false },
-            activeActionRequest: null,
-            pendingToolCall: null,
-            agentStatus: resultKind === "error" && aggregate.strategy !== "chat" && aggregate.strategy !== "analyze" && !(aggregate.strategy === "plan" && !aggregate.sealedWorkPlan) ? "error" : "idle",
-            isGenerating: false,
-            abortController: null,
-          };
+            language: input.language,
+            timestampMs,
+            nextTaskId: input.nextTaskId,
+          });
+          if (reconciled.deduped) {
+            storeDisposition = "deduped";
+            return reconciled.patch;
+          }
+          projectedFinal = true;
+          return reconciled.patch;
         }
 
         return { runtimeEvents, taskFlow, conversationTurns };

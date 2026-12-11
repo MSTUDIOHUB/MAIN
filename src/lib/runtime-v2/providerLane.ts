@@ -1,8 +1,9 @@
-import type {
-  RuntimeV2NormalizedProviderResult,
-  RuntimeV2NormalizedToolCall,
-  RuntimeV2ProviderDiagnostic,
-  RuntimeV2TransportVariant,
+import {
+  RUNTIME_V2_PROVIDER_VISIBLE_TEXT_LIMIT,
+  type RuntimeV2NormalizedProviderResult,
+  type RuntimeV2NormalizedToolCall,
+  type RuntimeV2ProviderDiagnostic,
+  type RuntimeV2TransportVariant,
 } from "./contracts";
 import {
   parseExplicitCompatibilityTokenToolCalls,
@@ -659,7 +660,7 @@ export function parseExplicitTextToolEnvelope(value: unknown): RuntimeV2Normaliz
 
 export function normalizeProviderResponseV1(input: ProviderWireResponse): RuntimeV2NormalizedProviderResult {
   const presentationText = input.visibleText ?? input.content;
-  const visibleText = normalizeString(presentationText, 32_000);
+  const visibleText = normalizeString(presentationText, RUNTIME_V2_PROVIDER_VISIBLE_TEXT_LIMIT);
   const rawNativeCalls = input.toolCalls ?? input.tool_calls;
   const nativeToolCalls = normalizeToolCalls(rawNativeCalls);
   const invalidNativeCalls = rawNativeCalls != null &&

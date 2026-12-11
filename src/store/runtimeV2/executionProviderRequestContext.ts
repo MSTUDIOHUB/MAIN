@@ -1,4 +1,5 @@
 import type { AgentMessage } from "../../lib/agentMessages";
+import { RuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudgetError";
 import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
 import { boundRuntimeV2ProviderConversation } from "./executionProviderDecisionView";
 import type { RuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
@@ -65,7 +66,9 @@ export function createRuntimeV2ExecuteRequestAssembler(input: ExecuteRequestCont
     ];
     const tokens = measureMessages(preparedMessages) + input.toolSchemaTokens;
     if (inputBudget !== null && tokens > inputBudget) {
-      throw new Error("RUNTIME_CONTEXT_BUDGET_EXCEEDED: complete provider request exceeds the Run input budget");
+      throw new RuntimeContextBudgetExceededError(
+        "RUNTIME_CONTEXT_BUDGET_EXCEEDED: complete provider request exceeds the Run input budget",
+      );
     }
     const messages = input.projectMessages?.(preparedMessages) || preparedMessages;
     return { standard, preparedMessages, messages, coverage: materialized(messages), tokens };

@@ -102,6 +102,18 @@ export interface RuntimeV2ObjectiveAdmission {
 const DESKTOP_VALIDATION_SURFACE = /(?:\bcomputer_use\b|\b(?:desktop|os|system)[- ]level\b|\bdesktop\s+(?:control|input|automation|interaction|validation|mouse|keyboard)\b|\b(?:real|actual|system)\s+(?:[\w-]+\s+){0,3}(?:desktop|window|mouse|keyboard)\b|桌面(?:级|窗口|控制|输入|鼠标|键盘|操作|自动化|验证)|真实(?:的)?(?:桌面|系统|鼠标|窗口|键盘|按键)|系统(?:级|鼠标|键盘|窗口|辅助功能))/i;
 const DESKTOP_OPERATION_REQUEST = /(?:\b(?:use|run|perform|test|verify|validate|check|drive|control|click|press|type|send|open|activate|inspect|take|capture)\b|使用|用|通过|执行|验证|验收|操作|点击|按下|发送|打开|切换|控制|检查|截取)/i;
 const DESKTOP_OPERATION_EXCLUSION = /(?:^\s*(?:(?:why|whether|if|when|example|what|how|explain|discuss|describe)\b|为什么|是否|如果|假设|比如|例如|说明|解释)|\b(?:do not|don['’]t|must not|never|without|avoid|instead of|no|forbid|disable)\b|不要|不用|不使用|不得|禁止|避免|无需|不需要|仅限|只允许)/i;
+const EDITOR_WAIT_ZH = /(?:等待|等到|等)\s*(?:Unity\s*)?(?:Editor|编辑器)\s*(?:恢复|就绪|重连|重新连接|完成编译)/i;
+const EDITOR_WAIT_EN = /\bwait\s+(?:until\s+(?:the\s+)?(?:Unity\s+)?Editor\s+(?:is|becomes)\s+(?:ready|available)|for\s+(?:the\s+)?(?:Unity\s+)?Editor\s+to\s+(?:be(?:come)?\s+(?:ready|available)|reconnect|finish compiling))\b/i;
+const EDITOR_WAIT_EXCLUSION = /(?:不要|不必|无需|不用|别|do not|don['’]t|no need to|without|never)\s*(?:继续\s*)?(?:等|wait)/i;
+
+function explicitlyRequestsEditorWait(request: string): boolean {
+  const prose = request
+    .replace(/\`\`\`[\s\S]*?(?:\`\`\`|$)/g, " ")
+    .replace(/^\s*>.*$/gm, " ")
+    .replace(/“[^”]*”|「[^」]*」|"[^"\n]*"/g, " ");
+  return prose.split(/[。！？.!?\n]+/).some(clause =>
+    (EDITOR_WAIT_ZH.test(clause) || EDITOR_WAIT_EN.test(clause)) && !EDITOR_WAIT_EXCLUSION.test(clause));
+}
 
 /** Opt in only from the current user's words at admission. In-game mouse or
  * keyboard behavior alone does not request OS-level control. */
@@ -127,7 +139,8 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
   }
   if (editorDiagnostics || context.semanticWorkType === "implement" || required.includes("workspace_write") ||
       directive?.kind === "file_modify" || (!context.semanticWorkType && looksLikeExplicitWorkspaceMutationRequest(request))) {
-    return { kind: "workspace_change", ...(editorDiagnostics ? { editorDiagnostics: true } : {}) };
+    return { kind: "workspace_change", ...(editorDiagnostics ? { editorDiagnostics: true } : {}),
+      ...(explicitlyRequestsEditorWait(request) ? { waitForEditorVerification: true } : {}) };
   }
   const exactCommand = explicitShellCommandFromRequest(request) || directive?.exactCommand;
   if (exactCommand) return { kind: "requested_operation", channel: "command", exactCommand };

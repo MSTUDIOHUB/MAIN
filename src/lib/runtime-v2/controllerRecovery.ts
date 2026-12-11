@@ -14,6 +14,8 @@ import { isRuntimeV2LifecycleDeadlineError, RUNTIME_V2_PROVIDER_RECOVERY_STALL_M
 import { deriveRuntimeV2ProviderRecoveryWindow } from "./decision";
 import {
   canRecordRuntimeV2Recovery,
+  isRuntimeContextBudgetExceededError,
+  RUNTIME_CONTEXT_BUDGET_EXCEEDED,
   runtimeV2ActionFingerprint,
   runtimeV2RecoveryScopeForCommandFailure,
 } from "./recovery";
@@ -181,12 +183,15 @@ export type RuntimeV2FailureRecoveryDecision =
       readonly publish: boolean;
     }
   | {
-      /** The provider adapter established a deterministic request rejection
-       * or established that no compatible request path remains. */
+      /** The provider adapter established a deterministic request rejection,
+       * local input-budget failure, or that no compatible request path remains. */
       readonly kind: "hard_stop";
-      readonly scope: "transport";
+      readonly scope: "transport" | "context";
       readonly fingerprint: string;
-      readonly reason: "provider_transports_unavailable" | typeof PROVIDER_REQUEST_REJECTED;
+      readonly reason:
+        | "provider_transports_unavailable"
+        | typeof PROVIDER_REQUEST_REJECTED
+        | typeof RUNTIME_CONTEXT_BUDGET_EXCEEDED;
       readonly publish: true;
     };
 
@@ -204,6 +209,18 @@ export function decideRuntimeV2CommandFailureRecovery(input: {
   if (input.command.kind === "schedule_subagents" &&
       (input.command.payload.proactiveKey || input.command.payload.optionalDelegationRejected)) {
     return { kind: "continue", publish: true };
+  }
+  if (
+    input.command.kind === "request_model" &&
+    isRuntimeContextBudgetExceededError(input.error)
+  ) {
+    return {
+      kind: "hard_stop",
+      scope: "context",
+      fingerprint: `context:${runtimeV2ActionFingerprint(input.command)}`,
+      reason: RUNTIME_CONTEXT_BUDGET_EXCEEDED,
+      publish: true,
+    };
   }
   if (
     input.command.kind === "request_model" &&
@@ -292,6 +309,7 @@ export async function applyRuntimeV2CommandFailure(input: {
     : undefined;
   const failureReasonCode = typeof rawFailureCode === "string" && rawFailureCode.trim() ? rawFailureCode.trim() : undefined;
   const requestRejected = decision.kind === "hard_stop" && decision.reason === PROVIDER_REQUEST_REJECTED;
+  const contextBudgetExceeded = decision.kind === "hard_stop" && decision.reason === RUNTIME_CONTEXT_BUDGET_EXCEEDED;
   const transientFailure = command.kind === "request_model" && decision.kind !== "lifecycle_boundary" &&
     !isRuntimeV2ProviderProtocolError(error) ? classifyProviderRequestFailure(error) : null;
   const providerRetryDelay = transientFailure?.kind === "transient" ? providerRetryDelayMs(
@@ -302,6 +320,7 @@ export async function applyRuntimeV2CommandFailure(input: {
     decision.kind === "lifecycle_boundary" ? "canceled" : "failed",
     decision.kind === "lifecycle_boundary" ? undefined
       : requestRejected ? PROVIDER_REQUEST_REJECTED
+      : contextBudgetExceeded ? RUNTIME_CONTEXT_BUDGET_EXCEEDED
       : providerRetryDelay !== undefined ? PROVIDER_REQUEST_TRANSIENT
       : failureReasonCode,
     providerRetryDelay,
@@ -313,7 +332,7 @@ export async function applyRuntimeV2CommandFailure(input: {
   } else if (decision.kind === "record") {
     await input.commit({ type: "recovery.recorded", run: state.run.identity,
       scope: decision.scope, fingerprint: decision.fingerprint });
-  } else if (decision.kind === "hard_stop" && !requestRejected) {
+  } else if (decision.kind === "hard_stop" && !requestRejected && !contextBudgetExceeded) {
     await input.commit({ type: "recovery.exhausted", run: state.run.identity,
       scope: decision.scope, fingerprint: decision.fingerprint, reason: decision.reason });
   }
