@@ -695,16 +695,59 @@ fn editor_route(
     deadline_at: u64,
     canceled: &AtomicBool,
 ) -> Result<EditorRoute, String> {
+    editor_route_with_readiness(project, project, editor, deadline_at, canceled, false)
+}
+
+fn editor_route_with_readiness(
+    workspace: &Path,
+    project: &Path,
+    editor: &ProjectEditor,
+    deadline_at: u64,
+    canceled: &AtomicBool,
+    wait_for_csharp: bool,
+) -> Result<EditorRoute, String> {
     // A locked project cannot be started in batch mode. Discover only its
     // connected Editor, without collecting process arguments or credentials.
     if project_editor_closed(project, editor, deadline_at, canceled) {
         return Ok(EditorRoute::Closed);
     }
-    if let Some(pid) = connected_editor_pid(project, editor, deadline_at, canceled)? {
+    let (exit, status) = unity_editor_status(project, deadline_at, canceled)?;
+    if let Some(pid) = successful_editor_pid(project, editor, exit, &status) {
         return Ok(EditorRoute::Connected { pid });
+    }
+    if wait_for_csharp
+        && editor.tuanjie_version.is_none()
+        && editor.version.starts_with("6000.")
+        && unity_status_is_starting(&status)
+    {
+        let pending_pid = match exact_editor_instance(project, editor, &status) {
+            Some(pid) => Some(pid),
+            None => running_editor_inventory(workspace, project, deadline_at, canceled)?
+                .and_then(|listing| exact_editor_instance(project, editor, &listing)),
+        };
+        if let Some(pid) = pending_pid {
+            if wait_for_ready_editor(workspace, project, editor, pid, deadline_at, canceled)? {
+                return Ok(EditorRoute::Connected { pid });
+            }
+        }
     }
     Err(format!("UNITY_EDITOR_UNREACHABLE: {} {} has a project lock but its connector is unavailable. Wait for the exact Editor to become ready or close it to use batch mode.",
         editor.name(), editor.version))
+}
+
+fn unity_editor_status(
+    project: &Path,
+    deadline_at: u64,
+    canceled: &AtomicBool,
+) -> Result<(i32, Value), String> {
+    let project_path = project_argument(project);
+    run_cli_result(
+        project,
+        "unity status",
+        &["status", "--project-path", &project_path],
+        available_time(deadline_at, canceled, 8)?,
+        Some(canceled),
+    )
 }
 
 fn connected_editor_pid(
@@ -713,22 +756,61 @@ fn connected_editor_pid(
     deadline_at: u64,
     canceled: &AtomicBool,
 ) -> Result<Option<u64>, String> {
-    let project_path = project_argument(project);
-    let (exit, status) = run_cli_result(
-        project,
-        "unity status",
-        &["status", "--project-path", &project_path],
-        available_time(deadline_at, canceled, 8)?,
-        Some(canceled),
-    )?;
-    Ok(if exit == 0 && status.get("success") == Some(&Value::Bool(true)) {
-        exact_editor_instance(project, editor, &status)
-    } else {
-        None
+    let (exit, status) = unity_editor_status(project, deadline_at, canceled)?;
+    Ok(successful_editor_pid(project, editor, exit, &status))
+}
+
+fn successful_editor_pid(
+    project: &Path,
+    editor: &ProjectEditor,
+    exit: i32,
+    status: &Value,
+) -> Option<u64> {
+    (exit == 0 && status["success"] == true)
+        .then(|| exact_editor_instance(project, editor, status))
+        .flatten()
+}
+
+fn unity_status_is_starting(status: &Value) -> bool {
+    status["success"] == false && status["errors"].as_array().is_some_and(|errors| {
+        errors.len() == 1 && matches!(errors[0]["code"].as_str(),
+            Some("STATUS_NOT_READY" | "STATUS_PIPELINE_LOAD_PENDING"))
     })
 }
 
+fn wait_for_ready_editor(
+    workspace: &Path,
+    project: &Path,
+    editor: &ProjectEditor,
+    expected_pid: u64,
+    deadline_at: u64,
+    canceled: &AtomicBool,
+) -> Result<bool, String> {
+    inspect_editor_check_permission_in_roots(workspace, project, "unity status --until-ready")?;
+    let timeout = available_time(deadline_at, canceled, 20)?;
+    let seconds = timeout.as_secs().saturating_sub(2);
+    if seconds == 0 {
+        return Ok(false);
+    }
+    let result = run_cli_result(
+        project,
+        "unity status --until-ready",
+        &[
+            "status", "--project-path", &project_argument(project),
+            "--until-ready", "--timeout", &seconds.to_string(),
+        ],
+        timeout,
+        Some(canceled),
+    );
+    available_time(deadline_at, canceled, 1)?;
+    Ok(result.ok().and_then(|(exit, status)| successful_editor_pid(project, editor, exit, &status)) == Some(expected_pid))
+}
+
 fn exact_editor_instance(project: &Path, editor: &ProjectEditor, status: &Value) -> Option<u64> {
+    exact_editor_record(project, editor, status).map(|(_, pid)| pid)
+}
+
+fn exact_editor_record<'a>(project: &Path, editor: &ProjectEditor, status: &'a Value) -> Option<(&'a Value, u64)> {
     let mut matching = status
         .pointer("/data/instances")?
         .as_array()?
@@ -754,11 +836,59 @@ fn exact_editor_instance(project: &Path, editor: &ProjectEditor, status: &Value)
     if matching.next().is_some() {
         return None;
     }
-    instance
+    let pid = instance
         .get("pid")
         .or_else(|| instance.get("processId"))?
         .as_u64()
-        .filter(|pid| *pid > 0)
+        .filter(|pid| *pid > 0)?;
+    Some((instance, pid))
+}
+
+fn pipeline_package_installed(project: &Path, editor: &ProjectEditor, listing: &Value) -> Option<bool> {
+    if listing["success"] != true {
+        return None;
+    }
+    exact_editor_record(project, editor, listing)?.0["hasPipeline"].as_bool()
+}
+
+fn running_editor_inventory(
+    workspace: &Path,
+    project: &Path,
+    deadline_at: u64,
+    canceled: &AtomicBool,
+) -> Result<Option<Value>, String> {
+    if inspect_editor_check_permission_in_roots(workspace, project, "unity editors running").is_err() {
+        return Ok(None);
+    }
+    // The running list includes Editors without Pipeline and doesn't check for registry updates.
+    let result = run_cli_result(
+        project,
+        "unity editors running",
+        &["editors", "running"],
+        available_time(deadline_at, canceled, 3)?,
+        Some(canceled),
+    );
+    available_time(deadline_at, canceled, 1)?;
+    Ok(result.ok().filter(|(exit, listing)| *exit == 0 && listing["success"] == true).map(|(_, listing)| listing))
+}
+
+fn official_mcp_editor_diagnostic(
+    project: &Path,
+    editor: &ProjectEditor,
+    status: &Value,
+    deadline_at: u64,
+    canceled: &AtomicBool,
+) -> Result<&'static str, String> {
+    if unity_status_is_starting(status) {
+        return Ok("UNITY_OFFICIAL_MCP_EDITOR_STARTING");
+    }
+    let installed = running_editor_inventory(project, project, deadline_at, canceled)?
+        .and_then(|listing| pipeline_package_installed(project, editor, &listing));
+    Ok(match installed {
+        Some(false) => "UNITY_OFFICIAL_MCP_PIPELINE_MISSING",
+        Some(true) => "UNITY_OFFICIAL_MCP_PIPELINE_UNAVAILABLE",
+        None => "UNITY_OFFICIAL_MCP_EDITOR_UNAVAILABLE",
+    })
 }
 
 const UNITY_CONSOLE_LIMIT: usize = 100;
@@ -947,9 +1077,15 @@ pub async fn run_unity_official_mcp(
                 return Err(format!("UNITY_OFFICIAL_MCP_CLI_TOO_OLD: {version}"));
             }
         }
-        let pid = connected_editor_pid(&project, &editor, deadline_at, &cancel_prepare)?
-            .filter(|pid| expected_pid.is_none_or(|expected| expected == *pid))
-            .ok_or("UNITY_OFFICIAL_MCP_EDITOR_UNAVAILABLE")?;
+        let (exit, status) = unity_editor_status(&project, deadline_at, &cancel_prepare)?;
+        let pid = successful_editor_pid(&project, &editor, exit, &status)
+            .filter(|pid| expected_pid.is_none_or(|expected| expected == *pid));
+        let Some(pid) = pid else {
+            if discovery {
+                return Err(official_mcp_editor_diagnostic(&project, &editor, &status, deadline_at, &cancel_prepare)?.into());
+            }
+            return Err("UNITY_OFFICIAL_MCP_EDITOR_UNAVAILABLE".into());
+        };
         let command = unity_cli_command(
             &project,
             &[
@@ -1661,7 +1797,7 @@ fn run_editor_check_in_workspace(
         inspect_editor_check_permission(workspace, "unity status")?;
         inspect_editor_check_permission(project, "unity status")?;
     }
-    let route = editor_route(project, &editor, deadline_at, canceled)?;
+    let route = editor_route_with_readiness(workspace, project, &editor, deadline_at, canceled, kind == "csharp")?;
     let pid = match route {
         EditorRoute::Connected { pid } => Some(pid),
         EditorRoute::Closed => None,
@@ -1716,6 +1852,17 @@ fn run_editor_check_in_workspace(
         if workspace != project {
             inspect_editor_check_permission(workspace, operation)?;
         }
+        // Readiness can take several seconds. Check that the pending validation
+        // still owns these sources before asking the connected Editor to compile.
+        if pid.is_some() {
+            if !ProjectEditor::read(project)?.is_some_and(|current|
+                current.version == editor.version && current.tuanjie_version == editor.tuanjie_version) {
+                return Err("UNITY_PROJECT_VERSION_CHANGED: the project's Editor version changed before validation.".into());
+            }
+            if editor_check_versions(project, targets)? != before {
+                return Err("UNITY_CHECK_TARGET_CHANGED: a checked file changed before validation.".into());
+            }
+        }
         match pid {
             Some(pid) => compile_connected(project, deadline_at, canceled).map(|mut result| {
                 if console_binding.is_some() && result["status"] == "passed" {
@@ -1756,6 +1903,18 @@ fn run_editor_check_in_workspace(
     result["kind"] = json!(kind);
     result["targets"] = json!(before);
     Ok(result)
+}
+
+fn inspect_editor_check_permission_in_roots(
+    workspace: &Path,
+    project: &Path,
+    operation: &str,
+) -> Result<(), String> {
+    inspect_editor_check_permission(project, operation)?;
+    if workspace != project {
+        inspect_editor_check_permission(workspace, operation)?;
+    }
+    Ok(())
 }
 
 fn inspect_editor_check_permission(project: &Path, operation: &str) -> Result<(), String> {
@@ -2734,6 +2893,68 @@ mod tests {
         ] {
             assert!(unsupported_unity_mcp_cli_version(output).is_none(), "{output}");
         }
+    }
+
+    #[test]
+    fn pipeline_package_diagnosis_requires_one_exact_running_project() {
+        let fixture = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(fixture.path()).unwrap();
+        let unrelated = fs::canonicalize(elsewhere.path()).unwrap();
+        let editor = ProjectEditor::parse("m_EditorVersion: 6000.7.0f1").unwrap();
+        let mut listing = json!({"success": true, "data": {"instances": [
+            {"projectPath": unrelated, "editorVersion": "6000.7.0f1", "pid": 10, "hasPipeline": true},
+            {"projectPath": root, "editorVersion": "6000.7.0f1", "pid": 11, "hasPipeline": false}
+        ]}});
+        assert_eq!(pipeline_package_installed(&root, &editor, &listing), Some(false));
+        listing["data"]["instances"][1]["hasPipeline"] = json!(true);
+        assert_eq!(pipeline_package_installed(&root, &editor, &listing), Some(true));
+        let duplicate = listing["data"]["instances"][1].clone();
+        let rows = listing["data"]["instances"].as_array_mut().unwrap();
+        rows.push(duplicate);
+        assert_eq!(pipeline_package_installed(&root, &editor, &listing), None);
+        listing["data"]["instances"][1]["editorVersion"] = json!("6000.7.0b1");
+        listing["data"]["instances"][2]["pid"] = json!(0);
+        assert_eq!(pipeline_package_installed(&root, &editor, &listing), None);
+    }
+
+    #[test]
+    fn csharp_readiness_wait_is_for_explicit_transient_statuses_and_honors_cancellation() {
+        for code in ["STATUS_NOT_READY", "STATUS_PIPELINE_LOAD_PENDING"] {
+            assert!(unity_status_is_starting(&json!({"success": false, "errors": [{"code": code}]})));
+        }
+        for code in ["STATUS_NO_INSTANCES", "STATUS_ALL_UNREACHABLE", "STATUS_SAFE_MODE", "STATUS_BLOCKED_BY_DIALOG"] {
+            assert!(!unity_status_is_starting(&json!({"success": false, "errors": [{"code": code}]})));
+        }
+        let project = tempfile::tempdir().unwrap();
+        let editor = ProjectEditor::parse("m_EditorVersion: 6000.7.0f1").unwrap();
+        let canceled = AtomicBool::new(true);
+        let result = wait_for_ready_editor(project.path(), project.path(), &editor, 42, u64::MAX, &canceled);
+        assert!(result.unwrap_err().starts_with("UNITY_OPERATION_CANCELED:"));
+    }
+
+    #[test]
+    fn csharp_readiness_probes_honor_outer_workspace_permissions() {
+        let fixture = tempfile::tempdir().unwrap();
+        let workspace = fixture.path();
+        let project = workspace.join("NestedUnity");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(workspace.join(".MAIN")).unwrap();
+        fs::write(
+            workspace.join(".MAIN/permissions.yaml"),
+            "shell:\n  deny:\n    - unity status --until-ready\n  ask:\n    - unity editors running\n",
+        ).unwrap();
+
+        let editor = ProjectEditor::parse("m_EditorVersion: 6000.7.0f1").unwrap();
+        let canceled = AtomicBool::new(true);
+        assert!(inspect_editor_check_permission(workspace, "unity status").is_ok());
+        assert!(inspect_editor_check_permission(&project, "unity status --until-ready").is_ok());
+        let error = wait_for_ready_editor(workspace, &project, &editor, 42, u64::MAX, &canceled)
+            .unwrap_err();
+        assert!(error.starts_with("UNITY_COMPILE_POLICY_DENIED:"));
+        assert_eq!(running_editor_inventory(workspace, &project, u64::MAX, &canceled).unwrap(), None);
+        let error = running_editor_inventory(&project, &project, u64::MAX, &canceled).unwrap_err();
+        assert!(error.starts_with("UNITY_OPERATION_CANCELED:"));
     }
 
     #[test]

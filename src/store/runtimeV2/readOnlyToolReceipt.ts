@@ -6,14 +6,22 @@ import { boundedRuntimeV2ToolContent, runtimeV2SourceToolContent } from "./execu
 import { toolResultContentForModel } from "./executionEvidence";
 import { isSourceNavigationResult } from "../../lib/sourceNavigation";
 
-export function runtimeV2ToolModelContent(input: RuntimeV2ExecutionPortsInput, toolName: string, output: unknown, options: { readonly parallelReadCount?: number } = {}): string {
+export function runtimeV2ToolModelContent(
+  input: RuntimeV2ExecutionPortsInput,
+  toolName: string,
+  output: unknown,
+  options: { readonly parallelReadCount?: number; readonly maxWindowChars?: number } = {},
+): string {
   if (isSourceNavigationResult(output)) {
     return boundedRuntimeV2ToolContent(toolName, output, input.context.runtimeContextBudget, options);
   }
   if (["knowledge_search", "knowledge_get_excerpt"].includes(toolName)) {
     const count = Math.max(1, Math.floor(Number(options.parallelReadCount) || 1));
-    return boundKnowledgeToolResult(output, input.context.knowledgeContext?.references || [],
-      Math.floor((input.context.runtimeContextBudget?.readWindowChars ?? 12_000) / count));
+    const share = Math.floor((input.context.runtimeContextBudget?.readWindowChars ?? 12_000) / count);
+    const maxChars = typeof options.maxWindowChars === "number" && Number.isFinite(options.maxWindowChars) && options.maxWindowChars > 0
+      ? Math.max(1, Math.min(share, Math.floor(options.maxWindowChars)))
+      : share;
+    return boundKnowledgeToolResult(output, input.context.knowledgeContext?.references || [], maxChars);
   }
   // Rust already bounds these structured receipts. Cutting the JSON string a
   // second time loses finalUrl/truncated metadata and breaks novelty on replay.

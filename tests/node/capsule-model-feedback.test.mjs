@@ -290,3 +290,24 @@ test("projects primary feedback row above live file/progress secondary row", () 
     target: "AudioManager.cs",
   });
 });
+
+test("shows current approved Plan execution activity with earlier feedback kept in history", () => {
+  const feedbackHistory = [{ key: "plan", at: 100, content: "我会先核对源码，再制定修复计划。" }];
+  const executionActivities = [
+    { title: "正在修改", target: "AudioManager.cs" },
+    { title: "等待模型响应", detail: "正在分析修改后的检查结果", waitingSince: 200 },
+    { title: "正在验证" },
+  ];
+  for (const baseActivityLine of executionActivities) {
+    const display = buildCapsuleDisplayProjection({
+      feedbackHistory,
+      hasActionKind: false,
+      hasRunningTool: Boolean(baseActivityLine.target),
+      showActivityAsPrimary: true,
+      baseActivityLine,
+      statusLabel: "正在执行",
+    });
+    assert.deepEqual(display, { activityLine: baseActivityLine });
+  }
+  assert.deepEqual(feedbackHistory, [{ key: "plan", at: 100, content: "我会先核对源码，再制定修复计划。" }]);
+});

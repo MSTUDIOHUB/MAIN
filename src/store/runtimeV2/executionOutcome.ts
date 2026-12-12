@@ -6,6 +6,7 @@ import {
   decideRuntimeV2TerminalOutcome,
   deriveRuntimeV2PlanExecutionCoverage,
   deriveRuntimeV2ProviderRecoveryPressure,
+  hasPendingDirectExecutionWork,
   hasPendingRuntimeV2ImplementationTasks,
   latestRuntimeV2Answer,
   latestRuntimeV2ProviderConclusionText,
@@ -19,7 +20,8 @@ import {
 } from "../../lib/runtime-v2";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
-import { deriveUnityCompilation, unresolvedUnityEditorCheck, unityCompilationMessage } from "../../lib/runtime-v2/unityCompilation";
+import { deriveUnityCompilation, deriveUnityShaderImport, retryableUnityEditorCheck, unresolvedUnityEditorCheck, unityCompilationMessage } from "../../lib/runtime-v2/unityCompilation";
+import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorDiagnosticScope } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractSlots } from "../../lib/runtime-v2/executionContract";
 import { runtimeV2ContractValidationAttempts } from "../../lib/runtime-v2/executionContractCoverage";
 import { runtimeV2DirectExecuteContractCoverage } from "../../lib/runtime-v2/phaseTransition";
@@ -32,6 +34,51 @@ import { runtimeV2ProviderToolCallIdentity } from "./providerToolSurface";
 import { isApprovedUnityCorrection } from "./executionPlanAuthorization";
 import { executionRecoveryOptions } from "./executionBlocker";
 import { deriveRuntimeV2ValidationCorrectionWindow } from "./executionValidationCorrection";
+import { deriveRuntimeV2TerminalAcceptanceFacts } from "../../lib/runtime-v2/terminalFacts";
+import { analyzeValidationCommand } from "../../lib/validationContract";
+
+/** The final C# check already tried its eligible routes. Keep this fallback
+ * local to a delivered direct repair with no other acceptance work to run. */
+export function runtimeV2DirectUnityCSharpSettlement(
+  aggregate: TurnAggregateV1,
+  language: "en" | "zh",
+  terminal: ReturnType<typeof runtimeV2ExecuteTerminalDecision>,
+) {
+  const requirement = aggregate.objective.completionRequirement;
+  if (aggregate.strategy !== "execute" || aggregate.workPlan || aggregate.sealedWorkPlan ||
+      aggregate.phase !== "validating" || aggregate.run?.status !== "running" ||
+      aggregate.objective.desktopValidationRequested ||
+      requirement?.kind === "requested_operation" ||
+      requirement?.kind === "workspace_change" && requirement.waitForEditorVerification ||
+      retryableUnityEditorCheck(aggregate)?.result.kind !== "csharp" ||
+      !latestRuntimeV2Answer(aggregate) || runtimeV2PendingGuidance(aggregate) ||
+      aggregate.recovery.exhausted || hasPendingDirectExecutionWork(aggregate) ||
+      aggregate.objective.acceptanceEvidenceRequirements?.some(kind => kind === "behavioral" || kind === "interaction") ||
+      deriveRuntimeV2ValidationCorrectionWindow(aggregate).active) return null;
+
+  const compilation = deriveUnityCompilation(aggregate);
+  const shader = deriveUnityShaderImport(aggregate);
+  if (!compilation || shader && shader.receipt?.result.status !== "passed" ||
+      runtimeV2EditorDiagnosticScope(aggregate)?.diagnostics.some(item => item.kind !== "csharp")) return null;
+  const facts = deriveRuntimeV2TerminalAcceptanceFacts(aggregate);
+  if (!facts.deliveredFiles.length || facts.automatedValidations.missingRequiredCount ||
+      facts.automatedValidations.currentFailedCount || facts.reviewLedger.pendingBlockingCount ||
+      facts.reviewLedger.breaksAcceptance) return null;
+  const compilerOnly = isRuntimeV2EditorDiagnosticRepair(aggregate) &&
+    facts.deliveredFiles.every(path => compilation.targets.includes(path));
+  if (terminal?.resultKind !== "partial" && !compilerOnly &&
+      !runtimeV2DirectExecuteReadyForConclusion(aggregate)) return null;
+
+  const buildPassed = facts.automatedValidations.passedTargets.some(target => {
+    const spec = analyzeValidationCommand(target).spec;
+    return spec?.kind === "finite_command" && spec.capability === "build";
+  });
+  const resultReason = language === "zh"
+    ? `已保存 ${facts.deliveredFiles.length} 个文件的修改。${buildPassed ? "最新修改后的构建已通过。" : ""}未能从 Unity Editor 取得当前版本的 C# 验收结果。`
+    : `Changes in ${facts.deliveredFiles.length} file(s) were saved. ${buildPassed ? "The build passed after the latest change. " : ""}Unity Editor could not verify C# for the current revisions.`;
+  const finalMarkdown = terminal?.resultKind === "partial" ? terminal.finalMarkdown : undefined;
+  return { resultKind: "partial" as const, resultReason, ...(finalMarkdown ? { finalMarkdown } : {}) };
+}
 
 export function runtimeV2ExecuteTerminalDecision(input: {
   aggregate: ReturnType<RuntimeV2Controller["snapshot"]>["aggregate"];
@@ -51,9 +98,7 @@ export function runtimeV2ExecuteTerminalDecision(input: {
   const evidence = summarizeRuntimeV2ExecuteEvidence(aggregate, {
     isMutationToolName: isWorkspaceMutationToolName,
   });
-  const finalMarkdown = sanitizeAssistantDisplayContent(
-    latestRuntimeV2ProviderConclusionText(aggregate),
-  ).trim().slice(0, 24_000);
+  const finalMarkdown = sanitizeAssistantDisplayContent(latestRuntimeV2ProviderConclusionText(aggregate)).trim();
   const decision = decideRuntimeV2TerminalOutcome(aggregate, {
     canceled: signal.aborted,
     mutationCount: runtimeV2DeliveredWorkspacePaths(aggregate).length,
@@ -68,15 +113,21 @@ export function runtimeV2ExecuteTerminalDecision(input: {
   const compilation = unresolvedUnityEditorCheck(aggregate);
   if (compilation && decision.resultKind === "success") {
     const english = input.language === "en";
-    const checkLabel = compilation.result.kind === "shader_import" ? "Shader 导入" : "引擎编译";
+    const checkLabel = compilation.result.kind === "shader_import"
+      ? (english ? "Shader import" : "Shader 导入")
+      : (english ? "Unity compilation" : "引擎编译");
     const reason = compilation.result.status === "failed"
-      ? `${checkLabel}仍有错误，修改已保留。`
+      ? english ? `${checkLabel} still has errors. Changes were retained.` : `${checkLabel}仍有错误，修改已保留。`
       : compilation.result.status === "project_fragment"
         ? english
           ? "Workspace contains Unity source without a full Unity project; compiler check did not run, so edits remain partial."
           : "当前目录仅包含 Unity 源码且缺少完整 Unity 工程，编译器检查未执行，修改已保留为部分完成。"
-        : `未取得${checkLabel}结果，修改已保留。`;
-    return { resultKind: "partial", resultReason: reason, finalMarkdown: [reason, unityCompilationMessage(compilation.result)].filter(Boolean).join("\n\n") };
+        : english ? `No verified ${checkLabel} result was obtained. Changes were retained.` : `未取得${checkLabel}结果，修改已保留。`;
+    return {
+      resultKind: "partial",
+      resultReason: reason,
+      finalMarkdown: finalMarkdown || [reason, unityCompilationMessage(compilation.result)].filter(Boolean).join("\n\n"),
+    };
   }
   return {
     ...decision,

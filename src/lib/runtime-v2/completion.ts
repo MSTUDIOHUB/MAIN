@@ -207,7 +207,7 @@ export function latestRuntimeV2ProviderConclusionText(
     (naturalFinalReady
       ? latestRuntimeV2Answer(aggregate)
       : "")
-  ).slice(0, 24_000);
+  );
 }
 
 export function exhaustedRuntimeV2ResultKind(

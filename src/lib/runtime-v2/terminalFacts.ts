@@ -22,6 +22,7 @@ import {
 import {
   deriveUnityCompilation,
   deriveUnityShaderImport,
+  runtimeV2UnityCompilationValidationFallback,
   unityCompilationMessage,
   type UnityCompilationResult,
   unresolvedUnityEditorCheck,
@@ -36,9 +37,10 @@ import {
 export interface RuntimeV2TerminalUnityCheckFact {
   readonly kind: "csharp" | "shader_import";
   readonly status: UnityCompilationResult["status"] | "pending";
-  readonly errorCount: number;
+  readonly errorCount: number | null;
   readonly targets: readonly string[];
   readonly message?: string;
+  readonly verifiedByUnityValidation?: true;
 }
 
 export interface RuntimeV2TerminalManualCheckFact {
@@ -237,17 +239,25 @@ export function deriveRuntimeV2TerminalAcceptanceFacts(
     : [];
 
   const unityChecks: RuntimeV2TerminalUnityCheckFact[] = [];
+  const compilationFallback = runtimeV2UnityCompilationValidationFallback(aggregate);
   for (const check of [deriveUnityCompilation(aggregate), deriveUnityShaderImport(aggregate)]) {
     if (!check) continue;
+    if (check.kind === "csharp" && compilationFallback) {
+      unityChecks.push({ kind: check.kind, status: "passed", errorCount: null, targets: [...check.targets],
+        verifiedByUnityValidation: true });
+      continue;
+    }
+    const result = check.receipt?.result;
     unityChecks.push({
       kind: check.kind,
-      status: check.receipt ? check.receipt.result.status : "pending",
-      errorCount: check.receipt?.result.errorCount ?? 0,
+      status: result?.status ?? "pending",
+      errorCount: result?.status === "passed" ? result.errorCount ?? 0 :
+        result?.status === "failed" ? result.errorCount ?? null : null,
       targets: [...check.targets],
-      ...(check.receipt?.result.status === "failed"
-        ? { message: unityCompilationMessage(check.receipt.result) }
-        : check.receipt?.result.message
-          ? { message: check.receipt.result.message }
+      ...(result?.status === "failed"
+        ? { message: unityCompilationMessage(result) }
+        : result?.message
+          ? { message: result.message }
           : {}),
     });
   }
@@ -359,6 +369,11 @@ function formatUnityCheckLine(
 ): string {
   const zh = language === "zh";
   if (check.kind === "csharp") {
+    if (check.verifiedByUnityValidation) {
+      return zh
+        ? "- Unity 编译检查：当前文件版本已通过 Unity 项目验证。"
+        : "- Unity compilation check: Unity project validation passed for the current file revisions.";
+    }
     switch (check.status) {
       case "not_unity_project":
         return zh
@@ -374,8 +389,8 @@ function formatUnityCheckLine(
           : "- Unity compilation check: C# compilation passed.";
       case "failed":
         return zh
-          ? `- Unity 编译检查：C# 编译存在错误${check.errorCount > 0 ? `（${check.errorCount} 个）` : ""}${check.message ? `（${check.message}）` : ""}。`
-          : `- Unity compilation check: C# compilation failed${check.errorCount > 0 ? ` (${check.errorCount} error(s))` : ""}${check.message ? ` (${check.message})` : ""}.`;
+          ? `- Unity 编译检查：C# 编译存在错误${check.errorCount ? `（${check.errorCount} 个）` : ""}${check.message ? `（${check.message}）` : ""}。`
+          : `- Unity compilation check: C# compilation failed${check.errorCount ? ` (${check.errorCount} error(s))` : ""}${check.message ? ` (${check.message})` : ""}.`;
       case "unavailable":
       case "deferred_closed":
       case "pending":

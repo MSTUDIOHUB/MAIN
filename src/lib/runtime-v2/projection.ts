@@ -303,11 +303,15 @@ export function buildRuntimeV2FinalProjection(
     : "#### 验收与交付事实";
   if (trimmedFinal) {
     const appendedReason = trimmedFinal.includes(reason) ? undefined : reason;
+    const partialHeading = `### ${terminalTitle("partial", language)}`;
+    const showPartialHeading = facts.hasApprovedWorkPlan && resultKind === "partial" &&
+      trimmedFinal.split("\n", 1)[0]?.trimEnd() !== partialHeading;
     return projection(
       aggregate,
       "final",
       id,
       [
+        ...(showPartialHeading ? [partialHeading] : []),
         trimmedFinal,
         sectionHeading,
         renderRuntimeV2AcceptanceSection(facts, language, appendedReason),

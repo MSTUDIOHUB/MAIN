@@ -9,7 +9,6 @@ import {
   RuntimeV2Controller,
   advanceRuntimeV2ProviderRecoveryStallLease,
   canFinalizeApprovedWorkPlanWithoutModel,
-  createRuntimeV2EmergencyTerminalEnvelope,
   countDistinctRuntimeV2EvidenceFacts,
   decideRuntimeV2ExecutePhaseTransition,
   deriveRuntimeV2ProviderRecoveryWindow,
@@ -22,6 +21,7 @@ import {
   runtimeV2CheckpointWriteFailureReason,
   summarizeRuntimeV2ExecuteEvidence,
   runtimeV2WorkspaceChangeReceipts,
+  type RuntimeV2EmergencyTerminalReasonCode,
   type RuntimeV2ProviderRecoveryStallLease,
 } from "../../lib/runtime-v2";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
@@ -47,6 +47,7 @@ import {
   runtimeV2ExecuteAcceptanceEvidenceRequirements,
 } from "./executionAcceptance";
 import {
+  runtimeV2DirectUnityCSharpSettlement,
   runtimeV2ExecutionRecoveryBlocker,
   runtimeV2ExecuteTerminalDecision,
   runtimeV2PhaseTransitionMessage,
@@ -60,6 +61,11 @@ import {
   findRuntimeV2RunnerTurn,
 } from "./executionRunnerIdentity";
 import { createRuntimeV2ProjectionPort } from "./projectionPort";
+import {
+  restoreRuntimeV2ExecuteEmergencyTerminal,
+  settleExecuteCheckpointBoundary,
+} from "./executeCheckpointRecovery";
+import { verifyRuntimeV2TerminalProjectionPublished } from "./terminalViewPublication";
 import { runtimeV2UnityGameViewAttachment } from "./executionUnityGameView";
 import { restoreRuntimeV2SkillHistory } from "./executionSkillHistory";
 import { restoreRuntimeV2ExecutionHistory } from "./executionProviderHistory";
@@ -135,43 +141,26 @@ export async function runSubmitRuntimeV2Execute(
     ...(existing ? { knowledgeContext: existing.aggregate.knowledgeContext,
       workspaceInstructionContext: existing.aggregate.workspaceInstructionContext ?? input.context.workspaceInstructionContext } : {}) } };
   if (existing && !existing.aggregate.terminalOutcome) restoreRuntimeV2ExecutionHistory(live, existing.aggregate);
-  const emergencyTerminal =
-    getRuntimeV2EmergencyTerminalEnvelope(
-      initialState,
-      identity.turn,
-    );
-  if (emergencyTerminal) {
-    input.logStoreEvent(
-      "runtime_v2_execute_emergency_terminal_restored",
-      {
-        turnId: identity.turn.turnId,
-        runId: emergencyTerminal.run.runId,
-        resultKind: emergencyTerminal.resultKind,
-        reasonCode: emergencyTerminal.reasonCode,
-        lastRevision: emergencyTerminal.lastRevision,
-        hasMutation: emergencyTerminal.hasMutation,
-      },
-    );
-    return createRuntimeV2RunnerSettlement(
-      input.context,
-      runtimeV2TerminalOutcomeToLegacy(
-        emergencyTerminal.resultKind,
-        emergencyTerminal.reason,
-      ),
-    );
-  }
-  if (existing && existing.aggregate.run?.identity.runId !== identity.run.runId) {
-    // The current harness generation cannot safely adopt an old effect run
-    // whose UI owner is no longer current. Let the outer bootstrap finalizer
-    // create a truthful recovery conclusion instead of replaying it twice.
-    input.logStoreEvent("runtime_v2_stale_checkpoint_quarantined", {
-      turnId: identity.turn.turnId,
-      requestedRunId: identity.run.runId,
-      checkpointRunId: existing.aggregate.run?.identity.runId || null,
-      revision: existing.revision,
-    });
-    throw new Error("RUNTIME_V2_STALE_RUN_CHECKPOINT: checkpoint belongs to a different harness run.");
-  }
+  const signal = input.context.abortCtrl.signal;
+  const cancellation = watchRuntimeV2ExecutionCancellation(identity.turn, signal, input.get);
+  const projection = createRuntimeV2ProjectionPort({
+    get: input.get,
+    set: input.set,
+    nextTaskId: () => input.get()._nextTaskId(),
+    language: input.context.phaseLanguage,
+    logStoreEvent: input.logStoreEvent,
+    getUnityGameViewAttachment: (aggregate) => runtimeV2UnityGameViewAttachment(
+      aggregate, identity.run, live.unityGameViewCapture, input.context.phaseLanguage,
+    ),
+  });
+  const recoveryInput = {
+    runner: input,
+    identity,
+    checkpointPort: checkpoint,
+    projectionPort: projection,
+    cancellation,
+  };
+  let providerRecoveryLease: RuntimeV2ProviderRecoveryStallLease | null = null;
   let recordUserWait: (commandKey: string, requestId: string, waiting: boolean) => Promise<void> = async () => {};
   const executionPorts = {
     recordUserWait: (commandKey: string, requestId: string, waiting: boolean) => recordUserWait(commandKey, requestId, waiting),
@@ -183,33 +172,45 @@ export async function runSubmitRuntimeV2Execute(
     now: Date.now,
     logStoreEvent: input.logStoreEvent,
   };
-  const signal = input.context.abortCtrl.signal;
-  const cancellation = watchRuntimeV2ExecutionCancellation(identity.turn, signal, input.get);
   const controller = new RuntimeV2Controller({
     checkpoint,
     provider: createRuntimeV2ProviderPort(executionPorts),
     tool: createRuntimeV2ToolPort(executionPorts),
     scheduler: createRuntimeV2SchedulerPort(executionPorts),
-    projection: createRuntimeV2ProjectionPort({
-      get: input.get,
-      set: input.set,
-      nextTaskId: () => input.get()._nextTaskId(),
-      language: input.context.phaseLanguage,
-      logStoreEvent: input.logStoreEvent,
-      getUnityGameViewAttachment: (aggregate) => runtimeV2UnityGameViewAttachment(
-        aggregate, identity.run, live.unityGameViewCapture, input.context.phaseLanguage,
-      ),
-    }),
+    projection,
     clockId: { now: Date.now, nextId, nextIdempotencyKey: ({ run, kind }) => `${run.runId}:${kind}:${nextId("idempotency")}` },
   }, existing ? { aggregate: existing.aggregate, revision: existing.revision } : undefined, {
     abortSignal: signal,
     isExternalCancellationPending: cancellation.isPending,
     logEvent: input.logStoreEvent,
   });
-  let providerRecoveryLease: RuntimeV2ProviderRecoveryStallLease | null = null;
   recordUserWait = (commandKey, requestId, waiting) => controller.recordUserWait(commandKey, requestId, waiting);
 
   try {
+    const emergencyTerminal =
+      getRuntimeV2EmergencyTerminalEnvelope(
+        initialState,
+        identity.turn,
+      );
+    const restoredSettlement = await restoreRuntimeV2ExecuteEmergencyTerminal(recoveryInput);
+    if (restoredSettlement) {
+      return restoredSettlement;
+    }
+    if (
+      (existing && existing.aggregate.run?.identity.runId !== identity.run.runId) ||
+      (emergencyTerminal && emergencyTerminal.run.runId !== identity.run.runId)
+    ) {
+      // The current harness generation cannot safely adopt an old effect run
+      // whose UI owner is no longer current. Let the outer bootstrap finalizer
+      // create a truthful recovery conclusion instead of replaying it twice.
+      input.logStoreEvent("runtime_v2_stale_checkpoint_quarantined", {
+        turnId: identity.turn.turnId,
+        requestedRunId: identity.run.runId,
+        checkpointRunId: existing?.aggregate.run?.identity.runId || emergencyTerminal?.run.runId || null,
+        revision: existing?.revision ?? emergencyTerminal?.lastRevision ?? 0,
+      });
+      throw new Error("RUNTIME_V2_STALE_RUN_CHECKPOINT: checkpoint belongs to a different harness run.");
+    }
     if (!existing) {
       const admission = resolveRuntimeV2ObjectiveAdmission(
         input.context,
@@ -270,7 +271,18 @@ export async function runSubmitRuntimeV2Execute(
       }
     } else if (existing.aggregate.terminalOutcome) {
       const terminal = existing.aggregate.terminalOutcome;
-      await controller.resumeTerminalProjection();
+      let reasonCode: RuntimeV2EmergencyTerminalReasonCode | undefined;
+      try {
+        await controller.resumeTerminalProjection();
+      } catch (error) {
+        reasonCode = runtimeV2CheckpointWriteFailureReason(error) ?? "checkpoint_persist_failed";
+      }
+      if (reasonCode || !verifyRuntimeV2TerminalProjectionPublished(input.get(), identity.run, terminal)) {
+        return await settleExecuteCheckpointBoundary(recoveryInput, {
+          reasonCode: reasonCode ?? "checkpoint_persist_failed",
+          hasMutation: runtimeV2WorkspaceChangeReceipts(existing.aggregate).length > 0,
+        });
+      }
       return createRuntimeV2RunnerSettlement(
         input.context,
         runtimeV2TerminalOutcomeToLegacy(terminal.resultKind, terminal.reason),
@@ -488,6 +500,21 @@ export async function runSubmitRuntimeV2Execute(
       if (!before.recovery.exhausted && await controller.driveOnce({ checkUnityCompilation: true })) continue;
       const playModePending = runtimeV2UnityPlayModeUnavailable(before);
       const editorCheck = retryableUnityEditorCheck(before);
+      const terminal = runtimeV2ExecuteTerminalDecision({
+        aggregate: before,
+        signal,
+        language: input.context.phaseLanguage,
+      });
+      const activeRequest = input.get().activeActionRequest;
+      const approvalPending = activeRequest?.kind === "tool_permission" && activeRequest.status === "pending" &&
+        activeRequest.turnId === identity.turn.turnId && activeRequest.runId === identity.run.runId &&
+        activeRequest.sessionKey === identity.turn.sessionKey;
+      const autoFinish = !playModePending && !signal.aborted && !approvalPending && editorCheck?.result.kind === "csharp"
+        ? runtimeV2DirectUnityCSharpSettlement(before, input.context.phaseLanguage, terminal) : null;
+      if (autoFinish) {
+        await controller.driveOnce(autoFinish);
+        continue;
+      }
       const validationPending = playModePending ?? (editorCheck && latestRuntimeV2Answer(before) ? editorCheck : undefined);
       if (validationPending && !before.pendingToolCalls.length && !before.scheduledCommands.length &&
           !input.context.abortCtrl.signal.aborted && !before.recovery.exhausted) {
@@ -504,11 +531,6 @@ export async function runSubmitRuntimeV2Execute(
         });
         continue;
       }
-      const terminal = runtimeV2ExecuteTerminalDecision({
-        aggregate: before,
-        signal: input.context.abortCtrl.signal,
-        language: input.context.phaseLanguage,
-      });
       if (terminal) {
         await controller.driveOnce(terminal);
         if (controller.snapshot().aggregate?.terminalOutcome) break;
@@ -636,6 +658,12 @@ export async function runSubmitRuntimeV2Execute(
       missingValidationIds: planCoverage?.missingRequiredValidationIndexes.map((index) => `work-plan-validation-${index + 1}`) ||
         contractCoverage?.missingValidationIndexes.map((index) => `execution-contract-validation-${index + 1}`) || [],
     });
+    if (!verifyRuntimeV2TerminalProjectionPublished(input.get(), identity.run, outcome)) {
+      return await settleExecuteCheckpointBoundary(recoveryInput, {
+        reasonCode: "checkpoint_persist_failed",
+        hasMutation: executionEvidence.mutationCount > 0,
+      });
+    }
     return createRuntimeV2RunnerSettlement(
       input.context,
       runtimeV2TerminalOutcomeToLegacy(outcome.resultKind, outcome.reason),
@@ -718,57 +746,24 @@ export async function runSubmitRuntimeV2Execute(
               : String(terminalWriteError),
           },
         );
+        const committedTerminal = controller.snapshot().aggregate?.terminalOutcome;
         const reasonCode =
           runtimeV2CheckpointWriteFailureReason(terminalWriteError) ||
           runtimeV2CheckpointWriteFailureReason(error);
-        if (!reasonCode) throw error;
-        const emergencyResultKind = input.context.abortCtrl.signal.aborted
-          ? "canceled" as const
-          : hasMutation
-            ? "partial" as const
-            : "error" as const;
-        const emergencySnapshot = controller.snapshot();
-        const envelope = createRuntimeV2EmergencyTerminalEnvelope({
-          owner: identity.turn,
-          run: identity.run,
-          resultKind: emergencyResultKind,
-          reasonCode,
-          language: input.context.phaseLanguage,
-          at: Date.now(),
-          lastRevision: emergencySnapshot.revision,
+        if (!reasonCode && !committedTerminal) throw error;
+        return await settleExecuteCheckpointBoundary(recoveryInput, {
+          reasonCode: reasonCode ?? "checkpoint_persist_failed",
           hasMutation,
         });
-        const emergency = await checkpoint.commitEmergencyTerminal({
-          owner: identity.turn,
-          run: identity.run,
-          expectedRevision: emergencySnapshot.revision,
-          envelope,
-        });
-        if (
-          emergency.disposition === "conflict" ||
-          !emergency.envelope
-        ) {
-          input.logStoreEvent(
-            "runtime_v2_execute_emergency_terminal_conflict",
-            {
-              turnId: identity.turn.turnId,
-              runId: identity.run.runId,
-              lastRevision: emergencySnapshot.revision,
-              reasonCode,
-            },
-          );
-          throw error;
-        }
-        return createRuntimeV2RunnerSettlement(
-          input.context,
-          runtimeV2TerminalOutcomeToLegacy(
-            emergency.envelope.resultKind,
-            emergency.envelope.reason,
-          ),
-        );
       }
       const terminal = controller.snapshot().aggregate?.terminalOutcome;
       if (terminal) {
+        if (!verifyRuntimeV2TerminalProjectionPublished(input.get(), identity.run, terminal)) {
+          return await settleExecuteCheckpointBoundary(recoveryInput, {
+            reasonCode: "checkpoint_persist_failed",
+            hasMutation,
+          });
+        }
         return createRuntimeV2RunnerSettlement(
           input.context,
           runtimeV2TerminalOutcomeToLegacy(

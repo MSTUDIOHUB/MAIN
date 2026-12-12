@@ -66,7 +66,8 @@ function describePendingVerification(aggregate: TurnAggregateV1, language: "zh" 
   const capture = [...aggregate.events].reverse().find((event) => event.sequence > facts.latestMutationSequence &&
     event.type === "tool.completed" && event.run.runId === aggregate.run?.identity.runId &&
     commands.get(event.idempotencyKey)?.payload.toolName === "capture_unity_game_view");
-  const criteria = [...new Set(pendingAcceptanceCriteria(aggregate).flatMap((text) => {
+  const criteria = [...new Set((aggregate.run?.blocker?.reasonCode === "unity_editor_verification_pending"
+    ? [] : pendingAcceptanceCriteria(aggregate)).flatMap((text) => {
     const listed = [...text.matchAll(/^\s*(?:[-*•]\s+|\d{1,2}[.)、]\s*)([^\r\n]+)/gm)].map((item) => item[1]!);
     return (listed.length > 0 ? listed : [text]).map((item) => item.replace(/\s+/g, " ").trim()).filter(Boolean);
   }))].slice(0, 2).map((text) => text.length <= 140 ? text : `${text.slice(0, 139)}…`);

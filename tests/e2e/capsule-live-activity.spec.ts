@@ -2,6 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { createHash } from "node:crypto";
 
 const scenePath = "Assets/Scenes/SampleScene.unity";
+const executionReadPath = "Assets/Scenes/LightingScene.unity";
 const privateOutput = "PRIVATE_STREAM_CONTENT_MUST_STAY_OUT_OF_ACTIVITY";
 const privateReasoning = "PRIVATE_REASONING_MUST_STAY_OUT_OF_CHAT";
 const visibleCommentary = "我会先核对场景，再安排验证步骤。\n\n接下来会确认场景配置与测试范围。";
@@ -14,7 +15,7 @@ const contentVersion = `sha256-${createHash("sha256").update(sceneContent).diges
 /** Seed a temporary workspace through the existing bridge and replace only
  * native I/O. The real Plan runner owns request, tool and pause transitions. */
 async function mountPlanTransport(page: Page, fromComposer = false) {
-  await page.addInitScript(({ scenePath, sceneContent, contentVersion }) => {
+  await page.addInitScript(({ scenePath, executionReadPath, sceneContent, contentVersion }) => {
     localStorage.clear();
     const callbacks = new Map<number, (event: any) => void>();
     const listeners = new Map<number, { event: string; handler: number }>();
@@ -107,8 +108,9 @@ async function mountPlanTransport(page: Page, fromComposer = false) {
         if (command === "read_plan_document") return planDocuments.get(args.reference.documentId);
         if (["list_all_session_snapshots", "list_legacy_session_files", "list_project_sessions", "rebuild_project_sessions_index", "discover_personal_agent_skills", "list_directory", "glob_search"].includes(command)) return [];
         if (command === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
-        if (command === "get_project_skeleton") return `.\n- ${scenePath}`;
-        if ((command === "read_file_window" || command === "read_source_navigation") && args.path.endsWith(scenePath)) {
+        if (command === "get_project_skeleton") return `.\n- ${scenePath}\n- ${executionReadPath}`;
+        if ((command === "read_file_window" || command === "read_source_navigation") &&
+            [scenePath, executionReadPath].some(path => args.path.endsWith(path))) {
           reads.push(args.path);
           await new Promise<void>((resolve) => { releaseRead = resolve; });
           const result = { path: args.path, content: sceneContent, contentVersion, startLine: 1, endLine: 2, totalLines: 2, totalChars: sceneContent.length, returnedChars: sceneContent.length, truncated: false, nextStartLine: null };
@@ -135,7 +137,7 @@ async function mountPlanTransport(page: Page, fromComposer = false) {
       },
     };
     (window as any).__REAL_OMLX_WORKSPACE__ = "/tmp/e2e-capsule-live-plan";
-  }, { scenePath, sceneContent, contentVersion });
+  }, { scenePath, executionReadPath, sceneContent, contentVersion });
   await page.goto("/?e2eScenario=real-omlx-plan-flow&model=capsule-fixture");
   await expect(page.getByTestId("composer-textarea")).toBeVisible();
   if (fromComposer) {
@@ -480,6 +482,69 @@ test("Plan from the composer reuses a confirmed answer and sends feedback into a
     priorResult: "canceled", retainedPlan: true,
     revisions: [{ parent: priorTurnId, source: "plan_adjustment", intent: "plan", started: true }], approved: false,
   });
+});
+
+test("approved Plan Capsule shows current activity and keeps planning feedback in history", async ({ page }) => {
+  await mountPlanTransport(page);
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  const guidance = capsule.getByTestId("capsule-guidance-label");
+  const activity = page.getByTestId("effective-progress-popover");
+
+  await expectStreams(page, 1);
+  await page.evaluate(({ path, commentary }) => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.delta(0, { content: commentary });
+    io.tool(0, "read_file", { path });
+    io.finish(0);
+  }, { path: scenePath, commentary: visibleCommentary });
+  await expect(guidance.getByTestId("capsule-primary-feedback")).toHaveText(visibleCommentary, { useInnerText: true });
+  await expect.poll(() => page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.reads.length)).toBe(1);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.releaseRead());
+  await expectStreams(page, 2);
+
+  await page.evaluate(path => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    const receipt = io.streams[1].body.messages.find((message: any) => message.tool_call_id === "fixture-call-0-0");
+    const evidenceId = /^\[(E\d+)\]/.exec(receipt?.content || "")?.[1];
+    if (!evidenceId) throw new Error("Expected the scene read receipt on the next model request");
+    io.tool(1, "submit_runtime_v2_work_plan", {
+      planMarkdown: "# 场景验证计划\n\n保留现有场景，补充键盘输入的 Play Mode 测试。",
+      changes: [{ operation: "create", targets: ["Assets/Tests/KeyboardSceneTest.cs"],
+        change: `补充测试，确认 ${path} 正确响应键盘输入。`, basis: [evidenceId] }],
+      validations: [{ kind: "finite_command", command: "Unity -batchmode -projectPath . -runTests -testPlatform PlayMode -testResults playmode.xml",
+        expectedOutcome: "场景响应键盘输入的 Play Mode 测试通过。" }],
+    });
+    io.finish(1);
+  }, scenePath);
+  await page.getByTestId("plan-review-capsule-approve").click();
+  await page.getByTestId("plan-approve-button").click();
+  await expectStreams(page, 3);
+  await expect(capsule).toHaveAttribute("data-activity-kind", "waiting");
+  await expect(guidance.getByTestId("capsule-primary-status")).toHaveText("等待模型响应");
+  await expect(capsule).toHaveAttribute("data-capsule-status", "executing");
+
+  await page.evaluate(path => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(2, "read_file", { path });
+    io.finish(2);
+  }, executionReadPath);
+  await expect(capsule).toHaveAttribute("data-activity-kind", "tool");
+  const currentActivity = guidance.getByTestId("capsule-primary-status");
+  await expect(currentActivity).toContainText("正在读取");
+  await expect(currentActivity).toContainText("LightingScene.unity");
+  await expect(guidance.getByTestId("capsule-primary-feedback")).toHaveCount(0);
+
+  await page.getByRole("button", { name: "查看模型反馈历史", exact: true }).click();
+  for (const theme of ["light", "dark", "black"] as const) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(currentActivity).toContainText("LightingScene.unity");
+    await expect(activity.getByTestId("capsule-feedback-row")).toContainText(visibleCommentary, { useInnerText: true });
+  }
+  await page.keyboard.press("Escape");
+  await page.getByTestId("composer-stop-button").click();
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.releaseRead());
+  await expect(capsule).toBeHidden();
 });
 
 test("Canceled Plan callbacks cannot update a new chat and streamed chat conclusions stay in ChatArea", async ({ page }) => {

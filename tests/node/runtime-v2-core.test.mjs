@@ -4527,3 +4527,218 @@ test("terminal v3 and v4 checkpoints remain read-only compatible", () => {
     assert.equal(restored.aggregate.terminalOutcome.resultKind, "error");
   }
 });
+
+test("both runtime context budget checks emit RuntimeContextBudgetExceededError and classify as context hard_stop", () => {
+  const {
+    boundRuntimeMessageGroupsToInputBudget,
+    RuntimeContextBudgetExceededError,
+    RUNTIME_CONTEXT_BUDGET_EXCEEDED,
+    isRuntimeContextBudgetExceededError,
+  } = loadTs("src/lib/runtimeContextBudget.ts");
+  const { createRuntimeV2ExecuteRequestAssembler } = loadTs(
+    "src/store/runtimeV2/executionProviderRequestContext.ts",
+  );
+  const { deriveRuntimeV2ProviderEffectFacts } = loadTs(
+    "src/store/runtimeV2/executionProviderEffectFacts.ts",
+  );
+
+  let err1 = null;
+  try {
+    boundRuntimeMessageGroupsToInputBudget(
+      [
+        { role: "system", content: "S".repeat(400) },
+        { role: "user", content: "U".repeat(800) },
+      ],
+      20,
+    );
+  } catch (error) {
+    err1 = error;
+  }
+  assert.ok(err1 instanceof RuntimeContextBudgetExceededError);
+  assert.equal(isRuntimeContextBudgetExceededError(err1), true);
+  assert.equal(err1.code, RUNTIME_CONTEXT_BUDGET_EXCEEDED);
+  assert.equal(
+    runtime.runtimeV2RecoveryScopeForCommandFailure({ kind: "request_model" }, err1),
+    "context",
+  );
+
+  const assembler = createRuntimeV2ExecuteRequestAssembler({
+    workspace: "/fixture",
+    contextLimit: 4096,
+    inputBudget: 200,
+    maxOutputTokens: 512,
+    toolSchemaTokens: 30,
+    providerEffectFacts: deriveRuntimeV2ProviderEffectFacts(null),
+    preferWorkset: false,
+    pruneStaleExamplesForAlternativeRecovery: false,
+    decisionInstructionFor: () => ({ role: "system", content: "Decision note" }),
+    protocolInstructions: [],
+    visualMessages: [],
+    projectHistory: (messages) => [
+      ...messages,
+      { role: "system", content: "Projected content ".repeat(20) },
+    ],
+    measureMessages: (msgs) =>
+      msgs.reduce((sum, m) => sum + (typeof m.content === "string" ? m.content.length : 100), 0),
+    clearCoverage: () => {},
+  });
+
+  let err2 = null;
+  try {
+    assembler([{ role: "user", content: "Short objective" }]);
+  } catch (error) {
+    err2 = error;
+  }
+  assert.ok(err2, "complete request assembler throws when final assembled tokens exceed inputBudget");
+  assert.match(err2.message, /complete provider request exceeds the Run input budget/);
+  assert.equal(isRuntimeContextBudgetExceededError(err2), true);
+  assert.equal(runtime.isRuntimeContextBudgetExceededError(err2), true);
+  assert.equal(err2.code, RUNTIME_CONTEXT_BUDGET_EXCEEDED);
+  assert.equal(
+    runtime.runtimeV2RecoveryScopeForCommandFailure({ kind: "request_model" }, err2),
+    "context",
+  );
+
+  const state = executeAggregate();
+  const cmd = commandFor(state, "request_model", "req-over-budget", { mode: "execute" });
+  const recoveryDecision = runtime.decideRuntimeV2CommandFailureRecovery({
+    aggregate: state,
+    command: cmd,
+    error: err2,
+  });
+  assert.deepEqual(recoveryDecision, {
+    kind: "hard_stop",
+    scope: "context",
+    fingerprint: `context:${runtime.runtimeV2ActionFingerprint(cmd)}`,
+    reason: RUNTIME_CONTEXT_BUDGET_EXCEEDED,
+    publish: true,
+  });
+});
+
+test("runtime_context_budget_exceeded atomically derives context exhaustion from failed command.completed across crash restart", async () => {
+  const { RuntimeContextBudgetExceededError, RUNTIME_CONTEXT_BUDGET_EXCEEDED } = loadTs(
+    "src/lib/runtimeContextBudgetError.ts",
+  );
+  const { localizedRuntimeV2FinalProjection } = loadTs(
+    "src/store/runtimeV2/projectionTerminal.ts",
+  );
+
+  // Case A: No net workspace edits -> concludes as "error" after single failed event + crash/restart
+  let errorRequests = 0;
+  const errorFixture = providerRecoveryFixture(async () => {
+    errorRequests += 1;
+    throw new RuntimeContextBudgetExceededError(
+      "RUNTIME_CONTEXT_BUDGET_EXCEEDED: complete provider request exceeds the Run input budget",
+    );
+  });
+  await errorFixture.controller.driveOnce();
+  const stoppedError = errorFixture.controller.snapshot().aggregate;
+  assert.equal(errorRequests, 1, "must not retry into 2048-event ledger exhaustion");
+  const failedCompleted = stoppedError.events.findLast((e) => e.type === "command.completed");
+  assert.equal(failedCompleted?.failureReasonCode, RUNTIME_CONTEXT_BUDGET_EXCEEDED);
+  assert.equal(
+    stoppedError.events.some((e) => e.type === "recovery.exhausted"),
+    false,
+    "stop decision is derived atomically from command.completed without a second recovery.exhausted event",
+  );
+  assert.equal(stoppedError.terminalOutcome, null, "simulate process exit before finalize_turn");
+
+  const replayedError = runtime.replayRuntimeV2Events(stoppedError.events);
+  assert.equal(replayedError.recovery.exhausted?.scope, "context");
+  assert.equal(replayedError.recovery.exhausted?.reason, RUNTIME_CONTEXT_BUDGET_EXCEEDED);
+  assert.equal(runtime.decideNextCommands(replayedError)[0]?.kind, "finalize_turn");
+  assert.equal(runtime.decideNextCommands(replayedError)[0]?.payload?.resultKind, "error");
+
+  const resumedError = errorFixture.restart();
+  await resumedError.driveOnce();
+  const finishedError = resumedError.snapshot().aggregate;
+  assert.equal(errorRequests, 1);
+  assert.equal(finishedError.terminalOutcome?.resultKind, "error");
+  assert.equal(finishedError.terminalOutcome?.reason, RUNTIME_CONTEXT_BUDGET_EXCEEDED);
+
+  const zhErrorProj = localizedRuntimeV2FinalProjection(
+    finishedError,
+    finishedError.events.findLast((e) => e.type === "projection.published" && e.audience === "final").projection,
+    "zh",
+  );
+  const enErrorProj = localizedRuntimeV2FinalProjection(
+    finishedError,
+    finishedError.events.findLast((e) => e.type === "projection.published" && e.audience === "final").projection,
+    "en",
+  );
+  assert.match(zhErrorProj.markdown, /当前请求超过输入预算/);
+  assert.match(enErrorProj.markdown, /The current request exceeds the input budget/);
+
+  // Case B: Verified net workspace mutation exists -> concludes as "partial" after single failed event + crash/restart
+  const beforeVersion = `sha256-${"b".repeat(64)}`;
+  const afterVersion = `sha256-${"a".repeat(64)}`;
+  let mutatedState = executeAggregate("observing");
+  mutatedState = providerResult(mutatedState, {
+    toolCalls: [{ id: "read-main", name: "read_file", arguments: { path: "src/main.js" } }],
+  });
+  mutatedState = executePendingTool(mutatedState, {
+    type: "tool.completed",
+    status: "succeeded",
+    effectKind: "observation",
+    evidence: [{ id: "source-main-v1", kind: "source", target: "src/main.js", version: beforeVersion }],
+  });
+  mutatedState = providerResult(mutatedState, {
+    toolCalls: [{
+      id: "patch-main",
+      name: "apply_patch",
+      arguments: { patch: "*** Begin Patch\n*** Update File: src/main.js\n@@\n-old\n+new\n*** End Patch" },
+    }],
+  });
+  mutatedState = runtime.transition(mutatedState, event(mutatedState, "phase.changed", {
+    run: baseRun,
+    phase: "acting",
+    reason: "pending mutation",
+  }));
+  mutatedState = executePendingTool(mutatedState, {
+    type: "tool.completed",
+    status: "succeeded",
+    effectKind: "workspace_change",
+    evidence: [{
+      id: "mutation-main-v2",
+      kind: "mutation",
+      target: "src/main.js",
+      version: afterVersion,
+      previousVersion: beforeVersion,
+    }],
+    presentation: { toolName: "apply_patch", target: "src/main.js" },
+  });
+
+  let partialRequests = 0;
+  const partialFixture = providerRecoveryFixture(async () => {
+    partialRequests += 1;
+    throw new RuntimeContextBudgetExceededError(
+      "RUNTIME_CONTEXT_BUDGET_EXCEEDED: complete provider request exceeds the Run input budget",
+    );
+  }, undefined, mutatedState);
+  await partialFixture.controller.driveOnce();
+  const stoppedPartial = partialFixture.controller.snapshot().aggregate;
+  assert.equal(partialRequests, 1);
+  assert.equal(
+    stoppedPartial.events.findLast((e) => e.type === "command.completed")?.failureReasonCode,
+    RUNTIME_CONTEXT_BUDGET_EXCEEDED,
+  );
+  assert.equal(stoppedPartial.events.some((e) => e.type === "recovery.exhausted"), false);
+
+  const replayedPartial = runtime.replayRuntimeV2Events(stoppedPartial.events);
+  assert.equal(replayedPartial.recovery.exhausted?.scope, "context");
+  assert.equal(runtime.decideNextCommands(replayedPartial)[0]?.payload?.resultKind, "partial");
+
+  const resumedPartial = partialFixture.restart();
+  await resumedPartial.driveOnce();
+  const finishedPartial = resumedPartial.snapshot().aggregate;
+  assert.equal(partialRequests, 1);
+  assert.equal(finishedPartial.terminalOutcome?.resultKind, "partial");
+  assert.equal(finishedPartial.terminalOutcome?.reason, RUNTIME_CONTEXT_BUDGET_EXCEEDED);
+  const zhPartialProj = localizedRuntimeV2FinalProjection(
+    finishedPartial,
+    finishedPartial.events.findLast((e) => e.type === "projection.published" && e.audience === "final").projection,
+    "zh",
+  );
+  assert.match(zhPartialProj.markdown, /已部分完成/);
+  assert.match(zhPartialProj.markdown, /当前请求超过输入预算/);
+});

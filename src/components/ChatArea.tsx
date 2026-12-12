@@ -4341,18 +4341,6 @@ export default function ChatArea({
   const currentPlanTaskExecutionKind = currentPlanTaskId
     ? auditedPlanTasks.find((task) => task.id === currentPlanTaskId)?.executionKind || null
     : null;
-  const capsuleStatusProjection = buildCapsuleStatusProjection({
-    language,
-    presentation: capsulePresentation,
-    actionKind: capsuleActionKind,
-    planStage,
-    planExecutionPhase: capsulePlanExecutionSnapshot?.phase,
-    currentTaskExecutionKind: currentPlanTaskExecutionKind,
-    agentStatus,
-    isRunActive: capsuleIsRunActive,
-  });
-  const hasBlockingCapsuleAction = Boolean(capsuleActionKind) ||
-    ["awaiting_approval", "awaiting_choice", "awaiting_permission"].includes(capsuleStatusProjection.kind);
   const capsuleRequest = planReviewActionRequest || userChoiceActionRequest ||
     (shouldShowExecutionCapsule ? permissionActionRequest : null);
   const capsuleActivityTurnId = capsuleRequest?.turnId || capsuleActiveLogicalTurnId || capsuleTurn?.id;
@@ -4370,6 +4358,24 @@ export default function ChatArea({
     : undefined, [rawCapsuleCheckpoint, activeSessionKey, activeSessionEpoch, capsuleActivityTurnId]);
   const runtimeRun = capsuleAggregate?.run;
   const activityOwner = runtimeRun && runtimeRun.identity.runId === capsuleActivityRunId ? runtimeRun.identity : null;
+  const approvedPlanExecution = capsuleIsRunActive && !!activityOwner && runtimeRun?.status === "running" &&
+    capsuleAggregate?.strategy === "plan" && capsuleAggregate.workPlan?.status === "approved";
+  const capsuleStatusProjection = buildCapsuleStatusProjection({
+    language,
+    presentation: approvedPlanExecution
+      ? { ...capsulePresentation, lifecycle: "active", status: "executing" }
+      : capsulePresentation,
+    actionKind: capsuleActionKind,
+    planStage,
+    planExecutionPhase: capsulePlanExecutionSnapshot?.phase,
+    currentTaskExecutionKind: approvedPlanExecution
+      ? runtimeRun?.phase === "validating" ? "validation" : null
+      : currentPlanTaskExecutionKind,
+    agentStatus,
+    isRunActive: capsuleIsRunActive,
+  });
+  const hasBlockingCapsuleAction = Boolean(capsuleActionKind) ||
+    ["awaiting_approval", "awaiting_choice", "awaiting_permission"].includes(capsuleStatusProjection.kind);
   const showUnityFragmentNotice = capsuleIsRunActive && !!activityOwner && hasRuntimeV2UnityProjectFragment(capsuleAggregate);
   const capsuleActivityParentRunId = activityOwner ? activityOwner.parentRunId
     : capsuleRequest ? capsuleRequest.parentRunId
@@ -4491,11 +4497,12 @@ export default function ChatArea({
     feedbackHistory: capsuleFeedbackHistory,
     hasActionKind: hasBlockingCapsuleAction,
     hasRunningTool: Boolean(currentTool || legacyTool),
+    showActivityAsPrimary: approvedPlanExecution,
     baseActivityLine: capsuleActivityLine,
     statusLabel: capsuleStatusProjection.label,
   });
   const compactPlanActivity = (capsuleAggregate?.strategy === "plan" || isPlanConversationTurn(capsuleTurn)) &&
-    !isPlanApproved && !capsulePlanExecutionSnapshot && !hasBlockingCapsuleAction;
+    !isPlanApproved && !approvedPlanExecution && !capsulePlanExecutionSnapshot && !hasBlockingCapsuleAction;
   const inlineCapsuleActivity = compactPlanActivity && requestStage
     ? { ...capsuleDisplay.activityLine, detail: undefined, waitingSince: undefined }
     : capsuleDisplay.activityLine;

@@ -366,11 +366,11 @@ test("Execute text-envelope recovery propagates the structured-action requiremen
   ), "utf8");
   assert.match(
     source,
-    /containsProviderTextEnvelopePrompt\(\s*input\.ports\.context\.phaseLanguage,\s*structuredActionRequired,\s*\)/s,
+    /containsProviderTextEnvelopePrompt\(\s*input\.ports\.context\.phaseLanguage,\s*structuredActionRequired\s*,?\s*\)/,
   );
   assert.doesNotMatch(
     source,
-    /containsProviderTextEnvelopePrompt\(\s*input\.ports\.context\.phaseLanguage,\s*false,\s*\)/s,
+    /containsProviderTextEnvelopePrompt\(\s*input\.ports\.context\.phaseLanguage,\s*false\s*,?\s*\)/,
   );
   assert.match(
     providerContext.containsProviderTextEnvelopePrompt("en", true),

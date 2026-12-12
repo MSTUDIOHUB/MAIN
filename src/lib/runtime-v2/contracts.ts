@@ -2,6 +2,7 @@ export const RUNTIME_V2_ENGINE_VERSION = "v2" as const;
 export const RUNTIME_V2_EVENT_SCHEMA_VERSION = "runtime-v2-event.v1" as const;
 export const RUNTIME_V2_CHECKPOINT_SCHEMA_VERSION = "turn-runtime-checkpoint.v5" as const;
 export const RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN = "runtime_direct_contract_review" as const;
+export const RUNTIME_V2_PROVIDER_VISIBLE_TEXT_LIMIT = 32_000;
 
 export type RuntimeEngineVersion = "legacy" | typeof RUNTIME_V2_ENGINE_VERSION;
 
@@ -103,7 +104,7 @@ export interface RuntimeV2RunIdentity {
 }
 
 export type RuntimeV2CompletionRequirement =
-  | { readonly kind: "workspace_change"; readonly editorDiagnostics?: true }
+  | { readonly kind: "workspace_change"; readonly editorDiagnostics?: true; readonly waitForEditorVerification?: true }
   | { readonly kind: "requested_operation"; readonly channel: "command" | "external";
       readonly exactCommand?: string; readonly toolName?: string; readonly action?: string }
   | { readonly kind: "requested_operation"; readonly channel: "network";
@@ -260,6 +261,10 @@ export interface RuntimeV2NormalizedToolCall {
   readonly arguments: Readonly<Record<string, unknown>>;
   /** Assigned by the workspace catalog after provider arguments are validated. */
   readonly boundEditorObservation?: true;
+  /** Persisted per-call read/output char limit allocated from the next-request input budget. */
+  readonly admittedReadWindowChars?: number;
+  /** Digest of the exact prior receipt reserved in the request budget. */
+  readonly reusedReadReceiptDigest?: string;
 }
 
 export interface RuntimeV2ExecutionBlocker {

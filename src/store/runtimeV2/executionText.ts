@@ -11,9 +11,18 @@ export function boundedToolContent(value: unknown, max = 12_000): string {
     ? value
     : JSON.stringify(value, null, 2);
   const text = String(raw || "").trim();
-  return text.length <= max
-    ? text
-    : `${text.slice(0, max - 80)}\n[Runtime v2 truncated this tool result for context safety.]`;
+  if (text.length <= max) return text;
+  const suffix = "\n[Runtime v2 truncated this tool result for context safety.]";
+  return max <= suffix.length + 16
+    ? text.slice(0, Math.max(1, max))
+    : `${text.slice(0, max - 80)}${suffix}`;
+}
+
+function capWindowShare(share: number, maxWindowChars?: number): number {
+  const normalized = Number(maxWindowChars);
+  return Number.isFinite(normalized) && normalized > 0
+    ? Math.max(1, Math.min(share, Math.floor(normalized)))
+    : share;
 }
 
 /**
@@ -37,18 +46,28 @@ export function boundedRuntimeV2ToolContent(
   toolName: string,
   value: unknown,
   budget?: RuntimeContextBudget | null,
-  options: { readonly parallelReadCount?: number } = {},
+  options: { readonly parallelReadCount?: number; readonly maxWindowChars?: number } = {},
 ): string {
   if (isSourceNavigationResult(value)) {
     const count = Math.max(1, Math.floor(Number(options.parallelReadCount) || 1));
-    const share = Math.max(1, Math.floor((budget?.readWindowChars ?? 12_000) / count));
+    const share = capWindowShare(
+      Math.max(1, Math.floor((budget?.readWindowChars ?? 12_000) / count)),
+      options.maxWindowChars,
+    );
     return formatSourceNavigationForModel(value, Math.min(share, 8_000));
   }
   if (toolName === "read_file" || toolName === "load_skill") return runtimeV2SourceToolContent(value);
-  if (toolName !== "run_command") return boundedToolContent(value);
+  if (toolName !== "run_command") {
+    return options.maxWindowChars !== undefined
+      ? boundedToolContent(value, capWindowShare(12_000, options.maxWindowChars))
+      : boundedToolContent(value);
+  }
   const admitted = Math.floor(Number(budget?.readWindowChars));
   const count = Math.max(1, Math.floor(Number(options.parallelReadCount) || 1));
-  const maxChars = Math.max(1, Math.floor((Number.isFinite(admitted) && admitted > 0 ? admitted : 12_000) / count));
+  const maxChars = capWindowShare(
+    Math.max(1, Math.floor((Number.isFinite(admitted) && admitted > 0 ? admitted : 12_000) / count)),
+    options.maxWindowChars,
+  );
   const text = runtimeV2SourceToolContent(value);
   if (text.length <= maxChars) return text;
   const envelope = (end: number) => JSON.stringify({
@@ -86,6 +105,7 @@ export function runtimeV2ContextBoundToolArguments(
   options: {
     readonly parallelReadCount?: number;
     readonly skillDefaultWindowChars?: number;
+    readonly maxWindowChars?: number;
   } = {},
 ): Record<string, unknown> {
   if (toolName === "load_skill" && args.operation !== "list") {
@@ -95,10 +115,13 @@ export function runtimeV2ContextBoundToolArguments(
     // The catalog's preferred default cannot raise a Run's read allowance.
     // Execute, Plan and children share this allocation, including small models
     // and batches mixing source, command output and Skill references.
-    const sharedWindow = Math.max(1, Math.floor(
-      (Number.isFinite(admittedWindow) && admittedWindow > 0 ? admittedWindow : defaultWindow)
-        / parallelReadCount,
-    ));
+    const sharedWindow = capWindowShare(
+      Math.max(1, Math.floor(
+        (Number.isFinite(admittedWindow) && admittedWindow > 0 ? admittedWindow : defaultWindow)
+          / parallelReadCount,
+      )),
+      options.maxWindowChars,
+    );
     const requested = Number(args.max_chars);
     return {
       ...args,
@@ -107,10 +130,11 @@ export function runtimeV2ContextBoundToolArguments(
         : Math.min(defaultWindow, sharedWindow, options.skillDefaultWindowChars ?? defaultWindow),
     };
   }
+  const hasExplicitCap = typeof options.maxWindowChars === "number" && Number.isFinite(options.maxWindowChars) && options.maxWindowChars > 0;
   if (
     !["read_file", "get_project_skeleton", "get_file_outline"].includes(toolName) ||
     args.__raw === true ||
-    !budget
+    (!budget && !hasExplicitCap)
   ) {
     return args;
   }
@@ -118,9 +142,11 @@ export function runtimeV2ContextBoundToolArguments(
     1,
     Math.floor(Number(options.parallelReadCount) || 1),
   );
-  const sharedReadWindowChars = Math.max(
-    1,
-    Math.floor(budget.readWindowChars / parallelReadCount),
+  const sharedReadWindowChars = capWindowShare(
+    budget
+      ? Math.max(1, Math.floor(budget.readWindowChars / parallelReadCount))
+      : Math.floor(options.maxWindowChars!),
+    options.maxWindowChars,
   );
   const requested = Number(args.max_chars);
   const maxChars = Number.isFinite(requested) && requested > 0
@@ -130,6 +156,20 @@ export function runtimeV2ContextBoundToolArguments(
     ...args,
     max_chars: maxChars,
   };
+}
+
+export function resolveRuntimeV2AdmittedReadWindowChars(
+  payload: Record<string, unknown> | undefined,
+): number | undefined {
+  const raw = Number(payload?.admittedReadWindowChars);
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : undefined;
+}
+
+export function resolveRuntimeV2PostWriteMaxChars(
+  budget: RuntimeContextBudget | null | undefined,
+  maxWindowChars?: number,
+): number {
+  return capWindowShare(budget?.readWindowChars ?? 64_000, maxWindowChars);
 }
 
 export function runtimeV2ParallelReadCount(

@@ -2,6 +2,8 @@ import type { TurnAggregateV1 } from "./aggregate";
 import { appendRuntimeV2Checkpoint, type RuntimeV2CheckpointV3 } from "./checkpoint";
 import {
   RUNTIME_V2_EVENT_SCHEMA_VERSION,
+  RUNTIME_V2_PROVIDER_VISIBLE_TEXT_LIMIT,
+  type RuntimeV2Command,
   type RuntimeV2ResultKind,
   type RuntimeV2RunIdentity,
   type RuntimeV2TerminalOutcome,
@@ -10,6 +12,16 @@ import {
 import type { RuntimeV2Event, RuntimeV2EventDraft } from "./events";
 import type { CheckpointPort, ProjectionPort } from "./ports";
 import { buildRuntimeV2FinalProjection } from "./projection";
+
+export function parseRuntimeV2FinalizationPayload(payload: RuntimeV2Command["payload"]) {
+  const resultKind = payload.resultKind as RuntimeV2ResultKind;
+  const reason = String(payload.resultReason || "").trim();
+  if (!resultKind || !reason) throw new Error("A finalization command requires a result kind and reason.");
+  const finalMarkdown = typeof payload.finalMarkdown === "string"
+    ? payload.finalMarkdown.trim().slice(0, RUNTIME_V2_PROVIDER_VISIBLE_TEXT_LIMIT)
+    : undefined;
+  return { resultKind, reason, finalMarkdown };
+}
 
 /** Use the committed outcome time across publication retries and cold restore. */
 export function runtimeV2CompletedTurnElapsedSeconds(state: TurnAggregateV1 | null | undefined): number | undefined {

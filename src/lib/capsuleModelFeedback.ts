@@ -153,11 +153,13 @@ export function buildCapsuleDisplayProjection(input: {
   readonly feedbackHistory: readonly CapsuleModelFeedbackItem[];
   readonly hasActionKind: boolean;
   readonly hasRunningTool: boolean;
+  readonly showActivityAsPrimary?: boolean;
   readonly baseActivityLine: CapsuleActivityLine;
   readonly statusLabel: string;
 }): CapsuleDisplayProjection {
   const { baseActivityLine, statusLabel } = input;
   if (input.hasActionKind) return { activityLine: { ...baseActivityLine, title: statusLabel } };
+  if (input.showActivityAsPrimary) return { activityLine: baseActivityLine };
 
   const primaryFeedback = input.feedbackHistory[input.feedbackHistory.length - 1];
   if (!primaryFeedback) {
