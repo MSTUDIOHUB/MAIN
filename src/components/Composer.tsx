@@ -53,6 +53,8 @@ import {
 import { decodeSkillDraft, displaySkillMentions, encodeSkillDraft } from "../lib/skillMentions";
 import type { CanvasDraftRequest } from "../lib/canvasBoard";
 import { CANVAS_FILE_REFERENCE_ID_PREFIX } from "../lib/canvasFileReference";
+import { resolveWorkspaceFileDrag, WORKSPACE_FILE_MIME } from "../lib/workspaceFileDrag";
+import { readCanvasImage } from "../lib/canvasStorage";
 import { MAX_TURN_IMAGE_PARTS } from "../lib/visualContext";
 
 export const COMPOSER_BOTTOM_EXTENSION_PX = 6;
@@ -576,17 +578,21 @@ export default function Composer({
         ...unavailable.map(path => `- ${path}`)].join("\n")
       : "";
     const prompt = [request.prompt, missingList].filter(Boolean).join("\n\n");
-    const previousPrompt = canvasPrompt.current;
+    const previousPrompt = request.append ? "" : canvasPrompt.current;
     const base = previousPrompt && draft.text.endsWith(previousPrompt)
       ? draft.text.slice(0, -previousPrompt.length).trimEnd()
       : draft.text;
-    canvasPrompt.current = prompt;
+    canvasPrompt.current = request.append ? "" : prompt;
     const text = [base, prompt].filter(Boolean).join("\n\n");
     const next = encodeSkillDraft(text, draft.skills);
     lastSyncedStoreInput.current = next;
     setEncodedDraft(next);
     setStoreInput(next, { preserveLockedComposerIntent: true });
 
+    if (request.append) {
+      textareaRef.current?.focus();
+      return;
+    }
     // Replace references from the previous canvas task and keep other attachments.
     const marked = state.attachedFiles.filter(file => !normalizeAttachedFile(file).id.startsWith(CANVAS_FILE_REFERENCE_ID_PREFIX));
     setAttachedFiles(mergeAttachedFiles(request.files, marked));
@@ -1100,7 +1106,7 @@ export default function Composer({
 
   // ── File drag-and-drop handlers ──
   const handleDragOver = useCallback((e: React.DragEvent) => {
-    if (e.dataTransfer.types.includes("Files")) {
+    if (e.dataTransfer.types.includes("Files") || e.dataTransfer.types.includes(WORKSPACE_FILE_MIME)) {
 
       e.preventDefault();
       e.stopPropagation();
@@ -1119,6 +1125,39 @@ export default function Composer({
     e.preventDefault();
     e.stopPropagation();
     setIsDragOver(false);
+
+    if (e.dataTransfer.types.includes(WORKSPACE_FILE_MIME)) {
+      const owner = useAppStore.getState();
+      const isCurrent = () => {
+        const state = useAppStore.getState();
+        return state.currentWorkspace === currentWorkspace && state.currentSessionId === owner.currentSessionId;
+      };
+      try {
+        const path = await resolveWorkspaceFileDrag(e.dataTransfer, currentWorkspace, language);
+        if (!isCurrent()) return;
+        if (classifyAttachment(path) === "image") {
+          if (pendingImages.length >= MAX_TURN_IMAGE_PARTS) {
+            throw new Error(language === "zh" ? "图片数量已达本轮上限。" : "Image limit reached for this turn.");
+          }
+          const data = await readCanvasImage(currentWorkspace, path);
+          if (!data) throw new Error(language === "zh" ? "无法读取图片。" : "Could not load image.");
+          const image = await compressImage(data).catch(() => data);
+          if (!isCurrent()) return;
+          setPendingImages(images => [...images, image].slice(0, MAX_TURN_IMAGE_PARTS));
+        } else {
+          const file = createAttachedFileDescriptor(path);
+          if (!file) throw new Error(language === "zh" ? "本轮不支持该文件类型。" : "Unsupported attachment type.");
+          setAttachedFiles(mergeAttachedFiles(useAppStore.getState().attachedFiles, [{
+            ...file, id: CANVAS_FILE_REFERENCE_ID_PREFIX + path, workspace: currentWorkspace, readable: true,
+          }]));
+        }
+        setAttachmentNotice(null);
+        textareaRef.current?.focus();
+      } catch (error) {
+        if (isCurrent()) setAttachmentNotice(error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
 
     const skipped: Array<{ name: string; reason: string }> = [];
     const directoryNames = new Set<string>();
@@ -1186,10 +1225,9 @@ export default function Composer({
     addAttachmentDescriptors(droppedAttachments);
     setAttachmentNotice(buildAttachmentNotice(skipped));
   }, [
-    activeSessionKey,
+    activeSessionKey, currentWorkspace, language, pendingImages.length, setAttachedFiles,
     addAttachmentDescriptors,
     buildAttachmentNotice,
-
   ]);
 
   const dismissMainOnboarding = useCallback(() => {

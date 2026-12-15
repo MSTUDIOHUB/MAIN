@@ -41,7 +41,7 @@ function cellText(value: unknown): string {
   try { return JSON.stringify(value); } catch { return String(value); }
 }
 
-function buildTable(names: readonly string[], matrix: readonly (readonly unknown[])[], existing?: TableShape): CanvasTableData {
+export function buildTable(names: readonly string[], matrix: readonly (readonly unknown[])[], existing?: TableShape): CanvasTableData {
   const reuse = new Map<string, CanvasTableColumn>();
   for (const column of existing?.columns ?? []) if (!reuse.has(column.name)) reuse.set(column.name, column);
   const used = new Set<string>();

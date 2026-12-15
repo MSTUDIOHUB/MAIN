@@ -3,6 +3,7 @@ import {
   IconBook,
   IconChevronDown,
   IconChevronRight,
+  IconConversation,
   IconEllipsis,
   IconFolder,
   IconFolderMinus,
@@ -821,11 +822,13 @@ export default function Sidebar({
       <div
         key={session.id}
         data-testid={`session-item-${session.id}`}
+        aria-current={isActive ? "page" : undefined}
         onClick={() => onSelectSession?.(scopeKey, session.id)}
         className={`group flex cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 transition-colors ${
           isActive ? "bg-[#18181b] text-[#ffffff] shadow-sm" : "text-[#e4e4e7] hover:bg-[#18181b]"
         }`}
       >
+        {!isRunning && <IconConversation className="sidebar-chat-icon size-3.5" aria-hidden="true" />}
         {isRunning && (
           <span
             className="flex h-[18px] w-4 shrink-0 items-center justify-center"
@@ -1147,6 +1150,7 @@ export default function Sidebar({
                     <div key={workspacePath} className="space-y-0.5">
                       <div
                         data-testid="sidebar-workspace-row"
+                        data-active={isActiveWorkspace}
                         className={`group flex w-full items-center gap-2 rounded-md px-2 py-2 transition-colors ${
                           isActiveWorkspace ? "bg-[#18181b]" : "hover:bg-[#18181b]"
                         }`}

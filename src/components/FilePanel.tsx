@@ -987,6 +987,7 @@ export default function FilePanel({ width, onStartResizing }: FilePanelProps) {
       <aside
         data-testid="file-panel"
         data-workbench-panel="files"
+        data-file-mode={fileViewerPath ? "viewer" : "tree"}
         className="file-panel-shell bg-[#000000] flex min-w-0 shrink-0 flex-col border-l border-r border-[#27272a] z-10"
         style={{ "--file-panel-width": `${width}px` } as React.CSSProperties}
       >

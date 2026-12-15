@@ -22,6 +22,7 @@ import {
   IconTerminal,
 } from "./Icons";
 import { listDirectory, type FileNode } from "../lib/ipc";
+import { beginWorkspaceFileDrag, endWorkspaceFileDrag } from "../lib/workspaceFileDrag";
 import { useAppStore } from "../store/useAppStore";
 import { useEffectiveThemeMode } from "./useThemePalette";
 import { shouldHideWorkspaceEntry } from "../utils/fsUtils";
@@ -176,6 +177,7 @@ export default function WorkspaceTreePanel({
   onStartResizing,
 }: WorkspaceTreePanelProps) {
   const storeOpenFileViewer = useAppStore((s) => s.openFileViewer);
+  useEffect(() => endWorkspaceFileDrag, [currentWorkspace]);
   const deletePersistedPlanFiles = useAppStore((s) => s.deletePersistedPlanFiles);
   const deleteBrowserValidationArtifacts = useAppStore((s) => s.deleteBrowserValidationArtifacts);
   const workspaceContentVersion = useAppStore((s) => s.workspaceContentVersion);
@@ -342,6 +344,12 @@ export default function WorkspaceTreePanel({
       return (
         <div key={node.path}>
           <button
+            draggable={!node.is_dir}
+            onDragStart={event => {
+              if (node.is_dir) { event.preventDefault(); return; }
+              beginWorkspaceFileDrag(event.dataTransfer, currentWorkspace, node.path);
+            }}
+            onDragEnd={endWorkspaceFileDrag}
             onClick={() => {
               if (node.is_dir) {
                 void handleTogglePath(node);
@@ -370,7 +378,7 @@ export default function WorkspaceTreePanel({
         </div>
       );
     });
-  }, [copy.loading, expandedPaths, handleTogglePath, loadingPaths, openWorkspaceFile, treeNodesByPath]);
+  }, [copy.loading, currentWorkspace, expandedPaths, handleTogglePath, loadingPaths, openWorkspaceFile, treeNodesByPath]);
 
   return (
     <div

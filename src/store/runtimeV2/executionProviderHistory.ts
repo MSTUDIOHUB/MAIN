@@ -1,4 +1,5 @@
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
+import { CANVAS_ANSWER_INSTRUCTION } from "../../lib/canvasAnswerInstruction";
 import { isChatContext, isReadOnlyContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
 import { renderKnowledgeContextAnchor } from "../../lib/knowledgeReferences";
 import { runtimeV2ClarificationMessage } from "./clarificationHistory";
@@ -542,6 +543,7 @@ function systemInstruction(input: RuntimeV2ExecutionPortsInput): string {
   if (chat) return [
     "[MAIN RUNTIME V2]", `Current Date: ${currentDate}`, `Respond in: ${language}`,
     languageDirective,
+    CANVAS_ANSWER_INSTRUCTION,
     conversationContinuity,
     "This is Chat. Answer from the supplied conversation and admitted context. Never claim a tool was used unless its receipt is present. No workspace, shell, browser control, validation, MCP or child-agent capabilities are available.",
     networkInstruction,
@@ -565,6 +567,7 @@ function systemInstruction(input: RuntimeV2ExecutionPortsInput): string {
     `Workspace: ${workspace}`,
     `Respond in: ${language}`,
     languageDirective,
+    CANVAS_ANSWER_INSTRUCTION,
     conversationContinuity,
     readOnlyTurn ? networkInstruction : "",
     "Start from explicitly referenced or attached source and the current investigation's versioned evidence. When the request concerns existing changes and Git tools are available, use the relevant diff to narrow the file reads.",

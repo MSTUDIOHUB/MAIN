@@ -2,7 +2,7 @@ import { useRef } from "react";
 
 export const CANVAS_SURFACE_KEY = "main.workbench.surface";
 const CANVAS_SPLIT_KEY = "main.workbench.canvas.chatRatio";
-const DEFAULT_RATIO = 0.4;
+const DEFAULT_RATIO = 0.27;
 const DIVIDER_WIDTH = 7;
 
 export function readCanvasRatio(): number {
@@ -27,7 +27,9 @@ export default function CanvasDivider({ language, onResize, onCommit, ratio }: {
     if (!bounds) return null;
     const width = bounds.width - sidebar - DIVIDER_WIDTH;
     const minimum = Math.min(368, width * 0.52);
-    const maximum = Math.max(minimum, width - 320);
+    const files = element.parentElement?.querySelector('.file-panel-shell[data-file-mode="tree"]');
+    const docked = files && getComputedStyle(files).position === "relative";
+    const maximum = Math.max(minimum, width - (docked ? 660 : 320));
     return { left: bounds.left + sidebar, width, minimum, maximum };
   };
   return <div

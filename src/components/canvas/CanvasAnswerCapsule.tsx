@@ -1,0 +1,72 @@
+import { useState } from "react";
+import type { CanvasAnswer, CanvasAnswerTarget } from "../../lib/canvasAnswer";
+import type { CanvasReplySource } from "../../lib/canvasBoard";
+import { IconArrowRight, IconCanvas, IconChevronRight, IconClose } from "../Icons";
+import "./CanvasAnswerCapsule.css";
+
+function describe(answer: CanvasAnswer, zh: boolean) {
+  if (answer.summary) return answer.summary;
+  switch (answer.view) {
+    case "compare":
+      return zh ? `保留了 ${answer.options.length} 个候选方案，可并排比较并引用到会话。`
+        : `Compare ${answer.options.length} alternatives and bring your choice into the conversation.`;
+    case "diagram":
+      return zh ? `${answer.nodes.length} 个节点 · ${answer.edges.length} 条关系`
+        : `${answer.nodes.length} nodes · ${answer.edges.length} connections`;
+    case "table":
+      return zh ? `${answer.rows.length} 行 · ${answer.columns.length} 列，可选取数据继续讨论。`
+        : `${answer.rows.length} rows · ${answer.columns.length} columns. Select a row to discuss it.`;
+    case "mermaid":
+      return zh ? "放大查看图中的细节，或进入完整画布编辑。" : "Zoom in for details or open Full canvas to edit the diagram.";
+  }
+}
+
+interface Props {
+  language: "zh" | "en";
+  blocks: CanvasAnswer[];
+  source: CanvasReplySource;
+  onOpen: (target: CanvasAnswerTarget) => void;
+  onDismiss?: () => void;
+  currentId?: string;
+  activeId?: string;
+  onPage?: (blockId: string) => void;
+}
+
+export default function CanvasAnswerCapsule({ language, blocks, source, onOpen, onDismiss, currentId, onPage, activeId }: Props) {
+  const zh = language === "zh";
+  const [localId, setLocalId] = useState<string>();
+  const index = Math.max(0, blocks.findIndex(item => item.id === (onPage ? currentId : localId)));
+  const changePage = (next: number) => (onPage ?? setLocalId)(blocks[next].id);
+  const answer = blocks[index];
+  if (!answer) return null;
+  const active = answer.id === activeId;
+  const label = answer.view === "compare"
+    ? (zh ? "在画布中比较" : "Compare in Canvas")
+    : (zh ? "在画布中查看" : "View in Canvas");
+  return <section className="canvas-result" data-testid="canvas-answer-capsule" data-block-id={answer.id}
+    data-message-id={source.messageId} data-current={active || undefined} aria-label={answer.title}>
+    <div className="canvas-result-head">
+      <IconCanvas className="size-4" aria-hidden="true" />
+      <span className="truncate" title={answer.title}>{zh ? "画布" : "Canvas"} · {answer.title}</span>
+      {blocks.length > 1 && <div className="canvas-result-pages">
+        <button type="button" aria-label={zh ? "上一个可视化回答" : "Previous visual"}
+          onClick={() => changePage((index + blocks.length - 1) % blocks.length)}>
+          <IconChevronRight className="size-3.5 rotate-180" />
+        </button>
+        <span>{index + 1} / {blocks.length}</span>
+        <button type="button" aria-label={zh ? "下一个可视化回答" : "Next visual"}
+          onClick={() => changePage((index + 1) % blocks.length)}>
+          <IconChevronRight className="size-3.5" />
+        </button>
+      </div>}
+      {onDismiss && <button type="button" title={zh ? "收回到原回复" : "Move to reply"} onClick={onDismiss}>
+        <IconClose className="size-3.5" />
+      </button>}
+    </div>
+    {!active && <p aria-live="polite">{describe(answer, zh)}</p>}
+    <button type="button" className="canvas-result-open" data-testid="open-canvas-answer"
+      onClick={() => onOpen({ source, answer })}>
+      {active ? (zh ? "正在查看" : "Viewing") : label}<IconArrowRight className="size-4" aria-hidden="true" />
+    </button>
+  </section>;
+}

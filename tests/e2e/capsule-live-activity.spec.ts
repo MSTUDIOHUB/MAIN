@@ -14,7 +14,7 @@ const contentVersion = `sha256-${createHash("sha256").update(sceneContent).diges
 
 /** Seed a temporary workspace through the existing bridge and replace only
  * native I/O. The real Plan runner owns request, tool and pause transitions. */
-async function mountPlanTransport(page: Page, fromComposer = false) {
+async function mountPlanTransport(page: Page, fromComposer: boolean | "chat" = false) {
   await page.addInitScript(({ scenePath, executionReadPath, sceneContent, contentVersion }) => {
     localStorage.clear();
     const callbacks = new Map<number, (event: any) => void>();
@@ -140,6 +140,10 @@ async function mountPlanTransport(page: Page, fromComposer = false) {
   }, { scenePath, executionReadPath, sceneContent, contentVersion });
   await page.goto("/?e2eScenario=real-omlx-plan-flow&model=capsule-fixture");
   await expect(page.getByTestId("composer-textarea")).toBeVisible();
+  if (fromComposer === "chat") {
+    await page.evaluate(() => (window as any).__CODELY_E2E__.prepareReadOnlyChat(false));
+    return;
+  }
   if (fromComposer) {
     const composer = page.getByTestId("composer-textarea");
     await composer.fill("/计划 为现有场景拟定测试计划。确认输入方式，安排可执行的 Play Mode 检查。");
@@ -613,4 +617,56 @@ test("Canceled Plan callbacks cannot update a new chat and streamed chat conclus
   const finalReply = chat.getByTestId("assistant-final").filter({ hasText: finalTail });
   await expect(finalReply).toHaveCount(1);
   await expect(finalReply).toContainText(finalOpening);
+});
+
+test("MAIN can present a native Canvas comparison in a tool-free Chat and open it directly from Capsule", async ({ page }) => {
+  await mountPlanTransport(page, "chat");
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  const chat = page.getByTestId("chat-scroll-container");
+  await page.evaluate(() => {
+    if (!(window as any).__CODELY_E2E__.sendReadOnlyMessage("两种跳跃手感怎么选？")) throw new Error("Chat was not admitted");
+  });
+  await expectStreams(page, 1);
+  const body = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[0].body);
+  expect(body.messages.some((message: any) => message.role === "system" && message.content.includes("present_canvas"))).toBe(true);
+  expect(body.tools || []).toHaveLength(0);
+  const lead = "先试更容易控制落点的方案。";
+  const visual = JSON.stringify({
+    view: "compare", title: "跳跃手感", summary: "保留两条候选分支。",
+    options: [
+      { title: "提高初速", detail: "起跳更利落", metrics: { "水平速度": "5.6 m/s" } },
+      { title: "延长滞空", detail: "更容易在空中修正", metrics: { "水平速度": "5.2 m/s" } },
+    ],
+  });
+  await page.evaluate(({ lead, visual, privateReasoning }) => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.delta(0, { reasoning_content: privateReasoning });
+    io.delta(0, { content: lead + "\n\n```present_canvas\n" + visual.slice(0, 50) });
+  }, { lead, visual, privateReasoning });
+  await expect(chat.getByTestId("assistant-live-output")).toContainText(lead);
+  await expect(chat).not.toContainText("present_canvas");
+  await expect(capsule).not.toContainText(privateReasoning);
+  await expect(capsule).toContainText("正在准备画布");
+  await expect(capsule.getByTestId("open-canvas-answer")).toHaveCount(0);
+  await page.evaluate((visual) => (window as any).__CAPSULE_PLAN_IO__.finishText(0, visual.slice(50) + "\n```"), visual);
+  await expect(capsule).toHaveAttribute("data-capsule-status", "canvas");
+  await expect(capsule.getByTestId("canvas-answer-capsule")).toContainText("跳跃手感");
+  await expect(chat.getByTestId("assistant-final")).toHaveCount(1);
+  await expect(chat.getByTestId("assistant-final")).toContainText(lead);
+  await expect(chat).not.toContainText("present_canvas");
+  const composer = page.getByTestId("composer-textarea");
+  await composer.fill("保留我的草稿");
+  await capsule.getByRole("button", { name: "在画布中比较" }).click();
+  const view = page.getByTestId("canvas-answer-view");
+  await expect(view).toBeVisible();
+  await expect(view.locator("header").getByRole("button", { name: "完整画布", exact: true })).toBeVisible();
+  await expect(view.locator("footer button")).toHaveText(["引用到会话"]);
+  await view.getByRole("button", { name: /延长滞空/ }).click();
+  await view.getByRole("button", { name: "引用 B 到会话" }).click();
+  await expect(composer).toHaveValue(/保留我的草稿[\s\S]*延长滞空[\s\S]*5.2 m\/s/);
+  await expect(composer).not.toHaveValue(/5.6 m\/s/);
+  await view.getByTitle("返回原回复").click();
+  await expect(view).toHaveCount(0);
+  await expect(chat.getByTestId("assistant-final").getByTestId("open-canvas-answer")).toBeVisible();
+  await expectStreams(page, 1);
 });

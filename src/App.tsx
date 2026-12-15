@@ -10,6 +10,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 import Sidebar from "./components/Sidebar";
+import "./components/Workbench.css";
 import ChatArea from "./components/ChatArea";
 import FilePanel from "./components/FilePanel";
 import RightPanel from "./components/RightPanel";
@@ -19,6 +20,7 @@ import KnowledgeModal from "./components/KnowledgeModal";
 import ThemeStyles from "./components/ThemeStyles";
 import CanvasDivider, { CANVAS_SURFACE_KEY, readCanvasRatio, storeCanvasRatio } from "./components/canvas/CanvasDivider";
 import { useCanvasBoard } from "./components/canvas/useCanvasBoard";
+import type { CanvasAnswerTarget } from "./lib/canvasAnswer";
 import { addCanvasReply, canvasRelativeFilePath, getCanvasNoteFiles, type CanvasAssetMeta, type CanvasDraftRequest, type CanvasReplySource } from "./lib/canvasBoard";
 import { CANVAS_FILE_REFERENCE_ID_PREFIX } from "./lib/canvasFileReference";
 import { collectUpstreamContext, collectUpstreamNodesInOrder } from "./lib/canvasGraph";
@@ -808,16 +810,53 @@ export default function App() {
   const canvasLanguage = config.language === "en" ? "en" : "zh";
   const [canvasMode, setCanvasMode] = useState(() => localStorage.getItem(CANVAS_SURFACE_KEY) === "canvas");
   const [canvasChatRatio, setCanvasChatRatio] = useState(readCanvasRatio);
+  const [canvasTarget, setCanvasTarget] = useState<CanvasAnswerTarget | null>(null);
+  const [canvasReturn, setCanvasReturn] = useState<CanvasAnswerTarget | null>(null);
+  const [canvasFocused, setCanvasFocused] = useState(false);
+  const [chatNeedsAttention, setChatNeedsAttention] = useState(false);
+  const canFocusCanvas = !isStreaming && !pendingToolCall && !chatNeedsAttention;
+  const focused = canvasMode && canvasFocused && canFocusCanvas;
+  const activeCanvasTarget = canvasTarget?.source.sessionKey === activeSessionKey ? canvasTarget : null;
   const [canvasDraft, setCanvasDraft] = useState<CanvasDraftRequest | null>(null);
   const canvasDraftRequestId = useRef(0);
   const canvas = useCanvasBoard(activeSessionScope, canvasMode && sessionMigrationReady, canvasLanguage);
   const selectWorkbenchSurface = useCallback((nextCanvasMode: boolean) => {
     localStorage.setItem(CANVAS_SURFACE_KEY, nextCanvasMode ? "canvas" : "main");
     setCanvasMode(nextCanvasMode);
+    setCanvasTarget(null);
+    setCanvasFocused(false);
   }, []);
+  const openCanvasAnswer = useCallback((target: CanvasAnswerTarget) => {
+    const owner = useAppStore.getState();
+    if (target.source.sessionKey !== resolveSessionRuntimeKey(owner.currentWorkspace, owner.currentSessionId)) return;
+    if (owner.showFilePanel) owner.closeFilePanel();
+    if (owner.showDiff || owner.showTerminal || owner.showPlanPanel || owner.rightPanelTab === "subagents") owner.closeRightPanel();
+    setCanvasReturn(null);
+    selectWorkbenchSurface(true);
+    setCanvasTarget(target);
+  }, [selectWorkbenchSurface]);
+  const returnToCanvasReply = useCallback(() => {
+    if (!activeCanvasTarget) return;
+    setCanvasReturn(activeCanvasTarget);
+    selectWorkbenchSurface(false);
+  }, [activeCanvasTarget, selectWorkbenchSurface]);
+  const draftCanvasAnswer = useCallback((snapshot: string) => {
+    const owner = useAppStore.getState();
+    if (!activeCanvasTarget || activeCanvasTarget.source.sessionKey !==
+        resolveSessionRuntimeKey(owner.currentWorkspace, owner.currentSessionId)) return;
+    setCanvasDraft({
+      id: String(++canvasDraftRequestId.current), workspace: owner.currentWorkspace, sessionId: owner.currentSessionId,
+      prompt: [canvasLanguage === "zh" ? "引用画布" : "Canvas reference", snapshot].join("\n"),
+      files: [], images: [], unavailable: [], append: true,
+    });
+    setCanvasFocused(false);
+  }, [activeCanvasTarget, canvasLanguage]);
   useEffect(() => {
     canvasDraftRequestId.current++;
     setCanvasDraft(null);
+    setCanvasReturn(null);
+    setCanvasTarget(null);
+    setCanvasFocused(false);
   }, [activeSessionScope, currentSessionId]);
 
   const importCanvasFiles = useCallback(async () => {
@@ -1138,6 +1177,7 @@ export default function App() {
     const heading = /^#{1,6}\s+(.+)$/m.exec(value.markdown)?.[1]?.trim();
     const title = heading || (canvasLanguage === "en" ? "Model reply" : "模型回复");
     canvas.update(board => addCanvasReply(board, title.slice(0, 160), value.markdown, value.source));
+    setCanvasTarget(null);
   }, [activeSessionKey, canvas.update, canvasLanguage, currentSessionId, currentWorkspace]);
   useEffect(() => {
     if (!activeSessionKey || activeSessionScope === GLOBAL_CHAT_KEY) return;
@@ -4400,6 +4440,7 @@ export default function App() {
     <div
       ref={layoutRef}
       data-workbench-surface={canvasMode ? "canvas" : "main"}
+      data-canvas-focused={focused || undefined}
       className="flex h-screen w-full bg-[#000000] text-[#e4e4e7] font-sans text-sm overflow-hidden md:flex-row flex-col relative"
       style={canvasMode ? {
         "--canvas-chat-ratio": canvasChatRatio,
@@ -4478,6 +4519,11 @@ export default function App() {
         canvasMode={canvasMode}
         canvasDraft={canvasDraft}
         onSaveCanvasReply={canvasMode && canvas.board ? saveCanvasReply : undefined}
+        onSelectWorkbenchSurface={selectWorkbenchSurface}
+        onOpenCanvasAnswer={openCanvasAnswer}
+        onChatNeedsAttention={setChatNeedsAttention}
+        canvasReturn={canvasReturn}
+        activeCanvasAnswer={activeCanvasTarget}
       />
       {canvasMode && <>
         <CanvasDivider language={canvasLanguage} ratio={canvasChatRatio} onResize={setCanvasChatRatio} onCommit={storeCanvasRatio} />
@@ -4486,6 +4532,19 @@ export default function App() {
             <CanvasWorkspace
               key={activeSessionScope}
               board={canvas.board}
+              answerTarget={activeCanvasTarget}
+              onCloseAnswer={() => setCanvasTarget(null)}
+              onReturnToReply={returnToCanvasReply}
+              onDraftAnswer={draftCanvasAnswer}
+              focused={focused}
+              sessionTitle={conversationTurns[conversationTurns.length - 1]?.title || ""}
+              filesVisible={showFilePanel}
+              onToggleFiles={() => {
+                if (showFilePanel) closeFilePanel();
+                else { closeRightPanel(); useAppStore.getState().openFileTreePanel(); }
+              }}
+              canFocus={canFocusCanvas}
+              onFocusChange={setCanvasFocused}
               boardName={currentWorkspace
                 ? getWorkspaceDeleteLabel(activeSessionScope, workspaces, canvasLanguage)
                 : canvasLanguage === "en" ? "Global draft board" : "全局草稿板"}
@@ -4500,7 +4559,7 @@ export default function App() {
               onImportFiles={importCanvasFiles}
               onImportExternalAssets={importCanvasExternalAssets}
               onPreviewFile={previewCanvasFile}
-              onDraftFromNote={draftFromCanvasNote}
+              onDraftFromNote={(id) => { setCanvasFocused(false); void draftFromCanvasNote(id); }}
               mcpServers={mcpServers}
               mcpDiscoveredTools={mcpDiscoveredTools}
               onOpenMcpSettings={() => { setSettingsTab("mcp"); setIsSettingsOpen(true); }}

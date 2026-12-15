@@ -29,7 +29,7 @@
 }
 
 .canvas-topbar {
-  min-height: 48px;
+  min-height: 52px;
   flex: none;
   justify-content: space-between;
   flex-wrap: wrap;
@@ -90,7 +90,30 @@
 
 .canvas-topbar-actions {
   flex: none;
-  gap: 4px;
+  gap: 1px;
+  padding: 2px;
+  border-radius: 11px;
+  background: var(--surface-2);
+  border: 1px solid var(--surface-border-soft);
+}
+.canvas-topbar-actions .canvas-topbar-icon-btn {
+  border: 0;
+  background: transparent;
+  color: var(--surface-text-muted);
+}
+.canvas-topbar-actions .canvas-topbar-icon-btn:hover:not(:disabled) {
+  color: var(--surface-text-strong);
+  background: var(--surface-4);
+}
+.canvas-topbar-actions .canvas-topbar-icon-btn svg { height: 16px; width: 16px; }
+.canvas-topbar-actions .canvas-topbar-icon-btn:nth-child(3) { margin-right: 6px; }
+.canvas-topbar-actions .canvas-topbar-icon-btn:nth-child(4) { position: relative; }
+.canvas-topbar-actions .canvas-topbar-icon-btn:nth-child(4)::before {
+  content: "";
+  position: absolute;
+  inset: 7px auto 7px -4px;
+  width: 1px;
+  background: var(--surface-border);
 }
 
 .canvas-topbar-icon-btn {
@@ -216,9 +239,9 @@
   flex-direction: column;
   width: 256px;
   min-height: 100px;
-  padding: 10px 10px 6px;
-  border: 1px solid var(--surface-border);
-  border-radius: 11px;
+  padding: 11px 12px 8px;
+  border: 1px solid color-mix(in srgb, var(--surface-border) 90%, var(--surface-text-subtle));
+  border-radius: 14px;
   color: var(--surface-text);
   background: var(--surface-elevated);
   box-shadow: var(--canvas-card-shadow);
@@ -679,6 +702,11 @@
   flex: 1;
 }
 
+.canvas-glyph {
+  width: 16px;
+  height: 16px;
+}
+
 .canvas-glyph-sm {
   width: 13px;
   height: 13px;
@@ -828,8 +856,7 @@
 }
 
 .canvas-prompt-bar {
-  width: 340px;
-  max-width: min(400px, calc(100vw - 32px));
+  width: 100%;
   padding: 8px 10px;
   border: 1px solid var(--surface-border);
   border-radius: 12px;
@@ -1783,4 +1810,63 @@
 .canvas-tool-run-btn[data-running="true"] {
   border-color: color-mix(in srgb, #ef4444 60%, var(--surface-border));
   background: #dc2626;
+}
+
+.canvas-empty-browse, .canvas-file-drop-hint, .canvas-focus-chat, .canvas-inspector {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 9px 13px;
+  border-radius: 11px;
+  border: 1px solid var(--surface-border);
+  background: var(--surface-elevated);
+  color: var(--surface-text);
+  font-size: 12px;
+  pointer-events: auto;
+  box-shadow: var(--canvas-card-shadow);
+}
+.canvas-empty-browse { margin-top: 12px; }
+.canvas-empty-browse:hover, .canvas-focus-chat:hover { background: var(--surface-3); cursor: pointer; }
+.canvas-focus-chat { min-height: 39px; padding-block: 6px; }
+.canvas-focus-chat span { max-width: 24cqw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.canvas-inspector {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  width: 240px;
+  max-height: calc(100% - 104px);
+  overflow: auto;
+  flex-direction: column;
+  justify-content: flex-start;
+  align-items: stretch;
+  gap: 12px;
+  padding: 16px;
+  z-index: 6;
+  overflow-wrap: anywhere;
+  border-radius: 14px;
+}
+.canvas-inspector .canvas-card-heading { justify-content: space-between; }
+.canvas-inspector-relation { border-left: 1px dashed var(--canvas-ink); padding-left: 8px; }
+.canvas-inspector h3 { font-weight: 600; font-size: 14px; }
+.canvas-inspector p { line-height: 1.65; white-space: pre-wrap; }
+.canvas-inspector span, .canvas-inspector p { color: var(--surface-text-muted); }
+.canvas-file-drop-hint {
+  pointer-events: none;
+  position: absolute;
+  z-index: 9;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  border-color: var(--accent-subtle-border);
+}
+@container canvas (max-width: 830px) {
+  .canvas-inspector { display: none; }
+  .canvas-topbar { gap: 5px; padding-inline: 8px; }
+  .canvas-heading { flex: 1 1 110px; }
+}
+@container canvas (max-width: 504px) {
+  .canvas-topbar .canvas-heading { flex: 1 1 70%; }
+  .canvas-topbar .canvas-topbar-actions { order: 5; }
+  .canvas-topbar .canvas-focus-button { margin-left: auto; }
 }

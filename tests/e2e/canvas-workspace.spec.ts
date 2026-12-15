@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page } from "@playwright/test";
+import { expect, test as base, type Locator, type Page } from "@playwright/test";
 import type { StoredCanvasBoard } from "../../src/lib/canvasStorage";
 
 const studio = "/tmp/main-e2e-canvas-studio";
@@ -8,10 +8,15 @@ const paths = ["design/gameplay.md", "engine/gameplay.md", "config/balance.json"
 const storagePrefix = "canvas-native-fixture:";
 const reply = "# Encounter summary\n\nThe encounter starts with a supply check.";
 
+const test = base.extend<{ answerText: string; globalAnswer: boolean; appearance: "dark" | "light" | "black" }>({
+  answerText: [reply, { option: true }],
+  globalAnswer: [false, { option: true }],
+  appearance: ["dark", { option: true }],
+});
 test.use({ viewport: { width: 1600, height: 960 } });
 
-test.beforeEach(async ({ page }) => {
-  await page.addInitScript(({ studio, archive, globalScope, paths, storagePrefix, reply }) => {
+test.beforeEach(async ({ page, answerText, globalAnswer, appearance }) => {
+  await page.addInitScript(({ studio, archive, globalScope, paths, storagePrefix, reply, globalAnswer, appearance }) => {
     const now = Date.now();
     const turn = {
       id: "canvas-test-reply", mode: "chat", status: "done", title: "Summarize the encounter",
@@ -33,14 +38,14 @@ test.beforeEach(async ({ page }) => {
     const sessions = {
       [studio]: createSession(7201, "Studio chat", true),
       [archive]: createSession(7202, "Archive chat"),
-      [globalScope]: createSession(7203, "Global session"),
+      [globalScope]: createSession(7203, "Global session", globalAnswer),
     };
     if (!sessionStorage.getItem("canvas-fixture-ready")) {
       sessionStorage.setItem("canvas-fixture-ready", "1");
       localStorage.setItem("local-agent-ide", JSON.stringify({
         state: {
           config: {
-            language: "en",
+            language: "en", themeMode: appearance,
             sessionRecordingEnabled: true,
             activeProfile: "local",
             local: {
@@ -128,8 +133,10 @@ test.beforeEach(async ({ page }) => {
             case "list_legacy_session_files":
             case "discover_personal_agent_skills":
             case "list_plan_documents":
-            case "list_directory":
               return [];
+            case "list_directory":
+              return ["design/gameplay.md", "engine/gameplay.md", "config/balance.json", "missing.md", "../outside.md"]
+                .map(path => ({ name: path.split("/").pop(), path: `${workspace}/${path}`, is_dir: false }));
             case "finalize_legacy_session_import":
               return 0;
             case "cleanup_legacy_image_studio_outputs":
@@ -168,6 +175,7 @@ test.beforeEach(async ({ page }) => {
             }
             case "get_file_metadata":
               metadataCalls.push({ workspace, path: args.path });
+              if (args.path === "missing.md") throw new Error("FILE_METADATA_NOT_FOUND");
               return { path: `${workspace}/${args.path}`, sizeBytes: 64, modifiedMs: now };
             case "read_canvas_image":
               if (args.path === "assets/hero_sheet.png") return tinyPngDataUrl;
@@ -347,7 +355,7 @@ test.beforeEach(async ({ page }) => {
         },
       },
     });
-  }, { studio, archive, globalScope, paths, storagePrefix, reply });
+  }, { studio, archive, globalScope, paths, storagePrefix, reply: answerText, globalAnswer, appearance });
   await page.goto("/");
 });
 
@@ -867,4 +875,323 @@ test("configures a Stdio MCP preset in Settings and runs a Canvas tool node prod
     );
     return Boolean(hasFileNode && hasEdge);
   }).toBe(true);
+});
+
+test("file tree drags create project references, connect to notes, and attach only to the current draft", async ({ page }) => {
+  await page.getByTestId("switch-to-canvas").click();
+  const viewport = page.getByTestId("canvas-viewport");
+  await page.getByRole("button", { name: "Browse project files" }).click();
+  const tree = page.getByTestId("file-panel");
+  await expect(tree).toBeVisible();
+  const file = (path: string) => tree.getByTitle(studio + "/" + path, { exact: true });
+  const canvas = await viewport.boundingBox();
+  const files = await tree.boundingBox();
+  expect(canvas!.x + canvas!.width).toBeLessThanOrEqual(files!.x + 2);
+  await file(paths[0]).dragTo(viewport, { targetPosition: { x: 48, y: 300 } });
+  await expect(page.getByTestId("canvas-file-card")).toHaveCount(1);
+  await addNote(page, "Inputs", "Use the design");
+  const note = page.getByTestId("canvas-note-card");
+  await file(paths[0]).dragTo(note.locator("h3"));
+  await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.edges.length).toBe(1);
+  await file(paths[0]).dragTo(note.locator("h3"));
+  await expect(page.getByTestId("canvas-file-card")).toHaveCount(1);
+  await file(paths[1]).dragTo(note.locator("h3"));
+  await expect(note.getByText("2 linked files")).toBeVisible();
+  const composer = page.getByTestId("composer-textarea");
+  await composer.fill("Already here");
+  await file(paths[2]).dragTo(composer);
+  await expect(page.getByTestId("composer-canvas-reference")).toHaveText([paths[2]]);
+  await expect(composer).toHaveValue("Already here");
+  await file("missing.md").dragTo(viewport, { targetPosition: { x: 60, y: 520 } });
+  await expect(page.getByRole("alert")).toContainText("no longer exists");
+  await file("../outside.md").dragTo(viewport, { targetPosition: { x: 60, y: 520 } });
+  await expect(page.getByRole("alert")).toContainText("outside this project");
+  const saved = await readFixtureBoard(page, studio);
+  expect(saved!.board.nodes.map(n => n.kind === "file" ? n.path : n.kind)).toEqual([paths[0], "note", paths[1]]);
+  expect(saved!.board.edges).toHaveLength(2);
+  expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls.length)).toBe(0);
+});
+
+const nativeDiagram = [
+  "A cycle is expected.",
+  "```present_canvas",
+  JSON.stringify({
+    title: "Input loop", view: "diagram",
+    nodes: [{ id: "a", title: "Input", detail: "Read controls" }, { id: "b", title: "Movement", detail: "Apply settings" }],
+    edges: [{ from: "a", to: "b", label: "update" }, { from: "b", to: "a", label: "next" }],
+  }),
+  "```",
+].join("\n");
+
+test.describe("visual replies", () => {
+  test.use({ answerText: [nativeDiagram, "", "## Values", "| Index | Rate |", "|---|---|", "| 1 | 20 |", "| 2 | 10 |"].join("\n") });
+
+  test("opens a specific block, preserves edits through reload, and never restores deleted nodes automatically", async ({ page }) => {
+    const capsule = page.getByTestId("agent-explanation-capsule");
+    const open = page.getByTestId("open-canvas-answer");
+    const view = page.getByTestId("canvas-answer-view");
+    const fullCanvas = view.locator("header").getByRole("button", { name: "Full canvas", exact: true });
+    const chat = page.getByTestId("composer-shell");
+    await expect(capsule).toContainText("Input loop");
+    await capsule.getByRole("button", { name: "Next visual" }).click();
+    await expect(capsule).toContainText("Values");
+    await open.click();
+    await expect(view).toHaveAttribute("data-view", "table");
+    expect(await readFixtureBoard(page, studio)).toBeNull();
+    await view.getByRole("button", { name: "Rate" }).click();
+    await expect(view.getByRole("row").nth(1)).toContainText("10");
+    await view.getByRole("button", { name: "Select row 2" }).click();
+    await view.getByTestId("quote-canvas-answer").click();
+    await expect(page.getByTestId("composer-textarea")).toHaveValue(/2 \| 10/);
+    await expect(page.getByTestId("composer-textarea")).not.toHaveValue(/1 \| 20/);
+    await expect(view.locator("footer button")).toHaveCount(1);
+    await expect(view.getByTestId("canvas-focus-toggle")).toHaveCount(0);
+    await expect(fullCanvas).toHaveAttribute("title", /Studio/);
+    expect(await readFixtureBoard(page, studio)).toBeNull();
+    await fullCanvas.click();
+    await expect(view).toHaveCount(0);
+    await expect(chat).toBeHidden();
+    await expect(page.getByTestId("canvas-table-card")).toBeVisible();
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.nodes.length).toBe(1);
+    await page.getByTestId("canvas-reopen-preview").click();
+    await expect(chat).toBeVisible();
+    await expect(view).toHaveAttribute("data-view", "table");
+    await fullCanvas.click();
+    await expect(chat).toBeHidden();
+    await page.getByRole("button", { name: "Show conversation", exact: true }).click();
+    await expect(chat).toBeVisible();
+    await expect(page.getByTestId("composer-textarea")).toHaveValue(/2 \| 10/);
+    await page.getByTestId("switch-to-main").click();
+    await expect(page.getByTestId("assistant-final").getByTestId("open-canvas-answer")).toBeVisible();
+    const result = page.getByTestId("canvas-answer-capsule");
+    await expect(result).toContainText("Values");
+    await result.getByLabel("Previous visual").click();
+    await open.click();
+    await expect(view.getByTestId("canvas-diagram-node")).toHaveCount(2);
+    await expect(view.locator(".canvas-visual-edge")).toHaveCount(2);
+    await view.getByTestId("canvas-diagram-node").first().click();
+    await expect(view.getByText("Quote selection")).toBeVisible();
+    await expect(view.locator(".canvas-node-detail")).toContainText("Input → Movement · update");
+    await expect(view.locator(".canvas-node-detail")).toContainText("Movement → Input · next");
+    await fullCanvas.click();
+    await expect(chat).toBeHidden();
+    const note = page.getByTestId("canvas-note-card").first();
+    await expect(note).toBeInViewport();
+    await note.getByTestId("canvas-note-body").click();
+    await note.getByTestId("canvas-note-body-input").fill("User edit survives");
+    await note.getByTestId("canvas-note-body-input").blur();
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board).toMatchObject({
+      edges: [], nodes: [{ kind: "table" }, { kind: "note", markdown: "User edit survives" }, { kind: "note" }],
+      visualEdges: [{ label: "update" }, { label: "next" }],
+    });
+    await page.reload();
+    await expect(note).toContainText("User edit survives");
+    await open.click();
+    await expect(page.getByTestId("canvas-reopen-preview")).toBeVisible();
+    await expect(view).toHaveCount(0);
+    await expect(note).toBeInViewport();
+    await page.getByTestId("canvas-reopen-preview").click();
+    await expect(view).toContainText("Read controls");
+    await expect(fullCanvas).toHaveAttribute("title", /existing nodes/);
+    await fullCanvas.click();
+    await expect(chat).toBeHidden();
+    await expect(note).toBeInViewport();
+    await expect(note).toContainText("User edit survives");
+    await expect(page.getByTestId("canvas-note-card")).toHaveCount(2);
+    const focusChat = page.locator(".canvas-focus-chat");
+    await expect(focusChat).toBeInViewport();
+    expect((await focusChat.boundingBox())!.height).toBeLessThanOrEqual(44);
+    await focusChat.click();
+    await expect(page.getByTestId("composer-shell")).toBeVisible();
+    await clickCardHeader(note, "right");
+    await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.visualEdges).toEqual([]);
+    await open.click();
+    await expect(note).toContainText("Movement");
+    await expect(view).toHaveCount(0);
+    await expect(page.getByTestId("canvas-note-card")).toHaveCount(1);
+    await clickCardHeader(note, "right");
+    await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.nodes.length).toBe(1);
+    await expect(view).toHaveCount(0);
+    await open.click();
+    await expect(view).toBeVisible();
+    await view.getByRole("heading", { name: "Input loop" }).press("Escape");
+    await expect(view).toHaveCount(0);
+    await expect(page.getByTestId("canvas-note-card")).toHaveCount(0);
+    expect((await readFixtureBoard(page, studio))?.board.nodes).toHaveLength(1);
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls.length)).toBe(0);
+  });
+
+  test("Full canvas opens the editor with the preview layout and keeps relationships out of the executable graph", async ({ page }) => {
+    await page.getByTestId("open-canvas-answer").click();
+    const card = page.getByTestId("canvas-diagram-node").first();
+    await card.click();
+    await expect(page.locator(".canvas-node-detail")).toContainText("update");
+    const bounds = (await card.boundingBox())!;
+    const x = bounds.x + bounds.width / 2, y = bounds.y + bounds.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x, y + 90, { steps: 8 });
+    await page.mouse.up();
+    await page.getByRole("button", { name: "Full canvas", exact: true }).click();
+    await expect(page.getByTestId("composer-shell")).toBeHidden();
+    await expect.poll(async () => {
+      const board = (await readFixtureBoard(page, studio))?.board;
+      return board ? board.nodes[0].y - board.nodes[1].y : 0;
+    }).toBeGreaterThan(40);
+    const board = (await readFixtureBoard(page, studio))!.board;
+    expect(board.edges).toEqual([]);
+    await page.getByTestId("canvas-note-card").first().locator("h3").click();
+    await expect(page.getByTestId("canvas-inspector")).toContainText("→ Movement · update");
+    await expect(page.getByTestId("canvas-inspector")).toContainText("← Movement · next");
+    await page.setViewportSize({ width: 820, height: 660 });
+    const pane = (await page.getByTestId("canvas-viewport").boundingBox())!;
+    const handle = (await page.getByTestId("canvas-note-card").first().locator("h3").boundingBox())!;
+    await page.mouse.move(handle.x + 10, handle.y + 6);
+    await page.mouse.down();
+    await page.mouse.move(pane.x + 32, pane.y + pane.height - 195, { steps: 7 });
+    await page.mouse.up();
+    const bar = page.getByTestId("canvas-node-prompt-bar");
+    await expect(bar).toBeVisible();
+    await expect.poll(async () => {
+      const box = (await bar.boundingBox())!;
+      return box.x >= pane.x && box.x + box.width <= pane.x + pane.width &&
+        box.y >= pane.y && box.y + box.height < pane.y + pane.height - 55;
+    }).toBe(true);
+  });
+
+  test("closing and returning keeps the selected page, the original reply and the untouched draft", async ({ page }) => {
+    const card = page.getByTestId("canvas-answer-capsule");
+    await card.getByLabel("Next visual").click();
+    await page.getByTestId("composer-textarea").fill("Notes about rate");
+    await card.getByTitle("Move to reply").click();
+    await expect(card).toContainText("Values");
+    await card.getByTestId("open-canvas-answer").click();
+    const view = page.getByTestId("canvas-answer-view");
+    await expect(view).toHaveAttribute("data-view", "table");
+    await expect(card).toHaveAttribute("data-current", "true");
+    await view.getByTitle("Back to reply").click();
+    await expect(card).toContainText("Values");
+    await expect(card.getByTestId("open-canvas-answer")).toBeFocused();
+    await expect(page.getByTestId("composer-textarea")).toHaveValue("Notes about rate");
+    expect(await readFixtureBoard(page, studio)).toBeNull();
+  });
+
+  test("switching workspaces discards an unpinned preview and never writes the other project", async ({ page }) => {
+    await page.getByTestId("open-canvas-answer").click();
+    await expect(page.getByTestId("canvas-answer-view")).toBeVisible();
+    await page.getByTestId("workspace-sidebar").getByRole("button", { name: "Archive", exact: true }).click();
+    await expect(page.getByText("Your canvas is empty")).toBeVisible();
+    await expect(page.getByTestId("canvas-answer-view")).toHaveCount(0);
+    await expect(page.getByTestId("open-canvas-answer")).toHaveCount(0);
+    expect(await readFixtureBoard(page, studio)).toBeNull();
+    expect(await readFixtureBoard(page, archive)).toBeNull();
+  });
+
+  test("Full canvas clears unrelated selections and panels before framing the answer", async ({ page }) => {
+    await selectSurface(page, "MAIN Canvas");
+    await addNote(page, "Earlier note", "Keep this note");
+    const earlier = page.getByTestId("canvas-note-card").first();
+    await earlier.getByRole("button", { name: "Select Earlier note" }).click();
+    await expect(earlier).toHaveAttribute("data-selected", "true");
+    await page.getByTestId("open-canvas-answer").click();
+    await page.getByRole("button", { name: "Files", exact: true }).click();
+    await expect(page.getByTestId("file-panel")).toBeVisible();
+    await page.getByRole("button", { name: "Full canvas", exact: true }).click();
+    await expect(earlier).toHaveAttribute("data-selected", "false");
+    await expect(page.getByTestId("file-panel")).toBeHidden();
+    await expect(page.getByTestId("canvas-inspector")).toBeHidden();
+    await expect(page.getByTestId("canvas-note-card").last()).toBeInViewport();
+    await expect(earlier).toContainText("Keep this note");
+  });
+
+  test("keeps the preview usable while the board is unavailable and opens once after retry", async ({ page }) => {
+    await page.evaluate(() => {
+      const bridge = (window as any).__TAURI_INTERNALS__;
+      const invoke = bridge.invoke;
+      bridge.invoke = (command: string, args: unknown) => {
+        if (command !== "load_canvas_board") return invoke(command, args);
+        bridge.invoke = invoke;
+        return Promise.reject(new Error("Fixture board unavailable"));
+      };
+    });
+    await page.getByTestId("open-canvas-answer").click();
+    const view = page.getByTestId("canvas-answer-view");
+    const fullCanvas = view.getByRole("button", { name: "Full canvas", exact: true });
+    await expect(view.getByRole("alert")).toContainText("Fixture board unavailable");
+    await expect(fullCanvas).toBeDisabled();
+    await expect(view.getByTestId("quote-canvas-answer")).toBeEnabled();
+    await view.getByRole("button", { name: "Retry" }).click();
+    await expect(fullCanvas).toBeEnabled();
+    expect(await readFixtureBoard(page, studio)).toBeNull();
+    await fullCanvas.press("Enter");
+    await expect(page.getByTestId("composer-shell")).toBeHidden();
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.nodes.length).toBe(2);
+  });
+});
+
+test.describe("Full canvas from global chat", () => {
+  test.use({ globalAnswer: true, answerText: [
+    "Compare both options.", "```present_canvas",
+    JSON.stringify({ view: "compare", title: "Jump",
+      options: [{ title: "Short", detail: "Fast landing" }, { title: "Long", detail: "More control" }] }),
+    "```",
+  ].join("\n") });
+
+  test("opens both alternatives on the draft board without touching the project", async ({ page }) => {
+    await selectSurface(page, "MAIN Canvas");
+    await page.getByTestId("workspace-sidebar").getByRole("button", { name: "Global chat", exact: true }).click();
+    await expect(page.getByText("Global draft board")).toBeVisible();
+    await page.getByTestId("open-canvas-answer").click();
+    const view = page.getByTestId("canvas-answer-view");
+    await view.getByRole("button", { name: /More control/ }).click();
+    const fullCanvas = view.getByRole("button", { name: "Full canvas", exact: true });
+    await expect(fullCanvas).toHaveAttribute("title", /Global draft board/);
+    await fullCanvas.click();
+    await expect(page.getByTestId("composer-shell")).toBeHidden();
+    await expect(page.getByTestId("canvas-note-card")).toHaveCount(2);
+    await expect.poll(async () => (await readFixtureBoard(page, globalScope))?.board.nodes.map(n => n.title))
+      .toEqual(["A · Short", "B · Long"]);
+    expect(await readFixtureBoard(page, studio)).toBeNull();
+  });
+});
+
+test.describe("Markdown diagram in a narrow pane", () => {
+  test.use({
+    answerText: ["## Round stages", "The check comes before the reward.", "", "```mermaid",
+      "flowchart LR", "  A[Check] --> B[Reward]", "```"].join("\n"),
+    appearance: "light", viewport: { width: 840, height: 650 },
+  });
+
+  test("opens a real Mermaid diagram from history, fits the header and keeps editable source in Full canvas", async ({ page }) => {
+    const dock = page.getByTestId("agent-explanation-capsule");
+    await expect(dock).toContainText("Round stages");
+    await dock.getByTitle("Move to reply").click();
+    await expect(dock).toHaveCount(0);
+    await page.getByTestId("assistant-final").getByTestId("open-canvas-answer").click();
+    const view = page.getByTestId("canvas-answer-view");
+    await expect(view).toHaveAttribute("data-view", "mermaid");
+    await expect(view.locator(".canvas-answer-mermaid svg")).toContainText("Reward", { timeout: 15000 });
+    for (const selector of [".canvas-answer-header", ".canvas-answer-footer", ".main-conversation-header"]) {
+      expect(await page.locator(selector).evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    }
+    await view.getByTitle("Zoom in").click();
+    await expect(view.getByTitle("Reset")).toHaveText("125%");
+    await view.getByRole("button", { name: "Full canvas", exact: true }).click();
+    await expect(page.getByTestId("composer-shell")).toBeHidden();
+    const body = page.getByTestId("canvas-note-body");
+    await expect(body.locator("svg")).toContainText("Check");
+    await body.click();
+    await expect(page.getByTestId("canvas-note-body-input")).toHaveValue(/```mermaid\nflowchart LR/);
+  });
+});
+
+test.describe("invalid visual", () => {
+  test.use({ answerText: 'A usable conclusion.\n\n```present_canvas\n{"view":"compare","tool":"write_file"}\n```', appearance: "black" });
+  test("retains the written reply without offering an action for invalid data", async ({ page }) => {
+    await expect(page.getByTestId("assistant-final")).toContainText("A usable conclusion.");
+    await expect(page.getByTestId("open-canvas-answer")).toHaveCount(0);
+    expect(await readFixtureBoard(page, studio)).toBeNull();
+  });
 });

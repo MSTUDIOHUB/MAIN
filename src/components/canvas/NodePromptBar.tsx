@@ -1,4 +1,4 @@
-import { NodeToolbar, Position } from "@xyflow/react";
+import { NodeToolbar, Position, useStore } from "@xyflow/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { AppConfig } from "../../lib/appTypes";
 import type {
@@ -103,6 +103,25 @@ export default function NodePromptBar({
   const [refsOpen, setRefsOpen] = useState(false);
   const popoverRef = useRef<HTMLDivElement>(null);
   const options = useMemo(() => listCanvasModelOptions(config), [config]);
+  // The floating prompt shares the board with the bottom viewport controls.
+  const placement = useStore(state => {
+    if (!selected) return null;
+    const active = state.nodeLookup.get(node.id);
+    if (!active?.measured.width || !active.measured.height) return null;
+    const [dx, dy, zoom] = state.transform;
+    const { x, y } = active.internals.positionAbsolute;
+    const left = x * zoom + dx, right = left + active.measured.width * zoom;
+    const top = y * zoom + dy, bottom = top + active.measured.height * zoom;
+    if (right < 0 || left > state.width || bottom < 0 || top > state.height) return null;
+    const width = Math.min(340, Math.max(0, state.width - 24));
+    const center = (left + right) / 2;
+    const margin = width / 2 + 12;
+    const roomBelow = state.height - bottom - 64;
+    return {
+      above: roomBelow < 150 && roomBelow < top,
+      width, offset: Math.round(Math.min(state.width - margin, Math.max(margin, center)) - center),
+    };
+  }, (a, b) => a?.above === b?.above && a?.width === b?.width && a?.offset === b?.offset);
   const prompt = node.prompt ?? "";
   const canRun = Boolean(prompt.trim() || (node.kind === "tool" && node.toolName?.trim()));
   const selectedModel = node.modelRef || "active";
@@ -124,7 +143,8 @@ export default function NodePromptBar({
   }, [refsOpen]);
 
   return (
-    <NodeToolbar isVisible={selected} position={Position.Bottom} offset={12} className="canvas-node-toolbar">
+    <NodeToolbar isVisible={!!placement} position={placement?.above ? Position.Top : Position.Bottom}
+      style={{ width: placement?.width, marginLeft: placement?.offset }} offset={12} className="canvas-node-toolbar">
       <div
         className="canvas-prompt-bar nodrag nopan nokey"
         data-testid="canvas-node-prompt-bar"

@@ -8,6 +8,8 @@ export interface CanvasDraftRequest {
   files: AttachedFile[];
   images: Array<{ path: string; dataUrl: string }>;
   unavailable: string[];
+  /** Append an answer snapshot without replacing existing Canvas references. */
+  append?: boolean;
 }
 
 export interface CanvasViewport {
@@ -29,6 +31,8 @@ export interface CanvasReplySource {
   sessionKey: string;
   turnId?: string;
   messageId: string;
+  /** Absent for a note containing the entire reply. */
+  blockId?: string;
 }
 
 export interface CanvasNoteNode extends CanvasNodeBase {
@@ -66,6 +70,7 @@ export interface CanvasTableBinding {
 
 export interface CanvasTableNode extends CanvasNodeBase {
   kind: "table";
+  source?: CanvasReplySource;
   columns: CanvasTableColumn[];
   rows: CanvasTableRow[];
   prompt?: string;
@@ -137,6 +142,8 @@ export interface CanvasBoard {
   schemaVersion: 1 | 2;
   nodes: CanvasNode[];
   edges: CanvasEdge[];
+  /** Illustrations may contain cycles. Never used for data flow or execution. */
+  visualEdges?: Array<CanvasEdge & { label?: string }>;
   viewport: CanvasViewport;
 }
 
@@ -270,7 +277,7 @@ export function getCanvasIncomingNodes(board: CanvasBoard, targetId: string): Ca
   return board.nodes.filter(node => sources.has(node.id));
 }
 
-interface CanvasPoint { x: number; y: number }
+export interface CanvasPoint { x: number; y: number }
 
 export function createDefaultTableNode(position: CanvasPoint, title = "Table"): CanvasTableNode {
   const columns: CanvasTableColumn[] = ["Name", "Value", "Notes"]
@@ -328,7 +335,7 @@ export function duplicateCanvasNode(board: CanvasBoard, nodeId: string): { board
     copy = rest;
   } else if (base.kind === "table") {
     const columnIds = new Map(base.columns.map(column => [column.id, createCanvasNodeId()]));
-    const { binding: _binding, ...rest } = base;
+    const { binding: _binding, source: _source, ...rest } = base;
     copy = {
       ...rest,
       columns: base.columns.map(column => ({ ...column, id: columnIds.get(column.id) as string })),
@@ -374,7 +381,11 @@ export function removeCanvasNodes(board: CanvasBoard, nodeIds: readonly string[]
   const removed = new Set(nodeIds);
   const nodes = board.nodes.filter(node => !removed.has(node.id));
   if (nodes.length === board.nodes.length) return board;
-  return { ...board, nodes, edges: board.edges.filter(edge => !removed.has(edge.source) && !removed.has(edge.target)) };
+  const kept = (edge: CanvasEdge) => !removed.has(edge.source) && !removed.has(edge.target);
+  return {
+    ...board, nodes, edges: board.edges.filter(kept),
+    ...(board.visualEdges ? { visualEdges: board.visualEdges.filter(kept) } : {}),
+  };
 }
 
 export function canvasFileTitle(path: string): string {
@@ -406,7 +417,8 @@ export function addCanvasReply(
   source: CanvasReplySource,
 ): CanvasBoard {
   if (board.nodes.some(node => node.kind === "note" && node.source?.sessionKey === source.sessionKey &&
-      node.source.messageId === source.messageId && node.source.turnId === source.turnId)) return board;
+      node.source.messageId === source.messageId && node.source.turnId === source.turnId &&
+      node.source.blockId === source.blockId)) return board;
   const { x, y, zoom } = board.viewport;
   const start = { x: (52 - x) / zoom, y: (76 - y) / zoom };
   let position = start;

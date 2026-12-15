@@ -36,6 +36,8 @@ struct Board {
     schema_version: u32,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
+    #[serde(default)]
+    visual_edges: Vec<VisualEdge>,
     viewport: Viewport,
 }
 
@@ -77,6 +79,7 @@ enum NodeContent {
         path: String,
     },
     Table {
+        source: Option<NoteSource>,
         columns: Vec<TableColumn>,
         rows: Vec<TableRow>,
         #[serde(default, rename = "prompt")]
@@ -150,6 +153,14 @@ struct NoteSource {
     session_key: String,
     turn_id: Option<String>,
     message_id: String,
+    block_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VisualEdge {
+    #[serde(flatten)]
+    edge: Edge,
+    label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -300,14 +311,22 @@ fn validate_node_content(scope: &str, content: &NodeContent) -> Result<(), Strin
         NodeContent::Note {
             source: Some(source),
             ..
+        }
+        | NodeContent::Table {
+            source: Some(source),
+            ..
         } if !valid_identity(&source.session_key)
+            || source
+                .block_id
+                .as_deref()
+                .is_some_and(|id| !valid_identity(id))
             || !valid_identity(&source.message_id)
             || source
                 .turn_id
                 .as_deref()
                 .is_some_and(|id| !valid_identity(id)) =>
         {
-            return Err(invalid_board("Invalid note source."));
+            return Err(invalid_board("Invalid reply source."));
         }
         NodeContent::Note { .. } => {}
         NodeContent::Table {
@@ -436,6 +455,21 @@ fn validate_board(scope: &str, value: &Value) -> Result<(), String> {
             return Err(invalid_board(
                 "Edges must be unique, connect two distinct existing nodes.",
             ));
+        }
+    }
+    // Illustrations can loop, but must never enter the execution adjacency list.
+    for visual in &board.visual_edges {
+        let edge = &visual.edge;
+        if !valid_identity(&edge.id)
+            || !edge_ids.insert(edge.id.as_str())
+            || !node_ids.contains(edge.source.as_str())
+            || !node_ids.contains(edge.target.as_str())
+            || visual
+                .label
+                .as_deref()
+                .is_some_and(|label| label.chars().count() > 100)
+        {
+            return Err(invalid_board("Invalid visual edge."));
         }
     }
     // Kahn's algorithm: every node must be removable, otherwise there is a cycle.
@@ -656,6 +690,24 @@ mod tests {
             "assetId": asset_id, "fileName": "shot.png", "mime": "image/png",
             "assetKind": "image", "sizeBytes": 1234
         })
+    }
+
+    #[test]
+    fn preserves_visual_loops_without_permitting_execution_cycles() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = CanvasStore::open(&temp.path().join("state.sqlite3")).unwrap();
+        let mut value = board_v2(vec![note("a"), table("b")], vec![edge("exec", "a", "b")]);
+        value["nodes"][1]["source"] = json!({"sessionKey":"s","messageId":"m","blockId":"diagram"});
+        value["visualEdges"] = json!([edge("visual", "b", "a"), edge("loop", "a", "a")]);
+        store.save(GLOBAL_SCOPE, 0, value.clone()).unwrap();
+        assert_eq!(store.load(GLOBAL_SCOPE).unwrap().unwrap().board, value);
+        for invalid in [edge("exec", "a", "b"), edge("other", "x", "a")] {
+            let mut broken = value.clone();
+            broken["visualEdges"][0] = invalid;
+            assert!(validate_board(GLOBAL_SCOPE, &broken).is_err());
+        }
+        value["edges"] = json!([edge("exec", "a", "b"), edge("reverse", "b", "a")]);
+        assert!(validate_board(GLOBAL_SCOPE, &value).is_err());
     }
 
     #[test]

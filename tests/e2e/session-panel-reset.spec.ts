@@ -120,6 +120,8 @@ test.beforeEach(async ({ page }) => {
       if (cmd === "plugin:event|listen") return callbackId++;
       if (cmd === "plugin:event|unlisten") return null;
       if (cmd === "get_system_memory") return { total_gb: 32, available_gb: 24 };
+      if (cmd === "list_all_session_snapshots" || cmd === "list_legacy_session_files") return [];
+      if (cmd === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
       if (cmd === "get_workspace_root") return workspace;
       if (cmd === "set_workspace_root" || cmd === "canonicalize_workspace_path") return String(args?.path ?? workspace);
       if (cmd === "list_project_sessions" || cmd === "rebuild_project_sessions_index") return sessions;

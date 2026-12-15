@@ -20,6 +20,12 @@ import {
   type CanvasTableRow, type CanvasToolNode,
   type CanvasWebNode,
 } from "../../lib/canvasBoard";
+import { pinCanvasAnswer, pinnedAnswerIds, type CanvasAnswerTarget } from "../../lib/canvasAnswer";
+import { resolveWorkspaceFileDrag, WORKSPACE_FILE_MIME } from "../../lib/workspaceFileDrag";
+import CanvasAnswerView from "./CanvasAnswerView";
+import CanvasFocusButton, { type FocusProps } from "./CanvasFocusButton";
+import { buildVisualEdges, visualEdgeTypes } from "./CanvasVisualEdge";
+import MermaidBlock from "../MermaidBlock";
 import { collectUpstreamNodesInOrder, planDownstreamExecution } from "../../lib/canvasGraph";
 import {
   canvasRunResultToPatch, runCanvasNodeGeneration,
@@ -38,9 +44,9 @@ import {
   registerStdioMcpServers, type MCPServer, type MCPTool,
 } from "../../lib/mcpClient";
 import {
-  IconCheck, IconClose, IconColumns, IconEdit, IconExpand, IconExternalLink, IconFile,
+  IconCanvas, IconCheck, IconClose, IconConversation, IconEdit, IconExpand, IconExternalLink, IconFile, IconFolder,
   IconFileTable, IconFileText, IconGlobe, IconImageIcon, IconPlus,
-  IconStop, IconTool, IconTrash,
+  IconStop, IconTool, IconTrash, IconConnector, IconMinus, IconNote, IconPan, IconPaperclip, IconTableGrid,
 } from "../Icons";
 import MarkdownRenderer from "../MarkdownRenderer";
 import { useEffectiveThemeMode } from "../useThemePalette";
@@ -57,7 +63,14 @@ import WebNodeCard, { openExternalWebUrl } from "./WebNodeCard";
 import "@xyflow/react/dist/style.css";
 import "./CanvasWorkspace.css";
 
-export interface CanvasWorkspaceProps {
+export interface CanvasWorkspaceProps extends FocusProps {
+  answerTarget: CanvasAnswerTarget | null;
+  sessionTitle: string;
+  filesVisible: boolean;
+  onToggleFiles: () => void;
+  onCloseAnswer: () => void;
+  onReturnToReply: () => void;
+  onDraftAnswer: (snapshot: string) => void;
   board: CanvasBoard | null;
   boardName: string;
   workspace?: string;
@@ -85,7 +98,7 @@ const labels = {
     noteTitle: "未命名笔记", tableDefaultTitle: "表格", toolDefaultTitle: "外部工具", noBody: "点击输入笔记内容…",
     noteBodyPlaceholder: "输入笔记内容（支持 Markdown）…", doubleClickRename: "双击重命名",
     toolServerRequired: "请先为外部工具节点选择 MCP 服务。",
-    emptyTitle: "画布还是空的", emptyDescription: "创建笔记或表格，或把文件、素材与网页加入画布。",
+    emptyTitle: "画布还是空的", emptyDescription: "从文件面板拖入引用，或在回答预览中点击「完整画布」。",
     emptyGlobalDescription: "创建笔记或表格，添加网页与外部素材，或把对话回复加入画布。",
     select: "选择", edit: "编辑", rename: "重命名", preview: "预览", close: "关闭",
     openFile: "预览文件", draft: "根据引用起草", markdown: "Markdown 正文", save: "保存",
@@ -122,7 +135,7 @@ const labels = {
     noteTitle: "Untitled note", tableDefaultTitle: "Table", toolDefaultTitle: "External Tool", noBody: "Click to write note…",
     noteBodyPlaceholder: "Write note content (Markdown)…", doubleClickRename: "Double-click to rename",
     toolServerRequired: "Select an MCP server for this tool node first.",
-    emptyTitle: "Your canvas is empty", emptyDescription: "Create a note or table, or add files, assets, and web links.",
+    emptyTitle: "Your canvas is empty", emptyDescription: "Drag files here from the Files panel or select Full canvas in an answer preview.",
     emptyGlobalDescription: "Create a note or table, add web links or external assets, or add a reply from chat.",
     select: "Select", edit: "Edit", rename: "Rename", preview: "Preview", close: "Close",
     openFile: "Preview file", draft: "Draft from references", markdown: "Markdown body", save: "Save",
@@ -199,7 +212,11 @@ interface CascadeProgressState {
   currentTitle: string;
 }
 
-type LoadedCanvasProps = CanvasWorkspaceProps & { board: CanvasBoard };
+type LoadedCanvasProps = CanvasWorkspaceProps & {
+  board: CanvasBoard;
+  location: CanvasAnswerTarget | null;
+  onShowOriginal: () => void;
+};
 
 const CARD_WIDTH = 256;
 const NOTE_DEFAULT_WIDTH = 280;
@@ -558,7 +575,7 @@ const NoteCard = memo(function NoteCard({
             }}
           />
         ) : (
-          <p
+          <div
             data-testid="canvas-note-body"
             className="canvas-card-body canvas-note-body-editable nodrag nopan"
             data-empty={!displayBody}
@@ -567,8 +584,10 @@ const NoteCard = memo(function NoteCard({
               if (!running) setEditingBody(true);
             }}
           >
-            {displayBody || copy.noBody}
-          </p>
+            {node.source?.blockId && /^```mermaid\n[\s\S]+\n```$/.test(displayBody)
+              ? <MermaidBlock code={displayBody.slice(11, -4)} />
+              : displayBody || copy.noBody}
+          </div>
         )}
         <div className="canvas-card-actions" onDoubleClick={event => event.stopPropagation()}>
           {linkedCount > 0 && (
@@ -1315,7 +1334,7 @@ function CanvasStatus({ boardName, copy, saving, error }: {
 }) {
   return (
     <div className="canvas-heading">
-      <span className="canvas-heading-icon"><IconColumns className="canvas-glyph" aria-hidden="true" /></span>
+      <span className="canvas-heading-icon"><IconCanvas className="canvas-glyph" aria-hidden="true" /></span>
       <h2 title={boardName || copy.canvas}>{boardName || copy.canvas}</h2>
       {saving !== undefined && (
         <span className="canvas-save-status" role="status" data-error={error}>
@@ -1417,6 +1436,7 @@ function CanvasSurface({
   board, boardName, workspace = "", config, language, canImportFiles, saving, error, onRetry,
   onChange, onImportFiles, onImportExternalAssets = DEFAULT_IMPORT_ASSETS, onPreviewFile, onDraftFromNote,
   mcpServers, mcpDiscoveredTools, onOpenMcpSettings,
+  location, answerTarget, onShowOriginal, focused, canFocus, onFocusChange, sessionTitle, filesVisible, onToggleFiles,
 }: LoadedCanvasProps) {
   const copy = labels[language];
   const resolvedConfig = useMemo(() => config ?? createDefaultAppConfig(), [config]);
@@ -1431,6 +1451,7 @@ function CanvasSurface({
   const [importing, setImporting] = useState(false);
   const [importingAssets, setImportingAssets] = useState(false);
   const [importError, setImportError] = useState("");
+  const [fileDropTarget, setFileDropTarget] = useState<string | null>(null);
   const [runningNodes, setRunningNodes] = useState<Record<string, boolean>>({});
   const [streamPreviews, setStreamPreviews] = useState<Record<string, string>>({});
   const [undoSnapshots, setUndoSnapshots] = useState<Record<string, NodeUndoSnapshot>>({});
@@ -1591,6 +1612,42 @@ function CanvasSurface({
     });
   }, [board.nodes, nodeGraphMeta, runningNodes, streamPreviews, undoSnapshots, kindLabel]);
 
+  // The editor can stay mounted behind a preview. Don't carry a previous selection
+  // (and its edit/delete controls) into the answer the user has just opened.
+  useLayoutEffect(() => {
+    if (!location) return;
+    setHandMode(false);
+    setSelectedEdges(current => current.size ? new Set() : current);
+    setNodes(current => current.some(node => node.selected)
+      ? current.map(node => node.selected ? { ...node, selected: false } : node)
+      : current);
+  }, [location]);
+
+  // Refit only on navigation, membership or pane-size changes, never on ordinary edits.
+  const locatedIds = location ? pinnedAnswerIds(board, location.source, location.answer.id) : [];
+  const measuredGroup = locatedIds.length && locatedIds.every(id => nodes.some(node => node.id === id && node.measured?.width))
+    ? JSON.stringify(locatedIds) : "";
+  useLayoutEffect(() => {
+    const host = hostRef.current;
+    if (!host || !location || !measuredGroup) return;
+    const group = (JSON.parse(measuredGroup) as string[]).map(id => ({ id }));
+    let frame = 0;
+    let fitted: Viewport | undefined;
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(async () => {
+        const current = getViewport();
+        // A manual pan or zoom takes precedence over the initial framing.
+        if (fitted && (Math.abs(current.x - fitted.x) > 1 || Math.abs(current.y - fitted.y) > 1 ||
+            Math.abs(current.zoom - fitted.zoom) > .01)) return;
+        await fitView({ nodes: group, padding: .22, minZoom: .25, maxZoom: 1.08 });
+        fitted = getViewport();
+      });
+    });
+    observer.observe(host);
+    return () => { observer.disconnect(); cancelAnimationFrame(frame); };
+  }, [location, measuredGroup, fitView, getViewport]);
+
   const selectedNodeIds = useMemo(
     () => nodes.filter(node => node.selected).map(node => node.id),
     [nodes],
@@ -1603,7 +1660,7 @@ function CanvasSurface({
 
   const edges = useMemo<Edge[]>(() => {
     const hasSelection = selectedNodeIds.length > 0;
-    return board.edges.map(edge => {
+    const dataEdges: Edge[] = board.edges.map(edge => {
       const isSelected = selectedEdges.has(edge.id);
       const isUpstream = upstreamEdgeIds.has(edge.id);
       const isDownstream = downstreamEdgeIds.has(edge.id);
@@ -1626,7 +1683,8 @@ function CanvasSurface({
         ariaLabel: `${nodesById.get(edge.source)?.title || copy.file} → ${nodesById.get(edge.target)?.title || copy.note}`,
       };
     });
-  }, [board.edges, selectedEdges, selectedNodeIds.length, upstreamEdgeIds, downstreamEdgeIds, nodesById, copy.file, copy.note]);
+    return dataEdges.concat(buildVisualEdges(board.visualEdges ?? [], selectedEdges));
+  }, [board.edges, board.visualEdges, selectedEdges, selectedNodeIds.length, upstreamEdgeIds, downstreamEdgeIds, nodesById, copy.file, copy.note]);
 
   const changeNodes = useCallback((changes: NodeChange<FlowNode>[]) => {
     setNodes(current => applyNodeChanges(changes, current));
@@ -2144,12 +2202,17 @@ function CanvasSurface({
 
   const selectedLinkIds = edges.filter(edge => edge.selected).map(edge => edge.id);
   const selectionCount = selectedNodeIds.length + selectedLinkIds.length;
+  const inspected = focused && !filesVisible && selectedNodeIds.length === 1 ? nodesById.get(selectedNodeIds[0]) : undefined;
 
   const removeSelected = () => {
     const edgeIds = new Set(selectedLinkIds);
     onChange(current => {
       const next = removeCanvasNodes(current, selectedNodeIds);
-      return edgeIds.size ? { ...next, edges: next.edges.filter(edge => !edgeIds.has(edge.id)) } : next;
+      return edgeIds.size ? {
+        ...next,
+        edges: next.edges.filter(edge => !edgeIds.has(edge.id)),
+        ...(next.visualEdges ? { visualEdges: next.visualEdges.filter(edge => !edgeIds.has(edge.id)) } : {}),
+      } : next;
     });
     setSelectedEdges(new Set());
   };
@@ -2404,6 +2467,10 @@ function CanvasSurface({
   }, [screenToFlowPosition]);
 
   const handleViewportDragOver = useCallback((event: DragEvent<HTMLDivElement>) => {
+    if (event.dataTransfer.types.includes(WORKSPACE_FILE_MIME)) {
+      const card = (event.target as Element).closest<HTMLElement>("[data-canvas-node]");
+      setFileDropTarget(card?.dataset.canvasNode ?? "");
+    }
     event.preventDefault();
     event.dataTransfer.dropEffect = "copy";
   }, []);
@@ -2413,6 +2480,38 @@ function CanvasSurface({
     setImportError("");
     const dropPos = screenToFlowPosition({ x: event.clientX, y: event.clientY });
     const dt = event.dataTransfer;
+    setFileDropTarget(null);
+    if (dt.types.includes(WORKSPACE_FILE_MIME)) {
+      event.stopPropagation();
+      const host = event.currentTarget;
+      const targetId = (event.target as Element).closest<HTMLElement>("[data-canvas-node]")?.dataset.canvasNode;
+      const currentHost = () => host === hostRef.current && host.isConnected && !host.closest("[inert]");
+      try {
+        const path = await resolveWorkspaceFileDrag(dt, workspace, language);
+        if (!currentHost()) return;
+        const target = targetId && boardRef.current.nodes.find(node => node.id === targetId);
+        if (targetId && (!target || !["note", "tool", "table"].includes(target.kind))) {
+          throw new Error(language === "zh" ? "请放到笔记、表格、工具或空白处。" : "Drop on a note, table, tool or empty space.");
+        }
+        const existing = boardRef.current.nodes.find(node => node.kind === "file" && node.path === path);
+        const id = existing?.id ?? createCanvasNodeId();
+        if (existing && !target) {
+          void fitView({ nodes: [{ id }], padding: .2, maxZoom: 1 });
+          return;
+        }
+        const position = target ? { x: target.x - CARD_WIDTH - 72, y: target.y } : dropPos;
+        onChange(current => {
+          const next: CanvasBoard = existing ? current : {
+            ...current, nodes: [...current.nodes, { kind: "file", id, title: canvasFileTitle(path), path,
+              ...placeCard(current.nodes, position, 1) }],
+          };
+          return target ? addCanvasEdge(next, id, target.id) : next;
+        });
+      } catch (error) {
+        if (currentHost()) setImportError(error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
     const workspacePaths: string[] = [];
     const externalPaths: string[] = [];
     const rawFiles: File[] = [];
@@ -2472,7 +2571,7 @@ function CanvasSurface({
 
     if (ingestedMetas.length) addAssets(ingestedMetas, dropPos);
     if (errors.length) setImportError(errors[0]);
-  }, [screenToFlowPosition, canImportFiles, workspace, addWebAt, addFiles, addAssets]);
+  }, [screenToFlowPosition, canImportFiles, workspace, addWebAt, addFiles, addAssets, language, onChange, fitView]);
 
   const handleViewportPaste = useCallback(async (event: ClipboardEvent<HTMLDivElement>) => {
     if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable='true']")) {
@@ -2558,7 +2657,11 @@ function CanvasSurface({
     <>
       <header className="canvas-topbar">
         <CanvasStatus boardName={boardName} copy={copy} saving={saving} error={!!error} />
-        <div className="canvas-topbar-actions">
+        {location && <button type="button" className="canvas-answer-board" data-testid="canvas-reopen-preview"
+          onClick={onShowOriginal} title={location.answer.title}>
+          {language === "zh" ? "查看原回答" : "Original answer"}
+        </button>}
+        <div className="canvas-topbar-actions" role="group" aria-label={language === "zh" ? "添加节点" : "Add nodes"}>
           <button
             type="button"
             className="canvas-button canvas-button-subtle canvas-topbar-icon-btn"
@@ -2566,7 +2669,7 @@ function CanvasSurface({
             title={copy.newNote}
             onClick={() => createNoteAt()}
           >
-            <IconEdit className="canvas-glyph" aria-hidden="true" />
+            <IconNote className="canvas-glyph" aria-hidden="true" />
           </button>
           <button
             type="button"
@@ -2575,12 +2678,7 @@ function CanvasSurface({
             title={copy.newTable}
             onClick={() => createTableAt()}
           >
-            <svg className="canvas-glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <rect x="3" y="3" width="18" height="18" rx="2" />
-              <line x1="3" y1="9" x2="21" y2="9" />
-              <line x1="3" y1="15" x2="21" y2="15" />
-              <line x1="12" y1="3" x2="12" y2="21" />
-            </svg>
+            <IconTableGrid className="canvas-glyph" aria-hidden="true" />
           </button>
           <button
             type="button"
@@ -2590,7 +2688,7 @@ function CanvasSurface({
             title={copy.newTool}
             onClick={() => createToolAt()}
           >
-            <IconTool className="canvas-glyph" aria-hidden="true" />
+            <IconConnector className="canvas-glyph" aria-hidden="true" />
           </button>
           <button
             type="button"
@@ -2620,12 +2718,13 @@ function CanvasSurface({
               onClick={() => void startPicker()}
               disabled={importing}
             >
-              <svg className="canvas-glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-              </svg>
+              <IconPaperclip className="canvas-glyph" aria-hidden="true" />
             </button>
           )}
         </div>
+        {focused && canImportFiles && <ActionButton label={language === "zh" ? "文件" : "Files"}
+          pressed={filesVisible} onClick={onToggleFiles}><IconFolder className="canvas-glyph" /></ActionButton>}
+        {(!answerTarget || location) && <CanvasFocusButton language={language} canFocus={canFocus} focused={focused} onFocusChange={onFocusChange} />}
       </header>
       {error && (
         <div className="canvas-error-banner" role="alert">
@@ -2645,6 +2744,9 @@ function CanvasSurface({
         data-testid="canvas-viewport"
         tabIndex={-1}
         onDragOver={handleViewportDragOver}
+        onDragLeave={event => {
+          if (!event.currentTarget.contains(event.relatedTarget as globalThis.Node | null)) setFileDropTarget(null);
+        }}
         onDrop={event => void handleViewportDrop(event)}
         onPaste={event => void handleViewportPaste(event)}
         onKeyDown={event => {
@@ -2656,7 +2758,7 @@ function CanvasSurface({
       >
         <CardActions.Provider value={cardActions}>
           <ReactFlow<FlowNode>
-            nodes={nodes} edges={edges} nodeTypes={nodeTypes}
+            nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={visualEdgeTypes}
             colorMode={theme === "light" ? "light" : "dark"}
             defaultViewport={board.viewport}
             onNodesChange={changeNodes} onEdgesChange={changeEdges}
@@ -2675,6 +2777,33 @@ function CanvasSurface({
           </ReactFlow>
         </CardActions.Provider>
 
+        {inspected && <aside className="canvas-inspector" data-testid="canvas-inspector">
+          <div className="canvas-card-heading">
+            <span>{kindLabel(inspected.kind)}</span>
+            <ActionButton label={copy.close} onClick={() => onSelect(inspected.id)}><IconClose className="canvas-glyph" /></ActionButton>
+          </div>
+          <h3>{inspected.title}</h3>
+          <p>{inspected.kind === "note" ? inspected.markdown : inspected.kind === "file" ? inspected.path
+            : inspected.kind === "table" ? inspected.columns.map(column => column.name).join(" · ")
+            : inspected.kind === "web" ? inspected.url : inspected.kind === "asset" ? inspected.fileName
+            : [inspected.serverName, inspected.toolName].filter(Boolean).join(" / ")}</p>
+          {board.edges.filter(edge => edge.target === inspected.id || edge.source === inspected.id).map(edge =>
+            <span key={edge.id}>{edge.target === inspected.id ? "← " : "→ "}
+              {nodesById.get(edge.target === inspected.id ? edge.source : edge.target)?.title}</span>)}
+          {board.visualEdges?.filter(edge => edge.target === inspected.id || edge.source === inspected.id).map(edge =>
+            <span key={edge.id} className="canvas-inspector-relation">
+              {edge.target === inspected.id ? "← " : "→ "}
+              {nodesById.get(edge.target === inspected.id ? edge.source : edge.target)?.title}
+              {edge.label && ` · ${edge.label}`}
+            </span>)}
+          <button type="button" className="canvas-button" onClick={() => onDraftFromNote(inspected.id)}>
+            <IconConversation className="canvas-glyph" />{language === "zh" ? "引用到会话" : "Quote in chat"}
+          </button>
+        </aside>}
+        {fileDropTarget !== null && <div className="canvas-file-drop-hint">
+          {fileDropTarget ? (language === "zh" ? "松开以连接文件引用" : "Drop to connect a file reference")
+            : (language === "zh" ? "松开以添加文件节点" : "Drop to add a file node")}
+        </div>}
         {cascadeProgress && (
           <div className="canvas-cascade-banner" data-testid="canvas-cascade-banner" role="status">
             <span className="canvas-running-dot" aria-hidden="true" />
@@ -2694,9 +2823,13 @@ function CanvasSurface({
 
         {board.nodes.length === 0 && (
           <div className="canvas-empty">
-            <div className="canvas-empty-mark"><IconColumns className="canvas-glyph" aria-hidden="true" /></div>
+            <div className="canvas-empty-mark"><IconCanvas className="canvas-glyph" aria-hidden="true" /></div>
             <h3>{copy.emptyTitle}</h3>
             <p>{canImportFiles ? copy.emptyDescription : copy.emptyGlobalDescription}</p>
+            {canImportFiles && <button type="button" className="canvas-empty-browse" onClick={onToggleFiles}>
+              <IconFolder className="canvas-glyph" />
+              {language === "zh" ? (filesVisible ? "收起项目文件" : "浏览项目文件") : filesVisible ? "Hide project files" : "Browse project files"}
+            </button>}
           </div>
         )}
 
@@ -2727,13 +2860,15 @@ function CanvasSurface({
               </ActionButton>
             </div>
           )}
+          {focused && !selectionCount && <button type="button" className="canvas-focus-chat" onClick={() => onFocusChange(false)}>
+            <IconConversation className="canvas-glyph" />
+            <span>{sessionTitle || (language === "zh" ? "继续会话" : "Continue conversation")}</span>
+          </button>}
           <div className="canvas-dock-viewport">
             <ActionButton label={copy.hand} pressed={handMode} onClick={() => setHandMode(mode => !mode)}>
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M8 13V5a1.5 1.5 0 0 1 3 0v5-7a1.5 1.5 0 0 1 3 0v7-5a1.5 1.5 0 0 1 3 0v6-3a1.5 1.5 0 0 1 3 0v6a7 7 0 0 1-7 7h-1.5a5 5 0 0 1-4.1-2.1l-3.1-4.5A1.5 1.5 0 0 1 6.6 13L8 14.5" />
-              </svg>
+              <IconPan className="canvas-glyph" aria-hidden="true" />
             </ActionButton>
-            <ActionButton label={copy.zoomOut} onClick={() => { void zoomOut({ duration: 150 }); }}><span aria-hidden="true">−</span></ActionButton>
+            <ActionButton label={copy.zoomOut} onClick={() => { void zoomOut({ duration: 150 }); }}><IconMinus className="canvas-glyph" aria-hidden="true" /></ActionButton>
             <span className="canvas-zoom">{Math.round(zoom * 100)}%</span>
             <ActionButton label={copy.zoomIn} onClick={() => { void zoomIn({ duration: 150 }); }}><IconPlus className="canvas-glyph" aria-hidden="true" /></ActionButton>
             <ActionButton label={copy.fit} onClick={() => { void fitView({ duration: 200, maxZoom: 1, padding: 0.16 }); }}><IconExpand className="canvas-glyph" aria-hidden="true" /></ActionButton>
@@ -2901,26 +3036,56 @@ function CanvasSurface({
 
 export default function CanvasWorkspace(props: CanvasWorkspaceProps) {
   const copy = labels[props.language];
+  const target = props.answerTarget;
+  const [display, setDisplay] = useState<{ target: CanvasAnswerTarget; board: boolean }>();
+  const [boardMounted, setBoardMounted] = useState(false);
+  const pinned = !!(target && props.board && pinnedAnswerIds(props.board, target.source, target.answer.id).length);
+  const showBoard = !target || (display?.target === target ? display.board : pinned);
+  const preview = showBoard ? null : target;
+  useLayoutEffect(() => {
+    // Resolve each click once. Deleting the last edited node must not reopen the preview.
+    if (target && props.board && display?.target !== target) setDisplay({ target, board: pinned });
+    if (!target && display) setDisplay(undefined);
+    if (showBoard && props.board && !boardMounted) setBoardMounted(true);
+  }, [target, props.board, display, pinned, showBoard, boardMounted]);
   return (
     <section className="canvas-workspace" aria-label={copy.canvas} data-testid="canvas-workspace">
-      {props.board ? (
-        <ReactFlowProvider>
-          <CanvasSurface {...props} board={props.board} />
-        </ReactFlowProvider>
-      ) : (
-        <>
-          <header className="canvas-topbar"><CanvasStatus boardName={props.boardName} copy={copy} /></header>
-          <div className="canvas-load-state" role={props.error ? "alert" : "status"}>
-            {props.error ? (
-              <>
-                <h3>{copy.loadFailed}</h3>
-                <p>{props.error}</p>
-                <button type="button" className="canvas-button" onClick={props.onRetry}>{copy.retry}</button>
-              </>
-            ) : <p>{copy.loading}</p>}
-          </div>
-        </>
-      )}
+      {preview && <CanvasAnswerView key={JSON.stringify([preview.source, preview.answer.id])}
+        {...props} answer={preview.answer} pinned={pinned} loading={!props.board}
+        onOpenFullCanvas={layout => {
+          if (!props.board || props.error) return;
+          if (!pinned) props.onChange(board => pinCanvasAnswer(board, preview.source, preview.answer, layout));
+          if (props.filesVisible) props.onToggleFiles();
+          setDisplay({ target: preview, board: true });
+          props.onFocusChange(props.canFocus);
+        }}
+        onClose={props.onCloseAnswer} onReturn={props.onReturnToReply} onDraft={props.onDraftAnswer}
+      />}
+      {(!preview || boardMounted) && <div className="canvas-board-content" inert={!!preview} aria-hidden={preview ? true : undefined}>
+        {props.board ? (
+          <ReactFlowProvider>
+            <CanvasSurface {...props} board={props.board} answerTarget={preview} location={pinned && showBoard ? target : null}
+              onShowOriginal={() => {
+                if (!target) return;
+                props.onFocusChange(false);
+                setDisplay({ target, board: false });
+              }} />
+          </ReactFlowProvider>
+        ) : (
+          <>
+            <header className="canvas-topbar"><CanvasStatus boardName={props.boardName} copy={copy} /></header>
+            <div className="canvas-load-state" role={props.error ? "alert" : "status"}>
+              {props.error ? (
+                <>
+                  <h3>{copy.loadFailed}</h3>
+                  <p>{props.error}</p>
+                  <button type="button" className="canvas-button" onClick={props.onRetry}>{copy.retry}</button>
+                </>
+              ) : <p>{copy.loading}</p>}
+            </div>
+          </>
+        )}
+      </div>}
     </section>
   );
 }

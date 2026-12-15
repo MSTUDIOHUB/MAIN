@@ -1,0 +1,217 @@
+import {
+  Background, BackgroundVariant, Handle, Position, ReactFlow, ReactFlowProvider, useNodesState, useReactFlow,
+  type Node, type NodeProps,
+} from "@xyflow/react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { CanvasPoint } from "../../lib/canvasBoard";
+import { canvasAnswerMarkdown, diagramPositions, previewNodeSize, type CanvasAnswer, type CanvasAnswerTable, type CanvasDiagram } from "../../lib/canvasAnswer";
+import { IconArrowRight, IconArrowUp, IconCanvas, IconCheck, IconClose, IconConversation, IconExpand, IconPlus, IconRelations } from "../Icons";
+import MermaidBlock from "../MermaidBlock";
+import { useEffectiveThemeMode } from "../useThemePalette";
+import { buildVisualEdges, visualEdgeTypes } from "./CanvasVisualEdge";
+import "./CanvasAnswerView.css";
+
+interface Props {
+  language: "zh" | "en";
+  answer: CanvasAnswer;
+  boardName: string;
+  pinned: boolean;
+  error: string | null;
+  loading: boolean;
+  onOpenFullCanvas: (layout?: CanvasPoint[]) => void;
+  onRetry: () => void;
+  onClose: () => void;
+  onReturn: () => void;
+  onDraft: (snapshot: string) => void;
+}
+
+type DiagramNode = Node<{ title: string; detail?: string; index: number }, "visual">;
+function DiagramCard({ data, selected }: NodeProps<DiagramNode>) {
+  return <article className="canvas-story-node" data-selected={selected} data-testid="canvas-diagram-node">
+    <Handle type="target" position={Position.Left} />
+    <span className="canvas-story-index">{String(data.index + 1).padStart(2, "0")}</span>
+    <h3>{data.title}</h3>
+    {data.detail && <p>{data.detail}</p>}
+    <Handle type="source" position={Position.Right} />
+  </article>;
+}
+const nodeTypes = { visual: DiagramCard };
+
+interface SelectionProps {
+  selected?: number;
+  onSelect: (index?: number) => void;
+  zh: boolean;
+}
+
+function Diagram({ diagram, selected, onSelect, zh, layout }: SelectionProps & {
+  diagram: CanvasDiagram;
+  layout: React.RefObject<CanvasPoint[] | undefined>;
+}) {
+  const theme = useEffectiveThemeMode();
+  const container = useRef<HTMLDivElement>(null);
+  const positions = useMemo(() => diagramPositions(diagram, 364, 224), [diagram]);
+  const [nodes, setNodes, onNodesChange] = useNodesState<DiagramNode>(diagram.nodes.map((n, index) => ({
+    id: `v-${index}`, type: "visual", position: positions[index], data: { title: n.title, detail: n.detail, index },
+    ariaLabel: n.title, ...previewNodeSize,
+  })));
+  useEffect(() => {
+    const moved = nodes.some(({ position }, i) => position.x !== positions[i].x || position.y !== positions[i].y);
+    layout.current = moved ? nodes.map(node => node.position) : undefined;
+  }, [nodes, positions, layout]);
+  const edges = useMemo(() => {
+    const ids = new Map(diagram.nodes.map((n, i) => [n.id, `v-${i}`]));
+    return buildVisualEdges(diagram.edges.map(({ from, to, label }, i) =>
+      ({ id: `link-${i}`, source: ids.get(from)!, target: ids.get(to)!, label })));
+  }, [diagram]);
+  const { fitView, zoomIn, zoomOut } = useReactFlow();
+  useEffect(() => {
+    if (!container.current) return;
+    const observer = new ResizeObserver(() => { void fitView({ padding: .18, maxZoom: 1.15 }); });
+    observer.observe(container.current);
+    return () => observer.disconnect();
+  }, [fitView]);
+  useEffect(() => {
+    setNodes(previous => previous.map((node, i) => ({ ...node, selected: selected === i })));
+  }, [selected, setNodes]);
+  return <div className="canvas-answer-graph" ref={container} data-testid="canvas-answer-graph">
+    <ReactFlow<DiagramNode> nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={visualEdgeTypes}
+      nodesConnectable={false} edgesFocusable={false} deleteKeyCode={null} multiSelectionKeyCode={null}
+      colorMode={theme === "light" ? "light" : "dark"} onNodesChange={onNodesChange}
+      onNodeClick={(_, node) => onSelect(node.data.index)} onPaneClick={() => onSelect()}
+      onNodeDragStart={(_, node) => onSelect(node.data.index)}
+      onSelectionChange={({ nodes }) => { if (nodes.length === 1) onSelect(nodes[0].data.index); }}
+      fitView fitViewOptions={{ padding: .18, maxZoom: 1.15 }} minZoom={.08} maxZoom={2.2}
+      panOnScroll zoomOnDoubleClick={false} proOptions={{ hideAttribution: true }}>
+      <Background variant={BackgroundVariant.Dots} gap={22} size={1.2} color="var(--canvas-grid)" />
+    </ReactFlow>
+    <div className="canvas-answer-zoom">
+      <button type="button" title={zh ? "缩小" : "Zoom out"} onClick={() => void zoomOut()}>−</button>
+      <button type="button" title={zh ? "适应视图" : "Fit view"} onClick={() => void fitView({ padding: .18, maxZoom: 1.15 })}>
+        <IconExpand className="size-4" />
+      </button>
+      <button type="button" title={zh ? "放大" : "Zoom in"} onClick={() => void zoomIn()}><IconPlus className="size-4" /></button>
+    </div>
+  </div>;
+}
+
+function AnswerTable({ table, selected, onSelect, zh }: SelectionProps & { table: CanvasAnswerTable }) {
+  const [sort, setSort] = useState<{ column: number; direction: number }>();
+  const rows = useMemo(() => {
+    const indices = table.rows.map((_, index) => index);
+    if (!sort) return indices;
+    const collator = new Intl.Collator(zh ? "zh" : "en", { numeric: true });
+    return indices.sort((a, b) => sort.direction * collator.compare(table.rows[a][sort.column], table.rows[b][sort.column]));
+  }, [sort, table, zh]);
+  return <div className="canvas-preview-table">
+    <table aria-label={table.title}>
+      <thead><tr>{table.columns.map((column, i) => <th key={i} scope="col"
+        aria-sort={sort?.column === i ? sort.direction === 1 ? "ascending" : "descending" : "none"}>
+        <button type="button" onClick={() => setSort({ column: i, direction: sort?.column === i ? -sort.direction : 1 })}>
+          {column}<IconArrowUp className={sort?.column === i && sort.direction < 0 ? "size-3 rotate-180" : "size-3"} />
+        </button>
+      </th>)}</tr></thead>
+      <tbody>{rows.map(i => <tr key={i} data-selected={selected === i}
+        onClick={() => onSelect(selected === i ? undefined : i)}>
+        {table.rows[i].map((value, j) => <td key={j}>{j === 0
+          ? <button type="button" aria-pressed={selected === i} aria-label={zh ? `选择第 ${i + 1} 行` : `Select row ${i + 1}`}>
+            {value || "—"}</button> : value}</td>)}
+      </tr>)}</tbody>
+    </table>
+  </div>;
+}
+
+export default function CanvasAnswerView(props: Props) {
+  const { answer, boardName, language, onClose, onReturn, onDraft, onOpenFullCanvas, onRetry, error, pinned, loading } = props;
+  const zh = language === "zh";
+  const [selected, setSelected] = useState<number>();
+  const [scale, setScale] = useState(1);
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const layout = useRef<CanvasPoint[] | undefined>(undefined);
+  useEffect(() => { titleRef.current?.focus({ preventScroll: true }); }, []);
+  const option = answer.view === "compare" && selected !== undefined ? String.fromCharCode(65 + selected) : null;
+  const node = answer.view === "diagram" && selected !== undefined ? answer.nodes[selected] : null;
+  const metricKeys = answer.view === "compare"
+    ? Array.from(new Set(answer.options.flatMap(item => Object.keys(item.metrics ?? {})))) : [];
+  const boardAction = pinned
+    ? (zh ? `在「${boardName}」中定位已有节点并继续编辑` : `Continue editing existing nodes in ${boardName}`)
+    : (zh ? `将当前内容保存到「${boardName}」并进入画布编辑` : `Save this visual to ${boardName} and open the canvas editor`);
+  const referenceLabel = option ? (zh ? `引用 ${option} 到会话` : `Quote ${option} in chat`)
+    : selected === undefined ? (zh ? "引用到会话" : "Quote in chat") : (zh ? "引用所选内容" : "Quote selection");
+  return <section className="canvas-answer-view" data-testid="canvas-answer-view" data-view={answer.view}
+    onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } }}>
+    <header className="canvas-answer-header" data-tauri-drag-region>
+      <button type="button" className="canvas-answer-return" onClick={onReturn} title={zh ? "返回原回复" : "Back to reply"}>
+        <IconArrowRight className="size-4 rotate-180" /><span>{zh ? "原回复" : "Reply"}</span>
+      </button>
+      <span className="canvas-answer-scope">{boardName}</span>
+      <button type="button" className="canvas-answer-board" title={boardAction} disabled={loading || Boolean(error)}
+        onClick={() => onOpenFullCanvas(layout.current)} data-testid="open-full-canvas">
+        <IconCanvas className="size-4" aria-hidden="true" /><span>{zh ? "完整画布" : "Full canvas"}</span>
+      </button>
+    </header>
+    <div className="canvas-answer-intro">
+      <div className="canvas-answer-kicker">
+        {answer.view === "diagram" ? <IconRelations className="size-4" /> : <IconCanvas className="size-4" />}
+        {zh ? "会话预览" : "Answer preview"}
+        <span>·</span>
+        {answer.view === "compare" ? (zh ? "方案对比" : "Comparison")
+          : answer.view === "table" ? (zh ? "数据表" : "Table") : (zh ? "关系图" : "Diagram")}
+      </div>
+      <h2 ref={titleRef} tabIndex={-1}>{answer.title}</h2>
+      {answer.summary && <p>{answer.summary}</p>}
+    </div>
+    {answer.view === "diagram" ? <>
+      <ReactFlowProvider>
+        <Diagram diagram={answer} layout={layout} zh={zh} selected={selected} onSelect={setSelected} />
+      </ReactFlowProvider>
+      {node && <div className="canvas-node-detail">
+        <div>
+          <strong>{node.title}</strong>{node.detail && <span>{node.detail}</span>}
+          {answer.view === "diagram" && answer.edges.filter(edge => edge.from === node.id || edge.to === node.id)
+            .map(({ from, to, label }, i) => <p key={i}>
+              {answer.nodes.find(item => item.id === from)?.title} → {answer.nodes.find(item => item.id === to)?.title}
+              {label && <span> · {label}</span>}
+            </p>)}
+        </div>
+        <button type="button" onClick={() => setSelected(undefined)} title={zh ? "取消选择" : "Clear selection"}><IconClose className="size-4" /></button>
+      </div>}
+    </> : <div className="canvas-answer-scroll">
+      {answer.view === "compare" && <div className="canvas-alternatives">
+        {answer.options.map((item, index) => <button key={index} type="button" className="canvas-alternative"
+          aria-pressed={selected === index} onClick={() => setSelected(index === selected ? undefined : index)}>
+          <span className="canvas-alternative-mark">
+            <b>{String.fromCharCode(65 + index)}</b>
+            <span className="canvas-alternative-choice">{selected === index && <IconCheck className="size-3" />}</span>
+          </span>
+          <strong>{item.title}</strong>
+          <span className="canvas-alternative-detail">{item.detail}</span>
+          {metricKeys.length > 0 && <span className="canvas-alternative-metrics">
+            {metricKeys.map(key => <span key={key}><span>{key}</span><b>
+              {item.metrics && Object.prototype.hasOwnProperty.call(item.metrics, key) ? item.metrics[key] : "—"}
+            </b></span>)}
+          </span>}
+        </button>)}
+      </div>}
+      {answer.view === "table" && <AnswerTable table={answer} selected={selected} onSelect={setSelected} zh={zh} />}
+      {answer.view === "mermaid" && <div className="canvas-answer-mermaid">
+        <div style={{ width: `${scale * 100}%` }}><MermaidBlock code={answer.code} /></div>
+        <div className="canvas-answer-zoom">
+          <button type="button" title={zh ? "缩小" : "Zoom out"} onClick={() => setScale(s => Math.max(.5, s - .25))}>−</button>
+          <button type="button" title={zh ? "重置" : "Reset"} onClick={() => setScale(1)}>{Math.round(scale * 100)}%</button>
+          <button type="button" title={zh ? "放大" : "Zoom in"} onClick={() => setScale(s => Math.min(4, s + .25))}>+</button>
+        </div>
+      </div>}
+    </div>}
+    {error && <div className="canvas-error-banner" role="alert">
+      {error} <button type="button" onClick={onRetry}>{zh ? "重试" : "Retry"}</button>
+    </div>}
+    <footer className="canvas-answer-footer">
+      <span>{answer.view === "diagram" ? (zh ? "说明性连线，不参与执行" : "Illustrative links only")
+        : (zh ? "引用后可在会话中编辑" : "Edit the quote before sending")}</span>
+      <button type="button" className="canvas-answer-quote" onClick={() => onDraft(canvasAnswerMarkdown(answer, selected))}
+        data-testid="quote-canvas-answer">
+        <IconConversation className="size-4" />{referenceLabel}
+      </button>
+    </footer>
+  </section>;
+}

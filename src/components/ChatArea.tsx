@@ -3,7 +3,7 @@ import { useUnityEditorReconnect } from "./useUnityEditorReconnect";
 import { runtimeV2GuidanceDelivery } from "../lib/runtime-v2/guidance";
 import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { IconArrowUp, IconAt, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconColumns, IconFile, IconFileText, IconFolder, IconImageIcon, IconLogoM, IconSubagent, IconSubagentClosed, IconTerminal, IconZap } from "./Icons";
+import { IconArrowUp, IconAt, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconCanvas, IconConversation, IconDiff, IconFile, IconFileText, IconFolder, IconImageIcon, IconLogoM, IconSubagent, IconSubagentClosed, IconTerminal, IconZap } from "./Icons";
 import StudioHexCheckbox from "./StudioHexCheckbox";
 import TurnTaskProgressCard from "./TurnTaskProgressCard";
 import { renderCompactMarkdownInline, renderCompactMarkdownText } from "./compactMarkdown";
@@ -15,6 +15,8 @@ import JobListCard from "./JobListCard";
 import MarkdownRenderer from "./MarkdownRenderer";
 import StreamingCursor from "./StreamingCursor";
 import ExecutionCapsule from "./ExecutionCapsule";
+import CanvasAnswerCapsule from "./canvas/CanvasAnswerCapsule";
+import { parseCanvasDocument, streamingAnswerText } from "../lib/canvasAnswerMarkdown";
 import KnowledgeEvidence from "./KnowledgeEvidence";
 import PlanDocumentCard from "./PlanDocumentCard";
 import { continuePlanDraft } from "../store/planDraftContinuation";
@@ -46,7 +48,7 @@ import {
   deriveTurnElapsedSeconds,
   resolveTurnRunTimeWindow,
 } from "../lib/turnElapsedTime";
-import { buildPlanTaskEvidenceAudit, deriveVisibleConversationTurnStatus, hasLivePlanWorkspace, isConversationTurnRuntimeClosed, isGenericConversationTitle, isEphemeralPlanArtifactPath, normalizeConversationDisplayTitle, isPlanConversationTurn, resolveActiveConversationTurn, resolvePinnedConversationTurn, summarizePlanIntent, isPlanTaskAwaitingBrowserValidation, isPlanTaskAwaitingExternalValidation, type ConversationTurn } from "../lib/workflowModels";
+import { buildPlanTaskEvidenceAudit, deriveRuntimeOutcomeVisibleStatus, deriveVisibleConversationTurnStatus, hasLivePlanWorkspace, isConversationTurnRuntimeClosed, isGenericConversationTitle, isEphemeralPlanArtifactPath, normalizeConversationDisplayTitle, isPlanConversationTurn, resolveActiveConversationTurn, resolvePinnedConversationTurn, summarizePlanIntent, isPlanTaskAwaitingBrowserValidation, isPlanTaskAwaitingExternalValidation, type ConversationTurn } from "../lib/workflowModels";
 import { resolveConversationTurnIntent } from "../lib/runIntent";
 import { formatPlanExecutionProgressSnapshot, summarizePlanExecutionProgressSnapshot } from "../lib/planExecutionRecovery";
 import { type ChatOperationCluster } from "../lib/toolUiGrouping";
@@ -1819,16 +1821,42 @@ function TurnActivityDisclosure({
   );
 }
 
+function canvasReplyDocument(content: string, language: "zh" | "en") {
+  // Use only the same public text segments as the transcript, never reasoning, plans or receipts.
+  if (!/present_canvas|mermaid|\|/i.test(content)) return null;
+  const visible = stripLeakedReasoning(sanitizeAssistantDisplayContent(content));
+  const segments = parseMessageContent(visible);
+  if (segments.some(segment => segment.type === "plan")) return null;
+  const markdown = segments.filter(segment => segment.type === "text")
+    .map(segment => sanitizeVisibleAssistantText(segment.content)).filter(Boolean).join("\n\n");
+  const document = parseCanvasDocument(markdown, language);
+  return document.blocks.length ? document : null;
+}
+
 function AgentContentBlock({
   block,
   language,
   chatFontSize,
   onSaveToCanvas,
+  canvasSource,
+  onOpenCanvasAnswer,
+  dockedCanvas,
+  canvasDocument,
+  canvasPage,
+  onCanvasPage,
+  activeCanvasBlockId,
 }: {
   block: any;
   language: "zh" | "en";
   chatFontSize: number;
   onSaveToCanvas?: (markdown: string) => void;
+  canvasSource?: import("../lib/canvasBoard").CanvasReplySource;
+  onOpenCanvasAnswer?: (target: import("../lib/canvasAnswer").CanvasAnswerTarget) => void;
+  dockedCanvas?: boolean;
+  canvasDocument?: ReturnType<typeof canvasReplyDocument>;
+  canvasPage?: string;
+  onCanvasPage?: (blockId: string) => void;
+  activeCanvasBlockId?: string;
 }) {
   const showReasoningDebug = useAppStore((s) => s.config.reasoningDisplay !== "hidden");
   const lastFailedAttempt = block.failedAttempts && block.failedAttempts.length > 0
@@ -1838,19 +1866,25 @@ function AgentContentBlock({
   const isDisplayingEscalationSnapshot = isEscalating && !String(block.content || "").trim() && lastFailedAttempt;
 
   const rawContent = String(isDisplayingEscalationSnapshot ? lastFailedAttempt.content : (block.content || ""));
-  const displaySourceContent = useMemo(() => stripLeakedReasoning(sanitizeAssistantDisplayContent(rawContent)), [rawContent]);
+  const eligible = Boolean(canvasSource && onOpenCanvasAnswer && !isDisplayingEscalationSnapshot);
+  const visual = useMemo(() => {
+    if (!eligible) return null;
+    return canvasDocument === undefined ? canvasReplyDocument(rawContent, language) : canvasDocument;
+  }, [eligible, canvasDocument, rawContent, language]);
+  const displaySourceContent = useMemo(() => visual?.markdown ??
+    stripLeakedReasoning(sanitizeAssistantDisplayContent(rawContent)), [rawContent, visual]);
   const previewLimit = block.streaming ? STREAMING_AGENT_CONTENT_PREVIEW_CHARS : AGENT_CONTENT_PREVIEW_CHARS;
   const isLongContent = displaySourceContent.length > previewLimit;
   const [showFullLongContent, setShowFullLongContent] = useState(false);
   const [isArchivedExpanded, setIsArchivedExpanded] = useState(false);
   const displayContent = getDisplayAgentContent(displaySourceContent, isLongContent && showFullLongContent && !block.streaming, previewLimit);
-  const streamingText = block.streaming ? sanitizeVisibleAssistantText(displayContent.content) : "";
+  const streamingText = block.streaming ? streamingAnswerText(sanitizeVisibleAssistantText(displayContent.content)) : "";
   const segments = useMemo(
     () => block.streaming ? [] : parseMessageContent(displayContent.content),
     [block.streaming, displayContent.content],
   );
   const hasVisibleContent =
-    isDisplayingEscalationSnapshot ||
+    isDisplayingEscalationSnapshot || !!visual ||
     (block.streaming && streamingText.length > 0) ||
     segments.some((seg) => (seg.type === "text" ? sanitizeVisibleAssistantText(seg.content).length > 0 : true)) ||
     isLongContent;
@@ -2069,6 +2103,7 @@ function AgentContentBlock({
   return (
     <div
       data-testid={blockTestId}
+      data-message-id={String(block.id)}
       data-turn-id={block.turnId || undefined}
       className={`${isAssistantUpdate ? "mt-3" : "mt-4"} flex w-full min-w-0 items-start justify-start gap-3`}
     >
@@ -2090,7 +2125,11 @@ function AgentContentBlock({
         style={{ fontSize: `${chatFontSize}px` }}
       >
         {innerBody}
-        {onSaveToCanvas && <button
+        {visual && !dockedCanvas && <CanvasAnswerCapsule
+          blocks={visual.blocks} source={canvasSource} language={language} onOpen={onOpenCanvasAnswer}
+          currentId={canvasPage} onPage={onCanvasPage} activeId={activeCanvasBlockId}
+        />}
+        {onSaveToCanvas && !activeCanvasBlockId && displaySourceContent.trim() && <button
           type="button"
           className="canvas-add-reply"
           onClick={() => {
@@ -2103,7 +2142,8 @@ function AgentContentBlock({
             if (markdown) onSaveToCanvas(markdown);
           }}
         >
-          {language === "en" ? "Add to canvas" : "加入画布"}
+          {visual ? (language === "en" ? "Save reply text" : "保存回复正文")
+            : (language === "en" ? "Add to canvas" : "加入画布")}
         </button>}
       </div>
     </div>
@@ -2215,6 +2255,11 @@ export default function ChatArea({
   canvasMode = false,
   canvasDraft,
   onSaveCanvasReply,
+  onOpenCanvasAnswer,
+  onSelectWorkbenchSurface,
+  onChatNeedsAttention,
+  canvasReturn,
+  activeCanvasAnswer,
 }) {
   const language = config.language === "en" ? "en" : "zh";
   const effectiveThemeMode = useEffectiveThemeMode();
@@ -3002,6 +3047,63 @@ export default function ChatArea({
     hasUserChoiceCapsule ||
     !!planExecutionCapsuleProjection;
 
+  useLayoutEffect(() => {
+    onChatNeedsAttention?.(Boolean(shouldShowMainCapsule || pendingRunDecision));
+  }, [onChatNeedsAttention, shouldShowMainCapsule, pendingRunDecision]);
+  const lastGroup = groupedTurns[groupedTurns.length - 1];
+  const canvasFinals = useMemo(() => {
+    const finals = new Map();
+    if (!onOpenCanvasAnswer || !activeSessionKey) return finals;
+    for (const { turn, blocks } of groupedTurns) {
+      if (!turn || !["success", "done", "completed_with_changes"].includes(
+        deriveRuntimeOutcomeVisibleStatus(turn.runtimeOutcome, turn.status))) continue;
+      let final;
+      for (let i = blocks.length - 1; i >= 0; i--) {
+        const block = blocks[i];
+        if (block.type !== "agent" || block.hiddenProcess || !hasRenderableAgentBlock(block)) continue;
+        if (block.visibility === "assistant_final") { final = block; break; }
+        if (!block.visibility && !final) final = block;
+      }
+      if (final && !final.streaming && !final.choiceRequest && !final.archivedAfterChoice && !final.options?.length) {
+        finals.set(turn.id, final);
+      }
+    }
+    return finals;
+  }, [activeSessionKey, groupedTurns, onOpenCanvasAnswer]);
+  const lastCanvasBlock = canvasFinals.get(lastGroup?.turn?.id);
+  const recentVisual = useMemo(() => lastCanvasBlock
+    ? canvasReplyDocument(String(lastCanvasBlock.content || ""), language) : null, [lastCanvasBlock, language]);
+  const [dismissedVisual, setDismissedVisual] = useState("");
+  const visualKey = lastCanvasBlock && JSON.stringify([activeSessionKey, lastCanvasBlock.turnId, String(lastCanvasBlock.id)]);
+  // The latest card moves between the reply and the dock. Keep its page while it moves.
+  const [visualPage, setVisualPage] = useState<{ key: string; id: string }>();
+  const currentVisualId = visualPage?.key === visualKey ? visualPage?.id : undefined;
+  const selectVisualPage = useCallback((id: string) => setVisualPage({ key: visualKey, id }), [visualKey]);
+  const dockedCanvas = Boolean(recentVisual && !canvasMode && !shouldShowMainCapsule && !pendingRunDecision &&
+    !isStreaming && isAutoScroll && dismissedVisual !== visualKey);
+  const openVisual = useCallback((target) => {
+    setDismissedVisual(JSON.stringify([target.source.sessionKey, target.source.turnId, target.source.messageId]));
+    onOpenCanvasAnswer(target);
+  }, [onOpenCanvasAnswer]);
+  const preparingCanvas = capsuleIsRunActive && !hasPlanReviewCapsule && !hasUserChoiceCapsule && !hasExecutionCapsule &&
+    lastGroup?.turn?.id === capsuleTurn?.id && lastGroup?.blocks.some(block => block.type === "agent" &&
+      block.streaming && !block.hiddenProcess && streamingAnswerText(block.content || "") !== (block.content || ""));
+
+  useLayoutEffect(() => {
+    if (!canvasReturn || canvasReturn.source.sessionKey !== activeSessionKey) return;
+    const source = canvasReturn.source;
+    const frame = requestAnimationFrame(() => {
+      const turn = turnRefs.current[source.turnId];
+      const target = Array.from(turn?.querySelectorAll("[data-message-id]") ?? [])
+        .find(item => item.dataset.messageId === source.messageId);
+      if (!target) return;
+      pauseAutoScrollUntilRef.current = performance.now() + 250;
+      target.scrollIntoView({ block: "center" });
+      target.querySelector("[data-testid=open-canvas-answer]")?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [activeSessionKey, canvasReturn]);
+
   const handleScroll = useCallback(() => {
     const el = chatContainerRef.current;
     if (!el) return;
@@ -3382,6 +3484,16 @@ export default function ChatArea({
           block={finalDraft ? { ...block, content: formatSavedPlanDraftForDisplay(block.content, finalDraft) } : block}
           language={language}
           chatFontSize={resolvedChatFontSize}
+          canvasSource={!finalDraft && canvasFinals.get(block.turnId) === block
+            ? { sessionKey: activeSessionKey, turnId: block.turnId, messageId: String(block.id) }
+            : undefined}
+          onOpenCanvasAnswer={onOpenCanvasAnswer ? openVisual : undefined}
+          dockedCanvas={dockedCanvas && block === lastCanvasBlock}
+          canvasDocument={block === lastCanvasBlock ? recentVisual : undefined}
+          canvasPage={block === lastCanvasBlock ? currentVisualId : undefined}
+          onCanvasPage={block === lastCanvasBlock ? selectVisualPage : undefined}
+          activeCanvasBlockId={activeCanvasAnswer?.source.turnId === block.turnId &&
+            activeCanvasAnswer?.source.messageId === String(block.id) ? activeCanvasAnswer.answer.id : undefined}
           onSaveToCanvas={canSaveCanvasReply ? markdown => onSaveCanvasReply({
             markdown,
             source: { sessionKey: activeSessionKey, turnId: block.turnId, messageId: String(block.id) },
@@ -3616,11 +3728,20 @@ export default function ChatArea({
       hasSubstantiveFinalConclusion &&
       !shouldKeepContinuousProcessTimeline &&
       (shouldRenderLiveProcessTimeline || publicAssistantUpdates.some(({ block }) => isTurnInterimFeedbackBlock(block)));
-    const shouldFoldAssistantUpdates = isCapsuleActiveForTurn || shouldArchiveCompletedProcess;
+    // Keep public explanations between confirmed questions in their original reading order.
+    const questionAnchors = new Map<string, number>();
+    if (questionHistoryEntries.length) blocks.forEach((block, index) => {
+      const id = block.choiceRequest?.requestId;
+      if (isQuestionnaireAnchor(block) && questionHistoryByRequestId.has(id) && !questionAnchors.has(id)) {
+        questionAnchors.set(id, index);
+      }
+    });
+    const anchorPositions = [...questionAnchors.values()];
+    const shouldFoldUpdate = (block, index: number) => (isCapsuleActiveForTurn || shouldArchiveCompletedProcess) &&
+      isTurnInterimFeedbackBlock(block) &&
+      !(anchorPositions.length > 1 && index > anchorPositions[0] && index < anchorPositions[anchorPositions.length - 1]);
     const publicTurnUpdates = [
-      ...(shouldFoldAssistantUpdates
-        ? publicAssistantUpdates.filter(({ block }) => !isTurnInterimFeedbackBlock(block))
-        : publicAssistantUpdates),
+      ...publicAssistantUpdates.filter(({ block, blockIndex }) => !shouldFoldUpdate(block, blockIndex)),
       ...blocks.flatMap((block, blockIndex) => block.type === "system" && block.variant === "unity_game_view_capture"
         ? [{ block, blockIndex }]
         : []),
@@ -3756,30 +3877,10 @@ export default function ChatArea({
       return [];
     })();
 
-    const renderedQuestionCardIds = new Set<string>();
     const renderTurnBlockItem = (item) => {
       if (item.kind !== "readContextGroup" && item.kind !== "operationCluster" && item.block?.type === "thought") return null;
       if (item.kind === "block") {
-        if (isQuestionnaireAnchor(item.block)) {
-          const requestId = String(item.block.choiceRequest?.requestId || "").trim();
-          const entry = requestId ? questionHistoryByRequestId.get(requestId) : undefined;
-          if (!entry || renderedQuestionCardIds.has(requestId)) return null;
-          renderedQuestionCardIds.add(requestId);
-          return (
-            <div
-              key={`${item.block.id}-${item.index}`}
-              data-testid="user-question-answer-history"
-              className="qa-history-group"
-              style={{ fontSize: resolvedChatFontSize, lineHeight: 1.6 }}
-            >
-              <UserQuestionAnswerCard
-                entry={entry}
-                language={language}
-                chatFontSize={resolvedChatFontSize}
-              />
-            </div>
-          );
-        }
+        if (isQuestionnaireAnchor(item.block)) return null;
         if (shouldSuppressSupersededPlanCandidate({
           block: item.block,
           hasReviewableArtifact: hasReviewablePlanArtifact,
@@ -3791,7 +3892,7 @@ export default function ChatArea({
         // capsule; repeating the prose in ChatArea creates a false checkpoint.
         if (item.block?.type === "agent" && item.block.visibility === "user_progress") return null;
         if (item.block?.type === "agent" && item.block.visibility === "assistant_update") {
-          if (shouldFoldAssistantUpdates && isTurnInterimFeedbackBlock(item.block)) return null;
+          if (shouldFoldUpdate(item.block, item.index)) return null;
           return substantiveIntermediateAgentBlockIds.has(item.block.id)
             ? renderBlockItem(item)
             : null;
@@ -3945,9 +4046,38 @@ export default function ChatArea({
         </React.Fragment>
       );
     };
+    // A restored turn may contain only some questionnaire anchors. Place each missing
+    // entry before the next anchored answer, or before the final if no later anchor exists.
+    const renderWithQuestionHistory = (items, renderItem) => {
+      if (!questionHistoryEntries.length) return items.map(renderItem);
+      let next = finalVisibleAgentIndex < 0 ? blocks.length : finalVisibleAgentIndex;
+      const at = new Array<number>(questionHistoryEntries.length);
+      for (let i = at.length - 1; i >= 0; i--) {
+        next = Math.min(next, questionAnchors.get(questionHistoryEntries[i].requestId) ?? next);
+        at[i] = next;
+      }
+      const result: React.ReactNode[] = [];
+      let cursor = 0;
+      const insertThrough = (index: number) => {
+        const start = cursor;
+        while (cursor < at.length && at[cursor] <= index) cursor++;
+        if (cursor > start) result.push(<UserQuestionAnswerHistory
+          key={`questions-${questionHistoryEntries[start].requestId}`}
+          entries={questionHistoryEntries.slice(start, cursor)} language={language} chatFontSize={resolvedChatFontSize}
+        />);
+      };
+      for (const item of items) {
+        if (typeof item.index === "number") insertThrough(item.index);
+        result.push(renderItem(item));
+      }
+      insertThrough(blocks.length);
+      return result;
+    };
     const proposalCheckpointBlock = hasProposalCheckpoint ? blocks[proposalBlockIndex] : null;
     const proposalApprovalBlock = approvalBlockIndex >= 0 ? blocks[approvalBlockIndex] : null;
     const displayTurnTitle = turnPresentation.title;
+    const compactTurnHeader = (isChatIntent || !hasFoldableProcessBlocks) && isFinishedTurn && !isPlanHeader && !!userBlock &&
+      displayTurnTitle.trim() === String(userBlock.content ?? "").trim();
     const isLightThemeMode = effectiveThemeMode === "light";
     const processItemCount = Math.max(0, collapsedProcessCount);
     const canToggleProcess = processItemCount > 0;
@@ -4026,6 +4156,7 @@ export default function ChatArea({
         {turnPresentation.showStateAnchor && (
           <div
             data-testid="turn-state-anchor"
+            data-compact={compactTurnHeader || undefined}
             role={canToggleProcess ? "button" : undefined}
             aria-expanded={canToggleProcess ? isTurnExpanded : undefined}
             tabIndex={canToggleProcess ? 0 : undefined}
@@ -4057,7 +4188,7 @@ export default function ChatArea({
                 />
               )}
             </div>
-            {!isPlanHeader && <div className="ml-auto flex min-w-0 flex-1 items-center justify-end gap-3">
+            {!isPlanHeader && <div className={compactTurnHeader ? "sr-only" : "ml-auto flex min-w-0 flex-1 items-center justify-end gap-3"}>
               <span className={`min-w-0 flex-1 break-words text-right text-[13px] font-semibold leading-5 ${turnTitleClass}`}>
                 {displayTurnTitle}
               </span>
@@ -4130,78 +4261,16 @@ export default function ChatArea({
               isLive={isActiveRunningTurn}
             />
           )}
-          {!isTurnExpanded ? (
-            <React.Fragment key="collapsed-process-visible-messages">
-              {additionalVisibleUserBlocks.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
-              {publicTurnUpdates.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
-              {questionHistoryEntries.length > 0 && (
-                <UserQuestionAnswerHistory
-                  entries={questionHistoryEntries}
-                  language={language}
-                  chatFontSize={resolvedChatFontSize}
-                />
-              )}
-              {finalVisibleAgentBlock
-                ? renderBlock(finalVisibleAgentBlock, finalVisibleAgentIndex)
-                : null}
-            </React.Fragment>
-          ) : shouldArchiveCompletedProcess ? (
+          {(!isTurnExpanded || shouldArchiveCompletedProcess) ? (
             <>
-              {publicTurnUpdates.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
-              {questionHistoryEntries.length > 0 && (
-                <UserQuestionAnswerHistory
-                  entries={questionHistoryEntries}
-                  language={language}
-                  chatFontSize={resolvedChatFontSize}
-                />
-              )}
+              {!isTurnExpanded && additionalVisibleUserBlocks.map(({ block, blockIndex }) => renderBlock(block, blockIndex))}
+              {renderWithQuestionHistory(publicTurnUpdates.map(({ block, blockIndex }) => ({ block, index: blockIndex })),
+                ({ block, index }) => renderBlock(block, index))}
               {finalVisibleAgentBlock ? renderBlock(finalVisibleAgentBlock, finalVisibleAgentIndex) : null}
             </>
-          ) : (() => {
-            const liveRemainderItems = buildBlockRenderItems(blocks, true, enableCompletedToolGrouping, language);
-            const renderedAnchoredRequestIds = new Set(
-              liveRemainderItems
-                .filter((item: any) => item.kind === "block" && !isLiveProcessRenderItem(item) && isQuestionnaireAnchor(item.block))
-                .map((item: any) => String(item.block.choiceRequest?.requestId || "").trim())
-                .filter(Boolean),
-            );
-            const unanchoredQuestionEntries = questionHistoryEntries.filter(
-              item => !renderedAnchoredRequestIds.has(item.requestId),
-            );
-            const unanchoredNode = unanchoredQuestionEntries.length > 0 ? (
-              <UserQuestionAnswerHistory
-                key="unanchored-question-history"
-                entries={unanchoredQuestionEntries}
-                language={language}
-                chatFontSize={resolvedChatFontSize}
-              />
-            ) : null;
-            if (!unanchoredNode) {
-              return liveRemainderItems.map(renderTurnRemainderWithPhases);
-            }
-            let insertedUnanchored = false;
-            const nodes = liveRemainderItems.map((item: any) => {
-              const rendered = renderTurnRemainderWithPhases(item);
-              if (
-                !insertedUnanchored &&
-                finalVisibleAgentIndex >= 0 &&
-                item.kind === "block" &&
-                item.index === finalVisibleAgentIndex &&
-                rendered
-              ) {
-                insertedUnanchored = true;
-                return (
-                  <React.Fragment key={`unanchored-before-final-${turn.id}`}>
-                    {unanchoredNode}
-                    {rendered}
-                  </React.Fragment>
-                );
-              }
-              return rendered;
-            });
-            if (!insertedUnanchored) nodes.push(unanchoredNode);
-            return nodes;
-          })()}
+          ) : renderWithQuestionHistory(
+            buildBlockRenderItems(blocks, true, enableCompletedToolGrouping, language), renderTurnRemainderWithPhases,
+          )}
 
           {isActiveRunningTurn && streamedChatReply &&
             !blocks.some((block) => block.type === "agent" && block.streaming && String(block.content || "").trim()) && (
@@ -4409,7 +4478,8 @@ export default function ChatArea({
       : undefined;
     return { history: buildInterimCommentaryHistory(events, modelRun, modelCommandKey), mode, conclusionKind, allowedToolNames };
   }, [capsuleAggregate?.events, modelRun, modelCommandKey]);
-  const publicCommentary = currentModelRequest?.publicCommentary;
+  const rawCommentary = currentModelRequest?.publicCommentary;
+  const publicCommentary = rawCommentary ? streamingAnswerText(rawCommentary) : rawCommentary;
   const streamCommentaryInCapsule = shouldStreamCommentaryInCapsule({
     strategy: capsuleAggregate?.strategy,
     mode: commentaryPresentation?.mode,
@@ -4712,12 +4782,24 @@ export default function ChatArea({
       resizeObserver.disconnect();
       window.cancelAnimationFrame(frame);
     };
-  }, [hasIntentDecisionCapsule, hasTranscript, isAutoScroll, shouldShowMainCapsule]);
+  }, [hasIntentDecisionCapsule, hasTranscript, isAutoScroll, shouldShowMainCapsule, dockedCanvas]);
 
   return (
     <div ref={chatAreaRef} data-workbench-panel="chat" className="relative flex min-w-0 flex-1 flex-col bg-[#000000]">
-      <div className="h-[48px] shrink-0 border-b border-[#27272a] bg-[#000000] px-4 flex items-center justify-between select-none" data-tauri-drag-region>
-        <button data-testid={"model-settings-button"} onClick={() => {
+      <div className="main-conversation-header h-[48px] shrink-0 border-b border-[#27272a] bg-[#000000] px-4 flex items-center justify-between select-none" data-tauri-drag-region>
+        {onSelectWorkbenchSurface && <div className="main-surface-switch" role="group" aria-label={language === "zh" ? "工作模式" : "Workspace view"}>
+          <button type="button" aria-pressed={!canvasMode} data-testid="switch-to-main"
+            title={language === "zh" ? "返回会话" : "Conversation"} onClick={() => onSelectWorkbenchSurface(false)}>
+            <IconConversation className="size-4" /><span>{language === "zh" ? "会话" : "Chat"}</span>
+          </button>
+          <button type="button" aria-pressed={canvasMode} data-testid="switch-to-canvas"
+            title="Canvas" onClick={() => onSelectWorkbenchSurface(true)}>
+            <IconCanvas className="size-4" /><span>Canvas</span>
+          </button>
+        </div>}
+        <button data-testid={"model-settings-button"}
+          title={config.activeProfile === "local" ? config.local.model || copy.modelUnselected : activeCloudModel || copy.modelUnselected}
+          onClick={() => {
 
           setSettingsTab(config.activeProfile === "cloud" ? "cloud" : "local");
           setIsSettingsOpen(true);
@@ -4725,16 +4807,16 @@ export default function ChatArea({
           {config.activeProfile === "local" ? (
             <>
               <span className={`h-1.5 w-1.5 rounded-full ${isStreaming ? "bg-amber-400 shadow-[0_0_5px_#fbbf24] animate-pulse" : "bg-green-500 shadow-[0_0_5px_#22c55e]"}`} />
-              {config.local.provider}: <span className="max-w-[150px] truncate font-normal text-[#a1a1aa]">{config.local.model || copy.modelUnselected}</span>
+              <span className="main-model-provider">{config.local.provider}</span><span className="max-w-[150px] truncate font-normal text-[#a1a1aa]">{config.local.model || copy.modelUnselected}</span>
             </>
           ) : (
             <>
-              <IconCloud className="theme-text h-3 w-3" />{activeCloudServerName ? `${copy.cloudLabel} · ${activeCloudServerName}` : copy.cloudLabel}: <span className="max-w-[150px] truncate font-normal text-[#a1a1aa]">{activeCloudModel || copy.modelUnselected}</span>
+              <IconCloud className="theme-text h-3 w-3" /><span className="main-model-provider">{activeCloudServerName ? `${copy.cloudLabel} · ${activeCloudServerName}` : copy.cloudLabel}</span><span className="max-w-[150px] truncate font-normal text-[#a1a1aa]">{activeCloudModel || copy.modelUnselected}</span>
             </>
           )}
         </button>
 
-        <div className="flex min-w-0 items-center gap-2 overflow-x-auto">
+        <div className="main-conversation-tools flex min-w-0 items-center gap-2 overflow-x-auto">
 
           {hasLivePlanWorkspaceContent && (
             <button
@@ -4789,7 +4871,7 @@ export default function ChatArea({
               title={t.diff}
               aria-label={t.diff}
             >
-              <IconColumns className="h-3.5 w-3.5" />
+              <IconDiff className="h-3.5 w-3.5" />
               {activeDiffTask && !showDiff && <span className="theme-bg absolute right-1 top-1 h-1.5 w-1.5 rounded-full" />}
             </button>
           </div>
@@ -4826,7 +4908,7 @@ export default function ChatArea({
             </div>
           )
         ) : (
-          <div ref={chatHistoryRef} className="space-y-5">
+          <div ref={chatHistoryRef} className="main-conversation-body space-y-5">
             {onLoadOlderSessionHistory && (
               <div className="flex justify-center">
                 <button
@@ -4894,6 +4976,16 @@ export default function ChatArea({
           {intentDecisionControls}
         </div>
       )}
+      {dockedCanvas && <div
+        ref={mainCapsuleRef} className="canvas-result-dock" data-testid="agent-explanation-capsule"
+        data-capsule-status="canvas" data-turn-id={lastCanvasBlock.turnId} data-session-key={activeSessionKey}
+        style={{ bottom: capsuleBottom, maxHeight: capsuleAvailableHeight }}
+      >
+        <CanvasAnswerCapsule key={visualKey} language={language} blocks={recentVisual.blocks}
+          source={{ sessionKey: activeSessionKey, turnId: lastCanvasBlock.turnId, messageId: String(lastCanvasBlock.id) }}
+          currentId={currentVisualId} onPage={selectVisualPage}
+          onOpen={openVisual} onDismiss={() => setDismissedVisual(visualKey)} />
+      </div>}
       {shouldShowMainCapsule && (
         <div
           className="pointer-events-none absolute inset-x-6 z-30 flex flex-col"
@@ -5113,6 +5205,9 @@ export default function ChatArea({
                         )}
                       </div>}
 
+                      {(preparingCanvas || (capsuleIsRunActive && publicCommentary !== rawCommentary)) && !hasTypedCapsuleControls && <div className="canvas-live-hint" role="status">
+                        <IconCanvas className="size-4" />{language === "zh" ? "正在准备画布…" : "Preparing Canvas…"}
+                      </div>}
                       {userChoiceCapsuleControls && (
                         <div className={`w-full border-t pt-3 ${
                           isLightThemeMode ? "border-[#e4e4e7]" : "border-[#27272a]/60"

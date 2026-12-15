@@ -895,3 +895,113 @@ test("runCanvasToolNode executes direct and AI-planned modes and attaches only v
     { kind: "file", path: "assets/sprites/hero.png", title: "hero.png" },
   ]);
 });
+
+const answer$ = lib("canvasAnswer");
+const { parseCanvasDocument } = lib("canvasAnswerMarkdown");
+const comparison = {
+  view: "compare", title: "跳跃手感", summary: "两条候选分支",
+  options: [
+    { title: "提高初速", detail: "减少助跑", metrics: { "速度": "5.2 m/s", "高度": 1.3 } },
+    { title: "延长滞空", detail: "降低重力", metrics: { "滞空": "0.6 s" } },
+  ],
+};
+const asFence = payload => "```present_canvas\n" + JSON.stringify(payload) + "\n```";
+const replySource = { sessionKey: "project:42", turnId: "turn", messageId: "15" };
+
+test("fenced visual answers keep the conclusion, auto-detect real Markdown blocks and preserve identity across language changes", () => {
+  const text = [
+    "建议先尝试提高初速。", asFence(comparison), "## 参数", "|名称|数值|", "|---|---|", "|初速|5.2 \\| 6|",
+    "", "## 路线", "```mermaid", "flowchart LR", "A --> B", "```",
+  ].join("\n");
+  const doc = parseCanvasDocument(text, "zh");
+  assert.equal(doc.markdown.includes("present_canvas"), false);
+  assert.match(doc.markdown, /建议先尝试/);
+  assert.match(doc.markdown, /flowchart/);
+  assert.deepEqual(doc.blocks.map(block => block.view), ["compare", "table", "mermaid"]);
+  assert.deepEqual(doc.blocks[1].rows, [["初速", "5.2 | 6"]]);
+  assert.equal(doc.blocks[1].title, "参数");
+  assert.equal(doc.blocks[2].title, "路线");
+  assert.deepEqual(doc.blocks.map(b => b.id), parseCanvasDocument(text, "en").blocks.map(b => b.id));
+  assert.equal(new Set(doc.blocks.map(b => b.id)).size, 3);
+  assert.match(answer$.canvasAnswerMarkdown(doc.blocks[0], 0), /5.2 m\/s/);
+  assert.doesNotMatch(answer$.canvasAnswerMarkdown(doc.blocks[0], 0), /延长滞空/);
+});
+
+test("invalid, nested and incomplete Canvas requests stay visible as plain Markdown and never become actions", () => {
+  const bad = [
+    { ...comparison, sessionKey: "other" },
+    { ...comparison, options: [{ title: "A", detail: "Hi" }] },
+    { ...comparison, options: [...comparison.options, { ...comparison.options[1], command: "run" }] },
+    { ...comparison, title: "x".repeat(5000) },
+    { view: "diagram", title: "X", nodes: [{id:"a",title:"A"}], edges:[{from:"a",to:"b"}] },
+    { view: "diagram", title: "X", nodes: [{id:"a",title:"A"},{id:"a",title:"B"}], edges:[] },
+    { view: "table", title: "X", columns:["A","B"], rows:[["missing"]] },
+  ];
+  for (const raw of [...bad.map(asFence), asFence(comparison).slice(0,-3),
+      "````md\n" + asFence(comparison) + "\n````", "Regular answer.",
+      "```mermaid\nflowchart LR\nA --> B\n```more", "~~~mermaid\nA --> B\n    ~~~"]) {
+    assert.deepEqual(parseCanvasDocument(raw,"en"), { markdown: raw, blocks: [] });
+  }
+});
+
+test("visual layout folds a state loop without changing its order, endpoint identity or edges", () => {
+  const nodes = ["idle", "leap", "fly", "land"].map(id => ({ id, title: id }));
+  const edges = nodes.map(({id}, i) => ({ from: id, to: nodes[(i+1) % nodes.length].id }));
+  const diagram = { view: "diagram", nodes, edges, title: "Jump loop" };
+  const positions = answer$.diagramPositions(diagram, 400, 200);
+  assert.deepEqual(positions, [{x:0,y:0}, {x:400,y:0}, {x:400,y:200}, {x:0,y:200}]);
+  const focus = answer$.canvasAnswerMarkdown(diagram, 1);
+  assert.match(focus, /idle → leap/);
+  assert.match(focus, /leap → fly/);
+  assert.doesNotMatch(focus, /land/);
+  const long = Array.from({ length: 32 }, (_, i) => ({ id: String(i), title: "Step " + i }));
+  const steps = { ...diagram, nodes: long,
+    edges: long.slice(1).map(({ id }, i) => ({ from: long[i].id, to: id })) };
+  assert.equal(new Set(answer$.diagramPositions(steps).map(p => JSON.stringify(p))).size, long.length);
+});
+
+test("bounded visual parsing preserves long answers, hidden examples, and unprocessed extra blocks", () => {
+  const text = "Detail.\n".repeat(900) + "\n" + asFence(comparison);
+  assert.equal(parseCanvasDocument(text, "en").blocks.length, 1);
+  assert.equal(parseCanvasDocument("X".repeat(160000) + "\n" + text, "en").blocks.length, 0);
+  const many = parseCanvasDocument(Array(9).fill(asFence(comparison)).join("\n\n"), "en");
+  assert.equal(many.blocks.length, 8);
+  assert.equal(many.markdown, asFence(comparison));
+  assert.equal(parseCanvasDocument(asFence(comparison).replace(/^/gm, "> "), "en").blocks.length, 0);
+});
+
+test("a visual reply is pinned once per block, never replaces edits, and coexists with a whole-reply note", () => {
+  const text = [asFence(comparison), asFence(comparison)].join("\n\n");
+  const { blocks } = parseCanvasDocument(text, "zh");
+  const first = answer$.pinCanvasAnswer(createCanvasBoard(), replySource, blocks[0]);
+  assert.equal(first.nodes.length, 2);
+  const edited = updateCanvasNode(first, first.nodes[0].id, { x: 999, markdown: "edited" });
+  assert.equal(answer$.pinCanvasAnswer(edited, replySource, blocks[0]), edited);
+  const both = answer$.pinCanvasAnswer(edited, replySource, blocks[1]);
+  assert.equal(both.nodes.length, 4);
+  assert.equal(both.nodes[0].markdown, "edited");
+  assert.equal(board$.addCanvasReply(both, "summary", text, replySource).nodes.length, 5);
+  assert.equal(answer$.pinnedAnswerIds(both, { ...replySource, sessionKey: "elsewhere" }, blocks[0].id).length, 0);
+  const copy = duplicateCanvasNode(first, first.nodes[0].id);
+  assert.equal(answer$.pinnedAnswerIds(copy.board, replySource, blocks[0].id).length, 2);
+});
+
+test("visual loops are labels only, excluded from upstream references, execution and copies, removed with nodes", () => {
+  const { blocks: [diagram, table] } = parseCanvasDocument([
+    asFence({ view: "diagram", title: "Transitions", nodes: [{id:"a",title:"A"},{id:"b",title:"B"}],
+      edges:[{from:"a",to:"b",label:"enter"},{from:"b",to:"a",label:"retry"}] }),
+    "", "|A|B|", "|-|-|", "|1|2|",
+  ].join("\n"), "en");
+  const pinned = answer$.pinCanvasAnswer(createCanvasBoard(), replySource, diagram);
+  assert.equal(pinned.visualEdges.length, 2);
+  assert.equal(pinned.edges.length, 0);
+  const [a,b] = pinned.nodes;
+  assert.deepEqual(getCanvasIncomingNodes(pinned, a.id), []);
+  assert.deepEqual(graph$.planDownstreamExecution(pinned, a.id, false), []);
+  assert.ok(canConnectCanvasNodes(pinned, b.id, a.id));
+  assert.deepEqual(removeCanvasNodes(pinned, [a.id]).visualEdges, []);
+  const tab = answer$.pinCanvasAnswer(pinned, replySource, table);
+  assert.equal(tab.nodes[2].kind, "table");
+  const copy = duplicateCanvasNode(tab, tab.nodes[2].id);
+  assert.equal(copy.board.nodes.at(-1).source, undefined);
+});

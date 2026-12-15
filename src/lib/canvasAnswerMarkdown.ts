@@ -1,0 +1,78 @@
+import { toString } from "mdast-util-to-string";
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
+import { readCanvasAnswer, type CanvasAnswer } from "./canvasAnswer";
+
+const parser = unified().use(remarkParse).use(remarkGfm);
+const maxDocument = 160_000;
+const maxBlock = 40_000;
+const canvasFence = /^ {0,3}(?:`{3,}|~{3,})[ \t]*present_canvas[ \t]*\r?$/im;
+export interface CanvasDocument {
+  markdown: string;
+  blocks: CanvasAnswer[];
+}
+
+// Only the live, public surface is redacted while a structured block is incomplete.
+// The final projection falls back to the original source on any parse failure.
+export function streamingAnswerText(text: string) {
+  const start = text.search(canvasFence);
+  return start < 0 ? text : text.slice(0, start).trimEnd();
+}
+
+function blockId(index: number, raw: string) {
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i++) hash = Math.imul(hash ^ raw.charCodeAt(i), 16777619);
+  return `visual-${index}-${(hash >>> 0).toString(36)}`;
+}
+
+/** Project only top-level, complete Markdown blocks from a visible final. Leave ordinary Markdown intact. */
+export function parseCanvasDocument(markdown: string, language: "zh" | "en"): CanvasDocument {
+  const blocks: CanvasAnswer[] = [];
+  if (!markdown || markdown.length > maxDocument ||
+      !/present_canvas|mermaid|\|[ \t]*:?-|-[ \t]*\|/i.test(markdown)) return { markdown, blocks };
+  const hidden: Array<[number, number]> = [];
+  let heading = "";
+  try {
+    for (const node of parser.parse(markdown).children) {
+      if (blocks.length >= 8) break;
+      if (node.type === "heading") {
+        heading = toString(node).trim().slice(0, 100);
+        continue;
+      }
+      if (node.type !== "code" && node.type !== "table") continue;
+      const start = node.position?.start.offset;
+      const end = node.position?.end.offset;
+      if (start === undefined || end === undefined || end - start > maxBlock) continue;
+      const raw = markdown.slice(start, end);
+      const id = blockId(blocks.length, raw);
+      if (node.type === "table") {
+        const [columns, ...rows] = node.children.map(row => row.children.map(c => toString(c, { includeHtml: false }).trim()));
+        const title = heading || columns.slice(0, 3).join(" · ").slice(0, 100) || (language === "zh" ? "数据表" : "Table");
+        const table = readCanvasAnswer({ view: "table", title, columns, rows }, id);
+        if (table) blocks.push(table);
+        continue;
+      }
+      const lang = node.lang?.toLowerCase();
+      const fence = raw.match(/^(`{3,}|~{3,})/)?.[1];
+      const closing = raw.slice(raw.lastIndexOf("\n") + 1);
+      if (!fence || !/^ {0,3}(?:`{3,}|~{3,})[ \t]*\r?$/.test(closing) ||
+          !closing.trim().startsWith(fence) || !node.value.trim() || node.meta) continue;
+      if (lang === "mermaid") {
+        blocks.push({ id, view: "mermaid", code: node.value,
+          title: heading || (language === "zh" ? "关系图" : "Diagram") });
+      } else if (lang === "present_canvas") {
+        let decoded: unknown;
+        try { decoded = JSON.parse(node.value); } catch { continue; }
+        const answer = readCanvasAnswer(decoded, id);
+        if (!answer) continue;
+        blocks.push(answer);
+        hidden.push([start, end]);
+      }
+    }
+  } catch {
+    return { markdown, blocks: [] };
+  }
+  for (const [start, end] of hidden.reverse()) markdown = markdown.slice(0, start) + markdown.slice(end);
+  return { markdown: hidden.length ? markdown.trim() : markdown, blocks };
+}
