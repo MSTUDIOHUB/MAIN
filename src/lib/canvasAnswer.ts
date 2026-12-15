@@ -2,6 +2,8 @@ import {
   createCanvasNodeId, type CanvasBoard, type CanvasNode, type CanvasPoint, type CanvasReplySource,
 } from "./canvasBoard";
 import { buildTable, tableToMarkdown } from "./canvasTable";
+import { isLocalNode, type LocalGraph } from "./canvasCompute";
+import { appendExperiment, experimentSnapshot, readComputation, readImpact } from "./canvasExperiments";
 
 interface AnswerBase {
   /** Assigned by the Markdown projection, never by the provider. */
@@ -32,7 +34,11 @@ export interface CanvasMermaid extends AnswerBase {
   view: "mermaid";
   code: string;
 }
-export type CanvasAnswer = CanvasComparison | CanvasDiagram | CanvasAnswerTable | CanvasMermaid;
+export interface CanvasExperiment extends AnswerBase {
+  view: "compute" | "impact";
+  graph: LocalGraph;
+}
+export type CanvasAnswer = CanvasComparison | CanvasDiagram | CanvasAnswerTable | CanvasMermaid | CanvasExperiment;
 export interface CanvasAnswerTarget {
   source: CanvasReplySource;
   answer: CanvasAnswer;
@@ -50,12 +56,16 @@ function cell(value: unknown): value is string | number {
     : typeof value === "string" && value.length <= 1024 && !value.includes("\0");
 }
 
-/** This is a data-only answer format. No URLs, operations, host ids or executable bindings are interpreted. */
-export function readCanvasAnswer(value: unknown, id: string): CanvasAnswer | null {
+/** Only data and named local operations are accepted, never code, tool calls or host identities. */
+export function readCanvasAnswer(value: unknown, id: string, language: "zh" | "en" = "zh"): CanvasAnswer | null {
   if (!fields(value) || !text(value.title, 120) || (value.version !== undefined && value.version !== 1)
       || (value.summary !== undefined && !text(value.summary, 480))) return null;
   const keys = ["version", "view", "title", "summary"];
   const base = { id, title: value.title.trim(), ...(value.summary ? { summary: value.summary.trim() } : {}) };
+  if (value.view === "compute" || value.view === "impact") {
+    const graph = value.view === "compute" ? readComputation(value) : readImpact(value, language);
+    return graph ? { ...base, view: value.view, graph } : null;
+  }
   if (value.view === "compare" && fields(value, [...keys, "options"])) {
     const { options } = value;
     if (!Array.isArray(options) || options.length < 2 || options.length > 6) return null;
@@ -94,7 +104,8 @@ export function readCanvasAnswer(value: unknown, id: string): CanvasAnswer | nul
 }
 
 /** Text snapshot for a composer draft. A selection never substitutes the entire comparison. */
-export function canvasAnswerMarkdown(answer: CanvasAnswer, selected?: number): string {
+export function canvasAnswerMarkdown(answer: CanvasAnswer, selected?: number, language: "zh" | "en" = "zh"): string {
+  if ("graph" in answer) return [answer.title, experimentSnapshot(answer.graph, language)].join("\n\n");
   const parts = [answer.title];
   if (answer.summary && selected === undefined) parts.push(answer.summary);
   switch (answer.view) {
@@ -167,7 +178,7 @@ export function diagramPositions(diagram: CanvasDiagram, stepX = 338, stepY = 23
 }
 
 export function pinnedAnswerIds(board: CanvasBoard, source: CanvasReplySource, blockId: string): string[] {
-  return board.nodes.filter(node => (node.kind === "note" || node.kind === "table") &&
+  return board.nodes.filter(node => (node.kind === "note" || node.kind === "table" || isLocalNode(node)) &&
     node.source?.sessionKey === source.sessionKey && node.source.turnId === source.turnId &&
     node.source.messageId === source.messageId && node.source.blockId === blockId).map(node => node.id);
 }
@@ -181,6 +192,7 @@ export function pinCanvasAnswer(
   const x = (48 - board.viewport.x) / board.viewport.zoom;
   const y = board.nodes.reduce((bottom, node) => Math.max(bottom, node.y + (node.height ?? 320) + 84),
     (64 - board.viewport.y) / board.viewport.zoom);
+  if ("graph" in answer) return appendExperiment(board, answer.graph, { x, y }, source);
   const added: CanvasNode[] = [];
   let visualEdges = board.visualEdges;
   if (answer.view === "table") {

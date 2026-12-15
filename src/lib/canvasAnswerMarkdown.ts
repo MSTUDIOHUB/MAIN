@@ -64,7 +64,7 @@ export function parseCanvasDocument(markdown: string, language: "zh" | "en"): Ca
       } else if (lang === "present_canvas") {
         let decoded: unknown;
         try { decoded = JSON.parse(node.value); } catch { continue; }
-        const answer = readCanvasAnswer(decoded, id);
+        const answer = readCanvasAnswer(decoded, id, language);
         if (!answer) continue;
         blocks.push(answer);
         hidden.push([start, end]);

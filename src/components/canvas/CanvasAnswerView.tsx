@@ -9,6 +9,7 @@ import { IconArrowRight, IconArrowUp, IconCanvas, IconCheck, IconClose, IconConv
 import MermaidBlock from "../MermaidBlock";
 import { useEffectiveThemeMode } from "../useThemePalette";
 import { buildVisualEdges, visualEdgeTypes } from "./CanvasVisualEdge";
+import CanvasExperimentView from "./CanvasExperimentView";
 import "./CanvasAnswerView.css";
 
 interface Props {
@@ -18,7 +19,9 @@ interface Props {
   pinned: boolean;
   error: string | null;
   loading: boolean;
-  onOpenFullCanvas: (layout?: CanvasPoint[]) => void;
+  workspace?: string;
+  onPreviewFile: (path: string, line?: number) => void;
+  onOpenFullCanvas: (answer: CanvasAnswer, layout?: CanvasPoint[]) => void;
   onRetry: () => void;
   onClose: () => void;
   onReturn: () => void;
@@ -121,7 +124,11 @@ function AnswerTable({ table, selected, onSelect, zh }: SelectionProps & { table
 }
 
 export default function CanvasAnswerView(props: Props) {
-  const { answer, boardName, language, onClose, onReturn, onDraft, onOpenFullCanvas, onRetry, error, pinned, loading } = props;
+  const { boardName, language, onClose, onReturn, onDraft, onOpenFullCanvas, onRetry, error, pinned, loading } = props;
+  const [answer, setAnswer] = useState(props.answer);
+  const [busy, setBusy] = useState(false);
+  const interactive = "graph" in answer;
+  const noWorkspace = answer.view === "impact" && !props.workspace;
   const zh = language === "zh";
   const [selected, setSelected] = useState<number>();
   const [scale, setScale] = useState(1);
@@ -144,8 +151,8 @@ export default function CanvasAnswerView(props: Props) {
         <IconArrowRight className="size-4 rotate-180" /><span>{zh ? "原回复" : "Reply"}</span>
       </button>
       <span className="canvas-answer-scope">{boardName}</span>
-      <button type="button" className="canvas-answer-board" title={boardAction} disabled={loading || Boolean(error)}
-        onClick={() => onOpenFullCanvas(layout.current)} data-testid="open-full-canvas">
+      <button type="button" className="canvas-answer-board" title={boardAction} disabled={loading || Boolean(error) || busy || noWorkspace}
+        onClick={() => onOpenFullCanvas(answer, layout.current)} data-testid="open-full-canvas">
         <IconCanvas className="size-4" aria-hidden="true" /><span>{zh ? "完整画布" : "Full canvas"}</span>
       </button>
     </header>
@@ -155,7 +162,9 @@ export default function CanvasAnswerView(props: Props) {
         {zh ? "会话预览" : "Answer preview"}
         <span>·</span>
         {answer.view === "compare" ? (zh ? "方案对比" : "Comparison")
-          : answer.view === "table" ? (zh ? "数据表" : "Table") : (zh ? "关系图" : "Diagram")}
+          : answer.view === "table" ? (zh ? "数据表" : "Table")
+          : answer.view === "compute" ? (zh ? "本地试算" : "Local calculation")
+          : answer.view === "impact" ? (zh ? "依赖分析" : "Dependencies") : (zh ? "关系图" : "Diagram")}
       </div>
       <h2 ref={titleRef} tabIndex={-1}>{answer.title}</h2>
       {answer.summary && <p>{answer.summary}</p>}
@@ -176,6 +185,9 @@ export default function CanvasAnswerView(props: Props) {
         <button type="button" onClick={() => setSelected(undefined)} title={zh ? "取消选择" : "Clear selection"}><IconClose className="size-4" /></button>
       </div>}
     </> : <div className="canvas-answer-scroll">
+      {interactive && (!loading || answer.view === "compute" || !!error) && <CanvasExperimentView graph={answer.graph} language={language}
+        workspace={props.workspace} onPreview={props.onPreviewFile} onBusy={setBusy} startScan={!loading && !pinned}
+        onChange={update => setAnswer(current => "graph" in current ? { ...current, graph: update(current.graph) } : current)} />}
       {answer.view === "compare" && <div className="canvas-alternatives">
         {answer.options.map((item, index) => <button key={index} type="button" className="canvas-alternative"
           aria-pressed={selected === index} onClick={() => setSelected(index === selected ? undefined : index)}>
@@ -207,8 +219,14 @@ export default function CanvasAnswerView(props: Props) {
     </div>}
     <footer className="canvas-answer-footer">
       <span>{answer.view === "diagram" ? (zh ? "说明性连线，不参与执行" : "Illustrative links only")
+        : interactive && pinned ? (zh ? "完整画布会定位已保存的节点" : "Full canvas returns to your saved nodes")
+        : answer.view === "impact" && answer.graph.nodes.length > 1 ? (zh ? "静态引用仅供排查，耗时为估算" : "Static references only. Times are estimates.")
+        : answer.view === "impact" ? (zh ? "仅统计静态引用，点击路径可查看源码" : "Static references only. Open a path to inspect its source.")
+        : interactive ? (zh ? "本地即时计算，引用保留当前数值" : "Computed locally. Quotes capture current values.")
         : (zh ? "引用后可在会话中编辑" : "Edit the quote before sending")}</span>
-      <button type="button" className="canvas-answer-quote" onClick={() => onDraft(canvasAnswerMarkdown(answer, selected))}
+      <button type="button" className="canvas-answer-quote"
+        disabled={busy || noWorkspace || (answer.view === "impact" && !answer.graph.nodes.some(n => n.kind === "impact" && n.snapshot))}
+        onClick={() => onDraft(canvasAnswerMarkdown(answer, selected, language))}
         data-testid="quote-canvas-answer">
         <IconConversation className="size-4" />{referenceLabel}
       </button>

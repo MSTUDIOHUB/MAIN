@@ -5,8 +5,14 @@ import { IconArrowRight, IconCanvas, IconChevronRight, IconClose } from "../Icon
 import "./CanvasAnswerCapsule.css";
 
 function describe(answer: CanvasAnswer, zh: boolean) {
-  if (answer.summary) return answer.summary;
+  if (answer.summary && answer.view !== "impact") return answer.summary;
   switch (answer.view) {
+    case "compute":
+      return zh ? "调整参数，立即查看计算结果。" : "Adjust parameters and see the result locally.";
+    case "impact": {
+      const entry = answer.graph.nodes.find(n => n.kind === "impact");
+      return (entry?.path || answer.title) + (zh ? " · 打开后在本地扫描引用" : " · Open to scan references locally");
+    }
     case "compare":
       return zh ? `保留了 ${answer.options.length} 个候选方案，可并排比较并引用到会话。`
         : `Compare ${answer.options.length} alternatives and bring your choice into the conversation.`;
@@ -42,6 +48,8 @@ export default function CanvasAnswerCapsule({ language, blocks, source, onOpen, 
   const active = answer.id === activeId;
   const label = answer.view === "compare"
     ? (zh ? "在画布中比较" : "Compare in Canvas")
+    : answer.view === "impact" ? (zh ? "在画布中分析" : "Analyze in Canvas")
+    : answer.view === "compute" ? (zh ? "在画布中试算" : "Calculate in Canvas")
     : (zh ? "在画布中查看" : "View in Canvas");
   return <section className="canvas-result" data-testid="canvas-answer-capsule" data-block-id={answer.id}
     data-message-id={source.messageId} data-current={active || undefined} aria-label={answer.title}>

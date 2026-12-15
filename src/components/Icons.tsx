@@ -10,6 +10,9 @@ export const IconCanvas = createIcon(<><rect x="3" y="3" width="7" height="7" rx
 export const IconArrowRight = createIcon(<path d="M4 12h16m-7-7 7 7-7 7" />);
 export const IconConversation = createIcon(<><path d="M7 4h10a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4H9l-5 3v-4a4 4 0 0 1-1-3V8a4 4 0 0 1 4-4Z"/><path d="M8 9h8m-8 4h5"/></>);
 export const IconFocusView = createIcon(<><path d="M3 9V5a2 2 0 0 1 2-2h4m6 0h4a2 2 0 0 1 2 2v4m0 6v4a2 2 0 0 1-2 2h-4m-6 0H5a2 2 0 0 1-2-2v-4"/><rect x="8" y="8" width="8" height="8" rx="2"/></>);
+export const IconCalculate = createIcon(<><rect x="3" y="2.5" width="18" height="19" rx="4" /><path d="M7 7h10M7 12h4m-2-2v4m4-2h4m-10 4 3 3m0-3-3 3m6-3h4m-4 3h4" /></>);
+export const IconParameter = createIcon(<><path d="M3 7h4m4 0h10M3 17h10m4 0h4" /><circle cx="9" cy="7" r="2.6" /><circle cx="15" cy="17" r="2.6" /></>);
+export const IconCondition = createIcon(<><path d="m12 2 9.5 10-9.5 10L2.5 12Z" /><path d="m8.5 12 2.3 2.3 4.7-4.8" /></>);
 export const IconRelations = createIcon(<><rect x="3" y="9" width="6" height="6" rx="1.5"/><rect x="15" y="3" width="6" height="6" rx="1.5"/><rect x="15" y="15" width="6" height="6" rx="1.5"/><path d="M9 12h1q2 0 2-2V8a2 2 0 0 1 2-2h1m-6 6h1q2 0 2 2v2a2 2 0 0 0 2 2h1"/></>);
 export const IconFile = createIcon(<><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" /><polyline points="13 2 13 9 20 9" /></>);
 export const IconCheck = createIcon(<polyline points="20 6 9 17 4 12" />);

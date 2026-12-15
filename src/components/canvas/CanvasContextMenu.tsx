@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { XYPosition } from "@xyflow/react";
 import type { CanvasNode } from "../../lib/canvasBoard";
+import { isImpactPath } from "../../lib/canvasImpact";
 import {
-  IconChat, IconExternalLink, IconFile, IconFileJson, IconFileTable, IconFileText,
+  IconCalculate, IconRelations, IconChat, IconExternalLink, IconFile, IconFileJson, IconFileTable, IconFileText,
   IconFolderPlus, IconGlobe, IconImageIcon, IconPlus, IconRefresh, IconSave, IconSettings,
   IconTool, IconTrash, IconZap,
 } from "../Icons";
@@ -12,6 +13,8 @@ export type CanvasContextMenuTarget =
   | { type: "node"; node: CanvasNode; flowPosition: XYPosition };
 
 export type CanvasContextMenuAction =
+  | { type: "compute"; flowPosition: XYPosition }
+  | { type: "impact"; path: string }
   | { type: "new-table"; flowPosition: XYPosition }
   | { type: "new-note"; flowPosition: XYPosition }
   | { type: "new-tool"; flowPosition: XYPosition }
@@ -168,6 +171,11 @@ export default function CanvasContextMenu({
             <span>{copy.newNote}</span>
           </button>
           <button type="button" role="menuitem" className="canvas-context-item"
+            onClick={() => fire({ type: "compute", flowPosition: target.flowPosition })}>
+            <IconCalculate className="canvas-glyph" aria-hidden="true" />
+            <span>{language === "zh" ? "计算与交互" : "Interactive nodes"}</span>
+          </button>
+          <button type="button" role="menuitem" className="canvas-context-item"
             onClick={() => fire({ type: "new-tool", flowPosition: target.flowPosition })}>
             <IconTool className="canvas-glyph" aria-hidden="true" />
             <span>{copy.newTool}</span>
@@ -195,6 +203,13 @@ export default function CanvasContextMenu({
         </>
       ) : (
         <>
+          {target.node.kind === "file" && isImpactPath(target.node.path) && (
+            <button type="button" role="menuitem" className="canvas-context-item"
+              onClick={() => { if (target.node.kind === "file") fire({ type: "impact", path: target.node.path }); }}>
+              <IconRelations className="canvas-glyph" aria-hidden="true" />
+              <span>{language === "zh" ? "分析依赖" : "Analyze dependencies"}</span>
+            </button>
+          )}
           {(target.node.kind === "table" || target.node.kind === "note" || target.node.kind === "tool") && (
             <button type="button" role="menuitem" className="canvas-context-item"
               onClick={() => fire({ type: "run-node", nodeId: target.node.id })}>

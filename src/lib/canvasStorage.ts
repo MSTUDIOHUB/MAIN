@@ -1,6 +1,18 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { CanvasAssetKind, CanvasAssetMeta, CanvasBoard } from "./canvasBoard";
 import { webFetch } from "./ipc";
+import type { ImpactSnapshot } from "./canvasImpact";
+
+const activeScans = new Map<string, Promise<ImpactSnapshot>>();
+
+export function scanCanvasDependencies(workspace: string, path: string): Promise<ImpactSnapshot> {
+  const key = JSON.stringify([workspace, path]);
+  const running = activeScans.get(key);
+  if (running) return running;
+  const scan = invoke<ImpactSnapshot>("canvas_dependency_graph", { workspace, path }).finally(() => activeScans.delete(key));
+  activeScans.set(key, scan);
+  return scan;
+}
 
 export interface StoredCanvasBoard {
   revision: number;

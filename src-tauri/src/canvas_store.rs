@@ -16,7 +16,7 @@ use tauri::{AppHandle, Manager};
 
 const GLOBAL_SCOPE: &str = "__MAIN_GLOBAL_CHAT__";
 const MIN_BOARD_SCHEMA_VERSION: u32 = 1;
-const BOARD_SCHEMA_VERSION: u32 = 2;
+const BOARD_SCHEMA_VERSION: u32 = 3;
 const MAX_NODE_DIMENSION: f64 = 20_000.0;
 const MAX_TABLE_COLUMNS: usize = 64;
 const MAX_TABLE_ROWS: usize = 2000;
@@ -59,6 +59,8 @@ struct Node {
     height: Option<f64>,
     #[serde(rename = "title")]
     _title: String,
+    source: Option<NoteSource>,
+    unit: Option<String>,
     #[serde(flatten)]
     content: NodeContent,
 }
@@ -66,10 +68,36 @@ struct Node {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum NodeContent {
+    Parameter {
+        value: f64,
+        min: f64,
+        max: f64,
+        step: f64,
+    },
+    Constant {
+        value: f64,
+    },
+    Calculate {
+        op: String,
+    },
+    Check {
+        op: String,
+        threshold: f64,
+    },
+    Display {},
+    Impact {
+        path: String,
+        direction: String,
+        depth: u8,
+        #[serde(rename = "includeTypes")]
+        _include_types: bool,
+        #[serde(rename = "focusPath")]
+        focus_path: Option<String>,
+        snapshot: Option<crate::canvas_impact::ImpactSnapshot>,
+    },
     Note {
         #[serde(rename = "markdown")]
         _markdown: String,
-        source: Option<NoteSource>,
         #[serde(default, rename = "prompt")]
         _prompt: Option<String>,
         #[serde(default, rename = "modelRef")]
@@ -77,9 +105,10 @@ enum NodeContent {
     },
     File {
         path: String,
+        #[serde(default, rename = "referenceLine")]
+        reference_line: Option<u32>,
     },
     Table {
-        source: Option<NoteSource>,
         columns: Vec<TableColumn>,
         rows: Vec<TableRow>,
         #[serde(default, rename = "prompt")]
@@ -168,6 +197,8 @@ struct Edge {
     id: String,
     source: String,
     target: String,
+    #[serde(default, rename = "targetHandle")]
+    port: Option<String>,
 }
 
 struct CanvasStore(Connection);
@@ -300,33 +331,114 @@ fn invalid_board(message: &str) -> String {
     format!("CANVAS_INVALID_BOARD: {message}")
 }
 
+fn is_local(node: &NodeContent) -> bool {
+    matches!(
+        node,
+        NodeContent::Parameter { .. }
+            | NodeContent::Constant { .. }
+            | NodeContent::Calculate { .. }
+            | NodeContent::Check { .. }
+            | NodeContent::Display { .. }
+            | NodeContent::Impact { .. }
+    )
+}
+
+fn valid_input(source: &NodeContent, target: &NodeContent, port: Option<&str>) -> bool {
+    use NodeContent::*;
+    let number = matches!(
+        source,
+        Parameter { .. } | Constant { .. } | Calculate { .. } | Impact { .. }
+    );
+    match target {
+        Parameter { .. } | Constant { .. } => false,
+        Calculate { .. } => number && matches!(port, Some("left" | "right")),
+        Check { .. } => number && port == Some("value"),
+        Display { .. } => (number || matches!(source, Check { .. })) && port == Some("value"),
+        Impact { .. } => false,
+        Note { .. } | Table { .. } | Tool { .. } => port.is_none(),
+        _ => !is_local(source) && port.is_none(),
+    }
+}
+
 fn validate_node_content(scope: &str, content: &NodeContent) -> Result<(), String> {
     match content {
-        NodeContent::File { path } => {
+        NodeContent::Parameter {
+            value,
+            min,
+            max,
+            step,
+        } => {
+            if min.abs() > 1e9
+                || max.abs() > 1e9
+                || min >= max
+                || value < min
+                || value > max
+                || !(1e-6..=1e9).contains(step)
+                || *step > max - min + 1e-12
+                || (max - min) / step > 2000.0 + 1e-8
+                || ((value - min) - ((value - min) / step).round() * step).abs()
+                    > 1e-8 + value.abs() * f64::EPSILON
+            {
+                return Err(invalid_board("Invalid parameter range or step."));
+            }
+        }
+        NodeContent::Constant { value } => {
+            if value.abs() > 1e9 {
+                return Err(invalid_board("Invalid constant."));
+            }
+        }
+        NodeContent::Calculate { op } => {
+            if !matches!(
+                op.as_str(),
+                "add" | "subtract" | "multiply" | "divide" | "min" | "max"
+            ) {
+                return Err(invalid_board("Invalid arithmetic operation."));
+            }
+        }
+        NodeContent::Check { op, threshold } => {
+            if threshold.abs() > 1e9 || !matches!(op.as_str(), "gte" | "lte" | "gt" | "lt" | "eq") {
+                return Err(invalid_board("Invalid comparison."));
+            }
+        }
+        NodeContent::Display {} => {}
+        NodeContent::Impact {
+            path,
+            direction,
+            depth,
+            snapshot,
+            focus_path,
+            ..
+        } => {
+            if scope == GLOBAL_SCOPE
+                || !matches!(direction.as_str(), "dependents" | "dependencies")
+                || *depth > 3
+                || !crate::canvas_impact::supported(path)
+            {
+                return Err(invalid_board("Invalid project dependency query."));
+            }
+            validate_file_path(path)?;
+            if let Some(data) = snapshot {
+                data.validate(path)?;
+            }
+            if focus_path.as_ref().is_some_and(|focus| {
+                !snapshot
+                    .as_ref()
+                    .is_some_and(|graph| graph.paths.contains(focus))
+            }) {
+                return Err(invalid_board("Unknown selected dependency."));
+            }
+        }
+        NodeContent::File {
+            path,
+            reference_line,
+        } => {
+            if reference_line.is_some_and(|line| !(1..=1_048_577).contains(&line)) {
+                return Err(invalid_board("Invalid import line."));
+            }
             if scope == GLOBAL_SCOPE {
                 return Err(invalid_board("A global board cannot contain project files."));
             }
             validate_file_path(path)?;
-        }
-        NodeContent::Note {
-            source: Some(source),
-            ..
-        }
-        | NodeContent::Table {
-            source: Some(source),
-            ..
-        } if !valid_identity(&source.session_key)
-            || source
-                .block_id
-                .as_deref()
-                .is_some_and(|id| !valid_identity(id))
-            || !valid_identity(&source.message_id)
-            || source
-                .turn_id
-                .as_deref()
-                .is_some_and(|id| !valid_identity(id)) =>
-        {
-            return Err(invalid_board("Invalid reply source."));
         }
         NodeContent::Note { .. } => {}
         NodeContent::Table {
@@ -428,6 +540,7 @@ fn validate_board(scope: &str, value: &Value) -> Result<(), String> {
         return Err(invalid_board("Invalid viewport."));
     }
     let mut node_ids = HashSet::new();
+    let mut contents = HashMap::new();
     for node in &board.nodes {
         if !valid_identity(&node.id)
             || !node.x.is_finite()
@@ -440,14 +553,43 @@ fn validate_board(scope: &str, value: &Value) -> Result<(), String> {
         if !node_ids.insert(node.id.as_str()) {
             return Err(invalid_board("Duplicate node identity."));
         }
+        if node.source.as_ref().is_some_and(|source| {
+            !valid_identity(&source.session_key)
+                || !valid_identity(&source.message_id)
+                || source
+                    .block_id
+                    .as_deref()
+                    .is_some_and(|id| !valid_identity(id))
+                || source
+                    .turn_id
+                    .as_deref()
+                    .is_some_and(|id| !valid_identity(id))
+        }) {
+            return Err(invalid_board("Invalid reply source."));
+        }
+        if is_local(&node.content)
+            && (board.schema_version < 3
+                || node
+                    .unit
+                    .as_deref()
+                    .is_some_and(|s| !valid_identity(s) || s.chars().count() > 24))
+        {
+            return Err(invalid_board("Invalid computation schema or unit."));
+        }
+        contents.insert(node.id.as_str(), &node.content);
         validate_node_content(scope, &node.content)?;
     }
     let mut edge_ids = HashSet::new();
     let mut pairs = HashSet::new();
+    let mut occupied = HashSet::new();
     for edge in &board.edges {
         if !valid_identity(&edge.id)
             || !edge_ids.insert(edge.id.as_str())
-            || !pairs.insert((edge.source.as_str(), edge.target.as_str()))
+            || !pairs.insert((
+                edge.source.as_str(),
+                edge.target.as_str(),
+                edge.port.as_deref(),
+            ))
             || edge.source == edge.target
             || !node_ids.contains(edge.source.as_str())
             || !node_ids.contains(edge.target.as_str())
@@ -456,11 +598,21 @@ fn validate_board(scope: &str, value: &Value) -> Result<(), String> {
                 "Edges must be unique, connect two distinct existing nodes.",
             ));
         }
+        let port = edge.port.as_deref();
+        if !valid_input(
+            contents[edge.source.as_str()],
+            contents[edge.target.as_str()],
+            port,
+        ) || port.is_some_and(|key| !occupied.insert((edge.target.as_str(), key)))
+        {
+            return Err(invalid_board("Invalid or occupied computation input."));
+        }
     }
     // Illustrations can loop, but must never enter the execution adjacency list.
     for visual in &board.visual_edges {
         let edge = &visual.edge;
         if !valid_identity(&edge.id)
+            || edge.port.is_some()
             || !edge_ids.insert(edge.id.as_str())
             || !node_ids.contains(edge.source.as_str())
             || !node_ids.contains(edge.target.as_str())
@@ -693,6 +845,98 @@ mod tests {
     }
 
     #[test]
+    fn expanded_import_lines_are_optional_and_one_based() {
+        let temp = tempfile::tempdir().unwrap();
+        let scope = temp.path().to_str().unwrap();
+        let mut board = board_v2(vec![file("view", "src/View.tsx")], vec![]);
+        assert!(validate_board(scope, &board).is_ok());
+        board["nodes"][0]["referenceLine"] = json!(25);
+        assert!(validate_board(scope, &board).is_ok());
+        for invalid in [json!(-1), json!(0), json!(1.2), json!(1_048_578)] {
+            board["nodes"][0]["referenceLine"] = invalid;
+            assert!(validate_board(scope, &board).is_err());
+        }
+    }
+
+    #[test]
+    fn typed_canvas_ports_and_dependency_snapshots_survive_a_real_sqlite_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let scope = temp.path().to_str().unwrap();
+        let database = temp.path().join("state.sqlite3");
+        let mut store = CanvasStore::open(&database).unwrap();
+        let snapshot = json!({
+            "kind":"modules","paths":["src/input.ts","src/ui.tsx"],"root":0,
+            "links":[[1,0,46,true]],"unresolved":0,"skipped":0,"truncated":false,"capturedAt":4567
+        });
+        let nodes = vec![
+            json!({"id":"src","kind":"impact","x":0,"y":0,"title":"Impact","path":"src/input.ts",
+                "direction":"dependents","depth":0,"includeTypes":true,"snapshot":snapshot,"focusPath":"src/ui.tsx",
+                "source":{"sessionKey":"s","messageId":"m","blockId":"block"}}),
+            json!({"id":"p","kind":"parameter","x":1,"y":0,"title":"Time","min":1,"max":60,
+                "step":1,"value":8,"unit":"min"}),
+            json!({"id":"cost","kind":"calculate","x":2,"y":0,"title":"Estimate","op":"multiply","unit":"min"}),
+            json!({"id":"budget","kind":"check","x":3,"y":0,"title":"Budget","op":"lte","threshold":120}),
+            json!({"id":"pass","kind":"display","x":4,"y":0,"title":"Result"}),
+            json!({"id":"base","kind":"constant","x":5,"y":0,"title":"Base","value":0}),
+            note("prompt"),
+        ];
+        let wire = |id: &str, source: &str, target: &str, port: &str| json!({"id":id,"source":source,"target":target,"targetHandle":port});
+        let mut value = board_v2(
+            nodes,
+            vec![
+                wire("a", "src", "cost", "left"),
+                wire("b", "p", "cost", "right"),
+                wire("c", "cost", "budget", "value"),
+                wire("d", "budget", "pass", "value"),
+                edge("e", "pass", "prompt"),
+            ],
+        );
+        value["schemaVersion"] = json!(3);
+        store.save(scope, 0, value.clone()).unwrap();
+        drop(store);
+        let mut store = CanvasStore::open(&database).unwrap();
+        assert_eq!(store.load(scope).unwrap().unwrap().board, value);
+        assert!(store.save(GLOBAL_SCOPE, 0, value.clone()).is_err());
+
+        // Disconnected inputs are editable, and both operands may use the same number.
+        let mut general = value.clone();
+        general["nodes"].as_array_mut().unwrap().remove(0);
+        general["edges"][0]["source"] = json!("p");
+        store.save(GLOBAL_SCOPE, 0, general.clone()).unwrap();
+        general["edges"].as_array_mut().unwrap().remove(0);
+        store.save(GLOBAL_SCOPE, 1, general).unwrap();
+
+        for (pointer, bad) in [
+            ("/schemaVersion", json!(2)),
+            ("/nodes/0/direction", json!("commands")),
+            ("/nodes/0/depth", json!(4)),
+            ("/nodes/0/focusPath", json!("unrelated")),
+            ("/nodes/0/snapshot/root", json!(1)),
+            ("/nodes/0/snapshot/links", json!([[0, 5, 1, true]])),
+            (
+                "/nodes/0/snapshot/links",
+                json!([[1, 0, 1, true], [1, 0, 2, false]]),
+            ),
+            ("/nodes/0/snapshot/paths/1", json!("../secret.ts")),
+            ("/nodes/1/step", json!(0.0001)),
+            ("/nodes/1/value", json!(8.5)),
+            ("/nodes/1/value", json!(72)),
+            ("/nodes/2/op", json!("eval")),
+            ("/nodes/3/op", json!("execute")),
+            ("/edges/0/targetHandle", json!("right")),
+            ("/edges/1/targetHandle", json!("value")),
+            ("/edges/2/source", json!("prompt")),
+            ("/edges/3/source", json!("prompt")),
+            ("/edges/4/target", json!("base")),
+        ] {
+            let mut invalid = value.clone();
+            *invalid.pointer_mut(pointer).unwrap() = bad;
+            assert!(store.save(scope, 1, invalid).is_err(), "{pointer}");
+        }
+        assert_eq!(store.load(scope).unwrap().unwrap().board, value);
+    }
+
+    #[test]
     fn preserves_visual_loops_without_permitting_execution_cycles() {
         let temp = tempfile::tempdir().unwrap();
         let mut store = CanvasStore::open(&temp.path().join("state.sqlite3")).unwrap();
@@ -761,7 +1005,7 @@ mod tests {
         let ftp_web = board_v2(vec![web("w1", "ftp://example.com/a")], vec![]);
         let junk_web = board_v2(vec![web("w1", "not a url")], vec![]);
         let mut unknown_version = valid.clone();
-        unknown_version["schemaVersion"] = json!(3);
+        unknown_version["schemaVersion"] = json!(4);
         let mut zero_version = valid.clone();
         zero_version["schemaVersion"] = json!(0);
         for bad_board in [

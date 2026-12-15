@@ -1,3 +1,4 @@
+import { localNames } from "../../lib/canvasCompute";
 import { NodeToolbar, Position, useStore } from "@xyflow/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { AppConfig } from "../../lib/appTypes";
@@ -49,6 +50,7 @@ const PROMPT_COPY = {
     direct: "直连",
     hops: (distance: number) => `${distance} 跳`,
     kind: {
+      ...localNames.zh,
       note: "笔记",
       file: "文件",
       table: "表格",
@@ -72,6 +74,7 @@ const PROMPT_COPY = {
     direct: "direct",
     hops: (distance: number) => `${distance} hops`,
     kind: {
+      ...localNames.en,
       note: "Note",
       file: "File",
       table: "Table",

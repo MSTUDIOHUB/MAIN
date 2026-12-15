@@ -1,4 +1,5 @@
 import type { AttachedFile } from "./attachments";
+import { availableInput, isLocalNode, type InputPort, type LocalNode } from "./canvasCompute";
 
 export interface CanvasDraftRequest {
   id: string;
@@ -18,7 +19,7 @@ export interface CanvasViewport {
   zoom: number;
 }
 
-interface CanvasNodeBase {
+export interface CanvasNodeBase {
   id: string;
   x: number;
   y: number;
@@ -48,6 +49,8 @@ export interface CanvasNoteNode extends CanvasNodeBase {
 export interface CanvasFileNode extends CanvasNodeBase {
   kind: "file";
   path: string;
+  /** Navigate to the import in this snapshot. This never narrows the file binding. */
+  referenceLine?: number;
 }
 
 export interface CanvasTableColumn {
@@ -125,6 +128,7 @@ export interface CanvasToolNode extends CanvasNodeBase {
 }
 
 export type CanvasNode =
+  | LocalNode
   | CanvasNoteNode
   | CanvasFileNode
   | CanvasTableNode
@@ -136,10 +140,12 @@ export interface CanvasEdge {
   id: string;
   source: string;
   target: string;
+  /** Stable socket identity for local calculations, independent of node position. */
+  targetHandle?: InputPort;
 }
 
 export interface CanvasBoard {
-  schemaVersion: 1 | 2;
+  schemaVersion: 1 | 2 | 3;
   nodes: CanvasNode[];
   edges: CanvasEdge[];
   /** Illustrations may contain cycles. Never used for data flow or execution. */
@@ -190,7 +196,7 @@ function normalizeToolNode(node: CanvasToolNode): CanvasToolNode {
   };
 }
 
-/** Upgrades a stored board to schema v2 without altering valid node data. */
+/** Existing boards stay on v2 until an interactive node is added. */
 export function normalizeCanvasBoard(board: CanvasBoard): CanvasBoard {
   const viewport = board.viewport;
   const viewportOk = !!viewport && Number.isFinite(viewport.x) && Number.isFinite(viewport.y) &&
@@ -205,13 +211,14 @@ export function normalizeCanvasBoard(board: CanvasBoard): CanvasBoard {
     }
     return node;
   });
-  if (board.schemaVersion === 2 && !nodesChanged && Array.isArray(board.edges) && viewportOk) return board;
+  const schemaVersion = board.schemaVersion === 3 || nodes.some(isLocalNode) ? 3 : 2;
+  if (board.schemaVersion === schemaVersion && !nodesChanged && Array.isArray(board.edges) && viewportOk) return board;
   const ids = new Set(nodes.map(node => node.id));
   const edges = (Array.isArray(board.edges) ? board.edges : [])
     .filter(edge => ids.has(edge.source) && ids.has(edge.target));
   return {
     ...board,
-    schemaVersion: 2,
+    schemaVersion,
     nodes,
     edges,
     viewport: viewportOk ? viewport : { x: 0, y: 0, zoom: 1 },
@@ -252,17 +259,26 @@ export function wouldCreateCanvasCycle(board: CanvasBoard, sourceId: string, tar
   return false;
 }
 
-export function canConnectCanvasNodes(board: CanvasBoard, sourceId: string, targetId: string): boolean {
-  if (sourceId === targetId) return false;
-  const ids = new Set(board.nodes.map(node => node.id));
-  if (!ids.has(sourceId) || !ids.has(targetId)) return false;
-  if (board.edges.some(edge => edge.source === sourceId && edge.target === targetId)) return false;
-  return !wouldCreateCanvasCycle(board, sourceId, targetId);
+function resolveConnection(board: CanvasBoard, sourceId: string, targetId: string, port?: string | null) {
+  const source = board.nodes.find(node => node.id === sourceId);
+  const target = board.nodes.find(node => node.id === targetId);
+  if (!source || !target || wouldCreateCanvasCycle(board, sourceId, targetId)) return null;
+  if (isLocalNode(target)) {
+    const targetHandle = availableInput(board, source, target, port);
+    return targetHandle ? { source: sourceId, target: targetId, targetHandle } : null;
+  }
+  if (port || (isLocalNode(source) && !["note", "table", "tool"].includes(target.kind))) return null;
+  if (board.edges.some(edge => edge.source === sourceId && edge.target === targetId)) return null;
+  return { source: sourceId, target: targetId };
 }
 
-export function addCanvasEdge(board: CanvasBoard, sourceId: string, targetId: string): CanvasBoard {
-  if (!canConnectCanvasNodes(board, sourceId, targetId)) return board;
-  return { ...board, edges: [...board.edges, { id: createCanvasNodeId(), source: sourceId, target: targetId }] };
+export function canConnectCanvasNodes(board: CanvasBoard, sourceId: string, targetId: string, port?: string | null): boolean {
+  return !!resolveConnection(board, sourceId, targetId, port);
+}
+
+export function addCanvasEdge(board: CanvasBoard, sourceId: string, targetId: string, port?: string | null): CanvasBoard {
+  const edge = resolveConnection(board, sourceId, targetId, port);
+  return edge ? { ...board, edges: [...board.edges, { id: createCanvasNodeId(), ...edge }] } : board;
 }
 
 /** Connects every valid source to the target; invalid or duplicate links are skipped. */
@@ -330,7 +346,7 @@ export function duplicateCanvasNode(board: CanvasBoard, nodeId: string): { board
   const id = createCanvasNodeId();
   const base = { ...node, id, x: node.x + 32, y: node.y + 32 };
   let copy: CanvasNode = base;
-  if (base.kind === "note") {
+  if (base.kind === "note" || isLocalNode(base)) {
     const { source: _source, ...rest } = base;
     copy = rest;
   } else if (base.kind === "table") {
@@ -361,6 +377,7 @@ export function updateCanvasNode(
     | Partial<CanvasWebNode>
     | Partial<CanvasAssetNode>
     | Partial<CanvasFileNode>
+    | Partial<LocalNode>
     | Partial<CanvasToolNode>,
 ): CanvasBoard {
   const index = board.nodes.findIndex(node => node.id === nodeId);

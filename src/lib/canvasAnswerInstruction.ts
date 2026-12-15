@@ -1,13 +1,22 @@
-/** Shared by normal replies and the optional first-response chat path. No tool grant. */
+/** Shared by final answers and the optional first-response chat path. No tool grant. */
 export const CANVAS_ANSWER_INSTRUCTION = [
   "[MAIN CANVAS · final Markdown answers only]",
-  "When a visual helps, proactively give a short written conclusion followed by a visual. Skip simple replies and respect requested output formats. Prefer native cards for alternatives, native nodes for processes, dependencies and feedback loops. Use a Markdown table for data or Mermaid for specialized diagrams.",
-  "For native visuals choose ONE of these fenced JSON formats, with real content in the reply language.",
+  "When a visual helps, proactively give 1–2 sentences in plain language and ONE fenced present_canvas JSON object with localized titles. Skip simple replies. Respect requested formats. Label assumptions. Canvas is never a tool call, approval or evidence of execution. Never include code, host IDs or scan results in the object.",
+  "Compare 2–6 options with matching metric names. Show processes or loops with 2–32 unique nodes. Summary, metrics, details and labels optional. Markdown tables and Mermaid are also supported.",
   "```present_canvas",
   '{"view":"compare","title":"…","summary":"…","options":[{"title":"…","detail":"…","metrics":{"…":"…"}},{"title":"…","detail":"…"}]}',
   "```",
   "```present_canvas",
   '{"view":"diagram","title":"…","nodes":[{"id":"a","title":"…","detail":"…"},{"id":"b","title":"…"}],"edges":[{"from":"a","to":"b","label":"…"}]}',
   "```",
-  "Use 2–6 options with matching metric names or 2–32 nodes with unique IDs. Summary, metrics, node details and labels optional. Label estimates and distinguish them from observations. Display only. Never a tool call, approval or evidence of execution.",
+  "For adjustable numeric scenarios or numeric limits choose compute. Model exactly the requested variable as a parameter. Preserve constraints and units, and keep fixed assumptions constant. Use 2–24 acyclic nodes with short ASCII IDs. Include a parameter (≤2000 steps) and calculate (add/subtract/multiply/divide/min/max), check (lte/lt/gte/gt/eq) or display (input). Units optional.",
+  "```present_canvas",
+  '{"view":"compute","title":"…","nodes":[{"id":"n","kind":"parameter","title":"数量","min":1,"max":50,"step":1,"value":5},{"id":"m","kind":"constant","title":"单项","value":3},{"id":"t","kind":"calculate","title":"合计","op":"multiply","left":"n","right":"m"},{"id":"ok","kind":"check","title":"限额","input":"t","op":"lte","threshold":20}]}',
+  "```",
+  "PRIORITY: For dependency or change-impact questions with a known project-relative JS/TS path or Unity Assets/ or Packages/ .cs/.asmdef/.asmref, choose impact, including when estimating review time. Never guess a file count. This UI works even in Chat with no tools. The user clicks the card to scan local relative imports or explicit assembly references. Do not ask for scan permission or claim a scan ran.",
+  "Use the exact path. dependents = who imports it, dependencies = what it imports. depth 1 for direct, 2 or 3 for indirect, 0 for all. includeTypes false excludes type-only imports. Unity uses assembly-level references only.",
+  "```present_canvas",
+  '{"view":"impact","title":"…","path":"src/example.ts","direction":"dependents","depth":1,"includeTypes":true}',
+  "```",
+  'Only if the user asks to estimate review time, add "review":{"minutesPerFile":8,"budgetMinutes":120} inside the impact object, using their numbers. This card already computes totals. No second visual.',
 ].join("\n");

@@ -585,6 +585,63 @@ fn reference_evidence(
     result
 }
 
+fn project_index(project: &Path) -> (Vec<Package>, AssemblyIndex) {
+    let (packages, complete, dependency_metadata_complete) = locked_packages(project);
+    let mut index = AssemblyIndex {
+        definitions: Vec::new(),
+        directories: HashMap::new(),
+        complete,
+        dependency_metadata_complete,
+        remaining_entries: MAX_INDEX_ENTRIES,
+    };
+    index.collect(&project.join("Assets"), None);
+    for (position, package) in packages.iter().enumerate() {
+        index.collect(&package.root, Some(position));
+    }
+    (packages, index)
+}
+
+/// An explicit assembly boundary is required. Never infer class-level dependencies
+/// from filenames, namespaces or membership in a predefined assembly.
+pub(crate) fn canvas_assembly_graph(
+    project: &Path,
+    path: &str,
+) -> Result<crate::canvas_impact::ImpactSnapshot, String> {
+    let (_, index) = project_index(project);
+    let owner = index
+        .owner(&project.join(path), project)
+        .map_err(|_| "CANVAS_IMPACT_AMBIGUOUS")?
+        .ok_or("CANVAS_IMPACT_NO_ASSEMBLY")?;
+    let mut result = crate::canvas_impact::ImpactSnapshot::new("assemblies");
+    result.truncated = !index.complete;
+    let mut ids = HashMap::new();
+    for assembly in &index.definitions {
+        let file = relative_name(project, &assembly.path).ok_or("CANVAS_IMPACT_UNSUPPORTED")?;
+        if !assembly.references_complete || assembly.has_precompiled_references {
+            result.skipped += 1;
+        }
+        ids.insert(&assembly.path, result.paths.len());
+        result.paths.push(file);
+    }
+    result.root = ids[&owner.path];
+    for (from, assembly) in index.definitions.iter().enumerate() {
+        let mut targets = BTreeSet::new();
+        for reference in &assembly.references {
+            let mut matches = index.matches_reference(reference);
+            match matches.next() {
+                Some(target) if matches.next().is_none() => {
+                    targets.insert(ids[&target.path]);
+                }
+                _ => result.unresolved += 1,
+            }
+        }
+        for to in targets {
+            result.add_link((from, to, 0, false));
+        }
+    }
+    Ok(result)
+}
+
 pub fn inspect_unity_assembly_dependencies(
     project: &Path,
     source_paths: &[String],
@@ -610,18 +667,7 @@ pub fn inspect_unity_assembly_dependencies(
             sources.push(relative);
         }
     }
-    let (packages, complete, dependency_metadata_complete) = locked_packages(&project);
-    let mut index = AssemblyIndex {
-        definitions: Vec::new(),
-        directories: HashMap::new(),
-        complete,
-        dependency_metadata_complete,
-        remaining_entries: MAX_INDEX_ENTRIES,
-    };
-    index.collect(&project.join("Assets"), None);
-    for (position, package) in packages.iter().enumerate() {
-        index.collect(&package.root, Some(position));
-    }
+    let (packages, index) = project_index(&project);
     let mut rows = Vec::new();
     let mut complete = index.complete;
     let multiple_source_paths = sources.len() > 1;

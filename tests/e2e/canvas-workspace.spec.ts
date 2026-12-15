@@ -75,7 +75,8 @@ test.beforeEach(async ({ page, answerText, globalAnswer, appearance }) => {
     const webFetchCalls: string[] = [];
     const assetCalls: Array<{ command: string; sourcePath?: string; fileName?: string }> = [];
     const streamCalls: Array<Record<string, unknown>> = [];
-    Object.assign(window, { canvasFixture: { pickerCalls, metadataCalls, webFetchCalls, assetCalls, streamCalls } });
+    const dependencyScans: string[] = [];
+    Object.assign(window, { canvasFixture: { pickerCalls, metadataCalls, webFetchCalls, assetCalls, streamCalls, dependencyScans } });
     const assetStorageKey = `${storagePrefix}assets`;
     const readAssetMap = (): Record<string, { meta: Record<string, unknown>; content: Record<string, unknown> }> =>
       JSON.parse(sessionStorage.getItem(assetStorageKey) || "{}");
@@ -135,7 +136,7 @@ test.beforeEach(async ({ page, answerText, globalAnswer, appearance }) => {
             case "list_plan_documents":
               return [];
             case "list_directory":
-              return ["design/gameplay.md", "engine/gameplay.md", "config/balance.json", "missing.md", "../outside.md"]
+              return ["design/gameplay.md", "engine/gameplay.md", "config/balance.json", "src/lib/canvasBoard.ts", "missing.md", "../outside.md"]
                 .map(path => ({ name: path.split("/").pop(), path: `${workspace}/${path}`, is_dir: false }));
             case "finalize_legacy_session_import":
               return 0;
@@ -171,6 +172,7 @@ test.beforeEach(async ({ page, answerText, globalAnswer, appearance }) => {
               if (title.includes("asset") || title.includes("素材") || !args.options?.defaultPath) {
                 return ["/tmp/main-e2e-external/design-brief.md"];
               }
+              if (title.includes("dependencies")) return `${studio}/src/lib/canvasBoard.ts`;
               return paths.map(path => `${studio}/${path}`);
             }
             case "get_file_metadata":
@@ -230,12 +232,28 @@ test.beforeEach(async ({ page, answerText, globalAnswer, appearance }) => {
             case "mcp_stdio_stop_server":
               return true;
             case "read_file_window": {
+              if (workspace === studio && args.path === "src/App.tsx" && args.startLine === 25) {
+                const content = 'import { createCanvasBoard } from "./lib/canvasBoard"';
+                return { path: args.path, content, contentVersion: "source-version", startLine: 25, endLine: 25,
+                  totalLines: 25, totalChars: content.length, returnedChars: content.length, truncated: false, nextStartLine: null };
+              }
               if (workspace !== studio || args.path !== "notes/backlog.md") throw new Error("Unexpected preview request.");
               const content = "# Project backlog preview";
               return {
                 path: args.path, content, contentVersion: "test-file-version",
                 startLine: 1, endLine: 1, totalLines: 1, totalChars: content.length,
                 returnedChars: content.length, truncated: false, nextStartLine: null,
+              };
+            }
+            case "canvas_dependency_graph": {
+              dependencyScans.push(args.path);
+              if (workspace !== studio || args.path !== "src/lib/canvasBoard.ts") throw new Error("CANVAS_IMPACT_ENTRY_UNREADABLE");
+              if ((window as any).scanProject) return (window as any).scanProject(args.path);
+              return {
+                root: 0, kind: "modules", capturedAt: Date.now(),
+                paths: [args.path, "src/App.tsx", "src/Types.ts", "src/view/Editor.tsx", "src/lib/canvasCompute.ts"],
+                links: [[1, 0, 25, false], [2, 0, 7, true], [3, 1, 13, false], [3, 2, 14, false], [0, 4, 2, false]],
+                unresolved: 1, skipped: 0, truncated: false,
               };
             }
             case "load_canvas_board":
@@ -496,11 +514,12 @@ test("keeps a Canvas draft and its exact file references when changing links and
       text: (button.textContent ?? "").trim(),
       label: button.getAttribute("aria-label") ?? "",
     })));
-  expect(topbarButtons.length).toBe(6);
+  expect(topbarButtons.length).toBe(7);
   expect(topbarButtons.every(button => button.text === "")).toBe(true);
   expect(topbarButtons.map(button => button.label)).toEqual([
     "New note",
     "New table",
+    "Interactive nodes",
     "New external tool",
     "Add asset",
     "Add web",
@@ -714,7 +733,7 @@ test("supports Web and External Asset nodes in Global canvas with multi-hop DAG 
 
   await addNote(page, "Balance Synthesis", "Combine enemy stats from the combat wiki.");
   const noteCard = canvas.getByTestId("canvas-note-card").filter({ hasText: "Balance Synthesis" });
-  await expect(noteCard).toHaveCount(1);
+  await expect(noteCard).toBeInViewport({ ratio: .99 });
 
   await canvas.getByRole("button", { name: "New table", exact: true }).click();
   const tableCard = canvas.getByTestId("canvas-table-card");
@@ -1046,6 +1065,8 @@ test.describe("visual replies", () => {
     await expect(page.getByTestId("canvas-inspector")).toContainText("→ Movement · update");
     await expect(page.getByTestId("canvas-inspector")).toContainText("← Movement · next");
     await page.setViewportSize({ width: 820, height: 660 });
+    // Read drag coordinates after ResizeObserver has reframed the entire answer.
+    await expect(page.getByTestId("canvas-note-card").last()).toBeInViewport({ ratio: .99 });
     const pane = (await page.getByTestId("canvas-viewport").boundingBox())!;
     const handle = (await page.getByTestId("canvas-note-card").first().locator("h3").boundingBox())!;
     await page.mouse.move(handle.x + 10, handle.y + 6);
@@ -1193,5 +1214,275 @@ test.describe("invalid visual", () => {
     await expect(page.getByTestId("assistant-final")).toContainText("A usable conclusion.");
     await expect(page.getByTestId("open-canvas-answer")).toHaveCount(0);
     expect(await readFixtureBoard(page, studio)).toBeNull();
+  });
+});
+
+const dependencyAnswer = [
+  "Review dependents of the board model before changing it.", "", "```present_canvas",
+  JSON.stringify({ view: "impact", title: "Changing canvasBoard.ts", path: "src/lib/canvasBoard.ts",
+    direction: "dependents", depth: 2, includeTypes: true, review: { minutesPerFile: 8, budgetMinutes: 20 } }),
+  "```",
+].join("\n");
+
+test.describe("Interactive dependency answer", () => {
+  test.use({ answerText: dependencyAnswer });
+  test("keeps the chosen module when filtering type-only edges reveals a longer path", async ({ page }) => {
+    await page.exposeFunction("scanProject", (path: string) => ({
+      root: 0, kind: "modules", capturedAt: Date.now(), skipped: 0, truncated: false, unresolved: 0,
+      paths: [path, "src/Editor.tsx", "src/View.tsx"],
+      links: [[1, 0, 3, false], [2, 0, 6, true], [2, 1, 12, false]],
+    }));
+    await page.getByTestId("open-canvas-answer").click();
+    const row = page.getByRole("button", { name: "src/View.tsx" });
+    const chain = page.getByTestId("impact-chain");
+    await row.click();
+    await expect(chain).toContainText("View.tsx:6");
+    await page.getByRole("checkbox", { name: "Type-only" }).uncheck();
+    await expect(row).toHaveAttribute("aria-pressed", "true");
+    await expect(chain).toContainText("View.tsx:12");
+    await expect(chain).toContainText("Editor.tsx:3");
+    await page.getByTestId("quote-canvas-answer").click();
+    await expect(page.getByTestId("composer-textarea")).toHaveValue(/Selected · src\/View.tsx:12 → src\/Editor.tsx:3/);
+    expect(await page.evaluate(() => (window as any).canvasFixture.dependencyScans)).toHaveLength(1);
+  });
+  test("filters a local snapshot, solves a budget and saves the edited graph only on Full canvas", async ({ page }) => {
+    const open = page.getByTestId("open-canvas-answer");
+    await expect(open).toHaveText("Analyze in Canvas");
+    await open.click();
+    const view = page.getByTestId("canvas-answer-view");
+    const count = page.getByTestId("impact-count");
+    const card = (kind: string) => page.locator(`[data-kind="${kind}"][data-testid^="compute-"]`);
+    const cost = card("calculate").getByTestId("compute-output");
+    const check = card("check").getByTestId("compute-output");
+    await expect(count).toHaveText("3");
+    await expect(cost).toHaveText("24 min");
+    await expect(check).toHaveText("Fail");
+    await view.getByRole("button", { name: "src/view/Editor.tsx" }).click();
+    await expect(page.getByTestId("impact-chain")).toContainText("App.tsx:25");
+    await page.getByRole("checkbox", { name: "Type-only" }).uncheck();
+    await expect(count).toHaveText("2");
+    await expect(cost).toHaveText("16 min");
+    await expect(check).toHaveText("Pass");
+    await view.getByTestId("quote-canvas-answer").click();
+    await expect(page.getByTestId("composer-textarea")).toHaveValue(/16 min/);
+    await page.getByRole("combobox", { name: "Depth" }).selectOption("1");
+    await expect(count).toHaveText("1");
+    await page.getByRole("button", { name: "Dependencies", exact: true }).click();
+    await expect(page.getByTestId("impact-chain")).toContainText("canvasCompute.ts");
+    await page.getByRole("button", { name: "Dependents", exact: true }).click();
+    await page.getByRole("combobox", { name: "Depth" }).selectOption("2");
+    await page.getByTestId("compute-solve").click();
+    await expect(page.getByTestId("compute-apply")).toHaveText("Apply 10 min");
+    await page.getByTestId("compute-apply").click();
+    await expect(cost).toHaveText("20 min");
+    await expect(page.getByTestId("composer-textarea")).toHaveValue(/16 min/);
+    expect(await readFixtureBoard(page, studio)).toBeNull();
+    await view.getByTestId("open-full-canvas").click();
+    await expect(page.getByTestId("compute-card")).toHaveCount(4);
+    await expect(cost).toHaveText("20 min");
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.schemaVersion).toBe(3);
+    await page.getByTestId("canvas-reopen-preview").click();
+    await expect(view.getByTestId("impact-count")).toHaveText("3");
+    await expect(view.locator('[data-kind="calculate"]').getByTestId("compute-output")).toHaveText("24 min");
+    await view.getByTestId("open-full-canvas").click();
+    await expect(cost).toHaveText("20 min");
+    expect(await page.evaluate(() => (window as any).canvasFixture.dependencyScans)).toEqual(["src/lib/canvasBoard.ts"]);
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toHaveLength(0);
+    await page.reload();
+    await expect(count).toHaveText("2");
+    await expect(cost).toHaveText("20 min");
+    expect(await page.evaluate(() => (window as any).canvasFixture.dependencyScans)).toHaveLength(0);
+    await page.getByRole("button", { name: "src/view/Editor.tsx" }).click();
+    await page.getByTestId("impact-expand").click();
+    await expect(page.getByTestId("canvas-file-card")).toHaveCount(3);
+    const saved = await readFixtureBoard(page, studio);
+    expect(saved?.board.visualEdges?.map(r => r.label)).toEqual(["Import · L13", "Import · L25"]);
+    expect(saved?.board.edges).toHaveLength(3);
+    const app = page.getByTestId("canvas-file-card").filter({ hasText: "App.tsx" });
+    await expect(app).toContainText("src/App.tsx:25");
+    await expect(app).toBeInViewport();
+    await app.locator(".canvas-file-path").dblclick();
+    await expect(page.getByTestId("file-panel")).toContainText("createCanvasBoard");
+    await page.getByRole("button", { name: "Close file panel", exact: true }).click();
+    await page.getByRole("button", { name: "Fit canvas", exact: true }).click();
+    const expand = page.getByTestId("impact-expand");
+    await expect(expand).toBeInViewport();
+    await expand.click();
+    await expect(app).toBeInViewport();
+    await expect(page.getByTestId("canvas-file-card")).toHaveCount(3);
+  });
+});
+
+test("analyzes a dragged project module, opens the import line and keeps the snapshot if a refresh fails", async ({ page }) => {
+  await page.getByTestId("switch-to-canvas").click();
+  await page.getByRole("button", { name:"Browse project files" }).click();
+  const tree = page.getByTestId("file-panel");
+  const module = tree.getByTitle(studio + "/src/lib/canvasBoard.ts", {exact:true});
+  const viewport = page.getByTestId("canvas-viewport");
+  await module.dragTo(viewport, { targetPosition:{ x:75, y:180 } });
+  const reference = page.getByTestId("canvas-file-card");
+  await expect(reference).toHaveCount(1);
+  expect(await page.evaluate(() => (window as any).canvasFixture.dependencyScans)).toHaveLength(0);
+  await clickCardHeader(reference, "right");
+  await page.getByRole("menuitem", { name:"Analyze dependencies" }).click();
+  await expect(page.getByTestId("impact-count")).toHaveText("2");
+  await page.getByTestId("impact-chain").getByRole("button", { name:/App.tsx/ }).click();
+  await expect(tree).toContainText("createCanvasBoard");
+  await page.evaluate(() => { (window as any).scanProject = () => { throw new Error("CANVAS_IMPACT_ENTRY_UNREADABLE"); }; });
+  await page.getByTestId("impact-scan").click();
+  await expect(page.getByTestId("impact-panel").getByRole("alert")).toContainText("Previous snapshot retained");
+  await expect(page.getByTestId("impact-count")).toHaveText("2");
+  const saved = await readFixtureBoard(page,studio);
+  expect(saved?.board.edges).toEqual([]);
+  expect(saved?.board.nodes.map(n=>n.kind)).toEqual(["file","impact"]);
+});
+
+test("creates local nodes and edits parameter bounds from the toolbar without invoking a model", async ({ page }) => {
+  await page.getByTestId("switch-to-canvas").click();
+  const toolbar = page.getByTestId("canvas-new-compute");
+  await toolbar.click();
+  await page.getByTestId("add-review").click();
+  await expect(page.getByTestId("compute-card")).toHaveCount(4);
+  const count = page.locator('[data-testid="compute-card"][data-kind="parameter"]').filter({hasText:"Files to review"});
+  const total = page.locator('[data-kind="calculate"]').getByTestId("compute-output");
+  await expect(total).toHaveText("96 min");
+  await count.getByRole("slider").press("ArrowRight");
+  await expect(total).toHaveText("104 min");
+  await count.getByRole("button", {name:"Edit node"}).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Step").fill("0");
+  await dialog.getByRole("button", { name:"Save",exact:true }).click();
+  await expect(dialog.getByRole("alert")).toContainText("step");
+  await dialog.getByLabel("Step").fill("1");
+  await dialog.getByLabel("Maximum").fill("6");
+  await dialog.getByRole("button", { name:"Save",exact:true }).click();
+  await expect(total).toHaveText("48 min");
+  await page.locator('[data-kind="calculate"]').getByRole("button", {name:"Quote in chat"}).click();
+  await expect(page.getByTestId("composer-textarea")).toHaveValue(/48 min/);
+  await toolbar.click();
+  await page.getByTestId("add-display").click();
+  const result = page.locator('[data-kind="display"][data-testid="compute-card"]');
+  await expect(result).toContainText("Missing input");
+  expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toHaveLength(0);
+  await toolbar.click();
+  await page.getByRole("button", {name:"Choose file"}).click();
+  await expect(dialog.getByLabel("Project-relative path")).toHaveValue("src/lib/canvasBoard.ts");
+  await dialog.getByLabel(/Add a review estimate/).check();
+  await dialog.getByRole("button", {name:"Analyze", exact:true}).click();
+  await expect(page.getByTestId("impact-count")).toHaveText("2");
+  await expect(page.getByTestId("compute-card")).toHaveCount(9);
+});
+
+test.describe("Interactive numeric answers", () => {
+  test.use({ appearance:"light", answerText:[
+    "Adjust the number of packages below.", "```present_canvas",
+    JSON.stringify({view:"compute",title:"CI duration",nodes:[
+      {kind:"parameter",title:"Packages",id:"packages",min:1,max:20,step:1,value:5},
+      {kind:"constant",title:"Cost per package",id:"cost",value:3,unit:"min"},
+      {kind:"calculate",title:"Run time",id:"time",op:"multiply",left:"cost",right:"packages",unit:"min"},
+      {kind:"check",title:"Meets target",id:"ok",op:"lte",input:"time",threshold:12},
+      {kind:"display",title:"CI result",id:"verdict",input:"ok"},
+    ]}),"```",
+  ].join("\n") });
+  test("exposes a parameter and recomputes after edits and after reload", async ({ page }) => {
+    await page.getByRole("button",{name:"Calculate in Canvas"}).click();
+    const result = page.locator('[data-kind="display"]').getByTestId("compute-output");
+    await expect(result).toHaveText("Fail");
+    await page.getByRole("slider", {name:"Packages"}).press("ArrowLeft");
+    await expect(result).toHaveText("Pass");
+    await page.getByTestId("open-full-canvas").click();
+    await expect(page.getByTestId("compute-card")).toHaveCount(5);
+    await expect(result).toHaveText("Pass");
+    const constant = page.getByRole("spinbutton", { name:"Cost per package" });
+    await constant.fill("4");
+    await constant.press("Enter");
+    await expect(result).toHaveText("Fail");
+    await page.getByLabel("Operation", { exact:true }).selectOption("divide");
+    await expect(result).toHaveText("Pass");
+    await page.reload();
+    await expect(result).toHaveText("Pass");
+    await expect(page.locator('[data-kind="calculate"]').getByTestId("compute-output")).toHaveText("1 min");
+    expect(await page.evaluate(() => (window as any).canvasFixture.dependencyScans)).toHaveLength(0);
+  });
+});
+
+test.describe("Dependency answers in global chat", () => {
+  test.use({ globalAnswer:true, answerText:dependencyAnswer });
+  test("has no project access from a global answer", async ({ page }) => {
+    await selectSurface(page,"MAIN Canvas");
+    await page.getByTestId("workspace-sidebar").getByRole("button",{name:"Global chat",exact:true}).click();
+    await expect(page.getByText("Global draft board")).toBeVisible();
+    await page.getByTestId("open-canvas-answer").click();
+    await expect(page.getByTestId("impact-scan")).toBeDisabled();
+    await expect(page.getByTestId("open-full-canvas")).toBeDisabled();
+    await expect(page.getByTestId("impact-panel")).toContainText("A project session is required");
+    expect(await page.evaluate(() => (window as any).canvasFixture.dependencyScans)).toEqual([]);
+    expect(await readFixtureBoard(page,globalScope)).toBeNull();
+  });
+});
+
+test("connects two numeric ports by dragging, keeping operand order on reload", async ({ page }) => {
+  await page.getByTestId("switch-to-canvas").click();
+  const add = async (kind: string) => {
+    await page.getByTestId("canvas-new-compute").click();
+    await page.getByTestId("add-" + kind).click();
+    const card = page.locator(`[data-testid="compute-card"][data-kind="${kind}"]`);
+    await expect(card).toBeVisible();
+    return card;
+  };
+  const parameter = await add("parameter");
+  const constant = await add("constant");
+  const calc = await add("calculate");
+  await page.getByRole("button", {name:"Fit canvas",exact:true}).click();
+  await expect(parameter).toBeInViewport();
+  await expect(constant).toBeInViewport();
+  await expect(calc).toBeInViewport();
+  const connect = async (card: Locator, port: string) => {
+    const source = await waitForStableBox(page,card.locator(".react-flow__handle.source"));
+    const socket = await waitForStableBox(page, calc.locator(`[data-port="${port}"]`));
+    await page.mouse.move(source.x+source.width/2, source.y+source.height/2);
+    await page.mouse.down();
+    await page.mouse.move(socket.x+socket.width/2, socket.y+socket.height/2, {steps:20});
+    await page.mouse.up();
+  };
+  await connect(constant,"right");
+  await expect.poll(async ()=>(await readFixtureBoard(page,studio))?.board.edges[0]?.targetHandle).toBe("right");
+  await expect(calc).toContainText("Missing input");
+  await connect(parameter,"left");
+  await expect(calc.getByTestId("compute-output")).toHaveText("50");
+  await calc.getByLabel("Operation").selectOption("subtract");
+  await expect(calc.getByTestId("compute-output")).toHaveText("49");
+  await page.reload();
+  await expect(calc.getByTestId("compute-output")).toHaveText("49");
+  expect((await readFixtureBoard(page,studio))?.board.edges.map(e=>e.targetHandle)).toEqual(["right","left"]);
+});
+
+test.describe("Interactive import cycles", () => {
+  test.use({ appearance:"black", answerText:dependencyAnswer });
+  test("distinguishes a type-only cycle, and expands it into an illustration", async ({ page }) => {
+    await page.exposeFunction("scanProject", () => ({
+      kind:"modules", root:0, paths:["src/lib/canvasBoard.ts","src/lib/canvasCompute.ts"],
+      links:[[0,1,2,false],[1,0,1,true]], unresolved:0, skipped:0, truncated:false, capturedAt:Date.now(),
+    }));
+    await page.getByTestId("open-canvas-answer").click();
+    const cycle = page.getByTestId("impact-cycle");
+    await cycle.click();
+    await expect(page.getByTestId("impact-chain").getByRole("button")).toHaveCount(3);
+    const box = page.getByRole("checkbox", {name:"Type-only"});
+    await box.uncheck();
+    await expect(cycle).toHaveCount(0);
+    await expect(page.getByTestId("impact-count")).toHaveText("0");
+    await box.check();
+    await cycle.click();
+    await page.getByTestId("open-full-canvas").click();
+    await expect(cycle).toHaveAttribute("aria-pressed","true");
+    await page.getByTestId("impact-expand").click();
+    await expect(page.getByTestId("canvas-file-card")).toHaveCount(2);
+    const saved = await readFixtureBoard(page,studio);
+    const edges = saved?.board.visualEdges!;
+    expect(edges.map(e=>e.label)).toEqual(["Import · L2","Type · L1"]);
+    expect(edges[0].source).toBe(edges[1].target);
+    expect(edges[1].source).toBe(edges[0].target);
+    expect(saved?.board.edges).toHaveLength(3);
   });
 });

@@ -21,6 +21,7 @@ import ThemeStyles from "./components/ThemeStyles";
 import CanvasDivider, { CANVAS_SURFACE_KEY, readCanvasRatio, storeCanvasRatio } from "./components/canvas/CanvasDivider";
 import { useCanvasBoard } from "./components/canvas/useCanvasBoard";
 import type { CanvasAnswerTarget } from "./lib/canvasAnswer";
+import { evaluateCanvas, isLocalNode, localSnapshot } from "./lib/canvasCompute";
 import { addCanvasReply, canvasRelativeFilePath, getCanvasNoteFiles, type CanvasAssetMeta, type CanvasDraftRequest, type CanvasReplySource } from "./lib/canvasBoard";
 import { CANVAS_FILE_REFERENCE_ID_PREFIX } from "./lib/canvasFileReference";
 import { collectUpstreamContext, collectUpstreamNodesInOrder } from "./lib/canvasGraph";
@@ -859,13 +860,14 @@ export default function App() {
     setCanvasFocused(false);
   }, [activeSessionScope, currentSessionId]);
 
-  const importCanvasFiles = useCallback(async () => {
+  const importCanvasFiles = useCallback(async (purpose?: "dependency") => {
     if (!currentWorkspace) return [];
     const selected = await open({
       defaultPath: currentWorkspace,
-      multiple: true,
+      multiple: purpose !== "dependency",
       directory: false,
-      title: canvasLanguage === "en" ? "Add project files to canvas" : "添加项目文件到画布",
+      title: purpose === "dependency" ? (canvasLanguage === "en" ? "Analyze project dependencies" : "分析项目依赖")
+        : canvasLanguage === "en" ? "Add project files to canvas" : "添加项目文件到画布",
     });
     const paths = !selected ? [] : Array.isArray(selected) ? selected : [selected];
     const validPaths = await Promise.allSettled(paths.map(async path => {
@@ -917,12 +919,12 @@ export default function App() {
     return Array.from(new Map(assets.map(asset => [asset.assetId, asset])).values());
   }, [canvasLanguage, currentSessionId, currentWorkspace]);
 
-  const previewCanvasFile = useCallback((path: string) => {
+  const previewCanvasFile = useCallback((path: string, line?: number) => {
     const state = useAppStore.getState();
     if (currentWorkspace && state.currentWorkspace === currentWorkspace) {
       state.closeRightPanel();
       const exactPath = path.includes("/") ? path : `./${path}`;
-      void state.openFileViewer(exactPath, currentWorkspace);
+      void state.openFileViewer(exactPath, currentWorkspace, line || undefined);
     }
   }, [currentWorkspace]);
 
@@ -933,6 +935,16 @@ export default function App() {
     const owner = useAppStore.getState();
     if (owner.currentWorkspace !== currentWorkspace || owner.currentSessionId !== currentSessionId) return;
     const requestId = ++canvasDraftRequestId.current;
+
+    if (isLocalNode(node)) {
+      const frame = evaluateCanvas(board).get(node.id);
+      if (frame) setCanvasDraft({
+        id: String(requestId), workspace: currentWorkspace, sessionId: currentSessionId,
+        prompt: [canvasLanguage === "zh" ? "引用画布" : "Canvas reference", localSnapshot(frame, canvasLanguage)].join("\n"),
+        files: [], images: [], unavailable: [], append: true,
+      });
+      return;
+    }
 
     const upstreamEntries = collectUpstreamNodesInOrder(board, node.id);
     const isLegacyDirectFileOnlyNote =
