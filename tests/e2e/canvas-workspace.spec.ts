@@ -251,6 +251,10 @@ test.beforeEach(async ({ page, answerText, globalAnswer, appearance }) => {
                 returnedChars: content.length, truncated: false, nextStartLine: null,
               };
             }
+            case "shell_permission_preflight":
+            case "canvas_run_editmode":
+            case "cancel_unity_editor_operation":
+              return (window as any).passToEditor(command, args);
             case "canvas_code_structure": {
               structureScans.push(args.path);
               if (workspace !== studio) throw new Error("Unexpected workspace");
@@ -1706,5 +1710,243 @@ test.describe("C# structure in the project canvas", () => {
     await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.nodes.length).toBe(2);
     expect((await readFixtureBoard(page, studio))?.board.schemaVersion).toBe(4);
     expect(await structureScans(page)).toEqual([""]);
+  });
+});
+
+const reviewAnswer = (symbol: string) => [
+  "Check the test candidates before running.", "```present_canvas",
+  JSON.stringify({ view: "structure", title: "Changes & tests", symbol, review: true }), "```",
+].join("\n");
+
+test.describe("C# change review", () => {
+  test.use({ answerText: reviewAnswer("App.Init") });
+
+  test.beforeEach(async ({ page }) => {
+    await page.evaluate(() => {
+      const w = window as any;
+      const fixture = w.canvasFixture;
+      Object.assign(fixture, { changed: false, policy: "ask", editorCalls: [] });
+      w.scanStructure = () => {
+        const digest = (fixture.changed ? "b" : "a").repeat(64);
+        return {
+          scope: "", capturedAt: Date.now(), truncated: false, skipped: 0, ambiguous: 0,
+          revision: digest, editor: "Unity 2022.3", assemblies: [],
+          files: ["Assets/Entry.cs", "Assets/App.cs", "Assets/Tests/EditMode/Suite.cs", "Assets/Module.cs"]
+            .map((path, i) => ({ path, assembly: null, digest: i === 1 ? digest : "f".repeat(64) })),
+          types: ["Entry","App","Suite","Module"].map((name, file) => ({
+            name, file, namespace: "Example", line: 1, arity: 0, kind: "class",
+            methods: file === 2 ? [["First", 3], ["RollsBack", 16]] : [["Init", 2]],
+            methodHashes: file === 2 ? ["1","2"] : [file === 1 ? digest : "3"],
+            tests: file === 2 ? [[0,0],[1,0]] : [],
+          })),
+          links: [[0, 1, "calls", 31, "Awake", "Init"], [2, 1, "calls", 8, "First", "Init"],
+            [2, 1, "calls", 22, "RollsBack", "Init"],
+            ...(fixture.changed ? [] : [[1, 3, "calls", 12, "Init", "Stop"]])],
+        };
+      };
+      w.passToEditor = (cmd: string, args: any) => {
+        fixture.editorCalls.push({ cmd, args });
+        if (cmd === "shell_permission_preflight") return { command: args.command, decision: fixture.policy };
+        if (cmd === "cancel_unity_editor_operation") { fixture.stop?.(); return; }
+        if (fixture.wait) return new Promise((_, reject) => { fixture.stop = () => reject(Error("UNITY_OPERATION_CANCELED")); });
+        const cases = Object.fromEntries(args.names.map((name: string) =>
+          [name, [name.endsWith("RollsBack") && fixture.changed ? "failed" : "passed"]]));
+        if (fixture.incomplete) delete cases[args.names[0]];
+        return { report: { revision: args.revision, finishedAt: Date.now(), cases },
+          details: { "Example.Suite.RollsBack": "Local assertion only" } };
+      };
+    });
+  });
+
+  const editorCalls = (page: Page) => page.evaluate(() => (window as any).canvasFixture.editorCalls);
+  const settings = (page: Page, patch: Record<string, unknown>) =>
+    page.evaluate(update => { Object.assign((window as any).canvasFixture, update); }, patch);
+
+  test("moves between the review overview, test code and graph without losing the baseline", async ({ page }) => {
+    const t = (id: string) => page.getByTestId(id);
+    await t("open-canvas-answer").click();
+    await expect(t("review-case")).toHaveCount(2);
+    await t("structure-home").click();
+    await expect(t("review-picks")).toContainText("Init()");
+    await t("review-picks").getByRole("button").filter({ hasText: "Init()" }).click();
+    await t("structure-search").fill("Suite.RollsBack");
+    await t("structure-type").click();
+    await expect(t("review-definition")).toContainText("RollsBack()");
+    await t("structure-review-toggle").click();
+    await expect(t("structure-extras")).toBeChecked();
+    await settings(page, { changed: true });
+    await t("structure-scan").click();
+    await t("structure-review-toggle").click();
+    await expect(t("review-change")).toContainText("App.Init()");
+    await t("review-change").click();
+    await expect(t("review-case")).toHaveCount(2);
+    expect(await editorCalls(page)).toEqual([]);
+  });
+
+  test("distinguishes removed baseline calls, confirms the exact selection and quotes only snapshot evidence", async ({ page }) => {
+    const t = (id: string) => page.getByTestId(id);
+    await expect(t("open-canvas-answer")).toHaveText("Review changes in Canvas");
+    await t("open-canvas-answer").click();
+    await expect(t("review-case")).toHaveCount(2);
+    await t("review-site").filter({ hasText: "Entry.Awake" }).click();
+    await expect(t("file-panel")).toContainText("App.Initialize();");
+    await page.getByRole("button", { name: "Close file panel" }).click();
+    await settings(page, { changed: true });
+    await t("structure-scan").click();
+    await expect(t("review-change")).toContainText("App.Init()");
+    await expect(t("review-site").filter({ hasText: "Module.Stop" })).toBeDisabled();
+    expect(await editorCalls(page)).toEqual([]);
+    await t("review-run").click();
+    await expect(t("review-confirmation")).toContainText("Example.Suite.First");
+    await expect(t("open-full-canvas")).toBeDisabled();
+    await t("review-cancel").click();
+    expect((await editorCalls(page)).map((a: any) => a.cmd)).toEqual(["shell_permission_preflight"]);
+    await t("review-run").click();
+    await t("review-confirm").click();
+    await expect(t("review-status")).toContainText("1 passed · 1 failed");
+    await expect(t("review-failure")).toHaveText("Local assertion only");
+    const calls = await editorCalls(page);
+    expect(calls[2].args.permissionApproval).toMatchObject({ scope: "once", command: calls[1].args.command });
+    expect(calls[2].args.names).toEqual(["Example.Suite.First", "Example.Suite.RollsBack"]);
+    await t("quote-canvas-answer").click();
+    await expect(t("composer-textarea")).toHaveValue(/\[Failed\] Example.Suite.RollsBack.*Suite.cs:22/);
+    await expect(t("composer-textarea")).toHaveValue(/1 passed · 1 failed/);
+    await expect(t("composer-textarea")).toHaveValue(/Module.Stop.*12 \(baseline\)/);
+    await expect(t("composer-textarea")).not.toHaveValue(/Local assertion only/);
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toEqual([]);
+  });
+
+  test("preserves results and baseline in the board, blocks incomplete counts and marks stale after a rescan", async ({ page }) => {
+    const t = (id: string) => page.getByTestId(id);
+    await t("open-canvas-answer").click();
+    await t("structure-review-toggle").click();
+    await expect(t("structure-graph")).toBeVisible();
+    await t("structure-review-toggle").click();
+    await t("open-full-canvas").click();
+    await t("review-metric").selectOption("failures");
+    await expect(t("review-value")).toHaveText("Awaiting tests");
+    await t("review-check").click();
+    const check = page.locator('[data-testid="compute-card"][data-kind="check"]');
+    const verdict = check.getByTestId("compute-output");
+    await expect(check).toContainText("Awaiting tests");
+    await t("review-check").click();
+    await expect(check).toHaveCount(1);
+    const first = page.getByRole("checkbox", { name: "Example.Suite.First" });
+    await first.uncheck();
+    await t("review-run").click();
+    await expect(t("review-confirmation")).not.toContainText("Example.Suite.First");
+    await t("review-confirm").click();
+    await expect(t("review-status")).toContainText("1 passed");
+    await expect(t("review-status")).toContainText("1 method not run");
+    await expect(t("review-value")).toHaveText("Awaiting tests");
+    await first.check();
+    await t("review-run").click();
+    await t("review-confirm").click();
+    await expect(t("review-value")).toHaveText("0");
+    await expect(verdict).toHaveText("Pass");
+    await settings(page, { changed: true });
+    await t("structure-scan").click();
+    await expect(t("review-status")).toContainText("Stale results");
+    await expect(check).toContainText("Awaiting tests");
+    await expect(t("review-value")).toHaveText("Awaiting tests");
+    await t("review-run").click();
+    await t("review-confirm").click();
+    await expect(t("review-value")).toHaveText("1");
+    await expect(verdict).toHaveText("Fail");
+    await expect.poll(async () => {
+      const node = (await readFixtureBoard(page, studio))?.board.nodes[0];
+      return node?.kind === "structure" ? node.report?.cases["Example.Suite.RollsBack"]?.[0] : null;
+    }).toBe("failed");
+    expect(JSON.stringify(await readFixtureBoard(page, studio))).not.toContain("Local assertion only");
+    await page.reload();
+    await expect(t("review-value")).toHaveText("1");
+    await expect(verdict).toHaveText("Fail");
+    await expect(t("review-change")).toContainText("App.Init()");
+    await expect(t("review-failure")).toHaveCount(0);
+    expect(await structureScans(page)).toEqual([]);
+    await t("review-rebase").click();
+    await expect(t("review-change")).toHaveCount(0);
+    await page.evaluate(() => { (window as any).scanStructure = () => { throw Error("CANVAS_STRUCTURE_NOT_FOUND"); }; });
+    await t("structure-scan").click();
+    await expect(t("structure-panel").getByRole("alert")).toContainText("Previous snapshot retained");
+    await expect(check).toContainText("Awaiting tests");
+  });
+
+  test("denial, cancellation, and a partial report do not produce a verdict", async ({ page }) => {
+    const t = (id: string) => page.getByTestId(id);
+    await settings(page, { policy: "deny" });
+    await t("open-canvas-answer").click();
+    await t("review-run").click();
+    await expect(t("review-tests")).toContainText("did not allow");
+    expect(await editorCalls(page)).toHaveLength(1);
+    await settings(page, { policy: "ask", wait: true });
+    await t("review-run").click();
+    await t("review-confirm").click();
+    await t("review-stop").click();
+    await expect(t("review-tests")).toContainText("canceled");
+    const calls = await editorCalls(page);
+    expect(calls.at(-1).cmd).toBe("cancel_unity_editor_operation");
+    expect(calls.at(-1).args.operationId).toBe(calls.at(-2).args.operationId);
+    await settings(page, { wait: false, incomplete: true });
+    await t("review-run").click();
+    await t("review-confirm").click();
+    await expect(t("review-tests")).toContainText("No matching report");
+    await expect(t("review-status")).toHaveCount(0);
+    await expect(t("review-case").first()).toContainText("Not run");
+  });
+
+  test.describe("light, narrow preview", () => {
+    test.use({ appearance: "light", viewport: { width: 854, height: 661 } });
+    test("keeps test selection and confirmation inside the pane", async ({ page }) => {
+      const t = (id: string) => page.getByTestId(id);
+      await t("open-canvas-answer").click();
+      await t("review-run").click();
+      await expect(t("review-confirm")).toBeInViewport();
+      const panel = t("structure-panel");
+      for (const surface of [panel, panel.locator(".structure-body"), t("review-confirmation")])
+        expect(await surface.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+      await t("review-cancel").click();
+    });
+  });
+});
+
+
+// Explicit opt-in to a disposable Unity/Tuanjie project prepared for batch execution.
+// MAIN_MFRAMEWORK_ROOT remains a read-only scanner test.
+test.describe("MFramework EditMode", () => {
+  test.use({ appearance: "black", answerText: reviewAnswer("MFrameworkApp.Initialize") });
+  test("reviews three related methods and runs only those names through the native Editor", async ({ page }) => {
+    const copy = process.env.MAIN_MFRAMEWORK_EDITMODE_COPY;
+    test.skip(!copy, "Requires an isolated MFramework project and the matching Editor.");
+    test.setTimeout(320_000);
+    const { invokeRuntimeToolBridge } = await import("./runtimeToolBridge");
+    let runs = 0;
+    await page.exposeFunction("scanStructure", (path: string) => invokeRuntimeToolBridge(copy!, "canvas_code_structure", { path }));
+    await page.exposeFunction("passToEditor", async (cmd: string, args: any) => {
+      expect(args.workspace).toBe(studio);
+      expect(["shell_permission_preflight", "canvas_run_editmode"]).toContain(cmd);
+      if (cmd === "canvas_run_editmode") {
+        expect(args.names.map((n: string) => n.split(".").at(-1))).toEqual([
+          "InitializeAndShutdownFollowRegistrationOrder", "SameInstanceRegisteredUnderTwoKeysInitializesOnce",
+          "InitializationFailureRollsBackEarlierModules",
+        ]);
+        runs++;
+      }
+      return invokeRuntimeToolBridge(copy!, cmd, args);
+    });
+    const t = (id: string) => page.getByTestId(id);
+    await t("open-canvas-answer").click();
+    await expect(t("review-case")).toHaveCount(3);
+    await expect(t("review-path")).toContainText("MGameEntry.Awake");
+    await expect(t("review-path")).toContainText("IMFrameworkModule.Shutdown");
+    await t("review-run").click();
+    await expect(t("review-confirmation")).toContainText("MFrameworkCoreTests");
+    expect(runs).toBe(0);
+    await t("review-confirm").click();
+    await expect(t("review-status")).toContainText("3 passed · 0 failed", { timeout: 305_000 });
+    await t("open-full-canvas").click();
+    await t("review-metric").selectOption("failures");
+    await expect(t("review-value")).toHaveText("0");
+    expect(runs).toBe(1);
   });
 });

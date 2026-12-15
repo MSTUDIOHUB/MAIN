@@ -98,6 +98,11 @@ enum NodeContent {
         folder: Option<String>,
         selected: Option<usize>,
         snapshot: Option<crate::canvas_structure::StructureSnapshot>,
+        #[serde(default, rename = "review")]
+        _review: bool,
+        metric: Option<String>,
+        baseline: Option<crate::canvas_structure::StructureSnapshot>,
+        report: Option<crate::unity_editor::canvas_editmode::EditModeReport>,
     },
     Impact {
         path: String,
@@ -426,9 +431,13 @@ fn validate_node_content(scope: &str, content: &NodeContent) -> Result<(), Strin
             folder,
             selected,
             snapshot,
+            baseline,
+            metric,
+            report,
             ..
         } => {
             if scope == GLOBAL_SCOPE
+                || metric.as_deref().is_some_and(|m| m != "failures")
                 || !crate::canvas_structure::valid_entry(path)
                 || !matches!(relation.as_str(), "all" | "contracts" | "calls" | "uses")
                 || symbol
@@ -443,6 +452,21 @@ fn validate_node_content(scope: &str, content: &NodeContent) -> Result<(), Strin
             if let Some(data) = snapshot {
                 data.validate(path)?;
                 data.validate_trail(trail, *focus, method.as_deref())?;
+                if let Some(base) = baseline {
+                    base.validate(path)?;
+                    if base.scope != data.scope
+                        || base.revision.is_empty()
+                        || data.revision.is_empty()
+                    {
+                        return Err(invalid_board("Invalid code review baseline."));
+                    }
+                }
+                if report
+                    .as_ref()
+                    .is_some_and(|r| data.revision.is_empty() || !r.valid(data))
+                {
+                    return Err(invalid_board("Invalid EditMode history."));
+                }
                 if focus.is_some_and(|i| i >= data.types.len())
                     || method.as_ref().is_some_and(|name| {
                         !focus
@@ -464,7 +488,12 @@ fn validate_node_content(scope: &str, content: &NodeContent) -> Result<(), Strin
                 {
                     return Err(invalid_board("Unknown structure selection."));
                 }
-            } else if focus.is_some() || folder.is_some() || selected.is_some() {
+            } else if focus.is_some()
+                || folder.is_some()
+                || selected.is_some()
+                || baseline.is_some()
+                || report.is_some()
+            {
                 return Err(invalid_board("A structure selection requires a snapshot."));
             }
         }
@@ -977,6 +1006,66 @@ mod tests {
         }
         value["nodes"][0]["snapshot"]["links"][0][1] = json!(1234);
         assert!(validate_board(scope, &value).is_err());
+    }
+
+    #[test]
+    fn structure_reviews_store_one_baseline_and_matching_case_outcomes_without_logs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let scope = root.to_str().unwrap();
+        fs::create_dir(root.join("EditMode")).unwrap();
+        fs::write(
+            root.join("EditMode/Suite.cs"),
+            "class Suite { [Test] void Run(){ new App().Init(); } }",
+        )
+        .unwrap();
+        let app = root.join("App.cs");
+        fs::write(&app, "class App { public int Init()=>0; }").unwrap();
+        let before = crate::canvas_structure::scan_canvas_structure(&root, "").unwrap();
+        fs::write(&app, "class App { public int Init()=>1; }").unwrap();
+        let after = crate::canvas_structure::scan_canvas_structure(&root, "").unwrap();
+        let mut board = board_v2(
+            vec![json!({
+                "id":"root", "kind":"structure", "x":0, "y":0, "title":"Code", "path":"",
+                "relation":"calls", "includeExtras":false, "review":true, "metric":"failures",
+                "snapshot":after, "baseline":before,
+                "report":{"revision":after.revision,"finishedAt":after.captured_at,"cases":{"Suite.Run":["failed"]}}
+            })],
+            vec![],
+        );
+        board["schemaVersion"] = json!(4);
+        let database = root.join("canvas.sqlite3");
+        CanvasStore::open(&database)
+            .unwrap()
+            .save(scope, 0, board.clone())
+            .unwrap();
+        assert_eq!(
+            CanvasStore::open(&database)
+                .unwrap()
+                .load(scope)
+                .unwrap()
+                .unwrap()
+                .board,
+            board
+        );
+        for (path, bad) in [
+            ("/metric", json!("run")),
+            ("/review", json!("yes")),
+            ("/baseline/scope", json!("../other")),
+            ("/snapshot/revision", json!("bad")),
+            ("/snapshot/types/0/methodHashes", json!([])),
+            ("/report/cases", json!({"Different.Other":["passed"]})),
+            ("/report/cases", json!({"Suite.Run":["ok"]})),
+            ("/report/finishedAt", json!(0)),
+        ] {
+            let mut node = board.clone();
+            *node["nodes"][0].pointer_mut(path).unwrap() = bad;
+            assert!(validate_board(scope, &node).is_err(), "{path}");
+        }
+        board["nodes"][0]["report"]["revision"] = json!(before.revision);
+        assert!(validate_board(scope, &board).is_ok()); // Stale history is displayable.
+        board["nodes"][0]["report"]["log"] = json!("do not store");
+        assert!(validate_board(scope, &board).is_err());
     }
 
     #[test]

@@ -23,6 +23,7 @@ interface Props {
   onPreview: (path: string, line?: number) => void;
   onExpand?: (route: ImportRoute) => void;
   onExpandStructure?: (diagram: CanvasBoard) => void;
+  onAddZeroCheck?: (nodeId: string) => void;
   startScan?: boolean;
   onBusy?: (busy: boolean) => void;
 }

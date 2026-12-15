@@ -12,6 +12,7 @@ function describe(answer: CanvasAnswer, zh: boolean) {
     case "structure": {
       const entry = answer.graph.nodes.find(n => n.kind === "structure");
       const scope = entry?.symbol || entry?.path || (zh ? "当前项目" : "Current project");
+      if (entry?.review) return scope + (zh ? " · 查看直接调用和关联测试，确认后才运行" : " · Inspect direct calls and related tests. Run only after confirmation.");
       return scope + (zh ? " · 打开后在本地扫描 C# 类型，查看模块和调用关系" : " · Open to scan C# types, modules and calls locally");
     }
     case "impact": {
@@ -53,6 +54,8 @@ export default function CanvasAnswerCapsule({ language, blocks, source, onOpen, 
   const active = answer.id === activeId;
   const label = answer.view === "compare"
     ? (zh ? "在画布中比较" : "Compare in Canvas")
+    : answer.view === "structure" && answer.graph.nodes.some(n => n.kind === "structure" && n.review)
+      ? (zh ? "在画布中检查变更" : "Review changes in Canvas")
     : answer.view === "structure" ? (zh ? "在画布中查看结构" : "Explore in Canvas")
     : answer.view === "impact" ? (zh ? "在画布中分析" : "Analyze in Canvas")
     : answer.view === "compute" ? (zh ? "在画布中试算" : "Calculate in Canvas")

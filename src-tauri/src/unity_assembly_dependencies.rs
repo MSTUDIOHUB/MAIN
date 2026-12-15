@@ -695,6 +695,7 @@ pub(crate) fn structure_assemblies(
         snapshot
             .assemblies
             .push(crate::canvas_structure::StructureAssembly {
+                digest: assembly.version.trim_start_matches("sha256-").to_owned(),
                 path: relative_name(root, &assembly.path).unwrap_or_default(),
                 name: assembly.name.clone(),
                 references: targets.into_iter().collect(),

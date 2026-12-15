@@ -1,3 +1,5 @@
+import { analyzeReview, reviewText, type EditModeReport } from "./canvasStructureReview";
+
 /** Read-only static C# index produced by the workspace scanner, never by the model. */
 export type StructureKind = "inherits" | "implements" | "calls" | "creates" | "uses";
 export type RelationFilter = "all" | "contracts" | "calls" | "uses";
@@ -11,12 +13,18 @@ export interface StructureType {
   kind: "class" | "interface" | "struct" | "enum" | "record" | "delegate";
   line: number;
   methods: [name: string, line: number][];
+  methodHashes?: string[];
+  /** Zero denotes a plain test, a positive count denotes explicit TestCases,
+   * null represents a discovered test outside the runnable subset. */
+  tests?: [methodIndex: number, variants: number | null][];
 }
 export interface StructureSnapshot {
   scope: string;
   capturedAt: number;
-  files: { path: string; assembly: number | null }[];
-  assemblies: { name: string; path: string; references: number[]; external: number }[];
+  revision?: string;
+  editor?: string;
+  files: { path: string; assembly: number | null; digest?: string }[];
+  assemblies: { name: string; path: string; digest?: string; references: number[]; external: number }[];
   types: StructureType[];
   links: StructureLink[];
   skipped: number;
@@ -29,6 +37,12 @@ export interface StructureRequest {
   includeExtras: boolean;
   relation: RelationFilter;
   snapshot?: StructureSnapshot;
+  /** Absent until review is first opened. False returns to the graph while tracking changes. */
+  review?: boolean;
+  baseline?: StructureSnapshot;
+  report?: EditModeReport;
+  /** Explicit board output. Opening review alone never changes an existing wire. */
+  metric?: "failures";
   folder?: string;
   focus?: number;
   method?: string;
@@ -84,7 +98,12 @@ export function withStructure(req: StructureRequest, snapshot: StructureSnapshot
   const selected = candidates.length === 1 ? candidates[0] : undefined;
   const folder = req.folder !== undefined && files.some(f => parentDir(f.path) === req.folder) ? req.folder
     : !req.snapshot && !symbol && !selected && matches.length ? parentDir(req.path) : undefined;
+  // The first snapshot in review mode is the baseline. Avoid storing an
+  // identical second copy until there is actually a change.
+  const base = req.baseline ?? (req.review !== undefined ? req.snapshot : undefined);
   return {
+    baseline: base?.revision && snapshot.revision && base.scope === snapshot.scope && (req.baseline || base.revision !== snapshot.revision)
+      ? base : undefined,
     snapshot, focus: selected?.id, folder: selected ? undefined : folder,
     selected: undefined, trail: undefined, symbol: selected ? undefined : symbol, method: selected ? method : undefined,
     relation: selected && method ? "calls" : req.relation,
@@ -109,6 +128,7 @@ function accepts(kind: StructureKind, filter: RelationFilter) {
 export function analyzeStructure(req: StructureRequest) {
   const data = req.snapshot!;
   const { files, types, links } = data;
+  const review = req.review || req.metric ? analyzeReview(req) : undefined;
   const visible = files.map(f => req.includeExtras || !isExtra(f.path));
   const active = types.map((_, id) => id).filter(i => visible[types[i].file]);
   const focus = req.focus !== undefined && active.includes(req.focus) ? req.focus : undefined;
@@ -148,7 +168,7 @@ export function analyzeStructure(req: StructureRequest) {
   })).sort((a, b) => b.folders.length - a.folders.length);
   const group = req.folder === undefined ? undefined : groups.get(req.folder);
   const count = focus !== undefined ? peers.length : group?.ids.length ?? active.length;
-  return { data, active: active.sort(byDegree), assemblies, folders, group, peers, focus, method: req.method, count, trail: req.trail ?? [],
+  return { data, review, searchAll: !!req.review, active: active.sort(byDegree), assemblies, folders, group, peers, focus, method: req.method, count, trail: req.trail ?? [],
     fileCount: visible.filter(Boolean).length, degrees: degree.map(set => set.size) };
 }
 export type StructureView = ReturnType<typeof analyzeStructure>;
@@ -159,7 +179,8 @@ export function structureMatches(view: StructureView, query: string) {
   const results: { id: number; method?: string; line: number; rank: number }[] = [];
   const needle = query.trim().toLowerCase();
   const bare = needle.replace(/\(\)$/, "");
-  for (const id of needle ? active : group?.ids ?? []) {
+  const candidates = view.searchAll ? data.types.keys() : active;
+  for (const id of needle ? candidates : group?.ids ?? []) {
     const t = data.types[id];
     if (!needle) {
       results.push({ id, line: t.line, rank: 0 });
@@ -239,6 +260,7 @@ export function structureText(req: StructureRequest, view: StructureView, langua
   if (data.truncated || data.skipped || data.ambiguous) parts.push(zh
     ? `部分结果 · 异常或跳过 ${data.skipped} · 歧义 ${data.ambiguous}`
     : `Partial · ${data.skipped} issues or skipped · ${data.ambiguous} ambiguous`);
+  if (view.review) return reviewText(req, language, view.review);
   if (type) {
     const loc = type.methods.find(([name]) => name === req.method)?.[1] ?? type.line;
     parts.push(`${[qualified(type), req.method].filter(Boolean).join(".")} · ${data.files[type.file].path}:${loc}`,

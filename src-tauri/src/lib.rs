@@ -82,6 +82,8 @@ pub use unity_editor::{
 };
 #[doc(hidden)]
 pub use unity_editor::run_unity_game_view_capture;
+#[doc(hidden)]
+pub use unity_editor::canvas_editmode::run_canvas_editmode;
 pub mod web_search;
 mod workspace_engine;
 mod workspace_file_assertions;
@@ -14391,6 +14393,7 @@ pub fn run() {
             index_workspace_documents,
             canvas_impact::canvas_dependency_graph,
             canvas_structure::canvas_code_structure,
+            unity_editor::canvas_editmode::canvas_run_editmode,
             canvas_store::load_canvas_board,
             canvas_store::save_canvas_board,
             canvas_store::read_canvas_image,

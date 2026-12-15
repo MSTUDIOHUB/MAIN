@@ -216,6 +216,18 @@ test("MFramework package → runtime modules, an interface and two initializatio
   skip: !process.env.MAIN_MFRAMEWORK_ROOT,
 }, () => {
   const data = scan(process.env.MAIN_MFRAMEWORK_ROOT);
+  const request = initial({ symbol: "MFrameworkApp.Initialize", review: true });
+  const node = { ...request, ...withStructure(request, data) };
+  const { review } = analyzeStructure(node);
+  assert.match(data.revision, /^[a-f0-9]{64}$/);
+  assert.ok(review.sites.some(s => s.from === "MGameEntry.Awake" && s.incoming));
+  assert.ok(review.sites.some(s => s.to === "IMFrameworkModule.Shutdown" && !s.incoming));
+  assert.deepEqual(review.related.map(r => r.test.method), [
+    "InitializeAndShutdownFollowRegistrationOrder", "SameInstanceRegisteredUnderTwoKeysInitializesOnce",
+    "InitializationFailureRollsBackEarlierModules",
+  ]);
+  assert.ok(review.related.every(r => r.test.result === "pending"));
+  assert.equal(review.failures, null);
   const runtime = analyzeStructure({ ...initial(), snapshot: data });
   const byName = name => data.assemblies.find(a => a.name === "MStudio.MFramework." + name);
   assert.ok(byName("Runtime").references.includes(data.assemblies.indexOf(byName("Foundation"))));

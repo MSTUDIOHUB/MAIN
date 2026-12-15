@@ -2,8 +2,9 @@
 //! only visible, unique top-level types. Never link by filenames or comments.
 use super::{
     label, read_source, Relation, StructureSnapshot, StructureType, MAX_BYTES, MAX_LINKS,
-    MAX_MEMBERS, MAX_TYPES,
+    MAX_MEMBERS, MAX_TEST_VARIANTS, MAX_TYPES,
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -355,7 +356,12 @@ impl Scan<'_> {
             arity,
             kind: kind.to_owned(),
             methods: vec![],
+            method_hashes: vec![],
+            tests: vec![],
         };
+        let edit_mode = self.snapshot.files[file].path.split('/').any(|part| {
+            part.eq_ignore_ascii_case("EditMode") || part.eq_ignore_ascii_case("Editor")
+        });
         let mut collector = Collector {
             bytes,
             pending: Pending {
@@ -412,6 +418,34 @@ impl Scan<'_> {
                     collector.member = text(name, bytes).to_owned();
                     if child.kind() != "property_declaration" {
                         if self.methods < MAX_MEMBERS {
+                            // Use the parsed declaration, including its body and attributes. Line
+                            // shifts elsewhere in the file must not change this fingerprint.
+                            decl.method_hashes
+                                .push(format!("{:x}", Sha256::digest(&bytes[child.byte_range()])));
+                            if child.kind() == "method_declaration" {
+                                use crate::unity_editor::{test_declaration, TestDeclaration::*};
+                                if let Some(attr) = test_declaration(child, bytes) {
+                                    let eligible = edit_mode
+                                        && arity == 0
+                                        && kind == "class"
+                                        && child.child_by_field_name("type_parameters").is_none();
+                                    let variants = match attr {
+                                        Plain
+                                            if eligible
+                                                && child
+                                                    .child_by_field_name("parameters")
+                                                    .is_some_and(|p| {
+                                                        p.named_child_count() == 0
+                                                    }) =>
+                                        {
+                                            Some(0)
+                                        }
+                                        Cases(n) if eligible && n <= MAX_TEST_VARIANTS => Some(n),
+                                        _ => None,
+                                    };
+                                    decl.tests.push((decl.methods.len(), variants));
+                                }
+                            }
                             decl.methods
                                 .push((collector.member.clone(), name.start_position().row + 1));
                             self.methods += 1;
@@ -603,7 +637,7 @@ pub(super) fn extract(
     let mut budget = MAX_BYTES;
     let start = Instant::now();
     let files = std::mem::take(&mut scan.snapshot.files);
-    for f in files {
+    for mut f in files {
         let Some(bytes) = read_source(root, &f.path) else {
             if f.path == entry {
                 return Err("CANVAS_STRUCTURE_NOT_FOUND".into());
@@ -645,6 +679,7 @@ pub(super) fn extract(
             scan.snapshot.skipped += 1;
         }
         let file = scan.snapshot.files.len();
+        f.digest = format!("{:x}", Sha256::digest(&bytes));
         scan.snapshot.files.push(f);
         scan.scope(tree.root_node(), file, &bytes, "", &[], 0);
     }

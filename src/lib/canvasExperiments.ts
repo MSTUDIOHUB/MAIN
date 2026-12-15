@@ -206,8 +206,9 @@ export function readImpact(raw: Record<string, unknown>, language: Language): Lo
 }
 
 export function readStructure(raw: Record<string, unknown>, language: Language): LocalGraph | null {
-  if (!fields(raw, [...baseFields, "path", "symbol", "includeExtras", "relation"])) return null;
-  const { path = "", symbol, includeExtras } = raw;
+  if (!fields(raw, [...baseFields, "path", "symbol", "includeExtras", "relation", "review"])) return null;
+  const { path = "", symbol, includeExtras, review } = raw;
+  if (review !== undefined && typeof review !== "boolean") return null;
   // Some local models spell the interface filter out. Normalize only this
   // known relationship. Unknown operations and model-supplied graphs stay invalid.
   const relation = raw.relation === "implementations" ? "contracts"
@@ -218,7 +219,7 @@ export function readStructure(raw: Record<string, unknown>, language: Language):
       || (relation !== "all" && relation !== "contracts" && relation !== "calls" && relation !== "uses")) return null;
   return { ...createCanvasBoard(), schemaVersion: 4, nodes: [{
     id: "structure", kind: "structure", title: localNames[language].structure, x: 0, y: 0, ...sizes.structure,
-    path, symbol, includeExtras: includeExtras ?? isExtra(path), relation,
+    path, symbol, includeExtras: includeExtras ?? isExtra(path), relation, review: review || undefined,
   }] };
 }
 

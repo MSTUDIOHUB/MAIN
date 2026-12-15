@@ -103,10 +103,10 @@ export function formatNumber(n: number): string {
   return String(Number(n.toPrecision(10)));
 }
 
-type CalcError = "pending" | "missing" | "division" | "range" | "upstream" | "units" | "cycle";
+type CalcError = "testing" | "pending" | "missing" | "division" | "range" | "upstream" | "units" | "cycle";
 const errors = {
-  zh: { pending: "等待扫描", missing: "缺少输入", division: "除数不能为零", range: "数值超出范围", upstream: "上游输入无效", units: "输入单位不一致", cycle: "存在循环依赖" },
-  en: { pending: "Awaiting scan", missing: "Missing input", division: "Division by zero", range: "Value out of range", upstream: "Invalid upstream input", units: "Unit mismatch", cycle: "Circular input" },
+  zh: { testing: "待验证", pending: "等待扫描", missing: "缺少输入", division: "除数不能为零", range: "数值超出范围", upstream: "上游输入无效", units: "输入单位不一致", cycle: "存在循环依赖" },
+  en: { testing: "Awaiting tests", pending: "Awaiting scan", missing: "Missing input", division: "Division by zero", range: "Value out of range", upstream: "Invalid upstream input", units: "Unit mismatch", cycle: "Circular input" },
 };
 
 export interface LocalFrame {
@@ -139,7 +139,8 @@ function evaluate(node: LocalNode, inputs: LocalFrame["inputs"]): LocalFrame {
   if (node.kind === "structure") {
     if (!node.snapshot) return fail("pending");
     const structure = analyzeStructure(node);
-    return { ...output(structure.count), structure };
+    const value = node.metric === "failures" ? structure.review?.failures : structure.count;
+    return { ...(value == null ? fail("testing") : output(value)), structure };
   }
   if (node.kind === "impact") {
     if (!node.snapshot) return fail("pending");

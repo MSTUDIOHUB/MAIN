@@ -14,6 +14,8 @@ export const IconCalculate = createIcon(<><rect x="3" y="2.5" width="18" height=
 export const IconParameter = createIcon(<><path d="M3 7h4m4 0h10M3 17h10m4 0h4" /><circle cx="9" cy="7" r="2.6" /><circle cx="15" cy="17" r="2.6" /></>);
 export const IconCondition = createIcon(<><path d="m12 2 9.5 10-9.5 10L2.5 12Z" /><path d="m8.5 12 2.3 2.3 4.7-4.8" /></>);
 export const IconStructure = createIcon(<><rect x="8" y="3" width="8" height="5" rx="1.5" /><rect x="2" y="16" width="7" height="5" rx="1.5" /><rect x="15" y="16" width="7" height="5" rx="1.5" /><path d="M12 8v4m-6.5 4v-2.5A1.5 1.5 0 0 1 7 12h10a1.5 1.5 0 0 1 1.5 1.5V16" /></>);
+export const IconTestTube = createIcon(<><path d="m14 3 7 7m-5.5-5.5L4 16a3.2 3.2 0 0 0 4.5 4.5L20 9"/><path d="M9 11h8"/></>);
+export const IconRunTests = createIcon(<path d="M6.5 4.7c0-1 1.1-1.6 2-1l11 7.2a1.3 1.3 0 0 1 0 2.2l-11 7.2a1.3 1.3 0 0 1-2-1Z" />);
 export const IconRelations = createIcon(<><rect x="3" y="9" width="6" height="6" rx="1.5"/><rect x="15" y="3" width="6" height="6" rx="1.5"/><rect x="15" y="15" width="6" height="6" rx="1.5"/><path d="M9 12h1q2 0 2-2V8a2 2 0 0 1 2-2h1m-6 6h1q2 0 2 2v2a2 2 0 0 0 2 2h1"/></>);
 export const IconFile = createIcon(<><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" /><polyline points="13 2 13 9 20 9" /></>);
 export const IconCheck = createIcon(<polyline points="20 6 9 17 4 12" />);

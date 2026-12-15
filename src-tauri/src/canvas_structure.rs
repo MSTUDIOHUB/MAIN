@@ -5,6 +5,7 @@ mod csharp;
 use crate::{canvas_store::validate_file_path, run_file_read_io};
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     io::Read,
@@ -20,12 +21,18 @@ const MAX_TYPES: usize = 5_000;
 const MAX_MEMBERS: usize = 18_000;
 const MAX_LINKS: usize = 18_000;
 const MAX_SNAPSHOT_BYTES: usize = 3 * 1024 * 1024;
+pub(crate) const MAX_TEST_VARIANTS: usize = 32;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StructureSnapshot {
     pub scope: String,
     pub captured_at: u64,
+    // Absent on snapshots created before change review was added.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<String>,
     pub files: Vec<StructureFile>,
     pub assemblies: Vec<StructureAssembly>,
     pub types: Vec<StructureType>,
@@ -42,11 +49,15 @@ pub struct StructureSnapshot {
 pub struct StructureFile {
     pub path: String,
     pub assembly: Option<usize>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub digest: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructureAssembly {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub digest: String,
     pub name: String,
     pub path: String,
     pub references: Vec<usize>,
@@ -64,6 +75,16 @@ pub struct StructureType {
     pub kind: String,
     /// Method / constructor declarations on this type, excluding nested types.
     pub methods: Vec<(String, usize)>,
+    #[serde(
+        default,
+        rename = "methodHashes",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub method_hashes: Vec<String>,
+    /// Method index and number of explicit TestCase variants (zero for a plain test,
+    /// None for a declaration outside the supported EditMode subset).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<(usize, Option<usize>)>,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Deserialize, Serialize)]
@@ -97,6 +118,10 @@ fn label(name: &str) -> bool {
 
 fn line_ok(line: usize) -> bool {
     (1..=MAX_FILE_BYTES + 1).contains(&line)
+}
+
+pub(crate) fn digest_ok(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 impl StructureSnapshot {
@@ -134,6 +159,8 @@ impl StructureSnapshot {
         if !valid_entry(entry)
             || !valid_entry(&self.scope)
             || self.captured_at > 8_640_000_000_000_000
+            || (!self.revision.is_empty() && !digest_ok(&self.revision))
+            || self.editor.as_ref().is_some_and(|s| !label(s))
             || self.files.is_empty()
             || self.files.len() > MAX_FILES
             || self.assemblies.len() > 1024
@@ -150,6 +177,7 @@ impl StructureSnapshot {
         for f in &self.files {
             if !in_scope(&f.path)
                 || !f.path.ends_with(".cs")
+                || !(self.revision.is_empty() && f.digest.is_empty() || digest_ok(&f.digest))
                 || !paths.insert(f.path.as_str())
                 || f.assembly
                     .is_some_and(|index| index >= self.assemblies.len())
@@ -162,6 +190,7 @@ impl StructureSnapshot {
                 || !asm.path.ends_with(".asmdef")
                 || !paths.insert(asm.path.as_str())
                 || !label(&asm.name)
+                || !(self.revision.is_empty() && asm.digest.is_empty() || digest_ok(&asm.digest))
                 || asm.references.iter().any(|&i| i >= self.assemblies.len())
             {
                 return Err(invalid.into());
@@ -183,6 +212,13 @@ impl StructureSnapshot {
                     "class" | "interface" | "struct" | "enum" | "record" | "delegate"
                 )
                 || methods > MAX_MEMBERS
+                || (!(self.revision.is_empty() && t.method_hashes.is_empty())
+                    && (t.method_hashes.len() != t.methods.len()
+                        || t.method_hashes.iter().any(|h| !digest_ok(h))))
+                || t.tests
+                    .iter()
+                    .any(|(i, n)| *i >= t.methods.len() || n.is_some_and(|n| n > MAX_TEST_VARIANTS))
+                || t.tests.windows(2).any(|p| p[0].0 >= p[1].0)
                 || t.methods
                     .iter()
                     .any(|(name, line)| !label(name) || !line_ok(*line))
@@ -309,6 +345,7 @@ fn inventory(root: &Path, data: &mut StructureSnapshot, entry: &str) -> Result<(
                 data.files.push(StructureFile {
                     path,
                     assembly: None,
+                    digest: String::new(),
                 });
             } else if metadata.len() < 2048 {
                 metadata.push(path);
@@ -349,6 +386,8 @@ fn read_source(root: &Path, path: &str) -> Option<Vec<u8>> {
 pub fn scan_canvas_structure(root: &Path, entry: &str) -> Result<StructureSnapshot, String> {
     let mut data = StructureSnapshot {
         scope: scan_scope(root, entry)?,
+        revision: String::new(),
+        editor: crate::unity_editor::canvas_editmode::editor_label(root),
         captured_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -366,6 +405,22 @@ pub fn scan_canvas_structure(root: &Path, entry: &str) -> Result<StructureSnapsh
     if data.types.is_empty() {
         return Err("CANVAS_STRUCTURE_EMPTY".into());
     }
+    // Timestamp and live UI selection are not part of the scanned code identity.
+    // Include assemblies and the Unity dependency manifests, never their contents in the board.
+    let mut hash = Sha256::new();
+    hash.update(
+        serde_json::to_vec(&(&data.scope, &data.editor, &data.files, &data.assemblies))
+            .map_err(|_| "CANVAS_STRUCTURE_LIMIT")?,
+    );
+    if data.editor.is_some() {
+        for path in ["Packages/manifest.json", "Packages/packages-lock.json"] {
+            hash.update(path);
+            if let Some(bytes) = read_source(root, path) {
+                hash.update(Sha256::digest(bytes));
+            }
+        }
+    }
+    data.revision = format!("{:x}", hash.finalize());
     data.validate(entry)?;
     if serde_json::to_vec(&data)
         .map_err(|_| "CANVAS_STRUCTURE_LIMIT")?

@@ -1,0 +1,127 @@
+.canvas-workspace .structure-panel .structure-review-toggle {
+  color: var(--compute-accent);
+  border-color: var(--structure-wire);
+  padding: 7px 10px;
+}
+.structure-review {
+  --review-red: color-mix(in srgb, #e45364 76%, var(--surface-text-strong));
+  --review-orange: color-mix(in srgb, #d58a28 75%, var(--surface-text-strong));
+  color: var(--surface-text);
+}
+.structure-review :is([data-change=added], [data-outcome=passed]) { --result: var(--structure-teal); }
+.structure-review :is([data-change=modified], [data-outcome=stale]) { --result: var(--review-orange); }
+.structure-review :is([data-change=removed], [data-outcome=failed]) { --result: var(--review-red); }
+.structure-review .structure-row > svg { color: var(--compute-accent); }
+.structure-review .structure-row > span { font-size: 12px; color: var(--surface-text-muted); }
+.structure-review .review-baseline > .structure-row > button { margin-left: auto; }
+.structure-review .review-changes {
+  display: flex; gap: 6px; flex-wrap: wrap; overflow: auto; max-height: 90px; margin-top: 9px;
+}
+.structure-review .review-changes button, .structure-review .review-sites button {
+  max-width: 100%; padding: 5px 9px; color: var(--surface-text-strong);
+  border: 1px solid var(--surface-border); background: var(--surface-1);
+}
+.structure-review .review-changes button:disabled, .structure-review .review-sites button:disabled { opacity: 1; }
+.structure-review :is(.review-sites,.review-changes) button[data-change] {
+  border-color: color-mix(in srgb, var(--result) 45%, transparent);
+  background: color-mix(in srgb, var(--result) 7%, var(--surface-1));
+}
+.structure-review [data-change=removed] span { text-decoration: line-through; }
+.structure-review b {
+  display: flex; align-items: center; gap: 3px; flex: none; color: var(--result,var(--surface-text-muted)); font-size: 11px; font-weight: 540;
+}
+.review-path {
+  display: grid; grid-template-columns: minmax(0,1fr) auto minmax(0,1.03fr) auto minmax(0,1.42fr);
+  gap: 10px; align-items: center; min-height: 178px; padding: 15px 2px; margin-block: 7px 14px;
+  background: radial-gradient(var(--canvas-grid) .8px,transparent .95px) center/18px 18px;
+}
+.review-path > svg { width: 26px; color: var(--compute-accent); }
+.review-sites {
+  min-width: 0; display: flex; flex-direction: column; gap: 6px; max-height: 197px;
+  padding-right: 2px; overflow: auto; scrollbar-width: thin;
+}
+.review-sites > small:first-child { flex-shrink: 0; padding-inline: 2px; }
+.structure-review .review-sites button { width: 100%; flex-shrink: 0; min-height: 36px; padding-inline: 10px; }
+.review-sites button small { margin-left: auto; flex: none; font-size: 11px; }
+.canvas-workspace .review-path .review-origin {
+  width: 100%; align-items: stretch; flex-direction: column; padding: 15px 16px; border-radius: 13px;
+  background: var(--structure-panel); border: 1px solid var(--compute-accent);
+  box-shadow: 0 0 0 4px var(--compute-tint), var(--canvas-card-shadow); gap: 2px;
+}
+.review-origin > small { color: var(--compute-accent); }
+.review-origin strong { font-size: clamp(14px,1.86cqw,18px); }
+.review-origin > span { margin-top: 7px; font-size: 11px; }
+.review-origin span svg { display: inline; margin: -2px 5px 0 0; }
+.review-tests { border: 1px solid var(--surface-border); border-radius: 13px; overflow: hidden; background: var(--surface-1); }
+.review-tests > .structure-row { background: var(--structure-panel); padding: 10px 14px; min-height: 50px; }
+.review-tests > .structure-row > .review-status { color: var(--result,var(--surface-text-muted)); }
+.canvas-workspace .review-tests .review-run {
+  margin-left: auto; padding: 6px 11px; background: var(--surface-text-strong); color: var(--surface-1); font-weight: 560; justify-content: center;
+}
+.canvas-workspace .review-tests .review-run:enabled:hover {
+  background: color-mix(in srgb, var(--surface-text-strong) 85%, var(--surface-1)); color: var(--surface-1);
+}
+.review-tests .review-running { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.review-cases { overflow: auto; max-height: 302px; scrollbar-width: thin; }
+.review-case { border-top: 1px solid var(--surface-border); }
+.review-case > div { display: flex; align-items: center; gap: 6px; min-height: 41px; padding: 3px 14px; }
+.review-case input { flex: none; accent-color: var(--compute-accent); cursor: pointer; }
+.canvas-workspace .review-case button { flex: 1; display: flex; color: var(--surface-text-strong); justify-content: space-between; gap: 10px; }
+.review-case button small { font-size: 11px; flex: 0 1 auto; }
+.review-case > div > b { min-width: 70px; justify-content: flex-end; font-size: 12px; }
+.review-case pre {
+  color: var(--review-red); background: color-mix(in srgb,var(--review-red) 6%,transparent); font-size: 11px;
+  padding: 9px 12px; margin: 0 12px 10px; border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text;
+}
+.review-tests :is(.review-note,.structure-warning) { padding: 8px 14px; font-size: 11px; margin: 0; }
+.review-tests .review-note { color: var(--surface-text-muted); border-top: 1px solid var(--surface-border); }
+.review-approval { padding: 14px 16px; background: var(--structure-panel); border-top: 1px solid var(--structure-wire); font-size: 12px; }
+.review-approval > p { margin: 6px 0; }
+.review-approval > div:first-of-type { max-height: 110px; overflow: auto; margin-block: 6px 10px; }
+.review-approval code { display: block; font-size: 11px; overflow-wrap: anywhere; }
+.review-approval .structure-row { justify-content: flex-end; }
+.canvas-workspace .review-approval .review-run { margin-left: 0; }
+
+@container structure (max-width: 760px) {
+  .review-path { grid-template-columns: 1fr 1fr; gap: 14px; padding: 12px 4px; }
+  .review-path > svg { display: none; }
+  .review-path .review-origin { grid-column: 1/-1; grid-row: 1; }
+  .review-case > div > b { min-width: 55px; }
+  .canvas-workspace .review-case button { flex-direction: column; gap: 2px; align-items: stretch; }
+  .review-tests .review-running { margin-left: 0; }
+}
+@container structure (max-width: 490px) {
+  .review-path { grid-template-columns: minmax(0,1fr); }
+  .review-tests > .structure-row { gap: 5px; }
+  .review-case > div { padding-inline: 8px; }
+  .review-tests > .structure-row > small, .review-tests > .structure-row > .review-status { order: 5; width: 100%; }
+}
+
+.review-metric { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
+.review-metric select { background: var(--structure-panel); color: var(--surface-text); padding: 4px; border: 1px solid var(--surface-border); border-radius: 6px; }
+.review-metric strong { font-size: 12px; color: var(--compute-accent); }
+
+
+.review-picks { margin-block: 20px; }
+.review-picks > div { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,206px),1fr)); gap: 9px; margin-top: 10px; }
+.canvas-workspace .structure-review .review-picks > div > button {
+  background: var(--structure-panel); border-color: var(--surface-border); justify-content: space-between; padding: 13px;
+}
+.review-picks :is(strong,small) { display: block; }
+.review-picks > button { margin-top: 8px; }
+.review-picks > div > button > span { min-width: 0; }
+.review-picks > div > button:enabled:hover { border-color: var(--structure-wire); background: var(--compute-tint); }
+.review-picks b { color: var(--compute-accent); }
+.review-picks button strong { margin-top: 4px; font-size: 13px; }
+.review-picks.compact { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 0; }
+.review-picks.compact > small { flex: none; }
+.review-picks.compact > div { flex: 1 1 180px; display: flex; flex-wrap: wrap; gap: 5px; margin: 0; min-width: 0; }
+.canvas-workspace .structure-review .review-picks.compact button { padding: 4px 7px; max-width: 100%; }
+.review-picks.compact button strong { font-size: 11px; margin: 0; }
+.review-case button > small { margin-left: auto; }
+.review-case button > b { color: var(--surface-text-muted); }
+@container structure (max-width: 760px) {
+  .review-case button > small { margin-left: 0; }
+}
+
+.canvas-workspace .review-metric button { color: var(--compute-accent); background: var(--compute-tint); padding: 4px 7px; }

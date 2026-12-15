@@ -340,6 +340,7 @@ interface CardActionsValue {
   onAnalyze: (path: string) => void;
   onStructure: (path: string) => void;
   onExpandStructure: (diagram: CanvasBoard) => void;
+  onAddZeroCheck: (nodeId: string) => void;
   onExpandRoute: (route: ImportRoute) => void;
   startScanId?: string;
   onDraft: (id: string) => void;
@@ -758,7 +759,7 @@ const FlowCard = memo(function FlowCard({ data, selected }: NodeProps<FlowNode>)
   if (isLocalNode(node)) return data.frame ? <ComputeNodeCard frame={data.frame} language={actions.language}
     workspace={actions.workspace} selected={selected} onUpdate={actions.onUpdateNode} onDraft={actions.onDraft}
     onEdit={actions.onEdit} onPreview={actions.onPreview} startScan={actions.startScanId === node.id}
-    onExpand={actions.onExpandRoute} onExpandStructure={actions.onExpandStructure} /> : null;
+    onExpand={actions.onExpandRoute} onExpandStructure={actions.onExpandStructure} onAddZeroCheck={actions.onAddZeroCheck} /> : null;
 
   return <NoteCard node={node} data={data} selected={selected} actions={actions} />;
 });
@@ -2260,6 +2261,27 @@ function CanvasSurface({
     if (graph) addExperiment(graph, position);
   }, [language, workspace, addExperiment]);
 
+  const onAddZeroCheck = useCallback((id: string) => {
+    const board = boardRef.current;
+    const source = board.nodes.find(n => n.id === id);
+    if (source?.kind !== "structure" || source.metric !== "failures") return;
+    const outputs = new Set(board.edges.filter(e => e.source === id).map(e => e.target));
+    const existing = board.nodes.find(n => outputs.has(n.id) && n.kind === "check" && n.op === "eq" && n.threshold === 0);
+    if (existing) return setNewGroup([id, existing.id]);
+    const target = defaultLocalNode("check", language);
+    if (target.kind !== "check") return;
+    const size = getCanvasNodeSize(source), checkSize = getCanvasNodeSize(target);
+    const pos = placeCard(board.nodes, {
+      x: source.x + size.width + 106, y: source.y + (size.height - checkSize.height) / 2,
+    }, 1, 0, checkSize);
+    const check = { ...target, ...pos, op: "eq" as const, threshold: 0 };
+    onChange(current => {
+      if (!current.nodes.some(n => n.id === id && n.kind === "structure" && n.metric === "failures")) return current;
+      return addCanvasEdge({ ...current, nodes: [...current.nodes, check] }, id, check.id, "value");
+    });
+    setNewGroup([id, check.id]);
+  }, [language, onChange]);
+
   const onExpandStructure = useCallback((diagram: CanvasBoard) => {
     if (!diagram.visualEdges?.length) return;
     const existing = expandedStructureIds(boardRef.current, diagram);
@@ -2291,7 +2313,7 @@ function CanvasSurface({
 
   const cardActions = useMemo<CardActionsValue>(() => ({
     copy, language, workspace, config: resolvedConfig, canImportFiles,
-    startScanId, onAnalyze, onStructure, onExpandStructure, onExpandRoute,
+    startScanId, onAnalyze, onStructure, onAddZeroCheck, onExpandStructure, onExpandRoute,
     onSelect, onEdit, onPreview: onPreviewFile, onDraft: onDraftFromNote, onViewLinks,
     onUpdateNode, onResizeNode, onPromptChange, onModelChange,
     onRunAi, onAbortAi, onCascadeFromBar, onUndoAi,
@@ -2302,7 +2324,7 @@ function CanvasSurface({
     autoEditNoteId, onConsumeAutoEdit,
   }), [
     copy, language, workspace, resolvedConfig, canImportFiles,
-    startScanId, onAnalyze, onStructure, onExpandStructure, onExpandRoute,
+    startScanId, onAnalyze, onStructure, onAddZeroCheck, onExpandStructure, onExpandRoute,
     onSelect, onEdit, onPreviewFile, onDraftFromNote, onViewLinks,
     onUpdateNode, onResizeNode, onPromptChange, onModelChange,
     onRunAi, onAbortAi, onCascadeFromBar, onUndoAi,
@@ -3200,7 +3222,7 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps) {
   const pinned = savedIds.length > 0;
   const showBoard = !target || (display?.target === target ? display.board : pinned);
   const preview = showBoard ? null : target;
-  // The original answer retains its own filters. Reuse only this answer's local index,
+  // The original answer retains its own filters. Reuse this answer's index and evidence,
   // so returning to it neither scans the project nor changes the edited board.
   let original = preview?.answer;
   if (original?.view === "structure" && pinned) {
@@ -3208,7 +3230,7 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps) {
     if (saved?.kind === "structure" && saved.snapshot) {
       const snapshot = saved.snapshot;
       const nodes = original.graph.nodes.map(node => node.kind === "structure" && node.path === saved.path
-        ? { ...node, ...withStructure(node, snapshot) } : node);
+        ? { ...node, ...withStructure(node, snapshot), baseline: saved.baseline, report: saved.report } : node);
       original = { ...original, graph: { ...original.graph, nodes } };
     }
   }
