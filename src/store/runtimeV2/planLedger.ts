@@ -197,6 +197,7 @@ export class PlanLedger {
     });
     const modelRequest = command.kind === "request_model" ? { turnId: command.run.turnId, runId: command.run.runId, commandKey: command.idempotencyKey } : null;
     if (modelRequest) this.logEvent?.("runtime_v2_model_schedule_committed", modelRequest);
+    const projectionStart = modelRequest && this.logEvent ? Date.now() : null;
     await this.projectCapsule(event);
     if (!modelRequest) {
       await this.publish(buildRuntimeV2TimelineProjection(
@@ -205,7 +206,9 @@ export class PlanLedger {
         this.nextId("runtime-v2-plan-timeline"),
       ));
     }
-    if (modelRequest) this.logEvent?.("runtime_v2_model_schedule_projection_returned", modelRequest);
+    if (projectionStart !== null) this.logEvent?.("runtime_v2_model_schedule_projection_returned", {
+      ...modelRequest, elapsedMs: Date.now() - projectionStart,
+    });
   }
 
   private async projectCapsule(event: RuntimeV2Event): Promise<void> {

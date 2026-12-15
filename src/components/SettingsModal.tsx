@@ -280,8 +280,8 @@ const SETTINGS_COPY = {
     dataTip: "所有数据保存在浏览器本地存储中。重置设置不会删除已解压到 .protocols/ 目录的协议包文件，如需彻底清理请手动删除该目录。",
 
     debugDesc: "记录前端 console、界面崩溃、Rust 代理请求和流式读取错误。日志会自动隐藏常见密钥字段。",
-    debugRecordFullTurnProcess: "记录完整回合过程",
-    debugRecordFullTurnProcessDesc: "开启后保留完整工具/过程流水（用于排错）；关闭时回合完成后仅保留结论、改动摘要和异常详情。",
+    debugRecordFullTurnProcess: "记录详细调度日志",
+    debugRecordFullTurnProcessDesc: "开启后，调试日志会额外记录每次模型调度、界面更新耗时和时间线去重标识。关闭后仍记录慢操作、错误和执行结果。此设置只影响新日志。",
     debugFile: "日志文件",
     noDebugLog: "暂无调试日志",
     copiedDebugLog: "已复制调试日志",
@@ -556,8 +556,8 @@ const SETTINGS_COPY = {
     dataTip: "All data is stored locally in the browser. Resetting settings will not delete protocol packages extracted into .protocols/. Delete that folder manually for a full cleanup.",
 
     debugDesc: "Records frontend console output, UI crashes, Rust agent requests, and streaming errors. Common secret fields are redacted automatically.",
-    debugRecordFullTurnProcess: "Record Full Turn Process",
-    debugRecordFullTurnProcessDesc: "When enabled, keep the full tool/process trace for debugging. When disabled, finished turns keep only conclusions, change summaries, and failure details.",
+    debugRecordFullTurnProcess: "Detailed scheduling logs",
+    debugRecordFullTurnProcessDesc: "Include model scheduling events, time spent publishing updates and timeline deduplication keys in new logs. Slow operations, errors and execution results are always recorded.",
     debugFile: "Log File",
     noDebugLog: "No debug logs yet",
     copiedDebugLog: "Debug log copied",

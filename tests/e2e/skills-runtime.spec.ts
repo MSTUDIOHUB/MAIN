@@ -565,11 +565,27 @@ test("settings switches preserve keyboard updates across their panels", async ({
   const fullProcess = page.getByTestId("debug-full-turn-process-switch");
   await expect(fullProcess).toHaveRole("switch");
   await expect(fullProcess).toHaveClass(/main-toggle-switch/);
+  const scheduleRecorded = (commandKey: string) => page.evaluate(async (key) => {
+    // @ts-expect-error Vite browser module URL.
+    const { logStoreEvent } = await import("/src/store/useAppStore.ts");
+    // @ts-expect-error Vite browser module URL.
+    const { getLocalDebugLogText } = await import("/src/lib/debugLog.ts");
+    logStoreEvent("runtime_v2_model_schedule_committed", { turnId: "test", runId: "test", commandKey: key });
+    return getLocalDebugLogText().includes(key);
+  }, commandKey);
   const initial = await fullProcess.isChecked();
+  for (const theme of ["light", "dark", "black"] as const) {
+    await page.evaluate((mode) => (window as any).__CODELY_E2E__?.setThemeMode?.(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(fullProcess).toBeVisible();
+    await expect(page.getByText(/此设置只影响新日志|in new logs/)).toBeVisible();
+  }
   await fullProcess.press("Space");
   await expect(fullProcess).toBeChecked({ checked: !initial });
+  expect(await scheduleRecorded("schedule-after-space")).toBe(!initial);
   await fullProcess.press("Enter");
   await expect(fullProcess).toBeChecked({ checked: initial });
+  expect(await scheduleRecorded("schedule-after-enter")).toBe(initial);
   await page.getByTestId("settings-tab-general").click();
   await expect(recording).toBeChecked({ checked: recordingInitial });
 });

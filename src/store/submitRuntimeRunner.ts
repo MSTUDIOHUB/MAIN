@@ -134,6 +134,8 @@ export async function runSubmitRuntime(
   input.logStoreEvent("runtime_v2_context_budget_resolved", {
     turnId: input.context.turnId,
     runId: input.context.harnessRunId,
+    runnerKind: runtimeV2RunnerKind,
+    runtimeIntent: input.context.runtimeRunIntent,
     profile: input.get().config?.activeProfile === "cloud"
       ? "cloud"
       : "local",

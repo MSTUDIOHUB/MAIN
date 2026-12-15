@@ -156,6 +156,65 @@ test("runtime log analysis groups runs and reports efficiency signals", async (t
   assert.equal(report.aggregate.actualDroppedMessages, 7);
 });
 
+test("v2 run metadata survives early budget and ledger records without guessing from a handoff", () => {
+  const event = (runId, name, payload) => ({ event: `store.runtime_v2_${name}`, payload: { runId, ...payload } });
+  const report = analyzeAgentRuntimeEvents([
+    event("read", "context_budget_resolved", { profile: "local" }),
+    event("mixed", "ledger_committed", { eventType: "run.started", turnId: "turn-mixed" }),
+    event("read", "workspace_read_admitted", { turnId: "turn-read", strategy: "analyze" }),
+    event("mixed", "context_budget_resolved", { runnerKind: "plan", runtimeIntent: "plan" }),
+    event("mixed", "context_prepared", { executePolicy: "mutation_required", mutationToolAvailable: true }),
+    event("mixed", "plan_execution_dispatched", { runtimeIntent: "execute" }),
+    event("mixed", "context_budget_resolved", { runnerKind: "execute", runtimeIntent: "execute" }),
+    event("resumed", "ledger_committed", { eventType: "run.started" }),
+    event("resumed", "chat_resumed", { strategy: "chat" }),
+    event("scoped", "context_budget_resolved", { runnerKind: "workspace_read", runtimeIntent: "discuss" }),
+    event("scoped", "workspace_read_admitted", { strategy: "analyze" }),
+    event("runner-only", "context_budget_resolved", { runnerKind: "workspace_read" }),
+    event("explicit", "execute_admitted", { strategy: "plan", workflowMode: "edit", runtimeIntent: "execute" }),
+    event("legacy", "ledger_committed", { eventType: "run.started" }),
+    event("legacy", "plan_provider_request_opened", { commandKey: "plan" }),
+    event("legacy", "plan_execution_dispatched", { runtimeIntent: "execute" }),
+  ]);
+  assert.deepEqual(report.runs.map(run => [run.runId, run.turnId, run.workflowMode, run.runtimeIntent]), [
+    ["read", "turn-read", "analyze", "analyze"],
+    ["mixed", "turn-mixed", "plan", "plan"],
+    ["resumed", null, "chat", "chat"],
+    ["scoped", null, "analyze", "discuss"],
+    ["runner-only", null, "workspace_read", null],
+    ["explicit", null, "edit", "execute"],
+    ["legacy", null, null, null],
+  ]);
+  assert.deepEqual(report.aggregate.workflowModes, { analyze: 2, plan: 1, chat: 1, workspace_read: 1, edit: 1, unknown: 1 });
+  assert.equal(report.runs.find(run => run.runId === "mixed").mutationRequestsWithoutLease, 0);
+  assert.deepEqual(report.aggregate.runtimeIntents, { analyze: 1, plan: 1, chat: 1, discuss: 1, execute: 1, unknown: 2 });
+});
+
+test("v2 counts opened Plan and Execute commands once across transports, dispatches, and retries", () => {
+  const event = (name, payload) => ({ event: `store.runtime_v2_${name}`, payload: { runId: "mixed", ...payload } });
+  const plan = event("plan_provider_request_opened", { commandKey: "plan", attemptId: "attempt" });
+  const report = analyzeAgentRuntimeEvents([
+    plan, plan,
+    event("plan_provider_response_shape", { commandKey: "plan", dispatchCount: 2 }),
+    event("plan_run_summary", { modelRequestCount: 1 }),
+    event("provider_request_opened", { commandKey: "execute", transport: "native_tools" }),
+    event("provider_request_timing", { commandKey: "execute", stage: "dispatched" }),
+    event("provider_request_opened", { commandKey: "execute", transport: "text_envelope" }),
+    event("provider_request_timing", { commandKey: "execute", stage: "dispatched", attempt: "reasoning_retry" }),
+    event("tool_execution_started", { toolName: "apply_patch" }),
+    event("provider_request_opened", {}),
+    event("provider_request_opened", {}),
+    event("plan_provider_request_opened", { runId: "other", commandKey: "plan" }),
+    event("plan_provider_request_opened", { runId: null, commandKey: "unowned" }),
+  ]);
+  const [mixed, other] = report.runs;
+  assert.equal(mixed.firstMutationIteration, 2);
+  assert.equal(mixed.providerRequests, 4);
+  assert.equal(mixed.maxIteration, 4);
+  assert.equal(other.providerRequests, 1);
+  assert.equal(report.aggregate.providerRequests, 5);
+});
+
 test("runtime log analysis reconstructs Runtime v2 tools, children, projections, and terminal truth", () => {
   const events = parseAgentRuntimeLog([
     '[1785135799.722] [info] [store.runtime_v2_execute_admitted] {"turnId":"turn-v2","runId":"run-v2","strategy":"execute"}',

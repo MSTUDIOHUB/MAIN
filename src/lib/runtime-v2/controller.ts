@@ -323,11 +323,14 @@ export class RuntimeV2Controller {
     await this.apply(scheduledEvent);
     const modelRequest = command.kind === "request_model" ? { turnId: command.run.turnId, runId: command.run.runId, commandKey: command.idempotencyKey } : null;
     if (modelRequest) this.options?.logEvent?.("runtime_v2_model_schedule_committed", modelRequest);
+    const projectionStart = modelRequest && this.options?.logEvent ? this.ports.clockId.now() : null;
     await this.recordAppliedSubagentHandoffs(scheduledEvent);
     const next = this.requireAggregate();
     await this.publish(buildRuntimeV2CapsuleProjection(next, this.ports.clockId.nextId("capsule")));
     await this.publish(buildRuntimeV2TimelineProjection(next, command, this.ports.clockId.nextId("timeline")));
-    if (modelRequest) this.options?.logEvent?.("runtime_v2_model_schedule_projection_returned", modelRequest);
+    if (projectionStart !== null) this.options?.logEvent?.("runtime_v2_model_schedule_projection_returned", {
+      ...modelRequest, elapsedMs: this.ports.clockId.now() - projectionStart,
+    });
     return this.requireAggregate();
   }
 

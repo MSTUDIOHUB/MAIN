@@ -124,8 +124,8 @@ function createRun(event, runIndex) {
     turnId: asString(payload.turnId),
     startedAt: event.timestamp,
     endedAt: event.timestamp,
-    workflowMode: asString(payload.workflowMode) || asString(payload.strategy),
-    runtimeIntent: asString(payload.runtimeIntent) || asString(payload.strategy),
+    workflowMode: runtimeVersion === "v1" ? asString(payload.workflowMode) || asString(payload.strategy) : null,
+    runtimeIntent: runtimeVersion === "v1" ? asString(payload.runtimeIntent) || asString(payload.strategy) : null,
     iterationLimit: asNonNegativeInteger(payload.maxIterations),
     maxIteration: 0,
     providerRequests: 0,
@@ -270,6 +270,7 @@ function recordToolName(run, name, iteration, commandKind = null) {
 }
 
 const publishedFinalProjectionIds = new WeakMap();
+const openedProviderCommands = new WeakMap();
 const committedWriteCommandKeys = new WeakMap();
 const committedMutationFileSets = new WeakMap();
 const completedValidationCommands = new WeakMap();
@@ -333,7 +334,17 @@ function applyEventToRun(run, event) {
     }
   }
 
-  if (event.event === "store.runtime_v2_provider_request_opened") {
+  if (event.event === "store.runtime_v2_provider_request_opened" ||
+      event.event === "store.runtime_v2_plan_provider_request_opened") {
+    // A logical command can open several transports. Physical dispatches
+    // remain visible in contextAudit. Older logs have no command identity.
+    const commandKey = asString(payload.commandKey);
+    if (commandKey) {
+      const opened = openedProviderCommands.get(run) || new Set();
+      if (opened.has(commandKey)) return;
+      opened.add(commandKey);
+      openedProviderCommands.set(run, opened);
+    }
     run.providerRequests += 1;
     if (
       run.lastFailedSubagentJoinAt !== null &&
@@ -1045,42 +1056,38 @@ export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
       currentRun = createRun(event, runs.length + 1);
       runs.push(currentRun);
     }
-    const runtimeV2RunId = event.event.startsWith("store.runtime_v2_")
-      ? asString(event.payload?.runId)
-      : null;
-    if (
-      event.event === "store.runtime_v2_execute_admitted" &&
-      runtimeV2RunId &&
-      !runtimeV2Runs.has(runtimeV2RunId)
-    ) {
-      const run = createRun(event, runs.length + 1);
-      runtimeV2Runs.set(runtimeV2RunId, run);
-      runs.push(run);
+    let targetRun = currentRun;
+    if (event.event.startsWith("store.runtime_v2_")) {
+      const { payload } = event;
+      const runId = asString(payload?.runId);
+      if (!runId) continue;
+      let entry = runtimeV2Runs.get(runId);
+      if (!entry) {
+        entry = { run: createRun(event, runs.length + 1) };
+        runtimeV2Runs.set(runId, entry);
+        runs.push(entry.run);
+      }
+      targetRun = entry.run;
+      targetRun.turnId ??= asString(payload.turnId);
+      // Budget and ledger records can precede admission. Only the original
+      // run identity describes its intent, even across a Plan handoff.
+      if (event.event === "store.runtime_v2_context_budget_resolved" ||
+          (event.event === "store.runtime_v2_ledger_committed" && payload.eventType === "run.started") ||
+          /^store\.runtime_v2_(?:chat|workspace_read|execute|plan)_(?:admitted|resumed)$/.test(event.event)) {
+        entry.workflowMode ??= asString(payload.workflowMode);
+        entry.runtimeIntent ??= asString(payload.runtimeIntent);
+        entry.strategy ??= asString(payload.strategy);
+        entry.runnerKind ??= asString(payload.runnerKind);
+        // Context metrics, including source lease checks, depend on the mode
+        // while events are applied. Prefer explicit fields over fallbacks.
+        targetRun.workflowMode = entry.workflowMode || entry.strategy || entry.runnerKind || null;
+        targetRun.runtimeIntent = entry.runtimeIntent || entry.strategy || null;
+      }
+      if (event.event === "store.runtime_v2_subagent_provider_result" && runId.includes(":child:")) {
+        const parentRun = runtimeV2Runs.get(runId.slice(0, runId.indexOf(":child:")))?.run;
+        if (parentRun) parentRun.subagentProviderActions += 1;
+      }
     }
-    if (
-      runtimeV2RunId &&
-      event.event.startsWith("store.runtime_v2_") &&
-      !runtimeV2Runs.has(runtimeV2RunId)
-    ) {
-      const run = createRun(event, runs.length + 1);
-      runtimeV2Runs.set(runtimeV2RunId, run);
-      runs.push(run);
-    }
-    if (
-      runtimeV2RunId &&
-      event.event === "store.runtime_v2_subagent_provider_result" &&
-      runtimeV2RunId.includes(":child:")
-    ) {
-      const parentRunId = runtimeV2RunId.slice(
-        0,
-        runtimeV2RunId.indexOf(":child:"),
-      );
-      const parentRun = runtimeV2Runs.get(parentRunId);
-      if (parentRun) parentRun.subagentProviderActions += 1;
-    }
-    const targetRun = runtimeV2RunId
-      ? runtimeV2Runs.get(runtimeV2RunId)
-      : currentRun;
     if (targetRun && isRuntimeMetricEvent(event) && !event.event.startsWith("store.runtime_v2_provider_context_audit")) {
       applyEventToRun(targetRun, event);
     }
