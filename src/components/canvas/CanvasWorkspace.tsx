@@ -26,7 +26,8 @@ import CanvasAnswerView from "./CanvasAnswerView";
 import ComputeNodeCard from "./ComputeNodeCard";
 import ComputePalette, { EditComputeNode } from "./ComputePalette";
 import { evaluateCanvas, isLocalNode, localNames, type LocalFrame, type LocalNode, type LocalGraph } from "../../lib/canvasCompute";
-import { appendExperiment, defaultLocalNode, expandedRouteIds, importLabel, readImpact, reviewTemplate } from "../../lib/canvasExperiments";
+import { appendExperiment, defaultLocalNode, expandedRouteIds, expandedStructureIds, importLabel, readImpact, readStructure, reviewTemplate } from "../../lib/canvasExperiments";
+import { withStructure } from "../../lib/canvasStructure";
 import { isImpactPath } from "../../lib/canvasImpact";
 import type { ImportRoute } from "./CanvasImpactPanel";
 import CanvasFocusButton, { type FocusProps } from "./CanvasFocusButton";
@@ -50,7 +51,7 @@ import {
   registerStdioMcpServers, type MCPServer, type MCPTool,
 } from "../../lib/mcpClient";
 import {
-  IconCalculate, IconRelations, IconCanvas, IconCheck, IconClose, IconConversation, IconEdit, IconExpand, IconExternalLink, IconFile, IconFolder,
+  IconCalculate, IconRelations, IconStructure, IconCanvas, IconCheck, IconClose, IconConversation, IconEdit, IconExpand, IconExternalLink, IconFile, IconFileCode, IconFolder,
   IconFileTable, IconFileText, IconGlobe, IconImageIcon, IconPlus,
   IconStop, IconTool, IconTrash, IconConnector, IconMinus, IconNote, IconPan, IconPaperclip, IconTableGrid,
 } from "../Icons";
@@ -239,6 +240,10 @@ const ROW_HEIGHT = 160;
 const SECONDARY_PAN_BUTTONS = [1];
 const VIEWPORT_EPSILON = 0.5;
 const ZOOM_EPSILON = 0.001;
+function sameViewport(a: Viewport, b: Viewport) {
+  return Math.abs(a.x - b.x) < VIEWPORT_EPSILON && Math.abs(a.y - b.y) < VIEWPORT_EPSILON &&
+    Math.abs(a.zoom - b.zoom) < ZOOM_EPSILON;
+}
 const DEFAULT_IMPORT_ASSETS = async (): Promise<CanvasAssetMeta[]> => [];
 
 const GRAPH_LABELS_ZH: Partial<AriaLabelConfig> = {
@@ -333,6 +338,8 @@ interface CardActionsValue {
   onEdit: (node: CanvasNode) => void;
   onPreview: (path: string, line?: number) => void;
   onAnalyze: (path: string) => void;
+  onStructure: (path: string) => void;
+  onExpandStructure: (diagram: CanvasBoard) => void;
   onExpandRoute: (route: ImportRoute) => void;
   startScanId?: string;
   onDraft: (id: string) => void;
@@ -409,6 +416,8 @@ const FileCard = memo(function FileCard({
   }, [isImage, workspace, node.path]);
 
   const title = `${copy.rename} ${node.title}`;
+  const code = node.referenceLine !== undefined && node.path.endsWith(".cs");
+  const split = node.path.lastIndexOf("/") + 1;
   return (
     <article
       className="canvas-card canvas-file-card"
@@ -423,6 +432,7 @@ const FileCard = memo(function FileCard({
         <span className="canvas-card-icon" title={copy.file} aria-hidden="true">
           {isImage
             ? <IconImageIcon className="canvas-glyph" aria-hidden="true" />
+            : code ? <IconFileCode className="canvas-glyph" aria-hidden="true" />
             : <IconFile className="canvas-glyph" aria-hidden="true" />}
         </span>
         <h3 title={node.title}>{node.title}</h3>
@@ -437,9 +447,14 @@ const FileCard = memo(function FileCard({
           <img className="canvas-file-thumb" src={thumbUrl} alt={node.title} draggable={false} />
         </div>
       )}
-      <p className="canvas-file-path" title={node.path}>{node.path}{node.referenceLine && `:${node.referenceLine}`}</p>
+      {code ? <p className="canvas-file-path canvas-code-path" title={`${node.path}:${node.referenceLine}`}>
+        {split > 0 && <span dir="rtl"><bdi dir="ltr">{node.path.slice(0, split)}</bdi></span>}
+        <span><span>{node.path.slice(split)}</span><b>:{node.referenceLine}</b></span>
+      </p> : <p className="canvas-file-path" title={node.path}>{node.path}{node.referenceLine && `:${node.referenceLine}`}</p>}
       <div className="canvas-card-actions" onDoubleClick={event => event.stopPropagation()}>
         <ActionButton label={title} onClick={() => onEdit(node)}><IconEdit className="canvas-glyph" aria-hidden="true" /></ActionButton>
+        {/\.(cs|asmdef)$/.test(node.path) && <ActionButton label={actions.language === "zh" ? "查看代码结构" : "Explore code structure"}
+          onClick={() => actions.onStructure(node.path)}><IconStructure className="canvas-glyph" /></ActionButton>}
         {isImpactPath(node.path) && <ActionButton label={actions.language === "zh" ? "分析依赖" : "Analyze dependencies"}
           onClick={() => actions.onAnalyze(node.path)}><IconRelations className="canvas-glyph" /></ActionButton>}
         <ActionButton label={`${copy.openFile} ${node.title}`} onClick={() => onPreview(node.path, node.referenceLine)}>
@@ -743,7 +758,7 @@ const FlowCard = memo(function FlowCard({ data, selected }: NodeProps<FlowNode>)
   if (isLocalNode(node)) return data.frame ? <ComputeNodeCard frame={data.frame} language={actions.language}
     workspace={actions.workspace} selected={selected} onUpdate={actions.onUpdateNode} onDraft={actions.onDraft}
     onEdit={actions.onEdit} onPreview={actions.onPreview} startScan={actions.startScanId === node.id}
-    onExpand={actions.onExpandRoute} /> : null;
+    onExpand={actions.onExpandRoute} onExpandStructure={actions.onExpandStructure} /> : null;
 
   return <NoteCard node={node} data={data} selected={selected} actions={actions} />;
 });
@@ -1527,15 +1542,7 @@ function CanvasSurface({
   }, []);
 
   useLayoutEffect(() => {
-    const current = getViewport();
-    const target = board.viewport;
-    if (
-      Math.abs(current.x - target.x) >= VIEWPORT_EPSILON ||
-      Math.abs(current.y - target.y) >= VIEWPORT_EPSILON ||
-      Math.abs(current.zoom - target.zoom) >= ZOOM_EPSILON
-    ) {
-      void setViewport(target);
-    }
+    if (!sameViewport(getViewport(), board.viewport)) void setViewport(board.viewport);
   }, [board.viewport, getViewport, setViewport]);
 
   const kindLabel = useCallback((kind: CanvasNode["kind"]) => {
@@ -2206,7 +2213,7 @@ function CanvasSurface({
   const insertGroup = useCallback((group: CanvasBoard, position?: XYPosition) => {
     const { origin, columns } = getPlacement(true);
     const first = group.nodes[0];
-    const single = group.nodes.length === 1 && isLocalNode(first) && first.kind !== "impact";
+    const single = group.nodes.length === 1 && isLocalNode(first) && first.kind !== "impact" && first.kind !== "structure";
     const width = Math.max(...group.nodes.map(n => n.x + getCanvasNodeSize(n).width));
     const height = Math.max(...group.nodes.map(n => n.y + getCanvasNodeSize(n).height));
     // Keep input sources on the left and make successive single additions easy to wire.
@@ -2215,7 +2222,8 @@ function CanvasSurface({
     const offset = placeCard(boardRef.current.nodes, start, single ? 1 : columns, 0, { width, height });
     onChange(current => {
       return {
-        ...current, schemaVersion: group.schemaVersion === 3 ? 3 : current.schemaVersion,
+        ...current, schemaVersion: current.schemaVersion === 4 || group.schemaVersion === 4 ? 4
+          : group.schemaVersion === 3 ? 3 : current.schemaVersion,
         nodes: current.nodes.concat(group.nodes.map(n => ({ ...n, x: offset.x + n.x, y: offset.y + n.y }))),
         edges: current.edges.concat(group.edges),
         ...(group.visualEdges ? { visualEdges: (current.visualEdges ?? []).concat(group.visualEdges) } : {}),
@@ -2235,8 +2243,8 @@ function CanvasSurface({
 
   const addExperiment = useCallback((graph: LocalGraph, position?: XYPosition) => {
     const group = appendExperiment(createCanvasBoard(), graph, { x: 0, y: 0 });
-    const impact = group.nodes.find(n => n.kind === "impact");
-    if (impact) setStartScanId(impact.id);
+    const scan = group.nodes.find(n => n.kind === "impact" || n.kind === "structure");
+    if (scan) setStartScanId(scan.id);
     insertGroup(group, position);
   }, [insertGroup]);
 
@@ -2245,6 +2253,20 @@ function CanvasSurface({
     const graph = readImpact({ path, ...(review ? { review: { minutesPerFile: 8, budgetMinutes: 120 } } : {}) }, language);
     if (graph) addExperiment(graph, position);
   }, [language, workspace, addExperiment]);
+
+  const onStructure = useCallback((path: string, position?: XYPosition) => {
+    if (!workspace) return;
+    const graph = readStructure({ path }, language);
+    if (graph) addExperiment(graph, position);
+  }, [language, workspace, addExperiment]);
+
+  const onExpandStructure = useCallback((diagram: CanvasBoard) => {
+    if (!diagram.visualEdges?.length) return;
+    const existing = expandedStructureIds(boardRef.current, diagram);
+    if (existing) return setNewGroup(existing);
+    const bottom = boardRef.current.nodes.reduce((y, n) => Math.max(y, n.y + getCanvasNodeSize(n).height), 0);
+    insertGroup(diagram, { x: 48, y: bottom + 160 });
+  }, [insertGroup]);
 
   const onExpandRoute = useCallback((route: ImportRoute) => {
     const existing = expandedRouteIds(boardRef.current, route);
@@ -2269,7 +2291,7 @@ function CanvasSurface({
 
   const cardActions = useMemo<CardActionsValue>(() => ({
     copy, language, workspace, config: resolvedConfig, canImportFiles,
-    startScanId, onAnalyze, onExpandRoute,
+    startScanId, onAnalyze, onStructure, onExpandStructure, onExpandRoute,
     onSelect, onEdit, onPreview: onPreviewFile, onDraft: onDraftFromNote, onViewLinks,
     onUpdateNode, onResizeNode, onPromptChange, onModelChange,
     onRunAi, onAbortAi, onCascadeFromBar, onUndoAi,
@@ -2280,7 +2302,7 @@ function CanvasSurface({
     autoEditNoteId, onConsumeAutoEdit,
   }), [
     copy, language, workspace, resolvedConfig, canImportFiles,
-    startScanId, onAnalyze, onExpandRoute,
+    startScanId, onAnalyze, onStructure, onExpandStructure, onExpandRoute,
     onSelect, onEdit, onPreviewFile, onDraftFromNote, onViewLinks,
     onUpdateNode, onResizeNode, onPromptChange, onModelChange,
     onRunAi, onAbortAi, onCascadeFromBar, onUndoAi,
@@ -2292,14 +2314,11 @@ function CanvasSurface({
   ]);
 
   const moveEnd = useCallback((_event: unknown, viewport: Viewport) => {
-    onChange(current => {
-      const previous = current.viewport;
-      return Math.abs(previous.x - viewport.x) < VIEWPORT_EPSILON &&
-        Math.abs(previous.y - viewport.y) < VIEWPORT_EPSILON &&
-        Math.abs(previous.zoom - viewport.zoom) < ZOOM_EPSILON
-        ? current : { ...current, viewport };
-    });
-  }, [onChange]);
+    // With panOnScroll, React Flow can deliver a previous move's end during
+    // the next fit animation. Persisting that stale position cancels the fit.
+    if (!sameViewport(viewport, getViewport())) return;
+    onChange(current => sameViewport(current.viewport, viewport) ? current : { ...current, viewport });
+  }, [getViewport, onChange]);
 
   const isValidConnection = useCallback(({ source, target, targetHandle }: Connection | Edge) =>
     !!source && !!target && canConnectCanvasNodes(boardRef.current, source, target, targetHandle),
@@ -2481,6 +2500,9 @@ function CanvasSurface({
       case "compute":
         setModal({ type: "compute", position: action.flowPosition });
         break;
+      case "structure":
+        onStructure(action.path);
+        break;
       case "impact":
         onAnalyze(action.path);
         break;
@@ -2550,7 +2572,7 @@ function CanvasSurface({
       }
     }
   }, [
-    onAnalyze, createNoteAt, createTableAt, createToolAt, startAssetPicker, startPicker, onRunAi, runCascade, onDraftFromNote,
+    onAnalyze, onStructure, createNoteAt, createTableAt, createToolAt, startAssetPicker, startPicker, onRunAi, runCascade, onDraftFromNote,
     onBindTable, onSyncTable, onReloadTable, onExportTableJson, onExportTableCsv,
     onPromoteAsset, fetchWebNode, onOpenMcpSettings, onChange,
   ]);
@@ -3015,6 +3037,7 @@ function CanvasSurface({
       {modal?.type === "compute" && <CanvasDialog title={language === "zh" ? "计算与交互" : "Interactive nodes"}
         copy={copy} onClose={closeModal}>
         <ComputePalette language={language} project={!!workspace} onPick={() => onImportFiles("dependency")}
+          onStructure={path => onStructure(path, modal.position)}
           onAnalyze={(path, review) => onAnalyze(path, review, modal.position)}
           onAdd={kind => {
             if (kind === "review") addExperiment(reviewTemplate(language), modal.position);
@@ -3180,6 +3203,15 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps) {
   // The original answer retains its own filters. Reuse only this answer's local index,
   // so returning to it neither scans the project nor changes the edited board.
   let original = preview?.answer;
+  if (original?.view === "structure" && pinned) {
+    const saved = props.board?.nodes.find(node => node.kind === "structure" && savedIds.includes(node.id));
+    if (saved?.kind === "structure" && saved.snapshot) {
+      const snapshot = saved.snapshot;
+      const nodes = original.graph.nodes.map(node => node.kind === "structure" && node.path === saved.path
+        ? { ...node, ...withStructure(node, snapshot) } : node);
+      original = { ...original, graph: { ...original.graph, nodes } };
+    }
+  }
   if (original?.view === "impact" && pinned) {
     const saved = props.board?.nodes.find(node => node.kind === "impact" && savedIds.includes(node.id));
     if (saved?.kind === "impact" && saved.snapshot) {

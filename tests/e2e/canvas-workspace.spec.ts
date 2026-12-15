@@ -76,7 +76,8 @@ test.beforeEach(async ({ page, answerText, globalAnswer, appearance }) => {
     const assetCalls: Array<{ command: string; sourcePath?: string; fileName?: string }> = [];
     const streamCalls: Array<Record<string, unknown>> = [];
     const dependencyScans: string[] = [];
-    Object.assign(window, { canvasFixture: { pickerCalls, metadataCalls, webFetchCalls, assetCalls, streamCalls, dependencyScans } });
+    const structureScans: string[] = [];
+    Object.assign(window, { canvasFixture: { pickerCalls, metadataCalls, webFetchCalls, assetCalls, streamCalls, dependencyScans, structureScans } });
     const assetStorageKey = `${storagePrefix}assets`;
     const readAssetMap = (): Record<string, { meta: Record<string, unknown>; content: Record<string, unknown> }> =>
       JSON.parse(sessionStorage.getItem(assetStorageKey) || "{}");
@@ -136,7 +137,7 @@ test.beforeEach(async ({ page, answerText, globalAnswer, appearance }) => {
             case "list_plan_documents":
               return [];
             case "list_directory":
-              return ["design/gameplay.md", "engine/gameplay.md", "config/balance.json", "src/lib/canvasBoard.ts", "missing.md", "../outside.md"]
+              return ["design/gameplay.md", "engine/gameplay.md", "config/balance.json", "src/lib/canvasBoard.ts", "Assets/Entry.cs", "missing.md", "../outside.md"]
                 .map(path => ({ name: path.split("/").pop(), path: `${workspace}/${path}`, is_dir: false }));
             case "finalize_legacy_session_import":
               return 0;
@@ -232,6 +233,11 @@ test.beforeEach(async ({ page, answerText, globalAnswer, appearance }) => {
             case "mcp_stdio_stop_server":
               return true;
             case "read_file_window": {
+              if (workspace === studio && args.path === "Assets/Entry.cs" && args.startLine === 31) {
+                const content = "App.Initialize();";
+                return { path: args.path, content, contentVersion: "source-version", startLine: 31, endLine: 31,
+                  totalLines: 31, totalChars: 1000, returnedChars: content.length, truncated: false, nextStartLine: null };
+              }
               if (workspace === studio && args.path === "src/App.tsx" && args.startLine === 25) {
                 const content = 'import { createCanvasBoard } from "./lib/canvasBoard"';
                 return { path: args.path, content, contentVersion: "source-version", startLine: 25, endLine: 25,
@@ -243,6 +249,26 @@ test.beforeEach(async ({ page, answerText, globalAnswer, appearance }) => {
                 path: args.path, content, contentVersion: "test-file-version",
                 startLine: 1, endLine: 1, totalLines: 1, totalChars: content.length,
                 returnedChars: content.length, truncated: false, nextStartLine: null,
+              };
+            }
+            case "canvas_code_structure": {
+              structureScans.push(args.path);
+              if (workspace !== studio) throw new Error("Unexpected workspace");
+              if ((window as any).scanStructure) return (window as any).scanStructure(args.path);
+              return {
+                scope: "", capturedAt: Date.now(), truncated: false, skipped: 0, ambiguous: 0,
+                assemblies: [{ name: "Studio.Runtime", path: "Assets/Studio.Runtime.asmdef", references: [], external: 0 }],
+                files: ["Assets/Entry.cs", "Assets/Core/App.cs", "Assets/Core/Lifecycle.cs", "Assets/UI/View.cs", "Assets/Tests/Fake.cs"]
+                  .map(path => ({ path, assembly: 0 })),
+                types: ["Entry", "RuntimeApp", "IModule", "View", "Fake"].map((name, file) => ({
+                  name, namespace: "Example", kind: file === 2 ? "interface" : "class", file, line: 2, arity: 0,
+                  methods: file === 0 ? [["Awake", 16], ["Update", 38]] : [["Initialize", 5], ["Tick", 45]],
+                })),
+                links: [
+                  [0, 1, "creates", 26, "Awake", ""], [0, 1, "calls", 31, "Awake", "Initialize"],
+                  [0, 1, "calls", 41, "Update", "Tick"], [1, 2, "calls", 17, "Initialize", "Initialize"],
+                  [3, 2, "implements", 2, "", ""], [4, 2, "implements", 2, "", ""],
+                ],
               };
             }
             case "canvas_dependency_graph": {
@@ -1484,5 +1510,201 @@ test.describe("Interactive import cycles", () => {
     expect(edges[0].source).toBe(edges[1].target);
     expect(edges[1].source).toBe(edges[0].target);
     expect(saved?.board.edges).toHaveLength(3);
+  });
+});
+
+const structureAnswer = [
+  "Open the project structure locally.", "```present_canvas",
+  JSON.stringify({ view: "structure", title: "Framework code" }), "```",
+].join("\n");
+
+const structureScans = (page: Page) => page.evaluate(() => (window as any).canvasFixture.structureScans);
+
+test.describe("C# structure answers", () => {
+  test.use({ answerText: structureAnswer });
+
+  test("MFramework project opens its native structure, follows initialization and unfolds direct implementations", async ({ page }) => {
+    const workspace = process.env.MAIN_MFRAMEWORK_ROOT;
+    test.skip(!workspace, "Set MAIN_MFRAMEWORK_ROOT to the Unity project or its UPM package and build runtime_tool_bridge.");
+    const { invokeRuntimeToolBridge } = await import("./runtimeToolBridge");
+    await page.exposeFunction("scanStructure", (path: string) => {
+      expect(path).toBe("");
+      return invokeRuntimeToolBridge(workspace!, "canvas_code_structure", { path });
+    });
+    await page.getByTestId("open-canvas-answer").click();
+    const section = page.getByTestId("structure-assembly").filter({ hasText: "MStudio.MFramework.Runtime" }).first();
+    await expect(section).toContainText("MStudio.MFramework.Foundation");
+    const query = page.getByTestId("structure-search");
+    await query.fill("MGameEntry.Awake");
+    await query.press("Enter");
+    const detail = page.getByTestId("structure-detail");
+    const follow = page.getByTestId("structure-center");
+    await expect(detail).toContainText("MFrameworkApp.Initialize");
+    await expect(page.getByTestId("structure-source")).toHaveText(/MGameEntry\.cs:\d+/);
+    await follow.click();
+    await expect(detail).toContainText("IMFrameworkModule.Initialize");
+    await expect(page.getByTestId("structure-source")).toHaveText(/MFrameworkApp\.cs:\d+/);
+    await follow.click();
+    await page.getByTestId("structure-contracts").click();
+    const peers = page.getByTestId("structure-peer");
+    await expect(peers.filter({ hasText: "MEventBus" })).toBeVisible();
+    const visible = await peers.count();
+    await page.getByTestId("open-full-canvas").click();
+    await expect(page.getByTestId("structure-trail")).toContainText("MGameEntry.Awake");
+    await page.getByTestId("structure-expand").click();
+    await expect(page.getByTestId("canvas-file-card")).toHaveCount(visible + 3);
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.visualEdges?.length).toBe(visible + 2);
+    expect((await readFixtureBoard(page, studio))?.board.edges).toEqual([]);
+    expect(await structureScans(page)).toEqual([""]);
+  });
+
+  test("browses the local index, follows a method call and opens the line before quoting", async ({ page }) => {
+    const open = page.getByTestId("open-canvas-answer");
+    await expect(open).toHaveText("Explore in Canvas");
+    expect(await structureScans(page)).toEqual([]);
+    await open.click();
+    const count = page.getByTestId("structure-count");
+    await expect(count).toHaveText("4");
+    await page.getByTestId("structure-extras").check();
+    await expect(count).toHaveText("5");
+    await page.getByTestId("structure-extras").uncheck();
+    await page.getByTestId("structure-folder").filter({ hasText: "Core" }).click();
+    await expect(count).toHaveText("2 types");
+    await page.getByTestId("structure-type").filter({ hasText: "IModule" }).click();
+    await page.getByTestId("structure-contracts").click();
+    await expect(page.getByTestId("structure-peer")).toHaveCount(1);
+    await expect(page.getByTestId("structure-peer")).toContainText("View");
+    const search = page.getByTestId("structure-search");
+    await search.fill("Awake");
+    await expect(page.getByTestId("structure-type")).toContainText("Entry.Awake()");
+    await expect(page.getByTestId("structure-type")).toContainText("Entry.cs:16");
+    await search.fill("Entry.Awake");
+    await search.press("Enter");
+    const detail = page.getByTestId("structure-detail");
+    await expect(detail).toContainText("RuntimeApp.Initialize");
+    await expect(detail).not.toContainText("Tick");
+    await page.getByTestId("structure-source").click();
+    const viewer = page.getByTestId("file-panel");
+    await expect(viewer).toContainText("App.Initialize();");
+    await expect(viewer).toHaveAttribute("data-file-language", "csharp");
+    expect((await viewer.boundingBox())!.width).toBeGreaterThan(450);
+    await page.getByRole("button", { name: "Close file panel" }).click();
+    await page.getByTestId("structure-center").click();
+    await expect(page.getByTestId("structure-origin")).toContainText("RuntimeApp");
+    await expect(detail).toContainText("IModule.Initialize");
+    await page.getByTestId("structure-center").click();
+    await page.getByTestId("structure-contracts").click();
+    await expect(page.getByTestId("structure-trail")).toContainText("Entry.Awake");
+    await expect(page.getByTestId("structure-trail")).toContainText("IModule.Initialize");
+    await expect(detail).toContainText("View");
+    await page.getByTestId("quote-canvas-answer").click();
+    await expect(page.getByTestId("composer-textarea")).toHaveValue(/Entry.Awake → RuntimeApp.Initialize/);
+    await expect(page.getByTestId("composer-textarea")).toHaveValue(/RuntimeApp.Initialize → IModule.Initialize · calls · Assets\/Core\/App.cs:17/);
+    expect(await structureScans(page)).toEqual([""]);
+    expect(await readFixtureBoard(page, studio)).toBeNull();
+  });
+
+  test("saves a v4 structure node, reuses the scan, and unfolds only non-executing file edges", async ({ page }) => {
+    await page.getByTestId("open-canvas-answer").click();
+    const view = page.getByTestId("canvas-answer-view");
+    const query = view.getByTestId("structure-search");
+    await query.fill("Entry");
+    await query.press("Enter");
+    await view.getByTestId("structure-method").filter({ hasText: "Awake" }).click();
+    await view.getByTestId("open-full-canvas").click();
+    await expect(page.getByTestId("structure-method-clear")).toHaveText("Awake()");
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.schemaVersion).toBe(4);
+    await page.getByTestId("canvas-reopen-preview").click();
+    await expect(view.getByTestId("structure-overview")).toBeVisible();
+    await view.getByTestId("open-full-canvas").click();
+    await expect(page.getByTestId("structure-source")).toContainText("Entry.cs:31");
+    expect(await structureScans(page)).toEqual([""]);
+    await page.reload();
+    await expect(page.getByTestId("structure-method-clear")).toHaveText("Awake()");
+    expect(await structureScans(page)).toEqual([]);
+    const unfold = page.getByTestId("structure-expand");
+    await unfold.click();
+    await expect(page.getByTestId("canvas-file-card")).toHaveCount(2);
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.visualEdges?.map(e => e.label)).toEqual(["calls · L31"]);
+    const path = page.locator(".canvas-code-path").filter({ hasText: "Entry.cs" });
+    await expect(path).toContainText("Entry.cs:31");
+    const gap = await path.evaluate(p => {
+      const line = p.querySelector("b")!;
+      return line.getBoundingClientRect().left - line.previousElementSibling!.getBoundingClientRect().right;
+    });
+    expect(Math.abs(gap)).toBeLessThan(2);
+    await page.getByRole("button", { name: "Fit canvas", exact: true }).click();
+    await expect(unfold).toBeInViewport();
+    await unfold.click();
+    await expect(page.getByTestId("canvas-file-card")).toHaveCount(2);
+    const saved = await readFixtureBoard(page, studio);
+    expect(saved?.board.edges).toEqual([]);
+    expect(saved?.board.nodes.map(n => n.title)).toEqual(["Code structure", "Entry.Awake()", "RuntimeApp.Initialize()"]);
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toEqual([]);
+  });
+
+  test.describe("small light preview", () => {
+    test.use({ appearance: "light", viewport: { width: 854, height: 660 } });
+    test("remains usable without overflowing when showing a focused interface", async ({ page }) => {
+      await page.getByTestId("open-canvas-answer").click();
+      const search = page.getByTestId("structure-search");
+      await search.fill("IModule");
+      await search.press("Enter");
+      await expect(page.getByTestId("structure-graph")).toBeVisible();
+      await page.getByTestId("structure-extras").check();
+      await expect(page.getByTestId("structure-peer")).toHaveCount(3);
+      const panel = page.getByTestId("structure-panel");
+      expect(await panel.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+      expect(await panel.locator(".structure-body").evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    });
+  });
+});
+
+test.describe("C# structure in global chat", () => {
+  test.use({ globalAnswer: true, answerText: structureAnswer });
+  test("never scans or pins a project structure without a workspace", async ({ page }) => {
+    await selectSurface(page, "MAIN Canvas");
+    await page.getByTestId("workspace-sidebar").getByRole("button", { name: "Global chat", exact: true }).click();
+    await expect(page.getByText("Global draft board")).toBeVisible();
+    await page.getByTestId("open-canvas-answer").click();
+    await expect(page.getByTestId("structure-scan")).toBeDisabled();
+    await expect(page.getByTestId("open-full-canvas")).toBeDisabled();
+    await expect(page.getByTestId("quote-canvas-answer")).toBeDisabled();
+    expect(await structureScans(page)).toEqual([]);
+    expect(await readFixtureBoard(page, globalScope)).toBeNull();
+  });
+});
+
+test.describe("C# structure in the project canvas", () => {
+  test.use({ appearance: "black" });
+  test("opens a dragged C# file in context and preserves its previous index on an error", async ({ page }) => {
+    await page.getByTestId("switch-to-canvas").click();
+    await page.getByRole("button", { name: "Browse project files" }).click();
+    const file = page.getByTestId("file-panel").getByTitle(studio + "/Assets/Entry.cs", { exact: true });
+    await file.dragTo(page.getByTestId("canvas-viewport"), { targetPosition: { x: 75, y: 180 } });
+    const card = page.getByTestId("canvas-file-card");
+    await expect(card).toHaveCount(1);
+    expect(await structureScans(page)).toEqual([]);
+    await clickCardHeader(card, "right");
+    await page.getByRole("menuitem", { name: "Explore code structure" }).click();
+    await expect(page.getByTestId("structure-origin")).toContainText("Entry");
+    expect(await structureScans(page)).toEqual(["Assets/Entry.cs"]);
+    await page.evaluate(() => { (window as any).scanStructure = () => { throw new Error("CANVAS_STRUCTURE_NOT_FOUND"); }; });
+    await page.getByTestId("structure-scan").click();
+    await expect(page.getByTestId("structure-panel").getByRole("alert")).toContainText("Previous snapshot retained");
+    await expect(page.getByTestId("structure-detail")).toContainText("RuntimeApp.Initialize");
+  });
+
+  test("creates the explorer from the palette and keeps schema 4 when adding a calculation", async ({ page }) => {
+    await page.getByTestId("switch-to-canvas").click();
+    const menu = page.getByTestId("canvas-new-compute");
+    await menu.click();
+    await page.getByTestId("add-structure").click();
+    await expect(page.getByTestId("structure-count")).toHaveText("4");
+    await menu.click();
+    await page.getByTestId("add-constant").click();
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.nodes.length).toBe(2);
+    expect((await readFixtureBoard(page, studio))?.board.schemaVersion).toBe(4);
+    expect(await structureScans(page)).toEqual([""]);
   });
 });

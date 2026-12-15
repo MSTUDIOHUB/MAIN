@@ -5,10 +5,15 @@ import { IconArrowRight, IconCanvas, IconChevronRight, IconClose } from "../Icon
 import "./CanvasAnswerCapsule.css";
 
 function describe(answer: CanvasAnswer, zh: boolean) {
-  if (answer.summary && answer.view !== "impact") return answer.summary;
+  if (answer.summary && answer.view !== "impact" && answer.view !== "structure") return answer.summary;
   switch (answer.view) {
     case "compute":
       return zh ? "调整参数，立即查看计算结果。" : "Adjust parameters and see the result locally.";
+    case "structure": {
+      const entry = answer.graph.nodes.find(n => n.kind === "structure");
+      const scope = entry?.symbol || entry?.path || (zh ? "当前项目" : "Current project");
+      return scope + (zh ? " · 打开后在本地扫描 C# 类型，查看模块和调用关系" : " · Open to scan C# types, modules and calls locally");
+    }
     case "impact": {
       const entry = answer.graph.nodes.find(n => n.kind === "impact");
       return (entry?.path || answer.title) + (zh ? " · 打开后在本地扫描引用" : " · Open to scan references locally");
@@ -48,6 +53,7 @@ export default function CanvasAnswerCapsule({ language, blocks, source, onOpen, 
   const active = answer.id === activeId;
   const label = answer.view === "compare"
     ? (zh ? "在画布中比较" : "Compare in Canvas")
+    : answer.view === "structure" ? (zh ? "在画布中查看结构" : "Explore in Canvas")
     : answer.view === "impact" ? (zh ? "在画布中分析" : "Analyze in Canvas")
     : answer.view === "compute" ? (zh ? "在画布中试算" : "Calculate in Canvas")
     : (zh ? "在画布中查看" : "View in Canvas");

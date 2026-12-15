@@ -317,6 +317,12 @@
   color: var(--surface-text-subtle);
 }
 
+.canvas-file-path.canvas-code-path { display: block; }
+.canvas-code-path span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.canvas-code-path > span[dir="rtl"] { text-align: left; }
+.canvas-code-path > span:last-child { display: flex; color: var(--surface-text-muted); }
+.canvas-code-path b { flex: none; color: var(--compute-accent); font-weight: 520; }
+
 .canvas-note-card {
   min-width: 240px;
   min-height: 140px;

@@ -6,8 +6,10 @@ import {
   type Arithmetic, type Comparison, type LocalFrame, type LocalNode, type ParameterNode,
 } from "../../lib/canvasCompute";
 import {
-  IconCalculate, IconCondition, IconConversation, IconEdit, IconParameter, IconRelations, IconTableGrid,
+  IconCalculate, IconCondition, IconConversation, IconEdit, IconParameter, IconRelations, IconStructure, IconTableGrid,
 } from "../Icons";
+import CanvasStructurePanel from "./CanvasStructurePanel";
+import type { CanvasBoard } from "../../lib/canvasBoard";
 import CanvasImpactPanel, { type ImportRoute } from "./CanvasImpactPanel";
 import "./CanvasComputation.css";
 
@@ -20,13 +22,14 @@ interface Props {
   onUpdate: UpdateLocal;
   onPreview: (path: string, line?: number) => void;
   onExpand?: (route: ImportRoute) => void;
+  onExpandStructure?: (diagram: CanvasBoard) => void;
   startScan?: boolean;
   onBusy?: (busy: boolean) => void;
 }
 
 export const localIcon = {
   parameter: IconParameter, constant: IconTableGrid, calculate: IconCalculate,
-  check: IconCondition, display: IconTableGrid, impact: IconRelations,
+  check: IconCondition, display: IconTableGrid, impact: IconRelations, structure: IconStructure,
 };
 
 function NumberField({ label, value, onChange, unit }: {
@@ -84,6 +87,7 @@ export function ComputeBody(props: Props) {
   const output = formatResult(frame, language);
   const status = frame.error ? "error" : typeof frame.value === "boolean" ? (frame.value ? "pass" : "fail") : "value";
   const result = <output className="compute-output" data-testid="compute-output" data-status={status} title={output}>{output}</output>;
+  if (node.kind === "structure") return <CanvasStructurePanel {...props} node={node} view={frame.structure} />;
   if (node.kind === "impact") return <CanvasImpactPanel {...props} node={node} result={frame.impact} />;
   if (node.kind === "parameter" || node.kind === "constant") {
     const change = (n: number) => onUpdate(node.id, { value: node.kind === "parameter" ? snapValue(node, n) : n });
@@ -150,7 +154,7 @@ export default function ComputeNodeCard(props: Props & {
       <ComputeTitle {...props} />
       <button type="button" className="nodrag nopan" aria-label={zh ? "编辑节点" : "Edit node"} title={zh ? "编辑节点" : "Edit node"}
         onClick={() => onEdit(node)}><IconEdit className="size-3.5" /></button>
-      <button type="button" className="nodrag nopan" title={zh ? "引用到会话" : "Quote in chat"}
+      <button type="button" className="nodrag nopan" disabled={node.kind === "structure" && !node.snapshot} title={zh ? "引用到会话" : "Quote in chat"}
         aria-label={zh ? "引用到会话" : "Quote in chat"} onClick={() => onDraft(node.id)}><IconConversation className="size-3.5" /></button>
     </div>
     <div className="compute-interaction nodrag nopan nowheel" onClick={e => e.stopPropagation()}

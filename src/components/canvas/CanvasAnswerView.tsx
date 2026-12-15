@@ -128,7 +128,9 @@ export default function CanvasAnswerView(props: Props) {
   const [answer, setAnswer] = useState(props.answer);
   const [busy, setBusy] = useState(false);
   const interactive = "graph" in answer;
-  const noWorkspace = answer.view === "impact" && !props.workspace;
+  const scanned = answer.view === "impact" || answer.view === "structure";
+  const noWorkspace = scanned && !props.workspace;
+  const pending = scanned && !answer.graph.nodes.some(n => (n.kind === "impact" || n.kind === "structure") && n.snapshot);
   const zh = language === "zh";
   const [selected, setSelected] = useState<number>();
   const [scale, setScale] = useState(1);
@@ -164,6 +166,7 @@ export default function CanvasAnswerView(props: Props) {
         {answer.view === "compare" ? (zh ? "方案对比" : "Comparison")
           : answer.view === "table" ? (zh ? "数据表" : "Table")
           : answer.view === "compute" ? (zh ? "本地试算" : "Local calculation")
+          : answer.view === "structure" ? (zh ? "代码结构" : "Code structure")
           : answer.view === "impact" ? (zh ? "依赖分析" : "Dependencies") : (zh ? "关系图" : "Diagram")}
       </div>
       <h2 ref={titleRef} tabIndex={-1}>{answer.title}</h2>
@@ -220,12 +223,13 @@ export default function CanvasAnswerView(props: Props) {
     <footer className="canvas-answer-footer">
       <span>{answer.view === "diagram" ? (zh ? "说明性连线，不参与执行" : "Illustrative links only")
         : interactive && pinned ? (zh ? "完整画布会定位已保存的节点" : "Full canvas returns to your saved nodes")
+        : answer.view === "structure" ? (zh ? "静态分析可能遗漏动态调用，点击行号查看源码" : "Static analysis can miss dynamic calls. Select a line to see source.")
         : answer.view === "impact" && answer.graph.nodes.length > 1 ? (zh ? "静态引用仅供排查，耗时为估算" : "Static references only. Times are estimates.")
         : answer.view === "impact" ? (zh ? "仅统计静态引用，点击路径可查看源码" : "Static references only. Open a path to inspect its source.")
         : interactive ? (zh ? "本地即时计算，引用保留当前数值" : "Computed locally. Quotes capture current values.")
         : (zh ? "引用后可在会话中编辑" : "Edit the quote before sending")}</span>
       <button type="button" className="canvas-answer-quote"
-        disabled={busy || noWorkspace || (answer.view === "impact" && !answer.graph.nodes.some(n => n.kind === "impact" && n.snapshot))}
+        disabled={busy || noWorkspace || pending}
         onClick={() => onDraft(canvasAnswerMarkdown(answer, selected, language))}
         data-testid="quote-canvas-answer">
         <IconConversation className="size-4" />{referenceLabel}

@@ -1,0 +1,191 @@
+import { useLayoutEffect, useRef, useState } from "react";
+import type { CanvasBoard } from "../../lib/canvasBoard";
+import type { StructureNode } from "../../lib/canvasCompute";
+import {
+  fileName, isExtra, parentDir, structureMatches, typeName, withStructure, type StructureView,
+} from "../../lib/canvasStructure";
+import { scanCanvasStructure } from "../../lib/canvasStorage";
+import { IconArrowRight, IconChevronRight, IconExternalLink, IconFolder, IconRefresh, IconSearch, IconStructure } from "../Icons";
+import CanvasStructureGraph from "./CanvasStructureGraph";
+import { useCanvasScan } from "./useCanvasScan";
+import "./CanvasStructure.css";
+
+interface Props {
+  node: StructureNode;
+  view?: StructureView;
+  workspace?: string;
+  language: "zh" | "en";
+  startScan?: boolean;
+  onUpdate: (id: string, patch: Partial<StructureNode>) => void;
+  onPreview: (path: string, line?: number) => void;
+  onExpandStructure?: (diagram: CanvasBoard) => void;
+  onBusy?: (busy: boolean) => void;
+}
+
+function errorText(reason: string, zh: boolean) {
+  if (reason.includes("EMPTY")) return zh ? "没有找到可读取的 C# 顶层类型。请检查目录。" : "No readable top-level C# types. Check the folder.";
+  if (reason.includes("BUSY")) return zh ? "另一个结构扫描正在进行，请稍后重试。" : "Another structure scan is running. Try again shortly.";
+  if (reason.includes("LIMIT")) return zh ? "索引过大。请指定更小的目录。" : "This index is too large. Choose a smaller folder.";
+  return zh ? "无法读取该入口。请检查项目目录或文件路径。" : "Cannot read this entry. Check the folder or file path.";
+}
+
+function Overview({ view, zh, onFolder, onPreview, onFocus, entry }: {
+  view: StructureView; zh: boolean; onFolder: (folder: string) => void;
+  onPreview: Props["onPreview"]; onFocus: (id: number) => void; entry: string;
+}) {
+  const { data, assemblies, folders, active, fileCount } = view;
+  const sections = useRef(new Map<number, HTMLElement>());
+  const [limit, setLimit] = useState(60);
+  const definitionCount = assemblies.filter(a => a.definition).length;
+  const sorted = [...assemblies].sort((a, b) => Number(b.definition?.path === entry) - Number(a.definition?.path === entry));
+  const [highlight, setHighlight] = useState(data.assemblies.findIndex(a => a.path === entry));
+  const reveal = (id: number) => {
+    setHighlight(id);
+    sections.current.get(id)?.scrollIntoView({ block: "nearest" });
+  };
+  if (!active.length) return <div className="structure-message">{zh ? "没有运行时类型，试试包含编辑器和测试。" : "No runtime types. Include editor and tests."}</div>;
+  return <div className="structure-overview" data-testid="structure-overview">
+    <div className="structure-stats">
+      <span><b>{definitionCount}</b>{zh ? "程序集" : "Assemblies"}</span>
+      <span><b>{folders.length}</b>{zh ? "目录" : "Folders"}</span>
+      <span><b>{fileCount}</b>{zh ? "文件" : "Files"}</span>
+      <span><b data-testid="structure-count">{active.length}</b>{zh ? "顶层类型" : "Top-level types"}</span>
+    </div>
+    <div className="structure-shortcuts">
+      <span>{zh ? "关联最多" : "Most connected"}</span>
+      {active.slice(0, 3).map(i => <button type="button" key={i} onClick={() => onFocus(i)}
+        title={typeName(data.types[i])}><span>{typeName(data.types[i])}</span> <small>{view.degrees[i]}</small></button>)}
+    </div>
+    {sorted.map(({ id, definition, folders: groups }) => <section className="structure-assembly" key={id ?? "loose"}
+      data-testid="structure-assembly" data-active={id === highlight} ref={element => {
+        if (id !== null) {
+          if (element) sections.current.set(id, element);
+          else sections.current.delete(id);
+        }
+      }}>
+      <div className="structure-row">
+        <IconStructure className="size-4" />
+        {definition ? <button type="button" className="structure-asm-name" title={definition.path} onClick={() => onPreview(definition.path)}>
+          <strong>{definition.name}</strong><IconExternalLink className="size-3" />
+        </button> : <strong>{zh ? "未归入显式程序集" : "No explicit assembly"}</strong>}
+        {!!definition?.references.length && <div className="structure-refs">
+          <IconArrowRight className="size-3.5" />
+          {definition.references.map(i => <button type="button" key={i} title={data.assemblies[i].path}
+            onClick={() => sections.current.has(i) ? reveal(i) : onPreview(data.assemblies[i].path)}>{data.assemblies[i].name}</button>)}
+        </div>}
+        {!!definition?.external && <small>{zh ? `另有 ${definition.external} 个范围外或未解析引用` : `${definition.external} external or unresolved`}</small>}
+      </div>
+      <div className="structure-tiles">
+        {groups.slice(0, limit).map(({ folder, ids }) => <button type="button" key={folder} data-testid="structure-folder"
+          title={folder || "/"} className="structure-tile" onClick={() => onFolder(folder)}>
+          <span><IconFolder className="size-3.5" /><strong>{fileName(folder) || "/"}</strong><b>{ids.length}</b></span>
+          <small>{typeName(data.types[ids[0]])}</small>
+        </button>)}
+      </div>
+      {groups.length > limit && <button type="button" onClick={() => setLimit(n => n + 60)}>{zh ? "更多目录" : "More folders"}</button>}
+    </section>)}
+  </div>;
+}
+
+function TypeList({ view, query, onFocus, zh }: {
+  view: StructureView; query: string; onFocus: (id: number, method?: string) => void; zh: boolean;
+}) {
+  const { data, group } = view;
+  const [limit, setLimit] = useState(80);
+  const matches = structureMatches(view, query);
+  return <div className="structure-list" data-testid="structure-list">
+    <div className="structure-row"><strong>{query ? (zh ? "搜索结果" : "Search results") : group!.folder || "/"}</strong>
+      <span className="structure-count" data-testid="structure-count">{matches.length} {query ? (zh ? "个结果" : "results") : (zh ? "个类型" : "types")}</span>
+    </div>
+    {!matches.length && <div className="structure-message">{zh ? "未找到匹配项。试试缩短关键词或包含编辑器和测试。" : "No matches. Try a shorter name or include editor and tests."}</div>}
+    <div className="structure-types">
+      {matches.slice(0, limit).map(({ id: i, line, method }) => {
+        const t = data.types[i];
+        const path = data.files[t.file].path;
+        return <button type="button" key={`${i}:${method ?? ""}`} data-testid="structure-type" className="structure-type"
+          title={`${t.namespace} · ${path}:${line}`} onClick={() => onFocus(i, method)}>
+          <span className="structure-letter" data-kind={t.kind}>{t.kind[0].toUpperCase()}</span>
+          <span><strong>{typeName(t)}{method && `.${method}()`}</strong><small>{t.kind} · {fileName(path)}:{line}</small></span>
+          <span className="structure-degree">{view.degrees[i]}<IconChevronRight className="size-3.5" /></span>
+        </button>;
+      })}
+    </div>
+    {matches.length > limit && <button type="button" onClick={() => setLimit(n => n + 80)}>{zh ? "显示更多" : "Show more"}</button>}
+  </div>;
+}
+
+export default function CanvasStructurePanel({ node, view, workspace, language, startScan, onPreview, onExpandStructure, onUpdate, onBusy }: Props) {
+  const zh = language === "zh";
+  const { snapshot, path, includeExtras } = node;
+  const [search, setSearch] = useState("");
+  const query = search.trim().toLowerCase();
+  const body = useRef<HTMLDivElement>(null);
+  const { error, busy, rescan } = useCanvasScan(workspace, node.id, path, !!startScan && !snapshot,
+    scanCanvasStructure, data => onUpdate(node.id, withStructure(node, data)), onBusy);
+  const onChange = (patch: Partial<StructureNode>) => onUpdate(node.id, patch);
+  const navigate = (patch: Partial<StructureNode>) => {
+    setSearch("");
+    onChange({ focus: undefined, symbol: undefined, method: undefined, trail: undefined, folder: undefined, selected: undefined, relation: "all", ...patch });
+  };
+  const onFocus = (focus: number, method?: string) => navigate({ focus, method, relation: method ? "calls" : "all" });
+  const onFolder = (folder: string) => navigate({ folder });
+  const focus = view?.focus;
+  const current = snapshot && focus !== undefined ? snapshot.types[focus] : undefined;
+  const folder = snapshot && current ? parentDir(snapshot.files[current.file].path) : view?.group?.folder;
+  const scope = (snapshot ? snapshot.scope : path) || (zh ? "当前项目" : "Current project");
+  useLayoutEffect(() => {
+    if (body.current) body.current.scrollTop = 0;
+  }, [focus, folder, query, snapshot]);
+  const scanLabel = busy ? (zh ? "扫描中" : "Scanning") : snapshot ? (zh ? "重新扫描" : "Rescan") : (zh ? "扫描项目" : "Scan project");
+  return <section className="structure-panel nodrag nopan nowheel" data-testid="structure-panel" aria-busy={busy}>
+    <div className="structure-bar">
+      <div className="structure-crumbs">
+        <button type="button" data-testid="structure-home" onClick={() => navigate({ relation: "all" })} title={scope}>
+          <IconStructure className="size-4" />{zh ? "结构总览" : "Overview"}</button>
+        {folder !== undefined && !query && <><IconChevronRight className="size-3" /><button type="button"
+          title={folder} onClick={() => onFolder(folder)}>{fileName(folder) || "/"}</button></>}
+        {current && !query && <><IconChevronRight className="size-3" /><strong title={typeName(current)}>{typeName(current)}</strong></>}
+      </div>
+      {view && <>
+        <label className="structure-search"><IconSearch className="size-3.5" />
+          <input type="search" placeholder={zh ? "搜索类型或方法" : "Type or method"} aria-label={zh ? "搜索类型、文件或方法" : "Find type, file or method"}
+            data-testid="structure-search" value={search} onChange={e => setSearch(e.target.value)} onKeyDown={e => {
+              if (e.key === "Enter" && query) body.current?.querySelector<HTMLButtonElement>(".structure-type")?.click();
+              if (e.key === "Escape" && search) { e.preventDefault(); e.stopPropagation(); setSearch(""); }
+            }} />
+        </label>
+        <label className="structure-extras"><input type="checkbox" checked={includeExtras} data-testid="structure-extras"
+          onChange={e => {
+            const includeExtras = e.target.checked;
+            if (!includeExtras && folder !== undefined && isExtra(folder)) navigate({ includeExtras });
+            else onChange({ includeExtras, selected: undefined, trail: node.trail?.some(i =>
+              isExtra(view.data.files[view.data.types[view.data.links[i][0]].file].path)) ? undefined : node.trail });
+          }} />{zh ? "编辑器与测试" : "Editor & tests"}</label>
+      </>}
+      <button type="button" className="structure-refresh" data-testid="structure-scan" onClick={rescan} disabled={!workspace || busy}
+        aria-label={scanLabel} title={scanLabel}><IconRefresh className="size-3.5" /><span>{scanLabel}</span></button>
+    </div>
+    {error && <p className="structure-warning" role="alert">{errorText(error, zh)} {snapshot && (zh ? "保留了上次快照。" : "Previous snapshot retained.")}</p>}
+    {snapshot && node.symbol && !query && <p className="structure-warning" role="status">
+      {zh ? `无法唯一定位 ${node.symbol}，请搜索或选择类型。` : `Could not uniquely identify ${node.symbol}. Search or select a type.`}
+    </p>}
+    <div className="structure-body" ref={body}>
+      {view && snapshot
+        ? query || view.group ? <TypeList key={query || folder} {...{ query, view, zh, onFocus }} />
+          : current ? <CanvasStructureGraph {...{ view, node, language, onChange, onPreview, onExpandStructure }}
+            onFocus={focus => navigate({ focus, relation: node.relation })} />
+          : <Overview {...{ view, zh, onFolder, onPreview, onFocus }} entry={path} />
+        : <div className="structure-message" role="status">{!workspace ? (zh ? "请在项目会话中打开代码结构。" : "Open code structure in a project chat.")
+          : busy ? (zh ? "正在本地读取 C# 类型和程序集…" : "Scanning C# types and assemblies locally…")
+          : (zh ? "扫描范围" : "Scan scope") + " · " + scope}</div>}
+    </div>
+    {snapshot && view && <div className="structure-foot">
+      <span title={scope}>{zh ? "静态快照" : "Static snapshot"} · {new Date(snapshot.capturedAt).toLocaleTimeString(language, { hour: "2-digit", minute: "2-digit" })} · {scope}</span>
+      {(snapshot.skipped > 0 || snapshot.ambiguous > 0 || snapshot.truncated) && <span className="structure-warning">
+        {zh ? `部分结果 · 异常或跳过 ${snapshot.skipped} · 歧义 ${snapshot.ambiguous}`
+          : `Partial · ${snapshot.skipped} issues or skipped · ${snapshot.ambiguous} ambiguous`}
+      </span>}
+      <span>{zh ? "输出" : "Output"} · {view.count} {current ? (zh ? "个关联顶层类型" : "related top-level types") : (zh ? "个类型" : "types")}</span>
+    </div>}
+  </section>;
+}

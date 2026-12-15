@@ -5,6 +5,7 @@ import {
   comparisons, evaluateCanvas, frameSnapshot, inputPorts, localNames, operations,
   snapValue, validRange, type ImpactNode, type LocalGraph, type LocalNode, type ParameterNode,
 } from "./canvasCompute";
+import { isExtra, isStructurePath, relationLabels, structurePage, typeName, type StructureView } from "./canvasStructure";
 import { isImpactPath, type importChain } from "./canvasImpact";
 
 type Language = "zh" | "en";
@@ -30,9 +31,10 @@ const sizes = {
   check: { width: 266, height: 218 },
   display: { width: 248, height: 160 },
   impact: { width: 500, height: 490 },
+  structure: { width: 1016, height: 752 },
 };
 
-export function defaultLocalNode(kind: Exclude<LocalNode["kind"], "impact">, language: Language): LocalNode {
+export function defaultLocalNode(kind: Exclude<LocalNode["kind"], "impact" | "structure">, language: Language): LocalNode {
   const base = { id: createCanvasNodeId(), title: localNames[language][kind], x: 0, y: 0, ...sizes[kind] };
   switch (kind) {
     case "parameter": return { ...base, kind, value: 50, min: 0, max: 100, step: 1 };
@@ -123,11 +125,12 @@ export function appendExperiment(board: CanvasBoard, graph: LocalGraph, origin: 
   const nodes = graph.nodes.map(node => ({ ...node, id: ids.get(node.id)!, x: origin.x + node.x, y: origin.y + node.y,
     ...(source ? { source } : {}) }));
   const edges = graph.edges.map(edge => ({ ...edge, id: createCanvasNodeId(), source: ids.get(edge.source)!, target: ids.get(edge.target)! }));
-  return { ...board, schemaVersion: 3, nodes: board.nodes.concat(nodes), edges: board.edges.concat(edges) };
+  return { ...board, schemaVersion: board.schemaVersion === 4 || graph.schemaVersion === 4 ? 4 : 3, nodes: board.nodes.concat(nodes), edges: board.edges.concat(edges) };
 }
 
 export function experimentSnapshot(graph: LocalGraph, language: Language) {
   const results = evaluateCanvas(graph);
+  if (graph.nodes.length === 1 && graph.nodes[0].kind === "structure") return frameSnapshot(results.get(graph.nodes[0].id)!, language);
   return [language === "zh" ? "画布 · 本地计算" : "Canvas · Local calculation",
     ...Array.from(results.values(), frame => frameSnapshot(frame, language))].join("\n");
 }
@@ -200,4 +203,87 @@ export function readImpact(raw: Record<string, unknown>, language: Language): Lo
   Object.assign(graph.nodes[2], { x: 592, y: 306 });
   Object.assign(graph.nodes[3], { x: 950, y: 298 });
   return graph;
+}
+
+export function readStructure(raw: Record<string, unknown>, language: Language): LocalGraph | null {
+  if (!fields(raw, [...baseFields, "path", "symbol", "includeExtras", "relation"])) return null;
+  const { path = "", symbol, includeExtras } = raw;
+  // Some local models spell the interface filter out. Normalize only this
+  // known relationship. Unknown operations and model-supplied graphs stay invalid.
+  const relation = raw.relation === "implementations" ? "contracts"
+    : raw.relation === undefined ? "all" : raw.relation;
+  if (!isStructurePath(path) || (symbol !== undefined && (!label(symbol, 96)
+      || !/^(?:[\p{L}_][\p{L}\p{N}_]*\.)*[\p{L}_][\p{L}\p{N}_]*(?:<,*>)?(?:\(\))?$/u.test(symbol)))
+      || (includeExtras !== undefined && typeof includeExtras !== "boolean")
+      || (relation !== "all" && relation !== "contracts" && relation !== "calls" && relation !== "uses")) return null;
+  return { ...createCanvasBoard(), schemaVersion: 4, nodes: [{
+    id: "structure", kind: "structure", title: localNames[language].structure, x: 0, y: 0, ...sizes.structure,
+    path, symbol, includeExtras: includeExtras ?? isExtra(path), relation,
+  }] };
+}
+
+/** A page unfolds into real file references. Its edges only explain code, never run it. */
+export function structureDiagram(view: StructureView, page: number, selected: number | undefined, language: Language) {
+  const group = createCanvasBoard();
+  const { data, focus } = view;
+  if (focus === undefined) return group;
+  const trail = view.trail;
+  const columns = structurePage(view, page).map(col => col.filter(p => !p.evidence.includes(trail[trail.length - 1])));
+  const mid = Math.max((Math.max(columns[0].length, columns[1].length) - 1) * 103, trail.length * 212);
+  const width = 316, pitch = width + 156;
+  const file = (index: number, x: number, y: number, method?: string, line?: number) => {
+    const t = data.types[index];
+    const id = createCanvasNodeId();
+    const title = method ? `${typeName(t)}.${method}()` : typeName(t);
+    group.nodes.push({ id, kind: "file", x, y, width, title, path: data.files[t.file].path, referenceLine: line ?? t.line });
+    return id;
+  };
+  // A method view should reopen at its selected call, or the declaration
+  // when the highlighted relationship is an incoming call.
+  const site = selected === undefined ? undefined : data.links[selected];
+  const centerLine = view.method && site?.[0] === focus ? site[3]
+    : data.types[focus].methods.find(([name]) => name === view.method)?.[1];
+  const center = file(focus, columns[0].length ? pitch : 0, mid, view.method, centerLine);
+  group.visualEdges = [];
+  columns.forEach((column, side) => column.forEach(({ id, evidence }, i) => {
+    const index = selected !== undefined && evidence.includes(selected) ? selected : evidence[0];
+    const [from, , kind, line, caller, callee] = data.links[index];
+    const member = view.method && kind === "calls" ? (from === focus ? callee : caller) : undefined;
+    const declaration = member ? data.types[id].methods.find(([name]) => name === member) : undefined;
+    const peer = file(id, side ? group.nodes[0].x + pitch : 0, mid + (2 * i + 1 - column.length) * 103,
+      declaration?.[0], declaration && (from === focus ? declaration[1] : line));
+    const [source, target] = from === focus ? [center, peer] : [peer, center];
+    group.visualEdges!.push({ id: createCanvasNodeId(), source, target, label: `${relationLabels[language][kind]} · L${line}` });
+  }));
+  // The walked path fits in the otherwise empty center column.
+  let target = center;
+  [...trail].reverse().forEach((id, i) => {
+    const [from, , kind, line, method] = data.links[id];
+    const source = file(from, group.nodes[0].x, mid - (i + 1) * 212, method, line);
+    group.visualEdges!.push({ id: createCanvasNodeId(), source, target, label: `${relationLabels[language][kind]} · L${line}` });
+    target = source;
+  });
+  return group;
+}
+
+/** Reuse an intact tree even after the user has repositioned its cards. */
+export function expandedStructureIds(board: CanvasBoard, diagram: CanvasBoard) {
+  if (!board.visualEdges?.length || !diagram.visualEdges?.length) return;
+  const key = (n: CanvasBoard["nodes"][number]) => n.kind === "file" && JSON.stringify([n.title, n.path, n.referenceLine]);
+  const files = new Map(board.nodes.map(n => [n.id, key(n)]));
+  for (const [center, name] of files) {
+    if (!name || name !== key(diagram.nodes[0])) continue;
+    const ids = new Map([[diagram.nodes[0].id, center]]);
+    for (const [i, edge] of diagram.visualEdges.entries()) {
+      const outgoing = ids.has(edge.source);
+      const anchor = ids.get(outgoing ? edge.source : edge.target);
+      const peer = key(diagram.nodes[i + 1]);
+      const match = board.visualEdges.find(e => e.label === edge.label && (outgoing
+        ? e.source === anchor && files.get(e.target) === peer
+        : e.target === anchor && files.get(e.source) === peer));
+      if (!match) break;
+      ids.set(diagram.nodes[i + 1].id, outgoing ? match.target : match.source);
+    }
+    if (ids.size === diagram.nodes.length) return [...ids.values()];
+  }
 }

@@ -1,4 +1,5 @@
 import type { CanvasBoard, CanvasNode, CanvasNodeBase, CanvasReplySource } from "./canvasBoard";
+import { analyzeStructure, structureText, type StructureRequest } from "./canvasStructure";
 import { analyzeImpact, impactText, type ImpactRequest } from "./canvasImpact";
 
 export interface NumberRange {
@@ -64,17 +65,20 @@ export interface DisplayNode extends LocalBase {
 export interface ImpactNode extends LocalBase, ImpactRequest {
   kind: "impact";
 }
-export type LocalNode = ParameterNode | ConstantNode | CalculateNode | CheckNode | DisplayNode | ImpactNode;
+export interface StructureNode extends LocalBase, StructureRequest {
+  kind: "structure";
+}
+export type LocalNode = ParameterNode | ConstantNode | CalculateNode | CheckNode | DisplayNode | ImpactNode | StructureNode;
 export interface LocalGraph extends CanvasBoard { nodes: LocalNode[] }
 
 export function isLocalNode(node: CanvasNode): node is LocalNode {
   return node.kind === "parameter" || node.kind === "constant" || node.kind === "calculate" ||
-    node.kind === "check" || node.kind === "display" || node.kind === "impact";
+    node.kind === "check" || node.kind === "display" || node.kind === "impact" || node.kind === "structure";
 }
 
 export const localNames = {
-  zh: { parameter: "参数", constant: "常量", calculate: "计算", check: "条件判断", display: "结果", impact: "依赖分析" },
-  en: { parameter: "Parameter", constant: "Constant", calculate: "Calculation", check: "Condition", display: "Result", impact: "Dependencies" },
+  zh: { parameter: "参数", constant: "常量", calculate: "计算", check: "条件判断", display: "结果", impact: "依赖分析", structure: "代码结构" },
+  en: { parameter: "Parameter", constant: "Constant", calculate: "Calculation", check: "Condition", display: "Result", impact: "Dependencies", structure: "Code structure" },
 };
 export const opSymbol = {
   add: "+", subtract: "−", multiply: "×", divide: "÷", min: "min", max: "max",
@@ -112,6 +116,7 @@ export interface LocalFrame {
   unit: string;
   error?: CalcError;
   impact?: ReturnType<typeof analyzeImpact>;
+  structure?: ReturnType<typeof analyzeStructure>;
 }
 
 export function formatResult(frame: LocalFrame, language: "zh" | "en") {
@@ -130,6 +135,11 @@ function evaluate(node: LocalNode, inputs: LocalFrame["inputs"]): LocalFrame {
   if (node.kind === "parameter") {
     return !validRange(node) || node.value < node.min || node.value > node.max
       ? fail("range") : output(node.value, node.unit);
+  }
+  if (node.kind === "structure") {
+    if (!node.snapshot) return fail("pending");
+    const structure = analyzeStructure(node);
+    return { ...output(structure.count), structure };
   }
   if (node.kind === "impact") {
     if (!node.snapshot) return fail("pending");
@@ -223,6 +233,7 @@ export function frameFormula(frame: LocalFrame, language: "zh" | "en") {
 
 export function frameSnapshot(frame: LocalFrame, language: "zh" | "en") {
   const { node } = frame;
+  if (node.kind === "structure" && frame.structure) return structureText(node, frame.structure, language);
   if (node.kind === "impact" && frame.impact) return impactText(node, frame.impact, language);
   const formula = frameFormula(frame, language);
   return `${node.title} · ${formula ? formula + " → " : ""}${formatResult(frame, language)}`;
@@ -237,7 +248,7 @@ export function inputFrames(target: LocalFrame) {
 }
 
 export function localSnapshot(target: LocalFrame, language: "zh" | "en") {
-  if (target.node.kind === "impact") return frameSnapshot(target, language);
+  if (target.node.kind === "impact" || target.node.kind === "structure") return frameSnapshot(target, language);
   const frames = inputFrames(target);
   return [language === "zh" ? "画布 · 本地计算" : "Canvas · Local calculation",
     ...frames.map(frame => frameSnapshot(frame, language))].join("\n");

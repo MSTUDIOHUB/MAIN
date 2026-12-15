@@ -191,6 +191,9 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
     let root = trusted_execution::canonical_workspace_root(workspace).map_err(|e| e.to_string())?;
     let command = args["command"].as_str().unwrap_or_default();
     match request["cmd"].as_str().unwrap_or_default() {
+        "canvas_code_structure" => serde_json::to_value(tauri_app_lib::scan_canvas_structure(
+            &root, args["path"].as_str().unwrap_or_default(),
+        )?).map_err(|e| e.to_string()),
         "canvas_dependency_graph" => serde_json::to_value(tauri_app_lib::scan_canvas_dependencies(
             &root, args["path"].as_str().ok_or("Missing entry path")?,
         )?).map_err(|e| e.to_string()),

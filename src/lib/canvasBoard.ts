@@ -145,7 +145,7 @@ export interface CanvasEdge {
 }
 
 export interface CanvasBoard {
-  schemaVersion: 1 | 2 | 3;
+  schemaVersion: 1 | 2 | 3 | 4;
   nodes: CanvasNode[];
   edges: CanvasEdge[];
   /** Illustrations may contain cycles. Never used for data flow or execution. */
@@ -211,7 +211,8 @@ export function normalizeCanvasBoard(board: CanvasBoard): CanvasBoard {
     }
     return node;
   });
-  const schemaVersion = board.schemaVersion === 3 || nodes.some(isLocalNode) ? 3 : 2;
+  const schemaVersion = board.schemaVersion === 4 || nodes.some(n => n.kind === "structure") ? 4
+    : board.schemaVersion === 3 || nodes.some(isLocalNode) ? 3 : 2;
   if (board.schemaVersion === schemaVersion && !nodesChanged && Array.isArray(board.edges) && viewportOk) return board;
   const ids = new Set(nodes.map(node => node.id));
   const edges = (Array.isArray(board.edges) ? board.edges : [])

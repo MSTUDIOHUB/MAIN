@@ -188,6 +188,11 @@ html[data-theme="light"] img[src="/engine-logos/unity.svg"] {
   width: min(var(--file-panel-width, 320px), var(--canvas-pane-width));
 }
 
+/* Leave room for indented C# calls in the non-resizable Canvas overlay. */
+[data-workbench-surface="canvas"] > .file-panel-shell[data-file-language="csharp"] {
+  width: min(var(--canvas-pane-width), max(var(--file-panel-width, 320px), min(536px, var(--canvas-pane-width) * .5)));
+}
+
 @media (max-width: 1219px) {
   .right-panel-resizer,
   .file-panel-resizer {

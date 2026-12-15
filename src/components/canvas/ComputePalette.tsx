@@ -1,22 +1,25 @@
 import { useState, type FormEvent } from "react";
 import { localNames, snapValue, validRange, type LocalNode } from "../../lib/canvasCompute";
+import { isStructurePath } from "../../lib/canvasStructure";
 import { isImpactPath } from "../../lib/canvasImpact";
-import { IconCalculate, IconFolder, IconRelations } from "../Icons";
+import { IconCalculate, IconFolder, IconRelations, IconStructure } from "../Icons";
 import { localIcon } from "./ComputeNodeCard";
 
 type Language = "zh" | "en";
-type SimpleKind = Exclude<LocalNode["kind"], "impact">;
+type SimpleKind = Exclude<LocalNode["kind"], "impact" | "structure">;
 const kinds: SimpleKind[] = ["parameter", "constant", "calculate", "check", "display"];
 
-export default function ComputePalette({ language, project, onPick, onAdd, onAnalyze }: {
+export default function ComputePalette({ language, project, onPick, onAdd, onAnalyze, onStructure }: {
   language: Language;
   project: boolean;
   onPick: () => Promise<string[]>;
   onAdd: (kind: SimpleKind | "review") => void;
+  onStructure: (path: string) => void;
   onAnalyze: (path: string, review: boolean) => void;
 }) {
   const zh = language === "zh";
   const [path, setPath] = useState("");
+  const canBrowse = isStructurePath(path);
   const [review, setReview] = useState(false);
   const [error, setError] = useState("");
   const [picking, setPicking] = useState(false);
@@ -46,9 +49,15 @@ export default function ComputePalette({ language, project, onPick, onAdd, onAna
         <button type="button" className="canvas-button canvas-button-primary" disabled={!isImpactPath(path) || picking}
           onClick={() => onAnalyze(path, review)}>{zh ? "分析" : "Analyze"}</button>
       </div>
-      {(error || (path && !isImpactPath(path))) && <p role="alert">{error || (zh ? "请检查项目路径或文件类型" : "Check the project path or file type")}</p>}
+      {(error || (path && !canBrowse && !isImpactPath(path))) && <p role="alert">{error || (zh ? "请检查项目路径或文件类型" : "Check the project path or file type")}</p>}
       <label><input type="checkbox" checked={review} onChange={e => setReview(e.target.checked)} />
         {zh ? "附加评审估算，初始每项 8 分钟，预算 120 分钟" : "Add a review estimate. Start at 8 min each, 120 min budget."}</label>
+      <button type="button" className="canvas-button compute-template" data-testid="add-structure"
+        disabled={!canBrowse || picking} onClick={() => onStructure(path)}>
+        <IconStructure className="size-4" />{zh ? "查看 C# 代码结构" : "Explore C# structure"}
+      </button>
+      <p>{zh ? "留空查看整个项目，或输入目录、.cs 或 .asmdef 路径查看对应结构。" :
+        "Leave the path empty for the whole project, or enter a folder, .cs or .asmdef path."}</p>
     </div>}
     <div className="compute-choices">
       {kinds.map(kind => {
@@ -91,7 +100,7 @@ export function EditComputeNode({ node, language, onSave }: {
   };
   return <form className="compute-edit" onSubmit={submit}>
     <label>{zh ? "名称" : "Name"}<input name="title" data-initial-focus required maxLength={120} defaultValue={node.title} /></label>
-    {node.kind !== "display" && node.kind !== "impact" &&
+    {node.kind !== "display" && node.kind !== "impact" && node.kind !== "structure" &&
       <label>{zh ? "单位" : "Unit"}<input name="unit" maxLength={24} defaultValue={node.unit} /></label>}
     {node.kind === "parameter" && <div className="compute-bounds">
       {(["min", "max", "step"] as const).map((key, index) => <label key={key}>

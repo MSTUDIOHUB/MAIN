@@ -42,6 +42,9 @@ mod canvas_impact;
 #[doc(hidden)]
 pub use canvas_impact::scan_canvas_dependencies;
 mod canvas_store;
+mod canvas_structure;
+#[doc(hidden)]
+pub use canvas_structure::scan_canvas_structure;
 pub mod code_ast;
 pub mod critic;
 pub mod eval;
@@ -14387,6 +14390,7 @@ pub fn run() {
             query_tabular_document,
             index_workspace_documents,
             canvas_impact::canvas_dependency_graph,
+            canvas_structure::canvas_code_structure,
             canvas_store::load_canvas_board,
             canvas_store::save_canvas_board,
             canvas_store::read_canvas_image,

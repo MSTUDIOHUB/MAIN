@@ -629,6 +629,54 @@ import './app.css';"#,
     }
 
     #[test]
+    fn embedded_package_lock_uses_a_file_locator_and_checks_its_local_manifest() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let entry = "Packages/com.example.engine/Runtime/Entry.cs";
+        let manifest = "Packages/com.example.engine/package.json";
+        write(
+            &root,
+            "Packages/packages-lock.json",
+            r#"{"dependencies":{"com.example.engine":{"source":"embedded","version":"file:com.example.engine"}}}"#,
+        );
+        write(
+            &root,
+            manifest,
+            r#"{"name":"com.example.engine","version":"0.1.0"}"#,
+        );
+        write(&root, entry, "public class Entry {}");
+        write(
+            &root,
+            "Packages/com.example.engine/Runtime/Core.asmdef",
+            r#"{"name":"Core"}"#,
+        );
+        write(
+            &root,
+            "Assets/Client/Client.asmdef",
+            r#"{"name":"Client","references":["Core"]}"#,
+        );
+        let snapshot = scan_canvas_dependencies(&root, entry).unwrap();
+        assert_eq!(
+            snapshot.paths[snapshot.root],
+            "Packages/com.example.engine/Runtime/Core.asmdef"
+        );
+        assert_eq!(snapshot.links.len(), 1);
+        write(&root, manifest, r#"{"name":"different","version":"0.1.0"}"#);
+        assert!(scan_canvas_dependencies(&root, entry).is_err());
+        write(
+            &root,
+            manifest,
+            r#"{"name":"com.example.engine","version":"0.1.0"}"#,
+        );
+        write(
+            &root,
+            "Packages/packages-lock.json",
+            r#"{"dependencies":{"com.example.engine":{"source":"embedded","version":"file:../outside"}}}"#,
+        );
+        assert!(scan_canvas_dependencies(&root, entry).is_err());
+    }
+
+    #[test]
     fn matches_assembly_owner_guid_and_asmref_without_guessing_class_calls() {
         let project = tempfile::tempdir().unwrap();
         let root = project.path().canonicalize().unwrap();

@@ -16,7 +16,7 @@ use tauri::{AppHandle, Manager};
 
 const GLOBAL_SCOPE: &str = "__MAIN_GLOBAL_CHAT__";
 const MIN_BOARD_SCHEMA_VERSION: u32 = 1;
-const BOARD_SCHEMA_VERSION: u32 = 3;
+const BOARD_SCHEMA_VERSION: u32 = 4;
 const MAX_NODE_DIMENSION: f64 = 20_000.0;
 const MAX_TABLE_COLUMNS: usize = 64;
 const MAX_TABLE_ROWS: usize = 2000;
@@ -85,6 +85,20 @@ enum NodeContent {
         threshold: f64,
     },
     Display {},
+    Structure {
+        path: String,
+        symbol: Option<String>,
+        #[serde(rename = "includeExtras")]
+        _include_extras: bool,
+        relation: String,
+        focus: Option<usize>,
+        method: Option<String>,
+        #[serde(default)]
+        trail: Vec<usize>,
+        folder: Option<String>,
+        selected: Option<usize>,
+        snapshot: Option<crate::canvas_structure::StructureSnapshot>,
+    },
     Impact {
         path: String,
         direction: String,
@@ -340,6 +354,7 @@ fn is_local(node: &NodeContent) -> bool {
             | NodeContent::Check { .. }
             | NodeContent::Display { .. }
             | NodeContent::Impact { .. }
+            | NodeContent::Structure { .. }
     )
 }
 
@@ -347,14 +362,14 @@ fn valid_input(source: &NodeContent, target: &NodeContent, port: Option<&str>) -
     use NodeContent::*;
     let number = matches!(
         source,
-        Parameter { .. } | Constant { .. } | Calculate { .. } | Impact { .. }
+        Parameter { .. } | Constant { .. } | Calculate { .. } | Impact { .. } | Structure { .. }
     );
     match target {
         Parameter { .. } | Constant { .. } => false,
         Calculate { .. } => number && matches!(port, Some("left" | "right")),
         Check { .. } => number && port == Some("value"),
         Display { .. } => (number || matches!(source, Check { .. })) && port == Some("value"),
-        Impact { .. } => false,
+        Impact { .. } | Structure { .. } => false,
         Note { .. } | Table { .. } | Tool { .. } => port.is_none(),
         _ => !is_local(source) && port.is_none(),
     }
@@ -401,6 +416,58 @@ fn validate_node_content(scope: &str, content: &NodeContent) -> Result<(), Strin
             }
         }
         NodeContent::Display {} => {}
+        NodeContent::Structure {
+            path,
+            symbol,
+            relation,
+            focus,
+            method,
+            trail,
+            folder,
+            selected,
+            snapshot,
+            ..
+        } => {
+            if scope == GLOBAL_SCOPE
+                || !crate::canvas_structure::valid_entry(path)
+                || !matches!(relation.as_str(), "all" | "contracts" | "calls" | "uses")
+                || symbol
+                    .as_deref()
+                    .is_some_and(|s| !valid_identity(s) || s.len() > 384)
+                || (focus.is_some() && folder.is_some())
+                || (method.is_some() && (focus.is_none() || relation != "calls"))
+                || (!trail.is_empty() && focus.is_none())
+            {
+                return Err(invalid_board("Invalid project structure query."));
+            }
+            if let Some(data) = snapshot {
+                data.validate(path)?;
+                data.validate_trail(trail, *focus, method.as_deref())?;
+                if focus.is_some_and(|i| i >= data.types.len())
+                    || method.as_ref().is_some_and(|name| {
+                        !focus
+                            .and_then(|id| data.types.get(id))
+                            .is_some_and(|t| t.methods.iter().any(|(m, _)| m == name))
+                    })
+                    || folder.as_ref().is_some_and(|dir| {
+                        !data
+                            .files
+                            .iter()
+                            .any(|f| f.path.rsplit_once('/').map_or("", |p| p.0) == dir)
+                    })
+                    || selected.is_some_and(|i| {
+                        !data
+                            .links
+                            .get(i)
+                            .is_some_and(|(a, b, ..)| *focus == Some(*a) || *focus == Some(*b))
+                    })
+                {
+                    return Err(invalid_board("Unknown structure selection."));
+                }
+            } else if focus.is_some() || folder.is_some() || selected.is_some() {
+                return Err(invalid_board("A structure selection requires a snapshot."));
+            }
+        }
         NodeContent::Impact {
             path,
             direction,
@@ -569,6 +636,8 @@ fn validate_board(scope: &str, value: &Value) -> Result<(), String> {
         }
         if is_local(&node.content)
             && (board.schema_version < 3
+                || (board.schema_version < 4
+                    && matches!(node.content, NodeContent::Structure { .. }))
                 || node
                     .unit
                     .as_deref()
@@ -859,6 +928,58 @@ mod tests {
     }
 
     #[test]
+    fn structure_query_survives_sqlite_and_checks_the_saved_focus_and_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let scope = root.to_str().unwrap();
+        fs::write(
+            root.join("Sample.cs"),
+            "interface IWorker {} class Worker : IWorker {}",
+        )
+        .unwrap();
+        let snapshot = crate::canvas_structure::scan_canvas_structure(&root, "").unwrap();
+        let mut value = board_v2(
+            vec![
+                json!({"id":"src","kind":"structure","x":0,"y":0,"title":"C#","path":"",
+              "relation":"contracts","includeExtras":false,"snapshot":snapshot,"focus":0,"selected":0}),
+                json!({"id":"n","kind":"display","x":1,"y":2,"title":"Output"}),
+            ],
+            vec![json!({"id":"edge","source":"src","target":"n","targetHandle":"value"})],
+        );
+        value["schemaVersion"] = json!(3);
+        assert!(validate_board(scope, &value).is_err());
+        value["schemaVersion"] = json!(4);
+        assert!(validate_board(GLOBAL_SCOPE, &value).is_err());
+        let database = root.join("canvas.sqlite3");
+        CanvasStore::open(&database)
+            .unwrap()
+            .save(scope, 0, value.clone())
+            .unwrap();
+        let loaded = CanvasStore::open(&database)
+            .unwrap()
+            .load(scope)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.board, value);
+        for (key, bad) in [
+            ("selected", json!(1)),
+            ("trail", json!([0])),
+            ("method", json!("NotAMethod")),
+            ("folder", json!("unknown")),
+            ("focus", json!(77)),
+            ("relation", json!("run")),
+            ("path", json!("../outside.cs")),
+            ("snapshot", Value::Null),
+        ] {
+            let mut corrupt = value.clone();
+            corrupt["nodes"][0][key] = bad;
+            assert!(validate_board(scope, &corrupt).is_err(), "{key}");
+        }
+        value["nodes"][0]["snapshot"]["links"][0][1] = json!(1234);
+        assert!(validate_board(scope, &value).is_err());
+    }
+
+    #[test]
     fn typed_canvas_ports_and_dependency_snapshots_survive_a_real_sqlite_round_trip() {
         let temp = tempfile::tempdir().unwrap();
         let scope = temp.path().to_str().unwrap();
@@ -1005,7 +1126,7 @@ mod tests {
         let ftp_web = board_v2(vec![web("w1", "ftp://example.com/a")], vec![]);
         let junk_web = board_v2(vec![web("w1", "not a url")], vec![]);
         let mut unknown_version = valid.clone();
-        unknown_version["schemaVersion"] = json!(4);
+        unknown_version["schemaVersion"] = json!(BOARD_SCHEMA_VERSION + 1);
         let mut zero_version = valid.clone();
         zero_version["schemaVersion"] = json!(0);
         for bad_board in [

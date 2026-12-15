@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCanvasScan } from "./useCanvasScan";
+import { useLayoutEffect, useRef, useState } from "react";
 import { impactScope, importChain, type ImpactRequest } from "../../lib/canvasImpact";
 import type { ImpactNode, LocalFrame } from "../../lib/canvasCompute";
 import { scanCanvasDependencies } from "../../lib/canvasStorage";
@@ -35,31 +36,8 @@ export default function CanvasImpactPanel({ node, result, workspace, language, s
   const list = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(80);
-  const [request, setRequest] = useState(startScan && !snapshot ? 1 : 0);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const callbacks = useRef({ onUpdate, onBusy });
-  callbacks.current = { onUpdate, onBusy };
-  // A request comes from a user action. Restoring a project, filtering and dragging never run a scan.
-  useEffect(() => {
-    if (!request || !workspace) return;
-    let current = true;
-    setBusy(true);
-    setError("");
-    callbacks.current.onBusy?.(true);
-    void scanCanvasDependencies(workspace, path).then(data => {
-      if (current) callbacks.current.onUpdate(node.id, { snapshot: data, focusPath: undefined });
-    }, reason => {
-      if (current) setError(String(reason));
-    }).finally(() => {
-      if (current) {
-        setRequest(0);
-        setBusy(false);
-        callbacks.current.onBusy?.(false);
-      }
-    });
-    return () => { current = false; };
-  }, [request, workspace, node.id, path]);
+  const { error, busy, rescan } = useCanvasScan(workspace, node.id, path, !!startScan && !snapshot,
+    scanCanvasDependencies, data => onUpdate(node.id, { snapshot: data, focusPath: undefined }), onBusy);
 
   const change = (patch: Partial<ImpactRequest>) => {
     setLimit(80);
@@ -96,7 +74,7 @@ export default function CanvasImpactPanel({ node, result, workspace, language, s
       <button type="button" className="impact-path" title={path} disabled={!workspace} onClick={() => onPreview(path)}>
         <span>{path}</span>
       </button>
-      <button type="button" data-testid="impact-scan" className="impact-scan" onClick={() => setRequest(n => n + 1)} disabled={!workspace || busy}>
+      <button type="button" data-testid="impact-scan" className="impact-scan" onClick={rescan} disabled={!workspace || busy}>
         <IconRefresh className={busy ? "size-3.5 animate-spin" : "size-3.5"} />{scanLabel}
       </button>
     </div>

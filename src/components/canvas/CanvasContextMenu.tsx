@@ -3,7 +3,7 @@ import type { XYPosition } from "@xyflow/react";
 import type { CanvasNode } from "../../lib/canvasBoard";
 import { isImpactPath } from "../../lib/canvasImpact";
 import {
-  IconCalculate, IconRelations, IconChat, IconExternalLink, IconFile, IconFileJson, IconFileTable, IconFileText,
+  IconCalculate, IconStructure, IconRelations, IconChat, IconExternalLink, IconFile, IconFileJson, IconFileTable, IconFileText,
   IconFolderPlus, IconGlobe, IconImageIcon, IconPlus, IconRefresh, IconSave, IconSettings,
   IconTool, IconTrash, IconZap,
 } from "../Icons";
@@ -14,6 +14,7 @@ export type CanvasContextMenuTarget =
 
 export type CanvasContextMenuAction =
   | { type: "compute"; flowPosition: XYPosition }
+  | { type: "structure"; path: string }
   | { type: "impact"; path: string }
   | { type: "new-table"; flowPosition: XYPosition }
   | { type: "new-note"; flowPosition: XYPosition }
@@ -203,6 +204,13 @@ export default function CanvasContextMenu({
         </>
       ) : (
         <>
+          {target.node.kind === "file" && /\.(cs|asmdef)$/.test(target.node.path) && (
+            <button type="button" role="menuitem" className="canvas-context-item"
+              onClick={() => { if (target.node.kind === "file") fire({ type: "structure", path: target.node.path }); }}>
+              <IconStructure className="canvas-glyph" aria-hidden="true" />
+              <span>{language === "zh" ? "查看代码结构" : "Explore code structure"}</span>
+            </button>
+          )}
           {target.node.kind === "file" && isImpactPath(target.node.path) && (
             <button type="button" role="menuitem" className="canvas-context-item"
               onClick={() => { if (target.node.kind === "file") fire({ type: "impact", path: target.node.path }); }}>

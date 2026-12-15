@@ -3,7 +3,7 @@ import {
 } from "./canvasBoard";
 import { buildTable, tableToMarkdown } from "./canvasTable";
 import { isLocalNode, type LocalGraph } from "./canvasCompute";
-import { appendExperiment, experimentSnapshot, readComputation, readImpact } from "./canvasExperiments";
+import { appendExperiment, experimentSnapshot, readComputation, readImpact, readStructure } from "./canvasExperiments";
 
 interface AnswerBase {
   /** Assigned by the Markdown projection, never by the provider. */
@@ -35,7 +35,7 @@ export interface CanvasMermaid extends AnswerBase {
   code: string;
 }
 export interface CanvasExperiment extends AnswerBase {
-  view: "compute" | "impact";
+  view: "compute" | "impact" | "structure";
   graph: LocalGraph;
 }
 export type CanvasAnswer = CanvasComparison | CanvasDiagram | CanvasAnswerTable | CanvasMermaid | CanvasExperiment;
@@ -62,8 +62,9 @@ export function readCanvasAnswer(value: unknown, id: string, language: "zh" | "e
       || (value.summary !== undefined && !text(value.summary, 480))) return null;
   const keys = ["version", "view", "title", "summary"];
   const base = { id, title: value.title.trim(), ...(value.summary ? { summary: value.summary.trim() } : {}) };
-  if (value.view === "compute" || value.view === "impact") {
-    const graph = value.view === "compute" ? readComputation(value) : readImpact(value, language);
+  if (value.view === "compute" || value.view === "impact" || value.view === "structure") {
+    const graph = value.view === "compute" ? readComputation(value)
+      : value.view === "structure" ? readStructure(value, language) : readImpact(value, language);
     return graph ? { ...base, view: value.view, graph } : null;
   }
   if (value.view === "compare" && fields(value, [...keys, "options"])) {
