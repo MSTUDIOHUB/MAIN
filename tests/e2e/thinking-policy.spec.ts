@@ -1,9 +1,10 @@
 import { expect, test } from "@playwright/test";
+import { installCapsuleFixtureStartup } from "./capsuleFixtureStartup";
 
 test.beforeEach(async ({ page }) => {
+  await installCapsuleFixtureStartup(page);
   await page.addInitScript(() => {
-    if (!window.sessionStorage.getItem("__CODELY_E2E_STORAGE_RESET__")) {
-      window.localStorage.clear();
+    if (!window.localStorage.getItem("local-agent-ide")) {
       window.localStorage.setItem("local-agent-ide", JSON.stringify({
         state: {
           config: {

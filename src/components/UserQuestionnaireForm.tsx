@@ -401,8 +401,10 @@ export function UserQuestionnaireForm({ request, language, disabled, hideTitle =
               {zh ? "← 上一题" : "← Previous"}
             </button>
           )}
+          {/* Keep Next separate so the browser never submits a newly rendered final step on the same click. */}
           {!isLastStep ? (
             <button
+              key="next"
               type="button"
               disabled={blocked}
               onClick={() => {
@@ -415,6 +417,7 @@ export function UserQuestionnaireForm({ request, language, disabled, hideTitle =
             </button>
           ) : (
             <button
+              key="confirm"
               type="submit"
               disabled={blocked}
               className="theme-plan-primary user-questionnaire-btn-primary"

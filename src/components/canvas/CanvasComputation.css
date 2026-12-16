@@ -1,0 +1,241 @@
+/* The same controls are used in the answer preview and the editable node. */
+.canvas-workspace {
+  --compute-fill: color-mix(in srgb, var(--surface-3) 60%, var(--surface-elevated));
+  --compute-accent: color-mix(in srgb, var(--accent-light) 84%, var(--surface-text));
+  --compute-tint: color-mix(in srgb, var(--accent) 11%, var(--surface-elevated));
+  --compute-line: color-mix(in srgb, var(--surface-border) 88%, var(--surface-text-subtle));
+}
+.canvas-answer-view:is([data-view=compute], [data-view=impact]) {
+  --answer-pad: clamp(16px, 4cqw, 60px);
+}
+.canvas-answer-view:is([data-view=compute], [data-view=impact]) .canvas-answer-intro {
+  margin-top: clamp(18px, 3.5vh, 40px);
+}
+.canvas-answer-view:is([data-view=compute], [data-view=impact]) .canvas-answer-scroll {
+  padding-block: clamp(16px, 2.6vh, 30px);
+}
+.compute-preview {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin: auto;
+  max-width: 1060px;
+  gap: 18px;
+}
+.compute-preview[data-has-impact=true] { grid-template-columns: minmax(0, 1.8fr) minmax(240px, 1fr); }
+.compute-preview[data-single=true] { grid-template-columns: minmax(0, 1fr); }
+.compute-stack { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.compute-preview-node, .canvas-workspace .compute-card {
+  display: flex;
+  flex-direction: column;
+  padding: 15px 17px;
+  border: 1px solid var(--compute-line);
+  background: var(--surface-elevated);
+  border-radius: 15px;
+  color: var(--surface-text);
+  font-size: 13px;
+  text-align: left;
+  line-height: 1.45;
+  box-shadow: var(--canvas-card-shadow);
+  min-width: 0;
+  gap: 13px;
+}
+.compute-preview-node[data-kind=impact] { min-height: 492px; flex: 1 1 0px; padding: 18px 20px 15px; }
+.compute-preview-node[data-kind=impact] .impact-panel { contain: size; }
+.canvas-workspace .impact-panel .impact-cycle { color: color-mix(in srgb, #ed953f 75%, var(--surface-text)); background: color-mix(in srgb, #ed953f 10%, transparent); min-height: 21px; font-size: 11px; }
+.canvas-workspace .compute-card[data-selected=true] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), var(--canvas-card-shadow); }
+.compute-interaction, .compute-body, .impact-panel { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; }
+.compute-body { justify-content: space-evenly; gap: 10px; }
+.compute-heading, .compute-number, .compute-equation, .compute-solver, .impact-entry, .impact-group, .impact-controls,
+.impact-types, .impact-stats, .impact-search, .impact-scope, .impact-trace-head, .impact-step > span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.compute-heading h3, .compute-formula, .compute-solver > span, .compute-equation > span, .compute-output, .compute-number span,
+.impact-step b, .impact-step small, .impact-owner, .impact-row span, .impact-path span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.compute-heading h3 { flex: 1; margin: 0; color: var(--surface-text-strong); font-size: 14px; font-weight: 600; }
+.compute-icon { display: grid; place-items: center; width: 26px; height: 26px; color: var(--compute-accent); background: var(--compute-tint); border-radius: 8px; }
+.compute-heading button, .compute-solver button, .canvas-workspace .impact-panel button, .canvas-workspace .compute-add-review {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  gap: 5px;
+  border-radius: 7px;
+  padding: 4px 7px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--surface-text-muted);
+}
+.compute-heading button { width: 24px; padding: 3px; }
+.compute-heading button:hover, .canvas-workspace .impact-panel button:hover, .canvas-workspace .compute-add-review:hover {
+  background: var(--compute-fill); color: var(--surface-text-strong);
+}
+.compute-control .compute-number { align-self: stretch; }
+.compute-number, .compute-equation select, .compute-solver select, .impact-controls select, .impact-search {
+  background-color: var(--compute-fill);
+  border-radius: 8px;
+  border: 1px solid var(--surface-border);
+  padding: 5px 8px;
+  font-size: 12px;
+  color: var(--surface-text);
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+.compute-equation select, .compute-solver select, .impact-controls select {
+  cursor: pointer;
+  background-position: right 5px center;
+  background-size: 14px;
+  padding-right: 22px !important;
+}
+.compute-equation select:focus-visible, .compute-solver select:focus-visible, .impact-controls select:focus-visible {
+  border-color: var(--accent);
+}
+.compute-number input { min-width: 0; width: 100%; background: transparent; outline: none; appearance: textfield; }
+.compute-number input::-webkit-outer-spin-button, .compute-number input::-webkit-inner-spin-button { -webkit-appearance: none; }
+.compute-number input[aria-invalid=true] { color: var(--color-red-400, #d74444); }
+.compute-number:focus-within, .impact-search:focus-within { border-color: var(--accent); }
+.compute-number span { color: var(--surface-text-muted); flex-shrink: 0; max-width: 42%; }
+.compute-control .compute-number input { font-size: 18px; font-weight: 610; color: var(--surface-text-strong); }
+.compute-range {
+  display: block;
+  width: 100%;
+  height: 16px;
+  appearance: none;
+  cursor: pointer;
+  accent-color: var(--accent-light);
+  background: linear-gradient(to right, var(--accent-light) var(--portion), var(--surface-4) var(--portion)) center / 100% 4px no-repeat;
+}
+.compute-range::-webkit-slider-thumb {
+  appearance: none; width: 14px; height: 14px; border-radius: 50%;
+  background: var(--accent-light); border: 2px solid var(--surface-elevated); box-shadow: 0 0 0 1px var(--accent);
+}
+.compute-range-labels { display: flex; justify-content: space-between; font-size: 11px; margin-top: -5px; color: var(--surface-text-muted); }
+.compute-equation { justify-content: space-between; gap: 6px; font-size: 12px; }
+.compute-equation > span { flex: 1; }
+.compute-equation > span:last-child { text-align: right; }
+.compute-equation select { font-size: 14px; font-weight: 600; padding: 4px 5px; color: var(--compute-accent); }
+.compute-equation .compute-number { width: 43%; gap: 3px; }
+.compute-formula, .compute-display span { color: var(--surface-text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.compute-output {
+  display: block;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.22;
+  font-size: 22px;
+  font-weight: 620;
+  letter-spacing: -.025em;
+  color: var(--surface-text-strong);
+}
+.compute-output[data-status=pass] { color: color-mix(in srgb, #1cb389 78%, var(--surface-text)); }
+.compute-output[data-status=fail] { color: color-mix(in srgb, #ed953f 74%, var(--surface-text)); }
+.compute-output[data-status=error] { font-size: 13px; color: var(--surface-text-muted); }
+.compute-solver { padding-top: 9px; border-top: 1px solid var(--surface-border); justify-content: space-between; font-size: 12px; color: var(--surface-text-muted); }
+.compute-solver select { max-width: 51%; }
+.canvas-workspace .compute-solver button, .canvas-workspace .compute-add-review { background: var(--compute-tint); color: var(--compute-accent); flex-shrink: 0; }
+.compute-solver button:hover { background: color-mix(in srgb, var(--accent) 20%, var(--surface-elevated)); }
+.canvas-workspace .compute-add-review { align-self: flex-start; padding: 8px 12px; }
+.compute-solver button:disabled, .impact-panel button:disabled { cursor: default; opacity: .5; }
+.canvas-workspace .compute-card .react-flow__handle { width: 12px; height: 12px; border-width: 2px; background: var(--accent-light); }
+.compute-card .react-flow__handle[data-port]::after {
+  position: absolute; display: block; pointer-events: none; color: var(--surface-text-muted); left: 13px; top: -4px; font-size: 10px;
+}
+.compute-card .react-flow__handle[data-port=left]::after { content: "A"; }
+.compute-card .react-flow__handle[data-port=right]::after { content: "B"; }
+.compute-card[data-kind=calculate] .compute-interaction { padding-left: 9px; }
+@container canvas (max-width: 820px) {
+  .compute-preview[data-has-impact=true] { grid-template-columns: minmax(0,1fr); }
+}
+@container canvas (max-width: 560px) {
+  .compute-preview { grid-template-columns: minmax(0,1fr); }
+  .compute-preview-node[data-kind=impact] { min-height: 520px; padding: 12px; }
+}
+
+.impact-panel { container: impact / inline-size; gap: 11px; }
+.impact-entry { color: var(--compute-accent); }
+.canvas-workspace .impact-panel .impact-path {
+  flex: 1; min-width: 0; text-align: left; font-family: var(--font-mono, monospace);
+  justify-content: flex-start; padding: 0; color: var(--surface-text-strong);
+}
+.impact-path span { direction: rtl; text-align: left; }
+.canvas-workspace .impact-panel .impact-scan, .canvas-workspace .impact-panel .impact-trace-head button {
+  color: var(--compute-accent); background: var(--compute-tint); flex-shrink: 0;
+}
+.impact-owner, .impact-error { margin-top: -5px; font-size: 11px; color: var(--surface-text-muted); }
+.impact-error, .impact-cycle, .compute-palette [role=alert], .compute-edit [role=alert] { color: color-mix(in srgb, #ed953f 74%, var(--surface-text)); }
+.impact-controls { flex-wrap: wrap; gap: 6px 9px; }
+.impact-controls select { min-height: 30px; }
+.impact-group { gap: 1px; border-radius: 9px; padding: 3px; background: var(--compute-fill); }
+.canvas-workspace .impact-panel .impact-group button { padding: 4px 9px; }
+.canvas-workspace .impact-panel .impact-group button[aria-pressed=true] {
+  background: var(--surface-elevated); color: var(--surface-text-strong); box-shadow: 0 1px 4px rgb(0 0 0 / 10%);
+}
+.impact-types { font-size: 12px; color: var(--surface-text-muted); cursor: pointer; white-space: nowrap; gap: 5px; }
+.impact-types input, .compute-palette input[type=checkbox] { accent-color: var(--accent); }
+.impact-stats { gap: 8px 12px; color: var(--surface-text-muted); font-size: 12px; flex-wrap: wrap; }
+.impact-stats strong { font-weight: 630; font-size: 26px; letter-spacing: -.04em; line-height: 1.2; color: var(--surface-text-strong); }
+.impact-stats b { color: var(--surface-text-strong); font-variant-numeric: tabular-nums; }
+.impact-stats span:first-of-type { margin-left: -7px; }
+.impact-evidence {
+  flex: 1 1 0px; display: grid; min-height: 0; grid-template-rows: minmax(0, 1fr); grid-template-columns: minmax(0, 1fr) minmax(0, 1.07fr);
+  border-block: 1px solid var(--surface-border); padding-block: 12px;
+}
+.impact-column { display: flex; flex-direction: column; min-width: 0; min-height: 0; gap: 8px; }
+.impact-column:first-child { padding-right: 12px; border-right: 1px solid var(--surface-border); }
+.impact-list, .impact-steps { position: relative; overflow: auto; overscroll-behavior: contain; height: 0; flex: 1; scrollbar-width: thin; }
+.impact-search { min-height: 27px; color: var(--surface-text-muted); padding: 4px 7px; }
+.impact-search input { min-width: 0; flex: 1; background: transparent; outline: none; color: var(--surface-text); }
+.canvas-workspace .impact-panel .impact-row { width: 100%; justify-content: space-between; padding: 7px 8px; margin: 1px 0; }
+.impact-row span { text-align: left; }
+.impact-row small { flex-shrink: 0; font-size: 10.5px; }
+.canvas-workspace .impact-panel .impact-row[aria-pressed=true] { color: var(--compute-accent); background: var(--compute-tint); }
+.impact-trace { padding-left: 12px; }
+.impact-trace-head { justify-content: space-between; min-height: 27px; font-size: 11.5px; color: var(--surface-text-muted); }
+.impact-step > span { margin: 4px 12px; gap: 6px; font-size: 10.5px; color: var(--surface-text-muted); }
+.impact-step > span svg { color: var(--compute-accent); }
+.canvas-workspace .impact-panel .impact-step button {
+  width: 100%; gap: 5px; padding: 8px 10px; text-align: left; justify-content: space-between;
+  background: var(--surface-1); border: 1px solid var(--compute-line); border-radius: 9px;
+}
+.canvas-workspace .impact-panel .impact-step button:hover { background: var(--compute-fill); border-color: var(--compute-accent); }
+.impact-step button span { min-width: 0; }
+.impact-step b, .impact-step small { display: block; }
+.impact-step b { color: var(--surface-text-strong); font-weight: 570; }
+.impact-step em { color: var(--compute-accent); font-style: normal; }
+.impact-step small { display: block; margin-top: 2px; color: var(--surface-text-muted); font-size: 10.5px; }
+.impact-scope { flex-wrap: wrap; justify-content: space-between; font-size: 10.5px; color: var(--surface-text-muted); gap: 2px; }
+.impact-scope span { cursor: help; }
+.impact-empty { display: flex; flex-direction: column; flex: 1; align-items: center; justify-content: center; gap: 9px; text-align: center; line-height: 1.65; color: var(--surface-text-muted); }
+.impact-empty p { max-width: 38ch; font-size: 12px; }
+@container impact (max-width: 375px) {
+  .impact-column:first-child { padding-right: 6px; }
+  .impact-trace { padding-left: 6px; }
+  .impact-step button svg { display: none; }
+  .impact-stats { font-size: 11px; }
+}
+
+/* Native dialogs share the Canvas dialog's focus trap and dismissal behavior. */
+.compute-palette, .compute-edit, .compute-project { display: grid; gap: 14px; min-width: 0; }
+.compute-project { gap: 10px; padding-bottom: 16px; border-bottom: 1px solid var(--surface-border); }
+.compute-project h4, .compute-project label, .compute-path, .compute-choices button { display: flex; gap: 8px; align-items: center; min-width: 0; }
+.compute-project h4, .compute-choices button { font-size: 13px; font-weight: 540; color: var(--surface-text-strong); }
+.compute-palette p, .compute-project label, .compute-edit label { color: var(--surface-text-muted); font-size: 12px; line-height: 1.6; }
+.compute-path input, .compute-edit input {
+  display: block; min-width: 0; border-radius: 8px; padding: 7px 10px; border: 1px solid var(--compute-line); font-size: 13px;
+  color: var(--surface-text-strong); background: var(--surface-1);
+}
+.compute-path input { flex: 1; }
+.compute-choices { display: grid; gap: 7px; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
+.compute-choices button { padding: 12px 10px; border-radius: 9px; background: var(--compute-fill); cursor: pointer; }
+.compute-choices button:hover { background: var(--compute-tint); }
+.compute-choices svg, .compute-project h4 svg, .compute-template svg { color: var(--compute-accent); }
+.compute-bounds { display: grid; gap: 10px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.compute-edit label { min-width: 0; }
+.compute-edit input { margin-top: 4px; width: 100%; }
+.compute-edit button { justify-self: end; }

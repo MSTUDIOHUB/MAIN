@@ -67,7 +67,7 @@ import { buildShellPermissionApproval, suggestedShellPermissionRules } from "../
 import { invoke } from "@tauri-apps/api/core";
 import { setWorkspaceRoot as setWorkspaceRootIpc } from "../lib/ipc";
 import { appendDebugLog } from "../lib/debugLog";
-import { resolveStoreEventLogLevel } from "../lib/storeLogLevel";
+import { resolveStoreEventLogLevel, selectStoreLogData } from "../lib/storeLogLevel";
 import {
   acquireHarnessRunMarker,
   consumePendingUncleanRestartDiagnostic,
@@ -582,7 +582,10 @@ export type { FeishuRemoteContext } from "../lib/remoteContextTypes";
 
 export function logStoreEvent(event: string, data: Record<string, unknown> = {}) {
   try {
-    appendDebugLog(resolveStoreEventLogLevel(event, data), `store.${event}`, data);
+    const entry = event.startsWith("runtime_v2_model_schedule_") || event === "runtime_v2_projection_published"
+      ? selectStoreLogData(event, data, useAppStore.getState().config.debugRecordFullTurnProcess === true)
+      : data;
+    if (entry) appendDebugLog(resolveStoreEventLogLevel(event, entry), `store.${event}`, entry);
   } catch {
     // Diagnostics must never affect user workflows.
   }

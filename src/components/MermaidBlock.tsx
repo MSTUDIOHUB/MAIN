@@ -4,7 +4,7 @@ import { useActiveThemePalette } from "./useThemePalette";
 
 let mermaidModulePromise: Promise<typeof import("mermaid")["default"]> | null = null;
 let mermaidRenderId = 0;
-const mermaidSvgCache = new Map<string, { svg: string; bindFunctions?: (element: Element) => void }>();
+const mermaidSvgCache = new Map<string, string>();
 
 function loadMermaid() {
   if (!mermaidModulePromise) {
@@ -17,11 +17,10 @@ export default function MermaidBlock({ code, expanded = false }: { code: string;
   const themePalette = useActiveThemePalette();
   const language = useAppStore((s) => s.config.language);
   const containerRef = useRef<HTMLDivElement>(null);
-  const bindFunctionsRef = useRef<((element: Element) => void) | undefined>(undefined);
   const requestIdRef = useRef(0);
   const source = useMemo(() => code.trim(), [code]);
   const cacheKey = `${themePalette.signature}::${source}`;
-  const [svg, setSvg] = useState(() => mermaidSvgCache.get(cacheKey)?.svg || "");
+  const [svg, setSvg] = useState(() => mermaidSvgCache.get(cacheKey) || "");
   const [isRendering, setIsRendering] = useState(() => Boolean(source) && !mermaidSvgCache.has(cacheKey));
   const [error, setError] = useState("");
 
@@ -33,13 +32,11 @@ export default function MermaidBlock({ code, expanded = false }: { code: string;
       setSvg("");
       setError("");
       setIsRendering(false);
-      bindFunctionsRef.current = undefined;
       return;
     }
 
     if (cached) {
-      bindFunctionsRef.current = cached.bindFunctions;
-      setSvg(cached.svg);
+      setSvg(cached);
       setError("");
       setIsRendering(false);
       return;
@@ -54,26 +51,26 @@ export default function MermaidBlock({ code, expanded = false }: { code: string;
         const mermaid = await loadMermaid();
         mermaid.initialize({
           startOnLoad: false,
-          securityLevel: "loose",
+          securityLevel: "strict",
+          suppressErrorRendering: true,
           theme: "base",
           fontFamily: "ui-sans-serif, system-ui, sans-serif",
           themeVariables: themePalette.mermaidThemeVariables,
         });
 
-        const { svg: renderedSvg, bindFunctions } = await mermaid.render(
+        const { svg: renderedSvg } = await mermaid.render(
           `mermaid-diagram-${++mermaidRenderId}`,
           source,
         );
 
         if (disposed || requestIdRef.current !== currentRequestId) return;
-        mermaidSvgCache.set(cacheKey, { svg: renderedSvg, bindFunctions: bindFunctions ?? undefined });
-        bindFunctionsRef.current = bindFunctions ?? undefined;
+        mermaidSvgCache.set(cacheKey, renderedSvg);
+        if (mermaidSvgCache.size > 64) mermaidSvgCache.delete(mermaidSvgCache.keys().next().value!);
         setSvg(renderedSvg);
         setError("");
         setIsRendering(false);
       } catch (err) {
         if (disposed || requestIdRef.current !== currentRequestId) return;
-        bindFunctionsRef.current = undefined;
         setSvg("");
         setError(err instanceof Error ? err.message : String(err));
         setIsRendering(false);
@@ -99,7 +96,6 @@ export default function MermaidBlock({ code, expanded = false }: { code: string;
       svgElement.style.margin = "0 auto";
     }
 
-    bindFunctionsRef.current?.(containerRef.current);
   }, [svg]);
 
   if (error) {

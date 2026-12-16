@@ -23,7 +23,7 @@
 .canvas-rail-head .canvas-rail-mode {
   justify-content: center;
   gap: 2px;
-  width: 42px;
+  width: 46px;
   height: 38px;
   padding: 0;
   border-radius: 9px;
@@ -89,15 +89,9 @@
 }
 
 .canvas-rail-button:focus-visible,
-.canvas-rail-session-open:focus-visible,
-.canvas-rail-head .canvas-rail-mode:focus-visible {
+.canvas-rail-session-open:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-}
-
-.canvas-rail-surface-menu button:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -1px;
 }
 
 .canvas-rail-button:disabled {

@@ -1764,7 +1764,7 @@ export function deletePlanFiles(scope: {
 }
 
 export async function runUnityEditorOperation(
-  command: "unity_create_scene" | "unity_compile_project" | "unity_probe_editor" | "unity_cli_console" | "unity_official_mcp" | "unity_test_project" | "capture_unity_game_view",
+  command: "canvas_run_editmode" | "unity_create_scene" | "unity_compile_project" | "unity_probe_editor" | "unity_cli_console" | "unity_official_mcp" | "unity_test_project" | "capture_unity_game_view",
   args: Record<string, unknown>,
   signal: AbortSignal,
   deadlineAt: number,

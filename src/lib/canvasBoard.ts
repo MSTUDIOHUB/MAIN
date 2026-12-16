@@ -1,4 +1,5 @@
 import type { AttachedFile } from "./attachments";
+import { availableInput, isLocalNode, type InputPort, type LocalNode } from "./canvasCompute";
 
 export interface CanvasDraftRequest {
   id: string;
@@ -8,6 +9,8 @@ export interface CanvasDraftRequest {
   files: AttachedFile[];
   images: Array<{ path: string; dataUrl: string }>;
   unavailable: string[];
+  /** Append an answer snapshot without replacing existing Canvas references. */
+  append?: boolean;
 }
 
 export interface CanvasViewport {
@@ -16,7 +19,7 @@ export interface CanvasViewport {
   zoom: number;
 }
 
-interface CanvasNodeBase {
+export interface CanvasNodeBase {
   id: string;
   x: number;
   y: number;
@@ -29,6 +32,8 @@ export interface CanvasReplySource {
   sessionKey: string;
   turnId?: string;
   messageId: string;
+  /** Absent for a note containing the entire reply. */
+  blockId?: string;
 }
 
 export interface CanvasNoteNode extends CanvasNodeBase {
@@ -44,6 +49,8 @@ export interface CanvasNoteNode extends CanvasNodeBase {
 export interface CanvasFileNode extends CanvasNodeBase {
   kind: "file";
   path: string;
+  /** Navigate to the import in this snapshot. This never narrows the file binding. */
+  referenceLine?: number;
 }
 
 export interface CanvasTableColumn {
@@ -66,6 +73,7 @@ export interface CanvasTableBinding {
 
 export interface CanvasTableNode extends CanvasNodeBase {
   kind: "table";
+  source?: CanvasReplySource;
   columns: CanvasTableColumn[];
   rows: CanvasTableRow[];
   prompt?: string;
@@ -120,6 +128,7 @@ export interface CanvasToolNode extends CanvasNodeBase {
 }
 
 export type CanvasNode =
+  | LocalNode
   | CanvasNoteNode
   | CanvasFileNode
   | CanvasTableNode
@@ -131,12 +140,16 @@ export interface CanvasEdge {
   id: string;
   source: string;
   target: string;
+  /** Stable socket identity for local calculations, independent of node position. */
+  targetHandle?: InputPort;
 }
 
 export interface CanvasBoard {
-  schemaVersion: 1 | 2;
+  schemaVersion: 1 | 2 | 3 | 4;
   nodes: CanvasNode[];
   edges: CanvasEdge[];
+  /** Illustrations may contain cycles. Never used for data flow or execution. */
+  visualEdges?: Array<CanvasEdge & { label?: string }>;
   viewport: CanvasViewport;
 }
 
@@ -183,7 +196,7 @@ function normalizeToolNode(node: CanvasToolNode): CanvasToolNode {
   };
 }
 
-/** Upgrades a stored board to schema v2 without altering valid node data. */
+/** Existing boards stay on v2 until an interactive node is added. */
 export function normalizeCanvasBoard(board: CanvasBoard): CanvasBoard {
   const viewport = board.viewport;
   const viewportOk = !!viewport && Number.isFinite(viewport.x) && Number.isFinite(viewport.y) &&
@@ -198,13 +211,15 @@ export function normalizeCanvasBoard(board: CanvasBoard): CanvasBoard {
     }
     return node;
   });
-  if (board.schemaVersion === 2 && !nodesChanged && Array.isArray(board.edges) && viewportOk) return board;
+  const schemaVersion = board.schemaVersion === 4 || nodes.some(n => n.kind === "structure") ? 4
+    : board.schemaVersion === 3 || nodes.some(isLocalNode) ? 3 : 2;
+  if (board.schemaVersion === schemaVersion && !nodesChanged && Array.isArray(board.edges) && viewportOk) return board;
   const ids = new Set(nodes.map(node => node.id));
   const edges = (Array.isArray(board.edges) ? board.edges : [])
     .filter(edge => ids.has(edge.source) && ids.has(edge.target));
   return {
     ...board,
-    schemaVersion: 2,
+    schemaVersion,
     nodes,
     edges,
     viewport: viewportOk ? viewport : { x: 0, y: 0, zoom: 1 },
@@ -245,17 +260,26 @@ export function wouldCreateCanvasCycle(board: CanvasBoard, sourceId: string, tar
   return false;
 }
 
-export function canConnectCanvasNodes(board: CanvasBoard, sourceId: string, targetId: string): boolean {
-  if (sourceId === targetId) return false;
-  const ids = new Set(board.nodes.map(node => node.id));
-  if (!ids.has(sourceId) || !ids.has(targetId)) return false;
-  if (board.edges.some(edge => edge.source === sourceId && edge.target === targetId)) return false;
-  return !wouldCreateCanvasCycle(board, sourceId, targetId);
+function resolveConnection(board: CanvasBoard, sourceId: string, targetId: string, port?: string | null) {
+  const source = board.nodes.find(node => node.id === sourceId);
+  const target = board.nodes.find(node => node.id === targetId);
+  if (!source || !target || wouldCreateCanvasCycle(board, sourceId, targetId)) return null;
+  if (isLocalNode(target)) {
+    const targetHandle = availableInput(board, source, target, port);
+    return targetHandle ? { source: sourceId, target: targetId, targetHandle } : null;
+  }
+  if (port || (isLocalNode(source) && !["note", "table", "tool"].includes(target.kind))) return null;
+  if (board.edges.some(edge => edge.source === sourceId && edge.target === targetId)) return null;
+  return { source: sourceId, target: targetId };
 }
 
-export function addCanvasEdge(board: CanvasBoard, sourceId: string, targetId: string): CanvasBoard {
-  if (!canConnectCanvasNodes(board, sourceId, targetId)) return board;
-  return { ...board, edges: [...board.edges, { id: createCanvasNodeId(), source: sourceId, target: targetId }] };
+export function canConnectCanvasNodes(board: CanvasBoard, sourceId: string, targetId: string, port?: string | null): boolean {
+  return !!resolveConnection(board, sourceId, targetId, port);
+}
+
+export function addCanvasEdge(board: CanvasBoard, sourceId: string, targetId: string, port?: string | null): CanvasBoard {
+  const edge = resolveConnection(board, sourceId, targetId, port);
+  return edge ? { ...board, edges: [...board.edges, { id: createCanvasNodeId(), ...edge }] } : board;
 }
 
 /** Connects every valid source to the target; invalid or duplicate links are skipped. */
@@ -270,7 +294,7 @@ export function getCanvasIncomingNodes(board: CanvasBoard, targetId: string): Ca
   return board.nodes.filter(node => sources.has(node.id));
 }
 
-interface CanvasPoint { x: number; y: number }
+export interface CanvasPoint { x: number; y: number }
 
 export function createDefaultTableNode(position: CanvasPoint, title = "Table"): CanvasTableNode {
   const columns: CanvasTableColumn[] = ["Name", "Value", "Notes"]
@@ -323,12 +347,12 @@ export function duplicateCanvasNode(board: CanvasBoard, nodeId: string): { board
   const id = createCanvasNodeId();
   const base = { ...node, id, x: node.x + 32, y: node.y + 32 };
   let copy: CanvasNode = base;
-  if (base.kind === "note") {
+  if (base.kind === "note" || isLocalNode(base)) {
     const { source: _source, ...rest } = base;
     copy = rest;
   } else if (base.kind === "table") {
     const columnIds = new Map(base.columns.map(column => [column.id, createCanvasNodeId()]));
-    const { binding: _binding, ...rest } = base;
+    const { binding: _binding, source: _source, ...rest } = base;
     copy = {
       ...rest,
       columns: base.columns.map(column => ({ ...column, id: columnIds.get(column.id) as string })),
@@ -354,6 +378,7 @@ export function updateCanvasNode(
     | Partial<CanvasWebNode>
     | Partial<CanvasAssetNode>
     | Partial<CanvasFileNode>
+    | Partial<LocalNode>
     | Partial<CanvasToolNode>,
 ): CanvasBoard {
   const index = board.nodes.findIndex(node => node.id === nodeId);
@@ -374,7 +399,11 @@ export function removeCanvasNodes(board: CanvasBoard, nodeIds: readonly string[]
   const removed = new Set(nodeIds);
   const nodes = board.nodes.filter(node => !removed.has(node.id));
   if (nodes.length === board.nodes.length) return board;
-  return { ...board, nodes, edges: board.edges.filter(edge => !removed.has(edge.source) && !removed.has(edge.target)) };
+  const kept = (edge: CanvasEdge) => !removed.has(edge.source) && !removed.has(edge.target);
+  return {
+    ...board, nodes, edges: board.edges.filter(kept),
+    ...(board.visualEdges ? { visualEdges: board.visualEdges.filter(kept) } : {}),
+  };
 }
 
 export function canvasFileTitle(path: string): string {
@@ -406,7 +435,8 @@ export function addCanvasReply(
   source: CanvasReplySource,
 ): CanvasBoard {
   if (board.nodes.some(node => node.kind === "note" && node.source?.sessionKey === source.sessionKey &&
-      node.source.messageId === source.messageId && node.source.turnId === source.turnId)) return board;
+      node.source.messageId === source.messageId && node.source.turnId === source.turnId &&
+      node.source.blockId === source.blockId)) return board;
   const { x, y, zoom } = board.viewport;
   const start = { x: (52 - x) / zoom, y: (76 - y) / zoom };
   let position = start;

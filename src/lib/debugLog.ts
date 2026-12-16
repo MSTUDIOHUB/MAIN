@@ -297,13 +297,53 @@ function compactDebugValue(value: unknown, depth = 0): unknown {
   return compacted;
 }
 
+// Match sanitize_log_part in the native writer. Cutting serialized JSON at a
+// character offset can split UTF-8 and makes the entire event unreadable.
+const MAX_MESSAGE_BYTES = 8_000;
+const LOG_IDENTITY_FIELDS = new Set([
+  "turnId", "runId", "parentRunId", "commandKey", "eventType", "sequence", "stage",
+  "attempt", "streamId", "toolName", "status", "resultKind", "reason", "errorCode",
+  "projectionId", "finalProjectionId", "audience", "storeDisposition", "elapsedMs",
+]);
+
+function boundLogMessage(text: string): string {
+  if (text.length * 3 <= MAX_MESSAGE_BYTES) return text;
+  const utf8 = new TextEncoder();
+  const bytes = utf8.encode(text);
+  if (bytes.length <= MAX_MESSAGE_BYTES) return text;
+  if (text.startsWith("{")) {
+    try {
+      const fields = Object.entries(JSON.parse(text));
+      const kept: Record<string, unknown> = { logTruncated: true, originalBytes: bytes.length };
+      let remaining = MAX_MESSAGE_BYTES - JSON.stringify(kept).length;
+      // Prioritize identifiers and outcomes even if large optional fields came first.
+      for (const priority of [true, false]) {
+        for (const [key, value] of fields) {
+          if (LOG_IDENTITY_FIELDS.has(key) !== priority || key in kept) continue;
+          // Adding a field replaces its two surrounding braces with one comma.
+          const size = utf8.encode(JSON.stringify({ [key]: value })).length - 1;
+          if (size > remaining) continue;
+          kept[key] = value;
+          remaining -= size;
+        }
+      }
+      return JSON.stringify(kept);
+    } catch {
+      // Plain console text can also start with a brace.
+    }
+  }
+  const suffix = "...<truncated>";
+  let end = MAX_MESSAGE_BYTES - suffix.length;
+  while ((bytes[end] & 0xc0) === 0x80) end--;
+  return new TextDecoder().decode(bytes.subarray(0, end)) + suffix;
+}
+
 function normalizeMessage(input: unknown): string {
   const compacted = compactDebugValue(input);
   const text = Array.isArray(compacted)
     ? compacted.map(stringifyArg).join(" ")
     : stringifyArg(compacted);
-  const redacted = redactSecrets(text);
-  return redacted.length > 8_000 ? `${redacted.slice(0, 8_000)}...<truncated>` : redacted;
+  return boundLogMessage(redactSecrets(text));
 }
 
 function shouldSkipConsoleLog(level: DebugLogLevel, args: unknown[]): boolean {
@@ -355,12 +395,11 @@ function classifyConsoleLog(args: unknown[]): {
 }
 
 function readLocalEntries(): DebugLogEntry[] {
+  // During a burst the pending ring is newer than its serialized copy.
+  if (localEntriesDirty && localEntriesCache) return localEntriesCache;
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (
-      localEntriesCache &&
-      (localEntriesDirty || raw === localEntriesSerialized)
-    ) {
+    if (localEntriesCache && raw === localEntriesSerialized) {
       return localEntriesCache;
     }
     if (!raw) {

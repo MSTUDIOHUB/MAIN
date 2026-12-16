@@ -1,6 +1,6 @@
 [package]
 name = "tauri-app"
-version = "2.6.1"
+version = "2.6.2"
 description = "MAIN open-source local-first desktop agent workbench"
 authors = ["The MAIN Contributors"]
 license = "Apache-2.0"
@@ -39,6 +39,7 @@ glob = "0.3"
 regex = "1"
 quick-xml = "0.38"
 walkdir = "2"
+ignore = "0.4"
 base64 = "0.22"
 rand = "0.8"
 sha2 = "0.10"

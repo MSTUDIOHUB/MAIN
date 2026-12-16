@@ -3,6 +3,7 @@ import { supportsOpenAiReasoningControl } from "./openAiChatReplay";
 import { resolveJsonObjectOutputOptions, streamChatCompletion, type StreamResult, type StreamSettings } from "./streaming";
 import {
   getIntentPolicy,
+  SEMANTIC_ANSWER_FORMATS,
   type IntentPreflightResult,
   type PlanContinuationCandidate,
   type PlanContinuationDecision,
@@ -88,7 +89,7 @@ function normalizeSemanticIntent(raw: unknown, onInvalid?: (field: DiagnosticFie
   const value = raw as Record<string, unknown>;
   if (typeof value.objective !== "string" || !value.objective.trim()) return invalid("semantic.objective");
   if (!["answer", "investigate", "implement", "operate", "plan"].includes(value.workType as string)) return invalid("semantic.workType");
-  if (!["answer", "analysis", "summary", "report", "plan"].includes(value.answerFormat as string)) return invalid("semantic.answerFormat");
+  if (!SEMANTIC_ANSWER_FORMATS.includes(value.answerFormat as SemanticTaskIntent["answerFormat"])) return invalid("semantic.answerFormat");
   const requiredCapabilities = normalizeCapabilities(value.requiredCapabilities);
   const forbiddenCapabilities = normalizeCapabilities(value.forbiddenCapabilities);
   const approvalRequiredCapabilities = normalizeCapabilities(value.approvalRequiredCapabilities);
@@ -330,6 +331,8 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
     "Choose Plan only if the current user explicitly wants to receive a plan before implementation or wants a revision of an existing plan. Include planRequestExcerpt as the exact words requesting that deliverable. A difficult task or a task that needs internal planning still uses implement. Never use a quote, history or an example as the request for a plan.",
     'Workspace examples: "Fix the Console errors" is implement with ["workspace_read","workspace_write"]. "Show the Console errors" or "Read the errors and suggest a fix" is investigate with ["workspace_read"].',
     "Separate the work from its answer format. Analysis/report/summary can accompany implementation or live inspection. Explaining a command does not request running it.",
+    "Use answerFormat canvas for visual answers in MAIN Canvas (画布). MAIN renders present_canvas directly from the reply. Presentation needs no tools. Classify the work needed to obtain the information and perform any separately requested actions.",
+    "For any answer format, use answer with no capabilities for supplied information, investigate with workspace_read for project inspection, operate with command for running commands, and implement with workspace_write for creating or changing project files. Editing a canvas in the user's project is project work.",
     "Identify only capabilities needed for the current work, not hypothetical examples or future plan execution. requiredCapabilities describe needs, never approval.",
     "Capability meanings: workspace_read includes scoped observations of the current project's Editor Console/scene or past workspace conversation history; network covers public web_search and web_fetch; external_interaction covers browser/app/MCP automation, creating MAIN Skills, or launching/messaging/canceling workspace sessions.",
     "forbiddenCapabilities contain only explicit CURRENT operational restrictions. Read-only forbids workspace_write; no commands forbids command separately. Historical baselines, quotations and examples are reference context, not current restrictions.",
@@ -345,7 +348,7 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
       'Example: "Revise the plan for touch controls and show it for review" selects revise with workType plan and requiredCapabilities []. MAIN saves its review artifact. Use workspace_write only for current edits to project files.',
     ] : []),
     "For a necessary missing input, provide clarification:{kind:'missing_input',field:'missing fact',evidence:'exact current-request excerpt',question:'specific question'}. For an unresolved target choice use kind:'target_ambiguity' and choices:[...] copied from that excerpt. needsUserChoice alone has no authority. Do not invent a gap for execution consent.",
-    "Required shape: {\"semantic\":{\"objective\":\"short task goal\",\"workType\":\"answer|investigate|implement|operate|plan\",\"answerFormat\":\"answer|analysis|summary|report|plan\",\"requiredCapabilities\":[],\"forbiddenCapabilities\":[],\"approvalRequiredCapabilities\":[]}}. Optional confidence is a number from 0 to 1; needsUserChoice is a boolean hint. Optional title and question are short strings; question is required when needsUserChoice is true.",
+    `Required shape: {"semantic":{"objective":"short task goal","workType":"answer|investigate|implement|operate|plan","answerFormat":"${SEMANTIC_ANSWER_FORMATS.join("|")}","requiredCapabilities":[],"forbiddenCapabilities":[],"approvalRequiredCapabilities":[]}}. Optional confidence is a number from 0 to 1; needsUserChoice is a boolean hint. Optional title and question are short strings; question is required when needsUserChoice is true.`,
     `Capability values: ${TURN_CAPABILITIES.join(", ")}.`,
     `Mode: ${params.mainModeKey}; explicit intent: ${params.explicitIntent ?? "none"}; workspace: ${params.hasWorkspace === true}; language: ${params.language}.`,
   ].join("\n");

@@ -344,6 +344,22 @@ test("ExecutionCapsule keeps approval buttons visible for a long command with pl
   await expect(page.getByTestId("execution-capsule-current-plan-task")).toHaveCount(0);
 });
 
+test("Canvas keeps the approval Capsule visible and disables focus during a pending tool review", async ({ page }) => {
+  await page.goto("/?e2eScenario=execution-capsule-pending-tool-review");
+  await page.waitForFunction(() => typeof (window as any).__CODELY_E2E__?.showPendingToolReviewPrompt === "function");
+  await page.evaluate(() => (window as any).__CODELY_E2E__.showPendingToolReviewPrompt());
+  const review = page.getByTestId("execution-capsule-tool-review");
+  await expect(review).toBeVisible();
+  await page.getByTestId("workbench-surface-menu-button").click();
+  await page.getByRole("menuitemradio", { name: "MAIN Canvas", exact: true }).click();
+  await expect(page.getByTestId("canvas-focus-toggle")).toBeDisabled();
+  await expect(review).toBeInViewport();
+  await expect(page.getByTestId("canvas-answer-capsule")).toHaveCount(0);
+  await page.getByTestId("workbench-surface-menu-button").click();
+  await page.getByRole("menuitemradio", { name: "MAIN", exact: true }).click();
+  await expect(review).toBeVisible();
+});
+
 for (const width of [1440, 640]) {
   for (const appearance of ["light", "dark", "black"] as const) {
     test(`tool approval review layout is centered and left aligned: ${appearance} ${width}`, async ({ page }, testInfo) => {
@@ -387,7 +403,8 @@ for (const width of [1440, 640]) {
       })).toEqual({ readableWidth: true, centered: true, fullBody: true, withinViewport: true, noHorizontalOverflow: true });
       for (const field of [
         review.getByText("待审批", { exact: true }),
-        review.getByText("请选择审批方式", { exact: true }),
+        // This fixture supplies the tool-specific explanation in place of the generic prompt.
+        review.getByTestId("execution-capsule-tool-review-reason"),
         page.getByTestId("execution-capsule-tool-review-risk"),
         page.getByTestId("execution-capsule-tool-review-name"),
         page.getByTestId("execution-capsule-tool-review-target"),

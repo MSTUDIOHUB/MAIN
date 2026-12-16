@@ -7,6 +7,9 @@ pub(crate) use shader_includes::installed_package;
 mod shader_import;
 #[path = "unity_playmode_evidence.rs"]
 mod playmode_evidence;
+pub(crate) use playmode_evidence::{test_declaration, TestDeclaration};
+#[path = "unity_canvas_editmode.rs"]
+pub(crate) mod canvas_editmode;
 #[path = "unity_game_view.rs"]
 mod game_view;
 pub use game_view::run_unity_game_view_capture;

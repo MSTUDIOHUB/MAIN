@@ -1,6 +1,7 @@
 import { createAttachedFileDescriptor, classifyAttachment, type AttachedFile } from "./attachments";
 import { CANVAS_FILE_REFERENCE_ID_PREFIX } from "./canvasFileReference";
 import type { CanvasBoard, CanvasNode } from "./canvasBoard";
+import { evaluateCanvas, frameSnapshot, isLocalNode, type LocalFrame } from "./canvasCompute";
 import { tableToJson, tableToMarkdown } from "./canvasTable";
 import type { CanvasAssetContent } from "./canvasStorage";
 
@@ -77,6 +78,10 @@ export function collectUpstreamNodesInOrder(
   const queue = [targetNodeId];
   for (let head = 0; head < queue.length; head += 1) {
     const current = queue[head];
+    // A typed output is a reference boundary. Never resend the raw calculation
+    // graph (or independent alternatives) as extra model context.
+    const currentNode = byId.get(current);
+    if (currentNode && isLocalNode(currentNode)) continue;
     for (const source of incoming.get(current) ?? []) {
       if (distance.has(source) || !byId.has(source)) continue;
       distance.set(source, (distance.get(current) as number) + 1);
@@ -111,7 +116,12 @@ async function readNodeSource(
   node: CanvasNode,
   workspace: string,
   deps: CanvasContextDeps,
+  local?: LocalFrame,
 ): Promise<RawSource | { unavailable: string } | null> {
+  if (isLocalNode(node)) {
+    if (!local || local.error) return { unavailable: node.title + ": calculation unavailable" };
+    return { text: frameSnapshot(local, "en") };
+  }
   switch (node.kind) {
     case "note": {
       const markdown = node.markdown.trim();
@@ -196,13 +206,14 @@ export async function collectUpstreamContext(
   const empty: CanvasUpstreamContext = { sources: [], promptSection: "", images: [], workspaceFiles: [], unavailable };
   if (!ordered.length) return empty;
   const deps = await resolveDeps(options.deps);
+  const frames = ordered.some(({ node }) => isLocalNode(node)) ? evaluateCanvas(board) : null;
 
   // Budgets go to the closest nodes first; output keeps sources-first order.
   const picked = new Map<string, { source: CanvasUpstreamSource; image?: CanvasUpstreamImage; file?: AttachedFile }>();
   let remaining = maxTotalChars;
   let imageCount = 0;
   for (const { node, distance } of [...ordered].reverse()) {
-    const raw = await readNodeSource(node, workspace, deps);
+    const raw = await readNodeSource(node, workspace, deps, frames?.get(node.id));
     if (!raw) continue;
     if ("unavailable" in raw) { unavailable.push(raw.unavailable); continue; }
     let image: CanvasUpstreamImage | undefined;

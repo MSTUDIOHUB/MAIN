@@ -76,51 +76,96 @@ html[data-theme="light"] img[src="/engine-logos/unity.svg"] {
 }
 
 .canvas-surface-trigger {
-  min-height: 2rem;
-  padding: 0.15rem 0.4rem;
+  min-height: 34px;
+  padding: 0 8px;
+  gap: 5px;
+  border: 1px solid var(--surface-border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--surface-text-strong);
   font-size: 12px;
   font-weight: 650;
+  cursor: pointer;
+  transition: background .15s, border-color .15s;
 }
 
 .canvas-surface-brand {
-  margin-inline-start: 4px;
-  margin-right: 0.3rem;
+  margin-left: -2px;
   font-weight: 800;
   letter-spacing: 0.075em;
 }
 
+.canvas-surface-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 4px;
+  padding-left: 9px;
+  border-left: 1px solid var(--surface-border);
+  font-weight: 500;
+  color: var(--surface-text);
+}
+.canvas-surface-hint svg,
+.canvas-surface-menu button[aria-checked="true"] svg {
+  color: var(--accent-light);
+}
+.canvas-brand-slot { container: brand / inline-size; }
+@container brand (width < 10.5rem) {
+  .canvas-surface-hint { display: none; }
+}
+.canvas-surface-chevron { color: var(--surface-text-muted); }
+.canvas-surface-trigger[aria-expanded="true"] .canvas-surface-chevron { transform: rotate(180deg); }
 .canvas-surface-trigger:hover,
-.canvas-surface-trigger[aria-expanded="true"],
-.canvas-add-reply:hover {
+.canvas-surface-trigger[aria-expanded="true"] {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--surface-border));
   background: var(--surface-3);
 }
+.canvas-surface-trigger:focus-visible,
+.canvas-surface-menu button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.canvas-add-reply:hover { background: var(--surface-3); }
 
 .canvas-surface-menu {
   position: absolute;
-  top: calc(100% + 4px);
+  top: calc(100% + 6px);
   left: 0;
   z-index: 36;
-  min-width: 158px;
-  padding: 4px;
+  min-width: 192px;
+  padding: 5px;
   border: 1px solid var(--surface-border);
-  border-radius: 10px;
+  border-radius: 12px;
   background: var(--surface-2);
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.18);
 }
 
 .canvas-surface-menu button {
   display: flex;
-  justify-content: space-between;
-  gap: 1rem;
+  align-items: center;
+  gap: 10px;
   width: 100%;
-  border-radius: 6px;
-  padding: 7px 9px;
-  color: var(--surface-text);
+  border-radius: 8px;
+  padding: 9px;
+  color: var(--surface-text-strong);
   text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
 }
-
+.canvas-surface-menu button > span { flex: 1; }
+.canvas-surface-menu small {
+  display: block;
+  color: var(--surface-text-muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+.canvas-surface-menu button[aria-checked="true"] {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.canvas-surface-menu button:focus-visible { outline-offset: -1px; }
 .canvas-surface-menu button:hover,
-.canvas-surface-menu button:focus-visible {
+.canvas-surface-menu button:focus-visible:not([aria-checked="true"]) {
   background: var(--surface-3);
 }
 
@@ -186,6 +231,11 @@ html[data-theme="light"] img[src="/engine-logos/unity.svg"] {
 [data-workbench-surface="canvas"] > .file-panel-shell {
   z-index: 61;
   width: min(var(--file-panel-width, 320px), var(--canvas-pane-width));
+}
+
+/* Leave room for indented C# calls in the non-resizable Canvas overlay. */
+[data-workbench-surface="canvas"] > .file-panel-shell[data-file-language="csharp"] {
+  width: min(var(--canvas-pane-width), max(var(--file-panel-width, 320px), min(536px, var(--canvas-pane-width) * .5)));
 }
 
 @media (max-width: 1219px) {

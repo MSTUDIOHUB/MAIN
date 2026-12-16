@@ -617,14 +617,15 @@ for (const [command, purpose] of [["/计划", null], ["/规则", "rules"]] as co
         explicitIntent: entry?.instruction.payload.dispatchHints.explicitIntent,
         purpose: entry?.instruction.payload.dispatchHints.planPurpose ?? null,
         receiptId: entry?.receipt.receiptId,
-        dispatchAttempts: (window as any).__CODELY_E2E__.getSnapshot().providerDispatchAttemptCount,
       };
     }, prompt);
     expect(admitted.text).toBe(prompt);
     expect(admitted.explicitIntent).toBe("plan");
     expect(admitted.purpose).toBe(purpose);
     expect(admitted.receiptId).toBeTruthy();
-    expect(admitted.dispatchAttempts).toBeGreaterThan(0);
+    // Queue persistence and the provider dispatch are separate async operations.
+    await expect.poll(() => page.evaluate(() =>
+      (window as any).__CODELY_E2E__.getSnapshot().providerDispatchAttemptCount)).toBeGreaterThan(0);
     await expect(textarea).toHaveValue("");
   });
 }

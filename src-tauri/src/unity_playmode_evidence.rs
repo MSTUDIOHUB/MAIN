@@ -21,30 +21,44 @@ fn node_text<'a>(node: Node, source: &'a str) -> &'a str {
     source.get(node.byte_range()).unwrap_or_default()
 }
 
-fn has_test_attribute(method: Node, source: &str) -> bool {
+/// Track plain tests and explicit TestCase counts without collecting argument values.
+/// Dynamic data sources have no statically verifiable count.
+pub(crate) enum TestDeclaration {
+    Plain,
+    Cases(usize),
+    Dynamic,
+}
+
+pub(crate) fn test_declaration(method: Node, source: &[u8]) -> Option<TestDeclaration> {
+    let mut declaration = None;
     let mut cursor = method.walk();
-    let found = method
+    for attributes in method
         .named_children(&mut cursor)
-        .filter(|node| node.kind() == "attribute_list")
-        .any(|attributes| {
-            let mut cursor = attributes.walk();
-            let found = attributes
-                .named_children(&mut cursor)
-                .filter(|node| node.kind() == "attribute")
-                .any(|attribute| {
-                    let name = attribute
-                        .child_by_field_name("name")
-                        .map(|name| node_text(name, source))
-                        .unwrap_or_default();
-                    let name = name.rsplit(['.', ':']).next().unwrap_or_default();
-                    matches!(
-                        name.strip_suffix("Attribute").unwrap_or(name),
-                        "Test" | "UnityTest" | "TestCase" | "TestCaseSource" | "Theory"
-                    )
-                });
-            found
-        });
-    found
+        .filter(|n| n.kind() == "attribute_list")
+    {
+        let mut cursor = attributes.walk();
+        for attr in attributes
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() == "attribute")
+        {
+            let name = attr
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(source).ok())
+                .and_then(|s| s.rsplit(['.', ':']).next())
+                .unwrap_or_default();
+            use TestDeclaration::*;
+            declaration = match (name.strip_suffix("Attribute").unwrap_or(name), declaration) {
+                ("Test" | "UnityTest", None) => Some(Plain),
+                ("TestCase", None) => Some(Cases(1)),
+                ("TestCase", Some(Cases(n))) => Some(Cases(n + 1)),
+                ("Test" | "UnityTest" | "TestCase" | "TestCaseSource" | "Theory", _) => {
+                    Some(Dynamic)
+                }
+                (_, previous) => previous,
+            };
+        }
+    }
+    declaration
 }
 
 fn fixture_names(source: &str, parser: &mut Parser, names: &mut BTreeSet<String>) {
@@ -52,7 +66,10 @@ fn fixture_names(source: &str, parser: &mut Parser, names: &mut BTreeSet<String>
         let mut scope = prefix.to_owned();
         let mut cursor = node.walk();
         for item in node.named_children(&mut cursor) {
-            if item.kind() == "method_declaration" && in_type && has_test_attribute(item, source) {
+            if item.kind() == "method_declaration"
+                && in_type
+                && test_declaration(item, source.as_bytes()).is_some()
+            {
                 names.insert(scope.clone());
             }
             let namespace = matches!(

@@ -38,7 +38,13 @@ use std::os::unix::process::CommandExt;
 
 mod agent_skills;
 mod canvas_assets;
+mod canvas_impact;
+#[doc(hidden)]
+pub use canvas_impact::scan_canvas_dependencies;
 mod canvas_store;
+mod canvas_structure;
+#[doc(hidden)]
+pub use canvas_structure::scan_canvas_structure;
 pub mod code_ast;
 pub mod critic;
 pub mod eval;
@@ -76,6 +82,8 @@ pub use unity_editor::{
 };
 #[doc(hidden)]
 pub use unity_editor::run_unity_game_view_capture;
+#[doc(hidden)]
+pub use unity_editor::canvas_editmode::run_canvas_editmode;
 pub mod web_search;
 mod workspace_engine;
 mod workspace_file_assertions;
@@ -197,6 +205,19 @@ fn debug_log_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join(DEBUG_LOG_FILE_NAME))
 }
 
+fn debug_log_tail(bytes: &[u8], max_bytes: usize) -> &[u8] {
+    let cut = bytes.len().saturating_sub(max_bytes);
+    let tail = &bytes[cut..];
+    if cut == 0 || bytes[cut - 1] == b'\n' {
+        return tail;
+    }
+    // Skip the partial first row unless the last row alone exceeds the limit.
+    match tail.iter().position(|byte| *byte == b'\n') {
+        Some(i) if i + 1 < tail.len() => &tail[i + 1..],
+        _ => tail,
+    }
+}
+
 fn trim_debug_log_file(path: &Path) {
     let Ok(metadata) = fs::metadata(path) else {
         return;
@@ -210,13 +231,7 @@ fn trim_debug_log_file(path: &Path) {
     if bytes.len() <= DEBUG_LOG_TRIM_KEEP_BYTES {
         return;
     }
-    let raw_start = bytes.len().saturating_sub(DEBUG_LOG_TRIM_KEEP_BYTES);
-    let start = bytes[raw_start..]
-        .iter()
-        .position(|b| *b == b'\n')
-        .map(|offset| raw_start + offset + 1)
-        .unwrap_or(raw_start);
-    let _ = fs::write(path, &bytes[start..]);
+    let _ = fs::write(path, debug_log_tail(&bytes, DEBUG_LOG_TRIM_KEEP_BYTES));
 }
 
 fn append_debug_log_line(app: &AppHandle, payload: &DebugLogPayload) -> Result<(), String> {
@@ -284,16 +299,10 @@ fn read_debug_log(app: AppHandle, max_bytes: Option<usize>) -> Result<DebugLogSn
     let redacted = terminal_credentials::redact_history(&log);
     let bytes = redacted.as_bytes();
     let max = max_bytes.unwrap_or(256 * 1024).clamp(1_024, 1024 * 1024);
-    let truncated = bytes.len() > max;
-    let slice = if truncated {
-        &bytes[bytes.len() - max..]
-    } else {
-        &bytes[..]
-    };
     Ok(DebugLogSnapshot {
         path: path.to_string_lossy().to_string(),
-        content: String::from_utf8_lossy(slice).to_string(),
-        truncated,
+        content: decode_utf8_lossy_for_display(debug_log_tail(bytes, max)),
+        truncated: bytes.len() > max,
     })
 }
 
@@ -2596,6 +2605,19 @@ mod terminal_utf8_tests {
     }
 
     #[test]
+    fn debug_log_tail_keeps_whole_rows_and_utf8_boundaries() {
+        let log = "old\n中間\nlast\n";
+        let tail = |limit| decode_utf8_lossy_for_display(debug_log_tail(log.as_bytes(), limit));
+        assert_eq!(tail(log.len()), log);
+        assert_eq!(tail(log.len() - 4), "中間\nlast\n");
+        assert_eq!(tail(log.len() - 5), "last\n");
+        assert_eq!(tail(5), "last\n");
+        // A sole oversize row still has a usable tail, without a broken leading character.
+        let single = "中間\n".as_bytes();
+        assert_eq!(decode_utf8_lossy_for_display(debug_log_tail(single, 5)), "間\n");
+    }
+
+    #[test]
     fn login_shell_env_parser_skips_noise_and_invalid_keys() {
         let parsed = parse_login_shell_env_output(
             "startup banner\nPATH=/opt/homebrew/bin:/usr/bin\0BAD-KEY=value\0HOME=/Users/test\0",
@@ -3982,39 +4004,92 @@ async fn read_file(
     path: String,
     workspace: Option<String>,
 ) -> Result<String, String> {
-    let default_root = if workspace
-        .as_deref()
-        .is_some_and(|path| !path.trim().is_empty())
-    {
-        PathBuf::new()
-    } else {
-        state.get_root()?
+    run_logged_workspace_read(app, &state, path, workspace, "read_file", read_file_in_workspace).await
+}
+
+async fn run_logged_workspace_read<T: Send + 'static>(
+    app: AppHandle,
+    state: &WorkspaceState,
+    path: String,
+    workspace: Option<String>,
+    name: &'static str,
+    read: fn(&str, &Path) -> Result<T, String>,
+) -> Result<T, String> {
+    let workspace = workspace.filter(|root| !root.trim().is_empty());
+    let root = match &workspace {
+        Some(root) => PathBuf::from(root.trim()),
+        None => state.get_root()?,
     };
-    run_file_read_io(move || {
-        let started = Instant::now();
-        let logged_workspace = workspace
-            .as_deref()
-            .filter(|path| !path.trim().is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| default_root.display().to_string());
-        record_debug_log(
-            &app,
-            "info",
-            "read_file.start",
-            json!({
-                "workspace": logged_workspace, "path": path, "elapsedMs": 0, "result": "pending"
-            })
-            .to_string(),
-        );
-        let result = resolve_workspace_root(&WorkspaceState::new(default_root), workspace)
-            .and_then(|workspace| read_file_in_workspace(&path, &workspace));
-        record_debug_log(&app, "info", "read_file.finish", json!({
-            "workspace": logged_workspace, "path": path, "elapsedMs": started.elapsed().as_millis(),
-            "result": if result.is_ok() { "ok" } else { "error" }
-        }).to_string());
-        result
+    let default_root = root.clone();
+    let target = path.clone();
+    let operation = run_file_read_io(move || {
+        resolve_workspace_root(&WorkspaceState::new(default_root), workspace)
+            .and_then(|workspace| read(&target, &workspace))
+    });
+    observe_workspace_read(name, &root, &path, operation, |source, data| {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            record_debug_log(&app, "info", &source, data.to_string());
+        })
     })
     .await
+}
+
+async fn observe_workspace_read<T, F: std::future::Future>(
+    name: &str,
+    root: &Path,
+    path: &str,
+    operation: impl std::future::Future<Output = Result<T, String>>,
+    mut log: impl FnMut(String, Value) -> F,
+) -> Result<T, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
+    const SLOW_READ: Duration = Duration::from_millis(250);
+
+    let started = tokio::time::Instant::now();
+    // The timer only controls logging. Retain the same future across the threshold.
+    let mut operation = std::pin::pin!(operation);
+    let completed = match tokio::time::timeout(SLOW_READ, &mut operation).await {
+        Ok(Ok(value)) if started.elapsed() < SLOW_READ => return Ok(value),
+        Ok(result) => Some(result),
+        Err(_) => None,
+    };
+    let target = Path::new(path);
+    let relative = target.strip_prefix(root).unwrap_or(target);
+    let label = if relative.has_root() {
+        "[absolute path]"
+    } else {
+        relative.to_str().unwrap_or_default()
+    };
+    let mut details = json!({
+        "operationId": NEXT_OPERATION_ID.fetch_add(1, Ordering::Relaxed),
+        "workspaceHash": stable_project_hash(&root.to_string_lossy()),
+        "path": terminal_credentials::redact(label).chars().take(256).collect::<String>(),
+        "elapsedMs": started.elapsed().as_millis(),
+        "result": "pending",
+    });
+    let result = match completed {
+        Some(result) => result,
+        None => {
+            let _ = log(format!("{name}.start"), details.clone()).await;
+            operation.await
+        }
+    };
+    details["elapsedMs"] = json!(started.elapsed().as_millis());
+    details["result"] = json!(if result.is_ok() { "ok" } else { "error" });
+    if let Err(error) = &result {
+        // Native errors can include absolute paths and other untrusted text.
+        let code = error.split(':').next().unwrap_or_default();
+        details["errorCode"] = json!(match code {
+            "READ_PATH_OUT_OF_WORKSPACE" | "READ_TARGET_NOT_FOUND" | "READ_PARENT_NOT_DIRECTORY"
+            | "READ_TARGET_INACCESSIBLE" | "FILE_READ_NOT_REGULAR" | "FILE_READ_WORKER_FAILED" => code,
+            "list_directory 目标不是目录" => "READ_TARGET_NOT_DIRECTORY",
+            "工作区路径不存在" | "工作区路径必须是目录" | "无法解析工作区路径" => "WORKSPACE_UNAVAILABLE",
+            _ => "FILE_READ_FAILED",
+        });
+    }
+    let _ = log(format!("{name}.finish"), details).await;
+    result
 }
 
 fn read_file_in_workspace(path: &str, workspace: &Path) -> Result<String, String> {
@@ -5967,38 +6042,9 @@ async fn list_directory(
     path: String,
     workspace: Option<String>,
 ) -> Result<Vec<FileNode>, String> {
-    let default_root = if workspace
-        .as_deref()
-        .is_some_and(|path| !path.trim().is_empty())
-    {
-        PathBuf::new()
-    } else {
-        state.get_root()?
-    };
-    run_file_read_io(move || {
-        let started = Instant::now();
-        let logged_workspace = workspace
-            .as_deref()
-            .filter(|path| !path.trim().is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| default_root.display().to_string());
-        record_debug_log(
-            &app,
-            "info",
-            "list_directory.start",
-            json!({
-                "workspace": logged_workspace, "path": path, "elapsedMs": 0, "result": "pending"
-            })
-            .to_string(),
-        );
-        let result = resolve_workspace_root(&WorkspaceState::new(default_root), workspace)
-            .and_then(|workspace| list_directory_in_workspace(&path, &workspace));
-        record_debug_log(&app, "info", "list_directory.finish", json!({
-            "workspace": logged_workspace, "path": path, "elapsedMs": started.elapsed().as_millis(),
-            "result": if result.is_ok() { "ok" } else { "error" }
-        }).to_string());
-        result
-    })
+    run_logged_workspace_read(
+        app, &state, path, workspace, "list_directory", list_directory_in_workspace,
+    )
     .await
 }
 
@@ -14345,6 +14391,9 @@ pub fn run() {
             analyze_tabular_document,
             query_tabular_document,
             index_workspace_documents,
+            canvas_impact::canvas_dependency_graph,
+            canvas_structure::canvas_code_structure,
+            unity_editor::canvas_editmode::canvas_run_editmode,
             canvas_store::load_canvas_board,
             canvas_store::save_canvas_board,
             canvas_store::read_canvas_image,
@@ -14506,6 +14555,105 @@ mod tests {
             worker, caller,
             "filesystem waits cannot own the calling UI/executor thread"
         );
+    }
+
+    #[test]
+    fn workspace_read_log_skips_fast_success_and_keeps_only_safe_failure_details() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let mut records = Vec::new();
+        let mut log = |source, data| {
+            records.push((source, data));
+            std::future::ready(())
+        };
+        let root = std::path::Path::new("/private/project");
+        let value = runtime.block_on(super::observe_workspace_read(
+            "read_file",
+            root,
+            "notes",
+            std::future::ready(Ok("private content")),
+            &mut log,
+        ));
+        assert_eq!(value.unwrap(), "private content");
+        let error = "READ_TARGET_NOT_FOUND: /private/diagnostic".to_string();
+        let result = runtime.block_on(super::observe_workspace_read(
+            "list_directory",
+            root,
+            "/private/project/missing",
+            std::future::ready(Err::<(), _>(error.clone())),
+            &mut log,
+        ));
+        assert_eq!(result.unwrap_err(), error);
+        assert_eq!(records.len(), 1);
+        let (source, data) = &records[0];
+        assert_eq!(source, "list_directory.finish");
+        assert_eq!(data["result"], "error");
+        assert_eq!(data["errorCode"], "READ_TARGET_NOT_FOUND");
+        assert_eq!(data["path"], "missing");
+        assert!(!data.to_string().contains("private"));
+    }
+
+    #[test]
+    fn workspace_read_log_pairs_slow_concurrent_operations_without_replay() {
+        use std::cell::{Cell, RefCell};
+        use std::time::Duration;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let records = RefCell::new(Vec::new());
+        let log = |source, data| {
+            records.borrow_mut().push((source, data));
+            std::future::ready(())
+        };
+        let calls = Cell::new(0);
+        let path = format!("same --access-token SYNTHETIC {}", "字".repeat(300));
+        let read = |root: &'static str, result| {
+            let operation = async {
+                calls.set(calls.get() + 1);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                result
+            };
+            super::observe_workspace_read(
+                "read_file",
+                std::path::Path::new(root),
+                &path,
+                operation,
+                log,
+            )
+        };
+        let (first, second) = runtime.block_on(futures_util::future::join(
+            read("/one", Ok("done")),
+            read("/two", Err("private error".to_string())),
+        ));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(first.unwrap(), "done");
+        assert_eq!(second.unwrap_err(), "private error");
+        let records = records.into_inner();
+        assert_eq!(records.len(), 4);
+        assert_ne!(records[0].1["operationId"], records[1].1["operationId"]);
+        assert_ne!(records[0].1["workspaceHash"], records[1].1["workspaceHash"]);
+        for (source, data) in &records[..2] {
+            assert_eq!(source, "read_file.start");
+            assert_eq!(data["elapsedMs"], 250);
+            assert_eq!(data["result"], "pending");
+            assert!(!data.to_string().contains("SYNTHETIC"));
+            assert_eq!(data["path"].as_str().unwrap().chars().count(), 256);
+            let (end, finish) = records[2..]
+                .iter()
+                .find(|(_, row)| row["operationId"] == data["operationId"])
+                .unwrap();
+            assert_eq!(end, "read_file.finish");
+            assert_eq!(finish["workspaceHash"], data["workspaceHash"]);
+            assert_eq!(finish["elapsedMs"], 1_000);
+            assert!(!finish.to_string().contains("private"));
+        }
+        assert!(records[2..].iter().any(|(_, row)| row["result"] == "ok"));
+        assert!(records[2..].iter().any(|(_, row)| row["errorCode"] == "FILE_READ_FAILED"));
     }
 
     #[test]

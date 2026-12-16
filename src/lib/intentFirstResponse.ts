@@ -1,4 +1,5 @@
 import type { AppConfig } from "./appTypes";
+import { CANVAS_ANSWER_INSTRUCTION } from "./canvasAnswerInstruction";
 import { normalizeLocalToolProtocol } from "./cloudProtocol";
 import { buildIntentPreflightPrompt, deriveIntentStreamSettings, normalizePreflightResult, runIntentPreflight } from "./intentPreflight";
 import { buildRuntimeLanguageDirective } from "./languageContract";
@@ -98,6 +99,7 @@ export async function runIntentFirstResponse(params: Parameters<typeof runIntent
       'For a workspace investigation you may add firstReads to the intent JSON. Example for a referenced file: "firstReads":[{"name":"read_file","arguments":{"path":"src/file.cs"}}].',
       'Allowed firstReads: read_file(path, start_line?, end_line?), grep_search(pattern, path?), glob_search(pattern), list_directory(path?). Prefer the exact selected file. Omit firstReads for all other intents.',
     ] : []),
+    CANVAS_ANSWER_INSTRUCTION,
     buildRuntimeLanguageDirective(params.replyLanguage),
     systemPrompt,
   ].join("\n");

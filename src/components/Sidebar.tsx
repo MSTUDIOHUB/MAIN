@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   IconBook,
+  IconCanvas,
+  IconCheck,
   IconChevronDown,
   IconChevronRight,
+  IconConversation,
   IconEllipsis,
   IconFolder,
   IconFolderMinus,
@@ -225,6 +228,7 @@ export default function Sidebar({
   const surfaceMenuRef = useRef<HTMLDivElement>(null);
   const surfaceMenuTriggerRef = useRef<HTMLButtonElement>(null);
   const surfaceMenuPanelRef = useRef<HTMLDivElement>(null);
+  const surfaceMenuId = useId();
   const [surfaceMenuOpen, setSurfaceMenuOpen] = useState(false);
   useEffect(() => {
     if (!surfaceMenuOpen) return;
@@ -821,11 +825,13 @@ export default function Sidebar({
       <div
         key={session.id}
         data-testid={`session-item-${session.id}`}
+        aria-current={isActive ? "page" : undefined}
         onClick={() => onSelectSession?.(scopeKey, session.id)}
         className={`group flex cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 transition-colors ${
           isActive ? "bg-[#18181b] text-[#ffffff] shadow-sm" : "text-[#e4e4e7] hover:bg-[#18181b]"
         }`}
       >
+        {!isRunning && <IconConversation className="sidebar-chat-icon size-3.5" aria-hidden="true" />}
         {isRunning && (
           <span
             className="flex h-[18px] w-4 shrink-0 items-center justify-center"
@@ -945,14 +951,18 @@ export default function Sidebar({
     };
   }, [isBlackTheme, isLightTheme]);
 
-  const surfaceMenuAnchor = canvasMode ? surfaceMenuTriggerRef.current?.getBoundingClientRect() : undefined;
-  const surfaceMenuRailEdge = canvasMode ? surfaceMenuTriggerRef.current?.closest(".canvas-sidebar")?.getBoundingClientRect().right : undefined;
+  const switchViewLabel = config.language === "en"
+    ? (canvasMode ? "Switch view · Back to MAIN chat" : "Switch view · Open MAIN Canvas")
+    : (canvasMode ? "切换工作台 · 返回 MAIN 会话" : "切换工作台 · 打开 MAIN Canvas");
+  const surfaceMenuAnchor = canvasMode && surfaceMenuOpen ? surfaceMenuTriggerRef.current?.getBoundingClientRect() : undefined;
+  const surfaceMenuRailEdge = surfaceMenuAnchor && surfaceMenuTriggerRef.current?.closest(".canvas-sidebar")?.getBoundingClientRect().right;
   const surfaceMenu = surfaceMenuOpen && (
     <div
+      id={surfaceMenuId}
       ref={surfaceMenuPanelRef}
       role="menu"
       aria-label={config.language === "en" ? "Workbench view" : "工作台视图"}
-      className={`canvas-surface-menu${canvasMode ? " canvas-rail-surface-menu" : ""}`}
+      className="canvas-surface-menu"
       style={surfaceMenuAnchor ? { position: "fixed", left: (surfaceMenuRailEdge ?? surfaceMenuAnchor.right) + 8, top: surfaceMenuAnchor.top, zIndex: 72 } : undefined}
       onBlur={event => {
         const target = event.relatedTarget as Node | null;
@@ -975,6 +985,8 @@ export default function Sidebar({
           key={String(showCanvas)}
           role="menuitemradio"
           type="button"
+          aria-label={showCanvas ? "MAIN Canvas" : "MAIN"}
+          aria-describedby={`${surfaceMenuId}-${showCanvas}`}
           aria-checked={showCanvas === canvasMode}
           onClick={() => {
             onSelectWorkbenchSurface?.(showCanvas);
@@ -982,33 +994,45 @@ export default function Sidebar({
             requestAnimationFrame(() => surfaceMenuTriggerRef.current?.focus());
           }}
         >
-          <span>{showCanvas ? "MAIN Canvas" : "MAIN"}</span>
-          {showCanvas === canvasMode && <span aria-hidden="true" className="theme-text">✓</span>}
+          {showCanvas ? <IconCanvas className="size-4" aria-hidden="true" /> : <IconConversation className="size-4" aria-hidden="true" />}
+          <span>
+            {showCanvas ? "MAIN Canvas" : "MAIN"}
+            <small id={`${surfaceMenuId}-${showCanvas}`}>
+              {config.language === "en"
+                ? (showCanvas ? "Nodes and diagrams" : "Chat and code")
+                : (showCanvas ? "节点与关系图" : "会话与代码")}
+            </small>
+          </span>
+          {showCanvas === canvasMode && <IconCheck className="size-4" aria-hidden="true" />}
         </button>
       ))}
     </div>
   );
   const surfaceSwitcher = (
-    <div className="relative shrink-0" ref={surfaceMenuRef}>
+    <div className="relative w-fit" ref={surfaceMenuRef}>
       <button
         ref={surfaceMenuTriggerRef}
         type="button"
-        aria-label={canvasMode ? "MAIN Canvas" : "MAIN"}
+        aria-label={switchViewLabel}
         aria-haspopup="menu"
+        aria-controls={surfaceMenuOpen ? surfaceMenuId : undefined}
         aria-expanded={surfaceMenuOpen}
-        title={canvasMode ? "MAIN Canvas" : "MAIN"}
+        title={switchViewLabel}
         data-testid="workbench-surface-menu-button"
         className={`canvas-surface-trigger${canvasMode ? " canvas-rail-mode" : ""}`}
         onClick={() => setSurfaceMenuOpen(value => !value)}
         onKeyDown={event => {
-          if (event.key !== "ArrowDown") return;
+          if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
           event.preventDefault();
           setSurfaceMenuOpen(true);
         }}
       >
-        <IconLogoM className="h-[18px] w-[18px] theme-text" aria-hidden="true" />
-        {!canvasMode && <span className="canvas-surface-brand">AIN</span>}
-        <IconChevronDown className={canvasMode ? "h-2.5 w-2.5" : "ml-1 h-3 w-3"} aria-hidden="true" />
+        <IconLogoM className="size-[18px] theme-text" aria-hidden="true" />
+        {!canvasMode && <>
+          <span className="canvas-surface-brand">AIN</span>
+          <span className="canvas-surface-hint"><IconCanvas className="size-3.5" aria-hidden="true" />Canvas</span>
+        </>}
+        <IconChevronDown className="canvas-surface-chevron size-3.5" aria-hidden="true" />
       </button>
       {canvasMode ? surfaceMenu && createPortal(surfaceMenu, document.body) : surfaceMenu}
     </div>
@@ -1069,9 +1093,10 @@ export default function Sidebar({
           isBlackTheme ? "bg-[rgba(10,10,12,0.62)]" : "bg-[#09090b]"
         }`}
       >
-        <div className="mb-4 flex items-center justify-between gap-2 select-none">
-          {surfaceSwitcher}
-          <div className="min-w-0 flex-1 self-stretch" data-tauri-drag-region />
+        <div className="mb-4 flex flex-wrap items-center gap-2 select-none">
+          <div className="canvas-brand-slot min-w-24 flex-1" data-tauri-drag-region>
+            {surfaceSwitcher}
+          </div>
           {showUpdateButton && (
             <button
               type="button"
@@ -1147,6 +1172,7 @@ export default function Sidebar({
                     <div key={workspacePath} className="space-y-0.5">
                       <div
                         data-testid="sidebar-workspace-row"
+                        data-active={isActiveWorkspace}
                         className={`group flex w-full items-center gap-2 rounded-md px-2 py-2 transition-colors ${
                           isActiveWorkspace ? "bg-[#18181b]" : "hover:bg-[#18181b]"
                         }`}

@@ -16,7 +16,7 @@ use tauri::{AppHandle, Manager};
 
 const GLOBAL_SCOPE: &str = "__MAIN_GLOBAL_CHAT__";
 const MIN_BOARD_SCHEMA_VERSION: u32 = 1;
-const BOARD_SCHEMA_VERSION: u32 = 2;
+const BOARD_SCHEMA_VERSION: u32 = 4;
 const MAX_NODE_DIMENSION: f64 = 20_000.0;
 const MAX_TABLE_COLUMNS: usize = 64;
 const MAX_TABLE_ROWS: usize = 2000;
@@ -36,6 +36,8 @@ struct Board {
     schema_version: u32,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
+    #[serde(default)]
+    visual_edges: Vec<VisualEdge>,
     viewport: Viewport,
 }
 
@@ -57,6 +59,8 @@ struct Node {
     height: Option<f64>,
     #[serde(rename = "title")]
     _title: String,
+    source: Option<NoteSource>,
+    unit: Option<String>,
     #[serde(flatten)]
     content: NodeContent,
 }
@@ -64,10 +68,55 @@ struct Node {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum NodeContent {
+    Parameter {
+        value: f64,
+        min: f64,
+        max: f64,
+        step: f64,
+    },
+    Constant {
+        value: f64,
+    },
+    Calculate {
+        op: String,
+    },
+    Check {
+        op: String,
+        threshold: f64,
+    },
+    Display {},
+    Structure {
+        path: String,
+        symbol: Option<String>,
+        #[serde(rename = "includeExtras")]
+        _include_extras: bool,
+        relation: String,
+        focus: Option<usize>,
+        method: Option<String>,
+        #[serde(default)]
+        trail: Vec<usize>,
+        folder: Option<String>,
+        selected: Option<usize>,
+        snapshot: Option<crate::canvas_structure::StructureSnapshot>,
+        #[serde(default, rename = "review")]
+        _review: bool,
+        metric: Option<String>,
+        baseline: Option<crate::canvas_structure::StructureSnapshot>,
+        report: Option<crate::unity_editor::canvas_editmode::EditModeReport>,
+    },
+    Impact {
+        path: String,
+        direction: String,
+        depth: u8,
+        #[serde(rename = "includeTypes")]
+        _include_types: bool,
+        #[serde(rename = "focusPath")]
+        focus_path: Option<String>,
+        snapshot: Option<crate::canvas_impact::ImpactSnapshot>,
+    },
     Note {
         #[serde(rename = "markdown")]
         _markdown: String,
-        source: Option<NoteSource>,
         #[serde(default, rename = "prompt")]
         _prompt: Option<String>,
         #[serde(default, rename = "modelRef")]
@@ -75,6 +124,8 @@ enum NodeContent {
     },
     File {
         path: String,
+        #[serde(default, rename = "referenceLine")]
+        reference_line: Option<u32>,
     },
     Table {
         columns: Vec<TableColumn>,
@@ -150,6 +201,14 @@ struct NoteSource {
     session_key: String,
     turn_id: Option<String>,
     message_id: String,
+    block_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VisualEdge {
+    #[serde(flatten)]
+    edge: Edge,
+    label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -157,6 +216,8 @@ struct Edge {
     id: String,
     source: String,
     target: String,
+    #[serde(default, rename = "targetHandle")]
+    port: Option<String>,
 }
 
 struct CanvasStore(Connection);
@@ -289,25 +350,191 @@ fn invalid_board(message: &str) -> String {
     format!("CANVAS_INVALID_BOARD: {message}")
 }
 
+fn is_local(node: &NodeContent) -> bool {
+    matches!(
+        node,
+        NodeContent::Parameter { .. }
+            | NodeContent::Constant { .. }
+            | NodeContent::Calculate { .. }
+            | NodeContent::Check { .. }
+            | NodeContent::Display { .. }
+            | NodeContent::Impact { .. }
+            | NodeContent::Structure { .. }
+    )
+}
+
+fn valid_input(source: &NodeContent, target: &NodeContent, port: Option<&str>) -> bool {
+    use NodeContent::*;
+    let number = matches!(
+        source,
+        Parameter { .. } | Constant { .. } | Calculate { .. } | Impact { .. } | Structure { .. }
+    );
+    match target {
+        Parameter { .. } | Constant { .. } => false,
+        Calculate { .. } => number && matches!(port, Some("left" | "right")),
+        Check { .. } => number && port == Some("value"),
+        Display { .. } => (number || matches!(source, Check { .. })) && port == Some("value"),
+        Impact { .. } | Structure { .. } => false,
+        Note { .. } | Table { .. } | Tool { .. } => port.is_none(),
+        _ => !is_local(source) && port.is_none(),
+    }
+}
+
 fn validate_node_content(scope: &str, content: &NodeContent) -> Result<(), String> {
     match content {
-        NodeContent::File { path } => {
+        NodeContent::Parameter {
+            value,
+            min,
+            max,
+            step,
+        } => {
+            if min.abs() > 1e9
+                || max.abs() > 1e9
+                || min >= max
+                || value < min
+                || value > max
+                || !(1e-6..=1e9).contains(step)
+                || *step > max - min + 1e-12
+                || (max - min) / step > 2000.0 + 1e-8
+                || ((value - min) - ((value - min) / step).round() * step).abs()
+                    > 1e-8 + value.abs() * f64::EPSILON
+            {
+                return Err(invalid_board("Invalid parameter range or step."));
+            }
+        }
+        NodeContent::Constant { value } => {
+            if value.abs() > 1e9 {
+                return Err(invalid_board("Invalid constant."));
+            }
+        }
+        NodeContent::Calculate { op } => {
+            if !matches!(
+                op.as_str(),
+                "add" | "subtract" | "multiply" | "divide" | "min" | "max"
+            ) {
+                return Err(invalid_board("Invalid arithmetic operation."));
+            }
+        }
+        NodeContent::Check { op, threshold } => {
+            if threshold.abs() > 1e9 || !matches!(op.as_str(), "gte" | "lte" | "gt" | "lt" | "eq") {
+                return Err(invalid_board("Invalid comparison."));
+            }
+        }
+        NodeContent::Display {} => {}
+        NodeContent::Structure {
+            path,
+            symbol,
+            relation,
+            focus,
+            method,
+            trail,
+            folder,
+            selected,
+            snapshot,
+            baseline,
+            metric,
+            report,
+            ..
+        } => {
+            if scope == GLOBAL_SCOPE
+                || metric.as_deref().is_some_and(|m| m != "failures")
+                || !crate::canvas_structure::valid_entry(path)
+                || !matches!(relation.as_str(), "all" | "contracts" | "calls" | "uses")
+                || symbol
+                    .as_deref()
+                    .is_some_and(|s| !valid_identity(s) || s.len() > 384)
+                || (focus.is_some() && folder.is_some())
+                || (method.is_some() && (focus.is_none() || relation != "calls"))
+                || (!trail.is_empty() && focus.is_none())
+            {
+                return Err(invalid_board("Invalid project structure query."));
+            }
+            if let Some(data) = snapshot {
+                data.validate(path)?;
+                data.validate_trail(trail, *focus, method.as_deref())?;
+                if let Some(base) = baseline {
+                    base.validate(path)?;
+                    if base.scope != data.scope
+                        || base.revision.is_empty()
+                        || data.revision.is_empty()
+                    {
+                        return Err(invalid_board("Invalid code review baseline."));
+                    }
+                }
+                if report
+                    .as_ref()
+                    .is_some_and(|r| data.revision.is_empty() || !r.valid(data))
+                {
+                    return Err(invalid_board("Invalid EditMode history."));
+                }
+                if focus.is_some_and(|i| i >= data.types.len())
+                    || method.as_ref().is_some_and(|name| {
+                        !focus
+                            .and_then(|id| data.types.get(id))
+                            .is_some_and(|t| t.methods.iter().any(|(m, _)| m == name))
+                    })
+                    || folder.as_ref().is_some_and(|dir| {
+                        !data
+                            .files
+                            .iter()
+                            .any(|f| f.path.rsplit_once('/').map_or("", |p| p.0) == dir)
+                    })
+                    || selected.is_some_and(|i| {
+                        !data
+                            .links
+                            .get(i)
+                            .is_some_and(|(a, b, ..)| *focus == Some(*a) || *focus == Some(*b))
+                    })
+                {
+                    return Err(invalid_board("Unknown structure selection."));
+                }
+            } else if focus.is_some()
+                || folder.is_some()
+                || selected.is_some()
+                || baseline.is_some()
+                || report.is_some()
+            {
+                return Err(invalid_board("A structure selection requires a snapshot."));
+            }
+        }
+        NodeContent::Impact {
+            path,
+            direction,
+            depth,
+            snapshot,
+            focus_path,
+            ..
+        } => {
+            if scope == GLOBAL_SCOPE
+                || !matches!(direction.as_str(), "dependents" | "dependencies")
+                || *depth > 3
+                || !crate::canvas_impact::supported(path)
+            {
+                return Err(invalid_board("Invalid project dependency query."));
+            }
+            validate_file_path(path)?;
+            if let Some(data) = snapshot {
+                data.validate(path)?;
+            }
+            if focus_path.as_ref().is_some_and(|focus| {
+                !snapshot
+                    .as_ref()
+                    .is_some_and(|graph| graph.paths.contains(focus))
+            }) {
+                return Err(invalid_board("Unknown selected dependency."));
+            }
+        }
+        NodeContent::File {
+            path,
+            reference_line,
+        } => {
+            if reference_line.is_some_and(|line| !(1..=1_048_577).contains(&line)) {
+                return Err(invalid_board("Invalid import line."));
+            }
             if scope == GLOBAL_SCOPE {
                 return Err(invalid_board("A global board cannot contain project files."));
             }
             validate_file_path(path)?;
-        }
-        NodeContent::Note {
-            source: Some(source),
-            ..
-        } if !valid_identity(&source.session_key)
-            || !valid_identity(&source.message_id)
-            || source
-                .turn_id
-                .as_deref()
-                .is_some_and(|id| !valid_identity(id)) =>
-        {
-            return Err(invalid_board("Invalid note source."));
         }
         NodeContent::Note { .. } => {}
         NodeContent::Table {
@@ -409,6 +636,7 @@ fn validate_board(scope: &str, value: &Value) -> Result<(), String> {
         return Err(invalid_board("Invalid viewport."));
     }
     let mut node_ids = HashSet::new();
+    let mut contents = HashMap::new();
     for node in &board.nodes {
         if !valid_identity(&node.id)
             || !node.x.is_finite()
@@ -421,14 +649,45 @@ fn validate_board(scope: &str, value: &Value) -> Result<(), String> {
         if !node_ids.insert(node.id.as_str()) {
             return Err(invalid_board("Duplicate node identity."));
         }
+        if node.source.as_ref().is_some_and(|source| {
+            !valid_identity(&source.session_key)
+                || !valid_identity(&source.message_id)
+                || source
+                    .block_id
+                    .as_deref()
+                    .is_some_and(|id| !valid_identity(id))
+                || source
+                    .turn_id
+                    .as_deref()
+                    .is_some_and(|id| !valid_identity(id))
+        }) {
+            return Err(invalid_board("Invalid reply source."));
+        }
+        if is_local(&node.content)
+            && (board.schema_version < 3
+                || (board.schema_version < 4
+                    && matches!(node.content, NodeContent::Structure { .. }))
+                || node
+                    .unit
+                    .as_deref()
+                    .is_some_and(|s| !valid_identity(s) || s.chars().count() > 24))
+        {
+            return Err(invalid_board("Invalid computation schema or unit."));
+        }
+        contents.insert(node.id.as_str(), &node.content);
         validate_node_content(scope, &node.content)?;
     }
     let mut edge_ids = HashSet::new();
     let mut pairs = HashSet::new();
+    let mut occupied = HashSet::new();
     for edge in &board.edges {
         if !valid_identity(&edge.id)
             || !edge_ids.insert(edge.id.as_str())
-            || !pairs.insert((edge.source.as_str(), edge.target.as_str()))
+            || !pairs.insert((
+                edge.source.as_str(),
+                edge.target.as_str(),
+                edge.port.as_deref(),
+            ))
             || edge.source == edge.target
             || !node_ids.contains(edge.source.as_str())
             || !node_ids.contains(edge.target.as_str())
@@ -436,6 +695,31 @@ fn validate_board(scope: &str, value: &Value) -> Result<(), String> {
             return Err(invalid_board(
                 "Edges must be unique, connect two distinct existing nodes.",
             ));
+        }
+        let port = edge.port.as_deref();
+        if !valid_input(
+            contents[edge.source.as_str()],
+            contents[edge.target.as_str()],
+            port,
+        ) || port.is_some_and(|key| !occupied.insert((edge.target.as_str(), key)))
+        {
+            return Err(invalid_board("Invalid or occupied computation input."));
+        }
+    }
+    // Illustrations can loop, but must never enter the execution adjacency list.
+    for visual in &board.visual_edges {
+        let edge = &visual.edge;
+        if !valid_identity(&edge.id)
+            || edge.port.is_some()
+            || !edge_ids.insert(edge.id.as_str())
+            || !node_ids.contains(edge.source.as_str())
+            || !node_ids.contains(edge.target.as_str())
+            || visual
+                .label
+                .as_deref()
+                .is_some_and(|label| label.chars().count() > 100)
+        {
+            return Err(invalid_board("Invalid visual edge."));
         }
     }
     // Kahn's algorithm: every node must be removable, otherwise there is a cycle.
@@ -659,6 +943,228 @@ mod tests {
     }
 
     #[test]
+    fn expanded_import_lines_are_optional_and_one_based() {
+        let temp = tempfile::tempdir().unwrap();
+        let scope = temp.path().to_str().unwrap();
+        let mut board = board_v2(vec![file("view", "src/View.tsx")], vec![]);
+        assert!(validate_board(scope, &board).is_ok());
+        board["nodes"][0]["referenceLine"] = json!(25);
+        assert!(validate_board(scope, &board).is_ok());
+        for invalid in [json!(-1), json!(0), json!(1.2), json!(1_048_578)] {
+            board["nodes"][0]["referenceLine"] = invalid;
+            assert!(validate_board(scope, &board).is_err());
+        }
+    }
+
+    #[test]
+    fn structure_query_survives_sqlite_and_checks_the_saved_focus_and_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let scope = root.to_str().unwrap();
+        fs::write(
+            root.join("Sample.cs"),
+            "interface IWorker {} class Worker : IWorker {}",
+        )
+        .unwrap();
+        let snapshot = crate::canvas_structure::scan_canvas_structure(&root, "").unwrap();
+        let mut value = board_v2(
+            vec![
+                json!({"id":"src","kind":"structure","x":0,"y":0,"title":"C#","path":"",
+              "relation":"contracts","includeExtras":false,"snapshot":snapshot,"focus":0,"selected":0}),
+                json!({"id":"n","kind":"display","x":1,"y":2,"title":"Output"}),
+            ],
+            vec![json!({"id":"edge","source":"src","target":"n","targetHandle":"value"})],
+        );
+        value["schemaVersion"] = json!(3);
+        assert!(validate_board(scope, &value).is_err());
+        value["schemaVersion"] = json!(4);
+        assert!(validate_board(GLOBAL_SCOPE, &value).is_err());
+        let database = root.join("canvas.sqlite3");
+        CanvasStore::open(&database)
+            .unwrap()
+            .save(scope, 0, value.clone())
+            .unwrap();
+        let loaded = CanvasStore::open(&database)
+            .unwrap()
+            .load(scope)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.board, value);
+        for (key, bad) in [
+            ("selected", json!(1)),
+            ("trail", json!([0])),
+            ("method", json!("NotAMethod")),
+            ("folder", json!("unknown")),
+            ("focus", json!(77)),
+            ("relation", json!("run")),
+            ("path", json!("../outside.cs")),
+            ("snapshot", Value::Null),
+        ] {
+            let mut corrupt = value.clone();
+            corrupt["nodes"][0][key] = bad;
+            assert!(validate_board(scope, &corrupt).is_err(), "{key}");
+        }
+        value["nodes"][0]["snapshot"]["links"][0][1] = json!(1234);
+        assert!(validate_board(scope, &value).is_err());
+    }
+
+    #[test]
+    fn structure_reviews_store_one_baseline_and_matching_case_outcomes_without_logs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let scope = root.to_str().unwrap();
+        fs::create_dir(root.join("EditMode")).unwrap();
+        fs::write(
+            root.join("EditMode/Suite.cs"),
+            "class Suite { [Test] void Run(){ new App().Init(); } }",
+        )
+        .unwrap();
+        let app = root.join("App.cs");
+        fs::write(&app, "class App { public int Init()=>0; }").unwrap();
+        let before = crate::canvas_structure::scan_canvas_structure(&root, "").unwrap();
+        fs::write(&app, "class App { public int Init()=>1; }").unwrap();
+        let after = crate::canvas_structure::scan_canvas_structure(&root, "").unwrap();
+        let mut board = board_v2(
+            vec![json!({
+                "id":"root", "kind":"structure", "x":0, "y":0, "title":"Code", "path":"",
+                "relation":"calls", "includeExtras":false, "review":true, "metric":"failures",
+                "snapshot":after, "baseline":before,
+                "report":{"revision":after.revision,"finishedAt":after.captured_at,"cases":{"Suite.Run":["failed"]}}
+            })],
+            vec![],
+        );
+        board["schemaVersion"] = json!(4);
+        let database = root.join("canvas.sqlite3");
+        CanvasStore::open(&database)
+            .unwrap()
+            .save(scope, 0, board.clone())
+            .unwrap();
+        assert_eq!(
+            CanvasStore::open(&database)
+                .unwrap()
+                .load(scope)
+                .unwrap()
+                .unwrap()
+                .board,
+            board
+        );
+        for (path, bad) in [
+            ("/metric", json!("run")),
+            ("/review", json!("yes")),
+            ("/baseline/scope", json!("../other")),
+            ("/snapshot/revision", json!("bad")),
+            ("/snapshot/types/0/methodHashes", json!([])),
+            ("/report/cases", json!({"Different.Other":["passed"]})),
+            ("/report/cases", json!({"Suite.Run":["ok"]})),
+            ("/report/finishedAt", json!(0)),
+        ] {
+            let mut node = board.clone();
+            *node["nodes"][0].pointer_mut(path).unwrap() = bad;
+            assert!(validate_board(scope, &node).is_err(), "{path}");
+        }
+        board["nodes"][0]["report"]["revision"] = json!(before.revision);
+        assert!(validate_board(scope, &board).is_ok()); // Stale history is displayable.
+        board["nodes"][0]["report"]["log"] = json!("do not store");
+        assert!(validate_board(scope, &board).is_err());
+    }
+
+    #[test]
+    fn typed_canvas_ports_and_dependency_snapshots_survive_a_real_sqlite_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let scope = temp.path().to_str().unwrap();
+        let database = temp.path().join("state.sqlite3");
+        let mut store = CanvasStore::open(&database).unwrap();
+        let snapshot = json!({
+            "kind":"modules","paths":["src/input.ts","src/ui.tsx"],"root":0,
+            "links":[[1,0,46,true]],"unresolved":0,"skipped":0,"truncated":false,"capturedAt":4567
+        });
+        let nodes = vec![
+            json!({"id":"src","kind":"impact","x":0,"y":0,"title":"Impact","path":"src/input.ts",
+                "direction":"dependents","depth":0,"includeTypes":true,"snapshot":snapshot,"focusPath":"src/ui.tsx",
+                "source":{"sessionKey":"s","messageId":"m","blockId":"block"}}),
+            json!({"id":"p","kind":"parameter","x":1,"y":0,"title":"Time","min":1,"max":60,
+                "step":1,"value":8,"unit":"min"}),
+            json!({"id":"cost","kind":"calculate","x":2,"y":0,"title":"Estimate","op":"multiply","unit":"min"}),
+            json!({"id":"budget","kind":"check","x":3,"y":0,"title":"Budget","op":"lte","threshold":120}),
+            json!({"id":"pass","kind":"display","x":4,"y":0,"title":"Result"}),
+            json!({"id":"base","kind":"constant","x":5,"y":0,"title":"Base","value":0}),
+            note("prompt"),
+        ];
+        let wire = |id: &str, source: &str, target: &str, port: &str| json!({"id":id,"source":source,"target":target,"targetHandle":port});
+        let mut value = board_v2(
+            nodes,
+            vec![
+                wire("a", "src", "cost", "left"),
+                wire("b", "p", "cost", "right"),
+                wire("c", "cost", "budget", "value"),
+                wire("d", "budget", "pass", "value"),
+                edge("e", "pass", "prompt"),
+            ],
+        );
+        value["schemaVersion"] = json!(3);
+        store.save(scope, 0, value.clone()).unwrap();
+        drop(store);
+        let mut store = CanvasStore::open(&database).unwrap();
+        assert_eq!(store.load(scope).unwrap().unwrap().board, value);
+        assert!(store.save(GLOBAL_SCOPE, 0, value.clone()).is_err());
+
+        // Disconnected inputs are editable, and both operands may use the same number.
+        let mut general = value.clone();
+        general["nodes"].as_array_mut().unwrap().remove(0);
+        general["edges"][0]["source"] = json!("p");
+        store.save(GLOBAL_SCOPE, 0, general.clone()).unwrap();
+        general["edges"].as_array_mut().unwrap().remove(0);
+        store.save(GLOBAL_SCOPE, 1, general).unwrap();
+
+        for (pointer, bad) in [
+            ("/schemaVersion", json!(2)),
+            ("/nodes/0/direction", json!("commands")),
+            ("/nodes/0/depth", json!(4)),
+            ("/nodes/0/focusPath", json!("unrelated")),
+            ("/nodes/0/snapshot/root", json!(1)),
+            ("/nodes/0/snapshot/links", json!([[0, 5, 1, true]])),
+            (
+                "/nodes/0/snapshot/links",
+                json!([[1, 0, 1, true], [1, 0, 2, false]]),
+            ),
+            ("/nodes/0/snapshot/paths/1", json!("../secret.ts")),
+            ("/nodes/1/step", json!(0.0001)),
+            ("/nodes/1/value", json!(8.5)),
+            ("/nodes/1/value", json!(72)),
+            ("/nodes/2/op", json!("eval")),
+            ("/nodes/3/op", json!("execute")),
+            ("/edges/0/targetHandle", json!("right")),
+            ("/edges/1/targetHandle", json!("value")),
+            ("/edges/2/source", json!("prompt")),
+            ("/edges/3/source", json!("prompt")),
+            ("/edges/4/target", json!("base")),
+        ] {
+            let mut invalid = value.clone();
+            *invalid.pointer_mut(pointer).unwrap() = bad;
+            assert!(store.save(scope, 1, invalid).is_err(), "{pointer}");
+        }
+        assert_eq!(store.load(scope).unwrap().unwrap().board, value);
+    }
+
+    #[test]
+    fn preserves_visual_loops_without_permitting_execution_cycles() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = CanvasStore::open(&temp.path().join("state.sqlite3")).unwrap();
+        let mut value = board_v2(vec![note("a"), table("b")], vec![edge("exec", "a", "b")]);
+        value["nodes"][1]["source"] = json!({"sessionKey":"s","messageId":"m","blockId":"diagram"});
+        value["visualEdges"] = json!([edge("visual", "b", "a"), edge("loop", "a", "a")]);
+        store.save(GLOBAL_SCOPE, 0, value.clone()).unwrap();
+        assert_eq!(store.load(GLOBAL_SCOPE).unwrap().unwrap().board, value);
+        for invalid in [edge("exec", "a", "b"), edge("other", "x", "a")] {
+            let mut broken = value.clone();
+            broken["visualEdges"][0] = invalid;
+            assert!(validate_board(GLOBAL_SCOPE, &broken).is_err());
+        }
+        value["edges"] = json!([edge("exec", "a", "b"), edge("reverse", "b", "a")]);
+        assert!(validate_board(GLOBAL_SCOPE, &value).is_err());
+    }
+
+    #[test]
     fn rejects_malformed_graphs_without_overwriting_current_board() {
         let temp = tempfile::tempdir().unwrap();
         let scope = temp.path().to_str().unwrap();
@@ -709,7 +1215,7 @@ mod tests {
         let ftp_web = board_v2(vec![web("w1", "ftp://example.com/a")], vec![]);
         let junk_web = board_v2(vec![web("w1", "not a url")], vec![]);
         let mut unknown_version = valid.clone();
-        unknown_version["schemaVersion"] = json!(3);
+        unknown_version["schemaVersion"] = json!(BOARD_SCHEMA_VERSION + 1);
         let mut zero_version = valid.clone();
         zero_version["schemaVersion"] = json!(0);
         for bad_board in [

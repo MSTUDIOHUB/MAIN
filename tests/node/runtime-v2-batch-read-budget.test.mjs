@@ -259,6 +259,36 @@ function makeLosslessReadPayload(filePath, maxChars, useAstralSource = false) {
   );
 }
 
+test("an Execute draft containing a Canvas diagram stays pending and logs lengths without the reply", async () => {
+  const originalStream = streaming.streamChatCompletion;
+  const content = [
+    "框架关系图", "```present_canvas",
+    '{"view":"diagram","title":"模块关系","nodes":[{"id":"a","title":"App"},{"id":"b","title":"Core"}],"edges":[{"from":"a","to":"b"}]}',
+    "```",
+  ].join("\n");
+  streaming.streamChatCompletion = async () => ({
+    content, semanticContent: content, visibleText: content, finishReason: "stop", toolCalls: [], diagnostics: [],
+  });
+  try {
+    const f = createTightExecuteFixture({ objective: "Update the implementation and show the module graph in Canvas." });
+    await f.controller.admit({
+      turn: f.turn, run: f.run, strategy: "execute", objective: f.objective,
+      completionRequirement: { kind: "workspace_change" }, constraints: [],
+      acceptanceCriteria: ["Update the implementation"], initialPhase: "observing",
+    });
+    await f.controller.driveOnce();
+    const [row] = f.logs.filter(entry => entry.event === "runtime_v2_provider_result");
+    assert.equal(row.data.responseChars, content.length);
+    assert.equal(row.data.visibleChars, 0);
+    assert.doesNotMatch(JSON.stringify(row.data), /框架关系图|present_canvas/);
+    const { aggregate } = f.getCheckpoint();
+    assert.equal(aggregate.events.some(event => event.type === "turn.completed"), false);
+    assert.ok(aggregate.events.some(event => event.type === "soft_signal.observed" && event.signal === "no_tool_call"));
+  } finally {
+    streaming.streamChatCompletion = originalStream;
+  }
+});
+
 const readBatchScenarios = [
   { title: "five large ASCII reads", useAstralSource: false, useSearch: false },
   { title: "five large reads with non-BMP characters", useAstralSource: true, useSearch: false },

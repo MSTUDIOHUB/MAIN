@@ -1,0 +1,241 @@
+import type { StructureRequest, StructureSnapshot, StructureType } from "./canvasStructure";
+
+export type EditModeOutcome = "passed" | "failed" | "skipped" | "inconclusive";
+export interface EditModeReport {
+  revision: string;
+  finishedAt: number;
+  cases: Record<string, EditModeOutcome[]>;
+}
+export const MAX_EDITMODE_METHODS = 24;
+export const outcomeLabels = {
+  zh: { passed: "通过", failed: "失败", skipped: "跳过", inconclusive: "未定", pending: "未运行", stale: "已过期" },
+  en: { passed: "Passed", failed: "Failed", skipped: "Skipped", inconclusive: "Inconclusive", pending: "Not run", stale: "Stale" },
+};
+export const changeLabels = {
+  zh: { added: "新增", modified: "修改", removed: "移除" },
+  en: { added: "Added", modified: "Modified", removed: "Removed" },
+};
+
+/** Count cases that actually ran separately from methods without a report. */
+export function outcomeSummary(outcomes: EditModeOutcome[], language: "zh" | "en", pendingMethods = 0) {
+  const counts = { passed: 0, failed: 0, skipped: 0, inconclusive: 0 };
+  for (const outcome of outcomes) counts[outcome]++;
+  const labels = outcomeLabels[language];
+  const parts = (["passed", "failed", "skipped", "inconclusive"] as const)
+    .filter(s => counts[s] > 0 || s === "passed" || s === "failed")
+    .map(s => counts[s] + " " + labels[s].toLowerCase());
+  if (pendingMethods) parts.push(pendingMethods + (language === "zh" ? " 个方法未运行"
+    : pendingMethods === 1 ? " method not run" : " methods not run"));
+  return parts.join(" · ");
+}
+
+type Change = keyof typeof changeLabels.en;
+interface MemberChange {
+  change: Change;
+  focus?: number;
+  type: string;
+  method: string;
+  line: number;
+}
+interface FileChange {
+  path: string;
+  change: Change;
+  members: MemberChange[];
+}
+export interface ReviewCall {
+  path: string;
+  line: number;
+  from: string;
+  to: string;
+  incoming: boolean;
+  change?: Change;
+  test?: {
+    name: string; method: string; eligible: boolean; count: number;
+    outcomes: EditModeOutcome[]; result: EditModeOutcome | "pending" | "stale";
+  };
+}
+
+const qualified = (t: StructureType) => [t.namespace, t.name].filter(Boolean).join(".");
+const keyOf = (data: StructureSnapshot, t: StructureType) => [data.files[t.file].path, t.namespace, t.name, t.arity].join("\0");
+const signature = (t: StructureType, method: string) => t.name + (method ? "." + method : "");
+
+function members(data: StructureSnapshot, paths: Set<string>) {
+  const map = new Map<string, { path: string; member: Omit<MemberChange, "change">; hashes: string[] }>();
+  data.types.forEach((t, focus) => {
+    const path = data.files[t.file].path;
+    if (!paths.has(path)) return;
+    const key = keyOf(data, t);
+    t.methods.forEach(([method, line], i) => {
+      const id = key + "\0" + method;
+      // A method selection in the structure graph includes all its overloads.
+      if (!map.has(id)) map.set(id, { path, member: { focus, type: t.name, method, line }, hashes: [] });
+      map.get(id)!.hashes.push(t.methodHashes![i]);
+    });
+  });
+  return map;
+}
+
+function changesBetween(base: StructureSnapshot, data: StructureSnapshot): FileChange[] {
+  const entries = (s: StructureSnapshot) => new Map([...s.files, ...s.assemblies].map(f => [f.path, f.digest]));
+  const before = entries(base);
+  const after = entries(data);
+  const files = new Map<string, FileChange>();
+  for (const path of new Set([...before.keys(), ...after.keys()])) {
+    if (before.get(path) !== after.get(path)) files.set(path, {
+      path, members: [], change: !after.has(path) ? "removed" : before.has(path) ? "modified" : "added",
+    });
+  }
+  const paths = new Set(files.keys());
+  const left = members(base, paths);
+  const right = members(data, paths);
+  for (const id of new Set([...left.keys(), ...right.keys()])) {
+    const previous = left.get(id);
+    const current = right.get(id);
+    if (previous && current && previous.hashes.sort().join() === current.hashes.sort().join()) continue;
+    const { path, member } = (current ?? previous)!;
+    files.get(path)!.members.push({ ...member, focus: current?.member.focus,
+      change: !current ? "removed" : previous ? "modified" : "added" });
+  }
+  return [...files.values()];
+}
+
+function direct(data: StructureSnapshot, focus: number, method?: string) {
+  const calls = new Map<string, ReviewCall>();
+  const names = new Map<string, number>();
+  for (const t of data.types) {
+    for (const [m] of t.methods) {
+      const name = qualified(t) + "." + m;
+      names.set(name, (names.get(name) ?? 0) + 1);
+    }
+  }
+  for (const [a, b, kind, line, caller, callee] of data.links) {
+    if (kind !== "calls" && kind !== "creates") continue;
+    if (focus !== a && focus !== b || method && (focus === a ? caller : callee) !== method) continue;
+    const src = data.types[a], dest = data.types[b];
+    const id = [keyOf(data, src), caller, keyOf(data, dest), callee, kind].join("\0");
+    const call: ReviewCall = { path: data.files[src.file].path, line, incoming: focus === b,
+      from: signature(src, caller), to: signature(dest, callee) };
+    const test = focus === b && src.tests?.find(([i]) => src.methods[i][0] === caller);
+    if (test) {
+      const name = qualified(src) + "." + caller;
+      const eligible = !!data.editor && !data.skipped && !data.truncated && test[1] !== null && names.get(name) === 1 &&
+        name.length <= 384 && /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/.test(name);
+      call.test = { name, method: caller, eligible, count: test[1] || 1, outcomes: [], result: "pending" };
+    }
+    calls.set(id, call);
+  }
+  return calls;
+}
+
+/** Offer an entry point when a user asks about regression risk without naming
+ * a symbol. Count test methods only, never unrelated references or test cases. */
+function reviewTargets(data: StructureSnapshot, focus?: number, folder?: string) {
+  const tests = new Set<string>();
+  const methods = new Set<string>();
+  data.types.forEach((t, id) => {
+    t.tests?.forEach(([index]) => tests.add(id + "." + t.methods[index][0]));
+    t.methods.forEach(([m]) => methods.add(id + "." + m));
+  });
+  const entries = new Map<string, { focus: number; method: string; callers: Set<string> }>();
+  for (const [a, b, kind, , caller, method] of data.links) {
+    if (kind !== "calls" || (focus !== undefined && b !== focus)) continue;
+    const id = b + "." + method;
+    const source = a + "." + caller;
+    if (!tests.has(source) || !methods.has(id)) continue;
+    const path = data.files[data.types[b].file].path;
+    if (folder !== undefined && path.slice(0, Math.max(0, path.lastIndexOf("/"))) !== folder) continue;
+    if (!entries.has(id)) entries.set(id, { focus: b, method, callers: new Set() });
+    entries.get(id)!.callers.add(source);
+  }
+  return [...entries.values()].map(e => ({ focus: e.focus, method: e.method, count: e.callers.size }))
+    .sort((a, b) => b.count - a.count || a.method.localeCompare(b.method));
+}
+
+/** Compare by declaration identity, never by a previous scan's numeric indices.
+ * A candidate test proves a syntactic call, not coverage or a passing result. */
+export function analyzeReview(req: StructureRequest) {
+  const data = req.snapshot!;
+  const base = req.baseline;
+  const partial = !!(data.skipped || data.truncated || base?.skipped || base?.truncated);
+  const files = base && !partial ? changesBetween(base, data) : [];
+  const type = req.focus === undefined ? undefined : data.types[req.focus];
+  const calls = new Map<string, ReviewCall>();
+  const tests = new Map<string, ReviewCall & { test: NonNullable<ReviewCall["test"]> }>();
+  const stale = !!req.report && req.report.revision !== data.revision;
+  if (type && req.focus !== undefined) {
+    const current = direct(data, req.focus, req.method);
+    const previous = new Map<string, ReviewCall>();
+    if (base && base.revision !== data.revision && !partial) {
+      const id = base.types.findIndex(t => keyOf(base, t) === keyOf(data, type));
+      if (id !== -1) for (const [key, call] of direct(base, id, req.method)) previous.set(key, call);
+    }
+    for (const [key, call] of current) {
+      if (base && base.revision !== data.revision && !partial && !previous.has(key)) call.change = "added";
+      if (call.test) {
+        const test = call.test;
+        const result = req.report?.cases[test.name];
+        if (result && stale) test.result = "stale";
+        else if (result && result.length === test.count) {
+          test.outcomes = result;
+          test.result = (["failed", "inconclusive", "skipped", "passed"] as const).find(s => result.includes(s)) ?? "pending";
+        }
+        if (!tests.has(test.name)) tests.set(test.name, { ...call, test });
+      } else calls.set(key, call);
+    }
+    // A removed site points into the baseline. Never link its old line to today's file.
+    for (const [key, call] of previous) if (!current.has(key)) calls.set(key, { ...call, change: "removed" });
+  }
+  const sites = Array.from(calls.values()).sort((a, b) => Number(!!b.change) - Number(!!a.change) || a.line - b.line);
+  const related = [...tests.values()].sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+  const line = type?.methods.find(([m]) => m === req.method)?.[1] ?? type?.line;
+  // A subset, a skipped test or no tests at all must never turn a downstream
+  // "failures == 0" condition green.
+  const outcomes = related.flatMap(r => r.test.outcomes);
+  const failures = !partial && !stale && related.length > 0 && related.every(r =>
+    r.test.eligible && r.test.outcomes.length === r.test.count) && outcomes.every(s => s === "passed" || s === "failed")
+    ? outcomes.filter(s => s === "failed").length : null;
+  const targets = req.method ? [] : reviewTargets(data, req.focus, req.folder);
+  const pendingMethods = related.filter(r => r.test.result === "pending").length;
+  return { type, line, files, sites, related, stale, partial, failures, targets, outcomes, pendingMethods };
+}
+
+export function editModeCommand(names: string[]) {
+  return `unity test . --mode EditMode --filter '${names.join(";")}'`;
+}
+
+export function reviewText(req: StructureRequest, language: "zh" | "en", review = analyzeReview(req)) {
+  const zh = language === "zh";
+  const data = req.snapshot!;
+  const { type, line, files, sites, related, stale, partial, failures } = review;
+  const change = changeLabels[language];
+  const text = [zh ? "画布 · C# 变更与测试 · 静态直接调用" : "Canvas · C# changes & tests · Static direct calls",
+    [data.scope || (zh ? "当前项目" : "Current project"), new Date(data.capturedAt).toISOString(), data.revision?.slice(0, 10)].filter(Boolean).join(" · ")];
+  if (req.metric === "failures") text.push((zh ? "失败测试数" : "Failed tests") + " · " + (failures ?? (zh ? "待验证" : "Awaiting tests")));
+  if (!data.revision) text.push(zh ? "旧快照，请重新扫描。" : "Legacy snapshot. Rescan to review.");
+  if (partial || data.ambiguous) text.push(zh ? "静态索引不完整，部分关系可能遗漏。" : "Partial static index. Some links may be missing.");
+  if (type) text.push(`${[qualified(type), req.method].filter(Boolean).join(".")} · ${data.files[type.file].path}:${line}`);
+  else for (const t of review.targets.slice(0, 8)) text.push(`${qualified(data.types[t.focus])}.${t.method} · ${t.count} ` +
+    (zh ? "个直接关联测试" : "related test methods"));
+  if (req.baseline && !partial) text.push((zh ? "对比基线" : "Baseline") + " · " + new Date(req.baseline.capturedAt).toISOString() +
+    (zh ? ` · ${files.length} 个文件变化` : ` · ${files.length} changed files`));
+  if (related.length) {
+    const recorded = related.length > review.pendingMethods;
+    text.push(req.report && recorded
+      ? [data.editor, "EditMode", new Date(req.report.finishedAt).toISOString(), stale
+        ? (zh ? "旧快照结果已过期" : "Previous results are stale") : (zh ? "此快照的运行记录" : "Run for this snapshot")].join(" · ")
+      : zh ? "关联测试 · 本快照无运行记录" : "Related tests · No run for this snapshot");
+    if (!stale && recorded) text.push(outcomeSummary(review.outcomes, language, review.pendingMethods));
+    for (const { test, path, line } of [...related].sort((a, b) => Number(b.test.result === "failed") - Number(a.test.result === "failed")).slice(0, 12)) {
+      const label = test.outcomes.length > 1 ? outcomeSummary(test.outcomes, language) : outcomeLabels[language][test.result];
+      text.push(`[${label}] ${test.name}${test.count > 1 ? " × " + test.count : ""} · ${path}:${line}`);
+    }
+    if (related.length > 12) text.push("…");
+  } else if (type) text.push(zh ? "未发现直接关联测试，未验证覆盖范围。" : "No direct tests found. Coverage unknown.");
+  for (const s of sites.slice(0, 10)) {
+    const label = s.change ? `[${change[s.change]}] ` : "";
+    text.push(`${label}${s.from} → ${s.to} · ${s.path}:${s.line}` + (s.change === "removed" ? (zh ? "（基线）" : " (baseline)") : ""));
+  }
+  for (const f of files.slice(0, 10)) text.push(`[${change[f.change]}] ${f.path} ` +
+    f.members.slice(0, 6).map(m => `${change[m.change]} ${m.type}.${m.method}`).join(", "));
+  return text.join("\n").slice(0, 4000);
+}
