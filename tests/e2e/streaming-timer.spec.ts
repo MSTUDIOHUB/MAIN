@@ -311,8 +311,9 @@ test("composer explicitly queues additional durable Turns while a run is active 
 
 test("composer keeps queue, guide, and stop controls for a live Turn owner between model chunks", async ({ page }) => {
   await page.goto("/?e2eScenario=composer-running-guidance");
+  await expect(page.getByTestId("composer-stop-button")).toBeVisible();
 
-  await page.evaluate(() => (window as any).__CODELY_E2E__?.setModelRuntimeLock?.({
+  await page.evaluate(() => (window as any).__CODELY_E2E__.setModelRuntimeLock({
     status: "running",
     isGenerating: false,
   }));
@@ -463,7 +464,12 @@ test("chat history stays in place while reading and returns to the latest reply 
   const capsule = page.getByTestId("agent-explanation-capsule");
   const composer = page.getByTestId("composer-shell");
   const jumpToLatest = page.getByRole("button", { name: "返回对话底部" });
-  const readGeometry = () => scroller.evaluate((el) => {
+  const readGeometry = () => scroller.evaluate(async (el) => {
+    // Sample the rendered layout after ChatArea has processed the current chunk.
+    await new Promise<void>(resolve => {
+      const observer = new ResizeObserver(() => { observer.disconnect(); resolve(); });
+      observer.observe(el);
+    });
     const rect = (id: string) => document.querySelector(`[data-testid="${id}"]`)?.getBoundingClientRect();
     const tail = rect("chat-transcript-end")!;
     const capsule = rect("agent-explanation-capsule");

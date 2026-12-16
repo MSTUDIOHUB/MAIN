@@ -619,6 +619,44 @@ test("Canceled Plan callbacks cannot update a new chat and streamed chat conclus
   await expect(finalReply).toContainText(finalOpening);
 });
 
+for (const readingHistory of [false, true]) {
+  test(`a completed visual reply ${readingHistory ? "keeps the reader's place" : "stays at the bottom"} when the live Capsule closes`, async ({ page }) => {
+    await mountPlanTransport(page, "chat");
+    const chat = page.getByTestId("chat-scroll-container");
+    const jump = page.getByTestId("chat-jump-to-latest");
+    const capsule = page.getByTestId("agent-explanation-capsule");
+    await page.evaluate(() => (window as any).__CODELY_E2E__.sendReadOnlyMessage("说明模块的调用关系并列出依赖表。"));
+    await expectStreams(page, 1);
+    const explanation = Array.from({ length: 40 }, (_, i) => `模块 ${i + 1} 读取上一步的结果。`).join("\n\n");
+    await page.evaluate(content => (window as any).__CAPSULE_PLAN_IO__.delta(0, { content }), explanation);
+    await expect(chat.getByTestId("assistant-live-output")).toContainText("模块 40");
+    const distance = () => chat.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight);
+    await expect.poll(distance).toBeLessThan(2);
+    if (readingHistory) {
+      await chat.evaluate(el => { el.scrollTop -= 650; });
+      await expect(jump).toBeVisible();
+      const readingAt = await chat.evaluate(el => el.scrollTop);
+      await page.evaluate(content => (window as any).__CAPSULE_PLAN_IO__.delta(0, { content }),
+        "\n\n" + Array.from({ length: 30 }, (_, i) => `服务 ${i + 1} 依赖配置模块。`).join("\n\n"));
+      await expect(chat.getByTestId("assistant-live-output")).toContainText("服务 30");
+      expect(await chat.evaluate(el => el.scrollTop)).toBe(readingAt);
+      await chat.evaluate(el => { el.scrollTop = el.scrollHeight - el.clientHeight - 850; });
+    }
+    const before = await chat.evaluate(el => el.scrollTop);
+    await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(0,
+      "\n\n| 模块 | 依赖 |\n|---|---|\n| 展示 | 配置 |\n| 配置 | 存储 |"));
+    await expect(capsule).toHaveAttribute("data-capsule-status", "canvas");
+    if (readingHistory) {
+      await expect(jump).toBeVisible();
+      expect(await chat.evaluate(el => el.scrollTop)).toBe(before);
+      await jump.click();
+    }
+    await expect.poll(distance).toBeLessThan(2);
+    await expect(jump).toHaveCount(0);
+    await expect(capsule.getByTestId("open-canvas-answer")).toBeInViewport({ ratio: 1 });
+  });
+}
+
 test("MAIN can present a native Canvas comparison in a tool-free Chat and open it directly from Capsule", async ({ page }) => {
   await mountPlanTransport(page, "chat");
   const capsule = page.getByTestId("agent-explanation-capsule");

@@ -1566,7 +1566,20 @@ export default function Composer({
 
   useEffect(() => {
     resizeTextarea();
-  }, [activeDiffTask, draftInput, resizeTextarea]);
+  }, [activeDiffTask, draftInput, resizeTextarea, resolvedComposerFontSize]);
+
+  useEffect(() => {
+    const shell = composerShellRef.current;
+    if (!shell) return;
+    let width = shell.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (width === shell.clientWidth) return;
+      width = shell.clientWidth;
+      resizeTextarea();
+    });
+    observer.observe(shell);
+    return () => observer.disconnect();
+  }, [composerShellRef, resizeTextarea]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
@@ -1854,13 +1867,13 @@ export default function Composer({
         />
       )}
       <div
-        className="absolute left-6 right-6 z-20 pointer-events-none flex justify-center"
+        className="absolute chat-overlay-inset z-20 pointer-events-none flex justify-center"
         style={{ bottom: `calc(env(safe-area-inset-bottom, 0px) + 1.5rem - ${COMPOSER_BOTTOM_EXTENSION_PX}px)` }}
       >
         <div
           ref={composerShellRef}
           data-testid="composer-shell"
-          className={`w-full max-w-3xl flex flex-col relative pointer-events-auto transition-all ${isDragOver ? 'ring-2 ring-[var(--accent)] ring-offset-2 ring-offset-[#000000]' : ''}`}
+          className={`chat-content-width flex flex-col relative pointer-events-auto transition-shadow ${isDragOver ? 'ring-2 ring-[var(--accent)] ring-offset-2 ring-offset-[#000000]' : ''}`}
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}

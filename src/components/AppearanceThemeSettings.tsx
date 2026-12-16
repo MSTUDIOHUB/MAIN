@@ -18,6 +18,7 @@ import {
   type ThemeVariantKind,
 } from "../lib/themePresets";
 import { useEffectiveThemeMode } from "./useThemePalette";
+import { AUTO_CHAT_WIDTH_PERCENT, MIN_CHAT_WIDTH_PERCENT, normalizeChatWidth } from "../lib/chatLayout";
 
 interface AppearanceThemeSettingsProps {
   config: any;
@@ -508,6 +509,8 @@ export default function AppearanceThemeSettings({
   const showLightCard = currentMode === "light" || currentMode === "system";
   const showDarkCard = currentMode === "dark" || currentMode === "system";
   const showBlackCard = currentMode === "black";
+  const chatWidth = normalizeChatWidth(config.chatWidth);
+  const widthPercent = chatWidth === "auto" ? AUTO_CHAT_WIDTH_PERCENT : chatWidth;
 
   return (
     <div className="space-y-5 border-t border-[var(--surface-border)] pt-5">
@@ -546,6 +549,49 @@ export default function AppearanceThemeSettings({
                   </button>
                 );
               })}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-[var(--surface-border-soft)] px-4 py-3">
+            <div className="min-w-0 flex-1 basis-[240px]">
+              <label htmlFor="chat-width" className="text-[13px] font-medium text-[var(--surface-text)]">
+                {t.chatWidth}
+              </label>
+              <p className="mt-0.5 text-[11.5px] text-[var(--surface-text-subtle)]">{t.chatWidthDesc}</p>
+            </div>
+            <div className="flex w-full max-w-[260px] flex-col gap-2">
+              <div className="flex items-center gap-1">
+                {(["auto", 100] as const).map(value => (
+                  <button
+                    key={value}
+                    type="button"
+                    data-testid={value === "auto" ? "chat-width-auto" : "chat-width-full"}
+                    aria-pressed={chatWidth === value}
+                    onClick={() => setConfig({ chatWidth: value })}
+                    className="cursor-pointer rounded-full border border-transparent px-2.5 py-1 text-[12px] font-medium text-[var(--surface-text-muted)] hover:text-[var(--surface-text-strong)] aria-pressed:border-[var(--surface-border)] aria-pressed:bg-[var(--surface-3)] aria-pressed:text-[var(--surface-text-strong)]"
+                  >
+                    {value === "auto" ? t.chatWidthAuto : t.chatWidthFull}
+                  </button>
+                ))}
+                {chatWidth !== "auto" && (
+                  <output htmlFor="chat-width" className="ml-auto font-mono text-[12px] font-semibold text-[var(--surface-text-strong)]">
+                    {chatWidth}%
+                  </output>
+                )}
+              </div>
+              <input
+                type="range"
+                id="chat-width"
+                data-testid="chat-width-slider"
+                min={MIN_CHAT_WIDTH_PERCENT}
+                max={100}
+                step={1}
+                value={widthPercent}
+                aria-valuetext={chatWidth === "auto" ? t.chatWidthAuto : `${chatWidth}%`}
+                style={{ "--slider-progress": `${(widthPercent - MIN_CHAT_WIDTH_PERCENT) * 100 / (100 - MIN_CHAT_WIDTH_PERCENT)}%` } as React.CSSProperties}
+                onChange={event => setConfig({ chatWidth: event.currentTarget.valueAsNumber })}
+                className="theme-slider w-full cursor-pointer"
+              />
             </div>
           </div>
 

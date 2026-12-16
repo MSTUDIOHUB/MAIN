@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { useUnityEditorReconnect } from "./useUnityEditorReconnect";
+import { AUTO_CHAT_WIDTH_PERCENT, normalizeChatWidth } from "../lib/chatLayout";
 import { runtimeV2GuidanceDelivery } from "../lib/runtime-v2/guidance";
 import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
@@ -2265,6 +2266,7 @@ export default function ChatArea({
   const isLightThemeMode = effectiveThemeMode === "light";
   const isBlackThemeMode = effectiveThemeMode === "black";
   const resolvedChatFontSize = Math.min(20, Math.max(10, Number(config.chatFontSize) || 13));
+  const chatWidth = normalizeChatWidth(config.chatWidth);
   const resolvedTurnProcessFontSize = resolveTurnProcessFontSize(resolvedChatFontSize);
   const copy = useMemo(() => ({
     planLabel: language === "zh" ? "计划" : "Plan",
@@ -2452,6 +2454,7 @@ export default function ChatArea({
   const restoreComposerDraft = useRef<((text: string) => void) | null>(null);
   const chatContainerRef = useRef<HTMLDivElement>(null);
   const chatHistoryRef = useRef<HTMLDivElement>(null);
+  const liveOutputRef = useRef<HTMLDivElement>(null);
   const composerShellRef = useRef<HTMLDivElement>(null);
   const mainCapsuleRef = useRef<HTMLDivElement>(null);
   const intentDecisionCapsuleRef = useRef<HTMLDivElement>(null);
@@ -3074,12 +3077,14 @@ export default function ChatArea({
     ? canvasReplyDocument(String(lastCanvasBlock.content || ""), language) : null, [lastCanvasBlock, language]);
   const [dismissedVisual, setDismissedVisual] = useState("");
   const visualKey = lastCanvasBlock && JSON.stringify([activeSessionKey, lastCanvasBlock.turnId, String(lastCanvasBlock.id)]);
-  // The latest card moves between the reply and the dock. Keep its page while it moves.
+  // Preserve the chosen page when the card is opened or moved back to the reply.
   const [visualPage, setVisualPage] = useState<{ key: string; id: string }>();
   const currentVisualId = visualPage?.key === visualKey ? visualPage?.id : undefined;
   const selectVisualPage = useCallback((id: string) => setVisualPage({ key: visualKey, id }), [visualKey]);
+  // Keep one card in the transcript flow. Moving it in and out on scroll changes
+  // the scroll range and WebKit can clamp the viewport before it reaches the end.
   const dockedCanvas = Boolean(recentVisual && !canvasMode && !shouldShowMainCapsule && !pendingRunDecision &&
-    !isStreaming && isAutoScroll && dismissedVisual !== visualKey);
+    !isStreaming && dismissedVisual !== visualKey);
   const openVisual = useCallback((target) => {
     setDismissedVisual(JSON.stringify([target.source.sessionKey, target.source.turnId, target.source.messageId]));
     onOpenCanvasAnswer(target);
@@ -3102,6 +3107,23 @@ export default function ChatArea({
     });
     return () => cancelAnimationFrame(frame);
   }, [activeSessionKey, canvasReturn]);
+
+  const followingLiveTurn = isAutoScroll && capsuleIsRunActive;
+  useLayoutEffect(() => {
+    const container = chatContainerRef.current;
+    if (!container) return;
+    const handleWheel = (event: WheelEvent) => {
+      if (event.ctrlKey) return;
+      if (event.deltaY > 0) pauseAutoScrollUntilRef.current = 0;
+      if (event.deltaY >= 0 || container.scrollTop <= 1) return;
+      pauseAutoScrollUntilRef.current = performance.now() + 100;
+      if (event.deltaY < -2) setIsAutoScroll(false);
+    };
+    // While following live output, WebKit must deliver the wheel event before
+    // scrolling so a pending resize cannot undo the first upward gesture.
+    container.addEventListener("wheel", handleWheel, { passive: !followingLiveTurn });
+    return () => container.removeEventListener("wheel", handleWheel);
+  }, [followingLiveTurn]);
 
   const handleScroll = useCallback(() => {
     const el = chatContainerRef.current;
@@ -4273,7 +4295,7 @@ export default function ChatArea({
 
           {isActiveRunningTurn && streamedChatReply &&
             !blocks.some((block) => block.type === "agent" && block.streaming && String(block.content || "").trim()) && (
-              <div data-testid="assistant-live-output">
+              <div ref={liveOutputRef} data-testid="assistant-live-output">
                 <AgentContentBlock
                   key={currentModelRequest?.key}
                   block={{
@@ -4693,7 +4715,7 @@ export default function ChatArea({
     <div
       ref={intentDecisionCapsuleRef}
       data-testid="intent-decision-checkpoint"
-      className="pointer-events-auto w-full max-w-3xl overflow-y-auto rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-elevated)] p-4 shadow-2xl"
+      className="pointer-events-auto chat-content-width overflow-y-auto rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-elevated)] p-4 shadow-2xl"
     >
       <ExecutionCapsule
         isRunActive={false}
@@ -4729,6 +4751,8 @@ export default function ChatArea({
   const showJumpToLatest = hasTranscript && !isAutoScroll;
   const capsuleAvailableHeight = `max(0px, calc(var(--chat-visible-height, 100dvh) - ${capsuleBottom} - 48px))`;
 
+  const readingLiveTurn = !isAutoScroll && capsuleIsRunActive && !hasBlockingCapsuleAction && !currentTool;
+
   useLayoutEffect(() => {
     const area = chatAreaRef.current;
     const container = chatContainerRef.current;
@@ -4738,15 +4762,18 @@ export default function ChatArea({
     const capsules = [mainCapsuleRef.current, intentDecisionCapsuleRef.current]
       .filter((capsule): capsule is HTMLDivElement => capsule !== null);
     const history = chatHistoryRef.current;
-    const followTranscriptTail = (viewportChanged = false) => {
+    const followTranscriptTail = (layoutChanged = false) => {
       if (!isAutoScroll || performance.now() < pauseAutoScrollUntilRef.current) return;
-      if (getDistanceFromBottom(container.scrollTop, container.scrollHeight, container.clientHeight) <= 1) return;
+      if (getDistanceFromBottom(container.scrollTop, container.scrollHeight, container.clientHeight) <= 1) {
+        lastScrollTopRef.current = container.scrollTop;
+        return;
+      }
       // Wheel and scrollbar input can land before React handles the scroll event.
-      if (!viewportChanged && container.scrollTop < lastScrollTopRef.current - 2) return;
+      if (!layoutChanged && container.scrollTop < lastScrollTopRef.current - 2) return;
       container.scrollTop = container.scrollHeight;
       lastScrollTopRef.current = container.scrollTop;
     };
-    const updateLayout = () => {
+    const updateLayout = (resetAnchor = false) => {
       const { bottom } = container.getBoundingClientRect();
       const composerTop = composer.getBoundingClientRect().top;
       const viewport = { width: container.clientWidth, height: container.clientHeight };
@@ -4758,12 +4785,20 @@ export default function ChatArea({
 
       const dockTop = Math.min(composerTop, ...capsules.map(capsule => capsule.getBoundingClientRect().top));
       area.style.setProperty("--chat-bottom-inset", `${Math.max(0, bottom - dockTop) + 12}px`);
-      followTranscriptTail(viewportChanged);
+      followTranscriptTail(resetAnchor || viewportChanged);
     };
 
-    updateLayout();
+    // Replacing the live capsule with a final reply can temporarily clamp
+    // scrollTop. Re-anchor after measuring the new layout only if still following.
+    updateLayout(true);
     let frame = 0;
     const resizeObserver = new ResizeObserver((entries) => {
+      // The live output can disappear a render before its final message arrives.
+      // Preserve the reader's scroll range through that gap as the reply grows.
+      if (readingLiveTurn && history && liveOutputRef.current) {
+        const size = entries.find(entry => entry.target === history);
+        if (size) history.style.minHeight = `${size.contentRect.height}px`;
+      }
       if (entries.every(entry => entry.target === history)) {
         followTranscriptTail();
         return;
@@ -4779,12 +4814,21 @@ export default function ChatArea({
     }
     return () => {
       resizeObserver.disconnect();
+      if (readingLiveTurn) history?.style.removeProperty("min-height");
       window.cancelAnimationFrame(frame);
     };
-  }, [hasIntentDecisionCapsule, hasTranscript, isAutoScroll, shouldShowMainCapsule, dockedCanvas]);
+  }, [hasIntentDecisionCapsule, hasTranscript, isAutoScroll, shouldShowMainCapsule, dockedCanvas,
+    readingLiveTurn, activeSessionKey, capsuleActivityRunId, chatWidth]);
 
   return (
-    <div ref={chatAreaRef} data-workbench-panel="chat" className="relative flex min-w-0 flex-1 flex-col bg-[#000000]">
+    <div
+      ref={chatAreaRef}
+      data-workbench-panel="chat"
+      className="relative flex min-w-0 flex-1 flex-col bg-[#000000]"
+      style={{ "--chat-content-width": chatWidth === "auto"
+        ? `clamp(860px, ${AUTO_CHAT_WIDTH_PERCENT}cqi, 1680px)`
+        : `max(560px, ${chatWidth}cqi)` } as React.CSSProperties}
+    >
       <div className="main-conversation-header h-[48px] shrink-0 border-b border-[#27272a] bg-[#000000] px-4 flex items-center justify-between select-none" data-tauri-drag-region>
         <button data-testid="model-settings-button"
           title={config.activeProfile === "local" ? config.local.model || copy.modelUnselected : activeCloudModel || copy.modelUnselected}
@@ -4873,17 +4917,10 @@ export default function ChatArea({
 
       <div
         ref={chatContainerRef}
-        onWheel={(event) => {
-          if (event.ctrlKey) return;
-          if (event.deltaY > 0) pauseAutoScrollUntilRef.current = 0;
-          if (event.deltaY >= 0 || event.currentTarget.scrollTop <= 1) return;
-          pauseAutoScrollUntilRef.current = performance.now() + 100;
-          if (event.deltaY < -2) setIsAutoScroll(false);
-        }}
         onScroll={handleScroll}
         tabIndex={-1}
         data-testid="chat-scroll-container"
-        className="chat-transcript min-h-0 flex-1 overflow-y-auto px-5 pt-5"
+        className="chat-transcript min-h-0 flex-1 overflow-y-auto pt-5"
       >
 
         {!hasTranscript ? (
@@ -4901,7 +4938,7 @@ export default function ChatArea({
             </div>
           )
         ) : (
-          <div ref={chatHistoryRef} className="main-conversation-body space-y-5">
+          <div ref={chatHistoryRef} className="main-conversation-body chat-content-width space-y-5">
             {onLoadOlderSessionHistory && (
               <div className="flex justify-center">
                 <button
@@ -4940,6 +4977,15 @@ export default function ChatArea({
               </div>
             )}
             {groupedTurns.map((entry, index) => renderTurn(entry, index))}
+            {dockedCanvas && <div
+              className="canvas-result-dock" data-testid="agent-explanation-capsule"
+              data-capsule-status="canvas" data-turn-id={lastCanvasBlock.turnId} data-session-key={activeSessionKey}
+            >
+              <CanvasAnswerCapsule key={visualKey} language={language} blocks={recentVisual.blocks}
+                source={{ sessionKey: activeSessionKey, turnId: lastCanvasBlock.turnId, messageId: String(lastCanvasBlock.id) }}
+                currentId={currentVisualId} onPage={selectVisualPage}
+                onOpen={openVisual} onDismiss={() => setDismissedVisual(visualKey)} />
+            </div>}
           </div>
         )}
         <div ref={endOfFlowRef} aria-hidden="true" data-testid="chat-transcript-end" />
@@ -4963,25 +5009,15 @@ export default function ChatArea({
       {/* Execution capsule */}
       {intentDecisionControls && (
         <div
-          className="pointer-events-none absolute inset-x-6 z-40 flex justify-center"
+          className="pointer-events-none absolute chat-overlay-inset z-40 flex justify-center"
           style={{ bottom: capsuleBottom, maxHeight: capsuleAvailableHeight }}
         >
           {intentDecisionControls}
         </div>
       )}
-      {dockedCanvas && <div
-        ref={mainCapsuleRef} className="canvas-result-dock" data-testid="agent-explanation-capsule"
-        data-capsule-status="canvas" data-turn-id={lastCanvasBlock.turnId} data-session-key={activeSessionKey}
-        style={{ bottom: capsuleBottom, maxHeight: capsuleAvailableHeight }}
-      >
-        <CanvasAnswerCapsule key={visualKey} language={language} blocks={recentVisual.blocks}
-          source={{ sessionKey: activeSessionKey, turnId: lastCanvasBlock.turnId, messageId: String(lastCanvasBlock.id) }}
-          currentId={currentVisualId} onPage={selectVisualPage}
-          onOpen={openVisual} onDismiss={() => setDismissedVisual(visualKey)} />
-      </div>}
       {shouldShowMainCapsule && (
         <div
-          className="pointer-events-none absolute inset-x-6 z-30 flex flex-col"
+          className="pointer-events-none absolute chat-overlay-inset z-30 flex flex-col"
           style={{
             bottom: capsuleBottom,
             "--capsule-available-height": capsuleAvailableHeight,
@@ -5106,7 +5142,7 @@ export default function ChatArea({
                 data-request-id={planReviewActionRequest?.requestId || userChoiceActionRequest?.requestId || permissionActionRequest?.requestId || undefined}
                 data-plan-revision={planReviewActionRequest ? String(planReviewActionRequest.planRevision) : undefined}
                 data-artifact-hash={planReviewActionRequest?.artifactHash || undefined}
-                className={`agent-explanation-capsule ${isCapsuleCollapsed ? "collapsed-ring cursor-pointer" : `w-full min-h-0 max-w-3xl flex flex-col !items-start !justify-start !rounded-2xl ${hasTypedCapsuleControls ? "!p-4" : "!p-5"}`}`}
+                className={`agent-explanation-capsule ${isCapsuleCollapsed ? "collapsed-ring cursor-pointer" : `chat-content-width min-h-0 flex flex-col !items-start !justify-start !rounded-2xl ${hasTypedCapsuleControls ? "!p-4" : "!p-5"}`}`}
                 style={{
                   fontSize: `${Math.max(11, resolvedChatFontSize - 1)}px`,
                   lineHeight: `${Math.max(16, Math.round((resolvedChatFontSize - 1) * 1.5))}px`,

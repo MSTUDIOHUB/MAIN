@@ -1019,6 +1019,51 @@ test.describe("a framework answer with a table before a requested relationship g
   });
 });
 
+test.describe("long visual replies", () => {
+  test.use({ viewport: { width: 1080, height: 720 }, answerText: [
+    ...Array.from({ length: 30 }, (_, i) => `Module ${i + 1} reads the previous result before updating.`),
+    nativeDiagram, "## Values\n| Index | Rate |\n|---|---|\n| 1 | 20 |",
+  ].join("\n\n") });
+
+  test("scrolling and jumping back to the latest Canvas card keeps it above the composer", async ({ page }) => {
+    const scroller = page.getByTestId("chat-scroll-container");
+    const jump = page.getByTestId("chat-jump-to-latest");
+    const dock = page.getByTestId("agent-explanation-capsule");
+    const expectAtBottom = async () => {
+      await expect(jump).toHaveCount(0);
+      await expect.poll(() => scroller.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(2);
+      await expect(dock).toBeInViewport({ ratio: 1 });
+      const card = (await dock.boundingBox())!;
+      const composer = (await page.getByTestId("composer-shell").boundingBox())!;
+      expect(card.y + card.height).toBeLessThanOrEqual(composer.y);
+      expect(Math.abs(card.width - composer.width)).toBeLessThanOrEqual(10);
+    };
+    await expect(dock).toContainText("Input loop");
+    await dock.getByLabel("Next visual").click();
+    await expect(dock).toContainText("Values");
+    await expectAtBottom();
+    await page.setViewportSize({ width: 2040, height: 720 });
+    await expect.poll(async () => (await dock.boundingBox())!.width).toBeGreaterThan(1000);
+    await expectAtBottom();
+    await page.setViewportSize({ width: 1080, height: 720 });
+    await expectAtBottom();
+
+    for (const method of ["button", "wheel"]) {
+      await scroller.hover({ position: { x: 50, y: 120 } });
+      await page.mouse.wheel(0, -550);
+      await expect(jump).toBeVisible();
+      await expect(dock).toBeAttached();
+      await expect(dock).not.toBeInViewport();
+      if (method === "button") await jump.click();
+      else await page.mouse.wheel(0, 1000);
+      await expectAtBottom();
+      await expect(dock).toContainText("Values");
+    }
+    await dock.getByTestId("open-canvas-answer").click();
+    await expect(page.getByTestId("canvas-answer-view")).toHaveAttribute("data-view", "table");
+  });
+});
+
 test.describe("visual replies", () => {
   test.use({ answerText: [nativeDiagram, "", "## Values", "| Index | Rate |", "|---|---|", "| 1 | 20 |", "| 2 | 10 |"].join("\n") });
 
@@ -1117,6 +1162,26 @@ test.describe("visual replies", () => {
     await expect(page.getByTestId("canvas-note-card")).toHaveCount(0);
     expect((await readFixtureBoard(page, studio))?.board.nodes).toHaveLength(1);
     expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls.length)).toBe(0);
+  });
+
+  test("switching diagram nodes keeps one selection and can clear it", async ({ page }) => {
+    await page.getByTestId("open-canvas-answer").click();
+    const view = page.getByTestId("canvas-answer-view");
+    const nodes = view.getByTestId("canvas-diagram-node");
+    const detail = view.locator(".canvas-node-detail strong");
+    await nodes.first().click();
+    await expect(detail).toHaveText("Input");
+    await nodes.last().click();
+    await expect(detail).toHaveText("Movement");
+    await expect(nodes.first()).toHaveAttribute("data-selected", "false");
+    await expect(nodes.last()).toHaveAttribute("data-selected", "true");
+    await view.getByTitle("Clear selection").click();
+    await expect(detail).toHaveCount(0);
+    await expect(nodes.last()).toHaveAttribute("data-selected", "false");
+    await view.locator(".react-flow__node").first().press("Enter");
+    await expect(detail).toHaveText("Input");
+    await view.getByTestId("quote-canvas-answer").click();
+    await expect(page.getByTestId("composer-textarea")).toHaveValue(/Read controls/);
   });
 
   test("Full canvas opens the editor with the preview layout and keeps relationships out of the executable graph", async ({ page }) => {
@@ -1653,6 +1718,39 @@ test.describe("C# structure answers", () => {
     await expect(page.getByTestId("composer-textarea")).toHaveValue(/RuntimeApp.Initialize → IModule.Initialize · calls · Assets\/Core\/App.cs:17/);
     expect(await structureScans(page)).toEqual([""]);
     expect(await readFixtureBoard(page, studio)).toBeNull();
+  });
+
+  test("C# file viewer resizes from its displayed width and keeps it after release", async ({ page }) => {
+    await page.getByTestId("open-canvas-answer").click();
+    const search = page.getByTestId("structure-search");
+    await search.fill("Entry.Awake");
+    await search.press("Enter");
+    const source = page.getByTestId("structure-source");
+    await source.click();
+    const viewer = page.getByTestId("file-panel");
+    await expect(viewer).toContainText("App.Initialize();");
+    const width = async () => (await viewer.boundingBox())!.width;
+    const initial = await width();
+    expect(initial).toBeGreaterThan(450);
+    const divider = page.getByTestId("file-panel-resizer");
+    await expect(divider).toBeVisible();
+    for (const target of [Math.round(initial) + 96, Math.round(initial) - 64]) {
+      const handle = (await divider.boundingBox())!;
+      const x = handle.x + handle.width / 2;
+      const y = handle.y + handle.height / 2;
+      const delta = target - await width();
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x - delta, y, { steps: 8 });
+      await expect.poll(width).toBeCloseTo(target, 0);
+      await page.mouse.up();
+      await expect.poll(width).toBeCloseTo(target, 0);
+      await page.getByRole("button", { name: "Close file panel" }).click();
+      await source.click();
+      await expect(viewer).toContainText("App.Initialize();");
+      expect(await width()).toBeCloseTo(target, 0);
+    }
+    expect(await structureScans(page)).toEqual([""]);
   });
 
   test("saves a v4 structure node, reuses the scan, and unfolds only non-executing file edges", async ({ page }) => {

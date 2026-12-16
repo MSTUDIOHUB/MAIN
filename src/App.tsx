@@ -134,6 +134,18 @@ import {
 
 const CanvasWorkspace = lazy(() => import("./components/canvas/CanvasWorkspace"));
 const CANVAS_SIDEBAR_WIDTH = 64;
+const MIN_CENTER_WIDTH = 368;
+const MIN_SIDEBAR_WIDTH = 220;
+const MIN_RIGHT_PANEL_WIDTH = 340;
+const MIN_FILE_PANEL_WIDTH = 260;
+const RIGHT_DIVIDER_WIDTH = 4;
+const DOCKED_PANELS_MIN_WIDTH = 1220;
+
+// Both dragging and window resize must allow the file panel to yield space down to its minimum.
+function availableSidePanelWidth(windowWidth: number, filesDocked: boolean, rightDocked: boolean) {
+  return windowWidth - MIN_CENTER_WIDTH - (filesDocked ? MIN_FILE_PANEL_WIDTH : 0)
+    - (rightDocked ? RIGHT_DIVIDER_WIDTH : 0);
+}
 
 function normalizeStoredRightPanelTab(value: unknown): RightPanelTab {
   return value === "diff" || value === "terminal" || value === "plan"
@@ -1317,9 +1329,8 @@ export default function App() {
   const rightPanelWidth = useAppStore((s) => s.rightPanelWidth);
   const sidebarWidth = useAppStore((s) => s.sidebarWidth);
   const activeSidebarWidth = canvasMode ? CANVAS_SIDEBAR_WIDTH : sidebarWidth;
-  const filePanelWidth = useAppStore((s) => s.workspaceTreePanelWidth);
+  const isViewingFile = useAppStore((s) => !!s.fileViewerPath);
   const setRightPanelWidth = useAppStore((s) => s.setRightPanelWidth);
-  const setFilePanelWidth = useAppStore((s) => s.setWorkspaceTreePanelWidth);
   const setSidebarWidth = useAppStore((s) => s.setSidebarWidth);
   const closeRightPanel = useAppStore((s) => s.closeRightPanel);
   const closeFilePanel = useAppStore((s) => s.closeFilePanel);
@@ -4019,9 +4030,19 @@ export default function App() {
     cancelPanelResizeRef.current?.();
 
     const state = useAppStore.getState();
-    const widthKey = panel === "sidebar" ? "sidebarWidth" : panel === "files" ? "workspaceTreePanelWidth" : "rightPanelWidth";
-    const commit = panel === "sidebar" ? state.setSidebarWidth : panel === "files" ? state.setWorkspaceTreePanelWidth : state.setRightPanelWidth;
-    const startWidth = state[widthKey];
+    const commit = panel === "sidebar" ? state.setSidebarWidth
+      : panel === "right" ? state.setRightPanelWidth
+      : isViewingFile ? state.setFileViewerPanelWidth : state.setWorkspaceTreePanelWidth;
+    // CSS may have constrained a saved width or chosen a wider initial code preview.
+    const startWidth = Math.round(element.getBoundingClientRect().width);
+    const docked = !canvasMode && window.innerWidth >= DOCKED_PANELS_MIN_WIDTH;
+    const panelSpace = availableSidePanelWidth(window.innerWidth, docked && isFilePanelVisible, docked && isRightPanelVisible);
+    const minimum = panel === "sidebar" ? MIN_SIDEBAR_WIDTH
+      : panel === "right" ? MIN_RIGHT_PANEL_WIDTH
+      : canvasMode && !isViewingFile ? 230 : MIN_FILE_PANEL_WIDTH;
+    const maximum = panel === "sidebar" ? Math.min(450, panelSpace - (docked && isRightPanelVisible ? state.rightPanelWidth : 0))
+      : panel === "right" ? panelSpace - state.sidebarWidth
+      : isViewingFile ? Infinity : 520;
     const startX = event.clientX;
     let pointerX = startX;
     let width = startWidth;
@@ -4033,15 +4054,6 @@ export default function App() {
 
     const preview = () => {
       frame = null;
-      const current = useAppStore.getState();
-      const panelsDocked = !canvasMode && window.innerWidth > 1219;
-      const files = panelsDocked && current.showFilePanel ? current.workspaceTreePanelWidth : 0;
-      const right = panelsDocked && (current.showPlanPanel || current.showDiff || current.showTerminal || current.rightPanelTab === "subagents")
-        ? current.rightPanelWidth : 0;
-      const reserved = panel === "sidebar" ? files + right : current.sidebarWidth + (panel === "right" ? files : right);
-      const minimum = panel === "sidebar" ? 220 : panel === "files" ? 260 : 340;
-      const limit = panel === "sidebar" ? 450 : panel === "files" ? 520 : Infinity;
-      const maximum = Math.max(minimum, Math.min(limit, window.innerWidth - reserved - 368));
       const delta = (pointerX - startX) * (panel === "sidebar" ? 1 : -1);
       const nextWidth = Math.max(minimum, Math.min(maximum, Math.round(startWidth + delta)));
       if (nextWidth === width) return;
@@ -4067,15 +4079,16 @@ export default function App() {
         window.cancelAnimationFrame(frame);
         preview();
       }
+      const renderedWidth = Math.round(element.getBoundingClientRect().width);
       cleanup();
-      if (element.isConnected && width !== useAppStore.getState()[widthKey]) commit(width);
+      if (element.isConnected && renderedWidth !== startWidth) commit(renderedWidth);
     };
     cancelPanelResizeRef.current = cleanup;
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", finish);
     window.addEventListener("blur", finish);
-  }, [canvasMode]);
-  useEffect(() => () => cancelPanelResizeRef.current?.(), [activeSessionKey, canvasMode, isFilePanelVisible, isRightPanelVisible]);
+  }, [canvasMode, isFilePanelVisible, isRightPanelVisible, isViewingFile]);
+  useEffect(() => () => cancelPanelResizeRef.current?.(), [activeSessionKey, canvasMode, isFilePanelVisible, isViewingFile, isRightPanelVisible]);
 
   const sidebarWidthRef = useRef(activeSidebarWidth);
   const languageRef = useRef(config.language);
@@ -4256,56 +4269,22 @@ export default function App() {
 
   useEffect(() => {
     if (canvasMode) return;
-    const MIN_CENTER_WIDTH = 368;
-    const MIN_SIDEBAR_WIDTH = 220;
-    const MIN_RIGHT_PANEL_WIDTH = 340;
-    const MIN_FILE_PANEL_WIDTH = 260;
-    const MAX_FILE_PANEL_WIDTH = 520;
 
     const clampLayout = () => {
       const totalWidth = window.innerWidth;
-      if (totalWidth <= 1219) {
+      if (totalWidth < DOCKED_PANELS_MIN_WIDTH) {
         const nextSidebar = Math.min(sidebarWidth, Math.max(MIN_SIDEBAR_WIDTH, totalWidth - MIN_CENTER_WIDTH));
         if (nextSidebar !== sidebarWidth) setSidebarWidth(nextSidebar);
         return;
       }
-      let rightWidth = isRightPanelVisible ? rightPanelWidth : 0;
-      let fileWidth = isFilePanelVisible ? filePanelWidth : 0;
-
-      if (isRightPanelVisible) {
-        const minWithRightOnly = MIN_CENTER_WIDTH + MIN_SIDEBAR_WIDTH + MIN_RIGHT_PANEL_WIDTH + fileWidth;
-
-        if (totalWidth < minWithRightOnly) {
-          closeRightPanel();
-          rightWidth = 0;
-        }
-      }
-
-      if (isFilePanelVisible) {
-        const minWithFile = MIN_CENTER_WIDTH + MIN_SIDEBAR_WIDTH + MIN_FILE_PANEL_WIDTH + rightWidth;
-
-        if (totalWidth < minWithFile) {
-          closeFilePanel();
-          fileWidth = 0;
-        }
-      }
-
-      const nextSidebarMax = Math.max(MIN_SIDEBAR_WIDTH, totalWidth - rightWidth - fileWidth - MIN_CENTER_WIDTH);
+      const panelSpace = availableSidePanelWidth(totalWidth, isFilePanelVisible, isRightPanelVisible);
+      const nextSidebarMax = Math.max(MIN_SIDEBAR_WIDTH, panelSpace - (isRightPanelVisible ? MIN_RIGHT_PANEL_WIDTH : 0));
       const nextSidebar = Math.min(sidebarWidth, nextSidebarMax);
       if (nextSidebar !== sidebarWidth) {
         setSidebarWidth(nextSidebar);
       }
 
-      const nextFileMax = Math.min(
-        MAX_FILE_PANEL_WIDTH,
-        Math.max(MIN_FILE_PANEL_WIDTH, totalWidth - nextSidebar - rightWidth - MIN_CENTER_WIDTH),
-      );
-      if (isFilePanelVisible && filePanelWidth > nextFileMax) {
-        setFilePanelWidth(nextFileMax);
-        fileWidth = nextFileMax;
-      }
-
-      const nextRightMax = Math.max(MIN_RIGHT_PANEL_WIDTH, totalWidth - nextSidebar - fileWidth - MIN_CENTER_WIDTH);
+      const nextRightMax = Math.max(MIN_RIGHT_PANEL_WIDTH, panelSpace - nextSidebar);
       if (isRightPanelVisible && rightPanelWidth > nextRightMax) {
         setRightPanelWidth(nextRightMax);
       }
@@ -4316,13 +4295,9 @@ export default function App() {
     return () => window.removeEventListener("resize", clampLayout);
   }, [
     canvasMode,
-    closeFilePanel,
-    closeRightPanel,
-    filePanelWidth,
     isFilePanelVisible,
     isRightPanelVisible,
     rightPanelWidth,
-    setFilePanelWidth,
     setRightPanelWidth,
     setSidebarWidth,
     sidebarWidth,
@@ -4578,7 +4553,7 @@ export default function App() {
           </Suspense>
         </div>
       </>}
-      <FilePanel width={filePanelWidth} onStartResizing={(event) => startPanelResize(event, "files")} />
+      <FilePanel onStartResizing={(event) => startPanelResize(event, "files")} />
       <RightPanel activeDiffTask={activeDiffTask} rightPanelWidth={rightPanelWidth} startResizing={(event) => startPanelResize(event, "right")} />
       {pendingWorkspaceAction && (
         <WorkspaceActionDialog

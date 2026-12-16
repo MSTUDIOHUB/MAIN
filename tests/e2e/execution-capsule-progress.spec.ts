@@ -330,7 +330,8 @@ test("PlanPanel counts only trusted evidence, not claimed completed checkboxes",
 
 test("ExecutionCapsule keeps approval buttons visible for a long command with plan tasks", async ({ page }) => {
   await page.goto("/?e2eScenario=execution-capsule-pending-tool-review");
-  await page.evaluate(() => (window as any).__CODELY_E2E__?.showPendingToolReviewPrompt?.());
+  await page.waitForFunction(() => typeof (window as any).__CODELY_E2E__?.showPendingToolReviewPrompt === "function");
+  await page.evaluate(() => (window as any).__CODELY_E2E__.showPendingToolReviewPrompt());
 
   await expect(page.getByTestId("execution-capsule-tool-review")).toBeVisible();
   await expect(page.getByTestId("execution-capsule-tool-review")).toContainText("拒绝");

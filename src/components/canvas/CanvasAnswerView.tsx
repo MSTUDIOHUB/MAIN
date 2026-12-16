@@ -1,8 +1,8 @@
 import {
   Background, BackgroundVariant, Handle, Position, ReactFlow, ReactFlowProvider, useNodesState, useReactFlow,
-  type Node, type NodeProps,
+  type Node, type NodeProps, type OnNodesChange,
 } from "@xyflow/react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CanvasPoint } from "../../lib/canvasBoard";
 import { canvasAnswerMarkdown, diagramPositions, previewNodeSize, type CanvasAnswer, type CanvasAnswerTable, type CanvasDiagram } from "../../lib/canvasAnswer";
 import { IconArrowRight, IconArrowUp, IconCanvas, IconCheck, IconClose, IconConversation, IconExpand, IconPlus, IconRelations } from "../Icons";
@@ -52,15 +52,32 @@ function Diagram({ diagram, selected, onSelect, zh, layout }: SelectionProps & {
 }) {
   const theme = useEffectiveThemeMode();
   const container = useRef<HTMLDivElement>(null);
-  const positions = useMemo(() => diagramPositions(diagram, 364, 224), [diagram]);
-  const [nodes, setNodes, onNodesChange] = useNodesState<DiagramNode>(diagram.nodes.map((n, index) => ({
-    id: `v-${index}`, type: "visual", position: positions[index], data: { title: n.title, detail: n.detail, index },
-    ariaLabel: n.title, ...previewNodeSize,
-  })));
+  const initialNodes = useMemo<DiagramNode[]>(() => {
+    const positions = diagramPositions(diagram, 364, 224);
+    return diagram.nodes.map((n, index) => ({
+      id: `v-${index}`, type: "visual", position: positions[index], data: { title: n.title, detail: n.detail, index },
+      ariaLabel: n.title, ...previewNodeSize,
+    }));
+  }, [diagram]);
+  const [layoutNodes, , updateLayout] = useNodesState(initialNodes);
+  // Only the preview owns selection. Keep it out of the layout state so an
+  // old React Flow selection cannot overwrite the next click.
+  const nodes = useMemo(() => layoutNodes.map((node, i) =>
+    i === selected ? { ...node, selected: true } : node), [layoutNodes, selected]);
+  const onNodesChange = useCallback<OnNodesChange<DiagramNode>>(changes => {
+    const selection = changes.filter(change => change.type === "select");
+    if (selection.length) {
+      const next = selection.find(change => change.selected);
+      onSelect(initialNodes.find(node => node.id === next?.id)?.data.index);
+    }
+    const layoutChanges = changes.filter(change => change.type !== "select");
+    if (layoutChanges.length) updateLayout(layoutChanges);
+  }, [initialNodes, onSelect, updateLayout]);
   useEffect(() => {
-    const moved = nodes.some(({ position }, i) => position.x !== positions[i].x || position.y !== positions[i].y);
-    layout.current = moved ? nodes.map(node => node.position) : undefined;
-  }, [nodes, positions, layout]);
+    const moved = layoutNodes.some(({ position }, i) =>
+      position.x !== initialNodes[i].position.x || position.y !== initialNodes[i].position.y);
+    layout.current = moved ? layoutNodes.map(node => node.position) : undefined;
+  }, [layoutNodes, initialNodes, layout]);
   const edges = useMemo(() => {
     const ids = new Map(diagram.nodes.map((n, i) => [n.id, `v-${i}`]));
     return buildVisualEdges(diagram.edges.map(({ from, to, label }, i) =>
@@ -73,16 +90,10 @@ function Diagram({ diagram, selected, onSelect, zh, layout }: SelectionProps & {
     observer.observe(container.current);
     return () => observer.disconnect();
   }, [fitView]);
-  useEffect(() => {
-    setNodes(previous => previous.map((node, i) => ({ ...node, selected: selected === i })));
-  }, [selected, setNodes]);
   return <div className="canvas-answer-graph" ref={container} data-testid="canvas-answer-graph">
     <ReactFlow<DiagramNode> nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={visualEdgeTypes}
       nodesConnectable={false} edgesFocusable={false} deleteKeyCode={null} multiSelectionKeyCode={null}
       colorMode={theme === "light" ? "light" : "dark"} onNodesChange={onNodesChange}
-      onNodeClick={(_, node) => onSelect(node.data.index)} onPaneClick={() => onSelect()}
-      onNodeDragStart={(_, node) => onSelect(node.data.index)}
-      onSelectionChange={({ nodes }) => { if (nodes.length === 1) onSelect(nodes[0].data.index); }}
       fitView fitViewOptions={{ padding: .18, maxZoom: 1.15 }} minZoom={.08} maxZoom={2.2}
       panOnScroll zoomOnDoubleClick={false} proOptions={{ hideAttribution: true }}>
       <Background variant={BackgroundVariant.Dots} gap={22} size={1.2} color="var(--canvas-grid)" />

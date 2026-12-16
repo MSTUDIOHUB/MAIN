@@ -1,10 +1,12 @@
+.main-conversation-body:has(> .canvas-result-dock) {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100% - var(--chat-bottom-inset, 0px));
+}
 .canvas-result-dock {
-  position: absolute;
-  inset-inline: 18px;
-  z-index: 30;
-  width: min(768px, calc(100% - 36px));
-  margin-inline: auto;
-  overflow-y: auto;
+  flex: none;
+  width: 100%;
+  margin: auto auto 0;
   border-radius: 15px;
   box-shadow: 0 8px 24px #00000012;
 }

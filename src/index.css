@@ -63,7 +63,38 @@ html[data-theme="light"] img[src="/engine-logos/unity.svg"] {
 }
 
 .file-panel-shell {
+  position: relative;
   width: var(--panel-drag-width, var(--file-panel-width, 320px));
+}
+
+.file-panel-resizer {
+  position: absolute;
+  inset: 0 auto 0 -5px;
+  z-index: 20;
+  width: 10px;
+  cursor: col-resize;
+}
+
+.file-panel-resizer::before {
+  content: "";
+  position: absolute;
+  inset: 0 4px;
+  transition: background-color .15s;
+}
+
+.file-panel-resizer:is(:hover, :active)::before {
+  background-color: var(--accent);
+}
+
+/* Docked files can temporarily shrink without overwriting the user's preferred width. */
+@media (min-width: 1220px) {
+  [data-workbench-surface="main"]:has(> .file-panel-shell) > [data-workbench-panel="chat"] {
+    min-width: 368px;
+  }
+  [data-workbench-surface="main"] > .file-panel-shell {
+    flex-shrink: 1;
+    min-width: 260px;
+  }
 }
 
 .canvas-surface-trigger,
@@ -214,7 +245,7 @@ html[data-theme="light"] img[src="/engine-logos/unity.svg"] {
   background: linear-gradient(90deg, var(--surface-1) 2px, var(--accent) 2px 5px, var(--surface-1) 5px);
 }
 
-[data-workbench-surface="canvas"] > :is(.right-panel-resizer, .file-panel-resizer) {
+[data-workbench-surface="canvas"] > .right-panel-resizer {
   display: none;
 }
 
@@ -222,25 +253,22 @@ html[data-theme="light"] img[src="/engine-logos/unity.svg"] {
   position: absolute;
   z-index: 60;
   inset: 0 0 0 auto;
-  width: min(var(--right-panel-width, 450px), var(--canvas-pane-width));
-  max-width: none;
+  max-width: var(--canvas-pane-width);
   min-width: 0;
   box-shadow: -18px 0 48px rgba(0, 0, 0, 0.25);
 }
 
 [data-workbench-surface="canvas"] > .file-panel-shell {
   z-index: 61;
-  width: min(var(--file-panel-width, 320px), var(--canvas-pane-width));
 }
 
-/* Leave room for indented C# calls in the non-resizable Canvas overlay. */
+/* Leave room for indented calls until the reader sets a preferred width. */
 [data-workbench-surface="canvas"] > .file-panel-shell[data-file-language="csharp"] {
-  width: min(var(--canvas-pane-width), max(var(--file-panel-width, 320px), min(536px, var(--canvas-pane-width) * .5)));
+  --file-panel-width: max(320px, min(536px, var(--canvas-pane-width) * .5));
 }
 
 @media (max-width: 1219px) {
-  .right-panel-resizer,
-  .file-panel-resizer {
+  .right-panel-resizer {
     display: none;
   }
 
@@ -251,15 +279,15 @@ html[data-theme="light"] img[src="/engine-logos/unity.svg"] {
     top: 0;
     right: 0;
     bottom: 0;
-    width: min(var(--right-panel-width, 450px), calc(100vw - 1rem));
-    max-width: 32rem;
+    max-width: min(32rem, calc(100vw - 1rem));
     min-width: min(22rem, calc(100vw - 1rem));
     box-shadow: -18px 0 48px rgba(0, 0, 0, 0.38);
   }
 
   .file-panel-shell {
     z-index: 61;
-    width: min(var(--file-panel-width, 320px), calc(100vw - 1rem));
+    min-width: 0;
+    max-width: calc(100vw - 1rem);
   }
 
   html[data-theme="light"] :is(.right-panel-shell, .file-panel-shell) {

@@ -47,6 +47,7 @@ export function createDefaultAppConfig(): AppConfig {
     activeProfile: "local",
     experimentalOmlxFirstResponse: false,
     chatFontSize: 13,
+    chatWidth: "auto",
     sessionRecordingEnabled: true,
     debugRecordFullTurnProcess: false,
     reasoningDisplay: "hidden",

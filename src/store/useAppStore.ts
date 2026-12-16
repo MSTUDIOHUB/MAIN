@@ -713,6 +713,10 @@ export const translations = {
     themeDesc: "Choose your preferred editor highlight color.",
     chatFontSize: "Chat Font Size",
     chatFontSizeDesc: "Adjust the text size in the chat area (10–20 px).",
+    chatWidth: "Conversation Width",
+    chatWidthDesc: "Adjust messages and input together (30–100%). Narrow panes use the full width.",
+    chatWidthAuto: "Auto",
+    chatWidthFull: "Full width",
     themeMode: "Appearance",
     themeModeSystem: "System",
     themeModeDark: "Dark",
@@ -827,6 +831,10 @@ export const translations = {
     themeDesc: "选择你偏好的代码编辑器高亮色彩风格。",
     chatFontSize: "聊天区域文字大小",
     chatFontSizeDesc: "调整聊天区域的文字显示大小（10–20 px）。",
+    chatWidth: "聊天区域宽度",
+    chatWidthDesc: "按聊天区宽度的 30%–100% 调整正文和输入框，窄栏自动铺满。",
+    chatWidthAuto: "自适应",
+    chatWidthFull: "全宽",
     themeMode: "外观模式",
     themeModeSystem: "跟随系统",
     themeModeDark: "深色",
@@ -1248,6 +1256,7 @@ export interface AppState {
   sidebarWidth: number;
   showWorkspaceTreePanel: boolean;
   workspaceTreePanelWidth: number;
+  fileViewerPanelWidth: number | null;
   workspaceContentVersion: number;
   setShowDiff: (v: boolean) => void;
   setShowTerminal: (v: boolean) => void;
@@ -1281,6 +1290,7 @@ export interface AppState {
   setRightPanelWidth: (w: number) => void;
   setSidebarWidth: (w: number) => void;
   setWorkspaceTreePanelWidth: (w: number) => void;
+  setFileViewerPanelWidth: (w: number) => void;
   bumpWorkspaceContentVersion: () => void;
 
   // Modals
@@ -9214,6 +9224,8 @@ export const useAppStore = create<AppState>()(
   showWorkspaceTreePanel: false,
   workspaceTreePanelWidth: 320,
   setWorkspaceTreePanelWidth: (w) => set({ workspaceTreePanelWidth: Math.max(220, Math.min(520, w)) }),
+  fileViewerPanelWidth: null,
+  setFileViewerPanelWidth: (w) => set({ fileViewerPanelWidth: Math.max(260, Math.round(w)) }),
 
   // Modals
   isSettingsOpen: false,
