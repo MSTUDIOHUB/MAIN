@@ -3415,6 +3415,46 @@ for (const completeProject of [false, true]) {
 }
 
 for (const model of models) {
+  test(`real OMLX framework Canvas answer completes after inspection with ${model}`, async ({ page }, testInfo) => {
+    test.skip(process.env.REAL_OMLX_CANVAS_FRAMEWORK !== "1", "Opt in with a disposable Unity framework checkout.");
+    expect(realOmlxFixture).toBe("unity");
+    expect(process.env.REAL_OMLX_WORKSPACE).toBeTruthy();
+    test.setTimeout(480_000);
+    await page.goto(`/?e2eScenario=real-omlx-plan-flow&workspaceConversation=1&model=${encodeURIComponent(model)}`);
+    await expect.poll(() => page.evaluate(() => !!(window as any).__CODELY_E2E__?.readOnlySnapshot)).toBe(true);
+    await page.getByTestId("composer-textarea").fill("总结当前框架结构的代码，在canvas中绘制关系图");
+    await page.getByTestId("composer-send-button").click();
+    await expect.poll(() => page.evaluate(() => {
+      const { aggregate, isGenerating } = (window as any).__CODELY_E2E__.readOnlySnapshot();
+      return aggregate?.strategy === "execute" || (!!aggregate?.terminalOutcome && !isGenerating);
+    }), { timeout: 420_000, intervals: [250, 500, 1000] }).toBe(true);
+    const { aggregate, finals } = await page.evaluate(() => (window as any).__CODELY_E2E__.readOnlySnapshot());
+    const commands = aggregate.events.filter((e: any) => e.type === "command.scheduled").map((e: any) => e.command);
+    const tools = commands.filter((c: any) => c.kind === "execute_tool").map((c: any) => c.payload.toolName);
+    expect(aggregate.strategy).toBe("analyze");
+    expect(aggregate.terminalOutcome.resultKind).toBe("success");
+    expect(aggregate.objective.completionRequirement).toBeUndefined();
+    expect(tools).toContain("read_file");
+    expect(tools.some((name: string) => isWorkspaceMutationToolName(name) || name === "run_command")).toBe(false);
+    const replies = aggregate.events.filter((e: any) => e.type === "provider.responded" &&
+      !e.result.toolCalls.length && !e.result.diagnostics.length && e.result.visibleText.trim());
+    expect(replies).toHaveLength(1);
+    expect(aggregate.events.filter((e: any) => e.type === "soft_signal.observed" && e.signal === "no_tool_call")).toHaveLength(0);
+    expect(aggregate.events.filter((e: any) => e.type === "turn.completed")).toHaveLength(1);
+    expect(finals).toHaveLength(1);
+    const wire = (page as any).__realOmlxProviderWire as unknown[];
+    const requests = wire.length;
+    await page.getByTestId("agent-explanation-capsule").getByTestId("open-canvas-answer").click();
+    const view = page.getByTestId("canvas-answer-view");
+    await expect(view).toHaveAttribute("data-view", /^(diagram|structure|mermaid)$/);
+    await expect(page.getByTestId("open-full-canvas")).toBeVisible();
+    expect(wire).toHaveLength(requests);
+    await testInfo.attach("framework-canvas", {
+      contentType: "application/json",
+      body: JSON.stringify({ strategy: aggregate.strategy, tools, requests, view: await view.getAttribute("data-view") }),
+    });
+  });
+
   test(`real OMLX source navigation benchmark with ${model}`, async ({ page }, testInfo) => {
     test.skip(!sourceNavigationBenchmark);
     const large = sourceNavigationBenchmark === "large";

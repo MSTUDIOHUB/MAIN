@@ -451,8 +451,10 @@ export function createRuntimeV2ProviderPort(
             input.logStoreEvent("runtime_v2_provider_result", {
               turnId: command.run.turnId,
               runId: command.run.runId,
+              commandKey: command.idempotencyKey,
               transport: attempt.variant,
               toolNames: [],
+              responseChars: providerResult.visibleText?.length ?? 0,
               visibleChars: 0,
             });
             return result;
@@ -503,6 +505,8 @@ export function createRuntimeV2ProviderPort(
             commandKey: command.idempotencyKey,
             transport: attempt.variant,
             toolNames: result.toolCalls.map((call) => call.name),
+            // An Execute draft can be withheld pending evidence, even when the provider returned a full reply.
+            responseChars: providerResult.visibleText?.length ?? 0,
             visibleChars: input.live.latestVisibleText.length,
           });
           return result;

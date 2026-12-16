@@ -95,12 +95,14 @@ export interface RunIntentResolution {
   controlAction?: RunIntentControlAction;
 }
 
+export const SEMANTIC_ANSWER_FORMATS = ["answer", "analysis", "summary", "report", "plan", "canvas"] as const;
+
 /** Task semantics describe the current request, never permission or completion. */
 export interface SemanticTaskIntent {
   clarification?: import("./turnClarification").TurnClarification;
   objective: string;
   workType: "answer" | "investigate" | "implement" | "operate" | "plan";
-  answerFormat: "answer" | "analysis" | "summary" | "report" | "plan";
+  answerFormat: typeof SEMANTIC_ANSWER_FORMATS[number];
   requiredCapabilities: readonly SemanticCapability[];
   forbiddenCapabilities: readonly SemanticCapability[];
   /** Current request requires human approval for each matching invocation. */
@@ -138,7 +140,7 @@ export interface IntentPreflightResult {
   needsUserChoice?: boolean;
   question?: string;
   options?: PendingRunDecisionOption[];
-  outputFormat?: "answer" | "summary" | "report" | "plan" | "analysis" | "execution";
+  outputFormat?: SemanticTaskIntent["answerFormat"] | "execution";
   bypassMainRouter?: boolean;
   needsWorkspaceRead?: boolean;
   riskLevel?: RunIntentRiskLevel;

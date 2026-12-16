@@ -908,6 +908,21 @@ const comparison = {
 const asFence = payload => "```present_canvas\n" + JSON.stringify(payload) + "\n```";
 const replySource = { sessionKey: "project:42", turnId: "turn", messageId: "15" };
 
+test("explicit Canvas answers lead incidental tables without changing the saved block identities", () => {
+  const table = "## Modules\n| Name |\n| --- |\n| App |";
+  const visual = asFence({ view: "diagram", title: "Module calls",
+    nodes: [{ id: "a", title: "App" }, { id: "b", title: "Core" }], edges: [{ from: "a", to: "b" }] });
+  const combined = parseCanvasDocument([table, visual, asFence(comparison)].join("\n\n"), "zh");
+  assert.deepEqual(combined.blocks.map(b => b.view), ["diagram", "compare", "table"]);
+  assert.equal(combined.markdown, table);
+  assert.equal(combined.blocks[2].id, parseCanvasDocument(table, "zh").blocks[0].id);
+  assert.match(combined.blocks[0].id, /^visual-1-/);
+  const crowded = parseCanvasDocument([...Array(9).fill(table), visual].join("\n\n"), "en");
+  assert.equal(crowded.blocks.length, 8);
+  assert.equal(crowded.blocks[0].view, "diagram");
+  assert.equal(crowded.markdown.includes("present_canvas"), false);
+});
+
 test("fenced visual answers keep the conclusion, auto-detect real Markdown blocks and preserve identity across language changes", () => {
   const text = [
     "建议先尝试提高初速。", asFence(comparison), "## 参数", "|名称|数值|", "|---|---|", "|初速|5.2 \\| 6|",

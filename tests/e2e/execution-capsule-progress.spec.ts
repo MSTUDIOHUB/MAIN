@@ -350,11 +350,13 @@ test("Canvas keeps the approval Capsule visible and disables focus during a pend
   await page.evaluate(() => (window as any).__CODELY_E2E__.showPendingToolReviewPrompt());
   const review = page.getByTestId("execution-capsule-tool-review");
   await expect(review).toBeVisible();
-  await page.getByTestId("switch-to-canvas").click();
+  await page.getByTestId("workbench-surface-menu-button").click();
+  await page.getByRole("menuitemradio", { name: "MAIN Canvas", exact: true }).click();
   await expect(page.getByTestId("canvas-focus-toggle")).toBeDisabled();
   await expect(review).toBeInViewport();
   await expect(page.getByTestId("canvas-answer-capsule")).toHaveCount(0);
-  await page.getByTestId("switch-to-main").click();
+  await page.getByTestId("workbench-surface-menu-button").click();
+  await page.getByRole("menuitemradio", { name: "MAIN", exact: true }).click();
   await expect(review).toBeVisible();
 });
 

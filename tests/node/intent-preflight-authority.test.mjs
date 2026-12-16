@@ -205,6 +205,34 @@ test("a missing continuation decision can retain read-only semantics or explicit
   }
 });
 
+test("changing the delivery format alone cannot grant or remove capabilities or change the work", async () => {
+  const samples = [
+    ["Trace the imports of the current package", "investigate", ["workspace_read"], "analyze", "none"],
+    ["Compare these two ideas", "answer", [], "respond", "none"],
+    ["在画布展示调用链，每次读文件都先问我", "investigate", ["workspace_read"], "analyze", "none", ["workspace_read"]],
+    ["Show the graph in Canvas and write docs/architecture.md", "implement", ["workspace_read", "workspace_write"], "execute", "file_modify"],
+    ["在 Unity 的 Canvas 上实现按钮", "implement", ["workspace_write"], "execute", "file_modify"],
+    ["Run npm test and show the results in Canvas", "operate", ["command"], "execute", "shell"],
+  ];
+  let wire;
+  const run = loadPreflight(null, async (messages, _settings, _callbacks, _signal, tools) => {
+    assert.deepEqual(tools, []);
+    assert.equal(JSON.parse(messages[1].content).currentRequest, wire.semantic.objective);
+    return { content: JSON.stringify(wire), finishReason: "stop", toolCalls: [] };
+  });
+  for (const [input, workType, requiredCapabilities, intent, directive, approvalRequiredCapabilities = []] of samples) {
+    for (const answerFormat of ["analysis", "canvas"]) {
+      wire = candidate({ objective: input, workType, answerFormat, requiredCapabilities,
+        approvalRequiredCapabilities, forbiddenCapabilities: [] });
+      const result = await run({ ...params, input, hasWorkspace: true });
+      assert.equal(result.intent, intent);
+      assert.equal(result.outputFormat, answerFormat);
+      assert.equal(result.commandDirective.kind, directive);
+      assert.deepEqual(result.semantic, wire.semantic);
+    }
+  }
+});
+
 test("public web research uses network capability without becoming an interactive operation", async () => {
   for (const [workType, intent] of [["answer", "respond"], ["investigate", "analyze"], ["operate", "respond"]]) {
     const wire = candidate({
@@ -474,8 +502,10 @@ test("first response carries only validated read proposals and falls back before
   const decision = candidate({ workType: "investigate", requiredCapabilities: ["workspace_read"] });
   const tool = { name: "read_file", arguments: { path: "Assets/AudioManager.cs" } };
   const valid = { ...decision, firstReads: [tool] };
+  const visual = { ...valid, semantic: { ...valid.semantic, answerFormat: "canvas" } };
   for (const [content, expected] of [
     [`MAIN_INTENT ${JSON.stringify(valid)}\n`, true],
+    [`MAIN_INTENT ${JSON.stringify(visual)}\n`, true],
     [`\`\`\`json\n${JSON.stringify(valid, null, 2)}\n\`\`\`\n`, true],
     ["plaintext", false],
     [JSON.stringify({ ...decision, firstReads: [{ ...tool, name: "write_file" }] }), false],

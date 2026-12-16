@@ -3,7 +3,7 @@ import { useUnityEditorReconnect } from "./useUnityEditorReconnect";
 import { runtimeV2GuidanceDelivery } from "../lib/runtime-v2/guidance";
 import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { IconArrowUp, IconAt, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconCanvas, IconConversation, IconDiff, IconFile, IconFileText, IconFolder, IconImageIcon, IconLogoM, IconSubagent, IconSubagentClosed, IconTerminal, IconZap } from "./Icons";
+import { IconArrowUp, IconAt, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconCanvas, IconDiff, IconFile, IconFileText, IconFolder, IconImageIcon, IconLogoM, IconSubagent, IconSubagentClosed, IconTerminal, IconZap } from "./Icons";
 import StudioHexCheckbox from "./StudioHexCheckbox";
 import TurnTaskProgressCard from "./TurnTaskProgressCard";
 import { renderCompactMarkdownInline, renderCompactMarkdownText } from "./compactMarkdown";
@@ -2256,7 +2256,6 @@ export default function ChatArea({
   canvasDraft,
   onSaveCanvasReply,
   onOpenCanvasAnswer,
-  onSelectWorkbenchSurface,
   onChatNeedsAttention,
   canvasReturn,
   activeCanvasAnswer,
@@ -4787,33 +4786,27 @@ export default function ChatArea({
   return (
     <div ref={chatAreaRef} data-workbench-panel="chat" className="relative flex min-w-0 flex-1 flex-col bg-[#000000]">
       <div className="main-conversation-header h-[48px] shrink-0 border-b border-[#27272a] bg-[#000000] px-4 flex items-center justify-between select-none" data-tauri-drag-region>
-        {onSelectWorkbenchSurface && <div className="main-surface-switch" role="group" aria-label={language === "zh" ? "工作模式" : "Workspace view"}>
-          <button type="button" aria-pressed={!canvasMode} data-testid="switch-to-main"
-            title={language === "zh" ? "返回会话" : "Conversation"} onClick={() => onSelectWorkbenchSurface(false)}>
-            <IconConversation className="size-4" /><span>{language === "zh" ? "会话" : "Chat"}</span>
-          </button>
-          <button type="button" aria-pressed={canvasMode} data-testid="switch-to-canvas"
-            title="Canvas" onClick={() => onSelectWorkbenchSurface(true)}>
-            <IconCanvas className="size-4" /><span>Canvas</span>
-          </button>
-        </div>}
-        <button data-testid={"model-settings-button"}
+        <button data-testid="model-settings-button"
           title={config.activeProfile === "local" ? config.local.model || copy.modelUnselected : activeCloudModel || copy.modelUnselected}
           onClick={() => {
-
-          setSettingsTab(config.activeProfile === "cloud" ? "cloud" : "local");
-          setIsSettingsOpen(true);
-        }} className="flex min-w-0 items-center gap-2 rounded-md border border-[#27272a] bg-[#09090b] px-2.5 py-1.5 text-xs font-medium text-[#e4e4e7] transition-colors hover:bg-[#18181b]" style={{ height: 28 }}>
+            setSettingsTab(config.activeProfile === "cloud" ? "cloud" : "local");
+            setIsSettingsOpen(true);
+          }}
+          className="main-model-settings flex h-7 min-w-0 items-center gap-2 rounded-md border border-[#27272a] bg-[#09090b] px-2.5 py-1.5 text-xs font-medium text-[#e4e4e7] transition-colors hover:bg-[#18181b]">
           {config.activeProfile === "local" ? (
             <>
               <span className={`h-1.5 w-1.5 rounded-full ${isStreaming ? "bg-amber-400 shadow-[0_0_5px_#fbbf24] animate-pulse" : "bg-green-500 shadow-[0_0_5px_#22c55e]"}`} />
-              <span className="main-model-provider">{config.local.provider}</span><span className="max-w-[150px] truncate font-normal text-[#a1a1aa]">{config.local.model || copy.modelUnselected}</span>
+              <span className="main-model-provider truncate">{config.local.provider}</span>
             </>
           ) : (
             <>
-              <IconCloud className="theme-text h-3 w-3" /><span className="main-model-provider">{activeCloudServerName ? `${copy.cloudLabel} · ${activeCloudServerName}` : copy.cloudLabel}</span><span className="max-w-[150px] truncate font-normal text-[#a1a1aa]">{activeCloudModel || copy.modelUnselected}</span>
+              <IconCloud className="theme-text size-3 shrink-0" />
+              <span className="main-model-provider truncate">{activeCloudServerName ? `${copy.cloudLabel} · ${activeCloudServerName}` : copy.cloudLabel}</span>
             </>
           )}
+          <span className="max-w-64 truncate font-normal text-[var(--surface-text-muted)]">
+            {(config.activeProfile === "local" ? config.local.model : activeCloudModel) || copy.modelUnselected}
+          </span>
         </button>
 
         <div className="main-conversation-tools flex min-w-0 items-center gap-2 overflow-x-auto">

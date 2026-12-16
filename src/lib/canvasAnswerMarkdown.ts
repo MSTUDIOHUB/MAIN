@@ -7,6 +7,7 @@ import { readCanvasAnswer, type CanvasAnswer } from "./canvasAnswer";
 const parser = unified().use(remarkParse).use(remarkGfm);
 const maxDocument = 160_000;
 const maxBlock = 40_000;
+const maxVisuals = 8;
 const canvasFence = /^ {0,3}(?:`{3,}|~{3,})[ \t]*present_canvas[ \t]*\r?$/im;
 export interface CanvasDocument {
   markdown: string;
@@ -28,45 +29,49 @@ function blockId(index: number, raw: string) {
 
 /** Project only top-level, complete Markdown blocks from a visible final. Leave ordinary Markdown intact. */
 export function parseCanvasDocument(markdown: string, language: "zh" | "en"): CanvasDocument {
-  const blocks: CanvasAnswer[] = [];
   if (!markdown || markdown.length > maxDocument ||
-      !/present_canvas|mermaid|\|[ \t]*:?-|-[ \t]*\|/i.test(markdown)) return { markdown, blocks };
+      !/present_canvas|mermaid|\|[ \t]*:?-|-[ \t]*\|/i.test(markdown)) return { markdown, blocks: [] };
+  const explicit: CanvasAnswer[] = [];
+  const automatic: CanvasAnswer[] = [];
   const hidden: Array<[number, number]> = [];
   let heading = "";
   try {
     for (const node of parser.parse(markdown).children) {
-      if (blocks.length >= 8) break;
+      if (explicit.length >= maxVisuals) break;
       if (node.type === "heading") {
         heading = toString(node).trim().slice(0, 100);
         continue;
       }
       if (node.type !== "code" && node.type !== "table") continue;
+      const lang = node.type === "code" ? node.lang?.toLowerCase() : undefined;
+      const sourceIndex = explicit.length + automatic.length;
+      if (sourceIndex >= maxVisuals && lang !== "present_canvas") continue;
       const start = node.position?.start.offset;
       const end = node.position?.end.offset;
       if (start === undefined || end === undefined || end - start > maxBlock) continue;
       const raw = markdown.slice(start, end);
-      const id = blockId(blocks.length, raw);
+      // Keep existing saved references keyed by source order, even when the Capsule leads with a later diagram.
+      const id = blockId(sourceIndex, raw);
       if (node.type === "table") {
         const [columns, ...rows] = node.children.map(row => row.children.map(c => toString(c, { includeHtml: false }).trim()));
         const title = heading || columns.slice(0, 3).join(" · ").slice(0, 100) || (language === "zh" ? "数据表" : "Table");
         const table = readCanvasAnswer({ view: "table", title, columns, rows }, id);
-        if (table) blocks.push(table);
+        if (table) automatic.push(table);
         continue;
       }
-      const lang = node.lang?.toLowerCase();
       const fence = raw.match(/^(`{3,}|~{3,})/)?.[1];
       const closing = raw.slice(raw.lastIndexOf("\n") + 1);
       if (!fence || !/^ {0,3}(?:`{3,}|~{3,})[ \t]*\r?$/.test(closing) ||
           !closing.trim().startsWith(fence) || !node.value.trim() || node.meta) continue;
       if (lang === "mermaid") {
-        blocks.push({ id, view: "mermaid", code: node.value,
+        automatic.push({ id, view: "mermaid", code: node.value,
           title: heading || (language === "zh" ? "关系图" : "Diagram") });
       } else if (lang === "present_canvas") {
         let decoded: unknown;
         try { decoded = JSON.parse(node.value); } catch { continue; }
         const answer = readCanvasAnswer(decoded, id, language);
         if (!answer) continue;
-        blocks.push(answer);
+        explicit.push(answer);
         hidden.push([start, end]);
       }
     }
@@ -74,5 +79,5 @@ export function parseCanvasDocument(markdown: string, language: "zh" | "en"): Ca
     return { markdown, blocks: [] };
   }
   for (const [start, end] of hidden.reverse()) markdown = markdown.slice(0, start) + markdown.slice(end);
-  return { markdown: hidden.length ? markdown.trim() : markdown, blocks };
+  return { markdown: hidden.length ? markdown.trim() : markdown, blocks: [...explicit, ...automatic].slice(0, maxVisuals) };
 }

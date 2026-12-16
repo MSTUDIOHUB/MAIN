@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import ts from "typescript";
+import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const workspaceRoot = process.cwd();
 const cache = new Map();
@@ -151,6 +152,49 @@ const runLoop = (h, extra = {}) => runRuntimeV2ChatLoop({ ports: h.ports, turn, 
 function receipt(command, data, extra = {}) {
   return { type: "tool.completed", run: command.run, idempotencyKey: command.idempotencyKey, status: "succeeded", evidence: [{ id: `E${command.payload.toolCallId.replace(/\D/g, "") || 1}`, kind: "tool", target: "query", version: progress.readOnlyEvidenceVersion("web_search", data) }], modelContent: JSON.stringify(data), ...extra };
 }
+
+test("framework analysis ends on the first complete Canvas reply after source reads, without a mutation receipt", async () => {
+  const load = createTsModuleLoader({ "./streaming": {} });
+  const { normalizePreflightResult } = load("src/lib/intentPreflight.ts");
+  const { resolveRuntimeV2ObjectiveAdmission } = load("src/store/runtimeV2/submissionContext.ts");
+  const objective = "总结当前框架结构的代码，在canvas中绘制关系图";
+  const semantic = { objective, workType: "investigate", answerFormat: "canvas",
+    requiredCapabilities: ["workspace_read"], forbiddenCapabilities: [], approvalRequiredCapabilities: [] };
+  const preflight = normalizePreflightResult({ semantic }, "zh", undefined, undefined, objective);
+  assert.equal(preflight.intent, "analyze");
+  const admission = resolveRuntimeV2ObjectiveAdmission({
+    runtimeRunIntent: preflight.intent, semanticWorkType: preflight.semantic.workType,
+    requiredCapabilities: preflight.semantic.requiredCapabilities, effectiveCommandDirective: preflight.commandDirective,
+  }, objective);
+  assert.equal(admission.completionRequirement, undefined);
+  const files = ["Bootstrap", "MFrameworkApp", "IMFrameworkModule", "ServiceBase", "EventBus", "PoolService"];
+  const reads = files.map((name, index) => ({
+    visibleText: "", diagnostics: [],
+    toolCalls: [{ id: `read-${index}`, name: "read_file", arguments: { path: `Runtime/${name}.cs` } }],
+  }));
+  const text = [
+    "Bootstrap 负责初始化框架。", "", "| 类型 |", "| --- |", "| MFrameworkApp |", "",
+    "```present_canvas",
+    JSON.stringify({ view: "diagram", title: "框架结构", nodes: [{ id: "a", title: "Bootstrap" },
+      { id: "b", title: "MFrameworkApp" }], edges: [{ from: "a", to: "b", label: "Initialize" }] }),
+    "```",
+  ].join("\n");
+  const h = harness([...reads, { ...answer, visibleText: text }], {
+    toolExecute: ({ command }) => {
+      const target = command.payload.arguments.path;
+      return receipt(command, { path: target }, {
+        evidence: [{ id: command.payload.toolCallId, kind: "source", target, version: "v1" }],
+      });
+    },
+  });
+  const { aggregate, resultKind } = await runLoop(h, { strategy: preflight.intent, objective: admission.objective, networkRead: undefined });
+  assert.equal(resultKind, "success");
+  assert.equal(h.read().toolCalls, reads.length);
+  assert.equal(h.read().providerCalls, reads.length + 1);
+  assert.equal(aggregate.events.some(e => e.type === "soft_signal.observed" && e.signal === "no_tool_call"), false);
+  assert.equal(aggregate.events.filter(e => e.type === "turn.completed").length, 1);
+  assert.deepEqual(h.projections.filter(p => p.audience === "final").map(p => p.projection.markdown), [text]);
+});
 
 test("search recovery keeps authorized source reads available until the answer is complete", async () => {
   const fetch = { visibleText: "", toolCalls: [{ id: "f4", name: "web_fetch", arguments: { url: "https://example.com/source" } }], diagnostics: [] };

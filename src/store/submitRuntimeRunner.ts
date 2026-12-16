@@ -136,6 +136,9 @@ export async function runSubmitRuntime(
     runId: input.context.harnessRunId,
     runnerKind: runtimeV2RunnerKind,
     runtimeIntent: input.context.runtimeRunIntent,
+    semanticWorkType: input.context.semanticWorkType,
+    requiredCapabilities: input.context.requiredCapabilities,
+    directiveKind: input.context.effectiveCommandDirective?.kind,
     profile: input.get().config?.activeProfile === "cloud"
       ? "cloud"
       : "local",

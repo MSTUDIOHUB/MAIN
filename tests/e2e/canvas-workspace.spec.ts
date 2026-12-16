@@ -510,6 +510,32 @@ async function connectCanvasNodes(page: Page, scope: string, sourceCard: Locator
   }).toBe(true);
 }
 
+test("the logo is the sole view switch and keeps keyboard navigation on both surfaces", async ({ page }) => {
+  const trigger = page.getByTestId("workbench-surface-menu-button");
+  const header = page.locator(".main-conversation-header");
+  await expect(header.locator(".main-surface-switch, [data-testid^=switch-to-]")).toHaveCount(0);
+  await expect(header.getByTestId("model-settings-button")).toBeVisible();
+  await expect(trigger).toHaveAccessibleName(/Switch.*Canvas/);
+  await expect(trigger).toContainText("Canvas");
+  await trigger.focus();
+  await page.keyboard.press("ArrowDown");
+  const picker = page.getByRole("menu", { name: "Workbench view" });
+  await expect(picker.getByRole("menuitemradio", { name: "MAIN", exact: true })).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("canvas-workspace")).toBeVisible();
+  await expect(header.locator(".main-surface-switch, [data-testid^=switch-to-]")).toHaveCount(0);
+  await expect(trigger).toHaveAccessibleName(/Switch.*MAIN/);
+  await expect(trigger).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await expect(picker.getByRole("menuitemradio", { name: "MAIN Canvas" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(picker).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  await selectSurface(page, "MAIN");
+  await expect(page.getByTestId("canvas-workspace")).toHaveCount(0);
+});
+
 test("keeps the surface menu available when a pointer click transfers no focus", async ({ page }) => {
   const trigger = page.getByTestId("workbench-surface-menu-button");
   const menu = page.getByRole("menu", { name: "Workbench view" });
@@ -927,7 +953,7 @@ test("configures a Stdio MCP preset in Settings and runs a Canvas tool node prod
 });
 
 test("file tree drags create project references, connect to notes, and attach only to the current draft", async ({ page }) => {
-  await page.getByTestId("switch-to-canvas").click();
+  await selectSurface(page, "MAIN Canvas");
   const viewport = page.getByTestId("canvas-viewport");
   await page.getByRole("button", { name: "Browse project files" }).click();
   const tree = page.getByTestId("file-panel");
@@ -972,6 +998,27 @@ const nativeDiagram = [
   "```",
 ].join("\n");
 
+test.describe("a framework answer with a table before a requested relationship graph", () => {
+  test.use({ viewport: { width: 870, height: 720 }, answerText: [
+    "## Modules", "| Module | Type | Behavior |", "| --- | --- | --- |",
+    "| Configuration | `DataConfigManager` | Load the configuration and initialize framework services. |",
+    "", nativeDiagram,
+  ].join("\n") });
+  test("the Capsule initially opens the explicit diagram, preserving access to the table", async ({ page }) => {
+    const capsule = page.getByTestId("agent-explanation-capsule");
+    await expect(capsule).toContainText("Input loop");
+    await capsule.getByRole("button", { name: "Next visual" }).click();
+    await expect(capsule).toContainText("Modules");
+    await capsule.getByRole("button", { name: "Previous visual" }).click();
+    await page.getByTestId("open-canvas-answer").click();
+    await expect(page.getByTestId("canvas-answer-view")).toHaveAttribute("data-view", "diagram");
+    const identifier = page.getByTestId("markdown-table").getByText("DataConfigManager", { exact: true });
+    expect(await identifier.evaluate(el => el.getClientRects().length)).toBe(1);
+    expect(await page.locator(".chat-transcript").evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toEqual([]);
+  });
+});
+
 test.describe("visual replies", () => {
   test.use({ answerText: [nativeDiagram, "", "## Values", "| Index | Rate |", "|---|---|", "| 1 | 20 |", "| 2 | 10 |"].join("\n") });
 
@@ -1010,7 +1057,7 @@ test.describe("visual replies", () => {
     await page.getByRole("button", { name: "Show conversation", exact: true }).click();
     await expect(chat).toBeVisible();
     await expect(page.getByTestId("composer-textarea")).toHaveValue(/2 \| 10/);
-    await page.getByTestId("switch-to-main").click();
+    await selectSurface(page, "MAIN");
     await expect(page.getByTestId("assistant-final").getByTestId("open-canvas-answer")).toBeVisible();
     const result = page.getByTestId("canvas-answer-capsule");
     await expect(result).toContainText("Values");
@@ -1344,7 +1391,7 @@ test.describe("Interactive dependency answer", () => {
 });
 
 test("analyzes a dragged project module, opens the import line and keeps the snapshot if a refresh fails", async ({ page }) => {
-  await page.getByTestId("switch-to-canvas").click();
+  await selectSurface(page, "MAIN Canvas");
   await page.getByRole("button", { name:"Browse project files" }).click();
   const tree = page.getByTestId("file-panel");
   const module = tree.getByTitle(studio + "/src/lib/canvasBoard.ts", {exact:true});
@@ -1368,7 +1415,7 @@ test("analyzes a dragged project module, opens the import line and keeps the sna
 });
 
 test("creates local nodes and edits parameter bounds from the toolbar without invoking a model", async ({ page }) => {
-  await page.getByTestId("switch-to-canvas").click();
+  await selectSurface(page, "MAIN Canvas");
   const toolbar = page.getByTestId("canvas-new-compute");
   await toolbar.click();
   await page.getByTestId("add-review").click();
@@ -1452,7 +1499,7 @@ test.describe("Dependency answers in global chat", () => {
 });
 
 test("connects two numeric ports by dragging, keeping operand order on reload", async ({ page }) => {
-  await page.getByTestId("switch-to-canvas").click();
+  await selectSurface(page, "MAIN Canvas");
   const add = async (kind: string) => {
     await page.getByTestId("canvas-new-compute").click();
     await page.getByTestId("add-" + kind).click();
@@ -1682,7 +1729,7 @@ test.describe("C# structure in global chat", () => {
 test.describe("C# structure in the project canvas", () => {
   test.use({ appearance: "black" });
   test("opens a dragged C# file in context and preserves its previous index on an error", async ({ page }) => {
-    await page.getByTestId("switch-to-canvas").click();
+    await selectSurface(page, "MAIN Canvas");
     await page.getByRole("button", { name: "Browse project files" }).click();
     const file = page.getByTestId("file-panel").getByTitle(studio + "/Assets/Entry.cs", { exact: true });
     await file.dragTo(page.getByTestId("canvas-viewport"), { targetPosition: { x: 75, y: 180 } });
@@ -1700,7 +1747,7 @@ test.describe("C# structure in the project canvas", () => {
   });
 
   test("creates the explorer from the palette and keeps schema 4 when adding a calculation", async ({ page }) => {
-    await page.getByTestId("switch-to-canvas").click();
+    await selectSurface(page, "MAIN Canvas");
     const menu = page.getByTestId("canvas-new-compute");
     await menu.click();
     await page.getByTestId("add-structure").click();

@@ -4531,7 +4531,6 @@ export default function App() {
         canvasMode={canvasMode}
         canvasDraft={canvasDraft}
         onSaveCanvasReply={canvasMode && canvas.board ? saveCanvasReply : undefined}
-        onSelectWorkbenchSurface={selectWorkbenchSurface}
         onOpenCanvasAnswer={openCanvasAnswer}
         onChatNeedsAttention={setChatNeedsAttention}
         canvasReturn={canvasReturn}
