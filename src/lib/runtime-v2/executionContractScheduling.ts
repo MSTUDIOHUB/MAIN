@@ -8,7 +8,7 @@ import {
   runtimeV2ContractValidationInvocation,
 } from "./executionContractCoverage";
 import { runtimeV2PendingGuidance } from "./guidance";
-import { unresolvedUnityEditorCheck } from "./unityCompilation";
+import { requiresUnityCorrection } from "./unityCompilation";
 import { resolveRuntimeV2DirectExecuteValidationAuthority } from "./validationReceipt";
 
 export function directContractValidationAuthority(state: TurnAggregateV1, call: RuntimeV2NormalizedToolCall) {
@@ -28,7 +28,7 @@ export function directContractValidationAuthority(state: TurnAggregateV1, call: 
 
 export function nextDirectContractValidation(state: TurnAggregateV1) {
   if (state.strategy !== "execute" || state.workPlan || state.phase !== "validating" ||
-      runtimeV2PendingGuidance(state) || unresolvedUnityEditorCheck(state)?.result.status === "failed") return;
+      runtimeV2PendingGuidance(state) || requiresUnityCorrection(state)) return;
   const contract = deriveRuntimeV2ExecutionContract(state);
   if (!contract || deriveRuntimeV2ExecutionContractMutationCoverage(state).pendingTargets.length) return;
   const attempts = runtimeV2ContractValidationAttempts(state, contract);

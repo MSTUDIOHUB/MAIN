@@ -279,6 +279,37 @@ function buildTimelineToolBlock(input: {
 }
 
 
+/** Rebuild only previously published rows. No provider, command dispatch,
+ * active state or permissions participate in a cold transcript repair. */
+export function restoredExecutionTimeline(
+  aggregate: TurnAggregateV1, language: "zh" | "en", nextId: () => number,
+): TaskBlock[] {
+  const run = aggregate.run?.identity;
+  if (!run) return [];
+  const commands = new Map<string, RuntimeV2Command>();
+  const rows: TaskBlock[] = [];
+  const seen = new Set<string>();
+  for (const event of aggregate.events) {
+    if (event.type === "command.scheduled" && event.command.run.runId === run.runId) {
+      commands.set(`${run.turnId}:command:${event.command.idempotencyKey}`, event.command);
+    }
+    if (event.type !== "projection.published" || event.run.runId !== run.runId || !event.projection) continue;
+    const projection = event.projection;
+    if (seen.has(projection.dedupeKey)) continue;
+    if (event.audience === "timeline") {
+      const command = commands.get(projection.dedupeKey);
+      if (!command || isInternalTimelineCommand(command)) continue;
+      rows.push(buildTimelineToolBlock({ aggregate, command, projection, id: nextId(), language }));
+    } else if (event.audience === "chat_milestone" && shouldPublishPublicCommentary(projection.markdown, language).allow) {
+      rows.push({ id: nextId(), turnId: run.turnId, type: "agent", content: projection.markdown,
+        streaming: false, hiddenProcess: false, visibility: "assistant_update", runtimeProjectionKey: projection.dedupeKey });
+    } else continue;
+    seen.add(projection.dedupeKey);
+  }
+  return reconcileRuntimeV2TimelineBlocks(rows, aggregate, aggregate.updatedAt, language)
+    .filter(row => row.type !== "tool" || row.toolStatus !== "running");
+}
+
 function ensureRuntimeV2RunStartedEvent(
   events: readonly MainThreadEvent[],
   aggregate: TurnAggregateV1,

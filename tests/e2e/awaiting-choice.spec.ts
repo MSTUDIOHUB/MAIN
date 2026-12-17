@@ -1,13 +1,7 @@
 import { expect, test } from "@playwright/test";
+import { installCapsuleFixtureStartup } from "./capsuleFixtureStartup";
 
-test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => {
-    if (!window.sessionStorage.getItem("__CODELY_E2E_STORAGE_RESET__")) {
-      window.localStorage.clear();
-      window.sessionStorage.setItem("__CODELY_E2E_STORAGE_RESET__", "1");
-    }
-  });
-});
+test.beforeEach(({ page }) => installCapsuleFixtureStartup(page));
 
 test("reply options pause the turn and continue within the same turn after selection", async ({ page }) => {
   await page.goto("/?e2eScenario=awaiting-choice");

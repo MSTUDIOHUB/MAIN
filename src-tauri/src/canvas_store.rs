@@ -23,9 +23,48 @@ const MAX_TABLE_ROWS: usize = 2000;
 const MAX_BOARD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_JS_REVISION: i64 = (1 << 53) - 1;
+const DEFAULT_BOARD: &str = "default";
+
+/// A draft owns one reply block. Named boards may contain copies of that
+/// block, but opening a reply must never resolve to one of those boards.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct CanvasBoardMeta {
+    id: String,
+    name: String,
+    origin: Option<String>,
+}
+
+impl CanvasBoardMeta {
+    fn validate(&self) -> Result<(), String> {
+        validate_board_id(&self.id)?;
+        if self.name.chars().count() > 120
+            || (!valid_identity(&self.name) && !(self.id == DEFAULT_BOARD && self.name.is_empty()))
+            || self.origin.as_deref().is_some_and(|origin| {
+                self.id == DEFAULT_BOARD || origin.len() > 16_384 || !valid_identity(origin)
+            })
+        {
+            return Err(invalid_board("Invalid canvas name or draft origin."));
+        }
+        Ok(())
+    }
+}
+
+fn validate_board_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(invalid_board("Invalid canvas id."));
+    }
+    Ok(())
+}
 
 #[derive(Serialize)]
 pub(crate) struct StoredCanvasBoard {
+    #[serde(flatten)]
+    meta: CanvasBoardMeta,
     revision: i64,
     board: Value,
 }
@@ -227,35 +266,90 @@ impl CanvasStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("CANVAS_STORAGE: {error}"))?;
         }
-        let connection = Connection::open(path).map_err(database_error)?;
+        let mut connection = Connection::open(path).map_err(database_error)?;
         connection
             .busy_timeout(Duration::from_secs(5))
             .map_err(database_error)?;
-        connection
-            .execute(
-                "CREATE TABLE IF NOT EXISTS canvas_boards (
-                    scope TEXT PRIMARY KEY NOT NULL,
-                    revision INTEGER NOT NULL CHECK (revision > 0),
-                    document TEXT NOT NULL
-                )",
-                [],
-            )
-            .map_err(database_error)?;
+        // Recheck inside the write transaction: two windows may open a legacy
+        // database together. Never parse, rewrite, or split existing graph JSON.
+        if !has_document_ids(&connection)? {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(database_error)?;
+            if !has_document_ids(&transaction)? {
+                let legacy: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='canvas_boards')",
+                    [], |row| row.get(0),
+                ).map_err(database_error)?;
+                if legacy {
+                    transaction
+                        .execute_batch("ALTER TABLE canvas_boards RENAME TO canvas_boards_legacy;")
+                        .map_err(database_error)?;
+                }
+                transaction
+                    .execute_batch(
+                        "CREATE TABLE canvas_boards (
+                        scope TEXT NOT NULL,
+                        board_id TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        origin TEXT,
+                        revision INTEGER NOT NULL CHECK (revision > 0),
+                        updated_at_ms INTEGER NOT NULL,
+                        document TEXT NOT NULL,
+                        PRIMARY KEY (scope, board_id),
+                        UNIQUE (scope, origin)
+                    );",
+                    )
+                    .map_err(database_error)?;
+                if legacy {
+                    transaction.execute_batch(
+                        "INSERT INTO canvas_boards (scope, board_id, name, revision, updated_at_ms, document)
+                         SELECT scope, 'default', '', revision, 0, document FROM canvas_boards_legacy;
+                         DROP TABLE canvas_boards_legacy;"
+                    ).map_err(database_error)?;
+                }
+            }
+            transaction.commit().map_err(database_error)?;
+        }
         Ok(Self(connection))
     }
 
-    fn load(&self, scope: &str) -> Result<Option<StoredCanvasBoard>, String> {
+    fn list(&self, scope: &str) -> Result<Vec<CanvasBoardMeta>, String> {
         validate_scope(scope)?;
+        let mut statement = self
+            .0
+            .prepare(
+                "SELECT board_id, name, origin FROM canvas_boards WHERE scope = ?1
+             ORDER BY updated_at_ms DESC, board_id",
+            )
+            .map_err(database_error)?;
+        let rows = statement
+            .query_map([scope], |row| {
+                Ok(CanvasBoardMeta {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    origin: row.get(2)?,
+                })
+            })
+            .map_err(database_error)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(database_error)
+    }
+
+    fn load_document(&self, scope: &str, id: &str) -> Result<Option<StoredCanvasBoard>, String> {
+        validate_scope(scope)?;
+        validate_board_id(id)?;
         let row = self
             .0
             .query_row(
-                "SELECT revision, document FROM canvas_boards WHERE scope = ?1",
-                [scope],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                "SELECT revision, document, name, origin FROM canvas_boards WHERE scope = ?1 AND board_id = ?2",
+                params![scope, id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, CanvasBoardMeta {
+                    id: id.to_owned(), name: row.get(2)?, origin: row.get(3)?,
+                })),
             )
             .optional()
             .map_err(database_error)?;
-        let Some((revision, json)) = row else {
+        let Some((revision, json, meta)) = row else {
             return Ok(None);
         };
         if !(1..=MAX_JS_REVISION).contains(&revision) || json.len() > MAX_BOARD_BYTES {
@@ -264,11 +358,22 @@ impl CanvasStore {
         let board = serde_json::from_str(&json)
             .map_err(|error| format!("CANVAS_INVALID_BOARD: {error}"))?;
         validate_board(scope, &board)?;
-        Ok(Some(StoredCanvasBoard { revision, board }))
+        Ok(Some(StoredCanvasBoard {
+            meta,
+            revision,
+            board,
+        }))
     }
 
-    fn save(&mut self, scope: &str, expected_revision: i64, board: Value) -> Result<i64, String> {
+    fn save_document(
+        &mut self,
+        scope: &str,
+        meta: &CanvasBoardMeta,
+        expected_revision: i64,
+        board: Value,
+    ) -> Result<i64, String> {
         validate_scope(scope)?;
+        meta.validate()?;
         let revision = expected_revision
             .checked_add(1)
             .filter(|revision| (1..=MAX_JS_REVISION).contains(revision))
@@ -286,29 +391,61 @@ impl CanvasStore {
             .map_err(database_error)?;
         let current = transaction
             .query_row(
-                "SELECT revision FROM canvas_boards WHERE scope = ?1",
-                [scope],
-                |row| row.get::<_, i64>(0),
+                "SELECT revision, origin FROM canvas_boards WHERE scope = ?1 AND board_id = ?2",
+                params![scope, meta.id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
             )
             .optional()
-            .map_err(database_error)?
-            .unwrap_or(0);
-        if current != expected_revision {
-            return Err(format!(
-                "CANVAS_REVISION_CONFLICT: Expected revision {expected_revision}, found {current}."
-            ));
+            .map_err(database_error)?;
+        if current.as_ref().map_or(0, |row| row.0) != expected_revision
+            || current.is_some_and(|row| row.1 != meta.origin)
+        {
+            return Err("CANVAS_REVISION_CONFLICT: The canvas changed or was deleted.".into());
+        }
+        if let Some(origin) = &meta.origin {
+            let duplicate: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM canvas_boards WHERE scope = ?1 AND origin = ?2 AND board_id <> ?3)",
+                params![scope, origin, meta.id], |row| row.get(0),
+            ).map_err(database_error)?;
+            if duplicate {
+                return Err("CANVAS_REVISION_CONFLICT: The answer already has a draft.".into());
+            }
         }
         transaction
             .execute(
-                "INSERT INTO canvas_boards (scope, revision, document) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (scope) DO UPDATE
-                 SET revision = excluded.revision, document = excluded.document",
-                params![scope, revision, document],
+                "INSERT INTO canvas_boards (scope, board_id, name, origin, revision, updated_at_ms, document)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (scope, board_id) DO UPDATE SET name = excluded.name,
+                 revision = excluded.revision, updated_at_ms = excluded.updated_at_ms, document = excluded.document",
+                params![scope, meta.id, meta.name, meta.origin, revision, i64::try_from(crate::now_millis()).unwrap_or(i64::MAX), document],
             )
             .map_err(database_error)?;
         transaction.commit().map_err(database_error)?;
         Ok(revision)
     }
+
+    fn delete(&self, scope: &str, id: &str, expected_revision: i64) -> Result<(), String> {
+        validate_scope(scope)?;
+        validate_board_id(id)?;
+        let rows = self
+            .0
+            .execute(
+                "DELETE FROM canvas_boards WHERE scope = ?1 AND board_id = ?2 AND revision = ?3",
+                params![scope, id, expected_revision],
+            )
+            .map_err(database_error)?;
+        if rows != 1 {
+            return Err("CANVAS_REVISION_CONFLICT: The canvas changed or was deleted.".into());
+        }
+        Ok(())
+    }
+}
+
+fn has_document_ids(connection: &Connection) -> Result<bool, String> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('canvas_boards') WHERE name = 'board_id')",
+        [], |row| row.get(0),
+    ).map_err(database_error)
 }
 
 fn database_error(error: rusqlite::Error) -> String {
@@ -771,23 +908,49 @@ pub(crate) async fn run_storage_io<T: Send + 'static>(
 }
 
 #[tauri::command]
+pub(crate) async fn list_canvas_boards(
+    app: AppHandle,
+    scope: String,
+) -> Result<Vec<CanvasBoardMeta>, String> {
+    let path = storage_path(&app)?;
+    run_storage_io(move || CanvasStore::open(&path)?.list(&scope)).await
+}
+
+#[tauri::command]
 pub(crate) async fn load_canvas_board(
     app: AppHandle,
     scope: String,
+    board_id: String,
 ) -> Result<Option<StoredCanvasBoard>, String> {
     let path = storage_path(&app)?;
-    run_storage_io(move || CanvasStore::open(&path)?.load(&scope)).await
+    run_storage_io(move || CanvasStore::open(&path)?.load_document(&scope, &board_id)).await
 }
 
 #[tauri::command]
 pub(crate) async fn save_canvas_board(
     app: AppHandle,
     scope: String,
+    meta: CanvasBoardMeta,
     expected_revision: i64,
     board: Value,
 ) -> Result<i64, String> {
     let path = storage_path(&app)?;
-    run_storage_io(move || CanvasStore::open(&path)?.save(&scope, expected_revision, board)).await
+    run_storage_io(move || {
+        CanvasStore::open(&path)?.save_document(&scope, &meta, expected_revision, board)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn delete_canvas_board(
+    app: AppHandle,
+    scope: String,
+    board_id: String,
+    expected_revision: i64,
+) -> Result<(), String> {
+    let path = storage_path(&app)?;
+    run_storage_io(move || CanvasStore::open(&path)?.delete(&scope, &board_id, expected_revision))
+        .await
 }
 
 fn read_canvas_image_in_workspace(path: &str, workspace: &Path) -> Result<String, String> {
@@ -835,6 +998,25 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    impl CanvasStore {
+        fn load(&self, scope: &str) -> Result<Option<StoredCanvasBoard>, String> {
+            self.load_document(scope, DEFAULT_BOARD)
+        }
+
+        fn save(&mut self, scope: &str, expected_revision: i64, board: Value) -> Result<i64, String> {
+            self.save_document(
+                scope,
+                &CanvasBoardMeta {
+                    id: DEFAULT_BOARD.into(),
+                    name: String::new(),
+                    origin: None,
+                },
+                expected_revision,
+                board,
+            )
+        }
+    }
+
     fn note(id: &str) -> Value {
         json!({
             "id": id, "kind": "note", "title": "Draft", "x": 4.5, "y": -6,
@@ -854,6 +1036,140 @@ mod tests {
             "edges": edges,
             "viewport": {"x": 0, "y": 0, "zoom": 1}
         })
+    }
+
+    #[test]
+    fn migrates_legacy_boards_once_and_keeps_all_revisions_and_raw_documents() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("old.sqlite3");
+        let project = temp.path().to_str().unwrap();
+        let original = board(vec![note("original")], vec![]);
+        let raw = serde_json::to_string_pretty(&original).unwrap();
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE canvas_boards (scope TEXT PRIMARY KEY NOT NULL,
+                 revision INTEGER NOT NULL CHECK (revision > 0), document TEXT NOT NULL);
+                 CREATE TABLE other_data (id INTEGER PRIMARY KEY);
+                 INSERT INTO other_data VALUES (18);",
+            )
+            .unwrap();
+            for (scope, revision) in [(project, 123), (GLOBAL_SCOPE, 4)] {
+                db.execute(
+                    "INSERT INTO canvas_boards VALUES (?1, ?2, ?3)",
+                    params![scope, revision, raw],
+                )
+                .unwrap();
+            }
+        }
+        let mut store = CanvasStore::open(&path).unwrap();
+        let default = store.load(project).unwrap().unwrap();
+        assert_eq!(default.revision, 123);
+        assert_eq!(default.board, original);
+        assert_eq!(default.meta.id, DEFAULT_BOARD);
+        assert!(default.meta.origin.is_none());
+        let draft = CanvasBoardMeta {
+            id: "answer".into(),
+            name: "优先级路线图".into(),
+            origin: Some("session:reply:table".into()),
+        };
+        let table = board_v2(vec![table("t")], vec![]);
+        store
+            .save_document(project, &draft, 0, table.clone())
+            .unwrap();
+        drop(store);
+
+        let store = CanvasStore::open(&path).unwrap();
+        assert_eq!(store.list(project).unwrap().len(), 2);
+        assert_eq!(store.list(GLOBAL_SCOPE).unwrap().len(), 1);
+        assert_eq!(store.load(GLOBAL_SCOPE).unwrap().unwrap().revision, 4);
+        assert_eq!(
+            store
+                .load_document(project, "answer")
+                .unwrap()
+                .unwrap()
+                .board,
+            table
+        );
+        assert_eq!(
+            store
+                .0
+                .query_row(
+                    "SELECT document FROM canvas_boards WHERE scope = ?1 AND board_id = 'default'",
+                    [project],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+            raw
+        );
+        assert_eq!(
+            store
+                .0
+                .query_row("SELECT id FROM other_data", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            18
+        );
+        store.delete(project, "answer", 1).unwrap();
+        assert_eq!(store.load(project).unwrap().unwrap().revision, 123);
+        store.delete(project, DEFAULT_BOARD, 123).unwrap();
+        assert!(CanvasStore::open(&path)
+            .unwrap()
+            .list(project)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn document_identity_scopes_drafts_and_rejects_stale_updates_and_deletes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("canvas.sqlite3");
+        let scope = temp.path().to_str().unwrap();
+        let mut first = CanvasStore::open(&path).unwrap();
+        let mut second = CanvasStore::open(&path).unwrap();
+        let blank = board(vec![], vec![]);
+        let mut meta = CanvasBoardMeta {
+            id: "sheet-1".into(),
+            name: "Architecture".into(),
+            origin: None,
+        };
+        first.save_document(scope, &meta, 0, blank.clone()).unwrap();
+        meta.name = "Initialization".into();
+        second
+            .save_document(scope, &meta, 1, blank.clone())
+            .unwrap();
+        assert!(first.delete(scope, &meta.id, 1).is_err());
+        assert!(first.save_document(scope, &meta, 1, blank.clone()).is_err());
+        assert_eq!(first.list(scope).unwrap()[0].name, "Initialization");
+        let mut draft = CanvasBoardMeta {
+            origin: Some("answer:1".into()),
+            ..meta.clone()
+        };
+        assert!(first
+            .save_document(scope, &draft, 2, blank.clone())
+            .is_err());
+        draft.id = "draft-1".into();
+        first
+            .save_document(scope, &draft, 0, blank.clone())
+            .unwrap();
+        first
+            .save_document(GLOBAL_SCOPE, &draft, 0, blank.clone())
+            .unwrap();
+        draft.id = "draft-2".into();
+        assert!(second
+            .save_document(scope, &draft, 0, blank.clone())
+            .unwrap_err()
+            .starts_with("CANVAS_REVISION_CONFLICT:"));
+        assert!(second.delete(GLOBAL_SCOPE, &meta.id, 2).is_err());
+        assert!(first.load_document(scope, "../another").is_err());
+        assert!(first.list("relative").is_err());
+        second.delete(scope, &meta.id, 2).unwrap();
+        assert!(first.save_document(scope, &meta, 2, blank.clone()).is_err());
+        assert_eq!(first.list(scope).unwrap().len(), 1);
+        assert_eq!(first.list(GLOBAL_SCOPE).unwrap().len(), 1);
+        for name in ["", "\n", &"X".repeat(121)] {
+            meta.name = name.into();
+            assert!(first.save_document(scope, &meta, 0, blank.clone()).is_err());
+        }
     }
 
     #[test]

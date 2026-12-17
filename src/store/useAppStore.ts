@@ -22,6 +22,7 @@ import { MAX_CONCURRENT_MANAGED_WORKSPACE_SESSIONS } from "../lib/mainSelfContro
 import { createRuntimeV2ExecutionBlockerView, resolveRuntimeV2ExecutionBlocker, resolveRuntimeV2StructuredUserChoice, runtimeV2BlockerResumeIntent } from "./runtimeV2/executionBlocker";
 import { installRuntimeV2ExecutionDecisionReplay } from "./runtimeV2/executionDecisionReplay";
 import { reconcileRuntimeV2TimelineBlocks } from "./runtimeV2/projectionTimeline";
+import { restoreCompletedTranscriptTail } from "./runtimeV2/restoreCompletedTranscript";
 import { deriveStreamSettings } from "../lib/providerLaneSettings";
 import { buildOpenAiCompatibleReasoningRequestExtras, extractProviderTokenUsage } from "../lib/streaming";
 import { beginProviderUsageAttempt, type ProviderUsageOwner } from "../lib/providerTokenUsage";
@@ -533,6 +534,7 @@ import {
   reconcileWorkspaceInstructionProjection,
 } from "./workspaceInstructionProjection";
 import { migrateLegacyQueuedMessageToWorkspaceTurn } from "./workspaceLegacyQueueMigration";
+import { isUnexecutedAdmissionError, reconcileRecoveredWorkspacePlaceholders } from "./workspaceInstructionRecovery";
 import {
   resolveWorkspaceInstructionActionDecision,
   resolveWorkspaceInstructionExecutionConsent,
@@ -1625,6 +1627,8 @@ export interface AppState {
       /** Opaque one-shot capability captured before visible UI state is cleared. */
 
       queuedUserMessageId?: string;
+      fromHistory?: true;
+      onQueuedReplayPreflight?: (settled: Promise<{ kind: string }>) => void;
       submissionOriginSessionKey?: string;
       remoteFeishu?: FeishuRemoteContext;
       skipAutoPlanHydration?: boolean;
@@ -3757,6 +3761,7 @@ export function normalizeSessionRuntimeSnapshot(
   snapshot = retireRemovedFeatures(snapshot);
   const expectedContainerSessionKey = String(options?.expectedSessionKey || "").trim();
   const expectedContainerEpoch = String(options?.expectedSessionEpoch || "").trim();
+  snapshot = reconcileRecoveredWorkspacePlaceholders(snapshot, expectedContainerSessionKey, expectedContainerEpoch);
   if (expectedContainerSessionKey && expectedContainerEpoch &&
     Array.isArray(snapshot.workspaceInstructionLedger) &&
     snapshot.workspaceInstructionLedger.some(entry => entry?.returnedToComposer)) {
@@ -3858,6 +3863,13 @@ export function normalizeSessionRuntimeSnapshot(
     snapshot.runtimeV2Checkpoints,
     runtimeV2OwnerFence,
   );
+  if (options?.coldRestore && hasWorkspaceContainer && restoredWorkspaceKey && expectedContainerSessionKey && expectedContainerEpoch) {
+    const restored = restoreCompletedTranscriptTail(snapshot, restoredRuntimeV2Checkpoints, options.language || "zh", nextRestoredTaskBlockId);
+    if (restored) {
+      snapshot = { ...snapshot, ...restored };
+      rawTaskFlow = sanitizeTaskBlocksForPersist(restored.taskFlow);
+    }
+  }
   const candidateEmergencyTerminalEnvelopes =
     normalizeRuntimeV2EmergencyTerminalEnvelopeMap(
       snapshot.runtimeV2EmergencyTerminalEnvelopes,
@@ -5708,7 +5720,7 @@ function isSessionRuntimeActive(state: Pick<AppState, "currentWorkspace" | "curr
   return !!sessionKey && resolveSessionRuntimeKey(resolveSessionWorkspaceKey(state.currentWorkspace), state.currentSessionId) === sessionKey;
 }
 
-function resolveActiveSessionPlanLifecycleEpoch(
+export function resolveActiveSessionPlanLifecycleEpoch(
   state: Pick<AppState, "currentWorkspace" | "currentSessionId" | "sessionsByWorkspace">,
   sessionKey: string | null,
 ): string | null {
@@ -6388,6 +6400,12 @@ function getSessionRuntimeUiPatch(
   options: { resetPanels?: boolean; requireTranscript?: boolean } = {},
   projectHistory = createTerminalCredentialProjection(runtime),
 ): Partial<AppState> {
+  // Restore may itself have created terminal blocks or rebuilt a queue page.
+  // Advance the allocator from the published runtime, including hidden receipts.
+  syncTaskIdCounterFromBlocks(runtime.taskFlow);
+  for (const { receipt } of runtime.workspaceInstructionLedger || []) {
+    if (Number.isSafeInteger(receipt?.userBlockId)) taskIdCounter = Math.max(taskIdCounter, receipt.userBlockId);
+  }
   const normalizedRuntime = {
     ...runtime,
     lockedComposerCommand: runtime.lockedComposerCommand ?? null,
@@ -6559,6 +6577,21 @@ let taskIdCounter = 100; // Start high to avoid collision with mock data
 export function syncTaskIdCounterFromBlocks(blocks: TaskBlock[]): void {
   const maxId = blocks.reduce((highest, block) => Math.max(highest, Number(block.id) || 0), 0);
   taskIdCounter = Math.max(taskIdCounter, maxId, 100);
+}
+
+// A live admission can conclude before a workflow starts. Reserve IDs already
+// issued to live producers, then publish the IDs allocated by the deterministic
+// restore path before the next FIFO admission can run.
+function concludeLiveWorkspaceInstructionEntry(
+  input: Omit<Parameters<typeof concludeWorkspaceInstructionEntry>[0], "reservedTaskBlockIds">,
+  queue: WorkspaceTurnQueueState,
+) {
+  const conclusion = concludeWorkspaceInstructionEntry({
+    ...input,
+    reservedTaskBlockIds: [taskIdCounter, ...queue.entries.map(entry => entry.receipt.userBlockId)],
+  });
+  syncTaskIdCounterFromBlocks(conclusion.taskFlow);
+  return conclusion;
 }
 
 // ── Workspace Tree Cache ──────────────────────────────────────────────
@@ -14484,7 +14517,7 @@ export const useAppStore = create<AppState>()(
             const useChinese = /[^\x00-\x7F]/.test(
               terminalHead.instruction.payload.text,
             );
-            const conclusion = concludeWorkspaceInstructionEntry({
+            const conclusion = concludeLiveWorkspaceInstructionEntry({
               entry: terminalHead,
               sessionKey,
               taskFlow: state.taskFlow,
@@ -14500,10 +14533,7 @@ export const useAppStore = create<AppState>()(
                 ? "workspace_instruction_stale_claim_unverified"
                 : "workspace_instruction_stale_claim_owner_conflict",
               language: useChinese ? "zh" : "en",
-              reservedTaskBlockIds: queue.entries.map(
-                (entry) => entry.receipt.userBlockId,
-              ),
-            });
+            }, queue);
             const staleExactTurnOwnsControlPlane = !!inspection.owner &&
               state.currentTurnId === terminalHead.receipt.turnId;
             const staleActionOwnsControlPlane =
@@ -14847,6 +14877,7 @@ export const useAppStore = create<AppState>()(
           : [],
         knowledgeReferencesSnapshot: (head.instruction.payload.knowledgeReferences || []).map(reference => ({ ...reference })),
         submissionOriginSessionKey: sessionKey,
+        ...(head.instruction.source === "composer" && hints.fromHistory === true ? { fromHistory: true as const } : {}),
         ...(hints.planPurpose === "rules" || hints.planPurpose === "plan" ? { planPurpose: hints.planPurpose } : {}),
         ...(isPlanInterviewMode(hints.planInterviewMode) ? { planInterviewMode: hints.planInterviewMode } : {}),
         ...(sourcePlanDraft ? { sourcePlanDraft } : {}),
@@ -14933,7 +14964,7 @@ export const useAppStore = create<AppState>()(
         });
         if (removed.disposition !== "applied") return {};
         completed = true;
-        const conclusion = concludeWorkspaceInstructionEntry({
+        const conclusion = concludeLiveWorkspaceInstructionEntry({
           entry: activeHead,
           sessionKey,
           taskFlow: current.taskFlow,
@@ -14945,10 +14976,7 @@ export const useAppStore = create<AppState>()(
           forceRecovery: !!projectionConflictReason,
           recoveryReason: projectionConflictReason,
           language: current.config.language === "en" ? "en" : "zh",
-          reservedTaskBlockIds: activeQueue.entries.map(
-            (entry) => entry.receipt.userBlockId,
-          ),
-        });
+        }, activeQueue);
         return {
           workspaceTurnQueue: removed.state,
           taskFlow: conclusion.taskFlow,
@@ -15370,7 +15398,8 @@ export const useAppStore = create<AppState>()(
     planExecutionInstructionHash?: string;
 
     queuedUserMessageId?: string;
-    onQueuedReplayPreflight?: (settled: Promise<unknown>) => void;
+    fromHistory?: true;
+    onQueuedReplayPreflight?: (settled: Promise<{ kind: string }>) => void;
     submissionOriginSessionKey?: string;
     workspaceInstructionClaim?: WorkspaceInstructionDispatchClaim;
     adoptExistingTurn?: boolean;
@@ -16200,39 +16229,55 @@ export const useAppStore = create<AppState>()(
         });
       },
       startBlockingPreflight: (blockingPreflightEffect) => {
+        // A global resend has no durable FIFO claim. Only the same idle
+        // session generation may adopt it after the model returns.
+        const historyChat = options?.fromHistory && !blockingPreflightEffect.request.hasWorkspace;
+        const epoch = historyChat && resolveActiveSessionPlanLifecycleEpoch(state, sendOriginSessionKey);
+        const priorTurn = state.currentTurnId;
         const preflight = startSubmitBlockingPreflightEffect({
           effect: blockingPreflightEffect,
           runIntentPreflight: async (request) => {
             const usageOwner = blockingPreflightEffect.originalOptions?.workspaceInstructionClaim;
             const turnId = usageOwner?.turnId ?? null;
-            const onDiagnostic: NonNullable<Parameters<typeof runIntentPreflight>[0]["onDiagnostic"]> = (diagnostic) => logStoreEvent("intent_preflight_rejected", {
-              sessionKey: blockingPreflightEffect.sendOriginSessionKey,
-              turnId,
-              ...diagnostic,
-            });
             const turnNetworkRead = state.conversationTurns.find((turn) => turn.id === turnId)?.networkRead;
-            const preceding = state.conversationTurns.slice().reverse().find((turn) => turn.id !== turnId && turn.uiVisibility !== "internal");
+            // Pending FIFO rows and errors before workflow startup carry no
+            // investigation. Never skip a real intervening workflow or answer.
+            const currentIndex = state.conversationTurns.findIndex(turn => turn.id === turnId);
+            const history = state.conversationTurns.slice(0, currentIndex < 0 ? undefined : currentIndex)
+              .filter(turn => {
+                if (turn.uiVisibility === "internal" || isUnexecutedAdmissionError(turn)) return false;
+                const outcome = turn.runtimeOutcome;
+                // A Stop during intake synthesizes a cancellation Run. A
+                // started workflow, even a canceled one, still owns its place.
+                return !(options?.fromHistory && turn.workspaceInstructionReceiptId &&
+                  outcome?.resultKind === "canceled" && !outcome.parentRunId && outcome.runId?.startsWith("run-cancel-") &&
+                  !state.runtimeV2Checkpoints[turn.id] && !state.turnRuntimeCheckpoints[turn.id] &&
+                  !state.runtimeEvents.some(e => e.type === "run.started" && e.turnId === turn.id && e.runId !== outcome.runId));
+              });
+            const preceding = history[history.length - 1];
             const findings = preceding?.durableContext?.finalAssistantAnswer || preceding?.summary;
             const previousInvestigation = preceding && findings && ["success", "done"].includes(preceding.status) &&
+              (!preceding.runtimeOutcome || (preceding.runtimeOutcome.status === "completed" &&
+                preceding.runtimeOutcome.resultKind === "success")) &&
               resolveConversationTurnIntent(preceding) === "analyze"
               ? { turnId: preceding.id, request: preceding.userPrompt, findings } : undefined;
+            const intake = previousInvestigation
+              ? { ...request, previousRequest: previousInvestigation.request, previousInvestigation, usageOwner }
+              : { ...request, usageOwner };
             if (supportsOmlxFirstResponse(request.config) && !request.explicitIntent && !remoteFeishu &&
                 !images?.length && !attachedFilesSnapshot.length &&
                 !options?.knowledgeReferencesSnapshot?.length &&
                 !getWorkspaceEngineManualBinding(state.currentWorkspace) &&
                 !hasExplicitSkillInvocation(request.input) &&
                 !(turnNetworkRead?.enabled ?? state.webSearchEnabled)) {
-              const recentConversation = state.conversationTurns.filter((turn) =>
-                turn.id !== turnId && turn.uiVisibility !== "internal" &&
+              const recentConversation = history.filter((turn) =>
                 (turn.durableContext?.finalAssistantAnswer || ["success", "done", "completed_with_changes"].includes(turn.status))
               ).slice(-2).flatMap((turn) => [
                 { role: "user" as const, content: turn.userPrompt.slice(0, 1500) },
                 { role: "assistant" as const, content: (turn.durableContext?.finalAssistantAnswer || turn.summary || "").slice(0, 1500) },
               ].filter(({ content }) => !!content.trim()));
               const first = await runIntentFirstResponse({
-                ...request,
-                usageOwner,
-                previousInvestigation,
+                ...intake,
                 recentConversation,
                 mentionedPaths: mentionSnapshot,
                 offerWorkspaceReads: !!mentionSnapshot.length || blockingPreflightEffect.resolution.intent === "analyze",
@@ -16241,11 +16286,16 @@ export const useAppStore = create<AppState>()(
               });
               if (first || request.signal?.aborted) return first;
             }
-            return runIntentPreflight({ ...request, usageOwner, previousInvestigation, onDiagnostic });
+            return runIntentPreflight(intake);
           },
           getState: get,
           setState: set,
-          isSessionRuntimeActive,
+          isSessionRuntimeActive: historyChat ? (latest, key) =>
+            isSessionRuntimeActive(latest, key) && resolveActiveSessionPlanLifecycleEpoch(latest, key) === epoch &&
+            latest.currentTurnId === priorTurn && !latest.isGenerating && !latest.queuedUserMessage &&
+            (latest.agentStatus === "idle" || latest.agentStatus === "error") &&
+            latest.activeActionRequest?.status !== "pending" && !getPendingSessionCancellation(key)
+            : isSessionRuntimeActive,
           applyPreRunSessionPatch,
           concludeWithoutExecution: (action) => {
             const originalOptions = blockingPreflightEffect.originalOptions;
@@ -16270,14 +16320,13 @@ export const useAppStore = create<AppState>()(
                 },
               });
               if (removed.disposition !== "applied") return {};
-              const conclusion = concludeWorkspaceInstructionEntry({
+              const conclusion = concludeLiveWorkspaceInstructionEntry({
                 entry: head, sessionKey: claim.sessionKey,
                 taskFlow: current.taskFlow, conversationTurns: current.conversationTurns,
                 runtimeEvents: current.runtimeEvents,
                 resultKind: action.resultKind, summary: action.summary, timestampMs,
                 language: current.config.language === "en" ? "en" : "zh",
-                reservedTaskBlockIds: queue.entries.map((entry) => entry.receipt.userBlockId),
-              });
+              }, queue);
               concluded = true;
               return {
                 workspaceTurnQueue: removed.state,
@@ -16608,7 +16657,7 @@ export const useAppStore = create<AppState>()(
       turnTitle,
       preferredLanguage,
       preservePlanState,
-      preserveComposerDraft: !!options?.queuedUserMessageId,
+      preserveComposerDraft: !!options?.queuedUserMessageId || !!options?.fromHistory,
       preserveComposerMode: (!!options?.approvedPlanContinuation &&
         sessionGet().workspaceTurnQueue?.entries[0]?.instruction.source === "plan_adjustment") ||
         (isHidden && reuseCurrentTurn && !!existingTurn?.approvedPlanContinuation),
@@ -16721,6 +16770,7 @@ export const useAppStore = create<AppState>()(
       currentImages,
       mentionSnapshot,
       attachedFilesSnapshot,
+      preserveComposerDraft: !!options?.queuedUserMessageId || !!options?.fromHistory,
       runSessionKey,
       runWorkspace,
       runSessionId,

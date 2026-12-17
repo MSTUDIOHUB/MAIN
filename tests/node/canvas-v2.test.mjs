@@ -908,17 +908,33 @@ const comparison = {
 const asFence = payload => "```present_canvas\n" + JSON.stringify(payload) + "\n```";
 const replySource = { sessionKey: "project:42", turnId: "turn", messageId: "15" };
 
-test("explicit Canvas answers lead incidental tables without changing the saved block identities", () => {
+test("a regular Markdown table stays in the reply and never requests a Capsule, even if repeated as JSON", () => {
+  const md = "## Priorities\n\n| Priority | File |\n|---|---|\n| P0 | `Cache.cs` |";
+  const ordinary = parseCanvasDocument(md, "en");
+  assert.deepEqual(ordinary.blocks, []);
+  assert.equal(ordinary.markdown, md);
+  assert.equal(ordinary.tables[0].answer.title, "Priorities");
+  const explicit = asFence({ view: "table", title: "Plan", columns: ["Priority", "File"], rows: [["P0", "Cache.cs"]] });
+  assert.equal(parseCanvasDocument(explicit, "en").blocks[0].view, "table");
+  for (const mixed of [[md, explicit], [explicit, md]]) {
+    const result = parseCanvasDocument(mixed.join("\n\n"), "en");
+    assert.equal(result.markdown, md);
+    assert.deepEqual(result.blocks, []);
+    assert.equal(result.tables.length, 1);
+  }
+});
+
+test("explicit Canvas answers exclude incidental tables without changing the saved block identities", () => {
   const table = "## Modules\n| Name |\n| --- |\n| App |";
   const visual = asFence({ view: "diagram", title: "Module calls",
     nodes: [{ id: "a", title: "App" }, { id: "b", title: "Core" }], edges: [{ from: "a", to: "b" }] });
   const combined = parseCanvasDocument([table, visual, asFence(comparison)].join("\n\n"), "zh");
-  assert.deepEqual(combined.blocks.map(b => b.view), ["diagram", "compare", "table"]);
+  assert.deepEqual(combined.blocks.map(b => b.view), ["diagram", "compare"]);
   assert.equal(combined.markdown, table);
-  assert.equal(combined.blocks[2].id, parseCanvasDocument(table, "zh").blocks[0].id);
+  assert.equal(combined.tables[0].answer.id, parseCanvasDocument(table, "zh").tables[0].answer.id);
   assert.match(combined.blocks[0].id, /^visual-1-/);
   const crowded = parseCanvasDocument([...Array(9).fill(table), visual].join("\n\n"), "en");
-  assert.equal(crowded.blocks.length, 8);
+  assert.equal(crowded.blocks.length, 1);
   assert.equal(crowded.blocks[0].view, "diagram");
   assert.equal(crowded.markdown.includes("present_canvas"), false);
 });
@@ -932,12 +948,12 @@ test("fenced visual answers keep the conclusion, auto-detect real Markdown block
   assert.equal(doc.markdown.includes("present_canvas"), false);
   assert.match(doc.markdown, /建议先尝试/);
   assert.match(doc.markdown, /flowchart/);
-  assert.deepEqual(doc.blocks.map(block => block.view), ["compare", "table", "mermaid"]);
-  assert.deepEqual(doc.blocks[1].rows, [["初速", "5.2 | 6"]]);
-  assert.equal(doc.blocks[1].title, "参数");
-  assert.equal(doc.blocks[2].title, "路线");
+  assert.deepEqual(doc.blocks.map(block => block.view), ["compare", "mermaid"]);
+  assert.deepEqual(doc.tables[0].answer.rows, [["初速", "5.2 | 6"]]);
+  assert.equal(doc.tables[0].answer.title, "参数");
+  assert.equal(doc.blocks[1].title, "路线");
   assert.deepEqual(doc.blocks.map(b => b.id), parseCanvasDocument(text, "en").blocks.map(b => b.id));
-  assert.equal(new Set(doc.blocks.map(b => b.id)).size, 3);
+  assert.equal(new Set([...doc.blocks, doc.tables[0].answer].map(b => b.id)).size, 3);
   assert.match(answer$.canvasAnswerMarkdown(doc.blocks[0], 0), /5.2 m\/s/);
   assert.doesNotMatch(answer$.canvasAnswerMarkdown(doc.blocks[0], 0), /延长滞空/);
 });
@@ -1002,7 +1018,7 @@ test("a visual reply is pinned once per block, never replaces edits, and coexist
 });
 
 test("visual loops are labels only, excluded from upstream references, execution and copies, removed with nodes", () => {
-  const { blocks: [diagram, table] } = parseCanvasDocument([
+  const { blocks: [diagram], tables: [{ answer: table }] } = parseCanvasDocument([
     asFence({ view: "diagram", title: "Transitions", nodes: [{id:"a",title:"A"},{id:"b",title:"B"}],
       edges:[{from:"a",to:"b",label:"enter"},{from:"b",to:"a",label:"retry"}] }),
     "", "|A|B|", "|-|-|", "|1|2|",

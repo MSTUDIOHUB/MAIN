@@ -36,6 +36,90 @@ function tool(state, name, { status = "succeeded", evidence = [{ id: `E${++id}`,
 }
 const answer = state => provider(state, { visibleText: "The requested source has been read; this is the complete answer." });
 
+test("a network capability accepts a direct source and closes the first answer after failed discovery", () => {
+  const requirement = requestedRuntimeV2NetworkRead("Compare the latest release notes", true);
+  assert.deepEqual(requirement, { kind: "requested_operation", channel: "network" });
+  const start = base(null, requirement);
+  assert.equal(outcome(answer(tool(start, "web_fetch")))?.resultKind, "success");
+  let state = tool(start, "web_search", { status: "failed", evidence: [], args: { query: "release" } });
+  state = tool(state, "web_fetch");
+  state = tool(state, "web_search", { status: "failed", evidence: [], args: { query: "history" } });
+  state = tool(state, "web_fetch", { args: { url: "https://example.test/releases" } });
+  assert.equal(outcome(state), null);
+  const settled = answer(state);
+  const result = outcome(runtime.replayRuntimeV2Events(settled.events));
+  assert.equal(result?.resultKind, "success");
+  assert.equal(result.finalMarkdown, settled.events.at(-1).result.visibleText);
+  assert.equal(runtime.decideNextCommands(settled, result)[0].kind, "finalize_turn");
+  assert.equal(settled.events.filter(e => e.type === "tool.completed" && e.status === "failed").length, 2);
+});
+
+test("an explicit search that failed can deliver an honest partial from a successful direct read", () => {
+  const requested = requestedRuntimeV2NetworkRead("Search the web for release notes", true);
+  assert.deepEqual(requested, web("web_search"));
+  const failed = tool(base(null, requested), "web_search", { status: "failed", evidence: [] });
+  const state = answer(tool(failed, "web_fetch"));
+  const result = outcome(state);
+  assert.equal(result?.resultKind, "partial");
+  assert.match(result.finalMarkdown, /搜索/);
+  assert.ok(result.finalMarkdown.includes(state.events.at(-1).result.visibleText));
+  const retry = tool(failed, "web_search", { args: { query: "different query" } });
+  assert.equal(outcome(answer(retry))?.resultKind, "success");
+  assert.equal(outcome(answer(tool(failed, "web_fetch", { receiptOrigin: "replayed" }))), null);
+  assert.equal(outcome(answer(tool(failed, "web_fetch", { evidence: [] }))), null);
+});
+
+test("unmet web requirements get one corrective opportunity and cannot loop on full answers", () => {
+  const required = requestedRuntimeV2NetworkRead("Read https://example.test/one and https://example.test/two", true);
+  const first = answer(tool(base(null, required), "web_fetch", { args: { url: required.targetUrls[0] } }));
+  assert.equal(outcome(first), null);
+  const correction = runtime.decideNextCommands(first)[0];
+  assert.equal(correction.payload.webReadGap, "sources");
+  const { providerModeInstruction } = load("src/store/runtimeV2/executionProviderInstruction.ts");
+  const instruction = providerModeInstruction(correction, "", {
+    hasReadFile: false, hasMutation: false, hasSpawnSubagent: false, hasWaitSubagents: false,
+  });
+  assert.match(instruction, /web_fetch/);
+  assert.match(instruction, /URL/);
+  const second = answer(first);
+  assert.equal(outcome(second)?.resultKind, "partial");
+  assert.match(outcome(second).finalMarkdown, /网址/);
+  assert.equal(outcome(answer(tool(first, "web_fetch", { args: { url: required.targetUrls[1] } })))?.resultKind, "success");
+  const failed = answer(tool(base(), "web_fetch", { status: "failed", evidence: [] }));
+  assert.equal(outcome(failed), null);
+  assert.equal(outcome(answer(failed))?.resultKind, "blocked");
+  assert.ok(!outcome(answer(failed)).finalMarkdown.includes(failed.events.at(-1).result.visibleText));
+});
+
+test("network disabled, empty and replayed receipts never turn an ungrounded repeated answer into a fact", () => {
+  const start = base();
+  for (const issue of [{ receiptOrigin: "replayed" }, { evidence: [] },
+    { evidence: [{ id: "unversioned", kind: "tool", target: "web", version: null }] }]) {
+    const first = answer(tool(start, "web_fetch", issue));
+    assert.equal(outcome(first), null);
+    const afterFeedback = answer(runtime.replayRuntimeV2Events(first.events));
+    assert.equal(outcome(afterFeedback)?.resultKind, "blocked");
+  }
+  const offline = answer({ ...start, networkRead: { enabled: false, provider: "bing" } });
+  assert.equal(outcome(offline)?.resultKind, "blocked");
+  assert.match(outcome(offline)?.finalMarkdown, /未开启/);
+});
+
+test("fallback web sources cannot settle missing permission, real operation debt or an invalid final", () => {
+  const requirement = requestedRuntimeV2NetworkRead("Compare releases", true);
+  const start = base(null, requirement);
+  const blocked = tool(start, "web_search", { status: "blocked", evidence: [] });
+  const command = tool(start, "run_command", { status: "failed", args: { command: "service status" } });
+  for (const prior of [blocked, command, base("behavioral", requirement)]) {
+    assert.equal(outcome(answer(answer(tool(prior, "web_fetch")))), null);
+  }
+  const observed = tool(start, "web_fetch");
+  assert.equal(outcome(provider(observed, { visibleText: "Partial text", diagnostics: [{code: "output_truncated"}] })), null);
+  const canceled = new AbortController();
+  canceled.abort();
+  assert.equal(runtimeV2ExecuteTerminalDecision({ aggregate: answer(observed), signal: canceled.signal }).resultKind, "canceled");
+});
+
 test("the exact real MDN ledger reaches one natural final through the production outcome/controller without new evidence", async () => {
   // Exact events 0..21 from the real failed run, ending at its first complete
   // 1651-character answer. No synthetic source/validation facts are appended.

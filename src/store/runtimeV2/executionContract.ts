@@ -87,7 +87,7 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
                 maxItems: RUNTIME_V2_CONTRACT_LIMITS.changeTargetsMaxItems,
                 items: { type: "string", maxLength: RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars },
                 description:
-                  `1-${RUNTIME_V2_CONTRACT_LIMITS.changeTargetsMaxItems} exact workspace-relative files owned by this change (each max ${RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars} chars; existing files must already have versioned source evidence). Use preserve for an investigated owner that must remain unchanged.`,
+                  `1-${RUNTIME_V2_CONTRACT_LIMITS.changeTargetsMaxItems} exact workspace-relative files (each max ${RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars} chars). Use one operation per file. Preserve leaves the entire file unchanged. For edits, put API constraints in the modify description.`,
               },
               change: {
                 type: "string",
@@ -109,7 +109,7 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
           minItems: 1,
           maxItems: RUNTIME_V2_CONTRACT_LIMITS.validationsMaxItems,
           description:
-            `1-${RUNTIME_V2_CONTRACT_LIMITS.validationsMaxItems} checks. Use assertion with file_assertions for static source checks, unity_playmode for Unity game interactions, browser for Web UI, or a finite test. Use desktop only when explicitly requested.`,
+            `1-${RUNTIME_V2_CONTRACT_LIMITS.validationsMaxItems} checks. Use assertion with file_assertions for static source checks, unity_playmode for Unity game interactions, browser for Web UI, or a finite test. MAIN already checks Unity C# changes with the project Editor, including batch mode when closed. For Unity compilation use source assertions alongside that automatic check. Do not add guessed shell builds of generated project files. Use desktop only when explicitly requested.`,
           items: {
             type: "object",
             properties: {
@@ -122,7 +122,7 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
                 type: "array",
                 minItems: 1,
                 maxItems: RUNTIME_V2_FILE_ASSERTION_MAX_ITEMS,
-                description: "Use with kind assertion and no command or cwd. All checks must pass. These checks are static only.",
+                description: "Static assertions only. No command or cwd. Check each implementation. All must pass.",
                 items: {
                   type: "object",
                   properties: {
@@ -353,7 +353,10 @@ export function validateRuntimeV2ExecutionContractSubmission(input: {
       );
       if (prior && prior[1] !== change.operation) {
         issues.push(
-          `${target} has conflicting ${prior[1]} and ${change.operation} operations.`,
+          `${target} has conflicting ${prior[1]} and ${change.operation} operations.` +
+            ([prior[1], change.operation].includes("preserve")
+              ? " Preserve leaves the entire file unchanged. Describe any behavior to keep in the change itself."
+              : ""),
         );
       }
       operationByTarget.set(target, change.operation);

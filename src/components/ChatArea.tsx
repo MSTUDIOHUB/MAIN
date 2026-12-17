@@ -8,10 +8,12 @@ import { IconArrowUp, IconAt, IconCheck, IconChevronDown, IconChevronRight, Icon
 import StudioHexCheckbox from "./StudioHexCheckbox";
 import TurnTaskProgressCard from "./TurnTaskProgressCard";
 import { renderCompactMarkdownInline, renderCompactMarkdownText } from "./compactMarkdown";
-import type { ExplicitTurnTaskInput } from "../lib/chat/turnTaskProgressModel";
+import { turnTaskStateLabel, type ExplicitTurnTaskInput } from "../lib/chat/turnTaskProgressModel";
 import ActionCard from "./ActionCard";
 import { renderChatFileReferences } from "./ChatFileLink";
 import Composer from "./Composer";
+import InterruptedMessage from "./InterruptedMessage";
+import { isInterruptedMessage } from "../store/interruptedMessage";
 import JobListCard from "./JobListCard";
 import MarkdownRenderer from "./MarkdownRenderer";
 import StreamingCursor from "./StreamingCursor";
@@ -41,7 +43,8 @@ import { deriveTurnProgressItems } from "../lib/turnProgress";
 import { useAppStore } from "../store/useAppStore";
 import { useEffectiveThemeMode } from "./useThemePalette";
 import { resolveRuntimeV2PlanReviewFromAggregate } from "../store/runtimeV2/workPlanAdapter";
-import { deriveRuntimeV2TurnTasks, isRuntimeV2ValidationAttempt, normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2";
+import { turnValidationSummary as summarizeTurnChecks, type TurnValidationSummary } from "../lib/chat/turnValidationSummary";
+import { deriveRuntimeV2TurnTasks, normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2";
 import { buildInterimCommentaryHistory, trimRepeatedInterimCommentary } from "../lib/runtime-v2/interimCommentary";
 import { hasRuntimeV2UnityProjectFragment } from "../lib/runtime-v2/unityCompilation";
 import { runtimeV2CompletedTurnElapsedSeconds } from "../lib/runtime-v2/terminal";
@@ -1002,7 +1005,7 @@ function TurnChangesCard({
   language: "zh" | "en";
   onOpenDiff: (taskId: number) => void;
   chatFontSize?: number;
-  validationSummary?: { passed: number; failed: number } | null;
+  validationSummary?: TurnValidationSummary | null;
 }) {
   const [expanded, setExpanded] = useState(false);
   if (entries.length === 0) return null;
@@ -1013,8 +1016,7 @@ function TurnChangesCard({
   const subText = language === "zh"
     ? `${totalExecutedEdits} 次修改`
     : `${totalExecutedEdits} edit${totalExecutedEdits > 1 ? "s" : ""}`;
-  const hasValidation = !!validationSummary && (validationSummary.passed > 0 || validationSummary.failed > 0);
-  const validationFailed = !!validationSummary && validationSummary.failed > 0;
+
 
   return (
     <div
@@ -1061,17 +1063,16 @@ function TurnChangesCard({
           )}
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          {hasValidation && (
+          {validationSummary && (
             <span
               className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${
-                validationFailed
+                validationSummary.level === "failed"
                   ? "border-[#f87171]/30 bg-[#f87171]/10 text-[#f87171]"
+                  : validationSummary.level === "pending" ? "border-amber-500/30 bg-amber-500/10 text-amber-500"
                   : "border-[#10b981]/30 bg-[#10b981]/10 text-[#34d399]"
               }`}
             >
-              {validationFailed
-                ? (language === "zh" ? "验证未通过" : "Checks failed")
-                : (language === "zh" ? "✓ 验证通过" : "✓ Verified")}
+              {validationSummary.level === "passed" ? "✓ " : ""}{validationSummary.compact}
             </span>
           )}
           <button
@@ -1674,7 +1675,7 @@ function TurnActivityDisclosure({
   renderItem: (item: any) => React.ReactNode;
   elapsedSeconds?: number;
   changedFileCount?: number;
-  validationSummary?: { passed: number; failed: number } | null;
+  validationSummary?: TurnValidationSummary | null;
   turnStatus?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -1700,20 +1701,17 @@ function TurnActivityDisclosure({
     : roundedElapsed > 0
       ? `${roundedElapsed}s`
       : "";
-  const validationText = validationSummary && (validationSummary.passed > 0 || validationSummary.failed > 0)
-    ? validationSummary.failed > 0
-      ? (language === "zh" ? "验证未通过" : "Checks failed")
-      : (language === "zh" ? "验证通过" : "Verified")
-    : "";
+  const validationText = validationSummary?.label;
   const isRunningState =
     currentStep?.status === "running" ||
     (isLive && (turnStatus === "executing" || turnStatus === "planning"));
   const hasFailedState =
     failedCount > 0 ||
-    (validationSummary?.failed || 0) > 0 ||
+    validationSummary?.level === "failed" ||
     turnStatus === "error" ||
     turnStatus === "failed";
   const hasWarningState =
+    validationSummary?.level === "pending" ||
     blockedCount > 0 ||
     turnStatus === "stopped_no_action" ||
     turnStatus === "paused";
@@ -1767,8 +1765,10 @@ function TurnActivityDisclosure({
             : archiveSummaryParts}
         </span>
         {issues && (
-          <span data-testid="turn-activity-issues" className="min-w-0 max-w-[50%] shrink-0 truncate font-medium text-[var(--surface-text-strong)]" title={issues}>
-            {issues}
+          <span className="min-w-0 max-w-[55%] shrink-0 truncate font-medium text-[var(--surface-text-strong)]"
+            title={language === "zh" ? `历次尝试累计，含重试前的记录 · ${issues}` : `All attempts, including earlier retries · ${issues}`}>
+            <span className="text-[var(--surface-text-muted)]">{language === "zh" ? "累计 " : "All attempts · "}</span>
+            <span data-testid="turn-activity-issues">{issues}</span>
           </span>
         )}
       </button>
@@ -1831,7 +1831,7 @@ function canvasReplyDocument(content: string, language: "zh" | "en") {
   const markdown = segments.filter(segment => segment.type === "text")
     .map(segment => sanitizeVisibleAssistantText(segment.content)).filter(Boolean).join("\n\n");
   const document = parseCanvasDocument(markdown, language);
-  return document.blocks.length ? document : null;
+  return document.blocks.length || document.tables?.length ? document : null;
 }
 
 function AgentContentBlock({
@@ -1872,6 +1872,10 @@ function AgentContentBlock({
     if (!eligible) return null;
     return canvasDocument === undefined ? canvasReplyDocument(rawContent, language) : canvasDocument;
   }, [eligible, canvasDocument, rawContent, language]);
+  const { sessionKey, turnId, messageId } = canvasSource ?? {};
+  const openTable = useCallback((answer: import("../lib/canvasAnswer").CanvasAnswerTable) => {
+    if (sessionKey && messageId) onOpenCanvasAnswer?.({ source: { sessionKey, turnId, messageId }, answer });
+  }, [sessionKey, turnId, messageId, onOpenCanvasAnswer]);
   const displaySourceContent = useMemo(() => visual?.markdown ??
     stripLeakedReasoning(sanitizeAssistantDisplayContent(rawContent)), [rawContent, visual]);
   const previewLimit = block.streaming ? STREAMING_AGENT_CONTENT_PREVIEW_CHARS : AGENT_CONTENT_PREVIEW_CHARS;
@@ -2021,6 +2025,8 @@ function AgentContentBlock({
                 sourceId={`agent-${block.id}-${segIdx}`}
                 presentation={block.visibility === "assistant_update" ? "assistant_update" : "document"}
                 linkWorkspaceFiles
+                canvasTables={visual?.tables}
+                onOpenTable={visual?.tables ? openTable : undefined}
               />
             );
           })
@@ -2126,7 +2132,7 @@ function AgentContentBlock({
         style={{ fontSize: `${chatFontSize}px` }}
       >
         {innerBody}
-        {visual && !dockedCanvas && <CanvasAnswerCapsule
+        {!!visual?.blocks.length && !dockedCanvas && <CanvasAnswerCapsule
           blocks={visual.blocks} source={canvasSource} language={language} onOpen={onOpenCanvasAnswer}
           currentId={canvasPage} onPage={onCanvasPage} activeId={activeCanvasBlockId}
         />}
@@ -2898,8 +2904,6 @@ export default function ChatArea({
     ? planExecutionCapsuleProjection?.currentTaskId || null
     : null;
 
-  const capsuleCompletedCount = capsuleProgressItems.filter((item) => item.complete).length;
-  const capsuleProgress = capsuleProgressItems.length > 0 ? Math.round((capsuleCompletedCount / capsuleProgressItems.length) * 100) : 0;
   const capsuleBottom = "calc(var(--chat-composer-inset, 0px) + 12px)";
   const capsuleTurn = capsuleControlTurn || activeTurn;
   const capsuleTurnBlocks = capsuleTurn
@@ -3083,7 +3087,7 @@ export default function ChatArea({
   const selectVisualPage = useCallback((id: string) => setVisualPage({ key: visualKey, id }), [visualKey]);
   // Keep one card in the transcript flow. Moving it in and out on scroll changes
   // the scroll range and WebKit can clamp the viewport before it reaches the end.
-  const dockedCanvas = Boolean(recentVisual && !canvasMode && !shouldShowMainCapsule && !pendingRunDecision &&
+  const dockedCanvas = Boolean(recentVisual?.blocks.length && !canvasMode && !shouldShowMainCapsule && !pendingRunDecision &&
     !isStreaming && dismissedVisual !== visualKey);
   const openVisual = useCallback((target) => {
     setDismissedVisual(JSON.stringify([target.source.sessionKey, target.source.turnId, target.source.messageId]));
@@ -3102,8 +3106,10 @@ export default function ChatArea({
         .find(item => item.dataset.messageId === source.messageId);
       if (!target) return;
       pauseAutoScrollUntilRef.current = performance.now() + 250;
-      target.scrollIntoView({ block: "center" });
-      target.querySelector("[data-testid=open-canvas-answer]")?.focus({ preventScroll: true });
+      const table = Array.from(target.querySelectorAll<HTMLButtonElement>("[data-testid=markdown-table-canvas]"))
+        .find(button => button.dataset.blockId === canvasReturn.answer.id);
+      (table ?? target).scrollIntoView({ block: "center" });
+      (table ?? target.querySelector("[data-testid=open-canvas-answer]"))?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(frame);
   }, [activeSessionKey, canvasReturn]);
@@ -3113,11 +3119,26 @@ export default function ChatArea({
     const container = chatContainerRef.current;
     if (!container) return;
     const handleWheel = (event: WheelEvent) => {
-      if (event.ctrlKey) return;
+      if (event.defaultPrevented || event.ctrlKey || event.shiftKey) return;
       if (event.deltaY > 0) pauseAutoScrollUntilRef.current = 0;
       if (event.deltaY >= 0 || container.scrollTop <= 1) return;
+      if (followingLiveTurn) {
+        // An inner editor or scrolling code block owns its own wheel gesture.
+        for (let node = event.target; node instanceof Element && node !== container; node = node.parentElement) {
+          if (node.matches("input, select, textarea, [contenteditable=true]")) return;
+          if (node.scrollHeight > node.clientHeight && /^(auto|scroll)$/.test(getComputedStyle(node).overflowY)) return;
+        }
+      }
       pauseAutoScrollUntilRef.current = performance.now() + 100;
-      if (event.deltaY < -2) setIsAutoScroll(false);
+      if (event.deltaY >= -2) return;
+      // WebKit can drop the first native scroll while applying a live tail
+      // resize. Hand off pixel scrolling once, before releasing auto-follow.
+      if (followingLiveTurn && event.cancelable && event.deltaMode === WheelEvent.DOM_DELTA_PIXEL &&
+          Math.abs(event.deltaX) < -event.deltaY) {
+        event.preventDefault();
+        container.scrollBy({ top: event.deltaY, behavior: "instant" });
+      }
+      setIsAutoScroll(false);
     };
     // While following live output, WebKit must deliver the wheel event before
     // scrolling so a pending resize cannot undo the first upward gesture.
@@ -3163,7 +3184,7 @@ export default function ChatArea({
     setActiveVisibleTurnId(visibleConversationTurns.at(-1)?.id || null);
   }, [isAutoScroll, visibleConversationTurns]);
 
-  const jumpToLatest = (event: React.MouseEvent<HTMLButtonElement>) => {
+  const jumpToLatest = (event?: React.MouseEvent<HTMLButtonElement>) => {
     const el = chatContainerRef.current;
     if (!el) return;
 
@@ -3172,7 +3193,7 @@ export default function ChatArea({
     el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
     lastScrollTopRef.current = el.scrollTop;
     setIsAutoScroll(true);
-    if (event.currentTarget.matches(":focus-visible")) el.focus({ preventScroll: true });
+    if (event?.currentTarget.matches(":focus-visible")) el.focus({ preventScroll: true });
   };
 
   const togglePanelTab = useCallback((tab: "plan" | "diff" | "terminal" | "subagents" | "file") => {
@@ -3206,7 +3227,7 @@ export default function ChatArea({
     openRightPanelTab(tab);
   }, [canvasMode, closeFilePanel, closeRightPanel, currentWorkspace, openFileTreePanel, openRightPanelTab, openSubagentsPanel, rightPanelTab, showDiff, showFilePanel, showPlanPanel, showTerminal]);
 
-  const renderBlock = (block, index) => {
+  const renderBlock = (block, index, ownerTurn?: ConversationTurn) => {
     if (block.type === "user") {
       const existingContextItems = Array.isArray(block.contextItems) ? block.contextItems : [];
       const blockImages = Array.isArray(block.images)
@@ -3244,9 +3265,8 @@ export default function ChatArea({
       const visualContextProgress = hasImageContext
         ? visualContextProgressByTurnId.get(String(block.turnId || ""))
         : null;
-      return (
-        <div key={`${block.id}-${index}`} className="flex w-full justify-end">
-          <div className="theme-subtle-bg theme-subtle-border max-w-[85%] rounded-2xl rounded-tr-sm border p-4">
+      const bubble = (
+          <div className="theme-subtle-bg theme-subtle-border min-w-0 max-w-[85%] rounded-2xl rounded-tr-sm border p-4">
             {block.runtimeGuidance?.id && (
               <div
                 data-testid="runtime-guidance-record"
@@ -3306,8 +3326,19 @@ export default function ChatArea({
               />
             )}
           </div>
-        </div>
       );
+      if (ownerTurn && activeSessionKey && isInterruptedMessage(ownerTurn, block)) {
+        return (
+          <InterruptedMessage key={JSON.stringify([activeSessionKey, activeSessionEpoch, ownerTurn.id, block.id])}
+            sessionKey={activeSessionKey} sessionEpoch={activeSessionEpoch} turn={ownerTurn} block={block}
+            busy={composerRuntimeOwnerObserved || agentStatus === "running" || !!pendingRunDecision ||
+              activeActionRequest?.status === "pending" || !!workspaceTurnQueue?.entries.length}
+            language={language} fontSize={resolvedChatFontSize} onSendMessage={onSendMessage} onSent={jumpToLatest}>
+            {bubble}
+          </InterruptedMessage>
+        );
+      }
+      return <div key={`${block.id}-${index}`} className="flex w-full justify-end">{bubble}</div>;
     }
 
     if (block.type === "system") {
@@ -4143,15 +4174,7 @@ export default function ChatArea({
       language === "en" ? 52 : 42,
       language === "en" ? "Turn choice" : "本轮选择",
     );
-    const turnValidations = turnCheckpointAggregate
-      ? turnCheckpointAggregate.events.filter(isRuntimeV2ValidationAttempt)
-      : [];
-    const turnValidationSummary = turnValidations.length > 0
-      ? {
-          passed: turnValidations.filter((event) => event.passed).length,
-          failed: turnValidations.filter((event) => !event.passed).length,
-        }
-      : null;
+    const turnValidationSummary = summarizeTurnChecks(turnCheckpointAggregate, language);
     const turnRunWindow = resolveTurnRunTimeWindow({
       events: Array.isArray(runtimeEvents) ? runtimeEvents : [],
       turnId: turn.id,
@@ -4221,7 +4244,7 @@ export default function ChatArea({
         )}
 
         <div className={`${turnPresentation.showStateAnchor ? "mt-4 " : ""}space-y-4`}>
-          {userBlock ? renderBlock(userBlock, blocks.indexOf(userBlock)) : null}
+          {userBlock ? renderBlock(userBlock, blocks.indexOf(userBlock), turn) : null}
           {!turnPresentation.showStateAnchor && canToggleProcess && (
             <TurnProcessDisclosure
               collapsed={!isTurnExpanded}
@@ -5101,11 +5124,16 @@ export default function ChatArea({
                             size="sm"
                             className="mt-1"
                           />
-                          <div className={`min-w-0 text-[12px] leading-6 ${isLightThemeMode ? "text-[#18181b]" : "text-[#f5f5f5]"}`}>
+                          <div className={`min-w-0 flex-1 text-[12px] leading-6 ${isLightThemeMode ? "text-[#18181b]" : "text-[#f5f5f5]"}`}>
                             <div className="flex items-start gap-2">
                               <span className="mt-[2px] shrink-0 text-[12px] font-medium">{index + 1}.</span>
                               <div className="min-w-0 flex-1 [&_.markdown-body]:text-[12px] [&_.markdown-body]:leading-6 [&_.markdown-body_p]:mb-0 [&_.markdown-body_p]:text-inherit [&_.markdown-body_strong]:text-inherit [&_.markdown-body_code]:align-baseline">
                                 <MarkdownRenderer content={task.text} baseFontSize={12} linkWorkspaceFiles />
+                                {capsuleProgressMode === "execution" && turnTaskStateLabel(task.status, language) && (
+                                  <span className="text-[11px] text-[var(--surface-text-muted)]">
+                                    {turnTaskStateLabel(task.status, language)}
+                                  </span>
+                                )}
                                 {capsuleProgressMode === "plan" && task.validationStatus !== "none" && !task.complete && (
                                   <div className={`mt-1 text-[10px] leading-4 ${
                                     task.validationStatus === "user" ? "text-[#fbbf24]" : "text-[#93c5fd]"

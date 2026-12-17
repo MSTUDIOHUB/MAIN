@@ -731,7 +731,8 @@ test("a natural repair includes its exact prior investigation and omits the dupl
   const run = { sessionKey: prior.sessionKey, sessionEpoch: prior.sessionEpoch, turnId: prior.turnId,
     runId: "investigation-run", parentRunId: null, attemptId: "investigation-run" };
   const outcome = { resultKind: "success", reason: "answer_delivered", completedAt: 5, finalProjectionId: "final-investigation" };
-  const projection = { id: outcome.finalProjectionId, audience: "final", markdown: "Current iterator issue", kind: "final", dedupeKey: "investigation-final" };
+  const findings = "Current iterator issue\n" + "Long body\n".repeat(480) + "Last recommendation: keep a snapshot.";
+  const projection = { id: outcome.finalProjectionId, audience: "final", markdown: findings, kind: "final", dedupeKey: "investigation-final" };
   const events = [
     { type: "turn.admitted", turn: prior, strategy: "analyze", objective: "Inspect Timer", constraints: [], acceptanceCriteria: [] },
     { type: "run.started", run, phase: "observing" },
@@ -746,7 +747,8 @@ test("a natural repair includes its exact prior investigation and omits the dupl
   let captured;
   const harness = createHarness({ state: {
     runtimeV2Checkpoints: { investigation: checkpoint },
-    conversationTurns: [executionTurn({ id: "investigation", userPrompt: "Inspect Timer", summary: "Current iterator issue", status: "done" }), executionTurn({ userPrompt: "修复" })],
+    conversationTurns: [executionTurn({ id: "investigation", userPrompt: "Inspect Timer", summary: "Current iterator issue",
+      durableContext: { finalAssistantAnswer: findings }, status: "done" }), executionTurn({ userPrompt: "修复" })],
   }, input: {
     text: "修复", sourceInvestigationTurnId: "investigation", mentionSnapshot: [], attachedFilesSnapshot: [], shouldContinuePreviousTurnIntent: false,
     phaseRunners: { runRuntime: async ({ context }) => { captured = context; return true; } },
@@ -757,6 +759,8 @@ test("a natural repair includes its exact prior investigation and omits the dupl
   const actual = request.messages.filter(message => message.role !== "system");
   assert.equal(actual.length, 1);
   assert.match(actual[0].content, /Current iterator issue/);
+  assert.match(actual[0].content, /Last recommendation: keep a snapshot/);
+  assert.ok(!actual[0].content.includes("Long body\\n".repeat(240)));
   assert.match(actual[0].content, /Assets\/Timer\.cs/);
 });
 

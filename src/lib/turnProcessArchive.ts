@@ -188,6 +188,9 @@ function isLiveProcessCandidate(block: any): boolean {
   if (isPlanGenerationFailureBlock(block)) return false;
   if (block.type === "agent") {
     if (block.streaming || block.archivedProposal) return false;
+    // The live choice control owns the pending decision. Counting its anchor
+    // here would show a completed approval before the user has responded.
+    if (block.choiceRequest && block.options?.length) return false;
     if (isPlanCandidateBlock(block) && !isReviewablePlanBlock(block)) return false;
     return (
       block.hiddenProcess === true ||

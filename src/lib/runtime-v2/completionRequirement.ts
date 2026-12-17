@@ -6,12 +6,13 @@ import { normalizedEvidenceUrl } from "./readOnlyProgress";
 const NETWORK_REQUEST = /^(?:请\s*|帮我\s*)?(?:联网搜索|搜索网页|在线搜索|(?:打开|访问|抓取|读取)\s*(?:(?:以下|这个)?(?:网页|链接)\s*|https?:\/\/))|^(?:please\s+)?(?:(?:search|browse)\s+(?:the\s+)?(?:web|online)\b|(?:open|fetch|visit|read)\s+https?:\/\/|web_search\b|web_fetch\b)/i;
 
 export function requestedRuntimeV2NetworkRead(objective: string, networkRequired = false): Extract<RuntimeV2CompletionRequirement, { channel: "network" }> | undefined {
-  if (!networkRequired && !NETWORK_REQUEST.test(objective.trim())) return;
+  const explicit = NETWORK_REQUEST.test(objective.trim());
+  if (!networkRequired && !explicit) return;
   const targetUrls = [...new Set(Array.from(objective.matchAll(/https?:\/\/[^\s<>`"')\]，。！？；]+/gi),
     ([url]) => normalizedEvidenceUrl(url.replace(/[.,;!?]+$/, ""))))];
   return targetUrls.length > 0
     ? { kind: "requested_operation", channel: "network", toolName: "web_fetch", targetUrls }
-    : { kind: "requested_operation", channel: "network", toolName: "web_search" };
+    : { kind: "requested_operation", channel: "network", ...(explicit ? { toolName: "web_search" as const } : {}) };
 }
 
 const SELF_CONTROL_QUESTION_EXCLUSION = /^(?:does|can|how|why|what|whether|if|explain|describe)\b|^(?:请问|是否|有没有|能不能|可不可以|怎么|如何|为什么|说明|解释)|[？?]\s*$/i;

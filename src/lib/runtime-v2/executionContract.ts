@@ -125,7 +125,7 @@ function boundedString(value: unknown, max: number): string {
   return typeof value === "string" ? value.trim().slice(0, max) : "";
 }
 
-function normalizeTarget(
+export function normalizeContractTarget(
   value: unknown,
   maxChars: number = RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars,
 ): string {
@@ -169,7 +169,7 @@ function normalizeChanges(
       continue;
     }
     const targets = Array.isArray(record.targets)
-      ? [...new Set(record.targets.map((item) => normalizeTarget(item, limits.targetMaxChars)).filter(Boolean))]
+      ? [...new Set(record.targets.map((item) => normalizeContractTarget(item, limits.targetMaxChars)).filter(Boolean))]
         .slice(0, limits.changeTargetsMaxItems)
       : [];
     const change = boundedString(record.change, limits.changeDescriptionMaxChars);
@@ -218,8 +218,8 @@ function normalizeValidations(
       new Set(caseNames).size === caseNames.length && caseNames.every(name => typeof name === "string" && name.length <= limits.validationTestCaseNameMaxChars &&
         name === name.trim() && !/[;\u0000-\u001f\u007f]/.test(name)) ? [...caseNames].sort() as string[] : [];
     const testSourcePaths = Array.isArray(declaredTestPaths) && declaredTestPaths.length <= limits.validationTestSourcePathsMaxItems &&
-      declaredTestPaths.every(path => typeof path === "string" && path.length <= limits.targetMaxChars && normalizeTarget(path, limits.targetMaxChars))
-      ? [...new Set(declaredTestPaths.map((path) => normalizeTarget(path, limits.targetMaxChars)))].sort() : [];
+      declaredTestPaths.every(path => typeof path === "string" && path.length <= limits.targetMaxChars && normalizeContractTarget(path, limits.targetMaxChars))
+      ? [...new Set(declaredTestPaths.map((path) => normalizeContractTarget(path, limits.targetMaxChars)))].sort() : [];
     const fileAssertions = kind === "assertion" && !command && !cwd
       ? normalizeFileAssertions(record.file_assertions ?? record.fileAssertions) : null;
     validations.push({
@@ -246,7 +246,7 @@ export function normalizeFileAssertions(value: unknown): readonly RuntimeV2FileA
     const { path, operator, text } = entry as Record<string, unknown>;
     if (typeof path !== "string" || path.length > RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars || /[~*?\[\]{}:]/.test(path) ||
         !RUNTIME_V2_FILE_ASSERTION_OPERATORS.some(candidate => candidate === operator)) return null;
-    const target = normalizeTarget(path);
+    const target = normalizeContractTarget(path);
     if (!target) return null;
     const contentCheck = operator === "contains" || operator === "not_contains";
     if (contentCheck ? typeof text !== "string" || !text.length || text.length > RUNTIME_V2_FILE_ASSERTION_MAX_TEXT_CHARS : text !== undefined) return null;
@@ -351,7 +351,7 @@ export function collectRuntimeV2ExecutionContractRawIssues(
             issues.push({ field: `changes[${i}].targets[${j}]`, message: `Field \`changes[${i}].targets[${j}]\` must be a non-empty workspace-relative path.` });
           } else if (targetRaw.length > limits.targetMaxChars) {
             issues.push({ field: `changes[${i}].targets[${j}]`, message: `Field \`changes[${i}].targets[${j}]\` exceeds max ${limits.targetMaxChars} UTF-16 code units (got ${targetRaw.length}).` });
-          } else if (!normalizeTarget(targetRaw, limits.targetMaxChars)) {
+          } else if (!normalizeContractTarget(targetRaw, limits.targetMaxChars)) {
             issues.push({ field: `changes[${i}].targets[${j}]`, message: `Field \`changes[${i}].targets[${j}]\` is not a valid workspace-relative path (${targetRaw}).` });
           }
         });
@@ -437,7 +437,7 @@ export function collectRuntimeV2ExecutionContractRawIssues(
         issues.push({ field: `${fieldPrefix}.test_source_paths`, message: `Field \`${fieldPrefix}.test_source_paths\` exceeds max ${limits.validationTestSourcePathsMaxItems} items.` });
       } else {
         testPaths.forEach((p, j) => {
-          if (typeof p !== "string" || p.trim().length > limits.targetMaxChars || !normalizeTarget(p, limits.targetMaxChars)) {
+          if (typeof p !== "string" || p.trim().length > limits.targetMaxChars || !normalizeContractTarget(p, limits.targetMaxChars)) {
             issues.push({ field: `${fieldPrefix}.test_source_paths[${j}]`, message: `Field \`${fieldPrefix}.test_source_paths[${j}]\` is not a valid workspace-relative path.` });
           }
         });

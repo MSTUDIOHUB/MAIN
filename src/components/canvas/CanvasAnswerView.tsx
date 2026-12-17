@@ -154,8 +154,8 @@ export default function CanvasAnswerView(props: Props) {
   const metricKeys = answer.view === "compare"
     ? Array.from(new Set(answer.options.flatMap(item => Object.keys(item.metrics ?? {})))) : [];
   const boardAction = pinned
-    ? (zh ? `在「${boardName}」中定位已有节点并继续编辑` : `Continue editing existing nodes in ${boardName}`)
-    : (zh ? `将当前内容保存到「${boardName}」并进入画布编辑` : `Save this visual to ${boardName} and open the canvas editor`);
+    ? (zh ? "继续编辑这条回答的独立草稿" : "Continue editing existing nodes in the answer draft")
+    : (zh ? `在「${boardName}」中打开独立草稿，自动保存编辑` : `Open a separate, autosaved draft in ${boardName}`);
   const referenceLabel = option ? (zh ? `引用 ${option} 到会话` : `Quote ${option} in chat`)
     : selected === undefined ? (zh ? "引用到会话" : "Quote in chat") : (zh ? "引用所选内容" : "Quote selection");
   return <section className="canvas-answer-view" data-testid="canvas-answer-view" data-view={answer.view}

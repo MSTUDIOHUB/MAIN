@@ -442,7 +442,9 @@ export function projectCanceledTurn<TState extends CanceledTurnProjectionState>(
       (ownsActionRequest ? actionRequest.parentRunId : null) ||
       (ownsMarkerOwner ? marker.parentRunId : null) ||
       null
-    : ownerRunId;
+    // Stopping during intake has no parent Run. Match the event schema's
+    // null identity so the dispatcher can retire this exact canceled receipt.
+    : ownerRunId || null;
   const cancellationReason = ownerAbort
     ? ownerAbort.reason
     : input.reason;

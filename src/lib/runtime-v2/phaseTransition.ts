@@ -1,5 +1,5 @@
 import type { TurnAggregateV1 } from "./aggregate";
-import { unresolvedUnityEditorCheck, verifiedUnityConsoleRepair } from "./unityCompilation";
+import { requiresUnityCorrection, verifiedDirectUnityBuild, verifiedUnityConsoleRepair } from "./unityCompilation";
 import { isRuntimeV2EditorDiagnosticRepair } from "./editorConsoleEvidence";
 import { runtimeV2UnityPlayModeCovered } from "./unityPlayMode";
 import type {
@@ -15,7 +15,7 @@ import { deriveRuntimeV2ExecutionContract, RUNTIME_V2_FILE_ASSERTION_TOOL_NAME }
 import { analyzeValidationCommand, unityValidationInvocations } from "../validationContract";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { isRuntimeV2UnexecutedToolReceipt } from "./toolReceipt";
-import { hasPendingRuntimeV2ImplementationTasks } from "./turnTasks";
+import { hasPendingRuntimeV2ImplementationTasks } from "./turnTaskReceipt";
 import { deriveRuntimeV2PlanExecutionCoverage } from "./planExecution";
 import { approvedRuntimeV2PlanContinuation } from "./planContinuationBaseline";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
@@ -297,7 +297,8 @@ export function runtimeV2DirectExecuteContractCoverage(state: TurnAggregateV1) {
  * failed attempts may be superseded by this final workspace validation. */
 export function latestRuntimeV2DirectExecuteValidationSequence(state: TurnAggregateV1): number {
   const editor = verifiedUnityConsoleRepair(state);
-  return latestSequence([...currentDirectExecuteValidationPasses(state), ...(editor?.receipts ?? [])].map(event => event.sequence));
+  return Math.max(verifiedDirectUnityBuild(state)?.sequence ?? -1,
+    latestSequence([...currentDirectExecuteValidationPasses(state), ...(editor?.receipts ?? [])].map(event => event.sequence)));
 }
 
 export function runtimeV2DirectExecuteReadyForConclusion(state: TurnAggregateV1): boolean {
@@ -309,6 +310,7 @@ export function runtimeV2DirectExecuteReadyForConclusion(state: TurnAggregateV1)
   if (editor && !runtimeV2UnityPlayModeCovered(state)) return false;
   if (editor && !editor.requiresBehavioralValidation && !requirements.some(item => item === "behavioral" || item === "interaction") &&
       !contract) return true;
+  if (verifiedDirectUnityBuild(state)) return true;
   const passes = currentDirectExecuteValidationPasses(state);
   const currentSlots = contract ? new Set(runtimeV2ContractValidationAttempts(state, contract).values()) : null;
   const validPasses = passes.filter(event => (!currentSlots || currentSlots.has(event)) && (!editor?.requiresBehavioralValidation ||
@@ -433,7 +435,7 @@ export function summarizeRuntimeV2ExecuteEvidence(
       isRuntimeV2ValidationAttempt(event) &&
       event.passed &&
       event.sequence > latestMutationSequence
-    ).length + (editor?.receipts.length ?? 0),
+    ).length + (editor?.receipts.length ?? 0) + (verifiedDirectUnityBuild(state) ? 1 : 0),
     failedValidationCount: failedValidations.total,
     stalledValidationCount: failedValidations.stalled,
     failedOperationCount: state.events.filter((event) =>
@@ -549,7 +551,7 @@ export function decideRuntimeV2ExecutePhaseTransition(
       reason: "delegated_mutation_active",
     };
   }
-  const compilationFailed = unresolvedUnityEditorCheck(state)?.result.status === "failed";
+  const compilationFailed = requiresUnityCorrection(state);
   if (compilationFailed && state.phase === "validating") {
     return { from: "validating", to: "acting", reason: "validation_failed" };
   }
@@ -564,11 +566,11 @@ export function decideRuntimeV2ExecutePhaseTransition(
   ) {
     const latestPhaseMutationSequence = committedMutation && phaseEvents.includes(committedMutation) ? committedMutation.sequence : -1;
     const latestMutationSequence = Math.max(continued?.sequence ?? -1, committedMutation?.sequence ?? -1);
-    const latestValidationSequence = latestSequence(
+    const latestValidationSequence = Math.max(verifiedDirectUnityBuild(state)?.sequence ?? -1, latestSequence(
       state.events
         .filter(isRuntimeV2ValidationAttempt)
         .map((event) => event.sequence),
-    );
+    ));
     if (
       latestMutationSequence > latestValidationSequence &&
       !implementationPending &&

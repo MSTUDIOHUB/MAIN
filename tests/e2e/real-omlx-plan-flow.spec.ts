@@ -2459,7 +2459,7 @@ test.beforeEach(async ({ page }, testInfo) => {
       if (coldSessionRestore && cmd === "load_project_session_page") {
         throw new Error("Test bridge exposes the production SessionStore full-snapshot fallback.");
       }
-      if (cmd === "list_all_session_snapshots" || cmd === "list_legacy_session_files") return [];
+      if (cmd === "list_all_session_snapshots" || cmd === "list_legacy_session_files" || cmd === "list_canvas_boards") return [];
       if (cmd === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
       if (["save_plan_document", "read_plan_document", "list_plan_documents", "inspect_project_init_target", "commit_project_init", "inspect_workspace_engine_profile", "knowledge_list_bases", "knowledge_list_presets", "knowledge_bootstrap_preset", "knowledge_set_base_enabled", "knowledge_list_sources", "knowledge_create_base", "knowledge_import_source", "knowledge_search", "knowledge_get_excerpt"].includes(cmd)) {
         return await (window as any).__MAIN_E2E_NATIVE_TOOL(cmd, args || {});
@@ -2487,7 +2487,7 @@ test.beforeEach(async ({ page }, testInfo) => {
       if (planOnly && ["run_command", "write_file", "write_file_atomic", "write_file_create_new", "replace_in_file", "spawn_pty", "write_pty"].includes(cmd)) {
         throw new Error(`PLAN_ONLY_UNEXPECTED_EFFECT: ${cmd}`);
       }
-      if (productionTools && ["shell_permission_preflight", "run_command", "inspect_unity_source_fragment", "assert_workspace_files", "get_system_memory", "inspect_global_skill_package", "read_global_skill_package_file", "save_project_session", "load_project_session", "load_project_session_meta", "list_project_sessions"].includes(cmd)) {
+      if (productionTools && ["shell_permission_preflight", "run_command", "inspect_unity_source_fragment", "unity_compile_project", "unity_inspect_assemblies", "read_source_navigation", "assert_workspace_files", "get_system_memory", "inspect_global_skill_package", "read_global_skill_package_file", "save_project_session", "load_project_session", "load_project_session_meta", "list_project_sessions"].includes(cmd)) {
         return await (window as any).__MAIN_E2E_NATIVE_TOOL(cmd, args || {});
       }
       if (productionTools && ["browser_evaluate", "spawn_pty", "write_pty"].includes(cmd)) throw new Error(`PRODUCTION_TEST_CAPABILITY_UNAVAILABLE: ${cmd}`);
@@ -3314,7 +3314,8 @@ for (const completeProject of [false, true]) {
     if (completeProject) {
       await fs.mkdir(path.join(workspace, "ProjectSettings"));
       await fs.mkdir(path.join(workspace, "Packages"));
-      await fs.writeFile(path.join(workspace, "ProjectSettings/ProjectVersion.txt"), "m_EditorVersion: 6000.6.5f1\n");
+      const editorVersion = process.env.MAIN_DISPOSABLE_EDITOR_VERSION || "6000.6.5f1";
+      await fs.writeFile(path.join(workspace, "ProjectSettings/ProjectVersion.txt"), `m_EditorVersion: ${editorVersion}\n`);
       await fs.writeFile(path.join(workspace, "Packages/manifest.json"), '{"dependencies":{}}\n');
     }
     await page.goto("/?e2eScenario=real-omlx-plan-flow&workspaceConversation=1&model=" + encodeURIComponent(models[0]));
@@ -3323,8 +3324,7 @@ for (const completeProject of [false, true]) {
       const baseInvoke = host.__TAURI_INTERNALS__.invoke;
       const native: any[] = host.__UNITY_ACCEPTANCE_NATIVE__ = [];
       host.__TAURI_INTERNALS__.invoke = async (cmd: string, args: unknown) => {
-        const nativeCommand = ["read_source_navigation", "unity_compile_project"].includes(cmd);
-        const result = nativeCommand ? await host.__MAIN_E2E_NATIVE_TOOL(cmd, args) : await baseInvoke(cmd, args);
+        const result = await baseInvoke(cmd, args);
         if (["inspect_unity_source_fragment", "assert_workspace_files", "unity_compile_project"].includes(cmd)) native.push({ cmd, result });
         return result;
       };

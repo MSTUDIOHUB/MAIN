@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { IconColumns, IconInfo } from "./Icons";
 import type { TurnProgressItem } from "../lib/turnProgress";
+import { buildTurnTaskProgressModel, formatTurnTaskDetail } from "../lib/chat/turnTaskProgressModel";
 import { buildPlanTaskEvidenceAudit, isPlanTaskAwaitingBrowserValidation, isPlanTaskAwaitingExternalValidation, type PlanExecutionEvidenceEntry, type PlanStage, type PlanTask, type ReplyOption } from "../lib/workflowModels";
 import type { PendingRunDecision, PendingRunDecisionChoice } from "../lib/runIntent";
 import {
@@ -395,6 +396,10 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
   const isExpanded = hasExpandableContent;
   // endregion
   const completedCount = progressItems.filter((item) => item.complete).length;
+  const executionProgress = useMemo(() => activeProgressMode === "execution"
+    ? buildTurnTaskProgressModel({ tasks: executionSteps }) : null, [activeProgressMode, executionSteps]);
+  const appliedCount = executionProgress?.appliedCount ?? 0;
+  const progressDetail = executionProgress ? formatTurnTaskDetail(executionProgress, language) : "";
 
   const copy = useMemo(() => ({
     tasks: language === "zh" ? "任务" : "Tasks",
@@ -564,8 +569,10 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
             </span>
             <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] ${statusToneClass}`}>{resolvedStatus}</span>
             {hasTasks && (
-              <span data-testid={activeProgressMode === "execution" ? "execution-capsule-execution-badge" : "execution-capsule-plan-badge"} className="theme-plan-pill shrink-0 rounded-full border px-2 py-0.5 text-[10px]">
-                {activeProgressMode === "execution" ? copy.steps : copy.tasks} {completedCount}/{progressItems.length}
+              <span data-testid={activeProgressMode === "execution" ? "execution-capsule-execution-badge" : "execution-capsule-plan-badge"}
+                title={progressDetail || copy.taskSummary} className="theme-plan-pill shrink-0 rounded-full border px-2 py-0.5 text-[10px]">
+                {activeProgressMode === "execution" ? copy.steps : copy.tasks} {completedCount + appliedCount}/{progressItems.length}
+                {appliedCount > 0 && (language === "zh" ? ` · 已写入 ${appliedCount}` : ` · ${appliedCount} applied`)}
               </span>
             )}
             {canApprovePlan && (

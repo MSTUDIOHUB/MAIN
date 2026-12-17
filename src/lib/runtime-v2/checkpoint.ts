@@ -1,3 +1,4 @@
+import { verifiedV5AnswerEvents } from "./checkpointAnswerBudget";
 import { canonicalJson as stableJson, canonicalJsonWithEncodedObjects } from "../canonicalJson";
 import { sha256Hex } from "../sha256";
 import {
@@ -530,11 +531,17 @@ export function normalizeRuntimeV2Checkpoint(
   }
   if (!Array.isArray(value.events) || value.events.length === 0) return reject("events_missing");
   if (value.events.length > MAX_RUNTIME_V2_CHECKPOINT_EVENTS) return reject("event_budget_exceeded");
-  const replayed = replayRuntimeV2Events(value.events as RuntimeV2Event[]);
+  let replayed = replayRuntimeV2Events(value.events as RuntimeV2Event[]);
   if (!replayed) return reject("event_replay_rejected");
   if (!sameOwner(replayed.turn, owner)) return reject("replay_owner_mismatch");
-  const digest = runtimeV2AggregateDigest(replayed);
-  if (value.aggregateDigest !== digest) return reject("aggregate_digest_mismatch");
+  let digest = runtimeV2AggregateDigest(replayed);
+  if (value.aggregateDigest !== digest) {
+    if (value.aggregate !== undefined || value.scheduledCommands !== undefined) return reject("aggregate_digest_mismatch");
+    const events = verifiedV5AnswerEvents(replayed, value.aggregateDigest);
+    replayed = events && replayRuntimeV2Events(events);
+    if (!replayed) return reject("aggregate_digest_mismatch");
+    digest = runtimeV2AggregateDigest(replayed);
+  }
   if (
     value.aggregate !== undefined &&
     !sameJson(value.aggregate, replayed)

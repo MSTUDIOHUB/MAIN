@@ -79,6 +79,12 @@ test.beforeEach(async ({ page, answerText, globalAnswer, appearance }) => {
     const structureScans: string[] = [];
     Object.assign(window, { canvasFixture: { pickerCalls, metadataCalls, webFetchCalls, assetCalls, streamCalls, dependencyScans, structureScans } });
     const assetStorageKey = `${storagePrefix}assets`;
+    const boardKey = (scope: string, id: string) => storagePrefix + scope + (id === "default" ? "" : "::" + id);
+    const documents = (scope: string) => {
+      const prefix = storagePrefix + scope;
+      return Object.keys(sessionStorage).filter(key => key === prefix || key.startsWith(prefix + "::"))
+        .map(key => JSON.parse(sessionStorage.getItem(key)!) as StoredCanvasBoard);
+    };
     const readAssetMap = (): Record<string, { meta: Record<string, unknown>; content: Record<string, unknown> }> =>
       JSON.parse(sessionStorage.getItem(assetStorageKey) || "{}");
     const writeAssetMap = (map: Record<string, { meta: Record<string, unknown>; content: Record<string, unknown> }>) =>
@@ -286,16 +292,26 @@ test.beforeEach(async ({ page, answerText, globalAnswer, appearance }) => {
                 unresolved: 1, skipped: 0, truncated: false,
               };
             }
+            case "list_canvas_boards":
+              return documents(args.scope).map(({ id, name, origin }) => ({ id, name, origin }));
             case "load_canvas_board":
-              return JSON.parse(sessionStorage.getItem(storagePrefix + args.scope) || "null");
+              return JSON.parse(sessionStorage.getItem(boardKey(args.scope, args.boardId)) || "null");
+            case "delete_canvas_board":
             case "save_canvas_board": {
-              const key = storagePrefix + args.scope;
+              const key = boardKey(args.scope, args.meta?.id ?? args.boardId);
               const current = JSON.parse(sessionStorage.getItem(key) || "null") as StoredCanvasBoard | null;
               if ((current?.revision ?? 0) !== args.expectedRevision) {
                 throw new Error("CANVAS_REVISION_CONFLICT: Fixture revision changed.");
               }
+              if (command === "delete_canvas_board") {
+                sessionStorage.removeItem(key);
+                return;
+              }
+              if (args.meta.origin && documents(args.scope).some(doc => doc.id !== args.meta.id && doc.origin === args.meta.origin)) {
+                throw new Error("CANVAS_REVISION_CONFLICT: Fixture draft already exists.");
+              }
               const revision = args.expectedRevision + 1;
-              sessionStorage.setItem(key, JSON.stringify({ revision, board: args.board }));
+              sessionStorage.setItem(key, JSON.stringify({ ...args.meta, revision, board: args.board }));
               return revision;
             }
             case "ingest_canvas_asset_file": {
@@ -441,8 +457,11 @@ async function addNote(page: Page, title: string, markdown: string) {
   }
 }
 
-function readFixtureBoard(page: Page, scope: string): Promise<StoredCanvasBoard | null> {
-  return page.evaluate(key => JSON.parse(sessionStorage.getItem(key) || "null"), storagePrefix + scope);
+function readFixtureBoard(page: Page, scope: string, id?: string): Promise<StoredCanvasBoard | null> {
+  return page.evaluate(({ prefix, scope, id }) => {
+    const selected = id ?? localStorage.getItem("main.workbench.canvas.active:" + scope) ?? "default";
+    return JSON.parse(sessionStorage.getItem(prefix + scope + (selected === "default" ? "" : "::" + selected)) || "null");
+  }, { prefix: storagePrefix, scope, id });
 }
 
 async function getFlowNodeId(card: Locator): Promise<string> {
@@ -998,6 +1017,12 @@ const nativeDiagram = [
   "```",
 ].join("\n");
 
+const interactiveRates = [
+  "```present_canvas",
+  JSON.stringify({ view: "table", title: "Values", columns: ["Index", "Rate"], rows: [["1", "20"], ["2", "10"]] }),
+  "```",
+].join("\n");
+
 test.describe("a framework answer with a table before a requested relationship graph", () => {
   test.use({ viewport: { width: 870, height: 720 }, answerText: [
     "## Modules", "| Module | Type | Behavior |", "| --- | --- | --- |",
@@ -1007,9 +1032,8 @@ test.describe("a framework answer with a table before a requested relationship g
   test("the Capsule initially opens the explicit diagram, preserving access to the table", async ({ page }) => {
     const capsule = page.getByTestId("agent-explanation-capsule");
     await expect(capsule).toContainText("Input loop");
-    await capsule.getByRole("button", { name: "Next visual" }).click();
-    await expect(capsule).toContainText("Modules");
-    await capsule.getByRole("button", { name: "Previous visual" }).click();
+    await expect(capsule.getByRole("button", { name: "Next visual" })).toHaveCount(0);
+    await expect(page.getByTestId("markdown-table-canvas")).toHaveCount(1);
     await page.getByTestId("open-canvas-answer").click();
     await expect(page.getByTestId("canvas-answer-view")).toHaveAttribute("data-view", "diagram");
     const identifier = page.getByTestId("markdown-table").getByText("DataConfigManager", { exact: true });
@@ -1022,7 +1046,7 @@ test.describe("a framework answer with a table before a requested relationship g
 test.describe("long visual replies", () => {
   test.use({ viewport: { width: 1080, height: 720 }, answerText: [
     ...Array.from({ length: 30 }, (_, i) => `Module ${i + 1} reads the previous result before updating.`),
-    nativeDiagram, "## Values\n| Index | Rate |\n|---|---|\n| 1 | 20 |",
+    nativeDiagram, interactiveRates,
   ].join("\n\n") });
 
   test("scrolling and jumping back to the latest Canvas card keeps it above the composer", async ({ page }) => {
@@ -1065,7 +1089,7 @@ test.describe("long visual replies", () => {
 });
 
 test.describe("visual replies", () => {
-  test.use({ answerText: [nativeDiagram, "", "## Values", "| Index | Rate |", "|---|---|", "| 1 | 20 |", "| 2 | 10 |"].join("\n") });
+  test.use({ answerText: [nativeDiagram, interactiveRates].join("\n\n") });
 
   test("opens a specific block, preserves edits through reload, and never restores deleted nodes automatically", async ({ page }) => {
     const capsule = page.getByTestId("agent-explanation-capsule");
@@ -1104,6 +1128,10 @@ test.describe("visual replies", () => {
     await expect(page.getByTestId("composer-textarea")).toHaveValue(/2 \| 10/);
     await selectSurface(page, "MAIN");
     await expect(page.getByTestId("assistant-final").getByTestId("open-canvas-answer")).toBeVisible();
+    // Opening and closing the chat refits the viewport. Snapshot the table
+    // after leaving it, before opening the unrelated diagram.
+    const table = (await readFixtureBoard(page, studio))!;
+    expect(table.board.nodes.map(node => node.kind)).toEqual(["table"]);
     const result = page.getByTestId("canvas-answer-capsule");
     await expect(result).toContainText("Values");
     await result.getByLabel("Previous visual").click();
@@ -1122,7 +1150,7 @@ test.describe("visual replies", () => {
     await note.getByTestId("canvas-note-body-input").fill("User edit survives");
     await note.getByTestId("canvas-note-body-input").blur();
     await expect.poll(async () => (await readFixtureBoard(page, studio))?.board).toMatchObject({
-      edges: [], nodes: [{ kind: "table" }, { kind: "note", markdown: "User edit survives" }, { kind: "note" }],
+      edges: [], nodes: [{ kind: "note", markdown: "User edit survives" }, { kind: "note" }],
       visualEdges: [{ label: "update" }, { label: "next" }],
     });
     await page.reload();
@@ -1153,14 +1181,15 @@ test.describe("visual replies", () => {
     await expect(page.getByTestId("canvas-note-card")).toHaveCount(1);
     await clickCardHeader(note, "right");
     await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
-    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.nodes.length).toBe(1);
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.nodes.length).toBe(0);
     await expect(view).toHaveCount(0);
     await open.click();
     await expect(view).toBeVisible();
     await view.getByRole("heading", { name: "Input loop" }).press("Escape");
     await expect(view).toHaveCount(0);
     await expect(page.getByTestId("canvas-note-card")).toHaveCount(0);
-    expect((await readFixtureBoard(page, studio))?.board.nodes).toHaveLength(1);
+    expect((await readFixtureBoard(page, studio))?.board.nodes).toHaveLength(0);
+    expect(await readFixtureBoard(page, studio, table.id)).toEqual(table);
     expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls.length)).toBe(0);
   });
 
@@ -1258,6 +1287,8 @@ test.describe("visual replies", () => {
     const earlier = page.getByTestId("canvas-note-card").first();
     await earlier.getByRole("button", { name: "Select Earlier note" }).click();
     await expect(earlier).toHaveAttribute("data-selected", "true");
+    const original = (await readFixtureBoard(page, studio, "default"))!;
+    expect(original.board.nodes).toHaveLength(1);
     await page.getByTestId("open-canvas-answer").click();
     await page.getByRole("button", { name: "Files", exact: true }).click();
     await expect(page.getByTestId("file-panel")).toBeVisible();
@@ -1266,7 +1297,12 @@ test.describe("visual replies", () => {
     await expect(page.getByTestId("file-panel")).toBeHidden();
     await expect(page.getByTestId("canvas-inspector")).toBeHidden();
     await expect(page.getByTestId("canvas-note-card").last()).toBeInViewport();
+    await expect(page.getByText("Keep this note")).toHaveCount(0);
+    expect(await readFixtureBoard(page, studio, "default")).toEqual(original);
+    await page.getByTestId("canvas-library").click();
+    await page.getByTestId("canvas-library-boards").getByText("Studio").click();
     await expect(earlier).toContainText("Keep this note");
+    await expect(page.getByTestId("canvas-note-card")).toHaveCount(1);
   });
 
   test("keeps the preview usable while the board is unavailable and opens once after retry", async ({ page }) => {
@@ -1274,7 +1310,7 @@ test.describe("visual replies", () => {
       const bridge = (window as any).__TAURI_INTERNALS__;
       const invoke = bridge.invoke;
       bridge.invoke = (command: string, args: unknown) => {
-        if (command !== "load_canvas_board") return invoke(command, args);
+        if (command !== "list_canvas_boards") return invoke(command, args);
         bridge.invoke = invoke;
         return Promise.reject(new Error("Fixture board unavailable"));
       };
@@ -1629,6 +1665,239 @@ test.describe("Interactive import cycles", () => {
   });
 });
 
+const prioritiesMarkdown = [
+  "## Review priorities",
+  "| Priority | Module | Recommendation |",
+  "|---|---|---|",
+  "| P0 | `MFrameworkApp` | Check initialization order |",
+  "| P1 | `MEventBus` | Review subscriptions |",
+].join("\n");
+
+async function openMarkdownTable(page: Page) {
+  const table = page.getByTestId("markdown-table");
+  await table.hover();
+  const button = table.getByTestId("markdown-table-canvas");
+  await expect(button).toHaveAccessibleName("Open table in Canvas");
+  await button.click();
+  await expect(page.getByTestId("canvas-answer-view")).toHaveAttribute("data-view", "table");
+}
+
+async function nameCanvas(page: Page, action: "create" | "copy" | "rename", name: string) {
+  await page.getByTestId("canvas-current-document").click();
+  await page.getByTestId("canvas-library-" + action).click();
+  await page.getByTestId("canvas-library-name").fill(name);
+  await page.getByTestId("canvas-library-confirm").click();
+  await expect(page.getByTestId("canvas-library-dialog")).toHaveCount(0);
+  await expect(page.getByTestId("canvas-current-document")).toContainText(name);
+}
+
+async function switchDocument(page: Page, id: string) {
+  await page.getByTestId("canvas-library").click();
+  await page.getByTestId("canvas-library-dialog").locator(`[data-document-id="${id}"]`).click();
+  await expect(page.getByTestId("canvas-library-dialog")).toHaveCount(0);
+}
+
+test.describe("ordinary advice", () => {
+  test.use({ answerText: prioritiesMarkdown, viewport: { width: 1120, height: 760 } });
+
+  test("a Markdown table stays in the reply, including after a manual preview or reload", async ({ page }) => {
+    const table = page.getByTestId("markdown-table");
+    const checkInline = async () => {
+      await expect(table).toHaveCount(1);
+      await expect(table).toContainText("MFrameworkApp");
+      await expect(page.getByTestId("canvas-answer-capsule")).toHaveCount(0);
+      await expect(page.getByTestId("open-canvas-answer")).toHaveCount(0);
+      await expect(page.getByTestId("agent-explanation-capsule")).toHaveCount(0);
+    };
+    await checkInline();
+    await openMarkdownTable(page);
+    await expect(page.getByTestId("canvas-answer-view")).toContainText("Review priorities");
+    await page.getByTitle("Back to reply").click();
+    await expect(table.getByTestId("markdown-table-canvas")).toBeFocused();
+    await checkInline();
+    await page.reload();
+    await checkInline();
+    expect(await readFixtureBoard(page, studio)).toBeNull();
+    expect(await page.evaluate(() => (window as any).canvasFixture.streamCalls)).toEqual([]);
+  });
+
+  test("draft changes reach a chosen canvas only on confirmation, with no repeat import", async ({ page }) => {
+    await selectSurface(page, "MAIN Canvas");
+    await expect(page.getByText("Your canvas is empty")).toBeVisible();
+    await nameCanvas(page, "create", "Backlog");
+    await addNote(page, "Existing", "Preserve this");
+    const original = (await readFixtureBoard(page, studio))!;
+    await nameCanvas(page, "create", "Other");
+    const other = (await readFixtureBoard(page, studio))!;
+    await selectSurface(page, "MAIN");
+    await openMarkdownTable(page);
+    await page.getByTestId("open-full-canvas").click();
+    const first = page.getByTestId("canvas-table-cell").first();
+    await expect(first).toHaveValue("P0");
+    // The initial fit persists a viewport revision after measuring this card.
+    // Let it finish before comparing full snapshots across subsequent actions.
+    await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.viewport.zoom).toBeGreaterThan(1);
+    await first.fill("High");
+    await first.blur();
+    await expect.poll(async () => JSON.stringify((await readFixtureBoard(page, studio))?.board.nodes)).toContain("High");
+    await expect(page.getByTestId("canvas-note-card")).toHaveCount(0);
+    await expect(page.getByTestId("canvas-current-document")).toContainText("Draft");
+    const merge = async () => {
+      await page.getByTestId("canvas-library").click();
+      await expect(page.getByTestId("canvas-library-boards").getByRole("button")).toHaveCount(2);
+      await expect(page.getByTestId("canvas-library-drafts").getByRole("button")).toHaveCount(1);
+      await page.getByTestId("canvas-library-merge").click();
+      const target = page.getByTestId("canvas-library-destination");
+      await expect(target).toHaveValue("");
+      await expect(page.getByTestId("canvas-library-confirm")).toBeDisabled();
+      await target.selectOption(original.id);
+    };
+    await merge();
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("canvas-library-dialog")).toHaveCount(0);
+    expect(await readFixtureBoard(page, studio, original.id)).toEqual(original);
+    expect(await readFixtureBoard(page, studio, other.id)).toEqual(other);
+    const draft = (await readFixtureBoard(page, studio))!;
+    expect(draft.origin).toBeTruthy();
+    await merge();
+    await page.getByTestId("canvas-library-confirm").click();
+    await expect(page.getByTestId("canvas-current-document")).toHaveText("Backlog");
+    await expect(first).toHaveValue("High");
+    const merged = (await readFixtureBoard(page, studio))!;
+    expect(merged.id).toBe(original.id);
+    expect(merged.board.nodes).toHaveLength(2);
+    expect(merged.board.nodes[0]).toEqual(original.board.nodes[0]);
+    expect(merged.board.nodes[1].id).not.toEqual(draft.board.nodes[0].id);
+    await switchDocument(page, draft.id);
+    await merge();
+    await page.getByTestId("canvas-library-confirm").click();
+    await expect(page.getByTestId("canvas-library-dialog").getByRole("alert")).toContainText("already contains");
+    expect(await readFixtureBoard(page, studio, original.id)).toEqual(merged);
+    expect(await readFixtureBoard(page, studio, other.id)).toEqual(other);
+    expect(await readFixtureBoard(page, studio, draft.id)).toEqual(draft);
+  });
+
+  test("deleting the draft selects its saved copy and reopening the answer creates a fresh draft", async ({ page }) => {
+    await openMarkdownTable(page);
+    await page.getByTestId("open-full-canvas").click();
+    await expect(page.getByTestId("canvas-table-card")).toBeVisible();
+    const original = (await readFixtureBoard(page, studio))!;
+    await nameCanvas(page, "copy", "Priorities");
+    const copy = (await readFixtureBoard(page, studio))!;
+    await switchDocument(page, original.id);
+    await expect(page.getByTestId("canvas-current-document")).toContainText("Draft");
+    await page.getByTestId("canvas-library").click();
+    await page.getByTestId("canvas-library-delete").click();
+    await page.getByTestId("canvas-library-confirm").click();
+    await expect(page.getByTestId("canvas-current-document")).toHaveText("Priorities");
+    expect(await readFixtureBoard(page, studio, original.id)).toBeNull();
+    await selectSurface(page, "MAIN");
+    await openMarkdownTable(page);
+    await page.getByTestId("open-full-canvas").click();
+    await expect(page.getByTestId("canvas-current-document")).toContainText("Draft");
+    const recreated = (await readFixtureBoard(page, studio))!;
+    expect(recreated.origin).toEqual(original.origin);
+    expect(recreated.id).not.toEqual(original.id);
+    expect(await readFixtureBoard(page, studio, copy.id)).toEqual(copy);
+  });
+});
+
+test.describe("two identical tables", () => {
+  test.use({ answerText: [prioritiesMarkdown, prioritiesMarkdown].join("\n\n") });
+  test("each toolbar opens its own draft and neither table appears in the Capsule", async ({ page }) => {
+    const buttons = page.getByTestId("markdown-table-canvas");
+    await expect(buttons).toHaveCount(2);
+    await expect(page.getByTestId("open-canvas-answer")).toHaveCount(0);
+    const ids = await buttons.evaluateAll(items => items.map(item => item.getAttribute("data-block-id")));
+    expect(new Set(ids).size).toBe(2);
+    const open = async (i: number) => {
+      await buttons.nth(i).focus();
+      await buttons.nth(i).press("Enter");
+      await page.getByTestId("open-full-canvas").click();
+      await expect(page.getByTestId("canvas-table-card")).toHaveCount(1);
+      return (await readFixtureBoard(page, studio))!;
+    };
+    const first = await open(0);
+    await selectSurface(page, "MAIN");
+    const second = await open(1);
+    expect(second.id).not.toBe(first.id);
+    expect(second.name).not.toBe(first.name);
+    expect(JSON.parse(first.origin!).at(-1)).toBe(ids[0]);
+    expect(JSON.parse(second.origin!).at(-1)).toBe(ids[1]);
+    await page.getByTestId("canvas-library").click();
+    await expect(page.getByTestId("canvas-library-boards").getByRole("button")).toHaveCount(0);
+    await expect(page.getByTestId("canvas-library-drafts").getByRole("button")).toHaveCount(2);
+  });
+});
+
+test.describe("project canvases", () => {
+  test.use({ appearance: "light", viewport: { width: 1000, height: 640 } });
+  test("an unsuccessful save remains recoverable after opening another canvas", async ({ page }) => {
+    await selectSurface(page, "MAIN Canvas");
+    await expect(page.getByText("Your canvas is empty")).toBeVisible();
+    await nameCanvas(page, "create", "Notes");
+    const notes = (await readFixtureBoard(page, studio))!;
+    await page.evaluate(() => {
+      const bridge = (window as any).__TAURI_INTERNALS__;
+      const invoke = bridge.invoke;
+      bridge.invoke = (command: string, args: unknown) => {
+        if (command !== "save_canvas_board") return invoke(command, args);
+        bridge.invoke = invoke;
+        return Promise.reject(new Error("Fixture write unavailable"));
+      };
+    });
+    await addNote(page, "Local edit", "Recover this");
+    await expect(page.getByRole("alert")).toContainText("Fixture write unavailable");
+    await nameCanvas(page, "create", "Scratch");
+    const other = (await readFixtureBoard(page, studio))!;
+    await page.getByTestId("canvas-library").click();
+    const failed = page.getByTestId("canvas-library-boards").getByRole("button").filter({ hasText: "Notes" });
+    await expect(failed).toContainText("Retry needed");
+    await failed.click();
+    await expect(page.getByTestId("canvas-note-card")).toContainText("Recover this");
+    await page.getByRole("button", { name: "Retry", exact: true }).click();
+    await expect.poll(async () => (await readFixtureBoard(page, studio, notes.id))?.board.nodes[0]?.title).toBe("Local edit");
+    await page.reload();
+    await expect(page.getByTestId("canvas-note-card")).toContainText("Recover this");
+    expect(await readFixtureBoard(page, studio, other.id)).toEqual(other);
+  });
+  test("names and active selections persist per workspace, and deletion needs confirmation", async ({ page }) => {
+    await selectSurface(page, "MAIN Canvas");
+    await expect(page.getByText("Your canvas is empty")).toBeVisible();
+    await nameCanvas(page, "create", "Sketch");
+    await nameCanvas(page, "rename", "Startup");
+    const saved = (await readFixtureBoard(page, studio))!;
+    await nameCanvas(page, "copy", "Lifecycle");
+    const copy = (await readFixtureBoard(page, studio))!;
+    expect(copy.id).not.toBe(saved.id);
+    await page.reload();
+    await expect(page.getByTestId("canvas-current-document")).toHaveText("Lifecycle");
+    await page.getByTestId("workspace-sidebar").getByRole("button", { name: "Archive", exact: true }).click();
+    await expect(page.getByText("Your canvas is empty")).toBeVisible();
+    await nameCanvas(page, "create", "Lifecycle");
+    const archived = (await readFixtureBoard(page, archive))!;
+    expect(archived.id).not.toBe(copy.id);
+    await page.getByTestId("workspace-sidebar").getByRole("button", { name: "Studio", exact: true }).click();
+    await expect(page.getByTestId("canvas-current-document")).toHaveText("Lifecycle");
+    await page.getByTestId("canvas-library").click();
+    await page.getByTestId("canvas-library-rename").click();
+    await page.getByTestId("canvas-library-name").fill(" Startup ");
+    await page.getByTestId("canvas-library-confirm").click();
+    await expect(page.getByRole("alert")).toContainText("already uses");
+    await page.keyboard.press("Escape");
+    await page.getByTestId("canvas-library-delete").click();
+    await page.keyboard.press("Escape");
+    expect(await readFixtureBoard(page, studio, copy.id)).toEqual(copy);
+    await page.getByTestId("canvas-library-delete").click();
+    await page.getByTestId("canvas-library-confirm").click();
+    await expect(page.getByTestId("canvas-current-document")).toHaveText("Startup");
+    expect(await readFixtureBoard(page, studio, copy.id)).toBeNull();
+    expect(await readFixtureBoard(page, studio, saved.id)).toEqual(saved);
+    expect(await readFixtureBoard(page, archive, archived.id)).toEqual(archived);
+  });
+});
+
 const structureAnswer = [
   "Open the project structure locally.", "```present_canvas",
   JSON.stringify({ view: "structure", title: "Framework code" }), "```",
@@ -1636,10 +1905,10 @@ const structureAnswer = [
 
 const structureScans = (page: Page) => page.evaluate(() => (window as any).canvasFixture.structureScans);
 
-test.describe("C# structure answers", () => {
-  test.use({ answerText: structureAnswer });
+test.describe("MFramework project canvases", () => {
+  test.use({ answerText: [structureAnswer, prioritiesMarkdown].join("\n\n"), appearance: "black" });
 
-  test("MFramework project opens its native structure, follows initialization and unfolds direct implementations", async ({ page }) => {
+  test("follows native initialization and keeps a later advice table out of the saved code graph", async ({ page }) => {
     const workspace = process.env.MAIN_MFRAMEWORK_ROOT;
     test.skip(!workspace, "Set MAIN_MFRAMEWORK_ROOT to the Unity project or its UPM package and build runtime_tool_bridge.");
     const { invokeRuntimeToolBridge } = await import("./runtimeToolBridge");
@@ -1647,6 +1916,8 @@ test.describe("C# structure answers", () => {
       expect(path).toBe("");
       return invokeRuntimeToolBridge(workspace!, "canvas_code_structure", { path });
     });
+    await expect(page.getByTestId("canvas-answer-capsule")).toContainText("Framework code");
+    await expect(page.getByLabel("Next visual")).toHaveCount(0);
     await page.getByTestId("open-canvas-answer").click();
     const section = page.getByTestId("structure-assembly").filter({ hasText: "MStudio.MFramework.Runtime" }).first();
     await expect(section).toContainText("MStudio.MFramework.Foundation");
@@ -1670,10 +1941,49 @@ test.describe("C# structure answers", () => {
     await page.getByTestId("structure-expand").click();
     await expect(page.getByTestId("canvas-file-card")).toHaveCount(visible + 3);
     await expect.poll(async () => (await readFixtureBoard(page, studio))?.board.visualEdges?.length).toBe(visible + 2);
-    expect((await readFixtureBoard(page, studio))?.board.edges).toEqual([]);
+    const treeId = (await readFixtureBoard(page, studio))!.id;
+    await nameCanvas(page, "copy", "MFramework startup");
+    // Expansion fits the new group after React Flow measures the nodes. Compare
+    // both persisted versions once the user has finished saving the copy.
+    const tree = (await readFixtureBoard(page, studio, treeId))!;
+    expect(tree.board.edges).toEqual([]);
+    const project = (await readFixtureBoard(page, studio))!;
+    expect(project.origin).toBeNull();
+    expect(project.id).not.toBe(tree.id);
+    expect(project.board).toEqual(tree.board);
+    await selectSurface(page, "MAIN");
+    await openMarkdownTable(page);
+    expect(await readFixtureBoard(page, studio, project.id)).toEqual(project);
+    await page.getByTestId("open-full-canvas").click();
+    await expect(page.getByTestId("canvas-table-card")).toHaveCount(1);
+    await expect(page.getByTestId("canvas-file-card")).toHaveCount(0);
+    await expect(page.getByTestId("structure-trail")).toHaveCount(0);
+    const table = (await readFixtureBoard(page, studio))!;
+    expect(table.origin).toBeTruthy();
+    expect(table.origin).not.toBe(tree.origin);
+    expect(table.board.nodes.map(node => node.kind)).toEqual(["table"]);
+    await page.getByTestId("canvas-table-cell").first().fill("P2");
+    await page.getByTestId("canvas-table-cell").first().blur();
+    await expect.poll(async () => JSON.stringify((await readFixtureBoard(page, studio, table.id))?.board.nodes)).toContain("P2");
     expect(await structureScans(page)).toEqual([""]);
+    await page.reload();
+    await expect(page.getByTestId("canvas-table-cell").first()).toHaveValue("P2");
+    expect(await readFixtureBoard(page, studio, project.id)).toEqual(project);
+    expect(await readFixtureBoard(page, studio, tree.id)).toEqual(tree);
+    await switchDocument(page, project.id);
+    await expect(page.getByTestId("canvas-file-card")).toHaveCount(visible + 3);
+    await expect(page.getByTestId("canvas-table-card")).toHaveCount(0);
+    await expect(page.getByTestId("structure-trail")).toContainText("MGameEntry.Awake");
+    await page.getByTestId("open-canvas-answer").click();
+    await expect(page.getByTestId("canvas-current-document")).toContainText("Draft");
+    expect((await readFixtureBoard(page, studio))?.id).toBe(tree.id);
+    expect(await readFixtureBoard(page, studio, project.id)).toEqual(project);
+    expect(await structureScans(page)).toEqual([]);
   });
+});
 
+test.describe("C# structure answers", () => {
+  test.use({ answerText: structureAnswer });
   test("browses the local index, follows a method call and opens the line before quoting", async ({ page }) => {
     const open = page.getByTestId("open-canvas-answer");
     await expect(open).toHaveText("Explore in Canvas");

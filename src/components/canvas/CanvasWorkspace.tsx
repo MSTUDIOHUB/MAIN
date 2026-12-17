@@ -16,11 +16,11 @@ import {
   createWebNode, duplicateCanvasNode, getCanvasIncomingNodes,
   removeCanvasNodes, updateCanvasNode,
   type CanvasAssetMeta, type CanvasAssetNode, type CanvasBoard, type CanvasFileNode,
-  type CanvasNode, type CanvasNoteNode, type CanvasTableColumn, type CanvasTableNode,
+  type CanvasNode, type CanvasNoteNode, type CanvasPoint, type CanvasTableColumn, type CanvasTableNode,
   type CanvasTableRow, type CanvasToolNode,
   type CanvasWebNode,
 } from "../../lib/canvasBoard";
-import { pinCanvasAnswer, pinnedAnswerIds, type CanvasAnswerTarget } from "../../lib/canvasAnswer";
+import { pinnedAnswerIds, type CanvasAnswerTarget } from "../../lib/canvasAnswer";
 import { resolveWorkspaceFileDrag, WORKSPACE_FILE_MIME } from "../../lib/workspaceFileDrag";
 import CanvasAnswerView from "./CanvasAnswerView";
 import ComputeNodeCard from "./ComputeNodeCard";
@@ -51,7 +51,7 @@ import {
   registerStdioMcpServers, type MCPServer, type MCPTool,
 } from "../../lib/mcpClient";
 import {
-  IconCalculate, IconRelations, IconStructure, IconCanvas, IconCheck, IconClose, IconConversation, IconEdit, IconExpand, IconExternalLink, IconFile, IconFileCode, IconFolder,
+  IconCalculate, IconRelations, IconStructure, IconCanvas, IconCheck, IconChevronDown, IconClose, IconConversation, IconEdit, IconExpand, IconExternalLink, IconFile, IconFileCode, IconFolder,
   IconFileTable, IconFileText, IconGlobe, IconImageIcon, IconPlus,
   IconStop, IconTool, IconTrash, IconConnector, IconMinus, IconNote, IconPan, IconPaperclip, IconTableGrid,
 } from "../Icons";
@@ -72,6 +72,11 @@ import "./CanvasWorkspace.css";
 
 export interface CanvasWorkspaceProps extends FocusProps {
   answerTarget: CanvasAnswerTarget | null;
+  scopeName: string;
+  loading: boolean;
+  isDraft: boolean;
+  onOpenDraft: (target: CanvasAnswerTarget, layout?: readonly CanvasPoint[]) => void;
+  onOpenLibrary: () => void;
   sessionTitle: string;
   filesVisible: boolean;
   onToggleFiles: () => void;
@@ -1361,7 +1366,9 @@ function placeCard(
   return position;
 }
 
-function CanvasStatus({ boardName, copy, saving, error }: {
+function CanvasStatus({ boardName, copy, saving, error, draftLabel, onOpenLibrary }: {
+  draftLabel?: string;
+  onOpenLibrary?: () => void;
   boardName: string;
   copy: Copy;
   saving?: boolean;
@@ -1370,7 +1377,14 @@ function CanvasStatus({ boardName, copy, saving, error }: {
   return (
     <div className="canvas-heading">
       <span className="canvas-heading-icon"><IconCanvas className="canvas-glyph" aria-hidden="true" /></span>
-      <h2 title={boardName || copy.canvas}>{boardName || copy.canvas}</h2>
+      <h2 title={boardName || copy.canvas}>
+        {onOpenLibrary ? <button type="button" className="canvas-document-title" data-testid="canvas-current-document"
+          aria-haspopup="dialog" onClick={onOpenLibrary}>
+          <span>{boardName || copy.canvas}</span>
+          {draftLabel && <small>{draftLabel}</small>}
+          <IconChevronDown className="size-3.5" aria-hidden="true" />
+        </button> : boardName || copy.canvas}
+      </h2>
       {saving !== undefined && (
         <span className="canvas-save-status" role="status" data-error={error}>
           {error ? copy.saveFailed : saving ? copy.saving : copy.saved}
@@ -1469,6 +1483,7 @@ function applyToolRunResult(
 
 function CanvasSurface({
   board, boardName, workspace = "", config, language, canImportFiles, saving, error, onRetry,
+  isDraft, onOpenLibrary,
   onChange, onImportFiles, onImportExternalAssets = DEFAULT_IMPORT_ASSETS, onPreviewFile, onDraftFromNote,
   mcpServers, mcpDiscoveredTools, onOpenMcpSettings,
   location, answerTarget, onShowOriginal, focused, canFocus, onFocusChange, sessionTitle, filesVisible, onToggleFiles,
@@ -2813,7 +2828,8 @@ function CanvasSurface({
   return (
     <>
       <header className="canvas-topbar">
-        <CanvasStatus boardName={boardName} copy={copy} saving={saving} error={!!error} />
+        <CanvasStatus boardName={boardName} copy={copy} saving={saving} error={!!error}
+          onOpenLibrary={onOpenLibrary} draftLabel={isDraft ? (language === "zh" ? "草稿" : "Draft") : undefined} />
         {location && <button type="button" className="canvas-answer-board" data-testid="canvas-reopen-preview"
           onClick={onShowOriginal} title={location.answer.title}>
           {language === "zh" ? "查看原回答" : "Original answer"}
@@ -3218,7 +3234,7 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps) {
   const target = props.answerTarget;
   const [display, setDisplay] = useState<{ target: CanvasAnswerTarget; board: boolean }>();
   const [boardMounted, setBoardMounted] = useState(false);
-  const savedIds = target && props.board ? pinnedAnswerIds(props.board, target.source, target.answer.id) : [];
+  const savedIds = target && props.isDraft && props.board ? pinnedAnswerIds(props.board, target.source, target.answer.id) : [];
   const pinned = savedIds.length > 0;
   const showBoard = !target || (display?.target === target ? display.board : pinned);
   const preview = showBoard ? null : target;
@@ -3251,10 +3267,10 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps) {
   return (
     <section className="canvas-workspace" aria-label={copy.canvas} data-testid="canvas-workspace">
       {preview && original && <CanvasAnswerView key={JSON.stringify([preview.source, preview.answer.id])}
-        {...props} answer={original} pinned={pinned} loading={!props.board}
+        {...props} boardName={props.scopeName} answer={original} pinned={pinned}
         onOpenFullCanvas={(answer, layout) => {
-          if (!props.board || props.error) return;
-          if (!pinned) props.onChange(board => pinCanvasAnswer(board, preview.source, answer, layout));
+          if (props.loading || props.error) return;
+          props.onOpenDraft({ source: preview.source, answer }, layout);
           if (props.filesVisible) props.onToggleFiles();
           setDisplay({ target: preview, board: true });
           props.onFocusChange(props.canFocus);

@@ -356,7 +356,7 @@ async function performRuntimeV2ProviderRequest(
     clearCoverage: () => { input.live.latestProviderRequestSourceCoverage = []; },
   });
   const executeRequest = readOnly ? null : assembleExecuteRequest(canonicalDecisionConversation);
-  const nextRequestReadBudget = buildRuntimeV2NextRequestReadBudget({
+  const nextRequestReadBudget = input.tools.length === 0 ? undefined : buildRuntimeV2NextRequestReadBudget({
     ports: input.ports, live: input.live, command: input.command, aggregate, providerTools,
     canonicalDecisionConversation, providerEffectFacts, pruneStaleExamplesForAlternativeRecovery,
     readOnly, preferredValidation, budget, inputBudget, maxOutputTokens, needsConcludePrompt,

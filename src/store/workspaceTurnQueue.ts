@@ -251,7 +251,7 @@ function normalizeOptionalAttachments(
   return Object.freeze(normalized);
 }
 
-function normalizeInstructionPayload(value: unknown): WorkspaceInstructionPayload | null {
+export function normalizeInstructionPayload(value: unknown): WorkspaceInstructionPayload | null {
   if (!isRecord(value) || typeof value.text !== "string") return null;
   const images = normalizeOptionalStringArray(value.images);
   const contextMentions = normalizeOptionalStringArray(value.contextMentions);

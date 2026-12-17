@@ -510,6 +510,22 @@ test("chat history stays in place while reading and returns to the latest reply 
     .poll(async () => page.evaluate(() => (window as any).__CODELY_E2E__?.getSnapshot?.().tickCount ?? 0))
     .toBeGreaterThan(5);
 
+  // A scrollable block inside the answer must retain its native wheel action
+  // without moving the transcript or switching off live follow.
+  expect(await scroller.evaluate(el => {
+    const code = document.createElement("pre");
+    code.style.cssText = "position:absolute;height:40px;overflow-y:auto";
+    code.textContent = "code line\n".repeat(30);
+    el.append(code);
+    code.scrollTop = 120;
+    const before = el.scrollTop;
+    const native = code.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -50 }));
+    code.remove();
+    return native && el.scrollTop === before;
+  })).toBe(true);
+  await expectLatestAtDock();
+  await expect(jumpToLatest).toHaveCount(0);
+
   for (const theme of ["light", "dark", "black"] as const) {
     if (theme === "black") await page.setViewportSize({ width: 980, height: 720 });
     await page.evaluate((mode) => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);

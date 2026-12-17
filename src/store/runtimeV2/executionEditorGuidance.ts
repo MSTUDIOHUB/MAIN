@@ -1,5 +1,5 @@
 import type { TurnAggregateV1 } from "../../lib/runtime-v2/aggregate";
-import { deriveUnityCompilation, deriveUnityShaderImport, unresolvedUnityCompilation, unityCompilationMessage } from "../../lib/runtime-v2/unityCompilation";
+import { deriveUnityCompilation, deriveUnityShaderImport, hasRuntimeV2UnityProjectFragment, unresolvedUnityCompilation, unityCompilationMessage, unityCompilationTarget, unityErrorsOutsideDirectTargets } from "../../lib/runtime-v2/unityCompilation";
 import { freshRuntimeV2PipelineConsoleSample, isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorDiagnosticScope, runtimeV2EditorRepairInstruction } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { runtimeV2DirectExecuteReadyForConclusion } from "../../lib/runtime-v2/phaseTransition";
 import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, UNITY_CONSOLE_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
@@ -85,9 +85,21 @@ export function runtimeV2ExecutionEditorGuidance(aggregate: TurnAggregateV1 | nu
   const baseline = aggregate ? runtimeV2UnityRepairContext(aggregate).baseline?.result : undefined;
   const latestCompiler = deriveUnityCompilation(aggregate)?.receipt?.result;
   const compiler = (latestCompiler?.status === "passed" ? latestCompiler : unresolvedUnityCompilation(aggregate)?.result) ?? baseline;
-  const compilerGuidance = !compiler || compiler.status === "not_unity_project" ? ""
+  if (aggregate && compiler && unityErrorsOutsideDirectTargets(aggregate)) {
+    return { editorRepair: false, instruction: [
+      "Project compilation failed. All reported locations are outside the delivered change targets. This does not establish the cause. Keep the current scope and complete independent checks. Review each requested implementation against the actual edits, including multiple implementations in one file. A file-level match alone cannot prove coverage. Correct only concrete omissions in scope. Otherwise give the final answer now, including the compiler errors with file and line. Do not repeat edits or claim compilation passed.",
+      unityCompilationMessage(compiler),
+    ].join("\n") };
+  }
+  const scriptGuidance = !compiler && aggregate?.strategy === "execute" && !aggregate.workPlan &&
+    !hasRuntimeV2UnityProjectFragment(aggregate) && aggregate.evidence.some(item =>
+      item.kind === "source" && item.version && unityCompilationTarget(item.target, aggregate.turn.workspaceKey))
+    ? "MAIN automatically checks Unity script changes with the matching project Editor, using batch mode when closed. No manual Editor launch, log search or shell build is needed for Unity compilation. For static contracts use assertion with file_assertions on the intended code changes. Keep any separately required tests, including PlayMode, as separate checks."
+    : "";
+  const compilerGuidance = !compiler || compiler.status === "not_unity_project" ? scriptGuidance
     : compiler.status === "passed"
-      ? compiler === baseline ? "The current Editor reported no compiler errors in the baseline check. Use current evidence for any remaining Console issue." : "The workspace Editor compiled the latest script changes. Run any remaining checks required for this task."
+      ? compiler === baseline ? "The current Editor reported no compiler errors in the baseline check. Use current evidence for any remaining Console issue."
+        : "Unity compiled the current script changes successfully. Use this build receipt directly. Do not probe Editor logs, open another Editor or rerun a build to confirm it. Complete any remaining requested edits or separate tests, otherwise report the result now. Compilation alone does not test runtime behavior."
       : [
           compiler.status === "failed"
             ? "The bound Editor finished with a compilation failure. Inspect the reported source and assembly definitions using workspace tools, then make the smallest authorized edits. MAIN checks each committed script or asmdef version. The bound Console reader is a separate observation tool and cannot be registered as a finite shell command. Generated .csproj files and fixed waits cannot update the compile verdict. If a reviewed plan needs an additional exact file, propose it for review. PlayMode requires a passing compile."

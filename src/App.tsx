@@ -20,6 +20,7 @@ import KnowledgeModal from "./components/KnowledgeModal";
 import ThemeStyles from "./components/ThemeStyles";
 import CanvasDivider, { CANVAS_SURFACE_KEY, readCanvasRatio, storeCanvasRatio } from "./components/canvas/CanvasDivider";
 import { useCanvasBoard } from "./components/canvas/useCanvasBoard";
+import CanvasLibraryButton from "./components/canvas/CanvasLibraryButton";
 import type { CanvasAnswerTarget } from "./lib/canvasAnswer";
 import { evaluateCanvas, isLocalNode, localSnapshot } from "./lib/canvasCompute";
 import { addCanvasReply, canvasRelativeFilePath, getCanvasNoteFiles, type CanvasAssetMeta, type CanvasDraftRequest, type CanvasReplySource } from "./lib/canvasBoard";
@@ -665,12 +666,14 @@ function mergeSessionPage(
   previous: { taskFlow: TaskBlock[]; conversationTurns: any[] } | null,
   page: ProjectSessionPage,
 ) {
+  // Keep both owners of a legacy ID collision until receipt reconciliation.
+  const blockKey = (block: TaskBlock) => JSON.stringify([block.turnId, String(block.id)]);
   const blockMap = new Map<string, TaskBlock>();
   for (const block of previous?.taskFlow || []) {
-    blockMap.set(String((block as any).id), block);
+    blockMap.set(blockKey(block), block);
   }
   for (const block of page.messages || []) {
-    blockMap.set(String((block as any).id), block as TaskBlock);
+    blockMap.set(blockKey(block), block as TaskBlock);
   }
 
   const turnMap = new Map<string, any>();
@@ -715,8 +718,8 @@ function buildPagedRuntimePatch(entry: SessionTranscriptCacheEntry, fallbackStat
     resetPanels: true,
   });
   return {
-    ...restoredPatch,
     ...transcriptMetadata,
+    ...restoredPatch,
     taskFlow: restoredPatch.taskFlow || restoredTaskFlow,
     conversationTurns: restoredPatch.conversationTurns ||
       normalizeInterruptedConversationTurnsForRestore(
@@ -832,10 +835,15 @@ export default function App() {
   const activeCanvasTarget = canvasTarget?.source.sessionKey === activeSessionKey ? canvasTarget : null;
   const [canvasDraft, setCanvasDraft] = useState<CanvasDraftRequest | null>(null);
   const canvasDraftRequestId = useRef(0);
-  const canvas = useCanvasBoard(activeSessionScope, canvasMode && sessionMigrationReady, canvasLanguage);
+  const canvas = useCanvasBoard(activeSessionScope, canvasMode && sessionMigrationReady, canvasLanguage, activeCanvasTarget);
+  const [canvasLibraryOpen, setCanvasLibraryOpen] = useState(false);
+  const canvasScopeName = currentWorkspace
+    ? getWorkspaceDeleteLabel(activeSessionScope, workspaces, canvasLanguage)
+    : canvasLanguage === "en" ? "Global draft board" : "全局草稿板";
   const selectWorkbenchSurface = useCallback((nextCanvasMode: boolean) => {
     localStorage.setItem(CANVAS_SURFACE_KEY, nextCanvasMode ? "canvas" : "main");
     setCanvasMode(nextCanvasMode);
+    setCanvasLibraryOpen(false);
     setCanvasTarget(null);
     setCanvasFocused(false);
   }, []);
@@ -868,6 +876,7 @@ export default function App() {
     canvasDraftRequestId.current++;
     setCanvasDraft(null);
     setCanvasReturn(null);
+    setCanvasLibraryOpen(false);
     setCanvasTarget(null);
     setCanvasFocused(false);
   }, [activeSessionScope, currentSessionId]);
@@ -2008,10 +2017,10 @@ export default function App() {
     const submissionOriginSessionKey = visibleSessionKey;
     const contextMentionsSnapshot = queuedReplay
       ? [...(queuedReplay.contextMentions || [])]
-      : [...state.contextMentions];
+      : [...(submitOptions?.workspaceSubmissionPayloadSnapshot?.contextMentions ?? state.contextMentions)];
     const attachedFilesSnapshot = queuedReplay
       ? [...(queuedReplay.attachedFiles || [])]
-      : [...state.attachedFiles];
+      : [...(submitOptions?.workspaceSubmissionPayloadSnapshot?.attachedFiles ?? state.attachedFiles)];
     const knowledgeReferencesSnapshot = queuedReplay
       ? [...(queuedReplay.knowledgeReferences || [])]
       : [...(submitOptions?.workspaceSubmissionPayloadSnapshot?.knowledgeReferences || [])];
@@ -2040,7 +2049,7 @@ export default function App() {
         agentStatus: state.agentStatus,
         isGenerating: state.isGenerating,
       });
-      if (queuedReplay) return false;
+      if (queuedReplay || composerIntent?.fromHistory) return false;
       return !!state.queueUserMessage(submissionText, images, {
         afterTurnId: state.currentTurnId || undefined,
         contextMentions: contextMentionsSnapshot,
@@ -2063,9 +2072,10 @@ export default function App() {
       agentMessages: state.agentMessages.length,
     });
 
-    const dispatch = (onQueuedReplayPreflight?: (settled: Promise<unknown>) => void) => {
+    const dispatch = (onQueuedReplayPreflight?: (settled: Promise<{ kind: string }>) => void) => {
       const latest = useAppStore.getState();
       return latest.sendMessage(submissionText, images, {
+        ...(composerIntent?.fromHistory ? { fromHistory: true as const, onQueuedReplayPreflight } : {}),
         contextMentionsSnapshot,
         attachedFilesSnapshot,
         knowledgeReferencesSnapshot,
@@ -2097,6 +2107,18 @@ export default function App() {
         return useAppStore.getState().queuedUserMessage !== queuedReplay;
       }).finally(() => { replays.delete(queuedReplay.id); });
       replays.set(queuedReplay.id, replay);
+      return replay;
+    }
+    if (composerIntent?.fromHistory) {
+      const key = "history:" + visibleSessionKey;
+      const replays = pendingChatReplays.current;
+      if (replays.has(key)) return false;
+      let preflight: Promise<{ kind: string }> | undefined;
+      if (!dispatch(settled => { preflight = settled; })) return false;
+      if (!preflight) return true;
+      const replay = preflight.then(action => action.kind === "resume" || action.kind === "set_pending_decision")
+        .finally(() => { replays.delete(key); });
+      replays.set(key, replay);
       return replay;
     }
     scheduleRuntimeTask(() => dispatch());
@@ -2406,7 +2428,6 @@ export default function App() {
     };
     cacheSessionTranscript(sessionKey, nextEntry);
     const patch = buildPagedRuntimePatch(nextEntry, useAppStore.getState());
-    syncTaskIdCounterFromBlocks(patch.taskFlow);
     useAppStore.setState(patch);
     useAppStore.getState().saveCurrentRuntimeToSession();
     void useAppStore.getState().reconcileCurrentPlanFiles();
@@ -2596,7 +2617,6 @@ export default function App() {
     if (cachedTranscript && (cachedTranscript.taskFlow.length > 0 || cachedTranscript.conversationTurns.length > 0 || !targetHasPersistedTranscript)) {
       if (!canPublishRestore("transcript_cache")) return;
       const patch = buildPagedRuntimePatch(cachedTranscript, useAppStore.getState());
-      syncTaskIdCounterFromBlocks(patch.taskFlow);
       useAppStore.setState(patch);
       appendDebugLog("info", "session.restore", {
         sessionId: id,
@@ -2783,7 +2803,6 @@ export default function App() {
         restoredTaskFlow,
         scopeKey !== GLOBAL_CHAT_KEY,
       );
-      syncTaskIdCounterFromBlocks(restoredTaskFlow);
       if (!canPublishRestore("runtime_snapshot")) return;
       useAppStore.setState(buildRestoredSessionRuntimePatch({
         snapshot: {
@@ -4452,6 +4471,12 @@ export default function App() {
         activeSessionByWorkspace={activeSessionByWorkspace}
         sidebarWidth={activeSidebarWidth}
         canvasMode={canvasMode}
+        canvasLibrary={canvasMode && <CanvasLibraryButton
+          key={activeSessionScope} library={canvas.library} language={canvasLanguage}
+          workspaceName={canvasScopeName} global={!currentWorkspace}
+          open={canvasLibraryOpen} onOpenChange={setCanvasLibraryOpen}
+          onSelect={() => setCanvasTarget(null)}
+        />}
         onSelectWorkbenchSurface={selectWorkbenchSurface}
         workspaceStatuses={workspaceStatuses}
         sessionStatuses={sessionStatuses}
@@ -4516,8 +4541,12 @@ export default function App() {
         <div className="canvas-workbench-pane">
           <Suspense fallback={<p role="status" className="canvas-workbench-loading">{canvasLanguage === "en" ? "Loading canvas…" : "正在加载画布…"}</p>}>
             <CanvasWorkspace
-              key={activeSessionScope}
+              key={JSON.stringify([activeSessionScope, canvas.meta?.id])}
               board={canvas.board}
+              loading={canvas.loading}
+              isDraft={!!canvas.meta?.origin}
+              onOpenDraft={canvas.openDraft}
+              onOpenLibrary={() => setCanvasLibraryOpen(true)}
               answerTarget={activeCanvasTarget}
               onCloseAnswer={() => setCanvasTarget(null)}
               onReturnToReply={returnToCanvasReply}
@@ -4531,9 +4560,8 @@ export default function App() {
               }}
               canFocus={canFocusCanvas}
               onFocusChange={setCanvasFocused}
-              boardName={currentWorkspace
-                ? getWorkspaceDeleteLabel(activeSessionScope, workspaces, canvasLanguage)
-                : canvasLanguage === "en" ? "Global draft board" : "全局草稿板"}
+              boardName={canvas.meta?.name || canvasScopeName}
+              scopeName={canvasScopeName}
               workspace={currentWorkspace}
               config={config}
               language={canvasLanguage}

@@ -214,7 +214,13 @@ export function providerModeInstruction(
   );
   const recoveryStage = String(recoveryPressure?.stage || "").trim();
   const recoveringCompleteReply = recoveryPressure?.reason === "non_actionable_response";
-  const recoveryGuidance = recoveryPressure
+  const webReadGap = command.payload.webReadGap;
+  const recoveryGuidance = webReadGap ? [
+    webReadGap === "sources" ? "Some requested URLs lack usable receipts. Use web_fetch for the missing URLs."
+      : webReadGap === "search" ? "The requested web_search has no usable result. Try a focused search."
+        : "The web lookup lacks sufficient verified results. Try a relevant alternative source with web_search or web_fetch.",
+    "If no further source is accessible, state what remains unverified. Do not repeat the previous summary or claim an unavailable result.",
+  ].join(" ") : recoveryPressure
     ? recoveringCompleteReply
       ? `Previous response had no tool call (${String(recoveryPressure.reason)}). Use the actual prior result: take the next authorized action if work remains, give a complete final report when successful receipts cover the full request, or ask a focused question if user input is required.`
       : mode === "validate" && !toolSurface.validationCorrectionActive
@@ -280,7 +286,7 @@ export function providerModeInstruction(
       ? "Source evidence alone does not make its files mandatory edit targets. Safe reads remain available for a specific missing fact that blocks the next authorized action."
       : "",
     "Commands and external operations use their own authorization and result evidence, without an unrelated file-source lease or write obligation. For a command or external-operation task, a complete final report is appropriate when actual successful receipts cover the user's full request. A successful intermediate action does not require you to stop; file mutations still require subsequent matching validation.",
-    "When carrying out a multi-step repair or implementation (3+ actions or multiple files), call update_tasks alongside your first concrete tool call with 2-6 concise user-facing tasks (marking the active task in_progress) and update statuses to completed as you progress (and record_execution_contract may also be used after reading target sources to lock exact change targets); skip update_tasks for simple single-step operations, and never call update_tasks alone repeatedly without advancing the work.",
+    "For multi-step implementation or repair (3+ actions or multiple files), call update_tasks alongside the first concrete tool call. Give 2-6 short user-facing tasks with kind, known workspace-relative targets for reads and edits, and one active task in_progress. The checklist follows actual read, write and compiler results. Only revise it alongside useful work. After reading sources, record_execution_contract can lock exact changes and additional checks. Skip the list for simple operations.",
   ].filter(Boolean).join(" ");
   const validationGuidance = [
     toolSurface.validationCorrectionActive

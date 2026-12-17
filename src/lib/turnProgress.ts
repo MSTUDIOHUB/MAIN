@@ -1,6 +1,6 @@
 import { parsePlanJobs, type PlanJobItem } from "./planProposal";
 
-export type TurnProgressStatus = "pending" | "in_progress" | "completed" | "failed";
+export type TurnProgressStatus = "pending" | "in_progress" | "applied" | "completed" | "failed" | "blocked";
 
 export interface TurnProgressItem {
   id: string;

@@ -16,6 +16,9 @@ export interface UserContextItem {
   path?: string;
   status?: UserContextItemStatus;
   previewDataUrl?: string;
+  /** Message-scoped originals for resubmission, omitted by the persistence sanitizer. */
+  attachment?: AttachedFile;
+  knowledgeReference?: import("./knowledgeReferences").KnowledgeReference;
   /** Small persisted preview generated independently from the model input. */
   thumbnailDataUrl?: string;
 }
@@ -56,7 +59,8 @@ export function buildUserContextItems(input: {
     const id = reference.kind === "base" ? `knowledge:${reference.kbId}` : `knowledge:${reference.kbId}:${reference.sourceId}`;
     if (seen.has(id)) continue;
     seen.add(id);
-    items.push({ id, kind: "knowledge", label: reference.label || (reference.kind === "base" ? reference.kbId : reference.sourceId), status: "ready" });
+    items.push({ id, kind: "knowledge", label: reference.label || (reference.kind === "base" ? reference.kbId : reference.sourceId),
+      status: "ready", knowledgeReference: { ...reference } });
   }
 
   for (const mention of input.contextMentions || []) {
@@ -83,6 +87,7 @@ export function buildUserContextItems(input: {
     items.push({
       id,
       kind: "attachment",
+      attachment: { ...file },
       label: isCanvasFileReference(file) ? file.path : file.displayName || formatUserContextPathLabel(path, input.workspace),
       path,
       status: "ready",

@@ -1,0 +1,133 @@
+import type { TurnAggregateV1 } from "./aggregate";
+import { deriveRuntimeV2ExecutionContract, scheduledCommandsByKey } from "./executionContract";
+import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
+import { runtimeV2DirectExecuteReadyForConclusion } from "./phaseTransition";
+import { deriveUnityCompilation, runtimeV2UnityCompilationValidationFallback, unresolvedUnityEditorCheck } from "./unityCompilation";
+import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
+import { isRuntimeV2FileVersion, latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
+import { workspacePathsReferToSameFile } from "../workspacePaths";
+import { pendingTurnTaskTargets, taskChangeTargets, type latestTurnTaskReceipt, type RuntimeV2TurnTaskItem, type RuntimeV2TurnTaskStatus } from "./turnTaskReceipt";
+
+type TaskReceipt = NonNullable<ReturnType<typeof latestTurnTaskReceipt>>;
+
+/** Display only. The controller still uses the admitted contract, never the
+ * checklist, its prose, or these associations, to authorize and settle work. */
+function readProgress(state: TurnAggregateV1, list: TaskReceipt) {
+  const commands = scheduledCommandsByKey(state);
+  const readCalls = new Set<string>();
+  const sources: string[] = [];
+  for (const event of state.events) {
+    if (event.type !== "tool.completed" || event.status !== "succeeded") continue;
+    const command = commands.get(event.idempotencyKey);
+    if (command?.payload.toolName !== "read_file") continue;
+    const path = (command.payload.arguments as { path?: string } | undefined)?.path;
+    if (!path || !event.evidence.some(item => item.kind === "source" && item.version && isRuntimeV2FileVersion(item.version) &&
+        workspacePathsReferToSameFile(item.target, path))) continue;
+    sources.push(path);
+    if (event.run.runId === list.event.run.runId && typeof command.payload.toolCallId === "string") {
+      readCalls.add(command.payload.toolCallId);
+    }
+  }
+  // Older lists had no target metadata. A single active read in the same
+  // provider batch can advance only once every companion read has succeeded.
+  const active = list.tasks.filter(task => task.status === "in_progress");
+  const batch = typeof list.toolCallId === "string" && state.events.find(event =>
+    event.type === "provider.responded" && event.sequence < list.event.sequence &&
+    event.run.runId === list.event.run.runId && event.result.toolCalls.some(call => call.id === list.toolCallId));
+  const calls = batch && batch.type === "provider.responded"
+    ? batch.result.toolCalls.filter(call => call.id !== list.toolCallId) : [];
+  const batchComplete = calls.length > 0 && calls.every(call => call.name === "read_file" && readCalls.has(call.id));
+  return (task: RuntimeV2TurnTaskItem) => {
+    if (task.kind === "inspect" && task.targets?.length) {
+      return task.targets.every(path => sources.some(source => workspacePathsReferToSameFile(source, path)));
+    }
+    return active.length === 1 && task === active[0] && batchComplete &&
+      (task.kind === "inspect" || (!task.kind && /^(?:read\b|inspect\b|review\b|读取|查看|检查|审阅)/i.test(task.title)));
+  };
+}
+
+function verificationKind(task: RuntimeV2TurnTaskItem) {
+  if (task.kind) return task.kind === "compile" || task.kind === "verify" ? task.kind : undefined;
+  if (/^(?:编译|compile\b|recompile\b)/i.test(task.title)) return "compile";
+  if (/^(?:验证|运行测试|运行验证|verify\b|validate\b|run tests\b)/i.test(task.title)) return "verify";
+}
+
+function legacyChangeTarget(task: RuntimeV2TurnTaskItem, targets: readonly string[]) {
+  if ((task.kind && task.kind !== "change") || verificationKind(task) || /^(?:read\b|inspect\b|review\b|读取|查看|检查|审阅)/i.test(task.title)) return;
+  const words = new Set(task.title.split(/[^\p{L}\p{N}_$]+/u));
+  const matches = targets.filter(path => {
+    const stem = path.split("/").pop()?.replace(/\.[^.]+$/, "");
+    return stem && words.has(stem);
+  });
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+export function taskVerificationStatus(
+  state: TurnAggregateV1, kind: "compile" | "verify", latestMutation: number | null,
+): RuntimeV2TurnTaskStatus {
+  const running = state.run?.status === "running";
+  const check = deriveUnityCompilation(state);
+  const unresolved = unresolvedUnityEditorCheck(state);
+  if (check && !check.receipt) {
+    if (running) return "in_progress";
+    return state.terminalOutcome?.resultKind === "canceled" ? "pending" : "blocked";
+  }
+  if (kind === "compile") {
+    const status = check?.receipt?.result.status;
+    if (status === "passed" || runtimeV2UnityCompilationValidationFallback(state)) return "completed";
+    if (status === "failed") return "failed";
+    if (status && status !== "not_unity_project") return "blocked";
+  } else {
+    if (unresolved) return unresolved.result.status === "failed" ? "failed" : "blocked";
+    if (runtimeV2DirectExecuteReadyForConclusion(state)) return "completed";
+    const lastCheck = [...state.events].reverse().find(event => isRuntimeV2ValidationAttempt(event) &&
+      event.sequence > (latestMutation ?? -1));
+    if (lastCheck?.type === "validation.completed" && !lastCheck.passed) return "failed";
+  }
+  return running ? "in_progress" : "pending";
+}
+
+export function projectExecutionTasks(state: TurnAggregateV1, list: TaskReceipt): RuntimeV2TurnTaskItem[] {
+  const inspected = readProgress(state, list);
+  const contract = deriveRuntimeV2ExecutionContract(state);
+  const coverage = contract ? deriveRuntimeV2ExecutionContractMutationCoverage(state) : {
+    committedTargets: runtimeV2DeliveredWorkspacePaths(state), satisfiedAbsentTargets: [],
+    pendingTargets: pendingTurnTaskTargets(state),
+    latestMutationSequence: latestRuntimeV2WorkspaceChange(state)?.sequence ?? null,
+  };
+  const settled = [...coverage.committedTargets, ...coverage.satisfiedAbsentTargets];
+  const targets = [...new Set([...settled, ...coverage.pendingTargets])];
+  const legacy = list.tasks.map(task => legacyChangeTarget(task, targets));
+  const running = state.run?.status === "running";
+  const succeeded = state.terminalOutcome?.resultKind === "success";
+  let next = -1;
+  const rows = list.tasks.map((task, index): RuntimeV2TurnTaskItem => {
+    if (task.status === "skipped") return task;
+    if (inspected(task)) return { ...task, status: "completed" };
+    if (task.kind === "inspect" && task.targets?.length && task.status === "completed") {
+      return { ...task, status: "pending" };
+    }
+    const verify = verificationKind(task);
+    if (verify && (contract || settled.length) && !coverage.pendingTargets.length && (verify === "verify" || deriveUnityCompilation(state))) {
+      return { ...task, status: taskVerificationStatus(state, verify, coverage.latestMutationSequence) };
+    }
+    if (verify && coverage.pendingTargets.length && task.status === "completed") return { ...task, status: "pending" };
+    const target = legacy[index];
+    const paths = taskChangeTargets(task) ??
+      (target && legacy.indexOf(target) === legacy.lastIndexOf(target) ? [target] : undefined);
+    if (!paths?.length) return task;
+    if (!paths.every(path => targets.some(t => workspacePathsReferToSameFile(path, t)))) {
+      return task.status === "completed" ? { ...task, status: "pending" } : task;
+    }
+    if (paths.every(path => settled.some(t => workspacePathsReferToSameFile(t, path)))) {
+      return { ...task, status: succeeded ? "completed" : "applied" };
+    }
+    if (task.status === "failed") return task;
+    if (next < 0) next = index;
+    return { ...task, status: "pending" };
+  });
+  if (running && next >= 0 && !rows.some(row => row.status === "in_progress")) {
+    rows[next] = { ...rows[next]!, status: "in_progress" };
+  }
+  return rows;
+}

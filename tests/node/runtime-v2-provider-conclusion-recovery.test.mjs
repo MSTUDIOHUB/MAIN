@@ -298,6 +298,8 @@ test(`${surface} cold requests preserve decision provenance and carry the shared
 test("empty-surface live request retries as a complete answer and includes the failed draft", async () => {
   await withStreamFixture("omlx", (attempt) => attempt === 1 ? truncatedStream() : completedStream(), async (fixture, calls) => {
     const result = await emptySurface.requestRuntimeV2ProviderWithEmptySurface({ ports: fixture, command: command(), signal: new AbortController().signal });
+    assert.equal(Object.hasOwn(result, "nextRequestReadBudget"), false, "live estimators and a copy of the prompt cannot enter the ledger");
+    assert.equal(Object.hasOwn(result, "reasoningActionScope"), false);
     assert.equal(calls.length, 2);
     assert.equal(calls[0].settings.reasoningRequest, "auto");
     assert.equal(calls[1].settings.reasoningRequest, "off");

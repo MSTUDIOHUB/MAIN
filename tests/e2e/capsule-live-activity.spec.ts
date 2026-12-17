@@ -14,7 +14,7 @@ const contentVersion = `sha256-${createHash("sha256").update(sceneContent).diges
 
 /** Seed a temporary workspace through the existing bridge and replace only
  * native I/O. The real Plan runner owns request, tool and pause transitions. */
-async function mountPlanTransport(page: Page, fromComposer: boolean | "chat" = false) {
+async function mountPlanTransport(page: Page, fromComposer: boolean | "chat" | "workspace" = false) {
   await page.addInitScript(({ scenePath, executionReadPath, sceneContent, contentVersion }) => {
     localStorage.clear();
     const callbacks = new Map<number, (event: any) => void>();
@@ -51,10 +51,10 @@ async function mountPlanTransport(page: Page, fromComposer: boolean | "chat" = f
         chunk(stream, `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
         emit("chat-stream-done", { stream_id: streams[stream].streamId, status: "ok" });
       },
-      fail: (stream: number) => emit("chat-stream-done", {
+      fail: (stream: number, error = "error reading response body") => emit("chat-stream-done", {
         stream_id: streams[stream].streamId,
         status: "error",
-        error: "error reading response body",
+        error,
       }),
       tool: (stream: number, name: string, args: object, index = 0) => {
         chunk(stream, `data: ${JSON.stringify({
@@ -106,7 +106,7 @@ async function mountPlanTransport(page: Page, fromComposer: boolean | "chat" = f
           return reference;
         }
         if (command === "read_plan_document") return planDocuments.get(args.reference.documentId);
-        if (["list_all_session_snapshots", "list_legacy_session_files", "list_project_sessions", "rebuild_project_sessions_index", "discover_personal_agent_skills", "list_directory", "glob_search"].includes(command)) return [];
+        if (["list_all_session_snapshots", "list_legacy_session_files", "list_project_sessions", "rebuild_project_sessions_index", "discover_personal_agent_skills", "list_directory", "glob_search", "list_canvas_boards"].includes(command)) return [];
         if (command === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
         if (command === "get_project_skeleton") return `.\n- ${scenePath}\n- ${executionReadPath}`;
         if ((command === "read_file_window" || command === "read_source_navigation") &&
@@ -140,6 +140,7 @@ async function mountPlanTransport(page: Page, fromComposer: boolean | "chat" = f
   }, { scenePath, executionReadPath, sceneContent, contentVersion });
   await page.goto("/?e2eScenario=real-omlx-plan-flow&model=capsule-fixture");
   await expect(page.getByTestId("composer-textarea")).toBeVisible();
+  if (fromComposer === "workspace") return;
   if (fromComposer === "chat") {
     await page.evaluate(() => (window as any).__CODELY_E2E__.prepareReadOnlyChat(false));
     return;
@@ -169,6 +170,136 @@ async function mountPlanTransport(page: Page, fromComposer: boolean | "chat" = f
 async function expectStreams(page: Page, count: number) {
   await expect.poll(() => page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams.length)).toBe(count);
 }
+
+test("workspace retries after failed intake show one user message and one final per submission", async ({ page }) => {
+  await mountPlanTransport(page, "workspace");
+  const composer = page.getByTestId("composer-textarea");
+  const prompt = "请解释上次建议的适用范围。";
+  const draft = "请保留这条未发送的草稿。";
+  const finals = page.getByTestId("assistant-final");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (!attempt) {
+      await composer.fill(prompt);
+      await composer.press("Enter");
+    } else {
+      await composer.fill(draft);
+      await page.getByTestId("user-message-content").last().hover();
+      await page.getByTestId("message-retry-button").last().click();
+    }
+    await expectStreams(page, attempt + 1);
+    const body = await page.evaluate(index => (window as any).__CAPSULE_PLAN_IO__.streams[index].body, attempt);
+    expect(JSON.stringify(body)).toContain(prompt);
+    expect(JSON.stringify(body)).not.toContain(draft);
+    await page.evaluate(index => {
+      const io = (window as any).__CAPSULE_PLAN_IO__;
+      if (index === 0) io.fail(index, "MODEL_NETWORK_TRANSIENT: connection refused PRIVATE_ENDPOINT");
+      else if (index === 1) io.finishText(index, "{");
+      else io.finishText(index, JSON.stringify({ title: "建议适用范围", semantic: {
+        objective: "解释建议的适用范围", workType: "answer", answerFormat: "answer",
+        requiredCapabilities: [], forbiddenCapabilities: [], approvalRequiredCapabilities: [],
+      } }));
+    }, attempt);
+    if (attempt === 2) {
+      await expectStreams(page, 4);
+      await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(3, "这条建议适用于共享服务的初始化流程。"));
+    }
+    await expect(finals).toHaveCount(attempt + 1);
+    await expect(page.getByTestId("composer-stop-button")).toHaveCount(0);
+    if (attempt) await expect(composer).toHaveValue(draft);
+  }
+  await expect(page.getByTestId("message-retry-button")).toHaveCount(2);
+  await expect(finals.nth(0)).toContainText("无法连接模型服务");
+  await expect(finals.nth(1)).toContainText("语义解析");
+  await expect(finals.nth(2)).toContainText("共享服务的初始化流程");
+  await expect(page.locator("body")).not.toContainText(/PRIVATE_ENDPOINT|所有权冲突|规划中/);
+  await expect(page.getByTestId("user-message-content")).toHaveText([prompt, prompt, prompt]);
+  await expect(page.getByTestId("turn-state-anchor").filter({ hasText: "错误" })).toHaveCount(2);
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.reads)).toEqual([]);
+});
+
+test("editing a stopped workspace response rechecks the edited instruction and ignores late output", async ({ page }) => {
+  await mountPlanTransport(page, "workspace");
+  const composer = page.getByTestId("composer-textarea");
+  const prompt = "简述框架初始化流程。";
+  const revised = "只解释初始化顺序。";
+  const draft = "下一步再检查依赖关系。";
+  const answerRoute = (index: number) => page.evaluate(index => {
+    (window as any).__CAPSULE_PLAN_IO__.finishText(index, JSON.stringify({ semantic: {
+      objective: "解释初始化顺序", workType: "answer", answerFormat: "answer",
+      requiredCapabilities: [], forbiddenCapabilities: [], approvalRequiredCapabilities: [],
+    } }));
+  }, index);
+  await composer.fill(prompt);
+  await composer.press("Enter");
+  await expectStreams(page, 1);
+  await answerRoute(0);
+  await expectStreams(page, 2);
+  await page.getByTestId("composer-stop-button").click();
+  await expect(page.getByTestId("message-edit-button")).toBeEnabled();
+  await composer.fill(draft);
+  await page.getByTestId("user-message-content").hover();
+  await page.getByTestId("message-edit-button").click();
+  const field = page.getByTestId("message-edit-textarea");
+  await expect(field).toHaveValue(prompt);
+  await field.fill(revised);
+  await field.dispatchEvent("keydown", { key: "Enter", metaKey: true, isComposing: true });
+  await expectStreams(page, 2);
+  await field.press("Meta+Enter");
+  await expectStreams(page, 3);
+  const request = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[2].body);
+  expect(JSON.stringify(request)).toContain(revised);
+  expect(JSON.stringify(request)).not.toContain(draft);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(1, "旧请求迟到内容"));
+  await answerRoute(2);
+  await expectStreams(page, 4);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(3, "先注册服务，再初始化依赖。"));
+  await expect(page.getByTestId("assistant-final").last()).toContainText("先注册服务");
+  await expect(page.getByTestId("composer-stop-button")).toHaveCount(0);
+  await expect(page.getByTestId("user-message-content")).toHaveText([prompt, revised]);
+  await expect(page.getByTestId("message-actions")).toHaveCount(1);
+  await expect(page.locator("body")).not.toContainText(/旧请求迟到内容|所有权冲突/);
+  await expect(composer).toHaveValue(draft);
+});
+
+test("stopped workspace intake can be retried once even on a double click", async ({ page }, testInfo) => {
+  await mountPlanTransport(page, "workspace");
+  const prompt = "梳理各模块的依赖关系，说明初始化顺序。";
+  const composer = page.getByTestId("composer-textarea");
+  await composer.fill(prompt);
+  await composer.press("Enter");
+  await expectStreams(page, 1);
+  await expect(page.getByTestId("message-actions")).toHaveCount(0);
+  await page.getByTestId("composer-stop-button").click();
+  const row = page.getByTestId("interrupted-message");
+  const retry = row.getByTestId("message-retry-button");
+  await expect(retry).toBeEnabled();
+  await page.setViewportSize({ width: 900, height: 720 });
+  for (const theme of ["dark", "light", "black"]) {
+    await page.evaluate((mode) => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await row.getByTestId("user-message-content").hover();
+    await expect(row.getByTestId("message-actions")).toHaveCSS("opacity", "1");
+    await row.screenshot({ path: testInfo.outputPath(`interrupted-${theme}.png`), animations: "disabled" });
+    await row.getByTestId("message-edit-button").click();
+    await expect(row.getByTestId("message-edit-textarea")).toHaveValue(prompt);
+    await row.screenshot({ path: testInfo.outputPath(`edit-${theme}.png`), animations: "disabled" });
+    await row.getByRole("button", { name: "取消" }).click();
+    await expect(row.getByTestId("user-message-content")).toHaveText(prompt);
+  }
+  await expectStreams(page, 1);
+  await retry.evaluate((button: HTMLButtonElement) => { button.click(); button.click(); });
+  await expectStreams(page, 2);
+  await expect(retry).toBeDisabled();
+  await page.evaluate(() => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.finishText(0, "已取消的旧请求");
+    io.finishText(1, "{");
+  });
+  await expect(page.getByTestId("message-retry-button")).toHaveCount(2);
+  await expect(page.getByTestId("user-message-content")).toHaveText([prompt, prompt]);
+  await expectStreams(page, 2);
+  await expect(page.locator("body")).not.toContainText(/已取消的旧请求|所有权冲突|规划中/);
+});
 
 test("Plan Capsule keeps full model feedback across tool boundaries and M follows the latest entry", async ({ page }, testInfo) => {
   await mountPlanTransport(page);
@@ -619,6 +750,27 @@ test("Canceled Plan callbacks cannot update a new chat and streamed chat conclus
   await expect(finalReply).toContainText(finalOpening);
 });
 
+test("finishing a review with a Markdown table closes the live Capsule without a second Canvas answer", async ({ page }) => {
+  await mountPlanTransport(page, "chat");
+  await page.evaluate(() => (window as any).__CODELY_E2E__.sendReadOnlyMessage("框架有哪些优化建议？"));
+  await expectStreams(page, 1);
+  const chat = page.getByTestId("chat-scroll-container");
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.delta(0, {
+    content: "建议先检查初始化顺序。\n\n| 优先级 | 建议 |\n|---|---|\n| P0 | 检查启动依赖 |",
+  }));
+  await expect(chat.getByTestId("assistant-live-output")).toContainText("检查启动依赖");
+  await expect(capsule).not.toContainText("正在准备画布");
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(0, "\n| P1 | 检查事件订阅 |"));
+  const reply = chat.getByTestId("assistant-final");
+  await expect(reply.getByTestId("markdown-table")).toContainText("检查事件订阅");
+  await expect(reply.getByTestId("markdown-table-canvas")).toHaveCount(1);
+  await expect(page.getByTestId("open-canvas-answer")).toHaveCount(0);
+  await expect(page.getByTestId("canvas-answer-capsule")).toHaveCount(0);
+  await expect(capsule).toBeHidden();
+  await expectStreams(page, 1);
+});
+
 for (const readingHistory of [false, true]) {
   test(`a completed visual reply ${readingHistory ? "keeps the reader's place" : "stays at the bottom"} when the live Capsule closes`, async ({ page }) => {
     await mountPlanTransport(page, "chat");
@@ -644,7 +796,11 @@ for (const readingHistory of [false, true]) {
     }
     const before = await chat.evaluate(el => el.scrollTop);
     await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(0,
-      "\n\n| 模块 | 依赖 |\n|---|---|\n| 展示 | 配置 |\n| 配置 | 存储 |"));
+      "\n\n```present_canvas\n" + JSON.stringify({
+        view: "diagram", title: "模块依赖",
+        nodes: [{ id: "view", title: "展示" }, { id: "config", title: "配置" }],
+        edges: [{ from: "view", to: "config", label: "依赖" }],
+      }) + "\n```"));
     await expect(capsule).toHaveAttribute("data-capsule-status", "canvas");
     if (readingHistory) {
       await expect(jump).toBeVisible();

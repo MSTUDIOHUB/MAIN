@@ -158,6 +158,74 @@ test("cold restore closes a durable Run and projects its saved final exactly onc
   }
 });
 
+test("cold restore can reproject a missing completed workspace tail without reviving a queue, a partial page, or a conflicting owner", () => {
+  const workspace = "/tmp/workspace-tail";
+  const turn = { workspaceKey: workspace, sessionKey: workspace + ":84", sessionEpoch: "epoch-84",
+    turnId: "tail", clientSubmissionId: "submission-tail" };
+  const run = { ...turn, runId: "run-tail", parentRunId: null, attemptId: "a" };
+  const options = { coldRestore: true, workspacePath: workspace, expectedSessionKey: turn.sessionKey, expectedSessionEpoch: turn.sessionEpoch };
+  let state;
+  const append = (type, fields) => {
+    const sequence = state?.nextSequence ?? 0;
+    state = runtimeV2.transition(state ?? null, { schemaVersion: runtimeV2.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+      type, at: 100 + sequence, sequence, eventId: "e" + sequence, run, ...fields });
+  };
+  append("turn.admitted", { turn, objective: "Update weather", strategy: "execute", constraints: [],
+    completionRequirement: { kind: "workspace_change" }, acceptanceCriteria: ["Update weather"] });
+  append("run.started", { phase: "acting" });
+  const command = { kind: "execute_tool", run, idempotencyKey: "report", phase: "acting",
+    payload: { toolName: "read_file", arguments: { path: "src/weather.cs" } } };
+  append("command.scheduled", { command });
+  append("projection.published", { audience: "timeline", projectionId: "timeline", projection: {
+    audience: "timeline", kind: "timeline", id: "timeline", markdown: "Reading", dedupeKey: "tail:command:report",
+  } });
+  append("tool.completed", { idempotencyKey: "report", status: "succeeded", effectKind: "observation", evidence: [],
+    presentation: { toolName: "read_file", target: "src/weather.cs", message: "Read" } });
+  append("phase.changed", { phase: "finalizing", reason: "done" });
+  const final = runtimeV2.buildRuntimeV2FinalProjection(state, "tail-final", "partial", "Pending", "Saved the change.");
+  const outcome = { resultKind: "partial", reason: "Pending", completedAt: 106, finalProjectionId: final.id };
+  append("run.completed", { finalProjection: final, outcome });
+  append("projection.published", { audience: "final", projectionId: final.id, projection: final });
+  append("turn.completed", { turn, runId: run.runId, outcome });
+  const checkpoint = runtimeV2.createRuntimeV2Checkpoint({ aggregate: state, revision: state.nextSequence, updatedAt: state.updatedAt });
+  const snapshot = {
+    runtimeV2Checkpoints: JSON.parse(JSON.stringify(runtimeV2.serializeRuntimeV2CheckpointMap({ tail: checkpoint }))),
+    currentTurnId: "prior", transcriptPartial: false, transcriptTotalTurns: 1, transcriptLoadedTurns: 1,
+    taskFlow: [{ id: 30, type: "user", content: "Prior", turnId: "prior" }],
+    conversationTurns: [{ id: "prior", userPrompt: "Prior", mode: "edit", status: "done", createdAt: 10, blockIds: [30] }],
+  };
+  const restored = normalizeSessionRuntimeSnapshot(snapshot, options);
+  for (const value of [restored, normalizeSessionRuntimeSnapshot(restored, options)]) {
+    const tail = value.conversationTurns.find(row => row.id === turn.turnId);
+    assert.equal(tail?.runtimeOutcome?.resultKind, "partial");
+    assert.equal(value.currentTurnId, turn.turnId);
+    assert.equal(value.transcriptTotalTurns, 2);
+    assert.equal(value.transcriptLoadedTurns, 2);
+    assert.equal(value.workspaceTurnQueue?.entries?.length || 0, 0);
+    assert.equal(value.workspaceInstructionLedger?.length || 0, 0);
+    assert.equal(value.activeActionRequest, null);
+    const blocks = value.taskFlow.filter(block => block.turnId === turn.turnId);
+    assert.deepEqual(blocks.map(block => block.type), ["user", "tool", "agent"]);
+    assert.equal(blocks[1].toolStatus, "executed");
+    assert.equal(blocks[2].content, final.markdown);
+    assert.deepEqual(tail.blockIds, blocks.map(block => block.id));
+    assert.equal(value.runtimeEvents.filter(event => event.type === "turn.completed" && event.turnId === turn.turnId).length, 1);
+  }
+  for (const patch of [
+    { transcriptPartial: true }, { transcriptTotalTurns: 3 },
+    { conversationTurns: [{ ...snapshot.conversationTurns[0], clientSubmissionId: turn.clientSubmissionId }] },
+    { conversationTurns: [{ ...snapshot.conversationTurns[0], createdAt: 500 }] },
+    { workspaceInstructionLedger: [{ clientSubmissionId: turn.clientSubmissionId, receipt: turn, returnedToComposer: true }] },
+  ]) {
+    const value = normalizeSessionRuntimeSnapshot({ ...snapshot, ...patch }, options);
+    assert.equal(value.conversationTurns.some(row => row.id === "tail"), false);
+  }
+  for (const patch of [{ coldRestore: false }, { expectedSessionEpoch: "other" }, { workspacePath: "/tmp/other" }]) {
+    const value = normalizeSessionRuntimeSnapshot(snapshot, { ...options, ...patch });
+    assert.equal(value.conversationTurns.length, 1);
+  }
+});
+
 test("global Execute preserves its admitted checkpoint through Session normalization before starting the Run", () => {
   const { createRuntimeV2RunnerIdentity } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/store/runtimeV2/executionRunnerIdentity.ts"));
   const sessionId = 1788619431453;
@@ -1197,6 +1265,87 @@ test("online snapshots preserve a live Turn and only cold restore pauses it", ()
   const restored = normalizeSessionRuntimeSnapshot(liveSnapshot);
   assert.equal(restored.conversationTurns[0].status, "paused");
   assert.match(restored.conversationTurns[0].summary, /application restart/i);
+});
+
+test("restore and paged saves retire only an unstarted placeholder with its exact completed recovery", () => {
+  const workspace = "/tmp/restore-admission";
+  const sessionKey = workspace + ":7", epoch = "epoch-history";
+  const queue = buildQueuedWorkspaceTurn(sessionKey, epoch, "duplicate-id", 101);
+  const entry = queue.entries[0], { receipt } = entry;
+  const source = buildExactWorkspaceInstructionProjection(entry, { status: "planning" });
+  const turnId = "workspace-recovery-" + receipt.receiptId, runId = "run-" + turnId;
+  const summary = "The original admission could not start.";
+  const events = [
+    { type: "run.started", runId, parentRunId: null },
+    { type: "run.completed", runId, parentRunId: null, summary, resultKind: "error" },
+    { type: "turn.completed", resultKind: "error" },
+  ].map((event, index) => turnEvents.withEventSchema({ ...event, threadId: sessionKey, turnId, timestampMs: 20 + index }));
+  const first = { id: "earlier", status: "done", userPrompt: "Earlier question", title: "Earlier", mode: "edit",
+    createdAt: 1, summary: "Earlier answer", blockIds: [100, 101], collapsed: false };
+  const recovered = { ...first, id: turnId, userPrompt: entry.instruction.payload.text, status: "error",
+    createdAt: 20, summary, blockIds: [102, 103], runtimeOutcome: {
+      status: "completed", resultKind: "error", reason: "user_block_id_collision", runId, parentRunId: null, updatedAt: 22,
+    } };
+  const snapshot = {
+    currentTurnId: receipt.turnId, transcriptTotalTurns: 3, transcriptLoadedTurns: 3,
+    conversationTurns: [first, ...source.conversationTurns, recovered],
+    taskFlow: [
+      { id: 100, turnId: first.id, type: "user", content: first.userPrompt },
+      { id: 101, turnId: first.id, type: "agent", content: first.summary, visibility: "assistant_final" },
+      ...source.taskFlow,
+      { id: 102, turnId, type: "user", content: recovered.userPrompt },
+      { id: 103, turnId, type: "agent", content: summary, visibility: "assistant_final" },
+    ],
+    runtimeEvents: events,
+    workspaceInstructionLedger: [{ receipt, clientSubmissionId: receipt.clientSubmissionId, payloadIdentity: "accepted" }],
+  };
+  const options = { workspacePath: workspace, expectedSessionKey: sessionKey, expectedSessionEpoch: epoch };
+  const restored = normalizeSessionRuntimeSnapshot(snapshot, options);
+  const { prepareProjectSessionSnapshotForSave } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/ipc.ts"));
+  const existing = { id: 7, workspaceRoot: workspace, planLifecycleEpoch: epoch, messages: snapshot.taskFlow, runtimeSnapshot: snapshot };
+  const saved = prepareProjectSessionSnapshotForSave({ ...existing, transcriptPartial: true,
+    messages: restored.taskFlow, runtimeSnapshot: restored }, existing, workspace);
+  for (const state of [restored, normalizeSessionRuntimeSnapshot(restored, options), saved.runtimeSnapshot]) {
+    assert.deepEqual(state.conversationTurns.map(turn => turn.id), [first.id, turnId]);
+    assert.deepEqual(state.taskFlow.map(block => block.id), [100, 101, 102, 103]);
+    assert.equal(state.taskFlow[1].content, first.summary);
+    assert.equal(state.workspaceInstructionLedger.length, 1);
+    assert.equal(state.workspaceTurnQueue?.entries.length ?? 0, 0);
+  }
+  const { reconcileRecoveredWorkspacePlaceholders: reconcile } = loadTranspiledModuleSync(
+    path.join(workspaceRoot, "src/store/workspaceInstructionRecovery.ts"));
+  assert.equal(reconcile(snapshot, sessionKey, "other-epoch"), snapshot);
+  assert.equal(reconcile(snapshot, sessionKey, epoch).currentTurnId, turnId);
+  const previouslyRestored = { ...snapshot, conversationTurns: [first, { ...source.conversationTurns[0], status: "paused" },
+    { ...recovered, runtimeOutcome: { ...recovered.runtimeOutcome, reason: summary } }] };
+  assert.equal(reconcile(previouslyRestored, sessionKey, epoch).conversationTurns.length, 2);
+  const oldCache = { ...previouslyRestored, workspaceInstructionLedger: [], transcriptPartial: false,
+    planLifecycle: { sessionKey, sessionEpoch: epoch },
+    workspaceTurnQueue: { sessionKey, sessionEpoch: epoch, entries: [] } };
+  const cleaned = reconcile(oldCache, sessionKey, epoch);
+  assert.deepEqual(cleaned.conversationTurns.map(t => t.id), [first.id, turnId]);
+  assert.deepEqual(cleaned.workspaceInstructionLedger, []);
+  assert.equal(reconcile(oldCache, sessionKey, "other"), oldCache);
+  for (const patch of [{ transcriptPartial: true }, { planLifecycle: undefined }, { workspaceTurnQueue: undefined },
+    { workspaceInstructionLedger: [{ receipt: { ...receipt, sessionEpoch: "other" } }] },
+    { runtimeEvents: events.slice(1) }, { conversationTurns: [first,
+      { ...source.conversationTurns[0], workspaceInstructionReceiptId: "different" }, recovered] }]) {
+    const uncertain = { ...oldCache, ...patch };
+    assert.equal(reconcile(uncertain, sessionKey, epoch), uncertain);
+  }
+  for (const changed of [
+    { runtimeEvents: events.slice(0, 2) },
+    { runtimeEvents: [...events, { ...events[0], turnId: receipt.turnId }] },
+    { workspaceTurnQueue: queue },
+    { taskFlow: snapshot.taskFlow.slice(0, -1) },
+    { taskFlow: snapshot.taskFlow.filter(block => block.turnId !== first.id) },
+    { activeActionRequest: { turnId: receipt.turnId } },
+    { runtimeV2Checkpoints: { [receipt.turnId]: { revision: 1 } } },
+    { conversationTurns: [first, { ...source.conversationTurns[0], clientSubmissionId: "another-owner" }, recovered] },
+  ]) {
+    const guarded = { ...snapshot, ...changed };
+    assert.equal(reconcile(guarded, sessionKey, epoch), guarded);
+  }
 });
 
 test("cold restore never adopts same-turn lookalike lifecycle evidence for another FIFO owner", () => {
@@ -4148,6 +4297,8 @@ test("dispatcher closes a poisoned paged head with a visible error before advanc
     );
     assert.equal(recoveryRunEvents[0].runId, recoveryTurn.runtimeOutcome.runId);
     assert.equal(recoveryRunEvents[1].runId, recoveryTurn.runtimeOutcome.runId);
+    assert.ok(current._nextTaskId() > Math.max(...current.taskFlow.map(block => block.id)),
+      "live recovery must reserve both its user block and final in the shared allocator");
   } finally {
     useAppStore.setState(originalState, true);
   }

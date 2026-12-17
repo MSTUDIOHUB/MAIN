@@ -4,6 +4,17 @@ export type { SemanticCapability } from "./turnCapabilities";
 
 export type LegacyWorkflowMode = "chat" | "edit" | "plan";
 
+/** A review often ends with its recommendations. Keep them in both bounded
+ * references, marking the gap so fragments cannot read like one statement. */
+export function excerptInvestigationFindings(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const gap = "\n[…]\n";
+  const head = Math.floor((limit - gap.length) / 2);
+  const tail = limit - gap.length - head;
+  return text.slice(0, head).replace(/[\uD800-\uDBFF]$/, "") + gap +
+    text.slice(-tail).replace(/^[\uDC00-\uDFFF]/, "");
+}
+
 /**
  * `chat` is the container for a workspace-free conversation only. A
  * workspace-bound read-only intent remains read-only through its capability

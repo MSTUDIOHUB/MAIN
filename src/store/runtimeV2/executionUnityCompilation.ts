@@ -152,7 +152,7 @@ export async function executeUnityCompilation(
                 nativeResult = { status: "unavailable", message: "UNITY_EDITOR_INSTANCE_CHANGED: the Editor result did not match the Console binding and checked source versions." };
               }
             } else {
-              nativeResult = output.status === "failed" && verifiedTargets && verifiedEditor
+              nativeResult = (output.status === "failed" || output.status === "unavailable" && !!output.batchAttempts) && verifiedTargets && verifiedEditor
                 ? { ...output, source }
                 : output;
             }
@@ -203,7 +203,9 @@ export async function executeUnityCompilation(
     status: result.status, checkKind: kind, projectRoot: result.projectRoot ?? null, editor: result.editor ?? null, editorPid: result.editorPid ?? null, editorInstanceId: result.editorInstanceId ?? null, targets: boundary.targets,
     errorCount: result.status === "passed" ? result.errorCount ?? 0 :
       result.status === "failed" ? result.errorCount ?? (result.diagnostics?.length || null) : null,
-    reasonCode: /^UNITY_[A-Z_]+(?=:)/.exec(result.message ?? "")?.[0] ?? null,
+    reasonCode: /^UNITY_[A-Z_]+\b/.exec(result.message ?? "")?.[0] ?? null,
+    batchAttempts: result.batchAttempts ?? null, batchExitCode: result.batchExitCode ?? null,
+    diagnostics: result.diagnostics?.slice(0, 12).map(({ file, line, code }) => ({ file, line, code })),
     source: result.source ?? null,
   });
   return {

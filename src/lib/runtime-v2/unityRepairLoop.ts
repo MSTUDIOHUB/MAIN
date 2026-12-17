@@ -8,7 +8,7 @@ import {
   type RuntimeV2ConsoleDiagnostic,
 } from "./editorConsoleEvidence";
 import {
-  deriveUnityCompilation, runtimeV2UnityBaselineReceipt, unityCheckTargetInProject, unityCompilationTarget,
+  deriveUnityCompilation, runtimeV2UnityBaselineReceipt, unityCheckTargetInProject, unityCompilationTarget, unityErrorsOutsideDirectTargets,
   UNITY_BASELINE_CHECK_KIND, UNITY_COMPILE_PROJECT_TOOL, type UnityCompilationResult,
 } from "./unityCompilation";
 
@@ -108,7 +108,10 @@ function sourcePathsForDiagnostics(state: TurnAggregateV1, diagnostics: readonly
 function compilationDiagnostic(state: TurnAggregateV1, sequence: number, result: UnityCompilationResult): UnityRepairDiagnostic {
   const diagnostics = Array.isArray(result.diagnostics) ? result.diagnostics.flatMap(item =>
     item && typeof item.file === "string" && typeof item.code === "string" ? [{ kind: "csharp" as const, path: item.file, code: item.code }] : []) : [];
-  const paths = sourcePathsForDiagnostics(state, diagnostics);
+  // Console repairs need assembly ownership to establish independent scopes.
+  // An ordinary edit with errors in several files only needs dependency
+  // inspection for actual reference diagnostics.
+  const paths = isRuntimeV2EditorDiagnosticRepair(state) || state.workPlan ? sourcePathsForDiagnostics(state, diagnostics) : [];
   return { sequence, result, sourcePaths: paths.length > 1 ? paths :
     sourcePathsForDiagnostics(state, diagnostics.filter(item => ASSEMBLY_ERROR_CODE.test(item.code))) };
 }
@@ -223,7 +226,7 @@ function computeUnityRepairContext(state: TurnAggregateV1): UnityRepairContext {
   const compile = deriveUnityCompilation(state);
   const editorVersion = scope?.editorVersion ?? compile?.receipt?.result.editorVersion;
   const editorPid = scope?.editorPid ?? compile?.receipt?.result.editorPid;
-  if (!editorVersion) return {};
+  if (!editorVersion || unityErrorsOutsideDirectTargets(state)) return {};
   let diagnostic: UnityRepairDiagnostic | undefined;
   if (compile) {
     const check = compile.receipt;

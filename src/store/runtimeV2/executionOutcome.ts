@@ -19,8 +19,9 @@ import {
   type TurnAggregateV1,
 } from "../../lib/runtime-v2";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
+import { unresolvedRuntimeV2WebAnswer } from "../../lib/runtime-v2/completion";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
-import { deriveUnityCompilation, deriveUnityShaderImport, retryableUnityEditorCheck, unresolvedUnityEditorCheck, unityCompilationMessage } from "../../lib/runtime-v2/unityCompilation";
+import { deriveUnityCompilation, deriveUnityShaderImport, directUnityFailureForReport, retryableUnityEditorCheck, unresolvedUnityEditorCheck, unityCompilationMessage, unityCompilerLocation } from "../../lib/runtime-v2/unityCompilation";
 import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorDiagnosticScope } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractSlots } from "../../lib/runtime-v2/executionContract";
 import { runtimeV2ContractValidationAttempts } from "../../lib/runtime-v2/executionContractCoverage";
@@ -80,6 +81,23 @@ export function runtimeV2DirectUnityCSharpSettlement(
   return { resultKind: "partial" as const, resultReason, ...(finalMarkdown ? { finalMarkdown } : {}) };
 }
 
+const webReadNotices = {
+  zh: {
+    disabled: "本轮未开启网络搜索，无法核实网页资料。可开启网络搜索后重试。",
+    unverified: "未取得可用的网页资料，无法核实所需信息。",
+    search: "未取得搜索结果，以下回答依据直接读取的网页。",
+    sources: "部分指定网址尚未核实。",
+    incomplete: "仅核实了部分网络资料。",
+  },
+  en: {
+    disabled: "Web access was off for this request. Enable web search and retry to verify the sources.",
+    unverified: "No usable web source was obtained. The requested information could not be verified.",
+    search: "Search returned no verified results. This answer uses the pages read directly.",
+    sources: "Some requested URLs could not be verified.",
+    incomplete: "Only part of the web lookup could be verified.",
+  },
+};
+
 export function runtimeV2ExecuteTerminalDecision(input: {
   aggregate: ReturnType<RuntimeV2Controller["snapshot"]>["aggregate"];
   signal: AbortSignal;
@@ -109,9 +127,20 @@ export function runtimeV2ExecuteTerminalDecision(input: {
     stalledValidationCount: evidence.stalledValidationCount,
     hasProviderConclusion: !!finalMarkdown || canFinalizeApprovedWorkPlanWithoutModel(aggregate),
   });
-  if (!decision) return null;
+  if (!decision) {
+    const web = unresolvedRuntimeV2WebAnswer(aggregate);
+    if (!web || web.needsCorrection) return null;
+    const { gap } = web;
+    const reason = webReadNotices[input.language ?? "zh"][gap];
+    if (gap === "disabled" || gap === "unverified") {
+      return { resultKind: "blocked", resultReason: reason, finalMarkdown: reason };
+    }
+    const answer = sanitizeAssistantDisplayContent(latestRuntimeV2Answer(aggregate)).trim();
+    return answer ? { resultKind: "partial", resultReason: reason, finalMarkdown: `> ${reason}\n\n${answer}` } : null;
+  }
   const compilation = unresolvedUnityEditorCheck(aggregate);
-  if (compilation && decision.resultKind === "success") {
+  if (compilation && (decision.resultKind === "success" ||
+      decision.resultKind === "partial" && directUnityFailureForReport(aggregate))) {
     const english = input.language === "en";
     const checkLabel = compilation.result.kind === "shader_import"
       ? (english ? "Shader import" : "Shader 导入")
@@ -125,7 +154,7 @@ export function runtimeV2ExecuteTerminalDecision(input: {
         : english ? `No verified ${checkLabel} result was obtained. Changes were retained.` : `未取得${checkLabel}结果，修改已保留。`;
     return {
       resultKind: "partial",
-      resultReason: reason,
+      resultReason: [reason, unityCompilerLocation(compilation.result)].filter(Boolean).join(" "),
       finalMarkdown: finalMarkdown || [reason, unityCompilationMessage(compilation.result)].filter(Boolean).join("\n\n"),
     };
   }

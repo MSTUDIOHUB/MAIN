@@ -1,4 +1,5 @@
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
+import { directUnityFailureForReport } from "../../lib/runtime-v2/unityCompilation";
 import { isStreamOutputLimited, type OpenAiToolChoice, type StreamResult, type StreamSettings } from "../../lib/streaming";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import { detectResponseLanguageMismatch } from "../../lib/workflowModels";
@@ -334,6 +335,7 @@ export function canRuntimeV2RequestConcludeWithProse(input: {
     }
     return (
       runtimeV2DirectExecuteReadyForConclusion(input.aggregate) ||
+      !!directUnityFailureForReport(input.aggregate) ||
       runtimeV2CommandTaskReadyForConclusion(input.aggregate)
     );
   }

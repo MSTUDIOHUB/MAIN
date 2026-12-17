@@ -1,4 +1,6 @@
 //! MAIN-owned Unity authoring and verification against an exact project.
+#[path = "unity_batch_compile.rs"]
+mod batch_compile;
 #[path = "unity_shader_includes.rs"]
 mod shader_includes;
 pub(crate) use shader_includes::check_shader_includes;
@@ -1476,7 +1478,7 @@ fn compile_closed(
     editor: &ProjectEditor,
     deadline_at: u64,
     canceled: &AtomicBool,
-) -> Result<Value, String> {
+) -> Result<batch_compile::Verdict, String> {
     let temp = tempfile::tempdir().map_err(|_| "UNITY_COMPILE_LOG_UNAVAILABLE".to_string())?;
     let log_path = temp.path().join("unity-compile.log");
     let result = run_batch_editor(
@@ -1487,19 +1489,20 @@ fn compile_closed(
         deadline_at,
         canceled,
     )?;
-    let exit = result.exit_code;
-    let log = fs::File::open(log_path)
-        .map_err(|_| format!("UNITY_BATCH_COMPILE_LOG_UNAVAILABLE (exit {exit})"))?;
-    let diagnostics = batch_compile_diagnostics(project, log);
-    if !diagnostics.is_empty() {
-        return Ok(json!({"status": "failed", "editor": "closed", "diagnostics": diagnostics}));
+    if result.timed_out {
+        return Err("UNITY_OPERATION_TIMEOUT: batch compilation exceeded its deadline.".into());
     }
-    if result.success && exit == 0 {
-        return Ok(json!({"status": "passed", "editor": "closed", "diagnostics": []}));
+    let mut log = Vec::new();
+    match fs::File::open(log_path) {
+        Ok(file) => {
+            file.take(8 * 1024 * 1024).read_to_end(&mut log)
+                .map_err(|_| "UNITY_BATCH_COMPILE_LOG_UNAVAILABLE: could not read the batch log.")?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("UNITY_BATCH_COMPILE_LOG_UNAVAILABLE: could not open the batch log.".into()),
     }
-    Err(format!(
-        "UNITY_BATCH_COMPILE_VERDICT_UNAVAILABLE (exit {exit})"
-    ))
+    Ok(batch_compile::classify(project, result.exit_code, result.success,
+        &log, &result.stdout, &result.stderr))
 }
 
 const EDITOR_CHECK_TARGET_LIMIT: usize = 24;
@@ -1851,13 +1854,13 @@ fn run_editor_check_in_workspace(
         } else {
             "unity run ."
         };
-        inspect_editor_check_permission(project, operation)?;
-        if workspace != project {
-            inspect_editor_check_permission(workspace, operation)?;
-        }
-        // Readiness can take several seconds. Check that the pending validation
-        // still owns these sources before asking the connected Editor to compile.
-        if pid.is_some() {
+        // Readiness and an earlier batch attempt can take several seconds.
+        // Recheck the operation and all owned inputs before each dispatch.
+        let verify_inputs = || -> Result<(), String> {
+            inspect_editor_check_permission(project, operation)?;
+            if workspace != project {
+                inspect_editor_check_permission(workspace, operation)?;
+            }
             if !ProjectEditor::read(project)?.is_some_and(|current|
                 current.version == editor.version && current.tuanjie_version == editor.tuanjie_version) {
                 return Err("UNITY_PROJECT_VERSION_CHANGED: the project's Editor version changed before validation.".into());
@@ -1865,6 +1868,10 @@ fn run_editor_check_in_workspace(
             if editor_check_versions(project, targets)? != before {
                 return Err("UNITY_CHECK_TARGET_CHANGED: a checked file changed before validation.".into());
             }
+            Ok(())
+        };
+        if pid.is_some() {
+            verify_inputs()?;
         }
         match pid {
             Some(pid) => compile_connected(project, deadline_at, canceled).map(|mut result| {
@@ -1875,7 +1882,10 @@ fn run_editor_check_in_workspace(
                 }
                 result
             }),
-            None => compile_closed(project, &editor, deadline_at, canceled),
+            None => batch_compile::verify(deadline_at, canceled, || {
+                verify_inputs()?;
+                compile_closed(project, &editor, deadline_at, canceled)
+            }),
         }
     };
     let mut result = match outcome {

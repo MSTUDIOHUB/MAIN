@@ -3,13 +3,14 @@ import type { RuntimeV2ProviderRecoveryPressure, RuntimeV2ProviderRecoveryWindow
 export type { RuntimeV2ProviderRecoveryPressure, RuntimeV2ProviderRecoveryWindow } from "./providerRecovery";
 import type { TurnAggregateV1 } from "./aggregate";
 import { runtimeV2DelegationHints, runtimeV2DelegationRequiresProposal, runtimeV2DirectContractReviewPayload, runtimeV2OptionalDelegationProposal, type RuntimeV2ProactiveCollaboration } from "./collaborationDecision";
-import { deriveUnityCompilation, deriveUnityShaderImport, nextUnityEditorCheck, requiresCurrentUnityCompilation, unresolvedUnityEditorCheck, UNITY_COMPILE_PROJECT_TOOL } from "./unityCompilation";
+import { canReviewStaticUnityChanges, deriveUnityCompilation, deriveUnityShaderImport, directUnityFailureForReport, nextUnityEditorCheck, requiresCurrentUnityCompilation, requiresUnityCorrection, unresolvedUnityEditorCheck, UNITY_COMPILE_PROJECT_TOOL } from "./unityCompilation";
 import { nextRuntimeV2UnityRepairStep } from "./unityRepairLoop";
+import { isRuntimeV2EditorDiagnosticRepair } from "./editorConsoleEvidence";
 import { nextRuntimeV2UnityPlayModeValidation } from "./unityPlayMode";
 import { runtimeV2NovelExecutionObservationSequences } from "./executionObservationProgress";
 import { analyzeValidationCommand } from "../validationContract";
 import { deriveReadOnlyRecoveryWindow } from "./readOnlyProgress";
-import { exhaustedRuntimeV2ResultKind } from "./completion";
+import { exhaustedRuntimeV2ResultKind, unresolvedRuntimeV2WebAnswer } from "./completion";
 import { runtimeV2ProviderAnswerText } from "./providerAnswer";
 import { RUNTIME_V2_PROVIDER_VISIBLE_TEXT_LIMIT, type RuntimeV2Command, type RuntimeV2ExecutionValidationAuthority, type RuntimeV2ResultKind } from "./contracts";
 import type { RuntimeV2Event } from "./events";
@@ -429,13 +430,12 @@ function executeModelRequest(
   const pendingContractTargets = hasPendingDirectExecutionWork(state);
   const contractedFragment = compilation?.result.status === "project_fragment" &&
     state.strategy === "execute" && !state.workPlan && Boolean(deriveRuntimeV2ExecutionContract(state));
-  // A missing Editor verdict stays pending in the terminal result.
-  // Only an observed failure keeps this request in correction mode.
-  const ready = !pendingContractTargets && !contractedFragment && compilation?.result.status !== "failed" &&
+  const correction = requiresUnityCorrection(state);
+  const ready = !pendingContractTargets && !contractedFragment && !correction &&
     !runtimeV2PendingGuidance(state) && executeReadyForConclusion(state);
-  const mode = ready
+  const mode = ready && !canReviewStaticUnityChanges(state)
     ? "conclude"
-    : state.phase === "validating" && compilation?.result.status !== "failed"
+    : !ready && state.phase === "validating" && !correction && !directUnityFailureForReport(state)
       ? "validate"
       : "execute";
   const effectPressure = mode === "execute"
@@ -444,6 +444,7 @@ function executeModelRequest(
   const recoveryPressure = mode === "execute" || mode === "validate"
     ? deriveRuntimeV2ProviderRecoveryPressure(state)
     : null;
+  const web = recoveryPressure?.reason === "non_actionable_response" ? unresolvedRuntimeV2WebAnswer(state) : undefined;
   return boundedCommand(state, "request_model", {
     mode,
     objective: state.objective.text,
@@ -453,6 +454,7 @@ function executeModelRequest(
       (item) => item.kind === "source" && !!item.version,
     ),
     ...(effectPressure ? { effectPressure } : {}),
+    ...(web?.needsCorrection ? { webReadGap: web.gap } : {}),
     ...(recoveryPressure ? { recoveryPressure } : {}),
     ...runtimeV2CollaborationPayload(state, input),
   });
@@ -535,7 +537,7 @@ export function decideNextCommands(
     }
     const finalJoin = finalJoinActiveSubagentsCommand(state);
     if (finalJoin) return [finalJoin];
-    if (state.strategy === "plan" && state.workPlan?.status === "approved" && (input.resultKind === "success" || input.resultKind === "partial")) {
+    if (input.resultKind === "success" || input.resultKind === "partial") {
       const check = runtimeV2UnityEditorCheckCommand(state, true);
       if (check) return [check];
     }
@@ -552,7 +554,7 @@ export function decideNextCommands(
     if (finalJoin) return [finalJoin];
     const resultKind = state.recovery.exhausted.scope === "transport" && state.recovery.exhausted.reason !== PROVIDER_REQUEST_REJECTED
       ? "error" : exhaustedRuntimeV2ResultKind(state);
-    if (state.strategy === "plan" && state.workPlan?.status === "approved" && resultKind === "partial") {
+    if (resultKind === "partial") {
       const check = runtimeV2UnityEditorCheckCommand(state, true);
       if (check) return [check];
     }
@@ -562,14 +564,16 @@ export function decideNextCommands(
     })];
   }
   if (input.checkUnityCompilation) {
-    const check = runtimeV2UnityEditorCheckCommand(state);
+    const check = runtimeV2UnityEditorCheckCommand(state, state.pendingToolCalls.some(isRuntimeV2ValidationToolCall));
     if (check) return [check];
     const repair = nextRuntimeV2UnityRepairStep(state);
     return repair ? [boundedCommand(state, "execute_tool", { ...repair, target: repair.sourcePaths.join(", ") })] : [];
   }
   if (state.pendingToolCalls.length > 0) {
     const toolCall = state.pendingToolCalls[0];
-    if (state.strategy === "plan" && state.workPlan?.status === "approved" && requiresCurrentUnityCompilation(toolCall)) {
+    // Regular validation batches already pass through the dedicated check
+    // above. Console repairs need their bound observation before a recheck.
+    if (requiresCurrentUnityCompilation(toolCall) && !isRuntimeV2EditorDiagnosticRepair(state)) {
       const check = runtimeV2UnityEditorCheckCommand(state, true);
       if (check) return [check];
     }

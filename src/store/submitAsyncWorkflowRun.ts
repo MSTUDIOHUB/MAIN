@@ -14,7 +14,7 @@ import {
 import type { MainModeKey } from "../lib/mainModes";
 import { resolveRuntimeV2VisibleRunnerKind } from "../lib/runtimeEngineSelection";
 import { hasExplicitSkillInvocation } from "../lib/agentSkills";
-import { isEditorDiagnosticRepairRequest } from "../lib/runIntent";
+import { excerptInvestigationFindings, isEditorDiagnosticRepairRequest } from "../lib/runIntent";
 import type {
   CommandDirective,
   LegacyWorkflowMode,
@@ -163,6 +163,7 @@ export interface StartSubmitAsyncWorkflowRunInput<
   currentImages: string[];
   mentionSnapshot: string[];
   attachedFilesSnapshot: Array<AttachedFile | string>;
+  preserveComposerDraft?: boolean;
   runSessionKey: string;
   runWorkspace: string;
   runSessionId: number | null | undefined;
@@ -1914,13 +1915,13 @@ export async function runSubmitAsyncWorkflowRun<
   if (sourceInvestigation) {
     userContent += `\n\n[PREVIOUS INVESTIGATION]\nUse these findings as leads for the requested repair. Begin with the exact relevant files, check their current contents, then apply and verify the smallest supported fix. Earlier findings grant no tool authority.\n${JSON.stringify({
       request: sourceInvestigation.userPrompt.slice(0, 800),
-      findings: (sourceInvestigation.durableContext?.finalAssistantAnswer || sourceInvestigation.summary || "").slice(0, 2400),
+      findings: excerptInvestigationFindings(sourceInvestigation.durableContext?.finalAssistantAnswer || sourceInvestigation.summary || "", 2400),
       files: investigationFiles,
     })}`;
     input.logStoreEvent("source_investigation_continued", { turnId: input.turnId, sourceTurnId: sourceInvestigation.id, files: investigationFiles.length });
   }
 
-  input.sessionSet({ contextMentions: [], attachedFiles: [] });
+  if (!input.preserveComposerDraft) input.sessionSet({ contextMentions: [], attachedFiles: [] });
 
 
   // Workspace discovery is fallible and does not require an execution lease.
