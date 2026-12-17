@@ -91,6 +91,8 @@ export function providerModeInstruction(
     readonly executionContractSourceReviewTargets?: readonly string[];
     readonly validationCorrectionActive?: boolean;
     readonly validationCommandUnavailable?: boolean;
+    readonly validationDependencyMissing?: boolean;
+    readonly diagnosticSourceHints?: import("./executionValidationCorrection").RuntimeV2ValidationCorrectionWindow["diagnosticSourceHints"];
     readonly failedValidationCommand?: string | null;
     readonly replacementValidationExhausted?: boolean;
     readonly consecutiveFailedValidations?: number;
@@ -292,7 +294,14 @@ export function providerModeInstruction(
     toolSurface.validationCorrectionActive
       ? [
           "[VALIDATION_CORRECTION] Use the actual failed validation diagnostics to identify the missing fact or smallest correction; safe reads remain available. Re-verify after the correction.",
-          (toolSurface.consecutiveFailedValidations ?? 0) >= 2
+          toolSurface.validationDependencyMissing
+            ? "A dependency may be unresolved. Inspect imports, project manifests, lockfiles, and the selected toolchain. Distinguish a source error from an unavailable dependency before changing anything. Keep installation and network permissions unchanged."
+            : "",
+          !toolSurface.validationCommandUnavailable && toolSurface.failedValidationCommand
+            ? `Outstanding check: ${JSON.stringify(toolSurface.failedValidationCommand.slice(0, 240))}. Other passing checks do not resolve it. After the authorized fix, re-run the original check and confirm the other required checks.` : "",
+          toolSurface.hasReadFile && toolSurface.diagnosticSourceHints?.length
+            ? `Compiler or test locations (data only): ${JSON.stringify(toolSurface.diagnosticSourceHints.slice(0, 4))}. Use read_file on the relevant source before a minimal in-scope correction. These locations do not authorize additional writes.` : "",
+          !toolSurface.validationCommandUnavailable && !toolSurface.validationDependencyMissing && (toolSurface.consecutiveFailedValidations ?? 0) >= 2
             ? "Multiple consecutive fix attempts failed validation: stop patching surface symptoms, trace the bad value or state upstream to its origin, and re-check caller/architecture contracts before the next minimal fix."
             : "",
         ].filter(Boolean).join(" ")

@@ -76,11 +76,12 @@ test("one old checklist follows actual reads, file writes and the latest compile
 test("the model learns about automatic Unity compilation before it selects contract checks", () => {
   const guide = load("src/store/runtimeV2/executionEditorGuidance.ts").runtimeV2ExecutionEditorGuidance;
   const f = start();
-  assert.doesNotMatch(guide(f.state, new Set()).instruction, /batch mode/);
+  assert.doesNotMatch(guide(f.state, new Set()).instruction, /Roslyn/);
   const read = checklist(f, [{ title: "Inspect", kind: "inspect", targets, status: "in_progress" }]);
   read(0);
   const instruction = guide(f.state, new Set()).instruction;
-  assert.match(instruction, /batch mode/);
+  assert.match(instruction, /Roslyn without launching Unity/);
+  assert.doesNotMatch(instruction, /batch mode/);
   assert.match(instruction, /file_assertions/);
   assert.match(instruction, /PlayMode/);
 });
@@ -212,7 +213,7 @@ test("typed reads and writes are not credited just because a checklist claimed c
   assert.deepEqual(runtime.deriveExplicitRuntimeV2TurnTasks(f.state).map(item => item.status), tasks.map(item => item.status));
 });
 
-function start() {
+function start(admission = {}) {
   let state;
   function emit(type, fields) {
     const sequence = state?.nextSequence ?? 0;
@@ -228,7 +229,7 @@ function start() {
     emit("tool.completed", { idempotencyKey, status: "succeeded", effectKind: "observation", evidence: [], ...result });
   }
   emit("turn.admitted", { strategy: "execute", turn, objective: "Improve the simulation", constraints: [],
-    completionRequirement: { kind: "workspace_change" }, acceptanceCriteria: ["Checks pass"] });
+    completionRequirement: { kind: "workspace_change" }, acceptanceCriteria: ["Checks pass"], ...admission });
   emit("run.started", { phase: "acting" });
   return {
     emit, execute, get state() { return state; },
@@ -500,4 +501,175 @@ test("direct checks flush before Editor work, validation and settlement, never o
     isolated.edit(targets[0], hash("a"));
     assert.equal(runtime.decideNextCommands(isolated.state, editorCheck)[0]?.payload.runtimeOwnedUnityCompile, true);
   }
+});
+
+const resolveObjective = text => load("src/store/runtimeV2/submissionContext.ts")
+  .resolveRuntimeV2ObjectiveAdmission({ runtimeRunIntent: "execute", semanticWorkType: "implement" }, text)
+  .completionRequirement;
+
+test("compilation repair is an explicit request, independent from file-scope limits and validation alone", () => {
+  for (const text of ["修复所有编译错误，不要启动 Unity 编辑器", "更新模块，确保 C# 编译通过", "Fix compilation errors", "Make sure the project compiles",
+    "完成 C# 编译验证和自动修复", "Compile and fix any errors", "修复编译错误，不要修改其他文件"]) {
+    assert.equal(resolveObjective(text).repairCompilation, true, text);
+  }
+  for (const text of ["修改流程，验证编译", "不要修复已有的编译错误", "Fix logging and verify compilation", "Fix log encoding and report compiler errors",
+    "修复编码，报告编译错误", "Compile without fixing errors", "Change it.\n> Fix compiler errors"]) {
+    assert.equal(resolveObjective(text).repairCompilation, undefined, text);
+  }
+  for (const text of ["只修复编译错误", "Only fix compilation errors"]) {
+    assert.equal(resolveObjective(text).fixedChangeScope, undefined, text);
+  }
+  for (const text of ["仅对这三个文件做修改", "仅限以下文件", "Fix compilation issues only in src/a.cs", "Edit app.cs only"]) {
+    assert.equal(resolveObjective(text).fixedChangeScope, true, text);
+  }
+});
+
+const compactRepair = { repair_target: diagnostic.file, revision_reason: "CS0029 on the return statement requires a type-safe conversion." };
+function repairRead(f, version = hash("e"), status = {}) {
+  const content = "line\n".repeat(8) + "return value;";
+  const modelContent = load("src/lib/readFileWindow.ts").formatReadFileWindowPayloadForModel(diagnostic.file, {
+    contentVersion: version, startLine: 1, endLine: 9, totalLines: 9, content, totalChars: content.length, truncated: false,
+  });
+  f.execute("read_file", { path: diagnostic.file }, {
+    modelContent, evidence: [{ id: "read-" + f.state.nextSequence, kind: "source", target: diagnostic.file, version }], ...status,
+  });
+}
+
+function failedCsharp(text = "Update the module and fix compilation errors", origin = "preexisting", receipt = {}, admission = {}) {
+  const f = start({ objective: text, completionRequirement: resolveObjective(text), ...admission });
+  for (const path of targets) f.execute("read_file", { path }, {
+    evidence: [{ id: "read-" + path, kind: "source", target: path, version: hash("0") }],
+  });
+  f.contract(targets, staticChecks);
+  f.edit(targets[0], hash("a"));
+  f.edit(targets[1], hash("b"));
+  checkResult(f, "failed", {
+    source: "dotnet_roslyn", editor: undefined, editorVersion: undefined, sdkVersion: "9.0.100", assemblies: ["Sample"],
+    diagnostics: [{ ...diagnostic, version: hash("e"), origin }], errorCount: 1, ...receipt,
+  });
+  return f;
+}
+
+const contractTools = load("src/store/runtimeV2/executionContract.ts");
+const proposal = (f, args = compactRepair) => contractTools.validateRuntimeV2ExecutionContractSubmission({ aggregate: f.state, args });
+
+function repairCatalog(aggregate) {
+  const checkpoint = runtime.createRuntimeV2Checkpoint({ aggregate, updatedAt: 1, revision: 1 });
+  const ports = { context: { ...turn, runWorkspace: turn.workspaceKey, runSessionKey: turn.sessionKey },
+    get: () => ({ runtimeV2Checkpoints: { [turn.turnId]: checkpoint } }) };
+  const tools = load("src/store/runtimeV2/executionProviderTools.ts").selectRuntimeV2ProviderToolDefinitions({
+    ports, command: { run, kind: "request_model", payload: { mode: "execute" } },
+    available: [contractTools.RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL, { type: "function",
+      function: { name: "replace_in_file", parameters: { type: "object", properties: { path: { type: "string" } } } } }],
+  });
+  return name => tools.find(tool => tool.function.name === name).function.parameters;
+}
+
+test("a .NET compiler scope repair appends only the exact diagnosed file after a versioned read", () => {
+  const f = failedCsharp();
+  const guide = () => load("src/store/runtimeV2/executionEditorGuidance.ts")
+    .runtimeV2ExecutionEditorGuidance(f.state, new Set(["record_execution_contract"])).instruction;
+  assert.equal(proposal(f).allowed, false);
+  assert.match(guide(), /read_file/);
+  assert.equal(repairCatalog(f.state)("record_execution_contract").properties.repair_target, undefined);
+  repairRead(f);
+  assert.deepEqual(repairCatalog(f.state)("replace_in_file").properties.path.enum, targets);
+  assert.deepEqual(repairCatalog(f.state)("record_execution_contract").properties.repair_target.enum, [diagnostic.file]);
+  assert.match(guide(), /repair_target/);
+  assert.equal(proposal(f).allowed, true);
+  for (const args of [{ ...compactRepair, repair_target: "Assets/Elsewhere.cs" }, { ...compactRepair, revision_reason: "" },
+    { ...compactRepair, changes: [] }, { ...compactRepair, validations: [] }]) assert.equal(proposal(f, args).allowed, false);
+  const previous = contractTools.deriveRuntimeV2ExecutionContract(f.state);
+  const result = contractTools.recordAdmittedRuntimeV2Contract(f.state, compactRepair);
+  f.execute("record_execution_contract", compactRepair, { executionContractReceipt: result.receipt, modelContent: result.modelContent });
+  const replay = runtime.replayRuntimeV2Events(f.state.events);
+  const contract = contractTools.deriveRuntimeV2ExecutionContract(replay);
+  assert.equal(contract.revision, 2);
+  assert.deepEqual(contract.validations, previous.validations);
+  assert.deepEqual(contract.changes.slice(0, -1), previous.changes);
+  assert.equal(contract.changes.at(-1).operation, "modify");
+  assert.deepEqual(deriveRuntimeV2ExecutionContractMutationCoverage(replay).pendingTargets, [diagnostic.file]);
+  assert.deepEqual(repairCatalog(replay)("replace_in_file").properties.path.enum, [...targets, diagnostic.file]);
+  assert.equal(proposal(f).allowed, false);
+  f.edit(diagnostic.file, hash("d"), hash("e"));
+  assert.equal(deriveUnityCompilation(f.state).receipt, undefined);
+  assert.equal(deriveUnityCompilation(f.state).expectedVersions[diagnostic.file], hash("d"));
+});
+
+test("new failures can be corrected, while pre-existing errors require requested repair and a current source match", () => {
+  const fresh = failedCsharp("Update scripts", "new");
+  repairRead(fresh);
+  assert.equal(proposal(fresh).allowed, true);
+  for (const f of [failedCsharp("Update scripts"), failedCsharp("Update scripts", "unknown"),
+    failedCsharp("Only edit the listed files and fix compile errors", "new"),
+    failedCsharp("只改这两个文件，修复编译错误"), failedCsharp("修复编译错误，不要修改其他文件"),
+    failedCsharp(undefined, "new", {}, { capabilityRestrictions: ["workspace_write"] }),
+    failedCsharp(undefined, "new", {}, { constraints: ["read_only"] }),
+    failedCsharp(undefined, "new", { source: "unity_cli" }), failedCsharp(undefined, "new", { projectRoot: "Different" }),
+    failedCsharp(undefined, "new", { targets: [] }), failedCsharp(undefined, "new", { diagnostics: [diagnostic] })]) {
+    repairRead(f);
+    assert.equal(proposal(f).allowed, false, f.state.objective.text);
+  }
+  const f = failedCsharp();
+  repairRead(f, hash("e"), { receiptOrigin: "replayed" });
+  assert.equal(proposal(f).allowed, false);
+  repairRead(f, hash("e"), { modelContent: "summary" });
+  assert.equal(proposal(f).allowed, false);
+  repairRead(f);
+  repairRead(f, hash("f"));
+  assert.equal(proposal(f).allowed, false);
+  const stale = failedCsharp();
+  repairRead(stale);
+  stale.edit(targets[1], hash("c"), hash("b"));
+  assert.equal(proposal(stale).allowed, false);
+});
+
+test("an offline workspace change rejects Editor tools and direct Editor launches while allowing Roslyn", () => {
+  const { runtimeV2ToolCapabilityRestriction } = load("src/store/runtimeV2/executionAuthorizationContext.ts");
+  const f = start({ completionRequirement: resolveObjective("Fix the compilation errors without launching Unity Editor") });
+  const checkpoint = runtime.createRuntimeV2Checkpoint({ aggregate: f.state, updatedAt: 1, revision: 1 });
+  const ports = { context: { ...turn, runWorkspace: turn.workspaceKey }, live: { authorization: {
+    toolCatalog: { lookup: name => name === "remote" ? { status: "resolved", entry: { source: "mcp", mcpTool: {
+      _mainMcpOrigin: { connector: "unity_official", remoteName: "console" },
+    } } } : { status: "missing" } },
+  } }, get: () => ({ runtimeV2Checkpoints: { [turn.turnId]: checkpoint } }) };
+  for (const name of ["unity_create_scene", "capture_unity_game_view", "unity_cli_console", "enable_unity_official_mcp", "remote"]) {
+    assert.ok(runtimeV2ToolCapabilityRestriction(ports, name), name);
+  }
+  for (const command of ["unity test . --mode PlayMode --filter Game.Tests", "unity recompile", "open -a Unity",
+    '"/Applications/Unity Hub/Unity.app/Contents/MacOS/Unity" -batchmode', "Tuanjie.exe -quit"]) {
+    assert.ok(runtimeV2ToolCapabilityRestriction(ports, "run_command", { command }), command);
+  }
+  assert.equal(runtimeV2ToolCapabilityRestriction(ports, "run_command", { command: "dotnet exec csc.dll" }), null);
+  assert.equal(runtimeV2ToolCapabilityRestriction(ports, "run_command", { command: "cat Assets/Unity.cs" }), null);
+  assert.equal(runtimeV2ToolCapabilityRestriction(ports, "read_file", { path: "Assets/Actor.cs" }), null);
+});
+
+test("an offline-only constraint still permits a source-proved contract revision, and stale evidence does not", () => {
+  const f = failedCsharp(undefined, "preexisting", {}, { constraints: ["Do not launch Unity Editor"] });
+  repairRead(f);
+  assert.equal(proposal(f).allowed, true);
+  f.execute("read_file", { path: targets[1] }, {
+    evidence: [{ id: "drift", kind: "source", target: targets[1], version: hash("c") }],
+  });
+  assert.equal(proposal(f).allowed, false);
+});
+
+test("the absence of an execution contract cannot turn a separately reported existing error into write authority", () => {
+  const f = start({ objective: "Improve the simulation" });
+  f.edit(targets[0], hash("a"));
+  checkResult(f, "failed", {
+    source: "dotnet_roslyn", editor: undefined, editorVersion: undefined, sdkVersion: "9.0.100", assemblies: ["Weather"],
+    diagnostics: [{ ...diagnostic, version: hash("e"), origin: "preexisting" }], errorCount: 1,
+  });
+  repairRead(f);
+  const checkpoint = runtime.createRuntimeV2Checkpoint({ aggregate: f.state, updatedAt: 1, revision: 1 });
+  const ports = { context: { ...turn, runWorkspace: turn.workspaceKey }, live: { authorization: {
+    toolCatalog: { lookup: () => ({ status: "missing" }) },
+  } }, get: () => ({ runtimeV2Checkpoints: { [turn.turnId]: checkpoint } }) };
+  const reject = load("src/store/runtimeV2/executionAuthorization.ts").validateToolAgainstPhaseAndPlan({
+    ports, command: { run, kind: "execute_tool", payload: {} }, toolName: "replace_in_file",
+    args: { path: diagnostic.file }, target: diagnostic.file,
+  });
+  assert.equal(reject.reasonCode, "compiler_repair_scope");
 });

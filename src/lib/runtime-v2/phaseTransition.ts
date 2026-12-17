@@ -1,4 +1,5 @@
 import type { TurnAggregateV1 } from "./aggregate";
+import { unresolvedDirectChecks } from "./validationRetry";
 import { requiresUnityCorrection, verifiedDirectUnityBuild, verifiedUnityConsoleRepair } from "./unityCompilation";
 import { isRuntimeV2EditorDiagnosticRepair } from "./editorConsoleEvidence";
 import { runtimeV2UnityPlayModeCovered } from "./unityPlayMode";
@@ -11,8 +12,9 @@ import {
   deriveRuntimeV2ExecutionContractMutationCoverage,
   runtimeV2ContractValidationAttempts,
 } from "./executionContractCoverage";
-import { deriveRuntimeV2ExecutionContract, RUNTIME_V2_FILE_ASSERTION_TOOL_NAME } from "./executionContract";
-import { analyzeValidationCommand, unityValidationInvocations } from "../validationContract";
+import { deriveRuntimeV2ExecutionContract, RUNTIME_V2_FILE_ASSERTION_TOOL_NAME, scheduledCommandsByKey } from "./executionContract";
+import { getShellToolCwd } from "../toolExecutionContract";
+import { analyzeValidationCommand, checkedSourceFiles, unityValidationInvocations } from "../validationContract";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { isRuntimeV2UnexecutedToolReceipt } from "./toolReceipt";
 import { hasPendingRuntimeV2ImplementationTasks } from "./turnTaskReceipt";
@@ -302,6 +304,7 @@ export function latestRuntimeV2DirectExecuteValidationSequence(state: TurnAggreg
 }
 
 export function runtimeV2DirectExecuteReadyForConclusion(state: TurnAggregateV1): boolean {
+  if (unresolvedDirectChecks(state).length) return false;
   const requirements = state.objective.acceptanceEvidenceRequirements || [];
   const contract = deriveRuntimeV2ExecutionContract(state);
   const editorRepair = isRuntimeV2EditorDiagnosticRepair(state);
@@ -324,13 +327,16 @@ export function runtimeV2DirectExecuteReadyForConclusion(state: TurnAggregateV1)
       validationSupportsRequirement(event, requirements[index])
     )
   );
-  const allMutationTargetsCovered = mutationTargets.every((mutationTarget) =>
-    validPasses.some((event) =>
-      event.authority!.targetPaths.some((target) =>
-        workspacePathsReferToSameFile(mutationTarget, target)
-      )
-    )
-  );
+  const scheduled = scheduledCommandsByKey(state);
+  const coveredTargets = validPasses.flatMap(event => {
+    const payload = scheduled.get(event.idempotencyKey)?.payload;
+    const args = payload?.arguments as Record<string, unknown> | undefined;
+    const files = !contract && payload?.toolName === "run_command" && typeof args?.command === "string"
+      ? checkedSourceFiles(args.command, getShellToolCwd(args), state.turn.workspaceKey) : undefined;
+    return event.authority!.targetPaths.filter(path => !files || files.some(file => workspacePathsReferToSameFile(file, path)));
+  });
+  const allMutationTargetsCovered = mutationTargets.every(path =>
+    coveredTargets.some(target => workspacePathsReferToSameFile(path, target)));
   return allCriteriaCovered && allMutationTargetsCovered &&
     deriveRuntimeV2ExecutionContractCoverage(state, validPasses).complete;
 }

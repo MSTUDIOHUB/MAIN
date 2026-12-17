@@ -18,6 +18,8 @@ import {
 import { deriveUnityCompilation, unresolvedUnityEditorCheck } from "../../lib/runtime-v2/unityCompilation";
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
 import { analyzeValidationCommand } from "../../lib/validationContract";
+import { projectLanguageChecks } from "../../lib/projectValidationOptions";
+import { runtimeV2DirectExecuteMutationTargets } from "../../lib/runtime-v2/validationReceipt";
 import { isProjectBaselineForWorkspace } from "../../lib/workspaceAdmission";
 import {
   aggregateForCurrentTurn,
@@ -233,14 +235,21 @@ export function preferredFiniteValidationCommand(
 
 /** Project scripts are suggestions for the next decision. Acceptance still
  * requires a matching validation receipt under the current authority. */
-export function projectFiniteValidationCommands(input: Pick<RuntimeV2ExecutionPortsInput, "context">) {
+export function projectFiniteValidationCommands(input: Pick<RuntimeV2ExecutionPortsInput, "context">, state?: TurnAggregateV1 | null) {
   const baseline = input.context.projectBaselineContext;
   if (!isProjectBaselineForWorkspace(baseline, input.context.runWorkspace || "")) return [];
+  const paths = state ? runtimeV2DirectExecuteMutationTargets(state) : [];
+  const languageChecks = paths.length && baseline.anchors && baseline.topology ? projectLanguageChecks(baseline, paths) : [];
+  if (languageChecks.length) return languageChecks.filter(check => !paths.includes(check.manifestPath));
+  // Do not assign a front-end script to an unrelated backend change just
+  // because both projects live in the same workspace.
+  if (paths.some(path => !/\.(?:[cm]?[jt]sx?|vue|svelte|html|css|sass|scss|less|json|mdx?)$/i.test(path)) ||
+      paths.includes("package.json")) return [];
   return baseline.facts.scripts.flatMap(script => {
     if (!script.invocation || script.provenance.path !== "package.json") return [];
     const spec = analyzeValidationCommand(script.invocation).spec;
     return spec?.kind === "finite_command" ? [{ command: spec.command, capability: spec.capability,
-      manifestVersion: script.provenance.contentHash }] : [];
+      manifestPath: script.provenance.path, manifestVersion: script.provenance.contentHash }] : [];
   });
 }
 

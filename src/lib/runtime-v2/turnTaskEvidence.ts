@@ -5,6 +5,8 @@ import { runtimeV2DirectExecuteReadyForConclusion } from "./phaseTransition";
 import { deriveUnityCompilation, runtimeV2UnityCompilationValidationFallback, unresolvedUnityEditorCheck } from "./unityCompilation";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { isRuntimeV2FileVersion, latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
+import { analyzeValidationCommand } from "../validationContract";
+import { unresolvedDirectChecks } from "./validationRetry";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
 import { pendingTurnTaskTargets, taskChangeTargets, type latestTurnTaskReceipt, type RuntimeV2TurnTaskItem, type RuntimeV2TurnTaskStatus } from "./turnTaskReceipt";
 
@@ -39,7 +41,14 @@ function readProgress(state: TurnAggregateV1, list: TaskReceipt) {
   const batchComplete = calls.length > 0 && calls.every(call => call.name === "read_file" && readCalls.has(call.id));
   return (task: RuntimeV2TurnTaskItem) => {
     if (task.kind === "inspect" && task.targets?.length) {
-      return task.targets.every(path => sources.some(source => workspacePathsReferToSameFile(source, path)));
+      const read = (path: string) => sources.some(source => workspacePathsReferToSameFile(source, path));
+      return task.targets.every(path => {
+        if (read(path)) return true;
+        // A task may be declared before discovery, with module directories.
+        // Count it only when all delivered files in each module were read.
+        const files = runtimeV2DeliveredWorkspacePaths(state).filter(file => file.startsWith(path + "/"));
+        return files.length > 0 && files.every(read);
+      });
     }
     return active.length === 1 && task === active[0] && batchComplete &&
       (task.kind === "inspect" || (!task.kind && /^(?:read\b|inspect\b|review\b|读取|查看|检查|审阅)/i.test(task.title)));
@@ -77,9 +86,22 @@ export function taskVerificationStatus(
     if (status === "passed" || runtimeV2UnityCompilationValidationFallback(state)) return "completed";
     if (status === "failed") return "failed";
     if (status && status !== "not_unity_project") return "blocked";
+    const isBuild = (command: string) => {
+      const spec = analyzeValidationCommand(command).spec;
+      return spec?.kind === "finite_command" && ["build", "check", "typecheck"].includes(spec.capability);
+    };
+    if (unresolvedDirectChecks(state).some(item => isBuild(item.command))) return "failed";
+    const latest = [...state.events].reverse().find(event => isRuntimeV2ValidationAttempt(event) &&
+      event.sequence > (latestMutation ?? -1) && event.presentation?.toolName === "run_command" &&
+      isBuild(event.presentation.target));
+    if (latest?.type === "validation.completed") {
+      if (!latest.passed) return "failed";
+      if (latest.evidence.some(item => item.kind === "validation")) return "completed";
+    }
   } else {
     if (unresolved) return unresolved.result.status === "failed" ? "failed" : "blocked";
     if (runtimeV2DirectExecuteReadyForConclusion(state)) return "completed";
+    if (unresolvedDirectChecks(state).length) return "failed";
     const lastCheck = [...state.events].reverse().find(event => isRuntimeV2ValidationAttempt(event) &&
       event.sequence > (latestMutation ?? -1));
     if (lastCheck?.type === "validation.completed" && !lastCheck.passed) return "failed";
@@ -108,7 +130,7 @@ export function projectExecutionTasks(state: TurnAggregateV1, list: TaskReceipt)
       return { ...task, status: "pending" };
     }
     const verify = verificationKind(task);
-    if (verify && (contract || settled.length) && !coverage.pendingTargets.length && (verify === "verify" || deriveUnityCompilation(state))) {
+    if (verify && (contract || settled.length) && !coverage.pendingTargets.length) {
       return { ...task, status: taskVerificationStatus(state, verify, coverage.latestMutationSequence) };
     }
     if (verify && coverage.pendingTargets.length && task.status === "completed") return { ...task, status: "pending" };

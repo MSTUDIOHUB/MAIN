@@ -51,7 +51,8 @@ function describePendingVerification(aggregate: TurnAggregateV1, language: "zh" 
   const facts = deriveRuntimeV2TerminalAcceptanceFacts(aggregate);
   const { deliveredFiles, automatedValidations, unityChecks, missingTargets } = facts;
   const passedChecks = [
-    ...unityChecks.filter((check) => check.status === "passed").map((check) => check.kind === "csharp"
+    ...unityChecks.filter((check) => check.status === "passed").map((check) => check.source === "dotnet_roslyn"
+      ? (zh ? ".NET C# 静态编译通过" : ".NET C# static compilation passed") : check.kind === "csharp"
       ? (zh ? "Unity C# 编译通过" : "Unity C# compilation passed")
       : (zh ? "Unity Shader 导入通过" : "Unity shader import passed")),
     automatedValidations.currentPassedCount > 0 && (zh
@@ -74,7 +75,8 @@ function describePendingVerification(aggregate: TurnAggregateV1, language: "zh" 
   const separator = zh ? "。" : ". ";
   const pending = [
     ...unityChecks.flatMap((check) => {
-      const checkName = check.kind === "csharp" ? (zh ? "Unity C# 编译" : "Unity C# compilation") : (zh ? "Unity Shader 导入" : "Unity shader import");
+      const checkName = check.source === "dotnet_roslyn" ? (zh ? ".NET C# 静态编译" : ".NET C# static compilation")
+        : check.kind === "csharp" ? (zh ? "Unity C# 编译" : "Unity C# compilation") : (zh ? "Unity Shader 导入" : "Unity shader import");
       if (check.status === "failed") return [zh ? `${checkName}仍有错误` : `${checkName} still has errors`];
       if (check.status === "project_fragment") return [zh ? `${checkName}需要完整的 Unity 项目` : `${checkName} requires the complete Unity project`];
       return ["pending", "unavailable", "deferred_closed"].includes(check.status)

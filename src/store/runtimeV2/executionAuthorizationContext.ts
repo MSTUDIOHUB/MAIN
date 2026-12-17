@@ -17,7 +17,9 @@ import {
 } from "../../lib/toolCatalog";
 import type { RuntimeV2Command } from "../../lib/runtime-v2";
 import { isRuntimeV2EditorDiagnosticRepair } from "../../lib/runtime-v2/editorConsoleEvidence";
-import { UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { requiresCurrentUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
+import { getShellPermissionCommandForTool } from "../../lib/shellAutoApproval";
+import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import { runtimeV2DesktopControlRequested } from "./executionDesktopValidation";
 import {
@@ -354,6 +356,18 @@ export function runtimeV2ToolCapabilityRestriction(
   input: RuntimeV2ExecutionPortsInput, name: string, args: Record<string, unknown> = {},
 ) {
   const authorization = authorizationFor(input);
+  const requirement = aggregateForCurrentTurn(input)?.objective?.completionRequirement;
+  const editorObservation = !!runtimeV2BoundEditorObservation(input, name, args);
+  if (requirement?.kind === "workspace_change" && requirement.avoidUnityEditor) {
+    const connector = resolvedRuntimeV2CatalogEntry(authorization, name)?.mcpTool?._mainMcpOrigin?.connector;
+    const command = getShellPermissionCommandForTool(name, args) ?? args.command ?? args.cmd;
+    if (editorObservation || connector === "unity" || connector === "unity_official" ||
+        name === ENABLE_UNITY_OFFICIAL_MCP_TOOL ||
+        requiresCurrentUnityCompilation({ id: "", name, arguments: { command } }) ||
+        typeof command === "string" && /\b(?:open|start|start-process)\s+.*\b(?:Unity|Tuanjie)(?:\.app|\.exe)?(?:["'\s]|$)/i.test(command)) {
+      return "external_interaction" as const;
+    }
+  }
   return runtimeV2ForbiddenToolCapability({
     restrictions: runtimeV2CapabilityRestrictions(input), toolName: name,
     risk: runtimeV2ToolRiskForCall(authorization, name, args, {
@@ -361,7 +375,7 @@ export function runtimeV2ToolCapabilityRestriction(
       approvedLocalFileReadPaths: input.get()?.approvedLocalFileReadPaths,
       workspaceMcpSnapshot: runtimeV2WorkspaceMcpSnapshot(input),
     }),
-    editorObservation: !!runtimeV2BoundEditorObservation(input, name, args),
+    editorObservation,
     source: runtimeV2CatalogToolSource(authorization, name),
   });
 }

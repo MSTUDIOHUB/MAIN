@@ -144,7 +144,9 @@ export function runtimeV2ExecuteTerminalDecision(input: {
     const english = input.language === "en";
     const checkLabel = compilation.result.kind === "shader_import"
       ? (english ? "Shader import" : "Shader 导入")
-      : (english ? "Unity compilation" : "引擎编译");
+      : compilation.result.source === "dotnet_roslyn"
+        ? (english ? ".NET C# compilation" : ".NET C# 静态编译")
+        : (english ? "Unity compilation" : "引擎编译");
     const reason = compilation.result.status === "failed"
       ? english ? `${checkLabel} still has errors. Changes were retained.` : `${checkLabel}仍有错误，修改已保留。`
       : compilation.result.status === "project_fragment"
@@ -217,6 +219,12 @@ function deferredContractValidation(aggregate: TurnAggregateV1, language: "en" |
   const modelFinishedCorrection = latestResponse?.type === "provider.responded" && !latestResponse.result.toolCalls.length &&
     !latestResponse.result.diagnostics.length && latestResponse.sequence > Math.max(-1, ...Array.from(attempts.values(), item => item.sequence)) &&
     deriveRuntimeV2ProviderRecoveryPressure(aggregate)?.reason === "non_actionable_response";
+  // An ordinary compiler/test failure reopens the implementation. A model
+  // summary cannot end that loop while an actionable check still fails.
+  const correction = deriveRuntimeV2ValidationCorrectionWindow(aggregate);
+  if (correction.active && !correction.validationCommandUnavailable && missing.some(({ check, slotId }) =>
+    (check.kind === "finite_command" || check.kind === "assertion") &&
+      attempts.get(slotId)?.sequence === correction.failureSequence)) return;
   if (!missing.every(({ check, slotId }) => (check.kind === "desktop" && !aggregate.objective.desktopValidationRequested) ||
       attempts.get(slotId)?.failureKind === "not_executed" || (modelFinishedCorrection && attempts.has(slotId)))) return;
   const english = language === "en";
@@ -249,12 +257,16 @@ export function runtimeV2ValidationRecoveryDecision(input: {
   const english = input.language === "en";
   // A verified source-only workspace is a real prerequisite gap. A summary
   // is only the signal to assess it; it cannot discharge validation.
-  if (compilation?.result.status === "project_fragment" && !input.hasProjectValidation &&
+  const staticUnavailable = compilation?.result.source === "dotnet_roslyn" && compilation.result.status === "unavailable";
+  if ((compilation?.result.status === "project_fragment" || staticUnavailable) && !input.hasProjectValidation &&
       aggregate.strategy === "execute" && !aggregate.workPlan && !deriveRuntimeV2ExecutionContract(aggregate)) {
     if (hasPendingRuntimeV2ImplementationTasks(aggregate) && pressure.stage !== "alternative") {
       return null;
     }
-    const reason = english
+    const reason = staticUnavailable
+      ? english ? "The .NET compiler could not verify these changes. Unity Editor and Play Mode were not checked."
+        : ".NET 静态编译未取得验证结果，Unity Editor 和 Play Mode 未验证。"
+      : english
       ? "Unity compilation and tests require a complete project. This workspace contains Unity source without a bound project."
       : "当前工作区只有 Unity 源码，缺少已绑定的完整工程，无法运行 Unity 编译和测试。";
     const finalMarkdown = sanitizeAssistantDisplayContent(

@@ -237,7 +237,8 @@ test("the live ToolPort independently checks committed C# and Shader versions", 
   };
   let controller = new runtime.RuntimeV2Controller(controllerPorts);
   await controller.admit({ turn: { workspaceKey: workspace, sessionKey: "session", sessionEpoch: "epoch", clientSubmissionId: "submission", turnId: "turn" }, run,
-    strategy: "execute", objective: "Add a PlayMode test", initialPhase: "acting" });
+    strategy: "execute", objective: "Add a PlayMode test and compile it in Unity Editor", initialPhase: "acting",
+    completionRequirement: { kind: "workspace_change", requireUnityEditor: true } });
   await controller.schedule({ run, kind: "execute_tool", phase: "acting", idempotencyKey: "write-tests",
     payload: { toolName: "write_file", arguments: { path: diagnostic.file, version: scriptVersion } } });
   await controller.resumeScheduled();

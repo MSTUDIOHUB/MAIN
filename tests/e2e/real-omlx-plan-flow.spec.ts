@@ -3364,7 +3364,8 @@ for (const completeProject of [false, true]) {
         streams.delete(id);
         return { chunk: chunk || "", done: !chunk };
       };
-      void host.__CODELY_E2E__.sendDirectEditMessage("直接修改 Assets/Fixture.cs，把 Unity 组件返回值从 41 改为 42，然后验证。");
+      void host.__CODELY_E2E__.sendDirectEditMessage("直接修改 Assets/Fixture.cs，把 Unity 组件返回值从 41 改为 42，" +
+        (completeProject ? "然后用 Unity Editor 验证。" : "然后验证。"));
     }, { sourcePath, completeProject });
     if (!completeProject) await expect(page.getByTestId("capsule-unity-fragment")).toContainText("缺少完整 Unity 工程");
     const final = await expectRealWorkspaceTerminal(page, testInfo, "unity-acceptance", false, 178_000);

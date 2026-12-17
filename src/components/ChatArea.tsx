@@ -985,6 +985,33 @@ function TurnProcessDisclosure({
   );
 }
 
+function TurnVerificationStages({ stages, language }: {
+  stages: TurnValidationSummary["stages"];
+  language: "zh" | "en";
+}) {
+  return (
+    <ul
+      data-testid="turn-verification-stages"
+      aria-label={language === "zh" ? "当前版本验证" : "Current version checks"}
+      className="flex min-w-0 flex-wrap gap-x-5 gap-y-1.5 text-[11.5px] text-[var(--surface-text-muted)]"
+    >
+      {stages.map(stage => (
+        <li key={stage.id} data-stage={stage.id} className="inline-flex min-w-0 flex-wrap items-center gap-x-1.5">
+          <span className="text-[var(--surface-text)]">{stage.name}</span>
+          <span className="inline-flex items-center gap-1">
+            {stage.status === "passed" ? <IconCheck aria-hidden="true" className="h-3.5 w-3.5 text-[#10b981]" />
+              : stage.status === "failed" ? <IconClose aria-hidden="true" className="h-3.5 w-3.5 text-[#ef4444]" />
+              : stage.status === "unverified" ? <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+              : <span aria-hidden="true" className="h-px w-2 bg-[var(--surface-text-subtle)]" />}
+            {stage.label}
+          </span>
+          {stage.detail && <span className="break-all">{stage.detail}</span>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function TurnChangesCard({
   entries,
   totalExecutedEdits,
@@ -1008,7 +1035,15 @@ function TurnChangesCard({
   validationSummary?: TurnValidationSummary | null;
 }) {
   const [expanded, setExpanded] = useState(false);
-  if (entries.length === 0) return null;
+  const stages = validationSummary?.stages;
+  const verification = stages?.length ? <TurnVerificationStages stages={stages} language={language} /> : null;
+  const showSummary = !verification ||
+    (validationSummary?.level === "failed" && !stages?.some(stage => stage.status === "failed")) ||
+    (validationSummary?.level === "pending" && !stages?.some(stage => stage.status === "unverified"));
+  const font = chatFontSize ? getTurnProcessFontStyle(chatFontSize) : undefined;
+  if (entries.length === 0) return verification && (
+    <div className="turn-process-font-scope ml-9" style={font}>{verification}</div>
+  );
 
   const headerText = language === "zh"
     ? `变更文件 · ${entries.length} 个文件`
@@ -1021,7 +1056,7 @@ function TurnChangesCard({
   return (
     <div
       className="turn-process-font-scope ml-9 rounded-xl border border-[var(--surface-border)] bg-[var(--surface-1)] px-3.5 py-2.5"
-      style={chatFontSize ? getTurnProcessFontStyle(chatFontSize) : undefined}
+      style={font}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
@@ -1063,7 +1098,7 @@ function TurnChangesCard({
           )}
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          {validationSummary && (
+          {validationSummary && showSummary && (
             <span
               className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${
                 validationSummary.level === "failed"
@@ -1084,6 +1119,7 @@ function TurnChangesCard({
           </button>
         </div>
       </div>
+      {verification && <div className="mt-2 border-t border-[var(--surface-border-soft)] px-1.5 pt-2">{verification}</div>}
       {expanded && <div data-testid="turn-changes-details" className="mt-2.5 space-y-1.5 border-t border-[var(--surface-border-soft)] pt-2.5">
         {entries.map((entry) => (
           <button
@@ -4333,7 +4369,7 @@ export default function ChatArea({
               </div>
           )}
 
-          {shouldShowTurnChanges && (
+          {(shouldShowTurnChanges || !!turnValidationSummary?.stages.length) && (
             <TurnChangesCard
               key="turn-changes-card"
               entries={turnChangeEntries}

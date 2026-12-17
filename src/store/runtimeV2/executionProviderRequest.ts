@@ -203,7 +203,7 @@ async function performRuntimeV2ProviderRequest(
   const projectValidationCommands = requestMode === "validate" && !editorRepair && toolNames.has("run_command") &&
     !approvedPlan && !executionContract && !validationCorrection.active && !validationCorrection.validationCommandUnavailable &&
     !aggregate?.evidence.some(evidence => evidence.kind === "mutation" && evidence.target === "package.json")
-    ? projectFiniteValidationCommands(input.ports).slice(0, 4) : [];
+    ? projectFiniteValidationCommands(input.ports, aggregate).slice(0, 4) : [];
   const effectPressure =
     input.command.payload.effectPressure &&
       typeof input.command.payload.effectPressure === "object" &&

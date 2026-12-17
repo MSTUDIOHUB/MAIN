@@ -7,6 +7,7 @@ import { unityPredefinedScriptReferenceIssues } from "../../lib/unityAssemblyRef
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import { authorizationFor, runtimeV2ToolApprovalCapability, runtimeV2ToolCapabilityRestriction } from "./executionAuthorizationContext";
 import { executeRuntimeV2ToolWithDeadline } from "./executionToolDeadline";
+import { executeCSharpBaseline } from "./executionCSharpCompilation";
 import { executeUnityCompilation, UNITY_COMPILE_TIMEOUT_MS } from "./executionUnityCompilation";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 
@@ -96,6 +97,9 @@ async function collectRepairEvidence(ports: RuntimeV2ExecutionPortsInput, comman
 
 export function executeRuntimeV2UnityTool(ports: RuntimeV2ExecutionPortsInput, command: RuntimeV2Command, signal: AbortSignal) {
   if (command.kind !== "execute_tool") return;
+  if (command.payload.toolName === UNITY_COMPILE_PROJECT_TOOL && command.payload.runtimeOwnedCSharpBaseline === true) {
+    return executeCSharpBaseline(ports, command, signal);
+  }
   if (command.payload.toolName === UNITY_COMPILE_PROJECT_TOOL && command.payload.runtimeOwnedUnityCompile === true) {
     return executeUnityCompilation(ports, command, signal);
   }

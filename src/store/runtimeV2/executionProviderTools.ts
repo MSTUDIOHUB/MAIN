@@ -1,4 +1,6 @@
 import { isChatContext, runtimeV2ChatToolNames } from "./readOnlyPolicy";
+import { compilerRepairCandidates } from "../../lib/runtime-v2/compilerRepairScope";
+import { deriveUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
 import { type ToolDefinition } from "../../lib/toolSchemas";
 import type { ToolCapabilityRegistry } from "../../lib/toolCapabilities";
 import { isWorkspaceMutationToolName, UNITY_CREATE_SCENE_TOOL } from "../../lib/workspaceMutationTools";
@@ -246,6 +248,18 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
           },
         },
       };
+    }
+    if (definition.function.name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME && contract && aggregate) {
+      const repairs = compilerRepairCandidates(aggregate, deriveUnityCompilation(aggregate)).filter(item => item.ready);
+      if (repairs.length) {
+        const parameters = definition.function.parameters;
+        return { ...definition, function: { ...definition.function,
+          description: definition.function.description + " To append one diagnosed C# repair and keep all earlier changes and validators, supply ONLY repair_target and revision_reason. Full revisions must still supply all contract fields.",
+          parameters: { ...parameters, required: ["revision_reason"], properties: { ...parameters.properties,
+            repair_target: { type: "string", enum: repairs.map(item => item.path), description: "Append one in-scope source repair for this exact diagnostic." },
+          } },
+        } };
+      }
     }
     if (definition.function.name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME &&
       aggregate?.objective.acceptanceEvidenceRequirements?.some(requirement =>

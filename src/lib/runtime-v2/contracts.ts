@@ -104,7 +104,8 @@ export interface RuntimeV2RunIdentity {
 }
 
 export type RuntimeV2CompletionRequirement =
-  | { readonly kind: "workspace_change"; readonly editorDiagnostics?: true; readonly waitForEditorVerification?: true }
+  | { readonly kind: "workspace_change"; readonly editorDiagnostics?: true; readonly waitForEditorVerification?: true; readonly avoidUnityEditor?: true; readonly requireUnityEditor?: true;
+      readonly repairCompilation?: true; readonly fixedChangeScope?: true }
   | { readonly kind: "requested_operation"; readonly channel: "command" | "external";
       readonly exactCommand?: string; readonly toolName?: string; readonly action?: string }
   | { readonly kind: "requested_operation"; readonly channel: "network";

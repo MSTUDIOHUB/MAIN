@@ -497,7 +497,14 @@ export async function runSubmitRuntimeV2Execute(
         }
       }
       // Persist Editor checks and diagnostic reads before the next model or test action.
-      if (!before.recovery.exhausted && await controller.driveOnce({ checkUnityCompilation: true })) continue;
+      const project = input.context.projectBaselineContext;
+      if (!before.recovery.exhausted && await controller.driveOnce({
+        checkUnityCompilation: true,
+        unityProjectDetected: isProjectBaselineForWorkspace(project, input.context.runWorkspace || "") &&
+          (project.anchors.some(anchor => anchor.path === "ProjectSettings/ProjectVersion.txt") ||
+            project.topology.some(entry => /\.(?:csproj|slnx)$/i.test(entry.path)) &&
+              project.topology.some(entry => entry.path === "Assets")),
+      })) continue;
       const playModePending = runtimeV2UnityPlayModeUnavailable(before);
       const editorCheck = retryableUnityEditorCheck(before);
       const terminal = runtimeV2ExecuteTerminalDecision({
@@ -537,7 +544,7 @@ export async function runSubmitRuntimeV2Execute(
         continue;
       }
       const projectValidators = before.phase === "validating" && !isRuntimeV2EditorDiagnosticRepair(before) &&
-        providerRecoveryPressure?.reason === "non_actionable_response" ? projectFiniteValidationCommands(input) : [];
+        providerRecoveryPressure?.reason === "non_actionable_response" ? projectFiniteValidationCommands(input, before) : [];
       if (await recoverRuntimeV2Validation(controller, {
         aggregate: before, language: input.context.phaseLanguage,
         hasProjectValidation: projectValidators.length > 0,
@@ -591,9 +598,11 @@ export async function runSubmitRuntimeV2Execute(
         input.get().config,
       );
       const subagentPreference = input.context.turnInputContextSignals.subagentPreference;
-      const projectTestValidators = projectValidators.filter(option => option.capability === "test");
+      const tests = projectValidators.filter(option => option.capability === "test");
+      const sameProject = new Set(projectValidators.map(check => check.manifestPath)).size === 1;
+      const preferred = sameProject && tests.length === 1 ? tests[0] : projectValidators.length === 1 ? projectValidators[0] : undefined;
       const drove = await controller.driveOnce({
-        projectValidationRecovery: projectTestValidators.length === 1 ? projectTestValidators[0] : undefined,
+        projectValidationRecovery: preferred,
         subagentPreference,
         subagentCapacity: subagentPolicy.maxActiveRequests,
         subagentRequestMode: subagentPolicy.modelRequestMode,

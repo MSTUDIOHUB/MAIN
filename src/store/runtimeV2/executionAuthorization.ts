@@ -14,11 +14,9 @@ import {
 import {
   isWorkspaceMutationToolName,
   resolveWorkspaceMutationTargets,
-  resolveWorkspaceMutationRequests,
 } from "../../lib/workspaceMutationTools";
 import type { WorkspaceWriteFileTargetFact } from "../../lib/workspaceMutationPreflight";
-import { normalizeWorkspacePathIdentity } from "../../lib/workspacePaths";
-import { normalizeRuntimeV2WorkspacePath } from "./executionProviderContext";
+import { directMutationScopeRejection } from "./executionDirectMutationScope";
 import { isAllowedBySessionAutoApprove } from "../../lib/runtimeTools";
 import {
   approvedRuntimeV2PlanContinuation,
@@ -44,7 +42,6 @@ import { approvedPlanMutationPostImages, validateRuntimeV2MutationLease } from "
 import { runtimeV2MutationLeaseRejectionReason } from "./executionMutationRejection";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
-  deriveRuntimeV2ExecutionContract,
 } from "./executionContract";
 import {
   deriveRuntimeV2ValidationCorrectionWindow,
@@ -300,30 +297,8 @@ export function validateToolAgainstPhaseAndPlan(input: {
   }
   if (aggregate?.strategy !== "plan") {
     if (input.command.kind === "execute_tool" && isWorkspaceMutationToolName(input.toolName)) {
-      const contract = deriveRuntimeV2ExecutionContract(aggregate);
-      if (contract) {
-        const requests = resolveWorkspaceMutationRequests(input.toolName, input.args, input.target);
-        const outsideContract = requests.length === 0 || requests.some(request =>
-          !contract.changes.some(change =>
-            change.operation !== "preserve" &&
-            (input.toolName === "write_file"
-              ? input.writeFileTarget
-                ? change.operation === (input.writeFileTarget.exists ? "modify" : "create")
-                : change.operation === "create" || change.operation === "modify"
-              : change.operation === request.operation) &&
-            change.targets.some(target =>
-              normalizeWorkspacePathIdentity(normalizeRuntimeV2WorkspacePath(target, input.ports.context.runWorkspace || "")) ===
-              normalizeWorkspacePathIdentity(normalizeRuntimeV2WorkspacePath(request.target, input.ports.context.runWorkspace || ""))
-            )
-          )
-        );
-        if (outsideContract) return {
-          allowed: false,
-          reason: "The recorded execution contract does not authorize this exact file operation. Revise the contract from new evidence before broadening its scope.",
-          failureKind: "not_authorized",
-          reasonCode: "execution_contract_mutation_scope",
-        };
-      }
+      const scope = directMutationScopeRejection(aggregate, input, input.ports.context.runWorkspace ?? "");
+      if (scope) return scope;
       const deferredDelete = aggregate?.strategy === "execute" && input.toolName === "delete_workspace_path" && input.deferDirectDeleteSourceLease;
       const rejected = deferredDelete ? null : leaseRejection();
       if (rejected) return rejected;

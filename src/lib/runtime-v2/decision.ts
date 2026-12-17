@@ -3,7 +3,9 @@ import type { RuntimeV2ProviderRecoveryPressure, RuntimeV2ProviderRecoveryWindow
 export type { RuntimeV2ProviderRecoveryPressure, RuntimeV2ProviderRecoveryWindow } from "./providerRecovery";
 import type { TurnAggregateV1 } from "./aggregate";
 import { runtimeV2DelegationHints, runtimeV2DelegationRequiresProposal, runtimeV2DirectContractReviewPayload, runtimeV2OptionalDelegationProposal, type RuntimeV2ProactiveCollaboration } from "./collaborationDecision";
-import { canReviewStaticUnityChanges, deriveUnityCompilation, deriveUnityShaderImport, directUnityFailureForReport, nextUnityEditorCheck, requiresCurrentUnityCompilation, requiresUnityCorrection, unresolvedUnityEditorCheck, UNITY_COMPILE_PROJECT_TOOL } from "./unityCompilation";
+import { canReviewStaticUnityChanges, directUnityFailureForReport, nextUnityEditorCheck, requiresCurrentUnityCompilation, requiresUnityCorrection, unresolvedUnityEditorCheck, UNITY_COMPILE_PROJECT_TOOL } from "./unityCompilation";
+import { nextDirectValidationRetry } from "./validationRetry";
+import { nextCSharpBaseline } from "./csharpCompilation";
 import { nextRuntimeV2UnityRepairStep } from "./unityRepairLoop";
 import { isRuntimeV2EditorDiagnosticRepair } from "./editorConsoleEvidence";
 import { nextRuntimeV2UnityPlayModeValidation } from "./unityPlayMode";
@@ -48,8 +50,9 @@ export interface RuntimeV2DecisionInput {
   readonly proactiveCollaboration?: RuntimeV2ProactiveCollaboration;
   readonly settledProactiveJobIds?: readonly string[];
   readonly checkUnityCompilation?: boolean;
+  readonly unityProjectDetected?: boolean;
   readonly joinBeforeUserInput?: boolean;
-  readonly projectValidationRecovery?: { readonly command: string; readonly manifestVersion: string };
+  readonly projectValidationRecovery?: { readonly command: string; readonly manifestVersion: string; readonly manifestPath?: string };
 }
 
 function commaSeparatedValues(value: unknown): string[] {
@@ -468,11 +471,11 @@ function projectValidationRecoveryCommand(state: TurnAggregateV1, option: Runtim
       unresolvedUnityEditorCheck(state) || runtimeV2DirectExecuteReadyForConclusion(state) ||
       deriveRuntimeV2ProviderRecoveryPressure(state)?.reason !== "non_actionable_response") return;
   const spec = analyzeValidationCommand(option.command).spec;
-  if (spec?.kind !== "finite_command" || spec.capability !== "test" || !/^sha256-[a-f0-9]{64}$/.test(option.manifestVersion)) return;
+  if (spec?.kind !== "finite_command" || spec.capability === "inline_assertion" ||
+      state.objective.acceptanceEvidenceRequirements?.includes("behavioral") && spec.capability !== "test" ||
+      !/^sha256-[a-f0-9]{64}$/.test(option.manifestVersion)) return;
   const { mutationBoundarySequence } = deriveRuntimeV2ValidationBoundary(state, []);
-  const checkedLatestMutation = [deriveUnityCompilation(state), deriveUnityShaderImport(state)].some(check =>
-    check?.sequence === mutationBoundarySequence && check.receipt?.result.status === "passed");
-  if (!checkedLatestMutation || state.events.some(event => event.sequence > mutationBoundarySequence &&
+  if (!mutationBoundarySequence || state.events.some(event => event.sequence > mutationBoundarySequence &&
     "run" in event && event.run.runId === state.run?.identity.runId &&
     (event.type === "validation.completed" && isRuntimeV2ValidationAttempt(event) ||
       event.type === "command.scheduled" && event.command.payload.projectValidationManifestVersion))) return;
@@ -480,8 +483,9 @@ function projectValidationRecoveryCommand(state: TurnAggregateV1, option: Runtim
     turnId: state.turn.turnId, objective: state.objective, validationId: `project-test:${mutationBoundarySequence}` });
   if (!validationAuthority) return;
   return boundedCommand(state, "execute_validation", {
-    toolName: "run_command", arguments: { command: spec.command, description: "Run the project's declared test suite" },
+    toolName: "run_command", arguments: { command: spec.command, description: "Run the applicable project check" },
     validationAuthority, projectValidationManifestVersion: option.manifestVersion,
+    projectValidationManifestPath: option.manifestPath ?? "package.json",
   });
 }
 
@@ -564,6 +568,8 @@ export function decideNextCommands(
     })];
   }
   if (input.checkUnityCompilation) {
+    const baseline = nextCSharpBaseline(state, input.unityProjectDetected === true);
+    if (baseline) return [boundedCommand(state, "execute_tool", { ...baseline, target: baseline.targets.join(", ") || "." })];
     const check = runtimeV2UnityEditorCheckCommand(state, state.pendingToolCalls.some(isRuntimeV2ValidationToolCall));
     if (check) return [check];
     const repair = nextRuntimeV2UnityRepairStep(state);
@@ -692,6 +698,10 @@ export function decideNextCommands(
   if (unityPlayMode) return [boundedCommand(state, "execute_validation", { ...unityPlayMode })];
   const contracted = nextDirectContractValidation(state);
   if (contracted) return [boundedCommand(state, "execute_validation", contracted)];
+  if (!runtimeV2PendingGuidance(state) && !unresolvedUnityEditorCheck(state)) {
+    const retry = nextDirectValidationRetry(state);
+    if (retry) return [boundedCommand(state, "execute_validation", retry)];
+  }
   const approvedPlanCoverage = state.strategy === "plan" && state.workPlan?.status === "approved"
     ? deriveRuntimeV2PlanExecutionCoverage(state)
     : null;

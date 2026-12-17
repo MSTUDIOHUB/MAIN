@@ -10,7 +10,7 @@ import { checkCarriedWorkPlanTargets } from "./approvedPlanContinuation";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import { deriveUnityCompilation, unityCompilationMessage, unityCompilationTarget, type ApprovedPlanExecutionRepair } from "../../lib/runtime-v2/unityCompilation";
 import { projectEditorPlayModeFilter, unityCommandArguments } from "../../lib/unityValidation";
-import { commandContainsShellExecutable, unityValidationInvocations } from "../../lib/validationContract";
+import { commandContainsShellExecutable, normalizeValidationWorkspaceCwd, unityValidationInvocations } from "../../lib/validationContract";
 import { isRuntimeV2EditorDiagnosticRepair } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { readFileWindow } from "../../lib/ipc";
 import { deriveRuntimeV2ExecutionContract } from "../../lib/runtime-v2/executionContract";
@@ -71,10 +71,11 @@ export async function projectValidationManifestDriftReceipt(input: {
   if (command.kind !== "execute_validation" || toolName !== "run_command" || typeof expected !== "string") return null;
   signal.throwIfAborted();
   const workspace = ports.context.runWorkspace;
-  const current = workspace ? await readFileWindow("package.json", workspace, 1, 1, 1, 1).catch(() => null) : null;
+  const path = normalizeValidationWorkspaceCwd(command.payload.projectValidationManifestPath ?? "package.json", workspace || "");
+  const current = workspace && path && path !== "." ? await readFileWindow(path, workspace, 1, 1, 1, 1).catch(() => null) : null;
   signal.throwIfAborted();
   if (current?.contentVersion === expected) return null;
-  const message = "PROJECT_VALIDATION_MANIFEST_CHANGED: Re-read package.json and confirm the current validation entry.";
+  const message = "PROJECT_VALIDATION_MANIFEST_CHANGED: Re-read the project manifest and confirm the current validation entry.";
   const receipt = toolCompletionFor(ports, command, toolName, args, target, message, "blocked", "not_executed",
     undefined, undefined, "project_validation_manifest_changed");
   return receipt.type === "validation.completed" ? { ...receipt, evidence: [] } : receipt;

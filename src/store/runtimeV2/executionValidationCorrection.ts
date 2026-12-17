@@ -1,4 +1,9 @@
 import type { TurnAggregateV1 } from "../../lib/runtime-v2";
+import { getShellToolCwd } from "../../lib/toolExecutionContract";
+import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
+import { isAbsoluteWorkspacePath } from "../../lib/workspacePaths";
+import { validationDependencyMissing, validationRunnerUnavailable } from "../../lib/runtime-v2/validationRunnerUnavailable";
+import { pendingValidationFailures } from "../../lib/runtime-v2/validationRetry";
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
 
 export interface RuntimeV2ValidationCorrectionWindow {
@@ -10,6 +15,7 @@ export interface RuntimeV2ValidationCorrectionWindow {
    * source diagnostic. Runtime must request a different bounded validator,
    * not invent a source-read loop. */
   readonly validationCommandUnavailable: boolean;
+  readonly validationDependencyMissing?: true;
   readonly failedValidationCommand: string | null;
   readonly diagnosticSourceHints: readonly {
     readonly target: string;
@@ -19,46 +25,42 @@ export interface RuntimeV2ValidationCorrectionWindow {
   }[];
 }
 
-function diagnosticSourceHints(
-  message: string,
-): RuntimeV2ValidationCorrectionWindow["diagnosticSourceHints"] {
-  const hints: Array<{
-    target: string;
-    line: number;
-    startLine: number;
-    endLine: number;
-  }> = [];
+function diagnosticSourceHints(message: string, workspace: string | undefined, cwd: string) {
+  const hints: RuntimeV2ValidationCorrectionWindow["diagnosticSourceHints"][number][] = [];
   const seen = new Set<string>();
-  for (const rawLine of String(message || "").split(/\r?\n/)) {
-    const match = rawLine.match(/^\s*(.+?):(\d+)(?::\d+)?(?:\s+-|\s|$)/);
-    const target = String(match?.[1] || "")
-      // Build tools commonly prefix a diagnostic path with a presentation
-      // label (`file: /workspace/src/main.js:417:15`). The label is not part
-      // of the file identity; retaining it makes the exact relative tool path
-      // impossible to match even though the absolute path is in-workspace.
-      .replace(/^\s*(?:file|path):\s*/i, "")
-      .trim();
-    const line = Number(match?.[2]);
-    if (
-      !target ||
-      target.length > 500 ||
-      !Number.isInteger(line) ||
-      line <= 0 ||
-      target.includes("://")
-    ) {
-      continue;
-    }
-    const identity = `${target}:${line}`;
-    if (seen.has(identity)) continue;
-    seen.add(identity);
-    hints.push({
-      target,
-      line,
-      startLine: Math.max(1, line - 24),
-      endLine: line + 24,
-    });
+  const directory = normalizeValidationWorkspaceCwd(cwd, workspace);
+  for (const rawLine of message.split(/\r?\n/)) {
+    const text = rawLine.trim().replace(/^(?:\[ERROR\]\s*|(?:file|path):\s*|-->\s*|at\s+(?:.*?\s+\()?)/i, "");
+    const frame = text.match(/^File\s+["'](.+?)["'],\s+line\s+(\d+)\b/);
+    // Roslyn / MSBuild / tsc, Maven, then path:line[:column] formats
+    // (including rustc, Go, javac, Clang/GCC and JS stack traces).
+    const match = frame ?? text.match(/^(.+?)\((\d+)(?:,\s*\d+){0,3}\)(?:\s*:|\s|$)/)
+      ?? text.match(/^(.+?):\[(\d+),\s*\d+\]/)
+      ?? text.match(/^(.+?):(\d+)(?::\d+)?(?:[:)\s]|$)/);
+    if (!match) continue;
+    const path = match[1].trim().replace(/\\/g, "/");
+    const line = Number(match[2]);
+    if (!path || path.length > 500 || !Number.isSafeInteger(line) || line <= 0 || line > 2_147_483_647 ||
+        !/\.[\w+-]+$/u.test(path) || /[<>|*?:"\u0000-\u001f]/.test(path.replace(/^[a-z]:\//i, "/")) ||
+        /(?:^|\/)(?:node_modules|\.venv|site-packages|\.git)(?:\/|$)/.test(path)) continue;
+    // The tool speaks workspace-relative paths. Some historical events have
+    // no workspace key, so retain their absolute display paths as-is.
+    const absolute = isAbsoluteWorkspacePath(path);
+    if (!absolute && !directory) continue;
+    const qualified = absolute || directory === "." ? path : directory + "/" + path;
+    const key = absolute && !workspace ? path : normalizeValidationWorkspaceCwd(qualified, workspace);
+    if (!key || key === "." || seen.has(key + ":" + line)) continue;
+    seen.add(key + ":" + line);
+    // Preserve the compiler's filename casing when the normalized Windows
+    // identity is lowercase.
+    const target = key.startsWith("/") ? key : qualified.split("/").filter(part => part && part !== ".")
+      .slice(-key.split("/").length).join("/");
+    const hint = { target, line, startLine: Math.max(1, line - 24), endLine: line + 24 };
+    // The innermost workspace frame is last in a Python traceback.
+    if (frame) hints.unshift(hint);
+    else hints.push(hint);
   }
-  return hints;
+  return hints.slice(0, 12);
 }
 
 function realFailedValidation(
@@ -94,25 +96,8 @@ export function deriveRuntimeV2ValidationCorrectionWindow(
     diagnosticSourceHints: [],
   };
   if (!aggregate) return inactive;
-  const latestMutationSequence = aggregate.events.reduce((latest, event) =>
-    event.type === "tool.completed" &&
-      event.status === "succeeded" &&
-      event.evidence.some((evidence) => evidence.kind === "mutation")
-      ? Math.max(latest, event.sequence)
-      : latest, 0);
-  if (latestMutationSequence <= 0) return inactive;
-  const validations = aggregate.events.filter(
-    (event): event is Extract<
-      TurnAggregateV1["events"][number],
-      { type: "validation.completed" }
-    > =>
-      isRuntimeV2ValidationAttempt(event) &&
-      event.sequence > latestMutationSequence,
-  );
-  if (validations.some((event) => event.passed)) return inactive;
-  const failures = validations.filter(realFailedValidation);
-  const failure = failures[0];
-  if (!failure) return inactive;
+  const failures = pendingValidationFailures(aggregate);
+  if (!failures.length) return inactive;
 
   let consecutiveFailedValidations = 0;
   for (let index = aggregate.events.length - 1; index >= 0; index -= 1) {
@@ -127,29 +112,27 @@ export function deriveRuntimeV2ValidationCorrectionWindow(
       ? [[event.command.idempotencyKey, event.command] as const]
       : []
   ));
-  const failureCommand = commands.get(failure.idempotencyKey);
-  const failedValidationCommand = String(
-    failureCommand?.payload.arguments &&
-        typeof failureCommand.payload.arguments === "object" &&
-        !Array.isArray(failureCommand.payload.arguments)
-      ? (failureCommand.payload.arguments as Record<string, unknown>).command ||
-        (failureCommand.payload.arguments as Record<string, unknown>).cmd || ""
-      : "",
-  ).trim() || null;
-  const hints = diagnosticSourceHints(
-    String(failure.presentation?.message || ""),
-  );
-  const repeatedFailedValidations = Math.max(0, failures.length - 1);
+  // Prefer a current, actionable source failure over a missing runner.
+  // Within each category the newest still-unsatisfied validator wins.
+  const candidates = failures.slice().reverse().map(failure => {
+    const args = commands.get(failure.idempotencyKey)?.payload.arguments as Record<string, unknown> | undefined;
+    const command = String(args?.command || args?.cmd || "").trim() || null;
+    const message = String(failure.presentation?.message || "");
+    const unavailable = !!command && failure.failureKind === "execution_failed" && validationRunnerUnavailable(message);
+    const dependency = !unavailable && validationDependencyMissing(message);
+    const hints = unavailable ? [] : diagnosticSourceHints(message, aggregate.turn?.workspaceKey, getShellToolCwd(args ?? {}));
+    return { failure, command, unavailable, dependency, hints };
+  });
+  const selected = candidates.find(item => item.hints.length && !item.dependency)
+    ?? candidates.find(item => !item.unavailable) ?? candidates[0];
   return {
     active: true,
-    failureSequence: failure.sequence,
-    repeatedFailedValidations,
+    failureSequence: selected.failure.sequence,
+    repeatedFailedValidations: Math.max(0, failures.length - 1),
     consecutiveFailedValidations: Math.max(1, consecutiveFailedValidations),
-    validationCommandUnavailable:
-      failure.failureKind === "execution_failed" &&
-      hints.length === 0 &&
-      !!failedValidationCommand,
-    failedValidationCommand,
-    diagnosticSourceHints: hints,
+    validationCommandUnavailable: selected.unavailable,
+    ...(selected.dependency ? { validationDependencyMissing: true } : {}),
+    failedValidationCommand: selected.command,
+    diagnosticSourceHints: selected.hints,
   };
 }

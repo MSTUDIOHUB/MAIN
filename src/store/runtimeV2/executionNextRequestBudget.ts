@@ -7,6 +7,9 @@ import {
   type RuntimeV2Command,
   type TurnAggregateV1,
 } from "../../lib/runtime-v2";
+import { sourceValidationHints } from "../../lib/projectValidationOptions";
+import { runtimeV2DirectExecuteMutationTargets } from "../../lib/runtime-v2/validationReceipt";
+import { unresolvedDirectChecks } from "../../lib/runtime-v2/validationRetry";
 import { deriveUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
 import { runtimeV2DeclaredUnityPlayModeInstruction } from "../../lib/runtime-v2/unityPlayMode";
 import { UNITY_GAME_VIEW_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
@@ -77,6 +80,12 @@ export function buildRuntimeV2DecisionInstruction(
   const { aggregate, coverage, executionContract, executionContractAdvance, validationCorrection } = input;
   const requestMode = String(input.command.payload.mode || "").trim();
   const toolNames = new Set(input.tools.map((tool) => tool.function.name));
+  const direct = aggregate?.strategy === "execute" && !aggregate.workPlan && !executionContract &&
+    (requestMode === "execute" || requestMode === "validate") && toolNames.has("run_command");
+  const retry = direct ? unresolvedDirectChecks(aggregate) : [];
+  const hints = direct && !input.projectValidationCommands.length && !deriveUnityCompilation(aggregate)
+    ? sourceValidationHints(runtimeV2DirectExecuteMutationTargets(aggregate)) : [];
+  const manifests = [...new Set(input.projectValidationCommands.map(item => item.manifestPath))];
   const hasMutationTool =
     toolNames.has("replace_in_file") ||
     toolNames.has("apply_patch") ||
@@ -112,6 +121,8 @@ export function buildRuntimeV2DecisionInstruction(
         executionContractSourceReviewAvailable: executionContractAdvance.sourceReviewAvailable,
         executionContractSourceReviewTargets: executionContractAdvance.sourceReviewTargets,
         validationCorrectionActive: validationCorrection.active,
+        validationDependencyMissing: validationCorrection.validationDependencyMissing,
+        diagnosticSourceHints: validationCorrection.diagnosticSourceHints,
         validationCommandUnavailable: validationCorrection.validationCommandUnavailable,
         failedValidationCommand: validationCorrection.failedValidationCommand,
         replacementValidationExhausted:
@@ -125,8 +136,10 @@ export function buildRuntimeV2DecisionInstruction(
         responseLanguage: input.phaseLanguage,
       }),
       input.projectValidationCommands.length
-        ? `Project validation commands from package.json: ${input.projectValidationCommands.map((option) => JSON.stringify(option.command)).join(", ")}. Call run_command with a command that covers the outstanding check, then continue from its result.`
+        ? `Project validation commands from ${manifests.join(", ")}: ${input.projectValidationCommands.map((option) => JSON.stringify(option.command)).join(", ")}. Call run_command with a command that covers the outstanding check, then continue from its result.`
         : "",
+      retry.length ? `Outstanding failed checks: ${JSON.stringify(retry.map(({ command, cwd }) => ({ command, cwd })))}. Fix the cause and verify each of these again on the final sources. Another passing check cannot replace them.` : "",
+      hints.length ? `Select finite checks for all changed languages. Prefer existing project commands. These are suggestions only: ${JSON.stringify(hints)}. Syntax checks cannot establish behavior. Correct actual failures and rerun affected checks.` : "",
       runtimeV2CurrentToolSurfaceInstruction(
         input.tools,
         input.structuredActionRequired,

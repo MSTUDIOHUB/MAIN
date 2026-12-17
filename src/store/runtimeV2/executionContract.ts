@@ -1,4 +1,6 @@
 import type { ToolDefinition } from "../../lib/toolSchemas";
+import { compilerRepairDiagnostics } from "../../lib/runtime-v2/compilerRepairScope";
+import { deriveUnityCompilation, requiresCurrentUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
 import type { TurnAggregateV1 } from "../../lib/runtime-v2";
 import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
 import { analyzeValidationCommand, normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
@@ -109,7 +111,7 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
           minItems: 1,
           maxItems: RUNTIME_V2_CONTRACT_LIMITS.validationsMaxItems,
           description:
-            `1-${RUNTIME_V2_CONTRACT_LIMITS.validationsMaxItems} checks. Use assertion with file_assertions for static source checks, unity_playmode for Unity game interactions, browser for Web UI, or a finite test. MAIN already checks Unity C# changes with the project Editor, including batch mode when closed. For Unity compilation use source assertions alongside that automatic check. Do not add guessed shell builds of generated project files. Use desktop only when explicitly requested.`,
+            `1-${RUNTIME_V2_CONTRACT_LIMITS.validationsMaxItems} checks. Use assertion with file_assertions for static source checks, unity_playmode for Unity game interactions, browser for Web UI, or a finite test. MAIN automatically checks ordinary C# script edits with .NET Roslyn, without starting Unity. This static check is separate from Editor and PlayMode verification. Pair it with source assertions. Do not add guessed shell builds of generated project files. Use desktop only when explicitly requested.`,
           items: {
             type: "object",
             properties: {
@@ -208,6 +210,23 @@ export function validateRuntimeV2ExecutionContractSubmission(input: {
       reason: "EXECUTION_CONTRACT_REJECTED: only a direct Execute Run may record this contract.",
     };
   }
+  const existing = deriveRuntimeV2ExecutionContract(input.aggregate);
+  const diagnostics = compilerRepairDiagnostics(input.aggregate, deriveUnityCompilation(input.aggregate));
+  if ("repair_target" in input.args) {
+    const repair = diagnostics.find(item => item.path === input.args.repair_target && item.ready);
+    const reason = typeof input.args.revision_reason === "string" ? input.args.revision_reason.trim() : "";
+    if (!existing || !repair || !reason || reason.length > RUNTIME_V2_CONTRACT_LIMITS.revisionReasonMaxChars ||
+        Object.keys(input.args).some(key => key !== "repair_target" && key !== "revision_reason")) {
+      return { allowed: false, reason: "EXECUTION_CONTRACT_REJECTED: a compiler repair needs exactly repair_target and revision_reason, an eligible current diagnostic and a new read_file covering that exact source version and line." };
+    }
+    // Append to the admitted contract directly. Re-parsing provider text here
+    // could drop a previous behavioral validator or change an approved target.
+    return { allowed: true, contract: {
+      summary: existing.summary, rootCauses: existing.rootCauses, validations: existing.validations, revisionReason: reason,
+      changes: [...existing.changes, { operation: "modify", targets: [repair.path], change: reason,
+        expectedOutcome: `Resolve ${repair.code} and recompile the affected assembly.` }],
+    } };
+  }
   const rawIssues = collectRuntimeV2ExecutionContractRawIssues(input.args);
   const parsed = parseRuntimeV2ExecutionContractArguments(input.args);
   const issues: string[] = rawIssues.map((issue) => issue.message);
@@ -232,6 +251,13 @@ export function validateRuntimeV2ExecutionContractSubmission(input: {
     }
     if (validation.kind === "browser" && (!validation.url || !validation.actions || !validation.checks)) {
       issues.push("Browser validation requires url, actions, and causal checks.");
+    }
+    const requirement = input.aggregate.objective?.completionRequirement;
+    if (requirement?.kind === "workspace_change" && requirement.avoidUnityEditor &&
+        (validation.kind === "unity_playmode" || requiresCurrentUnityCompilation({
+          name: "run_command", id: "", arguments: { command: validation.command },
+        }))) {
+      issues.push("Unity Editor execution is excluded for this turn. Use file_assertions alongside the automatic .NET static verification.");
     }
     if (validation.kind === "unity_playmode") {
       const filter = projectEditorPlayModeFilter(validation.command || "");
@@ -293,7 +319,12 @@ export function validateRuntimeV2ExecutionContractSubmission(input: {
       "the runtime-owned behavioral acceptance floor requires a real test/inline assertion or browser/desktop validation; build, lint, and source inspection alone cannot prove the user-visible behavior.",
     );
   }
-  const existing = deriveRuntimeV2ExecutionContract(input.aggregate);
+  for (const { path, ready } of diagnostics) {
+    if (parsed.changes.some(change => change.operation !== "preserve" &&
+        change.targets.some(target => workspacePathsReferToSameFile(target, path)) && (!ready || change.operation !== "modify"))) {
+      issues.push(`The compiler location ${JSON.stringify(path)} requires an in-scope modification and a fresh read_file covering the diagnostic.`);
+    }
+  }
   if (existing && !parsed.revisionReason) {
     issues.push(
       "a revision_reason naming the new evidence is required when replacing the current contract.",
@@ -377,14 +408,17 @@ export function validateRuntimeV2ExecutionContractSubmission(input: {
  * full accepted scope; the provider only needs confirmation of that revision. */
 export function recordAdmittedRuntimeV2Contract(aggregate: TurnAggregateV1 | null, args: Record<string, unknown>) {
   const revision = (deriveRuntimeV2ExecutionContract(aggregate)?.revision ?? 0) + 1;
-  const contract = parseRuntimeV2ExecutionContractArguments(args);
+  const repair = "repair_target" in args ? validateRuntimeV2ExecutionContractSubmission({ aggregate, args }) : undefined;
+  if (repair && !repair.allowed) throw new Error(repair.reason);
+  const contract = repair?.contract ?? parseRuntimeV2ExecutionContractArguments(args);
   return {
     receipt: { schemaVersion: RUNTIME_V2_EXECUTION_CONTRACT_RECEIPT_SCHEMA_VERSION, revision, contract },
     modelContent: JSON.stringify({
       status: "execution_contract_recorded", revision,
       changeCount: contract.changes.length, validationCount: contract.validations.length,
       effect: "no_workspace_change",
-      next: "Advance a listed change or validation. Revise the contract if evidence changes its scope.",
+      next: repair ? "Modify only the diagnosed location using the current source. MAIN will recompile and recheck the existing validations." :
+        "Advance a listed change or validation. Revise the contract if evidence changes its scope.",
     }),
   };
 }

@@ -1,3 +1,6 @@
+import { csharpBaselineReceipt, useStaticCSharpCompiler } from "../../lib/runtime-v2/csharpCompilation";
+import { compilerRepairCandidates } from "../../lib/runtime-v2/compilerRepairScope";
+import { deriveRuntimeV2ExecutionContract } from "../../lib/runtime-v2/executionContract";
 import type { TurnAggregateV1 } from "../../lib/runtime-v2/aggregate";
 import { deriveUnityCompilation, deriveUnityShaderImport, hasRuntimeV2UnityProjectFragment, unresolvedUnityCompilation, unityCompilationMessage, unityCompilationTarget, unityErrorsOutsideDirectTargets } from "../../lib/runtime-v2/unityCompilation";
 import { freshRuntimeV2PipelineConsoleSample, isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorDiagnosticScope, runtimeV2EditorRepairInstruction } from "../../lib/runtime-v2/editorConsoleEvidence";
@@ -80,12 +83,44 @@ function assemblyRepairGuide(aggregate: TurnAggregateV1 | null) {
   ].join("\n");
 }
 
+function staticCompilerGuidance(state: TurnAggregateV1) {
+  const compilation = deriveUnityCompilation(state);
+  const result = compilation?.receipt?.result;
+  const baseline = !compilation && csharpBaselineReceipt(state)?.result;
+  const compiler = result ?? baseline;
+  if (!compiler || compiler.source !== "dotnet_roslyn" || !["passed", "failed", "unavailable"].includes(compiler.status)) return "";
+  const requirement = state.objective.completionRequirement;
+  const repair = requirement?.kind === "workspace_change" && requirement.repairCompilation;
+  const candidate = compilerRepairCandidates(state, compilation)[0];
+  const contract = deriveRuntimeV2ExecutionContract(state);
+  return [
+    "MAIN uses .NET Roslyn for static C# checks. Do not launch Unity, run another build or edit generated project files. Keep Editor and PlayMode verification separate.",
+    baseline ? "This is the pre-edit baseline. Prioritize the requested implementation. Only address earlier errors when the user requested compilation repair." : "",
+    compiler.status === "passed" ? baseline ? "The baseline compiled before any changes." :
+      "The affected assemblies compiled after the edits. Complete any remaining requested checks, then report the static result."
+      : compiler.status === "unavailable" ? "Static compilation is unavailable. Report the missing prerequisite and complete the independent checks."
+      : candidate ? [
+        `The ${candidate.origin} diagnostic ${candidate.code} is at ${JSON.stringify(candidate.path)} line ${candidate.line}.`,
+        !candidate.ready ? "Use read_file to inspect that exact line and its surrounding implementation now. Check whether the failure was caused by your changes before widening scope."
+          : contract ? `For the smallest in-scope fix here, first call record_execution_contract with ONLY repair_target=${JSON.stringify(candidate.path)} and revision_reason explaining why this file is needed. Existing changes and validations are retained. Edit after that revision succeeds.`
+          : "Use the current source for the smallest in-scope fix now.",
+        "Preserve existing API and runtime behavior. MAIN will recompile after the edit.",
+      ].join(" ")
+      : !baseline && unityErrorsOutsideDirectTargets(state) ?
+        "The diagnostic is outside the authorized edits. Finish independent checks and report the file, line and code without claiming a successful build."
+      : baseline && !repair ? "Retain the baseline diagnostics for comparison after the requested edits."
+      : "Use read_file at the diagnostic and inspect the affected declarations. Fix the cause within the authorized scope, preserving API and behavior. MAIN will recompile automatically after the edit.",
+    compiler.status === "passed" ? "" : unityCompilationMessage(compiler),
+  ].filter(Boolean).join("\n");
+}
+
 export function runtimeV2ExecutionEditorGuidance(aggregate: TurnAggregateV1 | null, toolNames: ReadonlySet<string>) {
   const consoleTool = [...UNITY_CONSOLE_TOOL_NAMES].find(name => toolNames.has(name));
   const baseline = aggregate ? runtimeV2UnityRepairContext(aggregate).baseline?.result : undefined;
   const latestCompiler = deriveUnityCompilation(aggregate)?.receipt?.result;
   const compiler = (latestCompiler?.status === "passed" ? latestCompiler : unresolvedUnityCompilation(aggregate)?.result) ?? baseline;
-  if (aggregate && compiler && unityErrorsOutsideDirectTargets(aggregate)) {
+  const offline = aggregate ? staticCompilerGuidance(aggregate) : "";
+  if (!offline && aggregate && compiler && unityErrorsOutsideDirectTargets(aggregate)) {
     return { editorRepair: false, instruction: [
       "Project compilation failed. All reported locations are outside the delivered change targets. This does not establish the cause. Keep the current scope and complete independent checks. Review each requested implementation against the actual edits, including multiple implementations in one file. A file-level match alone cannot prove coverage. Correct only concrete omissions in scope. Otherwise give the final answer now, including the compiler errors with file and line. Do not repeat edits or claim compilation passed.",
       unityCompilationMessage(compiler),
@@ -94,7 +129,9 @@ export function runtimeV2ExecutionEditorGuidance(aggregate: TurnAggregateV1 | nu
   const scriptGuidance = !compiler && aggregate?.strategy === "execute" && !aggregate.workPlan &&
     !hasRuntimeV2UnityProjectFragment(aggregate) && aggregate.evidence.some(item =>
       item.kind === "source" && item.version && unityCompilationTarget(item.target, aggregate.turn.workspaceKey))
-    ? "MAIN automatically checks Unity script changes with the matching project Editor, using batch mode when closed. No manual Editor launch, log search or shell build is needed for Unity compilation. For static contracts use assertion with file_assertions on the intended code changes. Keep any separately required tests, including PlayMode, as separate checks."
+    ? useStaticCSharpCompiler(aggregate)
+          ? "MAIN checks C# edits with .NET Roslyn without launching Unity. Do not start the Editor or run shell builds. Use assertion with file_assertions for static contracts. Report Editor and PlayMode checks separately."
+          : "MAIN checks Unity script edits with the matching project Editor. Keep separately required tests, including PlayMode, distinct from compilation. Use assertion with file_assertions for source checks."
     : "";
   const compilerGuidance = !compiler || compiler.status === "not_unity_project" ? scriptGuidance
     : compiler.status === "passed"
@@ -124,12 +161,12 @@ export function runtimeV2ExecutionEditorGuidance(aggregate: TurnAggregateV1 | nu
         ].filter(Boolean).join("\n");
   const instruction = [
     assemblyRepairGuide(aggregate),
-    compilerGuidance,
+    offline || compilerGuidance,
     runtimeV2UnityCompilerDecision(aggregate)?.repeated
       ? "The bound compiler reported the same findings after the latest edit. Change the hypothesis or inspect a specific missing fact about the failed dependency or declaration. Repeating the same source window, generated project output, or unchanged Console sample cannot test a new hypothesis." : "",
     shaderGuidance,
-    toolNames.has(ENABLE_UNITY_OFFICIAL_MCP_TOOL) && !consoleTool ? "Unity 6 is confirmed for this workspace and no Editor Console connector is available. If the task needs the Editor, request approval with enable_unity_official_mcp." : "",
-    editorRepairComplete ? "Verified Editor receipts cover the Console repair. Report the actual files changed and the completed checks."
+    !offline && toolNames.has(ENABLE_UNITY_OFFICIAL_MCP_TOOL) && !consoleTool ? "Unity 6 is confirmed for this workspace and no Editor Console connector is available. If the task needs the Editor, request approval with enable_unity_official_mcp." : "",
+    offline ? "" : editorRepairComplete ? "Verified Editor receipts cover the Console repair. Report the actual files changed and the completed checks."
       : compiler?.status === "failed" ? "Continue from the compile diagnostics above and inspect the exact affected code before editing."
       : compiler?.status === "passed" && consoleScope?.pipeline && consoleTool
         ? `Confirm the live error count with the bound ${consoleTool} reader. Use its fresh Editor sample to close the Console check and report any errors still present.`

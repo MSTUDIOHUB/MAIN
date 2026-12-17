@@ -1,11 +1,12 @@
 import type { TurnAggregateV1 } from "../runtime-v2/aggregate";
-import { deriveRuntimeV2TerminalAcceptanceFacts } from "../runtime-v2/terminalFacts";
+import { deriveRuntimeV2TerminalAcceptanceFacts, runtimeV2UnityVerificationStages } from "../runtime-v2/terminalFacts";
 import { isRuntimeV2ValidationAttempt } from "../runtime-v2/validationAttempt";
 
 export type TurnValidationSummary = {
   level: "passed" | "failed" | "pending";
   label: string;
   compact: string;
+  stages: ReturnType<typeof runtimeV2UnityVerificationStages>;
 };
 
 const cache = new WeakMap<TurnAggregateV1, Partial<Record<"zh" | "en", TurnValidationSummary | null>>>();
@@ -20,6 +21,7 @@ export function turnValidationSummary(
   if (cached[language] !== undefined) return cached[language];
   const facts = deriveRuntimeV2TerminalAcceptanceFacts(state);
   const validation = facts.automatedValidations;
+  const stages = runtimeV2UnityVerificationStages(facts, language);
   const zh = language === "zh";
   const labels: string[] = [];
   let failed = false;
@@ -27,20 +29,27 @@ export function turnValidationSummary(
   if (validation.totalCount) {
     const current = state.events.filter(isRuntimeV2ValidationAttempt).filter(event => event.sequence > facts.latestMutationSequence);
     const fileOnly = current.length && current.every(event => event.presentation?.toolName === "assert_workspace_files");
-    failed = facts.contractChecks.length ? facts.contractChecks.some(item => item.status === "failed") : validation.currentFailedCount > 0;
-    pending = !failed && (!validation.currentPassedCount || validation.missingRequiredCount > 0);
+    const direct = !facts.hasApprovedWorkPlan && !facts.hasExecutionContract;
+    failed = facts.contractChecks.length ? facts.contractChecks.some(item => item.status === "failed")
+      : validation.currentFailedCount > 0 && (!direct || !validation.allRequiredPassed);
+    pending = !failed && (!validation.currentPassedCount || validation.missingRequiredCount > 0 ||
+      direct && !validation.allRequiredPassed);
     labels.push(failed ? (zh ? "验证未通过" : "Checks failed") : pending ? (zh ? "验证未完成" : "Checks pending")
       : fileOnly ? (zh ? "文件检查通过" : "File checks passed") : (zh ? "检查通过" : "Checks passed"));
   }
   for (const check of facts.unityChecks) {
     if (check.status === "not_unity_project") continue;
-    const name = check.kind === "csharp" ? (zh ? "编译" : "Compilation") : (zh ? "Shader 导入" : "Shader import");
+    const name = check.source === "dotnet_roslyn" ? stages[0]!.name
+      : check.kind === "csharp" ? (zh ? "编译" : "Compilation") : (zh ? "Shader 导入" : "Shader import");
     failed ||= check.status === "failed";
     pending ||= check.status !== "passed" && check.status !== "failed";
     labels.push(name + (check.status === "passed" ? (zh ? "通过" : " passed")
       : check.status === "failed" ? (zh ? "失败" : " failed") : (zh ? "未确认" : " unverified")));
   }
+  failed ||= facts.playModeStatus === "failed";
+  pending ||= facts.playModeStatus === "unverified";
   const summary: TurnValidationSummary | null = labels.length ? {
+    stages,
     level: failed ? "failed" : pending ? "pending" : "passed",
     label: labels.join(" · "),
     compact: failed ? (zh ? "验证未通过" : "Checks failed") : pending ? (zh ? "验证未完成" : "Checks pending")
