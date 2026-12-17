@@ -1,17 +1,15 @@
 import type { AppConfig } from "./appTypes";
-import { CANVAS_ANSWER_INSTRUCTION } from "./canvasAnswerInstruction";
 import { normalizeLocalToolProtocol } from "./cloudProtocol";
-import { buildIntentPreflightPrompt, deriveIntentStreamSettings, normalizePreflightResult, runIntentPreflight } from "./intentPreflight";
+import { buildIntentPreflightPrompt, canPrepareChatAnswer, deriveIntentStreamSettings, firstReadProposals, normalizePreflightResult, runIntentPreflight } from "./intentPreflight";
 import { buildRuntimeLanguageDirective } from "./languageContract";
 import { endpointLooksOpenAiCompatible } from "./localProviderRouting";
 import { acquireModelLane } from "./modelLaneCoordinator";
 import type { IntentPreflightResult } from "./runIntent";
-import { streamChatCompletion, type StreamResult, type StreamedToolCall } from "./streaming";
+import { streamChatCompletion, type StreamResult } from "./streaming";
 import type { RuntimeV2PreparedChatAnswer } from "./submissionRuntimeContracts";
 
 const HEADER_PREFIX = "MAIN_INTENT ";
 const MAX_HEADER_CHARS = 4096;
-const FIRST_READ_NAMES = new Set(["read_file", "grep_search", "glob_search", "list_directory"]);
 
 export function supportsOmlxFirstResponse(config: AppConfig): boolean {
   return config.experimentalOmlxFirstResponse === true && config.activeProfile === "local" &&
@@ -62,19 +60,6 @@ export function decodeFirstResponseHeader(text: string): { intent: unknown; body
   }
 }
 
-function firstReadProposals(intent: unknown): StreamedToolCall[] | null {
-  if (!intent || typeof intent !== "object" || !("firstReads" in intent)) return [];
-  if (!Array.isArray(intent.firstReads) || intent.firstReads.length > 6) return null;
-  const calls: StreamedToolCall[] = [];
-  for (const proposal of intent.firstReads) {
-    if (!proposal || !FIRST_READ_NAMES.has(proposal.name) || !proposal.arguments ||
-        typeof proposal.arguments !== "object" || Array.isArray(proposal.arguments)) return null;
-    const index = calls.length;
-    calls.push({ id: `first-read-${index}`, index, name: proposal.name, arguments: JSON.stringify(proposal.arguments) });
-  }
-  return calls;
-}
-
 export async function runIntentFirstResponse(params: Parameters<typeof runIntentPreflight>[0] & {
   config: AppConfig;
   recentConversation: readonly { role: "user" | "assistant"; content: string }[];
@@ -93,13 +78,12 @@ export async function runIntentFirstResponse(params: Parameters<typeof runIntent
     normalizeLocalToolProtocol(params.config.local.toolProtocol, "OMLX") !== "xml";
   const instructions = [
     `First emit ${HEADER_PREFIX.trimEnd()} followed by a space and the complete intent JSON on the same line. End that line with a newline.`,
-    "For an unambiguous answer needing no capabilities and no plan continuation, write the actual user-facing answer after the first newline. For every other intent, stop after the intent line.",
+    "For an unambiguous plain answer (answerFormat answer) needing no capabilities and no plan continuation, write the actual user-facing answer after the first newline. For every other intent, stop after the intent line.",
     "Preserve the current user's requested answer format and literal wording. For a request to repeat text, emit exactly the requested text after the intent line.",
     ...(offerReads ? [
-      'For a workspace investigation you may add firstReads to the intent JSON. Example for a referenced file: "firstReads":[{"name":"read_file","arguments":{"path":"src/file.cs"}}].',
+      'When workspace_read is needed you may add firstReads to the intent JSON. Example for a referenced file: "firstReads":[{"name":"read_file","arguments":{"path":"src/file.cs"}}].',
       'Allowed firstReads: read_file(path, start_line?, end_line?), grep_search(pattern, path?), glob_search(pattern), list_directory(path?). Prefer the exact selected file. Omit firstReads for all other intents.',
     ] : []),
-    CANVAS_ANSWER_INSTRUCTION,
     buildRuntimeLanguageDirective(params.replyLanguage),
     systemPrompt,
   ].join("\n");
@@ -113,9 +97,7 @@ export async function runIntentFirstResponse(params: Parameters<typeof runIntent
   let adoptionTimer: ReturnType<typeof setTimeout> | undefined;
   let settle: (intent: IntentPreflightResult | null) => void = () => {};
   const admission = new Promise<IntentPreflightResult | null>((resolve) => { settle = resolve; });
-  const canAnswerHere = (intent: IntentPreflightResult) => intent.intent === "respond" &&
-    intent.semantic.workType === "answer" && intent.semantic.requiredCapabilities.length === 0 &&
-    !intent.planContinuation && !params.mentionedPaths?.length;
+  const canAnswerHere = (intent: IntentPreflightResult) => canPrepareChatAnswer(intent, params.mentionedPaths);
 
   const finishAdmission = (intent: IntentPreflightResult | null) => {
     if (settled) return;
@@ -199,7 +181,7 @@ export async function runIntentFirstResponse(params: Parameters<typeof runIntent
       const proposals = firstReadProposals(decoded.intent);
       if (!proposals) return null;
       if (proposals.length) {
-        if (settled || !offerReads || intent.intent !== "analyze" || !intent.semantic.requiredCapabilities.includes("workspace_read") ||
+        if (settled || !offerReads || !["analyze", "execute"].includes(intent.intent) || !intent.semantic.requiredCapabilities.includes("workspace_read") ||
             intent.semantic.forbiddenCapabilities.includes("workspace_read")) return null;
         finishAdmission({ ...intent, preparedWorkspaceRead: { toolCalls: proposals, usage: result.usage } });
         return null;

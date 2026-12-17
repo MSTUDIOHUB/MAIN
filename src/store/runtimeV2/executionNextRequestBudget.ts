@@ -18,8 +18,7 @@ import { UNITY_GAME_VIEW_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import {
   authorizationFor,
-  filterRuntimeV2CapabilityRestrictedTools,
-  runtimeV2ProviderToolDefinitionsForPrompt,
+  runtimeV2ParentTools,
 } from "./executionAuthorizationContext";
 import {
   extractProtectedNextRequestAnchors,
@@ -39,7 +38,6 @@ import {
 } from "./executionProviderContext";
 import type { deriveRuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
 import { providerModeInstruction } from "./executionProviderInstruction";
-import { runtimeV2ExecutionQuestionInstruction } from "./executionProviderRequestContext";
 import { runtimeV2CurrentToolSurfaceInstruction } from "./executionProviderRequestPolicy";
 import { selectRuntimeV2ProviderToolDefinitions } from "./executionProviderTools";
 import type {
@@ -132,7 +130,6 @@ export function buildRuntimeV2DecisionInstruction(
       input.editorInstruction,
       requestMode === "validate" ? runtimeV2DeclaredUnityPlayModeInstruction(aggregate) : "",
       input.projectValidationReceipt,
-      runtimeV2ExecutionQuestionInstruction(toolNames),
       aggregate?.strategy === "execute" && executionContract
         ? `Execution contract coverage (current mutation boundary): ${JSON.stringify(runtimeV2DirectExecuteContractCoverage(aggregate))}. Complete the missing targets and declared checks before a success report.`
         : "",
@@ -167,7 +164,6 @@ export function buildRuntimeV2DecisionInstruction(
         unityProjectFragment:
           deriveUnityCompilation(aggregate)?.receipt?.result.status === "project_fragment" &&
           input.projectValidationCommands.length === 0,
-        responseLanguage: input.phaseLanguage,
       }),
       input.projectValidationCommands.length
         ? `Project validation commands from ${manifests.join(", ")}: ${input.projectValidationCommands.map((option) => JSON.stringify(option.command)).join(", ")}. Call run_command with a command that covers the outstanding check, then continue from its result.`
@@ -197,14 +193,7 @@ function resolveWorstCaseNextToolDefinitions(input: {
     return [...input.currentTools];
   }
   const authorization = authorizationFor(input.ports);
-  const available = filterRuntimeV2CapabilityRestrictedTools(
-    input.ports,
-    runtimeV2ProviderToolDefinitionsForPrompt(
-      authorization,
-      input.objectiveText,
-      input.ports.context.runSessionKey,
-    ),
-  );
+  const available = runtimeV2ParentTools(input.ports, input.objectiveText);
   const collaborationAllowed = input.command.payload.collaborationAllowed !== false;
   const baseCommand: RuntimeV2Command = {
     ...input.command,

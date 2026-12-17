@@ -147,6 +147,7 @@ for (const strategy of ["execute", "plan"]) for (const truncated of [false, true
     if (strategy === "execute") {
       assert.deepEqual(kernel.optionalImplementationTargets(state), []);
       await dispatch({ id: "read", name: "read_file", arguments: { path: childPath, view: "source" } }, "execute_tool");
+      await dispatch({ id: "discover", name: "tool_search", arguments: { query: "record_execution_contract", limit: 1 } }, "execute_tool");
       await dispatch({ id: "contract", name: "record_execution_contract", arguments: {
         summary: objective, root_causes: ["Saving is disabled and settings are missing."],
         changes: changes.map(({ expectedOutcome, ...change }) => ({ ...change, expected_outcome: expectedOutcome })),

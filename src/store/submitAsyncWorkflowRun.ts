@@ -14,7 +14,7 @@ import {
 import type { MainModeKey } from "../lib/mainModes";
 import { resolveRuntimeV2VisibleRunnerKind } from "../lib/runtimeEngineSelection";
 import { hasExplicitSkillInvocation } from "../lib/agentSkills";
-import { excerptInvestigationFindings, isEditorDiagnosticRepairRequest } from "../lib/runIntent";
+import { excerptInvestigationFindings } from "../lib/runIntent";
 import type {
   CommandDirective,
   LegacyWorkflowMode,
@@ -238,8 +238,8 @@ export interface StartSubmitAsyncWorkflowRunInput<
    * read-through snapshot between instructions and baseline anchors. */
   refreshWorkspaceAdmission?: (
     workspace: string,
-    userPrompt?: string,
-    options?: { readonly includeProjectBaseline: boolean; readonly includeMcp?: boolean },
+    userPrompt: string,
+    options: { readonly includeProjectBaseline: boolean; readonly mcp: "cached" | "auto" | "discover" },
   ) => Promise<{
     instructions: ResolvedInstructionSet | null;
     baseline: ProjectBaselineContext | null;
@@ -1790,14 +1790,7 @@ export async function runSubmitAsyncWorkflowRun<
   const bareChat = runnerKind === "chat" && requiredCapabilities?.length === 0 && !explicitSkill &&
     !input.currentImages.length && !input.shouldExecuteOnceFromReplyOption && !hasCanvasFileReferences;
   const scopedCodeRead = runnerKind === "workspace_read" && requiredCapabilities !== undefined;
-  const gameViewRequest = /\bgame\s*view\b|\bunity\b.{0,24}(?:screenshot|capture)|(?:Unity|编辑器).{0,16}(?:截图|画面)/i.test(input.text);
-  const includeProjectBaseline = runnerKind !== "chat" && !reusePlanContext && (!scopedCodeRead || gameViewRequest);
-  // Console repair already requires Editor diagnostics for completion, even
-  // when semantic preflight classifies the repair as workspace editing.
-  const includeMcp = runnerKind !== "chat" && !!(approvedPlanContinuation || !requiredCapabilities ||
-    requiredCapabilities.includes("external_interaction") || isEditorDiagnosticRepairRequest(input.text) ||
-    (requiredCapabilities.includes("workspace_read") &&
-      /\b(?:unity|tuanjie|editor)\s+(?:editor|console|scene|hierarchy)|(?:Unity|团结)?编辑器.{0,10}(?:控制台|场景|层级)|Unity\s*控制台/i.test(input.text)));
+  const includeProjectBaseline = runnerKind !== "chat" && !reusePlanContext && !scopedCodeRead;
   // A restored Turn's immutable objective wins over a missing or looser
   // resubmission context. Legacy objective fields stay absent, never borrowed.
   const lexicalReadGuards = !checkpoint
@@ -1837,6 +1830,14 @@ export async function runSubmitAsyncWorkflowRun<
   // attachment content to ordinary authorized tools when this Turn requires it.
   const deferWorkspaceReads = normalizeTurnCapabilityRestrictions(capabilityRestrictions).includes("workspace_read") ||
     normalizeTurnApprovalCapabilities(approvalRequiredCapabilities).includes("workspace_read");
+  // The catalog can use already discovered schemas. Contacting servers
+  // during bootstrap cannot go through per-call approval.
+  const canRefreshMcp = runnerKind !== "chat" && !deferWorkspaceReads &&
+    ![...(capabilityRestrictions || []), ...(approvalRequiredCapabilities || [])].some(
+      capability => capability === "network" || capability === "external_interaction",
+    );
+  const mcp = !canRefreshMcp ? "cached" : approvedPlanContinuation || !requiredCapabilities ||
+    requiredCapabilities.includes("external_interaction") ? "discover" : "auto";
   const deferredReferences = deferWorkspaceReads ? [
     ...input.mentionSnapshot.map((path) => ({ path })),
     ...input.attachedFilesSnapshot.flatMap((entry) => {
@@ -1946,7 +1947,7 @@ export async function runSubmitAsyncWorkflowRun<
       const admission = await input.refreshWorkspaceAdmission(
         bootstrapWorkspace,
         instructionPrompt,
-        includeProjectBaseline && includeMcp ? undefined : { includeProjectBaseline, ...(!includeMcp ? { includeMcp: false } : {}) },
+        { includeProjectBaseline, mcp },
       );
       resolvedInstructionSnapshot = admission.instructions;
       projectBaselineSnapshot = deferWorkspaceReads ? null : admission.baseline;
@@ -2225,8 +2226,7 @@ export async function runSubmitAsyncWorkflowRun<
     preparedChatAnswer: hasCanvasFileReferences ? undefined : input.preparedChatAnswer,
     preparedWorkspaceRead: checkpoint || hasCanvasFileReferences ? undefined : input.preparedWorkspaceRead,
     sourceInvestigationTurnId: sourceInvestigation?.id,
-    semanticWorkType: input.semanticIntent?.workType,
-    intentClarification: input.semanticIntent?.clarification,
+    semanticIntent: input.semanticIntent,
 
 
     effectiveCommandDirective: input.effectiveCommandDirective,

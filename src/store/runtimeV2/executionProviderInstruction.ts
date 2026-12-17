@@ -98,7 +98,6 @@ export function providerModeInstruction(
     readonly consecutiveFailedValidations?: number;
     readonly turnTasksAnchor?: string;
     readonly unityProjectFragment?: boolean;
-    readonly responseLanguage?: "zh" | "en";
   } = {
     hasReadFile: false,
     hasMutation: false,
@@ -241,21 +240,12 @@ export function providerModeInstruction(
         ? ""
         : `Previous action made no progress (${String(recoveryPressure.reason || "non_actionable_response")}, attempt ${recoveryOccurrence}, stage ${recoveryStage || "retry"}). Check the latest tool error or file snippet and try a different approach or smaller edit.`
     : "";
-  const responseLanguageHint = toolSurface.responseLanguage === "zh"
-    ? "所有面向用户的阶段说明与最终回复必须使用简体中文（代码、文件路径、标识符和命令保持原样）。"
-    : toolSurface.responseLanguage === "en"
-      ? "Write all user-visible commentary and final replies in English, keeping code, file paths, identifiers, and commands unchanged."
-      : "";
-  if (mode === "chat" || mode === "analyze" || (mode === "conclude" && command.payload.conclusionKind === "read_only")) {
-    if (mode === "conclude") {
-      if (toolSurface.responseLanguage === "zh") {
-        return "工具调用已结束。请基于当前对话和已收集的证据，直接用简体中文输出清晰、完整、结构化的 Markdown 答复（按问题复杂度自适应详略，重点给出结论、依据与必要细节）。";
-      }
-      if (toolSurface.responseLanguage === "en") {
-        return "Tools are closed for this final reply. Return a clear, complete, well-structured Markdown answer in English based on the conversation and gathered evidence, adapting depth to the question.";
-      }
-      return "Return a clear, complete Markdown answer based on the conversation and gathered evidence. Tools are closed for this final reply.";
-    }
+  if (mode === "conclude") {
+    return command.payload.conclusionKind === "read_only"
+      ? "Answer from the conversation and gathered evidence."
+      : "Report the outcome, what changed, checks actually performed and any remaining gaps.";
+  }
+  if (mode === "chat" || mode === "analyze") {
     return [
       mode === "chat"
         ? "Answer the user directly, using available read/search tools only when needed."
@@ -265,18 +255,6 @@ export function providerModeInstruction(
         : "",
       recoveryGuidance,
       mode === "analyze" ? collaborationGuidance : "",
-      responseLanguageHint,
-    ].filter(Boolean).join(" ");
-  }
-  if (mode === "conclude") {
-    const concludeGuidance = toolSurface.responseLanguage === "zh"
-      ? "工具调用已结束，不要再调用工具。请使用简体中文输出自适应复杂度的结构化最终 Markdown 总结：简单任务简明给出结论、关键改动与验证结果；复杂或多文件任务分节说明（1）结果概览、（2）核心改动与原因（引用具体文件/符号）、（3）验证命令与真实结果、（4）确有必要的遗留风险或后续建议。"
-      : toolSurface.responseLanguage === "en"
-        ? "Do not call more tools. Deliver an adaptive structured Markdown summary in English: keep simple tasks concise (outcome, key change, and verification); for complex or multi-file work, organize into (1) Outcome overview, (2) Key changes & rationale with exact file/symbol references, (3) Verification commands & concrete results, and (4) Caveats or follow-ups only when present."
-        : "Summarize the completed changes, files modified, validations run, and any remaining caveats. Do not call more tools.";
-    return [
-      concludeGuidance,
-      collaborationGuidance,
     ].filter(Boolean).join(" ");
   }
   const sourceGuidance = toolSurface.hasMutation
@@ -300,7 +278,7 @@ export function providerModeInstruction(
       ? "Source evidence alone does not make its files mandatory edit targets. Safe reads remain available for a specific missing fact that blocks the next authorized action."
       : "",
     "Commands and external operations use their own authorization and result evidence, without an unrelated file-source lease or write obligation. For a command or external-operation task, a complete final report is appropriate when actual successful receipts cover the user's full request. A successful intermediate action does not require you to stop; file mutations still require subsequent matching validation.",
-    "For multi-step implementation or repair (3+ actions or multiple files), call update_tasks alongside the first concrete tool call. Give 2-6 short user-facing tasks with kind, known workspace-relative targets for reads and edits, and one active task in_progress. The checklist follows actual read, write and compiler results. Only revise it alongside useful work. After reading sources, record_execution_contract can lock exact changes and additional checks. Skip the list for simple operations.",
+    "Use tool_search for optional tools such as ask_user_questions for decisions, update_tasks for a checklist and record_execution_contract for exact targets and checks.",
   ].filter(Boolean).join(" ");
   const validationGuidance = [
     toolSurface.validationCorrectionActive
@@ -366,7 +344,6 @@ export function providerModeInstruction(
         ? `Preferred validation command: ${JSON.stringify(preferredValidationCommand)}.`
         : "",
       collaborationGuidance,
-      responseLanguageHint,
     ].filter(Boolean).join(" ");
   }
   return [
@@ -381,6 +358,5 @@ export function providerModeInstruction(
       ? `Preferred validation command: ${JSON.stringify(preferredValidationCommand)}.`
       : "",
     collaborationGuidance,
-    responseLanguageHint,
   ].filter(Boolean).join(" ");
 }

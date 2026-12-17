@@ -76,6 +76,7 @@ function makeCheckpointAggregate({
   turnId = "turn-1",
   strategy = "execute",
   objectiveText = "Do work",
+  capabilityRestrictions,
   events = [],
 } = {}) {
   const schemaVersion = contracts.RUNTIME_V2_EVENT_SCHEMA_VERSION;
@@ -90,6 +91,7 @@ function makeCheckpointAggregate({
     turn,
     strategy,
     objective: objectiveText,
+    capabilityRestrictions,
     completionRequirement: strategy === "execute" ? completionRequirement.requestedRuntimeV2SelfControlOperation(objectiveText) : undefined,
     constraints: [],
     acceptanceCriteria: [],
@@ -123,9 +125,10 @@ function makePorts({
   turnId = "turn-1",
   strategy = "execute",
   objectiveText = "Fix bug",
+  capabilityRestrictions,
   events = [],
 } = {}) {
-  const aggregate = makeCheckpointAggregate({ workspace, sessionId, sessionKey, turnId, strategy, objectiveText, events });
+  const aggregate = makeCheckpointAggregate({ workspace, sessionId, sessionKey, turnId, strategy, objectiveText, capabilityRestrictions, events });
   const cp = checkpoint.createRuntimeV2Checkpoint({
     revision: aggregate.nextSequence,
     aggregate,
@@ -177,7 +180,7 @@ function makePorts({
   };
 }
 
-test("1. tokless gating keeps self-control tools deferred until prompt intent or tool_search unlock", () => {
+test("1. self-control tools stay deferred until explicitly named or found with tool_search", () => {
   assert.equal(toolSearch.CORE_DEFAULT_TOOL_NAMES.size, 8);
   for (const name of toolSearch.CORE_DEFAULT_TOOL_NAMES) {
     assert.equal(workspaceReadPolicy.isMainSelfControlToolName(name), false);
@@ -214,7 +217,7 @@ test("1. tokless gating keeps self-control tools deferred until prompt intent or
     toolSearch.clearUnlockedToolsForSession(key);
   }
 
-  // Skill creation prompt unlocks only create_skill.
+  // Free-form phrasing does not permanently unlock session-scoped tools.
   const skillKey = sessionTypes.resolveSessionRuntimeKey("/repo", 13);
   toolSearch.clearUnlockedToolsForSession(skillKey);
   const skillPrompt = "帮我创建一个 code-review skill 用于 PR 审查";
@@ -226,16 +229,18 @@ test("1. tokless gating keeps self-control tools deferred until prompt intent or
     available: authContext.runtimeV2ProviderToolDefinitionsForPrompt(skillAuth, skillPrompt, skillKey),
     capabilityRegistry: skillAuth.capabilityRegistry,
   }).map((t) => t.function.name);
-  assert.ok(skillTools.includes("create_skill"));
+  assert.ok(skillTools.includes("tool_search"));
+  assert.ok(!skillTools.includes("create_skill"));
   assert.equal(skillTools.includes("create_workspace_session"), false);
   toolSearch.clearUnlockedToolsForSession(skillKey);
 
-  // Cross-conversation summary prompt in analyze mode unlocks only workspace session read tools.
+  // A deliberate search can expose read tools in Analyze, never writes.
   const summaryKey = sessionTypes.resolveSessionRuntimeKey("/repo", 14);
   toolSearch.clearUnlockedToolsForSession(summaryKey);
   const summaryPrompt = "总结当前工作区所有历史对话的修改要点";
   const summaryPorts = makePorts({ sessionKey: summaryKey, strategy: "analyze", objectiveText: summaryPrompt });
   const summaryAuth = authContext.createRuntimeV2ExecutionAuthorization(summaryPorts.get(), null, undefined, "/repo");
+  toolSearch.executeToolSearch({ query: "session", limit: 20 }, { sessionKey: summaryKey, toolCatalog: summaryAuth.toolCatalog });
   const summaryTools = executionProviderTools.selectRuntimeV2ProviderToolDefinitions({
     ports: summaryPorts,
     command: { kind: "request_model", idempotencyKey: "req-sum", phase: "observing", run: { sessionKey: summaryKey, sessionEpoch: "epoch-1", turnId: "turn-1", runId: "run-1", parentRunId: null, attemptId: "attempt-1" }, payload: { mode: "analyze" } },
@@ -263,6 +268,28 @@ test("1. tokless gating keeps self-control tools deferred until prompt intent or
   assert.ok(toolSearch.getUnlockedToolsForSession(searchKey).has("create_skill"));
   assert.ok(toolSearch.getUnlockedToolsForSession(searchKey).has("list_workspace_sessions"));
   toolSearch.clearUnlockedToolsForSession(searchKey);
+});
+
+test("global Skill storage has no workspace write, and still requires exact approval", async () => {
+  const ports = makePorts({ objectiveText: "create_skill", capabilityRestrictions: ["workspace_write"] });
+  const definition = authContext.runtimeV2ParentTools(ports, "create_skill").find(t => t.function.name === "create_skill");
+  assert.deepEqual(definition.function.parameters.properties.scope.enum, ["global"]);
+  assert.ok(definition.function.parameters.required.includes("scope"));
+  const args = { name: "review", description: "Test", content: "Review." };
+  for (const scope of [undefined, "workspace", "GLOBAL", "invalid"]) {
+    const decision = await executionAuth.authorizeToolForCurrentTurn(ports, "create_skill", { ...args, scope });
+    assert.equal(decision.allowed, false);
+    assert.ok(!decision.approvalRequired);
+    assert.match(decision.reason, /TURN_CAPABILITY_RESTRICTED: workspace_write/);
+  }
+  const global = await executionAuth.authorizeToolForCurrentTurn(ports, "create_skill", { ...args, scope: "global" });
+  assert.equal(global.allowed, false);
+  assert.equal(global.approvalRequired, true);
+  const blocked = makePorts({ capabilityRestrictions: ["workspace_write", "external_interaction"] });
+  assert.equal(authContext.runtimeV2ToolVisibleToProvider(blocked, "create_skill"), false);
+  const denied = await executionAuth.authorizeToolForCurrentTurn(blocked, "create_skill", { ...args, scope: "global" });
+  assert.match(denied.reason, /TURN_CAPABILITY_RESTRICTED: external_interaction/);
+  assert.equal(authContext.runtimeV2ToolCapabilityRestriction(ports, "run_command", { ...args, scope: "global" }), "workspace_write");
 });
 
 test("2. create_skill always requires per-call approval, validates inputs, writes SKILL.md and loads via loadSkillCatalog", async () => {
@@ -844,6 +871,18 @@ test("4. multi-session orchestration preserves runtime isolation, monitors wait_
       conversationTurns: prevState.conversationTurns,
     });
   }
+});
+
+test("declared external work can create a Skill without promising an unrelated project edit", () => {
+  const { resolveRuntimeV2ObjectiveAdmission } = loadTs(path.join(root, "src/store/runtimeV2/submissionContext.ts"));
+  const input = "请在 MAIN 中创建一个名为 doc-format 的技能，用来规范中英文排版。";
+  const admission = requiredCapabilities => resolveRuntimeV2ObjectiveAdmission({
+    runtimeRunIntent: "execute", semanticIntent: { workType: "implement", requiredCapabilities },
+  }, input).completionRequirement;
+  assert.deepEqual(admission(["external_interaction"]), {
+    kind: "requested_operation", channel: "external", toolName: "create_skill",
+  });
+  assert.equal(admission(["external_interaction", "workspace_write"]).kind, "workspace_change");
 });
 
 test("5. Runtime v2 completion settles succeeded self-control operations with 0 file mutations and classifies failures", () => {

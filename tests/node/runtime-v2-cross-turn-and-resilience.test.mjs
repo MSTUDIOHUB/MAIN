@@ -52,7 +52,7 @@ const executionContract = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/e
 const executionProviderTools = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderTools.ts"));
 const executionProviderInstruction = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderInstruction.ts"));
 const requestPolicy = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderRequestPolicy.ts"));
-const languageRetry = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderLanguageRetry.ts"));
+const providerStream = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderStream.ts"));
 const errorClassifier = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderErrorClassification.ts"));
 const cancellationBarrier = loadTs(path.join(workspaceRoot, "src/store/sessionCancellationBarrier.ts"));
 const storeLogLevel = loadTs(path.join(workspaceRoot, "src/lib/storeLogLevel.ts"));
@@ -302,7 +302,7 @@ test("multi-violation contract diagnostics aggregate all issues, provide fix hin
   assert.match(instr, /sequentially rather than concurrently/);
 });
 
-test("language retry skips incomplete execute/validate modes, rolls back ephemeral history, and classifies stream repetition", async () => {
+test("incomplete work cannot conclude and stream repetition is classified", () => {
   const incompleteExec = buildExecuteAggregate(() => []);
   assert.equal(
     requestPolicy.canRuntimeV2RequestConcludeWithProse({
@@ -325,76 +325,6 @@ test("language retry skips incomplete execute/validate modes, rolls back ephemer
     }),
     true,
   );
-  assert.equal(
-    requestPolicy.evaluateRuntimeV2LanguageRetry({
-      text: "The previous attempt checked the files and needs a tool call next.",
-      targetLanguage: "zh",
-      aborted: false,
-      toolCallCount: 0,
-      hasProtocolViolation: false,
-      outputTruncated: false,
-      proseConclusionAllowed: false,
-    }).shouldRetry,
-    false,
-  );
-
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response("Internal error", { status: 500 });
-  const live = {
-    messages: [{ role: "user", content: "initial" }],
-    latestProviderAssistantReasoning: null,
-  };
-  try {
-    await assert.rejects(() =>
-      languageRetry.retryRuntimeV2ProviderLanguageMismatch({
-        live,
-        ports: {
-          get: () => ({}),
-          context: { phaseLanguage: "zh", runWorkspace: "/repo", runSessionKey: "session-1" },
-          logStoreEvent: () => {},
-        },
-        command: {
-          kind: "request_model",
-          run: incompleteExec.run.identity,
-          phase: "finalizing",
-          idempotencyKey: "cmd-lang",
-          payload: { mode: "conclude" },
-        },
-        requestMode: "conclude",
-        result: {
-          content: "Here is the complete final analysis in English words only for retry test.",
-          semanticContent: "Here is the complete final analysis in English words only for retry test.",
-          toolCalls: [],
-          finishReason: "stop",
-          clientStopReason: null,
-          protocolViolation: null,
-        },
-        streamedText: "",
-        resetStreamedText: () => {},
-        providerTools: [],
-        requestSettings: {
-          baseUrl: "https://api.example.com/v1",
-          apiKey: "sk-test",
-          model: "gpt-4o-mini",
-          apiProtocol: "openai",
-          apiFormat: "chat_completions",
-          useRustProxy: false,
-        },
-        textEnvelope: false,
-        effectiveToolChoice: null,
-        maxOutputTokens: 256,
-        signal: new AbortController().signal,
-        reasoningOnlyCharLimit: null,
-        activity: { preparing: () => {}, requestDispatched: () => () => {} },
-        rebuildRetryMessages: () => live.messages.slice(),
-        wireCallbacks: () => ({ onToken: () => {}, onDone: () => {}, onError: () => {} }),
-      }),
-    );
-    assert.deepEqual(live.messages, [{ role: "user", content: "initial" }]);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-
   const eventsLogged = [];
   const repLive = {
     messages: [{ role: "user", content: "task" }],
@@ -445,13 +375,13 @@ test("a rebuilt provider retry observes only rejected actions still present in i
     { role: "tool", tool_call_id: toolCall.id, content: `[runtime-v2 rejected action: ${actionIdentity}]\n${receiptText}` },
   ]);
   const initialMessages = [objective, ...pairs.flat()];
-  const recoveryNote = { role: "system", content: "[runtime-v2 provider feedback: language_mismatch]\nRespond in Chinese." };
+  const recoveryNote = { role: "system", content: "[runtime-v2 provider feedback: visible_stream_repetition]\nAvoid repeating the same progress note." };
   const live = {
     messages: [...initialMessages, recoveryNote],
     latestProviderRequestRejectedIdentities: feedback.collectOutboundRejectedActionIdentities(initialMessages, checkpoint.aggregate),
   };
   assert.deepEqual([...live.latestProviderRequestRejectedIdentities], receipts.map(({ actionIdentity }) => actionIdentity));
-  const rebuild = languageRetry.createRuntimeV2RetryMessageRebuilder({
+  const rebuild = providerStream.createRuntimeV2RetryMessageRebuilder({
     live,
     ports: {
       context: { runWorkspace: "/repo", turnId: checkpoint.owner.turnId },
@@ -548,7 +478,6 @@ test("an aborted Run does not report provider transport failure or negotiate ano
 test("semantic log levels, blocked tool causal details, root-filtered baseline probes, and stream_options HTTP 400 fallback", async () => {
   assert.equal(storeLogLevel.resolveStoreEventLogLevel("runtime_v2_execute_infrastructure_failure"), "error");
   assert.equal(storeLogLevel.resolveStoreEventLogLevel("runtime_v2_tool_execution_blocked"), "warn");
-  assert.equal(storeLogLevel.resolveStoreEventLogLevel("runtime_v2_provider_language_retry"), "warn");
   assert.equal(storeLogLevel.resolveStoreEventLogLevel("runtime_v2_ledger_committed", { eventType: "recovery.exhausted" }), "warn");
   assert.equal(storeLogLevel.resolveStoreEventLogLevel("plan_workspace_hydration_empty"), "debug");
   assert.equal(storeLogLevel.resolveStoreEventLogLevel("active_guidance_cleared", {}), "debug");

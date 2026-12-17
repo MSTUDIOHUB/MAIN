@@ -238,7 +238,7 @@ export function buildRuntimeV2FinalProjection(
     facts.hasExecutionContract ||
     facts.missingTargets.length > 0 ||
     facts.deliveredFiles.length > 0 ||
-    facts.automatedValidations.totalCount > 0 ||
+    (resultKind !== "success" && facts.automatedValidations.totalCount > 0) ||
     facts.unityChecks.length > 0 ||
     facts.reviewLedger.findings.length > 0;
   if (

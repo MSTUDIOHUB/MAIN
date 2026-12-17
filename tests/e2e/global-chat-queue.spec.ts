@@ -88,11 +88,32 @@ async function visibleTurns(page: Page) {
   return page.evaluate(() => (window as any).__CODELY_E2E__.getSnapshot().visibleConversationTurns);
 }
 
+async function switchToCloudWithSearchEnabled(page: Page) {
+  await page.evaluate(() => (window as any).__CODELY_E2E__.setActiveProfile("local"));
+  const web = page.getByTestId("composer-web-search-toggle");
+  if (await web.getAttribute("aria-pressed") !== "true") await web.click();
+  await page.evaluate(() => (window as any).__CODELY_E2E__.setActiveProfile("cloud"));
+  await expect(web).toHaveCount(0);
+}
+
+test("cloud hides web search and switching back restores the local selection with its panel closed", async ({ page }) => {
+  const toggle = page.getByTestId("composer-web-search-toggle");
+  const panel = page.getByTestId("composer-web-search-panel");
+  await expect(page.getByTestId("composer-cloud-usage-trigger")).toBeVisible();
+  await expect(toggle).toHaveCount(0);
+  await switchToCloudWithSearchEnabled(page);
+  await expect(panel).toHaveCount(0);
+  await page.evaluate(() => (window as any).__CODELY_E2E__.setActiveProfile("local"));
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(panel).toHaveCount(0);
+});
+
 for (const [mode, explicit] of [["chat", false], ["execute", false], ["execute", true]] as const) {
   test(`global ${mode} closes the first grounded answer after ${explicit ? "explicit" : "incidental"} search fails and a direct page succeeds`, async ({ page }) => {
     await page.evaluate(value => { (window as any).__GLOBAL_CHAT_QUEUE_IO__.webMode = value; }, mode);
-    const web = page.getByTestId("composer-web-search-toggle");
-    if (await web.getAttribute("aria-pressed") !== "true") await web.click();
+    await switchToCloudWithSearchEnabled(page);
     await page.getByTestId("composer-textarea").fill(explicit ? "联网搜索最新的更新说明，概括主要变化。" : "帮我查一下最新的更新说明，概括主要变化。");
     await page.getByTestId("composer-send-button").click();
     await waitForModelCalls(page, 1);
@@ -124,8 +145,7 @@ for (const [mode, explicit] of [["chat", false], ["execute", false], ["execute",
 
 test("an unanswered web request receives specific feedback then stops without showing an unverified reply", async ({ page }) => {
   await page.evaluate(() => { (window as any).__GLOBAL_CHAT_QUEUE_IO__.webMode = "execute"; });
-  const web = page.getByTestId("composer-web-search-toggle");
-  if (await web.getAttribute("aria-pressed") !== "true") await web.click();
+  await switchToCloudWithSearchEnabled(page);
   await page.getByTestId("composer-textarea").fill("联网搜索最近的更新说明。");
   await page.getByTestId("composer-send-button").click();
   await waitForModelCalls(page, 1);

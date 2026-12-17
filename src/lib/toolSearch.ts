@@ -24,18 +24,18 @@ export const TOOL_SEARCH_DEFINITION: ToolDefinition = {
   function: {
     name: TOOL_SEARCH_TOOL_NAME,
     description:
-      "按关键词按需搜索并解锁扩展工具（如 git、AST/符号引用、文档/表格分析、浏览器验证 browser_evaluate、桌面控制 computer_use、技能创建 create_skill、工作区历史对话检索与并行会话编排及 MCP 外部工具）。调用后匹配的工具会在当前会话中解锁并可直接调用。",
+      "Find tools by name or capability, including Git, code, browser, documents, sessions, questions, skills and MCP. Matches are available next with normal permission checks. Use all to preview names without loading tools.",
     parameters: {
       type: "object",
       properties: {
         query: {
           type: "string",
           description:
-            "要搜索的工具名称、类别或能力关键词（如 'git'、'ast'、'tabular'、'excel'、'pdf'、'browser'、'desktop'、'subagent'、'skill'、'session'、'mcp'，或传 'all' 查看全部扩展工具摘要）",
+            "Tool name, keyword, or all for a catalog summary.",
         },
         limit: {
           type: "number",
-          description: "最多解锁并返回多少个匹配工具（默认 8，最大 20）",
+          description: "Max matches (default 8, up to 20).",
         },
       },
       required: ["query"],
@@ -83,82 +83,6 @@ export function clearUnlockedToolsForSession(sessionKey?: string | null): void {
   unlockedToolsBySession.delete(normalizeSessionKey(sessionKey));
 }
 
-const PROMPT_CAPABILITY_UNLOCK_RULES: readonly {
-  readonly pattern: RegExp;
-  readonly tools: readonly string[];
-}[] = [
-  {
-    pattern: /\b(xlsx|xls|csv|tsv|parquet|spreadsheet|tabular|表格|工作表|列名|数据透视)\b/i,
-    tools: ["analyze_tabular_document", "query_tabular_document", "read_document"],
-  },
-  {
-    pattern: /\b(pdf|docx|pptx|epub|文档解析|读取文档)\b/i,
-    tools: ["read_document"],
-  },
-  {
-    pattern: /\b(browser_evaluate|playwright|localhost:\d+|127\.0\.0\.1:\d+|浏览器验证|页面断言|前端页面检查)\b/i,
-    tools: ["browser_evaluate"],
-  },
-  {
-    pattern: /\b(computer_use|accessibility|桌面控制|桌面应用验证|窗口控制)\b/i,
-    tools: ["computer_use"],
-  },
-  {
-    pattern: /\b(git_status|git_diff|git\s+status|git\s+diff)\b/i,
-    tools: ["git_status", "git_diff"],
-  },
-  {
-    pattern: /\b(apply_patch|unified\s+diff|补丁)\b/i,
-    tools: ["apply_patch"],
-  },
-  {
-    pattern: /\b(delete_workspace_path|删除文件|删除目录|移除文件)\b/i,
-    tools: ["delete_workspace_path"],
-  },
-  {
-    pattern: /\b(spawn_subagent|wait_subagents|子智能体|并行子任务|subagent)\b/i,
-    tools: ["spawn_subagent", "wait_subagents"],
-  },
-  {
-    pattern: /\b(code_ast_query|find_symbol_references|get_file_outline|get_project_skeleton|repo_map_search|repo_map_context)\b/i,
-    tools: [
-      "get_project_skeleton",
-      "get_file_outline",
-      "code_ast_query",
-      "find_symbol_references",
-      "repo_map_search",
-      "repo_map_context",
-    ],
-  },
-  {
-    pattern: /\b(web_search|web_fetch|联网搜索|搜索网页|抓取网页)\b/i,
-    tools: ["web_search", "web_fetch"],
-  },
-  {
-    pattern: /\b(knowledge_search|knowledge_get_excerpt|知识库|代码手册|tuanjie|团结引擎|unity6|verse|uefn|godot|gdscript)\b/i,
-    tools: ["knowledge_search", "knowledge_get_excerpt"],
-  },
-  {
-    pattern: /\bcreate_skill\b|(?:创建|新建|生成|编写|保存|注册|制作)[^。.!！？?\n]{0,40}?(?:skill|技能)|\b(?:create|new|write|save|build|author|register)\s+(?:[a-z0-9_'"-]+\s+){0,4}?skill\b/i,
-    tools: ["create_skill"],
-  },
-  {
-    pattern: /\b(?:list_workspace_sessions|read_workspace_session|search_workspace_sessions)\b|(?:(?:同|当前)?工作区|全部|所有|历史|其他|之前).{0,16}(?:对话|会话)|(?:对话|会话).{0,16}(?:历史|记录|总结|概括|梳理|回顾|检索|搜索)|\b(?:workspace\s+(?:sessions?|conversations?|history)|all\s+(?:sessions?|conversations?)|summari[sz]e\s+(?:sessions?|conversations?|chat\s+history)|read\s+(?:past\s+)?(?:sessions?|conversations?))\b/i,
-    tools: ["list_workspace_sessions", "read_workspace_session", "search_workspace_sessions"],
-  },
-  {
-    pattern: /\b(?:create_workspace_session|send_workspace_session_message|monitor_workspace_sessions|cancel_workspace_session)\b|(?:创建|新建|开启|开|启动|派发|发送|监控|查看|取消|停止).{0,18}(?:多个|几个|并行|新的|子|工作区)?(?:对话|会话|线程)|(?:并行|并发)(?:对话|会话|任务).{0,14}(?:监控|状态|进度)|\b(?:create|open|start|launch|spawn|send|monitor|watch|poll|cancel|stop)\s+(?:a\s+|new\s+|multiple\s+|parallel\s+)*(?:workspace\s+)?(?:sessions?|conversations?|threads?)\b/i,
-    tools: [
-      "create_workspace_session",
-      "send_workspace_session_message",
-      "monitor_workspace_sessions",
-      "cancel_workspace_session",
-      "list_workspace_sessions",
-      "read_workspace_session",
-    ],
-  },
-];
-
 const EXTENDED_TOOL_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   knowledge_search: ["knowledge", "manual", "docs", "api", "tuanjie", "unity", "verse", "godot", "gdscript", "知识库", "代码手册", "团结引擎"],
   knowledge_get_excerpt: ["knowledge", "excerpt", "chunk", "manual", "知识库", "原文", "片段"],
@@ -192,16 +116,9 @@ const EXTENDED_TOOL_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   cancel_workspace_session: ["session", "conversation", "cancel", "stop", "abort", "对话", "会话", "取消", "停止"],
 };
 
-export function inferPreUnlockedToolsFromPrompt(prompt: string): string[] {
-  const text = String(prompt || "").trim();
-  if (!text) return [];
-  const matched = new Set<string>();
-  for (const rule of PROMPT_CAPABILITY_UNLOCK_RULES) {
-    if (rule.pattern.test(text)) {
-      for (const tool of rule.tools) matched.add(tool);
-    }
-  }
-  return [...matched];
+/** Match literal tool identifiers, never a keyword-to-action mapping. */
+export function namedToolIdentifiers(prompt = ""): ReadonlySet<string> {
+  return new Set(prompt.toLowerCase().match(/[a-z][a-z0-9_-]*/g));
 }
 
 export function filterToCoreAndUnlockedTools(
@@ -218,12 +135,9 @@ export function filterToCoreAndUnlockedTools(
   ) {
     return [...definitions];
   }
-  if (options.prompt) {
-    const inferred = inferPreUnlockedToolsFromPrompt(options.prompt);
-    if (inferred.length > 0) {
-      unlockToolsForSession(options.sessionKey, inferred);
-    }
-  }
+  // Naming a tool makes its schema available for this request only. A
+  // catalog search can unlock other tools without changing their authority.
+  const named = namedToolIdentifiers(options.prompt);
   const unlocked = getUnlockedToolsForSession(options.sessionKey);
   const always = new Set(options.alwaysInclude || []);
 
@@ -235,11 +149,15 @@ export function filterToCoreAndUnlockedTools(
     const name = def.function.name;
     if (CORE_DEFAULT_TOOL_NAMES.has(name) || always.has(name)) {
       core.push(def);
-    } else if (unlocked.has(name)) {
+    } else if (unlocked.has(name) || named.has(name.toLowerCase())) {
       extended.push(def);
     }
   }
   return [...core, ...extended];
+}
+
+function describeMatch({ function: tool }: ToolDefinition) {
+  return { name: tool.name, description: tool.description.slice(0, 160), requiredParameters: tool.parameters.required || [] };
 }
 
 export function executeToolSearch(
@@ -267,29 +185,16 @@ export function executeToolSearch(
   if (!rawQuery || rawQuery === "*" || rawQuery.toLowerCase() === "all") {
     const names = candidates.map((def) => def.function.name);
     const alreadyAvailable = names.filter(isAlreadyAvailable);
-    const unlockCandidates = advertised ? names.filter((name) => !isAlreadyAvailable(name)) : names;
-    const unlockedNow = unlockToolsForSession(options.sessionKey, unlockCandidates.slice(0, limit));
-    const unlockedInSession = [...getUnlockedToolsForSession(options.sessionKey)];
     return JSON.stringify(
       {
         type: "tool_search.result",
         query: rawQuery || "all",
-        unlockedInSession: advertised ? unlockedInSession.filter((name) => names.includes(name)) : unlockedInSession,
-        newlyUnlocked: unlockedNow,
-        ...(advertised ? {
-          matchedCount: candidates.length,
-          matchedAdvertised: names.filter((name) => advertised.has(name)),
-          alreadyAvailable,
-          hint: unlockedNow.length ? "使用已提供或刚解锁的工具执行具体调查。" : "目录没有新增可用工具。请使用已有工具完成具体调查或提交计划。",
-        } : {}),
-        availableExtendedTools: candidates.map((def) => ({
-          name: def.function.name,
-          description: def.function.description.slice(0, 160),
-          requiredParameters: def.function.parameters.required || [],
-        })),
+        matchedCount: candidates.length,
+        newlyUnlocked: [],
+        alreadyAvailable,
+        ...(advertised ? { matchedAdvertised: names.filter(name => advertised.has(name)) } : {}),
+        availableExtendedTools: candidates.map(describeMatch),
       },
-      null,
-      2,
     );
   }
 
@@ -332,13 +237,6 @@ export function executeToolSearch(
   const matchedAdvertised = matchedNames.filter((name) => advertised?.has(name));
   const alreadyAvailable = matchedNames.filter(isAlreadyAvailable);
   const newlyUnlocked = unlockToolsForSession(options.sessionKey, matchedNames.filter((name) => !advertised?.has(name)));
-  let hint = matchedDefs.length > 0 ? `已解锁 ${matchedNames.join(", ")}，现在可以在下一步直接调用这些工具。`
-    : "未找到匹配的扩展工具，请尝试使用 query='all' 查看全部可用扩展工具列表，或直接使用 read_file / grep_search / glob_search / run_command 等核心工具。";
-  if (advertised) {
-    hint = newlyUnlocked.length ? `新增可用工具 ${newlyUnlocked.join(", ")}，可在下一步直接调用。`
-      : alreadyAvailable.length ? `匹配工具 ${alreadyAvailable.join(", ")} 已可直接调用，无需换词重复搜索。`
-      : "当前工具范围内无匹配能力。使用已提供的工具核实具体缺口、询问需要用户决定的事项，或根据已有证据提交计划。";
-  }
   const unlockedDefs = advertised ? matchedDefs.filter((def) => newlyUnlocked.includes(def.function.name)) : matchedDefs;
 
   return JSON.stringify(
@@ -348,14 +246,7 @@ export function executeToolSearch(
       matchedCount: matchedDefs.length,
       newlyUnlocked,
       ...(advertised ? { matchedAdvertised, alreadyAvailable } : {}),
-      unlockedTools: unlockedDefs.map((def) => ({
-        name: def.function.name,
-        description: def.function.description,
-        parameters: def.function.parameters,
-      })),
-      hint,
+      unlockedTools: unlockedDefs.map(describeMatch),
     },
-    null,
-    2,
   );
 }

@@ -47,32 +47,32 @@ export const PLAN_QUESTION_TOOL: ToolDefinition = {
   type: "function",
   function: {
     name: ASK_PLAN_QUESTIONS,
-    description: "Ask the user to resolve material choices before drafting the implementation and detailed validation. Group current unresolved decisions in one round. Ask about each choice and why it matters. For a freely configurable value, accept the user's exact value. Always include options: single/multiple need at least one explicit {id,label}; text uses []. Answers provide information, never execution approval.",
+    description: "Ask about unresolved decisions that would change the plan. Group related questions and explain why they matter. Answers never approve execution.",
     parameters: {
       type: "object",
       properties: {
-        title: { type: "string", description: "Short title for this interview round." },
+        title: { type: "string", description: "Short title." },
         questions: {
           type: "array", minItems: 1,
           items: {
             type: "object",
             properties: {
-              id: { type: "string", description: "Stable nonempty question ID, unique within this questionnaire." },
-              prompt: { type: "string", description: "The complete user-facing question about a real method, scope or constraint decision." },
-              selectionMode: { type: "string", enum: ["single", "multiple", "text"], description: "single selects at most one provided option; multiple can select several; text accepts free text and uses options:[]." },
+              id: { type: "string", description: "Unique question ID." },
+              prompt: { type: "string", description: "Complete user-facing question." },
+              selectionMode: { type: "string", enum: ["single", "multiple", "text"] },
               options: {
                 type: "array",
-                description: "Always provide this array. single and multiple require at least one explicit option with a stable unique id and a user-facing label. text requires an empty array []. Never omit options or invent the user's answer.",
+                description: "single and multiple require one or more choices with unique IDs. For text, use [].",
                 items: { type: "object", properties: {
-                  id: { type: "string", description: "Stable nonempty option ID unique within this question." },
-                  label: { type: "string", description: "Nonempty user-facing choice label." },
+                  id: { type: "string" },
+                  label: { type: "string" },
                   description: { type: "string" },
                 }, required: ["id", "label"] },
               },
-              required: { type: "boolean", description: "When true, require a nonempty answer. Selection questions also enforce minSelections; for optional text instead of a selection, use allowText:true and minSelections:0. False or omitted makes this question optional, but the whole questionnaire still requires one actual answer." },
-              allowText: { type: "boolean", description: "Allow additional free text. This does not remove minSelections or create choices. text mode always accepts free text." },
-              minSelections: { type: "integer", description: "Minimum selected options. Defaults to 1 for required single/multiple questions, otherwise 0; must not exceed maxSelections or option count. text uses 0." },
-              maxSelections: { type: "integer", description: "Maximum selected options: single at most 1, multiple at most option count, text 0. Must be at least minSelections." },
+              required: { type: "boolean", description: "Require an answer to this question." },
+              allowText: { type: "boolean", description: "Accept free text. Set minSelections to 0 for text alone." },
+              minSelections: { type: "integer", description: "Defaults to 1 for required choices, otherwise 0." },
+              maxSelections: { type: "integer", description: "At most 1 for single, option count for multiple, 0 for text." },
             },
             required: ["id", "prompt", "selectionMode", "options"],
           },

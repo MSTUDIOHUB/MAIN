@@ -54,9 +54,6 @@ import {
   buildRuntimeV2NextRequestReadBudget,
 } from "./executionNextRequestBudget";
 import {
-  prioritizeRuntimeV2ProviderToolDefinitions,
-} from "./executionProviderTools";
-import {
   collectOutboundRejectedActionIdentities,
   shouldPruneAlternativeRecoveryExamples,
 } from "./executionProviderFeedback";
@@ -88,9 +85,7 @@ import {
 import {
   createRuntimeV2RetryMessageRebuilder,
   createRuntimeV2WireCallbacks,
-  retryRuntimeV2ProviderLanguageMismatch,
-  suppressMismatchedToolCommentary,
-} from "./executionProviderLanguageRetry";
+} from "./executionProviderStream";
 import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { createRuntimeV2ExecuteRequestAssembler } from "./executionProviderRequestContext";
 
@@ -99,6 +94,7 @@ export * from "./executionProviderRequestPolicy";
 export { providerModeInstruction, runtimeV2EditableSourceAnchor } from "./executionProviderInstruction";
 
 interface RuntimeV2ProviderRequestInput {
+  preparedRead?: RuntimeV2NormalizedProviderResult | null;
   live: RuntimeV2LiveExecutionState;
   ports: RuntimeV2ExecutionPortsInput;
   command: RuntimeV2Command;
@@ -190,13 +186,7 @@ async function performRuntimeV2ProviderRequest(
       input.ports.context.runWorkspace || "",
       providerEffectFacts,
     );
-  const providerTools = prioritizeRuntimeV2ProviderToolDefinitions({
-    command: input.command,
-    tools: input.tools,
-    hasMaterializedSourceEvidence:
-      input.live.latestProviderRequestSourceCoverage.length > 0,
-    preserveOrderForPrefixCache: state?.config?.activeProfile === "cloud",
-  });
+  const providerTools = input.tools;
   const toolNames = new Set(providerTools.map(tool => tool.function.name));
   const editorGuidance = runtimeV2ExecutionEditorGuidance(aggregate, toolNames);
   const { editorRepair } = editorGuidance;
@@ -471,6 +461,19 @@ async function performRuntimeV2ProviderRequest(
     visibleSkillGuidanceDocuments: new Set(input.live.latestProviderRequestSkillGuidanceWindows.map(window => window.documentKey)).size,
     removedDecisionMessages,
   });
+  // Even a read proposed during intake needs the real next-request budget.
+  // No native transport has been proven and no source has been shown yet.
+  if (input.preparedRead) {
+    input.signal.throwIfAborted();
+    input.ports.logStoreEvent("runtime_v2_prepared_workspace_read_adopted", {
+      turnId: input.command.run.turnId, runId: input.command.run.runId,
+      commandKey: input.command.idempotencyKey,
+      toolNames: input.preparedRead.toolCalls.map(call => call.name),
+    });
+    input.live.latestProviderRequestSourceCoverage = [];
+    input.live.latestProviderRequestSkillGuidanceWindows = [];
+    return { ...input.preparedRead, nextRequestReadBudget };
+  }
   const requestTokenBudget = Math.max(2_048, Math.ceil(approximateMessageChars / 4) + maxOutputTokens);
   const logRequestTiming = runtimeV2ProviderTimingLogger(input.command, input.textEnvelope, input.ports.logStoreEvent);
   activity.setContext(buildCapsuleModelActivityContext({
@@ -666,30 +669,6 @@ async function performRuntimeV2ProviderRequest(
     } else if (result.toolCalls.length > 0 || (result.semanticContent || result.content).trim()) {
       input.live.consecutiveReasoningTruncations = 0;
     }
-    result = await retryRuntimeV2ProviderLanguageMismatch({
-      live: input.live,
-      ports: input.ports,
-      command: input.command,
-      requestMode,
-      result,
-      streamedText,
-      resetStreamedText: () => {
-        streamedText = "";
-      },
-      providerTools,
-      requestSettings,
-      textEnvelope: input.textEnvelope,
-      effectiveToolChoice,
-      maxOutputTokens,
-      timeoutMs: input.timeoutMs,
-      signal: input.signal,
-      reasoningOnlyCharLimit,
-      actionOnlyCharLimit,
-      activity,
-      rebuildRetryMessages,
-      wireCallbacks,
-      ...gameView.options,
-    });
   } catch (error) {
     lane.reportFailure(error);
     throw error;
@@ -698,15 +677,7 @@ async function performRuntimeV2ProviderRequest(
   }
   gameView.record(result.visualTransportReceipt);
   const protocolContent = result.actionableContent || result.content || streamedText;
-  const visibleText = suppressMismatchedToolCommentary({
-    visibleText: result.semanticContent || streamedText,
-    toolCallCount: result.toolCalls.length,
-    targetLanguage: input.ports.context.phaseLanguage,
-    live: input.live,
-    ports: input.ports,
-    command: input.command,
-    mode: requestMode,
-  });
+  const visibleText = result.semanticContent || streamedText;
   input.ports.logStoreEvent("runtime_v2_provider_wire_shape", {
     turnId: input.command.run.turnId, runId: input.command.run.runId,
     commandKey: input.command.idempotencyKey, phase: input.command.phase,

@@ -504,7 +504,7 @@ test("direct checks flush before Editor work, validation and settlement, never o
 });
 
 const resolveObjective = text => load("src/store/runtimeV2/submissionContext.ts")
-  .resolveRuntimeV2ObjectiveAdmission({ runtimeRunIntent: "execute", semanticWorkType: "implement" }, text)
+  .resolveRuntimeV2ObjectiveAdmission({ runtimeRunIntent: "execute", semanticIntent: { workType: "implement" } }, text)
   .completionRequirement;
 
 test("compilation repair is an explicit request, independent from file-scope limits and validation alone", () => {

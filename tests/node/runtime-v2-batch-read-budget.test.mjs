@@ -554,8 +554,9 @@ test("very tight inputBudget splits 5 parallel large read_file calls with provid
   };
 
   try {
-    // 1B: Even tighter (~21,500 tokens on dispatch 1), leaving < 5 * (950 + 1,500) chars so batch MUST split.
+    // Keep the input tight even without the optional Canvas and contract schemas.
     const f = createTightExecuteFixture({
+      budget: { contextLimit: 26_624, inputBudget: 20_071, outputBudget: 6_553, readWindowChars: 29_491, source: "provider_and_memory" },
       objective: [
         "Inspect all five framework files before planning edits.",
         ...Array.from({ length: 280 }, (_, idx) => `Constraint ${idx + 1}: keep MFramework assembly boundaries and scene transition state deterministic.`),

@@ -107,6 +107,7 @@ export interface PlanReviewActionRequest extends ActionRequestBase {
 
 export interface UserChoiceActionRequest extends ActionRequestBase {
   kind: "user_choice";
+  readonly question?: string;
   readonly questionnaire?: UserQuestionnaire;
   readonly verification?: {
     readonly verified: string;
@@ -569,6 +570,7 @@ export function normalizeActionRequest(value: unknown): ActionRequest | null {
     };
   }
   if (kind === "user_choice") {
+    const question = normalizeNonEmptyString(record.question);
     const questionnaire = record.questionnaire === undefined ? undefined : normalizeUserQuestionnaire(record.questionnaire);
     if (record.questionnaire !== undefined && !questionnaire) return null;
     const verificationRecord = record.verification && typeof record.verification === "object"
@@ -580,6 +582,7 @@ export function normalizeActionRequest(value: unknown): ActionRequest | null {
     return {
       ...base,
       kind,
+      ...(question ? { question } : {}),
       ...(questionnaire ? { questionnaire } : {}),
       ...(verified && pending && next ? { verification: { verified, pending, next } } : {}),
       ...(record.executionBlocker && typeof record.executionBlocker === "object" && typeof (record.executionBlocker as any).sessionEpoch === "string"

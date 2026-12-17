@@ -1,4 +1,4 @@
-/** Shared by final answers and the optional first-response chat path. No tool grant. */
+/** Loaded on demand for Canvas delivery. No tool grant. */
 export const CANVAS_ANSWER_INSTRUCTION = [
   "[MAIN CANVAS · optional presentation for final answers]",
   "Answer the question directly. For advice, reviews, lists and ordinary tables use Markdown. Do not append a Canvas summary or duplicate a table. Never require a visual to finish an answer.",

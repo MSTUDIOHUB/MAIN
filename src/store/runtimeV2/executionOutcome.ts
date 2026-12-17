@@ -37,6 +37,7 @@ import { executionRecoveryOptions } from "./executionBlocker";
 import { deriveRuntimeV2ValidationCorrectionWindow } from "./executionValidationCorrection";
 import { deriveRuntimeV2TerminalAcceptanceFacts } from "../../lib/runtime-v2/terminalFacts";
 import { analyzeValidationCommand } from "../../lib/validationContract";
+import { runtimeV2BuiltinCapabilityRestriction } from "./executionCapabilityRestrictions";
 
 /** The final C# check already tried its eligible routes. Keep this fallback
  * local to a delivered direct repair with no other acceptance work to run. */
@@ -109,6 +110,18 @@ export function runtimeV2ExecuteTerminalDecision(input: {
 } | null {
   const { aggregate, signal } = input;
   if (!aggregate) return null;
+  // An exact shell receipt can only come from run_command. If the same
+  // policy that filters the catalog excludes it, discovery cannot help.
+  const request = aggregate.objective.completionRequirement;
+  if (!signal.aborted && aggregate.strategy === "execute" && !aggregate.workPlan && aggregate.run?.status === "running" &&
+      request?.kind === "requested_operation" && request.channel === "command" && request.exactCommand &&
+      runtimeV2BuiltinCapabilityRestriction(aggregate.objective.capabilityRestrictions || [], "run_command") &&
+      !aggregate.events.some(event => event.type === "command.scheduled")) {
+    const reason = input.language === "en"
+      ? "The shell cannot enforce all the restrictions in this request. I left the command unexecuted."
+      : "通用命令工具无法保证遵守本轮的全部限制，指定的命令未执行。";
+    return { resultKind: "blocked", resultReason: reason, finalMarkdown: reason };
+  }
   const deferred = !signal.aborted && deferredContractValidation(aggregate, input.language);
   if (deferred) return deferred;
   const deferredFragment = !signal.aborted && deferredProjectFragmentContractSettlement(aggregate, input.language);

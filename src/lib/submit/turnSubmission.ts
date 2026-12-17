@@ -554,6 +554,7 @@ export interface SubmitBlockingPreflightEffect<
     previousRequest?: string;
     planContinuationCandidates?: readonly PlanContinuationCandidate[];
     signal?: AbortSignal;
+    isCurrent?: () => boolean;
     onDiagnostic?: (diagnostic: IntentPreflightDiagnostic) => void;
     config: TConfig;
   };

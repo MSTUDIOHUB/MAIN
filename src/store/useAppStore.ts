@@ -8453,7 +8453,9 @@ function buildRefreshWorkspaceAdmission(
 ): NonNullable<Parameters<typeof startSubmitAsyncWorkflowRun<AppState, AbortController>>[0]["refreshWorkspaceAdmission"]> {
   return async (workspace, userPrompt, options) => {
     if (workspace) await get().refreshManagedProjectRules(workspace);
-    const discovery = options?.includeMcp !== false ? get().refreshMcpDiscovery() : null;
+    const canRefresh = options.mcp !== "cached";
+    const discover = () => Promise.race([get().refreshMcpDiscovery(), new Promise<void>(resolve => setTimeout(resolve, 800))]);
+    const discovery = options.mcp === "discover" ? discover() : null;
     const admissionState = get();
     const freezeMcp = () => resolveWorkspaceMcpView({
       workspace,
@@ -8465,13 +8467,14 @@ function buildRefreshWorkspaceAdmission(
     });
     const normalizedAssociatedPaths = [...associatedPaths];
     if (!String(workspace || "").trim()) {
+      await discovery;
       return {
         instructions: await get().refreshInstructionAndHookState(
           normalizedAssociatedPaths,
           { workspace, projectToUi: false, userPrompt },
         ),
         baseline: null,
-        mcpSnapshot: discovery ? await bindWorkspaceUnityMcpView(freezeMcp(), undefined) : null,
+        mcpSnapshot: await bindWorkspaceUnityMcpView(freezeMcp(), undefined),
         warnings: [],
       };
     }
@@ -8482,21 +8485,24 @@ function buildRefreshWorkspaceAdmission(
       externalSkillSources: admissionState.externalSkillSources,
       associatedPaths: normalizedAssociatedPaths,
       userPrompt,
-      includeProjectBaseline: options?.includeProjectBaseline,
+      includeProjectBaseline: options.includeProjectBaseline,
       io: workspaceAdmissionIpcIo,
     });
-    if (!discovery) return {
-      instructions: snapshot.instructions,
-      baseline: snapshot.baseline,
-      mcpSnapshot: { workspace, mcpServers: [], mcpDiscoveredTools: [], mcpToolServerMap: {} },
-      warnings: snapshot.warnings.map((warning) => `${warning.code}: ${warning.message}`),
-    };
-    await Promise.race([discovery, new Promise<void>(resolve => setTimeout(resolve, 800))]);
-    const refreshedMetadata = options?.includeProjectBaseline === false
+    const refreshedMetadata = canRefresh && !options.includeProjectBaseline
       ? await buildProjectBaselineContext({ workspace, io: projectBaselineIpcIo, metadataOnly: true }).catch(() => null)
       : null;
     const baseline = snapshot.baseline || (refreshedMetadata?.anchors.length ? refreshedMetadata : null);
     const editorVersion = baseline?.facts.runtimes.find(fact => fact.name === "unity")?.version;
+    // Scoped reads reuse the local catalog. Only an actual editor project
+    // needs a new live binding. Never expose unbound editor operations.
+    const refresh = discovery || (canRefresh && editorVersion ? discover() : null);
+    if (!refresh) return {
+      instructions: snapshot.instructions,
+      baseline,
+      mcpSnapshot: await bindWorkspaceUnityMcpView(freezeMcp(), undefined),
+      warnings: snapshot.warnings.map((warning) => `${warning.code}: ${warning.message}`),
+    };
+    await refresh;
     const mcpView = freezeMcp();
     const boundMcp = await Promise.race([
       bindWorkspaceUnityMcpView(mcpView, editorVersion),
@@ -16264,7 +16270,7 @@ export const useAppStore = create<AppState>()(
             const intake = previousInvestigation
               ? { ...request, previousRequest: previousInvestigation.request, previousInvestigation, usageOwner }
               : { ...request, usageOwner };
-            if (supportsOmlxFirstResponse(request.config) && !request.explicitIntent && !remoteFeishu &&
+            if (!request.explicitIntent && !remoteFeishu &&
                 !images?.length && !attachedFilesSnapshot.length &&
                 !options?.knowledgeReferencesSnapshot?.length &&
                 !getWorkspaceEngineManualBinding(state.currentWorkspace) &&
@@ -16276,12 +16282,13 @@ export const useAppStore = create<AppState>()(
                 { role: "user" as const, content: turn.userPrompt.slice(0, 1500) },
                 { role: "assistant" as const, content: (turn.durableContext?.finalAssistantAnswer || turn.summary || "").slice(0, 1500) },
               ].filter(({ content }) => !!content.trim()));
+              const firstResponse = { recentConversation, mentionedPaths: mentionSnapshot, replyLanguage: preferredLanguage };
+              if (!supportsOmlxFirstResponse(request.config)) {
+                return runIntentPreflight({ ...intake, firstResponse });
+              }
               const first = await runIntentFirstResponse({
-                ...intake,
-                recentConversation,
-                mentionedPaths: mentionSnapshot,
-                offerWorkspaceReads: !!mentionSnapshot.length || blockingPreflightEffect.resolution.intent === "analyze",
-                replyLanguage: preferredLanguage,
+                ...intake, ...firstResponse,
+                offerWorkspaceReads: !!request.hasWorkspace,
                 onOutcome: (outcome) => logStoreEvent("intent_first_response", { turnId, outcome }),
               });
               if (first || request.signal?.aborted) return first;

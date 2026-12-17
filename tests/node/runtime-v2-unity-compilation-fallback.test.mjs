@@ -270,7 +270,7 @@ test("an approved Unity plan preserves its complete conclusion and reports the u
 
 test("explicit requests to wait remain pausible for an unavailable Editor", async () => {
   const admission = request => resolveRuntimeV2ObjectiveAdmission({
-    runtimeRunIntent: "execute", semanticWorkType: "implement",
+    runtimeRunIntent: "execute", semanticIntent: { workType: "implement" },
   }, request).completionRequirement;
   assert.equal(admission("修复 Console 报错，等待 Unity Editor 就绪后再验收。").waitForEditorVerification, true);
   assert.equal(admission("Fix C# and wait for the Editor to reconnect.").waitForEditorVerification, true);

@@ -6,6 +6,7 @@ import { canFinalizeApprovedWorkPlanWithoutModel } from "./terminalFacts";
 import { latestRuntimeV2Answer } from "./providerAnswer";
 import {
   deriveRuntimeV2ExecutionContract,
+  scheduledCommandsByKey,
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
 } from "./executionContract";
 import { RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME } from "./reviewFindings";
@@ -144,9 +145,15 @@ function completedRuntimeV2ActionFacts(
       (!event.failureKind || event.failureKind === "execution_failed");
     const emptyLookup = webAttempt && succeeded && event.evidence.length === 0;
     const unusable = webObservation && succeeded && !emptyLookup && !hasNetworkResult;
+    // A real connector lookup is an external operation with a read-only
+    // receipt. The catalog supplies its operation name at the tool boundary.
+    const connectorRead = requirement?.channel === "external" && event.type === "tool.completed" &&
+      event.effectKind === "observation" && !!event.operationName && !MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(event.operationName) &&
+      !!event.modelContent?.trim() &&
+      event.evidence.some(item => item.kind === "tool" && !!item.version);
     const matchesEffect = requirement?.channel === "network"
       ? !!aggregate.networkRead?.enabled && hasNetworkResult
-      : requirement?.channel !== "external" || (event.type === "tool.completed" && event.effectKind === "external_operation");
+      : requirement?.channel !== "external" || connectorRead || (event.type === "tool.completed" && event.effectKind === "external_operation");
     results.set(command.key, {
       settled: succeeded && (networkRead ? hasNetworkResult : readOnly || hasEffect),
       ...(webRequest && succeeded && hasNetworkResult ? { webSource: event.sequence } : {}),
@@ -156,7 +163,7 @@ function completedRuntimeV2ActionFacts(
         command.name !== RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME &&
         command.name !== RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME &&
         command.name !== UPDATE_RUNTIME_V2_TASKS_TOOL_NAME &&
-        (!readOnly || requirement?.channel === "command" || requirement?.channel === "network")
+        (!readOnly || connectorRead || requirement?.channel === "command" || requirement?.channel === "network")
         ? matchedRequestedOperation(requirement, command.name, command.args, event.type === "tool.completed" ? event.operationName : undefined) : null,
     });
   }
@@ -219,12 +226,38 @@ export function unresolvedRuntimeV2WebAnswer(aggregate: TurnAggregateV1): { gap:
   return { gap, needsCorrection };
 }
 
-/** A requested command or external operation can settle without a file artifact. */
+/** A conditional edit may already be satisfied. The model decides whether to
+ * stop after inspecting every named target. A cached observation, a failed
+ * action, or any outstanding effect is not evidence for this outcome. */
+function inspectedConditionalTargets(aggregate: TurnAggregateV1): boolean {
+  const requirement = aggregate.objective.completionRequirement;
+  if (requirement?.kind !== "workspace_change" || !requirement.conditionalTargets?.length ||
+      requirement.editorDiagnostics || requirement.requireUnityEditor || requirement.repairCompilation ||
+      aggregate.objective.desktopValidationRequested || runtimeV2PendingGuidance(aggregate) ||
+      deriveRuntimeV2ReviewDispositionLedger(aggregate).breaksAcceptance) return false;
+  const missing = new Set(requirement.conditionalTargets);
+  const commands = scheduledCommandsByKey(aggregate);
+  for (const event of aggregate.events) {
+    if (!("run" in event) || event.run.runId !== aggregate.run?.identity.runId) continue;
+    if (event.type === "guidance.admitted" || event.type === "validation.completed") return false;
+    if (event.type !== "tool.completed") continue;
+    if (event.effectKind === "external_operation" || event.effectKind === "workspace_change") return false;
+    if (event.status !== "succeeded" || event.receiptOrigin === "replayed" || !event.modelContent?.trim()) continue;
+    if (commands.get(event.idempotencyKey)?.payload.toolName !== "read_file") continue;
+    for (const evidence of event.evidence) {
+      if (evidence.kind === "source" && evidence.version) missing.delete(evidence.target);
+    }
+  }
+  return !missing.size && completedRuntimeV2ActionFacts(aggregate).allSettled;
+}
+
+/** A requested operation or a verified conditional check can settle without a file artifact. */
 export function runtimeV2CommandTaskReadyForConclusion(
   aggregate: TurnAggregateV1,
 ): boolean {
   const requirement = effectiveRuntimeV2CompletionRequirement(aggregate);
   if (!standaloneOperation(aggregate)) return false;
+  if (requirement?.kind === "workspace_change") return inspectedConditionalTargets(aggregate);
   if (requirement?.kind === "requested_operation") {
     const facts = completedRuntimeV2ActionFacts(aggregate, -1, requirement);
     return facts.hasOperation && facts.allSettled;
@@ -349,7 +382,9 @@ export function decideRuntimeV2TerminalOutcome(
     if (facts.mutationCount === 0 && commandReady) {
       return {
         resultKind: "success",
-        resultReason: "已取得所请求操作的成功回执，并根据实际结果生成报告。",
+        resultReason: requirement?.kind === "workspace_change"
+          ? "已检查指定文件，模型判断无需修改，未写入文件。"
+          : "已取得所请求操作的成功回执，并根据实际结果生成报告。",
       };
     }
     return facts.mutationCount > 0

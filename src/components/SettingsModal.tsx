@@ -4414,7 +4414,7 @@ export default function SettingsModal({
                   <div className="mt-4 space-y-4">
                     {config.local.provider === "OMLX" && (
                       <label className="flex items-center justify-between gap-3 text-[13px] theme-text">
-                        {config.language === "en" ? "Combine intent and first response (experimental)" : "合并意图识别与首轮回复（实验）"}
+                        {config.language === "en" ? "Stream the first reply with intent detection (experimental)" : "识别意图时流式生成首轮回复（实验）"}
                         <ToggleSwitch
                           checked={config.experimentalOmlxFirstResponse === true}
                           disabled={!canChangeCurrentModel}

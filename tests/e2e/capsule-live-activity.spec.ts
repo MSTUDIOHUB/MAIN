@@ -186,8 +186,9 @@ test("workspace retries after failed intake show one user message and one final 
       await page.getByTestId("user-message-content").last().hover();
       await page.getByTestId("message-retry-button").last().click();
     }
-    await expectStreams(page, attempt + 1);
-    const body = await page.evaluate(index => (window as any).__CAPSULE_PLAN_IO__.streams[index].body, attempt);
+    const request = attempt === 2 ? 3 : attempt;
+    await expectStreams(page, request + 1);
+    const body = await page.evaluate(index => (window as any).__CAPSULE_PLAN_IO__.streams[index].body, request);
     expect(JSON.stringify(body)).toContain(prompt);
     expect(JSON.stringify(body)).not.toContain(draft);
     await page.evaluate(index => {
@@ -198,10 +199,14 @@ test("workspace retries after failed intake show one user message and one final 
         objective: "解释建议的适用范围", workType: "answer", answerFormat: "answer",
         requiredCapabilities: [], forbiddenCapabilities: [], approvalRequiredCapabilities: [],
       } }));
-    }, attempt);
+    }, request);
+    if (attempt === 1) {
+      await expectStreams(page, 3);
+      await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(2, "{"));
+    }
     if (attempt === 2) {
-      await expectStreams(page, 4);
-      await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(3, "这条建议适用于共享服务的初始化流程。"));
+      await expectStreams(page, 5);
+      await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(4, "这条建议适用于共享服务的初始化流程。"));
     }
     await expect(finals).toHaveCount(attempt + 1);
     await expect(page.getByTestId("composer-stop-button")).toHaveCount(0);
@@ -295,9 +300,11 @@ test("stopped workspace intake can be retried once even on a double click", asyn
     io.finishText(0, "已取消的旧请求");
     io.finishText(1, "{");
   });
+  await expectStreams(page, 3);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(2, "{"));
   await expect(page.getByTestId("message-retry-button")).toHaveCount(2);
   await expect(page.getByTestId("user-message-content")).toHaveText([prompt, prompt]);
-  await expectStreams(page, 2);
+  await expectStreams(page, 3);
   await expect(page.locator("body")).not.toContainText(/已取消的旧请求|所有权冲突|规划中/);
 });
 
@@ -814,14 +821,19 @@ for (const readingHistory of [false, true]) {
 }
 
 test("MAIN can present a native Canvas comparison in a tool-free Chat and open it directly from Capsule", async ({ page }) => {
-  await mountPlanTransport(page, "chat");
+  await mountPlanTransport(page, "workspace");
   const capsule = page.getByTestId("agent-explanation-capsule");
   const chat = page.getByTestId("chat-scroll-container");
-  await page.evaluate(() => {
-    if (!(window as any).__CODELY_E2E__.sendReadOnlyMessage("两种跳跃手感怎么选？")) throw new Error("Chat was not admitted");
-  });
+  const composer = page.getByTestId("composer-textarea");
+  await composer.fill("用交互画布比较两种跳跃手感。");
+  await composer.press("Enter");
   await expectStreams(page, 1);
-  const body = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[0].body);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(0, JSON.stringify({
+    semantic: { objective: "比较跳跃手感", workType: "answer", answerFormat: "canvas",
+      requiredCapabilities: [], forbiddenCapabilities: [], approvalRequiredCapabilities: [] },
+  })));
+  await expectStreams(page, 2);
+  const body = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[1].body);
   expect(body.messages.some((message: any) => message.role === "system" && message.content.includes("present_canvas"))).toBe(true);
   expect(body.tools || []).toHaveLength(0);
   const lead = "先试更容易控制落点的方案。";
@@ -834,21 +846,20 @@ test("MAIN can present a native Canvas comparison in a tool-free Chat and open i
   });
   await page.evaluate(({ lead, visual, privateReasoning }) => {
     const io = (window as any).__CAPSULE_PLAN_IO__;
-    io.delta(0, { reasoning_content: privateReasoning });
-    io.delta(0, { content: lead + "\n\n```present_canvas\n" + visual.slice(0, 50) });
+    io.delta(1, { reasoning_content: privateReasoning });
+    io.delta(1, { content: lead + "\n\n```present_canvas\n" + visual.slice(0, 50) });
   }, { lead, visual, privateReasoning });
   await expect(chat.getByTestId("assistant-live-output")).toContainText(lead);
   await expect(chat).not.toContainText("present_canvas");
   await expect(capsule).not.toContainText(privateReasoning);
   await expect(capsule).toContainText("正在准备画布");
   await expect(capsule.getByTestId("open-canvas-answer")).toHaveCount(0);
-  await page.evaluate((visual) => (window as any).__CAPSULE_PLAN_IO__.finishText(0, visual.slice(50) + "\n```"), visual);
+  await page.evaluate((visual) => (window as any).__CAPSULE_PLAN_IO__.finishText(1, visual.slice(50) + "\n```"), visual);
   await expect(capsule).toHaveAttribute("data-capsule-status", "canvas");
   await expect(capsule.getByTestId("canvas-answer-capsule")).toContainText("跳跃手感");
   await expect(chat.getByTestId("assistant-final")).toHaveCount(1);
   await expect(chat.getByTestId("assistant-final")).toContainText(lead);
   await expect(chat).not.toContainText("present_canvas");
-  const composer = page.getByTestId("composer-textarea");
   await composer.fill("保留我的草稿");
   await capsule.getByRole("button", { name: "在画布中比较" }).click();
   const view = page.getByTestId("canvas-answer-view");
@@ -862,5 +873,77 @@ test("MAIN can present a native Canvas comparison in a tool-free Chat and open i
   await view.getByTitle("返回原回复").click();
   await expect(view).toHaveCount(0);
   await expect(chat.getByTestId("assistant-final").getByTestId("open-canvas-answer")).toBeVisible();
+  await expectStreams(page, 2);
+});
+
+test("the composer shows a grounded clarification with its actual choices in all themes", async ({ page }, testInfo) => {
+  await mountPlanTransport(page, "workspace");
+  const composer = page.getByTestId("composer-textarea");
+  await composer.fill("请检查测试环境或生产环境。");
+  await composer.press("Enter");
   await expectStreams(page, 1);
+  const question = "请明确这次要检查哪个环境？";
+  await page.evaluate(question => (window as any).__CAPSULE_PLAN_IO__.finishText(0, JSON.stringify({
+    semantic: { objective: "检查运行环境", workType: "investigate", answerFormat: "answer",
+      requiredCapabilities: ["workspace_read"], forbiddenCapabilities: [], approvalRequiredCapabilities: [] },
+    clarification: { kind: "target_ambiguity", field: "target", evidence: "测试环境或生产环境", choices: ["测试环境", "生产环境"], question },
+  })), question);
+  const card = page.getByTestId("execution-capsule-awaiting-choice");
+  await expect(card).toBeVisible();
+  await page.setViewportSize({ width: 900, height: 720 });
+  for (const theme of ["light", "dark", "black"]) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(card.getByText(question, { exact: true })).toBeVisible();
+    await expect(card.getByText("选择下一步", { exact: true })).toHaveCount(1);
+    await expect(card.getByRole("button", { name: "停止任务" })).toHaveCount(1);
+    await expect(card.getByRole("button", { name: "结束本轮" })).toHaveCount(0);
+    for (const label of ["测试环境", "生产环境"]) await expect(card.getByRole("button", { name: label })).toBeVisible();
+    expect(await card.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    await card.screenshot({ path: testInfo.outputPath(`clarification-${theme}.png`), animations: "disabled" });
+  }
+  await expectStreams(page, 1);
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.reads)).toEqual([]);
+});
+
+test("one admitted translation reaches a single final without language retries or workspace reads", async ({ page }) => {
+  await mountPlanTransport(page, "workspace");
+  const composer = page.getByTestId("composer-textarea");
+  await composer.fill("翻译成英文，只给译文。请在周五前提交报告。");
+  await composer.press("Enter");
+  await expectStreams(page, 1);
+  const reply = "Please submit the report by Friday.";
+  await page.evaluate(directAnswer => (window as any).__CAPSULE_PLAN_IO__.finishText(0, JSON.stringify({
+    semantic: { objective: "Translate the sentence", workType: "answer", answerFormat: "answer",
+      requiredCapabilities: [], forbiddenCapabilities: [], approvalRequiredCapabilities: [] },
+    directAnswer,
+  })), reply);
+  await expect(page.getByTestId("assistant-final")).toHaveText([reply]);
+  await expectStreams(page, 1);
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.reads)).toEqual([]);
+});
+
+test("a conditional edit can finish after the proposed read confirms no edit is needed", async ({ page }) => {
+  await mountPlanTransport(page, "workspace");
+  const composer = page.getByTestId("composer-textarea");
+  const when = "如果 sceneName 不是 SampleScene";
+  await composer.fill(`检查 ${scenePath}，${when}，再改成 SampleScene。否则保持原样。`);
+  await composer.press("Enter");
+  await expectStreams(page, 1);
+  await page.evaluate(path => (window as any).__CAPSULE_PLAN_IO__.finishText(0, JSON.stringify({
+    semantic: { objective: "按需修改场景名", workType: "implement", answerFormat: "answer",
+      requiredCapabilities: ["workspace_read", "workspace_write"], forbiddenCapabilities: [], approvalRequiredCapabilities: [] },
+    conditionalTargets: [path],
+    firstReads: [{ name: "read_file", arguments: { path } }],
+  })), scenePath);
+  await expect.poll(() => page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.reads.length)).toBe(1);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.releaseRead());
+  await expectStreams(page, 2);
+  const request = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[1].body);
+  expect(JSON.stringify(request.messages)).toContain("sceneName: SampleScene");
+  expect(request.tools.some((tool: any) => tool.function.name === "replace_in_file")).toBe(true);
+  const reply = "场景名已经是 SampleScene，未修改文件。";
+  await page.evaluate(reply => (window as any).__CAPSULE_PLAN_IO__.finishText(1, reply), reply);
+  await expect(page.getByTestId("assistant-final")).toHaveText([reply]);
+  await expectStreams(page, 2);
 });

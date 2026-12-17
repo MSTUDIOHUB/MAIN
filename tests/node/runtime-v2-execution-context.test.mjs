@@ -3074,7 +3074,6 @@ test("multi-owner direct Execute may edit directly while a recorded contract rem
       "apply_patch",
       "run_command",
       "record_execution_contract",
-      "ask_user_questions",
     ],
     "failed acceptance keeps inspection, correction, contract revision and finite checks available",
   );
@@ -5029,56 +5028,6 @@ test("direct Execute validators keep the canonical tool schema", () => {
   assert.equal(
     Object.hasOwn(selected.function.parameters.properties, "target_paths"),
     false,
-  );
-});
-
-test("source-only pressure prioritizes mutation without revoking safe tools", () => {
-  const available = [
-    "read_file",
-    "grep_search",
-    "write_file",
-    "apply_patch",
-    "replace_in_file",
-    "run_command",
-    "browser_evaluate",
-  ].map(definition);
-  const pressuredCommand = {
-    ...command("acting"),
-    payload: {
-      ...command("acting").payload,
-      effectPressure: {
-        schemaVersion: "runtime-v2-effect-pressure.v1",
-        reason: "source_only_frontier",
-        mutationBoundarySequence: 0,
-        sourceBoundarySequence: 12,
-        latestSourceEvidenceId: "source-main",
-      },
-    },
-  };
-
-  const withoutVisibleSource =
-    providerTools.prioritizeRuntimeV2ProviderToolDefinitions({
-      command: pressuredCommand,
-      tools: available,
-      hasMaterializedSourceEvidence: false,
-    }).map((tool) => tool.function.name);
-  assert.deepEqual(
-    withoutVisibleSource,
-    available.map((tool) => tool.function.name),
-  );
-
-  const withVisibleSource =
-    providerTools.prioritizeRuntimeV2ProviderToolDefinitions({
-      command: pressuredCommand,
-      tools: available,
-      hasMaterializedSourceEvidence: true,
-    }).map((tool) => tool.function.name);
-  assert.deepEqual(new Set(withVisibleSource.slice(0, 3)), new Set(["replace_in_file", "apply_patch", "write_file"]));
-  assert.deepEqual(withVisibleSource.slice(3), ["read_file", "grep_search", "run_command", "browser_evaluate"]);
-  assert.deepEqual(
-    new Set(withVisibleSource),
-    new Set(withoutVisibleSource),
-    "ordering must never change the authorized tool set",
   );
 });
 
@@ -10556,7 +10505,7 @@ test("requestRuntimeV2ProviderOnce appends prompt frontier conclude instruction 
     assert.equal(lastMsg.role, "user");
     assert.equal(
       lastMsg.content,
-      "All tools are closed. Deliver the final Markdown answer directly from the conversation and available evidence, and do not output <tool_call> tags."
+      "Tools are closed. Answer from the available evidence in the user's requested language and format."
     );
   } finally {
     streaming.streamChatCompletion = originalStream;
@@ -10645,7 +10594,7 @@ test("requestRuntimeV2ProviderOnce in conclude mode with context budget preserve
     assert.equal(lastMsg.role, "user");
     assert.equal(
       lastMsg.content,
-      "All tools are closed. Deliver the final Markdown answer directly from the conversation and available evidence, and do not output <tool_call> tags."
+      "Tools are closed. Answer from the available evidence in the user's requested language and format."
     );
   } finally {
     streaming.streamChatCompletion = originalStream;

@@ -155,6 +155,7 @@ const READ_ONLY_BUILT_INS = new Set([
   "record_execution_contract",
   "resolve_review_finding",
   "update_tasks",
+  "ask_user_questions",
   "load_skill",
   "tool_search",
   "spawn_subagent",

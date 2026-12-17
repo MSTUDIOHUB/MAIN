@@ -254,7 +254,53 @@ function assertOutboundRecoveryPair(messages, draft) {
   return { feedback: messages[index], authority: authority[0] };
 }
 
+test("source evidence does not promote a write over further reads on the wire", async () => {
+  await withStreamFixture("omlx", completedStream, async (fixture, calls) => {
+    fixture.context.runtimeRunIntent = "execute";
+    fixture.context.runWorkspace = "/fixture";
+    fixture.live.latestProviderRequestSourceCoverage = [{ target: "index.ts", version: "v", complete: true, windows: [] }];
+    const tools = ["read_file", "write_file", "grep_search"].map(name => ({
+      type: "function", function: { name, description: name, parameters: { type: "object", properties: {} } },
+    }));
+    await request.requestRuntimeV2ProviderOnce({ live: fixture.live, ports: fixture,
+      command: command("execute", { effectPressure: { reason: "source_only_frontier" } }),
+      tools, textEnvelope: false, toolChoice: null, signal: new AbortController().signal });
+    assert.deepEqual(calls[0].tools.map(t => t.function.name), ["read_file", "write_file", "grep_search"]);
+  });
+});
+
+test("a requested translation survives the default UI language without spending another model call", async () => {
+  const translation = "Please submit the report by Friday.";
+  await withStreamFixture("omlx", () => ({ ...completedStream(), content: translation, semanticContent: translation }), async (fixture, calls) => {
+    fixture.context.phaseLanguage = "zh";
+    fixture.live.messages = [];
+    const state = { ...fixture.get(), conversationTurns: [{ id: "turn", userPrompt: "翻译成英文，只给译文。请在周五之前提交报告。" }] };
+    fixture.get = () => state;
+    const answer = await request.requestRuntimeV2ProviderOnce({ live: fixture.live, ports: fixture, command: command("chat"),
+      tools: [], textEnvelope: false, toolChoice: null, signal: new AbortController().signal });
+    assert.equal(calls.length, 1);
+    assert.equal(answer.visibleText, translation);
+    assert.match(calls[0].messages[0].content, /默认.*简体中文.*用户/);
+  });
+});
+
 for (const surface of ["Chat", "workspace"]) {
+test(`${surface} only spends context on Canvas when requested`, async () => {
+  for (const answerFormat of ["answer", "canvas"]) {
+    await withStreamFixture("omlx", completedStream, async (fixture, calls) => {
+      fixture.live.messages = [];
+      fixture.context.semanticIntent = { answerFormat };
+      fixture.context.runtimeRunIntent = surface === "Chat" ? "respond" : "analyze";
+      fixture.context.runWorkspace = surface === "Chat" ? null : "/fixture";
+      await request.requestRuntimeV2ProviderOnce({ live: fixture.live, ports: fixture, command: command(surface === "Chat" ? "chat" : "analyze"),
+        tools: [], textEnvelope: false, toolChoice: null, signal: new AbortController().signal });
+      const prompt = calls[0].messages[0].content;
+      assert.equal(prompt.includes("present_canvas"), answerFormat === "canvas");
+      assert.equal(prompt.includes('"view":"structure"'), answerFormat === "canvas");
+    });
+  }
+});
+
 test(`${surface} cold requests preserve decision provenance and carry the shared continuity contract on the wire`, async () => {
   await withStreamFixture("omlx", completedStream, async (fixture, calls) => {
     const conversation = [
@@ -279,11 +325,7 @@ test(`${surface} cold requests preserve decision provenance and carry the shared
     assert.match(contract, /undecided.*deferred.*pending/i);
     assert.match(contract, /silence.*(?:not|never).*consent/i);
     assert.match(contract, /later user changes.*supersed/i);
-    assert.match(contract, /summaries.*documents.*confirmed.*pending/i);
-    assert.match(contract, /earlier assistant.*incorrectly.*confirmation.*correct/i);
-    assert.match(contract, /recording or summarizing.*confirmed choice.*cite.*user selected.*accepted.*delegated.*stated scope/i);
-    assert.match(contract, /inferred extensions pending.*never label.*extension confirmed.*asking.*user agrees/i);
-    assert.match(contract, /without requiring.*question.*approval.*every turn/i);
+    assert.match(contract, /summaries cite the user.*correct mistaken attributions/i);
     assert.equal(wire.filter((message) => typeof message.content === "string" && message.content.includes("[CONVERSATION CONTINUITY]")).length, 1);
     for (const original of conversation) {
       const exact = wire.filter((message) => message.content === original.content);
@@ -310,7 +352,7 @@ test("empty-surface live request retries as a complete answer and includes the f
     assert.doesNotMatch(feedback.content, /Submit exactly one.*tool/);
     assert.match(authority.content, /CURRENT_TOOL_SURFACE: this decision exposes no tools/);
     assert.equal(calls[1].messages.at(-1).role, "user");
-    assert.match(calls[1].messages.at(-1).content, /^All tools are closed\. Deliver the final Markdown answer/);
+    assert.match(calls[1].messages.at(-1).content, /^Tools are closed\. Answer from the available evidence/);
     assert.doesNotMatch(JSON.stringify(calls[1].messages), /rrrrrrrr/);
     assert.equal(result.diagnostics.length, 0);
     assert.equal(fixture.live.latestVisibleText, completedStream().content);

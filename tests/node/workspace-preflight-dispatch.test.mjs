@@ -239,6 +239,8 @@ test("a missing semantic result concludes the exact admitted Turn without lexica
   try {
     const receipt = await harness.accept();
     harness.resolve(0, null);
+    await waitFor(() => harness.requests.length === 2);
+    harness.resolve(1, null);
     await waitFor(() => harness.workflows.length > 0 || harness.store.getState().runtimeEvents.some((event) =>
       event.type === "turn.completed" && event.turnId === receipt.turnId));
     const state = harness.store.getState();
@@ -249,7 +251,7 @@ test("a missing semantic result concludes the exact admitted Turn without lexica
     assert.equal(state.workspaceTurnQueue.entries.length, 0);
     assert.equal(state.activeActionRequest, null);
     assert.equal(state.isGenerating, false);
-    assert.equal(harness.requests.length, 1);
+    assert.equal(harness.requests.length, 2);
   } finally { harness.cleanup(); }
 });
 
@@ -273,11 +275,13 @@ test("failed preflights reserve their finals before another submission and prese
     await waitFor(() => h.requests.length === 2);
     assert.equal(h.requests.length, 2, "a new receipt must reach the provider instead of colliding with the previous final");
     h.resolveRaw(1, { content: "{", finishReason: "stop", toolCalls: [] });
+    await waitFor(() => h.requests.length === 3);
+    h.resolveRaw(2, { content: "{", finishReason: "stop", toolCalls: [] });
     await waitFor(() => !h.store.getState().isGenerating);
     const third = await h.store.getState().acceptWorkspaceInstruction({ text, clientSubmissionId: "third" });
     assert.equal(third.accepted, true);
-    await waitFor(() => h.requests.length === 3);
-    assert.equal(h.requests.length, 3);
+    await waitFor(() => h.requests.length === 4);
+    assert.equal(h.requests.length, 4);
     const state = h.store.getState();
     assert.equal(h.workflows.length, 0);
     assert.deepEqual(state.conversationTurns.map(t => t.id), [review.id, first.turnId, second.receipt.turnId, third.receipt.turnId]);
@@ -294,14 +298,14 @@ test("failed preflights reserve their finals before another submission and prese
       if (turnId === first.turnId) assert.match(blocks[1].content, /connect.*model/i);
       else assert.doesNotMatch(blocks[1].content, /connect.*model/i);
     }
-    const prompt = JSON.parse(h.requests[2][0][1].content);
+    const prompt = JSON.parse(h.requests[3][0][1].content);
     assert.equal(prompt.currentRequest, text);
     assert.equal(prompt.previousRequest, review.userPrompt);
-    assert.match(h.requests[2][0][0].content, /"continueInvestigation"/);
+    assert.match(h.requests[3][0][0].content, /"continueInvestigation"/);
     assert.equal(prompt.previousInvestigation.request, review.userPrompt);
     assert.ok(prompt.previousInvestigation.findings.endsWith("update the registry."));
     assert.ok(prompt.previousInvestigation.findings.length <= 1800);
-    h.resolve(2, { ...semanticResult("implement", ["workspace_read", "workspace_write"]), continueInvestigation: true });
+    h.resolve(3, { ...semanticResult("implement", ["workspace_read", "workspace_write"]), continueInvestigation: true });
     await waitFor(() => h.workflows.length > 0);
     assert.deepEqual(h.workflows.map(workflow => workflow.turnId), [third.receipt.turnId]);
     assert.equal(h.workflows[0].sourceInvestigationTurnId, review.id);
@@ -758,6 +762,12 @@ for (const fixture of [
       const receipt = await harness.accept("Please repair src/app.ts and run tests.");
       if (fixture.transportError) harness.reject();
       else harness.resolveRaw(0, fixture.response);
+      const correction = !fixture.transportError;
+      if (correction) {
+        await waitFor(() => harness.requests.length === 2);
+        assert.deepEqual(harness.requests[1][0][1], harness.requests[0][0][1]);
+        harness.resolveRaw(1, fixture.response);
+      }
       await waitFor(() => harness.store.getState().runtimeEvents.some((event) => event.type === "turn.completed" && event.turnId === receipt.turnId));
       const state = harness.store.getState();
       assert.equal(harness.workflows.length, 0);
@@ -770,7 +780,7 @@ for (const fixture of [
       assert.equal(state.activeActionRequest, null);
       assert.equal(state.pendingRunDecision, null);
       assert.equal(state.isGenerating, false);
-      assert.equal(harness.requests.length, 1, "calibration failure is not another model request");
+      assert.equal(harness.requests.length, correction ? 2 : 1, "invalid or truncated decisions get at most one tool-free correction");
     } finally { harness.cleanup(); }
   });
 }

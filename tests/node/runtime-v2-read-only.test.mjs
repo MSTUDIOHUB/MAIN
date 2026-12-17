@@ -163,7 +163,7 @@ test("framework analysis ends on the first complete Canvas reply after source re
   const preflight = normalizePreflightResult({ semantic }, "zh", undefined, undefined, objective);
   assert.equal(preflight.intent, "analyze");
   const admission = resolveRuntimeV2ObjectiveAdmission({
-    runtimeRunIntent: preflight.intent, semanticWorkType: preflight.semantic.workType,
+    runtimeRunIntent: preflight.intent, semanticIntent: preflight.semantic,
     requiredCapabilities: preflight.semantic.requiredCapabilities, effectiveCommandDirective: preflight.commandDirective,
   }, objective);
   assert.equal(admission.completionRequirement, undefined);

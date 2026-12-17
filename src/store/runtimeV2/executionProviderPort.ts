@@ -114,7 +114,7 @@ export function createRuntimeV2ProviderPort(
         transport: null,
       });
       const workspace = String(input.context.runWorkspace || "").trim();
-      const preparedRead = preparedWorkspaceRead && command.payload.mode === "analyze" && workspace
+      const preparedRead = preparedWorkspaceRead && (command.payload.mode === "analyze" || command.payload.mode === "execute") && workspace
         ? normalizePreparedWorkspaceRead(preparedWorkspaceRead, tools, workspace)
         : null;
       preparedWorkspaceRead = undefined;
@@ -165,17 +165,7 @@ export function createRuntimeV2ProviderPort(
             transport: attempt.variant,
             signal,
             task: (request) => {
-              if (preparedResult) {
-                request.signal.throwIfAborted();
-                input.logStoreEvent("runtime_v2_prepared_workspace_read_adopted", {
-                  turnId: command.run.turnId,
-                  runId: command.run.runId,
-                  commandKey: command.idempotencyKey,
-                  toolNames: preparedResult.toolCalls.map(call => call.name),
-                });
-                return Promise.resolve(preparedResult);
-              }
-              input.logStoreEvent("runtime_v2_provider_request_opened", {
+              if (!preparedResult) input.logStoreEvent("runtime_v2_provider_request_opened", {
                 turnId: command.run.turnId,
                 runId: command.run.runId,
                 commandKey: command.idempotencyKey,
@@ -192,6 +182,7 @@ export function createRuntimeV2ProviderPort(
                 ),
               });
               return requestRuntimeV2ProviderOnce({
+                preparedRead: preparedResult,
                 live: input.live,
                 ports: input,
                 command,

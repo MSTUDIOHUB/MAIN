@@ -439,7 +439,6 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
       : hasOperationProposalApproval
         ? "Approve to run, or describe the specific changes you want below."
         : "Choose an option here to continue the current turn.",
-    choicesSectionTitle: language === "zh" ? "选择下一步" : "Choose the next step",
     approvalActionsTitle: language === "zh" ? "只读授权动作" : "Read-only Permission Actions",
     approvalActionsHint: language === "zh"
       ? "这些只会允许读取、搜索和分析，不会直接执行写入修改。"
@@ -745,16 +744,16 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
                   </dl>
                 )}
                 {!hasStructuredQuestions && !verificationChoice && (
-                  <div className={`mt-1 ${secondaryText}`} style={choiceTextStyle}>
+                  <div className={`mt-1 whitespace-pre-wrap break-words ${secondaryText}`} style={choiceTextStyle}>
                     {canApprovePlan
                       ? language === "zh"
                         ? "计划已经准备就绪。开始执行，或在下方说明需要调整的内容。"
                         : "The plan is ready. Start execution, or describe the changes you want below."
-                      : hasRealChoiceOptions
+                      : choiceRequest?.question || (hasRealChoiceOptions
                       ? copy.choicePrompt
                       : hasApprovalActionOptions
                       ? copy.approvalActionsHint
-                      : copy.choiceHint}
+                      : copy.choiceHint)}
                   </div>
                 )}
                 {canApprovePlan && (
@@ -939,36 +938,29 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
                           })()}
                         </div>
                       ) : (
-                        <div>
-                          {!hasOperationProposalApproval && !verificationChoice && (
-                            <div className={`font-medium uppercase tracking-[0.14em] ${secondaryText}`} style={choiceSectionStyle}>
-                              {copy.choicesSectionTitle}
-                            </div>
-                          )}
-                          <div className={verificationChoice ? "flex flex-wrap gap-2" : `${hasOperationProposalApproval ? "" : "mt-2"} space-y-2`}>
-                            {realChoiceOptions.map((option, index) => (
-                              <div
-                                key={`${option.value}-${index}`}
-                                className={verificationChoice ? "min-w-0" : "group flex min-w-0 items-center gap-2"}
+                        <div className={verificationChoice ? "flex flex-wrap gap-2" : `${hasOperationProposalApproval ? "" : "mt-2"} space-y-2`}>
+                          {realChoiceOptions.map((option, index) => (
+                            <div
+                              key={`${option.value}-${index}`}
+                              className={verificationChoice ? "min-w-0" : "group flex min-w-0 items-center gap-2"}
+                            >
+                              {!verificationChoice && <span data-testid={`execution-capsule-reply-option-badge-${index}`} className={choiceNumberClass} style={choiceTextStyle}>{index + 1}.</span>}
+                              <button
+                                data-testid={`execution-capsule-reply-option-${index}`}
+                                onClick={() => onSelectReplyOption?.(option)}
+                                className={verificationChoice && option.value === "stop" ? `${neutralActionButtonClass} px-3 py-2.5` : choiceOptionButtonClass}
+                                style={choiceTextStyle}
+                                title={option.action === "approve_operation_once" ? copy.approveOperationInfo : copy.replyOptionInfo}
                               >
-                                {!verificationChoice && <span data-testid={`execution-capsule-reply-option-badge-${index}`} className={choiceNumberClass} style={choiceTextStyle}>{index + 1}.</span>}
-                                <button
-                                  data-testid={`execution-capsule-reply-option-${index}`}
-                                  onClick={() => onSelectReplyOption?.(option)}
-                                  className={verificationChoice && option.value === "stop" ? `${neutralActionButtonClass} px-3 py-2.5` : choiceOptionButtonClass}
-                                  style={choiceTextStyle}
-                                  title={option.action === "approve_operation_once" ? copy.approveOperationInfo : copy.replyOptionInfo}
-                                >
-                                  <div className="flex items-center justify-between gap-2">
-                                    <span className="min-w-0 break-words">{renderFormattedLabel(getDisplayReplyOptionLabel(option, language))}</span>
-                                    {option.action === "approve_operation_once" && (
-                                      <IconInfo className="h-4 w-4 shrink-0 opacity-75" />
-                                    )}
-                                  </div>
-                                </button>
-                              </div>
-                            ))}
-                          </div>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="min-w-0 break-words">{renderFormattedLabel(getDisplayReplyOptionLabel(option, language))}</span>
+                                  {option.action === "approve_operation_once" && (
+                                    <IconInfo className="h-4 w-4 shrink-0 opacity-75" />
+                                  )}
+                                </div>
+                              </button>
+                            </div>
+                          ))}
                         </div>
                       )
                     )}
@@ -1026,7 +1018,7 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
                         </div>
                       </form>
                     )}
-                    {!tabGroups && !verificationChoice && (
+                    {!tabGroups && !verificationChoice && !choiceRequest?.optionValues.includes("stop") && (
                       <button
                         onClick={onCancelTurn}
                         title={copy.cancelTurnInfo}

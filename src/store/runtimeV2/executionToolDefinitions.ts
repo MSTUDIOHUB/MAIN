@@ -18,6 +18,24 @@ import {
 } from "./executionContract";
 import { RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "../../lib/runtime-v2";
 import { UNITY_GAME_VIEW_DEFINITION } from "./executionUnityGameView";
+import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
+import { PLAN_QUESTION_TOOL } from "./planQuestionTool";
+
+const EXECUTION_QUESTION_TOOL: ToolDefinition = {
+  type: "function",
+  function: {
+    ...PLAN_QUESTION_TOOL.function,
+    name: ASK_USER_QUESTIONS,
+    description: "Ask for missing information or a decision. Call alone. For permission, propose the actual tool instead. MAIN will pause it for review.",
+    parameters: {
+      ...PLAN_QUESTION_TOOL.function.parameters,
+      properties: {
+        ...PLAN_QUESTION_TOOL.function.parameters.properties,
+        summary: { type: "string", description: "Optional short reason this decision is needed to continue." },
+      },
+    },
+  },
+};
 
 const RESOLVE_REVIEW_FINDING_TOOL: ToolDefinition = {
   type: "function",
@@ -71,7 +89,7 @@ const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
   function: {
     name: UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
     description:
-      "Summarize upcoming multi-step implementation or repair work as 2-6 concise user-facing tasks and update their progress status (pending, in_progress, completed, skipped, failed). Call alongside your first concrete tool call on complex multi-step work; skip for daily chat or simple single-step operations.",
+      "Share a compact checklist when useful. Update its progress as the work evolves.",
     parameters: {
       type: "object",
       properties: {
@@ -129,6 +147,7 @@ const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
   "record_execution_contract",
   RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
   UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
+  ASK_USER_QUESTIONS,
   "load_skill",
   "tool_search",
   ...WORKSPACE_SESSION_READ_TOOL_NAMES,
@@ -179,6 +198,7 @@ export function runtimeV2ToolDefinitions(
     RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL,
     RESOLVE_REVIEW_FINDING_TOOL,
     UPDATE_TURN_TASKS_TOOL,
+    EXECUTION_QUESTION_TOOL,
     ...(loadSkillDefinition ? [loadSkillDefinition] : []),
   ].filter((definition) => {
     const name = definition.function.name;

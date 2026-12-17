@@ -62,6 +62,10 @@ export async function executeSubmitBlockingPreflight<
   let failureCode: IntentPreflightDiagnostic["code"] | undefined;
   const preflight = await input.runIntentPreflight({
     ...input.effect.request,
+    isCurrent: () => {
+      const latest = input.getLatestSnapshot(input.effect);
+      return latest.isOriginSessionActive && latest.isOriginOwnerCurrent !== false;
+    },
     onDiagnostic: (diagnostic) => {
       failureCode = diagnostic.code;
       input.logStoreEvent("intent_preflight_rejected", {

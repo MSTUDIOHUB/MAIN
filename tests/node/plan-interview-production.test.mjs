@@ -316,10 +316,10 @@ test("/问我 stays in the Plan interview and carries the early clarification in
   const answer = "先解决桌面端启动慢的问题";
   h.set({ conversationTurns: [{ ...h.get().conversationTurns[0], userPrompt: prompt }] });
   h.context.planInterviewMode = "grill";
-  h.context.intentClarification = {
+  h.context.semanticIntent = { clarification: {
     kind: "missing_input", field: "goal", evidence: "把系统做得更好",
     question: "你希望优先改进什么？",
-  };
+  } };
   const { handleRuntimeV2IntentClarification } = h.load("src/store/runtimeV2/intentClarification.ts");
   assert.equal((await handleRuntimeV2IntentClarification(h.input, "plan")).outcome.status, "paused");
   const paused = h.get().runtimeV2Checkpoints[h.context.turnId].aggregate;
@@ -723,7 +723,7 @@ test("Plan tool discovery reports current access, preserves unlocks and never su
   assert.deepEqual(child.matchedAdvertised, ["spawn_subagent"]);
   assert.ok(!h.calls[0][4].some(tool => tool.function.name === "wait_subagents"));
   assert.equal(empty.matchedCount, 0);
-  assert.doesNotMatch(empty.hint, /run_command|query='all'/);
+  assert.doesNotMatch(JSON.stringify(empty), /run_command|query='all'/);
   assert.match(h.calls[3][0].map(message => message.content).join("\n"), /non_novel_evidence/);
   assert.deepEqual(h.logs.filter(item => item.event === "runtime_v2_plan_tool_discovery_completed").map(item => [
     item.data.outcome, item.data.matchedAdvertisedCount, item.data.newlyUnlockedCount,

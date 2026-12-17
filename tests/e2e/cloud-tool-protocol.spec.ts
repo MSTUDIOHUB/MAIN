@@ -214,6 +214,9 @@ test.beforeEach(async ({ page }) => {
           if (executionCommands.length) return JSON.stringify({ output_text: "命令已输出 question-complete。" });
           if (body.includes("用于发布记录")) return JSON.stringify({ output: [run()] });
           if (!readFileCalls.includes("README.md")) return JSON.stringify({ output: [functionCall("read_file", { path: "README.md", view: "source" })] });
+          if (!parsed.tools?.some((tool: { name?: string }) => tool.name === "ask_user_questions")) {
+            return JSON.stringify({ output: [functionCall("tool_search", { query: "ask_user_questions" })] });
+          }
           const question = functionCall("ask_user_questions", { title: "确认输出用途", questions: [{ id: "use", prompt: "命令输出用于什么？", selectionMode: "text", options: [], required: true }] });
           executionQuestionAttempts += 1;
           return JSON.stringify({ output: executionQuestionAttempts === 1 ? [run(), question] : [question] });

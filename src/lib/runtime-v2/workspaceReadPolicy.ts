@@ -1,12 +1,15 @@
+/** Intake can only propose scoped reads. The ordinary provider surface and
+ * runtime authorization still decide whether each proposal can run. */
+export const PREPARED_WORKSPACE_READ_TOOLS: ReadonlySet<string> = new Set([
+  "read_file", "grep_search", "glob_search", "list_directory",
+]);
+
 export const RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES = new Set([
-  "list_directory",
-  "glob_search",
-  "grep_search",
+  ...PREPARED_WORKSPACE_READ_TOOLS,
   "repo_map_search",
   "repo_map_context",
   "code_ast_query",
   "find_symbol_references",
-  "read_file",
   "get_file_outline",
   "git_status",
   "git_diff",

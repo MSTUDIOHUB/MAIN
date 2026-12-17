@@ -1,6 +1,6 @@
 import { normalizeCloudProtocol, normalizeLocalToolProtocol, resolveEffectiveCloudApiFormat } from "./cloudProtocol";
 import { supportsOpenAiReasoningControl } from "./openAiChatReplay";
-import { resolveJsonObjectOutputOptions, streamChatCompletion, type StreamResult, type StreamSettings } from "./streaming";
+import { resolveJsonObjectOutputOptions, streamChatCompletion, type StreamResult, type StreamSettings, type StreamedToolCall } from "./streaming";
 import {
   excerptInvestigationFindings,
   getIntentPolicy,
@@ -10,13 +10,15 @@ import {
   type PlanContinuationDecision,
   type ResolvedUserIntent,
   type SemanticTaskIntent,
-  type CommandDirectiveKind,
+  semanticOperationKind,
 } from "./runIntent";
 import type { MainModeKey } from "./mainModes";
 import type { AppConfig } from "./appTypes";
+import { buildRuntimeLanguageDirective } from "./languageContract";
 import { normalizeConversationDisplayTitle } from "./workflowModels";
 import { shouldUseRustProxyForLocalProvider } from "./localProviderRouting";
 import { TURN_CAPABILITIES, type SemanticCapability } from "./turnCapabilities";
+import { PREPARED_WORKSPACE_READ_TOOLS } from "./runtime-v2/workspaceReadPolicy";
 import { normalizeTurnClarification } from "./turnClarification";
 import { classifyProviderRequestFailure } from "./providerRequestFailure";
 import type { ProviderUsageOwner } from "./providerTokenUsage";
@@ -108,18 +110,6 @@ function normalizeSemanticIntent(raw: unknown, onInvalid?: (field: DiagnosticFie
   };
 }
 
-function deriveSemanticIntent(semantic: SemanticTaskIntent): ResolvedUserIntent {
-  // A capability-free natural plan is discussion; explicit Plan is resolved
-  // separately by the user-selected mode boundary below.
-  if (semantic.workType === "plan" && semantic.requiredCapabilities.length > 0) return "plan";
-  if (semantic.workType === "implement" ||
-    semantic.requiredCapabilities.some((capability) =>
-      capability === "workspace_write" || capability === "command" || capability === "external_interaction"
-    )) return "execute";
-  return semantic.workType === "investigate" || semantic.requiredCapabilities.includes("workspace_read")
-    ? "analyze" : "respond";
-}
-
 function normalizePlanContinuation(raw: unknown, candidates: readonly PlanContinuationCandidate[],
   canOmit: boolean): PlanContinuationDecision | undefined | null {
   if (raw === undefined && (!candidates.length || canOmit)) return undefined;
@@ -156,9 +146,13 @@ export function normalizePreflightResult(
   if (!semantic) return null;
   const planExcerpt = typeof candidate.planRequestExcerpt === "string" && candidate.planRequestExcerpt.trim();
   const explicitPlanRequest = !!planExcerpt && currentInput.includes(planExcerpt);
-  const inferredIntent = semantic.workType === "plan" && explicitIntent !== "plan"
-    ? explicitPlanRequest ? "plan" : semantic.requiredCapabilities.includes("workspace_read") ? "analyze" : "respond"
-    : deriveSemanticIntent(semantic);
+  const required = semantic.requiredCapabilities;
+  const operation = semanticOperationKind(semantic.workType, required);
+  const operationRequired = operation !== "none";
+  const inferredIntent = semantic.workType === "plan"
+    ? explicitPlanRequest ? "plan" : required.includes("workspace_read") ? "analyze" : "respond"
+    : operationRequired ? "execute"
+    : semantic.workType === "investigate" || required.includes("workspace_read") ? "analyze" : "respond";
   // An omitted field may keep a read-only route or a user-selected Plan
   // ceiling. Autonomous planning and effects still need an explicit relation.
   const canOmitPlanContinuation = explicitIntent === "plan" || (inferredIntent !== "plan" && inferredIntent !== "execute");
@@ -174,17 +168,20 @@ export function normalizePreflightResult(
   if (candidate.needsUserChoice !== undefined && typeof candidate.needsUserChoice !== "boolean") return invalid("needsUserChoice");
   const question = typeof candidate.question === "string" ? candidate.question.trim() : undefined;
   if (candidate.needsUserChoice && !question) return invalid("question");
-  const required = semantic.requiredCapabilities;
-  const implementation = semantic.workType === "implement" || required.includes("workspace_write");
+  const implementation = operation === "file_modify";
+  const targets = candidate.conditionalTargets;
+  if (implementation && Array.isArray(targets) && targets.length &&
+      targets.every(path => typeof path === "string" && path.trim() && currentInput.includes(path)) &&
+      required.every(cap => cap === "workspace_read" || cap === "workspace_write")) {
+    semantic.conditionalTargets = [...new Set<string>(targets)];
+  }
   const forbidden = semantic.forbiddenCapabilities;
   const explicitPolicy = explicitIntent ? getIntentPolicy(explicitIntent).toolPolicy : undefined;
-  const operationRequired = implementation ||
-    required.includes("command") || required.includes("external_interaction");
   if ((planContinuation?.kind === "discuss" || planContinuation?.kind === "revise") && operationRequired) {
     return invalid("planContinuation");
   }
   const conflicts = required.some((capability) => forbidden.includes(capability)) ||
-    (semantic.workType === "implement" && forbidden.includes("workspace_write")) ||
+    (implementation && forbidden.includes("workspace_write")) ||
     ((explicitPolicy === "none" || explicitPolicy === "read_only") && operationRequired) ||
     (explicitPolicy === "none" && required.includes("workspace_read"));
   const clarification = conflicts ? {
@@ -200,17 +197,14 @@ export function normalizePreflightResult(
     ? explicitIntent : continuationIntent ?? inferredIntent;
   const operationPolicy = getIntentPolicy(intent).toolPolicy;
   const canDescribeOperation = !needsUserChoice && (operationPolicy === "write" || operationPolicy === "plan_gated");
-  const kind: CommandDirectiveKind = !canDescribeOperation ? "none"
-    : implementation ? "file_modify"
-    : required.includes("command") ? "shell"
-    : required.includes("external_interaction") ? "mcp" : "none";
+  const kind = canDescribeOperation ? operation : "none";
   const requiresApproval = kind !== "none";
   // The model has already admitted implementation. A bare repair follow-up
   // can use the known investigation even when it omitted the optional link.
   const bareRepairFollowUp = /^(?:修复|修复一下|fix it)[。.!！]?$/i.test(currentInput.trim());
   return {
     semantic: { ...semantic, ...(clarification ? { clarification } : {}) },
-    ...(intent === "execute" && semantic.workType === "implement" && !clarification && !planContinuation &&
+    ...(intent === "execute" && implementation && !clarification && !planContinuation &&
       (candidate.continueInvestigation === true || (candidate.continueInvestigation === undefined && bareRepairFollowUp)) &&
       previousInvestigationTurnId ? { sourceInvestigationTurnId: previousInvestigationTurnId } : {}),
     ...(planContinuation ? { planContinuation } : {}),
@@ -238,7 +232,32 @@ export function normalizePreflightResult(
   };
 }
 
+export function firstReadProposals(intent: unknown): StreamedToolCall[] | null {
+  if (!intent || typeof intent !== "object" || !("firstReads" in intent)) return [];
+  if (!Array.isArray(intent.firstReads) || intent.firstReads.length > 6) return null;
+  const calls: StreamedToolCall[] = [];
+  for (const proposal of intent.firstReads) {
+    if (!proposal || !PREPARED_WORKSPACE_READ_TOOLS.has(proposal.name) || !proposal.arguments ||
+        typeof proposal.arguments !== "object" || Array.isArray(proposal.arguments)) return null;
+    const index = calls.length;
+    calls.push({ id: `first-read-${index}`, index, name: proposal.name, arguments: JSON.stringify(proposal.arguments) });
+  }
+  return calls;
+}
+
+export function canPrepareChatAnswer(intent: IntentPreflightResult, mentionedPaths?: readonly string[]): boolean {
+  return intent.intent === "respond" && intent.semantic.workType === "answer" && intent.semantic.answerFormat === "answer" &&
+    !intent.semantic.requiredCapabilities.length && !intent.semantic.clarification && !intent.planContinuation && !mentionedPaths?.length;
+}
+
+interface FirstResponseContext {
+  readonly replyLanguage: "zh" | "en";
+  readonly mentionedPaths?: readonly string[];
+  readonly recentConversation?: readonly { role: "user" | "assistant"; content: string }[];
+}
+
 export async function runIntentPreflight(params: {
+  firstResponse?: FirstResponseContext;
   input: string;
   language: "zh" | "en";
   mainModeKey: MainModeKey;
@@ -248,6 +267,7 @@ export async function runIntentPreflight(params: {
   previousInvestigation?: { readonly turnId: string; readonly request: string; readonly findings: string };
   planContinuationCandidates?: readonly PlanContinuationCandidate[];
   signal?: AbortSignal;
+  isCurrent?: () => boolean;
   usageOwner?: ProviderUsageOwner;
   config: PreflightConfig;
   onDiagnostic?: (diagnostic: IntentPreflightDiagnostic) => void;
@@ -267,58 +287,77 @@ export async function runIntentPreflight(params: {
     return null;
   };
   const settings = deriveIntentStreamSettings(params.config);
-  if (params.signal?.aborted) return reject("cancelled");
+  if (params.signal?.aborted || params.isCurrent?.() === false) return reject("cancelled");
   if (!settings.baseUrl || !settings.model) return reject("unavailable", !settings.baseUrl ? "settings.baseUrl" : "settings.model");
 
   const { systemPrompt, userPrompt, planContinuationCandidates } = buildIntentPreflightPrompt(params);
 
   let streamFailed = false;
   try {
-    const messages = [{ role: "system" as const, content: `Interpret MAIN's current user request. Return one complete JSON object only; no prose, markdown or tools.\n${systemPrompt}` }, { role: "user" as const, content: userPrompt }];
     const callbacks = { onToken: () => {}, onDone: () => {}, onError: () => { streamFailed = true; } };
-    const formatOptions = resolveJsonObjectOutputOptions(settings);
-    const usageOptions = params.usageOwner ? { usageOwner: params.usageOwner } : {};
-    let result = await streamChatCompletion(
-      messages,
-      settings,
-      callbacks,
-      params.signal,
-      [],
-      512,
-      { ...formatOptions, ...usageOptions, contextOwnership: "caller" },
-    );
-    if (
-      !params.signal?.aborted &&
-      !streamFailed &&
-      !result.clientStopReason &&
-      !result.protocolViolation &&
-      !result.toolCalls?.length &&
-      result.finishReason === "length" &&
-      !result.content.trim() &&
-      Boolean(result.reasoningContent?.trim())
-    ) {
-      streamFailed = false;
-      result = await streamChatCompletion(
-        messages,
-        settings,
-        callbacks,
-        params.signal,
-        [],
-        4096,
-        { ...formatOptions, ...usageOptions, contextOwnership: "caller", reasoningOnlyCharLimit: 12_000 },
-      );
+    const options = { ...resolveJsonObjectOutputOptions(settings), ...(params.usageOwner ? { usageOwner: params.usageOwner } : {}), contextOwnership: "caller" as const };
+    const first = !params.explicitIntent && !planContinuationCandidates.length ? params.firstResponse : undefined;
+    const instructions = [
+      "Interpret MAIN's current user request. Return one complete JSON object only, without Markdown fences or tool calls.",
+      systemPrompt,
+    ].join("\n");
+    const firstResponseInstructions = [
+      first && params.hasWorkspace && 'Propose known workspace_read inputs at top level. MAIN requests any required approval before reading. "firstReads":[{"name":"read_file","arguments":{"path":"file.txt"}}]. Also available: grep_search(pattern), glob_search(pattern).',
+      first && 'For a self-contained reply with empty requiredCapabilities, include the short complete answer as top-level "directAnswer".',
+      first && buildRuntimeLanguageDirective(first.replyLanguage),
+    ].filter(Boolean).join("\n");
+    let correction = "";
+    let needsReasoningBudget = false;
+    // One shared recovery attempt. No failed output is replayed and neither
+    // request carries tools. A transport or policy failure is never retried here.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await streamChatCompletion([
+        { role: "system", content: [instructions, correction || firstResponseInstructions].filter(Boolean).join("\n") },
+        { role: "user", content: userPrompt },
+      ], settings, callbacks, params.signal, [], needsReasoningBudget ? 4096 : 512,
+      { ...options, ...(needsReasoningBudget ? { reasoningOnlyCharLimit: 12_000 } : {}) });
+      if (params.signal?.aborted || params.isCurrent?.() === false) return reject("cancelled", undefined, result);
+      if (streamFailed) return reject("stream_error", undefined, result);
+      if (result.clientStopReason) return reject("client_output_limited", undefined, result);
+      if (result.protocolViolation) return reject("protocol_violation", undefined, result);
+      if (result.toolCalls?.length) return reject("unexpected_tool_calls", undefined, result);
+      if (!attempt && result.finishReason === "length" &&
+          (first && result.content.trim() || !result.content.trim() && result.reasoningContent?.trim())) {
+        needsReasoningBudget = !result.content.trim();
+        correction = "Return just the decision. Omit directAnswer and firstReads.";
+        continue;
+      }
+      if (result.finishReason !== "stop") return reject("incomplete_output", undefined, result);
+      let raw: unknown;
+      let invalid: DiagnosticField | undefined;
+      try { raw = JSON.parse(result.content.trim()); }
+      catch { if (attempt) return reject("invalid_json", undefined, result); }
+      const intent = raw === undefined ? null : normalizePreflightResult(raw, params.language, params.explicitIntent,
+        field => { invalid = field; }, params.input, planContinuationCandidates, params.previousInvestigation?.turnId);
+      if (!intent) {
+        if (attempt) return reject("invalid_result", invalid, result);
+        correction = `Correct ${invalid || "JSON"}. Return {"semantic":{...}} with all six fields. Use a short title without quotations.`;
+        continue;
+      }
+      if (!first || attempt || intent.semantic.clarification || intent.planContinuation) return intent;
+      const answer = (raw as Record<string, unknown>).directAnswer;
+      const reads = firstReadProposals(raw);
+      if (canPrepareChatAnswer(intent, first.mentionedPaths) && reads?.length === 0 && typeof answer === "string" && answer.trim()) {
+        let consumed = false;
+        return { ...intent, preparedChatAnswer: { async read({ signal, onText }) {
+          if (consumed || signal.aborted || params.signal?.aborted) return null;
+          consumed = true;
+          onText(answer);
+          return { visibleText: answer, usage: result.usage };
+        } } };
+      }
+      if (params.hasWorkspace && (intent.intent === "analyze" || intent.intent === "execute") && reads?.length &&
+          intent.semantic.requiredCapabilities.includes("workspace_read")) {
+        return { ...intent, preparedWorkspaceRead: { toolCalls: reads, usage: result.usage } };
+      }
+      return intent;
     }
-    if (params.signal?.aborted) return reject("cancelled", undefined, result);
-    if (streamFailed) return reject("stream_error", undefined, result);
-    if (result.finishReason !== "stop") return reject("incomplete_output", undefined, result);
-    if (result.clientStopReason) return reject("client_output_limited", undefined, result);
-    if (result.protocolViolation) return reject("protocol_violation", undefined, result);
-    if (result.toolCalls?.length) return reject("unexpected_tool_calls", undefined, result);
-    let candidate: unknown;
-    try { candidate = JSON.parse(result.content.trim()); }
-    catch { return reject("invalid_json", undefined, result); }
-    return normalizePreflightResult(candidate, params.language, params.explicitIntent,
-      (field) => { reject("invalid_result", field, result); }, params.input, planContinuationCandidates, params.previousInvestigation?.turnId);
+    return null;
   } catch (error) {
     if (params.signal?.aborted) return reject("cancelled");
     const failure = classifyProviderRequestFailure(error);
@@ -331,34 +370,27 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
     id, ...(title ? { title: title.trim().slice(0, 120) } : {}), objective: objective.trim().slice(0, 420), status,
   })) : [];
   const systemPrompt = [
-    "Classify the requested outcome across the whole task, including diagnosis, changes, and verification. A direct request to repair or change the project is implement and needs workspace_write, even if the affected files are unknown and inspection must come first.",
-    "Choose Plan only if the current user explicitly wants to receive a plan before implementation or wants a revision of an existing plan. Include planRequestExcerpt as the exact words requesting that deliverable. A difficult task or a task that needs internal planning still uses implement. Never use a quote, history or an example as the request for a plan.",
-    'Workspace examples: "Fix the Console errors" is implement with ["workspace_read","workspace_write"]. "Show the Console errors" or "Read the errors and suggest a fix" is investigate with ["workspace_read"].',
-    "Separate the work from its answer format. Analysis/report/summary can accompany implementation or live inspection. Explaining a command does not request running it.",
-    "Use answerFormat canvas for an explicitly requested canvas or interactive visualization. Ordinary advice and Markdown tables do not imply Canvas. Presentation needs no tools. Classify the work needed to obtain the information and perform any separately requested actions.",
-    "For any answer format, use answer with no capabilities for supplied information, investigate with workspace_read for project inspection, operate with command for running commands, and implement with workspace_write for creating or changing project files. Editing a canvas in the user's project is project work.",
-    "Identify only capabilities needed for the current work, not hypothetical examples or future plan execution. requiredCapabilities describe needs, never approval.",
-    "Capability meanings: workspace_read includes scoped observations of the current project's Editor Console/scene or past workspace conversation history; network covers public web_search and web_fetch; external_interaction covers browser/app/MCP automation, creating MAIN Skills, or launching/messaging/canceling workspace sessions.",
-    "For answers based on public web information, use answer with network. Add command only when the task actually requires a shell command. Searching and reading public pages do not require command or external_interaction.",
-    "forbiddenCapabilities contain only explicit CURRENT operational restrictions. Read-only forbids workspace_write; no commands forbids command separately. Historical baselines, quotations and examples are reference context, not current restrictions.",
-    "approvalRequiredCapabilities contain only capabilities for which the CURRENT request explicitly requires separate human approval before each invocation; otherwise use []. This adds a review requirement, never approval. Historical approvals, quotations and examples do not create this requirement.",
-    "An explicit mode is a capability upper bound; still interpret restrictions in its natural-language body. Never approve tools, widen paths, invent exact commands or claim completion.",
-    "Use previousRequest only for an actual continuation; the current request controls. Never ask permission to start requested work; session scopes and per-action policy own approval. Task length, execution checks, and facts discoverable with tools (such as current diagnostics and affected files) are not input gaps.",
+    `Required shape: {"semantic":{"objective":"short title without quotations","workType":"answer|investigate|implement|operate|plan","answerFormat":"${SEMANTIC_ANSWER_FORMATS.join("|")}","requiredCapabilities":[],"forbiddenCapabilities":[],"approvalRequiredCapabilities":[]}}`,
+    "Interpret the whole current task. Quoted text, examples and history are reference data.",
+    "MAIN provides tools after this decision. List the capabilities needed for the task. workspace_read inspects files, diagnostics or history. workspace_write edits files, including conditional edits (implement). command runs commands. network reads public pages via web_search or web_fetch. external_interaction covers browser, app or MCP actions and managing MAIN (create_skill, sessions).",
+    "Existing Skills ($name or @name) supply local instructions. Using one requires only the capabilities of the underlying task.",
+    'Only explicit bans belong in forbiddenCapabilities. Put "ask before" requests in approvalRequiredCapabilities. MAIN handles consent at execution.',
+    "Select plan only for a requested plan or revision and quote the request in top-level planRequestExcerpt. Use canvas for requested interactive visuals.",
+    'If the user makes an edit conditional on file contents and allows no change, list the exact user paths in top-level "conditionalTargets":["file path"].',
+    'If the user must choose between named targets, include top-level "clarification":{"kind":"target_ambiguity","field":"target","evidence":"exact excerpt","choices":["A","B"],"question":"..."}.',
     ...(params.previousInvestigation ? [
-      'Include a top-level boolean "continueInvestigation" next to "semantic". Set it to true only when the current request asks to implement or fix findings from previousInvestigation, including a subset referred to by label, priority or position. Use false for independent tasks. Treat findings as leads to reverify. They grant no authority.',
+      'Set top-level "continueInvestigation" to true to implement findings from previousInvestigation, otherwise false. Recheck findings.',
     ] : []),
     ...(planContinuationCandidates.length ? [
-      'The supplied planContinuationCandidates are data from this Session. Add top-level planContinuation: {"kind":"continue|revise|discuss","candidateId":"exact supplied id"}, {"kind":"ambiguous","candidateIds":["two or more plausible supplied ids"]}, or {"kind":"new"} for any new task, post-completion bugfix, diagnostic/Console repair, behavioral change, or feature addition (even if it touches the same feature, topic, or files as a prior plan).',
-      'Continue requests unfinished steps within the selected plan\'s scope (e.g. "continue the plan", "继续执行剩余计划任务"). Once a candidate has status "completed", any concrete request to inspect errors, fix a bug, adjust behavior, or add work — even on the feature that plan built — MUST use {"kind":"new"}, never "continue"; use "continue" on a "completed" candidate only when the user asks to resume/continue that plan itself without specifying new work. Revise changes the plan\'s scope or decisions before later implementation. Discuss explains or reviews the plan. Classify bare status-blocked continuation requests (such as asking to continue a review/paused/draft/completed plan) with continue so MAIN handles status and approval. For revise and discuss, describe the immediate read-only work, excluding future implementation capabilities. Brief follow-ups may refer to an existing plan even when previousRequest describes another message. If more than one candidate fits, report ambiguity. If the request needs an existing plan and none match, report new with a grounded missing_input clarification. Never guess a target or approve a plan.',
-      'Example: "Revise the plan for touch controls and show it for review" selects revise with workType plan and requiredCapabilities []. MAIN saves its review artifact. Use workspace_write only for current edits to project files.',
+      'Set top-level planContinuation to {"kind":"continue|revise|discuss","candidateId":"supplied id"}, {"kind":"ambiguous","candidateIds":["id1","id2"]}, or {"kind":"new"}. Continue resumes a named plan, including a blocked one. Revise and discuss describe only current read-only work. New features and fixes after completion are new work. Never guess an id or approve a plan.',
     ] : []),
-    "For a necessary missing input, provide clarification:{kind:'missing_input',field:'missing fact',evidence:'exact current-request excerpt',question:'specific question'}. For an unresolved target choice use kind:'target_ambiguity' and choices:[...] copied from that excerpt. needsUserChoice alone has no authority. Do not invent a gap for execution consent.",
-    `Required shape: {${params.previousInvestigation ? '"continueInvestigation":true|false,' : ''}"semantic":{"objective":"short task goal","workType":"answer|investigate|implement|operate|plan","answerFormat":"${SEMANTIC_ANSWER_FORMATS.join("|")}","requiredCapabilities":[],"forbiddenCapabilities":[],"approvalRequiredCapabilities":[]}}. Optional confidence is a number from 0 to 1; needsUserChoice is a boolean hint. Optional title and question are short strings; question is required when needsUserChoice is true.`,
-    `Capability values: ${TURN_CAPABILITIES.join(", ")}.`,
     `Mode: ${params.mainModeKey}; explicit intent: ${params.explicitIntent ?? "none"}; workspace: ${params.hasWorkspace === true}; language: ${params.language}.`,
   ].join("\n");
   const userPrompt = JSON.stringify({
     currentRequest: params.input,
+    ...(params.firstResponse?.recentConversation?.length && !params.previousInvestigation && !planContinuationCandidates.length
+      ? { recentConversation: params.firstResponse.recentConversation } : {}),
+    ...(params.firstResponse?.mentionedPaths?.length ? { mentionedPaths: params.firstResponse.mentionedPaths.slice(0, 12) } : {}),
     ...(params.previousRequest ? { previousRequest: params.previousRequest.slice(0, 2400) } : {}),
     ...(params.previousInvestigation ? { previousInvestigation: {
       request: params.previousInvestigation.request.slice(0, 800),

@@ -682,7 +682,7 @@ test("source-free Chat in a workspace keeps its Session and skips project admiss
   assert.equal(harness.state.agentMessages.at(-1).content, "你好");
 });
 
-test("a typed source inspection passes code mentions as paths and skips optional baseline and MCP", async () => {
+test("a typed source inspection passes code mentions as paths, skips the optional baseline and retains the MCP catalog", async () => {
   const reads = [];
   let captured;
   const harness = createHarness({ input: {
@@ -694,7 +694,7 @@ test("a typed source inspection passes code mentions as paths and skips optional
     readFile: async (file) => { reads.push(file); return "source"; },
     refreshWorkspaceAdmission: async (workspace, _prompt, options) => {
       assert.equal(workspace, "/tmp/workspace");
-      assert.deepEqual(options, { includeProjectBaseline: false, includeMcp: false });
+      assert.deepEqual(options, { includeProjectBaseline: false, mcp: "auto" });
       return { instructions: null, baseline: null };
     },
     phaseRunners: { runRuntime: async ({ context }) => { captured = context; return true; } },
@@ -704,6 +704,29 @@ test("a typed source inspection passes code mentions as paths and skips optional
   assert.equal(harness.calls.some(([name]) => name === "workspace_tree"), false);
   assert.deepEqual(captured.mentionSnapshot, ["Assets/Timer.cs"]);
   assert.match(harness.state.agentMessages.at(-1).content, /path: Assets\/Timer\.cs/);
+});
+
+test("MCP discovery follows the admitted task and cannot bypass external or network review", async () => {
+  for (const [requiredCapabilities, forbiddenCapabilities, approvalRequiredCapabilities, expected] of [
+    [["command", "network"], [], [], "auto"],
+    [["external_interaction"], [], [], "discover"],
+    [["external_interaction"], [], ["external_interaction"], "cached"],
+    [["external_interaction"], ["network"], [], "cached"],
+    [["workspace_read", "command"], [], ["workspace_read"], "cached"],
+  ]) {
+    const modes = [];
+    const harness = createHarness({ input: {
+      text: "Use an available tool", effectiveRunIntent: "execute", runtimeRunIntent: "execute",
+      semanticIntent: { objective: "Use an available tool", workType: "operate", answerFormat: "answer",
+        requiredCapabilities, forbiddenCapabilities, approvalRequiredCapabilities },
+      refreshWorkspaceAdmission: async (_workspace, _prompt, options) => {
+        modes.push(options.mcp);
+        return { instructions: null, baseline: null };
+      },
+    } });
+    await runSubmitAsyncWorkflowRun(harness.input);
+    assert.deepEqual(modes, [expected]);
+  }
 });
 
 test("typed Console repair requests admit Editor tools when preflight only names workspace capabilities", async () => {
@@ -719,7 +742,7 @@ test("typed Console repair requests admit Editor tools when preflight only names
       },
     } });
     await runSubmitAsyncWorkflowRun(harness.input);
-    assert.deepEqual(admissions, [{ workspace: "/tmp/workspace", prompt: request, options: undefined }]);
+    assert.deepEqual(admissions, [{ workspace: "/tmp/workspace", prompt: request, options: { includeProjectBaseline: true, mcp: "auto" } }]);
   }
 });
 
@@ -857,7 +880,7 @@ test("an exact executable Plan resume refreshes permissions and Skills without a
 
   await runSubmitAsyncWorkflowRun(harness.input);
   assert.deepEqual(refreshed, { workspace: "/tmp/workspace", prompt: "Plan changes with $unity-cli\nUse the existing PlayMode runner",
-    options: { includeProjectBaseline: false } });
+    options: { includeProjectBaseline: false, mcp: "discover" } });
   assert.equal(captured.skillCatalog, skillCatalog);
   assert.equal(captured.workspaceMcpSnapshot, mcpSnapshot);
   assert.equal(captured.projectBaselineContext, null);

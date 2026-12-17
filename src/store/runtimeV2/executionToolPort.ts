@@ -6,7 +6,7 @@ import {
   runtimeV2ApprovalRequiredCapabilities, runtimeV2CapabilityRestrictions, runtimeV2KnowledgeMayFetch,
 } from "./executionCapabilityRestrictions";
 import { withRuntimeV2ModelReceipt, runtimeV2ToolModelContent } from "./readOnlyToolReceipt";
-import { isReadOnlyContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
+import { readOnlyNetworkPolicy } from "./readOnlyPolicy";
 import { getToolTarget } from "../../lib/toolTarget";
 import {
   ensureVersionedReadFileResultForModel,
@@ -65,14 +65,13 @@ import { logRuntimeV2SkillLoad } from "./executionToolDefinitions";
 import { boundUnityWorkspaceWriteVersions, observeRuntimeV2CreatedPathRemovals, recordRuntimeV2CommittedToolEffect } from "./executionEffectEvidence";
 import { continuedPlanDriftReceipt, prepareRuntimeV2AuthorizedMutation, projectValidationManifestDriftReceipt, resolveRuntimeV2ToolEffectGate, runtimeV2ToolAuthorizationRejectionReceipt, runtimeV2ToolPreExecutionReceipt } from "./executionToolGateReceipt";
 import { runtimeV2StructuredToolOutcome, unityValidationToolTimeoutMs } from "./executionToolOutcome";
-import { runtimeV2BoundEditorObservation, runtimeV2CatalogToolSource, runtimeV2ToolVisibleToProvider } from "./executionAuthorizationContext";
+import { runtimeV2BoundEditorObservation, runtimeV2CatalogToolSource, discoverableRuntimeV2ToolNames } from "./executionAuthorizationContext";
 import { parseResultRecord } from "./executionEvidence";
 import { executeRuntimeV2UnityTool } from "./executionUnityRepair";
 import { ASK_USER_QUESTIONS, settleExecutionQuestion } from "./executionQuestionControl";
 import { boundRuntimeV2UnityPlayMode, executeManagedUnityPlayMode, rejectedUnityPlayModeBinding, unityPlayModeConsoleFailure, unityPlayModePrerequisiteFailureReason } from "./executionUnityPlayMode";
 import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorConsoleDebugSummary, runtimeV2EditorConsoleEvidence, type RuntimeV2PipelineConsoleSample } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { UNITY_MCP_CONSOLE_ARGS, UNITY_MCP_REPAIR_CONSOLE_ARGS } from "../../lib/workspaceMcp";
-import { runtimeV2CollaborationDiscoveryToolNames } from "./executionProviderTools";
 import { captureRuntimeV2UnityGameView } from "./executionUnityGameView";
 import { RUNTIME_V2_FILE_ASSERTION_TOOL_NAME } from "../../lib/runtime-v2/executionContract";
 import { executeRuntimeV2FileAssertions } from "./executionFileAssertions";
@@ -220,17 +219,10 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           : replayCompletion;
       }
       try {
-        const discoverableCollaboration = toolName === "tool_search" ? runtimeV2CollaborationDiscoveryToolNames(input, command.run.runId) : undefined;
         const toolExecutionOptions: ToolExecutionOptions = {
           networkRead: readOnlyNetworkPolicy(input),
           toolCatalog: authorizationFor(input).toolCatalog,
-          ...(toolName === "tool_search" ? { availableToolNames: new Set(
-            Object.values(authorizationFor(input).capabilityRegistry.tools)
-              .filter(tool => tool.enabled && runtimeV2ToolVisibleToProvider(input, tool.name) &&
-                (tool.name !== "spawn_subagent" && tool.name !== "wait_subagents" || discoverableCollaboration?.has(tool.name)) &&
-                (!isReadOnlyContext(input) || !["workspace_write", "external_write", "shell", "desktop_control", "browser_control", "destructive"].includes(tool.risk)))
-              .map(tool => tool.name),
-          ) } : {}),
+          ...(toolName === "tool_search" ? { availableToolNames: discoverableRuntimeV2ToolNames(input, command.run.runId) } : {}),
           workspaceMcpSnapshot: runtimeV2WorkspaceMcpSnapshot(input),
           ...(toolName === UNITY_MCP_CONSOLE_TOOL && isRuntimeV2EditorDiagnosticRepair(aggregateForCurrentTurn(input)) ? { unityConsoleRepairScope: true } : {}),
           unityConsoleSignal: signal,
@@ -469,6 +461,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           target,
           status: semanticStatus,
           content: modelReceiptText,
+          runtimeToolReceipt: authorization.approvalRequiredCapability ? "user_approved" : "executed",
         });
         input.logStoreEvent("runtime_v2_tool_execution_completed", {
           turnId: command.run.turnId,

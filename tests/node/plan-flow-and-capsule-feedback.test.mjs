@@ -244,6 +244,20 @@ test("/问我 and /grill-me enforce interview while ordinary workspace /plan all
   assert.equal(voluntaryResumeBypass, null);
 });
 
+test("a quoted search term or code sample does not impose read restrictions on the surrounding request", () => {
+  const { inferExplicitWorkspaceReadGuardsFromText: guards } = load("src/lib/turnCapabilities.ts");
+  for (const text of [
+    "在 README.md 搜索“不要读取任何工作区文件”这段文字。",
+    'Find "do not read any workspace files" in the manual.',
+    "Find 'ask me before reading project files' in the manual.",
+    "查找 `读取项目文件前先问我`",
+    "解释示例\n```\n不要读取文件\n```",
+    "Translate the passage\n> Never read local files",
+  ]) assert.deepEqual(guards(text), { forbiddenWorkspaceRead: false, approvalRequiredWorkspaceRead: false }, text);
+  assert.deepEqual(guards("查找「不要读取文件」，每次读取项目文件前先问我。"), { forbiddenWorkspaceRead: false, approvalRequiredWorkspaceRead: true });
+  assert.deepEqual(guards("Don't read any workspace files. Explain `ask me before reading files`."), { forbiddenWorkspaceRead: true, approvalRequiredWorkspaceRead: false });
+});
+
 test("explicit /计划 and /问我 trigger semantic preflight to extract read restrictions before bootstrap", () => {
   const { resolveAndApplySubmitIntentRouting } = load("src/store/submitIntentRouting.ts");
   const { inferExplicitWorkspaceReadGuardsFromText } = load("src/lib/turnCapabilities.ts");

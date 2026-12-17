@@ -25,7 +25,7 @@ import {
 } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { filterToCoreAndUnlockedTools } from "../../lib/toolSearch";
 import { aggregateForCurrentTurn } from "./executionAggregate";
-import { ASK_USER_QUESTIONS, EXECUTION_QUESTION_TOOL } from "./executionQuestionControl";
+import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
   deriveRuntimeV2ExecutionContract,
@@ -116,14 +116,6 @@ function runtimeV2CollaborationProviderToolNames(input: {
   return names;
 }
 
-/** A catalog search can reflect collaboration already exposed to its parent request. */
-export function runtimeV2CollaborationDiscoveryToolNames(ports: RuntimeV2ExecutionPortsInput, runId: string): ReadonlySet<string> {
-  const request = [...(aggregateForCurrentTurn(ports)?.events || [])].reverse().find(event =>
-    event.type === "command.scheduled" && event.run.runId === runId && event.command.kind === "request_model");
-  return request?.type === "command.scheduled"
-    ? runtimeV2CollaborationProviderToolNames({ ports, command: request.command, actionWindow: ports.live?.latestProviderActionWindow }) : new Set();
-}
-
 /**
  * Expose the compact core and session-unlocked tools while preserving the
  * collaboration tools admitted by the Run. Discovery must not hide an enabled
@@ -133,6 +125,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
   readonly command: RuntimeV2Command;
   readonly available: readonly ToolDefinition[];
+  readonly discovery?: boolean;
   readonly capabilityRegistry?: ToolCapabilityRegistry;
   readonly actionWindow?: RuntimeV2ProviderActionWindow | null;
   readonly correctiveSourceTargets?: readonly string[];
@@ -221,7 +214,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
             isMcpObservation(name) || isBoundEditorObservation(name) ||
             collaboration.has(name);
         });
-    return filterToCoreAndUnlockedTools(readCandidates, {
+    return input.discovery ? readCandidates : filterToCoreAndUnlockedTools(readCandidates, {
       sessionKey,
       prompt: objectiveText,
       // Runtime admission already checked collaboration, capacity and runway.
@@ -242,6 +235,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       step.targets.some(target => target.endsWith(".unity")));
   const executeCandidates = available.filter((definition) => {
     const name = definition.function.name;
+    if (name === ASK_USER_QUESTIONS) return (mode === "execute" || mode === "validate") &&
+      (aggregate?.strategy === "execute" || aggregate?.workPlan?.status === "approved");
     if (name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) return mode === "execute";
     if (name === UNITY_CREATE_SCENE_TOOL) return unitySceneApproved === true;
     if (name === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME) return hasCompletedReviewSubagent;
@@ -267,10 +262,10 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const contractDeleteTargets = contract
     ? [...new Set(contract.changes.filter(change => change.operation === "delete").flatMap(change => change.targets))]
     : [];
-  const selected = filterToCoreAndUnlockedTools(executeCandidates, {
+  const selected = input.discovery ? executeCandidates : filterToCoreAndUnlockedTools(executeCandidates, {
     sessionKey,
     prompt: objectiveText,
-    alwaysInclude: new Set([...collaboration, ...(aggregate?.strategy === "execute" ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME] : []),
+    alwaysInclude: new Set([...collaboration, ...(contract ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
       ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
       ...globalNetworkTools, ...activeKnowledgeTools,
       ...visibleObservations, ...executeCandidates.map(tool => tool.function.name).filter(isMcpEffect),
@@ -279,10 +274,10 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       ...(unitySceneApproved ? [UNITY_CREATE_SCENE_TOOL] : [])]),
   });
   const contractMutationTargets = runtimeV2ExecutionContractMutationTargets(contract);
-  const definitions = selected.filter(definition => definition.function.name !== ASK_USER_QUESTIONS && (!contract || (
+  return selected.filter(definition => !contract || (
     definition.function.name === "delete_workspace_path" ? contractDeleteTargets.length > 0
       : contractMutationTargets.length > 0 || !isWorkspaceMutationToolName(definition.function.name)
-  ))).map((definition) => {
+  )).map((definition) => {
     if (contract && isWorkspaceMutationToolName(definition.function.name) && definition.function.parameters.properties?.path) {
       const contractedDelete = definition.function.name === "delete_workspace_path";
       return {
@@ -352,35 +347,6 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       },
     };
   });
-  if ((mode === "execute" || mode === "validate") &&
-      (aggregate?.strategy === "execute" || aggregate?.workPlan?.status === "approved")) {
-    definitions.push(EXECUTION_QUESTION_TOOL);
-  }
-  return definitions;
-}
-
-/**
- * Source-only pressure may prioritize an available mutation, but cannot revoke
- * reads or turn the observed files into mandatory mutation targets.
- */
-export function prioritizeRuntimeV2ProviderToolDefinitions(input: {
-  readonly command: RuntimeV2Command;
-  readonly tools: readonly ToolDefinition[];
-  readonly hasMaterializedSourceEvidence: boolean;
-  readonly preserveOrderForPrefixCache?: boolean;
-}): ToolDefinition[] {
-  const pressure = input.command.payload.effectPressure as { reason?: string } | undefined;
-  if (
-    input.preserveOrderForPrefixCache ||
-    !input.hasMaterializedSourceEvidence ||
-    pressure?.reason !== "source_only_frontier"
-  ) {
-    return [...input.tools];
-  }
-  return [
-    ...input.tools.filter((tool) => isWorkspaceMutationToolName(tool.function.name)),
-    ...input.tools.filter((tool) => !isWorkspaceMutationToolName(tool.function.name)),
-  ];
 }
 
 export {

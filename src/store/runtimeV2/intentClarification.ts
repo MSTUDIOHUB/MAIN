@@ -28,7 +28,7 @@ export async function handleRuntimeV2IntentClarification(input: RuntimeV2Execute
     (aggregate?.objective.completionRequirement ?? admission?.completionRequirement)?.kind === "unspecified";
   const pausedForClarification = aggregate?.run?.status === "paused" && blocker?.reasonCode === "intent_clarification";
   const canAsk = !existing || aggregate?.run?.status === "running" && !aggregate.scheduledCommands.length && !aggregate.pendingToolCalls.length;
-  if (!pausedForClarification && !(canAsk && (unclassified || !existing && context.intentClarification))) return null;
+  if (!pausedForClarification && !(canAsk && (unclassified || !existing && context.semanticIntent?.clarification))) return null;
   if (existing && existing.aggregate.run?.identity.runId !== identity.run.runId) throw new Error("RUNTIME_V2_CLARIFICATION_OWNER_MISMATCH");
   const checkpoint = createRuntimeV2CheckpointPort({ ...input, scopeKey: context.runScopeKey, sessionId: context.runSessionId });
   const ledger = new PlanLedger(identity.turn, checkpoint, createRuntimeV2ProjectionPort({ ...input,
@@ -39,7 +39,7 @@ export async function handleRuntimeV2IntentClarification(input: RuntimeV2Execute
       ? "请明确希望修改的内容、要运行的命令，或要执行的外部操作。"
       : "What should I change, which command should I run, or which external action should I perform?",
   };
-  let clarification = pausedForClarification ? undefined : context.intentClarification || clarifyObjective;
+  let clarification = pausedForClarification ? undefined : context.semanticIntent?.clarification || clarifyObjective;
   if (admission) {
     const strategy = kind === "workspace_read" ? "analyze" : kind === "chat" ? "chat" : kind === "plan" ? "plan" : "execute";
     const readOnly = strategy === "analyze" || strategy === "chat";
@@ -61,7 +61,7 @@ export async function handleRuntimeV2IntentClarification(input: RuntimeV2Execute
   } else if (pausedForClarification && blocker?.decision && blocker.decision !== "stop") {
     const reply = blocker.decisionReply;
     const next = unclassified && reply ? resolveRuntimeV2ObjectiveAdmission({
-      ...context, semanticWorkType: undefined, requiredCapabilities: undefined,
+      ...context, semanticIntent: undefined, requiredCapabilities: undefined,
       effectiveCommandDirective: inferCommandDirective(reply, "execute"),
     }, reply).completionRequirement : undefined;
     const completionRequirement = next?.kind !== "unspecified" ? next : undefined;
