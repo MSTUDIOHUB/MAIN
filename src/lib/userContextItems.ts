@@ -27,6 +27,29 @@ function normalizePathForDisplay(value: string): string {
   return String(value || "").replace(/\\/g, "/").replace(/\/+$/, "");
 }
 
+/** Presentation only. Keep the original label and path for history and resubmission. */
+export function getMentionPillLabel(item: UserContextItem, siblings: readonly UserContextItem[]) {
+  const pathOf = (entry: UserContextItem) =>
+    normalizePathForDisplay(entry.path || entry.label.replace(/^@\s*/, ""));
+  const path = pathOf(item);
+  const name = getAttachmentDisplayName(path);
+  const peers = siblings
+    .filter(entry => entry.kind === "mention" && entry !== item)
+    .map(pathOf)
+    .filter(other => other !== path && getAttachmentDisplayName(other) === name);
+  let directory = "";
+  if (peers.length) {
+    const parts = path.split("/").slice(0, -1).filter(Boolean);
+    for (let depth = 1; depth <= parts.length; depth++) {
+      directory = parts.slice(-depth).join("/");
+      if (!peers.some(other => `/${other}`.endsWith(`/${directory}/${name}`))) break;
+    }
+  }
+  const dot = name.lastIndexOf(".");
+  const splitAt = dot > 0 && dot < name.length - 1 ? dot : name.length;
+  return { stem: name.slice(0, splitAt), extension: name.slice(splitAt), directory };
+}
+
 function compactOutsideWorkspacePath(path: string): string {
   const normalized = normalizePathForDisplay(path);
   if (!normalized) return "";

@@ -105,6 +105,7 @@ export class RuntimeV2Controller {
     if (checkpoint.disposition === "committed" && event.type === "subagent.handoff_applied") {
       this.options?.logEvent?.("runtime_v2_subagent_handoff_adopted", {
         turnId: event.run.turnId, runId: event.run.runId, jobId: event.jobId, evidenceCount: event.evidenceIds.length, source: event.source,
+        ...(event.findingRefs ? { findingCount: event.findingRefs.length, findingRefs: event.findingRefs } : {}),
       });
     }
     return this.aggregate;

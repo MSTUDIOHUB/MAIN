@@ -192,7 +192,7 @@ export function runtimeV2ToolDefinitions(
         function: {
           ...definition.function,
           description:
-            "Create a fresh, semantically independent child when real overlap helps. Explore, review, and validate children are read-only. After deriving a concrete evidence-backed solution, an implement child may stage one create/modify/delete transaction inside an exclusive narrow path scope; Runtime commits it at join. You must provide the task identity, objective, success criteria, and implementation contract.",
+            "Give each child one independent goal verifiable from its assigned files. The parent checks external documentation and versions when available. Explore, review and validate are read-only. With an evidence-backed implementation contract, an implement child may stage one create/modify/delete transaction on exclusive file targets. Runtime commits it at join.",
           parameters: {
             ...definition.function.parameters,
             properties: {
@@ -237,7 +237,7 @@ export function runtimeV2ToolDefinitions(
         function: {
           ...definition.function,
           description:
-            "Wait for one or all active child tasks only when their evidence or staged implementation is now a dependency. Omit ids to wait for all, or pass exact task_key handles. A failed child never blocks the parent from continuing directly.",
+            "Wait only for a result needed now. Optional read-only tasks require subagent_ids and dependency. Required tasks and staged writers may be joined together without IDs. Continue directly if a child fails.",
           parameters: {
             ...definition.function.parameters,
             properties: {
@@ -245,12 +245,12 @@ export function runtimeV2ToolDefinitions(
               subagent_ids: {
                 type: "string",
                 description:
-                  "Optional comma-separated active task_key handles exactly as shown in current context; omit to wait for all active children.",
+                  "Exact handles from SUBAGENT_STARTED, comma-separated. Required for optional read-only tasks.",
               },
               collaboration_task_ids: {
                 type: "string",
                 description:
-                  "Compatibility alias for subagent_ids; use exact active task_key handles.",
+                  "Alias for subagent_ids. Use exact active handles.",
               },
             },
           },

@@ -273,6 +273,7 @@ export function reconcileRuntimeV2SubagentEvents(
               receiptId: runtimeEvent.eventId,
               sourceEventId: runtimeEvent.sourceEventId,
               evidenceIds: [...runtimeEvent.evidenceIds],
+              ...(runtimeEvent.findingRefs?.length ? { findingRefs: [...runtimeEvent.findingRefs] } : {}),
             },
       ));
       continue;

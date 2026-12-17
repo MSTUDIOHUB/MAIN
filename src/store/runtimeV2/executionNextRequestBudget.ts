@@ -2,7 +2,9 @@ import type { AgentMessage } from "../../lib/agentMessages";
 import { estimateTokens } from "../../lib/contextTrim";
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
 import {
+  areRuntimeV2SubagentWriteScopesDisjoint,
   formatRuntimeV2TurnTasksAnchor,
+  optionalImplementationTargets,
   runtimeV2DirectExecuteContractCoverage,
   type RuntimeV2Command,
   type TurnAggregateV1,
@@ -72,6 +74,38 @@ export type RuntimeV2DecisionInstructionBase = Omit<
   RuntimeV2DecisionInstructionInput,
   "command" | "tools" | "coverage" | "sourceOnlyFrontier" | "actionWindow" | "structuredActionRequired"
 >;
+
+/** Illustrate one possible split using live, single-file assignments. The
+ * parent still chooses whether they are independent and submits the call. */
+export function implementationSuggestion(state: TurnAggregateV1, coverage: readonly RuntimeV2MaterializedSourceCoverage[]): string {
+  const items = optionalImplementationTargets(state).filter(item => item.assignment && !/[,\r\n]/.test(item.target));
+  const child = items.find(item => item.operation === "create" || coverage.some(source =>
+    source.target === item.target && source.version && (item.operation !== "delete" || source.complete)));
+  if (!child?.assignment) return "";
+  const parent = items.find(item => areRuntimeV2SubagentWriteScopesDisjoint([child.target], [item.target]));
+  if (!parent?.assignment) return "";
+  const proposal = JSON.stringify({
+    task_kind: "implement", access_mode: "write", required_paths: child.target,
+    parent_work: `${parent.assignment.change} in ${parent.target}`, implementation_operation: child.operation,
+    objective: child.assignment.change, success_criteria: child.assignment.expectedOutcome,
+    implementation_plan: child.assignment.change, name: child.target.split("/").pop(), role: "developer",
+  });
+  if (proposal.length > 1600) return "";
+  return `One possible split, only if the tasks are independent. Keep ${parent.target} with the parent. If you choose it, call spawn_subagent once with all fields including implementation_operation and success_criteria from this proposal, refining the implementation_plan as needed. Do not delegate parent_work. ${proposal}`;
+}
+
+/** Keep attribution visible after intervening source reads, including on
+ * tool-free conclusions. Only committed deliveries can enable this hint. */
+function childCitationInstruction({ aggregate, command, phaseLanguage }: RuntimeV2DecisionInstructionInput): string {
+  const prefixes = (aggregate?.events || []).flatMap(event =>
+    event.type === "subagent.handoff_delivered" && event.citationPrefix &&
+    event.run.runId === command.run.runId ? [event.citationPrefix] : []
+  );
+  if (!prefixes.length) return "";
+  return phaseLanguage === "zh"
+    ? `\n【最终答复格式 · 子任务引用】本轮报告前缀为 ${prefixes.join("、")}。自主判断哪些发现值得采纳。每条采用的结论末尾必须照抄该发现的方括号短编号，格式为 [前缀.F数字]，即使你随后亲自复核过也要保留短编号。文件和行号不能代替编号。合并多项时逐个写出完整编号，不缩写、不写范围。未采用的发现不要引用。独立得出的结论无需编号。`
+    : `\n[Final answer · Child citations] Delivered report prefixes are ${prefixes.join(", ")}. Decide which findings to use. End each adopted claim with its exact bracketed [prefix.Fnumber] from the report, even when independently verified. File locations alone are insufficient. Repeat each full label for combined findings. Omit ranges, unused findings and labels for your own independent conclusions.`;
+}
 
 /** Build the per-decision frontier system instruction for current or projected tool surfaces. */
 export function buildRuntimeV2DecisionInstruction(
@@ -144,8 +178,10 @@ export function buildRuntimeV2DecisionInstruction(
         input.tools,
         input.structuredActionRequired,
       ),
+      aggregate && input.command.payload.modelImplementationAllowed === true && toolNames.has("spawn_subagent")
+        ? implementationSuggestion(aggregate, coverage) : "",
       input.gameViewInstruction(toolNames.has(UNITY_GAME_VIEW_TOOL)),
-    ].join(" "),
+    ].join(" ") + childCitationInstruction(input),
   };
 }
 

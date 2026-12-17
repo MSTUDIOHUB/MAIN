@@ -171,6 +171,10 @@ function createRun(event, runIndex) {
     subagentAutoJoins: 0,
     subagentClosedObservationLoops: 0,
     subagentsJoined: 0,
+    degradedSubagents: 0,
+    subagentOutputTruncations: 0,
+    subagentReasoningOnlyTruncations: 0,
+    subagentReasoningRetries: 0,
     completedSubagentsWithoutReport: 0,
     subagentProviderActions: 0,
     failedSubagentsWithoutEvidence: 0,
@@ -623,6 +627,7 @@ function applyEventToRun(run, event) {
   }
   if (event.event === "store.runtime_v2_subagent_joined") {
     run.subagentsJoined += 1;
+    if (payload.status === "degraded") run.degradedSubagents += 1;
     if (
       payload.status === "completed" &&
       payload.structuredReport !== true
@@ -871,6 +876,10 @@ function buildAggregate(runs) {
     subagentAutoJoins: 0,
     subagentClosedObservationLoops: 0,
     subagentsJoined: 0,
+    degradedSubagents: 0,
+    subagentOutputTruncations: 0,
+    subagentReasoningOnlyTruncations: 0,
+    subagentReasoningRetries: 0,
     completedSubagentsWithoutReport: 0,
     subagentProviderActions: 0,
     failedSubagentsWithoutEvidence: 0,
@@ -954,6 +963,10 @@ function buildAggregate(runs) {
       "subagentAutoJoins",
       "subagentClosedObservationLoops",
       "subagentsJoined",
+      "degradedSubagents",
+      "subagentOutputTruncations",
+      "subagentReasoningOnlyTruncations",
+      "subagentReasoningRetries",
       "completedSubagentsWithoutReport",
       "subagentProviderActions",
       "failedSubagentsWithoutEvidence",
@@ -1049,6 +1062,7 @@ export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
   const runs = [];
   let currentRun = null;
   const runtimeV2Runs = new Map();
+  const childOutputEvents = [];
 
   for (const event of events) {
     if (!event || typeof event !== "object") continue;
@@ -1087,6 +1101,10 @@ export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
         const parentRun = runtimeV2Runs.get(runId.slice(0, runId.indexOf(":child:")))?.run;
         if (parentRun) parentRun.subagentProviderActions += 1;
       }
+      if (event.event === "store.runtime_v2_subagent_output_truncated" ||
+          event.event === "store.runtime_v2_subagent_reasoning_retry") {
+        childOutputEvents.push(event);
+      }
     }
     if (targetRun && isRuntimeMetricEvent(event) && !event.event.startsWith("store.runtime_v2_provider_context_audit")) {
       applyEventToRun(targetRun, event);
@@ -1094,6 +1112,23 @@ export function analyzeAgentRuntimeEvents(events, { logText } = {}) {
   }
 
   const contextAudit = analyzeProviderContextAudit(events, logText);
+  // A child dispatch can precede the first retained parent record. Attribute
+  // each physical limit or retry once, without recounting later diagnostics.
+  for (const { event, payload } of childOutputEvents) {
+    const runId = asString(payload.runId);
+    const parentId = asString(payload.parentRunId) || contextAudit.get(runId)?.parentRunId || runId.split(":child:")[0];
+    const run = (runtimeV2Runs.get(parentId) || runtimeV2Runs.get(runId)).run;
+    if (event === "store.runtime_v2_subagent_reasoning_retry") {
+      run.subagentReasoningRetries += 1;
+      continue;
+    }
+    run.subagentOutputTruncations += 1;
+    const reasoningOnly = payload.reasoningOnly ?? (
+      payload.stopSource === "provider" && payload.visibleTextChars === 0 &&
+      payload.partialToolCalls === 0 && Number.isFinite(payload.reasoningChars) && payload.reasoningChars > 0
+    );
+    if (reasoningOnly === true) run.subagentReasoningOnlyTruncations += 1;
+  }
   for (const run of runs) {
     finalizeRunWarnings(run);
     const audit = contextAudit.get(run.runId);

@@ -1,6 +1,6 @@
 import { Fragment, useMemo, useSyncExternalStore } from "react";
 import { getCapsuleLiveActivitySnapshot, subscribeCapsuleLiveActivity } from "../lib/capsuleLiveActivity";
-import type { RuntimeV2ProactiveSkipReason } from "../lib/runtime-v2";
+import type { SubagentDisposition } from "./useSubagentDisposition";
 import {
   IconCheck,
   IconClose,
@@ -22,7 +22,7 @@ interface SubagentsPanelProps {
   runs: SubagentRunRecord[];
   selectedId: string | null;
   capacityPolicy: SubagentCapacityPolicy;
-  proactiveSkipReason?: RuntimeV2ProactiveSkipReason;
+  disposition?: SubagentDisposition;
   language: "zh" | "en";
   themeMode: ThemeMode;
   onSelect: (id: string) => void;
@@ -91,6 +91,14 @@ function formatDuration(run: SubagentRunRecord, language: "zh" | "en"): string {
   return language === "zh" ? `${minutes} 分 ${remainder} 秒` : `${minutes}m ${remainder}s`;
 }
 
+function formatAdoption(run: SubagentRunRecord, language: "zh" | "en"): string {
+  const count = run.adoptedFindingCount;
+  if (count > 0) {
+    return language === "zh" ? `采纳 ${count} 项发现` : `Adopted ${count} ${count === 1 ? "finding" : "findings"}`;
+  }
+  return language === "zh" ? `采用 ${run.adoptedCount}` : `Adopted ${run.adoptedCount}`;
+}
+
 function ActivityIcon({ run, className }: { run: SubagentRunRecord; className?: string }) {
   if (isSubagentActiveStatus(run.status)) {
     return <span className={`h-2.5 w-2.5 rounded-full bg-[#60a5fa] shadow-[0_0_8px_rgba(96,165,250,0.7)] animate-pulse ${className || ""}`} />;
@@ -105,7 +113,7 @@ export default function SubagentsPanel({
   runs,
   selectedId,
   capacityPolicy,
-  proactiveSkipReason,
+  disposition,
   language,
   themeMode,
   onSelect,
@@ -124,7 +132,13 @@ export default function SubagentsPanel({
     if (request.stage === "receiving") return statusLabel("running", language);
     return statusLabel("queued", language);
   };
-  const skipReasons: Record<RuntimeV2ProactiveSkipReason, readonly [string, string]> = {
+  const dispositionText: Record<SubagentDisposition, readonly [string, string]> = {
+    model_no_request: ["本轮允许模型自主委派，尚未收到委派请求。", "The model could delegate this turn. No delegation request was recorded."],
+    proposal_rejected: ["模型已提出委派请求，但请求未通过检查。", "The model requested delegation, but the request did not pass the checks."],
+    memory_pressure_warning: ["上次检查时系统内存压力达到警告级别，MAIN 暂停了新增子智能体。", "A system memory warning paused new subagents."],
+    memory_pressure_critical: ["上次检查时系统内存压力达到严重级别，MAIN 暂停了新增子智能体。", "Critical system memory pressure paused new subagents."],
+    memory_reserve: ["当时可用内存低于并发所需的预估余量。", "Available memory was below the estimated reserve for parallel requests."],
+    memory_probe_unavailable: ["当时无法读取系统内存，未启动新的子智能体。", "System memory could not be checked, so no new subagent was started."],
     no_independent_scope: ["当前证据尚未支持独立委派", "Current evidence has not established an independent scope"],
     no_parallel_capacity: ["模型通道当前无法同时运行子请求", "The model lane currently cannot run a child in parallel"],
     slots_in_use: ["当前可用的子请求槽位均已占用", "All available child request slots are occupied"],
@@ -136,6 +150,8 @@ export default function SubagentsPanel({
     () => runs.find((run) => run.id === selectedId) || [...runs].reverse()[0] || null,
     [runs, selectedId],
   );
+  const failureReason = selected?.status === "degraded" || selected?.status === "failed"
+    ? selected.terminalReason?.detail.trim() : undefined;
   const activeCount = runs.filter((run) => isSubagentActiveStatus(run.status)).length;
   const endedCount = runs.length - activeCount;
   const activeRuns = runs.filter((run) => isSubagentActiveStatus(run.status));
@@ -154,8 +170,8 @@ export default function SubagentsPanel({
   return (
     <div data-testid="subagents-panel" className={`flex h-full min-h-0 flex-col ${isLight ? "bg-[#ffffff] text-[#202124]" : "bg-[#050505] text-[#e4e4e7]"}`}>
       <div className={`shrink-0 border-b px-4 py-3 ${isLight ? "border-[#e4e4e7] bg-[#fafafa]" : "border-[#18181b] bg-[#09090b]"}`}>
-        {proactiveSkipReason && <div data-testid="subagent-proactive-disposition" className="mb-2 text-xs">
-          {language === "zh" ? "最近一次协作调度 · " : "Latest delegation decision · "}{skipReasons[proactiveSkipReason][language === "zh" ? 0 : 1]}
+        {disposition && runs.length > 0 && <div data-testid="subagent-proactive-disposition" className="mb-2 text-xs">
+          {language === "zh" ? "最近一次协作调度 · " : "Latest delegation decision · "}{dispositionText[disposition][language === "zh" ? 0 : 1]}
         </div>}
         <div className="flex items-start gap-3">
           <div className="grid min-w-0 flex-1 grid-cols-3 gap-3 text-[11px]">
@@ -205,14 +221,14 @@ export default function SubagentsPanel({
           {capacityPolicy.profile === "local"
             ? language === "zh"
               ? capacityPolicy.modelRequestMode === "serialized"
-                ? `模型请求串行；当前不开放子智能体并行${capacityPolicy.capacitySource === "configured" ? "（已配置）" : "（安全默认）"}`
+                ? "模型请求当前串行，暂不开放子智能体并行"
                 : capacityPolicy.capacitySource === "configured"
                   ? `模型请求并发 ${capacityPolicy.maxTotalRequests}（主体 1 + 子流 ${capacityPolicy.maxActiveRequests}，已配置）`
                   : capacityPolicy.capacitySource === "observed"
                     ? `已实测并发 ${capacityPolicy.confirmedTotalRequests}，当前开放 ${capacityPolicy.maxTotalRequests}（主体 1 + 子流 ${capacityPolicy.maxActiveRequests}）`
                     : `模型请求并发探测中（主体 1 + 探测子流 ${capacityPolicy.maxActiveRequests}）`
               : capacityPolicy.modelRequestMode === "serialized"
-                ? `Serialized model requests; parallel subagents are unavailable${capacityPolicy.capacitySource === "configured" ? " (configured)" : " (safe default)"}`
+                ? "Model requests are currently serialized. Parallel subagents are unavailable."
                 : capacityPolicy.capacitySource === "configured"
                   ? `${capacityPolicy.maxTotalRequests} model requests (1 parent + ${capacityPolicy.maxActiveRequests} children, configured)`
                   : capacityPolicy.capacitySource === "observed"
@@ -225,8 +241,13 @@ export default function SubagentsPanel({
 
       <div className={`max-h-[38%] shrink-0 overflow-y-auto border-b p-2 ${isLight ? "border-[#e4e4e7]" : "border-[#18181b]"}`}>
         {runs.length === 0 ? (
-          <div className={`px-3 py-6 text-center text-[12px] ${isLight ? "text-[#80868b]" : "text-[#71717a]"}`}>
-            {language === "zh" ? "当前任务尚未创建子智能体。" : "No subagents have been created for this task."}
+          <div className="px-3 py-6 text-center text-[12px] leading-5">
+            {language === "zh" ? "暂无子智能体记录" : "No subagent records"}
+            {disposition && (
+              <p data-testid="subagent-proactive-disposition" className="mt-1 text-[var(--surface-text-muted)]">
+                {dispositionText[disposition][language === "zh" ? 0 : 1]}
+              </p>
+            )}
           </div>
         ) : projectedRuns.map(({ run, section }, projectedIndex) => {
           const isSelected = selected?.id === run.id;
@@ -299,8 +320,9 @@ export default function SubagentsPanel({
               )}
               <div className={`mt-1 text-[10px] ${isLight ? "text-[#5f6368]" : "text-[#71717a]"}`}>
                 {language === "zh"
-                  ? `新证据 ${selected.childEvidenceCount} · 返回 ${selected.returnedCount} · 交付 ${selected.deliveredCount} · 采用 ${selected.adoptedCount}`
-                  : `New evidence ${selected.childEvidenceCount} · Returned ${selected.returnedCount} · Delivered ${selected.deliveredCount} · Adopted ${selected.adoptedCount}`}
+                  ? `新证据 ${selected.childEvidenceCount} · 返回 ${selected.returnedCount} · 交付 ${selected.deliveredCount}`
+                  : `New evidence ${selected.childEvidenceCount} · Returned ${selected.returnedCount} · Delivered ${selected.deliveredCount}`}
+                {" · "}{formatAdoption(selected, language)}
               </div>
             </div>
             {isSubagentActiveStatus(selected.status) && (
@@ -352,7 +374,10 @@ export default function SubagentsPanel({
                     }`} />
                     <div className="min-w-0">
                       <div className="flex min-w-0 items-center justify-between gap-2">
-                        <span className="truncate">{activity.title}</span>
+                        <span className="truncate">
+                          {failureReason && activity.title.trim() === failureReason
+                            ? statusLabel(selected.status, language) : activity.title}
+                        </span>
                         <span className={`shrink-0 text-[9px] ${isLight ? "text-[#80868b]" : "text-[#71717a]"}`}>{formatTime(activity.timestampMs, language)}</span>
                       </div>
                       {(activity.tool || activity.target) && (
@@ -367,7 +392,7 @@ export default function SubagentsPanel({
             </section>
           )}
 
-          {selected.summary && (
+          {selected.summary && selected.summary.trim() !== failureReason && (
             <section className={`mt-4 border-t pt-3 ${isLight ? "border-[#e4e4e7]" : "border-[#27272a]"}`}>
               <div className={`text-[10px] font-medium uppercase ${isLight ? "text-[#5f6368]" : "text-[#8f8f98]"}`}>
                 {language === "zh" ? "返回摘要" : "Returned summary"}

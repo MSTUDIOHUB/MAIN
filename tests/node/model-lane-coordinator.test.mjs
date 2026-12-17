@@ -939,3 +939,221 @@ test("elastic recovery restores concurrency after 8 healthy overlap samples or 1
   recoveredChild.release();
   parent.release();
 });
+
+function pressureFixture({ available, level, configured } = {}) {
+  lanes.resetModelLaneCoordinatorForTests();
+  lanes.setModelLaneStaggerMsForTests(0);
+  const gib = 1024 ** 3;
+  const config = localConfig(configured);
+  const state = { available, level, reads: 0, now: 100_000 };
+  lanes.setModelLaneClockForTests(() => state.now);
+  lanes.setModelLaneMemoryReaderForTests(async () => {
+    state.reads++;
+    return { total_bytes: 64 * gib, available_bytes: state.available * gib, pressure_level: state.level };
+  });
+  const request = { config, contextLimit: 131_072, requestTokenBudget: 10_000, parentRunId: "run" };
+  const capacity = () => lanes.getModelLaneCapacityObservation(config).maxActiveSubagents;
+  const parent = async () => {
+    const lease = await lanes.acquireModelLane({ ...request, agentKind: "parent" });
+    lease.markFirstToken();
+    return lease;
+  };
+  const child = (id = "child") => lanes.acquireModelLane({
+    ...request, agentKind: "subagent", subagentId: id, optionalOverlap: true,
+  });
+  return { state, parent, child, capacity };
+}
+
+test("a low sample cannot lock later parent-only decisions out of collaboration", async (t) => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  const { state, parent, child, capacity } = pressureFixture({ available: 3 });
+  const initial = await parent();
+  await assert.rejects(child(), /memory_reserve/);
+  initial.release();
+  assert.equal(capacity(), 0);
+  state.available = 24;
+  state.now += 60_000;
+  const next = await parent();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(capacity(), 1, "the model must be able to propose the next child before a child acquires a lane");
+  assert.ok(state.reads >= 2, "a parent alone refreshes stale pressure");
+  const retry = await child();
+  retry.release();
+  next.release();
+});
+
+test("normal system pressure allows one probe even with little reclaimable memory, warnings stop expansion", async (t) => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  const { state, parent, child, capacity } = pressureFixture({ available: 0, level: "normal" });
+  await lanes.refreshModelLaneMemorySnapshot();
+  assert.equal(capacity(), 1);
+  const main = await parent();
+  const first = await child();
+  first.markFirstToken();
+  let interruption;
+  first.setPressureHandler(error => { interruption = error; });
+  await lanes.sampleModelLaneMemoryForTests(main.laneKey);
+  assert.equal(interruption, undefined);
+  assert.equal(capacity(), 1);
+  state.level = "warning";
+  state.available = 32;
+  await lanes.sampleModelLaneMemoryForTests(main.laneKey);
+  assert.equal(capacity(), 0);
+  assert.equal(interruption, undefined);
+  await assert.rejects(child("another"), /memory_pressure_warning/);
+  state.level = "critical";
+  await assert.rejects(child("third"), /memory_pressure_critical/);
+  await lanes.sampleModelLaneMemoryForTests(main.laneKey);
+  assert.equal(interruption?.reason, "critical memory threshold");
+  first.release();
+  main.release();
+  state.level = "normal";
+  state.now += 17_000;
+  await lanes.refreshModelLaneMemorySnapshot();
+  assert.equal(capacity(), 1, "recovery is advertised before another child exists");
+  const resumed = await parent();
+  const retry = await child();
+  retry.release();
+  resumed.release();
+});
+
+test("byte-only estimates distinguish a zero reading from missing metadata and allow one modest probe", async (t) => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  const { state, parent, child, capacity } = pressureFixture({ available: 0 });
+  await lanes.refreshModelLaneMemorySnapshot();
+  assert.equal(capacity(), 0);
+  state.available = 7;
+  await lanes.refreshModelLaneMemorySnapshot();
+  assert.equal(capacity(), 1);
+  const main = await parent();
+  const first = await child();
+  first.release();
+  main.release();
+});
+
+test("sustained real overlap calibrates additional streams without crossing the configured limit", async (t) => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  const { state, parent, child, capacity } = pressureFixture({ available: 10, level: "normal" });
+  const main = await parent();
+  const first = await child();
+  first.markFirstToken();
+  assert.equal(capacity(), 1);
+  state.available = 9.75;
+  await lanes.sampleModelLaneMemoryForTests(main.laneKey);
+  assert.equal(capacity(), 1, "a single sample is insufficient to expand");
+  await lanes.sampleModelLaneMemoryForTests(main.laneKey);
+  assert.ok(capacity() > 1 && capacity() <= 7);
+  state.available = 7;
+  await lanes.sampleModelLaneMemoryForTests(main.laneKey);
+  assert.equal(capacity(), 1);
+  first.release();
+  main.release();
+});
+
+test("system warning overrides manual concurrency and delayed provider recovery reopens only one probe", async (t) => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  const { state, parent, child, capacity } = pressureFixture({ available: 30, level: "warning", configured: 3 });
+  await lanes.refreshModelLaneMemorySnapshot();
+  assert.equal(capacity(), 0);
+  const main = await parent();
+  await assert.rejects(child(), /memory_pressure_warning/);
+  state.level = "normal";
+  await lanes.refreshModelLaneMemorySnapshot();
+  assert.equal(capacity(), 2);
+  main.reportFailure(new Error("429 rate limited"));
+  assert.equal(capacity(), 0);
+  state.now += 16_001;
+  assert.equal(capacity(), 1);
+  const next = await child();
+  next.release();
+  main.release();
+});
+
+test("new Run budget refreshes pressure before the first decision and never probes for cloud", async (t) => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  const { resolveRuntimeContextBudget } = loadTs("src/lib/runtimeContextBudget.ts");
+  const { state, capacity } = pressureFixture({ available: 20, level: "warning" });
+  const dependencies = { getSystemMemory: lanes.refreshModelLaneMemorySnapshot, requestJson: async () => ({}) };
+  const config = localConfig();
+  await resolveRuntimeContextBudget(config, dependencies);
+  assert.equal(capacity(), 0);
+  const hold = config => lanes.getModelLaneCapacityObservation(config).subagentCapacityReason;
+  assert.equal(hold(config), "memory_pressure_warning");
+  assert.equal(hold(localConfig(1)), undefined, "a configured single request is not a pressure hold");
+  state.level = "normal";
+  const budget = await resolveRuntimeContextBudget(config, dependencies);
+  assert.equal(budget.availableMemoryBytes, 20 * 1024 ** 3);
+  assert.equal(capacity(), 1);
+  assert.equal(hold(config), undefined);
+  assert.equal(state.reads, 2);
+  state.level = "critical";
+  await resolveRuntimeContextBudget(config, dependencies);
+  const cloud = { ...config, activeProfile: "cloud" };
+  await resolveRuntimeContextBudget(cloud, dependencies);
+  assert.equal(lanes.getModelLaneCapacityObservation(cloud).maxActiveSubagents, 1);
+  assert.equal(hold(cloud), undefined);
+  assert.equal(hold(config), "memory_pressure_critical");
+  assert.equal(capacity(), 0);
+  assert.equal(state.reads, 3);
+});
+
+test("a failed live check cannot reuse a healthy estimate or permanently block the next request", async (t) => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  const { parent, child } = pressureFixture({ available: 24, level: "normal" });
+  await lanes.refreshModelLaneMemorySnapshot();
+  const main = await parent();
+  lanes.setModelLaneMemoryReaderForTests(async () => null);
+  await assert.rejects(child(), error => error.reason === "memory_probe_unavailable");
+  lanes.setModelLaneMemoryReaderForTests(async () => ({ total_bytes: 64 * 1024 ** 3, available_bytes: 24 * 1024 ** 3 }));
+  const retry = await child("fresh");
+  retry.release();
+  main.release();
+});
+
+test("a stream estimate survives parent release, expires and respects hard limits", async (t) => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  const { state, parent, child, capacity } = pressureFixture({ available: 10, level: "normal" });
+  const main = await parent();
+  const first = await child();
+  first.markFirstToken();
+  await lanes.sampleModelLaneMemoryForTests(main.laneKey);
+  await lanes.sampleModelLaneMemoryForTests(main.laneKey);
+  main.release();
+  first.release();
+  assert.equal(capacity(), 7);
+  state.now += 30_001;
+  await lanes.refreshModelLaneMemorySnapshot();
+  assert.equal(capacity(), 1);
+  assert.equal(lanes.getModelLaneCapacityObservation(localConfig(1)).maxActiveSubagents, 0);
+});
+
+test("adding a cheap child cannot dilute the measured peak for an earlier stream", async (t) => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  const { state, parent, child, capacity } = pressureFixture({ available: 14, level: "normal" });
+  const main = await parent();
+  const first = await child();
+  first.markFirstToken();
+  state.available = 12;
+  await lanes.sampleModelLaneMemoryForTests(main.laneKey);
+  await lanes.sampleModelLaneMemoryForTests(main.laneKey);
+  assert.equal(capacity(), 2);
+  const second = await child("second");
+  second.markFirstToken();
+  await lanes.sampleModelLaneMemoryForTests(main.laneKey);
+  assert.equal(capacity(), 2);
+  second.release();
+  first.release();
+  main.release();
+});
+
+test("a budget and a concurrent admission share only the in-flight memory read", async (t) => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  const { state, capacity } = pressureFixture({ available: 26, level: "warning" });
+  await Promise.all([lanes.refreshModelLaneMemorySnapshot(), lanes.refreshModelLaneMemorySnapshot()]);
+  assert.equal(state.reads, 1);
+  assert.equal(capacity(), 0);
+  state.level = "normal";
+  await lanes.refreshModelLaneMemorySnapshot();
+  assert.equal(state.reads, 2);
+  assert.equal(capacity(), 1);
+});

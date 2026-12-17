@@ -1101,6 +1101,7 @@ export interface SystemMemoryInfo {
   available_gb: number;
   total_bytes: number;
   available_bytes: number;
+  pressure_level?: "normal" | "warning" | "critical";
 }
 
 export function getSystemMemory(): Promise<SystemMemoryInfo> {
@@ -1849,12 +1850,19 @@ export function runCommand(
     workspace,
     permissionApproval,
     workingDirectory,
-  }).then(output => ({
-    ...output,
-    command: redactTerminalCredentials(output.command),
-    stdout: redactTerminalCredentials(output.stdout),
-    stderr: redactTerminalCredentials(output.stderr),
-  }));
+  }).then(output => {
+    // A serialized receipt would spread into character keys, losing the
+    // exit status and bypassing redaction of the original streams.
+    if (!output || typeof output !== "object" || Array.isArray(output)) {
+      throw new Error("INVALID_COMMAND_RECEIPT: run_command expected a structured result.");
+    }
+    return {
+      ...output,
+      command: redactTerminalCredentials(output.command),
+      stdout: redactTerminalCredentials(output.stdout),
+      stderr: redactTerminalCredentials(output.stderr),
+    };
+  });
 }
 
 export function browserEvaluate(

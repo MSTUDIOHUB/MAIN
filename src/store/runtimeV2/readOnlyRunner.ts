@@ -256,6 +256,7 @@ export async function runSubmitRuntimeV2ReadOnly(
         return {
           subagentPreference: preference,
           subagentCapacity: policy.maxActiveRequests, subagentRequestMode: policy.modelRequestMode,
+          subagentCapacityReason: policy.subagentCapacityReason,
           proactiveCollaboration: deriveProactiveCollaboration({
             state, preference, capacity: policy.maxActiveRequests, requestMode: policy.modelRequestMode,
             baseline: input.context.projectBaselineContext, workspace, language: input.context.phaseLanguage, now: now(),

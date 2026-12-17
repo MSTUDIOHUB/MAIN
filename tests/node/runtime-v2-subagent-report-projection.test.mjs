@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { createTsModuleLoader } from "./tsModuleLoader.mjs";
+
+const load = createTsModuleLoader();
 
 function loadCollaboration(mocks) {
   const fileName = path.resolve(
@@ -52,6 +55,7 @@ function restoreCompletedChild() {
   const { createRuntimeV2PlanCollaboration } = loadCollaboration(new Map([
     ["../../lib/runtime-v2", {}],
     ["../../lib/subagents", {}],
+    ["./executionSubagentHandoff", load("src/store/runtimeV2/executionSubagentHandoff.ts")],
     ["./executionSchedulerPort", {
       createRuntimeV2SchedulerPort: () => ({}),
     }],

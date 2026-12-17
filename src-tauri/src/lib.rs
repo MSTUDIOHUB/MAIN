@@ -65,6 +65,7 @@ pub mod skill_packages;
 mod source_navigation;
 #[doc(hidden)]
 pub use source_navigation::read_source_navigation_for_harness;
+mod system_memory;
 pub mod task_graph;
 mod terminal_credentials;
 pub mod trusted_execution;
@@ -7517,15 +7518,7 @@ pub fn inspect_workspace_shell_permission(
 
 #[tauri::command]
 fn get_system_memory() -> Result<serde_json::Value, String> {
-    use sysinfo::System;
-    let mut sys = System::new();
-    sys.refresh_memory();
-    Ok(serde_json::json!({
-        "total_gb": (sys.total_memory() as f64 / 1073741824.0 * 10.0).round() / 10.0,
-        "available_gb": (sys.available_memory() as f64 / 1073741824.0 * 10.0).round() / 10.0,
-        "total_bytes": sys.total_memory(),
-        "available_bytes": sys.available_memory(),
-    }))
+    Ok(system_memory::snapshot())
 }
 
 // region: 云端账号 OAuth 登录与安全存储

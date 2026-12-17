@@ -4,6 +4,7 @@ import { isProjectBaselineForWorkspace } from "../../lib/workspaceAdmission";
 import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorDiagnosticScope, type RuntimeV2ConsoleDiagnostic } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { isRuntimeV2FileVersion, runtimeV2DirectExecuteMutationTargets, runtimeV2WorkspaceChangeReceipts } from "../../lib/runtime-v2/validationReceipt";
 import { referencedShaderInclude, unityCompilationTarget } from "../../lib/runtime-v2/unityCompilation";
+import { runtimeV2PendingGuidance } from "../../lib/runtime-v2/guidance";
 import { runtimeV2UnityRepairContext } from "../../lib/runtime-v2/unityRepairLoop";
 import { extractExactReadFileWindow, type ExactReadFileWindow } from "../../lib/readFileWindow";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
@@ -13,6 +14,7 @@ import {
   deriveRuntimeV2PlanExecutionFrontier,
   RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS,
   runtimeV2DelegationRequiresProposal,
+  runtimeV2DirectContractReviews,
   runtimeV2SubagentStartHasRunway,
   type RuntimeV2DecisionInput,
   type RuntimeV2DelegationSourceTarget,
@@ -213,6 +215,7 @@ export function deriveProactiveCollaboration(input: {
     state.run?.status !== "running" || state.planPurpose === "rules"
   ) return;
   if (
+    !input.workspace?.trim() || input.workspace.trim() !== state.turn.workspaceKey ||
     state.objective.capabilityRestrictions?.includes("workspace_read") ||
     state.objective.approvalRequiredCapabilities?.includes("workspace_read")
   ) return { reason: "workspace_read_restricted" };
@@ -242,6 +245,15 @@ export function deriveProactiveCollaboration(input: {
     Boolean(approved && deriveRuntimeV2PlanExecutionCoverage(state)?.missingRequiredValidationIndexes.length);
   const planning = state.strategy === "plan" && state.phase === "planning" && !approved;
   const candidates: RuntimeV2OptionalDelegationScope[] = [];
+  if (contract && input.preference === "preferred" && (state.phase === "observing" || state.phase === "acting") &&
+      !runtimeV2PendingGuidance(state)) {
+    for (const { proof, candidate } of runtimeV2DirectContractReviews(state)) {
+      if (attempts.has(candidate.proactiveKey) || activeJobs.some(job =>
+        !scopesDisjoint(job.allowedPaths, [proof.target, proof.parentTarget]))) continue;
+      candidates.push({ ...candidate, directContractReview: proof,
+        primaryEvidence: [{ path: proof.target, id: proof.evidenceId }], parentPaths: [proof.parentTarget] });
+    }
+  }
   const legacySnapshots = new Map<number, ReadonlyMap<string, FileSnapshot>>();
   const snapshotsAt = (sequence: number) => {
     let original = legacySnapshots.get(sequence);

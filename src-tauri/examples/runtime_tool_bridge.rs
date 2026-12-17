@@ -15,6 +15,9 @@ use tauri_app_lib::{
     skill_packages, trusted_execution,
 };
 
+#[path = "../src/system_memory.rs"]
+mod system_memory;
+
 fn attachment_fixture_root(
     request: &Value,
     field: &str,
@@ -429,13 +432,7 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
                 .map_err(|e| e.to_string())?
                 .to_string_lossy()))
         }
-        "get_system_memory" => {
-            let mut system = sysinfo::System::new();
-            system.refresh_memory();
-            Ok(
-                json!({"total_bytes":system.total_memory(),"available_bytes":system.available_memory(),"total_gb":system.total_memory() as f64/1073741824.0,"available_gb":system.available_memory() as f64/1073741824.0}),
-            )
-        }
+        "get_system_memory" => Ok(system_memory::snapshot()),
         "inspect_global_skill_package" | "read_global_skill_package_file" => {
             let data = Path::new(
                 request["skillAppData"]

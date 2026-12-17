@@ -605,6 +605,7 @@ export async function runSubmitRuntimeV2Execute(
         projectValidationRecovery: preferred,
         subagentPreference,
         subagentCapacity: subagentPolicy.maxActiveRequests,
+        subagentCapacityReason: subagentPolicy.subagentCapacityReason,
         subagentRequestMode: subagentPolicy.modelRequestMode,
         proactiveCollaboration: deriveProactiveCollaboration({ state: before, preference: subagentPreference,
           capacity: subagentPolicy.maxActiveRequests, requestMode: subagentPolicy.modelRequestMode,

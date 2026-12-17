@@ -12,6 +12,7 @@ import {
   type RuntimeV2NormalizedProviderResult,
   type RuntimeV2SubagentJob,
   type RuntimeV2SubagentReportV1,
+  type RuntimeV2SubagentResourceReason,
   type RuntimeV2EvidenceReference,
 } from "../../lib/runtime-v2";
 import type { RuntimeV2SubmissionContext } from "./submissionContext";
@@ -29,7 +30,9 @@ export interface RuntimeV2ExecutionAuthorization {
 }
 
 export interface RuntimeV2ChildResult {
+  readonly reasonCode?: "output_truncated";
   readonly resourceInterruption?: "memory" | "provider_capacity";
+  readonly resourceInterruptionReason?: RuntimeV2SubagentResourceReason;
   readonly job: RuntimeV2SubagentJob;
   readonly status: "completed" | "degraded" | "failed" | "canceled";
   readonly summary: string;

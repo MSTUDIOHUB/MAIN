@@ -331,6 +331,16 @@ export type RuntimeV2SubagentStatus =
   | "failed"
   | "canceled";
 
+export type RuntimeV2SubagentResourceReason =
+  | "memory_reserve"
+  | "memory_probe_unavailable"
+  | "memory_pressure_warning"
+  | "memory_pressure_critical"
+  | "critical_memory_threshold"
+  | "provider_memory_allocation_failed"
+  | "provider_concurrency_limit"
+  | "lane_full";
+
 /** Bounded child contract available throughout the parent lifecycle.
  * Investigation jobs are read-only. An implement job may stage one mutation
  * transaction only after the parent provides an explicit plan and exclusive

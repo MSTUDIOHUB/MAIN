@@ -42,7 +42,8 @@ import { isPlanCandidateBlock, isReviewablePlanBlock, selectLatestPlanCandidateP
 import { isPlanApprovalLeaseBoundToState } from "../lib/planLifecycle";
 import { resolveRuntimeV2PlanReviewFromAggregate } from "../store/runtimeV2/workPlanAdapter";
 import { getApprovedWorkPlanContinuationIssues, getApprovedWorkPlanExecutionRepair, getContinuableApprovedWorkPlan } from "../store/runtimeV2/approvedPlanContinuation";
-import { latestRuntimeV2ProactiveSkipReason, normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2";
+import { normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2";
+import { useSubagentDisposition } from "./useSubagentDisposition";
 import { projectRuntimeV2PlanProgress } from "../lib/runtime-v2/planProgressPresentation";
 
 const CODE_FONT_FAMILY = "'JetBrains Mono', 'Fira Code', Menlo, Monaco, 'Courier New', monospace";
@@ -1305,12 +1306,10 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
     planArtifacts.length > 0 ||
     fallbackPlanPreview.length > 0;
   const subagentRuns = useMemo(() => projectSubagentRuns(runtimeEvents), [runtimeEvents]);
-  const subagentTurnId = currentTurnId || conversationTurns[conversationTurns.length - 1]?.id;
-  const proactiveSkipReason = useMemo(() => subagentTurnId && activeSessionKey && activeSessionEpoch
-    ? latestRuntimeV2ProactiveSkipReason(normalizeRuntimeV2Checkpoint(runtimeV2Checkpoints[subagentTurnId], {
-      turnId: subagentTurnId, sessionKey: activeSessionKey, sessionEpoch: activeSessionEpoch,
-    })?.aggregate)
-    : undefined, [activeSessionEpoch, activeSessionKey, subagentTurnId, runtimeV2Checkpoints]);
+  const subagentDisposition = useSubagentDisposition(
+    runtimeV2Checkpoints, currentTurnId || conversationTurns[conversationTurns.length - 1]?.id,
+    activeSessionKey, activeSessionEpoch,
+  );
   // Lane capacity is learned from live first-token overlap and can change
   // without a config write. Resolve it on each panel render so child lifecycle
   // updates also refresh the displayed capacity truth.
@@ -1364,7 +1363,7 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
     (showPlanPanel && hasPlanPanelContent) ||
     showDiff ||
     showTerminal ||
-    (rightPanelTab === "subagents" && subagentRuns.length > 0);
+    rightPanelTab === "subagents";
   const [isResponsiveDrawer, setIsResponsiveDrawer] = useState(() =>
     typeof window !== "undefined" && window.matchMedia("(max-width: 1219px)").matches
   );
@@ -1439,7 +1438,7 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
                 <div className={`truncate text-[12px] font-semibold ${
                   isLightTheme ? "text-[#18181b]" : "text-[#e4e4e7]"
                 }`}>{panelMeta.title}</div>
-                {rightPanelTab === "subagents" && (
+                {rightPanelTab === "subagents" && subagentRuns.length > 0 && (
                   <span className={`shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] ${
                     activeSubagentCount > 0
                       ? "border-[rgba(96,165,250,0.28)] bg-[rgba(96,165,250,0.1)] text-[#93c5fd]"
@@ -1548,7 +1547,7 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
               runs={subagentRuns}
               selectedId={selectedSubagentId}
               capacityPolicy={subagentCapacityPolicy}
-              proactiveSkipReason={proactiveSkipReason}
+              disposition={subagentDisposition}
               language={language}
               themeMode={effectiveThemeMode}
               onSelect={selectSubagent}

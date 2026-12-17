@@ -4,6 +4,7 @@ import {
   type SchedulerPort,
 } from "../../lib/runtime-v2";
 import { attachFailureReasonCode } from "../../lib/workspaceToolFailure";
+import { normalizeSubagentLists } from "../../lib/toolCallNormalization";
 import {
   RUNTIME_V2_SUBAGENT_ACCESS_MODES,
   RUNTIME_V2_SUBAGENT_IMPLEMENTATION_OPERATIONS,
@@ -57,12 +58,16 @@ export function runtimeV2ModelSelectedSubagentCandidate(
     NonNullable<SchedulerPort["prepareSchedule"]>
   >[0]["command"],
 ) {
-  const args =
+  const args = normalizeSubagentLists(
     command.payload.arguments &&
       typeof command.payload.arguments === "object" &&
       !Array.isArray(command.payload.arguments)
       ? command.payload.arguments as Record<string, unknown>
-      : {};
+      : {});
+  if (!args) throw attachFailureReasonCode(
+    new Error("spawn_subagent expects narrow workspace-relative paths. Use a comma-separated string of paths."),
+    "subagent_path_invalid",
+  );
   const sourceToolCallId =
     boundedArgument(command.payload.toolCallId, 256);
   const proactiveKey = boundedArgument(command.payload.proactiveKey, 64);

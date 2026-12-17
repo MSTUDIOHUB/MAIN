@@ -1,5 +1,5 @@
 import type { AppConfig } from "./appTypes";
-import { getModelLaneCapacityObservation } from "./modelLaneCoordinator";
+import { getModelLaneCapacityObservation, type ModelLaneCapacityObservation } from "./modelLaneCoordinator";
 export type { SubagentDelegationPreference } from "./turnIntake";
 import { appendRuntimeEvent, withEventSchema, type MainThreadEvent } from "./turnEvents";
 import { type CollaborationAccessMode, type CollaborationWorkItemV1 } from "./collaborationWorkItems";
@@ -145,6 +145,8 @@ export interface SubagentRunRecord extends SubagentRunSnapshot {
   deliveredCount: number;
   /** Reserved for an explicit parent-adoption receipt; absence stays zero. */
   adoptedCount: number;
+  /** Distinct findings referenced by the parent's adoption receipts for this child. */
+  adoptedFindingCount: number;
   /** Runtime-owned terminal cause. Mutable model/status prose is not used. */
   terminalReason?: {
     code: string;
@@ -153,6 +155,7 @@ export interface SubagentRunRecord extends SubagentRunSnapshot {
 }
 
 export interface SubagentCapacityPolicy {
+  subagentCapacityReason?: ModelLaneCapacityObservation["subagentCapacityReason"];
   laneKey: string;
   profile: "local" | "cloud";
   provider: string;
@@ -374,6 +377,7 @@ export function resolveSubagentCapacityPolicy(
     // not advertise a child merely to transfer the parent's critical path to
     // another context and then make the parent wait for the same model.
     maxActiveRequests: observed.maxActiveSubagents,
+    ...(observed.subagentCapacityReason ? { subagentCapacityReason: observed.subagentCapacityReason } : {}),
     maxBurstActiveRequests: observed.maxActiveSubagents,
     maxConcurrentChildren: observed.maxActiveSubagents,
   };
@@ -425,6 +429,7 @@ function eventMatchesProjectedSubagent(
 
 export function projectSubagentRuns(events: readonly MainThreadEvent[]): SubagentRunRecord[] {
   const records = new Map<string, SubagentRunRecord>();
+  const adoptedFindings = new Map<string, Set<string>>();
 
   for (const event of events) {
     if (event.type === "subagent.created") {
@@ -448,6 +453,7 @@ export function projectSubagentRuns(events: readonly MainThreadEvent[]): Subagen
         returnedCount: 0,
         deliveredCount: 0,
         adoptedCount: 0,
+        adoptedFindingCount: 0,
         terminalReason: undefined,
       } satisfies SubagentRunRecord;
       records.set(
@@ -477,6 +483,7 @@ export function projectSubagentRuns(events: readonly MainThreadEvent[]): Subagen
         returnedCount: current.returnedCount,
         deliveredCount: current.deliveredCount,
         adoptedCount: current.adoptedCount,
+        adoptedFindingCount: current.adoptedFindingCount,
         terminalReason: current.terminalReason,
       };
       records.set(
@@ -539,9 +546,19 @@ export function projectSubagentRuns(events: readonly MainThreadEvent[]): Subagen
       ) {
         continue;
       }
+      // A single evidence item can support several findings, and multiple
+      // parent responses can cite the same finding again.
+      if (Array.isArray(event.findingRefs) && event.findingRefs.length) {
+        const refs = adoptedFindings.get(event.subagentId) ?? new Set<string>();
+        for (const ref of event.findingRefs) {
+          if (typeof ref === "string" && ref.trim()) refs.add(ref.trim());
+        }
+        adoptedFindings.set(event.subagentId, refs);
+      }
       records.set(event.subagentId, {
         ...current,
         adoptedCount: current.adoptedCount + 1,
+        adoptedFindingCount: adoptedFindings.get(event.subagentId)?.size ?? 0,
         updatedAt: Math.max(current.updatedAt, event.timestampMs),
       });
       continue;
@@ -600,6 +617,7 @@ export function projectSubagentRuns(events: readonly MainThreadEvent[]): Subagen
 
     if (event.type === "subagent.dismissed") {
       records.delete(event.subagentId);
+      adoptedFindings.delete(event.subagentId);
     }
   }
 

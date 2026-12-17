@@ -222,7 +222,7 @@ test("analyze joins an active child after a valid parent draft and regenerates t
     findings: [{ severity: "blocking", statement: "src/source.ts:2 omits a required error path.", evidence_ids: [childEvidence.id] }],
     unresolved: [],
   } });
-  const completedAnswer = { visibleText: "严重问题：src/source.ts:2 缺少必要的错误处理（证据 child-review:E1）。", toolCalls: [], diagnostics: [] };
+  const completedAnswer = { visibleText: "严重问题：src/source.ts:2 缺少必要的错误处理[A.F1]。", toolCalls: [], diagnostics: [] };
   const surface = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/providerToolSurface.ts"));
   const { deriveProactiveCollaboration } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/proactiveSubagents.ts"));
   const { runtimeV2ModelSelectedSubagentCandidate } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionSubagentCandidate.ts"));
@@ -233,8 +233,8 @@ test("analyze joins an active child after a valid parent draft and regenerates t
     get: () => ({}), now: () => 100, logStoreEvent() {} });
   const assertReportGuidance = (messages) => {
     const handoff = String(messages.find(message => String(message.content).startsWith("[runtime-v2 context: child:child-review]"))?.content);
-    assert.match(handoff, /\[BLOCKING\]: src\/source\.ts:2 omits a required error path/);
-    assert.match(handoff, /Report confirmed issues with their severity, exact locations, and evidence/);
+    assert.match(handoff, /\[A\.F1\] \[BLOCKING\] src\/source\.ts:2 omits a required error path/);
+    assert.match(handoff, /Give exact locations, severity and evidence for confirmed issues/);
     assert.doesNotMatch(handoff, /resolve_review_finding|repair confirmed defects/);
   };
   const h = harness([
@@ -243,7 +243,9 @@ test("analyze joins an active child after a valid parent draft and regenerates t
       { id: "initial-read-child", name: "read_file", arguments: { path: "src/source.ts" } },
     ], diagnostics: [] },
     () => {
-      assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(h.requests[0].payload), false);
+      assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(h.requests[0].payload), true);
+      assert.deepEqual(h.requests[0].payload.delegationHints, []);
+      assert.equal(schedulerAttempts, 0, "the parent can choose to read first");
       const request = h.requests[1];
       const tools = auth.providerToolDefinitionsForCommand({
         get: () => ({ config: {} }), context: { runtimeRunIntent: "analyze", runWorkspace: turn.workspaceKey, turnId: turn.turnId },
@@ -325,6 +327,8 @@ test("analyze joins an active child after a valid parent draft and regenerates t
   assert.equal(progress.latestReadOnlyAnswer({ ...result.aggregate, terminalOutcome: null }), completedAnswer.visibleText);
   const adoption = result.aggregate.events.find((event) => event.type === "subagent.handoff_applied");
   const parentResponse = result.aggregate.events.find((event) => event.eventId === adoption.sourceEventId);
+  assert.deepEqual(adoption.findingRefs, ["A.F1"]);
+  assert.deepEqual(adoption.evidenceIds, [childEvidence.id]);
   assert.equal(adoption.source, "provider_result");
   assert.equal(parentResponse.result.visibleText, completedAnswer.visibleText);
   const mismatchedAdoption = { ...result.aggregate, events: result.aggregate.events.map((event) => event === adoption ? { ...event, sourceEventId: "different-parent-response" } : event) };

@@ -1832,13 +1832,26 @@ test("ordinary Execute delegates two separate versioned diagnostic branches whil
     assert.equal(handoff.delivered, true);
     assert.doesNotMatch(live.messages.at(-1).content, /auxiliary-child-proof/);
     state = runtime.transition(state, event(state, "subagent.completed", { run: baseRun, jobId: job.id, status: "completed", evidence, report, summary }));
-    state = runtime.transition(state, event(state, "subagent.handoff_delivered", { run: baseRun, jobId: job.id, contextEntryId: handoff.contextEntryId, evidenceIds: handoff.evidenceIds }));
+    state = runtime.transition(state, event(state, "subagent.handoff_delivered", {
+      run: baseRun, jobId: job.id, contextEntryId: handoff.contextEntryId, evidenceIds: handoff.evidenceIds,
+      citationPrefix: runtime.runtimeV2SubagentCitationPrefix(state.subagents, job),
+    }));
     used.push(cited.id);
   }
+  const joined = state;
   state = providerResult(state, { visibleText: `I will apply the two independent shader diagnoses (${used.join(", ")}) and verify both imports.` });
   const sourceEvent = state.events.at(-1);
   const applied = runtime.runtimeV2SubagentHandoffApplicationDrafts({ state, sourceEvent });
   assert.deepEqual(applied.flatMap(item => item.evidenceIds), used);
+  let cited = providerResult(joined, { visibleText: "Use [B.F1] and [A.F1] for the two imports." });
+  const response = cited.events.at(-1);
+  const drafts = runtime.runtimeV2SubagentHandoffApplicationDrafts({ state: cited, sourceEvent: response });
+  assert.deepEqual(drafts.flatMap(item => item.findingRefs), ["A.F1", "B.F1"]);
+  assert.deepEqual(drafts.flatMap(item => item.evidenceIds), used);
+  for (const draft of drafts) cited = runtime.transition(cited, event(cited, draft.type, draft));
+  const restored = runtime.replayRuntimeV2Events(JSON.parse(JSON.stringify(cited.events)));
+  assert.deepEqual(restored.events.slice(-2), cited.events.slice(-2));
+  assert.deepEqual(runtime.runtimeV2SubagentHandoffApplicationDrafts({ state: restored, sourceEvent: response }), []);
 });
 
 test("a runtime-only Console repair needs a corresponding Editor test after the scene change", () => {

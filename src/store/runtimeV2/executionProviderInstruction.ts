@@ -169,7 +169,7 @@ export function providerModeInstruction(
       ? `Previous child work did not complete (${failedSubagents.join("; ")}). Continue the objective directly; child failure is never a blocker.`
       : "",
     activeSubagents.length > 0
-      ? `Child work is active (${activeSubagents.join("; ")}). Continue independent parent work. Use wait_subagents only for a result or staged mutation required by your next action. Name the child handle and describe that blocked action in dependency.`
+      ? `Child work is active (${activeSubagents.join("; ")}). Continue independent parent work. Use wait_subagents only when blocked. For optional read-only tasks, set subagent_ids to the exact handles above and dependency to the action that needs them.`
       : "",
     allSubagentsSettled
       ? "All spawned subagents have finished and settled; no active subagents remain. Do NOT call wait_subagents again; continue directly from the delivered results or conclude."
@@ -190,14 +190,26 @@ export function providerModeInstruction(
           const serializedLane = requestMode === "serialized";
           const freeSlots = Math.max(0, remainingSubagentCapacity - activeSubagents.length);
           return [
-            command.payload.collaborationPreferred === true
+            command.payload.modelDelegationAllowed === true
+              ? [
+                  `There are ${freeSlots} free child request slots. ${command.payload.collaborationPreferred ? "The user prefers collaboration. " : ""}Consider one independent source question per child. Keep external documentation and version checks with the parent where accessible.`,
+                  "Propose a distinct, actionable deliverable only. Match objective and success criteria to the assigned files. Provide exact required_paths, success_criteria and independent parent_work. Omit evidence_refs for fresh investigation. Use listed evidence for reviews.",
+                  mode === "analyze" ? "Cross-check independent explanations of the same symptom. Avoid repeating a completed investigation."
+                    : "Consider a read-only review of a changed file while editing another, or an independent regression check while you run validation. Advisory findings do not replace acceptance checks.",
+                  "Continue directly when the work is sequential or capacity is busy.",
+                ].join(" ")
+              : command.payload.collaborationPreferred === true
               ? serializedLane
                 ? "The user prefers collaboration. The current lane runs requests sequentially rather than concurrently. Continue the parent task directly while parallel capacity is unavailable."
                 : `The user prefers collaboration. There are ${freeSlots} free child request slots. Propose a distinct, actionable deliverable only. Provide primary required_paths, success_criteria, evidence_refs (ledger IDs or exact evidence paths), and concrete independent parent_work. Keep known versions, a single diagnostic chain, and already delivered findings in the parent. Continue directly when the work is sequential or capacity is busy.`
               : serializedLane
                 ? "Delegation is optional. The current lane runs requests sequentially rather than concurrently. Continue the parent task directly while parallel capacity is unavailable."
                 : "Delegation is optional.",
-            "Use read-only children for parallel investigation. Use implement/write only under an approved WorkPlan ready frontier (even during initial observing) or a recorded parent execution contract: provide an explicit operation, implementation_plan, success criteria, and exact non-overlapping file targets; never grant a directory and let the child choose writes. The child stages coherent write transactions within its exclusive targets and Runtime atomically validates and commits them at join; the parent still owns cross-file integration, dependency order, and final validation. Never delegate merely because a parent action failed or because the next action is difficult.",
+            command.payload.modelImplementationAllowed === true && (mode === "execute" || mode === "validate")
+              ? `When work splits cleanly, prefer task_kind=implement with access_mode=write for one exact pending file from the recorded contract or a ready approved plan step. Match implementation_operation and give a concrete implementation_plan. For modify/delete obtain current source first. Delegate at most ${freeSlots} now. Keep a separate task for yourself and describe it in parent_work. Join the staged change before integration and final validation.`
+              : command.payload.collaborationRequiresProposal === true || command.payload.modelDelegationAllowed === true || mode === "analyze"
+              ? "Use read-only explore, review or validate for this request."
+              : "Use read-only children for parallel investigation. Use implement/write only under an approved WorkPlan ready frontier (even during initial observing) or a recorded parent execution contract: provide an explicit operation, implementation_plan, success criteria, and exact non-overlapping file targets; never grant a directory and let the child choose writes. The child stages changes. The parent owns integration, dependency order, and final validation at join.",
           ].join(" ");
         })()
       : toolSurface.hasSpawnSubagent && remainingSubagentCapacity === 0

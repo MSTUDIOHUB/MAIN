@@ -1,7 +1,7 @@
 import { isChatContext, runtimeV2ChatToolNames } from "./readOnlyPolicy";
 import { compilerRepairCandidates } from "../../lib/runtime-v2/compilerRepairScope";
 import { deriveUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
-import { type ToolDefinition } from "../../lib/toolSchemas";
+import { READ_ONLY_SUBAGENT_ACCESS_MODES, READ_ONLY_SUBAGENT_TASK_KINDS, type ToolDefinition } from "../../lib/toolSchemas";
 import type { ToolCapabilityRegistry } from "../../lib/toolCapabilities";
 import { isWorkspaceMutationToolName, UNITY_CREATE_SCENE_TOOL } from "../../lib/workspaceMutationTools";
 import {
@@ -42,9 +42,54 @@ const VALIDATION_TOOL_NAMES = new Set([
   "computer_use",
 ]);
 
+/** Project the request's actual child capabilities without changing the shared schema. */
+export function subagentSpawnTool(source: ToolDefinition, requiresProposal: boolean, implementationAllowed = false): ToolDefinition {
+  if (source.function.name !== "spawn_subagent") return source;
+  const parameters = source.function.parameters;
+  const properties = { ...parameters.properties };
+  if (requiresProposal) {
+    // The scheduler derives the task key from the selected scope. Leave only
+    // fields the parent can actually use in a proposal for this turn.
+    for (const key of ["task_key", "scope", "depends_on", "delegation_reason", "independent_review_of", "goal_slice_id"]) {
+      delete properties[key];
+    }
+    properties.parent_work = { type: "string", description: "必填。写出主线程同时负责的另一项具体工作，指明由主线程处理的文件。" };
+    properties.allowed_paths = { type: "string", description: "通常省略。填写时逐项包含 required_paths 原路径，不用上级目录代替。只读任务可加获准的辅助文件，写入只限指定文件。最多 6 个工作区相对路径，逗号分隔。" };
+  }
+  if (!implementationAllowed) {
+    delete properties.implementation_operation;
+    delete properties.implementation_plan;
+    properties.task_kind = { type: "string", enum: [...READ_ONLY_SUBAGENT_TASK_KINDS] };
+    properties.access_mode = { type: "string", enum: [...READ_ONLY_SUBAGENT_ACCESS_MODES] };
+  } else {
+    properties.success_criteria = { type: "string", description: "只读任务必填。实现任务仅在精确匹配独立文件及其操作时，可沿用该契约项或已批准步骤的验收标准。" };
+  }
+  return { ...source, function: {
+    ...source.function,
+    description: [
+      implementationAllowed
+        ? 'Delegate an independent read or staged edit. For an edit include task_kind="implement", access_mode="write", required_paths (one pending file), implementation_operation, implementation_plan and parent_work (what you will do on a different file). Join before validation.'
+        : "Give a read-only child one focused question answerable from the assigned files. List only the exact workspace-relative paths needed, up to six.",
+      requiresProposal
+        ? "State independent parent_work, objective and success_criteria. Omit evidence_refs for fresh investigation. Cite exact references for listed reviews."
+        : "A planning child explicitly required by the user must be joined before submitting the WorkPlan.",
+    ].join(" "),
+    parameters: {
+      ...parameters,
+      required: requiresProposal ? [
+        "task_kind", ...(implementationAllowed ? ["access_mode"] : []),
+        "required_paths", "parent_work", "objective", ...(implementationAllowed ? [] : ["success_criteria"]),
+        ...(parameters.required || []).filter(key => key === "name" || key === "role"),
+      ] : parameters.required,
+      properties,
+    },
+  } };
+}
+
 function runtimeV2CollaborationProviderToolNames(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
   readonly command: RuntimeV2Command;
+  readonly actionWindow?: RuntimeV2ProviderActionWindow | null;
 }): ReadonlySet<string> {
   const names = new Set<string>();
   const mode = String(input.command.payload.mode || "").trim();
@@ -65,7 +110,8 @@ function runtimeV2CollaborationProviderToolNames(input: {
   if (mode === "chat" || !hasWorkspace || isChatContext(input.ports)) {
     return names;
   }
-  if (runtimeV2CanAdvertiseSubagentSpawn(input.command.payload)) names.add("spawn_subagent");
+  const freshProposalDuringRecovery = input.actionWindow && input.command.payload.modelDelegationAllowed === true;
+  if (!freshProposalDuringRecovery && runtimeV2CanAdvertiseSubagentSpawn(input.command.payload)) names.add("spawn_subagent");
   if (active.length > 0) names.add("wait_subagents");
   return names;
 }
@@ -74,7 +120,8 @@ function runtimeV2CollaborationProviderToolNames(input: {
 export function runtimeV2CollaborationDiscoveryToolNames(ports: RuntimeV2ExecutionPortsInput, runId: string): ReadonlySet<string> {
   const request = [...(aggregateForCurrentTurn(ports)?.events || [])].reverse().find(event =>
     event.type === "command.scheduled" && event.run.runId === runId && event.command.kind === "request_model");
-  return request?.type === "command.scheduled" ? runtimeV2CollaborationProviderToolNames({ ports, command: request.command }) : new Set();
+  return request?.type === "command.scheduled"
+    ? runtimeV2CollaborationProviderToolNames({ ports, command: request.command, actionWindow: ports.live?.latestProviderActionWindow }) : new Set();
 }
 
 /**
@@ -117,6 +164,10 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       risk === "destructive";
   };
   const collaboration = runtimeV2CollaborationProviderToolNames(input);
+  const implementationAllowed = input.command.payload.modelImplementationAllowed === true &&
+    (mode === "execute" || mode === "validate");
+  const available = input.command.payload.modelDelegationAllowed === true
+    ? input.available.map(tool => subagentSpawnTool(tool, true, implementationAllowed)) : input.available;
   const aggregate = typeof input.ports.get === "function"
     ? aggregateForCurrentTurn(input.ports)
     : null;
@@ -160,7 +211,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
             RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(name) ||
             isMcpObservation(name);
         })
-      : input.available.filter((definition) => {
+      : available.filter((definition) => {
           const name = definition.function.name;
           return RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES.has(name) ||
             WORKSPACE_SESSION_READ_TOOL_NAMES.has(name) ||
@@ -189,7 +240,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const unitySceneApproved = aggregate?.workPlan?.status === "approved" &&
     aggregate.sealedWorkPlan?.draft.steps.some(step => step.operation === "create" &&
       step.targets.some(target => target.endsWith(".unity")));
-  const executeCandidates = input.available.filter((definition) => {
+  const executeCandidates = available.filter((definition) => {
     const name = definition.function.name;
     if (name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) return mode === "execute";
     if (name === UNITY_CREATE_SCENE_TOOL) return unitySceneApproved === true;

@@ -275,6 +275,7 @@ function collaborationSurfaceFixture(mode, payload = {}, options = {}) {
         collaborationRequestMode: "parallel", remainingSubagentCapacity: 1, ...payload,
       },
     },
+    actionWindow: options.actionWindow,
     available: [
       "glob_search", "grep_search", "read_file", "replace_in_file", "write_file",
       "run_command", "tool_search", "load_skill", "spawn_subagent", "wait_subagents",
@@ -287,7 +288,27 @@ function collaborationSurfaceFixture(mode, payload = {}, options = {}) {
 }
 
 test("optional collaboration advertises only tools actionable in this request", () => {
+  const { TOOL_DEFINITIONS } = loadTs(path.join(workspaceRoot, "src/lib/toolSchemas.ts"));
+  const spawn = TOOL_DEFINITIONS.find(tool => tool.function.name === "spawn_subagent");
   for (const mode of ["execute", "validate", "analyze"]) {
+    const choice = { modelDelegationAllowed: true, collaborationRequiresProposal: true, delegationHints: [] };
+    const [optional] = providerTools.selectRuntimeV2ProviderToolDefinitions({
+      ports: { context: { runWorkspace: "/fixture" } },
+      command: { ...command("observing"), payload: { ...choice, mode, collaborationAllowed: true, remainingSubagentCapacity: 1 } },
+      available: [spawn],
+    });
+    assert.deepEqual(optional.function.parameters.properties.task_kind.enum, ["explore", "review", "validate"]);
+    assert.deepEqual(optional.function.parameters.properties.access_mode.enum, ["read"]);
+    assert.ok(optional.function.parameters.required.includes("parent_work"));
+    assert.ok(optional.function.parameters.required.includes("success_criteria"));
+    assert.ok(!optional.function.parameters.required.includes("evidence_refs"));
+    assert.match(optional.function.description, /one focused.*assigned files/i);
+    assert.match(optional.function.parameters.properties.allowed_paths.description, /省略.*required_paths.*目录/);
+    assert.ok(spawn.function.parameters.properties.task_kind.enum.includes("implement"), "the canonical tool remains unchanged");
+    assert.ok(collaborationSurfaceFixture(mode, choice).includes("spawn_subagent"));
+    assert.ok(!collaborationSurfaceFixture(mode, { ...choice, collaborationAllowed: false }).includes("spawn_subagent"));
+    assert.ok(!collaborationSurfaceFixture(mode, choice, { workspace: "" }).includes("spawn_subagent"));
+    assert.ok(!collaborationSurfaceFixture(mode, choice, { actionWindow: "closed_recovery" }).includes("spawn_subagent"));
     const hint = { primaryEvidence: [{ id: "E1", path: "src/branch.ts" }] };
     const selected = collaborationSurfaceFixture(mode, { delegationHints: [hint] });
     assert.ok(selected.includes("spawn_subagent"), `${mode} exposes the evidenced proposal`);
@@ -954,6 +975,30 @@ test("spawn scope normalization admits mixed relative and in-workspace absolute 
     "tests/test_snake.py",
     "snake.py",
   ]]);
+});
+
+test("read-only spawn lists accept arrays and JSON-encoded arrays without widening invalid scopes or implementation", () => {
+  const paths = ["src/hooks/useCsvParser.ts", "src/types/order.ts"];
+  const tool = executionToolDefinitions.runtimeV2ToolDefinitions().find(entry => entry.function.name === "spawn_subagent");
+  const proposer = (args, normalize = false) => {
+    const call = { id: "model", name: "spawn_subagent", arguments: { objective: "Review parsing", ...args } };
+    const [input] = normalize ? providerTools.normalizeRuntimeV2ProviderToolCalls([call], [tool], "/fixture") : [call];
+    return subagentCandidate.runtimeV2ModelSelectedSubagentCandidate({
+      ...command("observing"), kind: "schedule_subagents", payload: { toolCallId: input.id, arguments: input.arguments },
+    });
+  };
+  for (const normalize of [true, false]) {
+    for (const required_paths of [paths, JSON.stringify(paths)]) {
+      assert.deepEqual(proposer({ required_paths }, normalize).allowedPaths, paths);
+    }
+    for (const invalid of [["src", 3], ["src", "../admin"], ["src", "/"], ["src", "a,b"], ["src", "*"], ["src", ""], []]) {
+      assert.throws(() => proposer({ required_paths: JSON.stringify(invalid) }, normalize), /workspace-relative/);
+    }
+    assert.throws(() => proposer({
+      task_kind: "implement", access_mode: "write", implementation_operation: "modify",
+      implementation_plan: "Replace function body", success_criteria: "Pass tests", required_paths: JSON.stringify(paths),
+    }, normalize), /workspace-relative/);
+  }
 });
 
 test("spawn scope normalization preserves and rejects an out-of-workspace absolute path", () => {
@@ -6774,6 +6819,7 @@ test("preferred collaboration keeps the user's deliverable authoritative instead
       mode: "execute",
       collaborationPreferred: true,
       collaborationAction: "optional",
+      modelDelegationAllowed: true,
       maxActiveSubagents: 2,
       remainingSubagentCapacity: 2,
     },
@@ -6786,10 +6832,30 @@ test("preferred collaboration keeps the user's deliverable authoritative instead
 
   assert.match(prompt, /2 free child request slots/i);
   assert.match(prompt, /distinct, actionable deliverable only/i);
-  assert.match(prompt, /required_paths, success_criteria, evidence_refs.*independent parent_work/i);
+  assert.match(prompt, /required_paths, success_criteria.*independent parent_work/i);
+  assert.match(prompt, /omit evidence_refs/i);
   assert.doesNotMatch(prompt, /prioritize issuing|up to 2 spawn_subagent calls|as many/i);
-  assert.match(prompt, /keep known versions, a single diagnostic chain, and already delivered findings in the parent/i);
+  assert.match(prompt, /independent.*source.*documentation/i);
+  assert.match(prompt, /external documentation and version checks.*parent/i);
+  assert.match(prompt, /review.*changed file.*regression/i);
+  assert.doesNotMatch(prompt, /keep known versions, a single diagnostic chain/i);
   assert.match(prompt, /continue directly when the work is sequential or capacity is busy/i);
+});
+
+test("model-directed implementation guidance follows the admitted write opportunity", () => {
+  const prompt = (mode, modelImplementationAllowed) => providerRequest.providerModeInstruction({
+    payload: { mode, modelDelegationAllowed: true, modelImplementationAllowed, collaborationRequiresProposal: true,
+      collaborationPreferred: true, remainingSubagentCapacity: 1 },
+  }, "", { hasReadFile: true, hasMutation: true, hasSpawnSubagent: true, hasWaitSubagents: false });
+  for (const mode of ["execute", "validate"]) {
+    const text = prompt(mode, true);
+    assert.match(text, /task_kind=implement.*access_mode=write.*implementation_operation.*implementation_plan/);
+    assert.match(text, /one exact.*file/i);
+    assert.match(text, /join.*before.*validation/i);
+    assert.doesNotMatch(text, /optional children are read-only/i);
+    assert.doesNotMatch(prompt(mode, false), /task_kind=implement/);
+  }
+  assert.doesNotMatch(prompt("analyze", true), /task_kind=implement/);
 });
 
 test("a single available child slot runs in parallel with the parent", () => {
@@ -11468,7 +11534,11 @@ test("providerModeInstruction gates collaboration hints on live activeSubagents,
   });
   assert.match(activeInstruction, /Reviewer A \(review-a\) \[paths: src\/a\.ts, src\/b\.ts\]: Inspect module A/);
   assert.match(activeInstruction, /continue independent parent work/i);
-  assert.match(activeInstruction, /name the child handle and describe that blocked action in dependency/i);
+  assert.match(activeInstruction, /optional read-only.*subagent_ids.*dependency/i);
+  const wait = executionToolDefinitions.runtimeV2ToolDefinitions().find(tool => tool.function.name === "wait_subagents");
+  assert.match(wait.function.description, /optional read-only.*subagent_ids.*dependency/i);
+  assert.doesNotMatch(wait.function.parameters.properties.subagent_ids.description, /omit to wait for all/i);
+  assert.deepEqual(wait.function.parameters.required, [], "ordinary waits may still join all required tasks");
   assert.match(activeInstruction, /Child-request capacity is currently 0/i);
   assert.doesNotMatch(activeInstruction, /explicitly prefers collaboration/i);
   assert.doesNotMatch(activeInstruction, /All spawned subagents have finished/i);

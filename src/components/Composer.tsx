@@ -371,10 +371,10 @@ export default function Composer({
     : "自动审查已在本轮启用，可在本轮结束后修改。桌面控制和破坏性操作每次单独审批。";
   const subagentPreferenceTitle = language === "en"
     ? preferSubagents
-      ? "Proactive collaboration is on. MAIN launches subagents for independent work when the model lane allows it. The parent keeps progressing, and simple or linear work stays direct."
+      ? "The model can delegate independent investigation, review and scoped edits when capacity allows. The parent integrates changes and runs final checks."
       : "Allow adaptive collaboration for the next turn, including scoped investigation and planned non-overlapping implementation when useful."
     : preferSubagents
-      ? "已开启主动协作：有独立工作且模型通道允许时，MAIN 会启动子智能体，父线程继续推进。简单或线性任务直接执行。"
+      ? "已开启主动协作。并发允许时，模型可自主委派独立调查、审查和范围明确的代码修改。主线程负责整合与最终验证。"
       : "允许下一轮自适应协作，包括范围明确的调查及方案明确、互不重叠的实现任务。";
   const subagentPreferenceLockedTitle = language === "en"
     ? "Subagent collaboration is captured for the current run and can be changed after it stops."

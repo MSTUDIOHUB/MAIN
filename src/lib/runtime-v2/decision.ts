@@ -2,7 +2,7 @@ import { runtimeV2PendingGuidance } from "./guidance";
 import type { RuntimeV2ProviderRecoveryPressure, RuntimeV2ProviderRecoveryWindow } from "./providerRecovery";
 export type { RuntimeV2ProviderRecoveryPressure, RuntimeV2ProviderRecoveryWindow } from "./providerRecovery";
 import type { TurnAggregateV1 } from "./aggregate";
-import { runtimeV2DelegationHints, runtimeV2DelegationRequiresProposal, runtimeV2DirectContractReviewPayload, runtimeV2OptionalDelegationProposal, type RuntimeV2ProactiveCollaboration } from "./collaborationDecision";
+import { runtimeV2DelegationHints, runtimeV2DelegationRequiresProposal, runtimeV2OptionalDelegationProposal, type RuntimeV2ProactiveCollaboration } from "./collaborationDecision";
 import { canReviewStaticUnityChanges, directUnityFailureForReport, nextUnityEditorCheck, requiresCurrentUnityCompilation, requiresUnityCorrection, unresolvedUnityEditorCheck, UNITY_COMPILE_PROJECT_TOOL } from "./unityCompilation";
 import { nextDirectValidationRetry } from "./validationRetry";
 import { nextCSharpBaseline } from "./csharpCompilation";
@@ -19,6 +19,7 @@ import type { RuntimeV2Event } from "./events";
 import { boundedCommand, makeCommand } from "./decisionCommand";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
+import { optionalImplementationTargets } from "./planSubagentAuthorization";
 import { directContractValidationAuthority, nextDirectContractValidation } from "./executionContractScheduling";
 import { resolveRuntimeV2SubagentReferences, runtimeV2SubagentModelHandle, runtimeV2SubagentsForCurrentRun } from "./subagents";
 import { deriveRuntimeV2PlanExecutionCoverage, resolveRuntimeV2PlanValidationScope, runtimeV2PlanValidationAuthority } from "./planExecution";
@@ -45,6 +46,7 @@ export interface RuntimeV2DecisionInput {
     | "preferred";
   /** Provider-lane capacity after reserving one request for the parent. */
   readonly subagentCapacity?: number;
+  readonly subagentCapacityReason?: import("../subagents").SubagentCapacityPolicy["subagentCapacityReason"];
   /** Whether the admitted parent/child provider requests can really overlap. */
   readonly subagentRequestMode?: "parallel" | "serialized";
   readonly proactiveCollaboration?: RuntimeV2ProactiveCollaboration;
@@ -130,9 +132,20 @@ export function runtimeV2CollaborationPayload(
   ).length;
   const allSubagentsSettled =
     runSubagents.length > 0 && activeSubagents.length === 0;
+  const requiresProposal = runtimeV2DelegationRequiresProposal(input.subagentPreference, state.subagentRequirement);
+  const opportunity = input.proactiveCollaboration;
+  // Absence of a recommendation is not a capability denial. Persist the
+  // distinction so a restored provider call keeps its original permission.
+  const modelDelegationAllowed = requiresProposal && !!opportunity &&
+    currentCapacity > activeSubagents.length && input.subagentRequestMode !== "serialized" &&
+    (!("reason" in opportunity) || opportunity.reason === "no_independent_scope");
   return {
     collaborationAllowed,
-    collaborationRequiresProposal: runtimeV2DelegationRequiresProposal(input.subagentPreference, state.subagentRequirement),
+    collaborationRequiresProposal: requiresProposal,
+    ...(collaborationAllowed && currentCapacity === 0 && input.subagentCapacityReason
+      ? { subagentCapacityReason: input.subagentCapacityReason } : {}),
+    ...(requiresProposal ? { modelDelegationAllowed } : {}),
+    ...(modelDelegationAllowed && optionalImplementationTargets(state).length ? { modelImplementationAllowed: true } : {}),
     collaborationPreferred:
       input.subagentPreference === "preferred",
     collaborationRequestMode:
@@ -142,8 +155,8 @@ export function runtimeV2CollaborationPayload(
       activeSubagents.length > 0
         ? "children_active"
         : "optional",
-    ...((input.proactiveCollaboration && "reason" in input.proactiveCollaboration)
-      ? { proactiveSkipReason: input.proactiveCollaboration.reason }
+    ...((!modelDelegationAllowed && opportunity && "reason" in opportunity)
+      ? { proactiveSkipReason: opportunity.reason }
       : {}),
     delegationHints: runtimeV2DelegationHints(input.proactiveCollaboration),
     ...(input.proactiveCollaboration && "sourceTargets" in input.proactiveCollaboration
@@ -713,8 +726,6 @@ export function decideNextCommands(
     const remainingJoin = finalJoinActiveSubagentsCommand(state);
     if (remainingJoin) return [remainingJoin];
   }
-  const automaticReview = runtimeV2DirectContractReviewPayload(state, input);
-  if (automaticReview) return [boundedCommand(state, "schedule_subagents", automaticReview)];
   switch (state.phase) {
     case "preparing":
       return [boundedCommand(state, "collect_observation", {

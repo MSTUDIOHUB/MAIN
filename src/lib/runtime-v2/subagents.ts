@@ -3,6 +3,7 @@ import type {
   RuntimeV2Command,
   RuntimeV2RunIdentity,
   RuntimeV2SubagentJob,
+  RuntimeV2SubagentResourceReason,
   RuntimeV2SubagentTelemetry,
 } from "./contracts";
 
@@ -143,11 +144,56 @@ export function resolveRuntimeV2SubagentReferences(input: {
   return { jobIds, unresolved };
 }
 
+const resourceMessages: Record<RuntimeV2SubagentResourceReason, { zh: string; en: string }> = {
+  memory_reserve: {
+    zh: "本机可用内存低于 MAIN 的并发预留值，未发送本次子任务请求。",
+    en: "Available memory was below MAIN’s concurrency reserve. This child request was not sent.",
+  },
+  memory_probe_unavailable: {
+    zh: "无法读取本机可用内存，未发送本次子任务请求。",
+    en: "MAIN could not check available memory. This child request was not sent.",
+  },
+  memory_pressure_warning: {
+    zh: "系统发出内存压力警告，未发送本次子任务请求。",
+    en: "The system issued a memory pressure warning. This child request was not sent.",
+  },
+  memory_pressure_critical: {
+    zh: "系统报告内存压力严重，未发送本次子任务请求。",
+    en: "The system reported critical memory pressure. This child request was not sent.",
+  },
+  critical_memory_threshold: {
+    zh: "MAIN 检测到本机内存压力达到临界值，已停止子任务请求。",
+    en: "MAIN detected critical memory pressure and stopped the child request.",
+  },
+  provider_memory_allocation_failed: {
+    zh: "模型服务分配内存失败，已停止子任务请求。",
+    en: "The model service failed to allocate memory. The child request was stopped.",
+  },
+  provider_concurrency_limit: {
+    zh: "模型服务限制了并发或请求频率，已停止子任务请求。",
+    en: "The model service limited concurrent requests or request frequency. The child request was stopped.",
+  },
+  lane_full: {
+    zh: "当前模型的并发名额已满，未发送本次子任务请求。",
+    en: "All concurrent request slots were in use. This child request was not sent.",
+  },
+};
+
+/** Only recognized lane diagnostics may reach a checkpoint or a user-visible summary. */
+export function runtimeV2SubagentResourceReason(reason?: string): RuntimeV2SubagentResourceReason | undefined {
+  const key = reason?.replace(/ /g, "_");
+  return key && Object.prototype.hasOwnProperty.call(resourceMessages, key)
+    ? key as RuntimeV2SubagentResourceReason : undefined;
+}
+
 export function runtimeV2SubagentFailureSummary(input: {
   readonly canceled: boolean;
   readonly deadlineExceeded: boolean;
   readonly recoveryStalled?: boolean;
+  readonly reasonCode?: string;
   readonly resource?: "memory" | "provider_capacity";
+  readonly resourceReason?: RuntimeV2SubagentResourceReason;
+  readonly language?: "zh" | "en";
   readonly evidence: readonly { readonly target: string }[];
 }): string {
   const targets = [...new Set(
@@ -160,10 +206,26 @@ export function runtimeV2SubagentFailureSummary(input: {
       }。`
     : "没有形成可交接的证据。";
   if (input.resource) {
-    return `${input.resource === "memory" ? "子任务因模型内存压力暂停并交回主体。" : "子任务因模型服务并发容量不足交回主体。"}${retained}`;
+    const message = input.resourceReason && resourceMessages[input.resourceReason];
+    if (input.language === "en") {
+      const fallback = input.resource === "memory" ? "A memory check stopped the child request." : "No model request capacity was available.";
+      return `${message?.en || fallback} The parent took over${targets.length ? ` with evidence from ${targets.join(", ")}` : ""}.`;
+    }
+    const fallback = input.resource === "memory" ? "子任务受到内存限制。" : "模型服务并发容量不足。";
+    return `${message?.zh || fallback}${input.evidence.length ? retained : "已由主体接管。"}`;
   }
   if (input.canceled) {
     return `子任务已因父任务取消而停止；未形成带来源的可核验结论。${retained}`;
+  }
+  if (input.reasonCode === "output_truncated") {
+    if (input.language === "en") {
+      const count = input.evidence.length;
+      const kept = count
+        ? `MAIN retained ${count} ${count === 1 ? "piece" : "pieces"} of evidence${targets.length ? ` from ${targets.join(", ")}` : ""}.`
+        : "No evidence was retained.";
+      return `The subagent reached the output limit before it could return a complete conclusion. ${kept}`;
+    }
+    return `子任务达到输出上限，回复被截断，未能提交完整结论。${retained}`;
   }
   const boundary = input.recoveryStalled
     ? "子任务在连续恢复步骤未产生新证据后"

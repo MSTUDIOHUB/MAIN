@@ -347,6 +347,7 @@ test("a manually selected engine manual reaches read-only API questions, Chat, E
     "../lib/turnCapabilities": load("src/lib/turnCapabilities.ts"),
     "../lib/ipc": {},
     "../lib/runtimeEngineSelection": { resolveRuntimeEngineVersion: value => value, resolveRuntimeV2VisibleRunnerKind: ({ runtimeIntent }) => runtimeIntent },
+    "../lib/modelLaneCoordinator": { refreshModelLaneMemorySnapshot: async () => null },
     "../lib/runtimeContextBudget": { resolveRuntimeContextBudget: async () => null },
     "./runtimeV2/chatRunner": { runSubmitRuntimeV2Chat: returnContext },
     "./runtimeV2/executeRunner": { runSubmitRuntimeV2Execute: returnContext },

@@ -170,6 +170,19 @@ test("ordinary final paths bind only to exact, unambiguous observed source recei
   assert.equal(reportApi.validateRuntimeV2SubagentReport({ report, evidence: sources }), true);
 });
 
+test("each tagged finding must cite its own evidence instead of borrowing the whole review's sources", () => {
+  const sources = evidence.slice(0, 2);
+  const compile = summary => reportApi.compileRuntimeV2SubagentTextReport({
+    summary, evidence: sources, sourceEvidence: sources,
+  });
+  const first = `[ADVISORY] ${sources[0].target}:12 Check the default.`;
+  const second = `[BLOCKING] ${sources[1].id} Missing required value.`;
+  assert.deepEqual(compile(first + "\n" + second).findings.map(item => item.evidenceIds),
+    [[sources[0].id], [sources[1].id]]);
+  assert.throws(() => compile(first + "\n[BLOCKING] Missing value (child:unknown:E9)."), /finding_incomplete:1/);
+  assert.throws(() => compile(sources[0].target + "\n[ADVISORY] An unsupported note."), /finding_incomplete:0/);
+});
+
 test("path citations do not match basenames, larger paths, extensions or unobserved sources", () => {
   const source = { ...evidence[0], target: "src/main.js" };
   for (const summary of [
@@ -274,6 +287,20 @@ test("child takeover wording describes evidence and ownership without report pro
   }
 });
 
+test("truncated child summaries identify the output limit and retained evidence in both languages", () => {
+  const summary = (language, evidence) => subagentApi.runtimeV2SubagentFailureSummary({
+    canceled: false, deadlineExceeded: false, reasonCode: "output_truncated", language, evidence,
+  });
+  assert.match(summary("zh", []), /输出上限.*未能提交完整结论.*没有形成可交接的证据/);
+  assert.match(summary("en", []), /output limit.*No evidence was retained/);
+  for (const language of ["zh", "en"]) {
+    const text = summary(language, evidence.slice(0, 1));
+    assert.match(text, language === "zh" ? /输出上限.*保留 1 条证据/ : /output limit.*retained 1 piece of evidence/);
+    assert.ok(text.includes(evidence[0].target));
+    assert.doesNotMatch(text, /采纳|重试|adopt|retried/i);
+  }
+});
+
 test("parent adoption accepts sentence punctuation but never an extended evidence id", () => {
   const id = "child:source:E1";
   const referenced = (visibleText) => handoffApi.referencedRuntimeV2SubagentEvidenceIds({
@@ -309,7 +336,7 @@ test("handoff delivers every real receipt beyond sixty-four without permitting i
 test("handoff applies all explicitly used receipts beyond sixty-four and rejects ungrounded use", () => {
   const ids = Array.from({ length: 70 }, (_, index) => `child:many:E${index + 1}`);
   const run = { sessionKey: "session", sessionEpoch: "epoch", turnId: "turn", runId: "run", parentRunId: null, attemptId: "attempt" };
-  const delivery = { type: "subagent.handoff_delivered", jobId: "child-many", evidenceIds: ids, sequence: 1 };
+  const delivery = { type: "subagent.handoff_delivered", run, jobId: "child-many", evidenceIds: ids, sequence: 1 };
   const source = {
     type: "provider.responded", eventId: "parent-use", sequence: 2, run,
     result: { visibleText: ids.map((id) => `(${id})`).join(" "), commentary: [], toolCalls: [] },
@@ -437,6 +464,97 @@ function createRunnerFixture({
   };
   return { childProvider, executor, startRuntimeV2Child, ports, job, events };
 }
+
+test("child resource interruptions preserve the specific admission or provider cause through join and replay", async () => {
+  const lane = loadWorkspaceTs("src/lib/modelLaneCoordinator.ts");
+  const runtime = loadWorkspaceTs("src/lib/runtime-v2/index.ts");
+  const { createRuntimeV2SchedulerPort } = loadWorkspaceTs("src/store/runtimeV2/executionSchedulerPort.ts");
+  const acquire = lane.acquireModelLane;
+  try {
+    for (const [cause, reason, expected, wording] of [
+      ["memory", "memory_reserve", "memory_reserve", /可用内存.*预留.*未发送/],
+      ["memory", "memory_probe_unavailable", "memory_probe_unavailable", /无法.*可用内存.*未发送/],
+      ["memory", "memory_pressure_warning", "memory_pressure_warning", /系统.*内存压力警告.*未发送/],
+      ["memory", "memory_pressure_critical", "memory_pressure_critical", /系统.*内存压力严重.*未发送/],
+      ["memory", "critical memory threshold", "critical_memory_threshold", /本机内存压力.*临界/],
+      ["memory", "provider memory allocation failed", "provider_memory_allocation_failed", /模型服务.*分配内存失败/],
+      ["provider_capacity", "provider concurrency limit", "provider_concurrency_limit", /模型服务.*并发.*频率/],
+      ["provider_capacity", "lane_full", "lane_full", /并发名额.*未发送/],
+      ["memory", "private vendor response", undefined, /内存/],
+    ]) {
+      const f = createRunnerFixture();
+      f.ports.context.phaseLanguage = "zh";
+      f.ports.get().config = { activeProfile: "local", local: { provider: "fixture", model: "fixture", endpoint: "http://localhost/v1" } };
+      lane.acquireModelLane = async () => { throw new lane.ModelLaneResourceInterruption(cause, reason); };
+      const run = { ...f.job.run, runId: f.job.parentRunId, parentRunId: null };
+      const turn = { workspaceKey: "/fixture", sessionKey: run.sessionKey, sessionEpoch: run.sessionEpoch,
+        clientSubmissionId: "test", turnId: run.turnId };
+      const { jobs } = runtime.scheduleRuntimeV2Subagents({
+        parentRun: run, candidates: [f.job], maxActiveJobs: 1, requestedAt: 2, nextId: () => f.job.id,
+      });
+      const signal = new AbortController().signal;
+      f.ports.live.childRuns.set(f.job.id, f.startRuntimeV2Child(f.ports, jobs[0], signal));
+      const scheduler = createRuntimeV2SchedulerPort(f.ports);
+      const joined = await scheduler.execute({
+        command: { kind: "join_subagents", run, payload: { jobIds: [f.job.id] } }, scheduledSubagents: jobs, signal,
+      });
+      const completion = joined.find(event => event.type === "subagent.completed");
+      assert.equal(completion.status, "degraded");
+      assert.equal(completion.resourceInterruption, cause);
+      assert.equal(completion.resourceInterruptionReason, expected);
+      assert.match(completion.summary, wording);
+      assert.doesNotMatch(JSON.stringify([joined, f.events]), /private vendor response|SUBAGENT_MEMORY_PRESSURE_DEGRADED/);
+      const interruption = f.events.find(event => event.type === "runtime_v2_subagent_resource_interrupted");
+      assert.equal(interruption.payload.reason, expected ?? null);
+      const log = f.events.find(event => event.type === "runtime_v2_subagent_joined");
+      assert.equal(log.payload.resourceInterruptionReason, expected);
+      const events = [
+        { type: "turn.admitted", turn, strategy: "execute", objective: "Review source", constraints: [], acceptanceCriteria: [] },
+        { type: "run.started", run, phase: "observing" },
+        { type: "subagents.scheduled", run, maxActiveSubagents: 1, jobs },
+        ...joined,
+      ].map((event, sequence) => ({ ...event, sequence, eventId: `test-${sequence}`, at: sequence + 1, schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION }));
+      const aggregate = runtime.replayRuntimeV2Events(events);
+      const checkpoint = runtime.createRuntimeV2Checkpoint({ aggregate, revision: aggregate.nextSequence, updatedAt: aggregate.updatedAt });
+      const persisted = JSON.parse(JSON.stringify(runtime.serializeRuntimeV2CheckpointMap({ [turn.turnId]: checkpoint })));
+      const replayed = runtime.normalizeRuntimeV2Checkpoint(persisted[turn.turnId], turn).aggregate;
+      assert.equal(replayed.subagents[0].summary, completion.summary);
+      assert.equal(replayed.events.find(event => event.type === "subagent.completed").resourceInterruptionReason, expected);
+    }
+  } finally {
+    lane.acquireModelLane = acquire;
+  }
+});
+
+test("a later child request blocked at admission does not erase evidence or imply the child never ran", () => {
+  const summary = subagentApi.runtimeV2SubagentFailureSummary({
+    canceled: false, deadlineExceeded: false, evidence: evidence.slice(0, 1), language: "en",
+    resource: "memory", resourceReason: "memory_probe_unavailable",
+  });
+  assert.match(summary, /could not check available memory/);
+  assert.match(summary, /This child request was not sent/);
+  assert.ok(summary.includes(evidence[0].target));
+});
+
+test("a child deadline during admission retains the precise memory wait reason", async () => {
+  const lane = loadWorkspaceTs("src/lib/modelLaneCoordinator.ts");
+  const acquire = lane.acquireModelLane;
+  try {
+    for (const queueReason of ["memory_reserve", "memory_probe_unavailable", "memory_pressure_warning", "memory_pressure_critical"]) {
+      const f = createRunnerFixture();
+      f.ports.get().config = { activeProfile: "local", local: { provider: "fixture", model: "fixture", endpoint: "http://localhost/v1" } };
+      lane.acquireModelLane = async ({ onDebugEvent }) => {
+        onDebugEvent("model_lane_admission", { decision: "queued", queueReason });
+        throw new Error("RUNTIME_V2_SUBAGENT_PROVIDER_REQUEST_TIMEOUT");
+      };
+      const result = await f.startRuntimeV2Child(f.ports, f.job, new AbortController().signal);
+      assert.equal(result.resourceInterruptionReason, queueReason);
+      assert.match(result.summary, /This child request was not sent/);
+    }
+  } finally {
+    lane.acquireModelLane = acquire;
+  }
+});
 
 test("executionSubagentRunner performs 1-shot report repair after multi-chunk read_file and completes", async () => {
   const f = createRunnerFixture();
@@ -800,4 +918,107 @@ test("executionSubagentRunner handles omitted ModelLaneResourceInterruption in t
   const result = await startRuntimeV2Child(f.ports, f.job, new AbortController().signal);
   assert.equal(result.status, "failed");
   assert.equal(result.report, null);
+});
+
+function findingHandoffs() {
+  const run = { sessionKey: "s", sessionEpoch: 1, turnId: "turn", runId: "parent", parentRunId: null, attemptId: "a" };
+  const jobs = ["left", "right"].map(id => ({
+    id, parentRunId: run.runId, status: "completed",
+    report: { findings: [
+      { evidenceIds: [id + "-1"] }, { evidenceIds: ["inherited"] },
+      { evidenceIds: [id + "-1", id + "-2", "inherited"] }, { evidenceIds: [id + "-1"] },
+    ] },
+  }));
+  const completions = jobs.map((job, i) => ({
+    type: "subagent.completed", run, sequence: i, jobId: job.id, status: job.status,
+    report: job.report, evidence: [1, 2].map(n => ({ id: job.id + "-" + n })),
+  }));
+  const deliveries = completions.map((c, i) => ({
+    type: "subagent.handoff_delivered", run, sequence: 3 - i, jobId: c.jobId, contextEntryId: "child:" + c.jobId,
+    citationPrefix: i ? "B" : "A", evidenceIds: c.evidence.map(e => e.id),
+  })).reverse();
+  const state = { run: { identity: run }, subagents: jobs, events: [...completions, ...deliveries] };
+  function respond(visibleText, extra = {}) {
+    const sourceEvent = {
+      type: "provider.responded", run, eventId: "source-" + state.events.length, sequence: state.events.length,
+      result: { visibleText, toolCalls: [], commentary: "" }, ...extra,
+    };
+    state.events.push(sourceEvent);
+    return handoffApi.runtimeV2SubagentHandoffApplicationDrafts({ state, sourceEvent });
+  }
+  return { jobs, run, state, respond };
+}
+
+test("short references resolve by original job and finding order, not arrival, and shared evidence stays attributable", () => {
+  const { state, respond } = findingHandoffs();
+  const receipts = respond("采用 [A.F3]、A.F1（B.F1）。A.F3");
+  assert.deepEqual(receipts.map(r => [r.jobId, r.findingRefs, r.evidenceIds]), [
+    ["right", ["B.F1"], ["right-1"]],
+    ["left", ["A.F1", "A.F3"], ["left-1", "left-2"]],
+  ]);
+  const valid = event => handoffApi.isValidRuntimeV2SubagentHandoffApplication({ state, event });
+  for (const event of receipts) assert.equal(valid(event), true);
+  for (const forged of [
+    { findingRefs: ["A.F4"] }, { findingRefs: ["B.F1"] }, { findingRefs: ["A.F3", "A.F3"] },
+    { findingRefs: undefined }, { evidenceIds: ["left-1"] }, { evidenceIds: ["right-1"] },
+  ]) assert.equal(valid({ ...receipts[1], ...forged }), false);
+  state.events.push(...receipts);
+  assert.equal(valid(receipts[1]), false);
+  assert.deepEqual(respond("A.F3 A.F1 B.F1 left-1"), []);
+  const [more] = respond("A.F4");
+  assert.deepEqual(more.findingRefs, ["A.F4"]);
+  assert.deepEqual(more.evidenceIds, ["left-1"]);
+  assert.equal(valid(more), true);
+  state.events.push(more);
+  assert.deepEqual(respond("", { type: "projection.published", audience: "final", projection: { markdown: "B.F1 A.F3 A.F4" } }), []);
+});
+
+test("a short reference requires the original parent delivery, exact token, and current child evidence", () => {
+  const { state, respond, run } = findingHandoffs();
+  assert.deepEqual(respond("F1 f1 a.F1 A.F01 A.F10 AA.F1 A.F1.md x/A.F1 A.F1-A.F3 A.F1… A.F2 C.F1 child:123…:E1"), []);
+  assert.deepEqual(respond("A.F1", { sequence: 2 }), []);
+  assert.deepEqual(respond("A.F1", { run: { ...run, attemptId: "another" } }), []);
+  assert.deepEqual(respond("", { type: "command.scheduled", command: { kind: "request_model", payload: { arguments: "A.F1" } } }), []);
+  assert.deepEqual(respond("", { type: "work_plan.sealed", sealedPlan: { draft: { findings: [{ basis: ["A.F1"] }], steps: [] } } }), []);
+  delete state.events[3].citationPrefix;
+  assert.deepEqual(respond("A.F1"), []);
+  const [canonical] = respond("left-1");
+  assert.deepEqual(canonical.evidenceIds, ["left-1"]);
+  assert.equal(canonical.findingRefs, undefined);
+});
+
+test("short prefixes are unique across batches, replay-checked and never granted to degraded results", () => {
+  const { jobs, state, run } = findingHandoffs();
+  const many = Array.from({ length: 28 }, (_, i) => ({ id: String(i), parentRunId: run.runId }));
+  assert.equal(handoffApi.runtimeV2SubagentCitationPrefix(many, many[25]), "Z");
+  assert.equal(handoffApi.runtimeV2SubagentCitationPrefix(many, many[26]), "AA");
+  assert.equal(handoffApi.runtimeV2SubagentCitationPrefix(many, jobs[0]), undefined);
+  const delivery = state.events.pop();
+  const valid = event => handoffApi.isValidRuntimeV2SubagentHandoffDelivery({ state, event });
+  assert.equal(valid(delivery), true);
+  for (const citationPrefix of ["", "B", "AA", "A.F1", "a"]) assert.equal(valid({ ...delivery, citationPrefix }), false);
+  state.events[0].status = "degraded";
+  assert.equal(valid(delivery), false);
+  assert.equal(valid({ ...delivery, citationPrefix: undefined }), true);
+});
+
+test("an approved Plan can adopt execution findings without treating planning drafts as receipts", () => {
+  const { state, respond } = findingHandoffs();
+  state.strategy = "plan";
+  state.workPlan = { status: "pending_review" };
+  assert.deepEqual(respond("Use [A.F1] and right-1 in a tentative plan."), []);
+  const planningResponse = state.events.at(-1);
+  const [sealed] = respond("", { type: "work_plan.sealed",
+    sealedPlan: { draft: { findings: [{ basis: ["right-1"] }], steps: [] } },
+  });
+  assert.equal(sealed.source, "work_plan");
+  assert.deepEqual(sealed.evidenceIds, ["right-1"]);
+  assert.equal(sealed.findingRefs, undefined);
+  state.workPlan.status = "approved";
+  state.events.push({ type: "work_plan.approved", sequence: state.events.length });
+  const [used] = respond("Use [A.F1] in execution.");
+  assert.deepEqual(used.findingRefs, ["A.F1"]);
+  assert.deepEqual(used.evidenceIds, ["left-1"]);
+  const stale = { ...used, sourceEventId: planningResponse.eventId };
+  assert.equal(handoffApi.isValidRuntimeV2SubagentHandoffApplication({ state, event: stale }), false);
 });

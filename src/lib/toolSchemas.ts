@@ -518,9 +518,9 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
           objective: { type: "string", description: "子智能体要独立完成的明确目标" },
           delegation_reason: { type: "string", description: "可选：为什么该任务值得独立委派；省略时由运行时补充中性原因" },
-          evidence_refs: { type: "string", description: "可选协作提案必填。源码审查填写主要目标对应的确切证据 ID。由运行时列出的其他固定候选也可引用回执里的精确工作区文件路径。多个引用以逗号或换行分隔。" },
+          evidence_refs: { type: "string", description: "自主发起只读调查时省略，由子智能体收集证据。选择已列出的审查或其他候选时填写主要目标对应的确切证据 ID，多个引用以逗号或换行分隔。" },
           parent_work: { type: "string", description: "可选协作提案必填。说明子任务运行期间父线程会同时推进的独立工作，并引用已知的父线程目标路径。" },
-          parent_paths: { type: "string", description: "源码审查的可选协作提案必填。填写父线程会继续处理的已读取工作区相对路径，以逗号或换行分隔。与 required_paths 不重叠，最多 6 个。" },
+          parent_paths: { type: "string", description: "父线程并行处理的工作区相对路径。基于已读源码的审查提案需填写已读路径。与 required_paths 不重叠，最多 6 个，以逗号或换行分隔。" },
           success_criteria: { type: "string", description: "可选协作提案必填。描述可判定的具体交付标准，并指明需要引用的证据。" },
           name: { type: "string", description: "可选显示名称，如 Euler；省略时由 MAIN 自动命名" },
           role: { type: "string", description: "可选角色，如 explorer、reviewer、tester、docs" },
@@ -554,13 +554,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "wait_subagents",
-      description: "汇合当前父回合的子智能体。涉及可选子任务时，填写需要的子任务 ID，并说明父线程的哪项后续动作依赖这份交付。",
+      description: "下一步需要子任务结果时再汇合。等待可选只读任务须用 subagent_ids 指定任务，并用 dependency 说明依赖其结果的动作。",
       parameters: {
         type: "object",
         properties: {
-          subagent_ids: { type: "string", description: "可选，逗号分隔的子智能体 ID；省略则等待全部" },
+          subagent_ids: { type: "string", description: "填写 SUBAGENT_STARTED 返回的确切 ID，多个以逗号分隔。仅汇合强制任务或实施任务时可省略。" },
           collaboration_task_ids: { type: "string", description: "可选，逗号分隔的一次性任务 ID；可与 subagent_ids 二选一" },
-          dependency: { type: "string", description: "等待可选子任务必填。描述依赖其交付的具体父线程动作。" },
+          dependency: { type: "string", description: "等待可选只读任务时必填。描述依赖其交付的具体父线程动作。" },
         },
         required: [],
       },

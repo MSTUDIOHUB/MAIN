@@ -16,14 +16,11 @@ import { getToolTarget } from "../../lib/toolTarget";
 import {
   advanceRuntimeV2ChildRecoveryStallLease,
   buildRuntimeV2SubagentReportRepairPrompt,
-  compileRuntimeV2SubagentTextReport,
   RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN,
   runtimeV2ChildRecoveryStallExpired,
   runtimeV2ChildEvidenceId,
   runtimeV2EvidenceVersion,
-  runtimeV2SubagentFailureSummary,
   type RuntimeV2EvidenceReference,
-  type RuntimeV2NormalizedProviderResult,
   type RuntimeV2ChildRecoveryStallLease,
   type RuntimeV2SubagentJob,
 } from "../../lib/runtime-v2";
@@ -69,14 +66,13 @@ import {
   runtimeV2ChildClosedActionLoopDetected,
   runtimeV2ChildClosedObservationLoopDetected,
   runtimeV2ChildDeadlineAt,
-  runtimeV2ChildDeadlineExceeded,
   runtimeV2ChildToolOutputContent,
   runtimeV2ChildTools,
   RuntimeV2ChildDeadlineError,
   VALIDATION_CHILD_TOOL_NAMES,
 } from "./executionSubagentPolicy";
-import { requestRuntimeV2ChildStep } from "./executionSubagentProvider";
-import { ModelLaneResourceInterruption } from "../../lib/modelLaneCoordinator";
+import { requestRuntimeV2ChildStep, type RuntimeV2ChildStepResult } from "./executionSubagentProvider";
+import { asModelLaneResourceInterruption, childFailureResult, completedChildResult } from "./executionSubagentResult";
 
 export {
   boundRuntimeV2ChildToolCalls,
@@ -164,74 +160,6 @@ function inheritedReviewEvidence(
     .slice(-16);
 }
 
-/** Return the interruption error only when the class exists in the loaded module graph. */
-function asModelLaneResourceInterruption(error: unknown): ModelLaneResourceInterruption | null {
-  return typeof ModelLaneResourceInterruption === "function" &&
-      error instanceof ModelLaneResourceInterruption
-    ? error
-    : null;
-}
-
-function completedChildResult(input: {
-  readonly job: RuntimeV2SubagentJob;
-  readonly summary: string;
-  readonly inheritedEvidence: readonly RuntimeV2EvidenceReference[];
-  readonly evidence: readonly RuntimeV2EvidenceReference[];
-  readonly sourceEvidenceIds: ReadonlySet<string>;
-  readonly stagedMutations: readonly RuntimeV2StagedChildMutation[];
-}): RuntimeV2ChildResult {
-  const report = compileRuntimeV2SubagentTextReport({
-    summary: input.summary,
-    evidence: input.evidence,
-    inheritedEvidence: input.inheritedEvidence,
-    sourceEvidence: input.evidence.filter((item) => input.sourceEvidenceIds.has(item.id)),
-  });
-  return {
-    job: input.job,
-    status: "completed",
-    summary: report.summary,
-    report,
-    inheritedEvidence: input.inheritedEvidence,
-    evidence: input.evidence,
-    stagedMutations: input.stagedMutations,
-  };
-}
-
-/** Build the terminal degraded/canceled/failed child result and close child telemetry. */
-function childFailureResult(input: {
-  readonly job: RuntimeV2SubagentJob;
-  readonly signal: AbortSignal;
-  readonly deadlineAt: number;
-  readonly recoveryStalled: boolean;
-  readonly evidence: readonly RuntimeV2EvidenceReference[];
-  readonly inheritedEvidence: readonly RuntimeV2EvidenceReference[];
-  readonly error?: unknown;
-  readonly telemetry?: { closedAt: number | null };
-  readonly now: number;
-}): RuntimeV2ChildResult {
-  const deadlineExceeded = runtimeV2ChildDeadlineExceeded({ signal: input.signal, deadlineAt: input.deadlineAt });
-  const canceled = input.signal.aborted && !deadlineExceeded;
-  const resource = !canceled ? asModelLaneResourceInterruption(input.error)?.causeKind : undefined;
-  const requestRejected = !canceled && classifyProviderRequestFailure(input.error)?.kind === "rejected";
-  const status = canceled ? "canceled" : resource || input.evidence.length > 0 ? "degraded" : "failed";
-  if (input.telemetry) input.telemetry.closedAt = input.now;
-  return {
-    job: input.job,
-    status,
-    ...(resource ? { resourceInterruption: resource } : {}),
-    summary: (requestRejected ? "模型服务拒绝了子任务请求。" : "") + runtimeV2SubagentFailureSummary({
-      canceled,
-      recoveryStalled: input.recoveryStalled,
-      deadlineExceeded,
-      ...(resource ? { resource } : {}),
-      evidence: input.evidence,
-    }),
-    report: null,
-    inheritedEvidence: input.inheritedEvidence,
-    evidence: input.evidence,
-  };
-}
-
 async function runRuntimeV2Child(input: {
   readonly job: RuntimeV2SubagentJob;
   readonly ports: RuntimeV2ExecutionPortsInput;
@@ -303,7 +231,7 @@ async function runRuntimeV2Child(input: {
       input.job.taskKind === "implement"
         ? "You may stage coherent mutation calls matching the assigned operation and exclusive allowed_paths (one multi-file patch or one staged call per target file). Runtime stages each transaction without changing the live workspace; once every target is staged after CHILD_MUTATION_STAGED, cite its evidence ids and conclude. Do not broaden or redesign the parent plan."
         : input.job.taskKind === "review"
-          ? "This child is read-only. Never request or simulate file changes. Verify actual source files rather than trusting summaries, in two stages: (1) Spec compliance—check for missing requirements, behavior drift, or out-of-scope edits against the objective and acceptance criteria; (2) Code quality—check compile/type/interface/inheritance contracts, edge cases, error handling, and whether tests verify real behavior instead of mocks or weak assertions. Format each distinct finding on its own line starting with [BLOCKING] for spec-breaking, compile/type/contract, or acceptance-breaking defects, or [ADVISORY] for clean confirmations and minor notes, citing exact file paths, symbols, or evidence ids."
+          ? "Read only. Focus on the assigned question in the allowed files. (1) Spec compliance — verify the objective and acceptance criteria against source. (2) Code quality — check relevant contracts, edge cases and test coverage. Prioritize material findings. Give one short line per finding with [BLOCKING] for confirmed contract or acceptance failures, [ADVISORY] otherwise, and cite an exact source path or evidence ID on that line. Flag missing scope or external version checks for the parent. Avoid speculative recommendations."
           : "This child is read-only. Never request or simulate file changes.",
       input.job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN
         ? "Read the assigned source file yourself before drawing a conclusion and cite its source receipt. Keep findings advisory and scoped to the exact file."
@@ -311,7 +239,12 @@ async function runRuntimeV2Child(input: {
       input.job.taskKind === "validate" && !input.job.proactiveKey
         ? "You may use the provided finite validation tools. Your result is advisory until the parent validates the final mutation."
         : input.job.taskKind === "implement"
-          ? "Use the provided read/search tools only for the assigned source, then stage one coherent mutation transaction. Final project validation remains the parent's responsibility."
+          ? [
+              input.job.implementationOperation === "create"
+                ? "Stage the new file directly with write_file at its exact assigned path. Runtime checks that the target is absent."
+                : "Use the exact assigned source for each edit or deletion. Read that file if its current version is missing.",
+              "Stay within the assigned files. Parent directories are outside your scope. The parent owns final validation.",
+            ].join(" ")
           : "Use only the provided read/search tools.",
       "When the bounded task is answered, return one concise final summary in ordinary text. Cite supporting sources by their exact file paths or evidence ids. A file path must identify an unambiguous source actually read by this child; cite exact evidence ids for inherited context and other observations.",
       allowAutomaticWorkspaceContext && input.ports.context.workspaceInstructionContext
@@ -358,13 +291,16 @@ async function runRuntimeV2Child(input: {
   );
   let ordinal = 0;
   let reportRepairAttempts = 0;
+  let retryWithoutReasoning: RuntimeV2ChildStepResult["retryWithoutReasoning"];
+  let reasoningRetryUsed = false;
+  let reasonCode: RuntimeV2ChildResult["reasonCode"];
   let recoveryLease: RuntimeV2ChildRecoveryStallLease | null = null;
   let recoveryStalled = false;
   const rejectedClosedActionIdentities = new Set<string>();
   const rejectedClosedObservationFingerprints = new Set<string>();
   try {
     while (!input.signal.aborted && Date.now() < deadlineAt) {
-      let result: RuntimeV2NormalizedProviderResult;
+      let result: RuntimeV2ChildStepResult;
       try {
         result = await requestRuntimeV2ChildStep({
           ...input,
@@ -373,6 +309,7 @@ async function runRuntimeV2Child(input: {
             ? []
             : tools,
           responseMode: "action_or_final",
+          retryWithoutReasoning,
           deadlineAt,
           recoveryOccurrence: recoveryLease?.occurrence || 0,
         });
@@ -386,8 +323,6 @@ async function runRuntimeV2Child(input: {
       }
       const calls = result.toolCalls;
       if (result.diagnostics.length > 0) {
-        // The child hands incomplete work back without manufacturing a
-        // report or replaying a large context through a report-only surface.
         input.ports.logStoreEvent("runtime_v2_subagent_incomplete_response", {
           turnId: input.job.run.turnId,
           runId: input.job.run.runId,
@@ -395,6 +330,34 @@ async function runRuntimeV2Child(input: {
           evidenceCount: evidence.length,
           diagnosticCodes: result.diagnostics.map((item) => item.code),
         });
+        if (result.diagnostics.some(item => item.code === "output_truncated")) {
+          // Never append a partial answer or call. Start from the last complete
+          // observation, once per child, under the original deadline and lane policy.
+          if (result.retryWithoutReasoning && !reasoningRetryUsed && evidence.length > 0 &&
+              !input.signal.aborted && Date.now() < deadlineAt) {
+            reasoningRetryUsed = true;
+            retryWithoutReasoning = result.retryWithoutReasoning;
+            input.ports.logStoreEvent("runtime_v2_subagent_reasoning_retry", {
+              turnId: input.job.run.turnId, runId: input.job.run.runId, parentRunId: input.job.parentRunId,
+              jobId: input.job.id, transport: retryWithoutReasoning.variant, evidenceCount: evidence.length,
+            });
+            messages.push({
+              role: "user",
+              content: [
+                "CHILD_OUTPUT_LIMIT: The previous decision exhausted its output before returning an answer or action.",
+                "Use the retained observations directly. Give a concise answer citing the exact source path or evidence ID for each finding. State any gaps.",
+                input.job.taskKind === "review"
+                  ? "Return the highest-priority findings as plain lines only. Start each line with [ADVISORY] or [BLOCKING], then the full workspace-relative path and line number, then the finding and impact. Repeat the full path on every line. Omit headings, tables, code samples and preambles."
+                  : "",
+                input.job.taskKind === "implement"
+                  ? "If a required target still needs staging, take the next authorized action first. Do not repeat staged changes."
+                  : "Use an allowed tool only if a specific missing fact is essential. Do not repeat the analysis.",
+              ].join(" "),
+            });
+            continue;
+          }
+          reasonCode = "output_truncated";
+        }
         break;
       }
       if (calls.length === 0) {
@@ -449,6 +412,9 @@ async function runRuntimeV2Child(input: {
           break;
         }
       }
+      // A citation correction stays on the recovered decision. Once the
+      // child takes a fresh action, later steps use the normal model settings.
+      retryWithoutReasoning = undefined;
       const acceptedCalls = boundRuntimeV2ChildToolCalls(
         calls,
         completedRuntimeV2ProviderToolCallIdentities(messages),
@@ -499,8 +465,9 @@ async function runRuntimeV2Child(input: {
           name: call.name,
           args: { ...call.arguments },
         })) {
-          appendToolResult(call.id,
-            "TOOL_BLOCKED: this action is outside the child's read-only scope. Choose an allowed bounded action or conclude from inherited evidence.");
+          appendToolResult(call.id, input.job.taskKind === "implement"
+            ? "TOOL_BLOCKED: use only the assigned files and permitted operation. The parent owns any action requiring additional approval."
+            : "TOOL_BLOCKED: this action is outside the child's read-only scope. Choose an allowed bounded action or conclude from inherited evidence.");
           continue;
         }
         if (MUTATION_CHILD_TOOL_NAMES.has(call.name)) {
@@ -721,6 +688,7 @@ async function runRuntimeV2Child(input: {
   } catch (error) {
     return childFailureResult({
       job: input.job,
+      language: input.ports.context.phaseLanguage,
       signal: input.signal,
       deadlineAt,
       recoveryStalled,
@@ -733,6 +701,8 @@ async function runRuntimeV2Child(input: {
   }
   return childFailureResult({
     job: input.job,
+    reasonCode,
+    language: input.ports.context.phaseLanguage,
     signal: input.signal,
     deadlineAt,
     recoveryStalled,

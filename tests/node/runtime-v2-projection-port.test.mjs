@@ -856,6 +856,7 @@ test("V2 child ledger reconciles into ChatArea and Subagents panel lifecycle rec
             sourceEventId: "parent-provider-reference",
             source: "provider_result",
             evidenceIds: [`evidence-${job.id}`],
+            findingRefs: ["A.F1", "A.F2"],
           }]
         : []),
     ]),
@@ -895,6 +896,20 @@ test("V2 child ledger reconciles into ChatArea and Subagents panel lifecycle rec
   assert.ok(runs.every((run) => run.returnedCount === 1));
   assert.ok(runs.every((run) => run.deliveredCount === 1));
   assert.deepEqual(runs.map((run) => run.adoptedCount), [1, 0]);
+  assert.deepEqual(runs.map((run) => run.adoptedFindingCount), [2, 0]);
+  const applied = state.runtimeEvents.find((event) => event.type === "subagent.handoff_applied");
+  assert.deepEqual(applied.findingRefs, ["A.F1", "A.F2"]);
+  const replayed = projectSubagentRuns([
+    ...state.runtimeEvents,
+    { ...applied, receiptId: "second", sourceEventId: "next", findingRefs: ["A.F2", "A.F3"] },
+    { ...applied, receiptId: "foreign", runId: "unrelated", findingRefs: ["A.F4"] },
+    { ...applied, receiptId: "empty", evidenceIds: [], findingRefs: ["A.F5"] },
+  ]);
+  assert.deepEqual(replayed.map((run) => [run.adoptedCount, run.adoptedFindingCount]), [[2, 3], [0, 0]]);
+  const [legacy] = projectSubagentRuns(state.runtimeEvents.map((event) =>
+    event === applied ? { ...event, findingRefs: undefined } : event));
+  assert.equal(legacy.adoptedCount, 1);
+  assert.equal(legacy.adoptedFindingCount, 0);
   assert.equal(
     state.runtimeEvents.filter((event) => event.type === "subagent.created").length,
     2,

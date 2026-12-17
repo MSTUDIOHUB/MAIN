@@ -230,35 +230,27 @@ export function compileRuntimeV2SubagentTextReport(input: {
   readonly inheritedEvidence?: readonly RuntimeV2EvidenceReference[];
   readonly sourceEvidence?: readonly RuntimeV2EvidenceReference[];
 }): RuntimeV2SubagentReportV1 {
-  const sourceIds = citedSourceEvidenceIds(input);
-  const citedEvidence = [
-    ...input.evidence,
-    ...(input.inheritedEvidence || []),
-  ].filter((evidence) =>
-    explicitlyReferencesEvidenceId(input.summary, evidence.id) ||
-    sourceIds.has(evidence.id)
-  );
-  const citeLineEvidence = (line: string, fallbackIds: readonly string[]): string[] => {
-    const lineSourceIds = citedSourceEvidenceIds({ ...input, summary: line });
-    const ids = [...input.evidence, ...(input.inheritedEvidence || [])]
-      .filter((item) => explicitlyReferencesEvidenceId(line, item.id) || lineSourceIds.has(item.id))
+  const citedIds = (statement: string): string[] => {
+    const sourceIds = citedSourceEvidenceIds({ ...input, summary: statement });
+    return [...input.evidence, ...(input.inheritedEvidence || [])]
+      .filter((item) => explicitlyReferencesEvidenceId(statement, item.id) || sourceIds.has(item.id))
       .map((item) => item.id);
-    return ids.length > 0 ? ids : [...fallbackIds];
   };
   const taggedLines = input.summary
     .split("\n")
     .map((line) => line.replace(/^\s*(?:[-*]|\d+\.)\s*/, "").trim())
     .filter((line) => /\[(?:BLOCKING|ADVISORY)\]/i.test(line));
-  const fallbackIds = citedEvidence.map((evidence) => evidence.id);
+  // A tagged finding is handed to the parent independently. A citation in
+  // another finding or a heading cannot substantiate this one.
   const findings = taggedLines.length > 0
     ? taggedLines.map((line) => ({
         severity: /\[BLOCKING\]/i.test(line) ? "blocking" as const : "advisory" as const,
         statement: line,
-        evidence_ids: citeLineEvidence(line, fallbackIds),
+        evidence_ids: citedIds(line),
       }))
     : [{
         statement: input.summary,
-        evidence_ids: fallbackIds,
+        evidence_ids: citedIds(input.summary),
       }];
   return compileRuntimeV2SubagentReport({
     draft: {
@@ -340,14 +332,14 @@ export function buildRuntimeV2SubagentReportRepairPrompt(input: {
     [...input.evidence, ...input.inheritedEvidence].map((item) => item.id).filter(Boolean),
   )].slice(0, 20);
   const statusLine = input.hasPreviousSummary
-    ? "Your previous final summary was rejected because it did not cite retained evidence."
+    ? "Your previous final summary was rejected because a finding did not cite retained evidence."
     : "Your previous final response was empty and could not be accepted.";
   const actionLine = input.hasPreviousSummary
     ? "Preserve your findings and return your final summary without calling new tools."
     : "Return a concise final summary of your findings without calling new tools.";
   const citationLine = readSourcePaths.length > 0
-    ? "Explicitly cite at least one exact workspace-relative file path or evidence ID below:"
-    : "Explicitly cite at least one exact evidence ID below:";
+    ? "Cite an exact workspace-relative path or evidence ID on each finding line. Repeat the full path on each line even for the same file. Omit headings."
+    : "Cite an exact evidence ID on each finding line.";
   return [
     `${statusLine} ${actionLine} ${citationLine}`,
     readSourcePaths.length > 0 ? `Available read source paths: ${readSourcePaths.join(", ")}` : "",

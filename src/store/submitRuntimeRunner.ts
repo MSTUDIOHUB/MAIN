@@ -10,6 +10,7 @@ import {
   resolveRuntimeEngineVersion,
 } from "../lib/runtimeEngineSelection";
 import { computeRuntimeContextBudget, resolveRuntimeContextBudget } from "../lib/runtimeContextBudget";
+import { refreshModelLaneMemorySnapshot } from "../lib/modelLaneCoordinator";
 import { runSubmitRuntimeV2Chat } from "./runtimeV2/chatRunner";
 import { runSubmitRuntimeV2Execute } from "./runtimeV2/executeRunner";
 import { runSubmitRuntimeV2Plan } from "./runtimeV2/planRunner";
@@ -74,7 +75,7 @@ export async function runSubmitRuntime(
   const runtimeContextBudgetPromise = runtimeV2RunnerKind === "chat" && input.context.preparedChatAnswer && !boundPresetId
     ? computeRuntimeContextBudget({ configuredContextLimit: runtimeConfig.local?.contextLimit, providerContextLimit: null,
       modelLoaded: null, availableMemoryBytes: null })
-    : resolveRuntimeContextBudget(runtimeConfig);
+    : resolveRuntimeContextBudget(runtimeConfig, { getSystemMemory: refreshModelLaneMemorySnapshot });
   const rawExplicitReferences =
     input.context.knowledgeReferences || input.context.options?.knowledgeReferencesSnapshot || [];
   const explicitReferences = normalizeKnowledgeReferences(rawExplicitReferences);

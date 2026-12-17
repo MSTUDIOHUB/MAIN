@@ -35,6 +35,7 @@ import type {
 } from "./executionTypes";
 import { stripResidueToolMarkup } from "../../lib/runtime-v2/providerAnswer";
 import { providerAssistantHistory, providerToolResultId } from "./providerChatHistory";
+import { runtimeV2ChildHistoryRestorer } from "./executionSubagentHandoff";
 export { upsertRuntimeV2ContextAnchor } from "./executionProviderAnchors";
 
 /** Restore actual receipts, never execute tools to reconstruct context. */
@@ -75,7 +76,9 @@ export function restoreRuntimeV2ExecutionHistory(live: RuntimeV2LiveExecutionSta
   }));
   const pendingCallIds = new Set((aggregate.pendingToolCalls ?? []).map(call => call.id));
   const hasGuidance = aggregate.events.some(event => event.type === "guidance.admitted");
+  const restoreChild = runtimeV2ChildHistoryRestorer(live, aggregate);
   for (const event of aggregate.events) {
+    if (!approval || event.sequence >= approval.sequence) restoreChild(event);
     if (hasGuidance && event.type === "command.scheduled" && event.command.kind === "request_model") {
       appendRuntimeV2GuidanceHistory(live.messages, aggregate, event.run, event.command.idempotencyKey);
     }
@@ -560,6 +563,7 @@ function systemInstruction(input: RuntimeV2ExecutionPortsInput): string {
     preference: input.context.turnInputContextSignals?.subagentPreference || "unspecified",
     requirement: input.context.turnInputContextSignals?.subagentRequirement,
     language: input.context.phaseLanguage,
+    scope: "execution",
   });
   return [
     "[MAIN RUNTIME V2]",

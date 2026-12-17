@@ -16,6 +16,7 @@ import {
   type RuntimeV2Strategy,
   type RuntimeV2SubagentHandoffApplicationSource,
   type RuntimeV2SubagentJob,
+  type RuntimeV2SubagentResourceReason,
   type RuntimeV2SubagentStatus,
   type RuntimeV2SubagentTelemetry,
   type RuntimeV2TerminalOutcome,
@@ -285,6 +286,7 @@ export type RuntimeV2Event =
       >;
       readonly summary: string;
       readonly resourceInterruption?: "memory" | "provider_capacity";
+      readonly resourceInterruptionReason?: RuntimeV2SubagentResourceReason;
       /** Parent evidence available to a review child. It is not appended to
        * the aggregate again and cannot be counted as child-produced evidence. */
       readonly inheritedEvidence?:
@@ -299,6 +301,8 @@ export type RuntimeV2Event =
       readonly jobId: string;
       readonly contextEntryId: string;
       readonly evidenceIds: readonly string[];
+      /** Present only when this delivery offered scoped short finding references. */
+      readonly citationPrefix?: string;
     })
   | (RuntimeV2EventBase & {
       readonly type: "subagent.handoff_applied";
@@ -306,6 +310,8 @@ export type RuntimeV2Event =
       readonly run: RuntimeV2RunIdentity;
       readonly jobId: string;
       readonly evidenceIds: readonly string[];
+      /** Newly cited report findings. Several can share the same evidence. */
+      readonly findingRefs?: readonly string[];
       readonly sourceEventId: string;
       readonly source:
         RuntimeV2SubagentHandoffApplicationSource;

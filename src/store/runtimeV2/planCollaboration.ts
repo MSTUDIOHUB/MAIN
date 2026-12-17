@@ -12,6 +12,7 @@ import {
 } from "../../lib/runtime-v2";
 import { resolveSubagentCapacityPolicy } from "../../lib/subagents";
 import { createRuntimeV2SchedulerPort } from "./executionSchedulerPort";
+import { runtimeV2SubagentFindingLabel } from "./executionSubagentHandoff";
 import { upsertRuntimeV2ContextAnchor } from "./executionProviderHistory";
 import {
   createRuntimeV2LiveExecutionState,
@@ -96,16 +97,26 @@ export function createRuntimeV2PlanCollaboration(input: {
       const job = aggregate.subagents.find((entry) => entry.id === event.jobId);
       const proposed = job?.proactiveKey && job.sourceToolCallId;
       const delivery = aggregate.events.find(item => item.type === "subagent.handoff_delivered" && item.jobId === event.jobId);
-      const deliveredIds = delivery?.type === "subagent.handoff_delivered" ? new Set(delivery.evidenceIds) : null;
-      if (proposed && !deliveredIds?.size) continue;
-      const evidence = proposed ? event.evidence.filter(item => deliveredIds?.has(item.id)) : event.evidence;
-      const findings = proposed ? event.report.findings.filter(finding => finding.evidenceIds.some(id => deliveredIds?.has(id))) : event.report.findings;
+      const handoff = delivery?.type === "subagent.handoff_delivered" ? delivery : undefined;
+      const deliveredIds = new Set(handoff?.evidenceIds);
+      if (proposed && !deliveredIds.size) continue;
+      const evidence = proposed ? event.evidence.filter(item => deliveredIds.has(item.id)) : event.evidence;
       const evidenceIds = [...new Set(
         evidence.map(item => item.id),
       )];
-      const findingContext = findings.map((finding) =>
-        `Finding: ${finding.statement} (evidence: ${finding.evidenceIds.filter(id => !proposed || deliveredIds?.has(id)).join(", ")})`
-      ).join("\n");
+      const citedStatements = new Map<string, string[]>();
+      const findingContext: string[] = [];
+      for (const [index, finding] of event.report.findings.entries()) {
+        const ids = proposed ? finding.evidenceIds.filter(id => deliveredIds.has(id)) : finding.evidenceIds;
+        if (!ids.length) continue;
+        const label = runtimeV2SubagentFindingLabel(handoff?.citationPrefix, index, ids, deliveredIds);
+        findingContext.push(`Finding: ${label}${finding.statement} (evidence: ${ids.join(", ")})`);
+        for (const evidenceId of ids) {
+          const statements = citedStatements.get(evidenceId) || [];
+          statements.push(finding.statement);
+          citedStatements.set(evidenceId, statements);
+        }
+      }
       upsertRuntimeV2ContextAnchor(live, {
         key: `child:${event.jobId}`,
         content: [
@@ -113,18 +124,10 @@ export function createRuntimeV2PlanCollaboration(input: {
           "Status: completed",
           `Evidence ids: ${evidenceIds.join(", ") || "none"}`,
           ...(proposed ? [] : [`Report: ${event.report.summary}`]),
-          findingContext,
-          "When relying on a child fact, explicitly cite its exact evidence id in the next structured action or final answer.",
+          ...findingContext,
+          "Use full evidence IDs in changes[].basis. Short finding references are for prose only.",
         ].filter(Boolean).join("\n"),
       });
-      const citedStatements = new Map<string, string[]>();
-      for (const finding of findings) {
-        for (const evidenceId of finding.evidenceIds) {
-          const statements = citedStatements.get(evidenceId) || [];
-          statements.push(finding.statement);
-          citedStatements.set(evidenceId, statements);
-        }
-      }
       for (const item of evidence) {
         const statements = citedStatements.get(item.id);
         if (!statements?.length) continue;
@@ -227,11 +230,13 @@ export function createRuntimeV2PlanCollaboration(input: {
         ? resolveSubagentCapacityPolicy(input.runner.get().config)
         : {
             maxActiveRequests: 0,
+            subagentCapacityReason: undefined,
             modelRequestMode: "serialized" as const,
           };
       const decision = {
         subagentPreference: effectivePreference,
         subagentCapacity: subagentPolicy.maxActiveRequests,
+        subagentCapacityReason: subagentPolicy.subagentCapacityReason,
         subagentRequestMode: subagentPolicy.modelRequestMode,
         proactiveCollaboration: deriveProactiveCollaboration({ state: aggregate, preference: effectivePreference,
           capacity: subagentPolicy.maxActiveRequests, requestMode: subagentPolicy.modelRequestMode,

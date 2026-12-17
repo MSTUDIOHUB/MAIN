@@ -124,7 +124,7 @@ export function buildSubagentDelegationGuidance(input: {
   readonly preference: SubagentDelegationPreference;
   readonly requirement?: SubagentRequirement;
   readonly language: "zh" | "en";
-  readonly scope?: "read_only";
+  readonly scope?: "read_only" | "execution";
 }): string {
   if (input.preference === "forbidden") {
     return input.language === "en"
@@ -143,16 +143,19 @@ export function buildSubagentDelegationGuidance(input: {
       : "用户已明确要求本轮委派工作。"
     : input.preference === "preferred"
     ? input.language === "en"
-      ? "The user explicitly prefers collaboration for this turn."
-      : "用户已明确选择本轮优先使用协作。"
+      ? "The user enabled collaboration. Decide whether it would help this turn."
+      : "用户已开启协作，请自主决定本轮是否使用。"
     : input.language === "en"
       ? "Collaboration is available for this turn."
       : "本轮允许按需协作。";
+  const scopeGuidance = input.language === "en"
+    ? "Give each child one independent goal it can verify from the assigned files. The parent checks external documentation and version-specific claims when it has access."
+    : "每个子任务只处理一个能用指定文件核实的独立目标。外部资料可用时，由父线程查阅外部文档并核对版本。";
   if (input.scope === "read_only") {
     const method = input.language === "en"
-      ? "When spawn_subagent is available, delegate a bounded read-only question if an independent result can overlap useful parent work. Use observed project evidence, current available capacity, exact paths, a specific objective, and success criteria. Continue the parent investigation and incorporate relevant child evidence before replying."
-      : "当 spawn_subagent 可用时，依据已观察到的项目证据，主动委派可与父线程工作并行的独立只读问题。按当前可用并发容量，为子智能体指定精确路径、目标和成功标准。父线程继续调查，并在答复前纳入相关子任务证据。";
-    return `${availability} ${method}`;
+      ? "When spawn_subagent is available, give bounded read-only tasks exact paths and success criteria. Let independent work overlap and check returned evidence."
+      : "当 spawn_subagent 可用时，为只读子任务指定精确路径和成功标准。父线程并行推进独立工作，核对返回的证据。";
+    return `${availability} ${scopeGuidance} ${method}`;
   }
   const preferenceMethod = input.requirement === "required"
     ? input.language === "en"
@@ -165,17 +168,25 @@ export function buildSubagentDelegationGuidance(input: {
     ? [
         availability,
         preferenceMethod,
-        "Parallelize bounded investigation, review, or validation when it can overlap useful parent work.",
+        scopeGuidance,
         "Each child receives a curated context capsule—its self-contained objective, relevant exact source/evidence, constraints, and any active implementation contract—not the parent's hidden reasoning or full transcript. Assign enough explicit evidence and boundaries for the child to finish and report independently.",
-        "Delegate implementation only after the parent has an evidence-backed solution: assign a create/modify/delete operation, a concrete implementation plan and success criteria, and every exact non-overlapping file target. Do not grant a directory and let the child choose mutation targets. Each implementation child stages one transaction; Runtime revalidates and commits it at join.",
+        input.requirement === "required"
+          ? "Delegate implementation only after the parent has an evidence-backed solution. Assign a create/modify/delete operation, a concrete implementation plan and success criteria, and every exact non-overlapping file target. Do not grant a directory and let the child choose mutation targets. Runtime revalidates staged changes at join."
+          : input.scope === "execution"
+          ? "Look for a split before reading all sources. A child can investigate one component while you check another. When implement/write is offered, prefer delegating an independent file from the recorded contract or a ready step of the approved plan. Retain separate work, join staged edits and verify the combined result."
+          : "Choose whether to delegate. Optional children are read-only and can gather initial evidence on narrow workspace paths before you read them. Give each child success criteria and describe your independent work.",
         "The parent continues non-dependent work, waits only when a child result becomes a dependency, integrates returned evidence or mutations, and owns final validation and completion. Never delegate merely because the current action failed or is difficult; never split by directory alone or reuse a terminal child.",
       ].join(" ")
     : [
         availability,
         preferenceMethod,
-        "能与主体有效重叠时，可并行委派范围明确的调查、评审或验证。",
+        scopeGuidance,
         "每个子智能体只接收父线程整理的上下文胶囊：可独立理解的目标、相关精确源码/证据、约束和现行实施契约；不会继承父线程隐藏推理或完整对话。分配时必须给足证据和边界，使其能独立完成并回报。",
-        "只有父线程已形成证据化方案后才能委派实现：必须指定 create/modify/delete 操作、具体 implementation_plan、成功标准和每个精确且互不重叠的文件目标；不能只授权目录再让子智能体自行选择修改目标。每个实现子智能体只暂存一个事务，由 Runtime 在汇合时重新校验并提交。",
+        input.requirement === "required"
+          ? "只有父线程已形成证据化方案后才能委派实现。必须指定 create/modify/delete 操作、具体 implementation_plan、成功标准和每个精确且互不重叠的文件目标。不能只授权目录再让子智能体自行选择修改目标。子任务暂存改动，由 Runtime 在汇合时重新校验并提交。"
+          : input.scope === "execution"
+          ? "自主决定是否委派。批量读取前先考虑分工，让子任务自行收集证据，父线程并行排查其他模块。实施契约已记录或已批准计划有可执行步骤时，若工具开放 implement，优先让子任务独占一个可独立修改的文件。父线程继续其他工作，汇合暂存修改后统一验证。"
+          : "自主决定是否委派。可选子任务只读，可以先于父线程在指定路径自行收集证据。请明确成功标准和父线程将并行推进的工作。",
         "父线程继续推进不依赖子结果的工作，只在结果成为依赖时等待，负责整合返回的证据或修改，并承担最终验证与完成。不得因当前动作失败或困难而甩给子智能体，不得只按目录拆分或复用已终止实例。",
       ].join("");
 }
@@ -260,6 +271,7 @@ export function buildTurnIntakeContextBlock(input: {
     preference: subagentPreference,
     requirement: subagentRequirement,
     language: input.language,
+    scope: input.workflowMode === "edit" ? "execution" : undefined,
   });
   if (delegationGuidance) {
     lines.push(`delegation: ${delegationGuidance}`);

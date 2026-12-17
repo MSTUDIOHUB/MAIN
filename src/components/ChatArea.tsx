@@ -4,7 +4,7 @@ import { AUTO_CHAT_WIDTH_PERCENT, normalizeChatWidth } from "../lib/chatLayout";
 import { runtimeV2GuidanceDelivery } from "../lib/runtime-v2/guidance";
 import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { IconArrowUp, IconAt, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconCanvas, IconDiff, IconFile, IconFileText, IconFolder, IconImageIcon, IconLogoM, IconSubagent, IconSubagentClosed, IconTerminal, IconZap } from "./Icons";
+import { IconArrowUp, IconAt, IconBook, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconCanvas, IconDiff, IconFile, IconFileText, IconFolder, IconImageIcon, IconLogoM, IconSubagent, IconSubagentClosed, IconTerminal, IconZap } from "./Icons";
 import StudioHexCheckbox from "./StudioHexCheckbox";
 import TurnTaskProgressCard from "./TurnTaskProgressCard";
 import { renderCompactMarkdownInline, renderCompactMarkdownText } from "./compactMarkdown";
@@ -32,7 +32,7 @@ import { isPlanDocumentAvailable, isPlanPreviewAvailable } from "../lib/planFile
 import { getE2EQuickReplyHandler } from "../lib/e2eHooks";
 import { getDistanceFromBottom, resolveAutoScrollState } from "../lib/chatScroll";
 import { parseMessageContent } from "../lib/messageParser";
-import { displaySkillMentions } from "../lib/skillMentions";
+import { decodeSkillDraft, displaySkillMentions, type SkillMention } from "../lib/skillMentions";
 import { sanitizeAssistantDisplayContent, sanitizeVisibleAssistantText } from "../lib/sanitize";
 import { stripLeakedReasoning } from "../lib/normalizedTurn";
 import {
@@ -57,7 +57,8 @@ import { resolveConversationTurnIntent } from "../lib/runIntent";
 import { formatPlanExecutionProgressSnapshot, summarizePlanExecutionProgressSnapshot } from "../lib/planExecutionRecovery";
 import { type ChatOperationCluster } from "../lib/toolUiGrouping";
 import { buildLiveTurnProcessTimelineModel, buildTurnProcessArchiveModel, type TurnArchiveStep } from "../lib/turnProcessArchive";
-import { getChatFeedbackStatusCopy, normalizeChatFeedbackStatus } from "../lib/chatFeedback";import type { UserContextItem } from "../lib/userContextItems";
+import { getChatFeedbackStatusCopy, normalizeChatFeedbackStatus } from "../lib/chatFeedback";
+import { getMentionPillLabel, type UserContextItem } from "../lib/userContextItems";
 import { AGENT_CONTENT_PREVIEW_CHARS, STREAMING_AGENT_CONTENT_PREVIEW_CHARS, formatTokenCount, getDisplayAgentContent } from "../lib/chat/chatContentPreview";
 import { shouldRetainStageSummary } from "../lib/modelFeedbackDedupe";
 import {
@@ -109,6 +110,7 @@ import {
 } from "../lib/turnPresentation";
 import { buildTypedPlanApprovalIdentity, resolveTypedPlanReviewAuthority } from "../lib/planApprovalIdentity";
 import { isSubagentActiveStatus, projectSubagentRuns } from "../lib/subagents";
+import { useSubagentDisposition } from "./useSubagentDisposition";
 import { getHarnessActionRunId } from "../lib/harnessCrashTelemetry";
 import { getCapsuleLiveActivitySnapshot, subscribeCapsuleLiveActivity } from "../lib/capsuleLiveActivity";
 import { formatCapsuleModelDetailWithProgress } from "../lib/capsuleModelContext";
@@ -185,21 +187,37 @@ function getTurnProcessFontStyle(fontSize: number): React.CSSProperties {
 
 function UserContextPillRow({
   items,
+  skills,
   language,
   onPreviewImage,
 }: {
   items?: UserContextItem[];
+  skills: readonly SkillMention[];
   language: "zh" | "en";
   onPreviewImage: (item: UserContextItem) => void;
 }) {
   const visibleItems = Array.isArray(items) ? items.filter((item) => item?.label) : [];
-  if (visibleItems.length === 0) return null;
+  if (!skills.length && !visibleItems.length) return null;
   const statusLabels = language === "en"
     ? { missing: "File missing", failed: "Read failed", partial: "Partially read", omitted: "Not included" }
     : { missing: "文件缺失", failed: "读取失败", partial: "部分读取", omitted: "未纳入" };
 
   return (
-    <div data-testid="user-context-pill-row" className="mt-2 flex flex-wrap justify-end gap-1.5">
+    <div
+      data-testid="user-context-pill-row"
+      className={`mt-2 flex flex-wrap items-center gap-1.5 first:mt-0 ${skills.length ? "justify-start" : "justify-end"}`}
+    >
+      {skills.map(skill => (
+        <span
+          key={skill.reference}
+          data-testid="user-skill-pill"
+          title={`${language === "en" ? "Skill" : "技能"} · ${skill.name}`}
+          className="inline-flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-full border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] px-2.5 text-xs font-medium text-[var(--surface-text-strong)]"
+        >
+          <IconBook aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--accent-light)]" />
+          <span className="max-w-[200px] truncate">{skill.name}</span>
+        </span>
+      ))}
       {visibleItems.map((item, index) => {
         const isImage = item.kind === "image";
         const isMention = item.kind === "mention";
@@ -207,7 +225,7 @@ function UserContextPillRow({
         const fullPreviewDataUrl = item.previewDataUrl || item.thumbnailDataUrl;
         const canPreview = isImage && !!fullPreviewDataUrl;
         const label = item.label || (language === "en" ? `Image ${index + 1}` : `截图 ${index + 1}`);
-        const displayLabel = isMention ? String(label).replace(/^@\s*/, "") : label;
+        const mention = isMention ? getMentionPillLabel(item, visibleItems) : null;
         const readStatus = statusLabels[item.status] ?? "";
         const statusTitle = readStatus ? `${item.path || label} · ${readStatus}` : item.path || label;
         const content = (
@@ -222,21 +240,38 @@ function UserContextPillRow({
             ) : isImage ? (
               <IconImageIcon className="h-3.5 w-3.5" />
             ) : isMention ? (
-              <IconAt className="h-3.5 w-3.5" />
+              <IconAt className="h-3.5 w-3.5" style={{ color: readStatus ? "inherit" : "var(--accent-light)" }} />
             ) : (
               <IconFile className="h-3.5 w-3.5" />
             )}
-            <span className="max-w-[180px] truncate">{displayLabel}</span>
+            {mention ? (
+              <>
+                <span className="inline-flex min-w-0 max-w-[200px] items-baseline">
+                  <span className="truncate">{mention.stem}</span>
+                  {mention.extension && <span className="max-w-32 shrink-0 truncate">{mention.extension}</span>}
+                </span>
+                {mention.directory && (
+                  <span className="max-w-[116px] truncate text-[11px] font-normal text-[var(--surface-text-muted)]">
+                    · {mention.directory}
+                  </span>
+                )}
+              </>
+            ) : (
+              <span className="max-w-[180px] truncate">{label}</span>
+            )}
             {readStatus && (
-              <span>{readStatus}</span>
+              <span className="shrink-0">{readStatus}</span>
             )}
           </>
         );
         const className = [
-          `inline-flex ${isImage && thumbnailDataUrl ? "h-10" : "h-7"} max-w-full items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-mono transition-colors`,
+          "inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border px-2.5 transition-colors",
+          isMention ? "h-6 text-xs font-medium" : `${isImage && thumbnailDataUrl ? "h-10" : "h-7"} text-[11px] font-mono`,
           readStatus
             ? "border-[rgba(251,191,36,0.28)] bg-[rgba(251,191,36,0.10)] text-[#fbbf24]"
-            : "border-[#27272a] bg-[#09090b] text-[#d4d4d8]",
+            : isMention
+              ? "border-[var(--surface-border)] bg-[var(--surface-2)] text-[var(--surface-text)]"
+              : "border-[#27272a] bg-[#09090b] text-[#d4d4d8]",
           canPreview ? "cursor-pointer hover:border-[#3f3f46] hover:bg-[#18181b] hover:text-white" : "cursor-default",
         ].join(" ");
 
@@ -2446,6 +2481,10 @@ export default function ChatArea({
       ? String(s.planLifecycle.sessionEpoch || "").trim() || null
       : null;
   });
+  const subagentDisposition = useSubagentDisposition(
+    runtimeV2Checkpoints, currentTurnId || conversationTurns[conversationTurns.length - 1]?.id,
+    activeSessionKey, activeSessionEpoch,
+  );
   const visualContextProgressByTurnId = useMemo(() => {
     const latestByTurnId = new Map<string, { timestampMs: number; progress: any }>();
     const terminalAtByTurnId = new Map<string, number>();
@@ -3265,6 +3304,7 @@ export default function ChatArea({
 
   const renderBlock = (block, index, ownerTurn?: ConversationTurn) => {
     if (block.type === "user") {
+      const { text: userText, skills } = decodeSkillDraft(block.content || "");
       const existingContextItems = Array.isArray(block.contextItems) ? block.contextItems : [];
       const blockImages = Array.isArray(block.images)
         ? block.images.filter((dataUrl: unknown): dataUrl is string => typeof dataUrl === "string" && dataUrl.length > 0)
@@ -3329,7 +3369,7 @@ export default function ChatArea({
                 )}
               </div>
             )}
-            {block.content && (
+            {userText && (
               <div
                 data-testid="user-message-content"
                 className="whitespace-pre-wrap break-words leading-relaxed text-[#e4e4e7]"
@@ -3338,11 +3378,12 @@ export default function ChatArea({
                   lineHeight: `${Math.max(22, Math.round(resolvedChatFontSize * 1.7))}px`,
                 }}
               >
-                {renderChatFileReferences(displaySkillMentions(block.content), currentWorkspace)}
+                {renderChatFileReferences(displaySkillMentions(userText), currentWorkspace)}
               </div>
             )}
             <UserContextPillRow
               items={userContextItems}
+              skills={skills}
               language={language}
               onPreviewImage={setPreviewImageItem}
             />
@@ -4928,7 +4969,7 @@ export default function ChatArea({
             </button>
           )}
 
-          {subagentRuns.length > 0 && (
+          {(subagentRuns.length > 0 || subagentDisposition || preferSubagents || rightPanelTab === "subagents") && (
             <button
               data-testid="top-subagents-panel-button"
               onClick={() => togglePanelTab("subagents")}

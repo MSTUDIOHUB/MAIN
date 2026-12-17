@@ -2,7 +2,7 @@ import type { AgentMessage } from "../../lib/agentMessages";
 import { buildRuntimeLanguageDirective } from "../../lib/languageContract";
 import { acquireModelLane, ModelLaneResourceInterruption } from "../../lib/modelLaneCoordinator";
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
-import { deriveBudgetedStreamSettings } from "../../lib/providerLaneSettings";
+import { deriveBudgetedStreamSettings, deriveProviderAdapterCapabilities } from "../../lib/providerLaneSettings";
 import { boundRuntimeMessagesToContext } from "../../lib/runtimeContextBudget";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
 import { isStreamOutputLimited, streamChatCompletion } from "../../lib/streaming";
@@ -12,12 +12,15 @@ import {
   isRequiredToolChoiceCompatibilityErrorMessage,
 } from "../../lib/providerCompatibility";
 import {
+  hasRuntimeV2ToolMarkup,
   isRuntimeV2ProviderProtocolError,
   normalizeProviderResponseV1,
   recordProviderTransportAttempt,
   RuntimeV2ProviderProtocolError,
   runtimeV2ProviderProtocolErrorAllowsTransportFallback,
+  runtimeV2SubagentResourceReason,
   selectNextProviderTransportAttempt,
+  type ProviderTransportAttempt,
   type RuntimeV2NormalizedProviderResult,
   type RuntimeV2SubagentJob,
   type RuntimeV2TransportVariant,
@@ -46,6 +49,19 @@ export type RuntimeV2ChildResponseMode =
   | "action_or_final"
   | "report_required";
 
+export interface RuntimeV2ChildStepResult extends RuntimeV2NormalizedProviderResult {
+  /** Preserve the negotiated transport when a fresh decision can omit reasoning. */
+  readonly retryWithoutReasoning?: ProviderTransportAttempt;
+}
+
+/** This instruction stays after source observations and any citation correction.
+ * It constrains the shape of a review, never the number of findings or tool use. */
+function reviewLineFormat(language: "zh" | "en"): string {
+  return language === "zh"
+    ? "审查报告只输出逐行发现，每条独占一行，格式为 [ADVISORY] 完整相对路径:行号 问题、影响与建议。确认违反契约时用 [BLOCKING]。每行都要从该条对应的读取结果中原样复制完整项目相对路径，同一文件也重复写全。仅有继承资料或其他工具结果时，改用该条的完整证据 ID。不写标题、表格、示例或重复总结。"
+    : "For the final review, write one plain line per finding in the form [ADVISORY] full/relative/path:line issue, impact and recommendation. Use [BLOCKING] for confirmed contract failures. Copy the complete workspace-relative path from the matching read on every line, even for the same file. For inherited or other observations use the exact evidence ID. Omit headings, tables, examples and repeated summaries.";
+}
+
 /** One bounded child-model decision. Transport negotiation and lane telemetry
  * live outside the child evidence/effect loop so neither module becomes a
  * second orchestration super-module. */
@@ -58,7 +74,8 @@ export async function requestRuntimeV2ChildStep(input: {
   readonly signal: AbortSignal;
   readonly deadlineAt: number;
   readonly recoveryOccurrence: number;
-}): Promise<RuntimeV2NormalizedProviderResult> {
+  readonly retryWithoutReasoning?: ProviderTransportAttempt;
+}): Promise<RuntimeV2ChildStepResult> {
   const profile = {
     ...baseProviderProfile(input.ports.get()),
     requiredToolChoice: input.responseMode === "report_required",
@@ -72,7 +89,7 @@ export async function requestRuntimeV2ChildStep(input: {
   };
   let lastError: unknown = null;
   while (Date.now() < input.deadlineAt) {
-    const attempt = selectNextProviderTransportAttempt(profile, epoch);
+    const attempt = input.retryWithoutReasoning ?? selectNextProviderTransportAttempt(profile, epoch);
     if (!attempt) break;
     epoch = recordProviderTransportAttempt(epoch, attempt);
     const remainingMs = Math.max(1, input.deadlineAt - Date.now());
@@ -82,7 +99,12 @@ export async function requestRuntimeV2ChildStep(input: {
         {
           role: "system" as const,
           runtimeSystemOrigin: "main_runtime_v2" as const,
-          content: buildRuntimeLanguageDirective(input.ports.context.phaseLanguage),
+          content: [
+            buildRuntimeLanguageDirective(input.ports.context.phaseLanguage),
+            input.job.taskKind === "review" && input.responseMode === "action_or_final" &&
+              input.messages.some(message => message.role === "tool")
+              ? reviewLineFormat(input.ports.context.phaseLanguage) : "",
+          ].filter(Boolean).join("\n"),
         },
         ...(input.responseMode === "action_or_final" &&
             input.recoveryOccurrence > 0
@@ -118,6 +140,7 @@ export async function requestRuntimeV2ChildStep(input: {
         : requestMessages;
       let streamedText = "";
       const state = input.ports.get();
+      const settings = deriveBudgetedStreamSettings(state.config, budget);
       const requestTokenBudget = Math.max(
         2_048,
         Math.ceil(
@@ -145,7 +168,7 @@ export async function requestRuntimeV2ChildStep(input: {
         );
       }
       let lane: Awaited<ReturnType<typeof acquireModelLane>> | null = null;
-      let memoryWait = false;
+      let memoryWait: string | undefined;
       const releaseLane = () => {
         const activeLane = lane;
         if (!activeLane) return;
@@ -176,8 +199,13 @@ export async function requestRuntimeV2ChildStep(input: {
                 ? { optionalOverlap: true as const } : {}),
               signal: requestController.signal,
               onDebugEvent: (event, data) => {
-                if (event === "model_lane_admission") memoryWait = data.decision === "queued" &&
-                  (data.queueReason === "memory_reserve" || data.queueReason === "memory_probe_unavailable");
+                if (event === "model_lane_admission") {
+                  const reason = data.queueReason;
+                  memoryWait = data.decision === "queued" &&
+                    (reason === "memory_reserve" || reason === "memory_probe_unavailable" ||
+                     reason === "memory_pressure_warning" || reason === "memory_pressure_critical")
+                    ? reason : undefined;
+                }
                 input.ports.logStoreEvent(event, {
                   turnId: input.job.run.turnId,
                   runId: input.job.run.runId,
@@ -198,10 +226,9 @@ export async function requestRuntimeV2ChildStep(input: {
             try {
               return await streamChatCompletion(
                 boundedRequestMessages,
-                deriveBudgetedStreamSettings(
-                  state.config,
-                  budget,
-                ),
+                input.retryWithoutReasoning
+                  ? { ...settings, reasoningRequest: "off", preserveAssistantReasoning: false }
+                  : settings,
                 {
                   contextAudit: runtimeV2ProviderContextAudit({
                     runId: input.job.run.runId,
@@ -261,7 +288,7 @@ export async function requestRuntimeV2ChildStep(input: {
         // from an incomplete response, including a partially streamed call.
         const outputTruncated = isStreamOutputLimited(wire);
         let normalized: RuntimeV2NormalizedProviderResult = outputTruncated ? {
-          visibleText: wire.semanticContent || streamedText,
+          visibleText: wire.semanticContent ?? streamedText,
           toolCalls: [],
           usage: wire.usage,
           diagnostics: [{
@@ -315,10 +342,24 @@ export async function requestRuntimeV2ChildStep(input: {
         const visibleText = sanitizeAssistantDisplayContent(
           normalized.visibleText || "",
         ).trim();
+        const actionText = (wire.actionableContent ?? wire.content ?? streamedText).trim();
+        const interruptedReasoning = outputTruncated && wire.clientStopReason !== "action_char_limit" &&
+          !!wire.reasoningContent?.trim() && !wire.protocolViolation &&
+          !wire.toolCalls.length && !wire.protocolActualToolCalls?.length &&
+          wire.streamDiagnostics?.firstToolElapsedMs == null;
+        const reasoningOnly = interruptedReasoning && !visibleText && !actionText;
+        // A native read-only review can run out of space just after it starts
+        // writing prose. Discard all fragments and retry from complete evidence
+        // under the same one-shot guard. Never replay an unfinished tool action.
+        const reviewTextTruncated = interruptedReasoning && wire.finishReason === "length" &&
+          !wire.clientStopReason && !attempt.textEnvelope && input.job.taskKind === "review" &&
+          input.job.accessMode !== "write" && !!visibleText && actionText === visibleText &&
+          !hasRuntimeV2ToolMarkup(actionText);
         if (outputTruncated) {
           input.ports.logStoreEvent("runtime_v2_subagent_output_truncated", {
             turnId: input.job.run.turnId,
             runId: input.job.run.runId,
+            parentRunId: input.job.parentRunId,
             jobId: input.job.id,
             transport: attempt.variant,
             finishReason: wire.finishReason || null,
@@ -327,6 +368,8 @@ export async function requestRuntimeV2ChildStep(input: {
             maxOutputTokens,
             visibleTextChars: visibleText.length,
             reasoningChars: String(wire.reasoningContent || "").length,
+            reasoningOnly,
+            reviewTextTruncated,
             partialToolCalls: wire.toolCalls.length,
           });
         }
@@ -392,14 +435,18 @@ export async function requestRuntimeV2ChildStep(input: {
         const providerToolCallIds = mapProviderToolCallIds(replay, wire.toolCalls, toolCalls);
         return {
           ...normalized,
-          visibleText,
+          visibleText: outputTruncated ? "" : visibleText,
           toolCalls,
+          ...((reasoningOnly || reviewTextTruncated) && input.responseMode === "action_or_final" &&
+              !input.retryWithoutReasoning && settings.reasoningRequest !== "off" &&
+              deriveProviderAdapterCapabilities(settings).reasoningToggle
+            ? { retryWithoutReasoning: attempt } : {}),
           ...(replay ? { providerAssistantReplay: replay } : {}),
           ...(providerToolCallIds ? { providerToolCallIds } : {}),
         };
       } catch (error) {
         if (memoryWait && (error instanceof Error ? error.message : String(error)) === RUNTIME_V2_SUBAGENT_PROVIDER_TIMEOUT_ERROR) {
-          throw new ModelLaneResourceInterruption("memory", "memory reserve did not recover before the child deadline");
+          throw new ModelLaneResourceInterruption("memory", memoryWait);
         }
         throw error;
       } finally {
@@ -414,7 +461,7 @@ export async function requestRuntimeV2ChildStep(input: {
       if (error instanceof ModelLaneResourceInterruption) {
         input.ports.logStoreEvent("runtime_v2_subagent_resource_interrupted", {
           sessionKey: input.job.run.sessionKey, turnId: input.job.run.turnId, runId: input.job.run.runId,
-          jobId: input.job.id, cause: error.causeKind, reason: error.message,
+          jobId: input.job.id, cause: error.causeKind, reason: runtimeV2SubagentResourceReason(error.reason) ?? null,
         });
         throw error;
       }
@@ -442,7 +489,7 @@ export async function requestRuntimeV2ChildStep(input: {
         });
         throw lastError;
       }
-      const fallbackAllowed =
+      const fallbackAllowed = !input.retryWithoutReasoning &&
         runtimeV2ProviderProtocolErrorAllowsTransportFallback(
           lastError,
           {

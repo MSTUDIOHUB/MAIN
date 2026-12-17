@@ -418,6 +418,9 @@ async function performRuntimeV2ProviderRequest(
     projectBaselineFingerprint: input.ports.context.projectBaselineContext?.fingerprints.overall || null, toolChoice: effectiveToolChoice || null,
     collaborationAllowed: input.command.payload.collaborationAllowed === true, collaborationPreferred: input.command.payload.collaborationPreferred === true,
     spawnSubagentAvailable: toolNames.has("spawn_subagent"), proactiveCollaborationSkipReason: latestRuntimeV2ProactiveSkipReason(aggregate) ?? null,
+    subagentCapacityReason: input.command.payload.subagentCapacityReason ?? null,
+    subagentImplementationAvailable: providerTools.some(tool => tool.function.name === "spawn_subagent" &&
+      !!tool.function.parameters.properties.implementation_plan),
     proactiveCollaborationCandidateCount: Array.isArray(input.command.payload.delegationHints) ? input.command.payload.delegationHints.length : 0,
     proactiveCollaborationSourceTargetCount: Array.isArray(input.command.payload.delegationSourceTargets) ? input.command.payload.delegationSourceTargets.length : 0,
     collaborationRequestMode: String(input.command.payload.collaborationRequestMode || "serialized"),

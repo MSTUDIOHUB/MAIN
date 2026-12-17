@@ -227,7 +227,7 @@ export function allAllowedTargetsStaged(
   );
 }
 
-/** Two-phase atomic batch commit for 1+ staged mutations from an `implement` child.
+/** Two-phase batch commit for 1+ staged mutations from an `implement` child.
  * Phase 1 validates authority, scope, permissions, preflight, and live disk versions
  * across the entire batch before Phase 2 writes any target to disk. */
 export async function commitRuntimeV2StagedBatch(input: {
@@ -264,6 +264,10 @@ export async function commitRuntimeV2StagedBatch(input: {
     : null;
   const workspace = input.ports.context?.runWorkspace || aggregate?.turn.workspaceKey || "";
   const activeChildJobs = aggregate?.subagents || [];
+  const optionalImplementation = !!input.job.sourceToolCallId && aggregate?.events.some(event =>
+    event.type === "command.scheduled" && event.run.runId === input.job.parentRunId &&
+    event.command.kind === "schedule_subagents" && event.command.payload.toolCallId === input.job.sourceToolCallId &&
+    event.command.payload.optionalImplementation === true);
   const prepared: PreparedSubagentStagedCommit[] = [];
 
   for (const staged of input.stagedList) {
@@ -293,6 +297,7 @@ export async function commitRuntimeV2StagedBatch(input: {
 
     const authDecision = authorizeRuntimeV2WriteDelegation({
       aggregate,
+      optionalImplementation,
       approved,
       workspace,
       taskKind: input.job.taskKind || "implement",

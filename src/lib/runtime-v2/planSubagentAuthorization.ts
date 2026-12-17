@@ -4,6 +4,8 @@ import {
 } from "../workspacePaths";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2SubagentJob } from "./contracts";
+import { deriveRuntimeV2ExecutionContractRevisions } from "./executionContract";
+import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
 import {
   deriveRuntimeV2PlanExecutionFrontier,
   deriveRuntimeV2PlanSourceFreshness,
@@ -118,6 +120,35 @@ function formatDelegableScope(
   return "No remaining ready write targets are currently delegable.";
 }
 
+/** Only advertise outstanding work. The scheduler still checks the actual
+ * request's source coverage, and the parent checks permission again at join. */
+export function optionalImplementationTargets(state: TurnAggregateV1, excludeJobId?: string) {
+  const restrictions = [...state.objective.capabilityRestrictions || [], ...state.objective.approvalRequiredCapabilities || []];
+  const run = state.run;
+  if (run?.status !== "running" || !["observing", "acting", "validating"].includes(state.phase) ||
+    restrictions.includes("workspace_write") || restrictions.includes("workspace_read")) return [];
+  const jobs = state.subagents.filter(job => job.parentRunId === run.identity.runId &&
+    job.id !== excludeJobId && (job.status === "queued" || job.status === "running"));
+  const free = (target: string) => !jobs.some(job => job.allowedPaths.some(path => writePathsOverlap(path, target)));
+  const plan = state.sealedWorkPlan;
+  if (state.strategy === "plan" && plan && state.planReviewCommit) {
+    return delegableReadyStepsForAggregate(state, jobs).flatMap(step => {
+      const source = plan.draft.steps[step.stepIndex];
+      const assignment = source?.targets.length === 1 ? source : undefined;
+      return step.targets.filter(free).map(target => ({ target, operation: step.operation, assignment }));
+    });
+  }
+  if (state.strategy !== "execute" || state.workPlan) return [];
+  const revisions = deriveRuntimeV2ExecutionContractRevisions(state);
+  const contract = revisions[revisions.length - 1];
+  if (!contract) return [];
+  const { pendingTargets } = deriveRuntimeV2ExecutionContractMutationCoverage(state, revisions);
+  return contract.changes.flatMap(change => change.operation === "preserve" ? [] :
+    change.targets.filter(target => pendingTargets.includes(target) && free(target)).map(target => ({
+      target, operation: change.operation, assignment: change.targets.length === 1 ? change : undefined,
+    })));
+}
+
 export function authorizeRuntimeV2WriteDelegation(input: {
   readonly aggregate: TurnAggregateV1 | null;
   readonly approved?: {
@@ -137,6 +168,7 @@ export function authorizeRuntimeV2WriteDelegation(input: {
   }[];
   readonly skipSourceCoverageCheck?: boolean;
   readonly excludeJobId?: string;
+  readonly optionalImplementation?: boolean;
   readonly directExecuteScope?: {
     readonly hasContract: boolean;
     readonly validationCorrectionActive: boolean;
@@ -195,6 +227,18 @@ export function authorizeRuntimeV2WriteDelegation(input: {
       message: `Write paths overlap active implementation child ${lockedBy.id} (${lockedBy.allowedPaths.join(", ")}). ${formatDelegableScope(readySteps, readyTargets)}`,
       readySteps,
       readyTargets,
+    };
+  }
+
+  // A changed parent contract or correction window cannot expand a model's
+  // original assignment. Repeat this check at admission and before writing.
+  if (input.optionalImplementation && (!aggregate || input.allowedPaths.length !== 1 ||
+      !optionalImplementationTargets(aggregate, input.excludeJobId).some(item =>
+        item.operation === input.implementationOperation && item.target === input.allowedPaths[0]))) {
+    return {
+      allowed: false, reasonCode: "invalid_write_contract",
+      message: "The assigned file and operation must still match a pending contract target or ready approved plan step.",
+      readySteps, readyTargets,
     };
   }
 
