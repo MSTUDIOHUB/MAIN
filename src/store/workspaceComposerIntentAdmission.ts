@@ -27,6 +27,7 @@ export interface WorkspaceComposerIntentSnapshot {
   readonly mainModeKey: MainModeKey;
   /** Inline history actions submit their own payload without consuming the current draft. */
   readonly fromHistory?: true;
+  readonly editedTurnId?: string;
   readonly lockedComposerIntent: MainIntentShortcut | null;
   readonly lockedComposerGrill?: boolean;
   readonly lockedComposerRules?: boolean;
@@ -190,6 +191,8 @@ export function acceptWorkspaceComposerInstruction<TAcceptance>(
     knowledgeReferences: (input.payloadSnapshot.knowledgeReferences || []).map(reference => ({ ...reference })),
     source: "composer",
     ...(dispatchHints ? { dispatchHints: input.intentSnapshot?.fromHistory
-      ? { ...dispatchHints, fromHistory: true } : dispatchHints } : {}),
+      ? { ...dispatchHints, fromHistory: true,
+          ...(input.intentSnapshot.editedTurnId ? { editedTurnId: input.intentSnapshot.editedTurnId } : {}) }
+      : dispatchHints } : {}),
   });
 }

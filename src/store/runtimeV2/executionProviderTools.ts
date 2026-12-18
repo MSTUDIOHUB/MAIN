@@ -212,7 +212,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     );
   }
   if (mode === "analyze") {
-    const readCandidates = !String(input.ports.context.runWorkspace || "").trim()
+    const readCandidates = !hasWorkspace
       ? input.available.filter((definition) => {
           const name = definition.function.name;
           return RUNTIME_V2_ATTACHMENT_READ_TOOL_NAMES.has(name) ||
@@ -224,6 +224,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       : available.filter((definition) => {
           const name = definition.function.name;
           return RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES.has(name) ||
+            name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME ||
             WORKSPACE_SESSION_READ_TOOL_NAMES.has(name) ||
             knowledgeTool(name) ||
             RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(name) ||
@@ -236,7 +237,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       prompt: objectiveText,
       // Runtime admission already checked collaboration, capacity and runway.
       // Tool discovery must not hide that admitted capability from this request.
-      alwaysInclude: new Set([...collaboration, ...globalNetworkTools, ...activeKnowledgeTools, ...visibleObservations,
+      alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, ...globalNetworkTools, ...activeKnowledgeTools, ...visibleObservations,
         ...(hasWorkspace && !input.ports.context.turnInputContextSignals?.mentionedFilePaths?.length &&
             !input.ports.context.turnInputContextSignals?.attachedFilePaths?.length ? ["get_project_skeleton"] : [])]),
     });
@@ -282,7 +283,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const selected = input.discovery ? executeCandidates : filterToCoreAndUnlockedTools(executeCandidates, {
     sessionKey,
     prompt: objectiveText,
-    alwaysInclude: new Set([...collaboration, ...(contract ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
+    alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
+      ...(contract ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
       ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
       ...globalNetworkTools, ...activeKnowledgeTools,
       ...visibleObservations, ...executeCandidates.map(tool => tool.function.name).filter(isMcpEffect),
@@ -299,7 +301,6 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
         tool => tool.function.name === name && !selected.includes(tool),
       );
       const hints = [
-        deferred(UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) && "update_tasks tracks steps",
         deferred(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) && "record_execution_contract defines checks and changes for staged delegation",
         deferred(ASK_USER_QUESTIONS) && "ask_user_questions resolves user decisions",
       ].filter(Boolean);

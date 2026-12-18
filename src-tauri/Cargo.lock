@@ -4544,7 +4544,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-app"
-version = "2.6.2"
+version = "2.6.3"
 dependencies = [
  "base64 0.22.1",
  "flate2",

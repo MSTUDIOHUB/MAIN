@@ -170,6 +170,13 @@ function compilerTargetVersion(version: string | null) {
   return current === "deleted" ? null : current;
 }
 
+// Only native prerequisite failures are independent of C# source versions.
+// Transient failures, unscoped receipts and compiler verdicts never carry over.
+function missingCSharpPrerequisite(result?: UnityCompilationResult) {
+  return result?.source === "dotnet_roslyn" && result.status === "unavailable" && !!result.projectRoot &&
+    /^DOTNET_(?:REFERENCE|PROJECT|SDK)_UNAVAILABLE:/.test(result.message ?? "");
+}
+
 function computeUnityEditorCheck(aggregate: TurnAggregateV1, kind: UnityEditorCheckKind) {
   const run = aggregate?.run;
   if (!run || (aggregate.strategy !== "execute" &&
@@ -208,7 +215,13 @@ function computeUnityEditorCheck(aggregate: TurnAggregateV1, kind: UnityEditorCh
     // Retire the verdict, keeping the original version checks and edit evidence.
     let recheck = !!receipt && event.type === "tool.completed" &&
       runtimeV2ToolMayChangeWorkspace(scheduled.get(event.idempotencyKey), event);
-    for (const item of event.type === "tool.completed" ? runtimeV2ObservedWorkspaceVersions(event) : []) {
+    const observed = event.type === "tool.completed" ? runtimeV2ObservedWorkspaceVersions(event) : [];
+    if (missingCSharpPrerequisite(receipt?.result)) {
+      recheck = event.type === "guidance.admitted" || event.type === "run.resumed" ||
+        [...changed, ...observed].some(item => !/\.cs$/i.test(item.target)) ||
+        (recheck && event.type === "tool.completed" && (event.status === "succeeded" || event.failureReasonCode === "workspace_rollback_incomplete"));
+    }
+    for (const item of observed) {
       const path = normalizeValidationWorkspaceCwd(item.target, workspace);
       const version = compilerTargetVersion(item.version);
       if (path && versions.has(path) && version !== undefined && versions.get(path) === compilerTargetVersion(item.previousVersion)) {
@@ -318,8 +331,10 @@ function computeUnityEditorCheck(aggregate: TurnAggregateV1, kind: UnityEditorCh
     receipt = { ...receipt, result: { status: "unavailable", source: "dotnet_roslyn", kind,
       message: "DOTNET_INVALID_RECEIPT: invalid compiler scope or version." } };
   }
-  const effectiveReceipt = receipt?.boundary === sequence
-    ? receipt
+  const effectiveReceipt = receipt && (receipt.boundary === sequence ||
+    (missingCSharpPrerequisite(receipt.result) && useStaticCSharpCompiler(aggregate, targets) &&
+      targets.every(path => unityCheckTargetInProject(path, receipt!.result.projectRoot))))
+    ? { ...receipt, boundary: sequence }
     : notUnityProjectReceipt && targets.every(path => unityCheckTargetInProject(path, notUnityProjectReceipt.result.projectRoot))
       ? { boundary: sequence, ...notUnityProjectReceipt }
       : undefined;

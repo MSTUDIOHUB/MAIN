@@ -12059,6 +12059,18 @@ test("guidance keeps assignment text outside source rows and avoids instructions
   assert.doesNotMatch(fragment, /update_tasks|mcs|only when a real project validator/);
 });
 
+test("Analyze distinguishes work to take over from child work still in flight", () => {
+  const prompt = providerRequest.providerModeInstruction({ payload: {
+    mode: "analyze", activeSubagents: [{ id: "reading", objective: "Review caches" }],
+    failedSubagents: [{ id: "closed", objective: "Check cleanup", summary: "No report" }],
+  } }, "", { hasReadFile: true, hasWaitSubagents: true, turnTasksAnchor: "Existing checklist" });
+  assert.match(prompt, /reading.*Review caches/);
+  assert.match(prompt, /Check cleanup.*No report/);
+  assert.match(prompt, /take over/i);
+  assert.match(prompt, /independent work.*wait_subagents/i);
+  assert.match(prompt, /Existing checklist/);
+});
+
 test("providerModeInstruction gates collaboration hints on live activeSubagents, capacity, and allSubagentsSettled", () => {
   const activeInstruction = providerRequest.providerModeInstruction({
     payload: {
@@ -12096,8 +12108,7 @@ test("providerModeInstruction gates collaboration hints on live activeSubagents,
   }, "", { hasMutation: true, hasWaitSubagents: true });
   assert.match(staged, /staged edit worker-a/);
   assert.doesNotMatch(staged, /worker-a \(worker-a\)/);
-  assert.doesNotMatch(activeInstruction, /continue independent parent work|continue directly/i);
-  assert.match(activeInstruction, /next decision needs the report.*wait_subagents/i);
+  assert.match(activeInstruction, /independent work.*wait_subagents.*only/i);
   assert.match(activeInstruction, /optional read-only.*subagent_ids.*dependency/i);
   const wait = executionToolDefinitions.runtimeV2ToolDefinitions().find(tool => tool.function.name === "wait_subagents");
   assert.match(wait.function.description, /可选只读.*subagent_ids.*dependency/);

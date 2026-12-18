@@ -108,10 +108,12 @@ export function deriveReadOnlyRecoveryWindow(state: TurnAggregateV1, policy: {
     // source/acceptance evidence. In particular, time spent joining a child
     // must not consume the parent's semantic-recovery lease. A failed child
     // also returns its obligation to the parent, even with no source receipt.
-    if (event.type === "subagents.scheduled" || event.type === "subagent.handoff_delivered") {
+    // A status-only join has no handoff. Completion and delivery settle
+    // the same job once, whether or not a citable report was produced.
+    if (event.type === "subagents.scheduled" || event.type === "subagent.completed" || event.type === "subagent.handoff_delivered") {
       const keys = event.type === "subagents.scheduled"
         ? event.jobs.map((job) => `child-scheduled:${job.id}`)
-        : [`child-delivered:${event.jobId}`, ...event.evidenceIds.map((id) => `child:${event.jobId}:${id}`)];
+        : [`child-settled:${event.jobId}`];
       if (keys.some((key) => !seen.has(key))) { occurrence = 0; discoveryPending = false; }
       keys.forEach((key) => seen.add(key));
       continue;

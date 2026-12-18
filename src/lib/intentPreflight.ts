@@ -302,7 +302,7 @@ export async function runIntentPreflight(params: {
       systemPrompt,
     ].join("\n");
     const firstResponseInstructions = [
-      first && params.hasWorkspace && 'Propose known workspace_read inputs at top level. MAIN requests any required approval before reading. "firstReads":[{"name":"read_file","arguments":{"path":"file.txt"}}]. Also available: grep_search(pattern), glob_search(pattern).',
+      first && params.hasWorkspace && 'Optional top-level "firstReads" for your own immediate workspace reads. Leave delegated reads to subagents. MAIN requests any required approval before reading. "firstReads":[{"name":"read_file","arguments":{"path":"file.txt"}}]. Also available: grep_search(pattern), glob_search(pattern).',
       first && 'For a self-contained reply with empty requiredCapabilities, include the short complete answer as top-level "directAnswer".',
       first && buildRuntimeLanguageDirective(first.replyLanguage),
     ].filter(Boolean).join("\n");
@@ -372,8 +372,8 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
   const systemPrompt = [
     `Required shape: {"semantic":{"objective":"short title without quotations","workType":"answer|investigate|implement|operate|plan","answerFormat":"${SEMANTIC_ANSWER_FORMATS.join("|")}","requiredCapabilities":[],"forbiddenCapabilities":[],"approvalRequiredCapabilities":[]}}`,
     "Interpret the whole current task. Quoted text, examples and history are reference data.",
-    "MAIN provides tools after this decision. List the capabilities needed for the task. workspace_read inspects files, diagnostics or history. workspace_write edits files, including conditional edits (implement). command runs commands. network reads public pages via web_search or web_fetch. external_interaction covers browser, app or MCP actions and managing MAIN (create_skill, sessions).",
-    "Existing Skills ($name or @name) supply local instructions. Using one requires only the capabilities of the underlying task.",
+    "List only the capabilities of the underlying task. workspace_read inspects files, diagnostics or history, including parallel review by subagents. workspace_write edits files, including conditional edits (implement). command runs commands. network reads public pages via web_search or web_fetch. external_interaction requires an actual browser, app, MCP, Skill creation or workspace session operation.",
+    "Existing Skills ($name or @name) and subagents are internal to this turn and require no extra permissions.",
     'Only explicit bans belong in forbiddenCapabilities. Put "ask before" requests in approvalRequiredCapabilities. MAIN handles consent at execution.',
     "Select plan only for a requested plan or revision and quote the request in top-level planRequestExcerpt. Use canvas for requested interactive visuals.",
     'If the user makes an edit conditional on file contents and allows no change, list the exact user paths in top-level "conditionalTargets":["file path"].',

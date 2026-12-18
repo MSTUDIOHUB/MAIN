@@ -46,7 +46,6 @@ export default function SubagentReport({ run, summary, tabs, notice, zh }: {
   const [sections, setSections] = useState<Section[]>([]);
   const dialog = useRef<HTMLDialogElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
-  const meter = useRef<HTMLDivElement>(null);
   const position = useRef(0);
   const [current, setCurrent] = useState(0);
   const adopted = run.findings.filter(item => item.ref && run.adoptedFindingRefs.includes(item.ref));
@@ -78,10 +77,10 @@ export default function SubagentReport({ run, summary, tabs, notice, zh }: {
   }, [expanded, view, summary, run.findings]);
 
   useLayoutEffect(() => {
+    if (sections.length < 2) return;
     const box = scroller.current!;
     const update = () => {
       const range = box.scrollHeight - box.clientHeight;
-      if (meter.current) meter.current.style.transform = "scaleX(" + (range > 1 ? box.scrollTop / range : 0) + ")";
       const edge = box.getBoundingClientRect().top + 50;
       let index = 0;
       while (index + 1 < sections.length && sections[index + 1].target.getBoundingClientRect().top <= edge) index++;
@@ -131,7 +130,6 @@ export default function SubagentReport({ run, summary, tabs, notice, zh }: {
       {expanded && <aside>{contents}</aside>}
       {outline && <div className="sa-popover" onClick={() => setOutline(false)}>{contents}</div>}
       <div className="sa-page">
-        <div ref={meter} className="sa-meter" />
         <div className="sa-scroll" ref={scroller} tabIndex={0}>
           <article className="sa-document">
             {notice}

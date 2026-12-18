@@ -2,6 +2,7 @@ import type { TurnAggregateV1 } from "./aggregate";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
 import { deriveRuntimeV2PlanExecutionCoverage } from "./planExecution";
+import { runtimeV2SubagentsForCurrentRun } from "./subagents";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
 
 import { projectExecutionTasks, taskVerificationStatus } from "./turnTaskEvidence";
@@ -11,7 +12,7 @@ export * from "./turnTaskReceipt";
 function summarizeSentence(text: string, maxChars = 120): string {
   const clean = stripTaskMarkdown(text);
   if (!clean) return "";
-  const firstClause = clean.split(/[。\n.;；]/)[0]?.trim() || clean;
+  const firstClause = clean.split(/[。\n;；]|\.(?=\s|$)/)[0]?.trim() || clean;
   if (firstClause.length <= maxChars) return firstClause;
   return `${firstClause.slice(0, maxChars - 1).trim()}…`;
 }
@@ -52,7 +53,9 @@ export function formatRuntimeV2TurnTasksAnchor(
   const completedCount = explicit.filter(
     (task) => task.status === "completed" || task.status === "skipped",
   ).length;
-  return `[turn_tasks_v1] Active task checklist (${completedCount}/${explicit.length} done): ${JSON.stringify(explicit)}. Applied and blocked come from receipts. Finish outstanding changes or revise the list with update_tasks (pending, in_progress, completed, skipped, failed). Never repeat successful writes for the list.`;
+  const progress = `[turn_tasks_v1] Active task checklist (${completedCount}/${explicit.length} done): ${JSON.stringify(explicit)}.`;
+  return aggregate.strategy === "analyze" ? progress
+    : `${progress} Applied and blocked come from receipts. Finish outstanding changes or revise the list with update_tasks (pending, in_progress, completed, skipped, failed). Never repeat successful writes for the list.`;
 }
 
 function collectActiveExecutionTargets(aggregate: TurnAggregateV1): string[] {
@@ -205,5 +208,15 @@ export function deriveRuntimeV2TurnTasks(
     });
   }
 
-  return [];
+  // Model-assigned work is already structured. Show it when no parent
+  // checklist exists, without creating instructions or acceptance evidence.
+  return runtimeV2SubagentsForCurrentRun(aggregate)
+    .filter(job => job.sourceToolCallId)
+    .map(job => ({
+      id: job.id,
+      title: `${language === "zh" ? "委派" : "Delegated"} · ${summarizeSentence(job.objective)}`,
+      status: job.status === "running" ? "in_progress"
+        : job.status === "degraded" ? "blocked"
+        : job.status === "queued" || job.status === "canceled" ? "pending" : job.status,
+    }));
 }

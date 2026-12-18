@@ -6,7 +6,7 @@ import {
   IconClose,
   IconColumns,
   IconFileText,
-  IconRefresh,
+  IconUndo,
   IconTerminal,
 } from "./Icons";
 import { Terminal } from "@xterm/xterm";
@@ -700,7 +700,7 @@ function DiffReviewPanel({
                   : "border-[#7f1d1d]/40 bg-[#1a0b0d] text-[#fca5a5] hover:border-[#ef4444]/45 hover:bg-[#2a1013]"
               }`}
             >
-              <IconRefresh className="h-3.5 w-3.5" />
+              <IconUndo data-icon="undo" aria-hidden="true" className="h-4 w-4" />
               {language === "zh" ? "撤销全部" : "Revert all"}
             </button>
           )}
@@ -801,7 +801,7 @@ function DiffReviewPanel({
                         ? language === "zh" ? "拒绝这次待审批修改" : "Reject this pending change"
                         : language === "zh" ? "撤销这个文件的修改" : "Revert this file change"}
                     >
-                      <IconRefresh className="h-3.5 w-3.5" />
+                      <IconUndo data-icon="undo" aria-hidden="true" className="h-4 w-4" />
                       {isReverting
                         ? language === "zh" ? "处理中" : "Working"
                         : file.hasPendingReview

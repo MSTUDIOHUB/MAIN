@@ -135,9 +135,10 @@ export function providerModeInstruction(
           if (!entry || typeof entry !== "object") return "";
           const record = entry as Record<string, unknown>;
           const id = String(record.id || "").trim();
+          const objective = String(record.objective || "").trim();
           const summary = String(record.summary || "").trim();
           return id
-            ? `${id}: ${summary || "no structured report"}`.slice(0, 600)
+            ? `${id}: ${objective} — ${summary || "no structured report"}`.slice(0, 600)
             : "";
         })
         .filter(Boolean)
@@ -155,13 +156,13 @@ export function providerModeInstruction(
     ? command.payload.delegationSourceTargets.filter(item => item.parentOnly || suggestInvestigation && !visiblePaths.has(item.path)) : [];
   const collaborationStatus = [
     failedSubagents.length > 0
-      ? `Incomplete child work: ${failedSubagents.join("; ")}.`
+      ? `Take over any unfinished work still needed: ${failedSubagents.join("; ")}.`
       : "",
     activeSubagents.length > 0
       ? [
           `Child work is active:\n${activeSubagents.join("\n")}`,
           toolSurface.hasWaitSubagents
-            ? "If your next decision needs the report, use wait_subagents. Optional read-only work needs exact subagent_ids and the dependent action in dependency." : "",
+            ? "Continue independent work in parallel. Use wait_subagents only when blocked on an active child. Optional read-only work needs exact subagent_ids and the dependent action in dependency." : "",
         ].filter(Boolean).join("\n")
       : "",
     allSubagentsSettled
@@ -241,6 +242,8 @@ export function providerModeInstruction(
         ? "For a broad review, use get_project_skeleton with detail:symbols to locate modules, then read the relevant symbols or line ranges to substantiate findings."
         : "",
       recoveryGuidance,
+      mode === "analyze" ? toolSurface.turnTasksAnchor : "",
+      mode === "analyze" ? collaborationStatus : "",
       mode === "analyze" ? collaborationGuidance : "",
     ].filter(Boolean).join(" ");
   }

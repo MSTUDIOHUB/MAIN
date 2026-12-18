@@ -210,6 +210,29 @@ test("diff summary exposes concrete files and remains clickable after reload", a
   await expect(page.getByTestId("diff-panel-title")).toContainText("src/utils/helper.ts");
 });
 
+test("the Diff panel uses a single undo arrow on both revert actions", async ({ page }, testInfo) => {
+  await page.goto("/?e2eScenario=diff-reload-summary");
+  await page.getByTestId("turn-changes-toggle").click();
+  await page.getByTestId("turn-change-entry").filter({ hasText: "main.ts" }).click();
+  const all = page.getByTestId("diff-revert-all");
+  const file = page.getByTestId("diff-revert-file").first();
+  for (const button of [all, file]) {
+    await expect(button.locator('svg[data-icon="undo"]')).toBeVisible();
+    await expect(button.locator("svg")).toHaveAttribute("aria-hidden", "true");
+  }
+  for (const theme of ["light", "dark", "black"]) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(file).toBeVisible();
+    const top = (await all.boundingBox())!;
+    const bottom = (await file.boundingBox())!;
+    await page.screenshot({
+      path: testInfo.outputPath(`undo-${theme}.png`), animations: "disabled",
+      clip: { x: top.x - 18, y: top.y - 8, width: bottom.x + bottom.width - top.x + 26, height: bottom.y + bottom.height - top.y + 16 },
+    });
+  }
+});
+
 test("diff panel reverts one file with confirmation and updates the summary", async ({ page }) => {
   await page.goto("/?e2eScenario=diff-reload-summary");
 

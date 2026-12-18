@@ -399,6 +399,127 @@ function start(admission = {}) {
   };
 }
 
+test("a missing compiler prerequisite survives source edits without validating them, until its environment can change", () => {
+  const missing = { source: "dotnet_roslyn", editor: undefined, editorVersion: undefined, targets: undefined,
+    message: "DOTNET_REFERENCE_UNAVAILABLE: Missing.dll" };
+  for (const refresh of [
+    f => f.edit("Game.csproj", hash("1")),
+    f => f.edit("Assets/Game.asmdef", hash("1")),
+    f => f.edit("Assets/Plugins/Missing.dll", hash("1")),
+    f => f.execute("run_command", { command: "restore && check" }, { status: "failed",
+      failureKind: "execution_failed", failureReasonCode: "command_exit_nonzero",
+      observedWorkspaceVersions: [{ target: "Game.csproj", previousVersion: hash("0"), version: hash("1") }] }),
+    f => f.execute("run_command", { command: "dotnet restore" }, { effectKind: "external_operation", operationName: "run_command" }),
+    f => f.emit("guidance.admitted", { text: "References restored. Check again." }),
+  ]) {
+    const f = start();
+    f.edit(targets[0], hash("a"));
+    checkResult(f, "unavailable", missing);
+    const first = deriveUnityCompilation(f.state).receipt.sequence;
+    f.edit(targets[0], hash("b"), hash("a"));
+    f.execute("run_command", { command: "unity status --until-ready" }, { status: "failed", failureKind: "execution_failed",
+      failureReasonCode: "command_timed_out", effectKind: "external_operation", operationName: "run_command" });
+    f.edit(targets[1], hash("c"));
+    const replay = runtime.replayRuntimeV2Events(f.state.events);
+    const check = deriveUnityCompilation(replay);
+    assert.equal(check.receipt?.result.status, "unavailable");
+    assert.equal(check.receipt.sequence, first);
+    assert.deepEqual(check.expectedVersions, { [targets[0]]: hash("b"), [targets[1]]: hash("c") });
+    assert.ok(!runtime.decideNextCommands(replay, editorCheck)[0]?.payload.runtimeOwnedUnityCompile);
+    refresh(f);
+    assert.ok(runtime.decideNextCommands(f.state, editorCheck)[0]?.payload.runtimeOwnedUnityCompile);
+  }
+});
+
+test("transient or unrelated compiler failures never suppress a later compiler check", () => {
+  for (const extras of [
+    { message: "DOTNET_TIMEOUT" },
+    { message: "DOTNET_REFERENCE_UNAVAILABLE: Missing.dll", projectRoot: "Elsewhere" },
+    { message: "DOTNET_REFERENCE_UNAVAILABLE: Missing.dll", source: "unity_cli" },
+  ]) {
+    const f = start();
+    f.edit(targets[0], hash("a"));
+    checkResult(f, "unavailable", { editor: undefined, editorVersion: undefined, source: "dotnet_roslyn", ...extras });
+    f.edit(targets[1], hash("b"));
+    assert.ok(runtime.decideNextCommands(f.state, editorCheck)[0]?.payload.runtimeOwnedUnityCompile);
+  }
+});
+
+test("a closed project Editor skips live waits and commands, never batch or independent checks", async () => {
+  const probes = [];
+  let route = "closed", authorized = true;
+  const { resolveRuntimeV2ToolEffectGate } = createTsModuleLoader({
+    "../../lib/ipc": { runUnityEditorOperation: async (name, args) => {
+      probes.push({ name, ...args });
+      if (route === "unreachable") throw new Error("UNITY_EDITOR_UNREACHABLE: connector unavailable");
+      return { route };
+    } },
+    "./executionAuthorization": { validateToolAgainstPhaseAndPlan: () => ({ allowed: true }) },
+    "./executionExternalLocalRead": { resolveRuntimeV2ToolAuthorization: async () => authorized
+      ? { allowed: true, authorization: {} } : { allowed: false, completion: { status: "blocked", failureReasonCode: "permission" } } },
+  })("src/store/runtimeV2/executionToolGateReceipt.ts");
+  const f = start();
+  async function gate(line, kind = "execute_tool", state = f.state) {
+    const checkpoint = runtime.createRuntimeV2Checkpoint({ revision: state.nextSequence, aggregate: state, updatedAt: state.updatedAt });
+    const args = { command: line };
+    const command = { run, phase: state.phase, kind, idempotencyKey: "gate-" + state.nextSequence, payload: { toolName: "run_command", arguments: args } };
+    const result = await resolveRuntimeV2ToolEffectGate({
+      ports: { get: () => ({ runtimeV2Checkpoints: { [turn.turnId]: checkpoint } }),
+        context: { turnId: turn.turnId, runWorkspace: turn.workspaceKey, phaseLanguage: "zh" }, live: { messages: [] }, logStoreEvent() {} },
+      command, toolName: "run_command", args, target: line, signal: new AbortController().signal,
+    });
+    if (state === f.state && result.completion?.failureReasonCode?.startsWith("unity_editor_")) {
+      f.emit("command.scheduled", { command });
+      f.emit(result.completion.type, result.completion);
+    }
+    return result.completion;
+  }
+  const wait = "unity status --until-ready --project-path .";
+  authorized = false;
+  assert.equal((await gate(wait))?.failureReasonCode, "permission");
+  authorized = true;
+  for (const line of ["unity status", "unity pipeline editors", "unity --version", "unity command --help", "unity test .",
+    "echo 'unity status --until-ready'", "dotnet build", "unity command editor status --project-path ../outside",
+    "unity open . && unity status --until-ready", "unity status --until-ready || dotnet build"]) {
+    assert.equal(await gate(line), undefined);
+  }
+  const explicit = start({ completionRequirement: { kind: "requested_operation", channel: "command", exactCommand: wait } });
+  assert.equal(await gate(wait, "execute_tool", explicit.state), undefined);
+  const reviewed = start({ approvalRequiredCapabilities: ["workspace_read"] });
+  assert.equal(await gate(wait, "execute_tool", reviewed.state), undefined);
+  const known = start();
+  known.edit(targets[0], hash("a"));
+  checkResult(known, "passed");
+  assert.equal((await gate(wait, "execute_tool", known.state))?.failureReasonCode, "unity_editor_closed");
+  assert.equal(probes.length, 0);
+  for (const line of ["which unity && " + wait, "unity status --until-ready 2>&1 | tail -5",
+    "unity command editor status --project-path /sandbox", "unity command script recompile"]) {
+    const skipped = await gate(line);
+    assert.equal(skipped.failureReasonCode, "unity_editor_closed");
+    assert.equal(skipped.status, "blocked");
+    assert.notEqual(skipped.failureKind, "protocol_invalid");
+    assert.match(skipped.presentation.message, /Unity 编辑器.*未启动/);
+  }
+  const validation = await gate("unity recompile --project-path . --format json --non-interactive --timeout 90", "execute_validation");
+  assert.equal(validation?.failureKind, "not_executed");
+  assert.deepEqual(validation.evidence, []);
+  assert.deepEqual(probes, [{ name: "unity_probe_editor", workspace: "/sandbox", projectRoot: "." }]);
+  route = "connected";
+  assert.equal(await gate("unity command editor status --project-path Other"), undefined);
+  assert.equal(probes.at(-1).projectRoot, "Other");
+  f.execute("run_command", { command: "unity status" });
+  route = "unreachable";
+  assert.equal((await gate(wait))?.failureReasonCode, "unity_editor_unreachable");
+  assert.equal((await gate("unity command editor status"))?.failureReasonCode, "unity_editor_unreachable");
+  assert.equal(probes.length, 3);
+  f.emit("guidance.admitted", { text: "I opened the Editor. Check again." });
+  route = "connected";
+  assert.equal(await gate(wait), undefined);
+  assert.equal(probes.length, 4);
+  route = "unavailable";
+  assert.equal(await gate(wait), undefined);
+});
+
 test("switching between search and read-only commands continues the same discovery until new evidence", () => {
   const { runtimeV2NovelExecutionObservationSequences: novel } = load("src/lib/runtime-v2/executionObservationProgress.ts");
   const f = start();

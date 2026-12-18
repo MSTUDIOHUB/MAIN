@@ -2075,7 +2075,7 @@ export default function App() {
     const dispatch = (onQueuedReplayPreflight?: (settled: Promise<{ kind: string }>) => void) => {
       const latest = useAppStore.getState();
       return latest.sendMessage(submissionText, images, {
-        ...(composerIntent?.fromHistory ? { fromHistory: true as const, onQueuedReplayPreflight } : {}),
+        ...(composerIntent?.fromHistory ? { fromHistory: true as const, editedTurnId: composerIntent.editedTurnId, onQueuedReplayPreflight } : {}),
         contextMentionsSnapshot,
         attachedFilesSnapshot,
         knowledgeReferencesSnapshot,

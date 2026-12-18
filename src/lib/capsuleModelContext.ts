@@ -1,4 +1,5 @@
 import { parseGrillMeCommand } from "./grillMe";
+import { subagentDisplayName } from "./subagentDisplayName";
 import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
 
 export interface CapsulePromptProgress {
@@ -246,12 +247,12 @@ export function buildCapsuleModelActivityContext(input: {
     })
     .map((event) => {
       const job = aggregate?.subagents.find((candidate) => candidate.id === event.jobId);
-      return job?.scopeKey || event.jobId;
+      return job ? subagentDisplayName(job) : "";
     })
     .filter(Boolean);
 
   if (recentCompletedSubagents.length > 0) {
-    const names = uniqueConciseTargets(recentCompletedSubagents, 2);
+    const names = [...new Set(recentCompletedSubagents)].slice(0, 2);
     const count = recentCompletedSubagents.length;
     const zh = count > names.length
       ? `正在综合 ${names.join("、")} 等 ${count} 份子任务报告`

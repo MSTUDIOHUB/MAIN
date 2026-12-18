@@ -340,8 +340,8 @@ test("analyze joins an active child after a valid parent draft and regenerates t
   assert.equal(result.aggregate.events.filter((event) => event.type === "projection.published" && event.projection.kind === "final").length, 1);
 });
 
-test("analyze lets the parent take over a slow child handoff without spending the recovery lease on the join", async () => {
-  for (const status of ["degraded", "failed"]) {
+test("analyze lets the parent take over a slow child even when the join returns status without a report", async () => {
+  for (const [status, delivered] of [["degraded", false], ["failed", false], ["degraded", true], ["failed", true]]) {
     const evidence = status === "degraded"
       ? [{ id: "slow-child:E1", kind: "subagent", target: "src/source.ts", version: "v1" }]
       : [];
@@ -367,7 +367,7 @@ test("analyze lets the parent take over a slow child handoff without spending th
         return [
           { type: "subagent.telemetry", run: command.run, telemetry: { jobId: job.id, phase: "closed", at: h.now() } },
           { type: "subagent.completed", run: command.run, jobId: job.id, status, summary: "Parent must take over.", evidence },
-          { type: "subagent.handoff_delivered", run: command.run, jobId: job.id, contextEntryId: `child:${job.id}`, evidenceIds: evidence.map((item) => item.id) },
+          ...(delivered ? [{ type: "subagent.handoff_delivered", run: command.run, jobId: job.id, contextEntryId: `child:${job.id}`, evidenceIds: evidence.map((item) => item.id) }] : []),
         ];
       },
     });
@@ -384,11 +384,14 @@ test("analyze lets the parent take over a slow child handoff without spending th
   }
 });
 
-test("replayed child deliveries cannot repeatedly renew read-only recovery", () => {
+test("replayed child completions and deliveries cannot repeatedly renew read-only recovery", () => {
+  const completed = { type: "subagent.completed", jobId: "child", status: "degraded", evidence: [] };
   const handoff = { type: "subagent.handoff_delivered", jobId: "child", evidenceIds: ["child:E1"] };
   const events = [
+    { ...completed, at: 1 },
     { ...handoff, at: 1 },
     { type: "provider.responded", at: 2, result: { visibleText: "", toolCalls: [], diagnostics: [] } },
+    { ...completed, at: 3 },
     { ...handoff, at: 3 },
   ].map((event, sequence) => ({ ...event, sequence }));
   const recovery = progress.deriveReadOnlyRecoveryWindow({ events, pendingToolCalls: [], scheduledCommands: [] });
@@ -489,9 +492,16 @@ test("a valid slow recovery response wins over the old stall lease", async () =>
 
 test("recovery lease exhaustion without an answer is error even with evidence", async () => {
   const h = harness([call("s1", "one"), { visibleText: "", toolCalls: [], diagnostics: [] }, ({ advance }) => { advance(11 * 60_000); return { visibleText: "", toolCalls: [], diagnostics: [] }; }], { toolExecute: ({ command }) => receipt(command, resultData("one")) });
-  const result = await runLoop(h);
+  const stalls = [];
+  const result = await runLoop(h, { logEvent: (name, data) => {
+    if (name === "runtime_v2_provider_recovery_stall_reached") stalls.push(data);
+  } });
   assert.equal(result.resultKind, "error");
-  assert.match(result.reason, /恢复租约/);
+  assert.equal(stalls.length, 1);
+  assert.equal(stalls[0].runId, run.runId);
+  assert.equal(stalls[0].reason, "empty_response");
+  assert.equal(stalls[0].occurrence, 2);
+  assert.equal(result.aggregate.events[stalls[0].startedSequence].type, "provider.responded");
 });
 
 test("an empty or truncated conclusion recovers before a truthful final answer", async () => {

@@ -1,4 +1,4 @@
-import { looksLongRunningShellCommand } from "./toolExecutionContract";
+import { getShellToolCwd, looksLongRunningShellCommand } from "./toolExecutionContract";
 import { isAbsoluteWorkspacePath } from "./workspacePaths";
 import { unityCommandArguments, unityValidationInvocation } from "./unityValidation";
 
@@ -615,6 +615,26 @@ export function commandContainsShellExecutable(command: string, executable: stri
     const program = stripShellDecorators(segment).split(/\s+/, 1)[0];
     return program?.slice(program.lastIndexOf("/") + 1) === executable;
   });
+}
+
+/** Identify a live Unity CLI route only when the project is unambiguous.
+ * Plain status is an explicit refresh. Batch tests do not need an open Editor. */
+export function unityEditorShellRoute(args: Record<string, unknown>, workspace: string) {
+  const parsed = splitShellSegments(String(args.command || ""), "inspection");
+  if (parsed.rejectionReason || parsed.segments.some(s => s.connector === "or" || s.connector === "sequence")) return;
+  for (const { command } of parsed.segments) {
+    if (/^(?:which|type|command -v)\s/.test(command)) continue;
+    const tokens = unityCommandArguments(stripShellDecorators(command));
+    if (!tokens || tokens.some(token => /^(?:--?help|-h|--version)$/.test(token))) return;
+    const action = tokens[0];
+    if (action !== "status" && action !== "recompile" && !(action === "command" && tokens[1])) return;
+    const key = "--project-path";
+    const at = tokens.indexOf(key);
+    const path = at >= 0 ? tokens[at + 1] : tokens.find(t => t.startsWith(key + "="))?.slice(key.length + 1) ?? ".";
+    if (!path || path.startsWith("-") || /[$`*?]/.test(path)) return;
+    const projectRoot = normalizeValidationWorkspaceCwd(isAbsoluteWorkspacePath(path) ? path : getShellToolCwd(args) + "/" + path, workspace);
+    if (projectRoot) return { projectRoot, refresh: action === "status" && !tokens.includes("--until-ready") };
+  }
 }
 
 export function validationPrimitiveClass(spec: ValidationPrimitiveSpec): ValidationPrimitiveClass {

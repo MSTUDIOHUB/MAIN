@@ -233,6 +233,18 @@ test("changing the delivery format alone cannot grant or remove capabilities or 
   }
 });
 
+test("delegating a workspace review uses the same permissions as doing the review directly", async () => {
+  const wire = candidate({ workType: "investigate", requiredCapabilities: ["workspace_read"] });
+  const preflight = loadPreflight(null, async messages => {
+    const prompt = messages.find(message => message.role === "system").content;
+    assert.match(prompt, /workspace_read[^.]*subagents/i);
+    return { content: JSON.stringify(wire), finishReason: "stop", toolCalls: [] };
+  });
+  const result = await preflight({ ...params, hasWorkspace: true, input: "Delegate one file and review the other in parallel." });
+  assert.equal(result?.intent, "analyze");
+  assert.equal(result.commandDirective.kind, "none");
+});
+
 test("public web research uses network capability without becoming an interactive operation", async () => {
   for (const [workType, intent] of [["answer", "respond"], ["investigate", "analyze"], ["operate", "respond"]]) {
     const wire = candidate({

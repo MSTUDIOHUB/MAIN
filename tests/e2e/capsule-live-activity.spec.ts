@@ -253,6 +253,8 @@ test("editing a stopped workspace response rechecks the edited instruction and i
   await expectStreams(page, 3);
   const request = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[2].body);
   expect(JSON.stringify(request)).toContain(revised);
+  expect(JSON.stringify(request)).not.toContain(prompt);
+  await expect(page.getByTestId("user-message-content")).toHaveText([revised]);
   expect(JSON.stringify(request)).not.toContain(draft);
   await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(1, "旧请求迟到内容"));
   await answerRoute(2);
@@ -260,8 +262,11 @@ test("editing a stopped workspace response rechecks the edited instruction and i
   await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(3, "先注册服务，再初始化依赖。"));
   await expect(page.getByTestId("assistant-final").last()).toContainText("先注册服务");
   await expect(page.getByTestId("composer-stop-button")).toHaveCount(0);
-  await expect(page.getByTestId("user-message-content")).toHaveText([prompt, revised]);
-  await expect(page.getByTestId("message-actions")).toHaveCount(1);
+  const execution = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[3].body);
+  expect(JSON.stringify(execution)).not.toContain(prompt);
+  await expect(page.getByTestId("user-message-content")).toHaveText([revised]);
+  await expect(page.getByTestId("message-actions")).toHaveCount(0);
+  await expect(page.getByTestId("turn-state-anchor").filter({ hasText: "已取消" })).toHaveCount(0);
   await expect(page.locator("body")).not.toContainText(/旧请求迟到内容|所有权冲突/);
   await expect(composer).toHaveValue(draft);
 });
@@ -626,6 +631,33 @@ test("Plan from the composer reuses a confirmed answer and sends feedback into a
   });
 });
 
+test("a silent tool decision replaces stale Capsule text and preserves the public feedback history", async ({ page }) => {
+  await mountPlanTransport(page);
+  await expectStreams(page, 1);
+  await page.evaluate(({ path, commentary }) => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.delta(0, { content: commentary });
+    io.tool(0, "read_file", { path });
+    io.finish(0);
+  }, { path: scenePath, commentary: visibleCommentary });
+  await expect(page.getByTestId("capsule-primary-feedback")).toHaveText(visibleCommentary, { useInnerText: true });
+  await expect.poll(() => page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.reads.length)).toBe(1);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.releaseRead());
+  await expectStreams(page, 2);
+  await page.evaluate(path => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(1, "read_file", { path });
+    io.finish(1);
+  }, executionReadPath);
+  await expect(page.getByTestId("capsule-primary-status")).toContainText("LightingScene.unity");
+  await expect(page.getByTestId("capsule-primary-feedback")).toHaveCount(0);
+  await page.getByRole("button", { name: "查看模型反馈历史", exact: true }).click();
+  await expect(page.getByTestId("capsule-feedback-row")).toContainText("我会先核对场景");
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.releaseRead());
+  await expectStreams(page, 3);
+  await expect(page.getByTestId("capsule-primary-feedback")).toHaveCount(0);
+});
+
 test("approved Plan Capsule shows current activity and keeps planning feedback in history", async ({ page }) => {
   await mountPlanTransport(page);
   const capsule = page.getByTestId("agent-explanation-capsule");
@@ -921,6 +953,80 @@ test("one admitted translation reaches a single final without language retries o
   await expect(page.getByTestId("assistant-final")).toHaveText([reply]);
   await expectStreams(page, 1);
   expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.reads)).toEqual([]);
+});
+
+test("Analyze displays an optional checklist while a paired read is still in progress", async ({ page }, testInfo) => {
+  await mountPlanTransport(page, "workspace");
+  const composer = page.getByTestId("composer-textarea");
+  await composer.fill("只读核对场景配置和命名，汇总风险。");
+  await composer.press("Enter");
+  await expectStreams(page, 1);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(0, JSON.stringify({
+    semantic: { objective: "核对场景配置和命名", workType: "investigate", answerFormat: "answer",
+      requiredCapabilities: ["workspace_read"], forbiddenCapabilities: ["workspace_write"], approvalRequiredCapabilities: [] },
+  })));
+  await expectStreams(page, 2);
+  const tools = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[1].body.tools.map((t: any) => t.function.name));
+  expect(tools).toContain("update_tasks");
+  expect(tools).not.toContain("write_file");
+  await page.evaluate(path => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(1, "update_tasks", { tasks: [
+      { title: "检查场景配置", status: "in_progress" },
+      { title: "核对命名并汇总风险", status: "pending" },
+    ] });
+    io.tool(1, "read_file", { path }, 1);
+    io.finish(1);
+  }, scenePath);
+  await expect.poll(() => page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.reads.length)).toBe(1);
+  const card = page.getByTestId("turn-task-progress-card");
+  await expect(card.getByTestId("turn-task-item")).toHaveCount(2);
+  for (const theme of ["light", "dark", "black"]) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(card).toContainText("检查场景配置");
+    await card.screenshot({ path: testInfo.outputPath(`analyze-checklist-${theme}.png`), animations: "disabled" });
+  }
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.releaseRead());
+  await expectStreams(page, 3);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(2, "场景名称为 SampleScene，未发现命名问题。"));
+  await expect(page.getByTestId("assistant-final")).toContainText("SampleScene");
+  await expect(card.getByTestId("turn-task-item")).toHaveCount(2);
+});
+
+test("Execute offers a checklist after investigation and renders only tasks the model supplies", async ({ page }) => {
+  await mountPlanTransport(page, "workspace");
+  const composer = page.getByTestId("composer-textarea");
+  await composer.fill("检查两个场景，修复命名并核对结果。");
+  await composer.press("Enter");
+  await expectStreams(page, 1);
+  await page.evaluate(path => (window as any).__CAPSULE_PLAN_IO__.finishText(0, JSON.stringify({
+    semantic: { objective: "检查并修复场景", workType: "implement", answerFormat: "answer",
+      requiredCapabilities: ["workspace_read", "workspace_write"], forbiddenCapabilities: [], approvalRequiredCapabilities: [] },
+    firstReads: [{ name: "read_file", arguments: { path } }],
+  })), scenePath);
+  await expect.poll(() => page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.reads.length)).toBe(1);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.releaseRead());
+  await expectStreams(page, 2);
+  const card = page.getByTestId("turn-task-progress-card");
+  await expect(card).toHaveCount(0);
+  const tools = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[1].body.tools);
+  expect(tools.map((tool: any) => tool.function.name)).toContain("update_tasks");
+  await page.evaluate(path => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(1, "update_tasks", { tasks: [
+      { id: "check", kind: "inspect", title: "读取场景配置", targets: [path], status: "completed" },
+      { id: "edit", kind: "change", title: "修复场景名称", targets: [path], status: "in_progress" },
+      { id: "verify", kind: "verify", title: "验证场景结果", status: "pending" },
+    ] });
+    io.finish(1);
+  }, scenePath);
+  await expectStreams(page, 3);
+  await expect(card).toBeVisible();
+  const toggle = card.getByTestId("turn-task-list-toggle");
+  if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
+  await expect(card.getByTestId("turn-task-item")).toHaveCount(3);
+  await expect(card).toContainText("修复场景名称");
 });
 
 test("a conditional edit can finish after the proposed read confirms no edit is needed", async ({ page }) => {

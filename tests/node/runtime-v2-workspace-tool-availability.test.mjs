@@ -46,13 +46,26 @@ function fixture(workspace, { web = true, mcp = [], strategy = "execute", approv
     selected: () => auth.providerToolDefinitionsForCommand(ports, command).map(tool => tool.function.name) };
 }
 
-test("Execute discovers optional work tracking and contract tools on demand without changing permission scope", () => {
+test("workspace Analyze and Execute offer the optional checklist directly without exposing it to attachment-only reads", () => {
+  const f = fixture("/repo");
+  for (const mode of ["execute", "validate"]) {
+    const definitions = auth.providerToolDefinitionsForCommand(f.ports, { ...f.command, payload: { mode } });
+    assert.ok(definitions.some(tool => tool.function.name === "update_tasks"), mode);
+    assert.doesNotMatch(definitions.find(tool => tool.function.name === "tool_search").function.description, /update_tasks/);
+  }
+  assert.ok(fixture("/repo", { strategy: "analyze" }).selected().includes("update_tasks"));
+  const attachments = fixture("", { strategy: "analyze" });
+  discovery.unlockToolsForSession(attachments.sessionKey, ["update_tasks"]);
+  assert.ok(!attachments.selected().includes("update_tasks"));
+});
+
+test("Execute discovers contract and question tools on demand without changing permission scope", () => {
   const f = fixture("/repo");
   const auth = f.authorization();
   const initial = f.selected();
   assert.ok(initial.includes("tool_search"));
   const description = () => f.definitions().find(tool => tool.function.name === "tool_search").function.description;
-  assert.match(description(), /update_tasks.*record_execution_contract.*staged delegation.*ask_user_questions/);
+  assert.match(description(), /record_execution_contract.*staged delegation.*ask_user_questions/);
   const analyze = fixture("/repo", { strategy: "analyze" }).selected();
   const restricted = fixture("/repo", { capabilityRestrictions: ["workspace_write"] }).selected();
   for (const tool of ["write_file", "replace_in_file", "apply_patch", "delete_workspace_path"]) {
@@ -60,7 +73,7 @@ test("Execute discovers optional work tracking and contract tools on demand with
     assert.ok(!analyze.includes(tool));
     assert.ok(!restricted.includes(tool));
   }
-  for (const name of ["update_tasks", "record_execution_contract", "ask_user_questions"]) {
+  for (const name of ["record_execution_contract", "ask_user_questions"]) {
     assert.ok(!initial.includes(name));
     const result = JSON.parse(discovery.executeToolSearch({ query: name, limit: 1 }, {
       sessionKey: f.sessionKey, toolCatalog: auth.toolCatalog,
@@ -81,7 +94,8 @@ test("discovery follows the issuing request, run, and current permissions even f
     const names = auth.discoverableRuntimeV2ToolNames(f.ports, f.command.run.runId);
     assert.ok(names.has("get_project_skeleton"));
     assert.ok(!names.has("run_command"));
-    for (const tool of ["write_file", "update_tasks", "record_execution_contract"]) {
+    assert.ok(names.has("update_tasks"));
+    for (const tool of ["write_file", "record_execution_contract"]) {
       assert.equal(names.has(tool), strategy === "execute", tool);
     }
   }
@@ -151,7 +165,7 @@ test("global web-off does not add network tools even after an old unlock", () =>
 
 test("real project scope preserves the existing core tool order and discovery", () => {
   const f = fixture("/fixture", { mutableWorkspace: "" });
-  assert.deepEqual(f.selected(), ["glob_search", "grep_search", "read_file", "replace_in_file", "write_file", "apply_patch", "delete_workspace_path", "run_command", "tool_search"]);
+  assert.deepEqual(f.selected(), ["glob_search", "grep_search", "read_file", "replace_in_file", "write_file", "apply_patch", "delete_workspace_path", "run_command", "tool_search", "update_tasks"]);
   assert.equal(f.authorization().toolCatalog.lookup("get_project_skeleton").status, "resolved");
   discovery.executeToolSearch({ query: "get_project_skeleton" }, { sessionKey: f.sessionKey, toolCatalog: f.authorization().toolCatalog });
   assert.ok(f.selected().includes("get_project_skeleton"));

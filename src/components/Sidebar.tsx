@@ -833,7 +833,7 @@ export default function Sidebar({
           isActive ? "bg-[#18181b] text-[#ffffff] shadow-sm" : "text-[#e4e4e7] hover:bg-[#18181b]"
         }`}
       >
-        {!isRunning && <IconConversation className="sidebar-chat-icon size-3.5" aria-hidden="true" />}
+        {isActive && !isRunning && <IconConversation className="sidebar-chat-icon size-3.5" aria-hidden="true" />}
         {isRunning && (
           <span
             className="flex h-[18px] w-4 shrink-0 items-center justify-center"

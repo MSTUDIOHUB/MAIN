@@ -4,7 +4,7 @@ import type { ConversationTurn } from "../lib/workflowModels";
 import { getRunIntentLabel } from "../lib/runIntent";
 import { normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2/checkpoint";
 import { getPendingSessionCancellation } from "../store/sessionCancellationBarrier";
-import { hasPriorEffects, isInterruptedMessage, prepareInterruptedMessage, type UserMessage } from "../store/interruptedMessage";
+import { canArchiveCancellation, hasPriorEffects, isInterruptedMessage, prepareInterruptedMessage, type UserMessage } from "../store/interruptedMessage";
 import { resolveActiveSessionPlanLifecycleEpoch, useAppStore } from "../store/useAppStore";
 import { IconEdit, IconRefresh } from "./Icons";
 import "./InterruptedMessage.css";
@@ -39,6 +39,7 @@ export default function InterruptedMessage({
   const disabled = busy || pending;
   const editLabel = en ? "Edit instruction" : "修改指令";
   const retryLabel = en ? "Retry" : "重试";
+  const replacing = edit && edit.text.trim() !== original.text.trim() && canArchiveCancellation(turn);
   const canSend = edit && !disabled && (edit.text.trim() || original.skills.length ||
     edit.payload.labels.length || edit.payload.images.length);
 
@@ -85,7 +86,9 @@ export default function InterruptedMessage({
     try {
       const text = edit ? encodeSkillDraft(edit.text, original.skills) : message.content;
       const accepted = await onSendMessage(text, payload.images, {
-        workspaceComposerIntentSnapshot: payload.workspaceComposerIntentSnapshot,
+        workspaceComposerIntentSnapshot: replacing
+          ? { ...payload.workspaceComposerIntentSnapshot, editedTurnId: owner.id }
+          : payload.workspaceComposerIntentSnapshot,
         workspaceSubmissionPayloadSnapshot: payload.workspaceSubmissionPayloadSnapshot,
       });
       if (!accepted) { setFailed(true); return; }
@@ -130,7 +133,9 @@ export default function InterruptedMessage({
               : "上次操作可能已生效，重新发送可能重复执行。已有更改会保留。"}
           </div>}
           <div className="flex flex-wrap items-center justify-end gap-2">
-            <span className="mr-auto">{en ? "Send as a new message" : "将作为新消息发送"}</span>
+            <span className="mr-auto">{replacing
+              ? en ? "Replaces the canceled message in chat" : "发送后替换已取消的消息"
+              : en ? "Send as a new message" : "将作为新消息发送"}</span>
             <button type="button" disabled={pending} onClick={cancel}>{en ? "Cancel" : "取消"}</button>
             <button type="button" data-testid="message-edit-send" disabled={!canSend}
               onClick={() => void act("send")}>{en ? "Resend" : "重新发送"}</button>

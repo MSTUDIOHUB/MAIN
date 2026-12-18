@@ -91,6 +91,11 @@ export async function runRuntimeV2ReadOnlyLoop(input: RuntimeV2ReadOnlyLoopInput
     }
     const recovery = deriveReadOnlyRecoveryWindow(state);
     if (recovery && input.now() - recovery.startedAt >= RUNTIME_V2_PROVIDER_RECOVERY_STALL_MS) {
+      input.logEvent?.("runtime_v2_provider_recovery_stall_reached", {
+        turnId: state.turn.turnId, runId: state.run?.identity.runId, phase: state.phase,
+        reason: recovery.pressure.reason, occurrence: recovery.pressure.occurrence,
+        recoveryStartedAt: recovery.startedAt, startedSequence: recovery.startedSequence,
+      });
       await controller.driveOnce({ resultKind: "error", resultReason: "连续无语义进展的恢复租约已耗尽，未生成可发布的回答。" });
       continue;
     }

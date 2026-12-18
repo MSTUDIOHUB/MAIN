@@ -74,11 +74,11 @@
 [data-workbench-panel="chat"] [data-testid="composer-input-shell"] {
   border-radius: 17px;
   background: var(--surface-2);
-  box-shadow: 0 4px 18px rgb(0 0 0 / 7%);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--surface-text-muted) 28%, var(--surface-border)), 0 4px 18px rgb(0 0 0 / 7%);
   transition: box-shadow .18s;
 }
 [data-workbench-panel="chat"] [data-testid="composer-input-shell"]:focus-within {
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--surface-text-muted) 38%, var(--surface-border)), 0 6px 22px rgb(0 0 0 / 10%);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--surface-text-muted) 58%, var(--surface-border)), 0 6px 22px rgb(0 0 0 / 10%);
 }
 [data-workbench-panel="chat"] [data-testid="composer-send-button"]:not(:disabled) {
   background: var(--surface-text-strong);

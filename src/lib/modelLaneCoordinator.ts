@@ -720,7 +720,9 @@ async function drainLane(state: ModelLaneState): Promise<void> {
         if (waiter.entry.optionalOverlap && state.queue.some((item) => !item.entry.optionalOverlap)) continue;
         if (!allowed) {
           const reason = state.lastQueueReason;
-          if (waiter.entry.optionalOverlap && reason && (reason === state.memoryHold || reason === "lane_full")) {
+          // Ordinary contention leaves the child queued behind parent requests.
+          const coolingDown = reason === "lane_full" && state.degradedUntil > nowReader();
+          if (waiter.entry.optionalOverlap && reason && (reason === state.memoryHold || coolingDown)) {
             state.queue.splice(index, 1);
             if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
             waiter.entry.onDebugEvent?.("model_lane_admission", {

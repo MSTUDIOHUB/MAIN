@@ -251,7 +251,7 @@ test("stopping Chat restores the queued message alongside the current draft", as
   await waitForModelCalls(page, 1);
 });
 
-test("a stopped message can be edited and resent without changing the transcript or the current draft", async ({ page }) => {
+test("editing a stopped message replaces it in chat and model context without changing the current draft", async ({ page }) => {
   const textarea = await startChatTurn(page);
   const draft = "给下一条消息留的草稿。";
   const changed = "请用两句话介绍这座城市。";
@@ -291,13 +291,14 @@ test("a stopped message can be edited and resent without changing the transcript
   await waitForModelCalls(page, 2);
   const body = await page.evaluate(() => (window as any).__GLOBAL_CHAT_QUEUE_IO__.requests[1].body);
   expect(body).toContain(changed);
+  expect(body).not.toContain(firstPrompt);
   expect(body).not.toContain(draft);
   expect(body).not.toContain(attachmentName);
   await finishModelCall(page, 0, "来自已停止任务的迟到内容");
   await finishModelCall(page, 1, "这座城市依山傍水。清晨可以沿河散步。");
   await expect(page.getByTestId("assistant-final").last()).toContainText("沿河散步");
-  await expect(message).toHaveText([firstPrompt, changed]);
-  await expect(page.getByTestId("message-actions")).toHaveCount(1);
+  await expect(message).toHaveText([changed]);
+  await expect(page.getByTestId("message-actions")).toHaveCount(0);
   await expect(page.locator("body")).not.toContainText("迟到内容");
   await expect(textarea).toHaveValue(draft);
   await expect(page.getByText(attachmentName, { exact: true })).toBeVisible();

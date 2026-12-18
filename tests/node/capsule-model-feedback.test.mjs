@@ -289,6 +289,48 @@ test("projects primary feedback row above live file/progress secondary row", () 
     title: "正在读取",
     target: "AudioManager.cs",
   });
+  const matchingToolStatus = buildCapsuleDisplayProjection({
+    feedbackHistory: [], hasActionKind: false, hasRunningTool: true,
+    baseActivityLine: { title: "正在执行" }, statusLabel: "正在执行",
+  });
+  assert.deepEqual(matchingToolStatus.activityLine, { title: "正在执行" });
+});
+
+test("a newer tool decision without public text moves the old preamble to history until fresh feedback arrives", () => {
+  const run = { sessionKey: "s", sessionEpoch: "e", turnId: "turn-1", runId: "r", parentRunId: null, attemptId: "a" };
+  const decision = (idempotencyKey, owner = run) => ({
+    type: "provider.responded", run: owner, idempotencyKey, result: { toolCalls: [{ name: "read_file" }] },
+  });
+  const runtimeProjectionKey = "turn-1:provider-commentary:cmd-1";
+  const content = "我先检查入口。";
+  const events = [
+    decision("cmd-1"),
+    { type: "projection.published", audience: "chat_milestone", at: 100, projection: { dedupeKey: runtimeProjectionKey } },
+    { type: "command.scheduled" },
+    decision("child", { ...run, runId: "child", parentRunId: run.runId }),
+  ];
+  const history = (liveCommentary) => collectTurnModelFeedbackHistory({
+    blocks: [{ id: 1, type: "agent", turnId: run.turnId, visibility: "assistant_update", content, runtimeProjectionKey }],
+    displayTurnId: run.turnId, logicalTurnId: run.turnId, aggregate: { run: { identity: run }, events },
+    liveCommentary, liveCommandKey: "cmd-3",
+  });
+  const project = (feedbackHistory, baseActivityLine, hasRunningTool = true) => buildCapsuleDisplayProjection({
+    feedbackHistory, baseActivityLine, hasRunningTool, hasActionKind: false, statusLabel: "正在执行",
+  });
+  const reading = { title: "正在读取", target: "entry.ts" };
+  const waiting = { title: "等待模型响应", detail: "正在分析 2 项代码证据", waitingSince: 200 };
+  assert.equal(project(history(), reading).primaryFeedback.content, content);
+  assert.equal(project(history(), waiting, false).primaryFeedback.content, content);
+
+  events.push(decision("cmd-2"));
+  const settled = history();
+  assert.deepEqual(settled.map(item => item.content), [content]);
+  const lookup = { title: "正在搜索知识库" };
+  assert.deepEqual(project(settled, lookup), { activityLine: lookup });
+  assert.deepEqual(project(settled, waiting, false), { activityLine: waiting });
+  const fresh = history("入口已确认。");
+  assert.deepEqual(fresh.map(item => item.content), [content, "入口已确认。"]);
+  assert.equal(project(fresh, waiting, false).primaryFeedback.content, "入口已确认。");
 });
 
 test("shows current approved Plan execution activity with earlier feedback kept in history", () => {

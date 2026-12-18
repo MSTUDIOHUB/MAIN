@@ -1,6 +1,7 @@
 import type { AppConfig } from "./appTypes";
 import type { RuntimeV2CheckpointMap } from "./runtime-v2/checkpoint";
 import { projectSubagentFindings } from "./subagentFindings";
+import { subagentDisplayName } from "./subagentDisplayName";
 import { getModelLaneCapacityObservation, type ModelLaneCapacityObservation } from "./modelLaneCoordinator";
 export type { SubagentDelegationPreference } from "./turnIntake";
 import { appendRuntimeEvent, withEventSchema, type MainThreadEvent } from "./turnEvents";
@@ -464,6 +465,7 @@ export function projectSubagentRuns(
       ) continue;
       const created = {
         ...event.subagent,
+        name: subagentDisplayName(event.subagent),
         activities: [],
         childEvidenceCount: 0,
         returnedCount: 0,

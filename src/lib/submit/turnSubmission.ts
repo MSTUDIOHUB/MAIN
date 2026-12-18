@@ -263,6 +263,7 @@ export function buildMainDebugPrompt(feedback: string): string {
 export interface SubmitPipelineOptions {
   /** Independent user submission from a message bubble, never a continuation grant. */
   fromHistory?: true;
+  editedTurnId?: string;
   preparedChatAnswer?: import("../submissionRuntimeContracts").RuntimeV2PreparedChatAnswer;
   preparedWorkspaceRead?: import("../submissionRuntimeContracts").RuntimeV2PreparedWorkspaceRead;
   sourceInvestigationTurnId?: string;

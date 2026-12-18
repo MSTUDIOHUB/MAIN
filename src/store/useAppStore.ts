@@ -1,3 +1,4 @@
+import { archiveEditedCancellation } from "./interruptedMessage";
 import { resolvePlanDocumentFromAggregate, resolvePlanDraftFromAggregate, resolveSessionPlanDocument } from "../lib/planDocumentRecords";
 import { normalizePlanDocumentRef, samePlanDocumentRef, type PlanDocumentRef } from "../lib/planDocuments";
 import { createPlanFileAvailability, isPlanCleanupPending, isPlanDocumentAvailable, isPlanPreviewAvailable, planCleanupScope, planFileKey, planFileRevisionKey, planPreviewKey, type PlanFileAvailability } from "../lib/planFileAvailability";
@@ -1628,6 +1629,7 @@ export interface AppState {
 
       queuedUserMessageId?: string;
       fromHistory?: true;
+      editedTurnId?: string;
       onQueuedReplayPreflight?: (settled: Promise<{ kind: string }>) => void;
       submissionOriginSessionKey?: string;
       remoteFeishu?: FeishuRemoteContext;
@@ -13788,7 +13790,9 @@ export const useAppStore = create<AppState>()(
         language,
         blockIds: [userBlockId],
       });
-      const conversationTurns = [...state.conversationTurns, turn];
+      const editedTurnId = instructionSource === "composer" && input.dispatchHints?.fromHistory === true
+        ? input.dispatchHints.editedTurnId : undefined;
+      const conversationTurns = [...archiveEditedCancellation(state.conversationTurns, editedTurnId), turn];
       const transcriptMetadata = resolveSessionTranscriptPageMetadata({
         loadedTurns: conversationTurns.length,
         totalTurns: Math.max(
@@ -15405,6 +15409,7 @@ export const useAppStore = create<AppState>()(
 
     queuedUserMessageId?: string;
     fromHistory?: true;
+    editedTurnId?: string;
     onQueuedReplayPreflight?: (settled: Promise<{ kind: string }>) => void;
     submissionOriginSessionKey?: string;
     workspaceInstructionClaim?: WorkspaceInstructionDispatchClaim;
@@ -16249,7 +16254,8 @@ export const useAppStore = create<AppState>()(
             // Pending FIFO rows and errors before workflow startup carry no
             // investigation. Never skip a real intervening workflow or answer.
             const currentIndex = state.conversationTurns.findIndex(turn => turn.id === turnId);
-            const history = state.conversationTurns.slice(0, currentIndex < 0 ? undefined : currentIndex)
+            const history = archiveEditedCancellation(state.conversationTurns, options?.editedTurnId)
+              .slice(0, currentIndex < 0 ? undefined : currentIndex)
               .filter(turn => {
                 if (turn.uiVisibility === "internal" || isUnexecutedAdmissionError(turn)) return false;
                 const outcome = turn.runtimeOutcome;
@@ -16269,7 +16275,7 @@ export const useAppStore = create<AppState>()(
               ? { turnId: preceding.id, request: preceding.userPrompt, findings } : undefined;
             const intake = previousInvestigation
               ? { ...request, previousRequest: previousInvestigation.request, previousInvestigation, usageOwner }
-              : { ...request, usageOwner };
+              : { ...request, ...(options?.fromHistory ? { previousRequest: preceding?.userPrompt } : {}), usageOwner };
             if (!request.explicitIntent && !remoteFeishu &&
                 !images?.length && !attachedFilesSnapshot.length &&
                 !options?.knowledgeReferencesSnapshot?.length &&
@@ -16627,6 +16633,7 @@ export const useAppStore = create<AppState>()(
       seededSessionTitleCandidate,
     } = titleDecision;
     const visibleTurnSubmission = applySubmitVisibleTurn({
+      editedTurnId: options?.editedTurnId,
       sessionGet,
       sessionSet,
       nextTaskId: nextId,

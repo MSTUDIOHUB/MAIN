@@ -8,7 +8,7 @@ import { serializeDurableTurnContextForModel } from "../../lib/durableTurnContex
 export function priorPlanConversationMessages(state: any, turnId: string, sourceDraftTurnId?: string): AgentMessage[] {
   const turns: ConversationTurn[] = Array.isArray(state.conversationTurns) ? state.conversationTurns : [];
   const index = turns.findIndex(turn => turn.id === turnId);
-  if (index >= 0 && turns.slice(0, index).some(turn => turn.uiVisibility !== "internal")) {
+  if (index > 0) {
     return turns.slice(0, index).filter(turn => turn.uiVisibility !== "internal" && turn.id !== sourceDraftTurnId).flatMap(turn => {
       const user = String(turn.userPrompt || "").trim();
       const assistant = String(turn.durableContext?.finalAssistantAnswer || turn.summary || "").trim();

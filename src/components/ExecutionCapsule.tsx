@@ -1,5 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { IconColumns, IconInfo } from "./Icons";
+import { IconColumns, IconInfo, IconShield, IconTerminal, IconTool } from "./Icons";
+import { summarizePendingReviewText } from "../lib/pendingToolReview";
+import "./ToolReview.css";
 import type { TurnProgressItem } from "../lib/turnProgress";
 import { buildTurnTaskProgressModel, formatTurnTaskDetail } from "../lib/chat/turnTaskProgressModel";
 import { buildPlanTaskEvidenceAudit, isPlanTaskAwaitingBrowserValidation, isPlanTaskAwaitingExternalValidation, type PlanExecutionEvidenceEntry, type PlanStage, type PlanTask, type ReplyOption } from "../lib/workflowModels";
@@ -347,9 +349,14 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
     : null;
   const hasPendingToolReview = !!activeReviewTask;
   const requiresPerCallApproval = requiresPerCallToolPermissionApproval(permissionRisk, permissionApprovalRequiredCapability);
-  const reviewExplanation = perCallToolPermissionExplanation(permissionRisk, permissionApprovalRequiredCapability, language) ||
+  const reviewExplanation = perCallToolPermissionExplanation(permissionRisk, permissionApprovalRequiredCapability, language, autoApproveTools) ||
     permissionShellReviewReason;
   const reviewTarget = String(permissionTarget || activeReviewTask?.target || "").trim();
+  // Only suppress the compact summary when the disclosed argument is its
+  // source. A separate file path, application or other target stays visible.
+  const sameTarget = !!permissionArgumentDisclosure?.detail &&
+    (reviewTarget === permissionArgumentDisclosure.detail ||
+      reviewTarget === summarizePendingReviewText(permissionArgumentDisclosure.detail));
   const reviewToolName = String(permissionToolName || activeReviewTask?.toolName || "").trim();
   const reviewRiskLabel = getToolPermissionRiskLabel(permissionRisk, language);
   const hasActiveDiffPreview = !!activeReviewTask?.diff;
@@ -423,7 +430,6 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
     chooseToContinue: language === "zh" ? "选择下一步" : "Choose the next step",
     showOptions: language === "zh" ? "展开选项" : "Show Options",
     collapseOptions: language === "zh" ? "收起选项" : "Collapse Options",
-    diffRequest: language === "zh" ? "待确认变更" : "Pending Change",
     chooseApproval: permissionApprovalRequiredCapability
       ? language === "zh"
         ? "本轮要求逐次单独审批"
@@ -548,6 +554,14 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
     setPlanAdjustmentText("");
   };
 
+  const progressBadge = hasTasks && (
+    <span data-testid={activeProgressMode === "execution" ? "execution-capsule-execution-badge" : "execution-capsule-plan-badge"}
+      title={progressDetail || copy.taskSummary} className={hasPendingToolReview ? "tool-review-progress" : "theme-plan-pill shrink-0 rounded-full border px-2 py-0.5 text-[10px]"}>
+      {activeProgressMode === "execution" ? copy.steps : copy.tasks} {completedCount + appliedCount}/{progressItems.length}
+      {appliedCount > 0 && (language === "zh" ? ` · 已写入 ${appliedCount}` : ` · ${appliedCount} applied`)}
+    </span>
+  );
+
   return (
     <div
       data-testid="execution-capsule-shell"
@@ -561,19 +575,14 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
       data-turn-lifecycle={presentation?.lifecycle || undefined}
       className={`execution-capsule-controls w-full min-w-0 [&_button]:pointer-events-auto [&_input]:pointer-events-auto [&_textarea]:pointer-events-auto [&_select]:pointer-events-auto ${activeRunOutline}`}
     >
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0 flex flex-wrap items-center gap-2">
-            <span data-testid="execution-capsule-title" className="min-w-0 max-w-full truncate text-[12px] font-semibold text-[var(--surface-text-strong)]" title={hasPendingToolReview ? copy.pendingReview : resolvedTitle}>
-              {hasPendingToolReview ? copy.pendingReview : resolvedTitle}
+      {!hasPendingToolReview && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 flex flex-wrap items-center gap-2">
+            <span data-testid="execution-capsule-title" className="min-w-0 max-w-full truncate text-[12px] font-semibold text-[var(--surface-text-strong)]" title={resolvedTitle}>
+              {resolvedTitle}
             </span>
             <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] ${statusToneClass}`}>{resolvedStatus}</span>
-            {hasTasks && (
-              <span data-testid={activeProgressMode === "execution" ? "execution-capsule-execution-badge" : "execution-capsule-plan-badge"}
-                title={progressDetail || copy.taskSummary} className="theme-plan-pill shrink-0 rounded-full border px-2 py-0.5 text-[10px]">
-                {activeProgressMode === "execution" ? copy.steps : copy.tasks} {completedCount + appliedCount}/{progressItems.length}
-                {appliedCount > 0 && (language === "zh" ? ` · 已写入 ${appliedCount}` : ` · ${appliedCount} applied`)}
-              </span>
-            )}
+            {progressBadge}
             {canApprovePlan && (
               <span className="theme-plan-pill shrink-0 rounded-full border px-2 py-0.5 text-[10px]">
                 {copy.waitingPlan}
@@ -589,19 +598,15 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
                 {copy.pendingDecision}
               </span>
             )}
-            {activeReviewTask && hasActiveDiffPreview && (
-              <span className="shrink-0 rounded-full border border-[rgba(96,165,250,0.25)] bg-[rgba(96,165,250,0.12)] px-2 py-0.5 text-[10px] text-[#93c5fd]">
-                {copy.diffRequest}
-              </span>
-            )}
             {!isExpanded && actionable && (
               <span className="shrink-0 h-2 w-2 rounded-full bg-[var(--accent)] animate-pulse" />
             )}
+          </div>
         </div>
-      </div>
+      )}
 
       {isExpanded && (
-        <div className="mt-3 border-t border-[rgba(255,255,255,0.08)] pt-3">
+        <div className={hasPendingToolReview ? undefined : "mt-3 border-t border-[rgba(255,255,255,0.08)] pt-3"}>
             {showPendingRunDecision && (
               <div>
                 <div data-testid="execution-capsule-pending-run-decision" className={`rounded-2xl border p-3 ${surface}`}>
@@ -1034,113 +1039,83 @@ const ExecutionCapsule = memo(function ExecutionCapsule({
             )}
 
             {activeReviewTask && (
-              <div className="mt-3 grid gap-3">
-                {activeReviewTask && (
-                  <div data-testid="execution-capsule-tool-review" className={`mx-auto w-full min-w-0 max-w-2xl rounded-2xl border p-3 text-left ${surface}`}>
-                    <div className="flex min-w-0 items-start justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className={`text-[12px] font-medium ${primaryText}`}>{copy.pendingReview}</div>
-                        {!reviewExplanation || permissionApprovalRequiredCapability ? (
-                          <div className={`mt-1 text-[11px] ${secondaryText}`}>{copy.chooseApproval}</div>
-                        ) : null}
-                        <div className="mt-2 grid gap-1 text-[11px]">
-                          <div data-testid="execution-capsule-tool-review-risk" className={permissionRisk === "destructive" ? "text-[#f87171]" : secondaryText}>
-                            {language === "zh" ? "风险" : "Risk"}：{reviewRiskLabel}
-                          </div>
-                          {reviewExplanation && (
-                            <div data-testid={permissionApprovalRequiredCapability ? "execution-capsule-required-human-review" : "execution-capsule-tool-review-reason"} className={secondaryText}>
-                              {reviewExplanation}
-                            </div>
-                          )}
-                          {reviewToolName && (
-                            <div data-testid="execution-capsule-tool-review-name" className={secondaryText}>
-                              {language === "zh" ? "工具" : "Tool"}：<span className={primaryText}>{reviewToolName}</span>
-                            </div>
-                          )}
-                          {reviewTarget && (
-                            <div data-testid="execution-capsule-tool-review-target" className={`break-words font-mono ${primaryText}`}>
-                              {language === "zh" ? "目标" : "Target"}：{reviewTarget}
-                            </div>
-                          )}
-                          {permissionArgumentDisclosure?.detail && (
-                            <div className="mt-2 rounded-lg border border-[var(--surface-border-soft)] bg-[var(--surface-bg)] p-2">
-                              <div className={`mb-1 text-[10px] font-medium ${secondaryText}`}>
-                                {language === "zh" ? "最终执行参数" : "Final execution argument"}
-                                {` · ${permissionArgumentDisclosure.argumentName}`}
-                                {permissionArgumentDisclosure.summaryTruncated
-                                  ? language === "zh" ? "（上方摘要已截断）" : " (summary truncated above)"
-                                  : ""}
-                              </div>
-                              <pre
-                                data-testid="execution-capsule-tool-review-argument"
-                                className={`max-h-[240px] overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-5 ${primaryText}`}
-                              >
-                                {permissionArgumentDisclosure.detail}
-                              </pre>
-                            </div>
-                          )}
-                        </div>
+              <section data-testid="execution-capsule-tool-review" className="tool-review" aria-label={copy.pendingReview}>
+                <div className="tool-review-body">
+                  <div className="tool-review-summary">
+                    <div className="tool-review-heading">
+                      <div data-testid="execution-capsule-tool-review-risk" data-risk={permissionRisk} className="tool-review-risk">
+                        <IconShield className="size-4" aria-hidden="true" />
+                        {reviewRiskLabel}
                       </div>
+                      {progressBadge}
                     </div>
-                    <div className="mt-3 flex flex-wrap items-stretch justify-end gap-2 text-center [&>button]:min-w-0 [&>button]:max-w-full">
-                      {onCancelTurn && (
-                        <button
-                          type="button"
-                          data-testid="execution-capsule-tool-cancel-turn"
-                          onClick={onCancelTurn}
-                          className={`${neutralActionButtonClass} mr-auto px-4 py-2 text-[12px] font-medium`}
-                          title={copy.cancelTurnInfo}
-                        >
-                          {copy.cancelTurn}
-                        </button>
-                      )}
-                      {hasActiveDiffPreview && (
-                        <button
-                          onClick={onOpenDiff}
-                          className="rounded-lg border border-[rgba(96,165,250,0.25)] bg-[rgba(96,165,250,0.12)] px-4 py-2 text-[12px] font-medium text-[#bfdbfe] transition-colors hover:bg-[rgba(96,165,250,0.2)]"
-                        >
-                          <span className="inline-flex items-center gap-1.5">
-                            <IconColumns className="h-3.5 w-3.5" />
-                            {copy.openDiff}
-                          </span>
-                        </button>
-                      )}
-                      <button
-                        onClick={() => permissionIdentity && onRejectDiff?.(permissionIdentity)}
-                        className="rounded-lg border border-[#3f3f46] bg-[#09090b] px-4 py-2 text-[12px] font-medium text-[#a1a1aa] transition-colors hover:bg-[#18181b] hover:text-[#f5f5f5]"
-                      >
-                        {copy.reject}
-                      </button>
-                      {!requiresPerCallApproval && (
-                        <button
-                          data-testid="execution-capsule-tool-approve-session"
-                          onClick={() => permissionIdentity && onApproveDiffSession?.(permissionIdentity)}
-                          className={`rounded-lg border px-4 py-2 text-[12px] font-medium transition-colors ${
-                            autoApproveTools
-                              ? "theme-plan-button"
-                              : "border-[#3f3f46] bg-[#09090b] text-[#a1a1aa] hover:bg-[#18181b] hover:text-[#f5f5f5]"
-                          }`}
-                          title={copy.autoReviewInfo}
-                        >
-                          <span className="inline-flex items-center gap-1.5">
-                            {copy.approveDiffSession}
-                            <IconInfo className="h-3.5 w-3.5 opacity-75" />
-                          </span>
-                        </button>
-                      )}
-                      <button
-                        data-testid="execution-capsule-tool-approve-once"
-                        onClick={() => permissionIdentity && onApproveDiffOnce?.(permissionIdentity)}
-                        className="theme-plan-primary rounded-lg px-4 py-2 text-[12px] font-semibold"
-                        title={requiresPerCallApproval ? copy.approveDiffOnce : copy.executeOnceInfo}
-                      >
-                        {copy.approveDiffOnce}
-                      </button>
-                    </div>
+                    {(!reviewExplanation || permissionApprovalRequiredCapability) && <p>{copy.chooseApproval}</p>}
+                    {reviewExplanation && (
+                      <p data-testid={permissionApprovalRequiredCapability ? "execution-capsule-required-human-review" : "execution-capsule-tool-review-reason"}>
+                        {reviewExplanation}
+                      </p>
+                    )}
                   </div>
-                )}
-
-              </div>
+                  <div className="tool-review-request">
+                    {reviewToolName && (
+                      <div data-testid="execution-capsule-tool-review-name" className="tool-review-name">
+                        {reviewToolName === "run_command" || reviewToolName === "execute_command"
+                          ? <IconTerminal className="size-4" aria-hidden="true" />
+                          : <IconTool className="size-4" aria-hidden="true" />}
+                        {reviewToolName}
+                      </div>
+                    )}
+                    {reviewTarget && !sameTarget && (
+                      <div data-testid="execution-capsule-tool-review-target" className="tool-review-target">
+                        {reviewTarget}
+                      </div>
+                    )}
+                    {permissionArgumentDisclosure?.detail && (
+                      <div data-testid={sameTarget ? "execution-capsule-tool-review-target" : undefined}>
+                        {!sameTarget && (
+                          <div className="tool-review-argument-label">
+                            {language === "zh" ? "最终执行参数" : "Final execution argument"}
+                            {` · ${permissionArgumentDisclosure.argumentName}`}
+                            {permissionArgumentDisclosure.summaryTruncated && (language === "zh" ? "（摘要已截断）" : " (summary truncated)")}
+                          </div>
+                        )}
+                        <pre data-testid="execution-capsule-tool-review-argument" className="tool-review-argument" tabIndex={0}>
+                          {permissionArgumentDisclosure.detail}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <div className="tool-review-actions">
+                  {onCancelTurn && (
+                    <button type="button" data-testid="execution-capsule-tool-cancel-turn" className="tool-review-end"
+                      onClick={onCancelTurn} title={copy.cancelTurnInfo}>
+                      {copy.cancelTurn}
+                    </button>
+                  )}
+                  {hasActiveDiffPreview && (
+                    <button type="button" onClick={onOpenDiff}>
+                      <IconColumns className="size-3.5" />{copy.openDiff}
+                    </button>
+                  )}
+                  <button type="button" onClick={() => permissionIdentity && onRejectDiff?.(permissionIdentity)}>
+                    {copy.reject}
+                  </button>
+                  {!requiresPerCallApproval && (
+                    <button type="button" data-testid="execution-capsule-tool-approve-session"
+                      onClick={() => permissionIdentity && onApproveDiffSession?.(permissionIdentity)}
+                      title={copy.autoReviewInfo}>
+                      {copy.approveDiffSession}
+                      <IconInfo className="size-3.5 opacity-75" />
+                    </button>
+                  )}
+                  <button type="button" data-testid="execution-capsule-tool-approve-once" className="theme-plan-primary"
+                    onClick={() => permissionIdentity && onApproveDiffOnce?.(permissionIdentity)}
+                    title={requiresPerCallApproval ? copy.approveDiffOnce : copy.executeOnceInfo}>
+                    {copy.approveDiffOnce}
+                  </button>
+                </div>
+              </section>
             )}
         </div>
       )}

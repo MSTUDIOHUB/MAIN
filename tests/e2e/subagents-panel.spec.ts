@@ -323,10 +323,12 @@ test.describe("subagent activity and right panel", () => {
     await page.getByTestId("subagent-outline").click();
     await detail.getByRole("button", { name: "验证建议" }).click();
     await expect(detail.getByText("核对任务关闭后的报告与活动记录。")).toBeInViewport();
+    await expect(detail.locator(".sa-meter")).toHaveCount(0);
     await page.getByTestId("subagent-expand").click();
     const reader = page.getByRole("dialog");
     await expect(reader).toBeVisible();
     await expect(reader.getByText("核对任务关闭后的报告与活动记录。")).toBeInViewport();
+    await expect(reader.locator(".sa-meter")).toHaveCount(0);
     await reader.getByRole("button", { name: "事件投影检查" }).click();
     await expect(reader.getByTestId("markdown-table")).toBeInViewport();
     await reader.screenshot({ path: testInfo.outputPath("reader.png"), animations: "disabled" });

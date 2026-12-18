@@ -5,6 +5,7 @@ import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAtt
 import { describeWorkspaceToolFailure } from "../../lib/workspaceToolFailure";
 import { runtimeV2ToolOutcomePresentation } from "./toolOutcomePresentation";
 import { createTerminalCredentialProjection } from "../../lib/terminalCredentialHistory";
+import { subagentCommandTarget } from "./subagentProjection";
 
 /** Derive settled timeline rows from canonical command and effect receipts.
  * This projection has no store or lifecycle authority of its own. */
@@ -19,6 +20,14 @@ export function reconcileRuntimeV2TimelineBlocks(
   const receipts = new Map(
     aggregate.completedCommands.map((receipt) => [receipt.idempotencyKey, receipt.status] as const),
   );
+  const childTargets = new Map<string, string>();
+  if (aggregate.subagents?.length) {
+    for (const event of aggregate.events) {
+      if (event.type !== "command.scheduled" || event.command.run.runId !== run.runId) continue;
+      const label = subagentCommandTarget(event.command, aggregate);
+      if (label) childTargets.set(event.command.idempotencyKey, label);
+    }
+  }
   const validationOutcomes = new Map(
     aggregate.events
       .filter((event) => event.type === "validation.completed")
@@ -83,7 +92,7 @@ export function reconcileRuntimeV2TimelineBlocks(
         ...block,
         toolName: presentation?.toolName || block.toolName,
         executionName: presentation?.toolName || block.executionName,
-        target: outcome?.target || presentation?.target || block.target,
+        target: outcome?.target || presentation?.target || childTargets.get(block.toolCallId || "") || block.target,
         status: notExecuted ? "not_executed" : blocked ? "blocked" : terminalFailed ? "error" : "done",
         toolStatus: notExecuted || blocked ? "rejected" : terminalFailed ? "failed" : "executed",
         toolOutcome: outcome?.toolOutcome,

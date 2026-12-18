@@ -295,8 +295,9 @@ for (const themeMode of ["dark", "light", "black"] as const) {
     await expect(globalSessionRow).toBeVisible();
     await expect(projectSessionRow).toBeVisible();
     await expect(globalSessionRow).toHaveClass(/bg-\[#18181b\]/);
-    await expect(globalSessionRow.locator(":scope > :first-child")).toContainText("Global Chat Session");
-    await expect(globalSessionRow.locator(":scope > :not(button) svg")).toHaveCount(0);
+    await expect(globalSessionRow.locator(".sidebar-session-title")).toHaveText("Global Chat Session");
+    await expect(globalSessionRow.locator(".sidebar-chat-icon")).toBeVisible();
+    await expect(projectSessionRow.locator(".sidebar-chat-icon")).toHaveCount(0);
     await expect(workspaceRow.getByTestId("sidebar-workspace-icon")).not.toHaveClass(/theme-text/);
 
     const workspaceRowClasses = (await workspaceRow.getAttribute("class"))?.split(/\s+/) ?? [];
@@ -316,9 +317,11 @@ for (const themeMode of ["dark", "light", "black"] as const) {
     await expect(selected).toHaveClass(selectedBackground);
     await expect(background).toBeVisible();
     await expect(background).not.toHaveClass(selectedBackground);
-    await expect(selected.locator(":scope > :first-child")).toContainText("Project Session");
+    await expect(selected.locator(".sidebar-session-title")).toHaveText("Project Session");
+    await expect(selected.locator(".sidebar-chat-icon")).toBeVisible();
     await expect(background.locator(":scope > :first-child")).toContainText("Background Project Session");
     await setProjectRuntimeStatuses(page, "running", "running");
+    await expect(page.getByTestId("workspace-sidebar").locator(".sidebar-chat-icon")).toHaveCount(0);
     const selectedIndicator = selected.getByTestId("sidebar-session-running-icon");
     const backgroundIndicator = background.getByTestId("sidebar-session-running-icon");
     for (const indicator of [selectedIndicator, backgroundIndicator]) {
@@ -353,13 +356,13 @@ for (const themeMode of ["dark", "light", "black"] as const) {
     await expect(backgroundIndicator).toHaveCount(0);
     await expect(background.locator(":scope > :first-child")).toContainText("Background Project Session");
     await expect(background.getByTitle("pending_review")).toBeVisible();
-    await expect(background.locator(":scope > :not(button) svg")).toHaveCount(0);
+    await expect(background.locator(".sidebar-chat-icon")).toHaveCount(0);
     await expect(selectedIndicator.getByTestId("sidebar-session-running-highlight")).toHaveCSS("animation-name", "spin");
 
     await setProjectRuntimeStatuses(page, "idle", "pending_review");
     await expect(selectedIndicator).toHaveCount(0);
-    await expect(selected.locator(":scope > :first-child")).toContainText("Project Session");
-    await expect(selected.locator(":scope > :not(button) svg")).toHaveCount(0);
+    await expect(selected.locator(".sidebar-chat-icon")).toBeVisible();
+    await expect(selected.locator(".sidebar-session-title")).toHaveText("Project Session");
     await page.getByTestId("workspace-sidebar").screenshot({ path: testInfo.outputPath(`idle-and-pending-sessions-${themeMode}.png`) });
   });
 }
@@ -429,7 +432,8 @@ test("global chat session remains highlighted during the workspace switch gap", 
   const projectSessionRow = page.getByTestId("session-item-9101");
 
   await expect(globalSessionRow).toHaveClass(/bg-\[#18181b\]/);
-  await expect(globalSessionRow.locator(":scope > :first-child")).toContainText("Global Chat Session");
+  await expect(globalSessionRow.locator(".sidebar-chat-icon")).toBeVisible();
+  await expect(globalSessionRow.locator(".sidebar-session-title")).toHaveText("Global Chat Session");
   await expect(workspaceRow.getByTestId("sidebar-workspace-icon")).not.toHaveClass(/theme-text/);
 
   const projectSessionRowClasses = (await projectSessionRow.getAttribute("class"))?.split(/\s+/) ?? [];
@@ -465,9 +469,13 @@ test("selects an existing global chat directly from a project", async ({ page })
   await globalSession.click();
   await expect(globalSession).toHaveClass(selectedBackground);
   await expect(projectSession).not.toHaveClass(selectedBackground);
+  await expect(globalSession.locator(".sidebar-chat-icon")).toBeVisible();
+  await expect(projectSession.locator(".sidebar-chat-icon")).toHaveCount(0);
   await projectSession.click();
   await expect(projectSession).toHaveClass(selectedBackground);
   await expect(globalSession).not.toHaveClass(selectedBackground);
+  await expect(projectSession.locator(".sidebar-chat-icon")).toBeVisible();
+  await expect(globalSession.locator(".sidebar-chat-icon")).toHaveCount(0);
 });
 
 test("creates and lists a global chat when the list is empty", async ({ page }) => {

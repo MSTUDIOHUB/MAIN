@@ -358,11 +358,11 @@ export async function requestRuntimeV2ChildStep(input: {
           !wire.toolCalls.length && !wire.protocolActualToolCalls?.length &&
           wire.streamDiagnostics?.firstToolElapsedMs == null;
         const reasoningOnly = interruptedReasoning && !visibleText && !actionText;
-        // A native read-only review can run out of space just after it starts
+        // A native read-only child can run out of space just after it starts
         // writing prose. Discard all fragments and retry from complete evidence
         // under the same one-shot guard. Never replay an unfinished tool action.
         const reviewTextTruncated = interruptedReasoning && wire.finishReason === "length" &&
-          !wire.clientStopReason && !attempt.textEnvelope && input.job.taskKind === "review" &&
+          !wire.clientStopReason && !attempt.textEnvelope &&
           input.job.accessMode !== "write" && !!visibleText && actionText === visibleText &&
           !hasRuntimeV2ToolMarkup(actionText);
         if (outputTruncated) {

@@ -164,6 +164,44 @@ for (const retry of [false, true]) test(`the provider can report a validated cha
   } finally { f.restore(); }
 });
 
+for (const strategy of ['analyze', 'execute']) test(`${strategy} can share a checklist with its first read without creating evidence or repeated reminders`, async () => {
+  const f = fixture({ strategy, objective: 'Review the controller and inspect its version.' });
+  const tasks = [{ title: 'Review controller', status: 'in_progress' }, { title: 'Inspect version', status: 'pending' }];
+  try {
+    f.action([{ name: 'update_tasks', arguments: { tasks } }, { name: 'read_file', arguments: { path: 'src/existing-controller.ts' } }]);
+    const response = await f.request();
+    assert.ok(f.offers.at(-1).names.includes('update_tasks'));
+    assert.match(f.wires.at(-1).at(-1).content, /multi-step.*update_tasks.*first/i);
+    assert.deepEqual(response.toolCalls.map(call => call.name), ['update_tasks', 'read_file']);
+    const receipt = await f.execute(response.toolCalls[0]);
+    assert.equal(receipt.status, 'succeeded');
+    assert.deepEqual(receipt.evidence, []);
+    assert.deepEqual(runtime.deriveRuntimeV2TurnTasks(f.aggregate()).map(task => task.title), tasks.map(task => task.title));
+    const read = await f.execute(response.toolCalls[1]);
+    assert.equal(read.evidence[0]?.kind, 'source');
+    f.action('The controller exports a constant.');
+    await f.request();
+    assert.doesNotMatch(f.wires.at(-1).at(-1).content, /multi-step.*update_tasks.*first/i);
+    assert.match(f.wires.at(-1).at(-1).content, /turn_tasks_v1/);
+    if (strategy === 'analyze') assert.doesNotMatch(f.wires.at(-1).at(-1).content, /Finish outstanding changes/);
+    assert.deepEqual(f.writes, []);
+  } finally { f.restore(); }
+});
+
+test('Analyze checklist updates alone do not renew the semantic recovery window', async () => {
+  const { deriveReadOnlyRecoveryWindow } = loadTs(path.join(root, 'src/lib/runtime-v2/readOnlyProgress.ts'));
+  const f = fixture({ strategy: 'analyze', objective: 'Review the controller and inspect its version.' });
+  try {
+    for (const status of ['pending', 'in_progress']) {
+      f.action({ name: 'update_tasks', arguments: { tasks: [{ title: 'Review controller', status }] } });
+      const receipt = await f.execute((await f.request()).toolCalls[0]);
+      assert.equal(receipt.status, 'succeeded');
+    }
+    assert.equal(deriveReadOnlyRecoveryWindow(f.aggregate())?.pressure.occurrence, 2);
+    assert.deepEqual(f.aggregate().evidence, []);
+  } finally { f.restore(); }
+});
+
 test('Analyze routes original file intent to native navigation, then records only the requested symbol bytes as evidence', async () => {
   const path = 'src/existing-controller.ts';
   const content = 'export const value = 1;\n';

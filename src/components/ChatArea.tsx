@@ -156,6 +156,8 @@ function resolveTurnProcessFontSize(chatFontSize: number): number {
 const TURN_PROCESS_FONT_REFERENCE_SIZE = 13;
 const TURN_PROCESS_FONT_STEPS = [9, 10, 10.5, 11, 12, 12.5, 13] as const;
 const EMPTY_CHAT_BLOCKS: any[] = [];
+const TRANSCRIPT_COMPOSER_GAP_PX = 32;
+const CAPSULE_GAP_PX = 12;
 const turnActivityByBlocks = new WeakMap<any[], {
   changes: ReturnType<typeof collectTurnChangeEntries>;
   summaries: Map<"zh" | "en", ReturnType<typeof buildToolExecutionSummary>>;
@@ -2979,7 +2981,7 @@ export default function ChatArea({
     ? planExecutionCapsuleProjection?.currentTaskId || null
     : null;
 
-  const capsuleBottom = "calc(var(--chat-composer-inset, 0px) + 12px)";
+  const capsuleBottom = `calc(var(--chat-composer-inset, 0px) + ${CAPSULE_GAP_PX}px)`;
   const capsuleTurn = capsuleControlTurn || activeTurn;
   const capsuleTurnBlocks = capsuleTurn
     ? blocksByTurnId.byTurnId.get(capsuleTurn.id) || EMPTY_CHAT_BLOCKS
@@ -4881,10 +4883,15 @@ export default function ChatArea({
       const viewportChanged = viewport.width !== previousViewport?.width || viewport.height !== previousViewport?.height;
       chatViewportSizeRef.current = viewport;
       area.style.setProperty("--chat-visible-height", `${viewport.height}px`);
-      area.style.setProperty("--chat-composer-inset", `${Math.max(0, bottom - composerTop)}px`);
+      const composerInset = Math.max(0, bottom - composerTop);
+      area.style.setProperty("--chat-composer-inset", `${composerInset}px`);
 
-      const dockTop = Math.min(composerTop, ...capsules.map(capsule => capsule.getBoundingClientRect().top));
-      area.style.setProperty("--chat-bottom-inset", `${Math.max(0, bottom - dockTop) + 12}px`);
+      // Capsule positions depend on the updated composer inset.
+      const transcriptInset = Math.max(
+        composerInset + TRANSCRIPT_COMPOSER_GAP_PX,
+        ...capsules.map(capsule => bottom - capsule.getBoundingClientRect().top + CAPSULE_GAP_PX),
+      );
+      area.style.setProperty("--chat-bottom-inset", `${transcriptInset}px`);
       followTranscriptTail(resetAnchor || viewportChanged);
     };
 

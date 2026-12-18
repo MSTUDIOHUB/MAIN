@@ -958,11 +958,55 @@ function pressureFixture({ available, level, configured } = {}) {
     lease.markFirstToken();
     return lease;
   };
-  const child = (id = "child") => lanes.acquireModelLane({
+  const child = (id = "child", { signal, onDebugEvent } = {}) => lanes.acquireModelLane({
     ...request, agentKind: "subagent", subagentId: id, optionalOverlap: true,
+    signal, onDebugEvent,
   });
   return { state, parent, child, capacity };
 }
+
+test("a full lane queues a child continuation and preserves the next parent slot", { timeout: 3000 }, async t => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  const { parent, child } = pressureFixture({ available: 30, configured: 2 });
+  const main = await parent();
+  const first = await child("reader");
+  first.release();
+  const sibling = await child("sibling");
+  const admissions = [];
+  const continuation = child("reader", { onDebugEvent: (name, data) => {
+    if (name === "model_lane_admission") admissions.push(data);
+  } });
+  await Promise.race([continuation, new Promise(resolve => setImmediate(resolve))]);
+  assert.equal(admissions[0].decision, "queued");
+  assert.equal(admissions[0].queueReason, "lane_full");
+  main.release();
+  const next = await parent();
+  assert.ok(admissions.every(event => event.decision === "queued"));
+  sibling.release();
+  const resumed = await continuation;
+  assert.equal(admissions.at(-1).decision, "admitted");
+  assert.equal(admissions.at(-1).overlapsParent, true);
+  resumed.release();
+  next.release();
+});
+
+test("a saturated optional queue honors cancellation and explicit parent dependency", { timeout: 3000 }, async t => {
+  t.after(lanes.resetModelLaneCoordinatorForTests);
+  const { parent, child } = pressureFixture({ available: 30, configured: 2 });
+  const main = await parent();
+  const sibling = await child("sibling");
+  const controller = new AbortController();
+  const canceled = assert.rejects(child("unused", { signal: controller.signal }), { name: "AbortError" });
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort();
+  await canceled;
+  const dependency = child("dependency");
+  await Promise.race([dependency, new Promise(resolve => setImmediate(resolve))]);
+  main.release();
+  lanes.promoteModelLaneSubagentDependency("run", "dependency");
+  (await dependency).release();
+  sibling.release();
+});
 
 test("a low sample cannot lock later parent-only decisions out of collaboration", async (t) => {
   t.after(lanes.resetModelLaneCoordinatorForTests);
@@ -1062,6 +1106,7 @@ test("system warning overrides manual concurrency and delayed provider recovery 
   assert.equal(capacity(), 2);
   main.reportFailure(new Error("429 rate limited"));
   assert.equal(capacity(), 0);
+  await assert.rejects(child(), { causeKind: "provider_capacity" });
   state.now += 16_001;
   assert.equal(capacity(), 1);
   const next = await child();

@@ -147,7 +147,21 @@ for (const theme of ["light", "dark", "black"] as const) {
     await guide.screenshot({ path: testInfo.outputPath(`main-guide-${theme}.png`), animations: "disabled" });
 
     await page.keyboard.press("Escape");
+    await expect(page.getByTestId("composer-help-button")).toBeFocused();
     const shell = page.getByTestId("composer-input-shell");
+    await page.getByTestId("chat-scroll-container").focus();
+    const readRingColor = () => shell.evaluate(async el => {
+      await Promise.all(el.getAnimations().map(animation => animation.finished));
+      return getComputedStyle(el).boxShadow.match(/^(.*?) 0px 0px 0px 1px/)?.[1];
+    });
+    const idleRing = await readRingColor();
+    expect(idleRing).toBeTruthy();
+    const idleBounds = await shell.boundingBox();
+    await page.getByTestId("composer-textarea").focus();
+    const focusRing = await readRingColor();
+    expect(focusRing).toBeTruthy();
+    expect(focusRing).not.toBe(idleRing);
+    expect(await shell.boundingBox()).toEqual(idleBounds);
     await expect(shell).toHaveCSS("border-top-width", "0px");
     await expect(shell).toHaveCSS("border-bottom-width", "0px");
     await expect(page.getByTestId("composer-input-toolbar")).toHaveCSS("border-top-width", "0px");

@@ -401,6 +401,44 @@ test("ExecutionCapsule keeps approval buttons visible for a long command with pl
   await expect(page.getByTestId("execution-capsule-current-plan-task")).toHaveCount(0);
 });
 
+test("a narrow English review preserves multiline arguments, redaction and action access", async ({ page }) => {
+  await page.setViewportSize({ width: 440, height: 690 });
+  await openCapsuleScenario(page, "pending-tool-review");
+  const prefix = "printf " + "a".repeat(380);
+  await page.evaluate(async prefix => {
+    (window as any).__CODELY_E2E__.showPendingToolReviewPrompt();
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    const { buildToolPermissionActionRequest } = await import("/src/lib/pendingToolReview.ts");
+    useAppStore.setState((state: any) => {
+      const command = prefix + "\necho --token example-placeholder\necho end";
+      const toolCall = {
+        ...state.pendingToolCall, arguments: { command }, risk: "destructive",
+        shellPermissionDecision: { ...state.pendingToolCall.shellPermissionDecision, command },
+      };
+      const request = buildToolPermissionActionRequest({ ...state.activeActionRequest, toolCall });
+      return {
+        config: { ...state.config, language: "en" }, autoApproveTools: true,
+        activeActionRequest: request, pendingToolCall: toolCall,
+        taskFlow: state.taskFlow.map((block: any) => block.id === state.pendingReviewTaskId
+          ? { ...block, target: request.target } : block),
+      };
+    });
+  }, prefix);
+  const card = page.getByTestId("execution-capsule-tool-review");
+  const detail = card.getByTestId("execution-capsule-tool-review-argument");
+  await expect(card).toContainText("Auto Review is on");
+  await expect(card).not.toContainText("example-placeholder");
+  expect(await detail.textContent()).toBe(prefix + "\necho --token [redacted]\necho end");
+  expect((await card.textContent())!.split("printf ")).toHaveLength(2);
+  for (const element of [card, detail]) {
+    expect(await element.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  }
+  await expect(card.getByTestId("execution-capsule-tool-approve-session")).toHaveCount(0);
+  const approve = card.getByTestId("execution-capsule-tool-approve-once");
+  await approve.scrollIntoViewIfNeeded();
+  await expect(approve).toBeInViewport();
+});
+
 test("Canvas keeps the approval Capsule visible and disables focus during a pending tool review", async ({ page }) => {
   await openCapsuleScenario(page, "pending-tool-review");
   await page.evaluate(() => (window as any).__CODELY_E2E__.showPendingToolReviewPrompt());
@@ -416,9 +454,69 @@ test("Canvas keeps the approval Capsule visible and disables focus during a pend
   await expect(review).toBeVisible();
 });
 
+test("an auto-reviewed destructive command adapts to the pane and discloses the command once", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 2048, height: 960 });
+  await openCapsuleScenario(page, "pending-tool-review");
+  // Render a pending request through the fixture only. Never submit it.
+  const command = 'rm -rf .tmp_syntaxcheck && ls -la | grep tmp_syntaxcheck || echo "CLEANED"';
+  await page.evaluate(async (command) => {
+    const bridge = (window as any).__CODELY_E2E__;
+    bridge.showPendingToolReviewPrompt();
+    bridge.setThemeMode("light");
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    useAppStore.setState((state: any) => ({
+      autoApproveTools: true,
+      autoApproveToolScopes: ["shell"],
+      activeActionRequest: { ...state.activeActionRequest, risk: "destructive", target: command },
+      pendingToolCall: {
+        ...state.pendingToolCall, risk: "destructive", arguments: { command },
+        shellPermissionDecision: { ...state.pendingToolCall.shellPermissionDecision, command, riskLevel: "high" },
+      },
+      taskFlow: state.taskFlow.map((block: any) => block.id === state.pendingReviewTaskId
+        ? { ...block, target: command } : block),
+    }));
+  }, command);
+  const review = page.getByTestId("execution-capsule-tool-review");
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  const detail = review.getByTestId("execution-capsule-tool-review-argument");
+  const risk = review.getByTestId("execution-capsule-tool-review-risk");
+  const capture = async (name: string) => {
+    await capsule.screenshot({ path: testInfo.outputPath(name + ".png"), animations: "disabled" });
+  };
+  await expect(detail).toHaveText(command);
+  await capture("wide-approval");
+  await expect(review.getByTestId("execution-capsule-tool-review-reason")).toContainText("自动审查已开启");
+  await expect(risk).toContainText("破坏性操作");
+  await expect(review.getByTestId("execution-capsule-tool-approve-session")).toHaveCount(0);
+  await expect(review.getByTestId("execution-capsule-tool-approve-once")).toBeVisible();
+  expect((await capsule.textContent())!.split(command)).toHaveLength(2);
+  const layout = () => review.evaluate(element => {
+    const shell = element.closest("[data-testid='execution-capsule-shell']")!;
+    const box = element.getBoundingClientRect();
+    const risk = element.querySelector("[data-testid='execution-capsule-tool-review-risk']")!.getBoundingClientRect();
+    const details = element.querySelector("[data-testid='execution-capsule-tool-review-argument']")!.getBoundingClientRect();
+    return {
+      fullWidth: Math.abs(box.width - shell.clientWidth) < 2,
+      columns: details.left >= risk.right,
+      fits: element.scrollWidth <= element.clientWidth && box.left >= 0 && box.right <= window.innerWidth,
+    };
+  });
+  await expect.poll(layout).toEqual({ fullWidth: true, columns: true, fits: true });
+  // Change only the available chat width, keeping the same viewport and review identity.
+  await page.locator('[data-workbench-panel="chat"]').evaluate(el => {
+    (el as HTMLElement).style.setProperty("--chat-content-width", "540px");
+  });
+  await expect.poll(layout).toEqual({ fullWidth: true, columns: false, fits: true });
+  await capture("narrow-approval");
+  await expect(detail).toHaveText(command);
+  expect(await page.evaluate(() => (window as any).__CODELY_E2E__.events.filter(
+    (e: any) => e.type === "pending_tool_review_resolved",
+  ))).toEqual([]);
+});
+
 for (const width of [1440, 640]) {
   for (const appearance of ["light", "dark", "black"] as const) {
-    test(`tool approval review layout is centered and left aligned: ${appearance} ${width}`, async ({ page }, testInfo) => {
+    test(`tool approval review fills its pane and stays left aligned: ${appearance} ${width}`, async ({ page }, testInfo) => {
       await page.setViewportSize({ width, height: 960 });
       await openCapsuleScenario(page, "pending-tool-review");
       await page.evaluate(async (mode) => {
@@ -450,15 +548,14 @@ for (const width of [1440, 640]) {
         const shell = element.closest("[data-testid='execution-capsule-shell']")!.getBoundingClientRect();
         const target = element.querySelector("[data-testid='execution-capsule-tool-review-target']")!.getBoundingClientRect();
         return {
-          readableWidth: card.width <= 672,
-          centered: Math.abs((card.left + card.right) / 2 - (shell.left + shell.right) / 2) < 1,
-          fullBody: target.width >= card.width - 28,
+          fillsPane: Math.abs(card.left - shell.left) <= 1 && Math.abs(card.right - shell.right) <= 1,
+          readableTarget: target.width >= card.width * (card.width >= 880 ? 0.6 : 0.85),
           withinViewport: card.left >= 0 && card.right <= window.innerWidth,
           noHorizontalOverflow: element.scrollWidth <= element.clientWidth,
         };
-      })).toEqual({ readableWidth: true, centered: true, fullBody: true, withinViewport: true, noHorizontalOverflow: true });
+      })).toEqual({ fillsPane: true, readableTarget: true, withinViewport: true, noHorizontalOverflow: true });
       for (const field of [
-        review.getByText("待审批", { exact: true }),
+        review,
         // This fixture supplies the tool-specific explanation in place of the generic prompt.
         review.getByTestId("execution-capsule-tool-review-reason"),
         page.getByTestId("execution-capsule-tool-review-risk"),
@@ -469,6 +566,7 @@ for (const width of [1440, 640]) {
         await expect(field).toHaveCSS("text-align", "left");
       }
       await expect(page.getByTestId("execution-capsule-tool-review-argument")).toHaveText("printf --help");
+      expect((await review.textContent())!.split("printf --help")).toHaveLength(2);
       const captureReview = async (section: string) => {
         const screenshotPath = testInfo.outputPath(`approval-review-${appearance}-${width}-${section}.png`);
         await page.getByTestId("agent-explanation-capsule").screenshot({ path: screenshotPath });

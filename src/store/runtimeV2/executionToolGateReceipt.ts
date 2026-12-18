@@ -1,6 +1,6 @@
 import { compactDebugString } from "../../lib/debugLog";
 import type { RuntimeV2Command, RuntimeV2EventDraft, RuntimeV2ExecutionValidationAuthority } from "../../lib/runtime-v2";
-import { runtimeV2ToolApprovalCapability, runtimeV2ToolCapabilityRestriction } from "./executionAuthorizationContext";
+import { authorizationFor, runtimeV2ToolApprovalCapability, runtimeV2ToolCapabilityRestriction } from "./executionAuthorizationContext";
 import { recordToolResultHistory, toolCompletionFor } from "./executionEvidence";
 import { interruptedRuntimeV2ShellBatchReceipt } from "./executionSequentialShellBatchReceipt";
 import type { RuntimeV2PlanToolAuthorizationResult } from "./executionPlanAuthorization";
@@ -8,12 +8,12 @@ import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import { isWorkspaceMutationToolName, resolveWorkspaceMutationRequests } from "../../lib/workspaceMutationTools";
 import { checkCarriedWorkPlanTargets } from "./approvedPlanContinuation";
 import { aggregateForCurrentTurn } from "./executionAggregate";
-import { deriveUnityCompilation, unityCompilationMessage, unityCompilationTarget, type ApprovedPlanExecutionRepair } from "../../lib/runtime-v2/unityCompilation";
+import { deriveUnityCompilation, deriveUnityShaderImport, unityCompilationMessage, unityCompilationTarget, type ApprovedPlanExecutionRepair } from "../../lib/runtime-v2/unityCompilation";
 import { projectEditorPlayModeFilter, unityCommandArguments } from "../../lib/unityValidation";
-import { commandContainsShellExecutable, normalizeValidationWorkspaceCwd, unityValidationInvocations } from "../../lib/validationContract";
+import { commandContainsShellExecutable, normalizeValidationWorkspaceCwd, unityEditorShellRoute, unityValidationInvocations } from "../../lib/validationContract";
 import { isRuntimeV2EditorDiagnosticRepair } from "../../lib/runtime-v2/editorConsoleEvidence";
-import { readFileWindow } from "../../lib/ipc";
-import { deriveRuntimeV2ExecutionContract } from "../../lib/runtime-v2/executionContract";
+import { readFileWindow, runUnityEditorOperation } from "../../lib/ipc";
+import { deriveRuntimeV2ExecutionContract, scheduledCommandsByKey } from "../../lib/runtime-v2/executionContract";
 import { reusableRuntimeV2ContractValidation, runtimeV2ContractSlotForCall, runtimeV2ContractValidationAttempts } from "../../lib/runtime-v2/executionContractCoverage";
 import { validateToolAgainstPhaseAndPlan } from "./executionAuthorization";
 import { resolveRuntimeV2ToolAuthorization } from "./executionExternalLocalRead";
@@ -37,6 +37,8 @@ export async function resolveRuntimeV2ToolEffectGate(input: Parameters<typeof re
 
   const permission = await resolveRuntimeV2ToolAuthorization(input);
   if (!permission.allowed) return { completion: permission.completion };
+  const unavailable = await unavailableUnityEditorReceipt(input);
+  if (unavailable) return { completion: unavailable };
   if (preparedDelete) {
     const currentScope = validateToolAgainstPhaseAndPlan(input);
     if (!currentScope.allowed) {
@@ -44,6 +46,66 @@ export async function resolveRuntimeV2ToolEffectGate(input: Parameters<typeof re
     }
   }
   return { authorization: permission.authorization, preparedDelete };
+}
+
+/** An authorized live command cannot connect to a closed Editor. Reuse the
+ * project-scoped observation until a refresh, reconnect or new user input. */
+async function unavailableUnityEditorReceipt(input: Parameters<typeof resolveRuntimeV2ToolEffectGate>[0]) {
+  const { ports, command, toolName, args, target, signal } = input;
+  const workspace = ports.context.runWorkspace;
+  if (toolName !== "run_command" || !workspace) return;
+  const route = unityEditorShellRoute(args, workspace);
+  if (!route || route.refresh) return;
+  const state = aggregateForCurrentTurn(ports);
+  if (!state || state.turn.workspaceKey !== workspace || state.run?.identity.runId !== command.run.runId) return;
+  const requirement = state.objective.completionRequirement;
+  if (requirement?.kind === "requested_operation" && requirement.channel === "command") return;
+  const { projectRoot } = route;
+  const commands = scheduledCommandsByKey(state);
+  const checks = [deriveUnityCompilation(state)?.receipt, deriveUnityShaderImport(state)?.receipt];
+  let reason: "unity_editor_closed" | "unity_editor_unreachable" | undefined;
+  for (const event of [...state.events].reverse()) {
+    if (!("run" in event) || event.run.runId !== command.run.runId) continue;
+    if (event.type === "guidance.admitted" || event.type === "run.resumed") break;
+    if (event.type !== "tool.completed" && event.type !== "validation.completed") continue;
+    if (event.type === "tool.completed" && event.editorConsole) break;
+    const check = checks.find(item => item?.sequence === event.sequence && item.result.projectRoot === projectRoot);
+    if (check?.result.editor) {
+      if (check.result.editor === "closed") reason = "unity_editor_closed";
+      break;
+    }
+    const prior = commands.get(event.idempotencyKey)?.payload;
+    if (prior?.toolName !== toolName || unityEditorShellRoute(prior.arguments as Record<string, unknown> || {}, workspace)?.projectRoot !== projectRoot) continue;
+    if (event.failureReasonCode === "unity_editor_closed" || event.failureReasonCode === "unity_editor_unreachable") {
+      reason = event.failureReasonCode;
+      break;
+    }
+    if (event.type === "tool.completed" ? event.status === "succeeded" : event.passed) break;
+  }
+  if (!reason) {
+    if (!authorizationFor(ports).capabilityRegistry.tools.read_file?.enabled ||
+        runtimeV2ToolCapabilityRestriction(ports, "read_file") || runtimeV2ToolApprovalCapability(ports, "read_file") ||
+        runtimeV2ToolApprovalCapability(ports, toolName, args)) return;
+    signal.throwIfAborted();
+    try {
+      const result = await runUnityEditorOperation("unity_probe_editor", { workspace, projectRoot }, signal,
+        Math.min(Date.now() + 4_000, ports.lifecycleDeadlineAt ?? Infinity)) as { route?: string } | null;
+      if (result?.route === "closed") reason = "unity_editor_closed";
+    } catch (error) {
+      if ((error instanceof Error ? error.message : String(error)).startsWith("UNITY_EDITOR_UNREACHABLE:")) reason = "unity_editor_unreachable";
+    }
+    signal.throwIfAborted();
+  }
+  if (!reason) return;
+  const closed = reason === "unity_editor_closed";
+  const content = ports.context.phaseLanguage === "zh"
+    ? `项目 ${projectRoot} 的 Unity 编辑器${closed ? "未启动" : "无法连接"}，已跳过本次命令。可继续独立验证，重新连接后用 unity status 检查状态。`
+    : `The Unity Editor for ${projectRoot} is ${closed ? "closed" : "unreachable"}. The live command was not executed. Continue independent checks. Use unity status without waiting to refresh after reconnecting.`;
+  recordToolResultHistory({ ports, command, toolName, target, status: "blocked", content });
+  ports.logStoreEvent("runtime_v2_tool_execution_blocked", { turnId: command.run.turnId,
+    runId: command.run.runId, commandKind: command.kind, toolName, reasonCode: reason });
+  return toolCompletionFor(ports, command, toolName, args, target, content, "blocked",
+    command.kind === "execute_validation" ? "not_executed" : "execution_failed", undefined, undefined, reason);
 }
 
 /** The actual create or overwrite operation is only known after preflight. */

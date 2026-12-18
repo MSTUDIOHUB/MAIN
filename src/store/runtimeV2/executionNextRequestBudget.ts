@@ -9,6 +9,7 @@ import {
   runtimeV2DirectExecuteContractCoverage,
   runtimeV2DirectExecuteReadyForConclusion,
   runtimeV2PostValidationActions,
+  UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
   type RuntimeV2Command,
   type TurnAggregateV1,
 } from "../../lib/runtime-v2";
@@ -154,6 +155,8 @@ export function prepareRuntimeV2DecisionInstruction(
     event.type === "tool.completed" || event.type === "validation.completed" || event.type === "provider.responded");
   const hasMutationTool = [...toolNames].some(name => FILE_EDIT_TOOL_NAMES.has(name));
   const turnTasksAnchor = formatRuntimeV2TurnTasksAnchor(aggregate);
+  const suggestChecklist = (requestMode === "analyze" || requestMode === "execute") &&
+    toolNames.has(UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) && !turnTasksAnchor && !executionContract && !lastChange;
   const contractCoverage = aggregate?.strategy === "execute" && executionContract
     ? runtimeV2DirectExecuteContractCoverage(aggregate) : null;
   const playMode = requestMode === "validate" ? runtimeV2DeclaredUnityPlayModeInstruction(aggregate) : "";
@@ -165,6 +168,11 @@ export function prepareRuntimeV2DecisionInstruction(
       input.approvedPlan?.frontierInstruction || "",
       input.editorInstruction,
       playMode,
+      suggestChecklist
+        ? input.phaseLanguage === "zh"
+          ? "对于多步骤工作，首次行动时一并调用 update_tasks，向用户展示简短清单并随进展更新。"
+          : "For multi-step work, share a short checklist with update_tasks alongside the first substantive action and keep it current."
+        : "",
       input.projectValidationReceipt,
       uncompiled.length
         ? `Changed files outside the compiler check (${uncompiled.length}): ${JSON.stringify(uncompiled.slice(0, 12))}. Check these directly, for example with a finite assertion on the expected contents or relationships.`

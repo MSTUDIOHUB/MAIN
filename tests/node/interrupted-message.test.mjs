@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
-const { isInterruptedMessage, hasPriorEffects, prepareInterruptedMessage } = load("src/store/interruptedMessage.ts");
+const { archiveEditedCancellation, isInterruptedMessage, hasPriorEffects, prepareInterruptedMessage } = load("src/store/interruptedMessage.ts");
 const { buildUserContextItems, sanitizeUserContextItemsForPersist } = load("src/lib/userContextItems.ts");
 const { buildWorkspaceInstructionPayloadIdentity } = load("src/store/workspaceInstructionAdmission.ts");
 const { acceptWorkspaceComposerInstruction } = load("src/store/workspaceComposerIntentAdmission.ts");
@@ -33,6 +33,45 @@ test("only interrupted user instructions offer resubmission, never approvals, ac
   }
   assert.equal(isInterruptedMessage(turn, { ...block, runtimeGuidance: { id: "guide" } }), false);
   assert.equal(isInterruptedMessage(turn, { ...block, turnId: "other" }), false);
+});
+
+test("an edited cancellation is archived by identity without replacing another turn or losing prior edits", () => {
+  const sameText = { ...turn, id: "another" };
+  const history = [turn, sameText];
+  const after = archiveEditedCancellation(history, turn.id);
+  assert.equal(after[0].uiVisibility, "internal");
+  assert.equal(after[0].runtimeOutcome, turn.runtimeOutcome);
+  assert.equal(after[1], sameText);
+  assert.equal(turn.uiVisibility, undefined);
+  assert.equal(archiveEditedCancellation(history, undefined), history);
+  for (const source of [
+    { ...turn, runtimeOutcome: { status: "completed", resultKind: "success" } },
+    { ...turn, durableContext: { execution: { modifiedFiles: ["src/App.ts"] } } },
+  ]) assert.equal(archiveEditedCancellation([source], turn.id)[0], source);
+});
+
+test("a legacy message cache cannot reintroduce an archived request into Plan or Analyze", () => {
+  const { priorPlanConversationMessages } = load("src/store/runtimeV2/planConversationHistory.ts");
+  const { providerHistory } = load("src/store/runtimeV2/executionProviderHistory.ts");
+  const current = { id: "revised", userPrompt: "Read only the entry point." };
+  const state = {
+    config: { local: { contextLimit: 16384 } },
+    conversationTurns: [...archiveEditedCancellation([turn], turn.id), current],
+    agentMessages: [
+      { role: "user", content: turn.userPrompt },
+      { role: "assistant", runtimeTurnId: turn.id, content: "Canceled." },
+      { role: "user", runtimeTurnId: current.id, content: current.userPrompt },
+    ],
+  };
+  const analyze = () => providerHistory({ messages: [] }, {
+    get: () => state,
+    context: { turnId: current.id, runWorkspace: "/fixture", phaseLanguage: "en", runtimeRunIntent: "analyze", readOnlyStrategy: "analyze" },
+  }).messages.filter(message => message.role !== "system").map(message => message.content);
+  assert.deepEqual(analyze(), [current.userPrompt]);
+  assert.deepEqual(priorPlanConversationMessages(state, current.id), []);
+  state.conversationTurns.unshift({ id: "earlier", userPrompt: "Useful question", summary: "Useful answer" });
+  assert.deepEqual(analyze(), ["Useful question", "Useful answer", current.userPrompt]);
+  assert.deepEqual(priorPlanConversationMessages(state, current.id).map(m => m.content), ["Useful question", "Useful answer"]);
 });
 
 test("resend warns for possible writes and command effects, not rejected or read-only calls", () => {

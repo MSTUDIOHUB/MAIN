@@ -89,7 +89,7 @@ const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
   function: {
     name: UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
     description:
-      "Share a compact checklist when useful. Update its progress as the work evolves.",
+      "Share the full progress checklist. Each update replaces the list and includes every item's title and status.",
     parameters: {
       type: "object",
       properties: {

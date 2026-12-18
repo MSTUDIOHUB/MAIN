@@ -20,6 +20,19 @@ export function isInterruptedMessage(turn: ConversationTurn, block: UserMessage)
   return ["canceled", "error", "failed", "no_action", "resumable"].includes(lifecycle);
 }
 
+export function canArchiveCancellation(turn: ConversationTurn): boolean {
+  return resolveTurnPresentationLifecycle(turn.status, false, turn.runtimeOutcome) === "canceled" &&
+    !turn.durableContext?.execution?.modifiedFiles?.length;
+}
+
+/** Keep the old Run and its receipts intact for late events and recovery.
+ * Only a changed instruction can replace a canceled, unmodified turn. */
+export function archiveEditedCancellation(turns: ConversationTurn[], editedTurnId: unknown): ConversationTurn[] {
+  if (!editedTurnId) return turns;
+  return turns.map(turn => turn.id === editedTurnId && canArchiveCancellation(turn)
+    ? { ...turn, uiVisibility: "internal" } : turn);
+}
+
 /** A new request may duplicate an earlier write, even when that tool reported failure. */
 export function hasPriorEffects(turn: ConversationTurn, blocks: readonly TaskBlock[]): boolean {
   return !!turn.durableContext?.execution?.modifiedFiles?.length || blocks.some(block =>

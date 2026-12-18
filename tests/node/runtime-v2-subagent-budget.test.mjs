@@ -423,7 +423,9 @@ test("a truncated child final or partial call is capacity evidence, never an acc
       assert.equal(result.report, null);
       assert.equal(result.evidence.length, readSource ? 1 : 0);
       assert.equal(executedTools, readSource ? 1 : 0, "only the preceding complete source call executes");
-      assert.equal(requestedTools.length, readSource ? 2 : 1, "capacity exhaustion must not switch transport or force a report");
+      const retry = readSource && finalKind !== "truncated_action";
+      assert.equal(requestedTools.length, (readSource ? 2 : 1) + Number(retry), "only clean prose with prior evidence can retry once");
+      assert.equal(logs.filter(entry => entry.eventName === "runtime_v2_subagent_reasoning_retry").length, Number(retry));
       assert.ok(requestedTools.every((names) => names.includes("read_file")));
       const truncated = logs.find((entry) => entry.eventName === "runtime_v2_subagent_output_truncated");
       assert.equal(truncated?.data?.finishReason, "length");
@@ -2431,10 +2433,10 @@ test("reviewers receive same-line citation guidance after reads and on the singl
   assert.doesNotMatch(JSON.stringify(explore.requestedMessages), /full\/relative\/path:line/);
 });
 
-test("a native read-only review discards a partial answer on provider length and rebuilds once from the receipts", async () => {
+for (const taskKind of ["review", "explore"]) test(`a read-only ${taskKind} child discards truncated prose and rebuilds once from the receipts`, async () => {
   const text = "[ADVISORY] src/main.js:4 Discard this partial finding";
   const limit = { ...reasoningLimit, content: text, semanticContent: text, actionableContent: text };
-  const review = await runChildFixture({ taskKind: "review", overrideStep: round => round === 2 ? limit : undefined });
+  const review = await runChildFixture({ taskKind, overrideStep: round => round === 2 ? limit : undefined });
   assert.equal(review.result.status, "completed");
   assert.equal(review.executedTools, 1);
   assert.deepEqual(review.settingsHistory.map(item => item.reasoningRequest), ["auto", "auto", "off"]);
@@ -2450,7 +2452,7 @@ test("a native read-only review discards a partial answer on provider length and
     { clientStopReason: "action_char_limit" },
     { protocolViolation: "invalid_tool_call" },
   ]) {
-    const blocked = await runChildFixture({ taskKind: "review", overrideStep: round => round === 2 ? { ...limit, ...overrides } : undefined });
+    const blocked = await runChildFixture({ taskKind, overrideStep: round => round === 2 ? { ...limit, ...overrides } : undefined });
     assert.equal(blocked.result.status, "degraded");
     assert.equal(blocked.requestedMessages.length, 2);
     assert.equal(blocked.executedTools, 1);

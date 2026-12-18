@@ -674,8 +674,9 @@ function baseProviderHistory(
   const history: AgentMessage[] = [];
   // The current input already has a bounded, owner-verified investigation
   // reference. Replaying the earlier review and its digest would duplicate it.
-  const priorTurns = (continuation || input.context.sourceInvestigationTurnId ? [] : turnIndex >= 0 ? turns.slice(0, turnIndex) : turns)
-    .filter((candidate: any) => candidate?.uiVisibility !== "internal");
+  const preceding = turnIndex >= 0 ? turns.slice(0, turnIndex) : turns;
+  const priorTurns = continuation || input.context.sourceInvestigationTurnId
+    ? [] : preceding.filter((candidate: any) => candidate?.uiVisibility !== "internal");
   for (const prior of priorTurns) {
     const user = conversationText(prior?.userPrompt);
     const assistant = conversationText(
@@ -704,7 +705,10 @@ function baseProviderHistory(
     });
   }
   const legacyChatHistory = chat && !priorTurns.length && input.context.requiredCapabilities === undefined && !input.context.runWorkspace;
-  if ((!chat || legacyChatHistory) && isReadOnlyContext(input) && Array.isArray(state.agentMessages)) {
+  // Legacy messages lack reliable turn identities. They cannot restore
+  // history that the current conversation deliberately excluded.
+  if (preceding.length === priorTurns.length && (!chat || legacyChatHistory) &&
+      isReadOnlyContext(input) && Array.isArray(state.agentMessages)) {
     const priorMessages = state.agentMessages as AgentMessage[];
     const reverseIndex = [...priorMessages].reverse().findIndex((message) => message.role === "user");
     const currentIndex = reverseIndex < 0 ? priorMessages.length : priorMessages.length - 1 - reverseIndex;

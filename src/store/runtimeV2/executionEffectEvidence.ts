@@ -8,6 +8,7 @@ import { normalizeMcpWorkspace } from "../../lib/workspaceMcp";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
 import type { RuntimeV2ToolEffectKind } from "../../lib/runtime-v2";
+import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "../../lib/runtime-v2/turnTaskReceipt";
 import { deriveRuntimeV2WorkspaceNetChanges, isRuntimeV2FileVersion } from "../../lib/runtime-v2/validationReceipt";
 import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, RUNTIME_V2_SOURCE_READ_TOOL_NAMES, isRuntimeV2ReadOnlyToolName } from "../../lib/runtime-v2/workspaceReadPolicy";
 import {
@@ -93,6 +94,10 @@ export function runtimeV2ToolEvidenceProjection(input: {
   readonly effectKind?: RuntimeV2ToolEffectKind;
   readonly operationName?: string;
 } {
+  // The checklist lives in the receipt. Editing it cannot add evidence or renew recovery.
+  if (input.toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
+    return { targets: [], kind: "tool", effectKind: "observation" };
+  }
   if (input.toolName === ENABLE_UNITY_OFFICIAL_MCP_TOOL && input.result?.enabled === true) {
     return { targets: [{ target: input.target }], kind: "tool", effectKind: "external_operation", operationName: input.toolName };
   }
