@@ -7,14 +7,17 @@ apply across repositories, while repository Skills retain a project scope.
 
 ## Owners
 
-- The native package store owns bounded archive extraction, complete content
-  identity, immutable payloads, manifests, and confined resource reads.
-- The existing `skills` setting owns installation registration, enabled state,
-  and implicit-invocation preference. Cached payloads are not independently
+- `src-tauri/src/skill_packages.rs` owns bounded archive extraction, complete
+  content identity, immutable payloads, manifests, and confined resource reads.
+- The `skills` setting owns installation registration, enabled state and
+  implicit-invocation preference. See `src/lib/globalSkillPackages.ts` and
+  `src/lib/githubSkillUpdates.ts`. Cached payloads are not independently
   discovered or enabled.
-- The catalog captures the registered installation and its content for one
-  Turn. The initial prompt contains names and descriptions; `load_skill`
-  discloses selected instructions and references progressively.
+- `src/lib/agentSkills.ts` builds a snapshot of admitted skills for the Turn.
+  A prompt may contain short descriptions or selected instructions. Use
+  `load_skill({operation:"list"})` for missing catalog details when needed.
+  Check whether a selected body is complete before requesting more sections
+  or references. Listing everything is optional.
 - Existing workspace, Turn, tool, source-version, and approval owners continue
   to control effects. A Skill does not grant project, file, command, network,
   or Editor authority.
@@ -72,6 +75,11 @@ registered resource tree and refer to bounded regular files. Traversal,
 absolute paths, symlink escapes, special files, and content-version drift fail
 closed.
 
+A reference has its own version. Omit `expected_version` for its first
+read, then use the returned continuation for that document. For a missing
+instruction, inspect the actual request window and corresponding read receipt
+before adding a new read, expanding the initial catalog or changing a budget.
+
 Reference text is guidance evidence, not project source authority. It cannot
 create an editable-source lease, change the Run workspace, or enable generic
 external reads. Reading a script does not execute it. Script execution and
@@ -82,11 +90,17 @@ A Skill package import does not install or activate MCP, command, hook, or
 authentication settings from an extension manifest. Configure MCP separately
 through MAIN's MCP settings.
 
-## Verification
+## Verification by change
 
-Required checks cover cross-project and projectless discovery, identical and
-different-content imports, disabled/manual preferences, strict legacy scope,
-failed and late migration, immutable snapshots, resource confinement, guidance
-evidence, and unchanged effect authorization. Native UI verification includes
-light, dark, and black themes. Unity acceptance remains an independent actual
-gameplay test in the user's TestCli project.
+Choose the checks that cover the change. Run these commands from the repository root.
+
+| Change | What to check |
+| --- | --- |
+| Native archive and resource handling | `cargo test --manifest-path src-tauri/Cargo.toml --lib skill_packages::tests` checks integrity, confinement, migration and duplicate imports. The separate live GitHub smoke test is opt-in. |
+| Registration, updates and scope | `node --test tests/node/global-skill-packages.test.mjs tests/node/github-skill-updates.test.mjs tests/node/agent-skills.test.mjs` checks registration identity, user preferences and catalog visibility. |
+| Guidance under context pressure or resume | `node --test tests/node/runtime-v2-skill-pressure.test.mjs tests/node/runtime-v2-skill-guidance-replay.test.mjs` checks retained instructions and recovery. |
+| Picker behavior | `npx playwright test tests/e2e/skill-picker.spec.ts` covers the picker. Verify the affected states and themes. |
+
+Keep installation, actual use of instructions and the outcome of the user task
+as separate claims. An engine test is relevant only when the task calls for
+[engine behavior](UNITY_CLI_SKILL_WORKFLOW.md).

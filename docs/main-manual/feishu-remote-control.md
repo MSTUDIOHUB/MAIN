@@ -27,14 +27,14 @@ sourceFeature: "IM Adapters、FeishuAdapterPanel、persistent approval"
 
 ## 步骤
 
-1. 打开 `Settings > IM Adapters`。
+1. 打开「系统设置 → 即时通讯适配器」。
 2. 启用飞书适配器。
 3. 填写 App ID、App Secret 和飞书域名。
 4. 根据面板说明启动长连接。
 5. 在 MAIN 中生成配对码。
 6. 在飞书私聊机器人发送 `/pair 配对码`。
 7. 配对成功后，在飞书中发送任务。
-8. 当 MAIN 需要审批时，在飞书卡片中批准或拒绝。
+8. 收到审批卡片时，核对目标工作区和具体操作后再决定批准或拒绝。
 
 ## 结果确认
 

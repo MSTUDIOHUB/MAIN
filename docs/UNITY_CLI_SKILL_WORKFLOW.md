@@ -1,9 +1,62 @@
-# Unity CLI and Skill integration
+# Unity script checks, Editor operations and Skill integration
 
-Checked against public Unity sources on 2026-10-22. This documents the integration
-contract, not a claim that game acceptance has passed.
+## Start with the requested result
 
-## Official workflow
+A Unity workspace can be inspected, edited and statically checked while its Editor
+is closed. Pick the verification that establishes the user's requested outcome.
+
+| Request | Evidence and implementation |
+| --- | --- |
+| Explain code or trace an assembly relationship | Read the relevant project files, definitions and references. No Editor connection or Skill installation is needed for a source explanation. |
+| Modify C# scripts and check compilation | For ordinary script-only edits, MAIN prefers the installed .NET SDK's Roslyn compiler. See `src/lib/runtime-v2/csharpCompilation.ts`, `src/store/runtimeV2/executionCSharpCompilation.ts` and `src-tauri/src/unity_dotnet_compile.rs`. |
+| Verify Editor compilation, changes to `.asmdef` or `.asmref`, shader import or Console state | Use evidence for the matching project and engine operation. Check `src/lib/runtime-v2/unityCompilation.ts` and `src-tauri/src/unity_editor.rs`. A changed assembly graph can invalidate generated IDE metadata for later script checks. |
+| Verify gameplay | Use relevant Play Mode cases or the requested behavior checks. Match the project, source versions, filter, case names and fresh results. A screenshot verifies what was visible in that frame. |
+
+An unavailable Editor only affects operations that need it. Continue independent
+work in scope. Use the matching connected Editor or an authorized batch route
+where supported. **Batch mode starts an Editor process.** Respect requests to
+keep the Editor closed and identify any engine-specific checks left unverified.
+
+## Offline C# compilation and repair
+
+`src-tauri/src/unity_dotnet_project.rs` resolves the local C# projects, optional
+`.slnx`, assembly ownership and references from the actual workspace. With the
+required local DLLs and SDK present, the native checker runs `dotnet exec csc.dll`
+on staged inputs. It does not evaluate MSBuild targets, run project analyzers or
+source generators, execute the output DLL or restore missing packages. Missing
+or ambiguous inputs yield an unavailable check. Report the missing prerequisite
+and preserve any completed work.
+
+A comparable pre-edit compilation can distinguish existing diagnostics from new
+ones. Only a result covering the changed source versions can verify the edit.
+Use current diagnostics to guide the next read and repair. Existing errors in
+additional files need an explicit compilation-repair goal and the applicable
+write authority. Keep file limits and approved plan scope intact. Recheck changed
+versions and run any separately required tests. See
+`src/lib/runtime-v2/compilerRepairScope.ts` and `src/lib/runtime-v2/validationRetry.ts`.
+
+### Focused tests
+
+Run the relevant command from the repository root. The first runs the metadata
+tests plus the normally ignored offline compiler test on a temporary project
+with a real .NET SDK. The second exercises runtime decisions with recorded or
+simulated results. Neither command starts Unity Editor.
+
+```sh
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib unity_editor::dotnet_compile::tests -- --include-ignored
+node --test tests/node/runtime-v2-automatic-validation.test.mjs tests/node/runtime-v2-unity-compilation-fallback.test.mjs tests/node/runtime-v2-unity-playmode-contract.test.mjs
+```
+
+The [restart](../tests/fixtures/unity/testcli-restart/README.md) and
+[multiball](../tests/fixtures/unity/testcli-multiball/README.md) fixtures are
+optional, scenario-specific Play Mode tests. Their project names, paths and
+expected cases belong to the fixtures. Run them only for those scenarios, on
+disposable copies with permission to launch or use Unity.
+
+## When using the Unity CLI and Skills
+
+The following CLI and distribution observations were recorded on 2026-10-22.
+Check the currently installed package before relying on command names.
 
 Unity's [Skills repository](https://github.com/Unity-Technologies/skills) recommends
 installing Skills directly for agents without its platform-specific plugin.
@@ -34,10 +87,11 @@ installed 0.9 package exposes grouped names such as `script run` and
 `editor set_auto_tick`. Do not describe the public Skill as a version-matched
 0.9 command adapter or blindly reinstall the package to recover its missing file.
 
-Use one explicitly registered global collection from a pinned official source.
-Keep its original bytes and provenance. Resolve version-dependent command
-details from the installed package and bounded live discovery. Repository-local
-Skills remain supported for actual project-specific instructions.
+Use the instructions already available for the task. If a shared installation
+is useful, [global packages](GLOBAL_SKILL_PACKAGES.md) preserve the imported
+content and registration. Repository-local Skills can describe project-specific
+conventions. Resolve version-dependent command details from the installed
+package or focused discovery when they affect the next operation.
 
 ## MAIN boundaries
 
@@ -71,6 +125,11 @@ Skills remain supported for actual project-specific instructions.
   checks; commands and Editor operations keep their own authorization checks.
   Model instructions must not apply an existing-file edit lease to all of these
   actions or imply that a new artifact needs nonexistent old source text.
+
+## Historical investigation notes
+
+These runs explain why source visibility and Skill context are tracked separately.
+Their window sizes and discovery counts are observations, not runtime thresholds.
 
 R21 demonstrated excessive up-front discovery and four document-target/version
 mistakes before cancellation, with no game mutation. A separate production

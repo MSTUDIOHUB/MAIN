@@ -3,6 +3,17 @@
 > 状态：现行规范
 > 事实源：`package.json`、`scripts/release-desktop.mjs`、`scripts/release-local.mjs`、`scripts/release-windows-cross.mjs`、`scripts/release-desktop-publish.mjs`、`scripts/release_tools.mjs` 与 `.github/workflows/build-desktop.yml`。以脚本的 `--help` 和当前 workflow 为准。
 
+## 按任务选入口
+
+普通代码或文档修改的检查见[测试与回放](TESTING_AND_REPLAY.md)。下表各行是独立操作，仅在用户要求相应交付物时选用。在已有未提交工作的目录中，先核对会改动版本文件、清理构建缓存或触发外部发布的命令。
+
+| 目标 | 入口 | 会发生什么 |
+| --- | --- | --- |
+| 预览 Actions 触发命令 | `npm run release:desktop -- <version> --dry-run` | 只打印命令，跳过发布前检查，不能据此判断发布条件已满足 |
+| 仅测试单个平台的安装包 | 路径 D | 生成本机测试包，不上传 |
+| 核对双平台签名产物 | 路径 B 的 `--no-upload` | 在 Apple Silicon Mac 上实际构建、签名和暂存 |
+| 上传到 GitHub | 按需选择路径 A、B 或 C | 默认会触发远端构建或上传。`--draft` 同样会上传，`--no-watch` 仅取消本地等待 |
+
 ## 仓库与密钥边界
 
 源码、安装包和更新资产集中在 [MSTUDIOHUB/MAIN](https://github.com/MSTUDIOHUB/MAIN)。安装包和签名更新资产上传至对应版本的 GitHub Release。GitHub Actions 使用加密存储的 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，发布任务通过具备 `contents: write` 权限的内置 `GITHUB_TOKEN` 上传资产。Secrets、签名私钥、证书和本地运行状态始终留在仓库内容之外。
@@ -73,8 +84,15 @@ npm ci
 
 ### 构建、检查和发布
 
+仅在本机构建并核验时使用以下命令。
+
 ```bash
 npm run release:local:desktop -- <version> --no-upload
+```
+
+如果目标是正式发布，使用下一条命令。它会执行构建及上传，不需要先跑上面的命令。
+
+```bash
 npm run release:local:desktop -- <version>
 ```
 
@@ -193,7 +211,7 @@ GitHub 还会根据发布标签生成页面上的 `Source code (zip)` 和 `Sourc
 3. 校验 `latest.json` 是合法 JSON，version 正确，平台映射为 `darwin-aarch64` 与 `windows-x86_64` 及其安装包别名。
 4. 确认 manifest URL 指向 MAIN Releases 的同版本资产，签名字段非空。
 5. 在一台干净机器上分别解压/安装下载包，验证启动、版本显示和更新检查。
-6. 确认官网的 MAIN Releases 链接以及 `/releases/latest/download/latest.json` 都解析到本次正式发布的版本。
+6. 正式发布后确认官网的 MAIN Releases 链接和 `/releases/latest/download/latest.json` 指向本次正式版。核对草稿或预发布时查看对应版本资产，保留现行正式版更新入口。
 7. 按本次变更复核 README 的下载链接、平台支持、快速开始和功能描述，修正受影响的内容。
 
 任何资产缺失、版本不一致或签名不匹配都应终止发布，不得用手工改写 `latest.json` 掩盖失败。
