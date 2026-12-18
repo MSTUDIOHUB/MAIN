@@ -221,6 +221,7 @@ test("parameter-level shell mutations cannot inherit session auto review", async
   for (const command of [
     "find . -delete",
     "rm build/output.txt",
+    "mkdir -p archive && mv output.txt archive/output.txt && ls archive",
     "git diff --output=changes.patch",
     "sort input.txt -o output.txt",
   ]) {

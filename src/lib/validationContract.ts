@@ -248,7 +248,7 @@ interface SplitShellResult {
   rejectionReason: ValidationCommandRejectionReason | null;
 }
 
-function splitShellSegments(value: string): SplitShellResult {
+export function splitShellSegments(value: string, mode: "validation" | "inspection" = "validation"): SplitShellResult {
   const segments: SplitShellSegment[] = [];
   let current = "";
   let quote = "";
@@ -313,6 +313,9 @@ function splitShellSegments(value: string): SplitShellResult {
     if (char === "|") {
       if (next !== "|") {
         push("start");
+        // Inspection considers every stage. Validation still requires a
+        // reliable exit status for the whole command.
+        if (mode === "inspection") continue;
         return { segments, rejectionReason: "pipeline_exit_status_ambiguous" };
       }
       push("or");

@@ -804,6 +804,23 @@ test("pressure compaction never drops a trailing phase authority instruction", (
   ));
 });
 
+test("a large displaced batch does not strand smaller earlier evidence outside the budget", () => {
+  const pair = (id, content) => [
+    { role: "assistant", content: "", tool_calls: [
+      { id, type: "function", function: { name: "read_file", arguments: "{}" } },
+    ] },
+    { role: "tool", tool_call_id: id, content },
+  ];
+  const small = pair("small", "anchor");
+  const large = pair("large", "x".repeat(200));
+  const latest = pair("latest", "current");
+  const messages = [...small, ...large, ...latest];
+  const bounded = budget.boundRuntimeMessageGroupsToInputBudget(messages, 13, {
+    measureMessages: items => items.reduce((size, item) => size + item.content.length, 0),
+  });
+  assert.deepEqual(bounded, [...small, ...latest]);
+});
+
 test("lossless Run pressure evicts complete tool batches across intervening anchors", () => {
   const messages = [
     { role: "system", content: "root authority" },

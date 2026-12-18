@@ -4,6 +4,9 @@ export const RUNTIME_V2_CHECKPOINT_SCHEMA_VERSION = "turn-runtime-checkpoint.v5"
 export const RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN = "runtime_direct_contract_review" as const;
 export const RUNTIME_V2_PROVIDER_VISIBLE_TEXT_LIMIT = 32_000;
 
+export const RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS = 4_000;
+export const RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS = 6;
+
 export type RuntimeEngineVersion = "legacy" | typeof RUNTIME_V2_ENGINE_VERSION;
 
 export type RuntimeV2Strategy = "chat" | "analyze" | "plan" | "execute";

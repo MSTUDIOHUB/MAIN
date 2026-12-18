@@ -49,6 +49,30 @@ export interface ReadFileWindowMetadata {
   nextStartChar?: number;
 }
 
+/** Track the union of delivered ranges, keeping line and character offsets
+ * separate. A narrower view can be useful without supplying new bytes. */
+export function recordReadWindowCoverage(
+  coverage: Map<string, Array<[number, number]>>,
+  sourceVersionKey: string,
+  window: ReadFileWindowMetadata,
+): boolean {
+  const chars = window.returnedStartChar !== undefined && window.returnedEndChar !== undefined;
+  const start = chars ? window.returnedStartChar! : window.returnedStartLine;
+  const end = chars ? window.returnedEndChar! : window.returnedEndLine + 1;
+  const key = `${sourceVersionKey}:${chars ? "chars" : "lines"}`;
+  const ranges = coverage.get(key) || [];
+  if (end <= start || ranges.some(([left, right]) => left <= start && right >= end)) return false;
+  const merged: Array<[number, number]> = [];
+  ranges.push([start, end]);
+  for (const [left, right] of ranges.sort((a, b) => a[0] - b[0])) {
+    const last = merged[merged.length - 1];
+    if (last && left <= last[1]) last[1] = Math.max(last[1], right);
+    else merged.push([left, right]);
+  }
+  coverage.set(key, merged);
+  return true;
+}
+
 export interface ExactReadFileWindow {
   metadata: ReadFileWindowMetadata;
   content: string;
@@ -615,24 +639,12 @@ export function formatReadFileWindowForModel(
   const moreRequestedLines = returnedEndLine < normalized.requestedEndLine;
   const moreFileLines = returnedEndLine > 0 && returnedEndLine < totalLines;
   const notWholeFile = returnedStartLine !== 1 || returnedEndLine !== totalLines;
-  const truncated = notWholeFile || moreRequestedLines || moreFileLines || lineTruncated;
-  const nextStartLine = moreFileLines || moreRequestedLines || lineTruncated
-    ? Math.max(returnedEndLine + 1, normalized.startLine + 1)
-    : undefined;
-  const header = [
-    READ_FILE_RESULT_MARKER,
-    `path: ${path}`,
-    `truncated: ${truncated ? "true" : "false"}`,
-    `totalLines: ${totalLines}`,
-    `totalChars: ${totalContentChars}`,
-    `returnedLines: ${returnedStartLine}-${returnedEndLine}`,
-    `returnedChars: ${Array.from(windowContent).length}`,
-    nextStartLine ? `nextStartLine: ${nextStartLine}` : "",
-    "note: This is a bounded window only when truncated=true. When full-file semantics are required, continue from nextStartLine with read_file until the same-version coverage is complete; for a local decision, request only the specific missing range. Do not use run_command merely to page file contents.",
-    "---CONTENT START---",
-  ].filter(Boolean);
-
-  return `${header.join("\n")}\n${windowContent}\n---CONTENT END---`;
+  const truncated = notWholeFile || moreRequestedLines || moreFileLines;
+  return formatReadFileWindowPayloadForModel(path, {
+    path, content: windowContent, startLine: returnedStartLine, endLine: returnedEndLine,
+    totalLines, totalChars: totalContentChars, returnedChars: Array.from(windowContent).length,
+    truncated, nextStartLine: moreFileLines || moreRequestedLines ? returnedEndLine + 1 : null,
+  }, args);
 }
 
 export function formatReadFileWindowPayloadForModel(
@@ -670,13 +682,13 @@ export function formatReadFileWindowPayloadForModel(
   const selectedSymbol = typeof args.symbol === "string" && args.symbol.trim();
   const continuationNote = selectedSymbol
     ? nextStartChar !== undefined || nextStartLine !== undefined
-      ? "note: Continue within this symbol by reusing symbol and contentVersion as expected_version, with the nextStartChar or nextStartLine cursor."
-      : "note: This result ends at the selected symbol boundary. Read other ranges separately if needed."
-    : nextStartChar !== undefined
-    ? `note: This is a bounded character window. Continue with start_char: ${nextStartChar} on the same content version; character cursors are 0-based and end-exclusive, so adjacent results concatenate without overlap or loss. Do not use run_command merely to page file contents.`
-    : reachesLineEof
-      ? "note: This bounded line window reaches EOF. Do not request a line past totalLines; combine it with prior same-version windows, or request only an earlier missing range. Do not use run_command merely to page file contents."
-    : "note: This is a bounded window only when truncated=true. When full-file semantics are required, continue from nextStartLine with read_file until the same-version coverage is complete; for a local decision, request only the specific missing range. Do not use run_command merely to page file contents.";
+      ? "note: For more of this symbol, reuse symbol and set expected_version to contentVersion."
+      : "note: End of selected symbol."
+    : !payload.truncated ? ""
+    : nextStartChar !== undefined ? `note: If needed, continue with start_char: ${nextStartChar} on the same version.`
+    : reachesLineEof ? "note: This window reaches EOF."
+    : nextStartLine ? "note: If needed, continue from nextStartLine on the same version."
+    : "";
   const header = [
     READ_FILE_RESULT_MARKER,
     `path: ${path}`,

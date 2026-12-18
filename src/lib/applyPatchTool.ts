@@ -1,3 +1,5 @@
+import { attachFailureReasonCode } from "./workspaceToolFailure";
+
 export type ApplyPatchOperationKind = "add" | "update" | "delete";
 
 export interface ApplyPatchOperation {
@@ -33,17 +35,18 @@ export interface ApplyPatchPreview {
   error?: string;
   /** Stable recovery semantics for callers. Callers must not infer control
    * flow from the human-readable error string. */
-  failureKind?: "target_unavailable" | "source_mismatch" | "invalid_patch";
+  failureKind?: "target_unavailable" | "source_mismatch" | "invalid_patch" | "empty_change";
+  failurePath?: string;
   /** Exact failed anchor, for locating a fresh read without showing the patch. */
   sourceMismatch?: { target: string; oldText: string; currentContent: string };
 }
 
 export interface ApplyPatchIo {
   readFile: (path: string) => Promise<string>;
-  writeFile: (path: string, content: string) => Promise<void>;
+  writeFile: (path: string, content: string, expectedContent: string) => Promise<void>;
   /** Atomically create a destination and fail if it already exists. */
   writeNewFile?: (path: string, content: string) => Promise<void>;
-  deletePath?: (path: string) => Promise<void>;
+  deletePath?: (path: string, expectedContent: string) => Promise<void>;
   probePath?: (path: string) => Promise<ApplyPatchPathAvailability>;
 }
 
@@ -405,7 +408,10 @@ export async function previewApplyPatch(
       next = updated;
     }
     if (next === current.content && !operation.newPath) {
-      return { ok: false, changes: [], error: `Patch would not change ${operation.path}.` };
+      return {
+        ok: false, changes: [], error: `Patch would not change ${operation.path}.`,
+        failureKind: "empty_change", failurePath: operation.path,
+      };
     }
     if (operation.newPath) {
       if (staged.has(operation.newPath)) {
@@ -462,7 +468,8 @@ export async function previewApplyPatch(
     }
   }
 
-  if (changes.length === 0 || changes.every((change) => change.oldContent === change.newContent)) {
+  // Updates already rejected unchanged text. Moving an empty file still changes paths.
+  if (changes.length === 0) {
     return { ok: false, changes: [], error: "apply_patch would not change any files." };
   }
 
@@ -472,8 +479,10 @@ export async function previewApplyPatch(
 export async function applyWorkspacePatch(
   patch: string,
   io: ApplyPatchIo,
+  preparedSources?: ReadonlyMap<string, string>,
 ): Promise<ApplyPatchPreview> {
-  const preview = await previewApplyPatch(patch, io.readFile, io.probePath);
+  // Preview and commit use the same input. Rollback still reads live disk.
+  const preview = await previewApplyPatch(patch, async path => preparedSources?.get(path) ?? io.readFile(path), io.probePath);
   if (!preview.ok) return preview;
   if (preview.changes.some((change) => change.kind === "delete") && !io.deletePath) {
     const firstDelete = preview.changes.find((change) => change.kind === "delete");
@@ -498,32 +507,35 @@ export async function applyWorkspacePatch(
   try {
     for (const change of preview.changes) {
       if (change.kind === "delete") {
-        await io.deletePath!(change.path);
+        await io.deletePath!(change.path, change.oldContent);
       } else if (change.kind === "add") {
         await io.writeNewFile!(change.path, change.newContent);
       } else {
-        await io.writeFile(change.path, change.newContent);
+        await io.writeFile(change.path, change.newContent, change.oldContent);
       }
       applied.push(change);
     }
   } catch (error) {
-    const rollbackErrors: string[] = [];
-    for (const change of [...applied].reverse()) {
+    for (const change of applied.reverse()) {
       try {
         if (change.kind === "add") {
-          await io.deletePath!(change.path);
+          await io.deletePath!(change.path, change.newContent);
+        } else if (change.kind === "delete") {
+          if (!io.writeNewFile) throw new Error("Cannot restore a deletion without exclusive creation.");
+          await io.writeNewFile(change.path, change.oldContent);
         } else {
-          await io.writeFile(change.path, change.oldContent);
+          if (await io.readFile(change.path) !== change.newContent) throw new Error("File changed after patch.");
+          await io.writeFile(change.path, change.oldContent, change.newContent);
         }
       } catch (rollbackError) {
-        rollbackErrors.push(
-          `${change.path}: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
-        );
+        // Stop before undoing a dependent change. In a move the destination
+        // may now be the only surviving copy of the user's original file.
+        const original = error instanceof Error ? error.message : String(error);
+        const reason = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+        throw attachFailureReasonCode(new Error(
+          `apply_patch failed (${original}) and rollback was incomplete at ${change.path}: ${reason}. Check the affected paths.`,
+        ), "workspace_rollback_incomplete");
       }
-    }
-    if (rollbackErrors.length > 0) {
-      const original = error instanceof Error ? error.message : String(error);
-      throw new Error(`apply_patch failed (${original}) and rollback was incomplete: ${rollbackErrors.join("; ")}`);
     }
     throw error;
   }
@@ -534,7 +546,7 @@ export function summarizeApplyPatchTarget(patch: string, maxPaths = 4): string {
   const parsed = parseApplyPatch(patch);
   if (!parsed.ok) return "";
   const paths = parsed.operations
-    .map((operation) => operation.newPath || operation.path)
+    .map((operation) => operation.newPath ? `${operation.path} → ${operation.newPath}` : operation.path)
     .filter(Boolean)
     .slice(0, maxPaths);
   const suffix = parsed.operations.length > paths.length ? ` +${parsed.operations.length - paths.length}` : "";

@@ -1,3 +1,4 @@
+import { FILE_EDIT_TOOL_NAMES } from "./workspaceMutationTools";
 import type { ToolCatalog } from "./toolCatalog";
 import type { ToolDefinition } from "./toolSchemas";
 
@@ -5,13 +6,12 @@ export const TOOL_SEARCH_TOOL_NAME = "tool_search";
 
 /**
  * Inspired by gg-framework / ggcoder:
- * Keep the default exposed tool surface small (8 orthogonal core tools) and
+ * Keep the default exposed tool surface small and
  * stable across turns to improve prefix cache reuse and limit overlapping schemas.
  */
 export const CORE_DEFAULT_TOOL_NAMES: ReadonlySet<string> = new Set([
   "read_file",
-  "write_file",
-  "replace_in_file",
+  ...FILE_EDIT_TOOL_NAMES,
   "grep_search",
   "glob_search",
   "run_command",

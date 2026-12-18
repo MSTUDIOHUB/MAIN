@@ -74,3 +74,15 @@ test("replace mutation compatibility aliases normalize into the canonical schema
     },
   );
 });
+
+test("structured strings preserve their literal bytes through tool argument normalization", () => {
+  for (const content of ["  key: ", "  line 1\r\n\tline 2\r\n", "'quoted'", "\n", "<content>body</content>",
+    '<parameter name="path">demo</parameter>', "  `keep indentation`  "]) {
+    const args = { path: "docs/text.txt", content };
+    assert.deepEqual(normalizeToolCallForExecution("write_file", args, workspace, {
+      properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"],
+    }), args);
+  }
+  const args = { path: "src/demo.js", search_text: "    call();\n", replace_text: "    return;\n" };
+  assert.deepEqual(normalizeToolCallForExecution("replace_in_file", args, workspace), args);
+});

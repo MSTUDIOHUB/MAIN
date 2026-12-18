@@ -272,6 +272,9 @@ export function runtimeV2ToolAuthorizationRejectionReceipt(input: {
   });
   const receipt = toolCompletionFor(ports, command, toolName, args, failureContextTarget, content,
     "blocked", rejection.failureKind || "not_authorized", undefined, undefined, rejection.reasonCode || undefined);
+  if (receipt.type === "tool.completed" && rejection.missingSourceTargets?.length) {
+    return { ...receipt, missingSourceTargets: rejection.missingSourceTargets };
+  }
   if (receipt.type !== "tool.completed" || !["approved_plan_write_file_operation_scope", "approved_plan_mutation_scope",
       "continued_plan_mutation_scope"].includes(rejection.reasonCode || "")) return receipt;
   const aggregate = aggregateForCurrentTurn(ports);

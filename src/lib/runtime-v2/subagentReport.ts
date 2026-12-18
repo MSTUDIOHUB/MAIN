@@ -1,4 +1,4 @@
-import type { RuntimeV2EvidenceReference } from "./contracts";
+import { RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS, type RuntimeV2EvidenceReference } from "./contracts";
 
 export const RUNTIME_V2_SUBAGENT_REPORT_SCHEMA_VERSION =
   "runtime-v2-subagent-report.v1" as const;
@@ -220,6 +220,12 @@ export function compileRuntimeV2SubagentReport(input: {
   };
 }
 
+/** A short ID in the parent ledger can also be the suffix of a child ID.
+ * Qualify inherited references only at the child text boundary. */
+export function runtimeV2ParentEvidenceLabel(id: string): string {
+  return `parent:${id}`;
+}
+
 /** Convert ordinary child final text into the structured report boundary.
  * An exact source path may identify an actual successful source-read receipt;
  * otherwise the child must name the exact id. Never attach every available
@@ -232,9 +238,11 @@ export function compileRuntimeV2SubagentTextReport(input: {
 }): RuntimeV2SubagentReportV1 {
   const citedIds = (statement: string): string[] => {
     const sourceIds = citedSourceEvidenceIds({ ...input, summary: statement });
-    return [...input.evidence, ...(input.inheritedEvidence || [])]
-      .filter((item) => explicitlyReferencesEvidenceId(statement, item.id) || sourceIds.has(item.id))
-      .map((item) => item.id);
+    const own = input.evidence.filter((item) =>
+      sourceIds.has(item.id) || explicitlyReferencesEvidenceId(statement, item.id));
+    const inherited = (input.inheritedEvidence || []).filter((item) =>
+      explicitlyReferencesEvidenceId(statement, runtimeV2ParentEvidenceLabel(item.id)));
+    return [...own, ...inherited].map((item) => item.id);
   };
   const taggedLines = input.summary
     .split("\n")
@@ -323,26 +331,33 @@ export function buildRuntimeV2SubagentReportRepairPrompt(input: {
   readonly sourceEvidenceIds: ReadonlySet<string>;
   readonly hasPreviousSummary: boolean;
 }): string {
-  const readSourcePaths = [...new Set(
-    input.evidence
-      .filter((item) => input.sourceEvidenceIds.has(item.id) && Boolean(item.version) && Boolean(item.target))
-      .map((item) => item.target),
-  )].slice(0, 20);
-  const evidenceIds = [...new Set(
-    [...input.evidence, ...input.inheritedEvidence].map((item) => item.id).filter(Boolean),
-  )].slice(0, 20);
+  // One usable reference per receipt. Preserve complete paths and IDs in
+  // the same space budget used to describe the delegated scope.
+  const paths = new Set<string>();
+  const ids = new Set<string>();
+  let remaining = RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS;
+  const add = (values: Set<string>, value: string) => {
+    if (!value || values.has(value) || value.length > remaining) return;
+    values.add(value);
+    remaining -= value.length + 2;
+  };
+  for (const item of input.evidence) {
+    if (input.sourceEvidenceIds.has(item.id) && item.version && item.target) add(paths, item.target);
+    else add(ids, item.id);
+  }
+  for (const item of input.inheritedEvidence) add(ids, runtimeV2ParentEvidenceLabel(item.id));
   const statusLine = input.hasPreviousSummary
     ? "Your previous final summary was rejected because a finding did not cite retained evidence."
     : "Your previous final response was empty and could not be accepted.";
   const actionLine = input.hasPreviousSummary
     ? "Preserve your findings and return your final summary without calling new tools."
     : "Return a concise final summary of your findings without calling new tools.";
-  const citationLine = readSourcePaths.length > 0
+  const citationLine = paths.size > 0
     ? "Cite an exact workspace-relative path or evidence ID on each finding line. Repeat the full path on each line even for the same file. Omit headings."
     : "Cite an exact evidence ID on each finding line.";
   return [
     `${statusLine} ${actionLine} ${citationLine}`,
-    readSourcePaths.length > 0 ? `Available read source paths: ${readSourcePaths.join(", ")}` : "",
-    evidenceIds.length > 0 ? `Available evidence IDs: ${evidenceIds.join(", ")}` : "",
+    paths.size > 0 ? `Available read source paths: ${[...paths].join(", ")}` : "",
+    ids.size > 0 ? `Available evidence IDs: ${[...ids].join(", ")}` : "",
   ].filter(Boolean).join("\n");
 }

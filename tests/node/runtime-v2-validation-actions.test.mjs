@@ -75,12 +75,11 @@ test("validation-phase command guidance preserves ordinary actions and an explic
   const live = executionTypes.createRuntimeV2LiveExecutionState();
   const ports = { live, get: () => ({}), context: { turnId: "turn", runWorkspace: "/fixture" } };
   const tools = providerTools.selectRuntimeV2ProviderToolDefinitions({ ports, command: validationRequest, available: [definition] });
-  assert.match(tools[0].function.description, /ordinary.*actions/i);
-  assert.match(tools[0].function.description, /do not discharge.*validation debt/i);
+  assert.equal(tools[0].function.description, definition.function.description, "validation guidance belongs in the active prompt, without duplicating it in the tool schema");
   assert.equal(tools[0].function.parameters.properties.command.enum, undefined);
   const prompt = providerRequest.providerModeInstruction(validationRequest);
-  assert.match(prompt, /still-needed authorized external actions/i);
-  assert.match(prompt, /ordinary shell actions produce tool results and do not discharge/i);
+  assert.match(prompt, /ordinary shell actions remain available but do not replace validation/i);
+  assert.doesNotMatch(prompt, /For UI changes|validation debt/);
   const sealed = providerTools.selectRuntimeV2ProviderToolDefinitions({ ports, command: validationRequest, available: [definition], actionWindow: "validation_handoff", correctiveValidationCommand: "npm test" });
   assert.deepEqual(sealed[0].function.parameters.properties.command.enum, ["npm test"]);
   const rejected = surfaceRejection.rejectRuntimeV2InvalidProviderToolArguments({

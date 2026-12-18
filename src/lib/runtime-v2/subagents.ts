@@ -1,3 +1,4 @@
+import { RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS, RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS } from "./contracts";
 import type { TurnAggregateV1 } from "./aggregate";
 import type {
   RuntimeV2Command,
@@ -23,7 +24,13 @@ export function runtimeV2JobMatchesSchedule(job: RuntimeV2SubagentJob, command: 
   return typeof callId === "string" && callId ? job.sourceToolCallId === callId : true;
 }
 
-export const RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS = 6;
+// The read scope is context. Bound the actual path list like an implementation
+// plan, without shortening paths or cutting off part of a proposed scope.
+export function runtimeV2SubagentScopeFits(paths: readonly string[], write = false): boolean {
+  return paths.every(path => path.length <= 1_024) && (write
+    ? paths.length <= RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS
+    : paths.join("\n").length <= RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS);
+}
 
 // A new child needs enough of the shared lifecycle to collect one independent
 // fact, submit its structured report, and still leave the parent a useful
@@ -68,22 +75,26 @@ export interface RuntimeV2SubagentConcurrency {
   readonly hasRequestOverlap: boolean;
 }
 
-function text(value: unknown, max = 1_024): string {
+// Scope keys and labels are bounded. Instructions must reach the child intact,
+// including constraints at the end of a long assignment.
+function text(value: unknown, max?: number): string {
   return typeof value === "string" ? value.trim().slice(0, max) : "";
 }
 
 function normalizedPath(value: string): string {
-  return text(value).replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\.\//, "").replace(/\/$/, "");
+  return String(value || "").trim().replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\.\//, "").replace(/\/$/, "");
 }
 
-function normalizedSemanticText(value: unknown, max: number): string {
+function normalizedSemanticText(value: unknown, max?: number): string {
   return text(value, max).replace(/\s+/g, " ").toLowerCase();
 }
 
 export function runtimeV2SubagentModelHandle(
-  job: Pick<RuntimeV2SubagentJob, "id" | "scopeKey">,
+  job: Pick<RuntimeV2SubagentJob, "id">,
 ): string {
-  return text(job.scopeKey, 256) || text(job.id, 256);
+  // The issued job ID is already durable. A scope can be a long digest
+  // or contain commas that delimit wait_subagents arguments.
+  return job.id;
 }
 
 export function runtimeV2SubagentSemanticIdentity(input: {
@@ -103,11 +114,11 @@ export function runtimeV2SubagentSemanticIdentity(input: {
     input.taskKind || "explore",
     input.accessMode || "read",
     input.implementationOperation || "",
-    normalizedSemanticText(input.implementationPlan, 4_000),
+    normalizedSemanticText(input.implementationPlan),
     normalizedSemanticText(input.name, 128),
     normalizedSemanticText(input.role, 128),
-    normalizedSemanticText(input.objective, 2_000),
-    normalizedSemanticText(input.successCriteria, 1_000),
+    normalizedSemanticText(input.objective),
+    normalizedSemanticText(input.successCriteria),
     [...new Set(input.allowedPaths.map(normalizedPath).filter(Boolean))]
       .sort(),
   ]);
@@ -126,20 +137,17 @@ export function resolveRuntimeV2SubagentReferences(input: {
   const jobIds: string[] = [];
   const unresolved: string[] = [];
   for (const raw of input.requested) {
-    const reference = text(raw, 256);
+    const reference = text(raw);
     if (!reference) continue;
-    const exact = active.filter((job) =>
-      job.id === reference ||
-      runtimeV2SubagentModelHandle(job) === reference
-    );
-    const segment = exact.length > 0
-      ? exact
-      : active.filter((job) => job.id.split(":").includes(reference));
-    if (segment.length !== 1) {
+    // Older receipts exposed the scope as the handle. Only an exact,
+    // unambiguous reference to a live task is safe to join.
+    const matches = active.filter(job => job.id === reference || job.scopeKey === reference);
+    if (matches.length !== 1) {
       unresolved.push(reference);
       continue;
     }
-    if (!jobIds.includes(segment[0]!.id)) jobIds.push(segment[0]!.id);
+    const { id } = matches[0]!;
+    if (!jobIds.includes(id)) jobIds.push(id);
   }
   return { jobIds, unresolved };
 }
@@ -293,8 +301,8 @@ export function scheduleRuntimeV2Subagents(input: {
   );
   for (const candidate of input.candidates) {
     const scopeKey = text(candidate.scopeKey, 256);
-    const objective = text(candidate.objective, 2_000);
-    const allowedPaths = [...new Set((candidate.allowedPaths || []).map(normalizedPath).filter(Boolean))].slice(0, 24);
+    const objective = text(candidate.objective);
+    const allowedPaths = [...new Set((candidate.allowedPaths || []).map(normalizedPath).filter(Boolean))];
     const semanticIdentity = runtimeV2SubagentSemanticIdentity({
       ...candidate,
       objective,
@@ -303,13 +311,13 @@ export function scheduleRuntimeV2Subagents(input: {
     if (
       !scopeKey ||
       !objective ||
-      allowedPaths.length === 0 ||
+      allowedPaths.length === 0 || !runtimeV2SubagentScopeFits(allowedPaths, candidate.accessMode === "write") ||
       (
         candidate.accessMode === "write" &&
         (
           candidate.taskKind !== "implement" ||
           !candidate.implementationOperation ||
-          !text(candidate.implementationPlan, 4_000) ||
+          !text(candidate.implementationPlan) ||
           allowedPaths.includes(".")
         )
       ) ||
@@ -368,8 +376,8 @@ export function scheduleRuntimeV2Subagents(input: {
       ...(candidate.implementationOperation
         ? { implementationOperation: candidate.implementationOperation }
         : {}),
-      ...(text(candidate.implementationPlan, 4_000)
-        ? { implementationPlan: text(candidate.implementationPlan, 4_000) }
+      ...(text(candidate.implementationPlan)
+        ? { implementationPlan: text(candidate.implementationPlan) }
         : {}),
       ...(text(candidate.name, 128)
         ? { name: text(candidate.name, 128) }
@@ -378,11 +386,11 @@ export function scheduleRuntimeV2Subagents(input: {
         ? { role: text(candidate.role, 128) }
         : {}),
       objective,
-      ...(text(candidate.successCriteria, 1_000)
-        ? { successCriteria: text(candidate.successCriteria, 1_000) }
+      ...(text(candidate.successCriteria)
+        ? { successCriteria: text(candidate.successCriteria) }
         : {}),
-      ...(text(candidate.expectedOutput, 1_000)
-        ? { expectedOutput: text(candidate.expectedOutput, 1_000) }
+      ...(text(candidate.expectedOutput)
+        ? { expectedOutput: text(candidate.expectedOutput) }
         : {}),
       allowedPaths,
       status: "queued",

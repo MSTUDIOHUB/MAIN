@@ -163,7 +163,13 @@ export type RuntimeV2Event =
         readonly target: string;
         readonly operation: "create" | "modify" | "delete";
       }[];
-      /** Native post-command absence observations for Run-created paths. */
+      /** A native observation invalidates stale bytes. It does not grant write credit. */
+      readonly observedWorkspaceVersions?: readonly {
+        readonly target: string;
+        readonly previousVersion: string;
+        readonly version: string;
+      }[];
+      /** Historical absence-only receipts. */
       readonly observedWorkspaceRemovals?: readonly {
         readonly target: string;
         readonly priorMutationVersion: string;
@@ -187,6 +193,8 @@ export type RuntimeV2Event =
        * Provider-facing prose is presentation only and must never be parsed
        * to reconstruct recovery authority after checkpoint restore. */
       readonly failureReasonCode?: string;
+      /** Only targets that failed source preflight. Never an edit permission. */
+      readonly missingSourceTargets?: readonly string[];
     })
   | (RuntimeV2EventBase & {
       readonly type: "validation.completed";

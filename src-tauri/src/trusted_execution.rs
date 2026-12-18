@@ -221,7 +221,7 @@ fn split_structured_segments(
             return Err(ShellValidationError::critical(
                 ShellViolationKind::Newline,
                 Some(current),
-                "unquoted shell line breaks and escaped line continuations are not permitted",
+                "Use one shell line per call. Split steps into separate calls or join dependent steps with &&. Only quoted arguments may contain line breaks.",
             ));
         }
         if escaped {
@@ -1003,9 +1003,9 @@ pub fn resolve_workspace_path(
         });
     }
 
-    let candidate = canonical_root.join(relative);
     let resolved_path = match mode {
         WorkspacePathMode::Existing => {
+            let candidate = canonical_root.join(&relative);
             let canonical = fs::canonicalize(&candidate).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     WorkspacePathError::Missing {
@@ -1022,7 +1022,7 @@ pub fn resolve_workspace_path(
             canonical
         }
         WorkspacePathMode::AllowMissing => {
-            resolve_missing_workspace_path(&canonical_root, &candidate)?
+            resolve_missing_workspace_path(&canonical_root, &relative)?
         }
     };
 
@@ -1046,43 +1046,38 @@ pub fn resolve_workspace_working_directory(
     Ok(trusted)
 }
 
+// The caller has already rejected parent, root and prefix components.
+// Resolve existing ancestors from the root. Once an ancestor is absent,
+// the remaining text cannot point through a workspace symlink, and may be
+// argument data too long to pass to the OS as a single file name.
 fn resolve_missing_workspace_path(
     canonical_root: &Path,
-    candidate: &Path,
+    relative: &Path,
 ) -> Result<PathBuf, WorkspacePathError> {
-    let mut existing = candidate.to_path_buf();
-    let mut missing_tail = Vec::new();
-    while match fs::symlink_metadata(&existing) {
-        Ok(_) => false,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-        Err(error) => {
-            return Err(WorkspacePathError::Io {
-                path: existing.clone(),
-                message: error.to_string(),
-            })
+    let mut resolved = canonical_root.to_path_buf();
+    let mut components = relative.components();
+    while let Some(part) = components.next() {
+        resolved.push(part);
+        match fs::symlink_metadata(&resolved) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                resolved.extend(components);
+                break;
+            }
+            Err(error) => {
+                return Err(WorkspacePathError::Io {
+                    path: resolved,
+                    message: error.to_string(),
+                })
+            }
+            Ok(_) => {
+                // A dangling symlink is an existing entry, not a missing tail.
+                resolved = fs::canonicalize(&resolved).map_err(|error| WorkspacePathError::Io {
+                    path: resolved.clone(),
+                    message: error.to_string(),
+                })?;
+                ensure_path_within_root(canonical_root, &resolved)?;
+            }
         }
-    } {
-        let name = existing
-            .file_name()
-            .ok_or_else(|| WorkspacePathError::Escape {
-                path: candidate.to_path_buf(),
-            })?
-            .to_os_string();
-        missing_tail.push(name);
-        if !existing.pop() {
-            return Err(WorkspacePathError::Escape {
-                path: candidate.to_path_buf(),
-            });
-        }
-    }
-    let canonical_parent = fs::canonicalize(&existing).map_err(|error| WorkspacePathError::Io {
-        path: existing.clone(),
-        message: error.to_string(),
-    })?;
-    ensure_path_within_root(canonical_root, &canonical_parent)?;
-    let mut resolved = canonical_parent;
-    for component in missing_tail.into_iter().rev() {
-        resolved.push(component);
     }
     ensure_path_within_root(canonical_root, &resolved)?;
     Ok(resolved)
@@ -1720,6 +1715,29 @@ mod tests {
         let inspection = inspect_shell_command(&format!("tool --eval '{script}'"))
             .expect("multiline language snippets remain one argument");
         assert_eq!(inspection.segments[0].words, ["tool", "--eval", script]);
+    }
+
+    #[test]
+    fn shell_argv_checks_existing_prefixes_without_probing_a_missing_tail_as_one_path() {
+        let workspace = workspace();
+        let root = workspace.path();
+        let file =
+            resolve_workspace_path(root, "new.txt", WorkspacePathMode::AllowMissing).unwrap();
+        fs::write(file.path(), "data").expect("missing leaf remains a file path");
+        let data = format!("key = 'input/part'\n{}", "payload ".repeat(700));
+        let command = format!("tool --eval \"{data}\"");
+        prepare_trusted_shell_execution(root, root, &command).expect("quoted data is one argument");
+        for path in ["../missing", "input/../../outside"] {
+            let command = format!("tool --data '{path}/{}'", "x".repeat(5000));
+            prepare_trusted_shell_execution(root, root, &command).expect_err("parent traversal");
+        }
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.join("input")).unwrap();
+            let command = format!("tool --data 'input/missing/{}'", "x".repeat(5000));
+            prepare_trusted_shell_execution(root, root, &command).expect_err("symlink escape");
+        }
     }
 
     #[test]

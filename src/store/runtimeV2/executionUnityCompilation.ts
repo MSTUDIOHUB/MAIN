@@ -82,7 +82,7 @@ export async function executeUnityCompilation(
         item.idempotencyKey === command.idempotencyKey && item.payload.runtimeOwnedUnityCompile === true)) {
     throw new Error("UNITY_COMPILE_AUTHORITY_INVALID");
   }
-  const staticCheck = !shader && useStaticCSharpCompiler(aggregate);
+  const staticCheck = !shader && useStaticCSharpCompiler(aggregate, boundary.targets);
   const timeoutMs = staticCheck ? CSHARP_TIMEOUT_MS : UNITY_COMPILE_TIMEOUT_MS;
   const authorization = authorizationFor(ports);
   const consoleScope = runtimeV2EditorDiagnosticScope(aggregate);
@@ -221,7 +221,7 @@ export async function executeUnityCompilation(
   });
   return {
     type: "tool.completed", run: command.run, idempotencyKey: command.idempotencyKey,
-    status: success ? "succeeded" : projectFragment ? "blocked" : "failed", evidence: [],
+    status: success ? "succeeded" : projectFragment ? "blocked" : "failed", effectKind: "observation", evidence: [],
     modelContent: JSON.stringify(result),
     ...(success ? {} : projectFragment ? { failureKind: "target_invalid", failureReasonCode: "unity_project_fragment" } : { failureKind: "execution_failed", failureReasonCode: shader
       ? (result.status === "failed" ? "unity_shader_import_failed" : "unity_shader_import_unavailable")

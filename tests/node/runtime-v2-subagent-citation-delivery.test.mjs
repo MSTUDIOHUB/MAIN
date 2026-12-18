@@ -60,15 +60,16 @@ for (const [strategy, restore] of [["analyze", restoreReadOnlyHistory], ["execut
     assert.deepEqual(delivery.evidenceIds, [proof.id]);
     const wait = live.messages.find(message => message.role === "tool" && message.tool_call_id === "wait");
     const [anchor] = anchors(live);
-    for (const text of [anchor, wait.content]) {
-      assert.match(text, /\[B\.F2\].*null input/);
-      assert.match(text, /\[B\.F3\].*second observation/);
-      assert.doesNotMatch(text, /B\.F1|A\.F[123]|Inherited detail|explicitly cite its exact evidence id/);
-      assert.match(text, /full|complete/i);
-      assert.match(text, /range/i);
-      if (strategy === "analyze") assert.doesNotMatch(text, /finding_id=|resolve_review_finding|Evidence ids:/);
-      else assert.match(text, /finding_id=second:f2/);
-    }
+    assert.match(wait.content, /completed \(read-only report\)/);
+    assert.match(anchor, /completed \(read-only report\)/);
+    assert.match(wait.content, /\[B\.F2\] \[B\.F3\]/);
+    assert.doesNotMatch(wait.content, /null input|second observation|B\.F1|A\.F[123]|Inherited detail/);
+    assert.match(anchor, /\[B\.F2\].*null input/);
+    assert.match(anchor, /\[B\.F3\].*second observation/);
+    assert.doesNotMatch(anchor, /B\.F1|A\.F[123]|Inherited detail|explicitly cite its exact evidence id|Evidence ids:/);
+    assert.doesNotMatch(anchor, /Never use ranges|Copy each full bracketed reference/, "the decision carries the citation format once");
+    if (strategy === "analyze") assert.doesNotMatch(anchor, /finding_id=|resolve_review_finding/);
+    else assert.match(anchor, /finding_id=second:f2/);
     if (strategy === "execute") assert.match(anchor, /resolve_review_finding/);
     const restored = createRuntimeV2LiveExecutionState();
     restore(restored, aggregate);
@@ -107,8 +108,8 @@ test("the next decision still asks for exact attribution after the parent checks
   }).content;
   const events = [delivery, { type: "tool.completed", run, evidence: [] }];
   for (const mode of ["analyze", "conclude"]) {
-    assert.match(decision(events, "zh", mode), /子任务引用.*B.*复核.*未采用/);
-    assert.match(decision(events, "en", mode), /Child citations.*B.*verified.*unused/);
+    assert.match(decision(events, "zh", mode), /子任务引用.*B.*仅在答复采用.*完整编号.*逐个/);
+    assert.match(decision(events, "en", mode), /Child citations.*B.*full.*only findings you adopt/);
   }
   for (const missing of [[], [{ ...delivery, citationPrefix: undefined }], [{ ...delivery, run: { ...run, runId: "old" } }]]) {
     assert.doesNotMatch(decision(missing), /子任务引用/);

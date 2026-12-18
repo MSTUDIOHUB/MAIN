@@ -5,6 +5,7 @@ import {
   isPerCallOnlyToolRisk,
 } from "../../lib/toolCapabilities";
 import { shellPermissionPreflight } from "../../lib/ipc";
+import { parseApplyPatch } from "../../lib/applyPatchTool";
 import { getShellToolCwd } from "../../lib/toolExecutionContract";
 import {
   canApplyShellAutoReview,
@@ -264,6 +265,13 @@ export function validateToolAgainstPhaseAndPlan(input: {
       };
     }
   }
+  if (input.toolName === "apply_patch") {
+    const parsed = parseApplyPatch(String(input.args.patch || ""));
+    if (!parsed.ok) return {
+      allowed: false, reason: parsed.error || "Invalid patch.",
+      failureKind: "protocol_invalid", reasonCode: "mutation_preflight_invalid_patch",
+    };
+  }
   const leaseRejection = (requireApprovedPlanSource = false, approvedPostImages?: ReadonlyMap<string, string>) => {
     // write_file is creation-capable, not create-only. Its operation and lease
     // requirement cannot be decided until trusted preflight observes the target.
@@ -284,6 +292,7 @@ export function validateToolAgainstPhaseAndPlan(input: {
           }),
       failureKind: lease.reasonCode === "mutation_source_text_mismatch" ? "source_mismatch" as const : "protocol_invalid" as const,
       reasonCode: lease.reasonCode,
+      missingSourceTargets: lease.unexpectedTargets,
     };
   };
   if (input.toolName === "write_file" && input.writeFileTarget) {

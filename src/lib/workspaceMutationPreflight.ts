@@ -324,7 +324,7 @@ function buildMessage(input: {
       case "search_text_ambiguous":
         return `MUTATION_PREFLIGHT_BLOCKED: search_text occurs more than once in ${input.path}. Expand it to one unique exact block from the visible source before retrying.`;
       case "empty_change":
-        return `MUTATION_PREFLIGHT_BLOCKED: ${input.toolName} would not change ${input.path}. Do not ask for approval; provide a real edit, run validation, or explain the blocker.`;
+        return `MUTATION_PREFLIGHT_BLOCKED: ${input.toolName} leaves ${input.path} unchanged. The proposed replacement matches the current content. No files were written.`;
       case "identical_content":
         return `MUTATION_PREFLIGHT_BLOCKED: write_file content is identical to ${input.path}. Do not ask for approval; choose a real edit, validation, or a blocker report.`;
       case "existing_file_requires_patch":
@@ -354,7 +354,7 @@ function buildMessage(input: {
     case "search_text_ambiguous":
       return `MUTATION_PREFLIGHT_BLOCKED: search_text 在 ${input.path} 中出现多次。请依据已显示源码将其扩展为唯一的精确文本块后重试。`;
     case "empty_change":
-      return `MUTATION_PREFLIGHT_BLOCKED: ${input.toolName} 不会改变 ${input.path}。不要请求用户审批；请给出真实改动、执行验证或说明阻塞。`;
+      return `MUTATION_PREFLIGHT_BLOCKED: ${input.toolName} 对 ${input.path} 的替换结果与当前内容相同。本次没有写入任何文件。`;
     case "identical_content":
       return `MUTATION_PREFLIGHT_BLOCKED: write_file 内容与 ${input.path} 完全相同。不要请求用户审批；请改为真实改动、验证或阻塞说明。`;
     case "existing_file_requires_patch":
@@ -603,7 +603,7 @@ export async function preflightWorkspaceMutation(
       input.probeFileAvailability,
     );
     if (!preview.ok) {
-      const recoveryTarget = preview.sourceMismatch?.target || preview.changes[0]?.path || patchTarget;
+      const recoveryTarget = preview.failurePath || preview.sourceMismatch?.target || patchTarget;
       const recoveryKind = preview.failureKind === "source_mismatch"
         ? "source_mismatch"
         : preview.failureKind === "target_unavailable"
@@ -620,7 +620,7 @@ export async function preflightWorkspaceMutation(
           })
         : undefined;
       return blocked({
-        reason: "invalid_patch",
+        reason: preview.failureKind === "empty_change" ? "empty_change" : "invalid_patch",
         toolName,
         path: recoveryTarget,
         language,
@@ -817,7 +817,7 @@ export async function preflightWorkspaceMutation(
       recoveryKind: "mutation_rejected",
     });
   }
-  const updated = current.replace(searchText, replaceText);
+  const updated = current.replace(searchText, () => replaceText);
   if (updated === current) {
     return blocked({ reason: "empty_change", toolName, path, language });
   }

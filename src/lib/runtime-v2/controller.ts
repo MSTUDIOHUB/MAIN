@@ -254,12 +254,7 @@ export class RuntimeV2Controller {
     markdown: string,
     dedupeKey: string,
   ): Promise<void> {
-    await this.publishSupervisorProjection(
-      "capsule_live",
-      "live_action",
-      markdown,
-      dedupeKey,
-    );
+    await this.publishSupervisorProjection("capsule_live", "live_action", markdown, dedupeKey);
   }
 
   /** Durable, non-repeating Chat checkpoint for supervisor runtimes. */
@@ -267,12 +262,7 @@ export class RuntimeV2Controller {
     markdown: string,
     dedupeKey: string,
   ): Promise<void> {
-    await this.publishSupervisorProjection(
-      "chat_milestone",
-      "milestone",
-      markdown,
-      dedupeKey,
-    );
+    await this.publishSupervisorProjection("chat_milestone", "milestone", markdown, dedupeKey);
   }
 
   private async publishSupervisorProjection(
@@ -326,9 +316,10 @@ export class RuntimeV2Controller {
     if (modelRequest) this.options?.logEvent?.("runtime_v2_model_schedule_committed", modelRequest);
     const projectionStart = modelRequest && this.options?.logEvent ? this.ports.clockId.now() : null;
     await this.recordAppliedSubagentHandoffs(scheduledEvent);
-    const next = this.requireAggregate();
-    await this.publish(buildRuntimeV2CapsuleProjection(next, this.ports.clockId.nextId("capsule")));
-    await this.publish(buildRuntimeV2TimelineProjection(next, command, this.ports.clockId.nextId("timeline")));
+    await this.projectCapsule();
+    if (!modelRequest) {
+      await this.publish(buildRuntimeV2TimelineProjection(this.requireAggregate(), command, this.ports.clockId.nextId("timeline")));
+    }
     if (projectionStart !== null) this.options?.logEvent?.("runtime_v2_model_schedule_projection_returned", {
       ...modelRequest, elapsedMs: this.ports.clockId.now() - projectionStart,
     });
@@ -432,7 +423,7 @@ export class RuntimeV2Controller {
               : "no_tool_call",
           );
         }
-        await this.publish(buildRuntimeV2CapsuleProjection(this.requireAggregate(), this.ports.clockId.nextId("capsule")));
+        await this.projectCapsule();
         return;
       }
       case "execute_tool": {
@@ -455,7 +446,7 @@ export class RuntimeV2Controller {
           await this.applySoftSignal("repeat");
         }
         await this.recordSemanticFailureIfNeeded(command, rebased);
-        await this.publish(buildRuntimeV2CapsuleProjection(this.requireAggregate(), this.ports.clockId.nextId("capsule")));
+        await this.projectCapsule();
         return;
       }
       case "execute_validation": {
@@ -463,7 +454,7 @@ export class RuntimeV2Controller {
         const rebased = this.rebasePortEvent(event);
         await this.apply(rebased);
         await this.recordSemanticFailureIfNeeded(command, rebased);
-        await this.publish(buildRuntimeV2CapsuleProjection(this.requireAggregate(), this.ports.clockId.nextId("capsule")));
+        await this.projectCapsule();
         return;
       }
       case "collect_observation":
@@ -504,7 +495,7 @@ export class RuntimeV2Controller {
             applied.events[applied.events.length - 1],
           );
         }
-        await this.publish(buildRuntimeV2CapsuleProjection(this.requireAggregate(), this.ports.clockId.nextId("capsule")));
+        await this.projectCapsule();
         return;
       }
       case "publish_projection":
@@ -619,8 +610,7 @@ export class RuntimeV2Controller {
       settle: (status, code, delay) => this.settleScheduledCommand(command, status, code, delay),
       commit: (event) => this.apply(this.rebasePortEvent(event)),
       signal: (signal) => this.applySoftSignal(signal),
-      publish: () => this.publish(buildRuntimeV2CapsuleProjection(
-        this.requireAggregate(), this.ports.clockId.nextId("capsule"))),
+      publish: () => this.projectCapsule(),
     });
   }
 
@@ -653,13 +643,18 @@ export class RuntimeV2Controller {
     await this.applySoftSignal("repeated_action");
   }
 
-  private async publish(projection: ReturnType<typeof buildRuntimeV2CapsuleProjection>): Promise<void> {
+  // Like Plan, render transient status from the committed command or receipt.
+  // Timeline entries, public commentary and terminal projections stay durable.
+  private async projectCapsule(): Promise<void> {
     const state = this.requireAggregate();
-    if (!state.run) return;
-    if (repeatsRuntimeV2ProjectionInCurrentPhase({
-      aggregate: state,
-      projection,
-    })) return;
+    const event = state.events[state.events.length - 1];
+    if (!state.run || !event || state.terminalOutcome) return;
+    await this.publishToStore(buildRuntimeV2CapsuleProjection(state, this.ports.clockId.nextId("capsule")), event);
+  }
+
+  private async publish(projection: RuntimeV2Projection): Promise<void> {
+    const state = this.requireAggregate();
+    if (!state.run || repeatsRuntimeV2ProjectionInCurrentPhase({ aggregate: state, projection })) return;
     const event = asEvent({
       ...this.eventBase(),
       type: "projection.published",
@@ -669,9 +664,10 @@ export class RuntimeV2Controller {
       projection,
     });
     await this.apply(event);
-    // Projection is a replayable view of the ledger, not a second state
-    // owner. A temporary UI/store projection failure must not make the Turn
-    // lose its terminal path or leave a command perpetually scheduled.
+    await this.publishToStore(projection, event);
+  }
+
+  private async publishToStore(projection: RuntimeV2Projection, event: RuntimeV2Event): Promise<void> {
     try {
       await this.ports.projection.publish({
         aggregate: this.requireAggregate(),
@@ -680,19 +676,13 @@ export class RuntimeV2Controller {
         event,
       });
     } catch {
-      // The committed projection event is enough for the adapter to replay on
-      // the next Store refresh. Intentionally do not create a model-facing
-      // retry from this presentation-only failure.
+      // Presentation failure cannot retry a committed command.
     }
   }
 
   private async publishMilestoneIfEligible(event: RuntimeV2Event): Promise<void> {
     const state = this.requireAggregate();
-    const projection = buildRuntimeV2MilestoneProjection(
-      state,
-      event,
-      this.ports.clockId.nextId("milestone"),
-    );
+    const projection = buildRuntimeV2MilestoneProjection(state, event, this.ports.clockId.nextId("milestone"));
     if (projection) await this.publish(projection);
   }
 

@@ -4,12 +4,13 @@ import {
   comparableMutationVersion,
   deriveRuntimeV2SubagentConcurrency,
   RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN,
-  RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS,
+  runtimeV2SubagentScopeFits,
   runtimeV2DirectContractReviews,
   runtimeV2SubagentCitationPrefix,
   runtimeV2SubagentModelHandle,
   runtimeV2SubagentStartHasRunway,
   runtimeV2JobMatchesSchedule,
+  runtimeV2OfferedReadSources,
   scheduleRuntimeV2Subagents,
   type RuntimeV2EventDraft,
   type RuntimeV2Command,
@@ -18,7 +19,7 @@ import {
   type SchedulerPort,
 } from "../../lib/runtime-v2";
 import type { RuntimeV2ExecutionPortsInput } from "./executionContext";
-import { attachFailureReasonCode, readFailureReasonCode } from "../../lib/workspaceToolFailure";
+import { attachFailureReasonCode, describeWorkspaceToolFailure, readFailureReasonCode } from "../../lib/workspaceToolFailure";
 import {
   aggregateForCurrentTurn,
   approvedPlanForCurrentTurn,
@@ -112,11 +113,18 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
     if (!workspace || aggregate.run?.identity.runId !== command.run.runId ||
         aggregate.objective.capabilityRestrictions?.includes("workspace_read") ||
         aggregate.objective.approvalRequiredCapabilities?.includes("workspace_read") ||
-        !Array.isArray(scope) || scope.length < 2 || scope.length > RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS * 2) return false;
+        !Array.isArray(scope) || !scope.length) return false;
     const args = command.payload.arguments as Record<string, unknown> | undefined;
-    const paths = [...new Set([args?.allowed_paths, args?.parent_paths].flatMap(value =>
-      typeof value === "string" ? value.split("\n") : []))];
-    if (paths.length !== scope.length || !paths.every(path => normalizeValidationWorkspaceCwd(path, workspace) === path)) return false;
+    const scopes = [args?.allowed_paths, args?.parent_paths].map(value =>
+      typeof value === "string" ? value.split("\n") : []);
+    if (scopes.some(paths => !runtimeV2SubagentScopeFits(paths))) return false;
+    const paths = [...new Set(scopes.flat())];
+    if (scope.length > paths.length || !paths.every(path => normalizeValidationWorkspaceCwd(path, workspace) === path)) return false;
+    if (paths.length !== scope.length) {
+      const offered = runtimeV2OfferedReadSources(aggregate, command.payload.toolCallId, paths);
+      if (args?.access_mode !== "read" || offered.length !== scope.length || !offered.every(item =>
+        scope.some(entry => entry?.path === item.path && entry.id === item.id))) return false;
+    }
     const versionByPath = new Map<string, string>();
     for (const entry of scope) {
       if (!entry || !paths.includes(entry.path) || versionByPath.has(entry.path) ||
@@ -125,21 +133,25 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
             evidence.version === entry.version && normalizeValidationWorkspaceCwd(evidence.target, workspace) === entry.path)) return false;
       versionByPath.set(entry.path, entry.version);
     }
-    const current = await Promise.all([...versionByPath].map(async ([path, version]) =>
-      await defaultReadWorkspaceFileVersion(path, workspace) === version));
-    return current.every(Boolean);
+    for (const [path, version] of versionByPath) {
+      if (await defaultReadWorkspaceFileVersion(path, workspace) !== version) return false;
+    }
+    return true;
   };
   const rejectOptional = (command: Parameters<SchedulerPort["execute"]>[0]["command"], reason: string): never => {
-    const code = "subagent_optional_proposal_rejected";
+    const code = reason === "subagent_path_limit_exceeded" ? reason : "subagent_optional_proposal_rejected";
     const detail = reason === "proposal_scope_mismatch"
       ? "The requested paths, task kind or evidence did not match an offered planning scope. Continue the parent task directly and use authorized reads for any missing facts."
+      : reason === "already_delegated"
+        ? "This work is already assigned. Use its findings when available."
       : reason === "source_evidence_mismatch" || reason === "stale_source_evidence"
-        ? "A versioned review requires current primary evidence for the offered scope. Continue with the current source."
+        ? "The assignment needs current primary evidence for the selected files."
         : reason === "missing_implementation_operation"
           ? "No child started. Your write proposal omitted implementation_operation. If you still want to delegate, resend the proposal with implementation_operation set to the exact create, modify or delete operation from the current contract or ready approved step."
         : reason === "invalid_implementation_scope"
           ? "Assign one pending contract or ready approved plan file with its exact operation and implementation_plan. Otherwise continue directly."
-          : "Continue the parent task directly. Optional work needs narrow workspace-relative required_paths, an objective, success_criteria, independent parent_work and spare capacity.";
+          : describeWorkspaceToolFailure(reason, "en")?.modelHint ??
+            "An independent read needs an objective, narrow workspace-relative required_paths and spare capacity. Continue any independent work.";
     closeCollaborationToolCall(input, command, `SUBAGENT_SCHEDULE_REJECTED [code=${code}] [reason=${reason}]: ${detail}`);
     input.logStoreEvent("runtime_v2_subagent_schedule_rejected", {
       turnId: command.run.turnId, runId: command.run.runId, reason, reasonCode: code,
@@ -333,8 +345,11 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
         }
         closeCollaborationToolCall(input, command, [
           "SUBAGENT_STARTED",
-          `Handles: ${jobs.map(runtimeV2SubagentModelHandle).join(", ")}`,
-          "Continue independent parent work. Use wait_subagents only when a child result becomes a dependency.",
+          ...jobs.map(job => JSON.stringify({
+            subagent_ids: runtimeV2SubagentModelHandle(job),
+            access: job.accessMode === "write"
+              ? "staged edit, pending review at join" : "read-only report, parent handles file changes",
+          })),
         ].join("\n"));
         return events;
       }

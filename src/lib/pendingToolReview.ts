@@ -1,3 +1,4 @@
+import { summarizeApplyPatchTarget } from "./applyPatchTool";
 import type { TaskBlock } from "./taskTypes";
 import {
   ENABLE_UNITY_OFFICIAL_MCP_TOOL,
@@ -80,30 +81,7 @@ export interface PendingReviewArgumentDisclosure {
 }
 
 export function summarizePendingPatchTarget(patch: string): string {
-  const targets: string[] = [];
-  const addTarget = (value: string) => {
-    const clean = String(value || "")
-      .replace(/^["']|["']$/g, "")
-      .replace(/^[ab]\//, "")
-      .trim();
-    if (!clean || clean === "/dev/null" || targets.includes(clean)) return;
-    targets.push(clean);
-  };
-
-  for (const line of String(patch || "").split(/\r?\n/)) {
-    const update = line.match(/^\*\*\* Update File:\s+(.+)$/);
-    const add = line.match(/^\*\*\* Add File:\s+(.+)$/);
-    const del = line.match(/^\*\*\* Delete File:\s+(.+)$/);
-    const unified = line.match(/^\+\+\+\s+(.+)$/);
-    if (update) addTarget(update[1]);
-    else if (add) addTarget(add[1]);
-    else if (del) addTarget(del[1]);
-    else if (unified) addTarget(unified[1]);
-    if (targets.length >= 3) break;
-  }
-
-  if (targets.length === 0) return "";
-  return `${targets[0]}${targets.length > 1 ? ` +${targets.length - 1}` : ""}`;
+  return summarizeApplyPatchTarget(patch, 1);
 }
 
 function discloseDesktopActionLine(line: string, hiddenValue: string): string {

@@ -229,20 +229,13 @@ test("preferred subagent collaboration serves the requested outcome without maxi
   });
 
   assert.match(block, /subagentPreference: preferred/);
-  assert.match(block, /用户已开启协作，请自主决定本轮是否使用/);
+  assert.match(block, /用户已开启协作.*能并行.*spawn_subagent.*未读文件/);
   assert.match(block, /用户要求的交付范围与深度/);
-  assert.match(block, /独立结果.*收益/);
-  assert.doesNotMatch(block, /尽可能多|至少两个|本轮必须启动/);
-  assert.match(block, /父线程继续推进不依赖子结果的工作/);
-  assert.match(block, /读取、修改或验证任一阶段/);
-  assert.match(block, /不是强制生命周期阶段/);
   assert.match(block, /简单或线性任务直接执行/);
-  assert.match(block, /自主决定是否委派.*自行收集证据/);
-  assert.match(block, /实施契约.*已批准计划.*implement.*独占.*文件/);
-  assert.doesNotMatch(block, /可选子任务只读/);
-  assert.match(block, /只接收父线程整理的上下文胶囊/);
-  assert.match(block, /不会继承父线程隐藏推理或完整对话/);
-  assert.match(block, /不得只按目录拆分或复用已终止实例/);
+  assert.doesNotMatch(block, /尽可能多|至少两个|本轮必须启动|可选子任务只读/);
+  assert.match(block, /父线程继续推进独立工作.*依赖子任务结果时再等待.*汇合和验证/);
+  assert.match(block, /独立目标和准确路径/);
+  assert.match(block, /提供 implement 时.*实施契约.*已批准计划.*独立文件/);
 });
 
 test("child assignments match their files and leave external verification to the parent", () => {

@@ -17,7 +17,7 @@ import { runtimeV2ProviderAnswerText } from "./providerAnswer";
 import { RUNTIME_V2_PROVIDER_VISIBLE_TEXT_LIMIT, type RuntimeV2Command, type RuntimeV2ExecutionValidationAuthority, type RuntimeV2ResultKind } from "./contracts";
 import type { RuntimeV2Event } from "./events";
 import { boundedCommand, makeCommand } from "./decisionCommand";
-import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
+import { hasRuntimeV2ValidationVerdict, isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { optionalImplementationTargets } from "./planSubagentAuthorization";
 import { directContractValidationAuthority, nextDirectContractValidation } from "./executionContractScheduling";
@@ -111,7 +111,8 @@ export function runtimeV2CollaborationPayload(
     .filter((job) => job.status === "queued" || job.status === "running")
     .map((job) => ({
       id: runtimeV2SubagentModelHandle(job),
-      name: job.name || job.scopeKey,
+      name: job.name || job.id,
+      accessMode: job.accessMode || "read",
       objective: job.objective,
       allowedPaths: job.allowedPaths,
     }));
@@ -122,7 +123,8 @@ export function runtimeV2CollaborationPayload(
     .slice(-8)
     .map((job) => ({
       id: runtimeV2SubagentModelHandle(job),
-      name: job.name || job.scopeKey,
+      name: job.name || job.id,
+      accessMode: job.accessMode || "read",
       objective: job.objective,
       status: job.status,
       summary: job.summary || "No structured report was committed.",
@@ -162,7 +164,7 @@ export function runtimeV2CollaborationPayload(
     ...(input.proactiveCollaboration && "sourceTargets" in input.proactiveCollaboration
       ? { delegationSourceTargets: [...input.proactiveCollaboration.sourceTargets].reverse()
           .sort((left, right) => Number(Boolean(left.parentOnly)) - Number(Boolean(right.parentOnly)))
-          .slice(0, 24).map(({ path, id, parentOnly }) =>
+          .map(({ path, id, parentOnly }) =>
           ({ path, id, ...(parentOnly ? { parentOnly } : {}) })) }
       : {}),
     activeSubagents,
@@ -228,43 +230,23 @@ function providerRequestModesByCommandKey(
 function providerToolCallProgress(
   events: readonly RuntimeV2Event[],
   novelSequences: ReadonlySet<number>,
-): {
-  readonly progressed: ReadonlySet<string>;
-  readonly settledWithoutProgress: ReadonlySet<string>;
-} {
-  const toolCallIdByCommandKey = new Map<string, string>();
+) {
+  const ids = new Map<string, string>();
+  const outcomes = new Map<string, "progress" | "tool_execution_failed" | "non_novel_evidence">();
   for (const event of events) {
-    if (event.type !== "command.scheduled") continue;
-    const toolCallId = String(event.command.payload.toolCallId || "").trim();
-    if (toolCallId) {
-      toolCallIdByCommandKey.set(event.command.idempotencyKey, toolCallId);
-    }
-  }
-  const progressed = new Set<string>();
-  const settledWithoutProgress = new Set<string>();
-  for (const event of events) {
-    if (event.type === "tool.completed") {
-      const toolCallId = toolCallIdByCommandKey.get(event.idempotencyKey);
-      if (!toolCallId) continue;
-      if (novelSequences.has(event.sequence)) progressed.add(toolCallId);
-      else settledWithoutProgress.add(toolCallId);
+    if (event.type === "command.scheduled") {
+      const id = String(event.command.payload.toolCallId || "").trim();
+      if (id) ids.set(event.command.idempotencyKey, id);
       continue;
     }
-    if (event.type !== "validation.completed") continue;
-    const toolCallId = toolCallIdByCommandKey.get(event.idempotencyKey);
-    if (!toolCallId) continue;
-    if (
-      isRuntimeV2ValidationAttempt(event) && (event.passed ||
-      event.failureKind === "assertion_failed" ||
-      event.failureKind === "execution_failed" ||
-      !event.failureKind)
-    ) {
-      progressed.add(toolCallId);
-    } else {
-      settledWithoutProgress.add(toolCallId);
-    }
+    if (event.type !== "tool.completed" && event.type !== "validation.completed") continue;
+    const id = ids.get(event.idempotencyKey);
+    if (!id || outcomes.get(id) === "progress") continue;
+    const settled = event.type === "tool.completed" ? event.status === "succeeded" : hasRuntimeV2ValidationVerdict(event);
+    outcomes.set(id, novelSequences.has(event.sequence) ? "progress"
+      : settled ? "non_novel_evidence" : "tool_execution_failed");
   }
-  return { progressed, settledWithoutProgress };
+  return outcomes;
 }
 
 /**
@@ -294,14 +276,11 @@ export function deriveRuntimeV2ProviderRecoveryWindow(
       const repeated = event.result.diagnostics.some((diagnostic) =>
         diagnostic.code === "repeated_action_rejected"
       );
-      const failedToolDecision = event.result.toolCalls.length > 0 &&
-        event.result.toolCalls.every((call) =>
-          toolCallProgress.settledWithoutProgress.has(call.id) &&
-          !toolCallProgress.progressed.has(call.id)
-        );
+      const outcomes = event.result.toolCalls.map(call => toolCallProgress.get(call.id));
+      const noProgress = outcomes.length > 0 && outcomes.every(outcome => outcome && outcome !== "progress");
       const answerText = runtimeV2ProviderAnswerText(state, event);
       const nonActionable =
-        (event.result.toolCalls.length === 0 || failedToolDecision) &&
+        (event.result.toolCalls.length === 0 || noProgress) &&
         (
           executableProgressRequired ||
           !answerText
@@ -312,8 +291,8 @@ export function deriveRuntimeV2ProviderRecoveryWindow(
       if (!latestReason) {
         latestReason = repeated
           ? "repeated_action_rejected"
-          : failedToolDecision
-            ? "tool_execution_failed"
+          : noProgress
+            ? outcomes.includes("tool_execution_failed") ? "tool_execution_failed" : "non_novel_evidence"
             : event.result.diagnostics.length > 0
               ? "provider_response_rejected"
               : answerText
@@ -332,19 +311,8 @@ export function deriveRuntimeV2ProviderRecoveryWindow(
       latestReason ||= "provider_request_failed";
       continue;
     }
-    if (event.type === "tool.completed") {
+    if (event.type === "tool.completed" || event.type === "validation.completed") {
       if (novelSequences.has(event.sequence)) break;
-      continue;
-    }
-    if (event.type === "validation.completed") {
-      if (
-        isRuntimeV2ValidationAttempt(event) && (event.passed ||
-        event.failureKind === "assertion_failed" ||
-        event.failureKind === "execution_failed" ||
-        !event.failureKind)
-      ) {
-        break;
-      }
       continue;
     }
     if (
@@ -466,9 +434,6 @@ function executeModelRequest(
     objective: state.objective.text,
     acceptanceCriteria: state.objective.acceptanceCriteria,
     evidenceIds: state.evidence.map((item) => item.id),
-    hasVersionedSourceEvidence: state.evidence.some(
-      (item) => item.kind === "source" && !!item.version,
-    ),
     ...(effectPressure ? { effectPressure } : {}),
     ...(web?.needsCorrection ? { webReadGap: web.gap } : {}),
     ...(recoveryPressure ? { recoveryPressure } : {}),

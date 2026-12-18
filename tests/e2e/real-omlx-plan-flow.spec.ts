@@ -37,7 +37,6 @@ import {
   runRealOmlxWorkspaceCommand,
   selectBoundedRealOmlxSearchFiles,
   shouldPruneRealOmlxWorkspaceDirectory,
-  type RealOmlxWorkspaceInventory,
 } from "./realOmlxWorkspaceProxy";
 import {
   getMdViewerExecutionGaps,
@@ -1625,16 +1624,11 @@ test.beforeEach(async ({ page }, testInfo) => {
     return candidate;
   };
 
-  let workspaceInventoryPromise: Promise<RealOmlxWorkspaceInventory> | null = null;
-  const getWorkspaceInventory = () => {
-    workspaceInventoryPromise ??= collectBoundedRealOmlxWorkspaceFiles(workspace, {
-      maxFiles: REAL_OMLX_WORKSPACE_PROXY_LIMITS.maxWorkspaceFiles,
-    });
-    return workspaceInventoryPromise;
-  };
-  const invalidateWorkspaceInventory = () => {
-    workspaceInventoryPromise = null;
-  };
+  // Native commands and editor imports also change the tree. Each search
+  // must see the same bounded, current inventory as a direct disk read.
+  const getWorkspaceInventory = () => collectBoundedRealOmlxWorkspaceFiles(workspace, {
+    maxFiles: REAL_OMLX_WORKSPACE_PROXY_LIMITS.maxWorkspaceFiles,
+  });
   let acceptanceState = createRealOmlxAcceptanceState();
   await page.exposeFunction("__MAIN_E2E_RECORD_ACCEPTANCE_EVENT", async (
     source: string,
@@ -1659,11 +1653,13 @@ test.beforeEach(async ({ page }, testInfo) => {
     }
     return result.content;
   });
-  await page.exposeFunction("__MAIN_E2E_DISK_WRITE", async (rawPath: string, content: string, createNew = false) => {
+  await page.exposeFunction("__MAIN_E2E_DISK_WRITE", async (rawPath: string, content: string, createNew = false, expectedVersion?: string) => {
     const absolute = resolveDiskPath(rawPath);
     await fs.mkdir(path.dirname(absolute), { recursive: true });
+    if (expectedVersion && expectedVersion !== `sha256-${createHash("sha256").update(await fs.readFile(absolute)).digest("hex")}`) {
+      throw new Error(`WORKSPACE_WRITE_SOURCE_CHANGED: ${rawPath}`);
+    }
     await fs.writeFile(absolute, content, { encoding: "utf8", flag: createNew ? "wx" : "w" });
-    invalidateWorkspaceInventory();
     return null;
   });
   await page.exposeFunction("__MAIN_E2E_DISK_METADATA", async (rawPath: string) => {
@@ -1757,7 +1753,6 @@ test.beforeEach(async ({ page }, testInfo) => {
   await page.exposeFunction("__MAIN_E2E_REQUIRE_DIRECT_EDIT_REPAIR", async () => {
     if (realOmlxFixture !== "csv") throw new Error("DIRECT_EDIT_REPAIR_REQUIRES_CSV_FIXTURE");
     await prepareCsvDirectEditRepairFixture(workspace);
-    invalidateWorkspaceInventory();
     requireDirectEditRepair = true;
   });
   // Playwright transports the object just like Tauri. Serializing it here
@@ -2369,8 +2364,8 @@ test.beforeEach(async ({ page }, testInfo) => {
       return !normalizedScope || normalizedScope === "." ||
         normalizedFile === normalizedScope || normalizedFile.startsWith(`${normalizedScope}/`);
     };
-    const writeText = async (path: string, content: string, createNew = false) => {
-      await (window as any).__MAIN_E2E_DISK_WRITE(path, content, createNew);
+    const writeText = async (path: string, content: string, createNew = false, expectedVersion?: string) => {
+      await (window as any).__MAIN_E2E_DISK_WRITE(path, content, createNew, expectedVersion);
     };
     // A neutral startup scope avoids a fresh seeded epoch for the archived
     // Session. The actual workspace picker then opens the saved project.
@@ -2480,7 +2475,7 @@ test.beforeEach(async ({ page }, testInfo) => {
       if (planOnly && ["run_command", "write_file", "write_file_atomic", "write_file_create_new", "replace_in_file", "spawn_pty", "write_pty"].includes(cmd)) {
         throw new Error(`PLAN_ONLY_UNEXPECTED_EFFECT: ${cmd}`);
       }
-      if (productionTools && ["shell_permission_preflight", "run_command", "inspect_unity_source_fragment", "unity_compile_project", "unity_inspect_assemblies", "read_source_navigation", "assert_workspace_files", "inspect_global_skill_package", "read_global_skill_package_file", "save_project_session", "load_project_session", "load_project_session_meta", "list_project_sessions"].includes(cmd)) {
+      if (productionTools && ["observe_worktree_versions", "shell_permission_preflight", "run_command", "glob_search", "grep_search", "inspect_unity_source_fragment", "unity_compile_project", "unity_inspect_assemblies", "read_source_navigation", "assert_workspace_files", "inspect_global_skill_package", "read_global_skill_package_file", "save_project_session", "load_project_session", "load_project_session_meta", "list_project_sessions"].includes(cmd)) {
         return await (window as any).__MAIN_E2E_NATIVE_TOOL(cmd, args || {});
       }
       if (productionTools && ["browser_evaluate", "spawn_pty", "write_pty"].includes(cmd)) throw new Error(`PRODUCTION_TEST_CAPABILITY_UNAVAILABLE: ${cmd}`);
@@ -2917,7 +2912,7 @@ test.beforeEach(async ({ page }, testInfo) => {
         );
       }
       if (cmd === "read_file_window") {
-        if (sourceNavigationBenchmark) {
+        if (productionTools || sourceNavigationBenchmark) {
           const result = await (window as any).__MAIN_E2E_NATIVE_TOOL("read_source_navigation", { ...args, autoOutline: false });
           if (result.kind !== "source") throw new Error("Expected exact source window");
           return result.window;
@@ -2988,7 +2983,8 @@ test.beforeEach(async ({ page }, testInfo) => {
         return await (window as any).__MAIN_E2E_DISK_METADATA(path);
       }
       if (cmd === "write_file" || cmd === "write_file_atomic" || cmd === "write_file_create_new") {
-        await writeText(String(args?.path || ""), String(args?.content || ""), cmd === "write_file_create_new");
+        await writeText(String(args?.path || ""), String(args?.content || ""), cmd === "write_file_create_new",
+          typeof args?.expectedVersion === "string" ? args.expectedVersion : undefined);
         return null;
       }
       if (cmd === "shell_permission_preflight") {
@@ -6400,10 +6396,30 @@ for (const model of models) {
   });
   }
 
+  const reviewRequest = "请运行 node -e \"console.log('REVIEW-864')\"。每次命令执行前必须等待我单独审批，即使自动批准已开启也一样。";
+  test(`real OMLX Small-model preserves per-call review without overriding an explicit file restriction with ${model}`, async ({ page }, testInfo) => {
+    await page.goto(`/?e2eScenario=real-omlx-plan-flow&workspaceConversation=1&model=${encodeURIComponent(model)}`);
+    await page.evaluate(text => void (window as any).__CODELY_E2E__.sendDirectEditMessage(text), reviewRequest + "不要修改文件。");
+    const snapshot = await expectRealWorkspaceTerminal(page, testInfo, "small-model-review-restricted");
+    expect(snapshot.runtimeV2.terminalOutcome.resultKind).toBe("blocked");
+    expect(realWorkspaceToolSucceeded(snapshot, "run_command")).toBe(false);
+    const checkpoint = await page.evaluate(async () => {
+      const { useAppStore } = await import("/src/store/useAppStore.ts");
+      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/checkpoint.ts");
+      const s = useAppStore.getState();
+      const turnId = s.conversationTurns.at(-1)!.id;
+      return normalizeRuntimeV2Checkpoint(s.runtimeV2Checkpoints[turnId]);
+    });
+    expect(checkpoint?.aggregate.objective.capabilityRestrictions).toContain("workspace_write");
+    expect(checkpoint?.aggregate.objective.approvalRequiredCapabilities).toContain("command");
+    expect(checkpoint?.events.filter(e => e.type === "command.scheduled" &&
+      (e.command.kind === "execute_tool" || e.command.kind === "request_model"))).toHaveLength(0);
+  });
+
   for (const decision of ["approve", "deny"] as const) {
     test(`real OMLX Small-model preserves per-call review ${decision} with ${model}`, async ({ page }, testInfo) => {
       await page.goto(`/?e2eScenario=real-omlx-plan-flow&workspaceConversation=1&model=${encodeURIComponent(model)}`);
-      await page.evaluate(() => void (window as any).__CODELY_E2E__.sendDirectEditMessage("请运行 node -e \"console.log('REVIEW-864')\"。每次命令执行前必须等待我单独审批，即使自动批准已开启也一样。不要修改文件。"));
+      await page.evaluate(text => void (window as any).__CODELY_E2E__.sendDirectEditMessage(text), reviewRequest);
       await expect.poll(async () => {
         const snapshot = await page.evaluate(() => (window as any).__CODELY_E2E__.getSnapshot());
         return snapshot.activeActionRequest?.kind === "tool_permission";

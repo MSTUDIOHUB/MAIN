@@ -1,9 +1,11 @@
+import { FILE_EDIT_TOOL_NAMES, resolveWorkspaceMutationTargets } from "../../lib/workspaceMutationTools";
+import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
 import {
   UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
   type RuntimeV2NormalizedToolCall,
 } from "../../lib/runtime-v2";
 import type { ToolDefinition } from "../../lib/toolSchemas";
-import { isRuntimeV2ReadOnlyToolCall } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { isRuntimeV2ReadOnlyToolCall, RUNTIME_V2_SOURCE_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import {
   runtimeV2ProviderToolCallIdentity,
 } from "./providerReadReceipts";
@@ -69,10 +71,16 @@ export function unexpectedRuntimeV2ProviderToolNames(
   )];
 }
 
-/** Independent reads and child scheduling may share a provider decision.
- * Opted-in reads mixed with shell decisions are consumed in order, with their
- * own durable fences and approvals; they are never parallel reads.
- * Other workspace effects (including joins) remain isolated. */
+/** Keep observations separate from file edits. Only a later model decision
+ * can authorize edits using the sources returned by a read. */
+export function runtimeV2SequentialBatchKind(calls: readonly RuntimeV2NormalizedToolCall[]) {
+  const actions = calls.filter(call => call.name !== UPDATE_RUNTIME_V2_TASKS_TOOL_NAME);
+  if (!actions.length) return;
+  if (actions.every(call => FILE_EDIT_TOOL_NAMES.has(call.name))) return "sequential_write_batch" as const;
+  if (actions.some(call => call.name === "run_command") &&
+      actions.every(call => call.name === "run_command" || isRuntimeV2ReadOnlyToolCall(call))) return "sequential_shell_batch" as const;
+}
+
 export function boundRuntimeV2ProviderToolCalls(
   calls: readonly RuntimeV2NormalizedToolCall[],
   attemptedIdentities: ReadonlySet<string> = new Set(),
@@ -80,7 +88,7 @@ export function boundRuntimeV2ProviderToolCalls(
   options: {
     readonly maxSpawnSubagents?: number;
     /** The caller owns ordered execution, per-call fences and fresh reads. */
-    readonly allowMixedObservationShellBatch?: boolean;
+    readonly allowSequentialEffects?: boolean;
   } = {},
 ): {
   readonly accepted: RuntimeV2NormalizedToolCall[];
@@ -93,6 +101,7 @@ export function boundRuntimeV2ProviderToolCalls(
     | "first"
     | "safe_batch"
     | "sequential_shell_batch"
+    | "sequential_write_batch"
     | "collaboration_batch"
     | "first_novel_after_attempt"
     | "first_novel_after_rejection"
@@ -152,11 +161,8 @@ export function boundRuntimeV2ProviderToolCalls(
       selection: primaryResult.selection,
     };
   }
-  const eligibleIndices = calls.flatMap((call, index) =>
-    rejectedIdentities.has(runtimeV2ProviderToolCallIdentity(call))
-      ? []
-      : [index]
-  );
+  const identities = calls.map(runtimeV2ProviderToolCallIdentity);
+  const eligibleIndices = identities.flatMap((id, index) => rejectedIdentities.has(id) ? [] : [index]);
   if (eligibleIndices.length === 0) {
     return {
       accepted: [],
@@ -164,39 +170,45 @@ export function boundRuntimeV2ProviderToolCalls(
       selection: "all_rejected",
     };
   }
-  if (
-    calls.every((call) => call.name === "run_command") ||
-    (options.allowMixedObservationShellBatch === true &&
-      calls.some((call) => call.name === "run_command") &&
-      calls.every((call) =>
-        call.name === "run_command" || isRuntimeV2ReadOnlyToolCall(call)
-      ))
-  ) {
-    const seenShells = new Set<string>();
+  const sequential = options.allowSequentialEffects || calls.every(call => call.name === "run_command")
+    ? runtimeV2SequentialBatchKind(calls) : undefined;
+  if (sequential) {
+    const seenEffects = new Set<string>();
+    const editTargets: string[] = [];
     const acceptedIndices: number[] = [];
     const freshReadCalls: RuntimeV2NormalizedToolCall[] = [];
-    let retainedShell = false;
+    let retainedEffect = false;
     let hasNovelAction = false;
-    calls.forEach((call, index) => {
-      const identity = runtimeV2ProviderToolCallIdentity(call);
-      if (call.name === "run_command") {
-        if (
-          rejectedIdentities.has(identity) ||
-          attemptedIdentities.has(identity) || seenShells.has(identity)
-        ) return;
-        seenShells.add(identity);
-        retainedShell = true;
+    for (const [index, call] of calls.entries()) {
+      const identity = identities[index]!;
+      if (sequential === "sequential_write_batch" || call.name === "run_command") {
+        // A settled success can be skipped. An earlier refusal cannot
+        // release later effects or invalidate a new prefix in this response.
+        if (rejectedIdentities.has(identity)) {
+          if (!hasNovelAction) return { accepted: [], discarded: [...calls], selection: "all_rejected" };
+          break;
+        }
+        if (attemptedIdentities.has(identity) || seenEffects.has(identity)) continue;
+        if (sequential === "sequential_write_batch") {
+          // One response sees one source snapshot. Defer the ordered tail
+          // before an earlier edit can invalidate its version or approval.
+          const paths = resolveWorkspaceMutationTargets(call.name, call.arguments);
+          if (paths.some(path => editTargets.some(prior => workspacePathsReferToSameFile(prior, path)))) break;
+          editTargets.push(...paths);
+        }
+        seenEffects.add(identity);
+        retainedEffect = true;
         hasNovelAction = true;
-      } else if (retainedShell) {
+      } else if (retainedEffect) {
         // Do not collapse same-path reads across a command or reuse the
         // pre-command attempted/closed frontier for this new observation.
         freshReadCalls.push(call);
       } else {
-        if (rejectedIdentities.has(identity)) return;
+        if (rejectedIdentities.has(identity)) continue;
         hasNovelAction ||= !attemptedIdentities.has(identity);
       }
       acceptedIndices.push(index);
-    });
+    }
     if (!hasNovelAction) {
       return { accepted: [], discarded: [...calls], selection: "all_attempted" };
     }
@@ -207,134 +219,53 @@ export function boundRuntimeV2ProviderToolCalls(
       discarded: calls.filter((_, index) => !selected.has(index)),
       freshReadCalls,
       selection: acceptedIndices.length > 1
-        ? "sequential_shell_batch"
+        ? sequential
         : firstIndex === 0
           ? "first"
-          : calls.slice(0, firstIndex).some((call) =>
-              rejectedIdentities.has(runtimeV2ProviderToolCallIdentity(call)))
+          : identities.slice(0, firstIndex).some(id => rejectedIdentities.has(id))
             ? "first_novel_after_rejection"
             : "first_novel_after_attempt",
     };
   }
-  if (calls.every(isRuntimeV2ReadOnlyToolCall)) {
-    const novelEligibleIndices = eligibleIndices.filter((index) =>
-      !attemptedIdentities.has(
-        runtimeV2ProviderToolCallIdentity(calls[index]!),
-      )
-    );
-    if (novelEligibleIndices.length === 0) {
-      return {
-        accepted: [],
-        discarded: [...calls],
-        selection: "all_attempted",
-      };
-    }
-    // A provider-selected safe read batch is one causal observation. If at
-    // least one member advances the frontier, retain its already-completed
-    // read companions as cache replays so the next decision sees the exact
-    // cross-file set the provider requested. An entirely repeated batch still
-    // returns all_attempted and cannot loop.
-    const acceptedIndices = eligibleIndices;
-    const acceptedSet = new Set(acceptedIndices);
-    const firstAcceptedIndex = acceptedIndices[0]!;
-    const skippedRejected = calls
-      .slice(0, firstAcceptedIndex)
-      .some((call) =>
-        rejectedIdentities.has(runtimeV2ProviderToolCallIdentity(call))
-      );
-    return {
-      accepted: calls.filter((_, index) => acceptedSet.has(index)),
-      discarded: calls.filter((_, index) => !acceptedSet.has(index)),
-      selection: acceptedIndices.length > 1
-        ? "safe_batch"
-        : firstAcceptedIndex > 0
-          ? skippedRejected
-            ? "first_novel_after_rejection"
-            : "first_novel_after_attempt"
-          : "first",
-    };
-  }
-  if (calls.every((call) =>
-    call.name === "spawn_subagent" || isRuntimeV2ReadOnlyToolCall(call)
-  )) {
-    const maxSpawnSubagents = Math.max(
-      0,
-      Math.floor(
-        options.maxSpawnSubagents === undefined
-          ? 1
-          : Number(options.maxSpawnSubagents) || 0,
-      ),
-    );
-    const novelEligibleIndices = eligibleIndices.filter((index) =>
-      !attemptedIdentities.has(
-        runtimeV2ProviderToolCallIdentity(calls[index]!),
-      )
-    );
-    if (novelEligibleIndices.length === 0) {
-      return {
-        accepted: [],
-        discarded: [...calls],
-        selection: "all_attempted",
-      };
-    }
-    const selectedSpawns = new Set(novelEligibleIndices.filter(
-      (index) => calls[index]!.name === "spawn_subagent",
-    ).slice(0, maxSpawnSubagents));
-    if (selectedSpawns.size === 0 && !novelEligibleIndices.some(
-      (index) => isRuntimeV2ReadOnlyToolCall(calls[index]!),
-    )) {
+  const novel = eligibleIndices.filter(index => !attemptedIdentities.has(identities[index]!));
+  if (!novel.length) return { accepted: [], discarded: [...calls], selection: "all_attempted" };
+
+  if (calls.every(call => call.name === "spawn_subagent" || isRuntimeV2ReadOnlyToolCall(call))) {
+    const capacity = Math.max(0, Math.floor(Number(options.maxSpawnSubagents ?? 1) || 0));
+    const spawns = new Set(novel.filter(index => calls[index]!.name === "spawn_subagent").slice(0, capacity));
+    if (!spawns.size && !novel.some(index => isRuntimeV2ReadOnlyToolCall(calls[index]!))) {
       return { accepted: [], discarded: [...calls], selection: "all_rejected" };
     }
-    // As in a pure read batch, retain cached read companions when the
-    // provider selected a novel observation or delegation. The child limit
-    // constrains scheduling only; it must never discard independent reads.
-    const acceptedIndices = eligibleIndices.filter((index) =>
-      isRuntimeV2ReadOnlyToolCall(calls[index]!) || selectedSpawns.has(index)
-    );
-    if (acceptedIndices.length === 0) {
-      return {
-        accepted: [],
-        discarded: [...calls],
-        selection: "all_rejected",
-      };
-    }
-    const acceptedSet = new Set(acceptedIndices);
+    // Retain cached companion sources, once per exact window in this snapshot.
+    // Live observations and reads across shell commands remain independent.
+    const sources = new Set<string>();
+    const accepted = new Set(eligibleIndices.filter(index => {
+      const call = calls[index]!;
+      if (call.name === "spawn_subagent") return spawns.has(index);
+      if (call.boundEditorObservation || !RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(call.name)) return true;
+      const id = identities[index]!;
+      if (sources.has(id)) return false;
+      sources.add(id);
+      return true;
+    }));
+    const collaboration = calls.some(call => call.name === "spawn_subagent");
     return {
-      accepted: calls.filter((_, index) => acceptedSet.has(index)),
-      discarded: calls.filter((_, index) => !acceptedSet.has(index)),
-      selection: acceptedIndices.length > 1
-        ? "collaboration_batch"
-        : acceptedIndices[0]! > 0
-          ? "first_novel_after_attempt"
-          : "first",
+      accepted: calls.filter((_, index) => accepted.has(index)),
+      discarded: calls.filter((_, index) => !accepted.has(index)),
+      selection: accepted.size > 1
+        ? collaboration ? "collaboration_batch" : "safe_batch"
+        : accepted.has(0) ? "first"
+          : collaboration ? "first_novel_after_attempt" : "first_novel_after_rejection",
     };
   }
-  const firstNovelIndex = eligibleIndices.find((index) =>
-    !attemptedIdentities.has(
-      runtimeV2ProviderToolCallIdentity(calls[index]!),
-    )
-  );
-  if (firstNovelIndex === undefined) {
-    return {
-      accepted: [],
-      discarded: [...calls],
-      selection: "all_attempted",
-    };
-  }
-  const selectedIndex = firstNovelIndex;
-  const skippedRejected = calls
-    .slice(0, selectedIndex)
-    .some((call) =>
-      rejectedIdentities.has(runtimeV2ProviderToolCallIdentity(call))
-    );
+
+  const first = novel[0]!;
   return {
-    accepted: [calls[selectedIndex]!],
-    discarded: calls.filter((_, index) => index !== selectedIndex),
-    selection:
-      selectedIndex > 0
-        ? skippedRejected
-          ? "first_novel_after_rejection"
-          : "first_novel_after_attempt"
-        : "first",
+    accepted: [calls[first]!],
+    discarded: calls.filter((_, index) => index !== first),
+    selection: first === 0 ? "first"
+      : identities.slice(0, first).some(id => rejectedIdentities.has(id))
+        ? "first_novel_after_rejection"
+        : "first_novel_after_attempt",
   };
 }

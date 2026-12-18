@@ -2,13 +2,13 @@ import {
   BUILTIN_WORKSPACE_MUTATION_TOOL_NAMES,
   resolveWorkspaceMutationTargets,
 } from "../../lib/workspaceMutationTools";
-import { getFileMetadata, observeWorktreeAbsence, readFileWindow } from "../../lib/ipc";
+import { getFileMetadata, observeWorktreeVersions, readFileWindow } from "../../lib/ipc";
 import { getMcpToolOrigin } from "../../lib/mcpClient";
 import { normalizeMcpWorkspace } from "../../lib/workspaceMcp";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
 import type { RuntimeV2ToolEffectKind } from "../../lib/runtime-v2";
-import { deriveRuntimeV2WorkspaceNetChanges } from "../../lib/runtime-v2/validationReceipt";
+import { deriveRuntimeV2WorkspaceNetChanges, isRuntimeV2FileVersion } from "../../lib/runtime-v2/validationReceipt";
 import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, RUNTIME_V2_SOURCE_READ_TOOL_NAMES, isRuntimeV2ReadOnlyToolName } from "../../lib/runtime-v2/workspaceReadPolicy";
 import {
   authorizationFor,
@@ -23,21 +23,29 @@ import {
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 
-export async function observeRuntimeV2CreatedPathRemovals(ports: RuntimeV2ExecutionPortsInput) {
+export async function observeRuntimeV2WorkspaceVersionChanges(ports: RuntimeV2ExecutionPortsInput) {
   const workspace = ports.context.runWorkspace;
   const aggregate = aggregateForCurrentTurn(ports);
   if (!workspace || !aggregate || runtimeV2ToolCapabilityRestriction(ports, "read_file") ||
       runtimeV2ToolApprovalCapability(ports, "read_file")) return [];
-  const candidates = deriveRuntimeV2WorkspaceNetChanges(aggregate)
-    .filter(change => change.status === "created" && change.version).slice(0, 32);
-  if (!candidates.length) return [];
-  try {
-    const absent = new Set(await observeWorktreeAbsence(workspace, candidates.map(change => change.target)));
-    return candidates.flatMap(({ target, version }) => absent.has(target) && version
-      ? [{ target, priorMutationVersion: version }] : []);
-  } catch {
-    return [];
+  const candidates = deriveRuntimeV2WorkspaceNetChanges(aggregate).filter(change => isRuntimeV2FileVersion(change.version));
+  const observations: { target: string; previousVersion: string; version: string }[] = [];
+  // The native probe admits at most 32 paths per invocation.
+  for (let start = 0; start < candidates.length; start += 32) {
+    const batch = candidates.slice(start, start + 32);
+    try {
+      const current = new Map(await observeWorktreeVersions(workspace, batch.map(change => change.target)));
+      for (const { target, version: previousVersion } of batch) {
+        const version = current.get(target);
+        if (previousVersion && version && version !== previousVersion && isRuntimeV2FileVersion(version)) {
+          observations.push({ target, previousVersion, version });
+        }
+      }
+    } catch {
+      // Keep existing version checks for entries the native probe could not confirm.
+    }
   }
+  return observations;
 }
 
 export async function boundUnityWorkspaceWriteVersions(ports: RuntimeV2ExecutionPortsInput, name: string, args: Record<string, unknown>, target: string) {

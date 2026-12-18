@@ -54,8 +54,8 @@ export async function executeCSharpBaseline(
   const state = aggregateForCurrentTurn(ports);
   const scheduled = state?.scheduledCommands.find(item => item.idempotencyKey === command.idempotencyKey);
   const targets = scheduled?.payload.targets;
-  if (!state || state.run?.identity.runId !== command.run.runId || !useStaticCSharpCompiler(state) ||
-      !scheduled?.payload.runtimeOwnedCSharpBaseline || !Array.isArray(targets) || targets.some(path => typeof path !== "string")) {
+  if (!state || state.run?.identity.runId !== command.run.runId || !scheduled?.payload.runtimeOwnedCSharpBaseline ||
+      !Array.isArray(targets) || targets.some(path => typeof path !== "string") || !useStaticCSharpCompiler(state, targets)) {
     throw new Error("CSHARP_BASELINE_AUTHORITY_INVALID");
   }
   const target = targets.join(", ") || ".";

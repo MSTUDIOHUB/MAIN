@@ -51,11 +51,7 @@ export function runtimeV2ToolOutcomePresentation(completion: Completion, languag
         if (described) {
           return language === "zh" ? `执行失败：${described.cardMessage}` : `Execution failed: ${described.cardMessage}`;
         }
-        return completion.modelContent && /(?:at most 6|最多\s*6|exceeds?.*limit|allowed_paths.*6)/i.test(completion.modelContent)
-          ? language === "zh"
-            ? "执行失败：子智能体单次路径超出 6 个上限，需按模块拆分后派发。"
-            : "Execution failed: Subagent path scope exceeded the 6-path limit; split across multiple subagents."
-          : language === "zh" ? "执行失败，原始输出已保留在调试详情中。" : "Execution failed. The original output is available in debug details.";
+        return language === "zh" ? "执行失败，原始输出已保留在调试详情中。" : "Execution failed. The original output is available in debug details.";
       })()
     : readableRead ? readMessage || "" : presentation?.message || (failed
       ? language === "zh" ? "验证未通过，请检查失败输出。" : "Validation did not pass; inspect the failure output."

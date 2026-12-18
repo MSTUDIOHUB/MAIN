@@ -42,9 +42,8 @@ export function writeRuntimeV2SettledBatchAnchor(
   const otherSettledCount = settledJobs.length - completedCount - degradedCount;
   const settledHandles = settledJobs.map((job) => {
     const handle = runtimeV2SubagentModelHandle(job);
-    const scopeSuffix = job.scopeKey && job.scopeKey !== handle ? ` / scope=${job.scopeKey}` : "";
     const pathSuffix = job.allowedPaths.length > 0 ? ` [${job.allowedPaths.join(", ")}]` : "";
-    return `${handle}${scopeSuffix}${pathSuffix}: ${job.status}`;
+    return `${handle}${pathSuffix}: ${job.status}`;
   });
   upsertRuntimeV2ContextAnchor(live, {
     key: "subagent-batch-settled",
@@ -53,7 +52,7 @@ export function writeRuntimeV2SettledBatchAnchor(
         otherSettledCount > 0 ? `, failed/canceled: ${otherSettledCount}` : ""
       }).`,
       `Joined in this batch: ${batchCount}.`,
-      `Handles/scopes: ${settledHandles.join("; ")}.`,
+      `Task IDs: ${settledHandles.join("; ")}.`,
       "No active subagents remain; do NOT call wait_subagents again. Continue directly from the delivered child results or conclude.",
     ].join("\n"),
   });
@@ -69,9 +68,8 @@ export function formatRuntimeV2SubagentJoinResults(
     ...childSections,
     observedJobs.some((job) => job.status !== "completed")
       ? "One or more child tasks did not complete. Continue the objective directly using any retained evidence."
-      : "Apply child findings only when they are relevant to the parent objective.",
-    "An uncited child result remains delivered but not adopted.",
-  ].join("\n");
+      : "",
+  ].filter(Boolean).join("\n");
 }
 
 /** Revalidate one child's staged changes without losing settled sibling receipts. */

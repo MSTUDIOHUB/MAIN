@@ -12,11 +12,11 @@ export const UNITY_CREATE_SCENE_TOOL = "unity_create_scene";
  * progress, evidence, cache invalidation, and narrowed tool surfaces cannot
  * disagree about whether an available editor is a real mutation tool.
  */
+export const PATCH_TOOL_NAMES = new Set(["replace_in_file", "apply_patch"]);
+export const FILE_EDIT_TOOL_NAMES = new Set(["write_file", ...PATCH_TOOL_NAMES, "delete_workspace_path"]);
+
 export const BUILTIN_WORKSPACE_MUTATION_TOOL_NAMES = new Set([
-  "write_file",
-  "replace_in_file",
-  "apply_patch",
-  "delete_workspace_path",
+  ...FILE_EDIT_TOOL_NAMES,
   UNITY_CREATE_SCENE_TOOL,
 ]);
 
@@ -114,14 +114,6 @@ function extractApplyPatchMutationRequests(
   );
 }
 
-function extractApplyPatchMoveTargets(patch: string): string[] {
-  const targets: string[] = [];
-  for (const match of String(patch || "").matchAll(/^\*\*\*\s+Move\s+to:\s*(.+)$/gmi)) {
-    if (match[1]) targets.push(normalizeApplyPatchHeaderPath(match[1]));
-  }
-  return [...new Set(targets.filter(Boolean))];
-}
-
 export function resolveWorkspaceMutationTargets(
   name: string,
   args: Record<string, unknown> = {},
@@ -129,7 +121,11 @@ export function resolveWorkspaceMutationTargets(
 ): string[] {
   if (!isWorkspaceMutationToolCall(name, args)) return [];
   if (name === "apply_patch") {
-    const targets = extractApplyPatchTargets(String(args.patch || ""));
+    const patch = String(args.patch || "");
+    const requests = extractApplyPatchMutationRequests(patch);
+    if (requests.length) return [...new Set(requests.map(request => request.target))];
+    // Keep locations for diagnostics when the patch did not parse.
+    const targets = extractApplyPatchTargets(patch);
     return targets.length > 0 ? targets : [normalizeMutationPath(fallbackTarget)].filter(Boolean);
   }
 
@@ -200,9 +196,10 @@ export function resolveWorkspaceMutationCreationTargets(
   fallbackTarget = "",
 ): string[] {
   if (name === "apply_patch") {
-    // A Move destination is creation-capable but not unconditionally
-    // create-only: callers must prove it absent, and the executor rechecks it.
-    return extractApplyPatchMoveTargets(String(args.patch || ""));
+    const requests = extractApplyPatchMutationRequests(String(args.patch || ""));
+    return requests.filter(item => item.operation === "create" &&
+      !requests.some(other => other.target === item.target && other.operation !== "create")
+    ).map(item => item.target);
   }
   if (name === "write_file") {
     return resolveWorkspaceMutationTargets(name, args, fallbackTarget);

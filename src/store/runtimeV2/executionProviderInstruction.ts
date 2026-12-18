@@ -46,18 +46,11 @@ export function runtimeV2EditableSourceAnchor(
   }[],
 ): string {
   if (coverage.length === 0) return "";
-  return [
-    "[editable_source_v1]",
-    JSON.stringify({
-      existingTargets: coverage.map((entry) => ({
-        target: entry.target,
-        version: entry.version,
-        visibleLineRanges: mergedVisibleLineRanges(entry.windows),
-        complete: entry.complete,
-        eligibleEditors: ["replace_in_file", "apply_patch"],
-      })),
-    }),
-  ].join(" ");
+  // The version lives on the receipt, and MAIN checks it again before
+  // writing. The model needs the file and the ranges it can actually see.
+  return ["[editable_source_v1]", ...coverage.map(({ target, complete, windows }) =>
+    `${JSON.stringify(target)} ${complete ? "full" : "partial"} ${mergedVisibleLineRanges(windows).join(",")}`.trimEnd()
+  )].join("\n");
 }
 
 export function providerModeInstruction(
@@ -66,6 +59,8 @@ export function providerModeInstruction(
   toolSurface: {
     readonly hasReadFile: boolean;
     readonly hasProjectSkeleton?: boolean;
+    readonly workspaceChange?: "pending" | "started";
+    readonly validationOutcome?: string;
     readonly hasMutation: boolean;
     readonly hasCreateFile?: boolean;
     readonly hasSpawnSubagent: boolean;
@@ -85,17 +80,12 @@ export function providerModeInstruction(
     readonly editorDiagnosticRepair?: boolean;
     readonly executionContract?: RuntimeV2ExecutionContract | null;
     readonly executionContractAdvanceRequired?: boolean;
-    readonly executionContractCommittedTargets?: readonly string[];
     readonly executionContractPendingTargets?: readonly string[];
-    readonly executionContractSourceReviewAvailable?: boolean;
-    readonly executionContractSourceReviewTargets?: readonly string[];
     readonly validationCorrectionActive?: boolean;
     readonly validationCommandUnavailable?: boolean;
     readonly validationDependencyMissing?: boolean;
     readonly diagnosticSourceHints?: import("./executionValidationCorrection").RuntimeV2ValidationCorrectionWindow["diagnosticSourceHints"];
     readonly failedValidationCommand?: string | null;
-    readonly replacementValidationExhausted?: boolean;
-    readonly consecutiveFailedValidations?: number;
     readonly turnTasksAnchor?: string;
     readonly unityProjectFragment?: boolean;
   } = {
@@ -108,15 +98,10 @@ export function providerModeInstruction(
     actionWindow: null,
     executionContract: null,
     executionContractAdvanceRequired: false,
-    executionContractCommittedTargets: [],
     executionContractPendingTargets: [],
-    executionContractSourceReviewAvailable: false,
-    executionContractSourceReviewTargets: [],
     validationCorrectionActive: false,
     validationCommandUnavailable: false,
     failedValidationCommand: null,
-    replacementValidationExhausted: false,
-    consecutiveFailedValidations: 0,
   },
 ): string {
   const mode = String(command.payload.mode || "").trim();
@@ -136,9 +121,11 @@ export function providerModeInstruction(
           const pathSuffix = allowedPaths.length > 0
             ? ` [paths: ${allowedPaths.join(", ")}]`
             : "";
-          return id
-            ? `${name || id} (${id})${pathSuffix}: ${objective}`.slice(0, 600)
-            : "";
+          const handle = name && name !== id ? `${name} (${id})` : id;
+          const access = record.accessMode === "write" ? "staged edit" : "read-only";
+          // The assignment participates in the request budget as a whole.
+          // Splitting a path here can hide both the scope and the entire goal.
+          return id ? `${access} ${handle}${pathSuffix}: ${objective}` : "";
         })
         .filter(Boolean)
     : [];
@@ -162,22 +149,32 @@ export function providerModeInstruction(
   const allSubagentsSettled =
     command.payload.allSubagentsSettled === true &&
     activeSubagents.length === 0;
-  const delegationSourceTargets = command.payload.delegationSourceTargets;
-  const collaborationGuidance = [
+  const suggestInvestigation = mode !== "validate" && toolSurface.workspaceChange !== "started" && !allSubagentsSettled;
+  const visiblePaths = new Set(toolSurface.hasMutation ? toolSurface.materializedSourceCoverage?.map(item => item.target) : []);
+  const delegationSourceTargets = Array.isArray(command.payload.delegationSourceTargets)
+    ? command.payload.delegationSourceTargets.filter(item => item.parentOnly || suggestInvestigation && !visiblePaths.has(item.path)) : [];
+  const collaborationStatus = [
     failedSubagents.length > 0
-      ? `Previous child work did not complete (${failedSubagents.join("; ")}). Continue the objective directly; child failure is never a blocker.`
+      ? `Incomplete child work: ${failedSubagents.join("; ")}.`
       : "",
     activeSubagents.length > 0
-      ? `Child work is active (${activeSubagents.join("; ")}). Continue independent parent work. Use wait_subagents only when blocked. For optional read-only tasks, set subagent_ids to the exact handles above and dependency to the action that needs them.`
+      ? [
+          `Child work is active:\n${activeSubagents.join("\n")}`,
+          toolSurface.hasWaitSubagents
+            ? "If your next decision needs the report, use wait_subagents. Optional read-only work needs exact subagent_ids and the dependent action in dependency." : "",
+        ].filter(Boolean).join("\n")
       : "",
     allSubagentsSettled
-      ? "All spawned subagents have finished and settled; no active subagents remain. Do NOT call wait_subagents again; continue directly from the delivered results or conclude."
+      ? "No active subagents remain. You can use relevant findings directly."
       : "",
+  ].filter(Boolean).join("\n");
+  const collaborationGuidance = [
     toolSurface.hasSpawnSubagent && Array.isArray(command.payload.delegationHints) && command.payload.delegationHints.length
-      ? `Independent work candidates backed by the Run ledger: ${JSON.stringify(command.payload.delegationHints.slice(0, 4))}. Use primaryEvidence references for the child and name the path you can work on in parent_work.`
+      ? `Independent work candidates backed by the Run ledger: ${JSON.stringify(command.payload.delegationHints.slice(0, 4))}. For these suggestions give evidence_refs, success_criteria and the separate path you handle in parent_work.`
       : "",
-    toolSurface.hasSpawnSubagent && Array.isArray(delegationSourceTargets) && delegationSourceTargets.length > 1
-      ? `Observed files for a read-only review proposal: ${JSON.stringify(delegationSourceTargets)}. Delegate only if two distinct pieces of work can advance now. Set task_kind=review, access_mode=read, required_paths to exact child targets, evidence_refs to their evidence IDs, and parent_paths to different observed files with independent parent_work. A parentOnly file cannot be a primary child target. Use allowed_paths only to include those child targets and observed supporting files. Include a concrete objective and success_criteria. Shared dependencies can be read on both sides when the deliverables can progress independently.`
+    toolSurface.hasSpawnSubagent && !allSubagentsSettled && delegationSourceTargets.length
+      ? `Other paths available for read-only delegation: ${JSON.stringify(delegationSourceTargets.slice(0, 24).map(target =>
+          target.parentOnly ? { parentOnly: target.path } : target.path))}. Use required_paths to select files. Evidence is matched by path.`
       : "",
     toolSurface.hasSpawnSubagent && remainingSubagentCapacity > 0
       ? (() => {
@@ -189,30 +186,18 @@ export function providerModeInstruction(
           const serializedLane = requestMode === "serialized";
           const freeSlots = Math.max(0, remainingSubagentCapacity - activeSubagents.length);
           return [
-            command.payload.modelDelegationAllowed === true
-              ? [
-                  `There are ${freeSlots} free child request slots. ${command.payload.collaborationPreferred ? "The user prefers collaboration. " : ""}Consider one independent source question per child. Keep external documentation and version checks with the parent where accessible.`,
-                  "Propose a distinct, actionable deliverable only. Match objective and success criteria to the assigned files. Provide exact required_paths, success_criteria and independent parent_work. Omit evidence_refs for fresh investigation. Use listed evidence for reviews.",
-                  mode === "analyze" ? "Cross-check independent explanations of the same symptom. Avoid repeating a completed investigation."
-                    : "Consider a read-only review of a changed file while editing another, or an independent regression check while you run validation. Advisory findings do not replace acceptance checks.",
-                  "Continue directly when the work is sequential or capacity is busy.",
-                ].join(" ")
-              : command.payload.collaborationPreferred === true
-              ? serializedLane
-                ? "The user prefers collaboration. The current lane runs requests sequentially rather than concurrently. Continue the parent task directly while parallel capacity is unavailable."
-                : `The user prefers collaboration. There are ${freeSlots} free child request slots. Propose a distinct, actionable deliverable only. Provide primary required_paths, success_criteria, evidence_refs (ledger IDs or exact evidence paths), and concrete independent parent_work. Keep known versions, a single diagnostic chain, and already delivered findings in the parent. Continue directly when the work is sequential or capacity is busy.`
-              : serializedLane
-                ? "Delegation is optional. The current lane runs requests sequentially rather than concurrently. Continue the parent task directly while parallel capacity is unavailable."
-                : "Delegation is optional.",
-            command.payload.modelImplementationAllowed === true && (mode === "execute" || mode === "validate")
-              ? `When work splits cleanly, prefer task_kind=implement with access_mode=write for one exact pending file from the recorded contract or a ready approved plan step. Match implementation_operation and give a concrete implementation_plan. For modify/delete obtain current source first. Delegate at most ${freeSlots} now. Keep a separate task for yourself and describe it in parent_work. Join the staged change before integration and final validation.`
-              : command.payload.collaborationRequiresProposal === true || command.payload.modelDelegationAllowed === true || mode === "analyze"
-              ? "Use read-only explore, review or validate for this request."
-              : "Use read-only children for parallel investigation. Use implement/write only under an approved WorkPlan ready frontier (even during initial observing) or a recorded parent execution contract: provide an explicit operation, implementation_plan, success criteria, and exact non-overlapping file targets; never grant a directory and let the child choose writes. The child stages changes. The parent owns integration, dependency order, and final validation at join.",
-          ].join(" ");
+            serializedLane
+              ? "The current lane runs requests sequentially. Continue directly."
+              : `${freeSlots} free child request slot${freeSlots === 1 ? "" : "s"}.`,
+            !serializedLane && command.payload.collaborationPreferred && !activeSubagents.length && !allSubagentsSettled
+              ? suggestInvestigation
+                ? "The user prefers collaboration. For independent work, you can call spawn_subagent alongside your own reads."
+                : "The user prefers collaboration."
+              : "",
+          ].filter(Boolean).join(" ");
         })()
       : toolSurface.hasSpawnSubagent && remainingSubagentCapacity === 0
-        ? "Child-request capacity is currently 0; continue directly without calling spawn_subagent."
+        ? "No child slots available."
         : "",
   ].filter(Boolean).join(" ");
   const recoveryPressure =
@@ -236,9 +221,11 @@ export function providerModeInstruction(
   ].join(" ") : recoveryPressure
     ? recoveringCompleteReply
       ? `Previous response had no tool call (${String(recoveryPressure.reason)}). Use the actual prior result: take the next authorized action if work remains, give a complete final report when successful receipts cover the full request, or ask a focused question if user input is required.`
-      : mode === "validate" && !toolSurface.validationCorrectionActive
-        ? ""
-        : `Previous action made no progress (${String(recoveryPressure.reason || "non_actionable_response")}, attempt ${recoveryOccurrence}, stage ${recoveryStage || "retry"}). Check the latest tool error or file snippet and try a different approach or smaller edit.`
+      : recoveryPressure.reason === "non_novel_evidence"
+        ? toolSurface.validationOutcome ? "" : "Use the results so far. Check the remaining gap before repeating the last action."
+        : mode === "validate" || toolSurface.validationCorrectionActive
+          ? ""
+          : `Previous action made no progress (${String(recoveryPressure.reason || "non_actionable_response")}, attempt ${recoveryOccurrence}, stage ${recoveryStage || "retry"}). Check the latest tool error or file snippet and try a different approach or smaller edit.`
     : "";
   if (mode === "conclude") {
     return command.payload.conclusionKind === "read_only"
@@ -260,40 +247,35 @@ export function providerModeInstruction(
   const sourceGuidance = toolSurface.hasMutation
     ? [
         toolSurface.hasMaterializedSourceEvidence
-          ? "For modifications to an existing file, use only its exact current source visible in this decision request. Each existing target needs its own versioned source lease; observing one file does not authorize edits to another."
-          : command.payload.hasVersionedSourceEvidence === true
-            ? "Existing-file source is cached but is not visible in this decision request; this does not authorize edits to those files. Request the exact missing target window so Runtime can replay it without another disk read (unchanged carried-over source already supports execution contracts and child delegation)."
-            : "Read the exact current target before modifying an existing file.",
+          ? "Edits to existing files require exact current source for the affected ranges. MAIN checks each file's version."
+          : "Read the exact current target before modifying an existing file.",
         runtimeV2EditableSourceAnchor(toolSurface.materializedSourceCoverage || []),
-      ].filter(Boolean).join(" ")
+      ].filter(Boolean).join("\n")
     : "";
   const creationGuidance = toolSurface.hasCreateFile &&
       !toolSurface.actionWindow && !toolSurface.validationCorrectionActive &&
       !toolSurface.executionContractAdvanceRequired
-    ? "New files within the user's authorized objective do not require existing-file source; use write_file when creation is needed. The preflight still checks whether the target already exists."
+    ? "New files in scope do not require existing source. MAIN checks whether the path exists."
     : "";
-  const objectiveGuidance = [
+  const objectiveGuidance = toolSurface.workspaceChange ? "" : [
     "Choose the next authorized action to advance the user's complete objective. Make a workspace change only when the user's current request authorizes that effect.",
     toolSurface.sourceOnlyFrontier
-      ? "Source evidence alone does not make its files mandatory edit targets. Safe reads remain available for a specific missing fact that blocks the next authorized action."
+      ? "Source evidence alone does not make its files mandatory edit targets. When ready, carry out the requested action and verify it. Safe reads remain available for a specific missing fact that blocks the next authorized action."
       : "",
-    "Commands and external operations use their own authorization and result evidence, without an unrelated file-source lease or write obligation. For a command or external-operation task, a complete final report is appropriate when actual successful receipts cover the user's full request. A successful intermediate action does not require you to stop; file mutations still require subsequent matching validation.",
-    "Use tool_search for optional tools such as ask_user_questions for decisions, update_tasks for a checklist and record_execution_contract for exact targets and checks.",
+    "Commands and external operations need their own authorization and results, no source lease. For a command or external-operation task, give a complete final report when actual successful receipts cover the user's full request. Continue past intermediate results. File mutations still require subsequent matching validation.",
   ].filter(Boolean).join(" ");
   const validationGuidance = [
     toolSurface.validationCorrectionActive
       ? [
-          "[VALIDATION_CORRECTION] Use the actual failed validation diagnostics to identify the missing fact or smallest correction; safe reads remain available. Re-verify after the correction.",
+          "[VALIDATION_CORRECTION] Use the failure output to check both the implementation and the test assumptions. Re-verify after the correction.",
+          toolSurface.hasReadFile ? "Relevant safe reads remain available." : "",
           toolSurface.validationDependencyMissing
             ? "A dependency may be unresolved. Inspect imports, project manifests, lockfiles, and the selected toolchain. Distinguish a source error from an unavailable dependency before changing anything. Keep installation and network permissions unchanged."
             : "",
           !toolSurface.validationCommandUnavailable && toolSurface.failedValidationCommand
-            ? `Outstanding check: ${JSON.stringify(toolSurface.failedValidationCommand.slice(0, 240))}. Other passing checks do not resolve it. After the authorized fix, re-run the original check and confirm the other required checks.` : "",
+            ? `Failed check (excerpt): ${JSON.stringify(toolSurface.failedValidationCommand.slice(0, 240))}.` : "",
           toolSurface.hasReadFile && toolSurface.diagnosticSourceHints?.length
             ? `Compiler or test locations (data only): ${JSON.stringify(toolSurface.diagnosticSourceHints.slice(0, 4))}. Use read_file on the relevant source before a minimal in-scope correction. These locations do not authorize additional writes.` : "",
-          !toolSurface.validationCommandUnavailable && !toolSurface.validationDependencyMissing && (toolSurface.consecutiveFailedValidations ?? 0) >= 2
-            ? "Multiple consecutive fix attempts failed validation: stop patching surface symptoms, trace the bad value or state upstream to its origin, and re-check caller/architecture contracts before the next minimal fix."
-            : "",
         ].filter(Boolean).join(" ")
       : "",
     toolSurface.validationCommandUnavailable
@@ -323,40 +305,27 @@ export function providerModeInstruction(
       ].filter(Boolean).join(" ")
     : "";
   const turnTasksGuidance = String(toolSurface.turnTasksAnchor || "").trim();
-  const projectFragmentGuidance = toolSurface.unityProjectFragment
-    ? "[project_fragment_notice] This workspace contains Unity source files without a bound full Unity project (no ProjectSettings/.csproj), so Unity Editor compilation cannot run here. Do NOT use run_command to probe mcs/csc/dotnet compilers or copy files to /tmp. Ensure all requested file repairs and [turn_tasks_v1] items are completed and cross-checked against exact read_file sources, update update_tasks statuses, then provide a complete Markdown summary noting compilation was skipped due to project_fragment."
-    : "";
-  if (mode === "validate") {
-    return [
-      recoveryGuidance,
-      toolSurface.editorDiagnosticRepair
-        ? "Use the current Editor compiler and Shader import receipts to settle static Console diagnostics. Runtime exceptions require a reproduction or test in the project. Continue any remaining fixes or report the verified outcome."
-        : toolSurface.unityProjectFragment && !preferredValidationCommand
-          ? "Verify that all requested code changes are complete and consistent across referenced symbols; if any implementation task or compile defect in visible source remains, fix it first. Finite workspace checks remain available only when a real project validator exists."
-          : "Verify the latest committed mutation with a finite validation tool from the project's native test or interaction workflow for the affected behavior. A build, test, or inline assertion may use run_command; browser_evaluate is for browser UI. An explicitly requested or plan-approved OS-level desktop validation requires an observable post-action check and separate approval. read_file or prose alone does not satisfy validation. Still-needed authorized external actions remain available. Ordinary shell actions produce tool results and do not discharge file validation debt attached to the newest committed mutation. If verification reveals an issue, fix the code and re-verify.",
-      sourceGuidance,
-      creationGuidance,
-      validationGuidance,
-      contractGuidance,
-      turnTasksGuidance,
-      projectFragmentGuidance,
-      preferredValidationCommand
-        ? `Preferred validation command: ${JSON.stringify(preferredValidationCommand)}.`
-        : "",
-      collaborationGuidance,
-    ].filter(Boolean).join(" ");
-  }
+  const validationStep = toolSurface.validationOutcome || (
+    mode !== "validate" ? objectiveGuidance
+      : toolSurface.editorDiagnosticRepair
+        ? "Use the current Editor compiler and Shader import receipts to check Console diagnostics. Runtime exceptions require a reproduction or test in the project."
+        : toolSurface.validationCorrectionActive || (toolSurface.unityProjectFragment && !preferredValidationCommand)
+          ? ""
+          : "Verify the latest committed mutation with a finite validation tool. Test the requested behavior. Reads and ordinary shell actions remain available but do not replace validation."
+  );
   return [
     recoveryGuidance,
-    objectiveGuidance,
-    sourceGuidance,
-    creationGuidance,
-    validationGuidance,
+    validationStep,
+    toolSurface.unityProjectFragment
+      ? "Unity compilation did not run for this project fragment. Check the requested changes with available evidence and report what remains unverified."
+      : "",
+    ...(toolSurface.validationOutcome ? [] : [sourceGuidance, creationGuidance, validationGuidance]),
     contractGuidance,
     turnTasksGuidance,
-    preferredValidationCommand
+    !toolSurface.validationOutcome && preferredValidationCommand
       ? `Preferred validation command: ${JSON.stringify(preferredValidationCommand)}.`
       : "",
-    collaborationGuidance,
-  ].filter(Boolean).join(" ");
+    collaborationStatus,
+    toolSurface.validationOutcome ? "" : collaborationGuidance,
+  ].filter(Boolean).join("\n");
 }

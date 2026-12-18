@@ -10,11 +10,14 @@ export interface ToolDiffPreview {
 }
 
 interface ToolDiffPreviewContext {
+  preparedSources?: ReadonlyMap<string, string>;
   workspace?: string;
   sessionKey?: string;
 }
 
 async function readPreviewFile(path: string, context: ToolDiffPreviewContext): Promise<string> {
+  const prepared = context.preparedSources?.get(path);
+  if (prepared !== undefined) return prepared;
   if (context.sessionKey && isChatAttachmentPath(path)) {
     return await readFile(path, await getChatTempRoot(context.sessionKey));
   }
@@ -39,7 +42,7 @@ export async function buildToolDiffPreview(
         if (originalContent.includes(searchText)) {
           return {
             old: originalContent,
-            new: originalContent.replace(searchText, replaceText),
+            new: originalContent.replace(searchText, () => replaceText),
             path,
             existed: true,
             fullFile: true,

@@ -369,7 +369,7 @@ test("review disposition enforces hard verification evidence, allows new-plan sa
     });
 
     const poolReport = kernel.compileRuntimeV2SubagentTextReport({
-      summary: "[BLOCKING] Assets/MFramework/Pool/ObjectPoolManager.cs: ObjectPool<T> does not inherit ObjectPoolBase, incompatible dictionary value assignment (ev-w3).",
+      summary: "[BLOCKING] Assets/MFramework/Pool/ObjectPoolManager.cs: ObjectPool<T> does not inherit ObjectPoolBase, incompatible dictionary value assignment (parent:ev-w3).",
       evidence: [{ id: "rev-ev-1", kind: "subagent", target: "Assets/MFramework/Pool/ObjectPoolManager.cs", version: mgrV1Hash }],
       inheritedEvidence: [{ id: "ev-w3", kind: "mutation", target: "Assets/MFramework/Pool/ObjectPoolManager.cs", version: mgrV1Hash }],
     });
@@ -387,7 +387,7 @@ test("review disposition enforces hard verification evidence, allows new-plan sa
     state = ev(state, "subagent.handoff_delivered", { run, jobId: "rev-pool", contextEntryId: "child:rev-pool", evidenceIds: ["rev-ev-1"] });
 
     const helperReport = kernel.compileRuntimeV2SubagentTextReport({
-      summary: "[ADVISORY] Assets/MFramework/Util/Helper.cs: Check null guard (src-helper-stale).",
+      summary: "[ADVISORY] Assets/MFramework/Util/Helper.cs: Check null guard (parent:src-helper-stale).",
       evidence: [{ id: "rev-ev-2", kind: "subagent", target: "Assets/MFramework/Util/Helper.cs", version: curHelperHash }],
       inheritedEvidence: [{ id: "src-helper-stale", kind: "source", target: "Assets/MFramework/Util/Helper.cs", version: oldHelperHash }],
     });

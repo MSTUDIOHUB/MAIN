@@ -307,7 +307,7 @@ export function createRuntimeV2CheckpointPort(
               }
             : {}),
           ...((event.type === "tool.completed" && event.status === "succeeded" &&
-                (event.executionContractReceipt || event.observedWorkspaceRemovals?.length ||
+                (event.executionContractReceipt || event.observedWorkspaceVersions?.length || event.observedWorkspaceRemovals?.length ||
                  event.evidence.some(item => item.kind === "mutation" || item.kind === "source"))) ||
               (event.type === "observation.recorded" && event.evidence.kind === "source") ||
               event.type === "validation.completed" || event.type === "subagent.completed"

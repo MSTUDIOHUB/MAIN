@@ -26,11 +26,11 @@ export function planDelegationOffer(
     parent_work_paths: hint.parentPaths,
   }));
   const guidance = [
-    scopes.length ? `Optional planning scopes for spawn_subagent: ${JSON.stringify(scopes)}. To select a suggestion, copy its task_kind, required_paths and evidence_refs together. Keep allowed_paths within that scope and name a listed parent work path when given.` : "",
+    scopes.length ? `Optional planning scopes for spawn_subagent: ${JSON.stringify(scopes)}. To select a suggestion, use its task_kind, required_paths and evidence_refs. Give success_criteria and independent parent_work within the listed scope.` : "",
     collaboration.modelDelegationAllowed === true
       ? "You may also propose your own read-only investigation before reading the files yourself. Use narrow workspace-relative required_paths and omit evidence_refs for a fresh investigation."
       : "",
-    "Delegate only if it helps. Supply objective, success_criteria and independent parent_work. Wait only when a specific plan decision depends on the result.",
+    "State the objective. Wait when a plan decision depends on the result.",
   ].filter(Boolean).join(" ");
   return { hints, rejected, spawnAllowed, guidance };
 }

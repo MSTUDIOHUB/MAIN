@@ -1,7 +1,10 @@
+import { sha256Hex } from "../../lib/sha256";
+import { PATCH_TOOL_NAMES } from "../../lib/workspaceMutationTools";
 import type { RuntimeV2MutationRecoveryExcerpt } from "./correctiveMutationPolicy";
 import type { RecoveryReadLease } from "../../lib/executeRecoveryTools";
 import { buildPostMutationReadFileWindowForModel } from "../../lib/readFileWindow";
-import type { RuntimeV2EventDraft } from "../../lib/runtime-v2";
+import type { RuntimeV2EventDraft, TurnAggregateV1 } from "../../lib/runtime-v2";
+import { comparableMutationVersion, runtimeV2WorkspaceChangeReceipts } from "../../lib/runtime-v2/validationReceipt";
 import type { ToolDiffPreview } from "../../lib/toolDiff";
 
 export const MUTATION_SOURCE_CHANGED_REASON = "mutation_source_changed";
@@ -20,20 +23,10 @@ export function runtimeV2MutationSourceRefreshInstruction(input: {
     : `Locate the relevant symbol in ${JSON.stringify(input.target)} and use read_file on the smallest relevant line range. Use its current version and bytes before proposing a new edit.`;
 }
 
-export function formatRuntimeV2PostWriteVersionReminder(
-  toolName: string,
-  evidence: readonly { readonly kind: string; readonly target: string; readonly version: string | null }[],
-): string {
-  if (toolName !== "replace_in_file" && toolName !== "write_file") return "";
-  return evidence
-    .filter((entry) => entry.kind === "mutation" && entry.version)
-    .map((entry) => `[updated_version ${entry.target}: ${entry.version}] Prior source leases for ${entry.target} are superseded; use read_file on updated lines before any follow-up edit to ${entry.target}.`)
-    .join("\n");
-}
-
 export function applyRuntimeV2PostWriteSourceReceipt(input: {
   readonly toolName: string;
   readonly completion: RuntimeV2EventDraft;
+  readonly aggregate?: TurnAggregateV1 | null;
   readonly diffPreview?: ToolDiffPreview;
   readonly replaceText: string;
   readonly maxChars?: number;
@@ -53,11 +46,9 @@ export function applyRuntimeV2PostWriteSourceReceipt(input: {
   }
   const mutationEvidence = completion.evidence.filter((entry) => entry.kind === "mutation");
   const postWriteSourceWindow =
-    toolName === "replace_in_file" &&
-    mutationEvidence.length === 1 &&
-    typeof diffPreview?.new === "string" &&
-    mutationEvidence[0]?.version &&
-    /^sha256-[a-f0-9]{64}$/.test(mutationEvidence[0].version)
+    PATCH_TOOL_NAMES.has(toolName) && mutationEvidence.length === 1 &&
+    diffPreview?.fullFile && diffPreview.path === mutationEvidence[0]?.target &&
+    mutationEvidence[0]?.version === `sha256-${sha256Hex(diffPreview.new)}`
       ? buildPostMutationReadFileWindowForModel({
           path: mutationEvidence[0].target,
           newContent: diffPreview.new,
@@ -66,19 +57,26 @@ export function applyRuntimeV2PostWriteSourceReceipt(input: {
           maxChars,
         })
       : "";
-  if (postWriteSourceWindow) {
-    return {
-      completion: {
-        ...completion,
-        modelContent: `${completion.modelContent || consoleReceipt}\n${postWriteSourceWindow}`,
-      },
-      modelReceiptText: `${output}\n${postWriteSourceWindow}`,
-    };
-  }
-  const postWriteReminder = formatRuntimeV2PostWriteVersionReminder(toolName, completion.evidence);
+  // A return to earlier bytes can be intentional. Describe it without
+  // rejecting the change or treating its earlier validation as current.
+  const prior = input.aggregate ? runtimeV2WorkspaceChangeReceipts(input.aggregate) : [];
+  const repeated = mutationEvidence.length > 0 && mutationEvidence.every(item =>
+    item.version && prior.some(receipt => receipt.run.runId === completion.run.runId &&
+      receipt.evidence.some(previous => previous.kind === "mutation" && previous.target === item.target &&
+        comparableMutationVersion(previous.version) === comparableMutationVersion(item.version))));
+  // Full writes already carry the text. A patch can carry only a delta.
+  const source = postWriteSourceWindow || (PATCH_TOOL_NAMES.has(toolName) &&
+    mutationEvidence.some(entry => entry.version && entry.version !== "deleted")
+    ? "Updated text omitted. For further edits to these files, refresh the affected lines with read_file."
+    : "");
+  const detail = [
+    repeated ? "Each affected path now matches a version already produced earlier in this run." : "",
+    source,
+  ].filter(Boolean).join("\n");
+  if (!detail) return { completion, modelReceiptText: output };
   return {
-    completion,
-    modelReceiptText: postWriteReminder ? `${output}\n${postWriteReminder}` : output,
+    completion: { ...completion, modelContent: `${completion.modelContent || consoleReceipt}\n${detail}` },
+    modelReceiptText: `${output}\n${detail}`,
   };
 }
 
@@ -95,15 +93,14 @@ export function runtimeV2MutationLeaseRejectionReason(input: {
   if (missingTargets.length > 0) {
     return [
       "MUTATION_SOURCE_NOT_VISIBLE:",
-      `修改前必须先读取当前请求中尚不可见的目标：${missingTargets.join(", ")}。`,
+      `本项未执行，提交时缺少 ${missingTargets.join(", ")} 的当前版本。先前写入会更新版本。请依据最新源码继续，只用 read_file 补齐缺失内容。`,
     ].join(" ");
   }
-  if (input.toolName === "replace_in_file") {
+  if (input.toolName === "replace_in_file" || input.recoveryExcerpt) {
     const source = input.recoveryExcerpt;
     return [
-      "REPLACE_SEARCH_TEXT_NOT_VISIBLE:",
-      "search_text 与当前请求中已经可见的版本化源码不完全匹配。",
-      "上一修改没有执行，工作区没有因此发生变化。请从下面的当前源码中复制最小且唯一的精确 search_text，再提交范围更小的修改。",
+      input.toolName === "apply_patch" ? "PATCH_CONTEXT_MISMATCH:" : "REPLACE_SEARCH_TEXT_NOT_VISIBLE:",
+      "拟替换的原文与当前可见源码不完全匹配，本项未执行。请从当前源码复制最小且唯一的匹配片段，保留缩进和换行。",
       source
         ? [
             `CURRENT_VERSIONED_SOURCE target=${JSON.stringify(source.target)} version=${JSON.stringify(source.version)} lines=${source.startLine}-${source.endLine}`,

@@ -81,9 +81,31 @@ test("the model learns about automatic Unity compilation before it selects contr
   read(0);
   const instruction = guide(f.state, new Set()).instruction;
   assert.match(instruction, /Roslyn without launching Unity/);
+  assert.match(instruction, /assembly changes.*Unity verification/i);
   assert.doesNotMatch(instruction, /batch mode/);
   assert.match(instruction, /file_assertions/);
   assert.match(instruction, /PlayMode/);
+});
+
+test("the automatic static compiler does not invent an Editor or alternative build prohibition", () => {
+  const guide = load("src/store/runtimeV2/executionEditorGuidance.ts").runtimeV2ExecutionEditorGuidance;
+  for (const avoidUnityEditor of [false, true]) {
+    const f = start({ completionRequirement: { kind: "workspace_change", ...(avoidUnityEditor && { avoidUnityEditor }) } });
+    f.edit(targets[0], hash("a"));
+    checkResult(f, "unavailable", {
+      source: "dotnet_roslyn", editor: undefined, editorVersion: undefined, message: "Dependency unavailable",
+    });
+    const instruction = guide(f.state, new Set()).instruction;
+    assert.match(instruction, /Static compilation is unavailable/);
+    assert.match(instruction, /Dependency unavailable/);
+    assert.doesNotMatch(instruction, /run another build|edit generated project files/);
+    if (avoidUnityEditor) assert.match(instruction, /request excludes Unity Editor/);
+    else {
+      assert.doesNotMatch(instruction, /do not launch Unity|excludes Unity Editor/i);
+      assert.match(instruction, /Assembly changes require Unity verification when permitted/);
+    }
+    assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+  }
 });
 
 test("typed task targets can track multi-file writes without interpreting titles, never granting authority", () => {
@@ -151,6 +173,135 @@ test("a pending checklist never authorizes writes or defers the compiler after a
   assert.equal(command.payload.target, targets[0]);
   checkResult(f, "passed");
   assert.deepEqual(statuses(f.state), ["applied", "in_progress", "pending"]);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+});
+
+test("a native check must confirm exactly the current absence of a removed input", () => {
+  for (const version of [null, undefined, hash("a")]) {
+    const f = start();
+    f.edit(targets[0], hash("b"));
+    f.execute("delete_workspace_path", { path: targets[1] }, { effectKind: "workspace_change", evidence: [
+      { id: "removed", kind: "mutation", target: targets[1], version: "deleted:" + hash("a"), previousVersion: hash("a") },
+    ] });
+    assert.equal(deriveUnityCompilation(f.state).expectedVersions[targets[1]], null);
+    checkResult(f, "passed", { targets: [{ path: targets[0], version: hash("b") }, { path: targets[1], version }] });
+    assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(runtime.replayRuntimeV2Events(f.state.events)), version === null);
+    f.execute("read_file", { path: targets[1] }, { evidence: [{ id: "recreated", kind: "source", target: targets[1], version: hash("a") }] });
+    assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+  }
+});
+
+test("a follow-up project build verifies earlier delivered inputs again alongside the latest edit", () => {
+  for (const complete of [false, true]) {
+    const f = start();
+    f.edit(targets[0], hash("a"));
+    checkResult(f, "passed");
+    f.edit(targets[1], hash("b"));
+    assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+    assert.deepEqual(deriveUnityCompilation(f.state).expectedVersions, { [targets[0]]: hash("a"), [targets[1]]: hash("b") });
+    checkResult(f, "passed", complete ? {} : { targets: [{ path: targets[1], version: hash("b") }] });
+    assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), complete);
+  }
+});
+
+test("a failed build reports the actual project message or a missing diagnostic, never a success", () => {
+  const guide = load("src/store/runtimeV2/executionEditorGuidance.ts").runtimeV2ExecutionEditorGuidance;
+  for (const message of ["", "Conflicting inputs (Assets/Test.asset)"]) {
+    const f = start();
+    f.edit(targets[0], hash("a"));
+    checkResult(f, "failed", { diagnostics: [], message });
+    const text = guide(f.state, new Set()).instruction;
+    assert.match(text, /Unity compilation failed/);
+    assert.equal(text.includes("no diagnostic detail"), !message);
+    if (message) assert.ok(text.includes(message));
+    assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+  }
+});
+
+test("earlier automatic feedback is bounded history during repair, never current evidence", () => {
+  const f = start();
+  const guide = () => load("src/store/runtimeV2/executionEditorGuidance.ts")
+    .runtimeV2ExecutionEditorGuidance(runtime.replayRuntimeV2Events(f.state.events), new Set()).instruction;
+  const revise = (v, prev, message, extra = {}) => {
+    f.edit(targets[0], hash(v), prev ? hash(prev) : "deleted");
+    checkResult(f, message ? "failed" : "passed", { message, ...extra });
+  };
+  revise("a", null, "Input A failed\nOther detail");
+  revise("b", "a", "Input B failed");
+  assert.match(guide(), /Input B failed[\s\S]*Previous build only.*Input A failed/);
+  assert.doesNotMatch(guide(), /Other detail/);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+  revise("c", "b", "Input B failed");
+  assert.doesNotMatch(guide(), /Previous build only|Input A failed/);
+  revise("d", "c", "Input D failed", { editorVersion: "6000.1.0f1" });
+  assert.doesNotMatch(guide(), /Previous build only|Input B failed/);
+  revise("e", "d", "", { editorVersion: "6000.1.0f1" });
+  assert.doesNotMatch(guide(), /Previous build only|Input D failed/);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), true);
+});
+
+test("recurring compiler output informs the model without elevating partial diagnostics to verdicts", () => {
+  const guide = load("src/store/runtimeV2/executionEditorGuidance.ts").runtimeV2ExecutionEditorGuidance;
+  const decision = load("src/lib/runtime-v2/unityRepairLoop.ts").runtimeV2UnityCompilerDecision;
+  const f = start();
+  const attempt = (v, prev, message, extra = {}) => {
+    f.edit(targets[0], hash(v), prev ? hash(prev) : "deleted");
+    checkResult(f, "failed", { message, ...extra });
+    const state = runtime.replayRuntimeV2Events(f.state.events);
+    assert.equal(decision(state), undefined);
+    assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(state), false);
+    return guide(state, new Set()).instruction;
+  };
+  assert.doesNotMatch(attempt("a", null, "Dependency error"), /appeared before/);
+  assert.doesNotMatch(attempt("b", "a", "Missing module"), /appeared before/);
+  const repeated = attempt("c", "b", "Dependency error");
+  assert.match(repeated, /appeared before/);
+  assert.match(repeated, /Previous build only.*Missing module/);
+  assert.doesNotMatch(repeated, /reported the same findings/);
+  assert.doesNotMatch(attempt("d", "c", "Dependency error", { editorVersion: "6000.1.0f1" }), /appeared before/);
+});
+
+test("batch compiler feedback recognizes the same full verdict across edits without settling a failure", () => {
+  const { runtimeV2UnityCompilerDecision } = load("src/lib/runtime-v2/unityRepairLoop.ts");
+  const guide = load("src/store/runtimeV2/executionEditorGuidance.ts").runtimeV2ExecutionEditorGuidance;
+  const issue = { file: targets[0], line: 1, column: 4, code: "CS0246", message: "Missing type" };
+  const f = start();
+  f.edit(targets[0], hash("a"));
+  checkResult(f, "failed", { diagnostics: [issue], batchExitCode: 1 });
+  const first = runtimeV2UnityCompilerDecision(f.state);
+  assert.equal(first?.repeated, false);
+  f.edit(targets[0], hash("b"), hash("a"));
+  checkResult(f, "failed", { diagnostics: [{ ...issue, line: 19 }], batchExitCode: 1 });
+  const state = runtime.replayRuntimeV2Events(f.state.events);
+  assert.deepEqual(runtimeV2UnityCompilerDecision(state), { ...first, repeated: true });
+  assert.match(guide(state, new Set()).instruction, /reported the same findings/);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(state), false);
+  f.edit(targets[0], hash("c"), hash("b"));
+  checkResult(f, "failed", { diagnostics: [issue], editorVersion: "6000.1.0f1" });
+  assert.equal(runtimeV2UnityCompilerDecision(f.state)?.repeated, false);
+  f.edit(targets[0], hash("d"), hash("c"));
+  checkResult(f, "failed", { diagnostics: [issue], errorCount: 2 });
+  assert.equal(runtimeV2UnityCompilerDecision(f.state), undefined);
+  f.edit(targets[0], hash("e"), hash("d"));
+  checkResult(f, "failed", { diagnostics: Array(12).fill(issue) });
+  assert.equal(runtimeV2UnityCompilerDecision(f.state), undefined);
+  f.edit(targets[0], hash("f"), hash("e"));
+  checkResult(f, "failed", { source: "unknown", diagnostics: [issue] });
+  assert.equal(runtimeV2UnityCompilerDecision(f.state), undefined);
+});
+
+test("bringing a previous compiler failure back after a passing build is a repeat and never a pass", () => {
+  const { runtimeV2UnityCompilerDecision } = load("src/lib/runtime-v2/unityRepairLoop.ts");
+  const f = start();
+  const failure = { diagnostics: [{ file: targets[0], code: "CS0103", message: "Unknown name", line: 1, column: 9 }] };
+  f.edit(targets[0], hash("a"));
+  checkResult(f, "failed", failure);
+  f.edit(targets[0], hash("b"), hash("a"));
+  checkResult(f, "passed");
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), true);
+  f.edit(targets[0], hash("a"), hash("b"));
+  checkResult(f, "failed", failure);
+  assert.equal(runtimeV2UnityCompilerDecision(f.state)?.repeated, true);
   assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
 });
 
@@ -247,6 +398,72 @@ function start(admission = {}) {
     },
   };
 }
+
+test("switching between search and read-only commands continues the same discovery until new evidence", () => {
+  const { runtimeV2NovelExecutionObservationSequences: novel } = load("src/lib/runtime-v2/executionObservationProgress.ts");
+  const f = start();
+  const observe = (toolName, args, version) => {
+    f.execute(toolName, args, { presentation: { toolName, target: "src" },
+      ...(args.command?.startsWith("mv ") ? { effectKind: "external_operation", operationName: toolName } : {}),
+      evidence: [{ id: `e${f.state.nextSequence}`, kind: "tool", target: "src", version }] });
+    return novel(runtime.replayRuntimeV2Events(f.state.events)).has(f.state.events.at(-1).sequence);
+  };
+  assert.equal(observe("glob_search", { pattern: "**/*.js" }, "files"), true);
+  assert.equal(observe("run_command", { command: "find src -type f | sort" }, "paths"), false);
+  assert.equal(observe("grep_search", { query: "module" }, "matches"), false);
+  f.edit("src/module.js", hash("a"));
+  assert.equal(observe("run_command", { command: "ls src" }, "new-paths"), true);
+  assert.equal(observe("grep_search", { query: "export" }, "exports"), false);
+  assert.equal(observe("run_command", { command: "mv src/module.js src/new.js" }, "moved"), true);
+});
+
+test("Execute counts only new coverage across adjacent, nested and overlapping reads of one version", () => {
+  const { runtimeV2NovelExecutionObservationSequences: novel } = load("src/lib/runtime-v2/executionObservationProgress.ts");
+  const { ensureVersionedReadFileResultForModel, formatReadFileWindowForModel } = load("src/lib/readFileWindow.ts");
+  const f = start();
+  const read = (first, last, v = "a") => {
+    const path = "src/file.txt";
+    const version = hash(v);
+    const args = { path, start_line: first, end_line: last };
+    const modelContent = ensureVersionedReadFileResultForModel(path,
+      formatReadFileWindowForModel(path, `${v}\n2\n3\n4\n5\n6\n`, args), version);
+    f.execute("read_file", args, { presentation: { toolName: "read_file", target: path }, modelContent,
+      evidence: [{ id: `e${f.state.nextSequence}`, kind: "source", target: path, version }] });
+    return novel(runtime.replayRuntimeV2Events(f.state.events)).has(f.state.events.at(-1).sequence);
+  };
+  assert.equal(read(1, 2), true);
+  assert.equal(read(3, 4), true);
+  assert.equal(read(2, 3), false);
+  assert.equal(read(2, 5), true);
+  assert.equal(read(1, 5), false);
+  assert.equal(read(2, 3, "b"), true);
+});
+
+test("automatic Editor checks follow a complete edit batch, including companion files outside the compiler", () => {
+  for (const target of ["Assets/Weather.cs", "Assets/Rain.shader"]) {
+    const f = start();
+    const calls = [target, "Assets/Rain.config", "docs/notes.md"].map((path, i) => ({
+      name: "write_file", id: "edit-" + i, arguments: { path, content: "content" },
+    }));
+    f.emit("command.scheduled", { command: { run, phase: "acting", kind: "request_model", idempotencyKey: "batch", payload: {} } });
+    f.emit("provider.responded", { idempotencyKey: "batch", result: { toolCalls: calls, diagnostics: [] } });
+    for (const [i, call] of calls.entries()) {
+      if (i) {
+        const replay = runtime.replayRuntimeV2Events(f.state.events);
+        assert.deepEqual(runtime.decideNextCommands(replay, editorCheck), [], "no Editor import may race the pending file");
+        assert.equal(runtime.decideNextCommands(replay)[0].payload.toolCallId, call.id);
+        const flush = runtime.decideNextCommands(replay, { ...editorCheck, resultKind: "partial", resultReason: "stopped" });
+        assert.equal(flush[0].payload.runtimeOwnedUnityCompile, true);
+      }
+      f.execute(call.name, call.arguments, { effectKind: "workspace_change", evidence: [
+        { kind: "mutation", target: call.arguments.path, version: hash("a"), previousVersion: "deleted", id: "edit-" + i },
+      ] }, call.id);
+    }
+    const [check] = runtime.decideNextCommands(runtime.replayRuntimeV2Events(f.state.events), editorCheck);
+    assert.equal(check.payload.runtimeOwnedUnityCompile, true);
+    assert.equal(check.payload.target, target);
+  }
+});
 
 test("direct Execute coalesces related C# edits, then checks the complete version boundary even after replay", () => {
   const f = start();

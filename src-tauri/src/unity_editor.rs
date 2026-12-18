@@ -1508,7 +1508,7 @@ fn compile_closed(
 }
 
 const EDITOR_CHECK_TARGET_LIMIT: usize = 24;
-const EDITOR_CHECK_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const EDITOR_CHECK_FILE_BYTES: u64 = crate::WORKSPACE_VERSION_BYTE_LIMIT;
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1567,16 +1567,11 @@ fn workspace_check_versions(project: &Path, targets: &[String], compilation_only
             }
             let version = match fs::File::open(resolved.path()) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Ok(file) if file.metadata().is_ok_and(|meta| meta.is_file()) => {
-                    let mut bytes = Vec::new();
-                    file.take(EDITOR_CHECK_FILE_BYTES + 1)
-                        .read_to_end(&mut bytes)
-                        .map_err(|_| "UNITY_CHECK_TARGET_UNAVAILABLE".to_string())?;
-                    if bytes.len() as u64 > EDITOR_CHECK_FILE_BYTES {
-                        return Err("UNITY_CHECK_TARGET_TOO_LARGE".to_string());
-                    }
-                    Some(format!("sha256-{:x}", Sha256::digest(bytes)))
-                }
+                Ok(file) if file.metadata().is_ok_and(|meta| meta.is_file()) => Some(
+                    crate::workspace_content_version(file)
+                        .map_err(|_| "UNITY_CHECK_TARGET_UNAVAILABLE".to_string())?
+                        .ok_or_else(|| "UNITY_CHECK_TARGET_TOO_LARGE".to_string())?,
+                ),
                 _ => return Err("UNITY_CHECK_TARGET_UNAVAILABLE".to_string()),
             };
             Ok(json!({"path":target, "version":version}))

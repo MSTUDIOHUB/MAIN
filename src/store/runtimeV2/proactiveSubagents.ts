@@ -3,6 +3,7 @@ import { sha256Hex } from "../../lib/sha256";
 import { isProjectBaselineForWorkspace } from "../../lib/workspaceAdmission";
 import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorDiagnosticScope, type RuntimeV2ConsoleDiagnostic } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { isRuntimeV2FileVersion, runtimeV2DirectExecuteMutationTargets, runtimeV2WorkspaceChangeReceipts } from "../../lib/runtime-v2/validationReceipt";
+import { runtimeV2ObservedWorkspaceVersions } from "../../lib/runtime-v2/toolReceipt";
 import { referencedShaderInclude, unityCompilationTarget } from "../../lib/runtime-v2/unityCompilation";
 import { runtimeV2PendingGuidance } from "../../lib/runtime-v2/guidance";
 import { runtimeV2UnityRepairContext } from "../../lib/runtime-v2/unityRepairLoop";
@@ -12,7 +13,7 @@ import {
   areRuntimeV2SubagentWriteScopesDisjoint as scopesDisjoint,
   deriveRuntimeV2PlanExecutionCoverage,
   deriveRuntimeV2PlanExecutionFrontier,
-  RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS,
+  runtimeV2SubagentScopeFits,
   runtimeV2DelegationRequiresProposal,
   runtimeV2DirectContractReviews,
   runtimeV2SubagentStartHasRunway,
@@ -48,6 +49,12 @@ function currentFileSnapshots(state: TurnAggregateV1, workspace: string, revisio
       const args = event.command.payload.arguments as Record<string, unknown> | undefined;
       const path = normalizeValidationWorkspaceCwd(args?.path, workspace);
       if (path && path !== ".") readPaths.set(event.command.idempotencyKey, path);
+    }
+    if (event.type === "tool.completed") {
+      for (const item of runtimeV2ObservedWorkspaceVersions(event)) {
+        const path = normalizeValidationWorkspaceCwd(item.target, workspace);
+        if (path && files.get(path)?.version === item.previousVersion && item.version !== item.previousVersion) files.delete(path);
+      }
     }
     if ((event.type === "tool.completed" || event.type === "subagent.completed") && writes.has(event)) {
       for (const evidence of event.evidence) {
@@ -273,7 +280,7 @@ export function deriveProactiveCollaboration(input: {
     parentPaths: readonly string[] = [],
   ) => {
     const allowedPaths = [...new Set(paths)].sort();
-    if (!allowedPaths.length || allowedPaths.length > RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS ||
+    if (!allowedPaths.length || !runtimeV2SubagentScopeFits(allowedPaths) ||
         allowedPaths.some(path => /[,\r`'"]/.test(path))) return;
     const primary = [...new Set(primaryPaths)].sort();
     if (!primary.length || primary.some(path => !allowedPaths.includes(path) || !files.has(path))) return;
@@ -327,17 +334,24 @@ export function deriveProactiveCollaboration(input: {
     const sourceTargets: RuntimeV2DelegationSourceTarget[] = [];
     for (const [path, file] of files) {
       if (!file.sourceRead || /[,\r\n`'"]/.test(path) || activeJobs.some(job => !scopesDisjoint(job.allowedPaths, [path]))) continue;
-      const reviewed = jobs.some(job => {
-        if (job.taskKind !== "review" || !job.allowedPaths.includes(path)) return false;
+      // Assignment follows the primary files and their versions, independently
+      // of whether the child was asked to explore, validate or review.
+      const assigned = jobs.some(job => {
+        if (job.accessMode === "write" || !job.allowedPaths.includes(path)) return false;
         const attempt = job.proactiveKey ? attempts.get(job.proactiveKey) : undefined;
         if (!attempt) return true;
         const args = attempt.command.payload.arguments as Record<string, unknown> | undefined;
         const primaryPaths = typeof args?.required_paths === "string" ? args.required_paths.split(/[,\n]/).map(item => item.trim()) : job.allowedPaths;
         if (!primaryPaths.includes(path)) return false;
         const original = snapshotsAt(attempt.sequence).get(path);
-        return !original || original.version === file.version;
+        if (original) return original.version === file.version;
+        // An exploratory child may read first. Its result digest describes a
+        // window, so only a subsequent confirmed write proves a new revision.
+        return !runtimeV2WorkspaceChangeReceipts(state).some(receipt => receipt.sequence > attempt.sequence &&
+          receipt.evidence.some(item => item.kind === "mutation" && item.version === file.version &&
+            normalizeValidationWorkspaceCwd(item.target, workspace) === path));
       });
-      sourceTargets.push({ path, id: file.evidenceId, version: file.version, ...(reviewed ? { parentOnly: true } : {}) });
+      sourceTargets.push({ path, id: file.evidenceId, version: file.version, ...(assigned ? { parentOnly: true } : {}) });
     }
     if (sourceTargets.length > 1 && sourceTargets.some(target => !target.parentOnly)) {
       return { sourceTargets };
@@ -398,7 +412,7 @@ export function deriveProactiveCollaboration(input: {
           return depStep.targets.filter((target) => otherWrites.length === 0 || scopesDisjoint([target], otherWrites));
         }),
       )];
-      const auditTargets = [...new Set([...step.targets, ...prerequisitePaths])].slice(0, RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS);
+      const auditTargets = [...new Set([...step.targets, ...prerequisitePaths])];
       const contractQuestion = prerequisitePaths.length > 0
         ? `First verify spec compliance (no missing behavior or out-of-scope edits), then check interface compatibility, type conformance, inheritance contracts, edge cases, and test rigor against prerequisite files (${prerequisitePaths.join(", ")}).`
         : "First verify spec compliance (no missing behavior or out-of-scope edits), then check type safety, interface conformance, edge cases, and test rigor.";

@@ -1,4 +1,4 @@
-import { extractReadFileWindowMetadata } from "../readFileWindow";
+import { extractReadFileWindowMetadata, recordReadWindowCoverage } from "../readFileWindow";
 import { TOOL_SEARCH_TOOL_NAME } from "../toolSearch";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2Event } from "./events";
@@ -148,24 +148,7 @@ export function deriveReadOnlyRecoveryWindow(state: TurnAggregateV1, policy: {
         const key = `${item.kind}:${item.target}:${item.version}`;
         const window = item.kind === "source" ? extractReadFileWindowMetadata(receipt.modelContent || "") : null;
         if (!window) return [key];
-        const chars = window.returnedStartChar !== undefined && window.returnedEndChar !== undefined;
-        const start = chars ? window.returnedStartChar! : window.returnedStartLine;
-        const end = chars ? window.returnedEndChar! : window.returnedEndLine + 1;
-        const coverageKey = `${key}:${chars ? "chars" : "lines"}`;
-        const ranges = coverage.get(coverageKey) || [];
-        let cursor = start;
-        for (const [left, right] of ranges) {
-          if (left > cursor) break;
-          cursor = Math.max(cursor, right);
-        }
-        if (end > cursor) { novel = true; sourceProgress = true; }
-        const merged: Array<[number, number]> = [];
-        for (const range of [...ranges, [start, end] as [number, number]].sort((a, b) => a[0] - b[0])) {
-          const previous = merged[merged.length - 1];
-          if (previous && range[0] <= previous[1]) previous[1] = Math.max(previous[1], range[1]);
-          else merged.push([...range]);
-        }
-        coverage.set(coverageKey, merged);
+        if (recordReadWindowCoverage(coverage, key, window)) { novel = true; sourceProgress = true; }
         return [];
       });
       for (const key of keys) {

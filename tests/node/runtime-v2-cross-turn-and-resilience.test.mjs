@@ -299,7 +299,7 @@ test("multi-violation contract diagnostics aggregate all issues, provide fix hin
     hasSpawnSubagent: true,
     hasWaitSubagents: true,
   });
-  assert.match(instr, /sequentially rather than concurrently/);
+  assert.match(instr, /lane runs requests sequentially/);
 });
 
 test("incomplete work cannot conclude and stream repetition is classified", () => {

@@ -29,7 +29,7 @@ const { providerToolDefinitionsForCommand } = loadTs(path.join(root, 'src/store/
 const { deriveRuntimeV2ExecutionContractMutationCoverage } = loadTs(path.join(root, 'src/lib/runtime-v2/executionContractCoverage.ts'));
 const { buildToolResultPresentation } = loadTs(path.join(root, 'src/lib/toolResultPresentation.ts'));
 
-function fixture({ strategy = 'execute', objective = 'Create src/new-controller.ts and verify the requested behavior.', unreadableTarget = null, unknownProbeTarget = null, raceOnCreate = false, sourceNavigation } = {}) {
+function fixture({ strategy = 'execute', acceptanceCriteria = [], objective = 'Create src/new-controller.ts and verify the requested behavior.', unreadableTarget = null, unknownProbeTarget = null, raceOnCreate = false, raceOnWrite = false, sourceNavigation } = {}) {
   let ordinal = 0; let aggregate = null;
   const files = new Map([['config/version.txt', 'version: 1\n'], ['src/existing-controller.ts', 'export const value = 1;\n']]);
   const writes = []; const deletions = []; const shellCalls = []; const wires = [];
@@ -44,7 +44,7 @@ function fixture({ strategy = 'execute', objective = 'Create src/new-controller.
     state.runtimeV2Checkpoints.turn = runtime.createRuntimeV2Checkpoint({ aggregate, revision: ordinal, updatedAt: aggregate.updatedAt });
   };
   const admission = resolveRuntimeV2ObjectiveAdmission({ runtimeRunIntent: strategy }, objective);
-  append({ type: 'turn.admitted', turn: { workspaceKey: '/fixture', sessionKey: '/fixture:1', sessionEpoch: 'epoch', turnId: 'turn', clientSubmissionId: 'submission' }, strategy, objective, completionRequirement: admission.completionRequirement, constraints: [], acceptanceCriteria: [] });
+  append({ type: 'turn.admitted', turn: { workspaceKey: '/fixture', sessionKey: '/fixture:1', sessionEpoch: 'epoch', turnId: 'turn', clientSubmissionId: 'submission' }, strategy, objective, completionRequirement: admission.completionRequirement, constraints: [], acceptanceCriteria });
   append({ type: 'run.started', run, phase: strategy === 'plan' ? 'planning' : 'observing' });
   const ports = { get: () => state, set: patch => Object.assign(state, typeof patch === 'function' ? patch(state) : patch), live,
     context: { turnId: 'turn', runWorkspace: '/fixture', runSessionKey: '/fixture:1', runtimeRunIntent: strategy === 'plan' ? 'plan' : strategy === 'execute' ? 'execute' : 'analyze', phaseLanguage: 'en', runtimeContextBudget: { contextLimit: 64000, inputBudget: 48000, outputBudget: 4096, readWindowChars: 24000 } },
@@ -56,7 +56,13 @@ function fixture({ strategy = 'execute', objective = 'Create src/new-controller.
   stub(ipc, 'getFileMetadata', async target => { if (target === unknownProbeTarget) throw new Error('FILE_METADATA_UNAVAILABLE: probe failed'); if (!files.has(target)) throw new Error('FILE_METADATA_NOT_FOUND: absent'); return { path: `/fixture/${target}`, sizeBytes: files.get(target).length, modifiedMs: 1 }; });
   stub(ipc, 'readFileWindow', async target => { const content = await ipc.readFile(target); return { content, contentVersion: runtime.runtimeV2EvidenceVersion(content), startLine: 1, endLine: 1, totalLines: 1, totalChars: content.length, returnedChars: content.length, truncated: false }; });
   stub(ipc, 'readSourceNavigation', async (args) => sourceNavigation?.(args) ?? { kind: 'source', window: await ipc.readFileWindow(args.path) });
-  stub(ipc, 'writeFile', async (target, content) => { writes.push(target); files.set(target, content); });
+  stub(ipc, 'writeFile', async (target, content, _workspace, expectedVersion) => {
+    if (raceOnWrite) files.set(target, 'changed outside MAIN');
+    if (expectedVersion && expectedVersion !== runtime.runtimeV2EvidenceVersion(files.get(target))) {
+      throw new Error('WORKSPACE_WRITE_SOURCE_CHANGED: changed at commit');
+    }
+    writes.push(target); files.set(target, content);
+  });
   stub(ipc, 'writeFileCreateNew', async (target, content) => { if (raceOnCreate) files.set(target, 'concurrent file'); if (files.has(target)) throw new Error('CREATE_NEW_TARGET_EXISTS'); writes.push(target); files.set(target, content); });
   stub(ipc, 'observeWorktreeAbsence', async (_workspace, paths) => paths.filter((target) => !files.has(target)));
   stub(ipc, 'deleteWorkspacePath', async (target, workspace, expectedVersion) => {
@@ -71,7 +77,14 @@ function fixture({ strategy = 'execute', objective = 'Create src/new-controller.
   stub(ipc, 'shellPermissionPreflight', async command => ({ command, decision: 'allow', requiresApproval: false, segmentDecisions: [], suggestedRules: [], riskLevel: 'low' }));
   stub(ipc, 'runCommand', async command => { shellCalls.push(command); return { command, stdout: '/fixture\n', stderr: '', exitCode: 0, success: true, durationMs: 1, timedOut: false }; });
   let nextAction = { name: 'write_file', arguments: { path: 'src/new-controller.ts', content: 'export const started = true;\n' } };
-  stub(streaming, 'streamChatCompletion', async messages => { wires.push(structuredClone(messages)); return { content: '', semanticContent: '', finishReason: 'tool_calls', toolCalls: [{ id: 'model-call', type: 'function', function: { name: nextAction.name, arguments: JSON.stringify(nextAction.arguments) } }], usage: null }; });
+  const offers = [];
+  stub(streaming, 'streamChatCompletion', async (messages, _settings, _callbacks, _signal, tools, _limit, options) => {
+    wires.push(structuredClone(messages));
+    offers.push({ names: (tools || []).map(tool => tool.function.name), choice: options?.toolChoice });
+    if (typeof nextAction === 'string') return { content: nextAction, semanticContent: nextAction, finishReason: 'stop', toolCalls: [], usage: null };
+    return { content: '', semanticContent: '', finishReason: 'tool_calls', toolCalls: [nextAction].flat().map((action, i) => ({
+    id: i ? 'model-call-' + i : 'model-call', type: 'function', function: { name: action.name, arguments: JSON.stringify(action.arguments) },
+  })), usage: null }; });
   const signal = new AbortController().signal;
   const command = (kind, payload) => ({ kind, payload, phase: aggregate.phase, idempotencyKey: `command-${++ordinal}`, run });
   const execute = async call => {
@@ -84,7 +97,7 @@ function fixture({ strategy = 'execute', objective = 'Create src/new-controller.
     append({ type: 'command.scheduled', run, command: cmd });
     const result = await provider.createRuntimeV2ProviderPort(ports).request({ command: cmd, signal }); append({ type: 'provider.responded', run, idempotencyKey: cmd.idempotencyKey, result }); return result;
   };
-  return { state, ports, live, files, writes, deletions, shellCalls, wires, execute, request, append, run, command, aggregate: () => aggregate, action: action => { nextAction = action; },
+  return { state, ports, live, files, writes, deletions, shellCalls, wires, offers, execute, request, append, run, command, aggregate: () => aggregate, action: action => { nextAction = action; },
     approvePlan(operation, target) {
       const adapter = loadTs(path.join(root, 'src/store/runtimeV2/workPlanAdapter.ts'));
       const plan = runtime.sealWorkPlanV1({ id: 'write-file-plan', revision: 1, createdAt: 1,
@@ -105,6 +118,51 @@ function fixture({ strategy = 'execute', objective = 'Create src/new-controller.
     restore() { for (const [name, [object, value]] of originals) object[name] = value; },
   };
 }
+
+for (const retry of [false, true]) test(`the provider can report a validated change without demanding another action (retry ${retry})`, async () => {
+  const f = fixture({ acceptanceCriteria: ['The controller passes the test suite'] });
+  try {
+    const receipt = await f.execute((await f.request()).toolCalls[0]);
+    assert.equal(receipt.status, 'succeeded');
+    const run = f.run;
+    f.append({ type: 'phase.changed', run, phase: 'validating', reason: 'check the new controller' });
+    f.action({ name: 'run_command', arguments: { command: 'npm test', cwd: '.', description: 'Verify the new controller' } });
+    const checkRequest = await f.request();
+    assert.equal(checkRequest.toolCalls[0]?.name, 'run_command', JSON.stringify({ checkRequest, offers: f.offers.at(-1) }));
+    const [command] = runtime.decideNextCommands(f.aggregate());
+    assert.equal(command.kind, 'execute_validation');
+    f.append({ type: 'command.scheduled', run, command });
+    const authority = command.payload.validationAuthority;
+    f.append({ type: 'validation.completed', run, idempotencyKey: command.idempotencyKey,
+      ...runtime.deriveRuntimeV2ValidationBoundary(f.aggregate(), authority.targetPaths), authority, passed: true,
+      evidence: [{ kind: 'validation', id: 'test-output', target: 'npm test', version: 'ok' }],
+      presentation: { toolName: 'run_command', target: 'npm test', message: 'Tests passed' } });
+    const text = 'Created the controller and verified it with npm test.';
+    f.action(text);
+    if (retry) {
+      f.state.config.local.provider = 'omlx';
+      const complete = streaming.streamChatCompletion;
+      streaming.streamChatCompletion = async () => {
+        streaming.streamChatCompletion = complete;
+        return { content: '', reasoningContent: 'private', clientStopReason: 'reasoning_only_timeout', toolCalls: [] };
+      };
+    }
+    const result = await f.request();
+    assert.equal(result.visibleText, text);
+    if (retry) {
+      const retryWire = JSON.stringify(f.wires.at(-1));
+      assert.match(retryWire, /reasoning_only_timeout/);
+      assert.doesNotMatch(retryWire, /Submit the next required structured|without prose preamble/);
+    }
+    assert.deepEqual(result.diagnostics, []);
+    assert.equal(f.live.latestVisibleText, text);
+    assert.match(f.wires.at(-1).at(-1).content, /report the result/);
+    assert.doesNotMatch(JSON.stringify(f.live.messages), /non_actionable_response|not accepted it as completion/);
+    assert.ok(f.offers.at(-1).names.includes('run_command'));
+    assert.notEqual(f.offers.at(-1).choice, 'required');
+    assert.equal(runtime.latestRuntimeV2ProviderConclusionText(f.aggregate()), text);
+  } finally { f.restore(); }
+});
 
 test('Analyze routes original file intent to native navigation, then records only the requested symbol bytes as evidence', async () => {
   const path = 'src/existing-controller.ts';
@@ -158,6 +216,9 @@ test('Analyze routes original file intent to native navigation, then records onl
     assert.ok(replay.modelContent.length <= 1_000);
     assert.deepEqual(replay.evidence, []);
     assert.equal(native.length, 2);
+    await f.request();
+    assert.match(f.wires.at(-1).at(-1).content, /last read reused a cached result/i);
+    assert.doesNotMatch(f.wires.at(-2).at(-1).content, /last read reused/i);
   } finally {
     f.restore();
   }
@@ -171,17 +232,159 @@ test('real Execute request describes authorized new creation consistently with r
     const receipt = await f.execute(response.toolCalls[0]);
     assert.equal(receipt.status, 'succeeded', receipt.presentation?.message);
     assert.deepEqual(f.writes, ['src/new-controller.ts']);
+    assert.equal(f.files.get('src/new-controller.ts'), 'export const started = true;\n', 'the provider and file port preserve the final newline');
     assert.equal(f.files.get('config/version.txt'), 'version: 1\n');
     assert.ok(receipt.evidence.some(e => e.kind === 'mutation'));
     const tail = f.wires.at(-1).at(-1).content;
     assert.doesNotMatch(tail, /Use only that visible source for a mutation or validation/);
     assert.match(tail, /New files.*do not require.*existing.*source/i);
+    assert.match(tail, /requested workspace change is still pending/i);
+    assert.doesNotMatch(tail, /eligibleEditors|last read reused|command or external-operation task/i);
+    assert.match(tail, /enough evidence.*implement.*verify/i);
+    await f.request();
+    assert.doesNotMatch(f.wires.at(-1).at(-1).content, /requested workspace change is still pending/i);
     assert.match(tail, /existing.*file.*exact.*source/i);
     const base = f.wires.at(-1).find(message => message.role === 'system' && message.content.startsWith('[MAIN RUNTIME V2]')).content;
     assert.doesNotMatch(base, /A final answer must state confirmed cause/);
     assert.match(base, /Report the actual result/);
+    assert.match(base, /what success looks like.*Choose the steps.*Preserve interfaces and behavior.*actual usage/i);
     f.final('Created src/new-controller.ts; verification remains pending.');
     assert.equal(outcome.runtimeV2ExecuteTerminalDecision({ aggregate: f.aggregate(), signal: new AbortController().signal }), null, 'a file mutation still carries real validation debt');
+  } finally { f.restore(); }
+});
+
+test('provider file batches execute in order, recheck existing files and preserve truthful receipts', async () => {
+  const existing = 'src/existing-controller.ts';
+  for (const kind of ['create', 'modify', 'unread', 'concurrent', 'same-target', 'mixed']) {
+    const f = fixture({ objective: 'Create the modules, update the controller and verify their behavior.' });
+    try {
+      const blocked = ['unread', 'concurrent'].includes(kind);
+      const deferred = kind === 'same-target';
+      if (kind !== 'unread') await f.readTarget(existing);
+      const second = kind === 'create' ? 'src/b.ts' : kind === 'same-target' ? 'src/a.ts' : existing;
+      const names = ['src/a.ts', second, 'src/c.ts'];
+      const edits = names.map((path, i) => ({ name: 'write_file', arguments: { path, content: 'export const ok = ' + i + ';' } }));
+      if (kind === 'mixed') edits[1] = { name: 'replace_in_file',
+        arguments: { path: existing, search_text: 'export const value = 1;', replace_text: 'export const value = 2;' } };
+      f.action(edits);
+      const response = await f.request();
+      assert.deepEqual(response.toolCalls.map(call => call.arguments.path), deferred ? names.slice(0, 1) : names, kind);
+      assert.deepEqual((response.actionReceipts || []).map(r => r.reasonCode),
+        deferred ? ['provider_batch_deferred', 'provider_batch_deferred'] : []);
+      const receipts = [];
+      for (const [index, call] of response.toolCalls.entries()) {
+        if (index === 1 && kind === 'concurrent') f.files.set(existing, 'export const newer = true;');
+        receipts.push(await f.execute(call));
+      }
+      assert.deepEqual(f.aggregate().pendingToolCalls, []);
+      assert.deepEqual(f.writes, blocked || deferred ? names.slice(0, 1) : names, kind);
+      if (blocked) {
+        assert.equal(receipts[1].failureReasonCode, kind === 'unread' ? 'mutation_source_lease_missing' : 'mutation_target_lease_mismatch', kind);
+        assert.equal(receipts[2].failureReasonCode, 'provider_batch_predecessor_failed', kind);
+        assert.equal(f.files.get(existing), kind === 'concurrent' ? 'export const newer = true;' : 'export const value = 1;\n');
+        assert.equal(f.files.get(names[0]), edits[0].arguments.content);
+      } else {
+        assert.ok(receipts.every(item => item.status === 'succeeded' && item.evidence.some(e => e.kind === 'mutation')));
+      }
+    } finally { f.restore(); }
+  }
+});
+
+test('a context-only patch explains the invalid patch before asking for source again', async () => {
+  const f = fixture({ objective: 'Repair the controller.' });
+  const target = 'src/existing-controller.ts';
+  try {
+    await f.readTarget(target);
+    const patch = ['*** Begin Patch', '*** Update File: ' + target, '@@', ' export const value = 1;', '*** End Patch'].join('\n');
+    f.action({ name: 'apply_patch', arguments: { patch } });
+    const receipt = await f.execute((await f.request()).toolCalls[0]);
+    assert.equal(receipt.status, 'blocked');
+    assert.match(receipt.modelContent, /Update File has no changes/);
+    assert.doesNotMatch(receipt.modelContent, /SOURCE.*VISIBLE|read_file/i);
+    assert.deepEqual(f.writes, []);
+  } finally { f.restore(); }
+});
+
+test('an exact existing post-image is an observation and leaves independent writes runnable', async () => {
+  const target = 'src/existing-controller.ts';
+  for (const alone of [true, false]) {
+    const f = fixture({ objective: 'Write the controller and the independent modules.' });
+    try {
+      const content = f.files.get(target);
+      const existing = { name: 'write_file', arguments: { path: target, content } };
+      const create = path => ({ name: 'write_file', arguments: { path, content: 'export const ready = true;' } });
+      f.action(alone ? existing : [create('src/a.ts'), existing, create('src/b.ts')]);
+      const receipts = [];
+      for (const call of (await f.request()).toolCalls) receipts.push(await f.execute(call));
+      const observed = receipts[alone ? 0 : 1];
+      assert.equal(observed.status, 'succeeded', observed.modelContent);
+      assert.equal(observed.effectKind, 'observation');
+      assert.equal(JSON.parse(observed.modelContent).noOp, true);
+      assert.deepEqual(observed.evidence, []);
+      assert.equal(observed.observedAbsentDeleteTarget, undefined);
+      assert.equal(buildToolResultPresentation({ toolName: 'write_file', message: observed.modelContent }).statusLabel, '内容一致');
+      assert.equal(f.files.get(target), content);
+      assert.deepEqual(f.writes, alone ? [] : ['src/a.ts', 'src/b.ts']);
+      assert.equal(runtime.runtimeV2WorkspaceChangeReceipts(f.aggregate()).length, f.writes.length);
+      assert.ok(receipts.every(r => r.status === 'succeeded'));
+      if (alone) {
+        f.final('All requested modules were written.');
+        assert.notEqual(outcome.runtimeV2ExecuteTerminalDecision({ aggregate: f.aggregate(), signal: new AbortController().signal })?.resultKind, 'success');
+      }
+    } finally { f.restore(); }
+  }
+});
+
+test('a skipped completed edit keeps its receipt alongside a new edit and a genuinely deferred tail', async () => {
+  const f = fixture({ objective: 'Create two modules and check them.' });
+  try {
+    const write = (path, content) => ({ name: 'write_file', arguments: { path, content } });
+    const prior = write('src/a.ts', 'export const a = 1;');
+    const fresh = write('src/b.ts', 'export const b = 1;');
+    const tail = write('src/b.ts', 'export const b = 2;');
+    f.action(prior);
+    assert.equal((await f.execute((await f.request()).toolCalls[0])).status, 'succeeded');
+    f.action([fresh, prior, tail]);
+    const response = await f.request();
+    assert.deepEqual(response.toolCalls.map(call => call.arguments.path), ['src/b.ts']);
+    const [done, later] = response.actionReceipts;
+    assert.equal(done.reasonCode, 'already_completed');
+    assert.match(done.feedback, /src\/a\.ts.*committed result/is);
+    assert.doesNotMatch(done.feedback, /submit any remaining change|export const/);
+    assert.equal(later.reasonCode, 'provider_batch_deferred');
+    assert.equal(later.status, 'not_executed');
+    assert.deepEqual(f.writes, ['src/a.ts']);
+    assert.equal((await f.execute(response.toolCalls[0])).status, 'succeeded');
+    assert.deepEqual(f.writes, ['src/a.ts', 'src/b.ts']);
+    assert.equal(f.files.get('src/b.ts'), 'export const b = 1;');
+  } finally { f.restore(); }
+});
+
+test('a later decision can use the returned post-image without silently reusing an old version in the same batch', async () => {
+  const f = fixture({ objective: 'Update two independent values in the current module.' });
+  const target = 'src/existing-controller.ts';
+  try {
+    const literal = '"$$ $& $\' $`"';
+    const change = (search_text, replace_text) => ({ name: 'replace_in_file', arguments: { path: target, search_text, replace_text } });
+    const second = change('const value', 'const label');
+    await f.readTarget(target);
+    f.action([change('= 1;', '= ' + literal + ';'), second]);
+    const response = await f.request();
+    assert.equal(response.toolCalls.length, 1);
+    assert.equal(response.actionReceipts[0].reasonCode, 'provider_batch_deferred');
+    assert.equal(response.actionReceipts[0].status, 'not_executed');
+    const first = await f.execute(response.toolCalls[0]);
+    assert.equal(first.status, 'succeeded', first.modelContent);
+    assert.equal(f.files.get(target), 'export const value = ' + literal + ';\n');
+    assert.ok(first.modelContent.includes(literal));
+    assert.deepEqual(f.writes, [target]);
+    f.action(second);
+    const followUp = (await f.request()).toolCalls[0];
+    assert.equal(followUp?.name, 'replace_in_file');
+    const fresh = await f.execute(followUp);
+    assert.equal(fresh.status, 'succeeded', fresh.modelContent);
+    assert.equal(f.files.get(target), 'export const label = ' + literal + ';\n');
+    assert.deepEqual(f.writes, [target, target]);
   } finally { f.restore(); }
 });
 
@@ -203,6 +406,26 @@ test('the existing-file source lease remains mandatory and readonly authority ca
   } finally { readonly.restore(); }
 });
 
+for (const [command, hint] of [
+  ["npm test | tail -20", /pipeline_exit_status_ambiguous.*管道/],
+  ["python3 check_output.py", /unbounded_command_segment.*python3 -c/],
+]) test(`an observation reports its real shell result and a usable validation alternative for ${command}`, async () => {
+  const f = fixture({});
+  try {
+    await f.execute({ id: 'new', name: 'write_file', arguments: { path: 'src/new-controller.ts', content: 'export {};' } });
+    f.append({ type: 'phase.changed', run: f.run, phase: 'validating', reason: 'mutation_committed' });
+    f.action({ name: 'run_command', arguments: { command, cwd: '.', description: 'Inspect the test output.' } });
+    const receipt = await f.execute((await f.request()).toolCalls[0]);
+    assert.equal(receipt.type, 'tool.completed');
+    assert.equal(receipt.status, 'succeeded');
+    assert.match(receipt.modelContent, /exitCode: 0/);
+    assert.match(receipt.modelContent, /shell result only/i);
+    assert.match(receipt.modelContent, hint);
+    assert.ok(!receipt.evidence.some(item => item.kind === 'validation'));
+    assert.equal(f.live.messages.at(-1).content, receipt.modelContent);
+  } finally { f.restore(); }
+});
+
 test('ordinary command effects use their own approval and result evidence without an unrelated file-source or write obligation', async () => {
   const f = fixture({ objective: 'Run pwd and report the actual current directory.' });
   try {
@@ -212,6 +435,7 @@ test('ordinary command effects use their own approval and result evidence withou
     assert.ok(receipt.evidence.every(item => item.kind === 'tool'));
     const tail = f.wires.at(-1).at(-1).content;
     assert.match(tail, /Commands and external operations.*source lease/i);
+    assert.doesNotMatch(tail, /requested workspace change is still pending/i);
     assert.match(tail, /command or external-operation task.*complete final report/i);
     f.final('The actual pwd command succeeded and returned /fixture.');
     assert.equal(outcome.runtimeV2ExecuteTerminalDecision({ aggregate: f.aggregate(), signal: new AbortController().signal })?.resultKind, 'success');
@@ -222,11 +446,11 @@ test('recovery hints retain exact existing-file leases and validation debt witho
   const command = { kind: 'request_model', phase: 'acting', payload: { mode: 'execute' } };
   const surface = { hasReadFile: true, hasMutation: true, hasCreateFile: true, hasSpawnSubagent: false, hasWaitSubagents: false, hasMaterializedSourceEvidence: true, sourceOnlyFrontier: true, materializedSourceCoverage: [{ target: 'src/existing.ts', version: 'v1', complete: true, windows: [{ startLine: 1, endLine: 1 }] }], actionWindow: 'closed_recovery' };
   const corrective = instruction.providerModeInstruction(command, '', surface);
-  assert.match(corrective, /Each existing target needs its own versioned source lease/);
+  assert.match(corrective, /MAIN checks each file's version/);
   assert.match(corrective, /Safe reads remain available/);
   assert.doesNotMatch(corrective, /observation branch is closed|target.locked/i);
   const validation = instruction.providerModeInstruction({ ...command, phase: 'validating', payload: { mode: 'validate' } }, '', { ...surface, actionWindow: 'validation_handoff' });
-  assert.match(validation, /Ordinary shell actions produce tool results and do not discharge.*validation debt/);
+  assert.match(validation, /ordinary shell actions remain available but do not replace validation/i);
   assert.match(validation, /latest committed mutation/);
   for (const restricted of [
     { ...surface, actionWindow: null, validationCorrectionActive: true },
@@ -234,7 +458,7 @@ test('recovery hints retain exact existing-file leases and validation debt witho
   ]) {
     const prompt = instruction.providerModeInstruction({ ...command, phase: 'validating', payload: { mode: 'validate' } }, '', restricted);
     assert.doesNotMatch(prompt, /New files.*do not require.*existing.*source/i);
-    assert.match(prompt, /validation debt/);
+    assert.match(prompt, restricted.validationCorrectionActive ? /Re-verify after the correction/ : /Verify the latest committed mutation/);
   }
 });
 
@@ -277,8 +501,9 @@ test('ordinary validation keeps authorized second-file creation available while 
     assert.deepEqual(f.writes, ['src/new-controller.ts', 'src/second-module.ts']);
     const tail = f.wires.at(-1).at(-1).content;
     assert.match(tail, /New files.*do not require.*existing.*source/i);
+    assert.doesNotMatch(tail, /requested workspace change is still pending/i);
     assert.doesNotMatch(tail, /continue with one exact source-backed mutation/);
-    assert.match(tail, /validation debt attached to the newest/);
+    assert.match(tail, /Verify the latest committed mutation/);
     f.final('Both requested modules were created; verification is still pending.');
     assert.equal(outcome.runtimeV2ExecuteTerminalDecision({ aggregate: f.aggregate(), signal: new AbortController().signal }), null);
   } finally { f.restore(); }
@@ -320,6 +545,136 @@ test('write_file modification uses actual existence and a complete current provi
       } else {
         assert.notEqual(receipt.status, 'succeeded', condition);
         assert.deepEqual(f.writes, [], condition);
+      }
+    } finally { f.restore(); }
+  }
+});
+
+test('verified patch bytes can be edited again without a redundant read', async () => {
+  const f = fixture();
+  try {
+    const filename = 'src/existing-controller.ts';
+    await f.readTarget(filename);
+    for (const i of [1, 2]) {
+      f.action({ name: 'apply_patch', arguments: {
+        patch: ['*** Begin Patch', '*** Update File: ' + filename, '@@',
+          '-export const value = ' + i + ';', '+export const value = ' + (i + 1) + ';', '*** End Patch'].join('\n'),
+      } });
+      const [next] = (await f.request()).toolCalls;
+      const receipt = await f.execute(next);
+      assert.equal(receipt.status, 'succeeded', receipt.presentation?.message);
+      assert.match(receipt.modelContent, /READ_FILE_RESULT/);
+    }
+    assert.equal(f.files.get(filename), 'export const value = 3;\n');
+  } finally { f.restore(); }
+});
+
+test('a fragment, stale preview or mismatched path cannot be presented as the written source', () => {
+  const { applyRuntimeV2PostWriteSourceReceipt } = loadTs('src/store/runtimeV2/executionMutationRejection.ts');
+  const path = 'src/example.txt', body = 'complete file\n';
+  const evidence = [{ kind: 'mutation', target: path, version: runtime.runtimeV2EvidenceVersion(body) }];
+  const completion = { type: 'tool.completed', status: 'succeeded', effectKind: 'workspace_change', evidence };
+  for (const toolName of ['apply_patch', 'replace_in_file']) {
+    const receipt = overrides => applyRuntimeV2PostWriteSourceReceipt({
+      toolName, completion, diffPreview: { fullFile: true, path, new: body, ...overrides },
+      replaceText: body, output: 'success', consoleReceipt: 'success',
+    });
+    assert.match(receipt({}).modelReceiptText, /READ_FILE_RESULT/);
+    for (const preview of [{ fullFile: false }, { new: 'stale' }, { path: 'src/other.txt' }]) {
+      assert.doesNotMatch(receipt(preview).modelReceiptText, /READ_FILE_RESULT/);
+    }
+  }
+});
+
+test('a visible, verified full-file write supports the next edit, never a stale overwrite', async () => {
+  for (const changed of [false, true]) {
+    const f = fixture();
+    try {
+      const first = await f.execute((await f.request()).toolCalls[0]);
+      const path = first.evidence.find(entry => entry.kind === 'mutation').target;
+      const old = f.files.get(path);
+      f.action({ name: 'write_file', arguments: { path, content: old.replace('true', 'false') } });
+      const [next] = (await f.request()).toolCalls;
+      const source = f.live.mutationSourceCoverageByToolCallId.get(next.id);
+      assert.equal(source.find(entry => entry.target === path)?.complete, true);
+      const { materializedRuntimeV2SourceCoverage } = loadTs('src/store/runtimeV2/executionProviderSourceCoverage.ts');
+      const { deriveRuntimeV2ProviderEffectFacts } = loadTs('src/store/runtimeV2/executionProviderEffectFacts.ts');
+      const replay = runtime.replayRuntimeV2Events(f.aggregate().events);
+      const facts = deriveRuntimeV2ProviderEffectFacts(replay);
+      const wire = f.wires.at(-1);
+      const original = wire.flatMap(message => message.tool_calls || []).find(call => call.function.name === 'write_file');
+      assert.deepEqual(materializedRuntimeV2SourceCoverage(wire, '/fixture', facts), source);
+      for (const args of [{ path }, { path, content: old.trim() }, { path: 'other.ts', content: old }, { path, content: '' }]) {
+        const projected = structuredClone(wire);
+        const written = projected.flatMap(message => message.tool_calls || []).find(call => call.id === original.id);
+        written.function.arguments = JSON.stringify(args);
+        assert.deepEqual(materializedRuntimeV2SourceCoverage(projected, '/fixture', facts), []);
+      }
+      assert.deepEqual(materializedRuntimeV2SourceCoverage(wire, '/fixture', { ...facts, replayedToolCallIds: new Set([original.id]) }), []);
+      assert.deepEqual(materializedRuntimeV2SourceCoverage(wire, '/fixture', { ...facts, invalidatedSourceReadToolCallIds: new Set([original.id]) }), []);
+      if (changed) f.files.set(path, 'external edit\n');
+      const result = await f.execute(next);
+      assert.equal(result.status === 'succeeded', !changed);
+      assert.equal(f.files.get(path), changed ? 'external edit\n' : old.replace('true', 'false'));
+    } finally { f.restore(); }
+  }
+});
+
+test('a past refusal inside a new edit batch defers only the unsafe suffix', async () => {
+  const f = fixture();
+  try {
+    const write = path => ({ name: 'write_file', arguments: { path, content: 'private draft\n' } });
+    const blocked = write('config/version.txt');
+    f.action(blocked);
+    const refused = await f.execute((await f.request()).toolCalls[0]);
+    assert.equal(refused.status, 'blocked');
+    const before = write('docs/first.txt'), later = write('docs/last.txt');
+    f.action([before, blocked, later]);
+    const result = await f.request();
+    assert.deepEqual(result.toolCalls.map(call => call.arguments.path), ['docs/first.txt']);
+    assert.deepEqual(result.actionReceipts.map(item => item.status), ['rejected', 'not_executed']);
+    assert.doesNotMatch(JSON.stringify(result.actionReceipts), /private draft/);
+    assert.equal((await f.execute(result.toolCalls[0])).status, 'succeeded');
+    assert.deepEqual(f.writes, ['docs/first.txt']);
+    assert.equal(f.files.get('config/version.txt'), 'version: 1\n');
+    assert.equal(f.files.has('docs/last.txt'), false);
+    assert.equal(runtime.replayRuntimeV2Events(f.aggregate().events).pendingToolCalls.length, 0);
+  } finally { f.restore(); }
+});
+
+test('a pending batch never transfers deletion approval to another file or a newer version', async () => {
+  const targets = ['src/existing-controller.ts', 'config/version.txt'];
+  for (const method of ['direct', 'patch', 'stale-patch']) {
+    const f = fixture({ objective: 'Remove obsolete files.' });
+    try {
+      f.state.autoApproveTools = true;
+      f.state.autoApproveToolScopes = ['workspace_write'];
+      const versions = [];
+      for (const target of targets) versions.push((await f.readTarget(target)).evidence[0].version);
+      f.action(method === 'direct'
+        ? targets.map(path => ({ name: 'delete_workspace_path', arguments: { path } }))
+        : { name: 'apply_patch', arguments: { patch: `*** Begin Patch\n*** Delete File: ${targets[0]}\n*** End Patch` } });
+      const { toolCalls } = await f.request();
+      assert.equal(toolCalls.length, method === 'direct' ? 2 : 1);
+      for (const [index, call] of toolCalls.entries()) {
+        let settled;
+        const completion = f.execute(call).then(value => { settled = value; return value; });
+        for (let i = 0; i < 20 && !f.state.pendingReviewResolve && !settled; i++) await new Promise(resolve => setImmediate(resolve));
+        assert.equal(f.state.activeActionRequest?.risk, 'destructive', settled?.modelContent);
+        assert.equal(f.deletions.length, index);
+        if (method === 'stale-patch') f.files.set(targets[0], 'updated during review');
+        // The review UI consumes the exact request before resolving its promise.
+        const resolve = f.state.pendingReviewResolve;
+        Object.assign(f.state, { pendingReviewResolve: null, pendingReviewTaskId: null, activeActionRequest: null, pendingToolCall: null });
+        resolve({ action: 'accept' });
+        const result = await completion;
+        if (method === 'stale-patch') {
+          assert.notEqual(result.status, 'succeeded');
+          assert.equal(f.files.get(targets[0]), 'updated during review');
+        } else {
+          assert.equal(result.status, 'succeeded', result.modelContent);
+          assert.deepEqual(f.deletions[index], { target: targets[index], workspace: '/fixture', expectedVersion: versions[index] });
+        }
       }
     } finally { f.restore(); }
   }
@@ -405,6 +760,38 @@ test('an exact contracted path already absent settles without approval or mutati
     await f.readTarget(target);
     assert.deepEqual(deriveRuntimeV2ExecutionContractMutationCoverage(f.aggregate()).pendingTargets, [target]);
   } finally { f.restore(); }
+});
+
+test('all three editors preserve an intervening write and return the same recoverable source conflict', async () => {
+  const target = 'src/existing-controller.ts';
+  const oldText = 'export const value = 1;', newText = 'export const value = 2;';
+  for (const call of [
+    { name: 'write_file', arguments: { path: target, content: newText + '\n' } },
+    { name: 'replace_in_file', arguments: { path: target, search_text: oldText, replace_text: newText } },
+    { name: 'apply_patch', arguments: { patch: `*** Begin Patch\n*** Update File: ${target}\n@@\n-${oldText}\n+${newText}\n*** End Patch` } },
+  ]) for (const when of ['after preflight read', 'at commit']) {
+    const f = fixture({ raceOnWrite: when === 'at commit', objective: 'Update the existing controller.' });
+    try {
+      assert.equal((await f.readTarget(target)).status, 'succeeded');
+      f.action(call);
+      const response = await f.request();
+      const external = when === 'at commit' ? 'changed outside MAIN' : `// external edit\n${oldText}\n`;
+      if (when === 'after preflight read') {
+        const read = ipc.readFile;
+        ipc.readFile = async path => {
+          const text = await read(path);
+          if (path === target) f.files.set(target, external);
+          return text;
+        };
+      }
+      const receipt = await f.execute(response.toolCalls[0]);
+      assert.equal(receipt.failureReasonCode, 'mutation_source_changed', `${call.name} ${when}`);
+      assert.equal(receipt.failureKind, 'source_mismatch');
+      assert.equal(f.files.get(target), external);
+      assert.deepEqual(f.writes, []);
+      assert.equal(receipt.evidence.some(item => item.kind === 'mutation'), false);
+    } finally { f.restore(); }
+  }
 });
 
 test('write_file requires proved absence and create_new preserves a file appearing after preflight', async () => {

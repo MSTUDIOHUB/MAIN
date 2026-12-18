@@ -11,7 +11,7 @@ type Attempt = Extract<RuntimeV2Event, { type: "validation.completed" }>;
 
 // A different passing command cannot erase a failed test. Ignore the
 // transport id, description and timeout, which can change on every call.
-function validationKey(state: TurnAggregateV1, attempt: Attempt, commands: ReturnType<typeof scheduledCommandsByKey>) {
+export function validationKey(state: TurnAggregateV1, attempt: Attempt, commands: ReturnType<typeof scheduledCommandsByKey>) {
   const slot = attempt.authority?.contractSlot;
   if (slot) return JSON.stringify([slot.revision, slot.slotId]);
   const scheduled = commands.get(attempt.idempotencyKey);

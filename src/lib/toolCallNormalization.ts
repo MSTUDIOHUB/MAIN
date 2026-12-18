@@ -145,7 +145,8 @@ export function recoverSpilledXmlToolArguments(
     let match: RegExpExecArray | null;
     while ((match = spilledTagPattern.exec(rawValue)) !== null) {
       const candidateKey = String(match[1] || "").trim();
-      if (!candidateKey || candidateKey === currentKey || !isKnownKey(candidateKey)) continue;
+      if (!candidateKey || candidateKey === currentKey || !isKnownKey(candidateKey) ||
+          Object.prototype.hasOwnProperty.call(next, candidateKey)) continue;
       matches.push({
         key: candidateKey,
         start: match.index,
@@ -210,10 +211,6 @@ export function recoverSpilledXmlToolArguments(
       } catch {
         // Ignore non-JSON tail segments.
       }
-    }
-    const stripped = stripTrailingParameterMarkup(rawValue, currentKey);
-    if (stripped !== rawValue) {
-      next[currentKey] = stripped;
     }
   }
 
@@ -294,9 +291,11 @@ function normalizePathListValue(value: string, workspace?: string | null): strin
 function normalizeScalarArgument(key: string, value: unknown, workspace?: string | null): unknown {
   if (typeof value !== "string") return value;
 
+  if (PATH_ARGUMENT_NAMES.has(key)) return normalizePathValue(value, workspace);
+  // An ordinary string is already a typed payload. Its quotes, indentation
+  // and final whitespace can be significant to the receiving tool.
+  if (!NUMERIC_ARGUMENT_NAMES.has(key) && !BOOLEAN_ARGUMENT_NAMES.has(key)) return value;
   const clean = unwrapScalarString(value);
-  if (PATH_ARGUMENT_NAMES.has(key)) return normalizePathValue(clean, workspace);
-
   if (NUMERIC_ARGUMENT_NAMES.has(key) && /^-?\d+(?:\.\d+)?$/.test(clean)) {
     return Number(clean);
   }

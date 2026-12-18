@@ -79,6 +79,7 @@ function isApprovedPlanRepair(aggregate: TurnAggregateV1, target: string): boole
 }
 
 export interface RuntimeV2PlanToolAuthorizationResult {
+  readonly missingSourceTargets?: readonly string[];
   readonly allowed: boolean;
   readonly reason: string | null;
   readonly failureKind:

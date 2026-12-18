@@ -9,6 +9,58 @@ pub(super) enum Verdict {
     Indeterminate(i32),
 }
 
+// Import errors can precede the C# compiler and have no line or error
+// code. Keep the Editor's project-scoped messages only for a known failure.
+fn project_messages(channels: [&str; 3]) -> String {
+    static MESSAGE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pattern = MESSAGE
+        .get_or_init(|| regex::Regex::new(r"^[\w ]+ '([^']+)' [\w .,\-]+ \(([^()]+)\)$").unwrap());
+    let in_project = |value: &str| {
+        let path = Path::new(value);
+        !value.contains(['\\', ':'])
+            && ["Assets", "Packages", "ProjectSettings"]
+                .iter()
+                .any(|root| path.starts_with(root))
+            && path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+    };
+    const CYCLE: &str = "One or more cyclic dependencies detected between assemblies: ";
+    const MAX_LINE: usize = 512;
+    let mut remaining = 12 * MAX_LINE;
+    let mut messages = Vec::new();
+    for line in channels.into_iter().flat_map(str::lines).map(str::trim) {
+        // Graph failures list several project assets on one line, before
+        // the C# compiler runs. Never forward the surrounding Editor log.
+        if line.len() > remaining || line.chars().any(char::is_control) {
+            continue;
+        }
+        let scoped = if let Some(paths) = line.strip_prefix(CYCLE) {
+            paths
+                .split(',')
+                .map(str::trim)
+                .all(|path| path.len() <= MAX_LINE && path.ends_with(".asmdef") && in_project(path))
+        } else if let Some(parts) = pattern.captures(line) {
+            // Keep only subjects backed by project paths. Unity may quote
+            // the asset's name instead of its path in an import diagnostic.
+            let asset = Path::new(&parts[2]);
+            let known = in_project(&parts[1])
+                || asset.file_stem().and_then(|stem| stem.to_str()) == Some(&parts[1]);
+            line.len() <= MAX_LINE && known && in_project(&parts[2])
+        } else {
+            false
+        };
+        if scoped && !messages.contains(&line) {
+            remaining -= line.len();
+            messages.push(line);
+            if messages.len() == 12 {
+                break;
+            }
+        }
+    }
+    messages.join("\n")
+}
+
 pub(super) fn classify(
     project: &Path,
     exit: i32,
@@ -41,7 +93,15 @@ pub(super) fn classify(
             .any(|s| s.contains(pattern))
     };
     let result = if !diagnostics.is_empty() || contains("Scripts have compiler errors") {
-        json!({"status":"failed", "diagnostics":diagnostics, "batchExitCode":exit})
+        let mut result =
+            json!({"status":"failed", "diagnostics":diagnostics, "batchExitCode":exit});
+        if diagnostics.is_empty() {
+            let messages = project_messages([&log, stdout, stderr]);
+            if !messages.is_empty() {
+                result["message"] = Value::String(messages);
+            }
+        }
+        result
     } else if contains("No valid Unity Editor license")
         || contains("No valid license")
         || contains("Failed to activate/update license")
@@ -123,6 +183,50 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("UNITY_BATCH_COMPILE_VERDICT_UNAVAILABLE:"));
+    }
+
+    #[test]
+    fn batch_failure_preserves_project_messages_without_exposing_unrelated_logs() {
+        let note =
+            "Folder 'Assets/Modules/' contains conflicting files (Assets/Modules/example.asset)";
+        let conflict =
+            "Assembly with name 'Game.Tools' already exists (Assets/Tools/Game.Tools.asmdef)";
+        let log = format!(
+            "private user=token\n{note}\n{conflict}\n{conflict}\nFolder 'Assets/Bad/' failed (Assets/../private.key)\nAsset 'private' failed (Assets/Public.asset)\nAsset 'private' failed (/outside/private.asset)\nScripts have compiler errors."
+        );
+        let Verdict::Complete(result) =
+            classify(Path::new("."), 1, false, log.as_bytes(), note, "")
+        else {
+            panic!("expected a settled compiler verdict");
+        };
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["message"], format!("{note}\n{conflict}"));
+        assert!(!result.to_string().contains("private"));
+        let Verdict::Complete(success) = classify(Path::new("."), 0, true, note.as_bytes(), "", "")
+        else {
+            panic!("a message alone cannot fail a build");
+        };
+        assert_eq!(success["status"], "passed");
+        assert!(success.get("message").is_none());
+    }
+
+    #[test]
+    fn batch_dependency_report_retains_the_project_paths_only_for_a_confirmed_failure() {
+        let label = "One or more cyclic dependencies detected between assemblies: ";
+        let paths = (0..11)
+            .map(|i| format!("Assets/Sub Systems/Runtime/Component/Example.{i}.asmdef"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let line = format!("{label}{paths}");
+        assert!(line.len() > 512);
+        let log = format!("private output\n{label}Assets/Ok.asmdef, ../private.asmdef\n{label}Assets/Ok.asmdef,/private/b.asmdef\n{line}\nScripts have compiler errors.");
+        let Verdict::Complete(result) = classify(Path::new("."), 1, false, log.as_bytes(), "", "")
+        else {
+            panic!("expected compiler failure");
+        };
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["message"], line);
+        assert!(project_messages(["private: Assets/Ok.asmdef", "", ""]).is_empty());
     }
 
     #[test]

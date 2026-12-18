@@ -1,5 +1,5 @@
 import {
-  RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS,
+  runtimeV2SubagentScopeFits, RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS, RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS,
   type RuntimeV2Command,
   type SchedulerPort,
 } from "../../lib/runtime-v2";
@@ -11,13 +11,12 @@ import {
   RUNTIME_V2_SUBAGENT_TASK_KINDS,
 } from "../../lib/toolSchemas";
 
-function boundedArgument(value: unknown, max: number): string {
+function stringArgument(value: unknown, max?: number): string {
   return typeof value === "string" ? value.trim().slice(0, max) : "";
 }
 
 function commaSeparatedPaths(value: unknown): {
   paths: string[];
-  overLimit: boolean;
   invalidPath: boolean;
   provided: boolean;
 } {
@@ -31,7 +30,6 @@ function commaSeparatedPaths(value: unknown): {
         .replace(/\/+$/, "")
     )
     .filter(Boolean);
-  const overLimit = entries.length > RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS;
   const invalidPath =
     (provided && entries.length === 0) ||
     entries.some((entry) =>
@@ -43,7 +41,6 @@ function commaSeparatedPaths(value: unknown): {
     );
   return {
     paths: [...new Set(entries)],
-    overLimit,
     invalidPath,
     provided,
   };
@@ -69,26 +66,23 @@ export function runtimeV2ModelSelectedSubagentCandidate(
     "subagent_path_invalid",
   );
   const sourceToolCallId =
-    boundedArgument(command.payload.toolCallId, 256);
-  const proactiveKey = boundedArgument(command.payload.proactiveKey, 64);
+    stringArgument(command.payload.toolCallId, 256);
+  const proactiveKey = stringArgument(command.payload.proactiveKey, 64);
   const taskKey =
-    boundedArgument(args.task_key, 256) ||
+    stringArgument(args.task_key, 256) ||
     sourceToolCallId ||
-    boundedArgument(command.idempotencyKey, 256);
-  const name = boundedArgument(args.name, 128);
-  const role = boundedArgument(args.role, 128);
-  const objective = boundedArgument(args.objective, 2_000);
-  const successCriteria = boundedArgument(args.success_criteria, 1_000);
-  const accessMode = boundedArgument(args.access_mode, 32) || "read";
-  const taskKind = boundedArgument(args.task_kind, 32) || "explore";
-  const implementationOperation = boundedArgument(
+    stringArgument(command.idempotencyKey, 256);
+  const name = stringArgument(args.name, 128);
+  const role = stringArgument(args.role, 128);
+  const objective = stringArgument(args.objective);
+  const successCriteria = stringArgument(args.success_criteria);
+  const accessMode = stringArgument(args.access_mode, 32) || "read";
+  const taskKind = stringArgument(args.task_kind, 32) || "explore";
+  const implementationOperation = stringArgument(
     args.implementation_operation,
     32,
   );
-  const implementationPlan = boundedArgument(
-    args.implementation_plan,
-    4_000,
-  );
+  const implementationPlan = stringArgument(args.implementation_plan);
   if (!taskKey || !objective) {
     throw new Error(
       "spawn_subagent requires an objective and a stable tool-call identity.",
@@ -136,9 +130,11 @@ export function runtimeV2ModelSelectedSubagentCandidate(
       "subagent_path_invalid",
     );
   }
-  if (explicitlyAllowedScope.overLimit || requiredScope.overLimit) {
+  if (![explicitlyAllowedScope.paths, requiredScope.paths].every(paths => runtimeV2SubagentScopeFits(paths, writeJob))) {
     throw attachFailureReasonCode(
-      new Error(`spawn_subagent allowed_paths and required_paths must contain at most ${RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS} narrow workspace-relative paths; split larger independent scopes across multiple spawn_subagent calls.`),
+      new Error(writeJob
+        ? `Use at most ${RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS} authorized files with up to 1024 characters per path.`
+        : `Keep the assigned paths within ${RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS} characters, up to 1024 characters per path.`),
       "subagent_path_limit_exceeded",
     );
   }
@@ -187,7 +183,7 @@ export function runtimeV2ModelSelectedSubagentCandidate(
     role,
     objective,
     successCriteria,
-    expectedOutput: boundedArgument(args.expected_output, 1_000),
+    expectedOutput: stringArgument(args.expected_output),
     allowedPaths,
   };
 }

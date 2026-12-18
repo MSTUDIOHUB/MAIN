@@ -1255,6 +1255,10 @@ export function getFileMetadata(path: string, workspace?: string): Promise<FileM
   return invoke<FileMetadata>("get_file_metadata", { path, workspace });
 }
 
+export function observeWorktreeVersions(workspace: string, paths: readonly string[]): Promise<readonly (readonly [string, string])[]> {
+  return invoke("observe_worktree_versions", { workspace, paths });
+}
+
 export function observeWorktreeAbsence(workspace: string, paths: readonly string[]): Promise<readonly string[]> {
   return invoke("observe_worktree_absence", { workspace, paths });
 }
@@ -1298,8 +1302,8 @@ export function inspectUnitySourceFragment(workspace: string): Promise<boolean> 
   return invoke("inspect_unity_source_fragment", { workspace });
 }
 
-export function writeFile(path: string, content: string, workspace?: string): Promise<void> {
-  return invoke<void>("write_file", { path, content, workspace });
+export function writeFile(path: string, content: string, workspace?: string, expectedVersion?: string): Promise<void> {
+  return invoke<void>("write_file", { path, content, workspace, ...(expectedVersion ? { expectedVersion } : {}) });
 }
 
 export function writeFileCreateNew(path: string, content: string, workspace?: string): Promise<void> {

@@ -1,5 +1,10 @@
-import { extractReadFileWindowMetadata } from "../readFileWindow";
+import { extractReadFileWindowMetadata, recordReadWindowCoverage } from "../readFileWindow";
 import type { TurnAggregateV1 } from "./aggregate";
+import { scheduledCommandsByKey } from "./executionContract";
+import { runtimeV2ToolMayChangeWorkspace } from "./toolReceipt";
+import { hasRuntimeV2ValidationVerdict } from "./validationAttempt";
+import { comparableMutationVersion } from "./validationReceipt";
+import { validationKey } from "./validationRetry";
 import { runtimeV2EvidenceVersion } from "./evidenceVersion";
 import { runtimeV2UnityRepairObservations, runtimeV2UnityRepairObservationKey } from "./unityRepairLoop";
 
@@ -9,6 +14,8 @@ const EMPTY_SEARCH = runtimeV2EvidenceVersion([]);
 export function runtimeV2NovelExecutionObservationSequences(state: TurnAggregateV1): ReadonlySet<number> {
   const novelSequences = new Set<number>();
   const facts = new Set<string>();
+  const coverage = new Map<string, Array<[number, number]>>();
+  const commands = scheduledCommandsByKey(state);
   const editorObservations = runtimeV2UnityRepairObservations(state);
   let discoveryOpen = false;
   const remember = (key: string, sequence: number, discovery = false) => {
@@ -21,6 +28,15 @@ export function runtimeV2NovelExecutionObservationSequences(state: TurnAggregate
   for (const event of state.events) {
     if ("run" in event && event.run.runId !== state.run?.identity.runId) continue;
     if (event.type === "tool.completed" && event.receiptOrigin === "replayed") continue;
+    if (event.type === "validation.completed") {
+      // Timings and receipt ids change on every run, even for the same check.
+      if (hasRuntimeV2ValidationVerdict(event)) {
+        const key = JSON.stringify(["check", event.mutationBoundarySequence, validationKey(state, event, commands),
+          event.passed, event.failureKind, event.failureReasonCode]);
+        if (remember(key, event.sequence)) discoveryOpen = false;
+      }
+      continue;
+    }
     const observed = editorObservations.get(event.sequence) ?? runtimeV2UnityRepairObservationKey(state, event);
     if (observed !== undefined) {
       if (remember(observed, event.sequence)) discoveryOpen = false;
@@ -30,12 +46,26 @@ export function runtimeV2NovelExecutionObservationSequences(state: TurnAggregate
       : event.type === "observation.recorded" ? [event.evidence]
       : event.type === "subagent.completed" && event.status === "completed" ? event.evidence : [];
     const tool = event.type === "tool.completed" ? event.presentation?.toolName : undefined;
-    const discovery = tool === "grep_search" || tool === "glob_search";
+    // Switching from a search tool to a read-only shell inspection does
+    // not restart discovery. File reads and validation have their own evidence.
+    const shell = event.type === "tool.completed" && tool === "run_command"
+      ? commands.get(event.idempotencyKey) : undefined;
+    const discovery = tool === "grep_search" || tool === "glob_search" ||
+      (event.type === "tool.completed" && shell?.kind === "execute_tool" &&
+        !runtimeV2ToolMayChangeWorkspace(shell, event));
     const window = tool === "read_file" && event.type === "tool.completed" ? extractReadFileWindowMetadata(event.modelContent ?? "") : null;
     for (const item of evidence) {
       if (discovery && (!item.version || item.version === EMPTY_SEARCH)) continue;
-      const key = window?.contentVersion === item.version && item.kind === "source"
-        ? JSON.stringify(["source-window", item.target, item.version, window.returnedStartChar ?? window.returnedStartLine, window.returnedEndChar ?? window.returnedEndLine])
+      if (window && item.kind === "source" && window.contentVersion === item.version) {
+        if (recordReadWindowCoverage(coverage, JSON.stringify([item.target, item.version]), window)) {
+          novelSequences.add(event.sequence);
+          discoveryOpen = false;
+        }
+        continue;
+      }
+      // A patch and a full write can produce the same bytes and different receipts.
+      const key = item.kind === "mutation"
+        ? JSON.stringify([item.kind, item.target, comparableMutationVersion(item.version)])
         : discovery
         ? JSON.stringify([tool, item.version])
         : JSON.stringify([item.kind, item.target, item.version, event.type === "tool.completed" ? event.modelContent : undefined]);

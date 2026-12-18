@@ -83,6 +83,7 @@ test("ProviderPort retries an unexecuted missing-source patch after a fresh Tool
   const first = await f.execute((await f.propose(patch)).toolCalls[0]);
   assert.equal(first.status, "blocked");
   assert.equal(first.failureReasonCode, "mutation_source_lease_missing");
+  assert.deepEqual(first.missingSourceTargets, ["target.txt"]);
   assert.deepEqual(f.effects, []);
   const read = await f.read("target.txt");
   assert.equal(read.status, "succeeded");
@@ -142,4 +143,59 @@ for (const control of ["executed_failure", "permission_denied", "mismatched_targ
   assert.equal(retry.toolCalls.length, 0);
   assert.ok(retry.diagnostics.some(entry => entry.code === "repeated_action_rejected"));
   assert.deepEqual(f.effects, []);
+});
+
+test("a mixed patch reopens once its missing source arrives without reading the same good file again", async () => {
+  const f = fixture();
+  const batch = { name: "apply_patch", arguments: { patch: [
+    "*** Begin Patch", "*** Update File: target.txt", "@@", "-before", "+after",
+    "*** Update File: other.txt", "@@", "-unrelated", "+changed", "*** End Patch",
+  ].join("\n") } };
+  await f.read("target.txt");
+  const receipt = await f.execute((await f.propose(batch)).toolCalls[0]);
+  assert.equal(receipt.status, "blocked");
+  assert.deepEqual(receipt.missingSourceTargets, ["other.txt"]);
+  assert.deepEqual(f.effects, []);
+  const duplicate = await f.propose(batch);
+  assert.equal(duplicate.toolCalls.length, 0);
+  const feedback = duplicate.actionReceipts[0].feedback;
+  assert.match(feedback, /read_file/);
+  assert.match(feedback, /other\.txt/);
+  assert.doesNotMatch(feedback, /target\.txt|materially different|\+changed/);
+  await f.read("other.txt");
+  const runtime = f.load("src/lib/runtime-v2/index.ts");
+  const replay = runtime.replayRuntimeV2Events(f.aggregate.events);
+  const facts = f.load("src/store/runtimeV2/executionProviderEffectFacts.ts").deriveRuntimeV2ProviderEffectFacts(replay);
+  assert.equal(facts.rejectedActionIdentities.size, 0);
+  assert.equal((await f.propose(batch)).toolCalls.length, 1);
+  assert.deepEqual(f.effects, []);
+});
+
+test("source prerequisites survive replay without a provider call ID or per-path rejection detail", async () => {
+  const f = fixture();
+  f.reject();
+  const runtime = f.load("src/lib/runtime-v2/index.ts");
+  const { deriveRuntimeV2ProviderEffectFacts } = f.load("src/store/runtimeV2/executionProviderEffectFacts.ts");
+  const replay = () => deriveRuntimeV2ProviderEffectFacts(runtime.replayRuntimeV2Events(f.aggregate.events.map(event => {
+    if (event.type !== "command.scheduled" || event.command.payload.toolName !== patch.name) return event;
+    const { toolCallId, ...payload } = event.command.payload;
+    return { ...event, command: { ...event.command, payload } };
+  })));
+  assert.equal(replay().rejectedActionIdentities.size, 1);
+  await f.read("other.txt");
+  assert.equal(replay().rejectedActionIdentities.size, 1);
+  await f.read("target.txt");
+  assert.equal(replay().rejectedActionIdentities.size, 0);
+  assert.deepEqual(f.effects, []);
+});
+
+test("missing sources are computed across the whole patch before limiting the displayed list", () => {
+  const feedback = createTsModuleLoader()("src/store/runtimeV2/executionProviderFeedback.ts").runtimeV2RepeatedActionFeedback;
+  const paths = Array.from({length: 10}, (_, i) => `part-${i}.txt`);
+  const call = { name: "apply_patch", arguments: { patch: [
+    "*** Begin Patch", ...paths.flatMap(path => [`*** Update File: ${path}`, "@@", "-x", "+y"]), "*** End Patch",
+  ].join("\n") } };
+  const text = feedback({ call, reason: "already_rejected", workspace: "/fixture", visibleSourceTargets: paths.slice(0, 8) });
+  assert.match(text, /part-8\.txt.*part-9\.txt/);
+  assert.doesNotMatch(text, /part-0\.txt|already visible|\+y/);
 });

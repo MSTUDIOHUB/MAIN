@@ -1,3 +1,4 @@
+import { BUILTIN_WORKSPACE_MUTATION_TOOL_NAMES, resolveWorkspaceMutationRequests } from "./workspaceMutationTools";
 import {
   getMcpToolOrigin,
   getMcpToolRemoteName,
@@ -189,7 +190,6 @@ const READ_ONLY_BUILT_INS = new Set([
   ...WORKSPACE_SESSION_READ_TOOL_NAMES,
 ]);
 
-const WORKSPACE_WRITE_BUILT_INS = new Set(["replace_in_file", "write_file", "apply_patch", "unity_create_scene"]);
 const SHELL_BUILT_INS = new Set(["run_command", "execute_command", "send_pty_input"]);
 const BROWSER_CONTROL_BUILT_INS = new Set(["browser_evaluate"]);
 const DESKTOP_CONTROL_BUILT_INS = new Set(["computer_use"]);
@@ -718,14 +718,7 @@ export function isLocalFileReadApproved(
 }
 
 export function classifyBuiltInTool(name: string): ToolRiskLevel {
-  if (READ_ONLY_BUILT_INS.has(name)) return "read_only";
-  if (EXTERNAL_READ_BUILT_INS.has(name)) return "external_read";
-  if (WORKSPACE_WRITE_BUILT_INS.has(name)) return "workspace_write";
-  if (SHELL_BUILT_INS.has(name)) return "shell";
-  if (BROWSER_CONTROL_BUILT_INS.has(name)) return "browser_control";
-  if (DESKTOP_CONTROL_BUILT_INS.has(name)) return "desktop_control";
-  if (DESTRUCTIVE_BUILT_INS.has(name)) return "destructive";
-  return "external_write";
+  return classifyKnownBuiltInTool(name) ?? "external_write";
 }
 
 /**
@@ -736,11 +729,11 @@ export function classifyBuiltInTool(name: string): ToolRiskLevel {
 export function classifyKnownBuiltInTool(name: string): ToolRiskLevel | null {
   if (READ_ONLY_BUILT_INS.has(name)) return "read_only";
   if (EXTERNAL_READ_BUILT_INS.has(name)) return "external_read";
-  if (WORKSPACE_WRITE_BUILT_INS.has(name)) return "workspace_write";
   if (SHELL_BUILT_INS.has(name)) return "shell";
   if (BROWSER_CONTROL_BUILT_INS.has(name)) return "browser_control";
   if (DESKTOP_CONTROL_BUILT_INS.has(name)) return "desktop_control";
   if (DESTRUCTIVE_BUILT_INS.has(name)) return "destructive";
+  if (BUILTIN_WORKSPACE_MUTATION_TOOL_NAMES.has(name)) return "workspace_write";
   if (name === ENABLE_UNITY_OFFICIAL_MCP_TOOL || MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(name)) return "external_write";
   return null;
 }
@@ -921,6 +914,9 @@ export function getToolRiskLevelForCall(
   // The Editor contract owns this risk. Generic SQL/argument heuristics
   // must not reinterpret a raw Editor action as a read.
   if (capability?.mcpConnector) return capability.risk;
+  // Classify the actual operation, including the source side of a move.
+  if (name === "apply_patch" && capability?.source !== "mcp" &&
+      resolveWorkspaceMutationRequests(name, args).some(item => item.operation === "delete")) return "destructive";
   const localFileReadPath = getLocalFileReadPathForToolCall(name, args, context.workspace);
   if (
     localFileReadPath &&

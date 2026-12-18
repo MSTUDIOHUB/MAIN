@@ -362,7 +362,7 @@ readBatchScenarios.forEach(({ title, useAstralSource, useSearch }) => test(
     const f = createTightExecuteFixture({
       objective: [
         "Inspect all five framework files before planning edits.",
-        ...Array.from({ length: 190 }, (_, idx) => `Constraint ${idx + 1}: keep MFramework assembly boundaries and scene transition state deterministic.`),
+        ...Array.from({ length: 216 }, (_, idx) => `Constraint ${idx + 1}: keep MFramework assembly boundaries and scene transition state deterministic.`),
       ].join("\n"),
     });
 
@@ -448,7 +448,7 @@ test("a budget cut defers the shell command together with its dependent observat
     { id: "search", name: "grep_search", arguments: { query: "GENERATED", path: "config.txt" } },
   ];
   const batch = providerToolSurface.boundRuntimeV2ProviderToolCalls(
-    calls, new Set(), new Set(), { allowMixedObservationShellBatch: true },
+    calls, new Set(), new Set(), { allowSequentialEffects: true },
   );
   assert.equal(batch.selection, "sequential_shell_batch");
   const allocation = batchBudget.allocateRuntimeV2BatchReadBudget({

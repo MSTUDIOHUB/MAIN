@@ -1,12 +1,10 @@
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
-import { directUnityFailureForReport } from "../../lib/runtime-v2/unityCompilation";
 import { isStreamOutputLimited, type OpenAiToolChoice, type StreamResult, type StreamSettings } from "../../lib/streaming";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import {
   deriveRuntimeV2PlanExecutionCoverage,
   RuntimeV2ProviderProtocolError,
-  runtimeV2CommandTaskReadyForConclusion,
-  runtimeV2DirectExecuteReadyForConclusion,
+  runtimeV2NaturalConclusionReady,
   type RuntimeV2Command,
   type RuntimeV2ProviderRecoveryPressure,
   type TurnAggregateV1,
@@ -62,15 +60,18 @@ export function beginRuntimeV2ActionReasoningScope(input: {
 }) {
   const { live, run, mode, approvalKey, compilerKey, settings, eligible, textEnvelope } = input;
   const boundary = approvalKey ? ["approved-plan", approvalKey, mode] : compilerKey ? ["compiler", compilerKey] : undefined;
-  const reasoningActionScope = boundary && eligible && settings.reasoningRequest === "auto" &&
-    (mode === "execute" || mode === "validate") ? JSON.stringify([
+  // A stalled local action can retry without thinking. Only a stable plan or
+  // compiler decision can carry that preference into another request.
+  const guardReasoningOnly = eligible && settings.reasoningRequest === "auto" &&
+    (mode === "execute" || mode === "validate");
+  const reasoningActionScope = boundary && guardReasoningOnly ? JSON.stringify([
       run.runId, run.attemptId, boundary, settings.provider, settings.baseUrl, settings.model, settings.toolProtocol, textEnvelope,
     ]) : undefined;
   const reuseReasoningFallback = !!reasoningActionScope && live.actionReasoningScope === reasoningActionScope;
   // Only the compiler's observed verdict can retain a direct Execute's
   // decoding preference across equivalent results or rejected actions.
   if (!compilerKey || !reuseReasoningFallback) delete live.actionReasoningScope;
-  return { reasoningActionScope, reuseReasoningFallback };
+  return { guardReasoningOnly, reasoningActionScope, reuseReasoningFallback };
 }
 
 export function runtimeV2CurrentToolSurfaceInstruction(
@@ -86,11 +87,7 @@ export function runtimeV2CurrentToolSurfaceInstruction(
     names.includes("tool_search")
       ? "Call tool_search if you need specialized or MCP tools not listed above."
       : "",
-    actionRequired
-      ? names.length === 1
-        ? `This decision requires exactly one structured action, and it must be ${names[0]}.`
-        : "This decision requires exactly one structured action from the list above."
-      : "",
+    actionRequired ? "This decision requires a structured tool call." : "",
   ].filter(Boolean).join(" ");
 }
 
@@ -188,11 +185,9 @@ export function runtimeV2ExecutionProviderOutputTokenLimit(
   options?: { readonly reasoningActive?: boolean },
 ): number {
   const mode = String(command.payload.mode || "").trim();
-  const recoveryPressure = command.payload.recoveryPressure;
-  const recovering = !!recoveryPressure &&
-    typeof recoveryPressure === "object" &&
-    !Array.isArray(recoveryPressure) &&
-    (recoveryPressure as Record<string, unknown>).reason !== "non_actionable_response";
+  const recovering = runtimeV2RecoveryRequiresStructuredAction(
+    command.payload.recoveryPressure as RuntimeV2ProviderRecoveryPressure | undefined,
+  );
   const answering = mode === "chat" || mode === "analyze" || mode === "conclude";
   // Answer synthesis uses the Run's output allocation, bounded by the same
   // parent-request ceiling as an ordinary observation. An action recovery
@@ -318,10 +313,8 @@ export function canRuntimeV2RequestConcludeWithProse(input: {
   ) {
     return true;
   }
-  if (input.requestMode === "validate" || input.requestMode === "observe") {
-    return false;
-  }
-  if (input.requestMode === "execute") {
+  if (input.requestMode === "observe") return false;
+  if (input.requestMode === "execute" || input.requestMode === "validate") {
     if (!input.aggregate) return false;
     if (input.aggregate.strategy === "plan") {
       const coverage = deriveRuntimeV2PlanExecutionCoverage(input.aggregate);
@@ -331,11 +324,7 @@ export function canRuntimeV2RequestConcludeWithProse(input: {
           coverage.allRequiredValidationsPassed,
       );
     }
-    return (
-      runtimeV2DirectExecuteReadyForConclusion(input.aggregate) ||
-      !!directUnityFailureForReport(input.aggregate) ||
-      runtimeV2CommandTaskReadyForConclusion(input.aggregate)
-    );
+    return runtimeV2NaturalConclusionReady(input.aggregate);
   }
   return true;
 }

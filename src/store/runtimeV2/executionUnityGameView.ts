@@ -152,9 +152,9 @@ export function runtimeV2GameViewRequestContext(ports: RuntimeV2ExecutionPortsIn
   return {
     messages,
     options: binding ? { visualTransportBinding: binding } : {},
-    instruction: (enabled: boolean) => rejected
+    instruction: () => rejected
       ? "The selected model endpoint rejected the Game View image. Visual inspection is still pending. Report this explicitly and continue with any independent checks."
-      : enabled ? "For visible changes in the Unity game, use capture_unity_game_view to inspect the Game View pixels. Use a separate runtime check for input and gameplay behavior." : "",
+      : "",
     record(transport: VisualTransportReceipt | undefined) {
       if (!capture || !message) return;
       const delivery = resolveVisualContextDeliveryStateFromReceipt({ expectedImageParts: 1, expectedBinding: binding, receipt: transport });

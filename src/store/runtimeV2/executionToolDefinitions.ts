@@ -1,6 +1,6 @@
 import { TOOL_DEFINITIONS, type ToolDefinition } from "../../lib/toolSchemas";
 import { workspaceEditorObservationTools } from "../../lib/workspaceMcp";
-import { UNITY_CREATE_SCENE_TOOL } from "../../lib/workspaceMutationTools";
+import { FILE_EDIT_TOOL_NAMES, UNITY_CREATE_SCENE_TOOL } from "../../lib/workspaceMutationTools";
 import {
   buildLoadSkillToolDefinition,
   LOAD_SKILL_TOOL_NAME,
@@ -132,10 +132,7 @@ const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
   "analyze_tabular_document",
   "query_tabular_document",
   "get_file_outline",
-  "replace_in_file",
-  "write_file",
-  "apply_patch",
-  "delete_workspace_path",
+  ...FILE_EDIT_TOOL_NAMES,
   "git_status",
   "git_diff",
   "run_command",
@@ -205,87 +202,6 @@ export function runtimeV2ToolDefinitions(
     return RUNTIME_V2_CORE_TOOL_NAMES.has(name) || RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(name) ||
       (!!knowledgeContext?.references.length && knowledgeContext.state !== "stale" && knowledgeContext.state !== "error" && ["knowledge_search", "knowledge_get_excerpt"].includes(name)) ||
       (includeNetwork && RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(name));
-  }).map((definition) => {
-    if (definition.function.name === "spawn_subagent") {
-      return {
-        ...definition,
-        function: {
-          ...definition.function,
-          description:
-            "Give each child one independent goal verifiable from its assigned files. The parent checks external documentation and versions when available. Explore, review and validate are read-only. With an evidence-backed implementation contract, an implement child may stage one create/modify/delete transaction on exclusive file targets. Runtime commits it at join.",
-          parameters: {
-            ...definition.function.parameters,
-            properties: {
-              ...definition.function.parameters.properties,
-              name: {
-                type: "string",
-                description:
-                  "模型为当前按需子任务选择的真实显示名称；必填，不得由 Runtime 从目录名生成",
-              },
-              role: {
-                type: "string",
-                description:
-                  "模型根据实际调查职责选择的角色；必填，如 event-flow reviewer 或 test analyst",
-              },
-              success_criteria: {
-                type: "string",
-                description:
-                  "当前调查可判定的成功标准；必填，必须对应真实目标和可返回证据",
-              },
-              implementation_plan: {
-                type: "string",
-                description:
-                  "implement 子任务必填：父线程已经形成的具体修改方案，含责任边界与预期行为；不得使用泛化的‘修复问题’",
-              },
-            },
-            required: [
-              "task_key",
-              "task_kind",
-              "name",
-              "role",
-              "objective",
-              "success_criteria",
-              "required_paths",
-            ],
-          },
-        },
-      };
-    }
-    if (definition.function.name === "wait_subagents") {
-      return {
-        ...definition,
-        function: {
-          ...definition.function,
-          description:
-            "Wait only for a result needed now. Optional read-only tasks require subagent_ids and dependency. Required tasks and staged writers may be joined together without IDs. Continue directly if a child fails.",
-          parameters: {
-            ...definition.function.parameters,
-            properties: {
-              ...definition.function.parameters.properties,
-              subagent_ids: {
-                type: "string",
-                description:
-                  "Exact handles from SUBAGENT_STARTED, comma-separated. Required for optional read-only tasks.",
-              },
-              collaboration_task_ids: {
-                type: "string",
-                description:
-                  "Alias for subagent_ids. Use exact active handles.",
-              },
-            },
-          },
-        },
-      };
-    }
-    if (definition.function.name !== "write_file") return definition;
-    return {
-      ...definition,
-      function: {
-        ...definition.function,
-        description:
-          "创建新文件或写入完整文件内容（写入前会自动记录 Checkpoint 快照；局部小改动也可使用 replace_in_file）。",
-      },
-    };
   });
   return builtIns;
 }

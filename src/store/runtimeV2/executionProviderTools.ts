@@ -23,7 +23,7 @@ import {
   WORKSPACE_SESSION_READ_TOOL_NAMES,
   WORKSPACE_SESSION_WRITE_TOOL_NAMES,
 } from "../../lib/runtime-v2/workspaceReadPolicy";
-import { filterToCoreAndUnlockedTools } from "../../lib/toolSearch";
+import { filterToCoreAndUnlockedTools, TOOL_SEARCH_TOOL_NAME } from "../../lib/toolSearch";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
 import {
@@ -43,18 +43,39 @@ const VALIDATION_TOOL_NAMES = new Set([
 ]);
 
 /** Project the request's actual child capabilities without changing the shared schema. */
-export function subagentSpawnTool(source: ToolDefinition, requiresProposal: boolean, implementationAllowed = false): ToolDefinition {
+export function subagentSpawnTool(
+  source: ToolDefinition,
+  requiresProposal: boolean,
+  request?: RuntimeV2Command["payload"],
+): ToolDefinition {
   if (source.function.name !== "spawn_subagent") return source;
+  const implementationAllowed = request?.modelImplementationAllowed === true &&
+    (request.mode === "execute" || request.mode === "validate");
   const parameters = source.function.parameters;
   const properties = { ...parameters.properties };
+  const readDescription = "Delegate one focused read-only question about the assigned files, even before you read them. The child returns findings in parallel. You handle the edits.";
+  if (!implementationAllowed) properties.objective = {
+    type: "string", description: "只读调查或复核的问题。子任务返回有依据的结论，文件修改由父任务完成。",
+  };
+  if (requiresProposal && !implementationAllowed && request?.modelDelegationAllowed === true &&
+      !(Array.isArray(request.delegationHints) && request.delegationHints.length)) {
+    const { required_paths, objective } = properties;
+    return { ...source, function: {
+      ...source.function,
+      description: readDescription,
+      parameters: { ...parameters, properties: { required_paths, objective }, additionalProperties: false },
+    } };
+  }
   if (requiresProposal) {
     // The scheduler derives the task key from the selected scope. Leave only
     // fields the parent can actually use in a proposal for this turn.
     for (const key of ["task_key", "scope", "depends_on", "delegation_reason", "independent_review_of", "goal_slice_id"]) {
       delete properties[key];
     }
-    properties.parent_work = { type: "string", description: "必填。写出主线程同时负责的另一项具体工作，指明由主线程处理的文件。" };
-    properties.allowed_paths = { type: "string", description: "通常省略。填写时逐项包含 required_paths 原路径，不用上级目录代替。只读任务可加获准的辅助文件，写入只限指定文件。最多 6 个工作区相对路径，逗号分隔。" };
+    if (request && !(Array.isArray(request.delegationHints) && request.delegationHints.length)) delete properties.evidence_refs;
+    if (!implementationAllowed && !(Array.isArray(request?.delegationSourceTargets) && request.delegationSourceTargets.length)) {
+      delete properties.parent_paths;
+    }
   }
   if (!implementationAllowed) {
     delete properties.implementation_operation;
@@ -62,25 +83,23 @@ export function subagentSpawnTool(source: ToolDefinition, requiresProposal: bool
     properties.task_kind = { type: "string", enum: [...READ_ONLY_SUBAGENT_TASK_KINDS] };
     properties.access_mode = { type: "string", enum: [...READ_ONLY_SUBAGENT_ACCESS_MODES] };
   } else {
-    properties.success_criteria = { type: "string", description: "只读任务必填。实现任务仅在精确匹配独立文件及其操作时，可沿用该契约项或已批准步骤的验收标准。" };
+    properties.success_criteria = { type: "string", description: "独立文件的实现任务可沿用匹配的契约项或已批准步骤的验收标准。" };
   }
   return { ...source, function: {
     ...source.function,
     description: [
       implementationAllowed
         ? 'Delegate an independent read or staged edit. For an edit include task_kind="implement", access_mode="write", required_paths (one pending file), implementation_operation, implementation_plan and parent_work (what you will do on a different file). Join before validation.'
-        : "Give a read-only child one focused question answerable from the assigned files. List only the exact workspace-relative paths needed, up to six.",
+        : readDescription,
       requiresProposal
-        ? "State independent parent_work, objective and success_criteria. Omit evidence_refs for fresh investigation. Cite exact references for listed reviews."
+        ? "Pass objective and required_paths, e.g. a dependency check on another component."
         : "A planning child explicitly required by the user must be joined before submitting the WorkPlan.",
     ].join(" "),
     parameters: {
       ...parameters,
-      required: requiresProposal ? [
-        "task_kind", ...(implementationAllowed ? ["access_mode"] : []),
-        "required_paths", "parent_work", "objective", ...(implementationAllowed ? [] : ["success_criteria"]),
-        ...(parameters.required || []).filter(key => key === "name" || key === "role"),
-      ] : parameters.required,
+      required: requiresProposal && implementationAllowed
+        ? ["task_kind", "access_mode", "required_paths", "parent_work", "objective"]
+        : parameters.required,
       properties,
     },
   } };
@@ -157,10 +176,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       risk === "destructive";
   };
   const collaboration = runtimeV2CollaborationProviderToolNames(input);
-  const implementationAllowed = input.command.payload.modelImplementationAllowed === true &&
-    (mode === "execute" || mode === "validate");
   const available = input.command.payload.modelDelegationAllowed === true
-    ? input.available.map(tool => subagentSpawnTool(tool, true, implementationAllowed)) : input.available;
+    ? input.available.map(tool => subagentSpawnTool(tool, true, input.command.payload)) : input.available;
   const aggregate = typeof input.ports.get === "function"
     ? aggregateForCurrentTurn(input.ports)
     : null;
@@ -269,7 +286,6 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
       ...globalNetworkTools, ...activeKnowledgeTools,
       ...visibleObservations, ...executeCandidates.map(tool => tool.function.name).filter(isMcpEffect),
-      ...(contractDeleteTargets.length > 0 ? ["delete_workspace_path"] : []),
       ...(executeCandidates.some(tool => tool.function.name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) ? [ENABLE_UNITY_OFFICIAL_MCP_TOOL] : []),
       ...(unitySceneApproved ? [UNITY_CREATE_SCENE_TOOL] : [])]),
   });
@@ -278,6 +294,20 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     definition.function.name === "delete_workspace_path" ? contractDeleteTargets.length > 0
       : contractMutationTargets.length > 0 || !isWorkspaceMutationToolName(definition.function.name)
   )).map((definition) => {
+    if (definition.function.name === TOOL_SEARCH_TOOL_NAME && !input.discovery) {
+      const deferred = (name: string) => executeCandidates.some(
+        tool => tool.function.name === name && !selected.includes(tool),
+      );
+      const hints = [
+        deferred(UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) && "update_tasks tracks steps",
+        deferred(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) && "record_execution_contract defines checks and changes for staged delegation",
+        deferred(ASK_USER_QUESTIONS) && "ask_user_questions resolves user decisions",
+      ].filter(Boolean);
+      if (!hints.length) return definition;
+      return { ...definition, function: { ...definition.function,
+        description: definition.function.description + " Optional tools include " + hints.join(", ") + ".",
+      } };
+    }
     if (contract && isWorkspaceMutationToolName(definition.function.name) && definition.function.parameters.properties?.path) {
       const contractedDelete = definition.function.name === "delete_workspace_path";
       return {
@@ -323,27 +353,22 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
         },
       };
     }
-    if (mode !== "validate" || definition.function.name !== "run_command") return definition;
-    const sealedCommand = input.actionWindow === "validation_handoff"
-      ? String(input.correctiveValidationCommand || "").trim()
-      : "";
+    if (mode !== "validate" || definition.function.name !== "run_command" ||
+        input.actionWindow !== "validation_handoff") return definition;
+    const sealedCommand = String(input.correctiveValidationCommand || "").trim();
+    if (!sealedCommand) return definition;
+    const { parameters } = definition.function;
     return {
       ...definition,
       function: {
         ...definition.function,
-        description: `${definition.function.description} Still-needed authorized ordinary shell actions remain available; they do not discharge file validation debt.`,
-        ...(sealedCommand ? {
-          parameters: {
-            ...definition.function.parameters,
-            properties: {
-              ...definition.function.parameters.properties,
-              command: {
-                ...(definition.function.parameters.properties?.command || {}),
-                enum: [sealedCommand],
-              },
-            },
+        parameters: {
+          ...parameters,
+          properties: {
+            ...parameters.properties,
+            command: { ...parameters.properties?.command, enum: [sealedCommand] },
           },
-        } : {}),
+        },
       },
     };
   });

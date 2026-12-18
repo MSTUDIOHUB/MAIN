@@ -1,16 +1,15 @@
 import type { TurnAggregateV1 } from "../../lib/runtime-v2";
+import { runtimeV2DirectExecuteReadyForConclusion } from "../../lib/runtime-v2/phaseTransition";
 import { getShellToolCwd } from "../../lib/toolExecutionContract";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import { isAbsoluteWorkspacePath } from "../../lib/workspacePaths";
 import { validationDependencyMissing, validationRunnerUnavailable } from "../../lib/runtime-v2/validationRunnerUnavailable";
 import { pendingValidationFailures } from "../../lib/runtime-v2/validationRetry";
-import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
 
 export interface RuntimeV2ValidationCorrectionWindow {
   readonly active: boolean;
   readonly failureSequence: number | null;
   readonly repeatedFailedValidations: number;
-  readonly consecutiveFailedValidations: number;
   /** The sealed finite validator itself failed before yielding any exact
    * source diagnostic. Runtime must request a different bounded validator,
    * not invent a source-read loop. */
@@ -63,20 +62,6 @@ function diagnosticSourceHints(message: string, workspace: string | undefined, c
   return hints.slice(0, 12);
 }
 
-function realFailedValidation(
-  event: TurnAggregateV1["events"][number],
-): event is Extract<
-  TurnAggregateV1["events"][number],
-  { type: "validation.completed" }
-> {
-  return isRuntimeV2ValidationAttempt(event) &&
-    !event.passed &&
-    (
-      event.failureKind === "assertion_failed" ||
-      event.failureKind === "execution_failed"
-    );
-}
-
 /**
  * A real failed acceptance check reopens implementation against the newest
  * mutation boundary. Diagnostic paths and lines are guidance, not a second
@@ -90,22 +75,16 @@ export function deriveRuntimeV2ValidationCorrectionWindow(
     active: false,
     failureSequence: null,
     repeatedFailedValidations: 0,
-    consecutiveFailedValidations: 0,
     validationCommandUnavailable: false,
     failedValidationCommand: null,
     diagnosticSourceHints: [],
   };
   if (!aggregate) return inactive;
   const failures = pendingValidationFailures(aggregate);
-  if (!failures.length) return inactive;
-
-  let consecutiveFailedValidations = 0;
-  for (let index = aggregate.events.length - 1; index >= 0; index -= 1) {
-    const event = aggregate.events[index]!;
-    if (!isRuntimeV2ValidationAttempt(event)) continue;
-    if (event.passed) break;
-    if (realFailedValidation(event)) consecutiveFailedValidations += 1;
-  }
+  // A corrected ad hoc assertion may differ from the failed one. Required
+  // project checks and contract slots remain outstanding in the kernel.
+  if (!failures.length || (aggregate.strategy === "execute" && !aggregate.workPlan &&
+      runtimeV2DirectExecuteReadyForConclusion(aggregate))) return inactive;
 
   const commands = new Map(aggregate.events.flatMap((event) =>
     event.type === "command.scheduled"
@@ -129,7 +108,6 @@ export function deriveRuntimeV2ValidationCorrectionWindow(
     active: true,
     failureSequence: selected.failure.sequence,
     repeatedFailedValidations: Math.max(0, failures.length - 1),
-    consecutiveFailedValidations: Math.max(1, consecutiveFailedValidations),
     validationCommandUnavailable: selected.unavailable,
     ...(selected.dependency ? { validationDependencyMissing: true } : {}),
     failedValidationCommand: selected.command,

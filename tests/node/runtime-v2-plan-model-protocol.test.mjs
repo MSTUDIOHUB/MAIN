@@ -87,7 +87,7 @@ test("plan intent analysis receives the collaboration method before decompositio
     "the initial planning request receives the method before the user's decomposition begins");
   assert.match(system, /\[COLLABORATION METHOD\]/);
   assert.match(system, /requested deliverable and depth/);
-  assert.match(system, /independent result only when it benefits.*justify coordination/);
+  assert.match(system, /use spawn_subagent early for independent parts.*linear task, proceed directly/i);
   assert.match(system, /Delegation remains optional/);
   assert.doesNotMatch(system, /as many.*children|prioritize.*spawn_subagent/);
   assert.equal(messages[1]?.content, "Repair the multi-file open flow.",

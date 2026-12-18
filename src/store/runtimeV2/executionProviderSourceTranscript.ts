@@ -1,4 +1,6 @@
+import { PATCH_TOOL_NAMES } from "../../lib/workspaceMutationTools";
 import type { AgentMessage } from "../../lib/agentMessages";
+import { sha256Hex } from "../../lib/sha256";
 import {
   extractExactReadFileWindow,
   READ_FILE_RESULT_MARKER,
@@ -109,26 +111,31 @@ function hasExplicitReadWindow(
 }
 
 /**
- * Source authority comes from a complete standard read envelope, or a raw
- * unwindowed small-file result backed by a durable source receipt.
+ * Source authority needs exact bytes in this request and a matching receipt.
+ * A full write already carries its bytes in the call, without a second copy.
  */
 export function transcriptSourceWindow(
   group: RuntimeV2TranscriptToolGroup,
   call: RuntimeV2TranscriptToolGroup["calls"][number],
   effects?: RuntimeV2ProviderEffectFacts,
 ): RuntimeV2TranscriptSourceWindow | null {
-  const isReplace = call.function.name === "replace_in_file";
-  if (call.function.name !== "read_file" && !isReplace) return null;
+  const isPatch = PATCH_TOOL_NAMES.has(call.function.name);
+  const isWrite = call.function.name === "write_file";
+  if (call.function.name !== "read_file" && !isPatch && !isWrite) return null;
   if (effects?.invalidatedSourceReadToolCallIds?.has(call.id)) return null;
   const result = group.resultsByCallId.get(call.id);
   if (!result || typeof result.content !== "string") return null;
   const fact = effects?.sourceReadVersionsByToolCallId.get(call.id);
   const replayed = effects?.replayedToolCallIds.has(call.id) === true;
   if (effects && !fact && !replayed) return null;
+  // Reuse only a complete visible body independently matching the latest
+  // trusted write. A partial, stale or replayed window cannot prove the bytes.
+  const later = fact?.laterWriteVersion;
+  if (later && replayed) return null;
 
   const markerLine = `${READ_FILE_RESULT_MARKER}\n`;
   let exactContentInput = result.content;
-  if (isReplace) {
+  if (isPatch) {
     if (result.content.startsWith(markerLine)) {
       exactContentInput = result.content;
     } else {
@@ -137,8 +144,9 @@ export function transcriptSourceWindow(
       exactContentInput = result.content.slice(embeddedIdx + 1);
     }
   }
-  const exact = extractExactReadFileWindow(exactContentInput);
+  const exact = !isWrite && extractExactReadFileWindow(exactContentInput);
   if (exact) {
+    if (later && `sha256-${sha256Hex(exact.content)}` !== later) return null;
     const path = normalizedTranscriptPath(
       fact?.target || exact.metadata.path,
     );
@@ -171,10 +179,16 @@ export function transcriptSourceWindow(
     };
   }
 
-  if (isReplace || result.content.startsWith(READ_FILE_RESULT_MARKER)) return null;
+  if (isPatch || result.content.startsWith(READ_FILE_RESULT_MARKER)) return null;
   const args = parsedTranscriptToolArguments(call.function.arguments);
   if (!fact || hasExplicitReadWindow(args)) return null;
-  const content = result.content;
+  const content = isWrite ? args.content : result.content;
+  if (typeof content !== "string" || (isWrite && (
+    replayed || normalizedTranscriptPath(args.path) !== normalizedTranscriptPath(fact.target) ||
+    !effects?.committedMutationTargetsByToolCallId.get(call.id)?.includes(fact.target) ||
+    `sha256-${sha256Hex(content)}` !== fact.version
+  ))) return null;
+  if (later && !isWrite && `sha256-${sha256Hex(content)}` !== later) return null;
   const totalLines = content.length === 0
     ? 0
     : content.split(/\r\n|\n|\r/).length;

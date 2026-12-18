@@ -8,7 +8,7 @@ const launcherFailures = [
   /^['"]?.+?['"]? is not recognized as (?:an internal or external command|the name of a cmdlet)/i,
   /^(?:(?:\S*[/\\])?python(?:\d+(?:\.\d+)*)?(?:\.exe)?:\s+no module named|no \.net sdks were found|a compatible \.net sdk.+not found)\b/i,
   /^(?:(?:[\w.\/\\-]+:\s*)?(?:error|fatal error):\s*)?(?:unknown (?:option|command|flag|argument)|unrecognized (?:arguments?|option)|unexpected argument|invalid (?:option|flag)|flag provided but not defined)\b/i,
-  /^(?:error\s+)?(?:TS5023|MSB1001|MSB1009|NETSDK1045)\s*:/i,
+  /^(?:MSBUILD\s*:\s*)?(?:error\s+)?(?:TS5023|MSB100[189]|NETSDK1045)\s*:/i,
 ];
 
 export function validationRunnerUnavailable(message: string): boolean {

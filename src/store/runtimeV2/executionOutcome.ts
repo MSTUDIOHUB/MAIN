@@ -19,7 +19,7 @@ import {
   type TurnAggregateV1,
 } from "../../lib/runtime-v2";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
-import { unresolvedRuntimeV2WebAnswer } from "../../lib/runtime-v2/completion";
+import { runtimeV2CommandToolAvailable, unresolvedRuntimeV2WebAnswer } from "../../lib/runtime-v2/completion";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
 import { deriveUnityCompilation, deriveUnityShaderImport, directUnityFailureForReport, retryableUnityEditorCheck, unresolvedUnityEditorCheck, unityCompilationMessage, unityCompilerLocation } from "../../lib/runtime-v2/unityCompilation";
 import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorDiagnosticScope } from "../../lib/runtime-v2/editorConsoleEvidence";
@@ -110,12 +110,13 @@ export function runtimeV2ExecuteTerminalDecision(input: {
 } | null {
   const { aggregate, signal } = input;
   if (!aggregate) return null;
-  // An exact shell receipt can only come from run_command. If the same
-  // policy that filters the catalog excludes it, discovery cannot help.
+  // Search cannot restore a forbidden tool. Preserve any authorized tool
+  // that can provide the requested receipt without a general shell.
   const request = aggregate.objective.completionRequirement;
   if (!signal.aborted && aggregate.strategy === "execute" && !aggregate.workPlan && aggregate.run?.status === "running" &&
-      request?.kind === "requested_operation" && request.channel === "command" && request.exactCommand &&
-      runtimeV2BuiltinCapabilityRestriction(aggregate.objective.capabilityRestrictions || [], "run_command") &&
+      request?.kind === "requested_operation" && request.channel === "command" &&
+      !runtimeV2CommandToolAvailable(request, name =>
+        !runtimeV2BuiltinCapabilityRestriction(aggregate.objective.capabilityRestrictions || [], name)) &&
       !aggregate.events.some(event => event.type === "command.scheduled")) {
     const reason = input.language === "en"
       ? "The shell cannot enforce all the restrictions in this request. I left the command unexecuted."

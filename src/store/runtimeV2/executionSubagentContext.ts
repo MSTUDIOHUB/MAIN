@@ -1,8 +1,10 @@
 import type { AgentMessage } from "../../lib/agentMessages";
 import type {
   RuntimeV2SubagentJob,
+  RuntimeV2EvidenceReference,
   TurnAggregateV1,
 } from "../../lib/runtime-v2";
+import { runtimeV2ParentEvidenceLabel } from "../../lib/runtime-v2/subagentReport";
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
 import type { ProjectBaselineContext } from "../../lib/projectBaseline";
 import { isProjectBaselineForWorkspace } from "../../lib/workspaceAdmission";
@@ -22,6 +24,7 @@ const DEFAULT_PARENT_CONTEXT_CAPSULE_CHARS = 20_000;
 interface RuntimeV2ParentContextEntry {
   readonly id: string;
   readonly source: "workspace" | "plan" | "tool";
+  readonly version?: string;
   readonly label: string;
   readonly target: string;
   readonly status: "succeeded";
@@ -112,6 +115,7 @@ function canonicalSourceContext(input: {
       source: "tool" as const,
       label: "read_file",
       target: coverage.target,
+      version: coverage.version,
       status: "succeeded" as const,
       content: [
         "READ_FILE_RESULT",
@@ -126,17 +130,6 @@ function canonicalSourceContext(input: {
       ].join("\n"),
     }));
   });
-}
-
-export function runtimeV2SubagentInheritedSourceTargets(input: {
-  readonly messages: readonly AgentMessage[];
-  readonly effectFacts?: RuntimeV2ProviderEffectFacts;
-  readonly workspace: string;
-  readonly allowedPaths: readonly string[];
-}): string[] {
-  return [...new Set(
-    canonicalSourceContext(input).map((entry) => entry.target),
-  )];
 }
 
 function parentContextCapacity(
@@ -194,9 +187,9 @@ export function buildRuntimeV2SubagentContextCapsule(input: {
   readonly workspace?: string;
   readonly projectBaselineContext?: ProjectBaselineContext | null;
   readonly contextBudget?: Pick<RuntimeContextBudget, "inputBudget">;
-}): string {
+}): { context: string; inheritedEvidence: RuntimeV2EvidenceReference[]; sourceTargets: string[] } {
   const aggregate = input.aggregate;
-  if (!aggregate) return "";
+  if (!aggregate) return { context: "", inheritedEvidence: [], sourceTargets: [] };
   const allowedEvidence = aggregate.evidence.filter((evidence) =>
     input.job.allowedPaths.some((path) =>
       pathsOverlap(evidence.target, path)
@@ -242,10 +235,15 @@ export function buildRuntimeV2SubagentContextCapsule(input: {
     relevantParentContext: [] as RuntimeV2ParentContextEntry[],
     omittedParentContext: [] as string[],
   };
+  const forChild = () => ({
+    ...capsule,
+    parentEvidenceCatalog: capsule.parentEvidenceCatalog.map(item =>
+      ({ ...item, id: runtimeV2ParentEvidenceLabel(item.id) })),
+  });
   const capacity = parentContextCapacity(input.contextBudget);
   for (const entry of candidates) {
     const next = {
-      ...capsule,
+      ...forChild(),
       relevantParentContext: [...capsule.relevantParentContext, entry],
     };
     if (JSON.stringify(next).length <= capacity) {
@@ -254,5 +252,14 @@ export function buildRuntimeV2SubagentContextCapsule(input: {
       capsule.omittedParentContext.push(entry.id);
     }
   }
-  return JSON.stringify(capsule, null, 2);
+  // Only windows that fit the child request can establish source visibility.
+  // A catalog entry alone cannot supply a file body or a different version.
+  const sources = capsule.relevantParentContext.filter(entry => entry.source === "tool" && entry.version);
+  capsule.parentEvidenceCatalog = capsule.parentEvidenceCatalog.filter(item =>
+    item.kind !== "source" || sources.some(source => source.target === item.target && source.version === item.version));
+  return {
+    context: JSON.stringify(forChild(), null, 2),
+    inheritedEvidence: capsule.parentEvidenceCatalog,
+    sourceTargets: [...new Set(sources.map(source => source.target))],
+  };
 }

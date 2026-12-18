@@ -8,3 +8,10 @@ export function isRuntimeV2ValidationAttempt<
   // receipt into validation evidence or progress.
   return event.type === "validation.completed" && event.failureKind !== "not_executed" && !event.reusedValidationEventId;
 }
+
+/** Only an executed check can supply a new verdict for recovery. */
+export function hasRuntimeV2ValidationVerdict(
+  event: { readonly type: "validation.completed"; readonly failureKind?: string; readonly reusedValidationEventId?: string },
+): boolean {
+  return isRuntimeV2ValidationAttempt(event) && event.failureKind !== "protocol_invalid" && event.failureKind !== "not_authorized";
+}

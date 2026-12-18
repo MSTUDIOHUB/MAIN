@@ -4,7 +4,7 @@ import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
 const runtime = load("src/lib/runtime-v2/index.ts");
-const { buildRuntimeV2RepeatedActionReceipts: receipts } = load("src/store/runtimeV2/executionProviderFeedback.ts");
+const { buildRuntimeV2UnexecutedActionReceipts: receipts } = load("src/store/runtimeV2/executionProviderFeedback.ts");
 const { runtimeV2ProviderToolCallIdentity: identity } = load("src/store/runtimeV2/providerReadReceipts.ts");
 const turn = { workspaceKey: "/fixture", sessionKey: "session", sessionEpoch: "epoch", clientSubmissionId: "submit", turnId: "turn" };
 const run = { sessionKey: "session", sessionEpoch: "epoch", turnId: "turn", runId: "run", parentRunId: null, attemptId: "attempt" };
@@ -33,7 +33,10 @@ function fixture() {
       result: { toolCalls: [], diagnostics: [], visibleText: "", actionReceipts: [receipt] } });
   };
   let receiptId = 0;
-  const repeated = (aggregate = state, reason = "already_rejected") => receipts({ calls: [call], aggregate, reason, workspace: "/fixture", visibleSourceTargets: [],
+  const repeated = (aggregate = state, reason = "already_rejected") => receipts({ calls: [call], aggregate,
+    completedIdentities: new Set(reason === "already_completed" ? [identity(call)] : []),
+    rejectedIdentities: new Set(reason === "already_rejected" ? [identity(call)] : []),
+    sourceAlreadyVisibleIdentities: new Set(), workspace: "/fixture", visibleSourceTargets: [],
     observed: new Set([identity(call)]), nextId: () => `rejected-${++receiptId}` })[0];
   return { append, mutation, reflect, repeated, get state() { return state; } };
 }

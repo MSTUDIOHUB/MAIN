@@ -42,11 +42,12 @@ const admission = loadTs("src/store/runtimeV2/executionProviderSurfaceRejection.
 const outcome = loadTs("src/store/runtimeV2/executionOutcome.ts");
 const { getCapsuleLiveActivitySnapshot } = loadTs("src/lib/capsuleLiveActivity.ts");
 
-test("a failed shell predecessor cannot be filtered away to release a later command", () => {
+for (const name of ["run_command", "write_file"]) test(`a failed ${name} cannot be filtered away to release a later effect`, () => {
   const p = ports(); let id = 0; p.nextId = prefix => `${prefix}-${++id}`;
-  const calls = [{ id: "failed", name: "run_command", arguments: { command: "missing-generator" } }, { id: "dependent", name: "run_command", arguments: { command: "consume-generated-file" } }];
+  const calls = ["failed", "dependent"].map(id => ({ id, name,
+    arguments: name === "run_command" ? { command: id } : { path: id + ".txt", content: id } }));
   const { runtimeV2ProviderToolCallIdentity } = loadTs("src/store/runtimeV2/providerToolSurface.ts");
-  const rejected = admission.rejectRuntimeV2FailedShellPredecessor({ ports: p, command: command("execute"), result: { toolCalls: calls, diagnostics: [] },
+  const rejected = admission.rejectRuntimeV2FailedPredecessor({ ports: p, accepted: [], command: command("execute"), result: { toolCalls: calls, diagnostics: [] },
     rejectedIdentities: new Set([runtimeV2ProviderToolCallIdentity(calls[0])]) });
   assert.equal(rejected.toolCalls.length, 0);
   assert.deepEqual(rejected.actionReceipts.map(item => item.status), ["rejected", "not_executed"]);
@@ -393,12 +394,34 @@ test("Execute action recovery still submits an advertised tool after a reasoning
   });
 });
 
+test("a direct Execute can recover from uninterrupted reasoning without imposing a wall deadline on useful output", async () => {
+  const tool = { type: "function", function: { name: "read_file", description: "read", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } };
+  await withStreamFixture("omlx", attempt => attempt === 1
+    ? { content: "", reasoningContent: "private", clientStopReason: "reasoning_only_timeout", toolCalls: [] }
+    : { content: "", finishReason: "tool_calls", toolCalls: [{ id: "r", name: "read_file", arguments: { path: "a.ts" } }] },
+  async (fixture, calls) => {
+    fixture.context.runtimeRunIntent = "execute";
+    const input = { live: fixture.live, ports: fixture, tools: [tool], textEnvelope: false, signal: new AbortController().signal };
+    const result = await request.requestRuntimeV2ProviderOnce({ ...input, command: command("execute") });
+    assert.equal(calls[0].options.reasoningOnlyTimeoutMs, 60_000);
+    assert.equal(calls[1].settings.reasoningRequest, "off");
+    assert.equal(calls[1].options.reasoningOnlyTimeoutMs, undefined);
+    assert.equal(result.toolCalls.length, 1);
+    assert.equal(result.reasoningActionScope, undefined, "a direct action cannot pin decoding on future tool calls");
+    await request.requestRuntimeV2ProviderOnce({ ...input, command: command("execute") });
+    await request.requestRuntimeV2ProviderOnce({ ...input, command: command("validate") });
+    assert.deepEqual(calls.map(c => c.settings.reasoningRequest), ["auto", "off", "auto", "auto"]);
+    assert.deepEqual(calls.slice(2).map(c => c.options.reasoningOnlyTimeoutMs), [60_000, 60_000]);
+  });
+});
+
 test("ordinary request modes delegate active reasoning to the provider output budget", async () => {
   for (const mode of ["execute", "validate", "chat", "analyze", "conclude"]) {
     await withStreamFixture("omlx", completedStream, async (fixture, calls) => {
       await request.requestRuntimeV2ProviderOnce({ live: fixture.live, ports: fixture, command: command(mode), tools: [], textEnvelope: false, toolChoice: null, signal: new AbortController().signal });
       assert.equal(calls[0].settings.reasoningRequest, "auto");
       assert.equal(calls[0].options.reasoningOnlyCharLimit, null, mode);
+      assert.equal(calls[0].options.reasoningOnlyTimeoutMs, undefined, mode);
     });
   }
 });
@@ -484,7 +507,8 @@ test("visible required-action recovery preserves settings for an adapter without
     const { feedback, authority } = assertOutboundRecoveryPair(calls[1].messages, "visible incomplete action draft");
     assert.match(feedback.content, /Submit the next required structured tool call\(s\) now/);
     assert.equal(calls[1].messages.at(-1), authority, "required-action authority follows the causal draft/feedback pair");
-    assert.match(authority.content, /requires exactly one structured action, and it must be read_file/);
+    assert.match(authority.content, /exactly 1 tool: read_file.*requires a structured tool call/);
+    assert.doesNotMatch(authority.content, /exactly one structured action/);
     assert.equal(calls[1].maxOutputTokens, requestPolicy.RUNTIME_V2_EXECUTION_RECOVERY_MAX_OUTPUT_TOKENS);
     assert.equal(result.toolCalls[0].name, "read_file");
   });
@@ -636,7 +660,7 @@ test(`complete ${mode} replies retain causal feedback on the actual wire without
     assert.equal(calls[0].messages[feedbackIndex - 1].content, reply);
     assert.match(calls[0].messages[feedbackIndex].content, /not empty/i);
     assert.match(calls[0].messages[feedbackIndex].content, /source.*(?:does not|not).*mutation|source.*not.*obligation/i);
-    assert.doesNotMatch(JSON.stringify(calls[0].messages), /exactly one structured action|submit the mutation now/i);
+    assert.doesNotMatch(JSON.stringify(calls[0].messages), /requires a structured tool call|exactly one structured action|submit the mutation now/i);
   });
 });
 }

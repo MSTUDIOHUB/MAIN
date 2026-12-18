@@ -55,6 +55,28 @@ type RuntimeV2MutationPreflightFailureKind =
   | "mutation_rejected"
   | "protocol_invalid";
 
+function canObserveTarget(ports: RuntimeV2ExecutionPortsInput, path: string) {
+  return !runtimeV2ToolCapabilityRestriction(ports, "read_file", { path }) &&
+    !runtimeV2ToolApprovalCapability(ports, "read_file", { path });
+}
+
+/** An already satisfied file operation needs no write. It cannot count as a
+ * mutation or provide source authority to a later call. */
+function preparationReceipt(
+  input: { ports: RuntimeV2ExecutionPortsInput; command: RuntimeV2Command; args: Record<string, unknown> },
+  toolName: "write_file" | "delete_workspace_path", target: string, message: string, reasonCode?: string,
+): RuntimeV2EventDraft {
+  const { ports, command, args } = input;
+  const status = reasonCode ? "blocked" : "succeeded";
+  const content = reasonCode ? message : JSON.stringify({ success: true, noOp: true, path: target, message });
+  recordToolResultHistory({ ports, command, toolName, target, status, content });
+  const completion = toolCompletionFor(ports, command, toolName, args, target, content, status,
+    reasonCode ? "protocol_invalid" : undefined, undefined, undefined, reasonCode);
+  return completion.type === "tool.completed" && !reasonCode
+    ? { ...completion, modelContent: content, ...(toolName === "delete_workspace_path" ? { observedAbsentDeleteTarget: target } : {}) }
+    : completion;
+}
+
 export async function prepareRuntimeV2DirectDelete(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
   readonly command: RuntimeV2Command;
@@ -65,24 +87,16 @@ export async function prepareRuntimeV2DirectDelete(input: {
   const { ports, command, args, signal } = input;
   const workspace = ports.context.runWorkspace || "";
   const target = workspace && normalizeValidationWorkspaceCwd(args.path, workspace);
-  const finish = (content: string, status: "succeeded" | "blocked", reasonCode?: string) => {
-    const observedTarget = target || input.target;
-    recordToolResultHistory({ ports, command, toolName: "delete_workspace_path", target: observedTarget, status, content });
-    const completion = toolCompletionFor(ports, command, "delete_workspace_path", args, observedTarget, content,
-      status, reasonCode ? "protocol_invalid" : undefined, undefined, undefined, reasonCode);
-    return completion.type === "tool.completed" && status === "succeeded"
-      ? { ...completion, observedAbsentDeleteTarget: observedTarget, modelContent: content }
-      : completion;
-  };
+  const finish = (message: string, reasonCode?: string) =>
+    preparationReceipt(input, "delete_workspace_path", target || input.target, message, reasonCode);
   if (!target || target === ".") {
-    return { completion: finish("Use the exact workspace-relative file listed in the delete contract.", "blocked", "invalid_delete_target") };
+    return { completion: finish("Use the exact workspace-relative file listed in the delete contract.", "invalid_delete_target") };
   }
-  const readArgs = { path: target };
-  if (!runtimeV2ToolCapabilityRestriction(ports, "read_file", readArgs) && !runtimeV2ToolApprovalCapability(ports, "read_file", readArgs)) {
+  if (canObserveTarget(ports, target)) {
     const absent = await observeWorktreeAbsence(workspace, [target]).then(paths => Array.isArray(paths) && paths.includes(target), () => false);
     signal.throwIfAborted();
     if (absent) {
-      return { completion: finish(JSON.stringify({ success: true, noOp: true, path: target, message: "The target is already absent." }), "succeeded") };
+      return { completion: finish("The target is already absent.") };
     }
   }
   const lease = validateRuntimeV2MutationLease({
@@ -94,7 +108,7 @@ export async function prepareRuntimeV2DirectDelete(input: {
     toolName: "delete_workspace_path", unexpectedTargets: lease?.unexpectedTargets.length ? lease.unexpectedTargets : [target],
     leaseTargets: lease?.leases.map(entry => entry.target) || [],
   });
-  return { completion: finish(content, "blocked", lease?.reasonCode || "mutation_source_lease_missing") };
+  return { completion: finish(content, lease?.reasonCode || "mutation_source_lease_missing") };
 }
 
 /** Build the single canonical rejection receipt consumed by provider history,
@@ -151,6 +165,7 @@ export async function prepareRuntimeV2Mutation(input: {
   const leases = input.toolName === "replace_in_file" || input.toolName === "apply_patch"
     ? runtimeV2MutationLeases(input.ports, String(input.command.payload.toolCallId || ""))
     : [];
+  const preparedSources = new Map<string, string>();
   const changedSources = new Map<string, string>();
   const preflight = await preflightWorkspaceMutation({
     toolName: input.toolName,
@@ -199,6 +214,7 @@ export async function prepareRuntimeV2Mutation(input: {
         changedSources.set(path, current);
         throw new Error("Source version changed before mutation preparation.");
       }
+      preparedSources.set(path, current);
       return current;
     },
     probeFileAvailability: async (path) => {
@@ -216,6 +232,9 @@ export async function prepareRuntimeV2Mutation(input: {
       maxResults: 80,
     }, workspace),
   });
+  if (preflight.reason === "identical_content" && preflight.path && canObserveTarget(input.ports, preflight.path)) {
+    return { allowed: false, completion: preparationReceipt(input, "write_file", preflight.path, "The file already has this content.") };
+  }
   if (!preflight.ok || changedSources.size > 0) {
     const rejectedActionIdentity =
       runtimeV2ProviderToolCallIdentity({
@@ -295,6 +314,7 @@ export async function prepareRuntimeV2Mutation(input: {
       ),
     };
   }
+  input.toolExecutionOptions.preparedSources = preparedSources;
   try {
     return {
       allowed: true,
@@ -303,7 +323,7 @@ export async function prepareRuntimeV2Mutation(input: {
         input.toolName,
         input.args,
         {
-          workspace,
+          workspace, preparedSources,
           sessionKey: input.ports.context.runSessionKey,
         },
       ),

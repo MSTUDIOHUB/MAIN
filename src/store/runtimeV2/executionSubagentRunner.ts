@@ -43,10 +43,7 @@ import {
   isRuntimeV2ValidationPassed,
   runtimeV2ValidationEvidenceVersion,
 } from "./executionEvidence";
-import {
-  buildRuntimeV2SubagentContextCapsule,
-  runtimeV2SubagentInheritedSourceTargets,
-} from "./executionSubagentContext";
+import { buildRuntimeV2SubagentContextCapsule } from "./executionSubagentContext";
 import { stageRuntimeV2ChildMutation } from "./executionSubagentMutation";
 import {
   allAllowedTargetsStaged,
@@ -139,27 +136,6 @@ async function childToolAllowed(input: {
   )).allowed;
 }
 
-function pathsOverlap(left: string, right: string): boolean {
-  const normalize = (value: string) =>
-    value.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/$/, "");
-  const a = normalize(left);
-  const b = normalize(right);
-  return !a || !b || a === "." || b === "." ||
-    a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
-}
-
-function inheritedReviewEvidence(
-  ports: RuntimeV2ExecutionPortsInput,
-  job: RuntimeV2SubagentJob,
-): RuntimeV2EvidenceReference[] {
-  if (job.taskKind !== "review") return [];
-  return (aggregateForCurrentTurn(ports)?.evidence || [])
-    .filter((evidence) =>
-      job.allowedPaths.some((path) => pathsOverlap(evidence.target, path))
-    )
-    .slice(-16);
-}
-
 async function runRuntimeV2Child(input: {
   readonly job: RuntimeV2SubagentJob;
   readonly ports: RuntimeV2ExecutionPortsInput;
@@ -177,11 +153,12 @@ async function runRuntimeV2Child(input: {
     input.ports.context.projectBaselineContext,
     input.ports.context.runWorkspace || "",
   ) ? input.ports.context.projectBaselineContext : null;
-  const context = buildRuntimeV2SubagentContextCapsule({
+  const effectFacts = deriveRuntimeV2ProviderEffectFacts(aggregate);
+  const { context, inheritedEvidence, sourceTargets } = buildRuntimeV2SubagentContextCapsule({
     aggregate,
     job: input.job,
     messages: input.ports.live.messages,
-    effectFacts: deriveRuntimeV2ProviderEffectFacts(aggregate),
+    effectFacts,
     workspace: input.ports.context.runWorkspace || "",
     projectBaselineContext,
     contextBudget:
@@ -214,7 +191,7 @@ async function runRuntimeV2Child(input: {
         : "You are a read-only child of the current MAIN turn.",
       `Task kind: ${input.job.taskKind || "explore"}`,
       `Access mode: ${input.job.accessMode || "read"}`,
-      `Role: ${input.job.role || (input.job.taskKind === "implement" ? "implementation owner" : "read-only reviewer")}`,
+      input.job.role ? `Role: ${input.job.role}` : "",
       `Allowed paths: ${input.job.allowedPaths.join(", ")}`,
       input.job.implementationOperation
         ? `Implementation operation: ${input.job.implementationOperation}`
@@ -232,7 +209,7 @@ async function runRuntimeV2Child(input: {
         ? "You may stage coherent mutation calls matching the assigned operation and exclusive allowed_paths (one multi-file patch or one staged call per target file). Runtime stages each transaction without changing the live workspace; once every target is staged after CHILD_MUTATION_STAGED, cite its evidence ids and conclude. Do not broaden or redesign the parent plan."
         : input.job.taskKind === "review"
           ? "Read only. Focus on the assigned question in the allowed files. (1) Spec compliance — verify the objective and acceptance criteria against source. (2) Code quality — check relevant contracts, edge cases and test coverage. Prioritize material findings. Give one short line per finding with [BLOCKING] for confirmed contract or acceptance failures, [ADVISORY] otherwise, and cite an exact source path or evidence ID on that line. Flag missing scope or external version checks for the parent. Avoid speculative recommendations."
-          : "This child is read-only. Never request or simulate file changes.",
+          : "Report findings and proposed changes for the parent to act on.",
       input.job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN
         ? "Read the assigned source file yourself before drawing a conclusion and cite its source receipt. Keep findings advisory and scoped to the exact file."
         : "Use the parent context as current context; do not reread an unchanged fact merely to reconstruct the task.",
@@ -253,9 +230,7 @@ async function runRuntimeV2Child(input: {
             input.ports.context.workspaceInstructionContext,
           ].join("\n")
         : "",
-      renderProjectBaselineContext(
-        projectBaselineContext,
-      ),
+      renderProjectBaselineContext(projectBaselineContext, undefined, !effectFacts.workspaceMayHaveChanged),
       renderSkillCatalogContext(
         input.ports.context.skillCatalog,
         skillCatalogContextCharBudget(
@@ -272,18 +247,10 @@ async function runRuntimeV2Child(input: {
     role: "user",
     content: input.job.objective,
   }];
-  const inheritedEvidence = inheritedReviewEvidence(input.ports, input.job);
   const evidence: RuntimeV2EvidenceReference[] = [];
   const sourceEvidenceIds = new Set<string>();
   const stagedMutations: RuntimeV2StagedChildMutation[] = [];
-  const observedTargets = new Set(
-    runtimeV2SubagentInheritedSourceTargets({
-      messages: input.ports.live.messages,
-      effectFacts: deriveRuntimeV2ProviderEffectFacts(aggregate),
-      workspace: input.ports.context.runWorkspace || "",
-      allowedPaths: input.job.allowedPaths,
-    }).map(normalizedRuntimeV2SubagentPath),
-  );
+  const observedTargets = new Set(sourceTargets.map(normalizedRuntimeV2SubagentPath));
   const fingerprints = new Set(
     inheritedEvidence.map((item) =>
       `${item.kind}:${item.target}:${item.version || "unversioned"}`

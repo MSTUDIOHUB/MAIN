@@ -57,15 +57,13 @@ import {
   resolvePreliminaryRuntimeV2ReadShare,
 } from "./executionBatchReadBudget";
 import {
-  buildRuntimeV2RepeatedActionReceipts,
-  runtimeV2DeferredToolReceipts,
-  runtimeV2RepeatedBatchOutcome,
+  buildRuntimeV2UnexecutedActionReceipts,
 } from "./executionProviderFeedback";
 import {
   rejectRuntimeV2InvalidCorrectiveSourceRead,
   rejectRuntimeV2InvalidProviderToolArguments,
   rejectRuntimeV2UnexpectedProviderTool,
-  rejectRuntimeV2FailedShellPredecessor,
+  rejectRuntimeV2FailedPredecessor,
   rejectRuntimeV2MixedQuestionBatch,
 } from "./executionProviderSurfaceRejection";
 import { providerAssistantHistory, withProviderToolCallIds } from "./providerChatHistory";
@@ -158,7 +156,7 @@ export function createRuntimeV2ProviderPort(
         // Therefore the current supported transport is never interrupted by a
         // shorter adapter retry timer.
         try {
-          const { reasoningActionScope, nextRequestReadBudget, ...providerResult } = await executeRuntimeV2ProviderWithDeadline<Awaited<ReturnType<typeof requestRuntimeV2ProviderOnce>>>({
+          const { reasoningActionScope, nextRequestReadBudget, canConcludeWithProse, ...providerResult } = await executeRuntimeV2ProviderWithDeadline<Awaited<ReturnType<typeof requestRuntimeV2ProviderOnce>>>({
             ports: input,
             command,
             requestDeadlineAt,
@@ -215,17 +213,12 @@ export function createRuntimeV2ProviderPort(
               diagnostic.code === "output_truncated"
             )
           ) {
-            const responseMode = String(
-              command.payload.mode || "",
-            ).trim();
             const protocolError = runtimeV2ProviderProtocolError({
               ports: input,
               command,
               code: "output_truncated",
               requestedToolNames: [],
               allowedToolNames,
-              detail:
-                "The provider output reached its token limit before it produced a complete structured action or conclusion.",
             });
             appendRuntimeV2ProviderFeedbackHistory(input.live, {
               // A length-truncated draft is not a conclusion and often
@@ -233,13 +226,8 @@ export function createRuntimeV2ProviderPort(
               // transport fact so the retry does not inflate its own prompt.
               visibleText: "",
               code: "output_truncated",
-              feedback: [
-                protocolError.message,
-                ["conclude", "analyze", "chat"].includes(responseMode)
-                  ? "Return only a concise complete evidence-backed answer within the current output budget."
-                  : "Continue from the committed source and submit exactly one allowed structured tool call without narration.",
-                `Allowed tools: ${allowedToolNames.join(", ")}.`,
-              ].join("\n"),
+              // The next request owns its tool list and action requirements.
+              feedback: protocolError.message,
             });
             throw protocolError;
           }
@@ -387,40 +375,35 @@ export function createRuntimeV2ProviderPort(
               sourceAlreadyVisibleIdentities.add(identity);
             }
           }
-          const failedPredecessor = rejectRuntimeV2FailedShellPredecessor({ ports: input, command, result, rejectedIdentities });
-          if (failedPredecessor) return failedPredecessor;
           const batch = boundRuntimeV2ProviderToolCalls(
             schedulingCalls,
             completedIdentities,
             rejectedIdentities,
             {
-              allowMixedObservationShellBatch: true,
+              allowSequentialEffects: true,
               maxSpawnSubagents:
                 Number(command.payload.remainingSubagentCapacity) > 0
                   ? schedulingCalls.filter((call) => call.name === "spawn_subagent").length
                   : 0,
             },
           );
-          const runtimeRejectedReason = runtimeV2RepeatedBatchOutcome({
-            batchSelection: batch.selection,
-            schedulingCalls,
-            sourceAlreadyVisibleIdentities,
-            identityOf: runtimeV2ProviderToolCallIdentity,
+          const failedPredecessor = rejectRuntimeV2FailedPredecessor({
+            ports: input, command, result, rejectedIdentities, accepted: batch.accepted,
           });
-          if (runtimeRejectedReason) {
-            const rejectedCall = schedulingCalls[0]!;
-            const actionIdentity = runtimeV2ProviderToolCallIdentity(rejectedCall);
-            const actionReceipts = buildRuntimeV2RepeatedActionReceipts({
-              calls: schedulingCalls,
-              aggregate: aggregateForCurrentTurn(input),
-              reason: runtimeRejectedReason,
-              sourceAlreadyVisibleIdentities,
+          if (failedPredecessor) return failedPredecessor;
+          const skippedReceipts = (calls: typeof schedulingCalls, idScope: string) =>
+            buildRuntimeV2UnexecutedActionReceipts({
+              calls, aggregate: aggregateForCurrentTurn(input),
+              completedIdentities, rejectedIdentities, sourceAlreadyVisibleIdentities,
               workspace: input.context.runWorkspace || "",
               visibleSourceTargets: input.live.latestProviderRequestSourceCoverage.map(coverage => coverage.target),
               observed: input.live.latestProviderRequestRejectedIdentities,
-              nextId: () => input.nextId("provider-rejected-tool-call"),
+              nextId: () => input.nextId(idScope),
             });
-            const resolvedReason = actionReceipts[0]?.reasonCode || runtimeRejectedReason;
+          if (batch.selection === "all_attempted" || batch.selection === "all_rejected") {
+            const actionReceipts = skippedReceipts(schedulingCalls, "provider-rejected-tool-call");
+            const { call: rejectedCall, actionIdentity, reasonCode: resolvedReason } =
+              actionReceipts.find(receipt => receipt.status === "rejected") || actionReceipts[0]!;
             const feedback = actionReceipts.map(receipt => receipt.feedback).join("\n");
             result = withProviderToolCallIds({
               ...result,
@@ -471,11 +454,7 @@ export function createRuntimeV2ProviderPort(
           const parallelReadCount = runtimeV2ParallelReadCount(scopedCalls);
           scopedCalls.forEach((call) => { input.live.parallelReadCountByToolCallId.set(call.id, parallelReadCount); });
           const deferredReceipts = discardedCalls.length
-            ? runtimeV2DeferredToolReceipts({
-                calls: discardedCalls, nextId: () => input.nextId("provider-deferred-tool-call"),
-                workspace: input.context.runWorkspace || "", sourceAlreadyVisibleIdentities,
-                observed: input.live.latestProviderRequestRejectedIdentities,
-              })
+            ? skippedReceipts(discardedCalls, "provider-deferred-tool-call")
             : undefined;
           result = withProviderToolCallIds({
             ...result,
@@ -489,7 +468,7 @@ export function createRuntimeV2ProviderPort(
             const covered = coveredReads[index];
             if (covered) input.live.coveredReadToolResults.set(call.id, covered);
           });
-          rememberRuntimeV2ProviderResult(input, result, command, tools);
+          rememberRuntimeV2ProviderResult(input, result, command, tools, canConcludeWithProse);
           input.logStoreEvent("runtime_v2_provider_result", {
             turnId: command.run.turnId,
             runId: command.run.runId,

@@ -36,42 +36,42 @@ export function recordRuntimeV2JoinedChildAnchor(
   const cited = new Set(findings.flatMap(finding => finding.evidenceIds));
   const deliveredIds = new Set(result.evidence.map(item => item.id).filter(id => !proposed || cited.has(id)));
   const evidenceIds = [...deliveredIds];
-  const header = [`Handle: ${runtimeV2SubagentModelHandle(job)}`, `Status: ${result.status}`];
+  const status = `Status: ${result.status} (${job.accessMode === "write" ? "implementation" : "read-only report"})`;
+  const header = [`Handle: ${runtimeV2SubagentModelHandle(job)}`, status];
   if (proposed && !evidenceIds.length) {
     return { contextEntryId, evidenceIds, delivered: false, citationPrefix: undefined, toolContent: header.join("\n") };
   }
 
-  let citationPrefix: string | undefined;
+  const labels: string[] = [];
   let blocking = false;
   const lines = findings.flatMap((finding, index) => {
     const label = runtimeV2SubagentFindingLabel(prefix, index, finding.evidenceIds, deliveredIds);
     const ids = finding.evidenceIds.filter(id => deliveredIds.has(id));
     if (proposed && !ids.length) return [];
     if (!label && job.taskKind !== "review" && !proposed) return [];
-    if (label) citationPrefix = prefix;
+    if (label) labels.push(label.trim());
     const severity = automaticReview ? "advisory" :
       finding.severity || (/\[BLOCKING\]/i.test(finding.statement) ? "blocking" : "advisory");
     const findingId = finding.id?.trim() || `${job.id}:f${index + 1}`;
     const review = !reportOnly && job.taskKind === "review";
     if (review && severity === "blocking") blocking = true;
     const resolution = review ? `finding_id=${findingId} ` : "";
-    const refs = !reportOnly && ids.length ? ` (evidence: ${ids.join(", ")})` : "";
+    const refs = !reportOnly && !label && ids.length ? ` (evidence: ${ids.join(", ")})` : "";
     return [`- ${label}${resolution}[${severity.toUpperCase()}] ${finding.statement}${refs}`];
   });
-  const citation = citationPrefix
-    ? "Cite only findings you actually use. Copy each full bracketed reference next to the claim, repeating the prefix every time. Never use ranges, ellipses or abbreviated references."
-    : !reportOnly && evidenceIds.length
+  const citationPrefix = labels.length ? prefix : undefined;
+  const citation = !citationPrefix && !reportOnly && evidenceIds.length
     ? "When relying on a child fact, explicitly cite its exact evidence id in the next structured action or final answer."
     : "";
   const details = [
-    ...(!reportOnly || !citationPrefix ? [`Evidence ids: ${evidenceIds.join(", ") || "none"}`] : []),
+    ...(!citationPrefix ? [`Evidence ids: ${evidenceIds.join(", ") || "none"}`] : []),
     ...(!proposed && !(reportOnly && citationPrefix) ? [`Report: ${result.summary}`] : []),
     ...(lines.length ? ["Findings:", ...lines] : []),
     citation,
   ].filter(Boolean);
   const content = [
     `Scope: ${job.scopeKey} (${job.allowedPaths.join(", ")})`,
-    `Status: ${result.status}`,
+    status,
     ...details,
     reportOnly && lines.length
       ? "Verify material findings with available read-only tools as needed. Give exact locations, severity and evidence for confirmed issues. Identify uncertainty and describe possible changes as recommendations."
@@ -85,7 +85,9 @@ export function recordRuntimeV2JoinedChildAnchor(
   return {
     contextEntryId, evidenceIds, delivered,
     citationPrefix: delivered ? citationPrefix : undefined,
-    toolContent: [...header, ...details].join("\n"),
+    toolContent: delivered && citationPrefix
+      ? [...header, `Findings in the child report: ${labels.join(" ")}`].join("\n")
+      : [...header, ...details].join("\n"),
   };
 }
 

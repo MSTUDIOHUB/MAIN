@@ -68,12 +68,6 @@ export function reconcileRuntimeV2TimelineBlocks(
       const outcome = completion ? runtimeV2ToolOutcomePresentation(completion, language) : undefined;
       const notExecuted = outcome?.toolOutcome === "not_executed";
       const blocked = outcome?.toolOutcome === "blocked";
-      const scheduledArgs = block.toolCallId
-        ? aggregate.events.find((event): event is Extract<typeof event, { type: "command.scheduled" }> =>
-            event.type === "command.scheduled" && event.command.idempotencyKey === block.toolCallId)?.command.payload.arguments as Record<string, unknown> | undefined
-        : undefined;
-      const subagentPathLimitHit = terminalFailed && scheduledArgs && [scheduledArgs.allowed_paths, scheduledArgs.required_paths]
-        .some((value) => typeof value === "string" && value.split(",").map((s) => s.trim()).filter(Boolean).length > 6);
       const fallbackMessage = notExecuted
         ? language === "zh" ? "该验证未执行，没有产生通过或失败结果。" : "This validator was not executed and produced no pass or failure result."
         : terminalFailed
@@ -81,13 +75,9 @@ export function reconcileRuntimeV2TimelineBlocks(
           ? language === "zh"
             ? "有限验证未通过；运行时已保留真实失败输出供后续修复。"
             : "Validation did not pass; Runtime retained the real failure output for the next repair."
-          : subagentPathLimitHit
-            ? language === "zh"
-              ? "子智能体单次路径超出 6 个上限，需按模块拆分后派发。"
-              : "Subagent path scope exceeded the 6-path limit; split across multiple subagents."
-            : language === "zh"
-              ? "该结构化工具动作未成功完成。"
-              : "The structured tool action did not complete successfully."
+          : language === "zh"
+            ? "该结构化工具动作未成功完成。"
+            : "The structured tool action did not complete successfully."
         : "";
       return [{
         ...block,
@@ -124,20 +114,7 @@ export function reconcileRuntimeV2TimelineBlocks(
           (event.type === "command.completed" || event.type === "tool.completed") &&
           event.idempotencyKey === block.toolCallId,
       );
-      const fromCode = describeWorkspaceToolFailure(completedEvt?.failureReasonCode, language)?.cardMessage;
-      if (fromCode) return fromCode;
-      const cmd = aggregate.events.find((event): event is Extract<typeof event, { type: "command.scheduled" }> =>
-        event.type === "command.scheduled" && event.command.idempotencyKey === block.toolCallId)?.command;
-      const rawTasks = Array.isArray(cmd?.payload.tasks) ? cmd.payload.tasks : [];
-      const overLimit = rawTasks.some((task: any) =>
-        Array.isArray(task?.allowedPaths) && task.allowedPaths.length > 6
-      );
-      if (overLimit) {
-        return language === "zh"
-          ? "子智能体单次路径超出 6 个上限，需按模块拆分后派发。"
-          : "Subagent path scope exceeded the 6-path limit; split across multiple subagents.";
-      }
-      return undefined;
+      return describeWorkspaceToolFailure(completedEvt?.failureReasonCode, language)?.cardMessage;
     })();
     return [{
       ...block,

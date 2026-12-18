@@ -15,9 +15,9 @@ test("the Plan interview tells the model how to use preferred read-only collabor
     turnInputContextSignals: { subagentPreference: "preferred", subagentRequirement: "optional" },
   };
   const [system] = planDocumentMessages(context, "Investigate the behavior and plan a fix.");
-  assert.match(system.content, /enabled collaboration\. Decide whether it would help/);
-  assert.match(system.content, /bounded read-only/);
-  assert.match(system.content, /independent.+overlap/);
+  assert.match(system.content, /user prefers parallel work.*spawn_subagent early/i);
+  assert.match(system.content, /exact paths.*child work is read-only/i);
+  assert.match(system.content, /delegation remains optional.*parent continues independent work/i);
   assert.doesNotMatch(system.content, /implementation child|stages one transaction|explicitly requires delegation/);
 
   const names = selectPlanModelTools({

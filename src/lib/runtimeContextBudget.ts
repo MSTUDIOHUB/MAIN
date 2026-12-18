@@ -374,6 +374,7 @@ export function boundRuntimeMessageGroupsToInputBudget(
   options: {
     readonly priorityToolCallIds?: ReadonlySet<string>;
     readonly priorityMessages?: ReadonlySet<AgentMessage>;
+    readonly secondaryMessages?: ReadonlySet<AgentMessage>;
     readonly measureMessages?: (messages: AgentMessage[]) => number;
   } = {},
 ): AgentMessage[] {
@@ -407,24 +408,31 @@ export function boundRuntimeMessageGroupsToInputBudget(
     const objectiveGroup = [...userGroups].reverse().find(group => !group[0]?.runtimeGuidanceId);
     if (objectiveGroup) protectedGroups.add(objectiveGroup);
   }
-  const latestToolGroup = [...groups].reverse().find((group) => group[0]?.tool_calls?.length);
+  const primary = [...groups].reverse().filter(group => !options.secondaryMessages?.has(group[0]!));
+  const latestToolGroup = primary.find(group => group[0]?.tool_calls?.length);
   if (latestToolGroup) protectedGroups.add(latestToolGroup);
-  const latestContentGroup = [...groups].reverse().find((group) => group[0]?.role !== "system");
+  const latestContentGroup = primary.find(group => group[0]?.role !== "system");
   if (latestContentGroup) protectedGroups.add(latestContentGroup);
-  let result = [...messages];
+  if (measureMessages([...messages]) <= budget) return [...messages];
   // The selected narrative is still evictable and cannot displace exact
   // source or Skill receipt pairs under the same hard token bound.
   const groupPriority = (group: AgentMessage[]): number => {
     const first = group[0]!;
     if (first.tool_calls?.some(call => options.priorityToolCallIds?.has(call.id))) return 2;
+    if (options.secondaryMessages?.has(first)) return -1;
     return options.priorityMessages?.has(first) ? 1 : 0;
   };
-  const evictionOrder = [...groups].sort((left, right) => groupPriority(left) - groupPriority(right));
-  for (const group of evictionOrder) {
-    if (measureMessages(result) <= budget) return result;
-    if (protectedGroups.has(group)) continue;
-    const removed = new Set(group);
-    result = result.filter((message) => !removed.has(message));
+  // Fit whole pairs by relevance and recency. A large batch that cannot
+  // fit should not evict smaller, older receipts that still can.
+  const retained = new Set([...protectedGroups].flat());
+  let result = messages.filter(message => retained.has(message));
+  const candidates = groups.filter(group => !protectedGroups.has(group)).reverse()
+    .sort((left, right) => groupPriority(right) - groupPriority(left));
+  for (const group of candidates) {
+    const candidate = messages.filter(message => retained.has(message) || group.includes(message));
+    if (measureMessages(candidate) > budget) continue;
+    for (const message of group) retained.add(message);
+    result = candidate;
   }
   if (measureMessages(result) > budget) {
     throw new RuntimeContextBudgetExceededError(

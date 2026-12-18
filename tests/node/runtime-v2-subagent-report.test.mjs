@@ -66,10 +66,10 @@ function loadTs(relativePath, mocks = {}) {
   return module.exports;
 }
 
-const reportApi = loadTs("src/lib/runtime-v2/subagentReport.ts");
 const contractsApi = loadTs("src/lib/runtime-v2/contracts.ts");
+const reportApi = loadTs("src/lib/runtime-v2/subagentReport.ts", { "./contracts": contractsApi });
 const handoffApi = loadTs("src/lib/runtime-v2/subagentHandoff.ts", { "./subagentReport": reportApi, "./contracts": contractsApi });
-const subagentApi = loadTs("src/lib/runtime-v2/subagents.ts");
+const subagentApi = loadTs("src/lib/runtime-v2/subagents.ts", { "./contracts": contractsApi });
 const evidence = Array.from({ length: 35 }, (_, index) => ({
   id: `child:source:E${index + 1}`,
   kind: "subagent",
@@ -253,9 +253,22 @@ test("unversioned, mixed-unversioned and inherited-only paths keep the exact id 
     summary: "Confirmed src/main.js.", evidence: [], inheritedEvidence: [inherited],
   }), /RUNTIME_V2_SUBAGENT_REPORT_INVALID:finding_incomplete:0/, "kind=source alone does not establish read_file origin");
   const inheritedReport = reportApi.compileRuntimeV2SubagentTextReport({
-    summary: `Confirmed (${inherited.id}).`, evidence: [], inheritedEvidence: [inherited],
+    summary: `Confirmed (parent:${inherited.id}).`, evidence: [], inheritedEvidence: [inherited],
   });
   assert.deepEqual(inheritedReport.findings[0].evidenceIds, [inherited.id]);
+});
+
+test("a short child citation cannot attach unrelated parent evidence with the same ordinal", () => {
+  const child = { ...evidence[0], id: "child:job:E2", target: "src/child.js" };
+  const parent = { ...evidence[0], id: "E2", target: "src/other.js" };
+  const cite = (summary) => reportApi.compileRuntimeV2SubagentTextReport({
+    summary, evidence: [child], inheritedEvidence: [parent], sourceEvidence: [child],
+  }).findings[0].evidenceIds;
+  assert.deepEqual(cite("src/child.js (E2)"), [child.id]);
+  assert.deepEqual(cite("child:job:E2"), [child.id]);
+  assert.deepEqual(cite("src/child.js (parent:E2)"), [child.id, parent.id]);
+  assert.deepEqual(cite("See parent:E2."), [parent.id]);
+  assert.throws(() => cite("See E2."), /finding_incomplete/);
 });
 
 test("path compilation delivers real ids but parent adoption still requires explicit use", () => {
@@ -612,9 +625,8 @@ test("executionSubagentRunner performs 1-shot report repair after multi-chunk re
     });
     assert.equal(repairMessages[1].role, "user");
     assert.match(repairMessages[1].content, /without calling new tools/i);
-    assert.match(repairMessages[1].content, /src\/main\.js/);
-    assert.ok(repairMessages[1].content.includes(expectedE1));
-    assert.ok(repairMessages[1].content.includes(expectedE2));
+    assert.equal(repairMessages[1].content.match(/src\/main\.js/g)?.length, 1);
+    assert.doesNotMatch(repairMessages[1].content, /Available evidence IDs:/);
 
     const repairEvent = f.events.find((item) => item.type === "runtime_v2_subagent_report_repair_requested");
     assert.deepEqual(repairEvent?.payload, {
@@ -735,12 +747,10 @@ test("executionSubagentRunner bounds report repair to a single retry and degrade
   }
 });
 
-test("executionSubagentRunner skips empty assistant message on summary_missing and caps listed sources at 20", async () => {
+test("executionSubagentRunner skips empty assistant messages and gives each short source a complete reference", async () => {
   const f = createRunnerFixture({ allowedPaths: ["src"] });
   const { runtimeV2ChildEvidenceId } = loadWorkspaceTs(path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"));
   const expectedE1 = runtimeV2ChildEvidenceId(f.job, 1);
-  const expectedE20 = runtimeV2ChildEvidenceId(f.job, 20);
-  const expectedE21 = runtimeV2ChildEvidenceId(f.job, 21);
   const expectedE22 = runtimeV2ChildEvidenceId(f.job, 22);
   const originalRequest = f.childProvider.requestRuntimeV2ChildStep;
   const originalExecute = f.executor.executeTool;
@@ -785,13 +795,28 @@ test("executionSubagentRunner skips empty assistant message on summary_missing a
     assert.equal(repairUserMessage.role, "user");
     assert.match(repairUserMessage.content, /Available read source paths: /);
     assert.match(repairUserMessage.content, /src\/file-20\.ts/);
-    assert.doesNotMatch(repairUserMessage.content, /src\/file-21\.ts/);
-    assert.ok(repairUserMessage.content.includes(expectedE20));
-    assert.equal(repairUserMessage.content.includes(expectedE21), false);
+    assert.match(repairUserMessage.content, /src\/file-22\.ts/);
+    assert.doesNotMatch(repairUserMessage.content, /Available evidence IDs:/);
   } finally {
     f.childProvider.requestRuntimeV2ChildStep = originalRequest;
     f.executor.executeTool = originalExecute;
   }
+});
+
+test("repair citations keep inherited IDs distinct from read paths and never split a reference", () => {
+  const evidence = Array.from({length: 24}, (_, n) => ({
+    id: `child-${n}`, version: "1", target: `src/${"x".repeat(400)}${n}.js`,
+  }));
+  const prompt = reportApi.buildRuntimeV2SubagentReportRepairPrompt({
+    evidence, inheritedEvidence: [{ id: "parent-1", version: "1", target: "src/parent.js" }],
+    sourceEvidenceIds: new Set(evidence.map(item => item.id)), hasPreviousSummary: true,
+  });
+  const paths = prompt.split("Available read source paths: ")[1].split("\n")[0].split(", ");
+  assert.ok(paths.length > 0 && paths.length < evidence.length);
+  assert.ok(paths.join(", ").length <= contractsApi.RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS);
+  assert.deepEqual(paths, evidence.slice(0, paths.length).map(item => item.target));
+  assert.match(prompt, /Available evidence IDs: parent:parent-1/);
+  assert.doesNotMatch(prompt, /parent.js|child-0/);
 });
 
 test("executionSubagentRunner omits read source paths on non-read_file evidence and recovers via evidence ID", async () => {

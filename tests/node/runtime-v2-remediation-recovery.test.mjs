@@ -110,7 +110,7 @@ test("checkpoint restore preserves pending blocking review findings, conditional
   });
   const poolMutationEv = { id: "m-pool", kind: "mutation", target: "Assets/Pool.cs", version: "sha256-" + "1".repeat(64) };
   const report = kernel.compileRuntimeV2SubagentTextReport({
-    summary: "[BLOCKING] Assets/Pool.cs: Missing type base (m-pool).",
+    summary: "[BLOCKING] Assets/Pool.cs: Missing type base (parent:m-pool).",
     evidence: [{ id: "rev-1-ev", kind: "subagent", target: "Assets/Pool.cs", version: "sha256-" + "1".repeat(64) }],
     inheritedEvidence: [poolMutationEv],
   });
@@ -207,13 +207,10 @@ test("checkpoint restore preserves pending blocking review findings, conditional
   const baseTokens = estimateMessagesTokens([{ role: "assistant", content: "" }]);
   const replayTokens = estimateMessagesTokens([{ role: "assistant", content: "", providerAssistantReplay: replayStub }]);
   assert.ok(replayTokens > baseTokens, "estimateMessagesTokens counts providerAssistantReplay.reasoningContent");
+  const { deriveRuntimeV2ProviderEffectFacts } = load("src/store/runtimeV2/executionProviderEffectFacts.ts");
   const decisionView = buildRuntimeV2DecisionView(rejectedMutationMessages, {
-    committedMutationTargetsByToolCallId: new Map(),
-    failedValidationToolCallIds: new Set(),
+    ...deriveRuntimeV2ProviderEffectFacts(null),
     correctiveMutationFailureToolCallIds: new Set(["tc-fail"]),
-    correctiveMutationRequirementsByToolCallId: new Map(),
-    replayedToolCallIds: new Set(),
-    sourceObservationsByToolCallId: new Map(),
   });
   const compactedAssistant = decisionView.find((m) => m.role === "assistant" && m.tool_calls?.length);
   assert.equal(compactedAssistant.providerAssistantReplay, undefined, "redacting corrective failure clears providerAssistantReplay");

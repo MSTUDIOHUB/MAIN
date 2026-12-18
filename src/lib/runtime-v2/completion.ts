@@ -17,6 +17,7 @@ import {
   isRuntimeV2ReadOnlyToolName,
   MAIN_SELF_CONTROL_WRITE_TOOL_NAMES,
   RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES,
+  RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES,
 } from "./workspaceReadPolicy";
 import { analyzeValidationCommand } from "../validationContract";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
@@ -78,15 +79,23 @@ function matchedRequestedOperation(requirement: RequestedOperation | undefined, 
   return "requested";
 }
 
+/** Use the same accepted receipts for routing and for settlement. */
+export function runtimeV2CommandToolAvailable(request: RequestedOperation, available: (name: string) => boolean): boolean {
+  return available("run_command") || [...RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES].some(name =>
+    matchedRequestedOperation(request, name, {}) !== null && available(name));
+}
+
 type WebGap = "search" | "sources" | "incomplete" | "unverified" | "disabled";
 
 /** One canonical action frontier shared by command and mutation completion.
  * No control-plane receipt or skipped sibling can manufacture an effect. */
+type ActionReceipt = Extract<TurnAggregateV1["events"][number], { type: "tool.completed" | "validation.completed" }>;
+
 function completedRuntimeV2ActionFacts(
   aggregate: TurnAggregateV1,
   afterSequence = -1,
   requirement?: RequestedOperation,
-): { hasOperation: boolean; allSettled: boolean; webGap?: WebGap; lookupFailed?: boolean } {
+): { hasOperation: boolean; allSettled: boolean; unsettled?: ActionReceipt; webGap?: WebGap; lookupFailed?: boolean } {
   if (!aggregate.run) return { hasOperation: false, allSettled: false };
 
   // Unlike recovery fingerprints, this key preserves every normalized tool
@@ -100,7 +109,7 @@ function completedRuntimeV2ActionFacts(
   const commands = new Map<string, { key: string; name: string; args: Readonly<Record<string, unknown>>; readOnly: boolean }>();
   const completedKeys = new Set<string>();
   const results = new Map<string, {
-    settled: boolean; operation: string | null;
+    settled: boolean; operation: string | null; receipt: ActionReceipt;
     webSource?: number; webMiss?: number; failedLookup?: boolean; unusable?: boolean;
   }>();
   const webRequest = requirement?.channel === "network" && aggregate.networkRead?.enabled === true;
@@ -155,6 +164,7 @@ function completedRuntimeV2ActionFacts(
       ? !!aggregate.networkRead?.enabled && hasNetworkResult
       : requirement?.channel !== "external" || connectorRead || (event.type === "tool.completed" && event.effectKind === "external_operation");
     results.set(command.key, {
+      receipt: event,
       settled: succeeded && (networkRead ? hasNetworkResult : readOnly || hasEffect),
       ...(webRequest && succeeded && hasNetworkResult ? { webSource: event.sequence } : {}),
       ...(webRequest && (failedLookup || emptyLookup) ? { webMiss: event.sequence, failedLookup } : {}),
@@ -175,7 +185,8 @@ function completedRuntimeV2ActionFacts(
       : operations.has("requested");
   const closed = [...commands.keys()].every(key => completedKeys.has(key));
   const attempts = [...results.values()];
-  const allSettled = closed && attempts.every((result) => result.settled);
+  const unsettled = attempts.find(result => !result.settled)?.receipt;
+  const allSettled = closed && !unsettled;
   if (allSettled && requirement?.channel === "network" && !webRequest) {
     return { hasOperation: false, allSettled: false, webGap: "disabled" };
   }
@@ -190,7 +201,11 @@ function completedRuntimeV2ActionFacts(
       : requirement.toolName === "web_search" && !hasOperation ? "search" : "incomplete";
     return { hasOperation, allSettled: false, webGap, lookupFailed: attempts.some(result => result.failedLookup) };
   }
-  return { hasOperation, allSettled };
+  return { hasOperation, allSettled, unsettled };
+}
+
+export function runtimeV2PostValidationActions(aggregate: TurnAggregateV1) {
+  return completedRuntimeV2ActionFacts(aggregate, latestRuntimeV2DirectExecuteValidationSequence(aggregate));
 }
 
 function standaloneOperation(aggregate: TurnAggregateV1): boolean {
@@ -279,26 +294,30 @@ export function runtimeV2CommandTaskReadyForConclusion(
   return facts.hasOperation && facts.allSettled;
 }
 
+/** Share the evidence boundary with the provider without closing the action surface. */
+export function runtimeV2NaturalConclusionReady(aggregate: TurnAggregateV1): boolean {
+  // The compiler failure already limits this outcome to partial. Once all
+  // declared checks have passed, an unsuccessful supplementary observation
+  // remains in history without forcing a rewrite of the partial report.
+  const partialUnityReport = !!directUnityFailureForReport(aggregate) ||
+    canReviewStaticUnityChanges(aggregate) && runtimeV2DirectExecuteReadyForConclusion(aggregate);
+  return runtimeV2CommandTaskReadyForConclusion(aggregate) || (
+    aggregate.strategy === "execute" && !aggregate.workPlan && !aggregate.sealedWorkPlan &&
+    (partialUnityReport || !deriveRuntimeV2ExecutionContract(aggregate) &&
+      runtimeV2DirectExecuteReadyForConclusion(aggregate) &&
+      runtimeV2PostValidationActions(aggregate).allSettled)
+  );
+}
+
 /** Ordinary Execute may finish through a clean natural response after real
  * command results or current mutation validation. Neither receipts nor an
  * intermediate pass forces the model to stop its remaining authorized work. */
 export function latestRuntimeV2ProviderConclusionText(
   aggregate: TurnAggregateV1,
 ): string {
-  // The compiler failure already limits this outcome to partial. Once all
-  // declared checks have passed, an unsuccessful supplementary observation
-  // remains in history without forcing a rewrite of the partial report.
-  const partialUnityReport = directUnityFailureForReport(aggregate) ||
-    canReviewStaticUnityChanges(aggregate) && runtimeV2DirectExecuteReadyForConclusion(aggregate);
-  const naturalFinalReady = runtimeV2CommandTaskReadyForConclusion(aggregate) || (
-    aggregate.strategy === "execute" && !aggregate.workPlan && !aggregate.sealedWorkPlan &&
-    (partialUnityReport || !deriveRuntimeV2ExecutionContract(aggregate) &&
-      runtimeV2DirectExecuteReadyForConclusion(aggregate) &&
-      completedRuntimeV2ActionFacts(aggregate, latestRuntimeV2DirectExecuteValidationSequence(aggregate)).allSettled)
-  );
   return (
     latestRuntimeV2Answer(aggregate, true) ||
-    (naturalFinalReady
+    (runtimeV2NaturalConclusionReady(aggregate)
       ? latestRuntimeV2Answer(aggregate)
       : "")
   );

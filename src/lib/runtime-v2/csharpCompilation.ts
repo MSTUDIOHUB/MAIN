@@ -3,9 +3,15 @@ import type { TurnAggregateV1 } from "./aggregate";
 import { runtimeV2EditorDiagnosticScope } from "./editorConsoleEvidence";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { runtimeV2RequiresUnityCompilerEvidence, unityCheckTargetInProject, unityCompilationTarget, UNITY_COMPILE_PROJECT_TOOL, type UnityCompilationResult } from "./unityCompilationContract";
-import { runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
+import { runtimeV2DeliveredWorkspacePaths, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
 
-export function useStaticCSharpCompiler(state: TurnAggregateV1): boolean {
+// A successful import can clear pending targets without regenerating the IDE
+// project graph. Keep using the Editor while the Run changes that graph.
+const isCSharpSource = (path: string) => /\.cs$/i.test(path);
+
+export function useStaticCSharpCompiler(state: TurnAggregateV1, targets: readonly string[] = []): boolean {
+  if (!targets.every(isCSharpSource) || runtimeV2DeliveredWorkspacePaths(state).some(path =>
+    !isCSharpSource(path) && unityCompilationTarget(path, state.turn.workspaceKey))) return false;
   const requirement = state.objective.completionRequirement;
   if (requirement?.kind === "workspace_change") {
     if (requirement.avoidUnityEditor) return true;
@@ -41,7 +47,7 @@ export function csharpBaselineReceipt(state: TurnAggregateV1) {
 export function nextCSharpBaseline(state: TurnAggregateV1, unityProject: boolean) {
   const requirement = state.objective.completionRequirement;
   if (!state.run || state.strategy !== "execute" || state.workPlan || requirement?.kind !== "workspace_change" ||
-      !useStaticCSharpCompiler(state) || runtimeV2WorkspaceChangeReceipts(state).length ||
+      runtimeV2WorkspaceChangeReceipts(state).length ||
       state.events.some(event => event.type === "command.scheduled" && event.run.runId === state.run?.identity.runId &&
         event.command.payload.runtimeOwnedCSharpBaseline === true)) return;
   const first = state.pendingToolCalls[0];
@@ -50,7 +56,7 @@ export function nextCSharpBaseline(state: TurnAggregateV1, unityProject: boolean
       const path = item.operation && unityCompilationTarget(item.target, state.turn.workspaceKey);
       return path ? [path] : [];
     }) : [];
-  if (!targets.length && !(unityProject && requirement.repairCompilation)) return;
+  if (!useStaticCSharpCompiler(state, targets) || (!targets.length && !(unityProject && requirement.repairCompilation))) return;
   return { toolName: UNITY_COMPILE_PROJECT_TOOL, runtimeOwnedCSharpBaseline: true, targets: [...new Set(targets)] };
 }
 
@@ -59,7 +65,7 @@ export function validCSharpVerdict(
   targets: readonly string[],
   expected: Readonly<Record<string, string | null>>,
 ): boolean {
-  if (result.source !== "dotnet_roslyn" || result.kind !== "csharp" || result.editor || !result.sdkVersion?.trim() ||
+  if (!targets.every(isCSharpSource) || result.source !== "dotnet_roslyn" || result.kind !== "csharp" || result.editor || !result.sdkVersion?.trim() ||
       !Array.isArray(result.assemblies) || !result.assemblies.length ||
       !result.assemblies.every(item => typeof item === "string" && item.trim()) ||
       !result.projectRoot || !Array.isArray(result.targets) || result.targets.length !== targets.length ||
