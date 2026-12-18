@@ -1,6 +1,7 @@
 import type { AgentMessage } from "../../lib/agentMessages";
 import { buildRuntimeLanguageDirective } from "../../lib/languageContract";
 import { acquireModelLane, ModelLaneResourceInterruption } from "../../lib/modelLaneCoordinator";
+import type { SubagentLiveProgressHandle } from "../../lib/subagentLiveProgress";
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import { deriveBudgetedStreamSettings, deriveProviderAdapterCapabilities } from "../../lib/providerLaneSettings";
 import { boundRuntimeMessagesToContext } from "../../lib/runtimeContextBudget";
@@ -67,6 +68,7 @@ function reviewLineFormat(language: "zh" | "en"): string {
  * second orchestration super-module. */
 export async function requestRuntimeV2ChildStep(input: {
   readonly job: RuntimeV2SubagentJob;
+  readonly progress?: SubagentLiveProgressHandle;
   readonly ports: RuntimeV2ExecutionPortsInput;
   readonly messages: readonly AgentMessage[];
   readonly tools: readonly ToolDefinition[];
@@ -156,6 +158,7 @@ export async function requestRuntimeV2ChildStep(input: {
         ) + maxOutputTokens,
       );
       const requestController = new AbortController();
+      let output = input.progress?.beginRequest();
       const activity = beginCapsuleModelActivity(input.job.run, input.job.id, requestController.signal);
       const abortRequestFromParent = () =>
         requestController.abort(input.signal.reason);
@@ -250,7 +253,14 @@ export async function requestRuntimeV2ChildStep(input: {
                   },
                   onDone: () => undefined,
                   onError: () => undefined,
-                  onRequestDispatched: activity.requestDispatched,
+                  onRequestDispatched: () => {
+                    // Transport compatibility retries can redispatch this same decision.
+                    if (output && !requestController.signal.aborted) output = input.progress?.beginRequest();
+                    return activity.requestDispatched();
+                  },
+                  onOutputCounts: counts => {
+                    if (!requestController.signal.aborted) output?.report(counts);
+                  },
                   onLifecycle: (event) => {
                     if (event.phase !== "model_progress") return;
                     activeLane.markFirstToken();
@@ -450,6 +460,8 @@ export async function requestRuntimeV2ChildStep(input: {
         }
         throw error;
       } finally {
+        output?.close();
+        output = undefined;
         activity.finish();
         input.signal.removeEventListener(
           "abort",

@@ -7,7 +7,6 @@ import {
   IconColumns,
   IconFileText,
   IconRefresh,
-  IconSubagent,
   IconTerminal,
 } from "./Icons";
 import { Terminal } from "@xterm/xterm";
@@ -30,7 +29,7 @@ import { safeConfirmAsync } from "../lib/safeConfirm";
 import SubagentsPanel from "./SubagentsPanel";
 import { useActiveThemePalette, useEffectiveThemeMode } from "./useThemePalette";
 import type { DerivedTerminalTheme } from "../lib/themePresets";
-import { projectSubagentRuns, resolveSubagentCapacityPolicy } from "../lib/subagents";
+import { projectSubagentRuns } from "../lib/subagents";
 import { buildTypedPlanApprovalIdentity } from "../lib/planApprovalIdentity";
 import {
   buildTurnPresentationModel,
@@ -1305,18 +1304,12 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
     !!versionedPlanRef ||
     planArtifacts.length > 0 ||
     fallbackPlanPreview.length > 0;
-  const subagentRuns = useMemo(() => projectSubagentRuns(runtimeEvents), [runtimeEvents]);
+  const subagentRuns = useMemo(() => rightPanelTab === "subagents"
+    ? projectSubagentRuns(runtimeEvents, runtimeV2Checkpoints) : [], [rightPanelTab, runtimeEvents, runtimeV2Checkpoints]);
   const subagentDisposition = useSubagentDisposition(
     runtimeV2Checkpoints, currentTurnId || conversationTurns[conversationTurns.length - 1]?.id,
     activeSessionKey, activeSessionEpoch,
   );
-  // Lane capacity is learned from live first-token overlap and can change
-  // without a config write. Resolve it on each panel render so child lifecycle
-  // updates also refresh the displayed capacity truth.
-  const subagentCapacityPolicy = resolveSubagentCapacityPolicy(config);
-  const activeSubagentCount = subagentRuns.filter((run) =>
-    run.status === "queued" || run.status === "starting" || run.status === "running" || run.status === "summarizing"
-  ).length;
   const panelMeta = useMemo(() => {
     if (rightPanelTab === "diff") {
       return {
@@ -1338,20 +1331,11 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
         description: language === "zh" ? "这里会同步显示当前线程中的终端输出。" : "Terminal output for the current thread appears here.",
       };
     }
-    if (rightPanelTab === "subagents") {
-      return {
-        icon: IconSubagent,
-        title: language === "zh" ? "子智能体" : "Subagents",
-        description: activeSubagentCount > 0
-          ? language === "zh" ? `${activeSubagentCount} 个正在执行` : `${activeSubagentCount} running`
-          : language === "zh" ? `${subagentRuns.length} 个执行记录` : `${subagentRuns.length} run${subagentRuns.length === 1 ? "" : "s"}`,
-      };
-    }
     return {
       icon: IconFileText,
       title: language === "zh" ? "计划" : "Plan",
     };
-  }, [activeSubagentCount, changeSummary.entries.length, language, rightPanelTab, subagentRuns.length, viewedDiffTask?.target]);
+  }, [changeSummary.entries.length, language, rightPanelTab, viewedDiffTask?.target]);
 
   const terminalSessionKey = resolveSessionRuntimeKey(resolveSessionWorkspaceKey(currentWorkspace), currentSessionId) || undefined;
   const effectiveThemeMode = useEffectiveThemeMode();
@@ -1418,7 +1402,7 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
         }`}
         style={{ "--right-panel-width": `${rightPanelWidth}px` } as React.CSSProperties}
       >
-        {rightPanelTab !== "plan" && <div className={`min-h-[56px] shrink-0 border-b px-3 py-2 flex items-center justify-between gap-3 ${
+        {rightPanelTab !== "plan" && rightPanelTab !== "subagents" && <div className={`min-h-[56px] shrink-0 border-b px-3 py-2 flex items-center justify-between gap-3 ${
           isLightTheme
             ? "border-[#e4e4e7] bg-[#fafafa]"
             : isBlackTheme
@@ -1438,19 +1422,6 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
                 <div className={`truncate text-[12px] font-semibold ${
                   isLightTheme ? "text-[#18181b]" : "text-[#e4e4e7]"
                 }`}>{panelMeta.title}</div>
-                {rightPanelTab === "subagents" && subagentRuns.length > 0 && (
-                  <span className={`shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] ${
-                    activeSubagentCount > 0
-                      ? "border-[rgba(96,165,250,0.28)] bg-[rgba(96,165,250,0.1)] text-[#93c5fd]"
-                      : isLightTheme
-                      ? "border-[#b7dfc5] bg-[#edf8f1] text-[#137333]"
-                      : "border-[rgba(52,211,153,0.24)] bg-[rgba(52,211,153,0.08)] text-[#86efac]"
-                  }`}>
-                    {activeSubagentCount > 0
-                      ? language === "zh" ? "执行中" : "Running"
-                      : language === "zh" ? "已收集" : "Collected"}
-                  </span>
-                )}
               </div>
               <div className="truncate text-[11px] text-[#71717a]">{panelMeta.description}</div>
             </div>
@@ -1546,10 +1517,9 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
             <SubagentsPanel
               runs={subagentRuns}
               selectedId={selectedSubagentId}
-              capacityPolicy={subagentCapacityPolicy}
+              onClose={handleCloseRightPanel}
               disposition={subagentDisposition}
               language={language}
-              themeMode={effectiveThemeMode}
               onSelect={selectSubagent}
               onStop={(id) => { stopSubagent(id); }}
               onStopAll={() => { stopAllSubagents(); }}

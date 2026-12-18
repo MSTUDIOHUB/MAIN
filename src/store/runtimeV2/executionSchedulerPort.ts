@@ -270,6 +270,7 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
           // reopening a provider stream or creating another child identity.
           for (const job of jobs) {
             input.live.childAbortControllers.get(job.id)?.abort("automatic_delegation_retired");
+            input.live.childProgress?.get(job.id)?.();
             input.live.childRuns.delete(job.id);
             input.logStoreEvent("runtime_v2_subagent_schedule_rejected", {
               turnId: command.run.turnId, runId: command.run.runId, jobId: job.id, reason: "automatic_delegation_retired",
@@ -483,6 +484,7 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
             firstTokenAt: telemetry?.firstTokenAt || null, closedAt: telemetry?.closedAt || null,
             evidenceTargets: result.evidence.map((evidence) => evidence.target), structuredReport: !!result.report,
           });
+          input.live.childProgress?.get(result.job.id)?.();
           input.live.childRuns.delete(result.job.id);
         }
         const aggregate = aggregateForCurrentTurn(input);

@@ -287,5 +287,8 @@ export async function runSubmitRuntimeV2ReadOnly(
       return settlement(input.context, abortedAgentLoopOutcome("用户已停止本轮执行；取消事务已完成唯一终态收口。"));
     }
     throw error;
-  } finally { clearInterval(input.context.timerInterval as ReturnType<typeof setInterval>); }
+  } finally {
+    for (const close of live.childProgress?.values() ?? []) close();
+    clearInterval(input.context.timerInterval as ReturnType<typeof setInterval>);
+  }
 }

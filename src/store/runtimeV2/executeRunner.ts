@@ -785,6 +785,7 @@ export async function runSubmitRuntimeV2Execute(
     }
     throw error;
   } finally {
+    for (const close of live.childProgress?.values() ?? []) close();
     cancellation.dispose();
     clearInterval(input.context.timerInterval as ReturnType<typeof setInterval>);
   }

@@ -18,9 +18,10 @@
 }
 .sidebar-chat-icon { color: var(--surface-text-subtle); }
 [aria-current] .sidebar-chat-icon { color: var(--accent-light); }
+:root { --workbench-header-height: 52px; }
 [data-workbench-panel="chat"] { container: conversation / inline-size; }
 [data-workbench-panel="chat"] .main-conversation-header {
-  height: 52px;
+  height: var(--workbench-header-height);
   gap: 14px;
   padding-inline: 18px;
   background: var(--surface-0);

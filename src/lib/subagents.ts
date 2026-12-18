@@ -1,4 +1,6 @@
 import type { AppConfig } from "./appTypes";
+import type { RuntimeV2CheckpointMap } from "./runtime-v2/checkpoint";
+import { projectSubagentFindings } from "./subagentFindings";
 import { getModelLaneCapacityObservation, type ModelLaneCapacityObservation } from "./modelLaneCoordinator";
 export type { SubagentDelegationPreference } from "./turnIntake";
 import { appendRuntimeEvent, withEventSchema, type MainThreadEvent } from "./turnEvents";
@@ -135,7 +137,18 @@ export type SubagentRunPatch = Partial<Pick<
   | "progress"
 >>;
 
+export interface SubagentFinding {
+  readonly ref?: string;
+  readonly statement: string;
+  readonly paths: readonly string[];
+  readonly severity?: "blocking" | "advisory";
+}
+
 export interface SubagentRunRecord extends SubagentRunSnapshot {
+  /** Derived only for the panel, never serialized in SubagentRunSnapshot. */
+  findings: readonly SubagentFinding[];
+  readPaths: readonly string[];
+  adoptedFindingRefs: readonly string[];
   activities: SubagentActivity[];
   /** Child-owned evidence proven by a structured closure or hand-back event. */
   childEvidenceCount: number;
@@ -427,7 +440,10 @@ function eventMatchesProjectedSubagent(
   return true;
 }
 
-export function projectSubagentRuns(events: readonly MainThreadEvent[]): SubagentRunRecord[] {
+export function projectSubagentRuns(
+  events: readonly MainThreadEvent[],
+  checkpoints?: Readonly<RuntimeV2CheckpointMap>,
+): SubagentRunRecord[] {
   const records = new Map<string, SubagentRunRecord>();
   const adoptedFindings = new Map<string, Set<string>>();
 
@@ -454,6 +470,9 @@ export function projectSubagentRuns(events: readonly MainThreadEvent[]): Subagen
         deliveredCount: 0,
         adoptedCount: 0,
         adoptedFindingCount: 0,
+        adoptedFindingRefs: [],
+        findings: [],
+        readPaths: [],
         terminalReason: undefined,
       } satisfies SubagentRunRecord;
       records.set(
@@ -484,6 +503,9 @@ export function projectSubagentRuns(events: readonly MainThreadEvent[]): Subagen
         deliveredCount: current.deliveredCount,
         adoptedCount: current.adoptedCount,
         adoptedFindingCount: current.adoptedFindingCount,
+        adoptedFindingRefs: current.adoptedFindingRefs,
+        findings: current.findings,
+        readPaths: current.readPaths,
         terminalReason: current.terminalReason,
       };
       records.set(
@@ -621,6 +643,12 @@ export function projectSubagentRuns(events: readonly MainThreadEvent[]): Subagen
     }
   }
 
+  for (const record of records.values()) {
+    const refs = adoptedFindings.get(record.id);
+    if (refs) record.adoptedFindingRefs = [...refs];
+    const checkpoint = checkpoints?.[record.parentTurnId];
+    if (checkpoint) projectSubagentFindings(record, checkpoint);
+  }
   return [...records.values()].sort((a, b) => a.createdAt - b.createdAt);
 }
 

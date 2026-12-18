@@ -10,6 +10,7 @@ import {
 } from "../../lib/agentSkills";
 import { isProjectBaselineForWorkspace, renderProjectBaselineContext } from "../../lib/workspaceAdmission";
 import { extractExactReadFileWindow, recordReadWindowCoverage } from "../../lib/readFileWindow";
+import { beginSubagentLiveProgress, type SubagentLiveProgressHandle } from "../../lib/subagentLiveProgress";
 import { executeTool } from "../../lib/toolExecutor";
 import { isSourceNavigationResult, sourceReadIntent } from "../../lib/sourceNavigation";
 import { getToolTarget } from "../../lib/toolTarget";
@@ -137,6 +138,7 @@ async function childToolAllowed(input: {
 }
 
 async function runRuntimeV2Child(input: {
+  readonly progress: SubagentLiveProgressHandle;
   readonly job: RuntimeV2SubagentJob;
   readonly ports: RuntimeV2ExecutionPortsInput;
   readonly signal: AbortSignal;
@@ -443,13 +445,21 @@ async function runRuntimeV2Child(input: {
             input.job,
             ++ordinal,
           );
-          const stage = await stageRuntimeV2ChildMutation({
-            ports: input.ports,
-            job: input.job,
-            call,
-            observedTargets,
-            evidenceId,
-          });
+          const path = call.arguments.path;
+          const finishStage = input.progress.beginTool(call.name,
+            typeof path === "string" && input.job.allowedPaths.includes(path) ? path : undefined);
+          let stage;
+          try {
+            stage = await stageRuntimeV2ChildMutation({
+              ports: input.ports,
+              job: input.job,
+              call,
+              observedTargets,
+              evidenceId,
+            });
+          } finally {
+            finishStage();
+          }
           if (!stage.allowed || !stage.staged) {
             appendToolResult(call.id, stage.message);
             continue;
@@ -493,6 +503,10 @@ async function runRuntimeV2Child(input: {
           );
           continue;
         }
+        const shortTarget = call.name === "load_skill"
+          ? call.arguments.operation === "list" ? undefined : call.arguments.skill_id
+          : call.arguments.path;
+        const finishTool = input.progress.beginTool(call.name, shortTarget);
         try {
           const target = getToolTarget(
             call.name,
@@ -578,6 +592,7 @@ async function runRuntimeV2Child(input: {
             progressed = true;
             fingerprints.add(fingerprint);
             evidence.push(childEvidence);
+            if (source) input.progress.observeSource(source.path);
             if (call.name === "read_file") sourceEvidenceIds.add(childEvidence.id);
             input.ports.logStoreEvent(
               "runtime_v2_subagent_evidence_recorded",
@@ -610,6 +625,8 @@ async function runRuntimeV2Child(input: {
             ].filter(Boolean).join("\n"));
         } catch (error) {
           appendToolResult(call.id, `TOOL_FAILED: ${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+          finishTool();
         }
       }
       if (progressed) {
@@ -709,13 +726,23 @@ export async function startRuntimeV2Child(
         ));
       }, Math.max(1, deadlineAt - Date.now()))
     : null;
+  const progress = beginSubagentLiveProgress(job.run, job.id, parentSignal, input.live.childProgress);
+  controller.signal.addEventListener("abort", progress.close, { once: true });
   try {
-    return await runRuntimeV2Child({
+    const result = await runRuntimeV2Child({
       job,
       ports: input,
       signal: controller.signal,
+      progress,
     });
+    // The parent's Promise.all and transaction checks still have to finish.
+    progress.awaitJoin();
+    return result;
+  } catch (error) {
+    progress.close();
+    throw error;
   } finally {
+    controller.signal.removeEventListener("abort", progress.close);
     if (timeout) clearTimeout(timeout);
     parentSignal.removeEventListener("abort", abortFromParent);
     input.live.childAbortControllers.delete(job.id);

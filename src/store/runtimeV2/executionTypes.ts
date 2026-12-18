@@ -95,6 +95,8 @@ export interface RuntimeV2LiveExecutionState {
   readonly messages: AgentMessage[];
   readonly childRuns: Map<string, Promise<RuntimeV2ChildResult>>;
   readonly childAbortControllers: Map<string, AbortController>;
+  /** Presentation-only disposers retained until parent join or runner exit. */
+  readonly childProgress: Map<string, () => void>;
   readonly childTelemetry: Map<string, { firstTokenAt: number | null; closedAt: number | null; dependencyRequired?: true }>;
   /** Exclusive path ownership held by active implement children. The child
    * stages against these paths; parent and sibling writes are rejected until
@@ -176,6 +178,7 @@ export function createRuntimeV2LiveExecutionState(): RuntimeV2LiveExecutionState
     messages: [],
     childRuns: new Map(),
     childAbortControllers: new Map(),
+    childProgress: new Map(),
     childTelemetry: new Map(),
     childWriteScopes: new Map(),
     coveredReadToolResults: new Map(),

@@ -378,6 +378,7 @@ export function createRuntimeV2PlanCollaboration(input: {
     },
     syncChildEvidence,
     abortChildren(reason) {
+      for (const close of live.childProgress?.values() ?? []) close();
       for (const controller of live.childAbortControllers.values()) {
         controller.abort(reason);
       }

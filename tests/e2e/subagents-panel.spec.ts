@@ -59,6 +59,7 @@ test.describe("subagent activity and right panel", () => {
   test.beforeEach(async ({ page }) => {
     await page.addInitScript(() => {
       window.localStorage.clear();
+      performance.setResourceTimingBufferSize(3000);
       const internals = ((window as any).__TAURI_INTERNALS__ ??= {});
       internals.metadata = { currentWindow: { label: "main" }, currentWebview: { label: "main" } };
       internals.transformCallback = () => 0;
@@ -85,21 +86,22 @@ test.describe("subagent activity and right panel", () => {
     await page.getByTestId("subagent-activity-subagent-mendel").click();
     const panel = page.getByTestId("subagents-panel");
     await expect(panel).toBeVisible();
-    await expect(panel).toContainText("模型请求并发探测中（主体 1 + 探测子流 1）");
-    await expect(panel).toContainText("qwen3.6-35b-a3b");
+    await expect(panel).not.toContainText("模型请求并发");
+    await expect(panel).not.toContainText("qwen3.6-35b-a3b");
     await expect(page.getByTestId("subagent-section-active")).toContainText("活跃 1");
     await expect(page.getByTestId("subagent-section-done")).toContainText("已结束 2");
     await expect(page.getByTestId("subagent-list-item-subagent-mendel"))
       .toHaveAttribute("data-subagent-section", "active");
     await expect(page.getByTestId("subagent-list-item-subagent-euler"))
       .toHaveAttribute("data-subagent-section", "done");
-    await expect(page.getByTestId("subagent-detail")).toContainText("Mendel");
+    await expect(page.getByTestId("subagent-detail")).toHaveAccessibleName("Mendel");
     await expect(page.getByTestId("subagent-detail")).toContainText("src/components/ChatArea.tsx");
     await expect(page.getByTestId("stop-subagent-button")).toBeVisible();
 
     await page.getByTestId("subagent-list-item-subagent-euler").click();
-    await expect(page.getByTestId("subagent-detail")).toContainText("Euler");
+    await expect(page.getByTestId("subagent-detail")).toHaveAccessibleName("Euler");
     await expect(page.getByTestId("subagent-detail")).toContainText("事件投影保持完成状态");
+    await page.getByTestId("subagent-history").click();
     await expect(page.getByTestId("subagent-detail"))
       .toContainText("新证据 1 · 返回 1 · 交付 1 · 采用 1");
     await expect(page.getByTestId("stop-subagent-button")).toHaveCount(0);
@@ -120,11 +122,12 @@ test.describe("subagent activity and right panel", () => {
       .toContainText("新证据 1 · 返回 1 · 交付 1 · 采纳 2 项发现");
 
     await page.getByTestId("subagent-list-item-subagent-herschel").click();
-    await expect(page.getByTestId("subagent-detail")).toContainText("已降级由主体接管");
     await expect(page.getByTestId("subagent-detail")).toContainText("已定位共享模型通道与内存采样入口");
     await expect(page.getByTestId("subagent-detail")).toContainText("接管原因");
     await expect(page.getByTestId("subagent-detail")).toContainText("memory pressure");
     await expect(page.getByTestId("subagent-detail")).not.toContainText("可用内存低于预留线");
+    await page.getByTestId("subagent-history").click();
+    await expect(page.getByTestId("subagent-detail")).toContainText("已降级由主体接管");
     await expect(page.getByTestId("subagent-detail"))
       .toContainText("新证据 1 · 返回 1 · 交付 0 · 采用 0");
   });
@@ -199,7 +202,18 @@ test.describe("subagent activity and right panel", () => {
       await expect(panel).toBeVisible();
       await expect(page.getByTestId("subagent-section-active")).toBeVisible();
       await expect(page.getByTestId("subagent-section-done")).toBeVisible();
-      await expect(page.getByTestId("subagent-detail")).toContainText("Mendel");
+      await expect(page.getByTestId("subagent-detail")).toHaveAccessibleName("Mendel");
+
+      const baseline = await page.evaluate(() => {
+        const bounds = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
+        const center = (selector: string) => { const { top, height } = bounds(selector); return top + height / 2; };
+        return {
+          edge: bounds(".main-conversation-header").bottom - bounds(".sa-header").bottom,
+          center: center('[data-testid="top-subagents-panel-button"] svg') - center(".sa-header .sa-logo"),
+          close: center(".sa-header .sa-logo") - center('[data-testid="right-panel-close"] svg'),
+        };
+      });
+      expect(baseline).toEqual({ edge: 0, center: 0, close: 0 });
 
       const panelBox = await panel.boundingBox();
       const noticeBox = await notice.boundingBox();
@@ -213,7 +227,7 @@ test.describe("subagent activity and right panel", () => {
       await expect(detail.locator('[data-markdown-heading-level="3"]')).toContainText("投影检查");
       await expect(detail.locator("li strong")).toHaveText("事件投影保持完成状态");
       await expect(detail.locator("li code")).toHaveText("closedAt");
-      await page.screenshot({ path: testInfo.outputPath(`subagents-${theme}.png`), fullPage: true });
+      await page.screenshot({ path: testInfo.outputPath(`subagents-${theme}.png`), fullPage: true, animations: "disabled" });
 
       const reason = "子任务达到输出上限，回复被截断，未能提交完整结论。已保留 6 条证据供父任务接管。";
       await page.evaluate(async reason => {
@@ -236,8 +250,95 @@ test.describe("subagent activity and right panel", () => {
       await expect(detail).toContainText("接管原因");
       await expect(detail.getByText(reason, { exact: true })).toHaveCount(1);
       await expect(detail).not.toContainText("返回摘要");
-      await expect(detail).toContainText("新证据 6 · 返回 1 · 交付 0 · 采用 0");
       await detail.screenshot({ path: testInfo.outputPath(`truncated-${theme}.png`), animations: "disabled" });
+      await page.getByTestId("subagent-history").click();
+      await expect(detail).toContainText("新证据 6 · 返回 1 · 交付 0 · 采用 0");
     });
   }
+
+  test("shows per-child model output, observations and pending collection without exposing the stream", async ({ page }, testInfo) => {
+    await page.goto("/?e2eScenario=subagents-panel&theme=dark");
+    await page.getByTestId("subagent-activity-subagent-mendel").click();
+    const detail = page.getByTestId("subagent-detail");
+    await page.evaluate(async () => {
+      const resource = (path: string) => performance.getEntriesByType("resource")
+        .filter(entry => new URL(entry.name).pathname === path).at(-1)?.name ?? path;
+      const { useAppStore } = await import(resource("/src/store/useAppStore.ts")) as typeof import("/src/store/useAppStore.ts");
+      const { beginSubagentLiveProgress } = await import(resource("/src/lib/subagentLiveProgress.ts"));
+      const run = { sessionKey: "/tmp/e2e-subagents-panel:999702", sessionEpoch: "test", turnId: "e2e-subagents-panel-turn",
+        runId: "mendel", parentRunId: "parent", attemptId: "attempt-1" };
+      useAppStore.setState(state => ({
+        runtimeEvents: state.runtimeEvents.map(event => event.type === "subagent.created" && event.subagent.id === "subagent-mendel"
+          ? { ...event, subagent: { ...event.subagent, runId: run.runId, parentRunId: run.parentRunId } } : event),
+      }));
+      const handle = beginSubagentLiveProgress(run, "subagent-mendel", new AbortController().signal);
+      for (const file of ["src/components/ChatArea.tsx", "src/components/RightPanel.tsx"]) {
+        handle.beginTool("read_file", file)();
+        handle.observeSource(file);
+      }
+      const request = handle.beginRequest();
+      request.report({ reasoningChars: 382 });
+      Object.assign(window, { fixtureChild: { handle, request } });
+    });
+    await expect(detail).toContainText("正在推理");
+    await expect(detail).toContainText("382");
+    await page.evaluate(() => (window as any).fixtureChild.request.report({ reasoningChars: 382, answerChars: 824 }));
+    await expect(detail).toContainText("正在撰写");
+    await expect(detail).toContainText("824");
+    await expect(detail).toContainText("RightPanel.tsx");
+    await page.getByTestId("right-panel").screenshot({ path: testInfo.outputPath("live.png"), animations: "disabled" });
+    await page.getByTestId("subagent-files").click();
+    await expect(detail).toContainText("ChatArea.tsx");
+    await page.getByTestId("subagent-overview").click();
+    await page.evaluate(() => (window as any).fixtureChild.handle.awaitJoin());
+    await expect(detail).toContainText("等待主体收集");
+    await page.evaluate(() => (window as any).fixtureChild.handle.close());
+    await expect(detail).not.toContainText("等待主体收集");
+  });
+
+  test("navigates a long report and expands it without losing the selected child", async ({ page }, testInfo) => {
+    await page.goto("/?e2eScenario=subagents-panel&theme=dark");
+    await page.getByTestId("subagent-activity-subagent-mendel").click();
+    await page.getByTestId("subagent-list-item-subagent-euler").click();
+    const summary = [
+      "## 事件投影检查", "已核对 **事件写入、状态投影与面板展示** 三个环节。任务完成后，关闭操作保留最终状态和采纳记录。",
+      "| 环节 | 文件 | 结果 |\n| --- | --- | --- |\n| 事件记录 | `turnEvents.ts` | 一致 |\n| 状态投影 | `subagents.ts` | 一致 |",
+      "### 关键发现", "- 完成时间与关闭时间分开记录。\n- 关闭任务时保留最后一条有效的执行状态。",
+      "### 回归范围", ...Array.from({ length: 45 }, (_, i) => "检查 " + (i + 1) + " · 重新加载历史任务，确认状态和证据仍然对应同一条记录。"),
+      "## 验证建议", "核对任务关闭后的报告与活动记录。",
+    ].join("\n\n");
+    await page.evaluate(async summary => {
+      const resource = (path: string) => performance.getEntriesByType("resource")
+        .filter(entry => new URL(entry.name).pathname === path).at(-1)?.name ?? path;
+      const { useAppStore } = await import(resource("/src/store/useAppStore.ts")) as typeof import("/src/store/useAppStore.ts");
+      useAppStore.setState(state => ({
+        runtimeEvents: state.runtimeEvents.map(event => event.type === "subagent.updated" && event.subagentId === "subagent-euler"
+          ? { ...event, patch: { ...event.patch, summary }, activity: { ...event.activity, title: summary } } : event),
+      }));
+    }, summary);
+    const panel = page.getByTestId("subagents-panel");
+    const detail = page.getByTestId("subagent-detail");
+    await expect(detail.getByTestId("markdown-table")).toBeInViewport();
+    await page.getByTestId("right-panel").screenshot({ path: testInfo.outputPath("report.png"), animations: "disabled" });
+    await page.getByTestId("subagent-outline").click();
+    await detail.getByRole("button", { name: "验证建议" }).click();
+    await expect(detail.getByText("核对任务关闭后的报告与活动记录。")).toBeInViewport();
+    await page.getByTestId("subagent-expand").click();
+    const reader = page.getByRole("dialog");
+    await expect(reader).toBeVisible();
+    await expect(reader.getByText("核对任务关闭后的报告与活动记录。")).toBeInViewport();
+    await reader.getByRole("button", { name: "事件投影检查" }).click();
+    await expect(reader.getByTestId("markdown-table")).toBeInViewport();
+    await reader.screenshot({ path: testInfo.outputPath("reader.png"), animations: "disabled" });
+    await page.keyboard.press("Escape");
+    await expect(reader).toHaveCount(0);
+    await expect(detail.getByTestId("markdown-table")).toBeInViewport();
+    await page.getByTestId("subagent-history").click();
+    await expect(detail).not.toContainText("核对任务关闭后的报告与活动记录。");
+    await page.getByTestId("subagent-overview").click();
+    await page.setViewportSize({ width: 830, height: 640 });
+    await expect(panel).toBeVisible();
+    await expect.poll(() => panel.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    await panel.screenshot({ path: testInfo.outputPath("narrow.png"), animations: "disabled" });
+  });
 });

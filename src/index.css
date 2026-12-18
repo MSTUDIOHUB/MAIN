@@ -1062,7 +1062,7 @@ html[data-theme="light"] #root {
   color: var(--inline-chip-text, #f5f5f5);
 }
 
-.chat-transcript :is(.markdown-inline-code, .chat-inline-code) {
+:is(.chat-transcript, .sa-document) :is(.markdown-inline-code, .chat-inline-code) {
   --chat-inline-code-size: 0.94em;
   --chat-inline-code-leading: normal;
   border: 0;
@@ -1074,7 +1074,7 @@ html[data-theme="light"] #root {
   overflow-wrap: anywhere;
 }
 
-.chat-transcript [data-markdown-heading-level] .markdown-inline-code {
+:is(.chat-transcript, .sa-document) [data-markdown-heading-level] .markdown-inline-code {
   padding: 0;
   background: none;
 }

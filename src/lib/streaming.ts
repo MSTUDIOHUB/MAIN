@@ -565,6 +565,8 @@ interface StreamCallbacks {
   /** Whole public text as decoded so far. This can shrink when protocol or
    * mirrored reasoning is recognized. Never carries tool argument deltas. */
   onPublicText?: (text: string) => void;
+  /** Decoded channel lengths only. No content, arguments or protocol payload. */
+  onOutputCounts?: (counts: { reasoningChars: number; answerChars: number }) => void;
   /** Presentation observer for a transport attempt. The returned callback
    * observes decoded model output, separate from connection bytes or pings. */
   onRequestDispatched?: (body: Record<string, unknown>, url: string, streamId?: string) => (() => void);
@@ -584,6 +586,13 @@ interface StreamCallbacks {
     cachedTokens?: number;
     percent?: number;
   }) => void;
+}
+
+function reportOutputCounts(callbacks: StreamCallbacks, progress: SemanticStreamProgress): void {
+  if (!callbacks.onOutputCounts) return;
+  try {
+    callbacks.onOutputCounts({ reasoningChars: progress.reasoningChars, answerChars: progress.semanticVisibleChars });
+  } catch { /* A presentation observer cannot interrupt decoding. */ }
 }
 
 /**
@@ -1798,6 +1807,7 @@ async function requestOpenAiNonStreaming(
     const displayContent = semanticProgress.mirrorKind === "none"
       ? content
       : semanticProgress.semanticContent;
+    reportOutputCounts(callbacks, semanticProgress);
     if (displayContent) onToken(displayContent);
     onDone(result);
     return result;
@@ -2051,6 +2061,7 @@ function createUnifiedStreamSession(params: {
     if (semanticProgress.semanticVisibleChars > 0 && firstSemanticVisibleAt === null) {
       firstSemanticVisibleAt = Date.now();
     }
+    reportOutputCounts(callbacks, semanticProgress);
     if (callbacks.onPublicText && semanticProgress.semanticContent !== lastPublicText) {
       lastPublicText = semanticProgress.semanticContent;
       callbacks.onPublicText(lastPublicText);
