@@ -1,7 +1,6 @@
 import {
   RUNTIME_V2_PROVIDER_VISIBLE_STREAM_REPETITION,
   RuntimeV2Controller,
-  canFinalizeApprovedWorkPlanWithoutModel,
   countDistinctRuntimeV2EvidenceFacts,
   decideRuntimeV2TerminalOutcome,
   deriveRuntimeV2PlanExecutionCoverage,
@@ -21,18 +20,14 @@ import {
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
 import { runtimeV2CommandToolAvailable, unresolvedRuntimeV2WebAnswer } from "../../lib/runtime-v2/completion";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
-import { deriveUnityCompilation, deriveUnityShaderImport, directUnityFailureForReport, retryableUnityEditorCheck, unresolvedUnityEditorCheck, unityCompilationMessage, unityCompilerLocation } from "../../lib/runtime-v2/unityCompilation";
+import { deriveUnityCompilation, deriveUnityShaderImport, directUnityFailureForReport, requiresUnityCorrection, retryableUnityEditorCheck, unresolvedUnityEditorCheck, unityCompilationMessage, unityCompilerLocation } from "../../lib/runtime-v2/unityCompilation";
 import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorDiagnosticScope } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractSlots } from "../../lib/runtime-v2/executionContract";
 import { runtimeV2ContractValidationAttempts } from "../../lib/runtime-v2/executionContractCoverage";
 import { runtimeV2DirectExecuteContractCoverage } from "../../lib/runtime-v2/phaseTransition";
 import { runtimeV2PendingGuidance } from "../../lib/runtime-v2/guidance";
 import { deriveRuntimeV2ReviewDispositionLedger } from "../../lib/runtime-v2/reviewFindings";
-import { runtimeV2DeliveredWorkspacePaths, runtimeV2WorkspaceChangeReceipts } from "../../lib/runtime-v2/validationReceipt";
-import { deriveRuntimeV2PlanExecutionFrontier } from "../../lib/runtime-v2/planExecution";
-import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
-import { runtimeV2ProviderToolCallIdentity } from "./providerToolSurface";
-import { isApprovedUnityCorrection } from "./executionPlanAuthorization";
+import { runtimeV2DeliveredWorkspacePaths } from "../../lib/runtime-v2/validationReceipt";
 import { executionRecoveryOptions } from "./executionBlocker";
 import { deriveRuntimeV2ValidationCorrectionWindow } from "./executionValidationCorrection";
 import { deriveRuntimeV2TerminalAcceptanceFacts } from "../../lib/runtime-v2/terminalFacts";
@@ -125,8 +120,6 @@ export function runtimeV2ExecuteTerminalDecision(input: {
   }
   const deferred = !signal.aborted && deferredContractValidation(aggregate, input.language);
   if (deferred) return deferred;
-  const deferredFragment = !signal.aborted && deferredProjectFragmentContractSettlement(aggregate, input.language);
-  if (deferredFragment) return deferredFragment;
   const evidence = summarizeRuntimeV2ExecuteEvidence(aggregate, {
     isMutationToolName: isWorkspaceMutationToolName,
   });
@@ -139,7 +132,7 @@ export function runtimeV2ExecuteTerminalDecision(input: {
       runtimeV2DirectExecuteReadyForConclusion(aggregate),
     failedValidationCount: evidence.failedValidationCount,
     stalledValidationCount: evidence.stalledValidationCount,
-    hasProviderConclusion: !!finalMarkdown || canFinalizeApprovedWorkPlanWithoutModel(aggregate),
+    hasProviderConclusion: !!finalMarkdown,
   });
   if (!decision) {
     const web = unresolvedRuntimeV2WebAnswer(aggregate);
@@ -180,20 +173,29 @@ export function runtimeV2ExecuteTerminalDecision(input: {
   };
 }
 
-function deferredProjectFragmentContractSettlement(aggregate: TurnAggregateV1, language: "en" | "zh" = "zh") {
-  if (aggregate.strategy !== "execute" || aggregate.workPlan || aggregate.phase !== "validating" ||
+function deferredContractValidation(aggregate: TurnAggregateV1, language: "en" | "zh" = "zh") {
+  if (aggregate.strategy !== "execute" || aggregate.workPlan || !["validating", "acting"].includes(aggregate.phase) ||
       aggregate.run?.status !== "running" || aggregate.pendingToolCalls.length || aggregate.scheduledCommands.length ||
       runtimeV2PendingGuidance(aggregate) || aggregate.subagents.some(job => job.status === "queued" || job.status === "running") ||
       deriveRuntimeV2ReviewDispositionLedger(aggregate).pendingBlockingCount > 0) return;
   const contract = deriveRuntimeV2ExecutionContract(aggregate);
-  if (!contract) return;
+  if (!contract || requiresUnityCorrection(aggregate)) return;
+  const coverage = runtimeV2DirectExecuteContractCoverage(aggregate);
+  if (coverage.pendingTargets.length) return;
+  // A failed, skipped or unattempted check can still be repaired. Only a
+  // confirmed missing prerequisite can settle outstanding contract checks.
+  const missing = runtimeV2ExecutionContractSlots(contract).filter(({ index }) => coverage.missingValidationIndexes.includes(index));
+  if (missing.length && !aggregate.objective.desktopValidationRequested &&
+      missing.every(({ check }) => check.kind === "desktop")) {
+    const resultKind = runtimeV2DeliveredWorkspacePaths(aggregate).length ? "partial" as const : "blocked" as const;
+    const resultReason = language === "en" ? "Required validation is incomplete." : "部分必需验收尚未通过。";
+    return { resultKind, resultReason };
+  }
+  if (aggregate.phase !== "validating") return;
   const compilation = unresolvedUnityEditorCheck(aggregate);
   if (compilation?.result.status !== "project_fragment" || deriveRuntimeV2ValidationCorrectionWindow(aggregate).active) return;
-  const coverage = runtimeV2DirectExecuteContractCoverage(aggregate);
-  if (coverage.pendingTargets.length > 0) return;
   if (coverage.missingValidationIndexes.length > 0) {
     const attempts = runtimeV2ContractValidationAttempts(aggregate, contract);
-    const missing = runtimeV2ExecutionContractSlots(contract).filter(({ index }) => coverage.missingValidationIndexes.includes(index));
     // Only the root-bound Editor check is known to be unavailable here. Leave
     // unrun finite checks and actual failures on the normal execution path.
     if ((compilation.result.projectRoot ?? ".") !== "." ||
@@ -215,36 +217,6 @@ function deferredProjectFragmentContractSettlement(aggregate: TurnAggregateV1, l
       ? "The directory is a Unity source fragment without a full Unity project; no deliverables were committed and required compilation prerequisites are missing."
       : "当前目录缺少完整 Unity 工程（project_fragment），尚未产生可交付修改且缺少必需编译前提。",
   };
-}
-
-function deferredContractValidation(aggregate: TurnAggregateV1, language: "en" | "zh" = "zh") {
-  if (aggregate.strategy !== "execute" || aggregate.workPlan || !["validating", "acting"].includes(aggregate.phase) ||
-      aggregate.run?.status !== "running" || aggregate.pendingToolCalls.length || aggregate.scheduledCommands.length ||
-      runtimeV2PendingGuidance(aggregate) || aggregate.subagents.some(job => job.status === "queued" || job.status === "running") ||
-      deriveRuntimeV2ReviewDispositionLedger(aggregate).pendingBlockingCount > 0) return;
-  const contract = deriveRuntimeV2ExecutionContract(aggregate);
-  if (!contract) return;
-  const coverage = runtimeV2DirectExecuteContractCoverage(aggregate);
-  if (coverage.pendingTargets.length || !coverage.missingValidationIndexes.length) return;
-  const attempts = runtimeV2ContractValidationAttempts(aggregate, contract);
-  const missing = runtimeV2ExecutionContractSlots(contract).filter(slot => coverage.missingValidationIndexes.includes(slot.index));
-  const latestResponse = [...aggregate.events].reverse().find(event => event.type === "provider.responded" &&
-    event.run.runId === aggregate.run?.identity.runId);
-  const modelFinishedCorrection = latestResponse?.type === "provider.responded" && !latestResponse.result.toolCalls.length &&
-    !latestResponse.result.diagnostics.length && latestResponse.sequence > Math.max(-1, ...Array.from(attempts.values(), item => item.sequence)) &&
-    deriveRuntimeV2ProviderRecoveryPressure(aggregate)?.reason === "non_actionable_response";
-  // An ordinary compiler/test failure reopens the implementation. A model
-  // summary cannot end that loop while an actionable check still fails.
-  const correction = deriveRuntimeV2ValidationCorrectionWindow(aggregate);
-  if (correction.active && !correction.validationCommandUnavailable && missing.some(({ check, slotId }) =>
-    (check.kind === "finite_command" || check.kind === "assertion") &&
-      attempts.get(slotId)?.sequence === correction.failureSequence)) return;
-  if (!missing.every(({ check, slotId }) => (check.kind === "desktop" && !aggregate.objective.desktopValidationRequested) ||
-      attempts.get(slotId)?.failureKind === "not_executed" || (modelFinishedCorrection && attempts.has(slotId)))) return;
-  const english = language === "en";
-  const resultKind = runtimeV2DeliveredWorkspacePaths(aggregate).length > 0 ? "partial" as const : "blocked" as const;
-  const resultReason = english ? "Required validation is incomplete." : "部分必需验收尚未通过。";
-  return { resultKind, resultReason };
 }
 
 export function runtimeV2ValidationRecoveryDecision(input: {
@@ -274,9 +246,7 @@ export function runtimeV2ValidationRecoveryDecision(input: {
   const staticUnavailable = compilation?.result.source === "dotnet_roslyn" && compilation.result.status === "unavailable";
   if ((compilation?.result.status === "project_fragment" || staticUnavailable) && !input.hasProjectValidation &&
       aggregate.strategy === "execute" && !aggregate.workPlan && !deriveRuntimeV2ExecutionContract(aggregate)) {
-    if (hasPendingRuntimeV2ImplementationTasks(aggregate) && pressure.stage !== "alternative") {
-      return null;
-    }
+    if (hasPendingRuntimeV2ImplementationTasks(aggregate)) return null;
     const reason = staticUnavailable
       ? english ? "The .NET compiler could not verify these changes. Unity Editor and Play Mode were not checked."
         : ".NET 静态编译未取得验证结果，Unity Editor 和 Play Mode 未验证。"
@@ -409,64 +379,6 @@ export function truthfulRuntimeV2RecoveryStallDecision(input: {
   };
 }
 
-const PLAN_MUTATION_SCOPE_DENIALS = new Set([
-  "approved_plan_mutation_scope",
-  "approved_plan_write_file_operation_scope",
-  "continued_plan_mutation_scope",
-]);
-
-/** A repeated, already-explained scope denial is closed until its mutation
- * boundary changes. Leave one decision for other ready targets, if any. */
-export function runtimeV2RepeatedPlanScopeBlocker(before: TurnAggregateV1) {
-  const runId = before.run?.identity.runId;
-  if (before.workPlan?.status !== "approved" || before.run?.status !== "running" ||
-      before.pendingToolCalls.length || before.scheduledCommands.length || runtimeV2PendingGuidance(before) ||
-      before.subagents.some(job => job.status === "queued" || job.status === "running")) return;
-  const commands = new Map(before.events.flatMap(event =>
-    event.type === "command.scheduled" && event.run.runId === runId
-      ? [[event.command.idempotencyKey, event.command] as const] : []));
-  const mutations = runtimeV2WorkspaceChangeReceipts(before);
-  const boundary = mutations[mutations.length - 1]?.sequence ?? -1;
-  let repeatedIdentity: string | undefined;
-  let alternativeOffered = false;
-  const refreshedTargets: string[] = [];
-  for (let index = before.events.length - 1; index >= 0; index -= 1) {
-    const event = before.events[index]!;
-    if (event.sequence <= boundary) return;
-    if (!("run" in event) || event.run.runId !== runId) continue;
-    if (event.type === "run.resumed" || event.type === "work_plan.approved" || event.type === "guidance.admitted") return;
-    if (event.type === "tool.completed" && event.status === "succeeded") {
-      refreshedTargets.push(...event.evidence.filter(item => item.kind === "source").map(item => item.target));
-    }
-    if (event.type === "provider.responded") {
-      const [receipt, other] = event.result.actionReceipts ?? [];
-      if (event.result.toolCalls.length || !receipt || other || receipt.status !== "rejected" ||
-          receipt.reasonCode !== "already_rejected" || !isWorkspaceMutationToolName(receipt.call.name)) {
-        if (!repeatedIdentity) return;
-        continue;
-      }
-      if (!receipt.priorFeedbackObserved) {
-        if (!repeatedIdentity) return;
-        continue;
-      }
-      if (!repeatedIdentity) repeatedIdentity = receipt.actionIdentity;
-      else if (receipt.actionIdentity === repeatedIdentity) alternativeOffered = true;
-    }
-    if (event.type !== "tool.completed" || !repeatedIdentity || event.status !== "blocked" ||
-        !PLAN_MUTATION_SCOPE_DENIALS.has(event.failureReasonCode || "")) continue;
-    const command = commands.get(event.idempotencyKey);
-    const name = command?.payload.toolName;
-    const target = event.presentation?.target;
-    if (typeof name !== "string" || !target || !isWorkspaceMutationToolName(name)) continue;
-    if (runtimeV2ProviderToolCallIdentity({ name, arguments: command?.payload.arguments as Record<string, unknown> || {} }) !== repeatedIdentity) continue;
-    if (refreshedTargets.some(path => workspacePathsReferToSameFile(path, target))) return;
-    if (!alternativeOffered && (deriveRuntimeV2PlanExecutionFrontier(before)?.readyMutationTargets.some(path =>
-      !workspacePathsReferToSameFile(path, target)) || deriveUnityCompilation(before)?.targets.some(path =>
-      !workspacePathsReferToSameFile(path, target) && isApprovedUnityCorrection(before, path)))) return;
-    return { target, actionIdentity: repeatedIdentity, reasonCode: event.failureReasonCode };
-  }
-}
-
 export function isPostAlternativeRepetitionStall(
   before: TurnAggregateV1,
   providerRecoveryPressure: ReturnType<typeof deriveRuntimeV2ProviderRecoveryPressure>,
@@ -521,18 +433,14 @@ export function runtimeV2ExecutionRecoveryBlocker(input: {
 }) {
   const { aggregate, pressure } = input;
   if (!pressure) return;
-  const planScope = pressure.reason === "repeated_action_rejected" ? runtimeV2RepeatedPlanScopeBlocker(aggregate) : undefined;
-  if (!planScope && !runtimeV2ProviderRecoveryStallExpired(input.lease, input.now) &&
+  if (!runtimeV2ProviderRecoveryStallExpired(input.lease, input.now) &&
       !isPostAlternativeRepetitionStall(aggregate, pressure)) return;
-  const zh = input.language === "zh";
-  const message = planScope
-    ? (zh ? `当前批准的计划无法继续修改 ${planScope.target}。请核对该文件的计划范围和当前版本后重新检查。`
-      : `The approved Plan cannot continue editing ${planScope.target}. Check the reviewed scope and current file version before rechecking.`)
-    : (zh ? "恢复过程持续未产生新进展。请检查所需资源或权限后重新检查，或停止任务。"
-      : "Recovery made no new progress. Check prerequisites and recheck, or stop.");
-  return { reason: planScope?.reasonCode ?? pressure.reason, blocker: {
+  const message = input.language === "zh"
+    ? "恢复过程持续未产生新进展。请检查所需资源或权限后重新检查，或停止任务。"
+    : "Recovery made no new progress. Check prerequisites and recheck, or stop.";
+  return { reason: pressure.reason, blocker: {
     reasonCode: "recovery_stalled" as const, evidenceSequence: aggregate.nextSequence - 1, message,
-    ...(planScope ? { actionIdentity: planScope.actionIdentity } : {}), ...executionRecoveryOptions(aggregate),
+    ...executionRecoveryOptions(aggregate),
   } };
 }
 

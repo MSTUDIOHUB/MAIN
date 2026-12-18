@@ -9,7 +9,7 @@ import {
   skillCatalogContextCharBudget,
 } from "../../lib/agentSkills";
 import { isProjectBaselineForWorkspace, renderProjectBaselineContext } from "../../lib/workspaceAdmission";
-import { extractExactReadFileWindow } from "../../lib/readFileWindow";
+import { extractExactReadFileWindow, recordReadWindowCoverage } from "../../lib/readFileWindow";
 import { executeTool } from "../../lib/toolExecutor";
 import { isSourceNavigationResult, sourceReadIntent } from "../../lib/sourceNavigation";
 import { getToolTarget } from "../../lib/toolTarget";
@@ -251,13 +251,14 @@ async function runRuntimeV2Child(input: {
   const sourceEvidenceIds = new Set<string>();
   const stagedMutations: RuntimeV2StagedChildMutation[] = [];
   const observedTargets = new Set(sourceTargets.map(normalizedRuntimeV2SubagentPath));
+  const readCoverage = new Map<string, Array<[number, number]>>();
   const fingerprints = new Set(
     inheritedEvidence.map((item) =>
       `${item.kind}:${item.target}:${item.version || "unversioned"}`
     ),
   );
   let ordinal = 0;
-  let reportRepairAttempts = 0;
+  let reportRepairUsed = false;
   let retryWithoutReasoning: RuntimeV2ChildStepResult["retryWithoutReasoning"];
   let reasoningRetryUsed = false;
   let reasonCode: RuntimeV2ChildResult["reasonCode"];
@@ -299,7 +300,7 @@ async function runRuntimeV2Child(input: {
         });
         if (result.diagnostics.some(item => item.code === "output_truncated")) {
           // Never append a partial answer or call. Start from the last complete
-          // observation, once per child, under the original deadline and lane policy.
+          // observation, once until further progress, under the same deadline and lane policy.
           if (result.retryWithoutReasoning && !reasoningRetryUsed && evidence.length > 0 &&
               !input.signal.aborted && Date.now() < deadlineAt) {
             reasoningRetryUsed = true;
@@ -345,11 +346,11 @@ async function runRuntimeV2Child(input: {
           if (
             reason.startsWith("RUNTIME_V2_SUBAGENT_REPORT_INVALID") &&
             evidence.length + inheritedEvidence.length > 0 &&
-            reportRepairAttempts < 1 &&
+            !reportRepairUsed &&
             !input.signal.aborted &&
             Date.now() < deadlineAt
           ) {
-            reportRepairAttempts += 1;
+            reportRepairUsed = true;
             input.ports.logStoreEvent("runtime_v2_subagent_report_repair_requested", {
               turnId: input.job.run.turnId,
               runId: input.job.run.runId,
@@ -521,7 +522,9 @@ async function runRuntimeV2Child(input: {
           );
           if (isSourceNavigationResult(rawOutput)) {
             appendToolResult(call.id, output);
-            progressed = true;
+            const key = `navigation:${target}:${runtimeV2EvidenceVersion(output)}`;
+            if (!fingerprints.has(key)) progressed = true;
+            fingerprints.add(key);
             input.ports.logStoreEvent("runtime_v2_subagent_source_navigation", {
               turnId: input.job.run.turnId, runId: input.job.run.runId, jobId: input.job.id,
               navigationReason: rawOutput.reason, symbolCount: rawOutput.symbols?.length ?? 0, resultChars: output.length,
@@ -534,19 +537,21 @@ async function runRuntimeV2Child(input: {
           const passed = isValidation
             ? isRuntimeV2ValidationPassed(call.name, rawOutput)
             : true;
-          const readWindow = input.job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN && call.name === "read_file"
-            ? extractExactReadFileWindow(output) : null;
-          const sourceVersion = readWindow && normalizedRuntimeV2SubagentPath(readWindow.metadata.path) === normalizedRuntimeV2SubagentPath(target)
-            ? readWindow.metadata.contentVersion : null;
+          const readWindow = call.name === "read_file" ? extractExactReadFileWindow(output) : null;
+          const source = readWindow && normalizedRuntimeV2SubagentPath(readWindow.metadata.path) === normalizedRuntimeV2SubagentPath(target)
+            ? readWindow.metadata : null;
+          const sourceVersion = input.job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN
+            ? source?.contentVersion : null;
           const version = isValidation
             ? runtimeV2ValidationEvidenceVersion(rawOutput)
             : sourceVersion || runtimeV2EvidenceVersion(output);
-          const fingerprint =
-            `subagent:${target}:${version || "unversioned"}`;
+          const fingerprint = `subagent:${target}:${source?.contentVersion || version || "unversioned"}`;
           if (call.name === "read_file") {
             observedTargets.add(normalizedRuntimeV2SubagentPath(target));
           }
-          const isNewEvidence = !fingerprints.has(fingerprint);
+          // A file version identifies its bytes, not which ranges the child has seen.
+          const isNewEvidence = (source && recordReadWindowCoverage(readCoverage, fingerprint, source)) ||
+            !fingerprints.has(fingerprint);
           if (
             runtimeV2ChildClosedObservationLoopDetected({
               fingerprint,
@@ -571,7 +576,6 @@ async function runRuntimeV2Child(input: {
               : null;
           if (childEvidence) {
             progressed = true;
-            rejectedClosedObservationFingerprints.clear();
             fingerprints.add(fingerprint);
             evidence.push(childEvidence);
             if (call.name === "read_file") sourceEvidenceIds.add(childEvidence.id);
@@ -608,7 +612,12 @@ async function runRuntimeV2Child(input: {
           appendToolResult(call.id, `TOOL_FAILED: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
-      if (closedActionLoopDetected || closedObservationLoopDetected) {
+      if (progressed) {
+        reasoningRetryUsed = false;
+        reportRepairUsed = false;
+        rejectedClosedActionIdentities.clear();
+        rejectedClosedObservationFingerprints.clear();
+      } else if (closedActionLoopDetected || closedObservationLoopDetected) {
         recoveryStalled = true;
         input.ports.logStoreEvent(
           closedObservationLoopDetected

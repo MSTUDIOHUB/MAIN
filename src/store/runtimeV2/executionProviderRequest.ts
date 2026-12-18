@@ -50,7 +50,7 @@ import {
 } from "./executionContext";
 import type { RuntimeV2NextRequestReadBudgetContext } from "./executionBatchReadBudget";
 import {
-  buildRuntimeV2DecisionInstruction,
+  prepareRuntimeV2DecisionInstruction,
   buildRuntimeV2NextRequestReadBudget,
 } from "./executionNextRequestBudget";
 import {
@@ -293,12 +293,11 @@ async function performRuntimeV2ProviderRequest(
     phaseLanguage: input.ports.context.phaseLanguage,
     gameViewInstruction: gameView.instruction,
   };
-  const decisionInstructionFor = (coverage: typeof input.live.latestProviderRequestSourceCoverage) =>
-    buildRuntimeV2DecisionInstruction({
-      ...decisionContextBase, command: input.command, tools: providerTools, coverage,
-      sourceOnlyFrontier: effectPressure?.reason === "source_only_frontier" && coverage.length > 0,
-      actionWindow, structuredActionRequired,
-    });
+  const decisionInstructionFor = prepareRuntimeV2DecisionInstruction({
+    ...decisionContextBase, command: input.command, tools: providerTools,
+    sourceOnlyFrontier: effectPressure?.reason === "source_only_frontier",
+    actionWindow, structuredActionRequired,
+  });
   const textEnvelopeInstructions = input.textEnvelope
     ? [
         { role: "system" as const, runtimeSystemOrigin: "main_runtime_v2" as const,
@@ -353,7 +352,7 @@ async function performRuntimeV2ProviderRequest(
   });
   const executeRequest = readOnly ? null : assembleExecuteRequest(canonicalDecisionConversation);
   const nextRequestReadBudget = input.tools.length === 0 ? undefined : buildRuntimeV2NextRequestReadBudget({
-    ports: input.ports, live: input.live, command: input.command, aggregate, providerTools,
+    ports: input.ports, command: input.command, aggregate, providerTools,
     canonicalDecisionConversation, providerEffectFacts, pruneStaleExamplesForAlternativeRecovery,
     readOnly, preferredValidation, budget, inputBudget, maxOutputTokens, needsConcludePrompt,
     toolSchemaTokens, textEnvelope: input.textEnvelope, concludeInstructions, gameView,

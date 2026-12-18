@@ -105,6 +105,49 @@ test("correcting an ad hoc assertion permits a natural answer without closing th
   assert.equal(runtime.latestRuntimeV2ProviderConclusionText(f.state), "The total now returns 5 for 2 and 3.");
 });
 
+test("passing checks for one edit cannot close a second pending change, and the checklist remains revisable", () => {
+  for (const complete of [true, false]) {
+    const f = fixture();
+    const update = (status) => {
+      const tasks = [
+        { title: "Entry point", kind: "change", targets: ["a.js"], status: "in_progress" },
+        { title: "Companion", kind: "change", targets: ["b.js"], status },
+        { title: "Tests", kind: "verify", status: "pending" },
+      ];
+      f.request("update_tasks", { tasks });
+      const command = f.next();
+      f.emit("command.scheduled", { command });
+      f.emit("tool.completed", { idempotencyKey: command.idempotencyKey, status: "succeeded",
+        evidence: [{ id: "tasks-" + status, kind: "tool", target: "update_tasks", version: status }],
+        modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks }) });
+    };
+    const check = () => {
+      f.request("run_command", { command: "node --test" });
+      f.validate(f.next(), true);
+    };
+    const terminal = () => load("src/store/runtimeV2/executionOutcome.ts").runtimeV2ExecuteTerminalDecision({
+      aggregate: f.state, signal: new AbortController().signal,
+    });
+    update("pending");
+    f.edit("a.js", hash("a"));
+    check();
+    f.request(null, {}, "The first file passed.");
+    f.replay();
+    assert.deepEqual(runtime.pendingTurnTaskTargets(f.state), ["b.js"]);
+    assert.equal(terminal(), null);
+    if (complete) {
+      f.edit("b.js", hash("b"));
+      assert.equal(terminal(), null);
+      check();
+    } else {
+      update("skipped");
+    }
+    f.request(null, {}, "Done.");
+    f.replay();
+    assert.equal(terminal()?.resultKind, "success");
+  }
+});
+
 test("a blocked follow-up action does not turn a successful check into a request to repeat it", () => {
   const f = fixture();
   const path = "scratch.js";

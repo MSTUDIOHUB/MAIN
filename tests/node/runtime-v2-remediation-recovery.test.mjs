@@ -152,6 +152,17 @@ test("checkpoint restore preserves pending blocking review findings, conditional
   settled = ev(settled, "tool.completed", { run, idempotencyKey: "res-1", status: "succeeded", operationName: "resolve_review_finding", effectKind: "observation", evidence: [], modelContent: JSON.stringify(argsWithSrc) });
 
   assert.equal(kernel.canFinalizeApprovedWorkPlanWithoutModel(settled), true);
+  const { runtimeV2ExecuteTerminalDecision } = load("src/store/runtimeV2/executionOutcome.ts");
+  const terminal = aggregate => runtimeV2ExecuteTerminalDecision({ aggregate, signal: new AbortController().signal });
+  const read = { id: "pending-read", name: "read_file", arguments: { path: "Assets/Pool.cs" } };
+  const pending = { ...settled, pendingToolCalls: [read] };
+  assert.equal(kernel.canFinalizeApprovedWorkPlanWithoutModel(pending), false);
+  assert.equal(terminal(pending), null, "a covered plan still has an accepted action to execute");
+  const command = kernel.decideNextCommands(pending)[0];
+  assert.equal(command.payload.toolName, read.name);
+  const running = ev(pending, "command.scheduled", { run, command });
+  assert.equal(terminal(running), null);
+  assert.equal(terminal(settled).resultKind, "success");
   settled = ev(settled, "phase.changed", { run, phase: "validating", reason: "Validate implementation" });
   settled = ev(settled, "phase.changed", { run, phase: "finalizing", reason: "Zero-LLM finalize" });
   const finalProj = kernel.buildRuntimeV2FinalProjection(settled, "final-rec", "success", "已批准 WorkPlan 完成", undefined, "zh");

@@ -61,6 +61,28 @@ export function parseRejectionDiagnostics(
   }
 }
 
+/** Source evidence and a smaller set of unresolved diagnostics both start a
+ * fresh correction window. All Plan recovery decisions use the same receipts. */
+export function workPlanRecoveryWindow(state: TurnAggregateV1, run: RuntimeV2RunIdentity) {
+  const recovery = deriveReadOnlyRecoveryWindow(state, { finalTextIsProgress: false });
+  if (!recovery) return null;
+  const rejections: PlanSubmissionDiagnostic[][] = [];
+  let { startedSequence, startedAt } = recovery;
+  for (const event of state.events) {
+    if (event.sequence < startedSequence || event.type !== "tool.completed" || !samePlanRun(event.run, run) ||
+        event.failureReasonCode !== PLAN_SUBMISSION_VALIDATION_REJECTION_CODE) continue;
+    const diagnostics = parseRejectionDiagnostics(event.modelContent || event.presentation?.message);
+    if (!diagnostics.length) continue;
+    if (rejections[0] && diagnostics.length < rejections[0].length) {
+      rejections.length = 0;
+      startedSequence = event.sequence;
+      startedAt = event.at;
+    }
+    rejections.push(diagnostics);
+  }
+  return { ...recovery, startedAt, startedSequence, rejections };
+}
+
 /** Finds the latest rejected WorkPlan submission candidate with a non-empty Markdown body. */
 export function latestRejectedPlanCandidate(
   aggregate: TurnAggregateV1,
@@ -302,31 +324,19 @@ export async function maybePauseForPlanVerificationConfirmation(input: {
   ) {
     return null;
   }
-  const afterSequence = input.verificationPolicy?.decisionSequence ?? -1;
   const postSnapshot = input.ledger.snapshot()!;
-  const validationOnlyRejectionsSinceDecision = postSnapshot.events.filter(event =>
-    event.type === "tool.completed" &&
-    event.sequence > afterSequence &&
-    samePlanRun(event.run, input.run) &&
-    event.status === "failed" &&
-    event.failureKind === "protocol_invalid" &&
-    event.failureReasonCode === PLAN_SUBMISSION_VALIDATION_REJECTION_CODE &&
-    isValidationReadinessOnlyDiagnostics(
-      parseRejectionDiagnostics(event.modelContent || event.presentation?.message),
-    ),
-  ).length;
-  const nextRecoveryWindow = deriveReadOnlyRecoveryWindow(postSnapshot, {
-    finalTextIsProgress: false,
-  });
+  const nextRecoveryWindow = workPlanRecoveryWindow(postSnapshot, input.run);
+  if (!nextRecoveryWindow) return null;
+  const validationFailures = nextRecoveryWindow.rejections.filter(isValidationReadinessOnlyDiagnostics);
   const nextValidationRecovery = planValidationRecovery(
     postSnapshot,
     input.run,
-    nextRecoveryWindow?.startedSequence,
+    nextRecoveryWindow.startedSequence,
   );
   const hasCommandSyntaxIssue = input.diagnostics.some(item => Boolean(item.commandRejectionReason));
   const threshold = isObservedEmptyWorkspace(postSnapshot) ? 1 : hasCommandSyntaxIssue ? 3 : 2;
   if (
-    validationOnlyRejectionsSinceDecision < threshold ||
+    validationFailures.length < threshold ||
     nextValidationRecovery?.kind === "repair" ||
     nextValidationRecovery?.kind === "exhausted"
   ) {
@@ -430,6 +440,14 @@ function isRepairablePlanStructure(diagnostics: readonly PlanSubmissionDiagnosti
     /^(?:steps\[\d+\]\.dependsOn|validations\[\d+\]\.useProjectEditor)$/.test(diagnostic.fieldPath));
 }
 
+// Persisted diagnostics identify unfinished work across restarts. Editing
+// prose or reordering the same errors cannot renew a correction.
+function planRepairKey(diagnostics: readonly PlanSubmissionDiagnostic[]): string {
+  return JSON.stringify(diagnostics.map(item =>
+    isWorkPlanSizeDiagnostic(item) ? WORK_PLAN_SIZE_LIMIT_CODE : `${item.code}:${item.fieldPath}`,
+  ).sort());
+}
+
 /** Records a rejected WorkPlan candidate and pauses for user confirmation or saves a draft when appropriate. */
 export async function handleWorkPlanDraftRejection(input: {
   runner: RuntimeV2PlanRunnerInput;
@@ -460,15 +478,11 @@ export async function handleWorkPlanDraftRejection(input: {
   const hasCompileRepairCandidate = !input.priorReceipt && input.diagnostics.some(isOrdinaryPlanCompileDiagnostic);
   const hasStructureRepairCandidate = isRepairablePlanStructure(input.diagnostics);
   const canRepair = !input.executablePlanSelected && (hasCompileRepairCandidate || hasStructureRepairCandidate);
-  const repairCount = canRepair
-    ? (input.ledger.snapshot()?.events || []).filter((event) => {
-        if (event.type !== "tool.completed" || !samePlanRun(event.run, input.run) || event.status !== "failed" ||
-            event.failureKind !== "protocol_invalid" || event.failureReasonCode !== PLAN_SUBMISSION_VALIDATION_REJECTION_CODE) return false;
-        const diagnostics = parseRejectionDiagnostics(event.modelContent || event.presentation?.message);
-        return diagnostics.some(isOrdinaryPlanCompileDiagnostic) || isRepairablePlanStructure(diagnostics);
-      }).length
-    : 0;
-  const shouldRepairOnce = canRepair && repairCount === 1;
+  const priorIssues = canRepair
+    ? workPlanRecoveryWindow(input.ledger.snapshot()!, input.run)?.rejections.map(planRepairKey) ?? []
+    : [];
+  const latestIssues = priorIssues.pop();
+  const shouldRepair = latestIssues !== undefined && !priorIssues.includes(latestIssues);
   input.runner.logStoreEvent("runtime_v2_plan_submission_rejected", {
     turnId: input.run.turnId,
     runId: input.run.runId,
@@ -479,11 +493,11 @@ export async function handleWorkPlanDraftRejection(input: {
     candidateHash: hashPlanDraftCandidate(input.call.arguments),
     disposition: input.executablePlanSelected
       ? "continue_validation_readiness"
-      : shouldRepairOnce
-        ? hasStructureRepairCandidate ? "repair_structure_invalid_once" : "repair_compile_invalid_once"
+      : shouldRepair
+        ? hasStructureRepairCandidate ? "repair_structure_invalid" : "repair_compile_invalid"
         : "save_reviewable_draft",
   });
-  if (shouldRepairOnce) {
+  if (shouldRepair) {
     return null;
   }
   if (input.executablePlanSelected) {

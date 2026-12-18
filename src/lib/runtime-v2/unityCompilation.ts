@@ -701,6 +701,8 @@ export function unityErrorsOutsideDirectTargets(state: TurnAggregateV1): boolean
   if (event?.type !== "tool.completed" || event.status !== "failed" || event.receiptOrigin === "replayed" ||
       event.run.runId !== state.run?.identity.runId) return false;
   const contract = deriveRuntimeV2ExecutionContract(state);
+  // Files edited so far do not define the scope of a project-wide repair.
+  if (!contract && requirement.repairCompilation && !requirement.fixedChangeScope) return false;
   if (contract && !contract.validations.every(check => check.kind === "assertion" && check.fileAssertions?.length ||
       check.kind === "finite_command" && !unityValidationInvocations(check.command || "").length)) return false;
   if (!contract && !currentDirectUnityBuild(state, "failed")) return false;

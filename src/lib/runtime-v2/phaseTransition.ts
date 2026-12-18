@@ -17,7 +17,7 @@ import { getShellToolCwd } from "../toolExecutionContract";
 import { analyzeValidationCommand, checkedSourceFiles, unityValidationInvocations } from "../validationContract";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { isRuntimeV2UnexecutedToolReceipt } from "./toolReceipt";
-import { hasPendingRuntimeV2ImplementationTasks } from "./turnTaskReceipt";
+import { hasPendingRuntimeV2ImplementationTasks, pendingTurnTaskTargets } from "./turnTaskReceipt";
 import { deriveRuntimeV2PlanExecutionCoverage } from "./planExecution";
 import { approvedRuntimeV2PlanContinuation } from "./planContinuationBaseline";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
@@ -304,9 +304,10 @@ export function latestRuntimeV2DirectExecuteValidationSequence(state: TurnAggreg
 }
 
 export function runtimeV2DirectExecuteReadyForConclusion(state: TurnAggregateV1): boolean {
-  if (unresolvedDirectChecks(state).length) return false;
+  if (unresolvedDirectChecks(state).length || requiresUnityCorrection(state)) return false;
   const requirements = state.objective.acceptanceEvidenceRequirements || [];
   const contract = deriveRuntimeV2ExecutionContract(state);
+  if (!contract && state.strategy === "execute" && pendingTurnTaskTargets(state).length) return false;
   const editorRepair = isRuntimeV2EditorDiagnosticRepair(state);
   const editor = editorRepair ? verifiedUnityConsoleRepair(state) : null;
   if (editorRepair && !editor) return false;

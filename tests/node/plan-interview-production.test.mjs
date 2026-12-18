@@ -623,6 +623,47 @@ const readinessRead = (id, file) => ({ id, name: "read_file", arguments: JSON.st
 const unavailableVerificationSearch = (id, query) => ({ content: "", toolCalls: [{ id, name: "tool_search", arguments: JSON.stringify({ query }) }] });
 const validationProbe = { kind: "finite_command", command: "unity command console get --level error", expectedOutcome: "The console is clear." };
 
+test("fresh source evidence separates Plan verification failures before requesting a policy change", async () => {
+  const h = harness({ workspace: "/fixture", versionedReads: true, responses: [
+    questionCall(),
+    { content: "", toolCalls: [readinessRead("entry", "src/main.js")] },
+    readinessSubmission("manual", manualReadinessCheck),
+    { content: "", toolCalls: [readinessRead("tests", "package.json")] },
+    readinessSubmission("retry", { ...manualReadinessCheck, expectedOutcome: "Inspect the collector locally." }),
+    readinessSubmission("ready", executableReadinessCheck),
+  ] });
+  await h.run();
+  assert.equal((await h.answer("executable")).ok, true);
+  const result = await h.run();
+  assert.equal(result.outcome.status, "paused");
+  assert.equal(h.get().activeActionRequest.kind, "plan_review");
+  assert.equal(h.calls.length, 6);
+});
+
+test("a correction reducing outstanding validation problems can continue in the same Plan", async () => {
+  const invalid = readinessSubmission("invalid-1", validationProbe);
+  const plan = JSON.parse(invalid.toolCalls[0].arguments);
+  plan.validations.push({ ...validationProbe, command: "npm run dev" });
+  invalid.toolCalls[0].arguments = JSON.stringify(plan);
+  const second = structuredClone(invalid);
+  second.toolCalls[0].id = "invalid-2";
+  const h = harness({ workspace: "/fixture", responses: [questionCall(), invalid, second,
+    { content: JSON.stringify({ planMarkdown: "Inspect the remaining check.",
+      validations: [validationProbe] }), toolCalls: [] },
+    readinessSubmission("ready", executableReadinessCheck),
+  ] });
+  await h.run();
+  assert.equal((await h.answer("executable")).ok, true);
+  const result = await h.run();
+  const aggregate = h.get().runtimeV2Checkpoints[h.context.turnId].aggregate;
+  const rejected = aggregate.events.filter(e => e.type === "tool.completed" &&
+    e.failureReasonCode === "runtime_v2_plan_submission_validation_rejected");
+  const counts = rejected.map(e => JSON.parse(e.modelContent.slice("WORK_PLAN_REJECTED: ".length)).diagnostics.length);
+  assert.ok(counts[2] < counts[1], JSON.stringify(counts));
+  assert.equal(result.outcome.status, "paused");
+  assert.equal(h.get().activeActionRequest.kind, "plan_review");
+});
+
 test("Plan pivots after equivalent settled capability searches and reopens discovery when a safe read adds evidence", async () => {
   const responses = [questionCall(), readinessSubmission("unbounded-probe", validationProbe),
     unavailableVerificationSearch("find-runner", "nonexistent-verifier-a"),

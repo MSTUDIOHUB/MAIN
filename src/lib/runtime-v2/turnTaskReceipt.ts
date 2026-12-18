@@ -223,7 +223,9 @@ export function hasPendingRuntimeV2ImplementationTasks(
   for (let idx = aggregate.events.length - 1; idx >= 0; idx -= 1) {
     const event = aggregate.events[idx];
     if (event.type === "provider.responded" && event.run.runId === activeRunId) {
-      if (event.result.toolCalls.length === 0) return false;
+      // A summary can release untargeted planning notes, not a named change
+      // still open in the current checklist. The model can revise the list.
+      if (event.result.toolCalls.length === 0) return pendingTurnTaskTargets(aggregate).length > 0;
       break;
     }
   }

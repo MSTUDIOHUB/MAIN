@@ -569,6 +569,70 @@ test("a child deadline during admission retains the precise memory wait reason",
   }
 });
 
+function readSource(id, file, line) {
+  return { id, name: "read_file", arguments: { path: file, start_line: line, end_line: line } };
+}
+
+for (const fresh of [false, true]) test(`a repeated child observation only ends a batch without progress (new file: ${fresh})`, async t => {
+  const f = createRunnerFixture({ allowedPaths: ["src"] });
+  const first = "src/main.js";
+  const second = "src/next.js";
+  const batches = [
+    [readSource("a", first, 1)],
+    [readSource("b", first, 2)],
+    [readSource("c", first, 3), ...(fresh ? [readSource("d", second, 1)] : [])],
+  ];
+  t.mock.method(f.executor, "executeTool", async (_, args) => `same output for ${args.path}`);
+  const model = t.mock.method(f.childProvider, "requestRuntimeV2ChildStep", async () => ({
+    diagnostics: [], visibleText: batches.length ? "" : `Verified ${second}.`, toolCalls: batches.shift() ?? [],
+  }));
+  const result = await f.startRuntimeV2Child(f.ports, f.job, new AbortController().signal);
+  assert.equal(result.status, fresh ? "completed" : "degraded");
+  assert.equal(model.mock.callCount(), fresh ? 4 : 3);
+  assert.equal(f.events.some(item => item.type === "runtime_v2_subagent_closed_observation_loop"), !fresh);
+  if (fresh) assert.deepEqual(result.report.findings[0].evidenceIds, [result.evidence[1].id]);
+});
+
+test("a child reviewing one source version receives every new window before its report", async t => {
+  const f = createRunnerFixture({ taskKind: "review" });
+  f.job.scheduleOrigin = contractsApi.RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN;
+  const file = f.job.allowedPaths[0];
+  const version = "sha256-" + "c".repeat(64);
+  const source = "const first = 1;\nconst second = 2;\nconst last = 3;\n";
+  const read = loadWorkspaceTs(path.join(workspaceRoot, "src/lib/readFileWindow.ts"));
+  t.mock.method(f.executor, "executeTool", async (_, args) => read.ensureVersionedReadFileResultForModel(
+    file, read.formatReadFileWindowForModel(file, source, args), version,
+  ));
+  let line = 0;
+  const visible = [];
+  t.mock.method(f.childProvider, "requestRuntimeV2ChildStep", async ({ messages }) => {
+    if (line) visible.push(messages.at(-1).content);
+    if (++line <= 3) return { diagnostics: [], visibleText: "", toolCalls: [readSource(`line-${line}`, file, line)] };
+    return { diagnostics: [], visibleText: `Reviewed ${file}.`, toolCalls: [] };
+  });
+  const result = await f.startRuntimeV2Child(f.ports, f.job, new AbortController().signal);
+  assert.equal(result.status, "completed");
+  assert.match(visible[1], /const second = 2/);
+  assert.match(visible[2], /const last = 3/);
+  assert.deepEqual(result.evidence.map(item => item.version), [version, version, version]);
+  assert.deepEqual(result.report.findings[0].evidenceIds, result.evidence.map(item => item.id));
+});
+
+test("a child gets a new recovery attempt after reading a missing source", async t => {
+  const f = createRunnerFixture({ allowedPaths: ["src"] });
+  const limit = { diagnostics: [{ code: "output_truncated" }], toolCalls: [], retryWithoutReasoning: { variant: "native" } };
+  const read = file => ({ diagnostics: [], toolCalls: [readSource(file, file, 1)] });
+  const responses = [
+    read("src/main.js"), limit, read("src/next.js"), limit,
+    { diagnostics: [], visibleText: "Verified src/next.js.", toolCalls: [] },
+  ];
+  t.mock.method(f.executor, "executeTool", async (_, args) => args.path);
+  const model = t.mock.method(f.childProvider, "requestRuntimeV2ChildStep", async () => responses.shift());
+  const result = await f.startRuntimeV2Child(f.ports, f.job, new AbortController().signal);
+  assert.equal(result.status, "completed");
+  assert.deepEqual(model.mock.calls.map(c => !!c.arguments[0].retryWithoutReasoning), [false, false, true, false, true]);
+});
+
 test("executionSubagentRunner performs 1-shot report repair after multi-chunk read_file and completes", async () => {
   const f = createRunnerFixture();
   const { runtimeV2ChildEvidenceId } = loadWorkspaceTs(path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"));

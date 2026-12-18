@@ -285,9 +285,9 @@ test("proactive review tracks mutation hashes and dispatches only high-risk cros
   assert.notEqual(reReview.candidate.proactiveKey, mgrReview.candidate.proactiveKey);
 });
 
-test("review disposition enforces hard verification evidence, allows new-plan same-turn repair (max 2 rounds), blocks legacy repairs, and maps confirmed breaking defects to partial", () => {
-  const commitAllAndReview = (sameTurnDefectCorrection) => {
-    let state = makePlanState({ sameTurnDefectCorrection, automated: false });
+test("review correction stays authorized while an approved blocking finding remains open and requires verification to close", () => {
+  const commitAllAndReview = (sameTurnDefectCorrection, automated = false) => {
+    let state = makePlanState({ sameTurnDefectCorrection, automated });
     const mutCmd = (id, target, version) => {
       state = ev(state, "command.scheduled", {
         run,
@@ -412,25 +412,25 @@ test("review disposition enforces hard verification evidence, allows new-plan sa
     kernel.isApprovedSameTurnDefectCorrection({ aggregate: legacyState, targetPath: "Assets/MFramework/Pool/ObjectPoolManager.cs", operation: "modify" }),
     false,
   );
-  const legacyPorts = {
-    context: { turnId: turn.turnId, runWorkspace: turn.workspaceKey, runSessionKey: turn.sessionKey },
-    live: { childWriteScopes: new Map(), latestProviderRequestSourceCoverage: [{ target: "Assets/MFramework/Pool/ObjectPoolManager.cs", version: "v", complete: true }] },
-    get: () => ({
-      currentTurnId: turn.turnId,
-      conversationTurns: [{ id: turn.turnId }],
-      runtimeV2Checkpoints: {
-        [turn.turnId]: kernel.createRuntimeV2Checkpoint({ aggregate: legacyState, revision: legacyState.nextSequence, updatedAt: legacyState.updatedAt }),
-      },
-    }),
-  };
-  const legacyAuth = validateToolAgainstApprovedPlan({
-    ports: legacyPorts,
-    aggregate: legacyState,
-    command: { idempotencyKey: "fix-legacy", kind: "execute_tool", run, phase: "acting", payload: {} },
+  const manager = "Assets/MFramework/Pool/ObjectPoolManager.cs";
+  const authorizeRepair = (aggregate, target = manager) => validateToolAgainstApprovedPlan({
+    ports: {
+      context: { turnId: turn.turnId, runWorkspace: turn.workspaceKey, runSessionKey: turn.sessionKey },
+      get: () => ({
+        currentTurnId: turn.turnId,
+        conversationTurns: [{ id: turn.turnId }],
+        runtimeV2Checkpoints: {
+          [turn.turnId]: kernel.createRuntimeV2Checkpoint({ aggregate, revision: aggregate.nextSequence, updatedAt: aggregate.updatedAt }),
+        },
+      }),
+    },
+    aggregate,
+    command: { idempotencyKey: "fix", kind: "execute_tool", run, phase: "acting", payload: {} },
     toolName: "replace_in_file",
-    args: { path: "Assets/MFramework/Pool/ObjectPoolManager.cs", diff: "x" },
-    target: "Assets/MFramework/Pool/ObjectPoolManager.cs",
+    args: { path: target, diff: "x" },
+    target,
   });
+  const legacyAuth = authorizeRepair(legacyState);
   assert.equal(legacyAuth.allowed, false);
   assert.equal(legacyAuth.reasonCode, "approved_plan_mutation_scope");
 
@@ -471,43 +471,59 @@ test("review disposition enforces hard verification evidence, allows new-plan sa
     false,
   );
 
-  // Pre-authorized same-turn repair IS allowed on ObjectPoolManager.cs (round 1), but denied on unapproved target
-  assert.equal(
-    kernel.isApprovedSameTurnDefectCorrection({ aggregate: state, targetPath: "Assets/MFramework/Pool/ObjectPoolManager.cs", operation: "modify" }),
-    true,
-  );
   assert.equal(
     kernel.isApprovedSameTurnDefectCorrection({ aggregate: state, targetPath: "Assets/MFramework/Unplanned.cs", operation: "modify" }),
     false,
   );
 
-  // Commit round 1 fix + round 2 fix; verify 3rd round is blocked by MAX_REVIEW_REPAIR_ROUNDS = 2
-  const commitRepair = (id, version) => {
+  // The blocking finding is still pending as each edit advances the file version.
+  for (const round of [1, 2, 3]) {
+    assert.equal(authorizeRepair(state).allowed, true, `correction ${round} remains in scope`);
+    const id = `rep-${round}`;
+    const version = "sha256-" + (round === 2 ? "8" : "7").repeat(64);
     state = ev(state, "command.scheduled", {
       run,
-      command: { idempotencyKey: id, kind: "execute_tool", run, phase: "acting", payload: { toolName: "replace_in_file", arguments: { path: "Assets/MFramework/Pool/ObjectPoolManager.cs" } } },
+      command: { idempotencyKey: id, kind: "execute_tool", run, phase: "acting", payload: { toolName: "replace_in_file", arguments: { path: manager } } },
     });
     state = ev(state, "tool.completed", {
       run,
       idempotencyKey: id,
       status: "succeeded",
       effectKind: "workspace_change",
-      mutationRequests: [{ target: "Assets/MFramework/Pool/ObjectPoolManager.cs", operation: "modify" }],
-      evidence: [{ id: `ev-${id}`, kind: "mutation", target: "Assets/MFramework/Pool/ObjectPoolManager.cs", version }],
+      mutationRequests: [{ target: manager, operation: "modify" }],
+      evidence: [{ id: `ev-${id}`, kind: "mutation", target: manager, version }],
     });
-  };
-  commitRepair("rep-1", "sha256-" + "7".repeat(64));
-  assert.equal(
-    kernel.isApprovedSameTurnDefectCorrection({ aggregate: state, targetPath: "Assets/MFramework/Pool/ObjectPoolManager.cs", operation: "modify" }),
-    true,
-    "round 2 repair still allowed",
-  );
-  commitRepair("rep-2", "sha256-" + "8".repeat(64));
-  assert.equal(
-    kernel.isApprovedSameTurnDefectCorrection({ aggregate: state, targetPath: "Assets/MFramework/Pool/ObjectPoolManager.cs", operation: "modify" }),
-    false,
-    "3rd repair round rejected cleanly at MAX_REVIEW_REPAIR_ROUNDS=2",
-  );
+  }
+  assert.equal(authorizeRepair(state, "Assets/MFramework/Util/Helper.cs").allowed, false, "advisory only");
+  assert.equal(kernel.isApprovedSameTurnDefectCorrection({ aggregate: state, targetPath: manager, operation: "delete" }), false);
+  assert.equal(kernel.canFinalizeApprovedWorkPlanWithoutModel(state), false);
+
+  const repair = (args, aggregate = state) => kernel.validateResolveReviewFindingCall({
+    aggregate,
+    args: { finding_id: "rev-pool:f1", disposition: "repaired", summary: "Corrected the base type", ...args },
+  });
+  assert.equal(repair({ verification_evidence_ids: ["ev-rep-2"] }).ok, false, "the second edit was rolled back");
+  assert.deepEqual(repair({}).verificationEvidenceIds, ["ev-rep-3"], "implicit evidence uses the latest committed repair");
+  const otherFinding = { finding_id: "rev-helper:f1", verification_evidence_ids: ["ev-rep-3"] };
+  assert.equal(repair(otherFinding).ok, false, "an explicit ID alone cannot substitute an unrelated target");
+  assert.equal(repair({ ...otherFinding, target_paths: [manager] }).ok, true, "a named cross-file repair can be verified");
+  assert.equal(repair({ ...otherFinding, target_paths: ["src/unrelated.cs"] }).ok, false);
+  const reread = ev(state, "observation.recorded", {
+    run, evidence: { id: "same-source", kind: "source", target: manager, version: "7".repeat(64) },
+  });
+  assert.equal(repair({ verification_evidence_ids: ["ev-rep-3"] }, reread).ok, true, "same bytes retain their write receipt");
+  const changed = ev(state, "observation.recorded", {
+    run, evidence: { id: "new-source", kind: "source", target: manager, version: "sha256-" + "a".repeat(64) },
+  });
+  assert.equal(repair({ verification_evidence_ids: ["ev-rep-3"] }, changed).ok, false, "a fresh read superseded the repair");
+  const command = ev(state, "command.scheduled", {
+    run, command: { idempotencyKey: "check", kind: "execute_tool", run, phase: "acting", payload: { toolName: "run_command" } },
+  });
+  const removed = ev(command, "tool.completed", {
+    run, idempotencyKey: "check", status: "failed", failureKind: "execution_failed", failureReasonCode: "command_exit_nonzero",
+    evidence: [], observedWorkspaceVersions: [{ target: manager, previousVersion: "sha256-" + "7".repeat(64), version: "deleted" }],
+  });
+  assert.equal(repair({}, removed).ok, false, "a command that removed the file cannot preserve repair credit");
 
   // Record dispositions for both findings
   const recordDisposition = (key, args) => {
@@ -528,7 +544,8 @@ test("review disposition enforces hard verification evidence, allows new-plan sa
     });
   };
   recordDisposition("d-helper", { finding_id: "rev-helper:f1", disposition: "falsified", summary: "Verified null guard in current source", verification_evidence_ids: ["src-helper-fresh"] });
-  recordDisposition("d-pool", { finding_id: "rev-pool:f1", disposition: "repaired", summary: "ObjectPool<T> now derives from ObjectPoolBase", verification_evidence_ids: ["ev-rep-2"] });
+  recordDisposition("d-pool", { finding_id: "rev-pool:f1", disposition: "repaired", summary: "ObjectPool<T> now derives from ObjectPoolBase", verification_evidence_ids: ["ev-rep-3"] });
+  assert.equal(authorizeRepair(state).allowed, false, "the disposition closes the repair scope");
 
   const ledger = kernel.deriveRuntimeV2ReviewDispositionLedger(state);
   assert.equal(ledger.reviewDeliveredCount, 2);
@@ -539,36 +556,44 @@ test("review disposition enforces hard verification evidence, allows new-plan sa
   assert.equal(kernel.canFinalizeApprovedWorkPlanWithoutModel(state), true);
 
   // Also verify deferred_unresolved with breaks_acceptance: true produces partial (never success)
-  let brokenState = commitAllAndReview("authorized");
-  const brokenArgs = {
-    finding_id: "rev-helper:f1",
-    disposition: "falsified",
-    summary: "ok",
-    verification_evidence_ids: ["src-helper-fresh"],
+  const withDeferredFinding = (automated) => {
+    let brokenState = commitAllAndReview("authorized", automated);
+    const brokenArgs = {
+      finding_id: "rev-helper:f1",
+      disposition: "falsified",
+      summary: "ok",
+      verification_evidence_ids: ["src-helper-fresh"],
+    };
+    brokenState = ev(brokenState, "command.scheduled", {
+      run,
+      command: { idempotencyKey: "d-b1", kind: "execute_tool", run, phase: "acting", payload: { toolName: "resolve_review_finding", arguments: brokenArgs } },
+    });
+    brokenState = ev(brokenState, "tool.completed", {
+      run, idempotencyKey: "d-b1", status: "succeeded", operationName: "resolve_review_finding", effectKind: "observation",
+      evidence: [], modelContent: JSON.stringify(brokenArgs),
+    });
+    const deferArgs = {
+      finding_id: "rev-pool:f1",
+      disposition: "deferred_unresolved",
+      summary: "Cannot compile against ObjectPoolBase in this environment",
+      breaks_acceptance: true,
+    };
+    brokenState = ev(brokenState, "command.scheduled", {
+      run,
+      command: { idempotencyKey: "d-b2", kind: "execute_tool", run, phase: "acting", payload: { toolName: "resolve_review_finding", arguments: deferArgs } },
+    });
+    brokenState = ev(brokenState, "tool.completed", {
+      run, idempotencyKey: "d-b2", status: "succeeded", operationName: "resolve_review_finding", effectKind: "observation",
+      evidence: [], modelContent: JSON.stringify(deferArgs),
+    });
+    return brokenState;
   };
-  brokenState = ev(brokenState, "command.scheduled", {
-    run,
-    command: { idempotencyKey: "d-b1", kind: "execute_tool", run, phase: "acting", payload: { toolName: "resolve_review_finding", arguments: brokenArgs } },
-  });
-  brokenState = ev(brokenState, "tool.completed", {
-    run, idempotencyKey: "d-b1", status: "succeeded", operationName: "resolve_review_finding", effectKind: "observation",
-    evidence: [], modelContent: JSON.stringify(brokenArgs),
-  });
-  const deferArgs = {
-    finding_id: "rev-pool:f1",
-    disposition: "deferred_unresolved",
-    summary: "Cannot compile against ObjectPoolBase in this environment",
-    breaks_acceptance: true,
-  };
-  brokenState = ev(brokenState, "command.scheduled", {
-    run,
-    command: { idempotencyKey: "d-b2", kind: "execute_tool", run, phase: "acting", payload: { toolName: "resolve_review_finding", arguments: deferArgs } },
-  });
-  brokenState = ev(brokenState, "tool.completed", {
-    run, idempotencyKey: "d-b2", status: "succeeded", operationName: "resolve_review_finding", effectKind: "observation",
-    evidence: [], modelContent: JSON.stringify(deferArgs),
-  });
-  const brokenOutcome = kernel.decideRuntimeV2TerminalOutcome(brokenState, {
+  const incomplete = withDeferredFinding(true);
+  const { runtimeV2ExecuteTerminalDecision } = load("src/store/runtimeV2/executionOutcome.ts");
+  assert.equal(kernel.canFinalizeApprovedWorkPlanWithoutModel(incomplete), false);
+  assert.equal(runtimeV2ExecuteTerminalDecision({ aggregate: incomplete, signal: new AbortController().signal }), null,
+    "deferral of one review issue must leave the required validation open");
+  const brokenOutcome = kernel.decideRuntimeV2TerminalOutcome(withDeferredFinding(false), {
     canceled: false, mutationCount: 4, passedValidationCount: 0, hasAcceptanceValidation: false,
     failedValidationCount: 0, stalledValidationCount: 0, hasProviderConclusion: true,
   });

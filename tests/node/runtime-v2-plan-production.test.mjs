@@ -6913,6 +6913,31 @@ test("ordinary advisory-only Plan seals as reviewable once without blocking on d
   assert.equal(result.checkpoint.aggregate.events.filter(entry => entry.type === "turn.completed").length, 0);
 });
 
+test("ordinary Plan continues when a revision fixes only part of the remaining diagnostics", async () => {
+  const valid = simplePlanSubmission();
+  const remaining = structuredClone(valid);
+  remaining.validations[0].useProjectEditor = true;
+  const invalid = structuredClone(remaining);
+  invalid.changes[0].dependsOn = [1];
+  const candidates = [invalid, remaining, valid];
+  const run = async (start, options) => {
+    let next = start;
+    const result = await runProductionPlanScenario(async () => {
+      const candidate = candidates[next++];
+      assert.ok(candidate);
+      return planProviderReply(`revision-${next}`, "submit_runtime_v2_work_plan", candidate);
+    }, planFixtureTool, options);
+    assert.equal(next, 3);
+    assert.equal(result.checkpoint.aggregate.phase, "reviewing");
+    return result.checkpoint;
+  };
+  const checkpoint = await run(0);
+  const rejected = checkpoint.aggregate.events.filter(event => event.type === "tool.completed" &&
+    event.failureReasonCode === "runtime_v2_plan_submission_validation_rejected");
+  assert.equal(rejected.length, 2);
+  await run(2, { initialCheckpoint: checkpointThrough(checkpoint, rejected[1].sequence) });
+});
+
 test("ordinary Plan repairs dependency and project Editor structure once after an interrupted model response", async () => {
   const candidate = simplePlanSubmission();
   const invalid = structuredClone(candidate);

@@ -10159,6 +10159,78 @@ test("a replay restores its same-boundary real source after workset eviction", (
   );
 });
 
+test("Execute budgets the editable source list with the retained receipts, even after a long investigation", () => {
+  const { createRuntimeV2ExecuteRequestAssembler } = loadTs("src/store/runtimeV2/executionProviderRequestContext.ts");
+  const { estimateMessagesTokens } = loadTs("src/lib/contextTrim.ts");
+  const facts = loadTs("src/store/runtimeV2/executionProviderEffectFacts.ts").deriveRuntimeV2ProviderEffectFacts(null);
+  const inputBudget = 4_000;
+  const toolSchemaTokens = 1_000;
+  const objective = { role: "user", content: "Repair the renderer and verify it", runtimeTurnId: "turn" };
+  const messages = [{ role: "system", content: "[MAIN RUNTIME V2] Review writes" }, objective];
+  for (let i = 0; i < 90; i++) {
+    const id = "read-" + i;
+    const target = `src/components/shared/Library/Modules/Client/renderer/common/subdirectory/scene/file-${i}.ts`;
+    facts.sourceReadVersionsByToolCallId.set(id, { target, version: "v-" + i });
+    messages.push(
+      { role: "assistant", content: "", tool_calls: [{ id, type: "function",
+        function: { name: "read_file", arguments: JSON.stringify({ path: target }) } }] },
+      { role: "tool", tool_call_id: id, content: `export const entry${i} = true;` },
+    );
+  }
+  const instruction = coverage => ({
+    role: "system",
+    content: providerRequest.providerModeInstruction({ payload: { mode: "execute" } }, "", {
+      hasReadFile: true, hasMutation: true, hasMaterializedSourceEvidence: !!coverage.length,
+      materializedSourceCoverage: coverage,
+    }),
+  });
+  const assemble = createRuntimeV2ExecuteRequestAssembler({
+    workspace: "/fixture", contextLimit: 8192, inputBudget, maxOutputTokens: 2048, toolSchemaTokens,
+    providerEffectFacts: facts, preferWorkset: false, pruneStaleExamplesForAlternativeRecovery: false,
+    decisionInstructionFor: instruction, protocolInstructions: [], visualMessages: [],
+    projectHistory: values => values, measureMessages: estimateMessagesTokens, clearCoverage: () => {},
+  });
+  const result = assemble(messages);
+  assert.equal(result.tokens, estimateMessagesTokens(result.messages) + toolSchemaTokens);
+  assert.ok(result.tokens <= inputBudget);
+  assert.deepEqual(result.standard.slice(0, 2), messages.slice(0, 2));
+  assert.deepEqual(result.standard.slice(-2), messages.slice(-2));
+  const ids = result.standard.filter(m => m.role === "tool").map(m => m.tool_call_id);
+  assert.ok(ids.length > 1 && ids.length < 90);
+  assert.deepEqual(result.coverage.map(item => item.target), ids.map(id => facts.sourceReadVersionsByToolCallId.get(id).target));
+  assert.deepEqual(result.messages.at(-1), instruction(result.coverage));
+  assert.throws(() => assemble([...messages, { ...objective, content: "x".repeat(30_000) }]), /RUNTIME_CONTEXT_BUDGET_EXCEEDED/);
+
+  // The next batch needs room for its own receipt, not all the older ones.
+  const { buildRuntimeV2NextRequestReadBudget } = loadTs("src/store/runtimeV2/executionNextRequestBudget.ts");
+  const { allocateRuntimeV2BatchReadBudget } = loadTs("src/store/runtimeV2/executionBatchReadBudget.ts");
+  const nextRequestReadBudget = buildRuntimeV2NextRequestReadBudget({
+    ports: {}, live: { latestProviderRequestSourceCoverage: result.coverage },
+    command: { payload: { mode: "execute" } }, providerTools: ["read_file", "write_file"].map(name => ({ function: { name } })),
+    canonicalDecisionConversation: messages, providerEffectFacts: facts, aggregate: null,
+    budget: { contextLimit: 8192, readWindowChars: 2000 }, inputBudget, toolSchemaTokens,
+    decisionBase: { aggregate: null, phaseLanguage: "en", projectValidationCommands: [],
+      executionContractAdvance: {}, validationCorrection: {}, preferredValidation: "", gameViewInstruction: () => "" },
+    decisionInstructionFor: instruction, concludeInstructions: [], gameView: { messages: [] },
+    projectHistory: values => values, measureMessages: estimateMessagesTokens,
+  });
+  const call = { id: "new", name: "read_file", arguments: { path: "src/new.ts" } };
+  const visibleText = "Details ".repeat(500);
+  const { admittedReadWindowChars } = allocateRuntimeV2BatchReadBudget({
+    selectedCalls: [call], discardedCalls: [], freshReadCalls: new Set([call]), coveredReadReceipts: new Map(),
+    providerResult: { visibleText }, nextRequestReadBudget, staticReadWindowChars: 2000,
+  });
+  assert.ok(admittedReadWindowChars > 0);
+  facts.sourceReadVersionsByToolCallId.set(call.id, { target: call.arguments.path, version: "new" });
+  const next = assemble([...messages,
+    { role: "assistant", content: visibleText, tool_calls: [{ id: call.id, type: "function",
+      function: { name: call.name, arguments: JSON.stringify(call.arguments) } }] },
+    { role: "tool", tool_call_id: call.id, content: "x".repeat(admittedReadWindowChars) },
+  ]);
+  assert.ok(next.tokens <= inputBudget && next.coverage.length < result.coverage.length);
+  assert.ok(next.coverage.some(item => item.target === call.arguments.path));
+});
+
 test("under budget pressure intact older sources fill spare room after the active work", () => {
   const facts = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderEffectFacts.ts"))
     .deriveRuntimeV2ProviderEffectFacts(null);

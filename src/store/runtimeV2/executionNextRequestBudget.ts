@@ -31,7 +31,6 @@ import type { RuntimeV2ExecutionContractAdvance } from "./executionContractAdvan
 import {
   compactTextEnvelopeCatalog,
   type RuntimeV2ExecutionPortsInput,
-  type RuntimeV2LiveExecutionState,
 } from "./executionContext";
 import {
   containsProviderTextEnvelopePrompt,
@@ -97,7 +96,7 @@ export function implementationSuggestion(state: TurnAggregateV1, coverage: reado
 
 /** Keep attribution visible after intervening source reads, including on
  * tool-free conclusions. Only committed deliveries can enable this hint. */
-function childCitationInstruction({ aggregate, command, phaseLanguage }: RuntimeV2DecisionInstructionInput): string {
+function childCitationInstruction({ aggregate, command, phaseLanguage }: Omit<RuntimeV2DecisionInstructionInput, "coverage">): string {
   const prefixes = (aggregate?.events || []).flatMap(event =>
     event.type === "subagent.handoff_delivered" && event.citationPrefix &&
     event.run.runId === command.run.runId ? [event.citationPrefix] : []
@@ -112,7 +111,15 @@ function childCitationInstruction({ aggregate, command, phaseLanguage }: Runtime
 export function buildRuntimeV2DecisionInstruction(
   input: RuntimeV2DecisionInstructionInput,
 ): AgentMessage {
-  const { aggregate, coverage, executionContract, executionContractAdvance, validationCorrection, canReportValidation } = input;
+  return prepareRuntimeV2DecisionInstruction(input)(input.coverage);
+}
+
+/** Compaction tries many sets of source pairs against one immutable decision.
+ * Derive validation and task status once, then render each proposed coverage. */
+export function prepareRuntimeV2DecisionInstruction(
+  input: Omit<RuntimeV2DecisionInstructionInput, "coverage">,
+): (coverage: RuntimeV2DecisionInstructionInput["coverage"]) => AgentMessage {
+  const { aggregate, executionContract, executionContractAdvance, validationCorrection, canReportValidation } = input;
   const requestMode = String(input.command.payload.mode || "").trim();
   const toolNames = new Set(input.tools.map((tool) => tool.function.name));
   const direct = aggregate?.strategy === "execute" && !aggregate.workPlan && !aggregate.sealedWorkPlan && !executionContract &&
@@ -146,13 +153,18 @@ export function buildRuntimeV2DecisionInstruction(
   const latestResult = aggregate && [...aggregate.events].reverse().find(event =>
     event.type === "tool.completed" || event.type === "validation.completed" || event.type === "provider.responded");
   const hasMutationTool = [...toolNames].some(name => FILE_EDIT_TOOL_NAMES.has(name));
-  return {
+  const turnTasksAnchor = formatRuntimeV2TurnTasksAnchor(aggregate);
+  const contractCoverage = aggregate?.strategy === "execute" && executionContract
+    ? runtimeV2DirectExecuteContractCoverage(aggregate) : null;
+  const playMode = requestMode === "validate" ? runtimeV2DeclaredUnityPlayModeInstruction(aggregate) : "";
+  const citations = childCitationInstruction(input);
+  return coverage => ({
     role: "system" as const,
     runtimeSystemOrigin: "main_runtime_v2" as const,
     content: [
       input.approvedPlan?.frontierInstruction || "",
       input.editorInstruction,
-      requestMode === "validate" ? runtimeV2DeclaredUnityPlayModeInstruction(aggregate) : "",
+      playMode,
       input.projectValidationReceipt,
       uncompiled.length
         ? `Changed files outside the compiler check (${uncompiled.length}): ${JSON.stringify(uncompiled.slice(0, 12))}. Check these directly, for example with a finite assertion on the expected contents or relationships.`
@@ -161,8 +173,8 @@ export function buildRuntimeV2DecisionInstruction(
           lastCheck.sequence > (lastChange?.sequence ?? -1)
         ? "The last validation did not run. Choose an available check that can actually fail on an incorrect result."
         : "",
-      aggregate?.strategy === "execute" && executionContract
-        ? `Execution contract coverage (current mutation boundary): ${JSON.stringify(runtimeV2DirectExecuteContractCoverage(aggregate))}. Complete the missing targets and declared checks before a success report.`
+      contractCoverage
+        ? `Execution contract coverage (current mutation boundary): ${JSON.stringify(contractCoverage)}. Complete the missing targets and declared checks before a success report.`
         : "",
       latestResult?.type === "tool.completed" && latestResult.receiptOrigin === "replayed"
         ? input.phaseLanguage === "zh" ? "上次读取复用了已有结果。" : "The last read reused a cached result." : "",
@@ -193,7 +205,7 @@ export function buildRuntimeV2DecisionInstruction(
         diagnosticSourceHints: validationCorrection.diagnosticSourceHints,
         validationCommandUnavailable: validationCorrection.validationCommandUnavailable,
         failedValidationCommand: validationCorrection.failedValidationCommand,
-        turnTasksAnchor: formatRuntimeV2TurnTasksAnchor(aggregate),
+        turnTasksAnchor,
         unityProjectFragment:
           compilation?.receipt?.result.status === "project_fragment" &&
           input.projectValidationCommands.length === 0,
@@ -210,8 +222,8 @@ export function buildRuntimeV2DecisionInstruction(
       !validationOutcome && aggregate && input.command.payload.modelImplementationAllowed === true && toolNames.has("spawn_subagent")
         ? implementationSuggestion(aggregate, coverage) : "",
       input.gameViewInstruction(),
-    ].filter(Boolean).join("\n") + childCitationInstruction(input),
-  };
+    ].filter(Boolean).join("\n") + citations,
+  });
 }
 
 function resolveWorstCaseNextToolDefinitions(input: {
@@ -278,7 +290,6 @@ function resolveWorstCaseNextToolDefinitions(input: {
 /** Snapshot next-request fixed token bounds using worst-case post-read tool schemas and phase instructions. */
 export function buildRuntimeV2NextRequestReadBudget(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
-  readonly live: RuntimeV2LiveExecutionState;
   readonly command: RuntimeV2Command;
   readonly aggregate: TurnAggregateV1 | null;
   readonly providerTools: readonly ToolDefinition[];
@@ -335,22 +346,16 @@ export function buildRuntimeV2NextRequestReadBudget(input: {
       const syntheticTargets = [
         ...new Set(acceptedReadTargets.map((target) => target.trim()).filter(Boolean)),
       ];
-      const baseCoverage = input.live.latestProviderRequestSourceCoverage;
-      const coveredTargets = new Set(baseCoverage.map((item) => item.target));
-      const syntheticCoverage = [
-        ...baseCoverage,
-        ...syntheticTargets
-          .filter((target) => !coveredTargets.has(target))
-          .map((target) => ({
-            target,
-            version: `sha256-${"0".repeat(64)}`,
-            totalLines: 9_999,
-            windows: [{ startLine: 1, endLine: 9_999, content: "" }],
-            complete: true,
-          })),
-      ];
+      // Only the incoming batch must fit. Older source pairs and their
+      // editable ranges compete for spare room when the request is assembled.
+      const syntheticCoverage = syntheticTargets.map(target => ({
+        target,
+        version: `sha256-${"0".repeat(64)}`,
+        totalLines: 9_999,
+        windows: [{ startLine: 1, endLine: 9_999, content: "" }],
+        complete: true,
+      }));
       const nextDecisionCandidates = [
-        input.decisionInstructionFor(baseCoverage),
         input.decisionInstructionFor(syntheticCoverage),
         input.decisionInstructionFor([]),
       ];

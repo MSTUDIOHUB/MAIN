@@ -709,13 +709,9 @@ export function canFinalizeApprovedWorkPlanWithoutModel(
   if (aggregate.workPlan?.status !== "approved" || !aggregate.planReviewCommit) {
     return false;
   }
-  if ((aggregate.subagents || []).some((job) => job.status === "queued" || job.status === "running")) {
-    return false;
-  }
+  if (aggregate.pendingToolCalls.length || aggregate.scheduledCommands.length ||
+      aggregate.objective.completionRequirement?.kind === "requested_operation") return false;
   const facts = deriveRuntimeV2TerminalAcceptanceFacts(aggregate);
   if (facts.hasPostApprovalGuidance) return false;
-  if (facts.reviewLedger.pendingBlockingCount > 0) return false;
-  if (aggregate.objective.completionRequirement?.kind === "requested_operation") return false;
-  if (facts.reviewLedger.breaksAcceptance) return true;
   return facts.allDeliveredAndVerified;
 }

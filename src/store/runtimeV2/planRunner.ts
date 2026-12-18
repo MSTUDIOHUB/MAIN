@@ -21,12 +21,11 @@ import { runtimeV2ParallelReadCount } from "./executionText";
 import type { RuntimeV2PlanRunnerInput } from "./planRunnerTypes";
 import { assessPlanSubmission } from "./planSubmissionAssessment";
 import { createRuntimeV2PlanSubmissionLifecycle, recoverPlanSubmission } from "./planSubmissionRepair";
-import { deriveReadOnlyRecoveryWindow } from "../../lib/runtime-v2/readOnlyProgress";
 import { isRuntimeV2LifecycleDeadlineError, runtimeV2ProviderRecoveryStallExpired } from "../../lib/runtime-v2/lifecycle";
 import { upsertRuntimeV2ContextAnchor } from "./executionProviderHistory";
 import { runRuntimeV2PlanInterview } from "./planInterview";
 import { handlePlanQuestionTool, prioritizePlanQuestionTool, recoverPlanQuestion, rejectUnconfirmedPlanSubmission } from "./planQuestionControl";
-import { handleWorkPlanDraftRejection, maybeRecoverExhaustedPlanValidationDraft, prepareAdaptiveWorkPlanCandidate, resolvePlanVerificationPolicyResume } from "./planVerificationControl";
+import { handleWorkPlanDraftRejection, maybeRecoverExhaustedPlanValidationDraft, prepareAdaptiveWorkPlanCandidate, resolvePlanVerificationPolicyResume, workPlanRecoveryWindow } from "./planVerificationControl";
 import { hasExecutablePlanChoice } from "./planQuestionTool";
 import { recoverPendingPlanReadBatch, replayPendingPlanReadBatch } from "./planReadRecovery";
 import { isPlanStreamRepetition, planRepetitionRecovery, restorePlanSynthesisTransport } from "./planRepetitionRecovery";
@@ -128,9 +127,7 @@ export async function runSubmitRuntimeV2Plan(
       if (policyResume.kind === "settled") return policyResume.settlement;
       if (policyResume.kind === "sealed") { sealedPlan = policyResume.sealedPlan; break; }
       const verificationPolicy = policyResume.verificationPolicy;
-      const recovery = deriveReadOnlyRecoveryWindow(ledger.snapshot()!, {
-        finalTextIsProgress: false,
-      });
+      const recovery = workPlanRecoveryWindow(ledger.snapshot()!, identity.run);
       const repetition = planRepetitionRecovery(ledger.snapshot()!, identity.run, recovery?.startedSequence);
       const validation = executablePlanSelected ? planValidationRecovery(ledger.snapshot()!, identity.run, recovery?.startedSequence) : null;
       const validationRepair = validation?.kind === "repair" ? validation : undefined;

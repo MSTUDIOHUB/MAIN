@@ -724,6 +724,61 @@ const resolveObjective = text => load("src/store/runtimeV2/submissionContext.ts"
   .resolveRuntimeV2ObjectiveAdmission({ runtimeRunIntent: "execute", semanticIntent: { workType: "implement" } }, text)
   .completionRequirement;
 
+function answerAfterCheck(f, visibleText) {
+  const [command] = runtime.decideNextCommands(f.state);
+  assert.equal(command.kind, "request_model");
+  f.emit("command.scheduled", { command });
+  f.emit("provider.responded", { idempotencyKey: command.idempotencyKey, result: { visibleText, diagnostics: [], toolCalls: [] } });
+  return load("src/store/runtimeV2/executionOutcome.ts").runtimeV2ExecuteTerminalDecision({
+    aggregate: runtime.replayRuntimeV2Events(f.state.events), signal: new AbortController().signal,
+  });
+}
+
+test("a project compilation repair remains open when the next error is in a different file", () => {
+  const objective = "Fix compilation errors and verify with Unity Editor";
+  const f = start({ objective, completionRequirement: resolveObjective(objective) });
+  f.edit(targets[0], hash("a"));
+  checkResult(f, "failed", { diagnostics: [diagnostic], errorCount: 1 });
+  repairRead(f);
+  assert.equal(answerAfterCheck(f, "One error remains in Other.cs."), null);
+  assert.equal(runtime.decideNextCommands(f.state)[0].payload.mode, "execute");
+  f.edit(diagnostic.file, hash("d"), hash("e"));
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+  checkResult(f, "passed");
+  assert.equal(answerAfterCheck(f, "The project compiles.").resultKind, "success");
+
+  const limited = objective + ". Edit Weather.cs only";
+  const scoped = start({ objective: limited, completionRequirement: resolveObjective(limited) });
+  scoped.edit(targets[0], hash("a"));
+  checkResult(scoped, "failed", { diagnostics: [diagnostic], errorCount: 1 });
+  assert.equal(answerAfterCheck(scoped, "An error remains outside the requested scope.").resultKind, "partial");
+});
+
+test("an unrelated validation pass cannot settle an actionable compiler error in a changed file", () => {
+  const f = start();
+  f.edit(targets[0], hash("a"));
+  checkResult(f, "failed", { diagnostics: [{ ...diagnostic, file: targets[0] }], errorCount: 1 });
+  const [request] = runtime.decideNextCommands(f.state);
+  f.emit("command.scheduled", { command: request });
+  f.emit("provider.responded", { idempotencyKey: request.idempotencyKey, result: {
+    diagnostics: [], toolCalls: [{ name: "run_command", id: "test", arguments: { command: "npm test" } }],
+  } });
+  const [check] = runtime.decideNextCommands(f.state);
+  assert.equal(check.kind, "execute_validation");
+  f.emit("command.scheduled", { command: check });
+  const authority = check.payload.validationAuthority;
+  f.emit("validation.completed", { idempotencyKey: check.idempotencyKey, passed: true, authority,
+    ...runtime.deriveRuntimeV2ValidationBoundary(f.state, authority.targetPaths),
+    evidence: [{ id: "npm", kind: "validation", target: "npm test", version: "passed" }],
+    presentation: { toolName: "run_command", target: "npm test" },
+  });
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+  assert.equal(answerAfterCheck(f, "Tests pass but the project still fails to compile."), null);
+  f.edit(targets[0], hash("c"), hash("a"));
+  checkResult(f, "passed");
+  assert.equal(answerAfterCheck(f, "The new version compiles.").resultKind, "success");
+});
+
 test("compilation repair is an explicit request, independent from file-scope limits and validation alone", () => {
   for (const text of ["修复所有编译错误，不要启动 Unity 编辑器", "更新模块，确保 C# 编译通过", "Fix compilation errors", "Make sure the project compiles",
     "完成 C# 编译验证和自动修复", "Compile and fix any errors", "修复编译错误，不要修改其他文件"]) {

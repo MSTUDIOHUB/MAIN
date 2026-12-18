@@ -52,7 +52,7 @@ export function formatRuntimeV2TurnTasksAnchor(
   const completedCount = explicit.filter(
     (task) => task.status === "completed" || task.status === "skipped",
   ).length;
-  return `[turn_tasks_v1] Active task checklist (${completedCount}/${explicit.length} done): ${JSON.stringify(explicit)}. The display states applied (written) and blocked come from receipts. When updating, use pending, in_progress, completed, skipped or failed and retain targets. Only update alongside useful work. Never repeat successful writes for the list.`;
+  return `[turn_tasks_v1] Active task checklist (${completedCount}/${explicit.length} done): ${JSON.stringify(explicit)}. Applied and blocked come from receipts. Finish outstanding changes or revise the list with update_tasks (pending, in_progress, completed, skipped, failed). Never repeat successful writes for the list.`;
 }
 
 function collectActiveExecutionTargets(aggregate: TurnAggregateV1): string[] {

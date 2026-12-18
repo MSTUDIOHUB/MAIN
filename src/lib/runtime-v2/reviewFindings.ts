@@ -1,3 +1,4 @@
+import { normalizeValidationWorkspaceCwd } from "../validationContract";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
 import type { TurnAggregateV1 } from "./aggregate";
 import { RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN, type RuntimeV2EvidenceReference } from "./contracts";
@@ -5,7 +6,9 @@ import type { RuntimeV2Event } from "./events";
 import { approvedRuntimeV2PlanContinuation } from "./planContinuationBaseline";
 import { collectRuntimeV2PlanMutationTargets } from "./planExecution";
 import type { RuntimeV2SubagentFindingV1 } from "./subagentReport";
+import { runtimeV2ObservedWorkspaceVersions } from "./toolReceipt";
 import {
+  comparableMutationVersion,
   runtimeV2DirectExecuteMutationTargets,
   runtimeV2ValidationBoundaryMatchesCurrent,
   runtimeV2WorkspaceChangeReceipts,
@@ -13,8 +16,6 @@ import {
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 
 export const RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME = "resolve_review_finding" as const;
-
-export const MAX_REVIEW_REPAIR_ROUNDS = 2 as const;
 
 export type RuntimeV2ReviewFindingSeverity = "blocking" | "advisory";
 
@@ -57,7 +58,6 @@ export interface RuntimeV2ReviewDispositionLedger {
   readonly unresolvedFindings: readonly RuntimeV2ReviewFindingState[];
   readonly pendingBlockingCount: number;
   readonly breaksAcceptance: boolean;
-  readonly repairRoundCount: number;
 }
 
 export interface ValidatedReviewFindingDisposition {
@@ -132,84 +132,44 @@ function extractFindingTargets(input: {
   return [...new Set(targets)];
 }
 
-function buildCurrentVersionMap(aggregate: TurnAggregateV1): {
-  readonly versions: ReadonlyArray<{ readonly target: string; readonly version: string | null; readonly sequence: number }>;
-  readonly mutationSequenceByTarget: ReadonlyArray<{ readonly target: string; readonly sequence: number; readonly version: string | null }>;
-} {
-  const latestByTarget: { target: string; version: string | null; sequence: number }[] = [];
-  const mutationByTarget: { target: string; version: string | null; sequence: number }[] = [];
-  const upsert = (
-    list: { target: string; version: string | null; sequence: number }[],
-    target: string,
-    version: string | null,
-    sequence: number,
-  ) => {
-    const existing = list.find((entry) => workspacePathsReferToSameFile(entry.target, target));
-    if (existing) {
-      if (sequence >= existing.sequence) {
-        existing.version = version;
-        existing.sequence = sequence;
-      }
-    } else {
-      list.push({ target, version, sequence });
-    }
+/** Project each current file and the receipt that wrote those bytes. A read
+ * of the same bytes preserves that receipt. A different version invalidates it. */
+function currentReviewFiles(aggregate: TurnAggregateV1) {
+  type Mutation = { id: string; sequence: number };
+  const files = new Map<string, { version: string | null; mutation?: Mutation }>();
+  const key = (target: string) => normalizeValidationWorkspaceCwd(target, aggregate.turn.workspaceKey);
+  const record = (target: string, version: string | null, mutation?: Mutation) => {
+    const path = key(target);
+    if (!path || path === ".") return;
+    if (!mutation && comparableMutationVersion(files.get(path)?.version) === comparableMutationVersion(version)) return;
+    files.set(path, { version, mutation });
   };
 
   const continuation = approvedRuntimeV2PlanContinuation(aggregate.events)?.continuation;
-  for (const carried of continuation?.carriedTargets || []) {
-    upsert(latestByTarget, carried.target, carried.version, 0);
-  }
-  const writeReceiptIds = new Set(
-    runtimeV2WorkspaceChangeReceipts(aggregate).map((event) => event.eventId),
-  );
+  for (const carried of continuation?.carriedTargets || []) record(carried.target, carried.version);
+  const writes = new Set(runtimeV2WorkspaceChangeReceipts(aggregate));
   for (const event of aggregate.events) {
     if (event.type === "observation.recorded" && event.evidence.kind === "source") {
-      upsert(latestByTarget, event.evidence.target, event.evidence.version, event.sequence);
+      record(event.evidence.target, event.evidence.version);
       continue;
     }
-    if (event.type === "tool.completed" && event.status === "succeeded") {
-      for (const ev of event.evidence) {
-        if (ev.kind === "source") {
-          upsert(latestByTarget, ev.target, ev.version, event.sequence);
-        } else if (ev.kind === "mutation" && writeReceiptIds.has(event.eventId)) {
-          upsert(latestByTarget, ev.target, ev.version, event.sequence);
-          upsert(mutationByTarget, ev.target, ev.version, event.sequence);
-        }
-      }
-      continue;
-    }
-    if (
-      event.type === "subagent.completed" &&
-      event.status === "completed" &&
-      writeReceiptIds.has(event.eventId)
-    ) {
-      for (const ev of event.evidence) {
-        if (ev.kind === "mutation") {
-          upsert(latestByTarget, ev.target, ev.version, event.sequence);
-          upsert(mutationByTarget, ev.target, ev.version, event.sequence);
-        }
+    if (event.type === "tool.completed") {
+      for (const observed of runtimeV2ObservedWorkspaceVersions(event)) record(observed.target, observed.version);
+      if (event.status !== "succeeded" || event.receiptOrigin === "replayed") continue;
+    } else if (event.type !== "subagent.completed" || !writes.has(event)) continue;
+    for (const item of event.evidence) {
+      if (item.kind === "mutation" && writes.has(event)) {
+        record(item.target, item.version, { id: item.id, sequence: event.sequence });
+      } else if (item.kind === "source" && event.type === "tool.completed") {
+        record(item.target, item.version);
       }
     }
   }
-  return { versions: latestByTarget, mutationSequenceByTarget: mutationByTarget };
-}
-
-function lookupTargetVersion(
-  list: ReadonlyArray<{ readonly target: string; readonly version: string | null }>,
-  target: string,
-): string | null {
-  return list.find((entry) => workspacePathsReferToSameFile(entry.target, target))?.version ?? null;
-}
-
-function targetHashesForPaths(
-  paths: readonly string[],
-  versions: ReadonlyArray<{ readonly target: string; readonly version: string | null }>,
-): Readonly<Record<string, string | null>> {
-  const result: Record<string, string | null> = {};
-  for (const path of paths) {
-    result[path] = lookupTargetVersion(versions, path);
-  }
-  return result;
+  const get = (target: string) => files.get(key(target) ?? "");
+  return {
+    get,
+    hashes: (paths: readonly string[]) => Object.fromEntries(paths.map(path => [path, get(path)?.version ?? null])),
+  };
 }
 
 function commandArgumentsByKey(
@@ -259,7 +219,6 @@ export function deriveRuntimeV2ReviewDispositionLedger(
       unresolvedFindings: [],
       pendingBlockingCount: 0,
       breaksAcceptance: false,
-      repairRoundCount: 0,
     };
   }
   const cached = dispositionLedgerCache.get(aggregate);
@@ -289,7 +248,7 @@ export function deriveRuntimeV2ReviewDispositionLedger(
     }
   }
 
-  const { versions } = buildCurrentVersionMap(aggregate);
+  const files = currentReviewFiles(aggregate);
   const rawFindings: RuntimeV2ReviewFindingState[] = [];
   for (const job of reviewJobs) {
     if (job.status !== "completed" || !job.report) continue;
@@ -314,7 +273,7 @@ export function deriveRuntimeV2ReviewDispositionLedger(
         targetPaths,
         criterionIds: [...(finding.criterionIds || [])],
         reportedAtSequence,
-        currentTargetHashes: targetHashesForPaths(targetPaths, versions),
+        currentTargetHashes: files.hashes(targetPaths),
         status: "pending",
         breaksAcceptance: false,
         verificationEvidenceIds: [],
@@ -397,15 +356,6 @@ export function deriveRuntimeV2ReviewDispositionLedger(
     };
   });
 
-  const firstBlockingSeq = findings
-    .filter((item) => item.severity === "blocking")
-    .reduce((min, item) => Math.min(min, item.reportedAtSequence), Number.POSITIVE_INFINITY);
-  const repairMutations = Number.isFinite(firstBlockingSeq)
-    ? runtimeV2WorkspaceChangeReceipts(aggregate).filter(
-        (event) => event.sequence > firstBlockingSeq,
-      ).length
-    : 0;
-
   const pendingBlockingFindings = findings.filter(
     (item) => item.status === "pending" && item.severity === "blocking",
   );
@@ -434,7 +384,6 @@ export function deriveRuntimeV2ReviewDispositionLedger(
     unresolvedFindings,
     pendingBlockingCount: pendingBlockingFindings.length,
     breaksAcceptance: deferredUnresolvedFindings.some((item) => item.breaksAcceptance),
-    repairRoundCount: Math.max(repairMutations, repairedFindings.length),
   };
   dispositionLedgerCache.set(aggregate, ledger);
   return ledger;
@@ -511,31 +460,24 @@ export function validateResolveReviewFindingCall(input: {
     }
   }
 
-  const { versions } = buildCurrentVersionMap(input.aggregate);
-  const targetHashes = targetHashesForPaths(effectiveTargets, versions);
+  const files = currentReviewFiles(input.aggregate);
+  const targetHashes = files.hashes(effectiveTargets);
 
   if (disposition === "repaired") {
-    const postFindingMutations = runtimeV2WorkspaceChangeReceipts(input.aggregate).filter(
-      (event) => event.sequence > finding.reportedAtSequence,
-    );
     const matchingMutationIds = new Set<string>();
-    for (const event of postFindingMutations) {
-      for (const ev of event.evidence) {
-        if (ev.kind !== "mutation") continue;
-        const explicit = evidenceIds.includes(ev.id);
-        const targetMatch =
-          effectiveTargets.length === 0 ||
-          effectiveTargets.some((target) => workspacePathsReferToSameFile(target, ev.target));
-        if (explicit || (evidenceIds.length === 0 && targetMatch)) {
-          matchingMutationIds.add(ev.id);
-        }
+    const targets = effectiveTargets.length ? effectiveTargets : evidenceIds.map(id => evidenceMap.get(id)!.target);
+    for (const path of targets) {
+      const mutation = files.get(path)?.mutation;
+      if (mutation && mutation.sequence > finding.reportedAtSequence &&
+          (!evidenceIds.length || evidenceIds.includes(mutation.id))) {
+        matchingMutationIds.add(mutation.id);
       }
     }
     if (matchingMutationIds.size === 0) {
       return {
         ok: false,
         message:
-          'Disposition "repaired" requires committed workspace mutation evidence produced after the finding was reported.',
+          'Disposition "repaired" requires a current committed change after the finding. For a cross-file fix, include its path in target_paths.',
       };
     }
     return {
@@ -566,8 +508,8 @@ export function validateResolveReviewFindingCall(input: {
     for (const id of backingIds) {
       const ev = evidenceMap.get(id)!;
       if (ev.kind === "source") {
-        const currentHash = lookupTargetVersion(versions, ev.target);
-        if (!ev.version || (currentHash && ev.version !== currentHash)) {
+        const currentHash = files.get(ev.target)?.version;
+        if (!ev.version || (currentHash && comparableMutationVersion(ev.version) !== comparableMutationVersion(currentHash))) {
           return {
             ok: false,
             message: `Source evidence "${id}" for ${ev.target} is stale and does not match the current workspace file version.`,
@@ -640,8 +582,8 @@ function approvedPlanSequence(aggregate: TurnAggregateV1): number {
 
 /** Pre-authorized same-turn defect correction applies ONLY to new plans carrying
  * `sameTurnDefectCorrection === "authorized"` and ONLY to approved plan targets
- * created or modified during this approved turn when a blocking review finding
- * exists against that target (capped at MAX_REVIEW_REPAIR_ROUNDS). */
+ * created or modified during this approved turn while a blocking review finding
+ * remains open against that target. */
 export function isApprovedSameTurnDefectCorrection(input: {
   readonly aggregate: TurnAggregateV1 | null | undefined;
   readonly targetPath: string;
@@ -674,10 +616,7 @@ export function isApprovedSameTurnDefectCorrection(input: {
   );
   if (!mutatedInThisTurn) return false;
 
-  const ledger = deriveRuntimeV2ReviewDispositionLedger(aggregate);
-  if (ledger.repairRoundCount >= MAX_REVIEW_REPAIR_ROUNDS) return false;
-
-  return ledger.pendingBlockingFindings.some((finding) => {
+  return deriveRuntimeV2ReviewDispositionLedger(aggregate).pendingBlockingFindings.some((finding) => {
     if (finding.targetPaths.some((target) => workspacePathsReferToSameFile(target, input.targetPath))) {
       return true;
     }
