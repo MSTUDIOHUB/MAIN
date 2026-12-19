@@ -6,9 +6,11 @@ import {
   IconChevronDown,
   IconChevronRight,
   IconConversation,
+  IconEdit,
   IconEllipsis,
   IconFolder,
   IconFolderMinus,
+  IconFork,
   IconGitBranch,
   IconGitCommit,
   IconGitPush,
@@ -22,8 +24,9 @@ import {
 } from "./Icons";
 import { createPortal } from "react-dom";
 import CanvasSidebar from "./canvas/CanvasSidebar";
-import { GLOBAL_CHAT_KEY, resolveSessionWorkspaceKey, useAppStore, type WorkspaceEntry } from "../store/useAppStore";
+import { GLOBAL_CHAT_KEY, resolveSessionRuntimeKey, resolveSessionWorkspaceKey, useAppStore, type WorkspaceEntry } from "../store/useAppStore";
 import { useEffectiveThemeMode } from "./useThemePalette";
+import { hasForkableCompletedTurn, normalizeManualSessionTitle } from "../lib/sessionFork";
 import { looksLikeReasoningLeakTitle, normalizeConversationDisplayTitle } from "../lib/workflowModels";
 import { getGitStatus, getGitDiff, gitCommitAll, gitCreateBranch, gitPushCurrentBranch, type GitStatus } from "../lib/ipc";
 import { generateGitCommitMessage } from "../lib/gitCommitMessage";
@@ -45,6 +48,20 @@ interface GitMenuState {
 interface WorkspaceMenuState {
   workspacePath: string;
   trigger: HTMLButtonElement;
+}
+
+interface SessionMenuState {
+  scopeKey: string;
+  sessionId: number;
+  anchor:
+    | { kind: "point"; x: number; y: number; rowEl: HTMLElement | null }
+    | { kind: "element"; trigger: HTMLButtonElement };
+}
+
+interface RenamingSessionState {
+  scopeKey: string;
+  sessionId: number;
+  draft: string;
 }
 
 interface GitMenuThemeClasses {
@@ -137,6 +154,9 @@ interface SidebarProps {
   onCreateSession: (scopeKey: string) => void;
   onSelectSession: (scopeKey: string, id: number) => void;
   onDeleteSession: (scopeKey: string, id: number) => void;
+  onForkSession?: (scopeKey: string, id: number) => void;
+  onRenameSession?: (scopeKey: string, id: number, nextTitle: string) => void;
+  isForkingSession?: boolean;
   onStartResizing?: (e: React.MouseEvent) => void;
 }
 
@@ -221,6 +241,9 @@ export default function Sidebar({
   onCreateSession,
   onSelectSession,
   onDeleteSession,
+  onForkSession,
+  onRenameSession,
+  isForkingSession = false,
   onSetWorkspacePinned,
   onRemoveWorkspaceEntry,
   onClearWorkspaceSessions,
@@ -256,6 +279,21 @@ export default function Sidebar({
   const gitMenuRef = useRef<HTMLDivElement | null>(null);
   const workspaceMenuRef = useRef<HTMLDivElement | null>(null);
   const [workspaceMenu, setWorkspaceMenu] = useState<WorkspaceMenuState | null>(null);
+  const sessionMenuRef = useRef<HTMLDivElement | null>(null);
+  const [sessionMenu, setSessionMenu] = useState<SessionMenuState | null>(null);
+  const [renamingSession, setRenamingSession] = useState<RenamingSessionState | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const renameCancelledRef = useRef(false);
+  const renameCommittedRef = useRef(false);
+  const runtimeBySessionKey = useAppStore((s) => s.runtimeBySessionKey);
+  const liveConversationTurns = useAppStore((s) => s.conversationTurns);
+  const liveTaskFlow = useAppStore((s) => s.taskFlow);
+  const liveIsGenerating = useAppStore((s) => s.isGenerating);
+  const liveAgentStatus = useAppStore((s) => s.agentStatus);
+  const liveCurrentTurnId = useAppStore((s) => s.currentTurnId);
+  const liveActiveActionRequest = useAppStore((s) => s.activeActionRequest);
+  const liveWorkspaceTurnQueue = useAppStore((s) => s.workspaceTurnQueue);
+  const liveTranscriptPartial = useAppStore((s) => s.transcriptPartial);
   const [chatSectionHeight, setChatSectionHeight] = useState<number>(() => readStoredSidebarChatSectionHeight());
   const [isResizingChatSection, setIsResizingChatSection] = useState(false);
   const chatResizeCleanupRef = useRef<(() => void) | null>(null);
@@ -459,6 +497,37 @@ export default function Sidebar({
       window.removeEventListener("resize", close);
     };
   }, [workspaceMenu]);
+
+  useEffect(() => {
+    if (!sessionMenu) return;
+    const firstEnabled = sessionMenuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)');
+    firstEnabled?.focus({ preventScroll: true });
+    const close = () => setSessionMenu(null);
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (sessionMenuRef.current?.contains(target)) return;
+      if (sessionMenu.anchor.kind === "element" && sessionMenu.anchor.trigger.contains(target)) return;
+      close();
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("resize", close);
+    };
+  }, [sessionMenu]);
+
+  useEffect(() => {
+    if (!renamingSession) return;
+    renameCancelledRef.current = false;
+    renameCommittedRef.current = false;
+    requestAnimationFrame(() => {
+      renameInputRef.current?.focus({ preventScroll: true });
+      renameInputRef.current?.select();
+    });
+  }, [renamingSession?.scopeKey, renamingSession?.sessionId]);
 
   const workspaceMenuEntry = workspaceEntries.find((entry) => entry.path === workspaceMenu?.workspacePath);
   const workspaceMoreLabel = config.language === "en" ? "More" : "更多";
@@ -818,18 +887,87 @@ export default function Sidebar({
     );
   };
 
+  const resolveSessionRuntimeForFork = (scopeKey: string, session: any) => {
+    if (!session) return null;
+    if (activeScopeKey === scopeKey && session.id === currentSessionId) {
+      return {
+        conversationTurns: liveConversationTurns,
+        taskFlow: liveTaskFlow,
+        isGenerating: liveIsGenerating,
+        agentStatus: liveAgentStatus,
+        currentTurnId: liveCurrentTurnId,
+        activeActionRequest: liveActiveActionRequest,
+        workspaceTurnQueue: liveWorkspaceTurnQueue,
+        transcriptPartial: liveTranscriptPartial,
+      };
+    }
+    const key = resolveSessionRuntimeKey(scopeKey, session.id);
+    return key ? runtimeBySessionKey?.[key] || null : null;
+  };
+
+  const commitSessionRename = () => {
+    if (!renamingSession || renameCancelledRef.current || renameCommittedRef.current) return;
+    renameCommittedRef.current = true;
+    const { scopeKey, sessionId, draft } = renamingSession;
+    setRenamingSession(null);
+    const normalized = normalizeManualSessionTitle(draft);
+    if (!normalized) return;
+    onRenameSession?.(scopeKey, sessionId, normalized);
+  };
+
+  const restoreSessionFocusTarget = (menu: SessionMenuState | null) => {
+    if (!menu) return;
+    if (menu.anchor.kind === "element") {
+      menu.anchor.trigger.focus({ preventScroll: true });
+    } else if (menu.anchor.rowEl) {
+      menu.anchor.rowEl.focus({ preventScroll: true });
+    }
+  };
+
   const renderSession = (scopeKey: string, session: any, activeSessionId: number | null) => {
     const isActive = activeScopeKey === scopeKey && session.id === activeSessionId;
     const sessionStatus = sessionStatuses[`${scopeKey}:${session.id}`] || "idle";
     const isRunning = sessionStatus === "running";
     const runningLabel = config.language === "en" ? "Running" : "正在运行";
+    const displayTitle = resolveSessionDisplayTitle(session);
+    const isRenaming = renamingSession?.scopeKey === scopeKey && renamingSession?.sessionId === session.id;
+    const isMenuOpen = sessionMenu?.scopeKey === scopeKey && sessionMenu?.sessionId === session.id;
+    const moreActionsLabel = config.language === "en"
+      ? `More actions for ${displayTitle}`
+      : `「${displayTitle}」的更多操作`;
+    const forkTooltip = session.forkedFrom
+      ? (config.language === "en"
+          ? `Forked from "${session.forkedFrom.sourceTitle}"`
+          : `分叉自「${session.forkedFrom.sourceTitle}」`)
+      : "";
     return (
       <div
         key={session.id}
         data-testid={`session-item-${session.id}`}
         aria-current={isActive ? "page" : undefined}
-        onClick={() => onSelectSession?.(scopeKey, session.id)}
-        className={`group flex cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 transition-colors ${
+        onClick={() => {
+          if (isRenaming) return;
+          setSessionMenu(null);
+          onSelectSession?.(scopeKey, session.id);
+        }}
+        onContextMenu={(event) => {
+          if (isRenaming) return;
+          event.preventDefault();
+          event.stopPropagation();
+          setWorkspaceMenu(null);
+          setGitMenu(null);
+          setSessionMenu({
+            scopeKey,
+            sessionId: session.id,
+            anchor: {
+              kind: "point",
+              x: event.clientX,
+              y: event.clientY,
+              rowEl: event.currentTarget,
+            },
+          });
+        }}
+        className={`group flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 transition-colors ${
           isActive ? "bg-[#18181b] text-[#ffffff] shadow-sm" : "text-[#e4e4e7] hover:bg-[#18181b]"
         }`}
       >
@@ -846,7 +984,60 @@ export default function Sidebar({
           </span>
         )}
         <div className="flex min-w-0 flex-1 flex-col">
-          <span className="sidebar-session-title truncate text-[13px]">{resolveSessionDisplayTitle(session)}</span>
+          {isRenaming ? (
+            <input
+              ref={renameInputRef}
+              type="text"
+              data-testid={`session-rename-input-${session.id}`}
+              aria-label={config.language === "en" ? "Rename session" : "重命名会话"}
+              value={renamingSession.draft}
+              onClick={(event) => event.stopPropagation()}
+              onChange={(event) => {
+                const value = event.target.value;
+                setRenamingSession((current) =>
+                  current && current.scopeKey === scopeKey && current.sessionId === session.id
+                    ? { ...current, draft: value }
+                    : current,
+                );
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  commitSessionRename();
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  renameCancelledRef.current = true;
+                  setRenamingSession(null);
+                }
+              }}
+              onBlur={() => {
+                if (renameCancelledRef.current) {
+                  renameCancelledRef.current = false;
+                  return;
+                }
+                commitSessionRename();
+              }}
+              className="sidebar-session-rename-input w-full min-w-0 rounded px-1.5 py-0.5 text-[13px] outline-none"
+            />
+          ) : (
+            <span className="flex min-w-0 items-center gap-1">
+              <span className="sidebar-session-title truncate text-[13px]">{displayTitle}</span>
+              {session.forkedFrom && (
+                <span
+                  data-testid={`session-fork-badge-${session.id}`}
+                  title={forkTooltip}
+                  aria-label={forkTooltip}
+                  role="img"
+                  className="inline-flex shrink-0 items-center text-[var(--surface-text-muted)] opacity-80"
+                >
+                  <IconFork aria-hidden="true" className="h-3 w-3" />
+                </span>
+              )}
+            </span>
+          )}
           <span className="mt-0.5 flex items-center gap-1 text-[10px] text-[#71717a]">
             <span>{formatDate(session.updatedAt || session.date)}</span>
             {session.storageStatus === "missing" && (
@@ -871,17 +1062,36 @@ export default function Sidebar({
             )}
           </span>
         </div>
-        <button
-          data-testid={`session-delete-${session.id}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            onDeleteSession?.(scopeKey, session.id);
-          }}
-          className="rounded p-1 text-[#71717a] opacity-0 transition-opacity hover:bg-[#27272a] hover:text-[#f48771] group-hover:opacity-100"
-          title={config.language === "en" ? "Delete session" : "删除会话"}
-        >
-          <IconTrash className="h-3 w-3" />
-        </button>
+        {!isRenaming && (
+          <button
+            type="button"
+            data-testid={`session-menu-trigger-${session.id}`}
+            aria-label={moreActionsLabel}
+            aria-haspopup="menu"
+            aria-expanded={isMenuOpen}
+            aria-controls={isMenuOpen ? "sidebar-session-menu" : undefined}
+            title={config.language === "en" ? "More actions" : "更多操作"}
+            onClick={(event) => {
+              event.stopPropagation();
+              setWorkspaceMenu(null);
+              setGitMenu(null);
+              if (isMenuOpen) {
+                setSessionMenu(null);
+              } else {
+                setSessionMenu({
+                  scopeKey,
+                  sessionId: session.id,
+                  anchor: { kind: "element", trigger: event.currentTarget },
+                });
+              }
+            }}
+            className={`flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded p-1 text-[#71717a] transition-opacity hover:bg-[#27272a] hover:text-[#e4e4e7] focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)] ${
+              isMenuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+            }`}
+          >
+            <IconEllipsis aria-hidden="true" className="h-3.5 w-3.5" />
+          </button>
+        )}
       </div>
     );
   };
@@ -1358,6 +1568,120 @@ export default function Sidebar({
           {t.settings || "Settings"}
         </button>
       </div>
+
+      {sessionMenu && (() => {
+        const menuList = sessionMenu.scopeKey === GLOBAL_CHAT_KEY
+          ? globalSessions
+          : (sessionsByWorkspace[sessionMenu.scopeKey] || []);
+        const menuSession = menuList.find((item: any) => item.id === sessionMenu.sessionId);
+        if (!menuSession) return null;
+        const menuTitle = resolveSessionDisplayTitle(menuSession);
+        const menuRuntime = resolveSessionRuntimeForFork(sessionMenu.scopeKey, menuSession);
+        const canFork = hasForkableCompletedTurn(menuSession, menuRuntime);
+        const margin = 8;
+        const gap = 4;
+        const estimatedWidth = Math.min(config.language === "en" ? 196 : 168, window.innerWidth - 2 * margin);
+        const estimatedHeight = 120;
+        let left = margin;
+        let top = margin;
+        if (sessionMenu.anchor.kind === "point") {
+          left = Math.max(margin, Math.min(sessionMenu.anchor.x, window.innerWidth - estimatedWidth - margin));
+          top = sessionMenu.anchor.y + estimatedHeight > window.innerHeight - margin
+            ? Math.max(margin, sessionMenu.anchor.y - estimatedHeight)
+            : Math.max(margin, sessionMenu.anchor.y);
+        } else {
+          const rect = sessionMenu.anchor.trigger.getBoundingClientRect();
+          left = Math.max(margin, Math.min(rect.right - estimatedWidth, window.innerWidth - estimatedWidth - margin));
+          top = rect.bottom + gap + estimatedHeight > window.innerHeight - margin
+            ? Math.max(margin, rect.top - estimatedHeight - gap)
+            : Math.max(margin, rect.bottom + gap);
+        }
+        const itemClass = "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] hover:bg-[var(--surface-3)] focus-visible:bg-[var(--surface-3)] focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent";
+        const currentMenu = sessionMenu;
+        const closeAndRun = (action: () => void, restoreFocus = true) => {
+          setSessionMenu(null);
+          if (restoreFocus) restoreSessionFocusTarget(currentMenu);
+          action();
+        };
+        const noCompletedTurnsLabel = config.language === "en" ? "No completed turns yet" : "暂无已完成回合";
+        return createPortal(
+          <div
+            ref={sessionMenuRef}
+            id="sidebar-session-menu"
+            data-testid="sidebar-session-menu"
+            role="menu"
+            aria-label={menuTitle}
+            className="fixed z-[1000] rounded-lg border border-[var(--surface-border)] bg-[var(--surface-elevated)] p-1 text-[var(--surface-text)] shadow-lg"
+            style={{ width: estimatedWidth, left, top }}
+            onClick={(event) => event.stopPropagation()}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" || event.key === "Tab") {
+                if (event.key === "Escape") event.preventDefault();
+                event.stopPropagation();
+                setSessionMenu(null);
+                restoreSessionFocusTarget(currentMenu);
+                return;
+              }
+              const items = Array.from(
+                event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+              );
+              if (items.length === 0) return;
+              const index = items.indexOf(document.activeElement as HTMLButtonElement);
+              const nextIndex = event.key === "Home" ? 0
+                : event.key === "End" ? items.length - 1
+                : event.key === "ArrowDown" ? (index + 1) % items.length
+                : event.key === "ArrowUp" ? (index - 1 + items.length) % items.length
+                : null;
+              if (nextIndex === null) return;
+              event.preventDefault();
+              items[nextIndex]?.focus();
+            }}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              tabIndex={-1}
+              data-testid={`session-fork-${menuSession.id}`}
+              disabled={!canFork || isForkingSession}
+              title={!canFork ? noCompletedTurnsLabel : undefined}
+              className={itemClass}
+              onClick={() => closeAndRun(() => onForkSession?.(currentMenu.scopeKey, menuSession.id))}
+            >
+              <IconFork aria-hidden="true" className="h-4 w-4 shrink-0" />
+              <span>{config.language === "en" ? "Fork Conversation" : "分叉会话"}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              tabIndex={-1}
+              data-testid={`session-rename-${menuSession.id}`}
+              className={itemClass}
+              onClick={() => closeAndRun(() => {
+                setRenamingSession({
+                  scopeKey: currentMenu.scopeKey,
+                  sessionId: menuSession.id,
+                  draft: menuTitle,
+                });
+              }, false)}
+            >
+              <IconEdit aria-hidden="true" className="h-4 w-4 shrink-0" />
+              <span>{config.language === "en" ? "Rename" : "重命名"}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              tabIndex={-1}
+              data-testid={`session-delete-${menuSession.id}`}
+              className={`${itemClass} ${gitMenuThemeClasses.dangerText}`}
+              onClick={() => closeAndRun(() => onDeleteSession?.(currentMenu.scopeKey, menuSession.id))}
+            >
+              <IconTrash aria-hidden="true" className="h-4 w-4 shrink-0" />
+              <span>{config.language === "en" ? "Delete Session" : "删除会话"}</span>
+            </button>
+          </div>,
+          document.body,
+        );
+      })()}
 
       {workspaceMenu && workspaceMenuEntry && (() => {
         const anchor = workspaceMenu.trigger.getBoundingClientRect();

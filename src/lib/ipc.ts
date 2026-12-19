@@ -318,9 +318,15 @@ export function prepareProjectSessionSnapshotForSave(session: any, existing: unk
       currentRuntime?.runtimeV2Checkpoints, incomingRuntime?.runtimeV2Checkpoints,
     ));
   }
+  const definedIncoming: Record<string, any> = {};
+  for (const [key, value] of Object.entries(incoming)) {
+    if (value !== undefined) {
+      definedIncoming[key] = value;
+    }
+  }
   return {
     ...current,
-    ...incoming,
+    ...definedIncoming,
     messages,
     messageCount: messages.length,
     turnCount: turns.length,

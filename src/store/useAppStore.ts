@@ -485,8 +485,10 @@ import type {
   PlanApprovalHandoff,
   ProviderCompatibilityRuntimeLaneState,
   QueuedUserMessage,
+  SessionForkLineage,
   SessionModelConfig,
 } from "../lib/sessionTypes";
+export type { SessionForkLineage } from "../lib/sessionTypes";
 import {
   WORKSPACE_INSTRUCTION_SCHEMA_VERSION,
   type WorkspaceInstruction,
@@ -1121,6 +1123,7 @@ export interface Session {
   id: number;
   /** Container-owned Plan generation; runtime snapshots cannot self-assert it. */
   planLifecycleEpoch?: string;
+  forkedFrom?: SessionForkLineage | null;
   title: string;
   date: string;
   active: boolean;

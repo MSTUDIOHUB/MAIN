@@ -4,7 +4,8 @@ import { AUTO_CHAT_WIDTH_PERCENT, normalizeChatWidth } from "../lib/chatLayout";
 import { runtimeV2GuidanceDelivery } from "../lib/runtime-v2/guidance";
 import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { IconArrowUp, IconAt, IconBook, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconCanvas, IconDiff, IconFile, IconFileText, IconFolder, IconImageIcon, IconLogoM, IconSubagent, IconSubagentClosed, IconTerminal, IconZap } from "./Icons";
+import { IconArrowUp, IconAt, IconBook, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCloud, IconCode, IconCanvas, IconCopy, IconDiff, IconFile, IconFileText, IconFolder, IconFork, IconImageIcon, IconInfo, IconLogoM, IconSubagent, IconSubagentClosed, IconTerminal, IconZap } from "./Icons";
+import { collectNonForkableTurnIds, isForkableCompletedTurn } from "../lib/sessionFork";
 import StudioHexCheckbox from "./StudioHexCheckbox";
 import TurnTaskProgressCard from "./TurnTaskProgressCard";
 import { renderCompactMarkdownInline, renderCompactMarkdownText } from "./compactMarkdown";
@@ -2230,6 +2231,130 @@ function AgentContentBlock({
   );
 }
 
+function resolveTurnConclusionCopyText(turn: any, finalVisibleAgentBlock: any): string {
+  const rawContent = typeof finalVisibleAgentBlock?.content === "string"
+    ? finalVisibleAgentBlock.content
+    : "";
+  if (rawContent.trim()) {
+    const visual = parseCanvasDocument(rawContent);
+    const source = visual?.text?.trim() ? visual.text : rawContent;
+    const cleaned = parseMessageContent(source)
+      .filter((segment) => segment.type === "text")
+      .map((segment) => sanitizeVisibleAssistantText(segment.content))
+      .filter(Boolean)
+      .join("\n\n")
+      .trim();
+    if (cleaned) return cleaned;
+    const fallbackVisible = sanitizeVisibleAssistantText(rawContent).trim();
+    if (fallbackVisible) return fallbackVisible;
+  }
+  const durableAnswer = String(turn?.durableContext?.finalAssistantAnswer || "").trim();
+  if (durableAnswer) return durableAnswer;
+  return String(turn?.summary || "").trim();
+}
+
+function legacyExecCopyText(text: string): boolean {
+  if (typeof document === "undefined") return false;
+  const previousFocus = document.activeElement as HTMLElement | null;
+  const field = document.createElement("textarea");
+  field.value = text;
+  field.setAttribute("readonly", "");
+  field.style.cssText = "position:fixed;inset-block-start:0;opacity:0";
+  document.body.append(field);
+  field.select();
+  try {
+    return document.execCommand("copy");
+  } finally {
+    field.remove();
+    previousFocus?.focus?.({ preventScroll: true });
+  }
+}
+
+const TurnCopyConclusionButton = memo(function TurnCopyConclusionButton({
+  turnId,
+  turnNumber,
+  text,
+  language,
+}: {
+  turnId: string;
+  turnNumber: number;
+  text: string;
+  language: "zh" | "en";
+}) {
+  const [feedback, setFeedback] = useState<"copied" | "failed" | null>(null);
+  const [statusMessage, setStatusMessage] = useState("");
+  const timerRef = useRef<number | null>(null);
+  const lastAnnouncedRef = useRef("");
+
+  useEffect(() => () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const report = useCallback((ok: boolean) => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    const baseMessage = ok
+      ? (language === "en" ? "Copied" : "已复制")
+      : (language === "en" ? "Copy failed" : "复制失败");
+    // Append a no-break space when repeating the same announcement so VoiceOver re-announces it.
+    const nextMessage = baseMessage === lastAnnouncedRef.current ? `${baseMessage}\u00A0` : baseMessage;
+    lastAnnouncedRef.current = nextMessage;
+    setFeedback(ok ? "copied" : "failed");
+    setStatusMessage("");
+    window.requestAnimationFrame(() => setStatusMessage(nextMessage));
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      setFeedback(null);
+      setStatusMessage("");
+    }, 1800);
+  }, [language]);
+
+  const handleCopy = useCallback(async () => {
+    if (!text) return;
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        report(true);
+        return;
+      }
+      report(legacyExecCopyText(text));
+    } catch {
+      report(legacyExecCopyText(text));
+    }
+  }, [report, text]);
+
+  const idleLabel = language === "en" ? `Copy conclusion for turn ${turnNumber}` : `复制第 ${turnNumber} 轮结论`;
+  const tooltip = feedback === "copied"
+    ? (language === "en" ? "Copied" : "已复制")
+    : feedback === "failed"
+      ? (language === "en" ? "Copy failed" : "复制失败")
+      : (language === "en" ? "Copy conclusion" : "复制结论");
+  const Icon = feedback === "copied" ? IconCheck : feedback === "failed" ? IconInfo : IconCopy;
+
+  return (
+    <span className="inline-flex items-center">
+      <button
+        type="button"
+        data-testid={`turn-copy-${turnId}`}
+        data-copied={feedback === "copied" ? "" : undefined}
+        data-failed={feedback === "failed" ? "" : undefined}
+        title={tooltip}
+        aria-label={feedback ? tooltip : idleLabel}
+        onClick={() => void handleCopy()}
+        className="turn-action-icon-button inline-flex min-h-6 min-w-6 items-center justify-center rounded-md p-1"
+      >
+        <Icon aria-hidden="true" className="h-3.5 w-3.5" />
+      </button>
+      <span role="status" className="sr-only">{statusMessage}</span>
+    </span>
+  );
+});
+
 const TurnTimer = memo(function TurnTimer({
   turnId,
   status,
@@ -2339,6 +2464,11 @@ export default function ChatArea({
   onChatNeedsAttention,
   canvasReturn,
   activeCanvasAnswer,
+  forkedFrom = null as import("../lib/sessionTypes").SessionForkLineage | null,
+  forkSourceExists = false,
+  onNavigateToForkSource = undefined as (() => void) | undefined,
+  onForkFromTurn = undefined as ((turnId: string) => void) | undefined,
+  isForkingSession = false,
 }) {
   const language = config.language === "en" ? "en" : "zh";
   const effectiveThemeMode = useEffectiveThemeMode();
@@ -2466,6 +2596,17 @@ export default function ChatArea({
   useUnityEditorReconnect();
   const turnRuntimeCheckpoints = useAppStore((s) => s.turnRuntimeCheckpoints);
   const workspaceTurnQueue = useAppStore((s) => s.workspaceTurnQueue);
+  const nonForkableTurnIds = useMemo(
+    () =>
+      collectNonForkableTurnIds({
+        isGenerating: isStreaming,
+        agentStatus,
+        currentTurnId,
+        activeActionRequest,
+        workspaceTurnQueue,
+      }),
+    [activeActionRequest, agentStatus, currentTurnId, isStreaming, workspaceTurnQueue],
+  );
   const planFileAvailability = useAppStore((s) => s.planFileAvailability);
   const requestPlanRevision = useAppStore((s) => s.requestPlanRevision);
   const rejectPlanAndDeleteFiles = useAppStore((s) => s.rejectPlanAndDeleteFiles);
@@ -4274,7 +4415,7 @@ export default function ChatArea({
         }}
         data-turn-id={turn.id}
         data-turn-presentation={turnPresentation.kind}
-        className="py-3"
+        className="group/turn py-3"
       >
         {turnPresentation.showStateAnchor && (
           <div
@@ -4482,6 +4623,39 @@ export default function ChatArea({
           )}
 
         </div>
+        {(() => {
+          const turnConclusionCopyText = isFinishedTurn && !isActiveRunningTurn
+            ? resolveTurnConclusionCopyText(turn, finalVisibleAgentBlock)
+            : "";
+          const canCopyTurn = Boolean(turnConclusionCopyText);
+          const canForkTurn = !!onForkFromTurn && isForkableCompletedTurn(turn, nonForkableTurnIds) && !isActiveRunningTurn;
+          if (!canCopyTurn && !canForkTurn) return null;
+          return (
+            <div data-testid={`turn-actions-${turn.id}`} className="turn-footer-actions mt-2 ml-9 flex items-center gap-1">
+              {canCopyTurn && (
+                <TurnCopyConclusionButton
+                  turnId={turn.id}
+                  turnNumber={index + 1}
+                  text={turnConclusionCopyText}
+                  language={language}
+                />
+              )}
+              {canForkTurn && (
+                <button
+                  type="button"
+                  data-testid={`turn-fork-${turn.id}`}
+                  disabled={isForkingSession}
+                  title={language === "en" ? "Fork from here" : "从此处分叉"}
+                  aria-label={language === "en" ? `Fork conversation from turn ${index + 1}` : `从第 ${index + 1} 轮分叉会话`}
+                  onClick={() => onForkFromTurn(turn.id)}
+                  className="turn-action-icon-button inline-flex min-h-6 min-w-6 items-center justify-center rounded-md p-1 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <IconFork aria-hidden="true" className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          );
+        })()}
         {shouldRenderTurnBoundary(index, groupedTurns.length) && (
           <div
             data-testid="turn-boundary-divider"
@@ -5046,6 +5220,34 @@ export default function ChatArea({
           )
         ) : (
           <div ref={chatHistoryRef} className="main-conversation-body chat-content-width space-y-5">
+            {forkedFrom && (
+              <div data-testid="session-fork-banner" className="session-fork-banner">
+                <IconFork aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                <span>{language === "en" ? "Forked from" : "分叉自"}</span>
+                {forkSourceExists && onNavigateToForkSource ? (
+                  <button
+                    type="button"
+                    data-testid="session-fork-banner-source"
+                    onClick={onNavigateToForkSource}
+                    className="session-fork-banner-link"
+                  >
+                    {forkedFrom.sourceTitle}
+                  </button>
+                ) : (
+                  <>
+                    <span className="font-medium text-[var(--surface-text)]">{forkedFrom.sourceTitle}</span>
+                    <span data-testid="session-fork-banner-deleted" className="opacity-70">
+                      {language === "en" ? "(deleted)" : "(已删除)"}
+                    </span>
+                  </>
+                )}
+                {forkedFrom.sourceTurnNumber ? (
+                  <span>
+                    · {language === "en" ? `Turn ${forkedFrom.sourceTurnNumber}` : `第 ${forkedFrom.sourceTurnNumber} 轮`}
+                  </span>
+                ) : null}
+              </div>
+            )}
             {onLoadOlderSessionHistory && (
               <div className="flex justify-center">
                 <button

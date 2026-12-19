@@ -155,3 +155,91 @@ html[data-workspace-file-drag] .canvas-file-drop-hint ~ .canvas-empty { visibili
     pointer-events: none;
   }
 }
+
+/* Session fork provenance banner, turn fork action, and sidebar inline rename */
+.sidebar-session-rename-input {
+  background: var(--surface-1);
+  color: var(--surface-text-strong, var(--surface-text));
+  border: 1px solid var(--accent);
+}
+.sidebar-session-rename-input:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  outline-offset: 0;
+}
+
+.session-fork-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--surface-border-soft);
+  background: var(--surface-1);
+  color: var(--surface-text-muted);
+  padding: 7px 12px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.session-fork-banner-link {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  color: var(--accent-light, var(--accent));
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+}
+.session-fork-banner-link:hover {
+  color: var(--surface-text-strong, var(--surface-text));
+}
+.session-fork-banner-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.turn-footer-actions {
+  opacity: 1;
+  transition: opacity 150ms ease;
+}
+@media (hover: hover) {
+  .turn-footer-actions {
+    opacity: 0;
+  }
+  .group\/turn:hover .turn-footer-actions,
+  .group\/turn:focus-within .turn-footer-actions,
+  .turn-footer-actions:focus-within,
+  .turn-footer-actions:has([data-copied], [data-failed]) {
+    opacity: 1;
+  }
+}
+
+.turn-action-icon-button {
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--surface-text-muted);
+  cursor: pointer;
+}
+.turn-action-icon-button:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--surface-border-soft);
+  color: var(--surface-text);
+}
+.turn-action-icon-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  background: var(--surface-2);
+  border-color: var(--surface-border-soft);
+  color: var(--surface-text);
+}
+.turn-action-icon-button[data-copied] {
+  color: var(--accent-light, var(--accent));
+}
+.turn-action-icon-button[data-failed] {
+  color: #f87171;
+}
