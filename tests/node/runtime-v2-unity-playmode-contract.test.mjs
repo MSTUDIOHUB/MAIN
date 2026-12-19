@@ -4,6 +4,7 @@ import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
 const runtime = load("src/lib/runtime-v2/index.ts");
+const { turnValidationSummary } = load("src/lib/chat/turnValidationSummary.ts");
 const { runtimeV2DeclaredUnityPlayModeSourceGaps, runtimeV2UnityPlayModeBindingForCommand } = load("src/lib/runtime-v2/unityPlayMode.ts");
 const { createRuntimeV2ToolPort } = load("src/store/runtimeV2/executionToolPort.ts");
 const { createRuntimeV2LiveExecutionState } = load("src/store/runtimeV2/executionTypes.ts");
@@ -110,6 +111,7 @@ test("direct Execute runs one version-bound native Unity suite and concludes on 
       assert.equal(receipt.passed, false);
       assert.equal(receipt.failureKind, "not_executed");
       assert.equal(receipt.failureReasonCode, expected);
+      assert.equal(turnValidationSummary(append(state, receipt.type, receipt), "en").stages.at(-1).status, "not_run");
     }
     unavailable = undefined;
     const receipt = await execute();
@@ -118,6 +120,10 @@ test("direct Execute runs one version-bound native Unity suite and concludes on 
     assert.equal(invocations, 6);
     state = append(state, receipt.type, receipt);
     assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(state), true);
+    assert.equal(turnValidationSummary(state, "zh").stages.at(-1).status, "passed");
+    const changed = append(state, "observation.recorded", { run,
+      evidence: { id: "stale-suite", kind: "source", target: testSource, version: hash("d") } });
+    assert.notEqual(turnValidationSummary(changed, "zh").stages.at(-1).status, "passed");
     assert.equal(runtime.decideNextCommands(state)[0].payload.mode, "conclude");
   } finally {
     authorization.authorizeToolForCurrentTurn = originalAuthorize;

@@ -276,6 +276,7 @@ test("repo_map and apply_patch schemas are exposed for built-in code intelligenc
   const applyPatch = tools.find((tool) => tool.function.name === "apply_patch");
   assert.deepEqual(applyPatch.function.parameters.required, ["patch"]);
   assert.match(applyPatch.function.description, /Codex/);
+  assert.match(applyPatch.function.parameters.properties.patch.description, /\*\*\* Move to:.*omit hunks/i);
 });
 
 test("destructive workspace deletion has an exact reviewed built-in schema", () => {

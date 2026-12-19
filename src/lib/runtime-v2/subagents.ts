@@ -1,8 +1,10 @@
+import { RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS, RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS } from "./contracts";
 import type { TurnAggregateV1 } from "./aggregate";
 import type {
   RuntimeV2Command,
   RuntimeV2RunIdentity,
   RuntimeV2SubagentJob,
+  RuntimeV2SubagentResourceReason,
   RuntimeV2SubagentTelemetry,
 } from "./contracts";
 
@@ -22,7 +24,13 @@ export function runtimeV2JobMatchesSchedule(job: RuntimeV2SubagentJob, command: 
   return typeof callId === "string" && callId ? job.sourceToolCallId === callId : true;
 }
 
-export const RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS = 6;
+// The read scope is context. Bound the actual path list like an implementation
+// plan, without shortening paths or cutting off part of a proposed scope.
+export function runtimeV2SubagentScopeFits(paths: readonly string[], write = false): boolean {
+  return paths.every(path => path.length <= 1_024) && (write
+    ? paths.length <= RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS
+    : paths.join("\n").length <= RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS);
+}
 
 // A new child needs enough of the shared lifecycle to collect one independent
 // fact, submit its structured report, and still leave the parent a useful
@@ -67,22 +75,26 @@ export interface RuntimeV2SubagentConcurrency {
   readonly hasRequestOverlap: boolean;
 }
 
-function text(value: unknown, max = 1_024): string {
+// Scope keys and labels are bounded. Instructions must reach the child intact,
+// including constraints at the end of a long assignment.
+function text(value: unknown, max?: number): string {
   return typeof value === "string" ? value.trim().slice(0, max) : "";
 }
 
 function normalizedPath(value: string): string {
-  return text(value).replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\.\//, "").replace(/\/$/, "");
+  return String(value || "").trim().replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\.\//, "").replace(/\/$/, "");
 }
 
-function normalizedSemanticText(value: unknown, max: number): string {
+function normalizedSemanticText(value: unknown, max?: number): string {
   return text(value, max).replace(/\s+/g, " ").toLowerCase();
 }
 
 export function runtimeV2SubagentModelHandle(
-  job: Pick<RuntimeV2SubagentJob, "id" | "scopeKey">,
+  job: Pick<RuntimeV2SubagentJob, "id">,
 ): string {
-  return text(job.scopeKey, 256) || text(job.id, 256);
+  // The issued job ID is already durable. A scope can be a long digest
+  // or contain commas that delimit wait_subagents arguments.
+  return job.id;
 }
 
 export function runtimeV2SubagentSemanticIdentity(input: {
@@ -102,11 +114,11 @@ export function runtimeV2SubagentSemanticIdentity(input: {
     input.taskKind || "explore",
     input.accessMode || "read",
     input.implementationOperation || "",
-    normalizedSemanticText(input.implementationPlan, 4_000),
+    normalizedSemanticText(input.implementationPlan),
     normalizedSemanticText(input.name, 128),
     normalizedSemanticText(input.role, 128),
-    normalizedSemanticText(input.objective, 2_000),
-    normalizedSemanticText(input.successCriteria, 1_000),
+    normalizedSemanticText(input.objective),
+    normalizedSemanticText(input.successCriteria),
     [...new Set(input.allowedPaths.map(normalizedPath).filter(Boolean))]
       .sort(),
   ]);
@@ -125,29 +137,71 @@ export function resolveRuntimeV2SubagentReferences(input: {
   const jobIds: string[] = [];
   const unresolved: string[] = [];
   for (const raw of input.requested) {
-    const reference = text(raw, 256);
+    const reference = text(raw);
     if (!reference) continue;
-    const exact = active.filter((job) =>
-      job.id === reference ||
-      runtimeV2SubagentModelHandle(job) === reference
-    );
-    const segment = exact.length > 0
-      ? exact
-      : active.filter((job) => job.id.split(":").includes(reference));
-    if (segment.length !== 1) {
+    // Older receipts exposed the scope as the handle. Only an exact,
+    // unambiguous reference to a live task is safe to join.
+    const matches = active.filter(job => job.id === reference || job.scopeKey === reference);
+    if (matches.length !== 1) {
       unresolved.push(reference);
       continue;
     }
-    if (!jobIds.includes(segment[0]!.id)) jobIds.push(segment[0]!.id);
+    const { id } = matches[0]!;
+    if (!jobIds.includes(id)) jobIds.push(id);
   }
   return { jobIds, unresolved };
+}
+
+const resourceMessages: Record<RuntimeV2SubagentResourceReason, { zh: string; en: string }> = {
+  memory_reserve: {
+    zh: "本机可用内存低于 MAIN 的并发预留值，未发送本次子任务请求。",
+    en: "Available memory was below MAIN’s concurrency reserve. This child request was not sent.",
+  },
+  memory_probe_unavailable: {
+    zh: "无法读取本机可用内存，未发送本次子任务请求。",
+    en: "MAIN could not check available memory. This child request was not sent.",
+  },
+  memory_pressure_warning: {
+    zh: "系统发出内存压力警告，未发送本次子任务请求。",
+    en: "The system issued a memory pressure warning. This child request was not sent.",
+  },
+  memory_pressure_critical: {
+    zh: "系统报告内存压力严重，未发送本次子任务请求。",
+    en: "The system reported critical memory pressure. This child request was not sent.",
+  },
+  critical_memory_threshold: {
+    zh: "MAIN 检测到本机内存压力达到临界值，已停止子任务请求。",
+    en: "MAIN detected critical memory pressure and stopped the child request.",
+  },
+  provider_memory_allocation_failed: {
+    zh: "模型服务分配内存失败，已停止子任务请求。",
+    en: "The model service failed to allocate memory. The child request was stopped.",
+  },
+  provider_concurrency_limit: {
+    zh: "模型服务限制了并发或请求频率，已停止子任务请求。",
+    en: "The model service limited concurrent requests or request frequency. The child request was stopped.",
+  },
+  lane_full: {
+    zh: "当前模型的并发名额已满，未发送本次子任务请求。",
+    en: "All concurrent request slots were in use. This child request was not sent.",
+  },
+};
+
+/** Only recognized lane diagnostics may reach a checkpoint or a user-visible summary. */
+export function runtimeV2SubagentResourceReason(reason?: string): RuntimeV2SubagentResourceReason | undefined {
+  const key = reason?.replace(/ /g, "_");
+  return key && Object.prototype.hasOwnProperty.call(resourceMessages, key)
+    ? key as RuntimeV2SubagentResourceReason : undefined;
 }
 
 export function runtimeV2SubagentFailureSummary(input: {
   readonly canceled: boolean;
   readonly deadlineExceeded: boolean;
   readonly recoveryStalled?: boolean;
+  readonly reasonCode?: string;
   readonly resource?: "memory" | "provider_capacity";
+  readonly resourceReason?: RuntimeV2SubagentResourceReason;
+  readonly language?: "zh" | "en";
   readonly evidence: readonly { readonly target: string }[];
 }): string {
   const targets = [...new Set(
@@ -160,10 +214,26 @@ export function runtimeV2SubagentFailureSummary(input: {
       }。`
     : "没有形成可交接的证据。";
   if (input.resource) {
-    return `${input.resource === "memory" ? "子任务因模型内存压力暂停并交回主体。" : "子任务因模型服务并发容量不足交回主体。"}${retained}`;
+    const message = input.resourceReason && resourceMessages[input.resourceReason];
+    if (input.language === "en") {
+      const fallback = input.resource === "memory" ? "A memory check stopped the child request." : "No model request capacity was available.";
+      return `${message?.en || fallback} The parent took over${targets.length ? ` with evidence from ${targets.join(", ")}` : ""}.`;
+    }
+    const fallback = input.resource === "memory" ? "子任务受到内存限制。" : "模型服务并发容量不足。";
+    return `${message?.zh || fallback}${input.evidence.length ? retained : "已由主体接管。"}`;
   }
   if (input.canceled) {
     return `子任务已因父任务取消而停止；未形成带来源的可核验结论。${retained}`;
+  }
+  if (input.reasonCode === "output_truncated") {
+    if (input.language === "en") {
+      const count = input.evidence.length;
+      const kept = count
+        ? `MAIN retained ${count} ${count === 1 ? "piece" : "pieces"} of evidence${targets.length ? ` from ${targets.join(", ")}` : ""}.`
+        : "No evidence was retained.";
+      return `The subagent reached the output limit before it could return a complete conclusion. ${kept}`;
+    }
+    return `子任务达到输出上限，回复被截断，未能提交完整结论。${retained}`;
   }
   const boundary = input.recoveryStalled
     ? "子任务在连续恢复步骤未产生新证据后"
@@ -231,8 +301,8 @@ export function scheduleRuntimeV2Subagents(input: {
   );
   for (const candidate of input.candidates) {
     const scopeKey = text(candidate.scopeKey, 256);
-    const objective = text(candidate.objective, 2_000);
-    const allowedPaths = [...new Set((candidate.allowedPaths || []).map(normalizedPath).filter(Boolean))].slice(0, 24);
+    const objective = text(candidate.objective);
+    const allowedPaths = [...new Set((candidate.allowedPaths || []).map(normalizedPath).filter(Boolean))];
     const semanticIdentity = runtimeV2SubagentSemanticIdentity({
       ...candidate,
       objective,
@@ -241,13 +311,13 @@ export function scheduleRuntimeV2Subagents(input: {
     if (
       !scopeKey ||
       !objective ||
-      allowedPaths.length === 0 ||
+      allowedPaths.length === 0 || !runtimeV2SubagentScopeFits(allowedPaths, candidate.accessMode === "write") ||
       (
         candidate.accessMode === "write" &&
         (
           candidate.taskKind !== "implement" ||
           !candidate.implementationOperation ||
-          !text(candidate.implementationPlan, 4_000) ||
+          !text(candidate.implementationPlan) ||
           allowedPaths.includes(".")
         )
       ) ||
@@ -306,8 +376,8 @@ export function scheduleRuntimeV2Subagents(input: {
       ...(candidate.implementationOperation
         ? { implementationOperation: candidate.implementationOperation }
         : {}),
-      ...(text(candidate.implementationPlan, 4_000)
-        ? { implementationPlan: text(candidate.implementationPlan, 4_000) }
+      ...(text(candidate.implementationPlan)
+        ? { implementationPlan: text(candidate.implementationPlan) }
         : {}),
       ...(text(candidate.name, 128)
         ? { name: text(candidate.name, 128) }
@@ -316,11 +386,11 @@ export function scheduleRuntimeV2Subagents(input: {
         ? { role: text(candidate.role, 128) }
         : {}),
       objective,
-      ...(text(candidate.successCriteria, 1_000)
-        ? { successCriteria: text(candidate.successCriteria, 1_000) }
+      ...(text(candidate.successCriteria)
+        ? { successCriteria: text(candidate.successCriteria) }
         : {}),
-      ...(text(candidate.expectedOutput, 1_000)
-        ? { expectedOutput: text(candidate.expectedOutput, 1_000) }
+      ...(text(candidate.expectedOutput)
+        ? { expectedOutput: text(candidate.expectedOutput) }
         : {}),
       allowedPaths,
       status: "queued",

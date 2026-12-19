@@ -1,8 +1,10 @@
 # TestCli restart regression fixture
 
-Use a disposable copy of TestCli with its existing `Assets`, `Packages`, and `ProjectSettings` directories. Copy the two fixture files into `Assets/Tests/PlayMode`. Add `com.unity.inputsystem` to the `testables` array in the copy's package manifest, and enable Domain Reload for the copy's Play Mode. The fixture uses Unity 6000.6.5f1 and Input System 1.20.0.
+This optional regression exercises Unity Play Mode. The closed route launches a batch Editor. For checks that must keep Unity closed, use the [offline C# compilation tests](../../../../docs/UNITY_CLI_SKILL_WORKFLOW.md) instead.
 
-Create `.main-unity-disposable` at the copy's root with the text `isolated test workspace`. From MAIN, run the managed test with the copy closed, then run it again with the copy open and ready in its own Pipeline Editor. Set `MAIN_FIXTURE_EDITOR_ROUTE` to `closed` or `connected` for the corresponding run.
+Use a disposable copy of TestCli with its existing `Assets`, `Packages`, and `ProjectSettings` directories. Copy `Main.Breakout.Tests.asmdef` and `RestartAcceptance.cs` into `Assets/Tests/PlayMode`. Add `com.unity.inputsystem` to the `testables` array in the copy's package manifest, and enable Domain Reload for the copy's Play Mode. The fixture uses Unity 6000.6.5f1 and Input System 1.20.0.
+
+Create `.main-unity-disposable` at the copy's root with the text `isolated test workspace`. Run the following command from MAIN's repository root with the copy closed. To test the connected route, open the copy in its own Pipeline Editor, wait for readiness, and change `MAIN_FIXTURE_EDITOR_ROUTE` to `connected`. The variable selects the expected report format in the test. The native adapter determines the actual route from the state of that project.
 
 ```sh
 MAIN_DISPOSABLE_UNITY_FIXTURE=/absolute/path/to/disposable-copy \

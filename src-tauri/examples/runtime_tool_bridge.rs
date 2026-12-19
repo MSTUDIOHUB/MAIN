@@ -15,6 +15,9 @@ use tauri_app_lib::{
     skill_packages, trusted_execution,
 };
 
+#[path = "../src/system_memory.rs"]
+mod system_memory;
+
 fn attachment_fixture_root(
     request: &Value,
     field: &str,
@@ -203,6 +206,18 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
         "canvas_dependency_graph" => serde_json::to_value(tauri_app_lib::scan_canvas_dependencies(
             &root, args["path"].as_str().ok_or("Missing entry path")?,
         )?).map_err(|e| e.to_string()),
+        "grep_search" => tauri_app_lib::grep_search_in_workspace(
+            &root,
+            args["query"].as_str().ok_or("Missing query")?,
+            args["path"].as_str().unwrap_or("."),
+        )
+        .map(Value::String),
+        "glob_search" => serde_json::to_value(tauri_app_lib::search_workspace_paths(
+            &root,
+            args["pattern"].as_str().ok_or("Missing pattern")?,
+            args["sourceSearch"] == true,
+        )?)
+        .map_err(|e| e.to_string()),
         "read_source_navigation" => tauri_app_lib::read_source_navigation_for_harness(
             &root, args["path"].as_str().ok_or("Missing source path")?.to_owned(), args,
         ),
@@ -379,6 +394,13 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
                 args["deadlineAt"].as_u64().ok_or("Missing Editor deadline")?, &AtomicBool::new(false))?;
             serde_json::to_value(result).map_err(|error| error.to_string())
         }
+        "observe_worktree_versions" => {
+            let paths: Vec<String> =
+                serde_json::from_value(args["paths"].clone()).map_err(|e| e.to_string())?;
+            Ok(json!(tauri_app_lib::observe_workspace_versions(
+                &root, &paths, true
+            )))
+        }
         "shell_permission_preflight" => {
             let decision = tauri_app_lib::inspect_workspace_shell_permission(
                 &root, command, args["workingDirectory"].as_str(), args["validateExecution"].as_bool().unwrap_or(false),
@@ -429,13 +451,7 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
                 .map_err(|e| e.to_string())?
                 .to_string_lossy()))
         }
-        "get_system_memory" => {
-            let mut system = sysinfo::System::new();
-            system.refresh_memory();
-            Ok(
-                json!({"total_bytes":system.total_memory(),"available_bytes":system.available_memory(),"total_gb":system.total_memory() as f64/1073741824.0,"available_gb":system.available_memory() as f64/1073741824.0}),
-            )
-        }
+        "get_system_memory" => Ok(system_memory::snapshot()),
         "inspect_global_skill_package" | "read_global_skill_package_file" => {
             let data = Path::new(
                 request["skillAppData"]

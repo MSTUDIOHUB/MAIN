@@ -239,6 +239,8 @@ test("a missing semantic result concludes the exact admitted Turn without lexica
   try {
     const receipt = await harness.accept();
     harness.resolve(0, null);
+    await waitFor(() => harness.requests.length === 2);
+    harness.resolve(1, null);
     await waitFor(() => harness.workflows.length > 0 || harness.store.getState().runtimeEvents.some((event) =>
       event.type === "turn.completed" && event.turnId === receipt.turnId));
     const state = harness.store.getState();
@@ -249,8 +251,66 @@ test("a missing semantic result concludes the exact admitted Turn without lexica
     assert.equal(state.workspaceTurnQueue.entries.length, 0);
     assert.equal(state.activeActionRequest, null);
     assert.equal(state.isGenerating, false);
-    assert.equal(harness.requests.length, 1);
+    assert.equal(harness.requests.length, 2);
   } finally { harness.cleanup(); }
+});
+
+test("failed preflights reserve their finals before another submission and preserve the last review on retry", async () => {
+  const h = createHarness("preflight-retry");
+  try {
+    const findings = "Review of project modules.\n" + "Implementation details.\n".repeat(190) + "Last recommendation: update the registry.";
+    const review = { id: "review", createdAt: 1, userPrompt: "Review the framework.", intent: "analyze",
+      status: "done", blockIds: [1, 2], summary: "Findings", durableContext: { finalAssistantAnswer: findings },
+      runtimeOutcome: { status: "completed", resultKind: "success", runId: "analysis", parentRunId: null, updatedAt: 2 } };
+    h.store.setState({ conversationTurns: [review], currentTurnId: review.id, taskFlow: [
+      { id: 1, turnId: review.id, type: "user", content: review.userPrompt },
+      { id: 2, turnId: review.id, type: "agent", visibility: "assistant_final", content: findings },
+    ] });
+    const text = "Implement the last recommendation.";
+    const first = await h.accept(text);
+    h.reject(0, new Error("MODEL_NETWORK_TRANSIENT: failed to connect PRIVATE_ENDPOINT"));
+    await waitFor(() => !h.store.getState().isGenerating);
+    const second = await h.store.getState().acceptWorkspaceInstruction({ text, clientSubmissionId: "second" });
+    assert.equal(second.accepted, true);
+    await waitFor(() => h.requests.length === 2);
+    assert.equal(h.requests.length, 2, "a new receipt must reach the provider instead of colliding with the previous final");
+    h.resolveRaw(1, { content: "{", finishReason: "stop", toolCalls: [] });
+    await waitFor(() => h.requests.length === 3);
+    h.resolveRaw(2, { content: "{", finishReason: "stop", toolCalls: [] });
+    await waitFor(() => !h.store.getState().isGenerating);
+    const third = await h.store.getState().acceptWorkspaceInstruction({ text, clientSubmissionId: "third" });
+    assert.equal(third.accepted, true);
+    await waitFor(() => h.requests.length === 4);
+    assert.equal(h.requests.length, 4);
+    const state = h.store.getState();
+    assert.equal(h.workflows.length, 0);
+    assert.deepEqual(state.conversationTurns.map(t => t.id), [review.id, first.turnId, second.receipt.turnId, third.receipt.turnId]);
+    assert.equal(new Set(state.taskFlow.map(block => block.id)).size, state.taskFlow.length);
+    for (const { turnId, userBlockId } of [first, second.receipt]) {
+      const blocks = state.taskFlow.filter(block => block.turnId === turnId);
+      assert.equal(blocks.length, 2);
+      assert.equal(blocks[0].id, userBlockId);
+      assert.equal(blocks[1].visibility, "assistant_final");
+      assert.equal(blocks[1].streaming, false);
+      assert.deepEqual(state.runtimeEvents.filter(event => event.turnId === turnId).map(event => event.type),
+        ["run.started", "run.completed", "turn.completed"]);
+      assert.doesNotMatch(blocks[1].content, /PRIVATE_ENDPOINT/);
+      if (turnId === first.turnId) assert.match(blocks[1].content, /connect.*model/i);
+      else assert.doesNotMatch(blocks[1].content, /connect.*model/i);
+    }
+    const prompt = JSON.parse(h.requests[3][0][1].content);
+    assert.equal(prompt.currentRequest, text);
+    assert.equal(prompt.previousRequest, review.userPrompt);
+    assert.match(h.requests[3][0][0].content, /"continueInvestigation"/);
+    assert.equal(prompt.previousInvestigation.request, review.userPrompt);
+    assert.ok(prompt.previousInvestigation.findings.endsWith("update the registry."));
+    assert.ok(prompt.previousInvestigation.findings.length <= 1800);
+    h.resolve(3, { ...semanticResult("implement", ["workspace_read", "workspace_write"]), continueInvestigation: true });
+    await waitFor(() => h.workflows.length > 0);
+    assert.deepEqual(h.workflows.map(workflow => workflow.turnId), [third.receipt.turnId]);
+    assert.equal(h.workflows[0].sourceInvestigationTurnId, review.id);
+    assert.equal(h.store.getState().workspaceTurnQueue.entries.length, 0);
+  } finally { h.cleanup(); }
 });
 
 test("a deferred workspace preflight keeps its exact durable claim until one same-Turn workflow adopts it", async () => {
@@ -486,6 +546,9 @@ test("an aged resumed claim waits for delayed cancellation persistence before an
 test("Stop closes a workspace preflight Turn and rejects its late execution result", async () => {
   const harness = createHarness("canceled");
   try {
+    const review = { id: "previous-review", createdAt: 1, userPrompt: "Review the modules", intent: "analyze",
+      status: "done", blockIds: [], summary: "Review summary", runtimeOutcome: { status: "completed", resultKind: "success" } };
+    harness.store.setState({ conversationTurns: [review] });
     const receipt = await harness.accept();
     assert.equal(harness.store.getState().currentTurnId, receipt.turnId, "Stop must address the real admitted inference owner");
     harness.store.getState().stopGeneration();
@@ -496,6 +559,13 @@ test("Stop closes a workspace preflight Turn and rejects its late execution resu
     for (let flush = 0; flush < 12; flush += 1) await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(harness.workflows.length, 0);
     assert.equal(harness.requests.length, 1, "cancellation must not replay the old preflight as queued work");
+    const state = harness.store.getState();
+    assert.deepEqual(state.conversationTurns.map(turn => turn.id), [review.id, receipt.turnId],
+      "stopping before a Run exists must not emit an extra recovery Turn");
+    assert.equal(state.conversationTurns[1].runtimeOutcome.parentRunId, null);
+    assert.deepEqual(state.runtimeEvents.map(event => event.type),
+      ["run.started", "run.aborted", "run.completed", "turn.completed"]);
+    assert.equal(state.taskFlow.filter(block => block.type === "user").length, 1);
     const terminal = harness.store.getState().runtimeEvents.filter((event) => event.type === "turn.completed" && event.turnId === receipt.turnId);
     assert.equal(terminal.length, 1);
     assert.equal(terminal[0].resultKind, "canceled");
@@ -503,6 +573,14 @@ test("Stop closes a workspace preflight Turn and rejects its late execution resu
     assert.equal(harness.store.getState().workspaceTurnQueue.entries.length, 0);
     assert.equal(harness.store.getState().isGenerating, false);
     assert.equal(harness.store.getState().agentStatus, "idle");
+    const retried = await state.acceptWorkspaceInstruction({ text: state.conversationTurns[1].userPrompt,
+      source: "composer", dispatchHints: { fromHistory: true } });
+    assert.ok(retried.accepted);
+    await waitFor(() => harness.requests.length === 2);
+    assert.equal(JSON.parse(harness.requests[1][0][1].content).previousInvestigation.request, review.userPrompt);
+    harness.resolve(1, semanticResult("answer", []));
+    await waitFor(() => harness.workflows.length === 1);
+    assert.equal(harness.workflows[0].turnId, retried.receipt.turnId);
   } finally { harness.cleanup(); }
 });
 
@@ -684,6 +762,12 @@ for (const fixture of [
       const receipt = await harness.accept("Please repair src/app.ts and run tests.");
       if (fixture.transportError) harness.reject();
       else harness.resolveRaw(0, fixture.response);
+      const correction = !fixture.transportError;
+      if (correction) {
+        await waitFor(() => harness.requests.length === 2);
+        assert.deepEqual(harness.requests[1][0][1], harness.requests[0][0][1]);
+        harness.resolveRaw(1, fixture.response);
+      }
       await waitFor(() => harness.store.getState().runtimeEvents.some((event) => event.type === "turn.completed" && event.turnId === receipt.turnId));
       const state = harness.store.getState();
       assert.equal(harness.workflows.length, 0);
@@ -696,7 +780,7 @@ for (const fixture of [
       assert.equal(state.activeActionRequest, null);
       assert.equal(state.pendingRunDecision, null);
       assert.equal(state.isGenerating, false);
-      assert.equal(harness.requests.length, 1, "calibration failure is not another model request");
+      assert.equal(harness.requests.length, correction ? 2 : 1, "invalid or truncated decisions get at most one tool-free correction");
     } finally { harness.cleanup(); }
   });
 }
@@ -856,6 +940,41 @@ test("captured Execute Composer ingress still parses a quoted deletion as answer
     assert.deepEqual(harness.workflows[0].options.semanticIntent, result.semantic);
     assert.equal(harness.requests.length, 1);
   } finally { harness.cleanup(); }
+});
+
+test("a global history submission cannot resume into a replacement session generation or a newer turn", async () => {
+  const h = createHarness("history-session-owner");
+  try {
+    const sessionKey = h.makeGlobal();
+    const state = h.store.getState();
+    const [scope] = Object.keys(state.sessionsByWorkspace);
+    const [session] = state.sessionsByWorkspace[scope];
+    for (const replacement of [
+      { sessionsByWorkspace: { [scope]: [{ ...session, planLifecycleEpoch: "another-generation" }] } },
+      { currentTurnId: "a-new-turn" },
+      { isGenerating: true, agentStatus: "running" },
+      { agentStatus: "pending_review" },
+    ]) {
+      h.store.setState({ ...state, input: "preserve this draft", lockedComposerIntent: "plan" }, true);
+      const index = h.requests.length;
+      let pending;
+      const accepted = h.store.getState().sendMessage("Please greet me.", [], {
+        fromHistory: true, submissionOriginSessionKey: sessionKey,
+        contextMentionsSnapshot: [], attachedFilesSnapshot: [],
+        onQueuedReplayPreflight: settled => { pending = settled; },
+      });
+      assert.equal(accepted, true);
+      await waitFor(() => h.requests.length === index + 1);
+      assert.equal(h.requests.length, index + 1);
+      assert.match(h.requests[index][0][0].content, /explicit intent: none/);
+      h.store.setState(replacement);
+      h.resolve(index, semanticResult("answer", []));
+      assert.equal((await pending).kind, "skip_inactive_session");
+      assert.equal(h.workflows.length, 0);
+      assert.equal(h.store.getState().input, "preserve this draft");
+      assert.equal(h.store.getState().lockedComposerIntent, "plan");
+    }
+  } finally { h.cleanup(); }
 });
 
 test("a global mode-choice recovery reclassifies the original restricted body without granting execution consent", async () => {

@@ -20,6 +20,7 @@ import KnowledgeModal from "./components/KnowledgeModal";
 import ThemeStyles from "./components/ThemeStyles";
 import CanvasDivider, { CANVAS_SURFACE_KEY, readCanvasRatio, storeCanvasRatio } from "./components/canvas/CanvasDivider";
 import { useCanvasBoard } from "./components/canvas/useCanvasBoard";
+import CanvasLibraryButton from "./components/canvas/CanvasLibraryButton";
 import type { CanvasAnswerTarget } from "./lib/canvasAnswer";
 import { evaluateCanvas, isLocalNode, localSnapshot } from "./lib/canvasCompute";
 import { addCanvasReply, canvasRelativeFilePath, getCanvasNoteFiles, type CanvasAssetMeta, type CanvasDraftRequest, type CanvasReplySource } from "./lib/canvasBoard";
@@ -134,6 +135,18 @@ import {
 
 const CanvasWorkspace = lazy(() => import("./components/canvas/CanvasWorkspace"));
 const CANVAS_SIDEBAR_WIDTH = 64;
+const MIN_CENTER_WIDTH = 368;
+const MIN_SIDEBAR_WIDTH = 220;
+const MIN_RIGHT_PANEL_WIDTH = 340;
+const MIN_FILE_PANEL_WIDTH = 260;
+const RIGHT_DIVIDER_WIDTH = 4;
+const DOCKED_PANELS_MIN_WIDTH = 1220;
+
+// Both dragging and window resize must allow the file panel to yield space down to its minimum.
+function availableSidePanelWidth(windowWidth: number, filesDocked: boolean, rightDocked: boolean) {
+  return windowWidth - MIN_CENTER_WIDTH - (filesDocked ? MIN_FILE_PANEL_WIDTH : 0)
+    - (rightDocked ? RIGHT_DIVIDER_WIDTH : 0);
+}
 
 function normalizeStoredRightPanelTab(value: unknown): RightPanelTab {
   return value === "diff" || value === "terminal" || value === "plan"
@@ -653,12 +666,14 @@ function mergeSessionPage(
   previous: { taskFlow: TaskBlock[]; conversationTurns: any[] } | null,
   page: ProjectSessionPage,
 ) {
+  // Keep both owners of a legacy ID collision until receipt reconciliation.
+  const blockKey = (block: TaskBlock) => JSON.stringify([block.turnId, String(block.id)]);
   const blockMap = new Map<string, TaskBlock>();
   for (const block of previous?.taskFlow || []) {
-    blockMap.set(String((block as any).id), block);
+    blockMap.set(blockKey(block), block);
   }
   for (const block of page.messages || []) {
-    blockMap.set(String((block as any).id), block as TaskBlock);
+    blockMap.set(blockKey(block), block as TaskBlock);
   }
 
   const turnMap = new Map<string, any>();
@@ -703,8 +718,8 @@ function buildPagedRuntimePatch(entry: SessionTranscriptCacheEntry, fallbackStat
     resetPanels: true,
   });
   return {
-    ...restoredPatch,
     ...transcriptMetadata,
+    ...restoredPatch,
     taskFlow: restoredPatch.taskFlow || restoredTaskFlow,
     conversationTurns: restoredPatch.conversationTurns ||
       normalizeInterruptedConversationTurnsForRestore(
@@ -820,10 +835,15 @@ export default function App() {
   const activeCanvasTarget = canvasTarget?.source.sessionKey === activeSessionKey ? canvasTarget : null;
   const [canvasDraft, setCanvasDraft] = useState<CanvasDraftRequest | null>(null);
   const canvasDraftRequestId = useRef(0);
-  const canvas = useCanvasBoard(activeSessionScope, canvasMode && sessionMigrationReady, canvasLanguage);
+  const canvas = useCanvasBoard(activeSessionScope, canvasMode && sessionMigrationReady, canvasLanguage, activeCanvasTarget);
+  const [canvasLibraryOpen, setCanvasLibraryOpen] = useState(false);
+  const canvasScopeName = currentWorkspace
+    ? getWorkspaceDeleteLabel(activeSessionScope, workspaces, canvasLanguage)
+    : canvasLanguage === "en" ? "Global draft board" : "全局草稿板";
   const selectWorkbenchSurface = useCallback((nextCanvasMode: boolean) => {
     localStorage.setItem(CANVAS_SURFACE_KEY, nextCanvasMode ? "canvas" : "main");
     setCanvasMode(nextCanvasMode);
+    setCanvasLibraryOpen(false);
     setCanvasTarget(null);
     setCanvasFocused(false);
   }, []);
@@ -856,6 +876,7 @@ export default function App() {
     canvasDraftRequestId.current++;
     setCanvasDraft(null);
     setCanvasReturn(null);
+    setCanvasLibraryOpen(false);
     setCanvasTarget(null);
     setCanvasFocused(false);
   }, [activeSessionScope, currentSessionId]);
@@ -1317,9 +1338,8 @@ export default function App() {
   const rightPanelWidth = useAppStore((s) => s.rightPanelWidth);
   const sidebarWidth = useAppStore((s) => s.sidebarWidth);
   const activeSidebarWidth = canvasMode ? CANVAS_SIDEBAR_WIDTH : sidebarWidth;
-  const filePanelWidth = useAppStore((s) => s.workspaceTreePanelWidth);
+  const isViewingFile = useAppStore((s) => !!s.fileViewerPath);
   const setRightPanelWidth = useAppStore((s) => s.setRightPanelWidth);
-  const setFilePanelWidth = useAppStore((s) => s.setWorkspaceTreePanelWidth);
   const setSidebarWidth = useAppStore((s) => s.setSidebarWidth);
   const closeRightPanel = useAppStore((s) => s.closeRightPanel);
   const closeFilePanel = useAppStore((s) => s.closeFilePanel);
@@ -1997,10 +2017,10 @@ export default function App() {
     const submissionOriginSessionKey = visibleSessionKey;
     const contextMentionsSnapshot = queuedReplay
       ? [...(queuedReplay.contextMentions || [])]
-      : [...state.contextMentions];
+      : [...(submitOptions?.workspaceSubmissionPayloadSnapshot?.contextMentions ?? state.contextMentions)];
     const attachedFilesSnapshot = queuedReplay
       ? [...(queuedReplay.attachedFiles || [])]
-      : [...state.attachedFiles];
+      : [...(submitOptions?.workspaceSubmissionPayloadSnapshot?.attachedFiles ?? state.attachedFiles)];
     const knowledgeReferencesSnapshot = queuedReplay
       ? [...(queuedReplay.knowledgeReferences || [])]
       : [...(submitOptions?.workspaceSubmissionPayloadSnapshot?.knowledgeReferences || [])];
@@ -2029,7 +2049,7 @@ export default function App() {
         agentStatus: state.agentStatus,
         isGenerating: state.isGenerating,
       });
-      if (queuedReplay) return false;
+      if (queuedReplay || composerIntent?.fromHistory) return false;
       return !!state.queueUserMessage(submissionText, images, {
         afterTurnId: state.currentTurnId || undefined,
         contextMentions: contextMentionsSnapshot,
@@ -2052,9 +2072,10 @@ export default function App() {
       agentMessages: state.agentMessages.length,
     });
 
-    const dispatch = (onQueuedReplayPreflight?: (settled: Promise<unknown>) => void) => {
+    const dispatch = (onQueuedReplayPreflight?: (settled: Promise<{ kind: string }>) => void) => {
       const latest = useAppStore.getState();
       return latest.sendMessage(submissionText, images, {
+        ...(composerIntent?.fromHistory ? { fromHistory: true as const, editedTurnId: composerIntent.editedTurnId, onQueuedReplayPreflight } : {}),
         contextMentionsSnapshot,
         attachedFilesSnapshot,
         knowledgeReferencesSnapshot,
@@ -2086,6 +2107,18 @@ export default function App() {
         return useAppStore.getState().queuedUserMessage !== queuedReplay;
       }).finally(() => { replays.delete(queuedReplay.id); });
       replays.set(queuedReplay.id, replay);
+      return replay;
+    }
+    if (composerIntent?.fromHistory) {
+      const key = "history:" + visibleSessionKey;
+      const replays = pendingChatReplays.current;
+      if (replays.has(key)) return false;
+      let preflight: Promise<{ kind: string }> | undefined;
+      if (!dispatch(settled => { preflight = settled; })) return false;
+      if (!preflight) return true;
+      const replay = preflight.then(action => action.kind === "resume" || action.kind === "set_pending_decision")
+        .finally(() => { replays.delete(key); });
+      replays.set(key, replay);
       return replay;
     }
     scheduleRuntimeTask(() => dispatch());
@@ -2395,7 +2428,6 @@ export default function App() {
     };
     cacheSessionTranscript(sessionKey, nextEntry);
     const patch = buildPagedRuntimePatch(nextEntry, useAppStore.getState());
-    syncTaskIdCounterFromBlocks(patch.taskFlow);
     useAppStore.setState(patch);
     useAppStore.getState().saveCurrentRuntimeToSession();
     void useAppStore.getState().reconcileCurrentPlanFiles();
@@ -2585,7 +2617,6 @@ export default function App() {
     if (cachedTranscript && (cachedTranscript.taskFlow.length > 0 || cachedTranscript.conversationTurns.length > 0 || !targetHasPersistedTranscript)) {
       if (!canPublishRestore("transcript_cache")) return;
       const patch = buildPagedRuntimePatch(cachedTranscript, useAppStore.getState());
-      syncTaskIdCounterFromBlocks(patch.taskFlow);
       useAppStore.setState(patch);
       appendDebugLog("info", "session.restore", {
         sessionId: id,
@@ -2772,7 +2803,6 @@ export default function App() {
         restoredTaskFlow,
         scopeKey !== GLOBAL_CHAT_KEY,
       );
-      syncTaskIdCounterFromBlocks(restoredTaskFlow);
       if (!canPublishRestore("runtime_snapshot")) return;
       useAppStore.setState(buildRestoredSessionRuntimePatch({
         snapshot: {
@@ -4019,9 +4049,19 @@ export default function App() {
     cancelPanelResizeRef.current?.();
 
     const state = useAppStore.getState();
-    const widthKey = panel === "sidebar" ? "sidebarWidth" : panel === "files" ? "workspaceTreePanelWidth" : "rightPanelWidth";
-    const commit = panel === "sidebar" ? state.setSidebarWidth : panel === "files" ? state.setWorkspaceTreePanelWidth : state.setRightPanelWidth;
-    const startWidth = state[widthKey];
+    const commit = panel === "sidebar" ? state.setSidebarWidth
+      : panel === "right" ? state.setRightPanelWidth
+      : isViewingFile ? state.setFileViewerPanelWidth : state.setWorkspaceTreePanelWidth;
+    // CSS may have constrained a saved width or chosen a wider initial code preview.
+    const startWidth = Math.round(element.getBoundingClientRect().width);
+    const docked = !canvasMode && window.innerWidth >= DOCKED_PANELS_MIN_WIDTH;
+    const panelSpace = availableSidePanelWidth(window.innerWidth, docked && isFilePanelVisible, docked && isRightPanelVisible);
+    const minimum = panel === "sidebar" ? MIN_SIDEBAR_WIDTH
+      : panel === "right" ? MIN_RIGHT_PANEL_WIDTH
+      : canvasMode && !isViewingFile ? 230 : MIN_FILE_PANEL_WIDTH;
+    const maximum = panel === "sidebar" ? Math.min(450, panelSpace - (docked && isRightPanelVisible ? state.rightPanelWidth : 0))
+      : panel === "right" ? panelSpace - state.sidebarWidth
+      : isViewingFile ? Infinity : 520;
     const startX = event.clientX;
     let pointerX = startX;
     let width = startWidth;
@@ -4033,15 +4073,6 @@ export default function App() {
 
     const preview = () => {
       frame = null;
-      const current = useAppStore.getState();
-      const panelsDocked = !canvasMode && window.innerWidth > 1219;
-      const files = panelsDocked && current.showFilePanel ? current.workspaceTreePanelWidth : 0;
-      const right = panelsDocked && (current.showPlanPanel || current.showDiff || current.showTerminal || current.rightPanelTab === "subagents")
-        ? current.rightPanelWidth : 0;
-      const reserved = panel === "sidebar" ? files + right : current.sidebarWidth + (panel === "right" ? files : right);
-      const minimum = panel === "sidebar" ? 220 : panel === "files" ? 260 : 340;
-      const limit = panel === "sidebar" ? 450 : panel === "files" ? 520 : Infinity;
-      const maximum = Math.max(minimum, Math.min(limit, window.innerWidth - reserved - 368));
       const delta = (pointerX - startX) * (panel === "sidebar" ? 1 : -1);
       const nextWidth = Math.max(minimum, Math.min(maximum, Math.round(startWidth + delta)));
       if (nextWidth === width) return;
@@ -4067,15 +4098,16 @@ export default function App() {
         window.cancelAnimationFrame(frame);
         preview();
       }
+      const renderedWidth = Math.round(element.getBoundingClientRect().width);
       cleanup();
-      if (element.isConnected && width !== useAppStore.getState()[widthKey]) commit(width);
+      if (element.isConnected && renderedWidth !== startWidth) commit(renderedWidth);
     };
     cancelPanelResizeRef.current = cleanup;
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", finish);
     window.addEventListener("blur", finish);
-  }, [canvasMode]);
-  useEffect(() => () => cancelPanelResizeRef.current?.(), [activeSessionKey, canvasMode, isFilePanelVisible, isRightPanelVisible]);
+  }, [canvasMode, isFilePanelVisible, isRightPanelVisible, isViewingFile]);
+  useEffect(() => () => cancelPanelResizeRef.current?.(), [activeSessionKey, canvasMode, isFilePanelVisible, isViewingFile, isRightPanelVisible]);
 
   const sidebarWidthRef = useRef(activeSidebarWidth);
   const languageRef = useRef(config.language);
@@ -4256,56 +4288,22 @@ export default function App() {
 
   useEffect(() => {
     if (canvasMode) return;
-    const MIN_CENTER_WIDTH = 368;
-    const MIN_SIDEBAR_WIDTH = 220;
-    const MIN_RIGHT_PANEL_WIDTH = 340;
-    const MIN_FILE_PANEL_WIDTH = 260;
-    const MAX_FILE_PANEL_WIDTH = 520;
 
     const clampLayout = () => {
       const totalWidth = window.innerWidth;
-      if (totalWidth <= 1219) {
+      if (totalWidth < DOCKED_PANELS_MIN_WIDTH) {
         const nextSidebar = Math.min(sidebarWidth, Math.max(MIN_SIDEBAR_WIDTH, totalWidth - MIN_CENTER_WIDTH));
         if (nextSidebar !== sidebarWidth) setSidebarWidth(nextSidebar);
         return;
       }
-      let rightWidth = isRightPanelVisible ? rightPanelWidth : 0;
-      let fileWidth = isFilePanelVisible ? filePanelWidth : 0;
-
-      if (isRightPanelVisible) {
-        const minWithRightOnly = MIN_CENTER_WIDTH + MIN_SIDEBAR_WIDTH + MIN_RIGHT_PANEL_WIDTH + fileWidth;
-
-        if (totalWidth < minWithRightOnly) {
-          closeRightPanel();
-          rightWidth = 0;
-        }
-      }
-
-      if (isFilePanelVisible) {
-        const minWithFile = MIN_CENTER_WIDTH + MIN_SIDEBAR_WIDTH + MIN_FILE_PANEL_WIDTH + rightWidth;
-
-        if (totalWidth < minWithFile) {
-          closeFilePanel();
-          fileWidth = 0;
-        }
-      }
-
-      const nextSidebarMax = Math.max(MIN_SIDEBAR_WIDTH, totalWidth - rightWidth - fileWidth - MIN_CENTER_WIDTH);
+      const panelSpace = availableSidePanelWidth(totalWidth, isFilePanelVisible, isRightPanelVisible);
+      const nextSidebarMax = Math.max(MIN_SIDEBAR_WIDTH, panelSpace - (isRightPanelVisible ? MIN_RIGHT_PANEL_WIDTH : 0));
       const nextSidebar = Math.min(sidebarWidth, nextSidebarMax);
       if (nextSidebar !== sidebarWidth) {
         setSidebarWidth(nextSidebar);
       }
 
-      const nextFileMax = Math.min(
-        MAX_FILE_PANEL_WIDTH,
-        Math.max(MIN_FILE_PANEL_WIDTH, totalWidth - nextSidebar - rightWidth - MIN_CENTER_WIDTH),
-      );
-      if (isFilePanelVisible && filePanelWidth > nextFileMax) {
-        setFilePanelWidth(nextFileMax);
-        fileWidth = nextFileMax;
-      }
-
-      const nextRightMax = Math.max(MIN_RIGHT_PANEL_WIDTH, totalWidth - nextSidebar - fileWidth - MIN_CENTER_WIDTH);
+      const nextRightMax = Math.max(MIN_RIGHT_PANEL_WIDTH, panelSpace - nextSidebar);
       if (isRightPanelVisible && rightPanelWidth > nextRightMax) {
         setRightPanelWidth(nextRightMax);
       }
@@ -4316,13 +4314,9 @@ export default function App() {
     return () => window.removeEventListener("resize", clampLayout);
   }, [
     canvasMode,
-    closeFilePanel,
-    closeRightPanel,
-    filePanelWidth,
     isFilePanelVisible,
     isRightPanelVisible,
     rightPanelWidth,
-    setFilePanelWidth,
     setRightPanelWidth,
     setSidebarWidth,
     sidebarWidth,
@@ -4477,6 +4471,12 @@ export default function App() {
         activeSessionByWorkspace={activeSessionByWorkspace}
         sidebarWidth={activeSidebarWidth}
         canvasMode={canvasMode}
+        canvasLibrary={canvasMode && <CanvasLibraryButton
+          key={activeSessionScope} library={canvas.library} language={canvasLanguage}
+          workspaceName={canvasScopeName} global={!currentWorkspace}
+          open={canvasLibraryOpen} onOpenChange={setCanvasLibraryOpen}
+          onSelect={() => setCanvasTarget(null)}
+        />}
         onSelectWorkbenchSurface={selectWorkbenchSurface}
         workspaceStatuses={workspaceStatuses}
         sessionStatuses={sessionStatuses}
@@ -4541,8 +4541,12 @@ export default function App() {
         <div className="canvas-workbench-pane">
           <Suspense fallback={<p role="status" className="canvas-workbench-loading">{canvasLanguage === "en" ? "Loading canvas…" : "正在加载画布…"}</p>}>
             <CanvasWorkspace
-              key={activeSessionScope}
+              key={JSON.stringify([activeSessionScope, canvas.meta?.id])}
               board={canvas.board}
+              loading={canvas.loading}
+              isDraft={!!canvas.meta?.origin}
+              onOpenDraft={canvas.openDraft}
+              onOpenLibrary={() => setCanvasLibraryOpen(true)}
               answerTarget={activeCanvasTarget}
               onCloseAnswer={() => setCanvasTarget(null)}
               onReturnToReply={returnToCanvasReply}
@@ -4556,9 +4560,8 @@ export default function App() {
               }}
               canFocus={canFocusCanvas}
               onFocusChange={setCanvasFocused}
-              boardName={currentWorkspace
-                ? getWorkspaceDeleteLabel(activeSessionScope, workspaces, canvasLanguage)
-                : canvasLanguage === "en" ? "Global draft board" : "全局草稿板"}
+              boardName={canvas.meta?.name || canvasScopeName}
+              scopeName={canvasScopeName}
               workspace={currentWorkspace}
               config={config}
               language={canvasLanguage}
@@ -4578,7 +4581,7 @@ export default function App() {
           </Suspense>
         </div>
       </>}
-      <FilePanel width={filePanelWidth} onStartResizing={(event) => startPanelResize(event, "files")} />
+      <FilePanel onStartResizing={(event) => startPanelResize(event, "files")} />
       <RightPanel activeDiffTask={activeDiffTask} rightPanelWidth={rightPanelWidth} startResizing={(event) => startPanelResize(event, "right")} />
       {pendingWorkspaceAction && (
         <WorkspaceActionDialog

@@ -422,6 +422,70 @@ test("external open failures are shown in the file viewer", async ({ page }) => 
   await expect(page.getByRole("alert")).toContainText("无法使用系统默认应用打开文件：mock open failed");
 });
 
+for (const viewportWidth of [1500, 1000]) {
+  test(`file viewer resizes independently of the file tree at ${viewportWidth}px`, async ({ page }) => {
+    await page.setViewportSize({ width: viewportWidth, height: 900 });
+    await page.goto("/?e2eScenario=diff-reload-summary");
+    await page.getByRole("button", { name: "文件", exact: true }).click();
+    const panel = page.getByTestId("file-panel");
+    const file = panel.getByRole("button", { name: "README.md", exact: true });
+    await expect(file).toBeVisible();
+    const width = async () => (await panel.boundingBox())!.width;
+    const treeWidth = await width();
+    await file.click();
+    await expect(panel).toContainText("Initial workspace note.");
+    const divider = page.getByTestId("file-panel-resizer");
+    await expect(divider).toBeVisible();
+    const savedWidth = () => page.evaluate(() =>
+      JSON.parse(localStorage.getItem("local-agent-ide") || "{}").state?.fileViewerPanelWidth);
+    const initialSaved = await savedWidth();
+    const initial = await width();
+    const target = viewportWidth === 1500 ? Math.max(640, initial + 72) : initial + 72;
+    const handle = (await divider.boundingBox())!;
+    const x = handle.x + handle.width / 2;
+    const y = handle.y + handle.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x - (target - initial), y, { steps: 8 });
+    await expect.poll(width).toBeCloseTo(target, 0);
+    expect(await savedWidth()).toBe(initialSaved);
+    await page.mouse.up();
+    await expect.poll(savedWidth).toBeCloseTo(target, 0);
+    expect(await width()).toBeCloseTo(target, 0);
+
+    await panel.getByRole("button", { name: "返回", exact: true }).click();
+    await expect(file).toBeVisible();
+    expect(await width()).toBeCloseTo(treeWidth, 0);
+    await file.click();
+    await expect(panel).toContainText("Initial workspace note.");
+    expect(await width()).toBeCloseTo(target, 0);
+
+    if (viewportWidth === 1500) {
+      const toggle = page.locator('button[aria-label="集成终端"]');
+      await toggle.click();
+      await expect(page.getByTestId("integrated-terminal")).toBeVisible();
+      await expect.poll(width).toBeLessThan(target);
+      const chat = page.locator('[data-workbench-panel="chat"]');
+      expect((await chat.boundingBox())!.width).toBeGreaterThanOrEqual(368);
+      // With chat at its minimum the terminal can still borrow space from the file viewer.
+      const terminal = page.getByTestId("right-panel");
+      const original = (await terminal.boundingBox())!.width;
+      for (const delta of [-72, 72]) {
+        const grip = (await page.getByTestId("right-panel-resizer").boundingBox())!;
+        await page.mouse.move(grip.x + grip.width / 2, grip.y + 100);
+        await page.mouse.down();
+        await page.mouse.move(grip.x + grip.width / 2 - delta, grip.y + 100, { steps: 4 });
+        await page.mouse.up();
+        await expect.poll(async () => (await terminal.boundingBox())!.width)
+          .toBeCloseTo(original + Math.min(delta, 0), 0);
+      }
+      expect(await savedWidth()).toBeCloseTo(target, 0);
+      await toggle.click();
+      await expect.poll(width).toBeCloseTo(target, 0);
+    }
+  });
+}
+
 test("file panel stays open beside terminal", async ({ page }) => {
   await page.goto("/?e2eScenario=diff-reload-summary");
 

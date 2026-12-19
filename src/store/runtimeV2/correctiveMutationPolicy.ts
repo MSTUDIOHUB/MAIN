@@ -350,7 +350,7 @@ function buildWhitespaceAndBlankLineDiffHints(input: {
       const fIndent = (/^[ \t]*/.exec(fLine)?.[0]) || "";
       if (sIndent !== fIndent) {
         hints.push(
-          `Indentation difference near ${fLine.trim().slice(0, 48)}: search_text uses ${describeLeadingWhitespace(sIndent)}, current file uses ${describeLeadingWhitespace(fIndent)}.`,
+          `Indentation difference near ${fLine.trim().slice(0, 48)}: the proposed match uses ${describeLeadingWhitespace(sIndent)}, current file uses ${describeLeadingWhitespace(fIndent)}.`,
         );
         break;
       }
@@ -362,13 +362,13 @@ function buildWhitespaceAndBlankLineDiffHints(input: {
     .filter((lineNumber) => lineNumber > 0);
   if (searchBlankCount !== fileBlankIndices.length) {
     hints.push(
-      `Blank-line difference: search_text has ${searchBlankCount} blank line(s), while the current file block has ${fileBlankIndices.length}${fileBlankIndices.length > 0 ? ` (lines ${fileBlankIndices.slice(0, 4).join(", ")})` : ""}.`,
+      `Blank-line difference: the proposed match has ${searchBlankCount} blank line(s), while the current file block has ${fileBlankIndices.length}${fileBlankIndices.length > 0 ? ` (lines ${fileBlankIndices.slice(0, 4).join(", ")})` : ""}.`,
     );
   }
   return hints;
 }
 
-function buildReplaceMismatchRecoveryExcerpt(
+function buildMismatchRecoveryExcerpt(
   lease: RuntimeV2MutationLease,
   searchText: string,
 ): RuntimeV2MutationRecoveryExcerpt | null {
@@ -453,13 +453,13 @@ function buildReplaceMismatchRecoveryExcerpt(
   };
 }
 
-function leaseCoversMutation(
+function matchMutationSource(
   toolName: string,
   args: Record<string, unknown>,
   target: string,
   lease: RuntimeV2MutationLease,
   workspace: string,
-): boolean {
+): boolean | { unmatched: string } {
   if (toolName === "replace_in_file") {
     // The mutation preflight and executor both require search_text to be
     // unique in the complete current file. The lease therefore needs to prove
@@ -469,7 +469,7 @@ function leaseCoversMutation(
       args.search_text ?? args.old_text ?? "",
     );
     if (!searchText) return false;
-    return visibleSourceContains(lease, searchText);
+    return visibleSourceContains(lease, searchText) || { unmatched: searchText };
   }
   if (toolName === "apply_patch") {
     const parsed = parseApplyPatch(String(args.patch || ""));
@@ -478,14 +478,14 @@ function leaseCoversMutation(
       normalizeRuntimeV2WorkspacePath(operation.path, workspace) === target
     );
     if (operations.length === 0) return false;
-    return operations.every((operation) => {
-      if (operation.kind === "add") return true;
-      if (operation.kind === "delete") return lease.complete;
-      return operation.hunks.length > 0 &&
-        operation.hunks.every((hunk) =>
-          visibleSourceContains(lease, hunk.oldText)
-        );
-    });
+    for (const operation of operations) {
+      // Moving a file removes the original even when no hunk changes its bytes.
+      if ((operation.kind === "delete" || operation.newPath) && !lease.complete) return false;
+      if (operation.kind !== "update") continue;
+      const missing = operation.hunks.find(hunk => !visibleSourceContains(lease, hunk.oldText));
+      if (missing) return lease.complete && missing.oldText ? { unmatched: missing.oldText } : false;
+    }
+    return true;
   }
   return lease.complete;
 }
@@ -514,7 +514,11 @@ export function runtimeV2MaterializedSourceCoversMutation(input: {
   ).map((target) => normalizeRuntimeV2WorkspacePath(target, workspace));
   if (requestedTargets.length === 0) return false;
 
+  const additions = input.toolName === "apply_patch"
+    ? resolveWorkspaceMutationCreationTargets(input.toolName, args).map(path => normalizeRuntimeV2WorkspacePath(path, workspace))
+    : [];
   return requestedTargets.every((target) => {
+    if (additions.includes(target)) return true;
     const coverage = input.sourceCoverage.find((candidate) =>
       workspacePathsReferToSameFile(candidate.target, target)
     );
@@ -527,13 +531,7 @@ export function runtimeV2MaterializedSourceCoversMutation(input: {
       complete: coverage.complete,
       windows: coverage.windows,
     };
-    return leaseCoversMutation(
-      input.toolName,
-      args,
-      target,
-      lease,
-      workspace,
-    );
+    return matchMutationSource(input.toolName, args, target, lease, workspace) === true;
   });
 }
 
@@ -583,16 +581,6 @@ export function validateRuntimeV2MutationLease(input: {
       normalizeRuntimeV2WorkspacePath(target, workspace)
     ),
   );
-  if (input.toolName === "write_file" && !input.writeFileTarget?.exists) {
-    requestedTargets.forEach((target) => creationTargets.add(target));
-  }
-  if (input.toolName === "apply_patch" && aggregate?.strategy === "plan" && input.requireApprovedPlanSource) {
-    // Patch preflight and create-new I/O independently verify absence. Other
-    // patch targets still require current source from the provider request.
-    for (const request of resolveWorkspaceMutationRequests(input.toolName, input.args, input.target)) {
-      if (request.operation === "create") creationTargets.add(normalizeRuntimeV2WorkspacePath(request.target, workspace));
-    }
-  }
   const leasesByTarget = new Map(
     leases.map((lease) => [lease.target, lease]),
   );
@@ -602,25 +590,19 @@ export function validateRuntimeV2MutationLease(input: {
   };
   const requiresLeasedRecoveryMutation =
     input.ports.live.latestProviderActionWindow !== null;
+  const mismatches: { lease: RuntimeV2MutationLease; unmatched: string }[] = [];
   const unexpectedTargets = requestedTargets.filter(
     (target) => {
       if (!hasMatchingApprovedVersion(target)) return true;
-      if (
-        creationTargets.has(target) &&
-        !leasesByTarget.has(target) &&
-        !requiresLeasedRecoveryMutation
-      ) {
-        return false;
-      }
+      // Preflight checks absence and the executor creates exclusively. A
+      // visible read can neither prove absence nor turn creation into overwrite.
+      if (creationTargets.has(target) && !requiresLeasedRecoveryMutation) return false;
       const lease = leasesByTarget.get(target);
       if (input.writeFileTarget?.exists && lease?.version !== `sha256-${sha256Hex(input.writeFileTarget.content)}`) return true;
-      return !lease || !leaseCoversMutation(
-        input.toolName,
-        input.args,
-        target,
-        lease,
-        workspace,
-      );
+      if (!lease) return true;
+      const match = matchMutationSource(input.toolName, input.args, target, lease, workspace);
+      if (typeof match === "object") mismatches.push({ lease, ...match });
+      return match !== true;
     },
   );
   if (
@@ -630,35 +612,21 @@ export function validateRuntimeV2MutationLease(input: {
   ) {
     return null;
   }
-  const searchText = input.toolName === "replace_in_file"
-    ? String(input.args.search_text ?? input.args.old_text ?? "")
-    : "";
-  const sourceTextMismatch = !!searchText &&
-    input.toolName === "replace_in_file" &&
-    unexpectedTargets.length > 0 &&
-    unexpectedTargets.every((target) => leasesByTarget.has(target) && hasMatchingApprovedVersion(target));
-  const mismatchLease = sourceTextMismatch
-    ? unexpectedTargets
-        .map((target) => leasesByTarget.get(target))
-        .find(Boolean) || null
-    : null;
+  // Only replay visible source when every failed target is an exact-text
+  // mismatch. Missing coverage and expired versions require a current read.
+  const mismatch = mismatches.length === unexpectedTargets.length ? mismatches[0] : undefined;
   return {
     lease: requestedTargets
       .map((target) => leasesByTarget.get(target))
       .find(Boolean) || leases[leases.length - 1] || null,
     leases,
     unexpectedTargets,
-    recoveryExcerpt: mismatchLease
-      ? buildReplaceMismatchRecoveryExcerpt(
-          mismatchLease,
-          searchText,
-        )
-      : null,
+    recoveryExcerpt: mismatch ? buildMismatchRecoveryExcerpt(mismatch.lease, mismatch.unmatched) : null,
     allowed: requestedTargets.length > 0 &&
       unexpectedTargets.length === 0,
     reasonCode: leases.length === 0
       ? "mutation_source_lease_missing"
-      : sourceTextMismatch
+      : mismatch
         ? "mutation_source_text_mismatch"
         : "mutation_target_lease_mismatch",
   };

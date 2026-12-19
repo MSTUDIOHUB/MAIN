@@ -67,19 +67,6 @@ impl StdioMcpClient {
         Self::connect_with_options(command, Some(server_name), true, None).await
     }
 
-    pub(crate) async fn connect_generic(
-        command: Command,
-        expected_server_name: Option<&str>,
-    ) -> Result<Self, String> {
-        Self::connect_with_options(
-            command,
-            expected_server_name,
-            false,
-            Some(Duration::from_secs(30)),
-        )
-        .await
-    }
-
     pub(crate) async fn connect_generic_with_timeout(
         command: Command,
         expected_server_name: Option<&str>,
@@ -366,7 +353,10 @@ mod tests {
                     case "$line" in *'"method":"tools/list"'*) ;; *) exit 6 ;; esac
                     printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"create_cube"}]}}'
                 "#]);
-                let mut client = StdioMcpClient::connect_generic(command, None).await.unwrap();
+                let timeout = Duration::from_secs(3);
+                let mut client = StdioMcpClient::connect_generic_with_timeout(command, None, timeout)
+                    .await
+                    .unwrap();
                 assert_eq!(
                     client.server_info(),
                     (Some("BlenderMCP".to_string()), Some("1.2.3".to_string()))
@@ -376,7 +366,7 @@ mod tests {
 
                 let mut failing = Command::new("/bin/sh");
                 failing.args(["-c", "echo 'blender python missing' >&2; exit 1"]);
-                let error = StdioMcpClient::connect_generic(failing, None)
+                let error = StdioMcpClient::connect_generic_with_timeout(failing, None, timeout)
                     .await
                     .err()
                     .unwrap();

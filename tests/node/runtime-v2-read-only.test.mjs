@@ -163,7 +163,7 @@ test("framework analysis ends on the first complete Canvas reply after source re
   const preflight = normalizePreflightResult({ semantic }, "zh", undefined, undefined, objective);
   assert.equal(preflight.intent, "analyze");
   const admission = resolveRuntimeV2ObjectiveAdmission({
-    runtimeRunIntent: preflight.intent, semanticWorkType: preflight.semantic.workType,
+    runtimeRunIntent: preflight.intent, semanticIntent: preflight.semantic,
     requiredCapabilities: preflight.semantic.requiredCapabilities, effectiveCommandDirective: preflight.commandDirective,
   }, objective);
   assert.equal(admission.completionRequirement, undefined);
@@ -222,7 +222,7 @@ test("analyze joins an active child after a valid parent draft and regenerates t
     findings: [{ severity: "blocking", statement: "src/source.ts:2 omits a required error path.", evidence_ids: [childEvidence.id] }],
     unresolved: [],
   } });
-  const completedAnswer = { visibleText: "严重问题：src/source.ts:2 缺少必要的错误处理（证据 child-review:E1）。", toolCalls: [], diagnostics: [] };
+  const completedAnswer = { visibleText: "严重问题：src/source.ts:2 缺少必要的错误处理[A.F1]。", toolCalls: [], diagnostics: [] };
   const surface = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/providerToolSurface.ts"));
   const { deriveProactiveCollaboration } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/proactiveSubagents.ts"));
   const { runtimeV2ModelSelectedSubagentCandidate } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionSubagentCandidate.ts"));
@@ -233,8 +233,8 @@ test("analyze joins an active child after a valid parent draft and regenerates t
     get: () => ({}), now: () => 100, logStoreEvent() {} });
   const assertReportGuidance = (messages) => {
     const handoff = String(messages.find(message => String(message.content).startsWith("[runtime-v2 context: child:child-review]"))?.content);
-    assert.match(handoff, /\[BLOCKING\]: src\/source\.ts:2 omits a required error path/);
-    assert.match(handoff, /Report confirmed issues with their severity, exact locations, and evidence/);
+    assert.match(handoff, /\[A\.F1\] \[BLOCKING\] src\/source\.ts:2 omits a required error path/);
+    assert.match(handoff, /Give exact locations, severity and evidence for confirmed issues/);
     assert.doesNotMatch(handoff, /resolve_review_finding|repair confirmed defects/);
   };
   const h = harness([
@@ -243,7 +243,9 @@ test("analyze joins an active child after a valid parent draft and regenerates t
       { id: "initial-read-child", name: "read_file", arguments: { path: "src/source.ts" } },
     ], diagnostics: [] },
     () => {
-      assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(h.requests[0].payload), false);
+      assert.equal(runtime.runtimeV2CanAdvertiseSubagentSpawn(h.requests[0].payload), true);
+      assert.deepEqual(h.requests[0].payload.delegationHints, []);
+      assert.equal(schedulerAttempts, 0, "the parent can choose to read first");
       const request = h.requests[1];
       const tools = auth.providerToolDefinitionsForCommand({
         get: () => ({ config: {} }), context: { runtimeRunIntent: "analyze", runWorkspace: turn.workspaceKey, turnId: turn.turnId },
@@ -325,6 +327,8 @@ test("analyze joins an active child after a valid parent draft and regenerates t
   assert.equal(progress.latestReadOnlyAnswer({ ...result.aggregate, terminalOutcome: null }), completedAnswer.visibleText);
   const adoption = result.aggregate.events.find((event) => event.type === "subagent.handoff_applied");
   const parentResponse = result.aggregate.events.find((event) => event.eventId === adoption.sourceEventId);
+  assert.deepEqual(adoption.findingRefs, ["A.F1"]);
+  assert.deepEqual(adoption.evidenceIds, [childEvidence.id]);
   assert.equal(adoption.source, "provider_result");
   assert.equal(parentResponse.result.visibleText, completedAnswer.visibleText);
   const mismatchedAdoption = { ...result.aggregate, events: result.aggregate.events.map((event) => event === adoption ? { ...event, sourceEventId: "different-parent-response" } : event) };
@@ -336,8 +340,8 @@ test("analyze joins an active child after a valid parent draft and regenerates t
   assert.equal(result.aggregate.events.filter((event) => event.type === "projection.published" && event.projection.kind === "final").length, 1);
 });
 
-test("analyze lets the parent take over a slow child handoff without spending the recovery lease on the join", async () => {
-  for (const status of ["degraded", "failed"]) {
+test("analyze lets the parent take over a slow child even when the join returns status without a report", async () => {
+  for (const [status, delivered] of [["degraded", false], ["failed", false], ["degraded", true], ["failed", true]]) {
     const evidence = status === "degraded"
       ? [{ id: "slow-child:E1", kind: "subagent", target: "src/source.ts", version: "v1" }]
       : [];
@@ -363,7 +367,7 @@ test("analyze lets the parent take over a slow child handoff without spending th
         return [
           { type: "subagent.telemetry", run: command.run, telemetry: { jobId: job.id, phase: "closed", at: h.now() } },
           { type: "subagent.completed", run: command.run, jobId: job.id, status, summary: "Parent must take over.", evidence },
-          { type: "subagent.handoff_delivered", run: command.run, jobId: job.id, contextEntryId: `child:${job.id}`, evidenceIds: evidence.map((item) => item.id) },
+          ...(delivered ? [{ type: "subagent.handoff_delivered", run: command.run, jobId: job.id, contextEntryId: `child:${job.id}`, evidenceIds: evidence.map((item) => item.id) }] : []),
         ];
       },
     });
@@ -380,11 +384,14 @@ test("analyze lets the parent take over a slow child handoff without spending th
   }
 });
 
-test("replayed child deliveries cannot repeatedly renew read-only recovery", () => {
+test("replayed child completions and deliveries cannot repeatedly renew read-only recovery", () => {
+  const completed = { type: "subagent.completed", jobId: "child", status: "degraded", evidence: [] };
   const handoff = { type: "subagent.handoff_delivered", jobId: "child", evidenceIds: ["child:E1"] };
   const events = [
+    { ...completed, at: 1 },
     { ...handoff, at: 1 },
     { type: "provider.responded", at: 2, result: { visibleText: "", toolCalls: [], diagnostics: [] } },
+    { ...completed, at: 3 },
     { ...handoff, at: 3 },
   ].map((event, sequence) => ({ ...event, sequence }));
   const recovery = progress.deriveReadOnlyRecoveryWindow({ events, pendingToolCalls: [], scheduledCommands: [] });
@@ -485,9 +492,16 @@ test("a valid slow recovery response wins over the old stall lease", async () =>
 
 test("recovery lease exhaustion without an answer is error even with evidence", async () => {
   const h = harness([call("s1", "one"), { visibleText: "", toolCalls: [], diagnostics: [] }, ({ advance }) => { advance(11 * 60_000); return { visibleText: "", toolCalls: [], diagnostics: [] }; }], { toolExecute: ({ command }) => receipt(command, resultData("one")) });
-  const result = await runLoop(h);
+  const stalls = [];
+  const result = await runLoop(h, { logEvent: (name, data) => {
+    if (name === "runtime_v2_provider_recovery_stall_reached") stalls.push(data);
+  } });
   assert.equal(result.resultKind, "error");
-  assert.match(result.reason, /恢复租约/);
+  assert.equal(stalls.length, 1);
+  assert.equal(stalls[0].runId, run.runId);
+  assert.equal(stalls[0].reason, "empty_response");
+  assert.equal(stalls[0].occurrence, 2);
+  assert.equal(result.aggregate.events[stalls[0].startedSequence].type, "provider.responded");
 });
 
 test("an empty or truncated conclusion recovers before a truthful final answer", async () => {

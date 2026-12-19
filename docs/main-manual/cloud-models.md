@@ -10,7 +10,7 @@ sourceFeature: "Settings Cloud Setup、cloudProtocol、Responses API"
 
 # 云端模型
 
-云端模型适合更强推理、更长上下文和稳定工具调用。MAIN 支持 OpenAI Compatible、Anthropic、Gemini 和 Responses API。
+MAIN 支持 OpenAI Compatible、Anthropic、Gemini 和 Responses API。请按服务实际支持的上下文、工具协议和数据使用要求选择模型。
 
 ![云端接口配置页：新增服务器后填写协议、Endpoint、API Key 和模型。](assets/screenshots/cloud-models-settings.png)
 
@@ -44,13 +44,17 @@ sourceFeature: "Settings Cloud Setup、cloudProtocol、Responses API"
 ## 常见问题
 
 **聚合网关选哪个协议？**  
-多数选择 OpenAI Compatible。
+根据网关实际提供的接口选择。只有兼容相应 API 的网关才能使用该协议。
 
 **Responses API 什么时候用？**  
 服务明确支持 OpenAI Responses API 时再用。
 
+**为什么切换云端模型后看不到网络搜索按钮？**
+
+输入框的网络搜索按钮仅在使用本地模型时显示。云端模型能收到你的请求，不代表它已检索网页。需要核实资料时，可查看本轮工具记录和引用的来源。
+
 **API Key 会写进文档吗？**  
-不会。手册只说明配置方式，不记录真实密钥。
+请在设置页填写密钥，避免将密钥粘贴到聊天、项目文档、截图或日志分享中。使用云端模型时，参与本次请求的内容会发送给所选服务。
 
 ## 下一步
 

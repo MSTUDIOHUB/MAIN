@@ -62,7 +62,7 @@ import {
   copyDebugLogToClipboard,
   readDebugLogSnapshot,
 } from "../lib/debugLog";
-import { exportTextFile, spawnPty, writePty } from "../lib/ipc";
+import { exportTextFile, getSystemMemory, spawnPty, type SystemMemoryInfo, writePty } from "../lib/ipc";
 import { useAppStore } from "../store/useAppStore";
 import {
   createFeishuPairingCode,
@@ -2551,7 +2551,7 @@ export default function SettingsModal({
   } | null>(null);
   const [cloudSaveMsg, setCloudSaveMsg] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
   const [localFetchMsg, setLocalFetchMsg] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
-  const [systemMemory, setSystemMemory] = useState<{ total_gb: number; available_gb: number; total_bytes?: number; available_bytes?: number } | null>(null);
+  const [systemMemory, setSystemMemory] = useState<SystemMemoryInfo | null>(null);
   const [systemMemoryLoading, setSystemMemoryLoading] = useState(false);
   const [draftAppIconVariant, setDraftAppIconVariant] = useState<AppIconVariant>(() => normalizeAppIconVariant(config.appIconVariant));
   const [appIconApplyMsg, setAppIconApplyMsg] = useState<{ text: string; type: 'warning' } | null>(null);
@@ -2680,11 +2680,13 @@ export default function SettingsModal({
     if (!isOpen) return;
     let cancelled = false;
     setSystemMemoryLoading(true);
-    invoke<{ total_gb: number; available_gb: number; total_bytes?: number; available_bytes?: number }>("get_system_memory")
+    getSystemMemory()
       .then((memory) => {
         if (!cancelled) setSystemMemory(memory);
       })
-      .catch(() => { })
+      .catch(() => {
+        if (!cancelled) setSystemMemory(null);
+      })
       .finally(() => {
         if (!cancelled) setSystemMemoryLoading(false);
       });
@@ -3876,19 +3878,18 @@ export default function SettingsModal({
     (systemMemory?.total_gb ? systemMemory.total_gb * 1024 ** 3 : null);
   const availableMemoryBytes =
     systemMemory?.available_bytes ??
-    (systemMemory?.available_gb ? systemMemory.available_gb * 1024 ** 3 : null);
-  const concurrencyEstimate = estimateLocalConcurrencyFromMemory({
+    (systemMemory?.available_gb != null ? systemMemory.available_gb * 1024 ** 3 : null);
+  const concurrencyInputs = {
     totalBytes: totalMemoryBytes,
     availableBytes: availableMemoryBytes,
     contextLimit: displayedContextLimit,
+    pressureLevel: systemMemory?.pressure_level,
+  };
+  const concurrencyEstimate = estimateLocalConcurrencyFromMemory({
+    ...concurrencyInputs,
     configuredMaxActiveRequests: config.local.maxActiveRequests,
   });
-  const autoConcurrencyEstimate = estimateLocalConcurrencyFromMemory({
-    totalBytes: totalMemoryBytes,
-    availableBytes: availableMemoryBytes,
-    contextLimit: displayedContextLimit,
-    configuredMaxActiveRequests: null,
-  });
+  const autoConcurrencyEstimate = estimateLocalConcurrencyFromMemory(concurrencyInputs);
   const configuredConcurrencyValue = config.local?.maxActiveRequests;
   const localConcurrencySelectValue =
     typeof configuredConcurrencyValue === "number" &&
@@ -3921,23 +3922,29 @@ export default function SettingsModal({
     concurrencyEstimate.source === "configured"
       ? language === "zh"
         ? `手动上限 ${concurrencyEstimate.recommendedSubagents} 个并发子智能体（总模型并发 ${concurrencyEstimate.totalRequestsLimit} 路，含主体 1 路）`
-        : `Manual cap: ${concurrencyEstimate.recommendedSubagents} concurrent ${formatSubagentUnit(concurrencyEstimate.recommendedSubagents)} (${concurrencyEstimate.totalRequestsLimit} total model requests, incl. parent)`
+        : `Manual cap of ${concurrencyEstimate.recommendedSubagents} concurrent ${formatSubagentUnit(concurrencyEstimate.recommendedSubagents)} (${concurrencyEstimate.totalRequestsLimit} total model requests, incl. parent)`
       : language === "zh"
         ? `预估可并行 ${concurrencyEstimate.recommendedSubagents} 个子智能体（总模型并发 ${concurrencyEstimate.totalRequestsLimit} 路，含主体 1 路）`
         : `Est. ${concurrencyEstimate.recommendedSubagents} concurrent ${formatSubagentUnit(concurrencyEstimate.recommendedSubagents)} (${concurrencyEstimate.totalRequestsLimit} total model requests, incl. parent)`;
-  const memoryReserveGbText = (concurrencyEstimate.memoryReserveBytes / 1024 ** 3).toFixed(1);
-  const concurrencyNoteText =
-    concurrencyEstimate.source === "configured"
+  const autoCount = autoConcurrencyEstimate.recommendedSubagents;
+  const manualNote = concurrencyEstimate.source !== "configured" ? ""
+    : language === "zh"
+      ? `自动模式当前预估 ${autoCount} 个子智能体。`
+      : `Auto currently estimates ${autoCount} ${formatSubagentUnit(autoCount)}. `;
+  const pressureLevel = systemMemory?.pressure_level;
+  const concurrencyNoteText = manualNote + (
+    pressureLevel === "warning" || pressureLevel === "critical"
       ? language === "zh"
-        ? `当前使用手动上限（自动模式按可用内存扣除 ${memoryReserveGbText} GB 安全余量后预估为 ${autoConcurrencyEstimate.recommendedSubagents} 个子智能体）；运行时仍会按实时内存压力动态调整。`
-        : `Manual cap active (auto mode estimates ${autoConcurrencyEstimate.recommendedSubagents} ${formatSubagentUnit(autoConcurrencyEstimate.recommendedSubagents)} from available memory minus a ${memoryReserveGbText} GB safety reserve); runtime memory-pressure adaptation still applies.`
-      : concurrencyEstimate.source === "memory"
+        ? `系统内存压力已达${pressureLevel === "warning" ? "警告" : "严重"}级别。MAIN 暂停新增子智能体，压力恢复正常后会重新评估。`
+        : `Memory pressure is at the ${pressureLevel} level. MAIN will reassess concurrency when pressure returns to normal.`
+      : pressureLevel === "normal"
         ? language === "zh"
-          ? `基于可用内存扣除安全余量（${memoryReserveGbText} GB）估算，并在运行时随实际内存压力动态自适应调整。`
-          : `Based on available memory minus a ${memoryReserveGbText} GB safety reserve, dynamically adapting at runtime.`
+          ? "内存压力正常，自动模式可先尝试 1 个子智能体，再根据内存压力和实际用量变化调整并发。"
+          : "Memory pressure is normal. Auto can try one subagent first, then adjust concurrency as memory pressure and usage change."
         : language === "zh"
-          ? "暂未获取到实时系统内存，当前按保守默认值估算；运行时仍会根据内存与负载动态调整。"
-          : "Live memory size unavailable; using a conservative fallback that dynamically adapts at runtime.";
+          ? "系统未提供内存压力等级。MAIN 优先按可用内存估算并发，运行时随实际用量调整。"
+          : "Memory pressure is unavailable. MAIN uses available memory when possible and adjusts concurrency as usage changes."
+  );
   const handleLocalConcurrencyChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     if (isModelRuntimeLocked) return;
     const rawValue = e.target.value;
@@ -4017,7 +4024,7 @@ export default function SettingsModal({
               </div>
             </div>
           </div>
-          <p className="text-[11px] text-[#71717a] leading-relaxed">
+          <p data-testid="context-concurrency-note" className="text-[11px] text-[#71717a] leading-relaxed">
             {concurrencyNoteText}
           </p>
 
@@ -4028,8 +4035,8 @@ export default function SettingsModal({
               </label>
               <p className="mt-0.5 text-[11px] text-[#a1a1aa]">
                 {language === "zh"
-                  ? "默认根据可用内存自动决定；如需手动限制本地推理并发，可在此指定上限。"
-                  : "Automatically managed from available memory by default; optionally pick a fixed ceiling."}
+                  ? "内存压力达到警告或严重级别时，即使设置了手动上限，MAIN 也会暂停新增子智能体。"
+                  : "MAIN pauses new subagents at warning or critical memory pressure, even with a manual cap."}
               </p>
             </div>
             <select
@@ -4407,7 +4414,7 @@ export default function SettingsModal({
                   <div className="mt-4 space-y-4">
                     {config.local.provider === "OMLX" && (
                       <label className="flex items-center justify-between gap-3 text-[13px] theme-text">
-                        {config.language === "en" ? "Combine intent and first response (experimental)" : "合并意图识别与首轮回复（实验）"}
+                        {config.language === "en" ? "Stream the first reply with intent detection (experimental)" : "识别意图时流式生成首轮回复（实验）"}
                         <ToggleSwitch
                           checked={config.experimentalOmlxFirstResponse === true}
                           disabled={!canChangeCurrentModel}

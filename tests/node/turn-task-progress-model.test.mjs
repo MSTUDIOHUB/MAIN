@@ -231,6 +231,27 @@ test("deriveRuntimeV2TurnTasks replays update_tasks receipts and settles active 
   assert.deepEqual(finishedTasks.map((t) => t.status), ["completed", "completed", "completed"]);
 });
 
+test("a model's assigned tasks are visible without a second checklist and cannot authorize or complete parent work", () => {
+  const job = { id: "first", parentRunId: "parent", sourceToolCallId: "proposal", objective: "Review initialization in src/main.ts. Check exports.", status: "running" };
+  const aggregate = {
+    strategy: "analyze", events: [], run: { identity: { runId: "parent" }, status: "running" },
+    subagents: [job, { ...job, id: "second", status: "degraded", objective: "Review disposal" },
+      { ...job, id: "old", parentRunId: "previous" }, { ...job, id: "automatic", sourceToolCallId: undefined }],
+  };
+  const visible = deriveRuntimeV2TurnTasks(aggregate, "en");
+  assert.deepEqual(visible.map(item => item.status), ["in_progress", "blocked"]);
+  assert.match(visible[0].title, /Review initialization in src\/main\.ts$/);
+  assert.match(visible[1].title, /Review disposal/);
+  assert.equal(runtime.formatRuntimeV2TurnTasksAnchor(aggregate), "");
+  assert.equal(runtime.deriveExplicitRuntimeV2TurnTasks(aggregate), null);
+  const args = { tasks: [{ title: "Full review", status: "in_progress" }] };
+  aggregate.events = [
+    { type: "command.scheduled", command: { kind: "execute_tool", idempotencyKey: "t", payload: { toolName: "update_tasks", arguments: args } } },
+    { type: "tool.completed", idempotencyKey: "t", status: "succeeded", modelContent: executeUpdateTurnTasksReceiptJson(args) },
+  ];
+  assert.deepEqual(deriveRuntimeV2TurnTasks(aggregate).map(task => task.title), ["Full review"]);
+});
+
 test("deriveRuntimeV2TurnTasks returns empty array for plain chat or simple turns without tasks", () => {
   let aggregate = null;
   const turn = {

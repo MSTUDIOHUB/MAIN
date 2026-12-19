@@ -211,7 +211,7 @@ test("local settings resets endpoint/model and provider-neutral auto protocol on
   await page.goto("/?e2eScenario=cloud-settings-model-select");
 
   const advanced = page.getByTestId("local-advanced-compatibility");
-  const firstResponse = advanced.getByRole("switch", { name: "合并意图识别与首轮回复（实验）" });
+  const firstResponse = advanced.getByRole("switch", { name: "识别意图时流式生成首轮回复（实验）" });
   await page.getByTestId("settings-tab-local").click();
   await expect(page.getByTestId("local-model-select")).toBeVisible();
   await expect(page.getByTestId("local-model-select")).not.toHaveValue("");

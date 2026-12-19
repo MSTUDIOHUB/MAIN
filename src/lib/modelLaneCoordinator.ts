@@ -8,6 +8,7 @@ import {
 
 const GIB = 1024 ** 3;
 const PRESSURE_SAMPLE_MS = 2_000;
+const MEMORY_SNAPSHOT_TTL_MS = 2 * PRESSURE_SAMPLE_MS;
 const DEGRADE_DURATION_MS = 16_000;
 const RECOVERY_HOLD_MS = 16_000;
 const RECOVERY_HEALTHY_SAMPLES = 8;
@@ -20,6 +21,7 @@ const BURST_HEALTH_TTL_MS = 30_000;
 const MODEL_LANE_AUTODISCOVERY_CEILING = LOCAL_CONCURRENCY_HARD_CEILING;
 
 export type ModelLaneAgentKind = "parent" | "subagent";
+type MemoryHoldReason = "memory_reserve" | "memory_probe_unavailable" | "memory_pressure_warning" | "memory_pressure_critical";
 
 interface LaneEntry {
   id: string;
@@ -61,7 +63,7 @@ interface ModelLaneState {
   active: LaneEntry[];
   queue: LaneWaiter[];
   degradedUntil: number;
-  memoryUnavailable: boolean;
+  memoryHold: MemoryHoldReason | null;
   lowMemorySamples: number;
   monitor: ReturnType<typeof setInterval> | null;
   admissionTimer: ReturnType<typeof setTimeout> | null;
@@ -70,6 +72,8 @@ interface ModelLaneState {
   overlapStartedAt: number | null;
   overlapSampleCount: number;
   maxObservedOverlapDropBytes: number;
+  peakDropPerStreamBytes: number;
+  streamMeasurement?: { bytes: number; at: number };
   draining: boolean;
   drainRequested: boolean;
   safeSubagentOverlapSamples: number;
@@ -79,8 +83,7 @@ interface ModelLaneState {
     | "waiting_for_parent"
     | "cold_start_first_token"
     | "stagger_launch"
-    | "memory_reserve"
-    | "memory_probe_unavailable"
+    | MemoryHoldReason
     | null;
 }
 
@@ -101,6 +104,7 @@ export interface ModelLaneLease {
 }
 
 export interface ModelLaneCapacityObservation {
+  readonly subagentCapacityReason?: MemoryHoldReason;
   readonly laneKey: string;
   readonly configured: boolean;
   readonly requestLimitCeiling: number;
@@ -119,6 +123,8 @@ let sequence = 0;
 let memoryReader: () => Promise<SystemMemoryInfo> = getSystemMemory;
 let nowReader: () => number = Date.now;
 let lastMemorySnapshot: SystemMemoryInfo | null = null;
+let lastMemorySnapshotAt = 0;
+let pendingMemoryRead: Promise<SystemMemoryInfo> | null = null;
 let staggerAdmissionMs = STAGGER_ADMISSION_MS;
 
 function isValidMemorySnapshot(memory: unknown): memory is SystemMemoryInfo {
@@ -127,7 +133,7 @@ function isValidMemorySnapshot(memory: unknown): memory is SystemMemoryInfo {
   return (
     typeof candidate.total_bytes === "number" &&
     Number.isFinite(candidate.total_bytes) &&
-    candidate.total_bytes >= 0 &&
+    candidate.total_bytes > 0 &&
     typeof candidate.available_bytes === "number" &&
     Number.isFinite(candidate.available_bytes) &&
     candidate.available_bytes >= 0
@@ -147,22 +153,28 @@ export function primeModelLaneMemorySnapshot(
   }
   if (isValidMemorySnapshot(memory)) {
     lastMemorySnapshot = { ...memory };
+    lastMemorySnapshotAt = nowReader();
   }
 }
 
-/**
- * Refresh and cache the shared system-memory snapshot via the active memory reader.
- */
-export async function refreshModelLaneMemorySnapshot(): Promise<SystemMemoryInfo | null> {
-  try {
-    const memory = await memoryReader();
-    if (isValidMemorySnapshot(memory)) {
-      lastMemorySnapshot = { ...memory };
-    }
-    return lastMemorySnapshot;
-  } catch {
-    return lastMemorySnapshot;
-  }
+function freshMemorySnapshot(): SystemMemoryInfo | null {
+  const age = nowReader() - lastMemorySnapshotAt;
+  return age >= 0 && age < MEMORY_SNAPSHOT_TTL_MS ? lastMemorySnapshot : null;
+}
+
+/** Shared by the Run budget and lane admission. Never use a cached value as a
+ * successful probe. Concurrent readers share the in-flight native call only. */
+export function refreshModelLaneMemorySnapshot(): Promise<SystemMemoryInfo> {
+  if (pendingMemoryRead) return pendingMemoryRead;
+  const read = Promise.resolve().then(memoryReader).then(memory => {
+    if (!isValidMemorySnapshot(memory)) throw new Error("Invalid system memory sample");
+    if (pendingMemoryRead === read) primeModelLaneMemorySnapshot(memory);
+    return memory;
+  }).finally(() => {
+    if (pendingMemoryRead === read) pendingMemoryRead = null;
+  });
+  pendingMemoryRead = read;
+  return read;
 }
 
 function abortError(): Error {
@@ -172,7 +184,7 @@ function abortError(): Error {
 }
 
 export class ModelLaneResourceInterruption extends Error {
-  constructor(readonly causeKind: "memory" | "provider_capacity", reason: string) {
+  constructor(readonly causeKind: "memory" | "provider_capacity", readonly reason: string) {
     super(`SUBAGENT_MEMORY_PRESSURE_DEGRADED: ${reason}`);
   }
 }
@@ -220,47 +232,59 @@ function configuredRequestLimit(config: AppConfig): number | null {
     : null;
 }
 
-function dynamicMemoryRequestLimit(contextLimit: number | null): number {
-  const estimate = estimateLocalConcurrencyFromMemory({
-    totalBytes: lastMemorySnapshot?.total_bytes ?? null,
-    availableBytes: lastMemorySnapshot?.available_bytes ?? null,
-    contextLimit,
-  });
-  return estimate.totalRequestsLimit;
-}
-
 function computeLaneBaseLimit(input: {
   readonly local: boolean;
   readonly requestLimitConfigured: boolean;
   readonly requestLimitCeiling: number;
   readonly maxConfirmedActiveRequests: number;
   readonly contextLimit: number | null;
+  readonly streamMeasurement?: ModelLaneState["streamMeasurement"];
 }): number {
-  if (input.requestLimitConfigured) return input.requestLimitCeiling;
+  const memory = input.local ? freshMemorySnapshot() : null;
+  if (memory?.pressure_level === "warning" || memory?.pressure_level === "critical") return 1;
+  if (input.requestLimitConfigured) {
+    // Manual limits still respect a measured shortage. Soft byte-only
+    // pressure steps down gradually via the overlap monitor.
+    if (memory) {
+      const { reserve, critical } = resolveMemoryPressureThresholds(memory, 8_192);
+      if (memory.pressure_level === "normal" && memory.available_bytes < reserve) return Math.min(2, input.requestLimitCeiling);
+      if (!memory.pressure_level && memory.available_bytes <= critical + GIB) return 1;
+    }
+    return input.requestLimitCeiling;
+  }
   if (!input.local) {
     return input.maxConfirmedActiveRequests < 2
       ? Math.min(input.requestLimitCeiling, 2)
       : input.requestLimitCeiling;
   }
-  const dynamicLimit = dynamicMemoryRequestLimit(input.contextLimit);
+  const dynamicLimit = estimateLocalConcurrencyFromMemory({
+    totalBytes: memory?.total_bytes,
+    availableBytes: memory?.available_bytes,
+    pressureLevel: memory?.pressure_level,
+    contextLimit: input.contextLimit,
+    measuredStreamBytes: input.streamMeasurement && nowReader() - input.streamMeasurement.at < BURST_HEALTH_TTL_MS
+      ? input.streamMeasurement.bytes : undefined,
+  }).totalRequestsLimit;
   if (input.maxConfirmedActiveRequests < 2) {
     return Math.min(input.requestLimitCeiling, Math.min(dynamicLimit, 2));
   }
   return Math.min(input.requestLimitCeiling, dynamicLimit);
 }
 
-function computeEffectiveLaneLimit(input: {
-  readonly local: boolean;
-  readonly requestLimitConfigured: boolean;
-  readonly requestLimitCeiling: number;
-  readonly maxConfirmedActiveRequests: number;
-  readonly contextLimit: number | null;
+function computeEffectiveLaneLimit(input: Parameters<typeof computeLaneBaseLimit>[0] & {
   readonly degradedUntil: number;
   readonly pressureReducedLimit: number | null;
+  readonly lastPressureEventAt: number;
 }): number {
   if (input.degradedUntil > nowReader()) return 1;
   const baseLimit = computeLaneBaseLimit(input);
   if (input.pressureReducedLimit !== null) {
+    // When only the parent can run, there is no overlapping stream left to
+    // produce healthy samples. Offer a single retry after the hold. Admission
+    // still checks live memory and only then raises the actual reduced limit.
+    if (input.pressureReducedLimit === 1 && nowReader() - input.lastPressureEventAt >= RECOVERY_HOLD_MS) {
+      return Math.min(baseLimit, 2);
+    }
     return Math.max(1, Math.min(baseLimit, input.pressureReducedLimit));
   }
   return baseLimit;
@@ -373,12 +397,10 @@ async function sampleLaneMemory(
   phase: "admission" | "overlap",
   candidate?: LaneEntry,
 ): Promise<boolean> {
+  const overlap = state.overlapStartedAt;
   try {
-    const memory = await memoryReader();
-    state.memoryUnavailable = false;
-    if (isValidMemorySnapshot(memory)) {
-      lastMemorySnapshot = { ...memory };
-    }
+    const memory = await refreshModelLaneMemorySnapshot();
+    if (phase === "overlap" && state.overlapStartedAt !== overlap) return false;
     const now = nowReader();
     const { reserve, critical } = resolveMemoryPressureThresholds(
       memory,
@@ -396,8 +418,25 @@ async function sampleLaneMemory(
       state.maxObservedOverlapDropBytes,
       observedOverlapDropBytes,
     );
-    const belowReserve = memory.available_bytes < reserve;
-    const criticalPressure = memory.available_bytes < critical;
+    // Keep the denominator from the same observation. A new stream joining
+    // later cannot retroactively share an earlier request's memory cost.
+    if (state.active.length > 1) {
+      state.peakDropPerStreamBytes = Math.max(
+        state.peakDropPerStreamBytes, observedOverlapDropBytes / (state.active.length - 1),
+      );
+    }
+    const level = memory.pressure_level;
+    const criticalPressure = level === "critical" || (!level && memory.available_bytes < critical);
+    const firstOverlap = state.active.length <= (phase === "admission" ? 1 : 2);
+    // A normal kernel pressure level is stronger evidence than a byte estimate
+    // affected by compressed/reclaimable pages. Only relax the first overlap.
+    const probeFits = firstOverlap && (level === "normal" ||
+      memory.available_bytes > critical + estimateIncomingKvBytes(requestTokenBudget));
+    const belowReserve = criticalPressure || level === "warning" ||
+      (!probeFits && memory.available_bytes < reserve);
+    state.memoryHold = level === "critical" ? "memory_pressure_critical"
+      : level === "warning" ? "memory_pressure_warning"
+      : belowReserve ? "memory_reserve" : null;
     if (phase === "overlap") {
       state.lowMemorySamples = belowReserve && state.active.length > 1
         ? state.lowMemorySamples + 1
@@ -405,12 +444,12 @@ async function sampleLaneMemory(
     }
 
     let action: "sample" | "hold" | "step_down" | "degrade" = "sample";
-    if (criticalPressure && !(phase === "admission" && candidate?.optionalOverlap)) {
+    if (criticalPressure && state.active.length > 1) {
       action = "degrade";
       state.healthySamplesSinceReduce = 0;
     } else if (belowReserve) {
       state.healthySamplesSinceReduce = 0;
-      if (phase === "overlap" && state.lowMemorySamples >= 2) {
+      if (phase === "overlap" && state.lowMemorySamples >= 2 && level !== "warning") {
         action = "step_down";
         stepDownPressureLimit(state);
       } else {
@@ -427,9 +466,15 @@ async function sampleLaneMemory(
     const stableSubagentOverlap = state.active.filter(
       (entry) => entry.firstTokenSeen,
     ).length >= 2;
-    if (action === "sample" && stableSubagentOverlap) {
+    if (phase === "overlap" && action === "sample" && stableSubagentOverlap) {
       state.safeSubagentOverlapSamples += 1;
       state.lastSafeSubagentOverlapAt = now;
+      if (state.overlapSampleCount >= 2 && state.safeSubagentOverlapSamples >= 2 &&
+        state.overlapBaselineAvailableBytes !== null) {
+        // Retain the peak across the parent's next decision, which usually
+        // happens after the provider has released the overlapping request.
+        state.streamMeasurement = { bytes: state.peakDropPerStreamBytes, at: now };
+      }
     } else if (action !== "sample") {
       state.safeSubagentOverlapSamples = 0;
       state.lastSafeSubagentOverlapAt = 0;
@@ -441,6 +486,8 @@ async function sampleLaneMemory(
       owner?.onDebugEvent?.("memory_pressure_sample", {
         laneKey: state.laneKey,
         phase,
+        pressureLevel: level ?? "unknown",
+        measuredStreamBytes: state.streamMeasurement?.bytes ?? null,
         availableBytes: memory.available_bytes,
         totalBytes: memory.total_bytes,
         reserveBytes: reserve,
@@ -471,7 +518,7 @@ async function sampleLaneMemory(
     }
     return !belowReserve;
   } catch (error) {
-    state.memoryUnavailable = true;
+    state.memoryHold = "memory_probe_unavailable";
     state.safeSubagentOverlapSamples = 0;
     state.lastSafeSubagentOverlapAt = 0;
     for (const entry of candidate ? [candidate] : state.active) {
@@ -503,6 +550,7 @@ function stopMonitorIfIdle(state: ModelLaneState): void {
   state.overlapStartedAt = null;
   state.overlapSampleCount = 0;
   state.maxObservedOverlapDropBytes = 0;
+  state.peakDropPerStreamBytes = 0;
 }
 
 function startMonitor(state: ModelLaneState, requestTokenBudget: number): void {
@@ -536,7 +584,6 @@ async function canAdmit(state: ModelLaneState, waiter: LaneWaiter): Promise<bool
     now - state.lastPressureEventAt >= RECOVERY_HOLD_MS;
   const canProbeStaleMemoryAtLimit =
     state.local &&
-    !state.requestLimitConfigured &&
     state.degradedUntil <= now &&
     state.active.length < maxUncappedByStaleMemory;
 
@@ -564,6 +611,11 @@ async function canAdmit(state: ModelLaneState, waiter: LaneWaiter): Promise<bool
     return true;
   }
   if (state.active.length === 0) {
+    // Serial parent traffic must also refresh capacity. A slow or unavailable
+    // probe must never hold the sole parent request hostage.
+    if (waiter.entry.agentKind === "parent" && lastMemorySnapshot && !freshMemorySnapshot()) {
+      void refreshModelLaneMemorySnapshot().catch(() => {});
+    }
     state.lastQueueReason = null;
     return true;
   }
@@ -598,20 +650,16 @@ async function canAdmit(state: ModelLaneState, waiter: LaneWaiter): Promise<bool
     state.lastQueueReason = null;
     return true;
   }
+  state.lastQueueReason = memoryAvailable ? null : state.memoryHold;
   if (state.active.length >= laneLimit(state)) {
-    state.lastQueueReason = !memoryAvailable
-      ? state.memoryUnavailable ? "memory_probe_unavailable" : "memory_reserve"
-      : "lane_full";
+    state.lastQueueReason ??= "lane_full";
     return false;
   }
-  state.lastQueueReason = memoryAvailable
-    ? null
-    : state.memoryUnavailable ? "memory_probe_unavailable" : "memory_reserve";
   return (
     memoryAvailable ||
     (usingParentReserve &&
       state.degradedUntil <= nowReader() &&
-      !state.memoryUnavailable)
+      state.memoryHold === "memory_reserve")
   );
 }
 
@@ -672,7 +720,9 @@ async function drainLane(state: ModelLaneState): Promise<void> {
         if (waiter.entry.optionalOverlap && state.queue.some((item) => !item.entry.optionalOverlap)) continue;
         if (!allowed) {
           const reason = state.lastQueueReason;
-          if (waiter.entry.optionalOverlap && (reason === "memory_reserve" || reason === "memory_probe_unavailable" || reason === "lane_full")) {
+          // Ordinary contention leaves the child queued behind parent requests.
+          const coolingDown = reason === "lane_full" && state.degradedUntil > nowReader();
+          if (waiter.entry.optionalOverlap && reason && (reason === state.memoryHold || coolingDown)) {
             state.queue.splice(index, 1);
             if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
             waiter.entry.onDebugEvent?.("model_lane_admission", {
@@ -712,8 +762,7 @@ async function drainLane(state: ModelLaneState): Promise<void> {
             scheduleAdmissionRetry(state, remainingMs);
           } else if (
             state.active[0]?.firstTokenSeen ||
-            state.lastQueueReason === "memory_reserve" ||
-            state.lastQueueReason === "memory_probe_unavailable" ||
+            (state.memoryHold && state.lastQueueReason === state.memoryHold) ||
             (state.lastQueueReason === "lane_full" &&
               (state.pressureReducedLimit !== null || (state.local && !state.requestLimitConfigured)))
           ) {
@@ -808,7 +857,7 @@ export async function acquireModelLane(input: {
     active: [],
     queue: [],
     degradedUntil: 0,
-    memoryUnavailable: false,
+    memoryHold: null,
     lowMemorySamples: 0,
     monitor: null,
     admissionTimer: null,
@@ -817,6 +866,7 @@ export async function acquireModelLane(input: {
     overlapStartedAt: null,
     overlapSampleCount: 0,
     maxObservedOverlapDropBytes: 0,
+    peakDropPerStreamBytes: 0,
     draining: false,
     drainRequested: false,
     safeSubagentOverlapSamples: 0,
@@ -952,12 +1002,23 @@ export function getModelLaneCapacityObservation(
     requestLimitCeiling,
     maxConfirmedActiveRequests,
     contextLimit,
+    streamMeasurement: state?.streamMeasurement,
     degradedUntil: state?.degradedUntil || 0,
     pressureReducedLimit: state?.pressureReducedLimit ?? null,
+    lastPressureEventAt: state?.lastPressureEventAt ?? 0,
   });
 
+  // Explain this admission only. A configured single slot and a provider
+  // cooldown do not establish that memory limited this request.
+  const memory = local && maxActiveRequests === 1 && requestLimitCeiling > 1 &&
+    !(state && state.degradedUntil > nowReader()) ? freshMemorySnapshot() : null;
+  const subagentCapacityReason = memory?.pressure_level === "critical" ? "memory_pressure_critical"
+    : memory?.pressure_level === "warning" ? "memory_pressure_warning"
+    : memory && !memory.pressure_level && state?.pressureReducedLimit !== 1 ? "memory_reserve"
+    : undefined;
   return {
     laneKey,
+    ...(subagentCapacityReason ? { subagentCapacityReason } : {}),
     configured: configuredLimit !== null,
     requestLimitCeiling,
     maxConfirmedActiveRequests,
@@ -978,7 +1039,7 @@ export function getModelLaneBurstAdmission(laneKey: string): ModelLaneBurstAdmis
   if (!state) return { allowed: false, reason: "no_lane_activity", ...base };
   if (!state.local) return { allowed: false, reason: "not_local", ...base };
   if (state.degradedUntil > nowReader()) return { allowed: false, reason: "degraded", ...base };
-  if (state.memoryUnavailable) {
+  if (state.memoryHold === "memory_probe_unavailable") {
     return { allowed: false, reason: "memory_probe_unavailable", ...base };
   }
   if (state.safeSubagentOverlapSamples < 2 || state.lastSafeSubagentOverlapAt <= 0) {
@@ -1023,5 +1084,7 @@ export function resetModelLaneCoordinatorForTests(): void {
   memoryReader = getSystemMemory;
   nowReader = Date.now;
   lastMemorySnapshot = null;
+  lastMemorySnapshotAt = 0;
+  pendingMemoryRead = null;
   staggerAdmissionMs = STAGGER_ADMISSION_MS;
 }

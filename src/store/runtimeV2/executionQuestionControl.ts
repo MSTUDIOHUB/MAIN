@@ -1,28 +1,10 @@
 import type { RuntimeV2Command, RuntimeV2ExecutionBlocker, RuntimeV2EventDraft, TurnAggregateV1 } from "../../lib/runtime-v2";
-import type { ToolDefinition } from "../../lib/toolSchemas";
 import { confirmedUserQuestionAnswers, userQuestionDefinitionKey } from "../../lib/userQuestionHistory";
 import { ASK_USER_QUESTIONS, userQuestionnaireDefinitionFeedback, validateUserQuestionnaireDefinition } from "../../lib/userQuestions";
-import { PLAN_QUESTION_TOOL } from "./planQuestionTool";
 import { appendRuntimeV2ToolResultHistory } from "./executionProviderHistory";
 import type { RuntimeV2LiveExecutionState } from "./executionTypes";
 
 export { ASK_USER_QUESTIONS };
-export const EXECUTION_QUESTION_TOOL: ToolDefinition = {
-  type: "function",
-  function: {
-    ...PLAN_QUESTION_TOOL.function,
-    name: ASK_USER_QUESTIONS,
-    description: "Pause execution and wait for the user's answer. Call by itself if the user explicitly requested a check-in or a consequential decision needs their input. Use safe observations for discoverable facts, ask the specific question with concise options when useful, and explain the decision in the title or summary. The answer provides information within current authority. Permissions and approval have their own controls.",
-    parameters: {
-      ...PLAN_QUESTION_TOOL.function.parameters,
-      properties: {
-        ...PLAN_QUESTION_TOOL.function.parameters.properties,
-        summary: { type: "string", description: "Optional short reason this decision is needed to continue." },
-      },
-    },
-  },
-};
-
 function executionQuestionnaire(aggregate: TurnAggregateV1, args: unknown) {
   const revision = aggregate.events.filter(event => event.type === "run.paused" && event.blocker.questionnaire).length + 1;
   return validateUserQuestionnaireDefinition({ ...args as Record<string, unknown>, purpose: "execution_clarification", revision });

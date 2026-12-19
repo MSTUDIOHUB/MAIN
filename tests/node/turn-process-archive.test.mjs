@@ -63,6 +63,14 @@ const {
   buildCodexActivityGroups,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/turnProcessArchive.ts"));
 
+test("a pending choice belongs to its action control, not to completed tool steps", () => {
+  const model = buildLiveTurnProcessTimelineModel({ language: "zh", blocks: [{
+    id: 1, type: "agent", content: "Choose how to continue", visibility: "assistant_update",
+    options: [{ label: "Recheck", value: "recheck" }], choiceRequest: { requestId: "edit-review" },
+  }] });
+  assert.equal(model.stepCount, 0);
+});
+
 test("intermediate assistant updates fold into the process archive while final conclusion stays outside", () => {
   const blocks = [
     { id: 1, type: "user", content: "Check the save flow" },

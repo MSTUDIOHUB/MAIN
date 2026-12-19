@@ -20,7 +20,7 @@ export function interruptedRuntimeV2ShellBatchReceipt(input: {
     command,
   );
   if (!interruption) return null;
-  const content = `TOOL_NOT_EXECUTED: ${toolName} was not executed because predecessor ${interruption.predecessorToolCallId} in the same shell batch did not succeed. Reassess the remaining commands from the actual receipts.`;
+  const content = `TOOL_NOT_EXECUTED: ${toolName} was not executed because predecessor ${interruption.predecessorToolCallId} in the same batch did not succeed. Reassess the remaining actions from the actual receipts.`;
   recordToolResultHistory({ ports, command, toolName, target, status: "blocked", content });
   ports.logStoreEvent("runtime_v2_tool_execution_blocked", {
     turnId: command.run.turnId,

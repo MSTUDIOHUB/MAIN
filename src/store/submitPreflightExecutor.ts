@@ -1,5 +1,6 @@
 import type { IntentPreflightResult, MainIntentShortcut, PendingRunDecision } from "../lib/runIntent";
 import type { MainModeKey } from "../lib/mainModes";
+import type { IntentPreflightDiagnostic } from "../lib/intentPreflight";
 import type { QueuedUserMessage } from "../lib/sessionTypes";
 import { isWorkspaceInstructionDispatchClaimCurrent } from "./workspaceTurnQueue";
 import { beginSubmitWorkspacePreflight, isSubmitWorkspacePreflightLive, settleSubmitWorkspacePreflight,
@@ -58,11 +59,27 @@ export async function executeSubmitBlockingPreflight<
 >(
   input: SubmitBlockingPreflightExecutorInput<TConfig, TOptions>,
 ): Promise<SubmitPreflightEffectAction<TOptions>> {
-  const preflight = await input.runIntentPreflight(input.effect.request).catch(() => null);
+  let failureCode: IntentPreflightDiagnostic["code"] | undefined;
+  const preflight = await input.runIntentPreflight({
+    ...input.effect.request,
+    isCurrent: () => {
+      const latest = input.getLatestSnapshot(input.effect);
+      return latest.isOriginSessionActive && latest.isOriginOwnerCurrent !== false;
+    },
+    onDiagnostic: (diagnostic) => {
+      failureCode = diagnostic.code;
+      input.logStoreEvent("intent_preflight_rejected", {
+        sessionKey: input.effect.sendOriginSessionKey,
+        turnId: input.effect.originalOptions?.workspaceInstructionClaim?.turnId ?? null,
+        ...diagnostic,
+      });
+    },
+  }).catch(() => null);
   const latestSnapshot = input.getLatestSnapshot(input.effect);
   const action = resolveSubmitPreflightEffectAction({
     effect: input.effect,
     preflight,
+    failureCode,
     latestInput: latestSnapshot.input,
     latestMainModeKey: latestSnapshot.selectedMainModeKey,
     lockedComposerIntent: latestSnapshot.lockedComposerIntent,

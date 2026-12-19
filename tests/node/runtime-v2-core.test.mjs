@@ -1256,9 +1256,14 @@ test("replayed tool commentary in Execute conclusion remains under the recovery 
   let state = aggregateWithValidation("npm test");
   state = providerResult(state, { visibleText: "I will verify the result.", toolCalls: [{ id: "check-again", name: "run_command", arguments: { command: "npm test" } }] });
   state = executePendingTool(state, { type: "validation.completed", passed: true, evidence: [{ id: "check-again-evidence", kind: "validation", target: "npm test", version: "passed" }], presentation: { toolName: "run_command", target: "npm test" } });
+  const duplicate = runtime.deriveRuntimeV2ProviderRecoveryWindow(state);
+  assert.equal(duplicate?.pressure.reason, "non_novel_evidence");
+  assert.equal(duplicate.pressure.occurrence, 1);
   state = providerResult(state, { visibleText: "I will verify the result." });
   assert.equal(runtime.latestRuntimeV2ProviderConclusionText(state), "");
-  assert.equal(runtime.deriveRuntimeV2ProviderRecoveryWindow(state)?.pressure.occurrence, 1);
+  const repeated = runtime.deriveRuntimeV2ProviderRecoveryWindow(state);
+  assert.equal(repeated?.startedAt, duplicate.startedAt);
+  assert.equal(repeated.pressure.occurrence, 2);
 });
 
 test("a provider cannot omit direct Execute criteria or mutation targets", () => {
@@ -1403,10 +1408,70 @@ function operationReceipt(state, command, options = {}) {
       : {}),
     ...(options.receiptOrigin ? { receiptOrigin: options.receiptOrigin } : {}),
     ...(options.effectKind ? { effectKind: options.effectKind } : {}),
+    ...(options.operationName ? { operationName: options.operationName } : {}),
     ...(options.modelContent ? { modelContent: options.modelContent } : {}),
     ...(options.editorConsole ? { editorConsole: options.editorConsole } : {}),
   });
 }
+
+test("an exact shell operation excluded by the current restrictions closes honestly without a tool loop", () => {
+  const admitted = executeAggregate("observing", [null], { ...commandRequirement, exactCommand: "pwd" }, "Run pwd offline.");
+  assert.equal(commandOnlyOutcome(admitted), null);
+  const restricted = runtime.replayRuntimeV2Events(admitted.events.map(item => item.type === "turn.admitted"
+    ? { ...item, capabilityRestrictions: ["network"] } : item));
+  const outcome = commandOnlyOutcome(restricted);
+  assert.equal(outcome?.resultKind, "blocked");
+  assert.match(outcome.finalMarkdown, /未执行/);
+  assert.equal(executionOutcome.runtimeV2ExecuteTerminalDecision({
+    aggregate: restricted, signal: AbortSignal.abort(),
+  })?.resultKind, "canceled");
+  const outcomeFor = (requirement, capabilityRestrictions = ["workspace_write"]) => commandOnlyOutcome(
+    runtime.replayRuntimeV2Events(admitted.events.map(item => item.type === "turn.admitted"
+      ? { ...item, completionRequirement: requirement, capabilityRestrictions, approvalRequiredCapabilities: ["command"] }
+      : item)));
+  assert.equal(outcomeFor(commandRequirement)?.resultKind, "blocked");
+  assert.equal(outcomeFor(commandRequirement, []), null);
+  for (const action of ["git:status", "git:diff"]) {
+    const git = { ...commandRequirement, action };
+    assert.equal(outcomeFor(git), null);
+    assert.equal(outcomeFor(git, ["network"]), null);
+    assert.equal(outcomeFor(git, ["workspace_read"])?.resultKind, "blocked");
+    assert.equal(outcomeFor({ ...git, exactCommand: "git status" })?.resultKind, "blocked");
+  }
+});
+
+test("conditional edits can end after current target inspection without fabricating a change", () => {
+  const text = "If debug is enabled in config.json turn it off, otherwise leave it unchanged.";
+  const requirement = { kind: "workspace_change", conditionalTargets: ["config.json"] };
+  const answer = { visibleText: "config.json already has debug set to false. No files changed." };
+  const checked = (requirement, options = {}, acceptance = [null]) => operationReceipt(
+    executeAggregate("observing", acceptance, requirement, text), "read_file", {
+      name: "read_file", arguments: { path: "config.json" }, effectKind: "observation",
+      modelContent: '{"debug":false}', evidence: [{ id: "source", kind: "source", target: "config.json", version: "file-v1" }],
+      ...options,
+    });
+  const inspected = checked(requirement);
+  assert.equal(commandOnlyOutcome(inspected), null, "the model still decides whether to make a change");
+  const done = providerResult(inspected, answer);
+  const outcome = commandOnlyOutcome(done);
+  assert.equal(outcome?.resultKind, "success");
+  assert.equal(outcome.finalMarkdown, answer.visibleText);
+  assert.deepEqual(commandOnlyOutcome(runtime.replayRuntimeV2Events(done.events)), outcome);
+  assert.deepEqual(runtime.runtimeV2DeliveredWorkspacePaths(done), []);
+  for (const state of [
+    executeAggregate("observing", [null], requirement, text),
+    checked({ kind: "workspace_change" }),
+    checked({ ...requirement, conditionalTargets: ["config.json", "other.json"] }),
+    checked(requirement, { name: "grep_search", arguments: { query: "debug" } }),
+    checked(requirement, { evidence: [] }),
+    checked(requirement, { evidence: [{ id: "other", kind: "source", target: "README.md", version: "other-v1" }] }),
+    checked(requirement, { receiptOrigin: "replayed" }),
+    checked(requirement, {}, ["behavioral"]),
+    operationReceipt(checked(requirement), "test", { status: "failed", evidence: [] }),
+  ]) assert.equal(commandOnlyOutcome(providerResult(state, answer)), null);
+  assert.equal(commandOnlyOutcome(providerResult(inspected, { ...answer,
+    diagnostics: [{ code: "output_truncated", message: "truncated", retryable: true }] })), null);
+});
 
 test("a Console investigation and a no-tool reply cannot conclude an admitted repair", () => {
   for (const requirement of [{ kind: "workspace_change" }, { kind: "unspecified" }, undefined]) {
@@ -1657,6 +1722,8 @@ test("Unity repair observes the current compiler, diagnoses assembly references 
   }
   assert.ok(runtime.deriveRuntimeV2ProviderRecoveryPressure(repeatedDiscovery)?.occurrence >= 2,
     "equivalent searches and further uninspected candidates do not renew progress");
+  assert.equal(runtime.deriveRuntimeV2ProviderRecoveryPressure(repeatedDiscovery)?.reason, "non_novel_evidence",
+    "a successful discovery that does not renew the clock is still a successful tool");
   const unavailable = settle(state, firstCheck, { status: "unavailable", kind: "csharp" }, "failed");
   assert.equal(command(unavailable), undefined, "interruption keeps the committed edit pending verification");
   assert.equal(runtimeV2UnityRepairContext(unavailable).diagnostic, undefined, "interruption is not a compiler diagnostic");
@@ -1832,13 +1899,26 @@ test("ordinary Execute delegates two separate versioned diagnostic branches whil
     assert.equal(handoff.delivered, true);
     assert.doesNotMatch(live.messages.at(-1).content, /auxiliary-child-proof/);
     state = runtime.transition(state, event(state, "subagent.completed", { run: baseRun, jobId: job.id, status: "completed", evidence, report, summary }));
-    state = runtime.transition(state, event(state, "subagent.handoff_delivered", { run: baseRun, jobId: job.id, contextEntryId: handoff.contextEntryId, evidenceIds: handoff.evidenceIds }));
+    state = runtime.transition(state, event(state, "subagent.handoff_delivered", {
+      run: baseRun, jobId: job.id, contextEntryId: handoff.contextEntryId, evidenceIds: handoff.evidenceIds,
+      citationPrefix: runtime.runtimeV2SubagentCitationPrefix(state.subagents, job),
+    }));
     used.push(cited.id);
   }
+  const joined = state;
   state = providerResult(state, { visibleText: `I will apply the two independent shader diagnoses (${used.join(", ")}) and verify both imports.` });
   const sourceEvent = state.events.at(-1);
   const applied = runtime.runtimeV2SubagentHandoffApplicationDrafts({ state, sourceEvent });
   assert.deepEqual(applied.flatMap(item => item.evidenceIds), used);
+  let cited = providerResult(joined, { visibleText: "Use [B.F1] and [A.F1] for the two imports." });
+  const response = cited.events.at(-1);
+  const drafts = runtime.runtimeV2SubagentHandoffApplicationDrafts({ state: cited, sourceEvent: response });
+  assert.deepEqual(drafts.flatMap(item => item.findingRefs), ["A.F1", "B.F1"]);
+  assert.deepEqual(drafts.flatMap(item => item.evidenceIds), used);
+  for (const draft of drafts) cited = runtime.transition(cited, event(cited, draft.type, draft));
+  const restored = runtime.replayRuntimeV2Events(JSON.parse(JSON.stringify(cited.events)));
+  assert.deepEqual(restored.events.slice(-2), cited.events.slice(-2));
+  assert.deepEqual(runtime.runtimeV2SubagentHandoffApplicationDrafts({ state: restored, sourceEvent: response }), []);
 });
 
 test("a runtime-only Console repair needs a corresponding Editor test after the scene change", () => {
@@ -1982,6 +2062,26 @@ test("command-only completion retains file mutation and explicit acceptance debt
   assert.equal(commandOnlyOutcome(state), null, "an implementation contract retains artifact and validation coverage");
 });
 
+test("external lookups can finish with a fresh connector receipt, without a mutation or a repeated answer", () => {
+  const lookup = { kind: "requested_operation", channel: "external", toolName: "docs_search" };
+  const complete = (options = {}, requirement = lookup) => {
+    const result = operationReceipt(executeAggregate("observing", [null], requirement), "lookup", {
+      name: "docs_search", arguments: { query: "release" }, effectKind: "observation", operationName: "docs_search",
+      modelContent: "Current version is 3.", ...options,
+    });
+    return commandOnlyOutcome(providerResult(result, { visibleText: "3" }));
+  };
+  assert.equal(complete()?.resultKind, "success");
+  assert.equal(complete({}, { kind: "requested_operation", channel: "external" })?.finalMarkdown, "3");
+  assert.equal(complete({}, { ...lookup, toolName: "create_issue" }), null);
+  for (const attempt of [{ status: "failed" }, { receiptOrigin: "replayed" }, { evidence: [] },
+    { modelContent: "" }, { operationName: undefined }, { operationName: "create_skill" },
+    { name: "tool_search", operationName: undefined },
+    { name: "load_skill", operationName: undefined }]) {
+    assert.equal(complete(attempt, { kind: "requested_operation", channel: "external" }), null);
+  }
+});
+
 test("command-only completion accepts a real external operation without manufacturing a file mutation", () => {
   const requirement = { kind: "requested_operation", channel: "external", toolName: "external_create_object" };
   let state = operationReceipt(executeAggregate("observing", [null], requirement), "other-target", {
@@ -2113,6 +2213,9 @@ test("command-only completion requires an executed validation even if a skipped 
   });
   state = providerResult(state, { visibleText: "Both actions actually succeeded." });
   assert.equal(commandOnlyOutcome(state)?.resultKind, "success");
+  const final = runtime.buildRuntimeV2FinalProjection(state, "final", "success", "requested_operation_completed",
+    commandOnlyOutcome(state).finalMarkdown);
+  assert.equal(final.markdown, "Both actions actually succeeded.", "a successful standalone test run has no post-edit report");
 });
 
 test("failed acceptance remains loop evidence and returns validation to acting", () => {
@@ -2458,6 +2561,22 @@ test("a duplicate-action adapter diagnostic is not a provider conclusion", () =>
   assert.equal(runtime.latestRuntimeV2ProviderConclusionText(state), "");
 });
 
+test("subagent joins resolve only complete and unambiguous live handles", () => {
+  const id = "runtime-v2-child:turn:12";
+  const scopeKey = "model-read:" + "a".repeat(64);
+  const active = { id, scopeKey, status: "running" };
+  const resolve = (requested, jobs = [active]) =>
+    runtime.resolveRuntimeV2SubagentReferences({ jobs, requested });
+  assert.equal(runtime.runtimeV2SubagentModelHandle(active), id);
+  assert.deepEqual(resolve([id, scopeKey]), { jobIds: [id], unresolved: [] });
+  const partial = ["runtime-v2-child", "turn", "12", id + ": read-only report"];
+  assert.deepEqual(resolve(partial), { jobIds: [], unresolved: partial });
+  assert.deepEqual(resolve([id], [active, { id: "other", scopeKey: id, status: "queued" }]),
+    { jobIds: [], unresolved: [id] });
+  assert.deepEqual(resolve([scopeKey], [{ ...active, status: "completed" }]),
+    { jobIds: [], unresolved: [scopeKey] });
+});
+
 test("a rejected parent repeat keeps the parent recovery action on its own lane", () => {
   let state = executeAggregate();
   const child = {
@@ -2501,7 +2620,7 @@ test("a rejected parent repeat keeps the parent recovery action on its own lane"
   );
   assert.deepEqual(
     next.payload.activeSubagents.map((entry) => entry.id),
-    ["inspect-toolbar"],
+    ["child-active-during-parent-repeat"],
   );
   assert.equal(next.payload.remainingSubagentCapacity, 0);
 });
@@ -2631,7 +2750,7 @@ test("preferred collaboration remains available after a failed child", () => {
   assert.equal(next.kind, "request_model");
   assert.equal(next.payload.collaborationAction, "optional");
   assert.equal(next.payload.remainingSubagentCapacity, 2);
-  assert.equal(next.payload.failedSubagents[0].id, "review-main");
+  assert.equal(next.payload.failedSubagents[0].id, "child-failed");
 
   state = {
     ...state,
@@ -2938,7 +3057,7 @@ test("a child with evidence but no report degrades without disabling later deleg
   assert.equal(next.kind, "request_model");
   assert.equal(next.payload.collaborationAction, "optional");
   assert.equal(next.payload.remainingSubagentCapacity, 2);
-  assert.equal(next.payload.failedSubagents[0].id, "review-main");
+  assert.equal(next.payload.failedSubagents[0].id, "child-degraded");
 
   state = runtime.transition(state, event(
     state,
@@ -3315,7 +3434,7 @@ test("an adapter-confirmed provider transport boundary is a hard stop without a 
   });
 });
 
-function providerRecoveryFixture(request, options, aggregate = executeAggregate()) {
+function providerRecoveryFixture(request, options, aggregate = executeAggregate(), tool) {
   let checkpoint = runtime.createRuntimeV2Checkpoint({
     revision: aggregate.events.length,
     aggregate,
@@ -3335,7 +3454,7 @@ function providerRecoveryFixture(request, options, aggregate = executeAggregate(
       },
     },
     provider: { request },
-    tool: { async execute() { assert.fail("no tool should execute in the recovery fixture"); } },
+    tool: tool ?? { async execute() { assert.fail("no tool should execute in the recovery fixture"); } },
     scheduler: { async execute() { assert.fail("no child should execute in the recovery fixture"); } },
     projection: { async publish(entry) { projections.push(entry); } },
     clockId: {
@@ -3355,6 +3474,35 @@ function providerRecoveryFixture(request, options, aggregate = executeAggregate(
     projections,
   };
 }
+
+test("live actions use committed commands and receipts without extra checkpoint writes", async () => {
+  const before = executeAggregate();
+  const files = ["src/one.ts", "src/two.ts"];
+  const fixture = providerRecoveryFixture(async () => ({
+    toolCalls: files.map(path => ({ id: path, name: "read_file", arguments: { path } })), diagnostics: [],
+  }), {}, before, {
+    async execute({ command }) {
+      const path = command.payload.arguments.path;
+      return { run: command.run, type: "tool.completed", status: "succeeded", idempotencyKey: command.idempotencyKey,
+        effectKind: "observation", evidence: [{ kind: "source", id: path, target: path, version: "a".repeat(64) }] };
+    },
+  });
+  await fixture.controller.driveOnce();
+  await fixture.controller.driveOnce();
+  const resumed = fixture.restart();
+  await resumed.driveOnce();
+  const events = resumed.snapshot().aggregate.events.slice(before.events.length);
+  assert.deepEqual(events.map(event => event.type === "projection.published" ? event.audience : event.type), [
+    "command.scheduled", "provider.responded",
+    "command.scheduled", "timeline", "tool.completed",
+    "command.scheduled", "timeline", "tool.completed",
+  ]);
+  const live = fixture.projections.filter(entry => entry.audience === "capsule_live");
+  assert.deepEqual(live.map(entry => entry.event.type), [
+    "command.scheduled", "provider.responded", "command.scheduled", "tool.completed", "command.scheduled", "tool.completed",
+  ]);
+  assert.deepEqual(live.filter(entry => entry.event.type === "tool.completed").map(entry => entry.event.evidence[0].target), files);
+});
 
 test("provider presentation cleanup waits for the matching durable tool commentary", async () => {
   const commentary = "I will inspect the entry point before making changes.";

@@ -4,7 +4,6 @@ import { isRuntimeV2ReadOnlyToolCall } from "../../lib/runtime-v2/workspaceReadP
 import { RuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudgetError";
 import { buildRuntimeV2DecisionView } from "./executionProviderDecisionView";
 import type { RuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
-import { runtimeV2DeferredToolReceipts } from "./executionProviderFeedback";
 import {
   activeRuntimeV2SkillGuidanceWindows,
   runtimeV2EvictedSkillGuidanceNotice,
@@ -393,7 +392,7 @@ export function allocateRuntimeV2BatchReadBudget(input: {
   };
 }
 
-export { runtimeV2DeferredToolReceipts };
+
 
 /** Compute preliminary per-call read share using next-request headroom before batch slicing. */
 export function resolvePreliminaryRuntimeV2ReadShare(input: {

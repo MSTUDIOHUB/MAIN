@@ -142,7 +142,7 @@ const LOCAL_PERSIST_FIELDS = [
   "sessionsByWorkspace", "workspaces", "activeSessionByWorkspace", "currentWorkspace",
   "selectedWorkspace", "currentSessionId", "preferredResponseLanguage", "mcpServers",
   "managedProjectRulesByWorkspace",
-  "sidebarWidth", "showWorkspaceTreePanel", "workspaceTreePanelWidth", "rightPanelWidth",
+  "sidebarWidth", "showWorkspaceTreePanel", "workspaceTreePanelWidth", "fileViewerPanelWidth", "rightPanelWidth",
 ] as const;
 
 export function buildPersistedAppState(state: Record<string, any>): Record<string, unknown> {

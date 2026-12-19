@@ -1,3 +1,37 @@
+import { isReadOnlyShellInspectionToolCall } from "../repetitionGuard";
+import type { RuntimeV2Command } from "./contracts";
+import type { RuntimeV2EventDraft } from "./events";
+
+type ToolReceipt = Extract<RuntimeV2EventDraft, { type: "tool.completed" }>;
+
+function executed(receipt: ToolReceipt) {
+  // A nonzero exit or timeout can follow a successful change earlier in the command.
+  return receipt.receiptOrigin !== "replayed" && (receipt.status === "succeeded" ||
+    (receipt.status === "failed" && receipt.failureKind === "execution_failed" &&
+      (receipt.failureReasonCode === "command_exit_nonzero" || receipt.failureReasonCode === "command_timed_out" ||
+        receipt.failureReasonCode === "workspace_rollback_incomplete")));
+}
+
+export function runtimeV2ObservedWorkspaceVersions(receipt: ToolReceipt) {
+  if (!executed(receipt)) return [];
+  return receipt.observedWorkspaceVersions ?? receipt.observedWorkspaceRemovals?.map(item => ({
+    target: item.target, previousVersion: item.priorMutationVersion, version: "deleted",
+  })) ?? [];
+}
+
+/** A command or incomplete rollback may invalidate earlier observations.
+ * Neither proves a particular file change without checking disk. */
+export function runtimeV2ToolMayChangeWorkspace(
+  command: RuntimeV2Command | undefined,
+  receipt: ToolReceipt,
+): boolean {
+  if (command?.kind !== "execute_tool" || !executed(receipt)) return false;
+  if (receipt.failureReasonCode === "workspace_rollback_incomplete") return true;
+  if (command.payload.toolName !== "run_command") return false;
+  if (receipt.effectKind) return receipt.effectKind === "external_operation" && receipt.operationName === "run_command";
+  return !isReadOnlyShellInspectionToolCall("run_command", command.payload.arguments as Record<string, unknown> || {});
+}
+
 export const RESERVED_READ_RECEIPT_UNAVAILABLE = "reserved_read_receipt_unavailable";
 
 /** A settled provider pair can represent a canceled dependency, not an

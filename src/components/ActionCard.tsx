@@ -179,7 +179,7 @@ export default function ActionCard({ blockId, toolName, target, toolStatus, tool
   const rawDiagnosticDetails = diagnosticDetails || (resultPresentation.kind === "text" && resultPresentation.parsed ? message : undefined);
   const isShellApprovalGated = !!shellPermissionDecision?.requiresApproval;
   const requiresPerCallApproval = requiresPerCallToolPermissionApproval(permissionRisk, permissionApprovalRequiredCapability);
-  const reviewExplanation = perCallToolPermissionExplanation(permissionRisk, permissionApprovalRequiredCapability, uiLanguage) ||
+  const reviewExplanation = perCallToolPermissionExplanation(permissionRisk, permissionApprovalRequiredCapability, uiLanguage, autoApproveTools) ||
     shellPermissionDecision?.reviewReason;
 
   // ── Collapsible state: expanded while pending/running, collapsed when done ──

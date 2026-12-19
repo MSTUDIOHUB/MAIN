@@ -1,4 +1,4 @@
-import { explicitShellCommandFromRequest, isEditorDiagnosticRepairRequest, looksLikeExplicitWorkspaceMutationRequest, type CommandDirective, type ResolvedRunIntent, type SemanticTaskIntent } from "../../lib/runIntent";
+import { semanticOperationKind, explicitShellCommandFromRequest, inferCommandDirective, isEditorDiagnosticRepairRequest, looksLikeExplicitWorkspaceMutationRequest, type CommandDirective, type ResolvedRunIntent, type SemanticTaskIntent } from "../../lib/runIntent";
 import type { RuntimeV2CompletionRequirement } from "../../lib/runtime-v2/contracts";
 import { requestedRuntimeV2NetworkRead, requestedRuntimeV2SelfControlOperation } from "../../lib/runtime-v2/completionRequirement";
 import { normalizeTurnApprovalCapabilities, normalizeTurnCapabilityRestrictions, type TurnCapability } from "../../lib/turnCapabilities";
@@ -7,14 +7,12 @@ import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
 import type { ProjectBaselineContext } from "../../lib/projectBaseline";
 import type { TurnInputContextSignals } from "../../lib/turnIntake";
 import type { RuntimeV2PreparedChatAnswer, RuntimeV2PreparedWorkspaceRead } from "../../lib/submissionRuntimeContracts";
-import type {
-} from "../../lib/submit/turnSubmission";
 
 /**
  * Immutable admission facts consumed by Runtime v2 runners.
  *
- * This intentionally excludes every mutable stream field owned by the legacy
- * the former executor. The submission adapter may pass a wider object because
+ * This intentionally excludes mutable stream fields owned by the former
+ * executor. The submission adapter may pass a wider object because
  * TypeScript is structurally typed, but Runtime v2 cannot observe or mutate
  * those legacy fields through this boundary.
  */
@@ -43,9 +41,8 @@ export interface RuntimeV2SubmissionContext {
   readonly sourceInvestigationTurnId?: string;
   /** Frozen by the read-only runner from the exact Turn checkpoint on restore. */
   readonly readOnlyStrategy?: "chat" | "analyze";
-  readonly semanticWorkType?: SemanticTaskIntent["workType"];
+  readonly semanticIntent?: SemanticTaskIntent;
   readonly effectiveCommandDirective?: CommandDirective | null;
-  readonly intentClarification?: import("../../lib/turnClarification").TurnClarification;
   readonly capabilityRestrictions?: readonly TurnCapability[];
   readonly approvalRequiredCapabilities?: readonly TurnCapability[];
   /** Exact live project rules captured at the Turn safe boundary. */
@@ -106,6 +103,42 @@ const EDITOR_WAIT_ZH = /(?:等待|等到|等)\s*(?:Unity\s*)?(?:Editor|编辑器
 const EDITOR_WAIT_EN = /\bwait\s+(?:until\s+(?:the\s+)?(?:Unity\s+)?Editor\s+(?:is|becomes)\s+(?:ready|available)|for\s+(?:the\s+)?(?:Unity\s+)?Editor\s+to\s+(?:be(?:come)?\s+(?:ready|available)|reconnect|finish compiling))\b/i;
 const EDITOR_WAIT_EXCLUSION = /(?:不要|不必|无需|不用|别|do not|don['’]t|no need to|without|never)\s*(?:继续\s*)?(?:等|wait)/i;
 
+// Only an explicit request for Editor verification selects that route for
+// ordinary script changes. Never infer it from a project name or a past quote.
+function unityEditorPreference(request: string) {
+  const text = request.replace(/```[\s\S]*?(?:```|$)|^\s*>.*$|“[^”]*”|「[^」]*」|"[^"\n]*"/gm, " ");
+  if (/(?:不(?:要|用|必|需(?:要)?|得)?|禁止|无需|别|避免)\s*(?:再|自动|在后台)?\s*(?:(?:启动|打开|运行|调用|使用|依赖|通过|进入)\s*)?(?:Unity\s*(?:Editor|编辑器)?|编辑器)|\b(?:without|avoid|never|do not|don['’]t|no)\s+(?:(?:open|run|launch|start|use|us|invok)(?:ing|e)?\s+)?(?:the\s+)?(?:Unity\b|Editor\b)/i.test(text)) {
+    return { avoidUnityEditor: true as const };
+  }
+  if (/(?:用|在|通过|启动|打开)\s*Unity\s*(?:Editor|编辑器|批处理).{0,16}(?:编译|验证|检查)|\b(?:compile|verify|validate|check)\b.{0,30}\b(?:in|via|using|with)\s+(?:the\s+)?Unity\s+Editor\b|\b(?:use|run|launch)\s+(?:the\s+)?Unity\s+Editor\b.{0,30}(?:compil|verif|validat)/i.test(text)) {
+    return { requireUnityEditor: true as const };
+  }
+}
+
+// This distinction only applies to an already admitted implementation.
+// Checking a build is not a request to change unrelated pre-existing errors.
+function compilationRepairRequest(request: string) {
+  const prose = request.replace(/```[\s\S]*?(?:```|$)|^\s*>.*$|“[^”]*”|「[^」]*」|"[^"\n]*"/gm, " ");
+  const repair = [
+    /(?:修复|修好|修正|解决|消除|处理)[^，。；,\n]{0,18}(?:编译(?:报错|失败|错误|问题|不通过)|CS\d{4})/i,
+    /编译(?:检查|验证)?\s*(?:并且?|和|后|与)\s*(?:自动|直接)?修复|(?:确保|保证|直到|让).{0,20}(?:编译(?:成功|通过|无错)|通过编译|能(?:够)?编译)/,
+    /\b(?:fix|resolve|repair|correct|eliminate)\s+(?:(?:the|all|any|remaining|existing|current|project|pre-existing|C#|Unity)\s+)*(?:compil(?:e|er|ation)|build)\s+(?:errors?|failures?|issues?)\b/i,
+    /\b(?:compile|build)\s+(?:and|then)\s+(?:automatically\s+)?(?:fix|repair|resolve)\s+(?:any\s+|all\s+)?(?:errors?|issues?|failures?)\b|\b(?:ensure|make sure|get)\b.{0,32}\b(?:compiles|builds|to compile|to build)\b/i,
+  ];
+  const deny = /(?:不要|禁止|无需|不必|不用|别|不允许|不得|不)\s*(?:自动)?\s*(?:修复|修好|修正|解决|处理)|\b(?:do not|don['’]t|never|without|avoid)\s+(?:also\s+)?(?:fix|repair|resolv|correct)/i;
+  const limited = [
+    /仅限|(?:只|仅)(?:能|允许|可)?\s*(?:在|对|改|动|修改|更改|编写|更新|处理|调整|编辑|操作|修复(?!编译))/,
+    /(?:不要|禁止|不得|别|不能|不允许|不要再)\s*(?:动|改|修改|变更|触碰|编辑|碰)/,
+    /\b(?:only|exclusively)\s+(?:in|modify|edit|change|update|touch|alter|work on|fix(?!\s+(?:compil|build)))\b|\b(?:do not|don['’]t|never|avoid|without)\s+(?:touch|edit|chang|modif|alter|updat)/i,
+    /\b(?:limit|restrict|confine)\b.{0,32}\bto\b|\b(?:edit|modify|change|update|touch|fix)\b.{0,64}\bonly\b/i,
+  ];
+  const forbidden = deny.test(prose);
+  return {
+    ...(repair.some(pattern => pattern.test(prose)) && !forbidden ? { repairCompilation: true as const } : {}),
+    ...(forbidden || limited.some(pattern => pattern.test(prose)) ? { fixedChangeScope: true as const } : {}),
+  };
+}
+
 function explicitlyRequestsEditorWait(request: string): boolean {
   const prose = request
     .replace(/\`\`\`[\s\S]*?(?:\`\`\`|$)/g, " ")
@@ -130,26 +163,28 @@ export function explicitlyRequestsDesktopControl(request: string): boolean {
 function executeCompletionRequirement(context: RuntimeV2SubmissionContext, request: string): RuntimeV2CompletionRequirement | undefined {
   if (context.runtimeRunIntent !== "execute") return;
   const directive = context.effectiveCommandDirective;
-  const required = context.requiredCapabilities || [];
+  const required = context.requiredCapabilities || context.semanticIntent?.requiredCapabilities || [];
   const editorDiagnostics = isEditorDiagnosticRepairRequest(request);
   const selfControlOp = requestedRuntimeV2SelfControlOperation(request);
-  if (selfControlOp && !editorDiagnostics && directive?.kind !== "file_modify" &&
-      context.semanticWorkType !== "implement" && !required.includes("workspace_write")) {
-    return selfControlOp;
-  }
-  if (editorDiagnostics || context.semanticWorkType === "implement" || required.includes("workspace_write") ||
-      directive?.kind === "file_modify" || (!context.semanticWorkType && looksLikeExplicitWorkspaceMutationRequest(request))) {
-    return { kind: "workspace_change", ...(editorDiagnostics ? { editorDiagnostics: true } : {}),
+  const workspaceChange = editorDiagnostics || directive?.kind === "file_modify" ||
+    semanticOperationKind(context.semanticIntent?.workType, required) === "file_modify";
+  if (selfControlOp && !workspaceChange) return selfControlOp;
+  if (workspaceChange || (!context.semanticIntent && looksLikeExplicitWorkspaceMutationRequest(request))) {
+    const conditionalTargets = !editorDiagnostics && !context.executeAdmission && context.semanticIntent?.conditionalTargets;
+    return { kind: "workspace_change", ...(conditionalTargets ? { conditionalTargets } : {}),
+      ...unityEditorPreference(request), ...compilationRepairRequest(request), ...(editorDiagnostics ? { editorDiagnostics: true } : {}),
       ...(explicitlyRequestsEditorWait(request) ? { waitForEditorVerification: true } : {}) };
   }
   const exactCommand = explicitShellCommandFromRequest(request) || directive?.exactCommand;
   if (exactCommand) return { kind: "requested_operation", channel: "command", exactCommand };
-  if (directive?.kind === "git" && directive.action && directive.action !== "git") {
-    return { kind: "requested_operation", channel: "command", action: `git:${directive.action}` };
+  // A known command narrows the receipt required for completion. A semantic
+  // operation does not need a literal command to start inspecting the project.
+  const command = required.includes("command") && !directive?.action ? inferCommandDirective(request, "execute") : directive;
+  if (command?.kind === "git" && command.action && command.action !== "git") {
+    return { kind: "requested_operation", channel: "command", action: `git:${command.action}` };
   }
-  if (directive?.kind === "shell" && ["test", "build", "start"].includes(directive.action || "")) {
-    return { kind: "requested_operation", channel: "command",
-      ...(directive.action ? { action: directive.action } : {}) };
+  if (command?.kind === "shell" && command.action && ["test", "build", "start"].includes(command.action)) {
+    return { kind: "requested_operation", channel: "command", action: command.action };
   }
   if (directive?.kind === "unity" && directive.action === "editor_execute") {
     return { kind: "requested_operation", channel: "external", toolName: "execute_code", action: "execute" };
@@ -158,7 +193,11 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
     return { kind: "requested_operation", channel: "external", toolName: directive.target,
       ...(directive.action && !["tool_route", "mcp_context"].includes(directive.action) ? { action: directive.action } : {}) };
   }
-  return requestedRuntimeV2NetworkRead(request, required.includes("network")) || { kind: "unspecified" };
+  const network = requestedRuntimeV2NetworkRead(request, required.includes("network"));
+  if (network) return network;
+  if (required.includes("command")) return { kind: "requested_operation", channel: "command" };
+  if (required.includes("external_interaction")) return { kind: "requested_operation", channel: "external" };
+  return { kind: "unspecified" };
 }
 
 /**

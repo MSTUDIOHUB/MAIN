@@ -913,13 +913,13 @@ function FileViewerPanel({
 const MemoizedFileViewerPanel = React.memo(FileViewerPanel);
 
 interface FilePanelProps {
-  width: number;
   onStartResizing: (e: React.MouseEvent) => void;
 }
 
-export default function FilePanel({ width, onStartResizing }: FilePanelProps) {
+export default function FilePanel({ onStartResizing }: FilePanelProps) {
   const showFilePanel = useAppStore((s) => s.showFilePanel);
   const fileViewerPath = useAppStore((s) => s.fileViewerPath);
+  const width = useAppStore((s) => s.fileViewerPath ? s.fileViewerPanelWidth : s.workspaceTreePanelWidth);
   const fileViewerContent = useAppStore((s) => s.fileViewerContent);
   const fileViewerWindow = useAppStore((s) => s.fileViewerWindow);
   const fileViewerError = useAppStore((s) => s.fileViewerError);
@@ -979,19 +979,22 @@ export default function FilePanel({ width, onStartResizing }: FilePanelProps) {
   const description = fileViewerPath || workspaceName || currentWorkspace || (language === "zh" ? "查看当前工作区文件。" : "Browse the current workspace files.");
 
   return (
-    <>
-      <div
-        className="file-panel-resizer w-1 cursor-col-resize hover:bg-[#3f3f46] active:bg-[#555] z-20 transition-colors"
-        onMouseDown={onStartResizing}
-      />
       <aside
         data-testid="file-panel"
         data-workbench-panel="files"
         data-file-mode={fileViewerPath ? "viewer" : "tree"}
         data-file-language={fileViewerPath ? fileLang : undefined}
         className="file-panel-shell bg-[#000000] flex min-w-0 shrink-0 flex-col border-l border-r border-[#27272a] z-10"
-        style={{ "--file-panel-width": `${width}px` } as React.CSSProperties}
+        style={{ "--file-panel-width": width == null ? undefined : `${width}px` } as React.CSSProperties}
       >
+        <div
+          data-testid="file-panel-resizer"
+          className="file-panel-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={language === "zh" ? "调整文件面板宽度" : "Resize file panel"}
+          onMouseDown={onStartResizing}
+        />
         <div className="min-h-[56px] shrink-0 border-b border-[#27272a] bg-[#09090b] px-3 py-2 flex items-center justify-between gap-3">
           <div className="min-w-0 flex items-center gap-3">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#27272a] bg-[#050505] text-[#e4e4e7]">
@@ -1039,6 +1042,5 @@ export default function FilePanel({ width, onStartResizing }: FilePanelProps) {
           )}
         </div>
       </aside>
-    </>
   );
 }

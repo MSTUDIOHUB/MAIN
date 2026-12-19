@@ -1,5 +1,7 @@
 import { isChatContext, runtimeV2ChatToolNames } from "./readOnlyPolicy";
-import { type ToolDefinition } from "../../lib/toolSchemas";
+import { compilerRepairCandidates } from "../../lib/runtime-v2/compilerRepairScope";
+import { deriveUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
+import { READ_ONLY_SUBAGENT_ACCESS_MODES, READ_ONLY_SUBAGENT_TASK_KINDS, type ToolDefinition } from "../../lib/toolSchemas";
 import type { ToolCapabilityRegistry } from "../../lib/toolCapabilities";
 import { isWorkspaceMutationToolName, UNITY_CREATE_SCENE_TOOL } from "../../lib/workspaceMutationTools";
 import {
@@ -21,9 +23,9 @@ import {
   WORKSPACE_SESSION_READ_TOOL_NAMES,
   WORKSPACE_SESSION_WRITE_TOOL_NAMES,
 } from "../../lib/runtime-v2/workspaceReadPolicy";
-import { filterToCoreAndUnlockedTools } from "../../lib/toolSearch";
+import { filterToCoreAndUnlockedTools, TOOL_SEARCH_TOOL_NAME } from "../../lib/toolSearch";
 import { aggregateForCurrentTurn } from "./executionAggregate";
-import { ASK_USER_QUESTIONS, EXECUTION_QUESTION_TOOL } from "./executionQuestionControl";
+import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
   deriveRuntimeV2ExecutionContract,
@@ -40,9 +42,73 @@ const VALIDATION_TOOL_NAMES = new Set([
   "computer_use",
 ]);
 
+/** Project the request's actual child capabilities without changing the shared schema. */
+export function subagentSpawnTool(
+  source: ToolDefinition,
+  requiresProposal: boolean,
+  request?: RuntimeV2Command["payload"],
+): ToolDefinition {
+  if (source.function.name !== "spawn_subagent") return source;
+  const implementationAllowed = request?.modelImplementationAllowed === true &&
+    (request.mode === "execute" || request.mode === "validate");
+  const parameters = source.function.parameters;
+  const properties = { ...parameters.properties };
+  const readDescription = "Delegate one focused read-only question about the assigned files, even before you read them. The child returns findings in parallel. You handle the edits.";
+  if (!implementationAllowed) properties.objective = {
+    type: "string", description: "只读调查或复核的问题。子任务返回有依据的结论，文件修改由父任务完成。",
+  };
+  if (requiresProposal && !implementationAllowed && request?.modelDelegationAllowed === true &&
+      !(Array.isArray(request.delegationHints) && request.delegationHints.length)) {
+    const { required_paths, objective } = properties;
+    return { ...source, function: {
+      ...source.function,
+      description: readDescription,
+      parameters: { ...parameters, properties: { required_paths, objective }, additionalProperties: false },
+    } };
+  }
+  if (requiresProposal) {
+    // The scheduler derives the task key from the selected scope. Leave only
+    // fields the parent can actually use in a proposal for this turn.
+    for (const key of ["task_key", "scope", "depends_on", "delegation_reason", "independent_review_of", "goal_slice_id"]) {
+      delete properties[key];
+    }
+    if (request && !(Array.isArray(request.delegationHints) && request.delegationHints.length)) delete properties.evidence_refs;
+    if (!implementationAllowed && !(Array.isArray(request?.delegationSourceTargets) && request.delegationSourceTargets.length)) {
+      delete properties.parent_paths;
+    }
+  }
+  if (!implementationAllowed) {
+    delete properties.implementation_operation;
+    delete properties.implementation_plan;
+    properties.task_kind = { type: "string", enum: [...READ_ONLY_SUBAGENT_TASK_KINDS] };
+    properties.access_mode = { type: "string", enum: [...READ_ONLY_SUBAGENT_ACCESS_MODES] };
+  } else {
+    properties.success_criteria = { type: "string", description: "独立文件的实现任务可沿用匹配的契约项或已批准步骤的验收标准。" };
+  }
+  return { ...source, function: {
+    ...source.function,
+    description: [
+      implementationAllowed
+        ? 'Delegate an independent read or staged edit. For an edit include task_kind="implement", access_mode="write", required_paths (one pending file), implementation_operation, implementation_plan and parent_work (what you will do on a different file). Join before validation.'
+        : readDescription,
+      requiresProposal
+        ? "Pass objective and required_paths, e.g. a dependency check on another component."
+        : "A planning child explicitly required by the user must be joined before submitting the WorkPlan.",
+    ].join(" "),
+    parameters: {
+      ...parameters,
+      required: requiresProposal && implementationAllowed
+        ? ["task_kind", "access_mode", "required_paths", "parent_work", "objective"]
+        : parameters.required,
+      properties,
+    },
+  } };
+}
+
 function runtimeV2CollaborationProviderToolNames(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
   readonly command: RuntimeV2Command;
+  readonly actionWindow?: RuntimeV2ProviderActionWindow | null;
 }): ReadonlySet<string> {
   const names = new Set<string>();
   const mode = String(input.command.payload.mode || "").trim();
@@ -63,16 +129,10 @@ function runtimeV2CollaborationProviderToolNames(input: {
   if (mode === "chat" || !hasWorkspace || isChatContext(input.ports)) {
     return names;
   }
-  if (runtimeV2CanAdvertiseSubagentSpawn(input.command.payload)) names.add("spawn_subagent");
+  const freshProposalDuringRecovery = input.actionWindow && input.command.payload.modelDelegationAllowed === true;
+  if (!freshProposalDuringRecovery && runtimeV2CanAdvertiseSubagentSpawn(input.command.payload)) names.add("spawn_subagent");
   if (active.length > 0) names.add("wait_subagents");
   return names;
-}
-
-/** A catalog search can reflect collaboration already exposed to its parent request. */
-export function runtimeV2CollaborationDiscoveryToolNames(ports: RuntimeV2ExecutionPortsInput, runId: string): ReadonlySet<string> {
-  const request = [...(aggregateForCurrentTurn(ports)?.events || [])].reverse().find(event =>
-    event.type === "command.scheduled" && event.run.runId === runId && event.command.kind === "request_model");
-  return request?.type === "command.scheduled" ? runtimeV2CollaborationProviderToolNames({ ports, command: request.command }) : new Set();
 }
 
 /**
@@ -84,6 +144,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
   readonly command: RuntimeV2Command;
   readonly available: readonly ToolDefinition[];
+  readonly discovery?: boolean;
   readonly capabilityRegistry?: ToolCapabilityRegistry;
   readonly actionWindow?: RuntimeV2ProviderActionWindow | null;
   readonly correctiveSourceTargets?: readonly string[];
@@ -115,6 +176,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       risk === "destructive";
   };
   const collaboration = runtimeV2CollaborationProviderToolNames(input);
+  const available = input.command.payload.modelDelegationAllowed === true
+    ? input.available.map(tool => subagentSpawnTool(tool, true, input.command.payload)) : input.available;
   const aggregate = typeof input.ports.get === "function"
     ? aggregateForCurrentTurn(input.ports)
     : null;
@@ -149,7 +212,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     );
   }
   if (mode === "analyze") {
-    const readCandidates = !String(input.ports.context.runWorkspace || "").trim()
+    const readCandidates = !hasWorkspace
       ? input.available.filter((definition) => {
           const name = definition.function.name;
           return RUNTIME_V2_ATTACHMENT_READ_TOOL_NAMES.has(name) ||
@@ -158,9 +221,10 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
             RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(name) ||
             isMcpObservation(name);
         })
-      : input.available.filter((definition) => {
+      : available.filter((definition) => {
           const name = definition.function.name;
           return RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES.has(name) ||
+            name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME ||
             WORKSPACE_SESSION_READ_TOOL_NAMES.has(name) ||
             knowledgeTool(name) ||
             RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(name) ||
@@ -168,12 +232,12 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
             isMcpObservation(name) || isBoundEditorObservation(name) ||
             collaboration.has(name);
         });
-    return filterToCoreAndUnlockedTools(readCandidates, {
+    return input.discovery ? readCandidates : filterToCoreAndUnlockedTools(readCandidates, {
       sessionKey,
       prompt: objectiveText,
       // Runtime admission already checked collaboration, capacity and runway.
       // Tool discovery must not hide that admitted capability from this request.
-      alwaysInclude: new Set([...collaboration, ...globalNetworkTools, ...activeKnowledgeTools, ...visibleObservations,
+      alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, ...globalNetworkTools, ...activeKnowledgeTools, ...visibleObservations,
         ...(hasWorkspace && !input.ports.context.turnInputContextSignals?.mentionedFilePaths?.length &&
             !input.ports.context.turnInputContextSignals?.attachedFilePaths?.length ? ["get_project_skeleton"] : [])]),
     });
@@ -187,8 +251,10 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const unitySceneApproved = aggregate?.workPlan?.status === "approved" &&
     aggregate.sealedWorkPlan?.draft.steps.some(step => step.operation === "create" &&
       step.targets.some(target => target.endsWith(".unity")));
-  const executeCandidates = input.available.filter((definition) => {
+  const executeCandidates = available.filter((definition) => {
     const name = definition.function.name;
+    if (name === ASK_USER_QUESTIONS) return (mode === "execute" || mode === "validate") &&
+      (aggregate?.strategy === "execute" || aggregate?.workPlan?.status === "approved");
     if (name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) return mode === "execute";
     if (name === UNITY_CREATE_SCENE_TOOL) return unitySceneApproved === true;
     if (name === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME) return hasCompletedReviewSubagent;
@@ -214,22 +280,35 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const contractDeleteTargets = contract
     ? [...new Set(contract.changes.filter(change => change.operation === "delete").flatMap(change => change.targets))]
     : [];
-  const selected = filterToCoreAndUnlockedTools(executeCandidates, {
+  const selected = input.discovery ? executeCandidates : filterToCoreAndUnlockedTools(executeCandidates, {
     sessionKey,
     prompt: objectiveText,
-    alwaysInclude: new Set([...collaboration, ...(aggregate?.strategy === "execute" ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME] : []),
+    alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
+      ...(contract ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
       ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
       ...globalNetworkTools, ...activeKnowledgeTools,
       ...visibleObservations, ...executeCandidates.map(tool => tool.function.name).filter(isMcpEffect),
-      ...(contractDeleteTargets.length > 0 ? ["delete_workspace_path"] : []),
       ...(executeCandidates.some(tool => tool.function.name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) ? [ENABLE_UNITY_OFFICIAL_MCP_TOOL] : []),
       ...(unitySceneApproved ? [UNITY_CREATE_SCENE_TOOL] : [])]),
   });
   const contractMutationTargets = runtimeV2ExecutionContractMutationTargets(contract);
-  const definitions = selected.filter(definition => definition.function.name !== ASK_USER_QUESTIONS && (!contract || (
+  return selected.filter(definition => !contract || (
     definition.function.name === "delete_workspace_path" ? contractDeleteTargets.length > 0
       : contractMutationTargets.length > 0 || !isWorkspaceMutationToolName(definition.function.name)
-  ))).map((definition) => {
+  )).map((definition) => {
+    if (definition.function.name === TOOL_SEARCH_TOOL_NAME && !input.discovery) {
+      const deferred = (name: string) => executeCandidates.some(
+        tool => tool.function.name === name && !selected.includes(tool),
+      );
+      const hints = [
+        deferred(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) && "record_execution_contract defines checks and changes for staged delegation",
+        deferred(ASK_USER_QUESTIONS) && "ask_user_questions resolves user decisions",
+      ].filter(Boolean);
+      if (!hints.length) return definition;
+      return { ...definition, function: { ...definition.function,
+        description: definition.function.description + " Optional tools include " + hints.join(", ") + ".",
+      } };
+    }
     if (contract && isWorkspaceMutationToolName(definition.function.name) && definition.function.parameters.properties?.path) {
       const contractedDelete = definition.function.name === "delete_workspace_path";
       return {
@@ -247,6 +326,18 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
         },
       };
     }
+    if (definition.function.name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME && contract && aggregate) {
+      const repairs = compilerRepairCandidates(aggregate, deriveUnityCompilation(aggregate)).filter(item => item.ready);
+      if (repairs.length) {
+        const parameters = definition.function.parameters;
+        return { ...definition, function: { ...definition.function,
+          description: definition.function.description + " To append one diagnosed C# repair and keep all earlier changes and validators, supply ONLY repair_target and revision_reason. Full revisions must still supply all contract fields.",
+          parameters: { ...parameters, required: ["revision_reason"], properties: { ...parameters.properties,
+            repair_target: { type: "string", enum: repairs.map(item => item.path), description: "Append one in-scope source repair for this exact diagnostic." },
+          } },
+        } };
+      }
+    }
     if (definition.function.name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME &&
       aggregate?.objective.acceptanceEvidenceRequirements?.some(requirement =>
         requirement === "behavioral" || requirement === "interaction"
@@ -263,59 +354,25 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
         },
       };
     }
-    if (mode !== "validate" || definition.function.name !== "run_command") return definition;
-    const sealedCommand = input.actionWindow === "validation_handoff"
-      ? String(input.correctiveValidationCommand || "").trim()
-      : "";
+    if (mode !== "validate" || definition.function.name !== "run_command" ||
+        input.actionWindow !== "validation_handoff") return definition;
+    const sealedCommand = String(input.correctiveValidationCommand || "").trim();
+    if (!sealedCommand) return definition;
+    const { parameters } = definition.function;
     return {
       ...definition,
       function: {
         ...definition.function,
-        description: `${definition.function.description} Still-needed authorized ordinary shell actions remain available; they do not discharge file validation debt.`,
-        ...(sealedCommand ? {
-          parameters: {
-            ...definition.function.parameters,
-            properties: {
-              ...definition.function.parameters.properties,
-              command: {
-                ...(definition.function.parameters.properties?.command || {}),
-                enum: [sealedCommand],
-              },
-            },
+        parameters: {
+          ...parameters,
+          properties: {
+            ...parameters.properties,
+            command: { ...parameters.properties?.command, enum: [sealedCommand] },
           },
-        } : {}),
+        },
       },
     };
   });
-  if ((mode === "execute" || mode === "validate") &&
-      (aggregate?.strategy === "execute" || aggregate?.workPlan?.status === "approved")) {
-    definitions.push(EXECUTION_QUESTION_TOOL);
-  }
-  return definitions;
-}
-
-/**
- * Source-only pressure may prioritize an available mutation, but cannot revoke
- * reads or turn the observed files into mandatory mutation targets.
- */
-export function prioritizeRuntimeV2ProviderToolDefinitions(input: {
-  readonly command: RuntimeV2Command;
-  readonly tools: readonly ToolDefinition[];
-  readonly hasMaterializedSourceEvidence: boolean;
-  readonly preserveOrderForPrefixCache?: boolean;
-}): ToolDefinition[] {
-  const pressure = input.command.payload.effectPressure as { reason?: string } | undefined;
-  if (
-    input.preserveOrderForPrefixCache ||
-    !input.hasMaterializedSourceEvidence ||
-    pressure?.reason !== "source_only_frontier"
-  ) {
-    return [...input.tools];
-  }
-  return [
-    ...input.tools.filter((tool) => isWorkspaceMutationToolName(tool.function.name)),
-    ...input.tools.filter((tool) => !isWorkspaceMutationToolName(tool.function.name)),
-  ];
 }
 
 export {

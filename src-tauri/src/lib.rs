@@ -65,6 +65,7 @@ pub mod skill_packages;
 mod source_navigation;
 #[doc(hidden)]
 pub use source_navigation::read_source_navigation_for_harness;
+mod system_memory;
 pub mod task_graph;
 mod terminal_credentials;
 pub mod trusted_execution;
@@ -4357,23 +4358,64 @@ fn get_file_metadata(
     })
 }
 
-fn observe_missing_workspace_paths(workspace: &Path, paths: &[String]) -> Vec<String> {
-    paths.iter().take(32).filter_map(|path| {
-        let trusted = trusted_execution::resolve_workspace_path(
-            workspace, path, trusted_execution::WorkspacePathMode::AllowMissing,
-        ).ok()?;
-        match fs::symlink_metadata(trusted.path()) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(path.clone()),
-            _ => None,
-        }
-    }).collect()
+const WORKSPACE_VERSION_BYTE_LIMIT: u64 = 16 * 1024 * 1024;
+
+fn workspace_content_version(file: File) -> std::io::Result<Option<String>> {
+    let mut hash = Sha256::new();
+    let size = std::io::copy(&mut file.take(WORKSPACE_VERSION_BYTE_LIMIT + 1), &mut hash)?;
+    Ok((size <= WORKSPACE_VERSION_BYTE_LIMIT).then(|| format!("sha256-{:x}", hash.finalize())))
+}
+
+/// Positive observations only. Inaccessible or ambiguous entries stay unknown.
+#[doc(hidden)]
+pub fn observe_workspace_versions(
+    workspace: &Path,
+    paths: &[String],
+    include_present: bool,
+) -> Vec<(String, String)> {
+    paths
+        .iter()
+        .take(32)
+        .filter_map(|path| {
+            let trusted = trusted_execution::resolve_workspace_path(
+                workspace,
+                path,
+                trusted_execution::WorkspacePathMode::AllowMissing,
+            )
+            .ok()?;
+            let version = match fs::symlink_metadata(trusted.path()) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => "deleted".into(),
+                Ok(meta) if include_present && meta.is_file() => {
+                    let file = open_regular_workspace_file(path, workspace).ok()?;
+                    workspace_content_version(file).ok()??
+                }
+                _ => return None,
+            };
+            Some((path.clone(), version))
+        })
+        .collect()
+}
+
+#[tauri::command]
+async fn observe_worktree_versions(
+    workspace: String,
+    paths: Vec<String>,
+) -> Result<Vec<(String, String)>, String> {
+    run_file_read_io(move || {
+        let workspace = canonicalize_workspace_dir(&workspace)?;
+        Ok(observe_workspace_versions(&workspace, &paths, true))
+    })
+    .await
 }
 
 #[tauri::command]
 async fn observe_worktree_absence(workspace: String, paths: Vec<String>) -> Result<Vec<String>, String> {
     run_file_read_io(move || {
         let workspace = canonicalize_workspace_dir(&workspace)?;
-        Ok(observe_missing_workspace_paths(&workspace, &paths))
+        Ok(observe_workspace_versions(&workspace, &paths, false)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect())
     }).await
 }
 
@@ -4577,6 +4619,7 @@ fn write_file(
     path: String,
     content: String,
     workspace: Option<String>,
+    expected_version: Option<String>,
 ) -> Result<(), String> {
     let _lock = get_workspace_write_lock().lock().unwrap();
     let workspace = resolve_workspace_root(&state, workspace)?;
@@ -4591,7 +4634,43 @@ fn write_file(
     if real_path.is_dir() {
         return Err("write_file 目标是目录，无法写入".to_string());
     }
+    if let Some(expected) = expected_version {
+        return replace_workspace_file_if_current(real_path, content, &workspace, &expected);
+    }
     fs::write(real_path, content).map_err(|e| format!("写入文件失败: {e}"))
+}
+
+// Edits and their rollback check the expected bytes under the same write
+// lock, after staging the replacement and immediately before swapping it.
+fn replace_workspace_file_if_current(
+    target: PathBuf,
+    content: String,
+    workspace: &Path,
+    expected: &str,
+) -> Result<(), String> {
+    write_file_atomic_resolved(target.clone(), content, workspace, |staged| {
+        let changed = "WORKSPACE_WRITE_SOURCE_CHANGED: File changed after review.";
+        if revalidate_existing_write_path(&target, workspace).as_ref() != Ok(&target) {
+            return Err(changed.to_owned());
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&target)
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => changed.to_owned(),
+                _ => e.to_string(),
+            })?;
+        let permissions = file.metadata().map_err(|e| e.to_string())?.permissions();
+        if workspace_content_version(file)
+            .map_err(|e| e.to_string())?
+            .as_deref()
+            != Some(expected)
+        {
+            return Err(changed.to_owned());
+        }
+        fs::set_permissions(staged, permissions).map_err(|e| e.to_string())
+    })
 }
 
 #[tauri::command]
@@ -4652,7 +4731,7 @@ fn write_file_atomic(
     if real_path.is_dir() {
         return Err("write_file_atomic 目标是目录，无法写入".to_string());
     }
-    write_file_atomic_resolved(real_path, content, &workspace, || Ok(()))
+    write_file_atomic_resolved(real_path, content, &workspace, |_| Ok(()))
 }
 
 fn write_file_atomic_resolved<F>(
@@ -4662,7 +4741,7 @@ fn write_file_atomic_resolved<F>(
     before_swap: F,
 ) -> Result<(), String>
 where
-    F: FnOnce() -> Result<(), String>,
+    F: FnOnce(&Path) -> Result<(), String>,
 {
     let parent = real_path
         .parent()
@@ -4701,7 +4780,7 @@ where
             return Err(error);
         }
     };
-    if let Err(error) = before_swap() {
+    if let Err(error) = before_swap(&temp_path) {
         let _ = fs::remove_file(&temp_path);
         return Err(error);
     }
@@ -4841,7 +4920,7 @@ pub fn commit_project_init_in_workspace(
 
     let expected_path = reviewed.target_path.clone();
     let expected_version = reviewed.content_version.clone();
-    write_file_atomic_resolved(target_path, content, workspace, || {
+    write_file_atomic_resolved(target_path, content, workspace, |_| {
         // Re-read at the final safe boundary, after the temporary file is
         // complete but before replacing the reviewed target.
         let latest = inspect_project_init_target_in_workspace(workspace)?;
@@ -6473,13 +6552,21 @@ async fn glob_search(
 ) -> Result<Vec<String>, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
     run_file_read_io(move || {
-        if source_search == Some(true) {
-            source_glob_search(&workspace, &pattern)
-        } else {
-            glob_search_in_workspace(&workspace, &pattern)
-        }
+        search_workspace_paths(&workspace, &pattern, source_search == Some(true))
     })
     .await
+}
+
+pub fn search_workspace_paths(
+    workspace: &Path,
+    pattern: &str,
+    source_search: bool,
+) -> Result<Vec<String>, String> {
+    if source_search {
+        source_glob_search(workspace, pattern)
+    } else {
+        glob_search_in_workspace(workspace, pattern)
+    }
 }
 
 fn glob_search_in_workspace(workspace: &Path, pattern: &str) -> Result<Vec<String>, String> {
@@ -6587,7 +6674,11 @@ async fn grep_search(
     run_file_read_io(move || grep_search_in_workspace(&workspace, &query, &path)).await
 }
 
-fn grep_search_in_workspace(workspace: &Path, query: &str, path: &str) -> Result<String, String> {
+pub fn grep_search_in_workspace(
+    workspace: &Path,
+    query: &str,
+    path: &str,
+) -> Result<String, String> {
     let regex = Regex::new(query).map_err(|e| format!("无效正则表达式: {e}"))?;
     let target = resolve_existing_path(path, workspace)?;
 
@@ -7517,15 +7608,7 @@ pub fn inspect_workspace_shell_permission(
 
 #[tauri::command]
 fn get_system_memory() -> Result<serde_json::Value, String> {
-    use sysinfo::System;
-    let mut sys = System::new();
-    sys.refresh_memory();
-    Ok(serde_json::json!({
-        "total_gb": (sys.total_memory() as f64 / 1073741824.0 * 10.0).round() / 10.0,
-        "available_gb": (sys.available_memory() as f64 / 1073741824.0 * 10.0).round() / 10.0,
-        "total_bytes": sys.total_memory(),
-        "available_bytes": sys.available_memory(),
-    }))
+    Ok(system_memory::snapshot())
 }
 
 // region: 云端账号 OAuth 登录与安全存储
@@ -14313,6 +14396,7 @@ pub fn run() {
             get_file_metadata,
             workspace_file_assertions::assert_workspace_files,
             observe_worktree_absence,
+            observe_worktree_versions,
             inspect_project_init_target,
             commit_project_init,
             open_file_external,
@@ -14394,8 +14478,10 @@ pub fn run() {
             canvas_impact::canvas_dependency_graph,
             canvas_structure::canvas_code_structure,
             unity_editor::canvas_editmode::canvas_run_editmode,
+            canvas_store::list_canvas_boards,
             canvas_store::load_canvas_board,
             canvas_store::save_canvas_board,
+            canvas_store::delete_canvas_board,
             canvas_store::read_canvas_image,
             canvas_assets::ingest_canvas_asset_file,
             canvas_assets::ingest_canvas_asset_bytes,
@@ -15629,6 +15715,37 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
     }
 
     #[test]
+    fn patch_replacement_requires_the_observed_bytes_for_edit_and_rollback() {
+        let workspace = make_temp_workspace("patch-write-guard");
+        let target = workspace.join("name.txt");
+        let _lock = super::get_workspace_write_lock().lock().unwrap();
+        let original = "original\r\n";
+        let patched = "new\n";
+        let replace = |expected: &str, next: &str| {
+            super::replace_workspace_file_if_current(
+                target.clone(),
+                next.into(),
+                &workspace,
+                &super::project_init_content_version(expected),
+            )
+        };
+        fs::write(&target, original).unwrap();
+        let permissions = fs::metadata(&target).unwrap().permissions();
+        assert!(replace("original\n", patched).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+        replace(original, patched).unwrap();
+        assert_eq!(fs::metadata(&target).unwrap().permissions(), permissions);
+        replace(patched, original).unwrap();
+        fs::write(&target, "other").unwrap();
+        assert!(replace(patched, original).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "other");
+        fs::remove_file(&target).unwrap();
+        assert!(replace(patched, original).is_err());
+        assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
+        fs::remove_dir_all(&workspace).unwrap();
+    }
+
+    #[test]
     fn workspace_delete_checks_reviewed_version_under_the_write_lock() {
         use sha2::{Digest, Sha256};
 
@@ -16766,7 +16883,38 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
         let mut paths = vec!["Assets/Removed.cs".into(), "Assets/Existing.cs".into(), "../outside.cs".into()];
         #[cfg(unix)]
         paths.push("Assets/BrokenLink.cs".into());
-        assert_eq!(super::observe_missing_workspace_paths(&root, &paths), ["Assets/Removed.cs"]);
+        paths.push("Assets/Gone/Parser.cs".into());
+        let missing = vec![
+            ("Assets/Removed.cs".into(), "deleted".into()),
+            ("Assets/Gone/Parser.cs".into(), "deleted".into()),
+        ];
+        assert_eq!(
+            super::observe_workspace_versions(&root, &paths, false),
+            missing
+        );
+        let mut expected = missing;
+        expected.insert(
+            1,
+            (
+                "Assets/Existing.cs".into(),
+                format!(
+                    "sha256-{:x}",
+                    <sha2::Sha256 as sha2::Digest>::digest(b"class Existing {}")
+                ),
+            ),
+        );
+        assert_eq!(
+            super::observe_workspace_versions(&root, &paths, true),
+            expected
+        );
+        fs::rename(
+            root.join("Assets/Existing.cs"),
+            root.join("Assets/Removed.cs"),
+        )
+        .unwrap();
+        let moved = super::observe_workspace_versions(&root, &paths, true);
+        assert_eq!(moved[0].1, expected[1].1);
+        assert_eq!(moved[1].1, "deleted");
     }
 
     #[test]

@@ -1,12 +1,12 @@
 # `/规则`、计划访谈与项目基线
 
-更新时间：2026-11-25
+维护时先区分用户要求的规则草稿、可选的自动摘要和供模型查阅的项目事实。只有前两项涉及 `AGENTS.md` 的写入。一般代码修改可以直接执行，无需先生成规则、访谈或计划。
 
 ## 用户入口
 
 Composer 的中文 `/` 菜单提供 `/计划`、`/问我` 和 `/规则`。`/grill-me` 也可启动访谈。`/rules` 与旧 `/init` 是 `/规则` 的兼容别名，可跟自然语言要求。旧 `--refresh` 仍可解析，但不再触发本地确定性事实快照流程。
 
-`/规则` 会创建正常的用户 Turn 与 Plan Run：先调查当前项目及根目录 `AGENTS.md`，再通过 ExecutionCapsule 询问会影响规则的关键约束，随后由模型起草规则文档。访谈结束保存草稿，并打开可编辑正文及 diff 的审阅窗口。只有确认保存才通过固定目标的 CAS IPC 写入根目录 `AGENTS.md`。
+`/规则` 通过正常的用户 Turn 与 Plan Run 调查当前项目及根目录 `AGENTS.md`，通过 ExecutionCapsule 询问会影响规则的关键约束，由模型起草规则文档。访谈结束保存草稿，并打开可编辑正文及 diff 的审阅窗口。只有确认保存才通过专用 IPC 核对目标与原版本并写入根目录 `AGENTS.md`。
 
 工作区中的普通 `/计划` 直接进入 WorkPlan 调查，遇到有实质影响的取舍时可以询问。`/问我` 或在计划请求中明确要求先访谈时，进入需要记录用户回答的访谈流程。概念方案可以保存为计划文档。项目会话中的可执行 WorkPlan 仍须满足源码、依赖和验收要求，并另行批准执行。
 
@@ -16,7 +16,7 @@ Composer 的中文 `/` 菜单提供 `/计划`、`/问我` 和 `/规则`。`/gril
 
 问题通过 canonical `run.paused` 保存；验证后的答案通过 `run.decision_recorded` 持久化，成功保存后才恢复原 Run。重启不会新建一个访谈 Run，也不会将确认转换成 WorkPlan 批准。admission 后尚未开始 Run、已提问未回答、已回答尚未恢复等边界都从同一 ledger 恢复。
 
-前轮可见对话从当前 Session 的已有 durable conversation 投影进入同一模型 messages；当前 Run 的工具回执、问题与答案从 ledger 恢复。所有内容继续使用现有 provider 上下文预算，没有另一份 modelContext 状态。safe reads 在调查及追问期间保持可用；必要子任务须真实 join。
+前轮可见对话从当前会话的持久化记录进入模型消息，当前 Run 的工具回执、问题与答案从事件记录恢复。所有内容共用模型请求的上下文预算。调查和追问期间可继续进行已授权的安全读取。若完成任务依赖子任务结果，需实际取得该结果。
 
 ## 计划文档
 
@@ -36,15 +36,23 @@ Composer 的中文 `/` 菜单提供 `/计划`、`/问我` 和 `/规则`。`/gril
 
 现有 `AGENTS.md` 的人工内容是调查依据，模型须保留尚未被用户改变的规则。具备同一工作区的基线时，运行时生成或更新 MAIN 管理的摘要段落。确认写入始终使用根 `AGENTS.md` 作为目标。
 
-## 指令、知识与事实仍分层
+### 可选的自动摘要
 
-每个 Workspace Turn 继续读取 live workspace instructions 和确定性项目 baseline。已接纳 Run 的 `workspaceInstructionContext`（包括显式空字符串）封存在 admission 事实中，多轮 Plan、父执行与 child 使用同一快照；后续新 Turn 才读取新规则。
+用户可在当前工作区的设置中开启“自动更新项目规则摘要”。`src/components/ManagedProjectRulesSettings.tsx` 先展示确定性差异，经用户确认后保存受管区块的摘要值及语言。以后 `src/store/useAppStore.ts` 中的 `refreshManagedProjectRules` 委托 `src/lib/projectInit.ts` 的 `refreshApprovedProjectInitBlock` 核对区块摘要和当前工作区，只刷新原先获准的 MAIN 区块，保留区块外人工内容。受管区块被手动改过、标记失效或无法安全更新时提示重新审阅。关闭此设置会撤销自动更新偏好。
+
+## 按需加载项目上下文
+
+`src/store/submitAsyncWorkflowRun.ts` 按本轮意图、已接纳能力和可复用的计划上下文选择读取范围。普通聊天可以跳过工作区准备，已限定范围的代码读取可跳过完整基线。禁止读取或要求逐次批准时，启动阶段不得代替已授权工具预取受限内容。排查上下文缺失时，先核对 `prepareWorkspace`、`includeProjectBaseline`、`deferWorkspaceReads` 与 `refreshWorkspaceAdmission`。
+
+已接纳 Run 的 `workspaceInstructionContext`（包括显式空字符串）保存在本轮接纳记录中。多轮 Plan、父执行与子任务共享该快照，后续符合条件的新 Turn 才会加载更新后的指令。
 
 baseline 包含 canonical workspace、manifest/lockfile/config 的路径与 hash、声明脚本及有界浅层拓扑；不包含模型推断、源码全文或验证成功结论。它为调查提供事实，不是规则、权限或源码修改租约。
 
 个人知识库只来自当前消息显式选用的版本化引用，独立保存在 `knowledgeContext`。Plan 可用知识检索工具扩读原 scope；空、过期或错误 scope 不回退到整个知识库。引用与完整有界 JSON 一起保留，知识结果只记为参考工具观察，不成为工作区源码租约、执行审批或验收证据。
 
-## 核心回归
+## 按改动选择回归
+
+以下 Node 用例位于 `tests/node/`。例如修改受管区块时可先跑 `node --test tests/node/project-init.test.mjs tests/node/project-init-ipc.test.mjs`。修改项目事实识别或命令推荐时，对照 `project-baseline.test.mjs` 和 `project-validation-options.test.mjs`。
 
 - `plan-interview-production.test.mjs`：真实 Plan producer、结构化回答、同 Run 多轮与 JSON 冷恢复、无项目文档、规则原版本捕获、独立 WorkPlan 审批、admit-only 中断恢复、前文与冻结规则。
 - `user-questions.test.mjs` / `runtime-v2-user-questionnaire.test.mjs`：稳定 ID、基数、自由文本、过期和非法答案、canonical replay。

@@ -10,6 +10,7 @@ import {
   resolveRuntimeEngineVersion,
 } from "../lib/runtimeEngineSelection";
 import { computeRuntimeContextBudget, resolveRuntimeContextBudget } from "../lib/runtimeContextBudget";
+import { refreshModelLaneMemorySnapshot } from "../lib/modelLaneCoordinator";
 import { runSubmitRuntimeV2Chat } from "./runtimeV2/chatRunner";
 import { runSubmitRuntimeV2Execute } from "./runtimeV2/executeRunner";
 import { runSubmitRuntimeV2Plan } from "./runtimeV2/planRunner";
@@ -71,10 +72,10 @@ export async function runSubmitRuntime(
   const clarification = await handleRuntimeV2IntentClarification({ ...input, persistSessionRecord: input.persistSessionRecord || saveProjectSession }, runtimeV2RunnerKind);
   if (clarification) return clarification;
   const runtimeConfig = input.get().config || {};
-  const runtimeContextBudgetPromise = runtimeV2RunnerKind === "chat" && input.context.preparedChatAnswer && !boundPresetId
+  const runtimeContextBudgetPromise = runtimeConfig.activeProfile === "local" && runtimeV2RunnerKind === "chat" && input.context.preparedChatAnswer && !boundPresetId
     ? computeRuntimeContextBudget({ configuredContextLimit: runtimeConfig.local?.contextLimit, providerContextLimit: null,
       modelLoaded: null, availableMemoryBytes: null })
-    : resolveRuntimeContextBudget(runtimeConfig);
+    : resolveRuntimeContextBudget(runtimeConfig, { getSystemMemory: refreshModelLaneMemorySnapshot });
   const rawExplicitReferences =
     input.context.knowledgeReferences || input.context.options?.knowledgeReferencesSnapshot || [];
   const explicitReferences = normalizeKnowledgeReferences(rawExplicitReferences);
@@ -136,7 +137,7 @@ export async function runSubmitRuntime(
     runId: input.context.harnessRunId,
     runnerKind: runtimeV2RunnerKind,
     runtimeIntent: input.context.runtimeRunIntent,
-    semanticWorkType: input.context.semanticWorkType,
+    semanticWorkType: input.context.semanticIntent?.workType,
     requiredCapabilities: input.context.requiredCapabilities,
     directiveKind: input.context.effectiveCommandDirective?.kind,
     profile: input.get().config?.activeProfile === "cloud"

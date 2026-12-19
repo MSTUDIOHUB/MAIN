@@ -4,6 +4,9 @@ export const RUNTIME_V2_CHECKPOINT_SCHEMA_VERSION = "turn-runtime-checkpoint.v5"
 export const RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN = "runtime_direct_contract_review" as const;
 export const RUNTIME_V2_PROVIDER_VISIBLE_TEXT_LIMIT = 32_000;
 
+export const RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS = 4_000;
+export const RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS = 6;
+
 export type RuntimeEngineVersion = "legacy" | typeof RUNTIME_V2_ENGINE_VERSION;
 
 export type RuntimeV2Strategy = "chat" | "analyze" | "plan" | "execute";
@@ -104,11 +107,13 @@ export interface RuntimeV2RunIdentity {
 }
 
 export type RuntimeV2CompletionRequirement =
-  | { readonly kind: "workspace_change"; readonly editorDiagnostics?: true; readonly waitForEditorVerification?: true }
+  | { readonly kind: "workspace_change"; readonly conditionalTargets?: readonly string[]; readonly editorDiagnostics?: true; readonly waitForEditorVerification?: true; readonly avoidUnityEditor?: true; readonly requireUnityEditor?: true;
+      readonly repairCompilation?: true; readonly fixedChangeScope?: true }
   | { readonly kind: "requested_operation"; readonly channel: "command" | "external";
       readonly exactCommand?: string; readonly toolName?: string; readonly action?: string }
   | { readonly kind: "requested_operation"; readonly channel: "network";
-      readonly toolName: "web_search" | "web_fetch"; readonly targetUrls?: readonly string[] }
+      /** Omitted when web access is a means to answer, not a requested operation on a particular source. */
+      readonly toolName?: "web_search" | "web_fetch"; readonly targetUrls?: readonly string[] }
   | { readonly kind: "unspecified" };
 
 export type RuntimeV2ToolEffectKind = "observation" | "workspace_change" | "external_operation";
@@ -328,6 +333,16 @@ export type RuntimeV2SubagentStatus =
   | "degraded"
   | "failed"
   | "canceled";
+
+export type RuntimeV2SubagentResourceReason =
+  | "memory_reserve"
+  | "memory_probe_unavailable"
+  | "memory_pressure_warning"
+  | "memory_pressure_critical"
+  | "critical_memory_threshold"
+  | "provider_memory_allocation_failed"
+  | "provider_concurrency_limit"
+  | "lane_full";
 
 /** Bounded child contract available throughout the parent lifecycle.
  * Investigation jobs are read-only. An implement job may stage one mutation

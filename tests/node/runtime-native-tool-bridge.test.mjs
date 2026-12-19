@@ -107,3 +107,26 @@ test("headless Rust host preserves production approval, path boundaries, exit co
   assert.equal(invoke("save_project_session", { session: { id: 17, storageRevision: 0 } }).ok, false);
   assert.equal(invoke("load_project_session", { sessionId: 17 }).body.storageRevision, 1);
 });
+test("production searches use current native file matches, regex errors and workspace boundaries", { skip: !enabled }, async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "main-native-search-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const workspace = path.join(directory, "workspace");
+  await fs.mkdir(workspace);
+  const invoke = (cmd, args) => JSON.parse(execFileSync("src-tauri/target/debug/examples/runtime_tool_bridge", [], {
+    input: JSON.stringify({ workspace, cmd, args }), encoding: "utf8",
+  }));
+  await fs.writeFile(path.join(workspace, "build.unknown"), "Include=Alpha.x\ninclude=Beta.x\n");
+  await fs.writeFile(path.join(directory, "outside"), "Include=private.x\n");
+  const query = "^Include=(Alpha|Beta)\\.x$";
+  const exact = invoke("grep_search", { path: "build.unknown", query });
+  assert.equal(exact.ok, true);
+  assert.equal(exact.body.trim(), "build.unknown:1:Include=Alpha.x");
+  assert.equal(invoke("grep_search", { path: ".", query }).body, exact.body);
+  assert.equal(invoke("grep_search", { path: "../outside", query }).ok, false);
+  assert.equal(invoke("grep_search", { path: ".", query: "[" }).ok, false);
+  const match = () => invoke("glob_search", { pattern: "**/*.unknown", sourceSearch: true }).body;
+  assert.deepEqual(match(), ["build.unknown"]);
+  await fs.rename(path.join(workspace, "build.unknown"), path.join(workspace, "moved.unknown"));
+  assert.deepEqual(match(), ["moved.unknown"]);
+  assert.equal(invoke("grep_search", { path: "build.unknown", query }).ok, false);
+});

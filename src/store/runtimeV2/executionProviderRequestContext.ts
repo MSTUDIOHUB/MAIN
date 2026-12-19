@@ -1,17 +1,10 @@
 import type { AgentMessage } from "../../lib/agentMessages";
 import { RuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudgetError";
-import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
 import { boundRuntimeV2ProviderConversation } from "./executionProviderDecisionView";
 import type { RuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
 import { pruneAlternativeRecoveryStaleExamplesAndFeedback } from "./executionProviderFeedback";
 import { materializedRuntimeV2SourceCoverage } from "./executionProviderSourceCoverage";
 import type { RuntimeV2MaterializedSourceCoverage } from "./executionTypes";
-
-export function runtimeV2ExecutionQuestionInstruction(toolNames: ReadonlySet<string>): string {
-  return toolNames.has(ASK_USER_QUESTIONS)
-    ? "Use ask_user_questions alone at a check-in explicitly requested by the user, or before an action that depends on a consequential decision only they can make. Continue from confirmed answers within the existing scope."
-    : "";
-}
 
 interface ExecuteRequestContext {
   readonly workspace: string;
@@ -38,30 +31,24 @@ export function createRuntimeV2ExecuteRequestAssembler(input: ExecuteRequestCont
     input.clearCoverage();
     const materialized = (messages: AgentMessage[]) =>
       materializedRuntimeV2SourceCoverage(messages, input.workspace, providerEffectFacts);
-    const instructions = (coverage: RuntimeV2MaterializedSourceCoverage[]) =>
-      [input.decisionInstructionFor(coverage), ...input.protocolInstructions];
-
-    // Reserve both authority shapes. Without a retained source receipt the
-    // next-action guidance can be longer. Measure in its non-leading position.
-    const prefix: AgentMessage[] = [{ role: "user", content: "" }];
-    const prefixTokens = measureMessages(prefix);
-    const fixedTokens = Math.max(...[materialized(conversation), []].map((coverage) =>
-      measureMessages([...prefix, ...instructions(coverage), ...input.visualMessages]) - prefixTokens,
-    ));
+    // The editable ranges belong to the retained receipts. Reserving the
+    // entire history's list up front can exhaust a budget that fits the work.
+    const withInstructions = (messages: AgentMessage[]) =>
+      [...messages, input.decisionInstructionFor(materialized(messages)), ...input.protocolInstructions];
     const standard = contextLimit !== undefined && inputBudget !== null
       ? boundRuntimeV2ProviderConversation(conversation, {
           contextLimit,
           reservedOutputTokens: input.maxOutputTokens,
-          inputBudget: inputBudget - input.toolSchemaTokens - fixedTokens,
+          inputBudget: inputBudget - input.toolSchemaTokens,
           preferWorkset: input.preferWorkset,
           pruneStaleExamplesForAlternativeRecovery: input.pruneStaleExamplesForAlternativeRecovery,
-          measureMessages,
+          measureMessages: messages => measureMessages([...withInstructions(messages), ...input.visualMessages]),
         }, providerEffectFacts)
       : input.pruneStaleExamplesForAlternativeRecovery
         ? pruneAlternativeRecoveryStaleExamplesAndFeedback(conversation)
         : conversation;
     const preparedMessages = [
-      ...input.projectHistory([...standard, ...instructions(materialized(standard))]),
+      ...input.projectHistory(withInstructions(standard)),
       ...input.visualMessages,
     ];
     const tokens = measureMessages(preparedMessages) + input.toolSchemaTokens;

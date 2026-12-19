@@ -1,3 +1,4 @@
+import { FILE_EDIT_TOOL_NAMES } from "../../lib/workspaceMutationTools";
 import type {
   RuntimeV2Command,
   RuntimeV2NormalizedProviderResult,
@@ -16,6 +17,7 @@ import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import {
   runtimeV2ProviderToolCallIdentity,
   unexpectedRuntimeV2ProviderToolNames,
+  runtimeV2SequentialBatchKind,
 } from "./providerToolSurface";
 import {
   latestRuntimeV2CorrectiveMutationFailure,
@@ -50,7 +52,7 @@ function rejectedProviderResult(input: {
     const rejected = call.id === input.rejectedCall.id || (input.reason === "tool_surface_rejected" && call.name === input.rejectedCall.name);
     const identity = input.actionIdentity && call.id === input.rejectedCall.id ? input.actionIdentity
       : input.reason === "tool_surface_rejected" ? runtimeV2UnavailableToolSemanticIdentity(call) : runtimeV2ProviderToolCallIdentity(call);
-    const safeCall = { ...call, id: input.ports.nextId("provider-settled-tool-call"), arguments: ["write_file", "replace_in_file", "apply_patch"].includes(call.name)
+    const safeCall = { ...call, id: input.ports.nextId("provider-settled-tool-call"), arguments: FILE_EDIT_TOOL_NAMES.has(call.name)
       ? { runtime_v2_rejected_action: identity, effect: "none" } : call.arguments };
     const feedback = rejected ? input.feedback : "ACTION_NOT_EXECUTED: provider_batch_predecessor_failed. No effect ran; propose this action again after correcting the rejected batch.";
     return { call: safeCall, actionIdentity: identity, status: rejected ? "rejected" as const : "not_executed" as const,
@@ -160,19 +162,23 @@ export function rejectRuntimeV2UnexpectedProviderTool(input: {
   });
 }
 
-/** An earlier rejected shell cannot silently disappear and release its dependent tail. */
-export function rejectRuntimeV2FailedShellPredecessor(input: {
+/** An earlier rejected effect cannot silently disappear and release its dependent tail. */
+export function rejectRuntimeV2FailedPredecessor(input: {
   ports: RuntimeV2ExecutionPortsInput;
   command: RuntimeV2Command;
   result: RuntimeV2NormalizedProviderResult;
   rejectedIdentities: ReadonlySet<string>;
+  accepted: RuntimeV2NormalizedProviderResult["toolCalls"];
 }): RuntimeV2NormalizedProviderResult | null {
-  const index = input.result.toolCalls.findIndex(call => call.name === "run_command" &&
-    input.rejectedIdentities.has(runtimeV2ProviderToolCallIdentity(call)));
-  if (index < 0 || !input.result.toolCalls.slice(index + 1).some(call => call.name === "run_command")) return null;
+  const calls = input.result.toolCalls;
+  const edits = runtimeV2SequentialBatchKind(calls) === "sequential_write_batch";
+  const effect = (call: typeof calls[number]) => edits ? FILE_EDIT_TOOL_NAMES.has(call.name) : call.name === "run_command";
+  const index = calls.findIndex(call => effect(call) && input.rejectedIdentities.has(runtimeV2ProviderToolCallIdentity(call)));
+  if (index < 0 || !calls.slice(index + 1).some(effect) ||
+      calls.slice(0, index).some(call => input.accepted.includes(call))) return null;
   return rejectedProviderResult({ ...input, rejectedCall: input.result.toolCalls[index]!, reason: "already_rejected",
     feedbackCode: "provider_batch_predecessor_failed",
-    feedback: "ACTION_NOT_EXECUTED: an earlier shell command in this batch was already blocked or failed. No command in this batch ran. Re-observe the missing prerequisite or propose independent work separately; downstream commands cannot assume predecessor success." });
+    feedback: "ACTION_NOT_EXECUTED: an earlier action was blocked or failed. No action in this batch ran. Check the prerequisite or propose independent work separately." });
 }
 
 export function rejectRuntimeV2MixedQuestionBatch(input: {

@@ -83,6 +83,7 @@ export interface AppConfig {
   activeProfile: "local" | "cloud";
   experimentalOmlxFirstResponse?: boolean;
   chatFontSize: number;
+  chatWidth: "auto" | number;
   sessionRecordingEnabled: boolean;
   debugRecordFullTurnProcess: boolean;
   reasoningDisplay: ReasoningDisplayMode;

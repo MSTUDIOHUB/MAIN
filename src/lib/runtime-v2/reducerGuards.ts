@@ -111,7 +111,7 @@ export function isValidRuntimeV2SubagentJob(
     !!job.objective &&
     job.allowedPaths.length > 0 &&
     (!job.scheduleOrigin || (job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN && !!job.proactiveKey &&
-      !job.sourceToolCallId && job.taskKind === "review" && job.allowedPaths.length === 1)) &&
+      job.taskKind === "review" && job.allowedPaths.length === 1)) &&
     (!job.proactiveKey || (job.accessMode === "read" && job.taskKind !== "implement")) &&
     (
       job.taskKind === "implement"

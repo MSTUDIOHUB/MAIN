@@ -58,7 +58,6 @@ export function resolveStoreEventLogLevel(
   }
   if (
     WARN_SUFFIXES.some((suffix) => name.endsWith(suffix)) ||
-    name === "runtime_v2_provider_language_retry" ||
     name === "runtime_v2_projection_skipped" ||
     (name === "runtime_v2_model_schedule_projection_returned" &&
       typeof data?.elapsedMs === "number" && data.elapsedMs >= RUNTIME_V2_SLOW_CHECKPOINT_MS) ||

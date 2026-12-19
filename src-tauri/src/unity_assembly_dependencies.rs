@@ -637,13 +637,7 @@ fn project_index(project: &Path) -> (Vec<Package>, AssemblyIndex) {
     (packages, index)
 }
 
-/// The structure view deliberately excludes the package cache. Use the same
-/// asmdef/asmref parser and owner resolution within just the admitted source tree.
-pub(crate) fn structure_assemblies(
-    root: &Path,
-    metadata: &[String],
-    snapshot: &mut crate::canvas_structure::StructureSnapshot,
-) {
+fn local_index(root: &Path, metadata: &[String]) -> AssemblyIndex {
     let mut index = AssemblyIndex {
         definitions: Vec::new(),
         directories: HashMap::new(),
@@ -653,7 +647,7 @@ pub(crate) fn structure_assemblies(
     };
     for relative in metadata {
         if index.definitions.len() >= MAX_ASSEMBLIES {
-            snapshot.truncated = true;
+            index.complete = false;
             break;
         }
         let path = root.join(relative);
@@ -663,6 +657,65 @@ pub(crate) fn structure_assemblies(
             None,
         );
     }
+    index
+}
+
+pub(crate) struct CompilerSources {
+    pub owners: BTreeMap<String, String>,
+    pub references: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Reconcile generated IDE source lists with current asmdef/asmref boundaries.
+/// A missing owner uses Unity's predefined assembly rules in the compiler.
+pub(crate) fn compiler_sources(
+    root: &Path,
+    metadata: &[String],
+    paths: &BTreeSet<String>,
+) -> Option<CompilerSources> {
+    let index = local_index(root, metadata);
+    if !index.complete {
+        return None;
+    }
+    let mut owners = BTreeMap::new();
+    let mut references = BTreeMap::new();
+    for assembly in &index.definitions {
+        if !assembly.references_complete || references.contains_key(&assembly.name) {
+            return None;
+        }
+        let mut names = BTreeSet::new();
+        for reference in &assembly.references {
+            if reference.starts_with("GUID:") {
+                // An external package GUID is only known to the generated project.
+                let mut matches = index.matches_reference(reference);
+                if let Some(local) = matches.next() {
+                    if matches.next().is_some() {
+                        return None;
+                    }
+                    names.insert(local.name.clone());
+                }
+            } else {
+                names.insert(reference.clone());
+            }
+        }
+        references.insert(assembly.name.clone(), names);
+    }
+    for path in paths {
+        if let Some(owner) = index.owner(&root.join(path), root).ok()? {
+            owners.insert(path.clone(), owner.name.clone());
+        }
+    }
+    Some(CompilerSources { owners, references })
+}
+
+/// The structure view deliberately excludes the package cache. Use the same
+/// asmdef/asmref parser and owner resolution within just the admitted source tree.
+pub(crate) fn structure_assemblies(
+    root: &Path,
+    metadata: &[String],
+    snapshot: &mut crate::canvas_structure::StructureSnapshot,
+) {
+    let index = local_index(root, metadata);
+    snapshot.truncated |= !index.complete;
     let ids: HashMap<_, _> = index
         .definitions
         .iter()

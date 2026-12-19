@@ -17,7 +17,9 @@ import {
 } from "../../lib/toolCatalog";
 import type { RuntimeV2Command } from "../../lib/runtime-v2";
 import { isRuntimeV2EditorDiagnosticRepair } from "../../lib/runtime-v2/editorConsoleEvidence";
-import { UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { requiresCurrentUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
+import { getShellPermissionCommandForTool } from "../../lib/shellAutoApproval";
+import { CREATE_SKILL_TOOL_NAME, ENABLE_UNITY_OFFICIAL_MCP_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import { runtimeV2DesktopControlRequested } from "./executionDesktopValidation";
 import {
@@ -30,6 +32,7 @@ import {
 } from "./executionProviderSourceCoverage";
 import { runtimeV2ProviderActionWindowFor } from "./executionProviderActionWindow";
 import { runtimeV2ToolDefinitions } from "./executionToolDefinitions";
+import { namedToolIdentifiers } from "../../lib/toolSearch";
 import { builtInToolRequiresWorkspace } from "../../lib/workspaceToolScope";
 import { boundWorkspaceEditorObservation, type WorkspaceMcpSnapshot } from "../../lib/workspaceMcp";
 import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
@@ -120,21 +123,6 @@ export function isRuntimeV2EffectRisk(
     risk === "destructive";
 }
 
-function promptExplicitlyNamesTool(
-  prompt: string,
-  entry: ToolCatalogEntry,
-): boolean {
-  const text = String(prompt || "");
-  if (!text) return false;
-  return [entry.exposedName, entry.canonicalName, entry.executionName]
-    .filter((name) => name.length >= 3)
-    .some((name) => {
-      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`, "i")
-        .test(text);
-    });
-}
-
 function mcpEntryMatchesDisabledKey(
   entry: ToolCatalogEntry,
   disabledToolKeys: readonly string[],
@@ -185,9 +173,9 @@ export function runtimeV2ProviderToolDefinitionsForPrompt(
   const hasToolSearch = authorization.toolDefinitions.some((definition) =>
     definition.function.name === "tool_search"
   );
-  const explicitEntries = mcpEntries.filter((entry) =>
-    promptExplicitlyNamesTool(userPrompt, entry)
-  );
+  const named = namedToolIdentifiers(userPrompt);
+  const explicitEntries = mcpEntries.filter(entry =>
+    [entry.exposedName, entry.canonicalName, entry.executionName].some(name => named.has(name.toLowerCase())));
   const threshold = Math.max(1, authorization.mcpRouting.threshold);
   const selectedNames = new Set(
     explicitEntries.map((entry) => entry.exposedName),
@@ -354,15 +342,32 @@ export function runtimeV2ToolCapabilityRestriction(
   input: RuntimeV2ExecutionPortsInput, name: string, args: Record<string, unknown> = {},
 ) {
   const authorization = authorizationFor(input);
+  const requirement = aggregateForCurrentTurn(input)?.objective?.completionRequirement;
+  const editorObservation = !!runtimeV2BoundEditorObservation(input, name, args);
+  if (requirement?.kind === "workspace_change" && requirement.avoidUnityEditor) {
+    const connector = resolvedRuntimeV2CatalogEntry(authorization, name)?.mcpTool?._mainMcpOrigin?.connector;
+    const command = getShellPermissionCommandForTool(name, args) ?? args.command ?? args.cmd;
+    if (editorObservation || connector === "unity" || connector === "unity_official" ||
+        name === ENABLE_UNITY_OFFICIAL_MCP_TOOL ||
+        requiresCurrentUnityCompilation({ id: "", name, arguments: { command } }) ||
+        typeof command === "string" && /\b(?:open|start|start-process)\s+.*\b(?:Unity|Tuanjie)(?:\.app|\.exe)?(?:["'\s]|$)/i.test(command)) {
+      return "external_interaction" as const;
+    }
+  }
+  const source = runtimeV2CatalogToolSource(authorization, name);
+  const restrictions = runtimeV2CapabilityRestrictions(input);
+  // The built-in global destination stores an instruction in MAIN settings.
+  // Omitted or unknown scopes use the workspace writer. Both still need review.
+  const globalSkill = source === "built_in" && name === CREATE_SKILL_TOOL_NAME && args.scope === "global";
   return runtimeV2ForbiddenToolCapability({
-    restrictions: runtimeV2CapabilityRestrictions(input), toolName: name,
+    restrictions: globalSkill ? restrictions.filter(item => item !== "workspace_write") : restrictions,
+    toolName: name,
     risk: runtimeV2ToolRiskForCall(authorization, name, args, {
       workspace: input.context.runWorkspace,
       approvedLocalFileReadPaths: input.get()?.approvedLocalFileReadPaths,
       workspaceMcpSnapshot: runtimeV2WorkspaceMcpSnapshot(input),
     }),
-    editorObservation: !!runtimeV2BoundEditorObservation(input, name, args),
-    source: runtimeV2CatalogToolSource(authorization, name),
+    editorObservation, source,
   });
 }
 
@@ -381,17 +386,56 @@ export function runtimeV2ToolApprovalCapability(
 export function filterRuntimeV2CapabilityRestrictedTools(
   input: RuntimeV2ExecutionPortsInput, tools: readonly ToolDefinition[],
 ): ToolDefinition[] {
-  return tools.filter((tool) => runtimeV2ToolVisibleToProvider(input, tool.function.name));
+  const globalOnly = !input.context.runWorkspace || runtimeV2CapabilityRestrictions(input).includes("workspace_write");
+  return tools.filter(tool => runtimeV2ToolVisibleToProvider(input, tool.function.name)).map(tool => {
+    if (!globalOnly || tool.function.name !== CREATE_SKILL_TOOL_NAME) return tool;
+    const { parameters } = tool.function;
+    return { ...tool, function: { ...tool.function,
+      description: "Save a global Skill in MAIN settings. Requires approval for this call.",
+      parameters: { ...parameters, required: [...parameters.required, "scope"],
+        properties: { ...parameters.properties, scope: { type: "string", enum: ["global"] } } },
+    } };
+  });
 }
 
 export function runtimeV2ToolVisibleToProvider(input: RuntimeV2ExecutionPortsInput, name: string): boolean {
   if (name === "computer_use" && !runtimeV2DesktopControlRequested(input)) return false;
-  if (runtimeV2ToolCapabilityRestriction(input, name)) return false;
+  const probe = name === CREATE_SKILL_TOOL_NAME ? { scope: "global" } : {};
+  if (runtimeV2ToolCapabilityRestriction(input, name, probe)) return false;
   const origin = resolvedRuntimeV2CatalogEntry(authorizationFor(input), name)?.mcpTool?._mainMcpOrigin;
   // Repair uses the Console adapter that yields bound, typed Editor evidence.
   return origin?.connector !== "unity_official" || origin.remoteName !== "console" ||
     !isRuntimeV2EditorDiagnosticRepair(aggregateForCurrentTurn(input)) ||
     !runtimeV2BoundEditorObservation(input, UNITY_OFFICIAL_MCP_CONSOLE_TOOL, {});
+}
+
+/** A search sees the same policy and phase as the request that issued it,
+ * including eligible tools whose schemas were omitted to save context. */
+export function discoverableRuntimeV2ToolNames(input: RuntimeV2ExecutionPortsInput, runId: string): ReadonlySet<string> {
+  const request = [...(aggregateForCurrentTurn(input)?.events || [])].reverse().find(event =>
+    event.type === "command.scheduled" && event.run.runId === runId && event.command.kind === "request_model");
+  if (request?.type !== "command.scheduled") return new Set();
+  const { toolDefinitions, capabilityRegistry } = authorizationFor(input);
+  const eligible = toolDefinitions.filter(tool => capabilityRegistry.tools[tool.function.name]?.enabled);
+  const candidates = selectRuntimeV2ProviderToolDefinitions({
+    ports: input, command: request.command, discovery: true, capabilityRegistry,
+    available: filterRuntimeV2CapabilityRestrictedTools(input, eligible),
+    actionWindow: input.live.latestProviderActionWindow,
+  });
+  return new Set(candidates.map(tool => tool.function.name));
+}
+
+/** Explain the review UI on the affected tools only. The executor still
+ * checks the actual arguments and resolves each approval independently. */
+export function runtimeV2ParentTools(input: RuntimeV2ExecutionPortsInput, objective: string): ToolDefinition[] {
+  const available = filterRuntimeV2CapabilityRestrictedTools(input, runtimeV2ProviderToolDefinitionsForPrompt(
+    authorizationFor(input), objective, input.context.runSessionKey));
+  if (!runtimeV2ApprovalRequiredCapabilities(input).length) return available;
+  const review = input.context.phaseLanguage === "zh"
+    ? "调用即申请授权。MAIN 在用户批准后才执行，成功回执表示本次调用已获批准。"
+    : "Call to request approval. MAIN executes only after approval. A successful result confirms consent for that call.";
+  return available.map(tool => runtimeV2ToolApprovalCapability(input, tool.function.name)
+    ? { ...tool, function: { ...tool.function, description: `${review} ${tool.function.description}` } } : tool);
 }
 
 export function providerToolDefinitionsForCommand(
@@ -404,8 +448,7 @@ export function providerToolDefinitionsForCommand(
     if (command.payload.conclusionKind === "read_only" ||
       ((command.payload.mode === "chat" || isChatContext(input)) && !runtimeV2ChatToolNames(input).size)) return [];
     const authorization = authorizationFor(input);
-    const available = filterRuntimeV2CapabilityRestrictedTools(input, runtimeV2ProviderToolDefinitionsForPrompt(
-      authorization, aggregate?.objective?.text || "", input.context.runSessionKey));
+    const available = runtimeV2ParentTools(input, aggregate?.objective?.text || "");
     return selectRuntimeV2ProviderToolDefinitions({ ports: input, command, available, capabilityRegistry: authorization.capabilityRegistry });
   }
   const effects = deriveRuntimeV2ProviderEffectFacts(aggregate);
@@ -447,11 +490,7 @@ export function providerToolDefinitionsForCommand(
   return selectRuntimeV2ProviderToolDefinitions({
     ports: input,
     command,
-    available: filterRuntimeV2CapabilityRestrictedTools(input, runtimeV2ProviderToolDefinitionsForPrompt(
-      authorization,
-      aggregate?.objective?.text || "",
-      input.context.runSessionKey,
-    )),
+    available: runtimeV2ParentTools(input, aggregate?.objective?.text || ""),
     capabilityRegistry: authorization.capabilityRegistry,
     actionWindow,
     correctiveSourceTargets,

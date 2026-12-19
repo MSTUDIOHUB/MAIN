@@ -60,6 +60,21 @@ test("terminal flags are redacted before JS tool consumers, while compiler evide
   }
 });
 
+test("command IPC rejects serialized receipts before spreading characters or exposing raw output", async () => {
+  const receipt = { command: "npm test", exitCode: 0, success: true, timedOut: false,
+    durationMs: 297, stdout, stderr: "npm notice", stdoutTruncated: false, stderrTruncated: false };
+  let response = JSON.stringify(receipt);
+  const { runCommand } = createTsModuleLoader({
+    "@tauri-apps/api/core": { invoke: async () => response },
+    "@tauri-apps/api/event": {},
+  })("src/lib/ipc.ts");
+  await assert.rejects(runCommand("npm test"), error =>
+    error.message.includes("INVALID_COMMAND_RECEIPT") && !error.message.includes(secret));
+  response = receipt;
+  const result = await runCommand("npm test");
+  assert.deepEqual(result, { ...receipt, stdout: redactTerminalCredentials(stdout) });
+});
+
 test("sealed history uses exact storage CAS and replays with its new digest", async () => {
   const before = savedCheckpoint(true);
   const messages = [{ type: "agent", content: `Echo ${secret}` }, { type: "user", content: "Original user request" }];

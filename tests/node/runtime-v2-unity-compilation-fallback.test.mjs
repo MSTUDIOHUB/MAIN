@@ -4,6 +4,7 @@ import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
 const runtime = load("src/lib/runtime-v2/index.ts");
+const { turnValidationSummary } = load("src/lib/chat/turnValidationSummary.ts");
 const { runtimeV2StructuredToolOutcome } = load("src/store/runtimeV2/executionToolOutcome.ts");
 const { runtimeV2UnityCompilationValidationFallback, unresolvedUnityCompilation } = load("src/lib/runtime-v2/unityCompilation.ts");
 const { resolveRuntimeV2DirectExecuteValidationAuthority } = load("src/lib/runtime-v2/validationReceipt.ts");
@@ -26,7 +27,7 @@ const output = {
 
 function compilationFixture({ command = compile, cwd = ".", result = output, editorDiagnostics = false,
   staleVersion = false, observedDrift = false, laterFailure = false, replayed = false, editorStatus = "unavailable", answer = false,
-  waitForEditorVerification = false, desktopValidationRequested = false } = {}) {
+  waitForEditorVerification = false, desktopValidationRequested = false, dotnet = false } = {}) {
   let state = null;
   const append = (type, fields) => {
     const sequence = state?.nextSequence ?? 0;
@@ -57,7 +58,10 @@ function compilationFixture({ command = compile, cwd = ".", result = output, edi
   append("tool.completed", {
     idempotencyKey: check.idempotencyKey, status: editorStatus === "passed" ? "succeeded" : "failed", evidence: [],
     modelContent: JSON.stringify({ status: editorStatus, kind: "csharp", projectRoot: ".",
-      ...(editorStatus === "unavailable" ? { message: "UNITY_EDITOR_UNREACHABLE: fixture Editor has no Pipeline" } : {
+      ...(dotnet ? { source: "dotnet_roslyn", targets: [{ path: target, version }], sdkVersion: "9.0.100", assemblies: ["Fixture"],
+        errorCount: editorStatus === "failed" ? 1 : 0, diagnostics: editorStatus === "failed"
+          ? [{ file: target, code: "CS0029", line: 8, column: 2, message: "Cannot convert type", origin: "new" }] : [] }
+        : editorStatus === "unavailable" ? { message: "UNITY_EDITOR_UNREACHABLE: fixture Editor has no Pipeline" } : {
         editor: "connected", editorPid: 42, editorVersion: "6000.7.0f1", targets: [{ path: target, version }],
       }) }),
   });
@@ -99,6 +103,43 @@ test("the completed project-scoped Unity validation settles an unavailable compi
   assert.equal(unresolvedUnityCompilation(state), null);
   assert.equal(runtimeV2UnityCompilationValidationFallback(state), state.events.at(-1));
   assert.equal(runtime.deriveRuntimeV2TerminalAcceptanceFacts(state).unityChecks[0].verifiedByUnityValidation, true);
+  assert.deepEqual(turnValidationSummary(state, "en").stages.map(stage => stage.status), ["not_run", "passed", "not_run"]);
+});
+
+test("a current Roslyn result is a static C# check only, in both the answer and the chat footer", () => {
+  const state = compilationFixture({ command: build, editorStatus: "passed", dotnet: true });
+  const summary = turnValidationSummary(state, "zh");
+  assert.deepEqual(summary.stages.map(stage => stage.status), ["passed", "not_run", "not_run"]);
+  assert.match(summary.label, /\.NET C# 静态编译通过/);
+  const facts = runtime.deriveRuntimeV2TerminalAcceptanceFacts(state);
+  const markdown = runtime.renderRuntimeV2AcceptanceSection(facts, "en");
+  assert.match(markdown, /\.NET C# static compilation passed/);
+  assert.match(markdown, /Unity Editor.*not run/);
+  assert.match(markdown, /Play Mode.*not run/);
+  assert.doesNotMatch(markdown, /Unity compilation check: C# compilation passed/);
+  for (const [editorStatus, observedDrift, expected] of [
+    ["failed", false, "failed"], ["unavailable", false, "unverified"], ["passed", true, "unverified"],
+  ]) {
+    const next = compilationFixture({ command: build, dotnet: true, editorStatus, observedDrift });
+    const display = turnValidationSummary(next, "en");
+    assert.deepEqual(display.stages.map(stage => stage.status), [expected, "not_run", "not_run"]);
+    assert.notEqual(display.level, "passed");
+  }
+});
+
+test("independent Unity verification preserves the .NET result and its diagnostic", () => {
+  const layered = compilationFixture({ editorStatus: "failed", dotnet: true });
+  assert.ok(runtimeV2UnityCompilationValidationFallback(layered));
+  assert.deepEqual(turnValidationSummary(layered, "en").stages.map(stage => stage.status), ["failed", "passed", "not_run"]);
+  const facts = runtime.deriveRuntimeV2TerminalAcceptanceFacts(layered);
+  const markdown = runtime.renderRuntimeV2AcceptanceSection(facts, "zh");
+  assert.match(markdown, /\.NET C# 静态编译 失败.*Unity Editor.*通过/);
+  assert.match(markdown, /Assets\/Fix.cs:8.*CS0029.*新增/);
+  for (const [laterFailure, status] of [[false, "passed"], [true, "failed"]]) {
+    const extra = compilationFixture({ editorStatus: "passed", dotnet: true, laterFailure });
+    assert.deepEqual(turnValidationSummary(extra, "en").stages.map(stage => stage.status), ["passed", status, "not_run"]);
+    assert.equal(runtimeV2UnityCompilationValidationFallback(extra), undefined);
+  }
 });
 
 async function resumeExecute(aggregate, language = "zh") {
@@ -229,7 +270,7 @@ test("an approved Unity plan preserves its complete conclusion and reports the u
 
 test("explicit requests to wait remain pausible for an unavailable Editor", async () => {
   const admission = request => resolveRuntimeV2ObjectiveAdmission({
-    runtimeRunIntent: "execute", semanticWorkType: "implement",
+    runtimeRunIntent: "execute", semanticIntent: { workType: "implement" },
   }, request).completionRequirement;
   assert.equal(admission("修复 Console 报错，等待 Unity Editor 就绪后再验收。").waitForEditorVerification, true);
   assert.equal(admission("Fix C# and wait for the Editor to reconnect.").waitForEditorVerification, true);

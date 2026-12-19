@@ -64,7 +64,8 @@ export function beginSubmitWorkspacePreflight<TState extends SubmitWorkspacePref
     if (transition.disposition !== "applied") return {};
     started = true;
     return { workspaceTurnQueue: transition.state, currentTurnId: claim.turnId,
-      abortController: controller, isGenerating: true, agentStatus: "running", input: "" } as Partial<TState>;
+      abortController: controller, isGenerating: true, agentStatus: "running",
+      ...(input.effect.originalOptions?.fromHistory ? {} : { input: "" }) } as Partial<TState>;
   });
   return started ? controller : null;
 }

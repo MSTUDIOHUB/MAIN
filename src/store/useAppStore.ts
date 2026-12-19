@@ -1,3 +1,4 @@
+import { archiveEditedCancellation } from "./interruptedMessage";
 import { resolvePlanDocumentFromAggregate, resolvePlanDraftFromAggregate, resolveSessionPlanDocument } from "../lib/planDocumentRecords";
 import { normalizePlanDocumentRef, samePlanDocumentRef, type PlanDocumentRef } from "../lib/planDocuments";
 import { createPlanFileAvailability, isPlanCleanupPending, isPlanDocumentAvailable, isPlanPreviewAvailable, planCleanupScope, planFileKey, planFileRevisionKey, planPreviewKey, type PlanFileAvailability } from "../lib/planFileAvailability";
@@ -22,6 +23,7 @@ import { MAX_CONCURRENT_MANAGED_WORKSPACE_SESSIONS } from "../lib/mainSelfContro
 import { createRuntimeV2ExecutionBlockerView, resolveRuntimeV2ExecutionBlocker, resolveRuntimeV2StructuredUserChoice, runtimeV2BlockerResumeIntent } from "./runtimeV2/executionBlocker";
 import { installRuntimeV2ExecutionDecisionReplay } from "./runtimeV2/executionDecisionReplay";
 import { reconcileRuntimeV2TimelineBlocks } from "./runtimeV2/projectionTimeline";
+import { restoreCompletedTranscriptTail } from "./runtimeV2/restoreCompletedTranscript";
 import { deriveStreamSettings } from "../lib/providerLaneSettings";
 import { buildOpenAiCompatibleReasoningRequestExtras, extractProviderTokenUsage } from "../lib/streaming";
 import { beginProviderUsageAttempt, type ProviderUsageOwner } from "../lib/providerTokenUsage";
@@ -533,6 +535,7 @@ import {
   reconcileWorkspaceInstructionProjection,
 } from "./workspaceInstructionProjection";
 import { migrateLegacyQueuedMessageToWorkspaceTurn } from "./workspaceLegacyQueueMigration";
+import { isUnexecutedAdmissionError, reconcileRecoveredWorkspacePlaceholders } from "./workspaceInstructionRecovery";
 import {
   resolveWorkspaceInstructionActionDecision,
   resolveWorkspaceInstructionExecutionConsent,
@@ -713,6 +716,10 @@ export const translations = {
     themeDesc: "Choose your preferred editor highlight color.",
     chatFontSize: "Chat Font Size",
     chatFontSizeDesc: "Adjust the text size in the chat area (10–20 px).",
+    chatWidth: "Conversation Width",
+    chatWidthDesc: "Adjust messages and input together (30–100%). Narrow panes use the full width.",
+    chatWidthAuto: "Auto",
+    chatWidthFull: "Full width",
     themeMode: "Appearance",
     themeModeSystem: "System",
     themeModeDark: "Dark",
@@ -827,6 +834,10 @@ export const translations = {
     themeDesc: "选择你偏好的代码编辑器高亮色彩风格。",
     chatFontSize: "聊天区域文字大小",
     chatFontSizeDesc: "调整聊天区域的文字显示大小（10–20 px）。",
+    chatWidth: "聊天区域宽度",
+    chatWidthDesc: "按聊天区宽度的 30%–100% 调整正文和输入框，窄栏自动铺满。",
+    chatWidthAuto: "自适应",
+    chatWidthFull: "全宽",
     themeMode: "外观模式",
     themeModeSystem: "跟随系统",
     themeModeDark: "深色",
@@ -1248,6 +1259,7 @@ export interface AppState {
   sidebarWidth: number;
   showWorkspaceTreePanel: boolean;
   workspaceTreePanelWidth: number;
+  fileViewerPanelWidth: number | null;
   workspaceContentVersion: number;
   setShowDiff: (v: boolean) => void;
   setShowTerminal: (v: boolean) => void;
@@ -1281,6 +1293,7 @@ export interface AppState {
   setRightPanelWidth: (w: number) => void;
   setSidebarWidth: (w: number) => void;
   setWorkspaceTreePanelWidth: (w: number) => void;
+  setFileViewerPanelWidth: (w: number) => void;
   bumpWorkspaceContentVersion: () => void;
 
   // Modals
@@ -1615,6 +1628,9 @@ export interface AppState {
       /** Opaque one-shot capability captured before visible UI state is cleared. */
 
       queuedUserMessageId?: string;
+      fromHistory?: true;
+      editedTurnId?: string;
+      onQueuedReplayPreflight?: (settled: Promise<{ kind: string }>) => void;
       submissionOriginSessionKey?: string;
       remoteFeishu?: FeishuRemoteContext;
       skipAutoPlanHydration?: boolean;
@@ -3747,6 +3763,7 @@ export function normalizeSessionRuntimeSnapshot(
   snapshot = retireRemovedFeatures(snapshot);
   const expectedContainerSessionKey = String(options?.expectedSessionKey || "").trim();
   const expectedContainerEpoch = String(options?.expectedSessionEpoch || "").trim();
+  snapshot = reconcileRecoveredWorkspacePlaceholders(snapshot, expectedContainerSessionKey, expectedContainerEpoch);
   if (expectedContainerSessionKey && expectedContainerEpoch &&
     Array.isArray(snapshot.workspaceInstructionLedger) &&
     snapshot.workspaceInstructionLedger.some(entry => entry?.returnedToComposer)) {
@@ -3848,6 +3865,13 @@ export function normalizeSessionRuntimeSnapshot(
     snapshot.runtimeV2Checkpoints,
     runtimeV2OwnerFence,
   );
+  if (options?.coldRestore && hasWorkspaceContainer && restoredWorkspaceKey && expectedContainerSessionKey && expectedContainerEpoch) {
+    const restored = restoreCompletedTranscriptTail(snapshot, restoredRuntimeV2Checkpoints, options.language || "zh", nextRestoredTaskBlockId);
+    if (restored) {
+      snapshot = { ...snapshot, ...restored };
+      rawTaskFlow = sanitizeTaskBlocksForPersist(restored.taskFlow);
+    }
+  }
   const candidateEmergencyTerminalEnvelopes =
     normalizeRuntimeV2EmergencyTerminalEnvelopeMap(
       snapshot.runtimeV2EmergencyTerminalEnvelopes,
@@ -5698,7 +5722,7 @@ function isSessionRuntimeActive(state: Pick<AppState, "currentWorkspace" | "curr
   return !!sessionKey && resolveSessionRuntimeKey(resolveSessionWorkspaceKey(state.currentWorkspace), state.currentSessionId) === sessionKey;
 }
 
-function resolveActiveSessionPlanLifecycleEpoch(
+export function resolveActiveSessionPlanLifecycleEpoch(
   state: Pick<AppState, "currentWorkspace" | "currentSessionId" | "sessionsByWorkspace">,
   sessionKey: string | null,
 ): string | null {
@@ -6378,6 +6402,12 @@ function getSessionRuntimeUiPatch(
   options: { resetPanels?: boolean; requireTranscript?: boolean } = {},
   projectHistory = createTerminalCredentialProjection(runtime),
 ): Partial<AppState> {
+  // Restore may itself have created terminal blocks or rebuilt a queue page.
+  // Advance the allocator from the published runtime, including hidden receipts.
+  syncTaskIdCounterFromBlocks(runtime.taskFlow);
+  for (const { receipt } of runtime.workspaceInstructionLedger || []) {
+    if (Number.isSafeInteger(receipt?.userBlockId)) taskIdCounter = Math.max(taskIdCounter, receipt.userBlockId);
+  }
   const normalizedRuntime = {
     ...runtime,
     lockedComposerCommand: runtime.lockedComposerCommand ?? null,
@@ -6549,6 +6579,21 @@ let taskIdCounter = 100; // Start high to avoid collision with mock data
 export function syncTaskIdCounterFromBlocks(blocks: TaskBlock[]): void {
   const maxId = blocks.reduce((highest, block) => Math.max(highest, Number(block.id) || 0), 0);
   taskIdCounter = Math.max(taskIdCounter, maxId, 100);
+}
+
+// A live admission can conclude before a workflow starts. Reserve IDs already
+// issued to live producers, then publish the IDs allocated by the deterministic
+// restore path before the next FIFO admission can run.
+function concludeLiveWorkspaceInstructionEntry(
+  input: Omit<Parameters<typeof concludeWorkspaceInstructionEntry>[0], "reservedTaskBlockIds">,
+  queue: WorkspaceTurnQueueState,
+) {
+  const conclusion = concludeWorkspaceInstructionEntry({
+    ...input,
+    reservedTaskBlockIds: [taskIdCounter, ...queue.entries.map(entry => entry.receipt.userBlockId)],
+  });
+  syncTaskIdCounterFromBlocks(conclusion.taskFlow);
+  return conclusion;
 }
 
 // ── Workspace Tree Cache ──────────────────────────────────────────────
@@ -8410,7 +8455,9 @@ function buildRefreshWorkspaceAdmission(
 ): NonNullable<Parameters<typeof startSubmitAsyncWorkflowRun<AppState, AbortController>>[0]["refreshWorkspaceAdmission"]> {
   return async (workspace, userPrompt, options) => {
     if (workspace) await get().refreshManagedProjectRules(workspace);
-    const discovery = options?.includeMcp !== false ? get().refreshMcpDiscovery() : null;
+    const canRefresh = options.mcp !== "cached";
+    const discover = () => Promise.race([get().refreshMcpDiscovery(), new Promise<void>(resolve => setTimeout(resolve, 800))]);
+    const discovery = options.mcp === "discover" ? discover() : null;
     const admissionState = get();
     const freezeMcp = () => resolveWorkspaceMcpView({
       workspace,
@@ -8422,13 +8469,14 @@ function buildRefreshWorkspaceAdmission(
     });
     const normalizedAssociatedPaths = [...associatedPaths];
     if (!String(workspace || "").trim()) {
+      await discovery;
       return {
         instructions: await get().refreshInstructionAndHookState(
           normalizedAssociatedPaths,
           { workspace, projectToUi: false, userPrompt },
         ),
         baseline: null,
-        mcpSnapshot: discovery ? await bindWorkspaceUnityMcpView(freezeMcp(), undefined) : null,
+        mcpSnapshot: await bindWorkspaceUnityMcpView(freezeMcp(), undefined),
         warnings: [],
       };
     }
@@ -8439,21 +8487,24 @@ function buildRefreshWorkspaceAdmission(
       externalSkillSources: admissionState.externalSkillSources,
       associatedPaths: normalizedAssociatedPaths,
       userPrompt,
-      includeProjectBaseline: options?.includeProjectBaseline,
+      includeProjectBaseline: options.includeProjectBaseline,
       io: workspaceAdmissionIpcIo,
     });
-    if (!discovery) return {
-      instructions: snapshot.instructions,
-      baseline: snapshot.baseline,
-      mcpSnapshot: { workspace, mcpServers: [], mcpDiscoveredTools: [], mcpToolServerMap: {} },
-      warnings: snapshot.warnings.map((warning) => `${warning.code}: ${warning.message}`),
-    };
-    await Promise.race([discovery, new Promise<void>(resolve => setTimeout(resolve, 800))]);
-    const refreshedMetadata = options?.includeProjectBaseline === false
+    const refreshedMetadata = canRefresh && !options.includeProjectBaseline
       ? await buildProjectBaselineContext({ workspace, io: projectBaselineIpcIo, metadataOnly: true }).catch(() => null)
       : null;
     const baseline = snapshot.baseline || (refreshedMetadata?.anchors.length ? refreshedMetadata : null);
     const editorVersion = baseline?.facts.runtimes.find(fact => fact.name === "unity")?.version;
+    // Scoped reads reuse the local catalog. Only an actual editor project
+    // needs a new live binding. Never expose unbound editor operations.
+    const refresh = discovery || (canRefresh && editorVersion ? discover() : null);
+    if (!refresh) return {
+      instructions: snapshot.instructions,
+      baseline,
+      mcpSnapshot: await bindWorkspaceUnityMcpView(freezeMcp(), undefined),
+      warnings: snapshot.warnings.map((warning) => `${warning.code}: ${warning.message}`),
+    };
+    await refresh;
     const mcpView = freezeMcp();
     const boundMcp = await Promise.race([
       bindWorkspaceUnityMcpView(mcpView, editorVersion),
@@ -9214,6 +9265,8 @@ export const useAppStore = create<AppState>()(
   showWorkspaceTreePanel: false,
   workspaceTreePanelWidth: 320,
   setWorkspaceTreePanelWidth: (w) => set({ workspaceTreePanelWidth: Math.max(220, Math.min(520, w)) }),
+  fileViewerPanelWidth: null,
+  setFileViewerPanelWidth: (w) => set({ fileViewerPanelWidth: Math.max(260, Math.round(w)) }),
 
   // Modals
   isSettingsOpen: false,
@@ -13737,7 +13790,9 @@ export const useAppStore = create<AppState>()(
         language,
         blockIds: [userBlockId],
       });
-      const conversationTurns = [...state.conversationTurns, turn];
+      const editedTurnId = instructionSource === "composer" && input.dispatchHints?.fromHistory === true
+        ? input.dispatchHints.editedTurnId : undefined;
+      const conversationTurns = [...archiveEditedCancellation(state.conversationTurns, editedTurnId), turn];
       const transcriptMetadata = resolveSessionTranscriptPageMetadata({
         loadedTurns: conversationTurns.length,
         totalTurns: Math.max(
@@ -14472,7 +14527,7 @@ export const useAppStore = create<AppState>()(
             const useChinese = /[^\x00-\x7F]/.test(
               terminalHead.instruction.payload.text,
             );
-            const conclusion = concludeWorkspaceInstructionEntry({
+            const conclusion = concludeLiveWorkspaceInstructionEntry({
               entry: terminalHead,
               sessionKey,
               taskFlow: state.taskFlow,
@@ -14488,10 +14543,7 @@ export const useAppStore = create<AppState>()(
                 ? "workspace_instruction_stale_claim_unverified"
                 : "workspace_instruction_stale_claim_owner_conflict",
               language: useChinese ? "zh" : "en",
-              reservedTaskBlockIds: queue.entries.map(
-                (entry) => entry.receipt.userBlockId,
-              ),
-            });
+            }, queue);
             const staleExactTurnOwnsControlPlane = !!inspection.owner &&
               state.currentTurnId === terminalHead.receipt.turnId;
             const staleActionOwnsControlPlane =
@@ -14835,6 +14887,7 @@ export const useAppStore = create<AppState>()(
           : [],
         knowledgeReferencesSnapshot: (head.instruction.payload.knowledgeReferences || []).map(reference => ({ ...reference })),
         submissionOriginSessionKey: sessionKey,
+        ...(head.instruction.source === "composer" && hints.fromHistory === true ? { fromHistory: true as const } : {}),
         ...(hints.planPurpose === "rules" || hints.planPurpose === "plan" ? { planPurpose: hints.planPurpose } : {}),
         ...(isPlanInterviewMode(hints.planInterviewMode) ? { planInterviewMode: hints.planInterviewMode } : {}),
         ...(sourcePlanDraft ? { sourcePlanDraft } : {}),
@@ -14921,7 +14974,7 @@ export const useAppStore = create<AppState>()(
         });
         if (removed.disposition !== "applied") return {};
         completed = true;
-        const conclusion = concludeWorkspaceInstructionEntry({
+        const conclusion = concludeLiveWorkspaceInstructionEntry({
           entry: activeHead,
           sessionKey,
           taskFlow: current.taskFlow,
@@ -14933,10 +14986,7 @@ export const useAppStore = create<AppState>()(
           forceRecovery: !!projectionConflictReason,
           recoveryReason: projectionConflictReason,
           language: current.config.language === "en" ? "en" : "zh",
-          reservedTaskBlockIds: activeQueue.entries.map(
-            (entry) => entry.receipt.userBlockId,
-          ),
-        });
+        }, activeQueue);
         return {
           workspaceTurnQueue: removed.state,
           taskFlow: conclusion.taskFlow,
@@ -15358,7 +15408,9 @@ export const useAppStore = create<AppState>()(
     planExecutionInstructionHash?: string;
 
     queuedUserMessageId?: string;
-    onQueuedReplayPreflight?: (settled: Promise<unknown>) => void;
+    fromHistory?: true;
+    editedTurnId?: string;
+    onQueuedReplayPreflight?: (settled: Promise<{ kind: string }>) => void;
     submissionOriginSessionKey?: string;
     workspaceInstructionClaim?: WorkspaceInstructionDispatchClaim;
     adoptExistingTurn?: boolean;
@@ -16188,52 +16240,75 @@ export const useAppStore = create<AppState>()(
         });
       },
       startBlockingPreflight: (blockingPreflightEffect) => {
+        // A global resend has no durable FIFO claim. Only the same idle
+        // session generation may adopt it after the model returns.
+        const historyChat = options?.fromHistory && !blockingPreflightEffect.request.hasWorkspace;
+        const epoch = historyChat && resolveActiveSessionPlanLifecycleEpoch(state, sendOriginSessionKey);
+        const priorTurn = state.currentTurnId;
         const preflight = startSubmitBlockingPreflightEffect({
           effect: blockingPreflightEffect,
           runIntentPreflight: async (request) => {
             const usageOwner = blockingPreflightEffect.originalOptions?.workspaceInstructionClaim;
             const turnId = usageOwner?.turnId ?? null;
-            const onDiagnostic: NonNullable<Parameters<typeof runIntentPreflight>[0]["onDiagnostic"]> = (diagnostic) => logStoreEvent("intent_preflight_rejected", {
-              sessionKey: blockingPreflightEffect.sendOriginSessionKey,
-              turnId,
-              ...diagnostic,
-            });
             const turnNetworkRead = state.conversationTurns.find((turn) => turn.id === turnId)?.networkRead;
-            const preceding = state.conversationTurns.slice().reverse().find((turn) => turn.id !== turnId && turn.uiVisibility !== "internal");
+            // Pending FIFO rows and errors before workflow startup carry no
+            // investigation. Never skip a real intervening workflow or answer.
+            const currentIndex = state.conversationTurns.findIndex(turn => turn.id === turnId);
+            const history = archiveEditedCancellation(state.conversationTurns, options?.editedTurnId)
+              .slice(0, currentIndex < 0 ? undefined : currentIndex)
+              .filter(turn => {
+                if (turn.uiVisibility === "internal" || isUnexecutedAdmissionError(turn)) return false;
+                const outcome = turn.runtimeOutcome;
+                // A Stop during intake synthesizes a cancellation Run. A
+                // started workflow, even a canceled one, still owns its place.
+                return !(options?.fromHistory && turn.workspaceInstructionReceiptId &&
+                  outcome?.resultKind === "canceled" && !outcome.parentRunId && outcome.runId?.startsWith("run-cancel-") &&
+                  !state.runtimeV2Checkpoints[turn.id] && !state.turnRuntimeCheckpoints[turn.id] &&
+                  !state.runtimeEvents.some(e => e.type === "run.started" && e.turnId === turn.id && e.runId !== outcome.runId));
+              });
+            const preceding = history[history.length - 1];
             const findings = preceding?.durableContext?.finalAssistantAnswer || preceding?.summary;
             const previousInvestigation = preceding && findings && ["success", "done"].includes(preceding.status) &&
+              (!preceding.runtimeOutcome || (preceding.runtimeOutcome.status === "completed" &&
+                preceding.runtimeOutcome.resultKind === "success")) &&
               resolveConversationTurnIntent(preceding) === "analyze"
               ? { turnId: preceding.id, request: preceding.userPrompt, findings } : undefined;
-            if (supportsOmlxFirstResponse(request.config) && !request.explicitIntent && !remoteFeishu &&
+            const intake = previousInvestigation
+              ? { ...request, previousRequest: previousInvestigation.request, previousInvestigation, usageOwner }
+              : { ...request, ...(options?.fromHistory ? { previousRequest: preceding?.userPrompt } : {}), usageOwner };
+            if (!request.explicitIntent && !remoteFeishu &&
                 !images?.length && !attachedFilesSnapshot.length &&
                 !options?.knowledgeReferencesSnapshot?.length &&
                 !getWorkspaceEngineManualBinding(state.currentWorkspace) &&
                 !hasExplicitSkillInvocation(request.input) &&
                 !(turnNetworkRead?.enabled ?? state.webSearchEnabled)) {
-              const recentConversation = state.conversationTurns.filter((turn) =>
-                turn.id !== turnId && turn.uiVisibility !== "internal" &&
+              const recentConversation = history.filter((turn) =>
                 (turn.durableContext?.finalAssistantAnswer || ["success", "done", "completed_with_changes"].includes(turn.status))
               ).slice(-2).flatMap((turn) => [
                 { role: "user" as const, content: turn.userPrompt.slice(0, 1500) },
                 { role: "assistant" as const, content: (turn.durableContext?.finalAssistantAnswer || turn.summary || "").slice(0, 1500) },
               ].filter(({ content }) => !!content.trim()));
+              const firstResponse = { recentConversation, mentionedPaths: mentionSnapshot, replyLanguage: preferredLanguage };
+              if (!supportsOmlxFirstResponse(request.config)) {
+                return runIntentPreflight({ ...intake, firstResponse });
+              }
               const first = await runIntentFirstResponse({
-                ...request,
-                usageOwner,
-                previousInvestigation,
-                recentConversation,
-                mentionedPaths: mentionSnapshot,
-                offerWorkspaceReads: !!mentionSnapshot.length || blockingPreflightEffect.resolution.intent === "analyze",
-                replyLanguage: preferredLanguage,
+                ...intake, ...firstResponse,
+                offerWorkspaceReads: !!request.hasWorkspace,
                 onOutcome: (outcome) => logStoreEvent("intent_first_response", { turnId, outcome }),
               });
               if (first || request.signal?.aborted) return first;
             }
-            return runIntentPreflight({ ...request, usageOwner, previousInvestigation, onDiagnostic });
+            return runIntentPreflight(intake);
           },
           getState: get,
           setState: set,
-          isSessionRuntimeActive,
+          isSessionRuntimeActive: historyChat ? (latest, key) =>
+            isSessionRuntimeActive(latest, key) && resolveActiveSessionPlanLifecycleEpoch(latest, key) === epoch &&
+            latest.currentTurnId === priorTurn && !latest.isGenerating && !latest.queuedUserMessage &&
+            (latest.agentStatus === "idle" || latest.agentStatus === "error") &&
+            latest.activeActionRequest?.status !== "pending" && !getPendingSessionCancellation(key)
+            : isSessionRuntimeActive,
           applyPreRunSessionPatch,
           concludeWithoutExecution: (action) => {
             const originalOptions = blockingPreflightEffect.originalOptions;
@@ -16258,14 +16333,13 @@ export const useAppStore = create<AppState>()(
                 },
               });
               if (removed.disposition !== "applied") return {};
-              const conclusion = concludeWorkspaceInstructionEntry({
+              const conclusion = concludeLiveWorkspaceInstructionEntry({
                 entry: head, sessionKey: claim.sessionKey,
                 taskFlow: current.taskFlow, conversationTurns: current.conversationTurns,
                 runtimeEvents: current.runtimeEvents,
                 resultKind: action.resultKind, summary: action.summary, timestampMs,
                 language: current.config.language === "en" ? "en" : "zh",
-                reservedTaskBlockIds: queue.entries.map((entry) => entry.receipt.userBlockId),
-              });
+              }, queue);
               concluded = true;
               return {
                 workspaceTurnQueue: removed.state,
@@ -16559,6 +16633,7 @@ export const useAppStore = create<AppState>()(
       seededSessionTitleCandidate,
     } = titleDecision;
     const visibleTurnSubmission = applySubmitVisibleTurn({
+      editedTurnId: options?.editedTurnId,
       sessionGet,
       sessionSet,
       nextTaskId: nextId,
@@ -16596,7 +16671,7 @@ export const useAppStore = create<AppState>()(
       turnTitle,
       preferredLanguage,
       preservePlanState,
-      preserveComposerDraft: !!options?.queuedUserMessageId,
+      preserveComposerDraft: !!options?.queuedUserMessageId || !!options?.fromHistory,
       preserveComposerMode: (!!options?.approvedPlanContinuation &&
         sessionGet().workspaceTurnQueue?.entries[0]?.instruction.source === "plan_adjustment") ||
         (isHidden && reuseCurrentTurn && !!existingTurn?.approvedPlanContinuation),
@@ -16709,6 +16784,7 @@ export const useAppStore = create<AppState>()(
       currentImages,
       mentionSnapshot,
       attachedFilesSnapshot,
+      preserveComposerDraft: !!options?.queuedUserMessageId || !!options?.fromHistory,
       runSessionKey,
       runWorkspace,
       runSessionId,

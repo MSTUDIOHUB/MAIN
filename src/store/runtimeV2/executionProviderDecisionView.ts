@@ -38,6 +38,13 @@ function messageText(message: AgentMessage): string {
     .join("\n");
 }
 
+/** A patch receipt records what ran even after the attached source expires. */
+function withoutPostWriteSource(result: AgentMessage): AgentMessage {
+  if (typeof result.content !== "string") return result;
+  const start = result.content.indexOf("\nREAD_FILE_RESULT\n");
+  return start < 0 ? result : { ...result, content: result.content.slice(0, start) };
+}
+
 const EMPTY_ASSISTANT_PROTOCOL_KEYS = new Set([
   "role", "content", "tool_calls", "reasoning_content", "reasoning",
 ]);
@@ -47,6 +54,7 @@ const EMPTY_ASSISTANT_PROTOCOL_KEYS = new Set([
  * Preserve opaque metadata and every nonempty protocol field conservatively. */
 function runtimeDecisionMessageCopy(
   messages: readonly AgentMessage[],
+  effects?: RuntimeV2ProviderEffectFacts,
 ): AgentMessage[] {
   const selected: AgentMessage[] = [];
   const feedbackSeen = new Set<string>();
@@ -81,7 +89,16 @@ function runtimeDecisionMessageCopy(
       }
       feedbackSeen.add(message.content);
     }
-    selected.push(message);
+    const id = message.role === "tool" && message.tool_call_id;
+    const change = effects?.latestWorkspaceCommand;
+    if (id && id === change?.id && change.observed.length && typeof message.content === "string") {
+      const paths = change.observed.map(({ target, version }) => [target, version === "deleted" ? "absent" : "changed"]);
+      const after = `\nObserved after the operation: ${JSON.stringify(paths)}`;
+      selected.push(message.content.endsWith(after) ? message : { ...message, content: message.content + after });
+      continue;
+    }
+    selected.push(id && effects?.invalidatedSourceReadToolCallIds?.has(id) &&
+      effects.committedMutationTargetsByToolCallId.has(id) ? withoutPostWriteSource(message) : message);
   }
   return selected.reverse();
 }
@@ -173,7 +190,7 @@ function sharedSemanticSourceTokens(
 function activeSourceWindows(
   groups: readonly RuntimeV2TranscriptToolGroup[],
   effects?: RuntimeV2ProviderEffectFacts,
-): RuntimeV2TranscriptSourceWindow[] {
+) {
   let active: RuntimeV2TranscriptSourceWindow[] = [];
   let realSourcesSinceMutation:
     RuntimeV2TranscriptSourceWindow[] = [];
@@ -257,12 +274,12 @@ function activeSourceWindows(
     const crossPathPredecessors = active.filter(
       (previous) => !currentPaths.has(previous.path),
     );
-    // Keep the newest predecessor for every distinct semantic bridge, then
+    // Keep the newest read batch for every distinct semantic bridge, then
     // walk older predecessors when they introduce another bridge into that
     // workset. This preserves caller -> controller -> view chains without
     // allowing one ubiquitous symbol to pull an unbounded project archive
     // into every later request.
-    const admittedBridgeTokens = new Set<string>();
+    const bridgeBatch = new Map<string, number>();
     for (const previous of [...crossPathPredecessors].reverse()) {
       if (next.includes(previous)) continue;
       const sharedTokens = new Set<string>();
@@ -279,7 +296,7 @@ function activeSourceWindows(
       if (
         sharedTokens.size === 0 ||
         ![...sharedTokens].some((token) =>
-          !admittedBridgeTokens.has(token)
+          !bridgeBatch.has(token) || bridgeBatch.get(token) === previous.order
         )
       ) {
         continue;
@@ -297,7 +314,9 @@ function activeSourceWindows(
           next.push(sibling);
         }
       }
-      for (const token of sharedTokens) admittedBridgeTokens.add(token);
+      for (const token of sharedTokens) {
+        if (!bridgeBatch.has(token)) bridgeBatch.set(token, previous.order);
+      }
     }
     // A cached replay means the model explicitly needed a source that the
     // semantic projection had evicted. Remember every such path until the
@@ -322,7 +341,7 @@ function activeSourceWindows(
       ]);
     }
   }
-  return minimumSourceWindowCover(active);
+  return { windows: minimumSourceWindowCover(active), replayRecoveryVersionsByPath };
 }
 
 /**
@@ -432,15 +451,7 @@ function transcriptToolGroupMessages(
     if (!result) return [];
     const compactSource = compactSourceByCallId.get(call.id);
     if (!compactSource) return [result];
-    if (call.function.name === "replace_in_file" && typeof result.content === "string") {
-      const markerIdx = result.content.indexOf("\nREAD_FILE_RESULT\n");
-      if (markerIdx >= 0) {
-        return [{
-          ...result,
-          content: result.content.slice(0, markerIdx),
-        }];
-      }
-    }
+    if (call.function.name !== "read_file") return [withoutPostWriteSource(result)];
     return [{
       ...result,
       content: [
@@ -466,26 +477,32 @@ export type RuntimeV2DecisionViewOptions = RuntimeV2DecisionViewAnchorOptions;
  * after that boundary. A redundant frontier read remains as a compact causal
  * acknowledgment beside the earlier exact source that already covers it.
  */
-export function buildRuntimeV2DecisionView(
+function projectRuntimeV2Decision(
   messages: readonly AgentMessage[],
   effects?: RuntimeV2ProviderEffectFacts,
   options: RuntimeV2DecisionViewOptions = {},
-): AgentMessage[] {
-  messages = runtimeDecisionMessageCopy(messages);
+  retainEarlierSources = false,
+) {
   const groups = collectTranscriptToolGroups(messages);
   const frontier = groups[groups.length - 1] || null;
-  const frontierIds = new Set(
-    frontier?.calls.map((call) => call.id) || [],
-  );
   const sourceWindows = groups.flatMap((group) =>
     group.calls.flatMap((call) => {
       const source = transcriptSourceWindow(group, call, effects);
       return source ? [source] : [];
     })
   );
+  // Only a versioned source window can be represented by its covering
+  // original. A cached search still needs its ordinary call/result pair.
+  const replayedWindows = new Set(sourceWindows.filter(source => source.replayed).map(source => source.callId));
+  const { windows, replayRecoveryVersionsByPath } = activeSourceWindows(groups, effects);
   const activeSources = minimumSourceWindowCover(
     deduplicatedSourceWindows([
-      ...activeSourceWindows(groups, effects),
+      ...windows,
+      // A visible full body verified against a later write supplies that
+      // version even when the latest patch receipt contains only a delta.
+      ...sourceWindows.filter(source =>
+        effects?.sourceReadVersionsByToolCallId.get(source.callId)?.laterWriteVersion === source.version
+      ),
       ...correctiveRecoverySourceWindows(
         groups,
         sourceWindows,
@@ -595,6 +612,7 @@ export function buildRuntimeV2DecisionView(
   })();
   const selectedCallIds = new Set([
     ...activeSourceCallIds,
+    ...(effects?.latestWorkspaceCommand ? [effects.latestWorkspaceCommand.id] : []),
     ...activeRuntimeV2SkillGuidanceWindows(messages).map((window) => window.callId),
     ...(latestUpdateTasksCallId ? [latestUpdateTasksCallId] : []),
     ...(latestExecutionContractCallId ? [latestExecutionContractCallId] : []),
@@ -606,10 +624,7 @@ export function buildRuntimeV2DecisionView(
     ...(latestCorrectiveMutationFailure
       ? [latestCorrectiveMutationFailure.callId]
       : []),
-    ...[...frontierIds].filter((callId) =>
-      !effects?.replayedToolCallIds.has(callId) ||
-      activeSourceCallIds.has(callId)
-    ),
+    ...(frontier?.calls || []).filter(call => !replayedWindows.has(call.id)).map(call => call.id),
   ]);
   const compactSourceByCallId = new Map(
     sourceWindows
@@ -619,6 +634,19 @@ export function buildRuntimeV2DecisionView(
       )
       .map((source) => [source.callId, source]),
   );
+  // Earlier reads may still fit after removing obsolete searches and drafts.
+  // Keep the latest real versions on untouched paths behind the active work.
+  const spareIds = new Set<string>();
+  const secondaryMessages = new Set<AgentMessage>();
+  const expansions = new Map<AgentMessage[], AgentMessage[]>();
+  if (retainEarlierSources && effects) {
+    const latest = new Map([...effects.sourceReadVersionsByToolCallId.values()].map(item => [item.target, item.version]));
+    const changed = [...latestCommittedCallIdByTarget.keys()];
+    const current = new Set(activeSources.map(source => source.path));
+    const spare = sourceWindows.filter(source => !source.replayed && latest.get(source.path) === source.version &&
+      !current.has(source.path) && !changed.some(path => sourceTargetsOverlap(source.path, path)));
+    for (const source of minimumSourceWindowCover(spare)) spareIds.add(source.callId);
+  }
   const anchors = runtimeDecisionAnchorIndices(messages, options);
   const orderedParts: Array<{
     readonly order: number;
@@ -628,24 +656,24 @@ export function buildRuntimeV2DecisionView(
     messages: [messages[index]!],
   }));
   for (const group of groups) {
-    const groupSelectedIds = new Set(
-      group.calls
-        .map((call) => call.id)
-        .filter((callId) => selectedCallIds.has(callId)),
+    const selected = new Set(group.calls.filter(call => selectedCallIds.has(call.id)).map(call => call.id));
+    const spare = group.calls.filter(call => spareIds.has(call.id) && !selected.has(call.id));
+    if (!selected.size && !spare.length) continue;
+    const project = (ids: Set<string>) => transcriptToolGroupMessages(
+      group, ids, compactSourceByCallId, group === frontier,
+      new Set(latestCorrectiveMutationFailure?.callId ? [latestCorrectiveMutationFailure.callId] : []),
     );
-    if (groupSelectedIds.size === 0) continue;
-    orderedParts.push({
-      order: group.order,
-      messages: transcriptToolGroupMessages(
-        group,
-        groupSelectedIds,
-        compactSourceByCallId,
-        group === frontier,
-        latestCorrectiveMutationFailure?.callId
-          ? new Set([latestCorrectiveMutationFailure.callId])
-          : new Set(),
-      ),
-    });
+    const primary = project(selected);
+    if (spare.length) {
+      const expanded = project(new Set([...selected, ...spare.map(call => call.id)]));
+      if (primary.length) expansions.set(primary, expanded);
+      else {
+        secondaryMessages.add(expanded[0]!);
+        orderedParts.push({ order: group.order, messages: expanded });
+        continue;
+      }
+    }
+    orderedParts.push({ order: group.order, messages: primary });
   }
   if (correctiveMutationFailureInstruction) {
     orderedParts.push({
@@ -654,7 +682,21 @@ export function buildRuntimeV2DecisionView(
     });
   }
   orderedParts.sort((left, right) => left.order - right.order);
-  return orderedParts.flatMap((part) => part.messages);
+  // A cache hit reuses the original receipt. Treat it as requested now,
+  // even when that pair is chronologically first in the projected history.
+  const priorityToolCallIds = new Set(activeSources.filter(source =>
+    options.pruneStaleExamplesForAlternativeRecovery ||
+    (!source.replayed && replayRecoveryVersionsByPath.get(source.path) === source.version)
+  ).map(source => source.callId));
+  return { messages: orderedParts.flatMap(part => part.messages), priorityToolCallIds, secondaryMessages, expansions };
+}
+
+export function buildRuntimeV2DecisionView(
+  messages: readonly AgentMessage[],
+  effects?: RuntimeV2ProviderEffectFacts,
+  options: RuntimeV2DecisionViewOptions = {},
+): AgentMessage[] {
+  return projectRuntimeV2Decision(runtimeDecisionMessageCopy(messages, effects), effects, options).messages;
 }
 
 export function boundRuntimeV2ProviderConversation(
@@ -669,7 +711,7 @@ export function boundRuntimeV2ProviderConversation(
   },
   effects?: RuntimeV2ProviderEffectFacts,
 ): AgentMessage[] {
-  messages = runtimeDecisionMessageCopy(messages);
+  messages = runtimeDecisionMessageCopy(messages, effects);
   if (options.pruneStaleExamplesForAlternativeRecovery) {
     messages = pruneAlternativeRecoveryStaleExamplesAndFeedback(messages);
   }
@@ -678,25 +720,14 @@ export function boundRuntimeV2ProviderConversation(
   ).inputBudget;
   const measureMessages = options.measureMessages || estimateMessagesTokens;
   if (!options.preferWorkset && measureMessages([...messages]) <= inputBudget) return [...messages];
-  const decision = buildRuntimeV2DecisionView(messages, effects, {
-    pruneStaleExamplesForAlternativeRecovery: options.pruneStaleExamplesForAlternativeRecovery,
-  });
+  const { messages: decision, priorityToolCallIds, secondaryMessages, expansions } = projectRuntimeV2Decision(
+    messages, effects, options, !options.preferWorkset && !options.pruneStaleExamplesForAlternativeRecovery,
+  );
   const guidance = activeRuntimeV2SkillGuidanceWindows(decision);
-  const priorityToolCallIds = new Set(guidance.map((window) => window.callId));
-  const priorityMessages = new Set<AgentMessage>();
-  if (options.pruneStaleExamplesForAlternativeRecovery) {
-    const objectiveIndex = runtimeV2CurrentObjectiveIndex(decision);
-    if (objectiveIndex > 0) {
-      for (const message of decision.slice(0, objectiveIndex)) {
-        if (message.role === "assistant" && !message.tool_calls?.length) priorityMessages.add(message);
-      }
-    }
-    for (const group of collectTranscriptToolGroups(decision)) {
-      for (const call of group.calls) {
-        if (transcriptSourceWindow(group, call, effects)) priorityToolCallIds.add(call.id);
-      }
-    }
-  }
+  for (const window of guidance) priorityToolCallIds.add(window.callId);
+  const objectiveIndex = runtimeV2CurrentObjectiveIndex(decision);
+  const priorityMessages = new Set(decision.slice(0, Math.max(0, objectiveIndex))
+    .filter(message => message.role === "assistant" && !message.tool_calls?.length));
   const evictedIds = new Set<string>();
   // A notice consumes input tokens too. Recompute from the same canonical
   // projection until every newly evicted window is represented. The set grows
@@ -705,10 +736,20 @@ export function boundRuntimeV2ProviderConversation(
     const evicted = guidance.filter((window) => evictedIds.has(window.callId));
     const candidates = evicted.length
       ? [...decision, runtimeV2EvictedSkillGuidanceNotice(evicted)] : decision;
-    const bounded = boundRuntimeMessageGroupsToInputBudget(candidates, inputBudget, { priorityToolCallIds, priorityMessages, measureMessages });
+    let bounded = boundRuntimeMessageGroupsToInputBudget(candidates, inputBudget, { priorityToolCallIds, priorityMessages, secondaryMessages, measureMessages });
     const visibleIds = new Set(bounded.flatMap((message) => message.tool_calls?.map((call) => call.id) || []));
     const newlyEvicted = guidance.filter((window) => !visibleIds.has(window.callId) && !evictedIds.has(window.callId));
-    if (!newlyEvicted.length) return bounded;
+    if (!newlyEvicted.length) {
+      // Restore siblings in their original assistant/tool exchange only when
+      // the entire expanded group fits without evicting higher-priority facts.
+      for (const [primary, expanded] of [...expansions].reverse()) {
+        const index = bounded.indexOf(primary[0]!);
+        if (index < 0) continue;
+        const candidate = [...bounded.slice(0, index), ...expanded, ...bounded.slice(index + primary.length)];
+        if (measureMessages(candidate) <= inputBudget) bounded = candidate;
+      }
+      return bounded;
+    }
     for (const window of newlyEvicted) evictedIds.add(window.callId);
   }
 }

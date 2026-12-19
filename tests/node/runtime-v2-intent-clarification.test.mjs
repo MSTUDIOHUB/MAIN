@@ -40,7 +40,7 @@ function fixture(userPrompt, contextOverrides) {
 
 for (const kind of ["execute", "workspace_read", "plan"]) test(`grounded clarification preserves ${kind} admission and resumes the same canonical owner`, async () => {
   const run = fixture("Inspect staging or production.", {
-    intentClarification: { kind: "target_ambiguity", field: "target", evidence: "staging or production", question: "Which?", choices: ["staging", "production"] },
+    semanticIntent: { clarification: { kind: "target_ambiguity", field: "target", evidence: "staging or production", question: "Which?", choices: ["staging", "production"] } },
   });
   assert.equal((await run.run(kind)).outcome.status, "paused");
   let aggregate = run.aggregate();
@@ -52,6 +52,10 @@ for (const kind of ["execute", "workspace_read", "plan"]) test(`grounded clarifi
   assert.equal(aggregate.terminalOutcome, null);
   assert.equal(aggregate.events.some(event => event.type === "command.scheduled"), false);
   assert.equal(run.state().activeActionRequest.kind, "user_choice");
+  assert.equal(run.state().activeActionRequest.question, "Which?");
+  const { normalizeActionRequest } = createTsModuleLoader()("src/lib/actionRequest.ts");
+  assert.equal(normalizeActionRequest(JSON.parse(JSON.stringify(run.state().activeActionRequest)))?.question, "Which?");
+  assert.equal(run.state().taskFlow.at(-1).choiceRequest.question, "Which?");
   run.reply("staging");
   assert.equal(await run.run(kind), null);
   aggregate = run.aggregate();
@@ -60,6 +64,33 @@ for (const kind of ["execute", "workspace_read", "plan"]) test(`grounded clarifi
   assert.equal(aggregate.events.filter(event => event.type === "run.started").length, 1);
   assert.equal(aggregate.events.filter(event => event.type === "run.resumed").length, 1);
   assert.equal(aggregate.events.filter(event => event.type === "run.decision_recorded")[0].reply, "staging");
+});
+
+test("a semantic operation reaches the model without a second command-spelling interview", async () => {
+  const load = createTsModuleLoader();
+  const { normalizePreflightResult } = load("src/lib/intentPreflight.ts");
+  const { resolveRuntimeV2ObjectiveAdmission } = load("src/store/runtimeV2/submissionContext.ts");
+  for (const [text, capability, expected] of [
+    ["运行项目单元测试并报告失败原因", "command", { channel: "command", action: "test" }],
+    ["Run the tests", "command", { channel: "command", action: "test" }],
+    ["运行构建", "command", { channel: "command", action: "build" }],
+    ["运行 git status", "command", { channel: "command", action: "git:status" }],
+    ["Run `git status --short`", "command", { channel: "command", exactCommand: "git status --short" }],
+    ["用项目自带的自检脚本检查环境", "command", { channel: "command" }],
+    ["Open the preview in the browser", "external_interaction", { channel: "external" }],
+  ]) {
+    const preflight = normalizePreflightResult({ semantic: { workType: "operate", objective: text, answerFormat: "answer",
+      requiredCapabilities: [capability], forbiddenCapabilities: [], approvalRequiredCapabilities: [capability] } }, "en", undefined, undefined, text);
+    const context = { runtimeRunIntent: preflight.intent, semanticIntent: preflight.semantic,
+      requiredCapabilities: preflight.semantic.requiredCapabilities, effectiveCommandDirective: preflight.commandDirective,
+      approvalRequiredCapabilities: preflight.semantic.approvalRequiredCapabilities };
+    const admission = resolveRuntimeV2ObjectiveAdmission(context, text);
+    assert.deepEqual(admission.completionRequirement, { kind: "requested_operation", ...expected }, text);
+    assert.deepEqual(admission.approvalRequiredCapabilities, [capability]);
+    const run = fixture(text, context);
+    assert.equal(await run.run("execute"), null, text);
+    assert.equal(run.state().activeActionRequest, undefined);
+  }
 });
 
 test("unclassified Execute pauses before any operation and persists the clarified command on the same Run", async () => {

@@ -3,6 +3,7 @@
 // This is what Ollama / LM Studio / OpenAI expect in the `tools` parameter.
 // ────────────────────────────────────────────────────────────────────
 
+import { RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS, RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS } from "./runtime-v2/contracts";
 import type { Skill } from "./appTypes";
 import type { MCPTool } from "./mcpClient";
 import { TOOL_SEARCH_DEFINITION } from "./toolSearch";
@@ -43,6 +44,7 @@ export interface ToolDefinition {
       type: "object";
       properties: Record<string, ToolParameterSchema>;
       required: string[];
+      additionalProperties?: ToolParameterSchema["additionalProperties"];
     };
   };
 }
@@ -50,9 +52,9 @@ export interface ToolDefinition {
 export const SUBMIT_PLAN_CANDIDATE_TOOL_NAME = "submit_plan_candidate";
 
 export const RUN_COMMAND_SHELL_CONTRACT = [
-  "This tool uses a restricted shell parser. Use literal arguments and the cwd field instead of cd.",
-  "Shell variable expansion, command substitution, nested shells, and unquoted line breaks are rejected; quoted multiline code or data may be passed as one literal argument.",
-  'Use glob_search, grep_search, or a quoted pattern with find -name instead of shell-expanded paths. Submit independent checks separately so a no-match exit cannot skip them.',
+  "Set cwd and use literal arguments. For inline checks, pass quoted code to python3 -c or node -e and exit nonzero on failure.",
+  "Use one shell line per call. Only quoted arguments can span lines. No expansion, command substitution or nested shells.",
+  "Run each check directly without pipes so MAIN receives its exit code. Use glob_search or grep_search for discovery.",
 ].join(" ");
 
 const PLAN_EXPECTED_SCALAR_SCHEMA = {
@@ -506,7 +508,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "spawn_subagent",
-      description: "按需创建一个全新的一次性子智能体。调查、评审和验证任务为只读；父线程形成明确方案后，可把互不重叠的文件所有权交给 implement 子任务并行形成一个受控修改事务。仅在存在真实并行收益时委派，父线程继续处理不重叠工作。",
+      description: "将独立任务交给子智能体并行处理。默认只读。委派实现需有明确方案和互不重叠的精确文件目标，子任务暂存修改，主线程汇合时复核提交。",
       parameters: {
         type: "object",
         properties: {
@@ -518,15 +520,15 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
           objective: { type: "string", description: "子智能体要独立完成的明确目标" },
           delegation_reason: { type: "string", description: "可选：为什么该任务值得独立委派；省略时由运行时补充中性原因" },
-          evidence_refs: { type: "string", description: "可选协作提案必填。源码审查填写主要目标对应的确切证据 ID。由运行时列出的其他固定候选也可引用回执里的精确工作区文件路径。多个引用以逗号或换行分隔。" },
-          parent_work: { type: "string", description: "可选协作提案必填。说明子任务运行期间父线程会同时推进的独立工作，并引用已知的父线程目标路径。" },
-          parent_paths: { type: "string", description: "源码审查的可选协作提案必填。填写父线程会继续处理的已读取工作区相对路径，以逗号或换行分隔。与 required_paths 不重叠，最多 6 个。" },
-          success_criteria: { type: "string", description: "可选协作提案必填。描述可判定的具体交付标准，并指明需要引用的证据。" },
+          evidence_refs: { type: "string", description: "选择列出的候选时提供证据 ID，逗号或换行分隔。自行调查时省略。" },
+          parent_work: { type: "string", description: "主线程同时推进的独立工作。" },
+          parent_paths: { type: "string", description: `父线程并行处理的独立路径，与 required_paths 不重叠，最多 ${RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS} 字符。` },
+          success_criteria: { type: "string", description: "子任务的可验证交付标准。" },
           name: { type: "string", description: "可选显示名称，如 Euler；省略时由 MAIN 自动命名" },
           role: { type: "string", description: "可选角色，如 explorer、reviewer、tester、docs" },
           scope: { type: "string", description: "可选的职责边界说明；不能替代 objective 和 success_criteria" },
-          required_paths: { type: "string", description: "成功标准要求必须覆盖的精确工作区相对路径，多个路径用逗号分隔（最多 6 个）；不要使用绝对路径。只读任务未提供 allowed_paths 时也作为其最小读取范围；超过 6 个目录或文件时请拆分为多个 spawn_subagent 调用。implement 必须列出每个实际写入文件。" },
-          allowed_paths: { type: "string", description: "权限上限，只能填写工作区相对路径，多个路径用逗号分隔（单次最多 6 个，禁止填 \".\" 或 \"*\"）；不要使用绝对路径。省略时使用 required_paths；超过 6 个请拆分为多个子智能体。write 子任务必须使用互不重叠的精确文件目标，不能用目录授权后再自行选择文件。" },
+          required_paths: { type: "string", description: `子任务负责的工作区相对路径，逗号分隔，最多 ${RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS} 字符。` },
+          allowed_paths: { type: "string", description: `通常省略。可列出辅助读取文件，逗号分隔。只读最多 ${RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS} 字符，写入限获准文件且最多 ${RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS} 个。` },
           access_mode: {
             type: "string",
             enum: [...RUNTIME_V2_SUBAGENT_ACCESS_MODES],
@@ -554,13 +556,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "wait_subagents",
-      description: "汇合当前父回合的子智能体。涉及可选子任务时，填写需要的子任务 ID，并说明父线程的哪项后续动作依赖这份交付。",
+      description: "下一步需要子任务结果时再汇合。等待可选只读任务须用 subagent_ids 指定任务，并用 dependency 说明依赖其结果的动作。",
       parameters: {
         type: "object",
         properties: {
-          subagent_ids: { type: "string", description: "可选，逗号分隔的子智能体 ID；省略则等待全部" },
+          subagent_ids: { type: "string", description: "填写 SUBAGENT_STARTED 返回的确切 ID，多个以逗号分隔。仅汇合强制任务或实施任务时可省略。" },
           collaboration_task_ids: { type: "string", description: "可选，逗号分隔的一次性任务 ID；可与 subagent_ids 二选一" },
-          dependency: { type: "string", description: "等待可选子任务必填。描述依赖其交付的具体父线程动作。" },
+          dependency: { type: "string", description: "等待可选只读任务时必填。描述依赖其交付的具体父线程动作。" },
         },
         required: [],
       },
@@ -621,7 +623,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         type: "object",
         properties: {
           query: { type: "string", description: "正则搜索表达式" },
-          path: { type: "string", description: "工作区相对目录，默认为 .；禁止绝对路径和 .." },
+          path: { type: "string", description: "工作区内的相对文件或目录，默认为 .；禁止绝对路径和 .." },
         },
         required: ["query"],
       },
@@ -769,7 +771,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "read_file",
-      description: "读取源码、Markdown 或文本的带版本精确内容窗口。仅传 path 时，受支持的大文件可能先返回符号目录；用 symbol 或精确行号读取正文。工作区外的本机文件需要用户授权并通过附件副本读取。truncated 时按 nextStartLine 或 nextStartChar 续读同一版本。",
+      description: "按路径、symbol 或行号读取带版本的内容窗口。同批读取共享窗口，大文件可能先返回符号目录。truncated 时可按需从 nextStartLine 或 nextStartChar 续读同一版本。工作区外的本机文件需用户授权并通过附件副本读取。",
       parameters: {
         type: "object",
         properties: {
@@ -902,7 +904,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "replace_in_file",
-      description: "Replace one unique exact text block in an existing file and return a structured diff. Use the schema keys path, search_text, and replace_text exactly. Copy the smallest block that is still unique directly from current source; never reconstruct a large unchanged region from memory. search_text must match verbatim and occur only once.",
+      description: "Replace the smallest block that matches the current file verbatim exactly once. For multiple edits to the same version, use one apply_patch with multiple hunks.",
       parameters: {
         type: "object",
         properties: {
@@ -918,7 +920,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "write_file",
-      description: "完整写入文件内容（覆盖已有文件或创建新文件）。触发 UI 审查，展示 Diff 比对。",
+      description: "创建新文件或写入文件全文。已有文件可用 replace_in_file 改一处，或用 apply_patch 改多处。",
       parameters: {
         type: "object",
         properties: {
@@ -933,11 +935,11 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "apply_patch",
-      description: "Apply a structured workspace patch and return changed paths plus diff evidence. In an approved WorkPlan, combine related, dependency-ready changes when each existing file has current exact source. Prefer Codex patch syntax with one *** Begin Patch and *** End Patch wrapper and no markers outside.",
+      description: "Apply related edits against current source in one Codex patch. Use a separate @@ hunk for each block. Removing or moving files requires approval.",
       parameters: {
         type: "object",
         properties: {
-          patch: { type: "string", description: "Complete patch text. Example: *** Begin Patch\n*** Update File: src/example.ts\n@@\n-old\n+new\n*** End Patch. A standard ---/+++ unified diff is also accepted." },
+          patch: { type: "string", description: "*** Begin Patch\n*** Update File: src/example.ts\n@@\n-old\n+new\n*** End Patch\nFor a move, follow the Update File line with *** Move to: src/new.ts and omit hunks to keep the contents. Standard ---/+++ unified diffs also work." },
         },
         required: ["patch"],
       },
@@ -947,13 +949,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "delete_workspace_path",
-      description: "Delete one exact workspace-relative file or empty path after explicit destructive-operation review. Never use the workspace root, an absolute path, `..`, a glob, or a broad directory. Prefer a narrower modification when deletion is not required by the approved solution.",
+      description: "Delete one exact workspace-relative file after one-shot destructive-operation review. Read it first. MAIN rechecks the version.",
       parameters: {
         type: "object",
         properties: {
           path: {
             type: "string",
-            description: "Exact workspace-relative deletion target. The runtime revalidates scope and requests one-shot destructive approval before execution.",
+            description: "Exact workspace-relative path without wildcards or parent traversal.",
           },
         },
         required: ["path"],
@@ -1034,14 +1036,14 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "run_command",
       description: [
-        "同步执行一个有限时 shell 命令并等待结束，返回 stdout、stderr、exitCode、timedOut、durationMs。适合测试、构建和一次性诊断；比 execute_command 更适合需要明确成功/失败的步骤。",
+        "执行有时限的 shell 命令，返回 stdout、stderr、exitCode、timedOut、durationMs。适合构建、测试和一次性诊断。",
         RUN_COMMAND_SHELL_CONTRACT,
-        "文件修改回合不得用 Python、重定向、sed 或临时脚本写工作区源码，必须改用 apply_patch、replace_in_file 或 write_file 以保留结构化 diff 与 changedPaths。",
+        "文件改动用 write_file、replace_in_file 或 apply_patch，删除用 delete_workspace_path，以保留可验证的变更记录。",
       ].join(" "),
       parameters: {
         type: "object",
         properties: {
-          command: { type: "string", description: "要执行的 shell 命令" },
+          command: { type: "string", description: "单行 shell 命令。多个步骤可分次调用，依赖上一步成功时可用 && 连接。" },
           description: { type: "string", description: "本次命令的简短目的说明。必须说明为什么要执行，供审批与审计显示。" },
           cwd: { type: "string", description: "工作区相对目录；工作区根目录用 `.`。不要使用绝对路径或 `..`。" },
           workdir: { type: "string", description: "cwd 的兼容别名；优先使用 cwd。" },

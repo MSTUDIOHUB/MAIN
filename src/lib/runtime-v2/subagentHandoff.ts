@@ -17,9 +17,37 @@ type HandoffAppliedEvent = Extract<
   RuntimeV2Event,
   { type: "subagent.handoff_applied" }
 >;
+type HandoffAppliedDraft = Extract<RuntimeV2EventDraft, { type: "subagent.handoff_applied" }>;
 
 export function runtimeV2SubagentHandoffRequiresChildCitations(job: RuntimeV2SubagentJob): boolean {
   return !!job.proactiveKey && (!!job.sourceToolCallId || job.scheduleOrigin === RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN);
+}
+
+/** The append-only parent schedule fixes names before any child finishes.
+ * Failed jobs keep their slot, including across later dispatch batches. */
+export function runtimeV2SubagentCitationPrefix(
+  jobs: readonly RuntimeV2SubagentJob[],
+  job: RuntimeV2SubagentJob,
+): string | undefined {
+  let ordinal = 0;
+  for (const candidate of jobs) {
+    if (candidate.parentRunId !== job.parentRunId) continue;
+    ordinal++;
+    if (candidate.id !== job.id) continue;
+    let prefix = "";
+    while (ordinal > 0) {
+      ordinal--;
+      prefix = String.fromCharCode(65 + ordinal % 26) + prefix;
+      ordinal = Math.floor(ordinal / 26);
+    }
+    return prefix;
+  }
+  return undefined;
+}
+
+/** Always use the original, unfiltered report index. */
+export function runtimeV2SubagentFindingRef(prefix: string, index: number): string {
+  return `${prefix}.F${index + 1}`;
 }
 
 function boundedEvidenceIds(
@@ -139,9 +167,8 @@ function referenceValues(event: RuntimeV2Event): readonly string[] {
 }
 
 /**
- * A child fact is adopted only when a later durable parent event names its
- * exact evidence id. Runtime-injected request metadata and broad prose
- * similarity are intentionally excluded.
+ * Canonical references remain valid for old checkpoints and structured
+ * WorkPlan basis. The short form needs an explicit delivery and report.
  */
 export function referencedRuntimeV2SubagentEvidenceIds(input: {
   readonly sourceEvent: RuntimeV2Event;
@@ -150,56 +177,87 @@ export function referencedRuntimeV2SubagentEvidenceIds(input: {
   if (!runtimeV2SubagentHandoffApplicationSource(input.sourceEvent)) {
     return [];
   }
-  const values = referenceValues(input.sourceEvent);
-  return boundedEvidenceIds(input.evidenceIds).filter((evidenceId) =>
+  return referencedIds(referenceValues(input.sourceEvent), input.evidenceIds);
+}
+
+function referencedIds(values: readonly string[], evidenceIds: readonly string[]) {
+  return boundedEvidenceIds(evidenceIds).filter((evidenceId) =>
     values.some((value) => explicitlyReferencesEvidenceId(value, evidenceId))
   );
 }
 
-/** Derive durable adoption receipts from one already-appended parent event.
- * The caller owns event identity/sequence and appends each returned draft
- * through its canonical ledger. */
+/** Exclude identifier extensions, ranges and truncated tokens. Sentence
+ * punctuation, Markdown delimiters and adjacent CJK text are boundaries. */
+function shortReferences(values: readonly string[]): ReadonlySet<string> {
+  const refs = new Set<string>();
+  for (const value of values) {
+    for (const match of value.matchAll(/(?<![A-Za-z0-9_.:/~…–—-])[A-Z]+\.F[1-9]\d*(?![A-Za-z0-9_/~…–—-]|[.:][.A-Za-z0-9_])/g)) {
+      refs.add(match[0]);
+    }
+  }
+  return refs;
+}
+
+/** Derive the same receipts on live append and replay. A new finding may
+ * cite evidence used earlier by another finding. Repeating the same finding
+ * in the final command or projection never creates another receipt. */
 export function runtimeV2SubagentHandoffApplicationDrafts(input: {
   readonly state: TurnAggregateV1;
   readonly sourceEvent: RuntimeV2Event;
-}): readonly RuntimeV2EventDraft[] {
-  const source = runtimeV2SubagentHandoffApplicationSource(
-    input.sourceEvent,
-  );
-  if (!source || !input.state.run) return [];
-  const alreadyApplied = new Map<string, Set<string>>();
-  for (const event of input.state.events) {
+}): readonly HandoffAppliedDraft[] {
+  const { state, sourceEvent } = input;
+  const source = runtimeV2SubagentHandoffApplicationSource(sourceEvent);
+  if (!source || !state.run || !("run" in sourceEvent) ||
+      !sameRun(state.run.identity, sourceEvent.run)) return [];
+  // An approved plan continues in the same Turn with strategy "plan".
+  // Planning responses remain drafts even if replayed after approval.
+  if (state.strategy === "plan" && source !== "work_plan" &&
+      (state.workPlan?.status !== "approved" || !state.events.some(event =>
+        event.type === "work_plan.approved" && event.sequence < sourceEvent.sequence
+      ))) return [];
+  const deliveries: HandoffDeliveredEvent[] = [];
+  const applied = new Map<string, { ids: Set<string>; refs: Set<string> }>();
+  for (const event of state.events) {
+    if (event.type === "subagent.handoff_delivered" && event.sequence < sourceEvent.sequence &&
+        sameRun(event.run, sourceEvent.run)) deliveries.push(event);
     if (event.type !== "subagent.handoff_applied") continue;
-    const evidenceIds = alreadyApplied.get(event.jobId) || new Set<string>();
-    for (const evidenceId of event.evidenceIds) evidenceIds.add(evidenceId);
-    alreadyApplied.set(event.jobId, evidenceIds);
+    const used = applied.get(event.jobId) || { ids: new Set<string>(), refs: new Set<string>() };
+    for (const id of event.evidenceIds) used.ids.add(id);
+    for (const ref of event.findingRefs || []) used.refs.add(ref);
+    applied.set(event.jobId, used);
   }
-  const drafts: RuntimeV2EventDraft[] = [];
-  for (const delivery of input.state.events) {
-    if (
-      delivery.type !== "subagent.handoff_delivered" ||
-      delivery.sequence >= input.sourceEvent.sequence
-    ) {
-      continue;
+  if (!deliveries.length) return [];
+  const values = referenceValues(sourceEvent);
+  if (!values.length) return [];
+  const refs = source === "work_plan" ? new Set<string>() : shortReferences(values);
+  const drafts: HandoffAppliedDraft[] = [];
+  for (const delivery of deliveries) {
+    const used = applied.get(delivery.jobId);
+    const ids = new Set(referencedIds(values, delivery.evidenceIds).filter(id => !used?.ids.has(id)));
+    const findingRefs: string[] = [];
+    const prefix = delivery.citationPrefix;
+    if (prefix && refs.size) {
+      const job = state.subagents.find(item => item.id === delivery.jobId);
+      const delivered = new Set(delivery.evidenceIds);
+      job?.report?.findings.forEach((finding, index) => {
+        const ref = runtimeV2SubagentFindingRef(prefix, index);
+        if (!refs.has(ref) || used?.refs.has(ref)) return;
+        const owned = finding.evidenceIds.filter(id => delivered.has(id));
+        if (!owned.length) return;
+        findingRefs.push(ref);
+        for (const id of owned) ids.add(id);
+      });
     }
-    const used = alreadyApplied.get(delivery.jobId) || new Set<string>();
-    const evidenceIds = referencedRuntimeV2SubagentEvidenceIds({
-      sourceEvent: input.sourceEvent,
-      evidenceIds: delivery.evidenceIds,
-    }).filter((evidenceId) => !used.has(evidenceId));
-    if (evidenceIds.length === 0) continue;
+    if (!ids.size) continue;
     drafts.push({
       type: "subagent.handoff_applied",
-      run: input.state.run.identity,
+      run: state.run.identity,
       jobId: delivery.jobId,
-      evidenceIds,
-      sourceEventId: input.sourceEvent.eventId,
+      evidenceIds: [...ids],
+      ...(findingRefs.length ? { findingRefs } : {}),
+      sourceEventId: sourceEvent.eventId,
       source,
     });
-    alreadyApplied.set(
-      delivery.jobId,
-      new Set([...used, ...evidenceIds]),
-    );
   }
   return drafts;
 }
@@ -226,6 +284,13 @@ export function isValidRuntimeV2SubagentHandoffDelivery(input: {
     job &&
     completion &&
     evidenceIds &&
+    (event.citationPrefix === undefined || (
+      event.citationPrefix === runtimeV2SubagentCitationPrefix(state.subagents, job) &&
+      state.run && sameRun(event.run, state.run.identity) &&
+      job.parentRunId === event.run.runId &&
+      completion.type === "subagent.completed" && completion.status === "completed" &&
+      evidenceIds.some(id => citedEvidenceIds.includes(id))
+    )) &&
     event.contextEntryId === `child:${event.jobId}` &&
     (runtimeV2SubagentHandoffRequiresChildCitations(job)
       ? evidenceIds.length > 0 && evidenceIds.every(id => completionEvidenceIds.includes(id) && citedEvidenceIds.includes(id))
@@ -242,53 +307,15 @@ export function isValidRuntimeV2SubagentHandoffApplication(input: {
   readonly event: HandoffAppliedEvent;
 }): boolean {
   const { state, event } = input;
-  const delivered = [...state.events].reverse().find((candidate) =>
-    candidate.type === "subagent.handoff_delivered" &&
-    candidate.jobId === event.jobId
-  );
-  const sourceEvent = state.events.find((candidate) =>
-    candidate.eventId === event.sourceEventId
-  );
-  const evidenceIds = normalizedEvidenceIds(event.evidenceIds);
-  const deliveredEvidenceIds =
-    delivered?.type === "subagent.handoff_delivered"
-      ? delivered.evidenceIds
-      : [];
-  const previouslyApplied = new Set(state.events.flatMap((candidate) =>
-    candidate.type === "subagent.handoff_applied" &&
-      candidate.jobId === event.jobId
-      ? candidate.evidenceIds
-      : []
-  ));
-  const actualSource = sourceEvent
-    ? runtimeV2SubagentHandoffApplicationSource(sourceEvent)
-    : null;
-  const actuallyReferenced =
-    sourceEvent && evidenceIds
-      ? referencedRuntimeV2SubagentEvidenceIds({
-          sourceEvent,
-          evidenceIds,
-        })
-      : [];
-  return Boolean(
-    delivered &&
-    sourceEvent &&
-    sourceEvent.type !== "turn.admitted" &&
-    sourceEvent.type !== "turn.completed" &&
-    sourceEvent.sequence > delivered.sequence &&
-    sameRun(sourceEvent.run, event.run) &&
-    evidenceIds &&
-    evidenceIds.length > 0 &&
-    actualSource === event.source &&
-    evidenceIds.every((id) =>
-      deliveredEvidenceIds.includes(id) &&
-      !previouslyApplied.has(id) &&
-      actuallyReferenced.includes(id)
-    ) &&
-    !state.events.some((candidate) =>
-      candidate.type === "subagent.handoff_applied" &&
-      candidate.jobId === event.jobId &&
-      candidate.sourceEventId === event.sourceEventId
-    )
-  );
+  const sourceEvent = state.events.find(candidate => candidate.eventId === event.sourceEventId);
+  const ids = normalizedEvidenceIds(event.evidenceIds);
+  if (!sourceEvent || !ids?.length || !state.run || !sameRun(state.run.identity, event.run) ||
+      state.events.some(candidate => candidate.type === "subagent.handoff_applied" &&
+        candidate.jobId === event.jobId && candidate.sourceEventId === event.sourceEventId)) return false;
+  const expected = runtimeV2SubagentHandoffApplicationDrafts({ state, sourceEvent })
+    .find(draft => draft.jobId === event.jobId);
+  if (!expected || expected.source !== event.source || !sameEvidenceIdSet(ids, expected.evidenceIds)) return false;
+  if (!expected.findingRefs) return event.findingRefs === undefined;
+  return Array.isArray(event.findingRefs) &&
+    sameEvidenceIdSet(expected.findingRefs, event.findingRefs);
 }

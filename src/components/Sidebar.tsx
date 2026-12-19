@@ -116,6 +116,7 @@ interface SidebarProps {
   activeSessionByWorkspace?: Record<string, number | null>;
   sidebarWidth: number;
   canvasMode?: boolean;
+  canvasLibrary?: React.ReactNode;
   onSelectWorkbenchSurface?: (canvas: boolean) => void;
   workspaceStatuses?: Record<string, string>;
   sessionStatuses?: Record<string, string>;
@@ -203,6 +204,7 @@ export default function Sidebar({
   activeSessionByWorkspace = {},
   sidebarWidth = 260,
   canvasMode = false,
+  canvasLibrary,
   onSelectWorkbenchSurface,
   workspaceStatuses = {},
   sessionStatuses = {},
@@ -831,7 +833,7 @@ export default function Sidebar({
           isActive ? "bg-[#18181b] text-[#ffffff] shadow-sm" : "text-[#e4e4e7] hover:bg-[#18181b]"
         }`}
       >
-        {!isRunning && <IconConversation className="sidebar-chat-icon size-3.5" aria-hidden="true" />}
+        {isActive && !isRunning && <IconConversation className="sidebar-chat-icon size-3.5" aria-hidden="true" />}
         {isRunning && (
           <span
             className="flex h-[18px] w-4 shrink-0 items-center justify-center"
@@ -1041,6 +1043,7 @@ export default function Sidebar({
   if (canvasMode) {
     return (
       <CanvasSidebar
+        library={canvasLibrary}
         width={sidebarWidth}
         language={config.language === "en" ? "en" : "zh"}
         activeScope={activeScopeKey}

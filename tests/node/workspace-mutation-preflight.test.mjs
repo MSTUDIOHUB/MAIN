@@ -437,6 +437,21 @@ test("apply_patch preflight blocks invalid, no-op, and mismatched patches before
   assert.match(invalid.message || "", /active source observation/);
   assert.doesNotMatch(invalid.message || "", /Read the current file once/);
 
+  const noChange = await preflightWorkspaceMutation({
+    toolName: "apply_patch",
+    args: { patch: [
+      "*** Begin Patch", "*** Update File: src/Other.ts", "@@", "-current", "+updated",
+      "*** Update File: src/App.tsx", "@@", "-current", "+current", "*** End Patch",
+    ].join("\n") },
+    language: "en",
+    readFile: async () => "current\n",
+  });
+  assert.equal(noChange.ok, false);
+  assert.equal(noChange.reason, "empty_change");
+  assert.equal(noChange.path, "src/App.tsx");
+  assert.match(noChange.message, /matches the current content.*No files were written/);
+  assert.equal(noChange.patchRecoveryMismatch, undefined);
+
   const valid = await preflightWorkspaceMutation({
     toolName: "apply_patch",
     args: { patch: "*** Begin Patch\n*** Update File: src/App.tsx\n@@\n-current\n+updated\n*** End Patch" },

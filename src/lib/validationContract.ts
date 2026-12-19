@@ -1,4 +1,4 @@
-import { looksLongRunningShellCommand } from "./toolExecutionContract";
+import { getShellToolCwd, looksLongRunningShellCommand } from "./toolExecutionContract";
 import { isAbsoluteWorkspacePath } from "./workspacePaths";
 import { unityCommandArguments, unityValidationInvocation } from "./unityValidation";
 
@@ -248,7 +248,7 @@ interface SplitShellResult {
   rejectionReason: ValidationCommandRejectionReason | null;
 }
 
-function splitShellSegments(value: string): SplitShellResult {
+export function splitShellSegments(value: string, mode: "validation" | "inspection" = "validation"): SplitShellResult {
   const segments: SplitShellSegment[] = [];
   let current = "";
   let quote = "";
@@ -313,6 +313,9 @@ function splitShellSegments(value: string): SplitShellResult {
     if (char === "|") {
       if (next !== "|") {
         push("start");
+        // Inspection considers every stage. Validation still requires a
+        // reliable exit status for the whole command.
+        if (mode === "inspection") continue;
         return { segments, rejectionReason: "pipeline_exit_status_ambiguous" };
       }
       push("or");
@@ -395,6 +398,56 @@ export function unityValidationInvocations(command: string) {
   });
 }
 
+/** Render one local path as data for known checkers. Never turn a file name
+ * into an option, a response file, a substitution or an extra command. */
+export function validationPathArgument(relative: string): string | null {
+  const path = relative.replace(/^\.\//, "");
+  if (!path || path.length > 512 || !/^[\p{L}\p{M}\p{N}_.+ /-]+$/u.test(path) ||
+      path.split("/").some(part => !part || part.trim() !== part || part === "." || part === "..")) return null;
+  const value = "./" + path;
+  return value.includes(" ") ? '"' + value + '"' : value;
+}
+
+/** A file checker covers only its explicit inputs. Project builds and
+ * test suites are evaluated under their regular validation authority. */
+export function checkedSourceFiles(command: string, cwd: string, workspace: string): string[] | undefined {
+  const { segments } = analyzeValidationCommand(command);
+  let base = normalizeValidationWorkspaceCwd(cwd, workspace);
+  const paths: string[] = [];
+  for (const segment of segments) {
+    const text = stripShellDecorators(segment.command);
+    const directory = /^cd\s+(.+)$/.exec(text)?.[1];
+    const localPath = (value: string) => {
+      const path = value.replace(/^(["'])(.+)\1$/, "$2");
+      return base && normalizeValidationWorkspaceCwd(base === "." ? path : base + "/" + path, workspace);
+    };
+    if (directory) { base = localPath(directory); continue; }
+    const python = /^python3?\s+-m\s+py_compile\s+(.+)$/.exec(text)?.[1];
+    const single = fileCheckCapability(text) && !text.startsWith("tsc --noEmit --project ") &&
+      !text.startsWith("dart analyze") && text !== "tsc --noEmit"
+      ? text.replace(/^\S+\s+\S+\s+/, "") : undefined;
+    if (!single && !python) return;
+    for (const arg of single ? [single] : python!.match(/"[^"]+"|'[^']+'|\S+/g) ?? []) {
+      const path = localPath(arg);
+      if (path) paths.push(path);
+    }
+  }
+  return paths.length ? paths : undefined;
+}
+
+function fileCheckCapability(command: string): FiniteValidationCommandCapability | null {
+  if (command === "tsc --noEmit" || command === "dart analyze" || command === "dart analyze .") return "typecheck";
+  const match = /^(node (?:--check|-c)|(?:cc|gcc|clang|c\+\+|g\+\+|clang\+\+) -fsyntax-only|swiftc -typecheck|php -l|ruby -c|(?:bash|sh|zsh) -n|tsc --noEmit(?: --project)?|dart analyze) (.+)$/.exec(command);
+  if (!match) return null;
+  const [, checker, argument] = match;
+  const quote = argument!.match(/^(["'])(.+)\1$/);
+  const file = quote?.[2] ?? argument!;
+  if ((!quote && file.includes(" ")) || file.startsWith("-") || !validationPathArgument(file)) return null;
+  if (checker!.endsWith("-fsyntax-only")) return /\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|m|mm)$/i.test(file) ? "check" : null;
+  if (checker!.startsWith("tsc ")) return (checker!.endsWith("--project") ? /\.json$/i : /\.[cm]?tsx?$/i).test(file) ? "typecheck" : null;
+  return checker === "swiftc -typecheck" || checker === "dart analyze" ? "typecheck" : "check";
+}
+
 function classifyFiniteSegment(
   raw: string,
 ): { capability: FiniteValidationCommandCapability | null; inlineMissingAssertion: boolean } {
@@ -404,6 +457,8 @@ function classifyFiniteSegment(
   }
   const unity = unityValidationInvocation(command);
   if (unity) return { capability: unity.kind === "recompile" ? "typecheck" : "test", inlineMissingAssertion: false };
+  const fileCheck = fileCheckCapability(command);
+  if (fileCheck) return { capability: fileCheck, inlineMissingAssertion: false };
 
   const packageScript = command.match(
     /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?((?:test|build|lint|typecheck|type-check|check)(?::[A-Za-z0-9_.-]+)?)(?=\s|$)/i,
@@ -560,6 +615,26 @@ export function commandContainsShellExecutable(command: string, executable: stri
     const program = stripShellDecorators(segment).split(/\s+/, 1)[0];
     return program?.slice(program.lastIndexOf("/") + 1) === executable;
   });
+}
+
+/** Identify a live Unity CLI route only when the project is unambiguous.
+ * Plain status is an explicit refresh. Batch tests do not need an open Editor. */
+export function unityEditorShellRoute(args: Record<string, unknown>, workspace: string) {
+  const parsed = splitShellSegments(String(args.command || ""), "inspection");
+  if (parsed.rejectionReason || parsed.segments.some(s => s.connector === "or" || s.connector === "sequence")) return;
+  for (const { command } of parsed.segments) {
+    if (/^(?:which|type|command -v)\s/.test(command)) continue;
+    const tokens = unityCommandArguments(stripShellDecorators(command));
+    if (!tokens || tokens.some(token => /^(?:--?help|-h|--version)$/.test(token))) return;
+    const action = tokens[0];
+    if (action !== "status" && action !== "recompile" && !(action === "command" && tokens[1])) return;
+    const key = "--project-path";
+    const at = tokens.indexOf(key);
+    const path = at >= 0 ? tokens[at + 1] : tokens.find(t => t.startsWith(key + "="))?.slice(key.length + 1) ?? ".";
+    if (!path || path.startsWith("-") || /[$`*?]/.test(path)) return;
+    const projectRoot = normalizeValidationWorkspaceCwd(isAbsoluteWorkspacePath(path) ? path : getShellToolCwd(args) + "/" + path, workspace);
+    if (projectRoot) return { projectRoot, refresh: action === "status" && !tokens.includes("--until-ready") };
+  }
 }
 
 export function validationPrimitiveClass(spec: ValidationPrimitiveSpec): ValidationPrimitiveClass {

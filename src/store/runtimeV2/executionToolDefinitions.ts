@@ -1,6 +1,6 @@
 import { TOOL_DEFINITIONS, type ToolDefinition } from "../../lib/toolSchemas";
 import { workspaceEditorObservationTools } from "../../lib/workspaceMcp";
-import { UNITY_CREATE_SCENE_TOOL } from "../../lib/workspaceMutationTools";
+import { FILE_EDIT_TOOL_NAMES, UNITY_CREATE_SCENE_TOOL } from "../../lib/workspaceMutationTools";
 import {
   buildLoadSkillToolDefinition,
   LOAD_SKILL_TOOL_NAME,
@@ -18,6 +18,24 @@ import {
 } from "./executionContract";
 import { RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "../../lib/runtime-v2";
 import { UNITY_GAME_VIEW_DEFINITION } from "./executionUnityGameView";
+import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
+import { PLAN_QUESTION_TOOL } from "./planQuestionTool";
+
+const EXECUTION_QUESTION_TOOL: ToolDefinition = {
+  type: "function",
+  function: {
+    ...PLAN_QUESTION_TOOL.function,
+    name: ASK_USER_QUESTIONS,
+    description: "Ask for missing information or a decision. Call alone. For permission, propose the actual tool instead. MAIN will pause it for review.",
+    parameters: {
+      ...PLAN_QUESTION_TOOL.function.parameters,
+      properties: {
+        ...PLAN_QUESTION_TOOL.function.parameters.properties,
+        summary: { type: "string", description: "Optional short reason this decision is needed to continue." },
+      },
+    },
+  },
+};
 
 const RESOLVE_REVIEW_FINDING_TOOL: ToolDefinition = {
   type: "function",
@@ -71,7 +89,7 @@ const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
   function: {
     name: UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
     description:
-      "Summarize upcoming multi-step implementation or repair work as 2-6 concise user-facing tasks and update their progress status (pending, in_progress, completed, skipped, failed). Call alongside your first concrete tool call on complex multi-step work; skip for daily chat or simple single-step operations.",
+      "Share the full progress checklist. Each update replaces the list and includes every item's title and status.",
     parameters: {
       type: "object",
       properties: {
@@ -84,6 +102,9 @@ const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
             properties: {
               id: { type: "string", description: "Stable task ID such as task-1." },
               title: { type: "string", description: "Short imperative task title (2-8 words) in the user's language." },
+              kind: { type: "string", enum: ["inspect", "change", "compile", "verify"], description: "For automatic progress, distinguish file reads, edits, compilation and validation." },
+              targets: { type: "array", minItems: 1, maxItems: 24, items: { type: "string", maxLength: 520 },
+                description: "For inspect/change, list known workspace-relative file paths for progress tracking. Never grants permission." },
               status: {
                 type: "string",
                 enum: ["pending", "in_progress", "completed", "skipped", "failed"],
@@ -111,10 +132,7 @@ const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
   "analyze_tabular_document",
   "query_tabular_document",
   "get_file_outline",
-  "replace_in_file",
-  "write_file",
-  "apply_patch",
-  "delete_workspace_path",
+  ...FILE_EDIT_TOOL_NAMES,
   "git_status",
   "git_diff",
   "run_command",
@@ -126,6 +144,7 @@ const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
   "record_execution_contract",
   RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
   UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
+  ASK_USER_QUESTIONS,
   "load_skill",
   "tool_search",
   ...WORKSPACE_SESSION_READ_TOOL_NAMES,
@@ -176,93 +195,13 @@ export function runtimeV2ToolDefinitions(
     RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL,
     RESOLVE_REVIEW_FINDING_TOOL,
     UPDATE_TURN_TASKS_TOOL,
+    EXECUTION_QUESTION_TOOL,
     ...(loadSkillDefinition ? [loadSkillDefinition] : []),
   ].filter((definition) => {
     const name = definition.function.name;
     return RUNTIME_V2_CORE_TOOL_NAMES.has(name) || RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(name) ||
       (!!knowledgeContext?.references.length && knowledgeContext.state !== "stale" && knowledgeContext.state !== "error" && ["knowledge_search", "knowledge_get_excerpt"].includes(name)) ||
       (includeNetwork && RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(name));
-  }).map((definition) => {
-    if (definition.function.name === "spawn_subagent") {
-      return {
-        ...definition,
-        function: {
-          ...definition.function,
-          description:
-            "Create a fresh, semantically independent child when real overlap helps. Explore, review, and validate children are read-only. After deriving a concrete evidence-backed solution, an implement child may stage one create/modify/delete transaction inside an exclusive narrow path scope; Runtime commits it at join. You must provide the task identity, objective, success criteria, and implementation contract.",
-          parameters: {
-            ...definition.function.parameters,
-            properties: {
-              ...definition.function.parameters.properties,
-              name: {
-                type: "string",
-                description:
-                  "模型为当前按需子任务选择的真实显示名称；必填，不得由 Runtime 从目录名生成",
-              },
-              role: {
-                type: "string",
-                description:
-                  "模型根据实际调查职责选择的角色；必填，如 event-flow reviewer 或 test analyst",
-              },
-              success_criteria: {
-                type: "string",
-                description:
-                  "当前调查可判定的成功标准；必填，必须对应真实目标和可返回证据",
-              },
-              implementation_plan: {
-                type: "string",
-                description:
-                  "implement 子任务必填：父线程已经形成的具体修改方案，含责任边界与预期行为；不得使用泛化的‘修复问题’",
-              },
-            },
-            required: [
-              "task_key",
-              "task_kind",
-              "name",
-              "role",
-              "objective",
-              "success_criteria",
-              "required_paths",
-            ],
-          },
-        },
-      };
-    }
-    if (definition.function.name === "wait_subagents") {
-      return {
-        ...definition,
-        function: {
-          ...definition.function,
-          description:
-            "Wait for one or all active child tasks only when their evidence or staged implementation is now a dependency. Omit ids to wait for all, or pass exact task_key handles. A failed child never blocks the parent from continuing directly.",
-          parameters: {
-            ...definition.function.parameters,
-            properties: {
-              ...definition.function.parameters.properties,
-              subagent_ids: {
-                type: "string",
-                description:
-                  "Optional comma-separated active task_key handles exactly as shown in current context; omit to wait for all active children.",
-              },
-              collaboration_task_ids: {
-                type: "string",
-                description:
-                  "Compatibility alias for subagent_ids; use exact active task_key handles.",
-              },
-            },
-          },
-        },
-      };
-    }
-    if (definition.function.name !== "write_file") return definition;
-    return {
-      ...definition,
-      function: {
-        ...definition.function,
-        description:
-          "创建新文件或写入完整文件内容（写入前会自动记录 Checkpoint 快照；局部小改动也可使用 replace_in_file）。",
-      },
-    };
   });
   return builtIns;
 }

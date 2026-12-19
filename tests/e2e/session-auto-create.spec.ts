@@ -26,6 +26,8 @@ test.beforeEach(async ({ page }) => {
     internals.invoke = async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "plugin:event|listen") return Number(args?.handler ?? callbackId++);
       if (cmd === "plugin:event|unlisten") return null;
+      if (cmd === "list_all_session_snapshots" || cmd === "list_legacy_session_files" || cmd === "list_canvas_boards") return [];
+      if (cmd === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
       if (cmd === "get_system_memory") return { total_gb: 32, available_gb: 24 };
       if (cmd === "get_workspace_root") return "/tmp/e2e-session-auto-create";
       if (cmd === "set_workspace_root" || cmd === "canonicalize_workspace_path") {
@@ -35,8 +37,15 @@ test.beforeEach(async ({ page }) => {
       if (cmd === "save_project_session") return args?.session ?? {};
       if (cmd === "load_project_session") return {};
       if (cmd === "get_project_skeleton") return "README.md\nsrc/\n";
-      if (cmd === "proxy_request") {
+      if (cmd === "proxy_request" || cmd === "proxy_request_detailed") {
         const body = String(args?.body ?? "{}");
+        if (body.includes("Interpret MAIN's current user request.")) {
+          const response = JSON.stringify({ output_text: JSON.stringify({ semantic: {
+            objective: "创建首个 MAIN 会话", workType: "answer", answerFormat: "answer",
+            requiredCapabilities: [], forbiddenCapabilities: [], approvalRequiredCapabilities: [],
+          } }) });
+          return cmd === "proxy_request_detailed" ? { status: 200, body: response } : response;
+        }
         if (body.includes("hidden semantic title generator")) {
           return JSON.stringify({
             output_text: JSON.stringify({
@@ -142,6 +151,8 @@ test("manual project session starts as a top temporary row and never becomes Mis
     internals.invoke = async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "plugin:event|listen") return callbackId++;
       if (cmd === "plugin:event|unlisten") return null;
+      if (cmd === "list_all_session_snapshots" || cmd === "list_legacy_session_files" || cmd === "list_canvas_boards") return [];
+      if (cmd === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
       if (cmd === "get_system_memory") return { total_gb: 32, available_gb: 24 };
       if (cmd === "get_workspace_root") return workspace;
       if (cmd === "set_workspace_root" || cmd === "canonicalize_workspace_path") return String(args?.path ?? workspace);
@@ -315,8 +326,6 @@ test("first workspace Composer submission renders one durable Turn title", async
   )).toBe(0);
 
   const textarea = page.getByTestId("composer-textarea");
-  await textarea.fill("/");
-  await page.getByTestId("main-shortcut-item-analyze").click();
   await textarea.fill("创建首个 MAIN 会话。");
   await page.getByTestId("composer-send-button").click();
 

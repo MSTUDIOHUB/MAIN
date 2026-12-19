@@ -1,13 +1,30 @@
 # MAIN 测试、Trace 与 Replay
 
-> 状态：现行规范
-> 事实源：`src-tauri/src/harness/tracing.rs`、`src-tauri/src/runtime/`、`src-tauri/src/mcp/`、`src-tauri/src/eval/` 与 `benchmark/`。
+## 从问题选择验证路径
+
+先找出行为第一次偏离用户要求的位置。用能暴露它的最小用例验证修改，再根据影响范围检查相邻路径。下表是从仓库根目录运行的示例，按问题选用。
+
+| 要回答的问题 | 从哪里看 | 可以先跑什么 |
+| --- | --- | --- |
+| 任务为何过早结束、反复读文件或失去结论 | `src/lib/runtime-v2/` 的事件与阶段决策、`src/store/runtimeV2/` 的请求和回执 | `node --test tests/node/runtime-v2-direct-progress.test.mjs tests/node/runtime-v2-provider-conclusion-recovery.test.mjs` |
+| 修复后有没有验证最新改动 | 对照每次修改的文件版本、失败命令及重跑结果，区分工具不可用和测试失败 | `node --test tests/node/runtime-v2-automatic-validation.test.mjs tests/node/project-validation-options.test.mjs` |
+| 冷恢复、队列或取消是否串到别的回合 | [生命周期](RUNTIME_LIFECYCLE.md)和[会话持久化](SESSION_PERSISTENCE.md) | `node --test tests/node/session-runtime-restore.test.mjs tests/node/runtime-v2-cross-turn-and-resilience.test.mjs` |
+| 聊天里看到的进度是否符合真实执行 | 对照当前回合的事件与 Capsule、最终回复，检查受影响主题 | `npx playwright test tests/e2e/capsule-live-activity.spec.ts` |
+| 不启动 Unity Editor 能否检出脚本错误 | [Unity 验证路径](UNITY_CLI_SKILL_WORKFLOW.md)中的独立 Roslyn 编译测试 | `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib unity_editor::dotnet_compile::tests -- --include-ignored`，需要本机 .NET SDK |
+
+同一入口应能覆盖“有进展就继续”和“证据齐全就交付”两面。验收任务结果、权限、文件版本和最终状态，给模型保留不同工具顺序、轮数和表述的空间。只有在验证某个协议、边界或特定预算本身时，才把对应的固定序列、数字或提示文本当成断言。
+
+### 生产回合排查
+
+- `node scripts/analyze-agent-runtime-log.mjs /path/to/main-debug.log` 输出本地诊断摘要。省略参数时按 macOS 默认日志路径读取。优先按 Session、Turn、Run 和命令标识定位，分享前脱敏，保留原始记录。
+- 核对同一 Run 的持久化事件、实际发给模型的上下文、工具回执和界面投影。模型提到某一步、清单勾选、一次文件写入都不能证明验收已过。复现停滞时，分别检查新证据、有效修复、剩余目标和不可执行的前提。检查已结束的 Turn 只有一条归属正确的可见结论。
+- 旧故障可使用最小化的事件记录验证恢复，另用不同路径、文件名或输入做对照。把问题修在负责决策、授权、工具执行或展示的对应位置。特定项目的样本留在夹具中。
+
+下文的 Trace、Golden 和 Eval 用于 Rust 测试设施。排查桌面应用的 TypeScript 回合时先看上述生产证据，无需先生成 Rust Trace。
 
 ## Rust Harness 的职责
 
-Rust Harness 提供确定性执行、Trace、Replay、Golden 比较与 Eval，并复用生产 Rust 边界的 `PermissionGuard`。它不选择生产用户意图，也不取代 TypeScript Agent 循环；最终命令权限校验的生产职责不能被归给测试 Harness。
-
-一次回归应先固化“第一处因果偏差”的最小结构化证据，再修 owning layer。不要用最终错误文案、空 stderr 或模型措辞判断成功。
+Rust Harness 提供确定性执行、Trace、Replay、Golden 比较与 Eval，并复用生产 Rust 边界的 `PermissionGuard`。实现位于 `src-tauri/src/harness/tracing.rs`、`src-tauri/src/runtime/`、`src-tauri/src/mcp/` 和 `src-tauri/src/eval/`。生产意图与 Agent 循环由 TypeScript 管理，命令权限仍由[受信任执行边界](TRUSTED_EXECUTION.md)校验。
 
 ## Trace schema v3
 
@@ -97,40 +114,33 @@ schema v1 夹具包含原始 trace 和 expectations，而不是调用方预先�
 CLI：
 
 ```bash
-cd src-tauri
-cargo run --bin main -- eval
+cargo run --manifest-path src-tauri/Cargo.toml --bin main -- eval
 ```
 
 所有 case 通过时退出 0；任何语义失败、解析错误或报告序列化错误退出 1；用法错误退出 2。Tauri 侧也通过 `run_eval_harness` 暴露同一评估器。
 
 这类静态 JSON trace + expectations 只能证明夹具的结构与 Eval 规则，不能证明当前 `RuntimeLoop` 真的会产生同样的事件和结论。运行时门禁必须使用固定 request 实际驱动 `runRuntimeHarness()` / `run_runtime_harness`，然后将该 `runId` 的 run-scoped Golden 与独立审核的期望值比较。当前的真实 conformance 门禁是 `src-tauri/src/runtime/harness_runner.rs` 中的 `workspace_harness_runs_traces_and_replays_steps`：它执行固定 `printf` request，并与独立手写的 expected Golden 比较。不能在测试里用当次 actual 现场生成 expected，那会把回归变成自比较。
 
-## 回归夹具流程
+## 按变更范围扩展验证
 
-1. 从 Debug Log、Session events 或工具结果建立有序时间线。
-2. 定位第一处因果偏差，并标记 TypeScript、Rust trusted execution、persistence 或 Harness 中的唯一 owner。
-3. 删除无关轮次和易变生成文本，保留身份、事件顺序、工具输入/结果和结论。
-4. 在修复前确认夹具能失败（可行时）。
-5. 修复 owning layer；不要增加 provider 名、模型名或中英文短语特判。
-6. 先跑 focused test，再跑 Rust/TypeScript 全量门禁；高风险运行时改动再做真实 provider 或 Codex differential 验证。
+- **前端与运行时**　`npm run lint` 执行 TypeScript 检查，`npm run build` 检查并打包前端，`npm run test:workflow-assets` 执行 `tests/node/*.test.mjs`。查看跳过项，明确哪些需要真实工具或外部夹具。
+- **Rust**　先用 `cargo test --manifest-path src-tauri/Cargo.toml --lib <筛选词>` 检查相关边界。涉及共享接口或多个模块时，可扩大到全部库测试、`cargo check --all-targets --manifest-path src-tauri/Cargo.toml` 及 `cargo fmt --check --manifest-path src-tauri/Cargo.toml`。单独选择确需执行的忽略测试，其中有些会启动 Editor 或访问网络。
+- **跨语言工具链**　需要验证原生失败回执和恢复时，先构建 `cargo build --locked --manifest-path src-tauri/Cargo.toml --example runtime_tool_bridge`，再运行 `MAIN_NATIVE_TOOL_BRIDGE_TEST=1 node --test tests/node/runtime-v2-structured-tool-outcome.test.mjs`。测试开关只属于测试进程。
+- **前端交互**　Playwright 默认使用 `127.0.0.1:4173`。复用服务前确认它指向本次检出。代码替换了 IPC 的用例只能说明模拟路径通过。涉及安装包、真实模型或引擎的结论，另查对应环境下的实际结果。
+- **真实模型**　针对 oMLX 的 `npm run test:e2e:real-omlx-plan` 与 `npm run test:e2e:real-omlx-chat` 使用专用脚本核对已加载模型。先核对具体用例和其外部访问范围，涉及写入时使用隔离副本。指定 `REAL_OMLX_WORKSPACE` 时传入预先准备好的非空副本。记录实际模型、运行条件及是否核查了任务结果。结构测试通过本身不足以声称任务语义或性能达标。
 
-## 建议门禁
+### 仅在对照模型或缓存行为时核对 oMLX 状态
 
-本机 macOS 原生测试请使用 `node scripts/verify-install-native-app.mjs`，先退出 MAIN。脚本按当前源码构建 `app --no-sign`，验证 dist 主入口 JS 与 Brotli 资产确实嵌入可执行文件，再显式执行 ad-hoc 签名及 `codesign --verify`。旧 `/Applications/MAIN.app` 会完整备份到 `~/Library/Application Support/MAIN/App Backups/<timestamp>/`；安装只向新 staging 目录复制，并通过整包 rename 替换，避免覆盖旧 `_CodeSignature`。脚本不调整版本、不启动应用。
+普通功能验证可复用已加载模型，无需卸载模型、清空日志或清理缓存。核对 `/v1/models/status` 中实际加载的模型及加载中状态，`/v1/models` 只提供可用列表。专用脚本依赖唯一已加载的目标模型。环境不符时记录未覆盖的真实模型路径，其他回归可以继续。
 
-成功后用 `node scripts/verify-install-native-app.mjs --verify-only` 只读复核源码指纹、前端嵌入、签名和 build/installed 全文件树哈希；该模式必须已有成功 manifest，且不会重新构建、签名、安装或写文件。默认 manifest 为忽略的 `test-results/native-app-install/build-manifest.json`，可用 `--manifest test-results/<本轮目录>/build-manifest.json` 留存每轮证据。构建期间源码变化会中止安装；仅 `--no-sign` 构建成功或仅比较主二进制哈希，均不足以确认可测试安装包。
+冷启动对照需单独取得用户授权，并先确认 `active_requests=0`、`waiting_requests=0`。记录目标模型、前缀命中率、索引块数及适用的分片数量和字节数。区分 Responses API 的 `response-state` 续接数据、调度器内存中的热缓存和 SSD 分片里的前缀缓存。在支持的管理接口确认模型已卸载且未在加载后，才可按授权通过认证管理接口处理缓存。完整冷启动结论需要核实内存状态、SSD 前缀分片为空和目标模型单独重新加载。无法核实时注明限制，保留用户数据，避免按目录或通配符删除缓存、会话状态或模型文件。
 
-本地 ad-hoc 测试包启动后，若 macOS 日志出现旧 `code requirement` 不匹配或 Documents 项目读取受阻，先通过 MAIN 的“新项目”原生选择器重新选择本次已授权的项目目录，再核对读取和取消状态。文件选择器表达项目访问意图（参见 [Apple NSOpenPanel](https://developer.apple.com/documentation/appkit/nsopenpanel)）；测试脚本不修改 TCC，也不自动授予完全磁盘访问权限。每轮真实模型测试前先备份日志，再用设置里的“清空日志”同时清理前端和原生日志。
+回放前核对适配器是否保留 `read_file_window` 的 `contentVersion`、完整的语法检查语义和事件记录的还原过程。模拟层丢失版本或读取旧快照时应修复该层，保留生产写入校验。
 
-```bash
-cargo fmt --check --manifest-path src-tauri/Cargo.toml
-cargo check --all-targets --manifest-path src-tauri/Cargo.toml
-cargo test --lib --manifest-path src-tauri/Cargo.toml
-npx tsc --noEmit
-npm run test:workflow-assets
-npm run build
-```
+### 仅在核查 macOS 安装版时使用
 
-与生命周期相邻的变更，还要覆盖工作区提交必成 Turn、暂停/续跑、合法取消序列、旧 failed 事件读取归一化、Session CAS/FIFO/recovery，以及 UI 只显示一个最终结论。
+`node scripts/verify-install-native-app.mjs` **会替换已安装的 MAIN.app**。仅在安装属于本次任务时执行，并先退出 MAIN。脚本构建本机测试包，验证前端及 Brotli 资产已嵌入可执行文件，执行 ad-hoc 签名并验签。旧包备份至 `~/Library/Application Support/MAIN/App Backups/<timestamp>/`，新包经暂存后整包替换。脚本不调整版本、不启动应用。
 
-参见 [架构与唯一所有权](ARCHITECTURE.md)、[运行时生命周期](RUNTIME_LIFECYCLE.md) 和 [受信任执行](TRUSTED_EXECUTION.md)。
+已有成功 manifest 时，可用 `node scripts/verify-install-native-app.mjs --verify-only` 只读核对源码指纹、嵌入资产、签名和构建包与安装包的文件树哈希。默认 manifest 为 `test-results/native-app-install/build-manifest.json`，可用 `--manifest` 指定另一个路径。构建时若源文件变更，安装会中止。
+
+本地 ad-hoc 测试包若出现旧签名要求不匹配或 Documents 目录读取受阻，可通过 MAIN 的“新项目”选择器重新选择已授权的目录，再检查实际读取结果和取消行为。安装脚本不修改 TCC 或授予完全磁盘访问权限。正式分发见[桌面打包与公开发布指南](Release_Guide_ZH.md)。

@@ -310,6 +310,57 @@ test("a stale validation authority digest cannot improve the terminal contract c
   assert.equal(facts.allDeliveredAndVerified, false);
 });
 
+test("a skipped contract check leaves the next decision open", () => {
+  const f = fixture();
+  f.declareContract();
+  f.commitEdit("a");
+  f.changePhase("validating");
+  const command = f.schedule();
+  f.append("validation.completed", {
+    idempotencyKey: command.idempotencyKey, authority: command.payload.validationAuthority,
+    passed: false, evidence: [], failureKind: "not_executed", failureReasonCode: "provider_batch_predecessor_failed",
+  });
+  assert.equal(f.terminal(), null, "an unexecuted validator does not prove that validation is impossible");
+  assert.equal(runtime.decideNextCommands(f.state)[0].kind, "request_model", "do not replay a skipped command automatically");
+  f.finishValidation(f.submitTool("run_command", { command: validator }), true);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), true);
+});
+
+test("a report after a failing browser check cannot end an actionable repair", () => {
+  const f = fixture(["interaction"]);
+  const check = { kind: "browser", url: "http://127.0.0.1:4173", actions: "click: #open",
+    checks: "text: Ready", expected_outcome: "Open the panel" };
+  f.declareContract([check]);
+  f.commitEdit("a");
+  f.changePhase("validating");
+  const verify = (passed) => {
+    const command = f.schedule();
+    assert.equal(command.payload.toolName, "browser_evaluate");
+    const authority = command.payload.validationAuthority;
+    f.append("validation.completed", {
+      idempotencyKey: command.idempotencyKey, passed, authority,
+      ...runtime.deriveRuntimeV2ValidationBoundary(f.state, authority.targetPaths),
+      ...(!passed && { failureKind: "assertion_failed" }),
+      evidence: [{ id: "browser-" + f.state.nextSequence, kind: "validation", target: check.url, version: String(passed) }],
+      presentation: { toolName: "browser_evaluate", target: check.url },
+    });
+  };
+  let previous = "a";
+  for (const next of ["b", "c", "d", "e"]) {
+    verify(false);
+    f.changePhase("acting");
+    f.respond({ visibleText: "The button is still broken." });
+    assert.equal(f.terminal(), null, "a report about the failure is not a terminal condition");
+    f.commitEdit(next, previous);
+    f.changePhase("validating");
+    assert.equal(runtime.deriveRuntimeV2ProviderRecoveryPressure(f.state), null);
+    previous = next;
+  }
+  verify(true);
+  f.respond({ visibleText: "The panel now opens." });
+  assert.equal(f.terminal()?.resultKind, "success");
+});
+
 function rejectedReceipt(identity, reasonCode = "already_rejected", name = "replace_in_file", priorFeedbackObserved = true) {
   return { call: { id: `rejected-${identity}`, name, arguments: { path: target } }, actionIdentity: identity,
     status: "rejected", reasonCode, feedback: "ACTION_NOT_EXECUTED", priorFeedbackObserved };
@@ -329,7 +380,7 @@ test("Unity activity reports only the check route that supplied a result", () =>
   assert.equal(describe({ status: "unavailable", source: "unity_mcp" }, "zh"), "Unity MCP 已调用");
 });
 
-test("an approved Plan scope denial stops an observed repeated mutation at the same boundary", () => {
+test("a denied Plan mutation stays blocked without ending recovery after new evidence", () => {
   const f = fixture();
   const args = { path: target };
   const identity = runtimeV2ProviderToolCallIdentity({ name: "replace_in_file", arguments: args });
@@ -339,13 +390,21 @@ test("an approved Plan scope denial stops an observed repeated mutation at the s
     failureKind: "not_authorized", failureReasonCode: "approved_plan_mutation_scope",
     presentation: { toolName: "replace_in_file", target },
   });
-  const repeatedBlock = () => outcome.runtimeV2RepeatedPlanScopeBlocker({
-    ...f.state, workPlan: { status: "approved" },
+  const repeatedBlock = () => outcome.runtimeV2ExecutionRecoveryBlocker({
+    aggregate: { ...f.state, workPlan: { status: "approved" } },
+    pressure: runtime.deriveRuntimeV2ProviderRecoveryPressure(f.state), lease: null, now: 0, language: "en",
   });
   reject(f, rejectedReceipt(identity, "already_rejected", "replace_in_file", false));
-  assert.equal(repeatedBlock(), undefined);
   reject(f, rejectedReceipt(identity));
-  assert.deepEqual(repeatedBlock(), { target, actionIdentity: identity, reasonCode: "approved_plan_mutation_scope" });
+  const read = f.submitTool("read_file", { path: "src/other.js" });
+  f.append("tool.completed", {
+    idempotencyKey: read.idempotencyKey, status: "succeeded",
+    evidence: [{ id: "other", kind: "source", target: "src/other.js", version: "v1" }],
+  });
+  reject(f, rejectedReceipt(identity));
+  assert.equal(repeatedBlock(), undefined, "a prior denial cannot close the new recovery window");
+  for (let i = 0; i < 3; i++) reject(f, rejectedReceipt(identity));
+  assert.equal(repeatedBlock()?.blocker.reasonCode, "recovery_stalled");
   f.commitEdit("a");
   reject(f, rejectedReceipt(identity));
   assert.equal(repeatedBlock(), undefined, "a prior denial cannot pause a new mutation boundary");

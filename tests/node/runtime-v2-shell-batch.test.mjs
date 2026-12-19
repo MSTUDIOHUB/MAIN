@@ -46,6 +46,25 @@ const shellCalls = () => ["tool --version", "tool status", "tool inspect", "tool
   id: `shell-${index}`, name: "run_command", arguments: { command },
 }));
 
+test("shell retries compare process inputs while retaining the original approval description", () => {
+  const identity = surface.runtimeV2ProviderToolCallIdentity;
+  const first = { id: "one", name: "run_command", arguments: { command: "python3 check.py", description: "Check files" } };
+  const next = { id: "two", name: first.name, arguments: { ...first.arguments, cwd: ".", description: "Verify output" } };
+  const rejected = new Set([identity(first)]);
+  assert.equal(identity(first), identity(next));
+  assert.equal(surface.boundRuntimeV2ProviderToolCalls([next], new Set(), rejected).selection, "all_rejected");
+  assert.deepEqual(surface.boundRuntimeV2ProviderToolCalls([next]).accepted, [next], "a cleared retry boundary permits rechecking");
+  assert.equal(next.arguments.description, "Verify output");
+  assert.equal(first.arguments.description, "Check files");
+  assert.equal(identity({ ...first, arguments: { ...first.arguments, workdir: "src" } }),
+    identity({ ...next, arguments: { ...next.arguments, cwd: "src" } }));
+  for (const changed of [{ command: "python3 other.py" }, { cwd: "src" }, { input: "data" }, { timeout_ms: 2000 }]) {
+    assert.notEqual(identity(first), identity({ ...next, arguments: { ...next.arguments, ...changed } }));
+  }
+  assert.notEqual(identity({ ...first, name: "mcp_call" }), identity({ ...first, name: "mcp_call",
+    arguments: { ...first.arguments, description: "a new issue" } }));
+});
+
 function ledger(calls = shellCalls(), sourceEvidence = []) {
   const turn = { workspaceKey: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "epoch", turnId: "turn", clientSubmissionId: "submission" };
   const run = { sessionKey: turn.sessionKey, sessionEpoch: turn.sessionEpoch, turnId: turn.turnId, runId: "run", parentRunId: null, attemptId: "attempt" };
@@ -66,6 +85,32 @@ function ledger(calls = shellCalls(), sourceEvidence = []) {
   };
 }
 
+test("the same source window is scheduled once per read batch, with separate transport receipts", () => {
+  const first = { id: "read-1", name: "read_file", arguments: { path: "src/lib.rs", start_line: 10 } };
+  const duplicate = { ...first, id: "read-2", arguments: { start_line: 10, path: "src/lib.rs" } };
+  const next = { ...first, id: "read-3", arguments: { path: "src/lib.rs", start_line: 11 } };
+  const spawn = { id: "child", name: "spawn_subagent", arguments: { objective: "Review" } };
+  const bind = calls => surface.boundRuntimeV2ProviderToolCalls(calls, new Set(), new Set(), { allowSequentialEffects: true });
+  const feedback = loadTs("src/store/runtimeV2/executionProviderFeedback.ts");
+  const tasks = { id: "tasks", name: "update_tasks", arguments: { items: [] } };
+  for (const other of [[], [spawn], [tasks], [tasks, spawn]]) {
+    const batch = bind([first, ...other, next, duplicate]);
+    assert.deepEqual(batch.accepted, [first, ...other, next]);
+    assert.deepEqual(batch.discarded, [duplicate]);
+    const [receipt] = feedback.buildRuntimeV2UnexecutedActionReceipts({ calls: batch.discarded, nextId: () => "receipt-id",
+      workspace: "/workspace", sourceAlreadyVisibleIdentities: new Set() });
+    assert.equal(receipt.call.id, "receipt-id");
+    assert.equal(receipt.actionIdentity, surface.runtimeV2ProviderToolCallIdentity(first));
+    assert.equal(receipt.status, "not_executed");
+    assert.equal(receipt.reasonCode, "provider_batch_deferred");
+  }
+  const shell = [first, shellCalls()[0], duplicate];
+  assert.deepEqual(bind(shell).accepted, shell);
+  assert.deepEqual(bind(shell).freshReadCalls, [duplicate]);
+  const live = ["first", "second"].map(id => ({ id, name: "capture_unity_game_view", arguments: {} }));
+  assert.deepEqual(bind(live).accepted, live);
+});
+
 test("a homogeneous shell decision retains every novel command for sequential Runtime fences", () => {
   const calls = shellCalls();
   const batch = surface.boundRuntimeV2ProviderToolCalls(calls);
@@ -78,7 +123,7 @@ test("shell batching preserves read companions while isolating file mutations an
   for (const name of ["read_file", "load_skill"]) {
     const calls = [shellCalls()[0], { id: "observation", name, arguments: {} }];
     const batch = surface.boundRuntimeV2ProviderToolCalls(
-      calls, new Set(), new Set(), { allowMixedObservationShellBatch: true },
+      calls, new Set(), new Set(), { allowSequentialEffects: true },
     );
     assert.deepEqual(batch.accepted, calls);
     assert.deepEqual(batch.discarded, []);
@@ -87,21 +132,82 @@ test("shell batching preserves read companions while isolating file mutations an
   for (const name of ["replace_in_file", "spawn_subagent"]) {
     const calls = [shellCalls()[0], { id: "other", name, arguments: {} }];
     const batch = surface.boundRuntimeV2ProviderToolCalls(
-      calls, new Set(), new Set(), { allowMixedObservationShellBatch: true },
+      calls, new Set(), new Set(), { allowSequentialEffects: true },
     );
     assert.deepEqual(batch.accepted, [calls[0]]);
     assert.deepEqual(batch.discarded, [calls[1]]);
   }
 });
 
-test("shell batches filter completed, rejected and duplicate effects without replaying them", () => {
+test("shell batches skip successes and duplicates, but stop in order at a rejected command", () => {
   const calls = shellCalls();
   const batch = surface.boundRuntimeV2ProviderToolCalls(
     [...calls, { ...calls[2], id: "same-effect" }],
     new Set([surface.runtimeV2ProviderToolCallIdentity(calls[0])]),
     new Set([surface.runtimeV2ProviderToolCallIdentity(calls[1])]),
   );
-  assert.deepEqual(batch.accepted, [calls[2], calls[3]]);
+  assert.deepEqual(batch.accepted, []);
+  assert.equal(batch.selection, "all_rejected");
+  const priorSuccess = new Set([surface.runtimeV2ProviderToolCallIdentity(calls[0])]);
+  assert.deepEqual(surface.boundRuntimeV2ProviderToolCalls(
+    [...calls, { ...calls[2], id: "same-effect" }], priorSuccess,
+  ).accepted, calls.slice(1));
+  assert.deepEqual(surface.boundRuntimeV2ProviderToolCalls(
+    calls, priorSuccess, new Set([surface.runtimeV2ProviderToolCallIdentity(calls[2])]),
+  ).accepted, [calls[1]]);
+});
+
+test("a parent preserves ordered file writes without batching reads or enlarging the child surface", () => {
+  const calls = Array.from({ length: 13 }, (_, i) => ({ id: "write-" + i, name: "write_file",
+    arguments: { path: "src/" + i + ".txt", content: "item " + i } }));
+  const batch = (items, ...sets) => surface.boundRuntimeV2ProviderToolCalls(items,
+    sets[0], sets[1], { allowSequentialEffects: true });
+  assert.deepEqual(batch(calls).accepted, calls);
+  assert.deepEqual(surface.boundRuntimeV2ProviderToolCalls(calls).accepted, calls.slice(0, 1));
+  const withDuplicate = [...calls, { ...calls[1], id: "duplicate" }];
+  assert.deepEqual(batch(withDuplicate, new Set([surface.runtimeV2ProviderToolCallIdentity(calls[0])])).accepted, calls.slice(1));
+  for (const name of ["run_command", "read_file", "spawn_subagent"]) {
+    const other = { ...calls[0], name };
+    assert.deepEqual(batch([other, calls[1]]).accepted, [other]);
+  }
+  const f = ledger(calls);
+  const interruption = loadTs("src/store/runtimeV2/executionSequentialShellBatch.ts").runtimeV2SequentialShellBatchInterruption;
+  for (const [index, call] of calls.entries()) {
+    const [command] = runtime.decideNextCommands(f.aggregate);
+    assert.equal(command.payload.toolCallId, call.id);
+    assert.equal(interruption(f.aggregate, command)?.reasonCode,
+      index > 1 ? "provider_batch_predecessor_failed" : undefined);
+    f.apply("command.scheduled", { run: f.run, command });
+    f.apply("tool.completed", { run: f.run, idempotencyKey: command.idempotencyKey,
+      status: index === 0 ? "succeeded" : index === 1 ? "failed" : "blocked", evidence: [] });
+  }
+  assert.deepEqual(f.aggregate.pendingToolCalls, []);
+});
+
+test("file edits sharing a source version defer the ordered tail before stale preflight", () => {
+  const batch = calls => surface.boundRuntimeV2ProviderToolCalls(calls, new Set(), new Set(), { allowSequentialEffects: true });
+  const first = { id: "one", name: "write_file", arguments: { path: "src/new.txt", content: "first" } };
+  const patch = { id: "two", name: "apply_patch", arguments: { patch:
+    "*** Begin Patch\n*** Update File: src/old.txt\n*** Move to: src/renamed.txt\n@@\n-before\n+after\n*** End Patch" } };
+  const last = { id: "last", name: "write_file", arguments: { path: "other.txt", content: "last" } };
+  const receipts = loadTs("src/store/runtimeV2/executionProviderFeedback.ts").buildRuntimeV2UnexecutedActionReceipts;
+  assert.deepEqual(batch([first, patch, last]).accepted, [first, patch, last]);
+  for (const conflict of [
+    { name: "delete_workspace_path", arguments: { path: "./src/new.txt" } },
+    { name: "replace_in_file", arguments: { path: "src/old.txt", old_text: "before", new_text: "again" } },
+    { name: "write_file", arguments: { path: "src/renamed.txt", content: "again" } },
+    { name: "apply_patch", arguments: { patch: "*** Begin Patch\n*** Delete File: src/new.txt\n*** End Patch" } },
+  ]) {
+    const next = { id: "conflict", ...conflict };
+    const group = batch([first, patch, next, last]);
+    assert.deepEqual(group.accepted, [first, patch]);
+    assert.deepEqual(group.discarded, [next, last]);
+    let id = 0;
+    const blocked = receipts({ calls: group.discarded, nextId: () => "d" + ++id, workspace: "/sandbox",
+      sourceAlreadyVisibleIdentities: new Set() });
+    assert.deepEqual(blocked.map(item => item.reasonCode), ["provider_batch_deferred", "provider_batch_deferred"]);
+    assert.ok(blocked.every(item => item.status === "not_executed"));
+  }
 });
 
 test("the reducer schedules all retained shell commands one at a time with individual receipts", () => {

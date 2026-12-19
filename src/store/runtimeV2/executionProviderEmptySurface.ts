@@ -66,7 +66,8 @@ export async function requestRuntimeV2ProviderWithEmptySurface(input: {
           timeoutMs: request.timeoutMs ?? null,
           maxOutputTokens: runtimeV2ExecutionProviderOutputTokenLimit(input.command, false, input.ports.context.runtimeContextBudget),
         });
-        return requestRuntimeV2ProviderOnce({
+        // Keep process-local request state (including estimators) out of provider.responded.
+        const { reasoningActionScope: _scope, nextRequestReadBudget: _budget, ...response } = await requestRuntimeV2ProviderOnce({
           live: input.ports.live,
           ports: input.ports,
           command: input.command,
@@ -76,6 +77,7 @@ export async function requestRuntimeV2ProviderWithEmptySurface(input: {
           signal: request.signal,
           timeoutMs: request.timeoutMs,
         });
+        return response;
       },
     });
   } catch (error) {

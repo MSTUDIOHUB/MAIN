@@ -638,6 +638,24 @@ test("Execute reads current Unity compiler errors and resolves the owning asmdef
   assert.match(guide, /CS0234/);
   assert.equal(runtime.runtimeV2CommandTaskReadyForConclusion(aggregate), false);
 
+  const ownershipReport = JSON.parse(report.modelContent);
+  ownershipReport.sources[0].assembly.references = [];
+  const ownershipOnly = runtime.replayRuntimeV2Events(aggregate.events.map(event =>
+    event.type === "tool.completed" && event.idempotencyKey === report.idempotencyKey
+      ? { ...event, modelContent: JSON.stringify(ownershipReport) }
+      : event));
+  const ownershipGuide = runtimeV2ExecutionEditorGuidance(ownershipOnly, new Set(["enable_unity_official_mcp"])).instruction;
+  assert.ok(ownershipGuide.includes(`"${path}" belongs to "${asmdef}"`));
+  assert.match(ownershipGuide, /CS0234/);
+  assert.match(ownershipGuide, /"Fixture".*explicit references.*\[\]/i);
+  const incomplete = runtime.replayRuntimeV2Events(aggregate.events.map(event =>
+    event.type === "tool.completed" && event.idempotencyKey === report.idempotencyKey
+      ? { ...event, modelContent: JSON.stringify({ ...ownershipReport, complete: false }) }
+      : event));
+  const incompleteGuide = runtimeV2ExecutionEditorGuidance(incomplete, new Set()).instruction;
+  assert.doesNotMatch(incompleteGuide, /belongs to .*explicit references/i);
+  assert.doesNotMatch(ownershipGuide, /change the exact references|verified replacement|enable_unity_official_mcp/);
+
   // The first compile checks a C# file. The immutable inspection receipt,
   // rather than the extension of the compile target, proves the invalid edge.
   const predefinedReport = JSON.parse(report.modelContent);
@@ -676,10 +694,20 @@ test("Execute reads current Unity compiler errors and resolves the owning asmdef
   assert.match(newGuide, /Preserve the verified C# namespace "UnityEngine\.InputSystem" in source imports/);
   assert.match(newGuide, /InputSystem does not exist in the namespace Unity/);
   assert.doesNotMatch(newGuide, /has missing reference/);
+  assert.match(newGuide, /"Fixture".*explicit references.*Unity\.InputSystem/i);
+  const replayInspection = report => runtime.replayRuntimeV2Events(aggregate.events.map(event =>
+    event.idempotencyKey === reportAfter.idempotencyKey && event.type === "tool.completed"
+      ? { ...event, modelContent: JSON.stringify(report) } : event));
+  const many = JSON.parse(reportAfter.modelContent);
+  many.sources[0].assembly.references = Array.from({ length: 10 }, (_, index) => ({
+    reference: `Module${index}`, status: "resolved", resolved: { ...declaration, name: `Module${index}` },
+  }));
+  const preview = runtimeV2ExecutionEditorGuidance(replayInspection(many), new Set()).instruction;
+  assert.match(preview, /Explicit references \(8 of 10\).*Module7/);
+  assert.doesNotMatch(preview, /Module9/);
   const changedPackage = JSON.parse(reportAfter.modelContent);
   changedPackage.sources[0].assembly.references[0].resolved.version = `sha256-${"b".repeat(64)}`;
-  const stale = runtime.replayRuntimeV2Events(aggregate.events.map(event => event.idempotencyKey === reportAfter.idempotencyKey &&
-    event.type === "tool.completed" ? { ...event, modelContent: JSON.stringify(changedPackage) } : event));
+  const stale = replayInspection(changedPackage);
   assert.doesNotMatch(runtimeV2ExecutionEditorGuidance(stale, new Set()).instruction, /Preserve the verified C# namespace/);
 });
 

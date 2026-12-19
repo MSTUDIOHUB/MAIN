@@ -27,7 +27,31 @@ const PATH_ARGUMENT_NAMES = new Set([
 const PATH_LIST_ARGUMENT_NAMES = new Set([
   "allowed_paths",
   "required_paths",
+  "parent_paths",
 ]);
+
+/** Some native tool adapters serialize a list twice. Decode before splitting
+ * on commas so a malformed element can never become a second path. */
+export function normalizeSubagentLists(args: Readonly<Record<string, unknown>>): Record<string, unknown> | null {
+  const result = { ...args };
+  for (const key of [...PATH_LIST_ARGUMENT_NAMES, "evidence_refs"]) {
+    let value = args[key];
+    if (value === undefined) continue;
+    if (typeof value === "string") {
+      if (!value.trimStart().startsWith("[")) continue;
+      try { value = JSON.parse(value); } catch { return null; }
+    }
+    if (String(args.access_mode || "").trim() === "write" || String(args.task_kind || "").trim() === "implement" ||
+        !Array.isArray(value) || !value.length || value.some(item => {
+          if (typeof item !== "string" || !item.trim() || /[\0\r\n,]/.test(item)) return true;
+          if (key === "evidence_refs") return false;
+          const path = item.trim().replace(/\\/g, "/");
+          return /^\/*$/.test(path) || /[*?`'"]/.test(path) || path.split("/").includes("..");
+        })) return null;
+    result[key] = value.map(item => item.trim()).join("\n");
+  }
+  return result;
+}
 
 const SHELL_EXECUTION_TOOL_NAMES = new Set([
   "run_command",
@@ -121,7 +145,8 @@ export function recoverSpilledXmlToolArguments(
     let match: RegExpExecArray | null;
     while ((match = spilledTagPattern.exec(rawValue)) !== null) {
       const candidateKey = String(match[1] || "").trim();
-      if (!candidateKey || candidateKey === currentKey || !isKnownKey(candidateKey)) continue;
+      if (!candidateKey || candidateKey === currentKey || !isKnownKey(candidateKey) ||
+          Object.prototype.hasOwnProperty.call(next, candidateKey)) continue;
       matches.push({
         key: candidateKey,
         start: match.index,
@@ -186,10 +211,6 @@ export function recoverSpilledXmlToolArguments(
       } catch {
         // Ignore non-JSON tail segments.
       }
-    }
-    const stripped = stripTrailingParameterMarkup(rawValue, currentKey);
-    if (stripped !== rawValue) {
-      next[currentKey] = stripped;
     }
   }
 
@@ -270,9 +291,11 @@ function normalizePathListValue(value: string, workspace?: string | null): strin
 function normalizeScalarArgument(key: string, value: unknown, workspace?: string | null): unknown {
   if (typeof value !== "string") return value;
 
+  if (PATH_ARGUMENT_NAMES.has(key)) return normalizePathValue(value, workspace);
+  // An ordinary string is already a typed payload. Its quotes, indentation
+  // and final whitespace can be significant to the receiving tool.
+  if (!NUMERIC_ARGUMENT_NAMES.has(key) && !BOOLEAN_ARGUMENT_NAMES.has(key)) return value;
   const clean = unwrapScalarString(value);
-  if (PATH_ARGUMENT_NAMES.has(key)) return normalizePathValue(clean, workspace);
-
   if (NUMERIC_ARGUMENT_NAMES.has(key) && /^-?\d+(?:\.\d+)?$/.test(clean)) {
     return Number(clean);
   }
@@ -347,6 +370,11 @@ export function normalizeToolCallForExecution(
     args || {},
     schema,
   );
+  if (toolName === "spawn_subagent") {
+    const lists = normalizeSubagentLists(executionArgs);
+    if (!lists) return executionArgs;
+    Object.assign(executionArgs, lists);
+  }
   if (toolName === "replace_in_file") {
     executionArgs.path ??=
       executionArgs.target ??

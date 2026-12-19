@@ -59,16 +59,20 @@ export function perCallToolPermissionExplanation(
   risk: ToolPermissionActionRequest["risk"],
   approvalRequiredCapability: ToolPermissionActionRequest["approvalRequiredCapability"],
   language: "zh" | "en",
+  autoReviewEnabled = false,
 ): string | null {
+  const autoReview = autoReviewEnabled
+    ? language === "zh" ? "自动审查已开启。" : "Auto Review is on. "
+    : "";
   if (risk === "destructive") {
-    return language === "zh"
+    return autoReview + (language === "zh"
       ? "这次操作可能删除或覆盖数据，需要单独批准。"
-      : "This action can delete or overwrite data and requires separate approval.";
+      : "This action can delete or overwrite data and requires separate approval.");
   }
   if (risk === "desktop_control") {
-    return language === "zh"
+    return autoReview + (language === "zh"
       ? "这次操作会控制真实桌面应用，需要单独批准。"
-      : "This action controls a real desktop app and requires separate approval.";
+      : "This action controls a real desktop app and requires separate approval.");
   }
   if (!approvalRequiredCapability) return null;
   return language === "zh"
@@ -107,6 +111,7 @@ export interface PlanReviewActionRequest extends ActionRequestBase {
 
 export interface UserChoiceActionRequest extends ActionRequestBase {
   kind: "user_choice";
+  readonly question?: string;
   readonly questionnaire?: UserQuestionnaire;
   readonly verification?: {
     readonly verified: string;
@@ -569,6 +574,7 @@ export function normalizeActionRequest(value: unknown): ActionRequest | null {
     };
   }
   if (kind === "user_choice") {
+    const question = normalizeNonEmptyString(record.question);
     const questionnaire = record.questionnaire === undefined ? undefined : normalizeUserQuestionnaire(record.questionnaire);
     if (record.questionnaire !== undefined && !questionnaire) return null;
     const verificationRecord = record.verification && typeof record.verification === "object"
@@ -580,6 +586,7 @@ export function normalizeActionRequest(value: unknown): ActionRequest | null {
     return {
       ...base,
       kind,
+      ...(question ? { question } : {}),
       ...(questionnaire ? { questionnaire } : {}),
       ...(verified && pending && next ? { verification: { verified, pending, next } } : {}),
       ...(record.executionBlocker && typeof record.executionBlocker === "object" && typeof (record.executionBlocker as any).sessionEpoch === "string"

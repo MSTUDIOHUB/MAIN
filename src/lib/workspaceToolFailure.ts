@@ -1,4 +1,7 @@
+import { RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS, RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS } from "./runtime-v2/contracts";
+
 export type WorkspaceToolFailureCode =
+  | "workspace_rollback_incomplete"
   | "path_out_of_workspace"
   | "target_not_found"
   | "target_is_directory"
@@ -156,8 +159,10 @@ export function describeWorkspaceToolFailure(
       };
     case "subagent_path_limit_exceeded":
       return {
-        cardMessage: zh ? "子智能体单次路径超出 6 个上限，需按模块拆分后派发。" : "Subagent path scope exceeded the 6-path limit; split across multiple subagents.",
-        modelHint: "Split paths across multiple spawn_subagent calls with at most 6 relative paths each.",
+        cardMessage: zh
+          ? `子任务路径超限。只读最多 ${RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS} 字符，写入最多 ${RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS} 个。`
+          : `A read scope may contain up to ${RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS} characters. A child can write up to ${RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS} authorized paths.`,
+        modelHint: `Narrow the assignment to one question. Use at most ${RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS} characters for read-only paths or ${RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS} authorized files for implementation.`,
       };
     case "subagent_path_invalid":
       return {
@@ -232,7 +237,7 @@ export function describeWorkspaceToolFailure(
       };
     case "mutation_source_text_mismatch":
       return {
-        cardMessage: zh ? "search_text 与当前可见源码不完全匹配，未写入修改。" : "search_text did not match the visible versioned source; no changes were written.",
+        cardMessage: zh ? "待替换内容与当前可见源码不完全匹配，未写入修改。" : "The original text did not match the visible source. No changes were written.",
         modelHint: "Copy exact current lines from the latest visible source before retrying.",
       };
     default:

@@ -131,7 +131,9 @@ export async function requestPlanModel(input: {
     submissionStage,
     submissionRepairPending: input.submissionRepairPending,
     collaborationAllowed,
-    spawnAllowed: !structuredResponse && delegation.spawnAllowed,
+    requiresProposal: input.collaboration.collaborationRequiresProposal === true,
+    spawnAllowed: delegation.spawnAllowed && !structuredResponse && !input.compactRecovery &&
+      !input.submissionRepairPending && !input.validationRepair && !input.validationDiscoveryFocus,
     collaborationRequired,
     collaborationRequirementMet,
     remainingSubagentCapacity,
@@ -170,6 +172,7 @@ export async function requestPlanModel(input: {
     submissionRepairPending: input.submissionRepairPending,
     compactRecovery: !!input.compactRecovery,
     ...input.collaboration,
+    modelDelegationAllowed: advertisedToolNames.includes("spawn_subagent") && input.collaboration.modelDelegationAllowed === true,
     delegationHints: advertisedToolNames.includes("spawn_subagent") ? delegation.hints : [],
     requiredSpawn,
     ...(input.explicitFallback ? { planExplicitFallback: true } : {}),

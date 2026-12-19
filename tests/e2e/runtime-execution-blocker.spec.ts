@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { installCapsuleFixtureStartup } from "./capsuleFixtureStartup";
 
 for (const theme of ["light", "dark", "black"]) {
- for (const scenario of ["execution choice", "clarification", "verification"] as const) {
+ for (const scenario of ["execution choice", "clarification", "verification", "static verification"] as const) {
   test(`durable ${scenario} restores from its ledger and dispatches the same Run in ${theme}`, async ({ page }, testInfo) => {
     await installCapsuleFixtureStartup(page);
     await page.goto("/?e2eScenario=awaiting-choice");
@@ -11,8 +11,9 @@ for (const theme of ["light", "dark", "black"]) {
       return useAppStore.getState().harnessRunMarker?.runId;
     })).toBe("run-e2e-awaiting-choice");
     const clarification = scenario === "clarification";
-    const verification = scenario === "verification";
-    await page.evaluate(async ({ appearance, clarification, verification }) => {
+    const dotnet = scenario === "static verification";
+    const verification = scenario === "verification" || dotnet;
+    await page.evaluate(async ({ appearance, clarification, verification, dotnet }) => {
       const store = await import("/src/store/useAppStore.ts");
       const runtime = await import("/src/lib/runtime-v2/index.ts");
       const { executionRecoveryOptions } = await import("/src/store/runtimeV2/executionBlocker.ts");
@@ -46,7 +47,9 @@ for (const theme of ["light", "dark", "black"]) {
         append("phase.changed", { phase: "validating", reason: "mutation_committed" });
         const compile = schedule({ checkUnityCompilation: true });
         append("tool.completed", { idempotencyKey: compile.idempotencyKey, status: "succeeded", evidence: [], modelContent: JSON.stringify({
-          status: "passed", kind: "csharp", projectRoot: ".", editor: "connected", editorPid: 42, editorVersion: "6000.6.5f1", targets: [{ path, version }],
+          status: "passed", kind: "csharp", projectRoot: ".", targets: [{ path, version }],
+          ...(dotnet ? { source: "dotnet_roslyn", errorCount: 0, sdkVersion: "9.0.100", assemblies: ["Game"] }
+            : { editor: "connected", editorPid: 42, editorVersion: "6000.6.5f1" }),
         }) });
       }
       aggregate = runtime.transition(aggregate, event("run.paused", { run, blocker: { requestId: "durable-blocker", reasonCode: clarification ? "intent_clarification" : verification ? "recovery_stalled" : "external_state_required",
@@ -76,14 +79,19 @@ for (const theme of ["light", "dark", "black"]) {
         }
         return submit(text, files, options);
       } } as any);
-    }, { appearance: theme, clarification, verification });
+    }, { appearance: theme, clarification, verification, dotnet });
 
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     await expect(page.getByTestId("execution-capsule-awaiting-choice")).toBeVisible();
     await expect(page.getByTestId("execution-capsule-reply-option-0")).toContainText(clarification ? "staging" : verification ? "重新验收" : "重新检查");
     if (verification) {
       const details = page.getByTestId("execution-capsule-verification");
-      await expect(details).toContainText("Unity C# 编译通过");
+      await expect(details).toContainText(dotnet ? ".NET C# 静态编译通过" : "Unity C# 编译通过");
+      const stages = page.getByTestId("turn-verification-stages");
+      await expect(stages).toBeVisible();
+      await expect(stages.locator('[data-stage="dotnet"]')).toContainText(dotnet ? "通过" : "未执行");
+      await expect(stages.locator('[data-stage="editor"]')).toContainText(dotnet ? "未执行" : "通过");
+      await expect(stages.locator('[data-stage="playmode"]')).toContainText("未执行");
       await expect(details).toContainText("当前修改仍缺与任务目标对应的自动验收结果");
       await expect(details).toContainText("请按实际场景核对「条件可用」");
       await expect(details).toContainText("如果已手动确认结果，或打算稍后再验证，选“保留修改并结束”");

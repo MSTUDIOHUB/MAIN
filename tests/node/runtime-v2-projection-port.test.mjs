@@ -763,6 +763,58 @@ test("final publication and duplicate after cold restore persist the exact elaps
   assert.equal(harness.getState().taskFlow.filter(block => block.visibility === "assistant_final").length, 1);
 });
 
+test("child names match across dispatch, wait, panel, synthesis and restored history without changing identity", async () => {
+  const harness = createHarness();
+  const jobs = ["parser", "schema"].map((part, index) => ({
+    id: `runtime-v2-child:${part}`,
+    run: { ...runIdentity, runId: part, parentRunId: runIdentity.runId },
+    parentRunId: runIdentity.runId,
+    sourceToolCallId: `call-${part}`,
+    scopeKey: `model-read:${String(index).repeat(64)}`,
+    ...(index ? { name: "Schema review" } : {}),
+    objective: `Check ${part} correctness`,
+    allowedPaths: [`src/${part}.ts`, "tests/shared.ts"],
+    status: "queued", requestedAt: index + 1,
+  }));
+  const spawn = command({ idempotencyKey: "spawn", kind: "schedule_subagents",
+    payload: { toolCallId: jobs[0].sourceToolCallId, arguments: {
+      task_key: jobs[0].scopeKey, required_paths: jobs[0].allowedPaths.join("\n"), objective: jobs[0].objective,
+    } } });
+  const wait = command({ idempotencyKey: "wait", kind: "join_subagents",
+    payload: { jobIds: jobs.map(job => job.id), arguments: { subagent_ids: jobs.map(job => job.id).join(",") } } });
+  const state = aggregate({ subagents: jobs, events: [
+    { type: "command.scheduled", command: spawn },
+    { type: "subagents.scheduled", jobs },
+    { type: "command.scheduled", command: wait },
+  ] });
+  for (const cmd of [spawn, wait]) {
+    const current = cmd === spawn ? aggregate() : state;
+    await harness.port.publish({ aggregate: { ...current, scheduledCommands: [cmd] },
+      audience: "timeline", projection: projection("timeline", "Delegate", cmd.idempotencyKey) });
+  }
+  const { runtimeEvents, taskFlow } = harness.getState();
+  const labels = ["parser.ts +1", "Schema review"];
+  const timeline = taskFlow.filter(block => block.type === "tool");
+  assert.deepEqual(timeline.map(row => row.target), [labels[0], labels.join(", ")]);
+  assert.deepEqual(projectSubagentRuns(runtimeEvents).map(run => run.name), labels);
+  const history = runtimeEvents.map(event => event.type === "subagent.created" && event.subagent.id === jobs[0].id
+    ? { ...event, subagent: { ...event.subagent, name: jobs[0].scopeKey } } : event);
+  const restored = projectSubagentRuns(history).find(run => run.id === jobs[0].id);
+  assert.equal(restored.name, labels[0]);
+  assert.equal(restored.scopeKey, jobs[0].scopeKey);
+  assert.equal(restored.objective, jobs[0].objective);
+  const oldRows = timeline.map((row, index) => ({ ...row, target: index ? wait.payload.jobIds.join(", ") : jobs[0].scopeKey }));
+  const restoredRows = reconcileRuntimeV2TimelineBlocks(oldRows, {
+    ...state, completedCommands: [spawn, wait].map(cmd => ({ idempotencyKey: cmd.idempotencyKey, status: "succeeded" })),
+  }, 55, "en");
+  assert.deepEqual(restoredRows.map(row => row.target), [labels[0], labels.join(", ")]);
+  const { buildCapsuleModelActivityContext } = loadTs(path.join(workspaceRoot, "src/lib/capsuleModelContext.ts"));
+  const context = buildCapsuleModelActivityContext({ aggregate: { ...state,
+    events: jobs.map(job => ({ type: "subagent.completed", status: "completed", jobId: job.id })),
+  } });
+  assert.ok(labels.every(label => context.detailEn.includes(label) && context.detailZh.includes(label)));
+});
+
 test("V2 child ledger reconciles into ChatArea and Subagents panel lifecycle records", async () => {
   const harness = createHarness();
   const childRun = (suffix) => ({
@@ -856,6 +908,7 @@ test("V2 child ledger reconciles into ChatArea and Subagents panel lifecycle rec
             sourceEventId: "parent-provider-reference",
             source: "provider_result",
             evidenceIds: [`evidence-${job.id}`],
+            findingRefs: ["A.F1", "A.F2"],
           }]
         : []),
     ]),
@@ -895,6 +948,20 @@ test("V2 child ledger reconciles into ChatArea and Subagents panel lifecycle rec
   assert.ok(runs.every((run) => run.returnedCount === 1));
   assert.ok(runs.every((run) => run.deliveredCount === 1));
   assert.deepEqual(runs.map((run) => run.adoptedCount), [1, 0]);
+  assert.deepEqual(runs.map((run) => run.adoptedFindingCount), [2, 0]);
+  const applied = state.runtimeEvents.find((event) => event.type === "subagent.handoff_applied");
+  assert.deepEqual(applied.findingRefs, ["A.F1", "A.F2"]);
+  const replayed = projectSubagentRuns([
+    ...state.runtimeEvents,
+    { ...applied, receiptId: "second", sourceEventId: "next", findingRefs: ["A.F2", "A.F3"] },
+    { ...applied, receiptId: "foreign", runId: "unrelated", findingRefs: ["A.F4"] },
+    { ...applied, receiptId: "empty", evidenceIds: [], findingRefs: ["A.F5"] },
+  ]);
+  assert.deepEqual(replayed.map((run) => [run.adoptedCount, run.adoptedFindingCount]), [[2, 3], [0, 0]]);
+  const [legacy] = projectSubagentRuns(state.runtimeEvents.map((event) =>
+    event === applied ? { ...event, findingRefs: undefined } : event));
+  assert.equal(legacy.adoptedCount, 1);
+  assert.equal(legacy.adoptedFindingCount, 0);
   assert.equal(
     state.runtimeEvents.filter((event) => event.type === "subagent.created").length,
     2,

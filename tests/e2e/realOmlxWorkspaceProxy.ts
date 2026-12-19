@@ -1094,12 +1094,11 @@ export async function readRealOmlxWorkspaceFileWindow(
   let totalChars = 0;
   let lineTruncated = false;
 
+  // Match the native mutation lease to the bytes scanned, before readline strips delimiters.
+  const hash = scanTruncated ? null : createHash("sha256");
   if (bytesToScan > 0) {
-    const stream = createReadStream(resolved.absolutePath, {
-      encoding: "utf8",
-      start: 0,
-      end: bytesToScan - 1,
-    });
+    const stream = createReadStream(resolved.absolutePath, { start: 0, end: bytesToScan - 1 });
+    if (hash) stream.on("data", chunk => hash.update(chunk));
     const lines = createInterface({ input: stream, crlfDelay: Infinity });
     try {
       for await (const line of lines) {
@@ -1134,12 +1133,7 @@ export async function readRealOmlxWorkspaceFileWindow(
   const moreRequestedLines = returnedEndLine > 0 && returnedEndLine < Math.min(requestedEndLine, Math.max(1, totalLines));
   const moreScannedLines = returnedEndLine > 0 && returnedEndLine < totalLines;
   const truncated = scanTruncated || notWholeScannedFile || moreRequestedLines || moreScannedLines || lineTruncated;
-  const contentVersion = !scanTruncated
-    ? `sha256-${createHash("sha256").update(
-        (await fs.readFile(resolved.absolutePath, "utf8"))
-          .replace(/\r\n?/g, "\n"),
-      ).digest("hex")}`
-    : undefined;
+  const contentVersion = hash ? `sha256-${hash.digest("hex")}` : undefined;
   return {
     path: rawPath,
     content: selected.join("\n"),

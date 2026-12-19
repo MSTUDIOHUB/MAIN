@@ -190,21 +190,6 @@ test("idle MCP tools defer to tool_search until matched or unlocked, and cloud p
   assert.ok(unlockedSurface.some((def) => def.function.name === firstEntry.exposedName));
   toolSearch.clearUnlockedToolsForSession(sessionKey);
 
-  // Cloud profile preserves canonical tool order even under source_only_frontier pressure.
-  const pressured = {
-    kind: "request_model",
-    idempotencyKey: "req-1",
-    phase: "acting",
-    run: { sessionKey, sessionEpoch: "e1", turnId: "t1", runId: "r1", parentRunId: null, attemptId: "a1" },
-    payload: { mode: "execute", effectPressure: { schemaVersion: "runtime-v2-effect-pressure.v1", reason: "source_only_frontier" } },
-  };
-  const cloudOrdered = providerTools.prioritizeRuntimeV2ProviderToolDefinitions({
-    command: pressured,
-    tools: sampleTools,
-    hasMaterializedSourceEvidence: true,
-    preserveOrderForPrefixCache: true,
-  });
-  assert.deepEqual(cloudOrdered.map((t) => t.function.name), ["read_file", "replace_in_file"]);
 });
 
 test("absorbed engineering guardrails and multi-failure VALIDATION_CORRECTION notes preserve cloud prefix caching across steps", () => {

@@ -2,20 +2,24 @@ import { runtimeV2PendingGuidance } from "./guidance";
 import type { RuntimeV2ProviderRecoveryPressure, RuntimeV2ProviderRecoveryWindow } from "./providerRecovery";
 export type { RuntimeV2ProviderRecoveryPressure, RuntimeV2ProviderRecoveryWindow } from "./providerRecovery";
 import type { TurnAggregateV1 } from "./aggregate";
-import { runtimeV2DelegationHints, runtimeV2DelegationRequiresProposal, runtimeV2DirectContractReviewPayload, runtimeV2OptionalDelegationProposal, type RuntimeV2ProactiveCollaboration } from "./collaborationDecision";
-import { deriveUnityCompilation, deriveUnityShaderImport, nextUnityEditorCheck, requiresCurrentUnityCompilation, unresolvedUnityEditorCheck, UNITY_COMPILE_PROJECT_TOOL } from "./unityCompilation";
+import { runtimeV2DelegationHints, runtimeV2DelegationRequiresProposal, runtimeV2OptionalDelegationProposal, type RuntimeV2ProactiveCollaboration } from "./collaborationDecision";
+import { canReviewStaticUnityChanges, directUnityFailureForReport, nextUnityEditorCheck, requiresCurrentUnityCompilation, requiresUnityCorrection, unresolvedUnityEditorCheck, UNITY_COMPILE_PROJECT_TOOL } from "./unityCompilation";
+import { nextDirectValidationRetry } from "./validationRetry";
+import { nextCSharpBaseline } from "./csharpCompilation";
 import { nextRuntimeV2UnityRepairStep } from "./unityRepairLoop";
+import { isRuntimeV2EditorDiagnosticRepair } from "./editorConsoleEvidence";
 import { nextRuntimeV2UnityPlayModeValidation } from "./unityPlayMode";
 import { runtimeV2NovelExecutionObservationSequences } from "./executionObservationProgress";
 import { analyzeValidationCommand } from "../validationContract";
 import { deriveReadOnlyRecoveryWindow } from "./readOnlyProgress";
-import { exhaustedRuntimeV2ResultKind } from "./completion";
+import { exhaustedRuntimeV2ResultKind, unresolvedRuntimeV2WebAnswer } from "./completion";
 import { runtimeV2ProviderAnswerText } from "./providerAnswer";
 import { RUNTIME_V2_PROVIDER_VISIBLE_TEXT_LIMIT, type RuntimeV2Command, type RuntimeV2ExecutionValidationAuthority, type RuntimeV2ResultKind } from "./contracts";
 import type { RuntimeV2Event } from "./events";
 import { boundedCommand, makeCommand } from "./decisionCommand";
-import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
+import { hasRuntimeV2ValidationVerdict, isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
+import { optionalImplementationTargets } from "./planSubagentAuthorization";
 import { directContractValidationAuthority, nextDirectContractValidation } from "./executionContractScheduling";
 import { resolveRuntimeV2SubagentReferences, runtimeV2SubagentModelHandle, runtimeV2SubagentsForCurrentRun } from "./subagents";
 import { deriveRuntimeV2PlanExecutionCoverage, resolveRuntimeV2PlanValidationScope, runtimeV2PlanValidationAuthority } from "./planExecution";
@@ -42,13 +46,15 @@ export interface RuntimeV2DecisionInput {
     | "preferred";
   /** Provider-lane capacity after reserving one request for the parent. */
   readonly subagentCapacity?: number;
+  readonly subagentCapacityReason?: import("../subagents").SubagentCapacityPolicy["subagentCapacityReason"];
   /** Whether the admitted parent/child provider requests can really overlap. */
   readonly subagentRequestMode?: "parallel" | "serialized";
   readonly proactiveCollaboration?: RuntimeV2ProactiveCollaboration;
   readonly settledProactiveJobIds?: readonly string[];
   readonly checkUnityCompilation?: boolean;
+  readonly unityProjectDetected?: boolean;
   readonly joinBeforeUserInput?: boolean;
-  readonly projectValidationRecovery?: { readonly command: string; readonly manifestVersion: string };
+  readonly projectValidationRecovery?: { readonly command: string; readonly manifestVersion: string; readonly manifestPath?: string };
 }
 
 function commaSeparatedValues(value: unknown): string[] {
@@ -105,7 +111,8 @@ export function runtimeV2CollaborationPayload(
     .filter((job) => job.status === "queued" || job.status === "running")
     .map((job) => ({
       id: runtimeV2SubagentModelHandle(job),
-      name: job.name || job.scopeKey,
+      name: job.name || job.id,
+      accessMode: job.accessMode || "read",
       objective: job.objective,
       allowedPaths: job.allowedPaths,
     }));
@@ -116,7 +123,8 @@ export function runtimeV2CollaborationPayload(
     .slice(-8)
     .map((job) => ({
       id: runtimeV2SubagentModelHandle(job),
-      name: job.name || job.scopeKey,
+      name: job.name || job.id,
+      accessMode: job.accessMode || "read",
       objective: job.objective,
       status: job.status,
       summary: job.summary || "No structured report was committed.",
@@ -126,9 +134,20 @@ export function runtimeV2CollaborationPayload(
   ).length;
   const allSubagentsSettled =
     runSubagents.length > 0 && activeSubagents.length === 0;
+  const requiresProposal = runtimeV2DelegationRequiresProposal(input.subagentPreference, state.subagentRequirement);
+  const opportunity = input.proactiveCollaboration;
+  // Absence of a recommendation is not a capability denial. Persist the
+  // distinction so a restored provider call keeps its original permission.
+  const modelDelegationAllowed = requiresProposal && !!opportunity &&
+    currentCapacity > activeSubagents.length && input.subagentRequestMode !== "serialized" &&
+    (!("reason" in opportunity) || opportunity.reason === "no_independent_scope");
   return {
     collaborationAllowed,
-    collaborationRequiresProposal: runtimeV2DelegationRequiresProposal(input.subagentPreference, state.subagentRequirement),
+    collaborationRequiresProposal: requiresProposal,
+    ...(collaborationAllowed && currentCapacity === 0 && input.subagentCapacityReason
+      ? { subagentCapacityReason: input.subagentCapacityReason } : {}),
+    ...(requiresProposal ? { modelDelegationAllowed } : {}),
+    ...(modelDelegationAllowed && optionalImplementationTargets(state).length ? { modelImplementationAllowed: true } : {}),
     collaborationPreferred:
       input.subagentPreference === "preferred",
     collaborationRequestMode:
@@ -138,14 +157,14 @@ export function runtimeV2CollaborationPayload(
       activeSubagents.length > 0
         ? "children_active"
         : "optional",
-    ...((input.proactiveCollaboration && "reason" in input.proactiveCollaboration)
-      ? { proactiveSkipReason: input.proactiveCollaboration.reason }
+    ...((!modelDelegationAllowed && opportunity && "reason" in opportunity)
+      ? { proactiveSkipReason: opportunity.reason }
       : {}),
     delegationHints: runtimeV2DelegationHints(input.proactiveCollaboration),
     ...(input.proactiveCollaboration && "sourceTargets" in input.proactiveCollaboration
       ? { delegationSourceTargets: [...input.proactiveCollaboration.sourceTargets].reverse()
           .sort((left, right) => Number(Boolean(left.parentOnly)) - Number(Boolean(right.parentOnly)))
-          .slice(0, 24).map(({ path, id, parentOnly }) =>
+          .map(({ path, id, parentOnly }) =>
           ({ path, id, ...(parentOnly ? { parentOnly } : {}) })) }
       : {}),
     activeSubagents,
@@ -211,43 +230,23 @@ function providerRequestModesByCommandKey(
 function providerToolCallProgress(
   events: readonly RuntimeV2Event[],
   novelSequences: ReadonlySet<number>,
-): {
-  readonly progressed: ReadonlySet<string>;
-  readonly settledWithoutProgress: ReadonlySet<string>;
-} {
-  const toolCallIdByCommandKey = new Map<string, string>();
+) {
+  const ids = new Map<string, string>();
+  const outcomes = new Map<string, "progress" | "tool_execution_failed" | "non_novel_evidence">();
   for (const event of events) {
-    if (event.type !== "command.scheduled") continue;
-    const toolCallId = String(event.command.payload.toolCallId || "").trim();
-    if (toolCallId) {
-      toolCallIdByCommandKey.set(event.command.idempotencyKey, toolCallId);
-    }
-  }
-  const progressed = new Set<string>();
-  const settledWithoutProgress = new Set<string>();
-  for (const event of events) {
-    if (event.type === "tool.completed") {
-      const toolCallId = toolCallIdByCommandKey.get(event.idempotencyKey);
-      if (!toolCallId) continue;
-      if (novelSequences.has(event.sequence)) progressed.add(toolCallId);
-      else settledWithoutProgress.add(toolCallId);
+    if (event.type === "command.scheduled") {
+      const id = String(event.command.payload.toolCallId || "").trim();
+      if (id) ids.set(event.command.idempotencyKey, id);
       continue;
     }
-    if (event.type !== "validation.completed") continue;
-    const toolCallId = toolCallIdByCommandKey.get(event.idempotencyKey);
-    if (!toolCallId) continue;
-    if (
-      isRuntimeV2ValidationAttempt(event) && (event.passed ||
-      event.failureKind === "assertion_failed" ||
-      event.failureKind === "execution_failed" ||
-      !event.failureKind)
-    ) {
-      progressed.add(toolCallId);
-    } else {
-      settledWithoutProgress.add(toolCallId);
-    }
+    if (event.type !== "tool.completed" && event.type !== "validation.completed") continue;
+    const id = ids.get(event.idempotencyKey);
+    if (!id || outcomes.get(id) === "progress") continue;
+    const settled = event.type === "tool.completed" ? event.status === "succeeded" : hasRuntimeV2ValidationVerdict(event);
+    outcomes.set(id, novelSequences.has(event.sequence) ? "progress"
+      : settled ? "non_novel_evidence" : "tool_execution_failed");
   }
-  return { progressed, settledWithoutProgress };
+  return outcomes;
 }
 
 /**
@@ -277,14 +276,11 @@ export function deriveRuntimeV2ProviderRecoveryWindow(
       const repeated = event.result.diagnostics.some((diagnostic) =>
         diagnostic.code === "repeated_action_rejected"
       );
-      const failedToolDecision = event.result.toolCalls.length > 0 &&
-        event.result.toolCalls.every((call) =>
-          toolCallProgress.settledWithoutProgress.has(call.id) &&
-          !toolCallProgress.progressed.has(call.id)
-        );
+      const outcomes = event.result.toolCalls.map(call => toolCallProgress.get(call.id));
+      const noProgress = outcomes.length > 0 && outcomes.every(outcome => outcome && outcome !== "progress");
       const answerText = runtimeV2ProviderAnswerText(state, event);
       const nonActionable =
-        (event.result.toolCalls.length === 0 || failedToolDecision) &&
+        (event.result.toolCalls.length === 0 || noProgress) &&
         (
           executableProgressRequired ||
           !answerText
@@ -295,8 +291,8 @@ export function deriveRuntimeV2ProviderRecoveryWindow(
       if (!latestReason) {
         latestReason = repeated
           ? "repeated_action_rejected"
-          : failedToolDecision
-            ? "tool_execution_failed"
+          : noProgress
+            ? outcomes.includes("tool_execution_failed") ? "tool_execution_failed" : "non_novel_evidence"
             : event.result.diagnostics.length > 0
               ? "provider_response_rejected"
               : answerText
@@ -315,19 +311,8 @@ export function deriveRuntimeV2ProviderRecoveryWindow(
       latestReason ||= "provider_request_failed";
       continue;
     }
-    if (event.type === "tool.completed") {
+    if (event.type === "tool.completed" || event.type === "validation.completed") {
       if (novelSequences.has(event.sequence)) break;
-      continue;
-    }
-    if (event.type === "validation.completed") {
-      if (
-        isRuntimeV2ValidationAttempt(event) && (event.passed ||
-        event.failureKind === "assertion_failed" ||
-        event.failureKind === "execution_failed" ||
-        !event.failureKind)
-      ) {
-        break;
-      }
       continue;
     }
     if (
@@ -429,13 +414,12 @@ function executeModelRequest(
   const pendingContractTargets = hasPendingDirectExecutionWork(state);
   const contractedFragment = compilation?.result.status === "project_fragment" &&
     state.strategy === "execute" && !state.workPlan && Boolean(deriveRuntimeV2ExecutionContract(state));
-  // A missing Editor verdict stays pending in the terminal result.
-  // Only an observed failure keeps this request in correction mode.
-  const ready = !pendingContractTargets && !contractedFragment && compilation?.result.status !== "failed" &&
+  const correction = requiresUnityCorrection(state);
+  const ready = !pendingContractTargets && !contractedFragment && !correction &&
     !runtimeV2PendingGuidance(state) && executeReadyForConclusion(state);
-  const mode = ready
+  const mode = ready && !canReviewStaticUnityChanges(state)
     ? "conclude"
-    : state.phase === "validating" && compilation?.result.status !== "failed"
+    : !ready && state.phase === "validating" && !correction && !directUnityFailureForReport(state)
       ? "validate"
       : "execute";
   const effectPressure = mode === "execute"
@@ -444,15 +428,14 @@ function executeModelRequest(
   const recoveryPressure = mode === "execute" || mode === "validate"
     ? deriveRuntimeV2ProviderRecoveryPressure(state)
     : null;
+  const web = recoveryPressure?.reason === "non_actionable_response" ? unresolvedRuntimeV2WebAnswer(state) : undefined;
   return boundedCommand(state, "request_model", {
     mode,
     objective: state.objective.text,
     acceptanceCriteria: state.objective.acceptanceCriteria,
     evidenceIds: state.evidence.map((item) => item.id),
-    hasVersionedSourceEvidence: state.evidence.some(
-      (item) => item.kind === "source" && !!item.version,
-    ),
     ...(effectPressure ? { effectPressure } : {}),
+    ...(web?.needsCorrection ? { webReadGap: web.gap } : {}),
     ...(recoveryPressure ? { recoveryPressure } : {}),
     ...runtimeV2CollaborationPayload(state, input),
   });
@@ -466,11 +449,11 @@ function projectValidationRecoveryCommand(state: TurnAggregateV1, option: Runtim
       unresolvedUnityEditorCheck(state) || runtimeV2DirectExecuteReadyForConclusion(state) ||
       deriveRuntimeV2ProviderRecoveryPressure(state)?.reason !== "non_actionable_response") return;
   const spec = analyzeValidationCommand(option.command).spec;
-  if (spec?.kind !== "finite_command" || spec.capability !== "test" || !/^sha256-[a-f0-9]{64}$/.test(option.manifestVersion)) return;
+  if (spec?.kind !== "finite_command" || spec.capability === "inline_assertion" ||
+      state.objective.acceptanceEvidenceRequirements?.includes("behavioral") && spec.capability !== "test" ||
+      !/^sha256-[a-f0-9]{64}$/.test(option.manifestVersion)) return;
   const { mutationBoundarySequence } = deriveRuntimeV2ValidationBoundary(state, []);
-  const checkedLatestMutation = [deriveUnityCompilation(state), deriveUnityShaderImport(state)].some(check =>
-    check?.sequence === mutationBoundarySequence && check.receipt?.result.status === "passed");
-  if (!checkedLatestMutation || state.events.some(event => event.sequence > mutationBoundarySequence &&
+  if (!mutationBoundarySequence || state.events.some(event => event.sequence > mutationBoundarySequence &&
     "run" in event && event.run.runId === state.run?.identity.runId &&
     (event.type === "validation.completed" && isRuntimeV2ValidationAttempt(event) ||
       event.type === "command.scheduled" && event.command.payload.projectValidationManifestVersion))) return;
@@ -478,8 +461,9 @@ function projectValidationRecoveryCommand(state: TurnAggregateV1, option: Runtim
     turnId: state.turn.turnId, objective: state.objective, validationId: `project-test:${mutationBoundarySequence}` });
   if (!validationAuthority) return;
   return boundedCommand(state, "execute_validation", {
-    toolName: "run_command", arguments: { command: spec.command, description: "Run the project's declared test suite" },
+    toolName: "run_command", arguments: { command: spec.command, description: "Run the applicable project check" },
     validationAuthority, projectValidationManifestVersion: option.manifestVersion,
+    projectValidationManifestPath: option.manifestPath ?? "package.json",
   });
 }
 
@@ -535,7 +519,7 @@ export function decideNextCommands(
     }
     const finalJoin = finalJoinActiveSubagentsCommand(state);
     if (finalJoin) return [finalJoin];
-    if (state.strategy === "plan" && state.workPlan?.status === "approved" && (input.resultKind === "success" || input.resultKind === "partial")) {
+    if (input.resultKind === "success" || input.resultKind === "partial") {
       const check = runtimeV2UnityEditorCheckCommand(state, true);
       if (check) return [check];
     }
@@ -552,7 +536,7 @@ export function decideNextCommands(
     if (finalJoin) return [finalJoin];
     const resultKind = state.recovery.exhausted.scope === "transport" && state.recovery.exhausted.reason !== PROVIDER_REQUEST_REJECTED
       ? "error" : exhaustedRuntimeV2ResultKind(state);
-    if (state.strategy === "plan" && state.workPlan?.status === "approved" && resultKind === "partial") {
+    if (resultKind === "partial") {
       const check = runtimeV2UnityEditorCheckCommand(state, true);
       if (check) return [check];
     }
@@ -562,14 +546,18 @@ export function decideNextCommands(
     })];
   }
   if (input.checkUnityCompilation) {
-    const check = runtimeV2UnityEditorCheckCommand(state);
+    const baseline = nextCSharpBaseline(state, input.unityProjectDetected === true);
+    if (baseline) return [boundedCommand(state, "execute_tool", { ...baseline, target: baseline.targets.join(", ") || "." })];
+    const check = runtimeV2UnityEditorCheckCommand(state, state.pendingToolCalls.some(isRuntimeV2ValidationToolCall));
     if (check) return [check];
     const repair = nextRuntimeV2UnityRepairStep(state);
     return repair ? [boundedCommand(state, "execute_tool", { ...repair, target: repair.sourcePaths.join(", ") })] : [];
   }
   if (state.pendingToolCalls.length > 0) {
     const toolCall = state.pendingToolCalls[0];
-    if (state.strategy === "plan" && state.workPlan?.status === "approved" && requiresCurrentUnityCompilation(toolCall)) {
+    // Regular validation batches already pass through the dedicated check
+    // above. Console repairs need their bound observation before a recheck.
+    if (requiresCurrentUnityCompilation(toolCall) && !isRuntimeV2EditorDiagnosticRepair(state)) {
       const check = runtimeV2UnityEditorCheckCommand(state, true);
       if (check) return [check];
     }
@@ -688,6 +676,10 @@ export function decideNextCommands(
   if (unityPlayMode) return [boundedCommand(state, "execute_validation", { ...unityPlayMode })];
   const contracted = nextDirectContractValidation(state);
   if (contracted) return [boundedCommand(state, "execute_validation", contracted)];
+  if (!runtimeV2PendingGuidance(state) && !unresolvedUnityEditorCheck(state)) {
+    const retry = nextDirectValidationRetry(state);
+    if (retry) return [boundedCommand(state, "execute_validation", retry)];
+  }
   const approvedPlanCoverage = state.strategy === "plan" && state.workPlan?.status === "approved"
     ? deriveRuntimeV2PlanExecutionCoverage(state)
     : null;
@@ -699,8 +691,6 @@ export function decideNextCommands(
     const remainingJoin = finalJoinActiveSubagentsCommand(state);
     if (remainingJoin) return [remainingJoin];
   }
-  const automaticReview = runtimeV2DirectContractReviewPayload(state, input);
-  if (automaticReview) return [boundedCommand(state, "schedule_subagents", automaticReview)];
   switch (state.phase) {
     case "preparing":
       return [boundedCommand(state, "collect_observation", {

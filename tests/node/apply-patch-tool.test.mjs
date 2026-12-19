@@ -279,6 +279,66 @@ test("applyWorkspacePatch rolls back earlier files when a later write fails", as
   assert.equal(files.get("src/b.ts"), "export const b = 'old';\n");
 });
 
+test("rollback restores only the bytes it owns and keeps the moved copy on conflict", async () => {
+  const patch = "*** Begin Patch\n*** Update File: note.txt\n*** Move to: archived.txt\n" +
+    "*** Add File: last.txt\n+new\n*** End Patch";
+  for (const conflict of [false, true]) {
+    const files = new Map([["note.txt", "original"]]);
+    await assert.rejects(() => applyWorkspacePatch(patch, {
+      readFile: async file => files.get(file),
+      probePath: async file => files.has(file) ? "exists" : "absent",
+      writeFile: async () => assert.fail("rollback of a delete needs exclusive creation"),
+      writeNewFile: async (file, value) => {
+        if (file === "last.txt") {
+          if (conflict) files.set("note.txt", "external edit");
+          throw new Error("storage full");
+        }
+        if (files.has(file)) throw new Error("already exists");
+        files.set(file, value);
+      },
+      deletePath: async (file, expected) => {
+        assert.equal(files.get(file), expected);
+        files.delete(file);
+      },
+    }), error => {
+      if (conflict) assert.equal(error.failureReasonCode, "workspace_rollback_incomplete");
+      return error.message.includes("storage full");
+    });
+    assert.equal(files.get("note.txt"), conflict ? "external edit" : "original");
+    assert.equal(files.get("archived.txt"), conflict ? "original" : undefined);
+  }
+});
+
+test("a subsequent edit survives a failed patch and empty files can move", async () => {
+  const files = new Map([["note.txt", "one\n"], ["empty.txt", ""]]);
+  const io = {
+    readFile: async file => files.get(file),
+    probePath: async file => files.has(file) ? "exists" : "absent",
+    writeFile: async (file, value, expected) => {
+      assert.equal(files.get(file), expected);
+      files.set(file, value);
+    },
+    writeNewFile: async (file, value) => {
+      if (file === "last.txt") {
+        files.set("note.txt", "external edit");
+        throw new Error("disk full");
+      }
+      files.set(file, value);
+    },
+    deletePath: async file => files.delete(file),
+  };
+  await assert.rejects(() => applyWorkspacePatch(
+    "*** Begin Patch\n*** Update File: note.txt\n@@\n-one\n+two\n*** Add File: last.txt\n+new\n*** End Patch", io,
+  ), { failureReasonCode: "workspace_rollback_incomplete" });
+  assert.equal(files.get("note.txt"), "external edit");
+  const moved = await applyWorkspacePatch(
+    "*** Begin Patch\n*** Update File: empty.txt\n*** Move to: new.txt\n*** End Patch", io,
+  );
+  assert.equal(moved.ok, true);
+  assert.equal(files.has("empty.txt"), false);
+  assert.equal(files.get("new.txt"), "");
+});
+
 test("applyWorkspacePatch performs a real move and reports both destination and source", async () => {
   const files = new Map([["src/old.ts", "export const value = 'old';\n"]]);
   const patch = [
@@ -303,7 +363,8 @@ test("applyWorkspacePatch performs a real move and reports both destination and 
       if (files.has(file)) throw new Error("CREATE_NEW_TARGET_EXISTS");
       files.set(file, content);
     },
-    deletePath: async (file) => {
+    deletePath: async (file, expectedContent) => {
+      assert.equal(expectedContent, files.get(file));
       files.delete(file);
     },
   });

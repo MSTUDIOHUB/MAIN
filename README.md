@@ -21,13 +21,13 @@
 
 ## 在同一个对话里工作
 
-MAIN 根据你要求的结果选择问答、只读分析、计划或执行。可以用自然语言提出任务，也可以用命令明确指定计划或访谈。
+说清目标、范围和你在意的结果即可。MAIN 会根据当前证据选择问答、只读分析、计划或直接执行。跨多个文件的修复也可以直接开始。如果希望先看方案再决定是否实施，可以明确提出，或使用计划和访谈命令。
 
 | 你想做什么 | 怎么开始 | MAIN 会做什么 |
 | --- | --- | --- |
 | 问答 | 「解释一下这个报错通常是什么原因」 | 直接答复，适合解释概念或通用报错。 |
 | 检查代码 | 输入 `@` 选择文件，再说「只读检查这段代码，定位失败原因」 | 读取相关源码，给出依据和结论。 |
-| 实施改动 | 「修复刚才定位的问题，并运行相关测试」 | 根据当前文件和前序检查结果推进修改与验证。 |
+| 实施改动 | 「修复刚才定位的问题，并运行相关测试」 | 按实际文件版本修改，检查失败后根据诊断继续修复和复验。 |
 | 先审阅方案 | `/计划`（`/plan`）加上目标和验收要求 | 调研并生成可审阅的计划。实施计划经批准后按该版本的范围继续执行。 |
 | 先讨论关键取舍 | `/问我`（`/grill-me`）加上你的需求 | 通过结构化问题确认关键决定，再形成方案。 |
 | 整理项目规则 | `/规则`（`/rules`） | 调研项目并起草根目录的 `AGENTS.md`，审阅差异并确认保存后写入。旧命令 `/init` 仍可使用。 |
@@ -38,27 +38,33 @@ MAIN 根据你要求的结果选择问答、只读分析、计划或执行。可
 
 执行过程中可查看工具记录、文件 Diff、终端输出和计划进度。文件修改、Shell 命令和外部操作继续受各自的权限策略约束，需要确认时会显示审批卡片。接入受信任执行层的操作还会在 Rust 侧检查路径、命令或网络目标。校验在应用层进行，获准启动的程序仍以当前系统用户的权限运行。[权限与审批](docs/main-manual/permissions-and-approval.md) · [受信任执行边界](docs/TRUSTED_EXECUTION.md)
 
-MAIN 根据实际修改和验证结果汇总交付情况，包括测试、编译或交互检查的结果。缺少必要验证时，结论会标出缺项，或在需要审批、补充条件时保留进度以便续跑。[代码工作流](docs/main-manual/coding-workflows.md)
+MAIN 按最新文件版本核对交付情况。比如测试失败后又通过了语法检查，原测试仍需复验。仍有可修复的错误时可以继续工作，证据充分时直接给出结论。工具、权限或环境不足时，保留已完成的修改，并说明还有哪些结果未能确认。[代码工作流](docs/main-manual/coding-workflows.md)
 
 ### 会话、队列与协作
 
 - **会话与恢复**　工作区内每次提交记录为一个回合（Turn），推进该回合的每次尝试记录为一次运行（Run）。切换会话或重启后，可以恢复历史、待审计划和符合恢复条件的任务。[工作区与会话](docs/main-manual/workspaces-and-sessions.md)
 - **排队与引导**　任务运行时，「排队」保存一个按顺序处理的新回合。「引导」把一条文本补充发给当前运行，供下一次模型请求使用。
-- **子智能体**　开启协作后，MAIN 可以在模型并发容量允许时委派独立的调查与审查。已批准计划中的独立文件改动可在授权范围内暂存，由主智能体核验后写入并统一验收。
+- **子智能体**　开启协作后，模型可按任务需要委派独立调查或审查，实际并行度取决于服务与设备容量。符合授权和范围要求的改动可由子智能体暂存，交给主智能体核验、写入并统一验收。
 
 ## 工作区能力
 
 | 能力 | 使用方式 |
 | --- | --- |
 | 文件、Git 与终端 | 搜索和编辑项目文件，查看 Git 状态与 Diff。用 Shell 运行测试或构建，用交互式终端（PTY）运行开发服务器等长驻进程。[Git 工作流](docs/main-manual/git-workflows.md) · [终端与工具](docs/main-manual/terminal-and-tools.md) |
-| MAIN Canvas | 点左上角 MAIN 标识，选择「MAIN Canvas」。从回复打开关系图、表格和可调参数的试算，也可在项目画布追踪依赖、浏览 C# 结构和审查改动。Unity 或团结引擎项目的关联 EditMode 测试经确认后可在本机运行。用卡片和连线整理资料、为 AI 和 MCP 节点提供输入。[Canvas 使用指南](docs/main-manual/canvas.md) |
+| MAIN Canvas | 点左上角 MAIN 标识，选择「MAIN Canvas」。适合交互的回复可打开独立画布，查看关系、比较方案或调整参数试算。普通 Markdown 表格可直接阅读，打开完整画布不会自动合并到项目画布。项目画布支持追踪依赖、浏览 C# 结构和审查改动。Unity 或团结引擎项目的关联 EditMode 测试经确认后可在本机运行。用卡片和连线整理资料、为 AI 和 MCP 节点提供输入。[Canvas 使用指南](docs/main-manual/canvas.md) |
 | 浏览器验证 | 检查可访问页面的 DOM、控制台和交互结果，配合项目命令验证 Web 改动。[工具参考](docs/main-manual/tools-reference.md) |
 | 知识库 | 输入 `#` 为当前消息选择个人资料。通过输入框下方的「引擎 API」给工作区关联手册并查看官方正文、来源和文档版本。[知识库](docs/main-manual/knowledge-base.md) |
 | Skills 与 MCP | 关联本地 `SKILL.md`，或从 ZIP、GitHub 添加技能包。输入 `$` 为当前消息选择技能。配置 MCP 服务器接入外部工具。[技能与协议包](docs/main-manual/skills-and-protocols.md) · [MCP 服务器](docs/main-manual/mcp.md) |
-| 游戏引擎项目 | 任务需要时识别 Unity、Godot、Unreal Engine 和 UEFN 工程，结合项目元数据、已配置的手册与现有验证命令工作。环境就绪的 Unity 工程还可验证 C# 编译与 Shader 导入。[Unity 工具链](docs/UNITY_CLI_SKILL_WORKFLOW.md) |
+| 游戏引擎项目 | 任务需要时识别 Unity、Godot、Unreal Engine 和 UEFN 工程，结合项目元数据、已配置的手册与现有验证命令工作。具备 .NET SDK、工程文件和本地引用时，Unity 脚本可离线静态编译。编辑器导入和 Play Mode 需另行验证。[Unity 工具链](docs/UNITY_CLI_SKILL_WORKFLOW.md) |
 | 飞书远程控制 | 配置适配器并配对后，可以通过飞书私聊向已关联的工作区会话提交任务。[飞书远程控制](docs/main-manual/feishu-remote-control.md) |
 
-## 重构后的架构
+## 修改 MAIN
+
+[维护说明](AGENT.md) · [按问题查找代码和测试](docs/README.md) · [运行内核与能力边界](docs/RUNTIME_KERNEL_INVARIANTS.md)
+
+模型在获准范围内选择方法。改进 MAIN 时，先看模型能否拿到正确的信息和工具，再检查执行结果能否回到下一次决策。保留用户的操作限制和可核验的结果，尽量减少预设步骤。
+
+### 架构
 
 MAIN 使用 React 和 Tauri 2 构建桌面工作台。TypeScript Runtime v2 负责生产任务的意图路由、模型循环、审批、恢复和结论。Rust 宿主负责本机操作校验、进程管理和会话存储。模型适配层处理不同服务的请求、流式响应与工具协议，任务状态由运行时根据计划和工具回执推进。
 
@@ -94,7 +100,7 @@ npm ci
 npm run tauri dev
 ```
 
-以下命令对应 CI 的前端检查和 Node 回归测试。
+以下命令对应 [CI](.github/workflows/ci.yml) 的前端检查和 Node 回归测试。日常修改可先选择覆盖变更的用例。
 
 ```bash
 npm run lint
@@ -102,7 +108,7 @@ npm run build
 npm run test:workflow-assets
 ```
 
-Rust 测试使用 `cargo test --manifest-path src-tauri/Cargo.toml`。前端端到端测试使用 `npm run test:e2e`，可通过 `npx playwright install chromium` 安装浏览器依赖。[桌面打包与发布](docs/Release_Guide_ZH.md)
+Rust 库测试使用 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib`。前端端到端测试使用 `npm run test:e2e`，可通过 `npx playwright install chromium` 安装浏览器依赖。[桌面打包与发布](docs/Release_Guide_ZH.md)
 
 ## 参与贡献
 

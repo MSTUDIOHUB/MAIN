@@ -51,9 +51,9 @@ export function validateShellToolContract(name: string, args: Record<string, unk
 }
 
 const DANGEROUS_SHELL_PATTERNS = [
-  // Any direct removal is destructive.  `rm` without `-rf` still deletes
-  // user data and must never inherit the generic shell auto-review scope.
-  /\brm(?:\s|$)/i,
+  // Direct removal and moving a file both remove the source path. Neither
+  // should inherit the generic shell auto-review scope.
+  /\b(?:rm|mv)(?:\s|$)/i,
   // Commands commonly used for inspection can mutate when particular
   // arguments are present.  Classify the call from the full command, not
   // only from its executable prefix.

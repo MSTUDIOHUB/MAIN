@@ -371,10 +371,10 @@ export default function Composer({
     : "自动审查已在本轮启用，可在本轮结束后修改。桌面控制和破坏性操作每次单独审批。";
   const subagentPreferenceTitle = language === "en"
     ? preferSubagents
-      ? "Proactive collaboration is on. MAIN launches subagents for independent work when the model lane allows it. The parent keeps progressing, and simple or linear work stays direct."
+      ? "The model can delegate independent investigation, review and scoped edits when capacity allows. The parent integrates changes and runs final checks."
       : "Allow adaptive collaboration for the next turn, including scoped investigation and planned non-overlapping implementation when useful."
     : preferSubagents
-      ? "已开启主动协作：有独立工作且模型通道允许时，MAIN 会启动子智能体，父线程继续推进。简单或线性任务直接执行。"
+      ? "已开启主动协作。并发允许时，模型可自主委派独立调查、审查和范围明确的代码修改。主线程负责整合与最终验证。"
       : "允许下一轮自适应协作，包括范围明确的调查及方案明确、互不重叠的实现任务。";
   const subagentPreferenceLockedTitle = language === "en"
     ? "Subagent collaboration is captured for the current run and can be changed after it stops."
@@ -708,6 +708,7 @@ export default function Composer({
     setIsUsageFocused(false);
     setIsUsagePinned(false);
     setUsageDismissed(false);
+    setShowWebSearchPanel(false);
   }, [activeProfile]);
 
   useEffect(() => {
@@ -1566,7 +1567,20 @@ export default function Composer({
 
   useEffect(() => {
     resizeTextarea();
-  }, [activeDiffTask, draftInput, resizeTextarea]);
+  }, [activeDiffTask, draftInput, resizeTextarea, resolvedComposerFontSize]);
+
+  useEffect(() => {
+    const shell = composerShellRef.current;
+    if (!shell) return;
+    let width = shell.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (width === shell.clientWidth) return;
+      width = shell.clientWidth;
+      resizeTextarea();
+    });
+    observer.observe(shell);
+    return () => observer.disconnect();
+  }, [composerShellRef, resizeTextarea]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
@@ -1854,13 +1868,13 @@ export default function Composer({
         />
       )}
       <div
-        className="absolute left-6 right-6 z-20 pointer-events-none flex justify-center"
+        className="absolute chat-overlay-inset z-20 pointer-events-none flex justify-center"
         style={{ bottom: `calc(env(safe-area-inset-bottom, 0px) + 1.5rem - ${COMPOSER_BOTTOM_EXTENSION_PX}px)` }}
       >
         <div
           ref={composerShellRef}
           data-testid="composer-shell"
-          className={`w-full max-w-3xl flex flex-col relative pointer-events-auto transition-all ${isDragOver ? 'ring-2 ring-[var(--accent)] ring-offset-2 ring-offset-[#000000]' : ''}`}
+          className={`chat-content-width flex flex-col relative pointer-events-auto transition-shadow ${isDragOver ? 'ring-2 ring-[var(--accent)] ring-offset-2 ring-offset-[#000000]' : ''}`}
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
@@ -2426,63 +2440,65 @@ export default function Composer({
                 <IconPlus className="w-4 h-4" />
               </button>
 
-              <div className="relative" ref={webSearchPanelRef}>
-                <button
-                  type="button"
-                  data-testid="composer-web-search-toggle"
-                  onClick={handleToggleWebSearch}
-                  className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150 ${webSearchEnabled ? "is-active" : ""}`}
-                  title={webSearchButtonTitle}
-                  aria-pressed={webSearchEnabled}
-                  aria-expanded={showWebSearchPanel}
-                  aria-controls={showWebSearchPanel ? "composer-web-search-panel" : undefined}
-                >
-                  <IconGlobe className="h-4 w-4" />
-                </button>
-                {showWebSearchPanel && (
-                  <div
-                    id="composer-web-search-panel"
-                    data-testid="composer-web-search-panel"
-                    className="absolute bottom-[calc(100%+10px)] left-0 z-50 w-56 overflow-hidden rounded-xl border border-[var(--surface-border)] bg-[var(--surface-elevated)] text-[var(--surface-text)] shadow-2xl"
+              {!isCloudProfile && (
+                <div className="relative" ref={webSearchPanelRef}>
+                  <button
+                    type="button"
+                    data-testid="composer-web-search-toggle"
+                    onClick={handleToggleWebSearch}
+                    className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150 ${webSearchEnabled ? "is-active" : ""}`}
+                    title={webSearchButtonTitle}
+                    aria-pressed={webSearchEnabled}
+                    aria-expanded={showWebSearchPanel}
+                    aria-controls={showWebSearchPanel ? "composer-web-search-panel" : undefined}
                   >
-                    <div className="flex items-center justify-between gap-3 border-b border-[var(--surface-border)] px-3 py-2 text-[12px] font-semibold">
-                      <span id="composer-web-search-label">{language === "en" ? "Web Search" : "网络搜索"}</span>
-                      <ToggleSwitch
-                        checked={webSearchEnabled}
-                        onCheckedChange={(enabled) => {
-                          setWebSearchEnabled(enabled);
-                          if (!enabled) setShowWebSearchPanel(false);
-                        }}
-                        aria-labelledby="composer-web-search-label"
-                      />
+                    <IconGlobe className="h-4 w-4" />
+                  </button>
+                  {showWebSearchPanel && (
+                    <div
+                      id="composer-web-search-panel"
+                      data-testid="composer-web-search-panel"
+                      className="absolute bottom-[calc(100%+10px)] left-0 z-50 w-56 overflow-hidden rounded-xl border border-[var(--surface-border)] bg-[var(--surface-elevated)] text-[var(--surface-text)] shadow-2xl"
+                    >
+                      <div className="flex items-center justify-between gap-3 border-b border-[var(--surface-border)] px-3 py-2 text-[12px] font-semibold">
+                        <span id="composer-web-search-label">{language === "en" ? "Web Search" : "网络搜索"}</span>
+                        <ToggleSwitch
+                          checked={webSearchEnabled}
+                          onCheckedChange={(enabled) => {
+                            setWebSearchEnabled(enabled);
+                            if (!enabled) setShowWebSearchPanel(false);
+                          }}
+                          aria-labelledby="composer-web-search-label"
+                        />
+                      </div>
+                      <div className="p-1.5">
+                        {webSearchProviderOptions.map((option) => {
+                          const selected = webSearchProvider === option.id;
+                          return (
+                            <button
+                              key={option.id}
+                              type="button"
+                              onClick={() => handleSelectWebSearchProvider(option.id)}
+                              aria-pressed={selected}
+                              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left outline-offset-[-2px] transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${
+                                selected
+                                  ? "bg-[var(--accent-subtle)] text-[var(--surface-text-strong)]"
+                                  : "hover:bg-[var(--surface-3)]"
+                              }`}
+                            >
+                              <IconGlobe className="h-4 w-4 shrink-0" aria-hidden="true" />
+                              <span className="min-w-0">
+                                <span className="block truncate text-[13px] font-semibold">{option.label}</span>
+                                <span className="block truncate text-[11px] text-[var(--surface-text-muted)]">{option.detail}</span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
-                    <div className="p-1.5">
-                      {webSearchProviderOptions.map((option) => {
-                        const selected = webSearchProvider === option.id;
-                        return (
-                          <button
-                            key={option.id}
-                            type="button"
-                            onClick={() => handleSelectWebSearchProvider(option.id)}
-                            aria-pressed={selected}
-                            className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left outline-offset-[-2px] transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${
-                              selected
-                                ? "bg-[var(--accent-subtle)] text-[var(--surface-text-strong)]"
-                                : "hover:bg-[var(--surface-3)]"
-                            }`}
-                          >
-                            <IconGlobe className="h-4 w-4 shrink-0" aria-hidden="true" />
-                            <span className="min-w-0">
-                              <span className="block truncate text-[13px] font-semibold">{option.label}</span>
-                              <span className="block truncate text-[11px] text-[var(--surface-text-muted)]">{option.detail}</span>
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-              </div>
+                  )}
+                </div>
+              )}
               {onTogglePreferSubagents && (
                 <button
                   type="button"

@@ -1,6 +1,7 @@
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import { shouldPublishPublicCommentary } from "../../lib/languageContract";
 import { normalizeProviderResponseV1, type RuntimeV2Command, type RuntimeV2NormalizedProviderResult } from "../../lib/runtime-v2";
+import { PREPARED_WORKSPACE_READ_TOOLS } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
 import type { RuntimeV2PreparedChatAnswer, RuntimeV2PreparedWorkspaceRead } from "../../lib/submissionRuntimeContracts";
 import type { ToolDefinition } from "../../lib/toolSchemas";
@@ -45,7 +46,7 @@ export async function readPreparedChatAnswer(input: {
     if (answer) {
       const normalized = normalizeProviderResponseV1(answer);
       const text = sanitizeAssistantDisplayContent(normalized.visibleText || "");
-      if (!normalized.toolCalls.length && !normalized.diagnostics.length && shouldPublishPublicCommentary(text, language).allow) {
+      if (!normalized.toolCalls.length && !normalized.diagnostics.length && text.trim()) {
         ports.logStoreEvent("runtime_v2_prepared_chat_answer_adopted", { ...owner, ...normalized.usage });
         return { ...normalized, visibleText: text };
       }
@@ -59,8 +60,6 @@ export async function readPreparedChatAnswer(input: {
   ports.logStoreEvent("runtime_v2_prepared_chat_answer_fallback", owner);
   return null;
 }
-
-const PREPARED_WORKSPACE_READ_TOOLS = new Set(["read_file", "grep_search", "glob_search", "list_directory"]);
 
 export function normalizePreparedWorkspaceRead(
   prepared: RuntimeV2PreparedWorkspaceRead,

@@ -229,22 +229,21 @@ test("preferred subagent collaboration serves the requested outcome without maxi
   });
 
   assert.match(block, /subagentPreference: preferred/);
-  assert.match(block, /明确选择本轮优先使用协作/);
+  assert.match(block, /用户已开启协作.*能并行.*spawn_subagent.*未读文件/);
   assert.match(block, /用户要求的交付范围与深度/);
-  assert.match(block, /独立结果.*收益/);
-  assert.doesNotMatch(block, /尽可能多|至少两个|本轮必须启动/);
-  assert.match(block, /父线程继续推进不依赖子结果的工作/);
-  assert.match(block, /读取、修改或验证任一阶段/);
-  assert.match(block, /不是强制生命周期阶段/);
   assert.match(block, /简单或线性任务直接执行/);
-  assert.match(block, /父线程已形成证据化方案/);
-  assert.match(block, /只接收父线程整理的上下文胶囊/);
-  assert.match(block, /不会继承父线程隐藏推理或完整对话/);
-  assert.match(block, /每个精确且互不重叠的文件目标/);
-  assert.match(block, /不能只授权目录/);
-  assert.match(block, /汇合时重新校验并提交/);
-  assert.match(block, /父线程继续推进不依赖子结果的工作/);
-  assert.match(block, /不得只按目录拆分或复用已终止实例/);
+  assert.doesNotMatch(block, /尽可能多|至少两个|本轮必须启动|可选子任务只读/);
+  assert.match(block, /父线程继续推进独立工作.*依赖子任务结果时再等待.*汇合和验证/);
+  assert.match(block, /独立目标和准确路径/);
+  assert.match(block, /提供 implement 时.*实施契约.*已批准计划.*独立文件/);
+});
+
+test("child assignments match their files and leave external verification to the parent", () => {
+  for (const scope of ["read_only", "execution", undefined]) {
+    const prompt = language => buildSubagentDelegationGuidance({ preference: "preferred", language, scope });
+    assert.match(prompt("en"), /one.*assigned files.*parent.*external documentation.*version/i);
+    assert.match(prompt("zh"), /一个.*指定文件.*父线程.*外部文档.*版本/);
+  }
 });
 
 test("an explicit delegation requirement stays distinct from a collaboration preference", () => {
@@ -254,6 +253,10 @@ test("an explicit delegation requirement stays distinct from a collaboration pre
     assert.match(required, language === "zh" ? /明确要求.*委派/ : /explicitly requires.*delegation/i);
     assert.doesNotMatch(preferred, language === "zh" ? /明确要求.*委派/ : /explicitly requires.*delegation/i);
     assert.match(required, language === "zh" ? /交付范围与深度/ : /requested deliverable and depth/i);
+    assert.match(required, language === "zh" ? /父线程已形成证据化方案/ : /evidence-backed solution/);
+    assert.match(required, language === "zh" ? /每个精确且互不重叠的文件目标/ : /every exact non-overlapping file target/);
+    assert.match(required, language === "zh" ? /不能只授权目录/ : /Do not grant a directory/);
+    assert.match(required, language === "zh" ? /汇合时重新校验并提交/ : /revalidates staged changes at join/);
   }
 });
 

@@ -1,3 +1,4 @@
+import { archiveEditedCancellation } from "./interruptedMessage";
 import {
   buildSubmitRunStatePatch,
   buildSubmitVisibleTurnPatch,
@@ -29,6 +30,7 @@ export interface ApplySubmitVisibleTurnInput {
   isHidden: boolean;
   reuseCurrentTurn: boolean;
   adoptExistingTurn?: boolean;
+  editedTurnId?: string;
   admittedUserBlockId?: number;
   uiParentTurnId?: string | null;
   parentPlanTurnId?: string | null;
@@ -100,7 +102,7 @@ export function applySubmitVisibleTurn(
   const visibleTurnPatch = buildSubmitVisibleTurnPatch({
     networkRead: captureNetworkRead(visibleTurnState),
     taskFlow: visibleTurnState.taskFlow,
-    conversationTurns: visibleTurnState.conversationTurns,
+    conversationTurns: archiveEditedCancellation(visibleTurnState.conversationTurns, input.editedTurnId),
     text: input.text,
     turnId: input.turnId,
     userBlockId: visibleTurnUserBlockId,

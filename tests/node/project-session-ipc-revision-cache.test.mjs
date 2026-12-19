@@ -460,6 +460,57 @@ test("queued stale autosave cannot erase turn.completed or replace the same Turn
   assert.equal(writes.length, 2);
 });
 
+test("a nonempty stale transcript cannot discard newer completed workspace rows when only the checkpoint cache survived", async () => {
+  const rt = createTsModuleLoader()("src/lib/runtime-v2/index.ts");
+  const workspace = "/workspace/stale-tail";
+  const owner = { workspaceKey: workspace, sessionKey: workspace + ":35", sessionEpoch: "e", clientSubmissionId: "edit", turnId: "last" };
+  const run = { ...owner, runId: "run", attemptId: "a", parentRunId: null };
+  let state;
+  const append = (type, payload) => {
+    const sequence = state?.nextSequence ?? 0;
+    state = rt.transition(state ?? null, { type, sequence, eventId: "e" + sequence, at: sequence + 20,
+      schemaVersion: rt.RUNTIME_V2_EVENT_SCHEMA_VERSION, ...payload });
+  };
+  append("turn.admitted", { turn: owner, strategy: "execute", objective: "Repair", constraints: [], acceptanceCriteria: [] });
+  append("run.started", { run, phase: "finalizing" });
+  const final = rt.buildRuntimeV2FinalProjection(state, "summary", "partial", "Compiler pending", "Saved");
+  append("run.completed", { run, outcome: { resultKind: "partial", reason: "Compiler pending", completedAt: 22, finalProjectionId: final.id }, finalProjection: final });
+  const checkpoint = rt.recoverRuntimeV2TerminalCheckpoint(rt.createRuntimeV2Checkpoint({ aggregate: state, revision: 3, updatedAt: 22 }));
+  const earlier = { id: "earlier", createdAt: 1, blockIds: [1] };
+  const messages = [{ id: 1, type: "user", turnId: "earlier" }, { id: 2, type: "user", turnId: "last" },
+    { id: 3, type: "agent", turnId: "last", visibility: "assistant_final", content: final.markdown }];
+  const durable = {
+    id: 35, workspaceRoot: workspace, planLifecycleEpoch: "e", storageRevision: 10, messages,
+    runtimeSnapshot: {
+      currentTurnId: "last", taskFlow: messages,
+      conversationTurns: [earlier, { id: "last", clientSubmissionId: "edit", createdAt: 19, blockIds: [2, 3] }],
+      runtimeV2Checkpoints: rt.serializeRuntimeV2CheckpointMap({ last: checkpoint }),
+      workspaceInstructionLedger: [{ clientSubmissionId: "edit" }],
+    },
+  };
+  let saved;
+  const ipc = await loadIpcWithInvoke(async (name, args) => {
+    if (name === "load_project_session_meta") return { ...durable, messages: [], runtimeSnapshot: {
+      runtimeV2Checkpoints: durable.runtimeSnapshot.runtimeV2Checkpoints } };
+    if (name === "load_project_session") return durable;
+    assert.equal(name, "save_project_session");
+    saved = args.session;
+    return { ...saved, storageRevision: 11 };
+  });
+  await ipc.loadProjectSessionMeta(workspace, 35);
+  const stale = { ...durable, messages: [messages[0]], runtimeSnapshot: {
+    currentTurnId: "earlier", taskFlow: [messages[0]], conversationTurns: [earlier], runtimeV2Checkpoints: {}, workspaceInstructionLedger: [],
+  } };
+  await ipc.saveProjectSession(workspace, stale);
+  assert.deepEqual(saved.messages, messages);
+  assert.equal(saved.runtimeSnapshot.currentTurnId, "last");
+  assert.equal(saved.runtimeSnapshot.conversationTurns.length, 2);
+  assert.equal(saved.runtimeSnapshot.workspaceInstructionLedger.length, 1);
+  assert.equal(saved.runtimeSnapshot.runtimeV2Checkpoints.last.revision, checkpoint.revision);
+  const reset = ipc.prepareProjectSessionSnapshotForSave({ ...stale, planLifecycleEpoch: "reset" }, durable, workspace);
+  assert.equal(reset.messages.length, 1);
+});
+
 test("an explicitly stale caller revision is not upgraded from the owner cache", async () => {
   const workspace = "/workspace/revision-conflict";
   const sessionId = 42;

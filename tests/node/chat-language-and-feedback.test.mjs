@@ -61,8 +61,6 @@ const {
 
 const {
   buildRuntimeV2ConcludePrompt,
-  buildRuntimeV2LanguageRetryFeedback,
-  evaluateRuntimeV2LanguageRetry,
 } = loadTranspiledModuleSync(
   path.join(workspaceRoot, "src/store/runtimeV2/executionProviderRequestPolicy.ts"),
 );
@@ -126,94 +124,13 @@ test("detectDominantLanguage handles mixed Chinese/English technical prompts wit
   );
 });
 
-test("Runtime V2 provider instruction and conclude prompt respect target language while preserving legacy defaults", () => {
-  const command = (mode, conclusionKind) => ({
-    idempotencyKey: `cmd-${mode}`,
-    kind: "request_model",
-    run: { sessionKey: "s", sessionEpoch: "e", turnId: "t", parentRunId: null, runId: "r", attemptId: "a" },
-    phase: "finalizing",
-    payload: { mode, ...(conclusionKind ? { conclusionKind } : {}) },
+test("conclusion guidance lets the user choose the deliverable and language", () => {
+  const mode = providerModeInstruction({ payload: { mode: "conclude" } }, "", {
+    hasReadFile: false, hasMutation: false, hasSpawnSubagent: false, hasWaitSubagents: false,
   });
-
-  const zhConclude = providerModeInstruction(command("conclude"), "", {
-    hasReadFile: false,
-    hasMutation: false,
-    hasSpawnSubagent: false,
-    hasWaitSubagents: false,
-    responseLanguage: "zh",
-  });
-  assert.match(zhConclude, /简体中文/);
-  assert.match(zhConclude, /核心改动与原因/);
-
-  const enConclude = providerModeInstruction(command("conclude"), "", {
-    hasReadFile: false,
-    hasMutation: false,
-    hasSpawnSubagent: false,
-    hasWaitSubagents: false,
-    responseLanguage: "en",
-  });
-  assert.match(enConclude, /English/);
-  assert.match(enConclude, /Key changes & rationale/);
-
-  const legacyConclude = providerModeInstruction(command("conclude"), "", {
-    hasReadFile: false,
-    hasMutation: false,
-    hasSpawnSubagent: false,
-    hasWaitSubagents: false,
-  });
-  assert.match(legacyConclude, /Summarize the completed changes, files modified, validations run/);
-
-  assert.match(buildRuntimeV2ConcludePrompt("zh"), /简体中文/);
-  assert.doesNotMatch(buildRuntimeV2ConcludePrompt("zh"), /All tools are closed/);
-  assert.equal(
-    buildRuntimeV2ConcludePrompt("en"),
-    "All tools are closed. Deliver the final Markdown answer directly from the conversation and available evidence, and do not output <tool_call> tags.",
-  );
-  assert.match(buildRuntimeV2LanguageRetryFeedback("zh"), /简体中文/);
-  assert.match(buildRuntimeV2LanguageRetryFeedback("en"), /English/);
-});
-
-test("evaluateRuntimeV2LanguageRetry triggers bounded retry only for mismatched prose-only replies", () => {
-  const englishOnZh = evaluateRuntimeV2LanguageRetry({
-    text: "I have fixed the language detection logic in ChatArea.tsx and verified the build.",
-    targetLanguage: "zh",
-    aborted: false,
-    toolCallCount: 0,
-    hasProtocolViolation: false,
-    outputTruncated: false,
-  });
-  assert.equal(englishOnZh.shouldRetry, true);
-  assert.equal(englishOnZh.detectedLanguage, "en");
-
-  const chineseWithIdentifiers = evaluateRuntimeV2LanguageRetry({
-    text: "已修复 `workflowModels.ts` 和 `executionProviderRequest.ts` 的语言判断，并跑通 `npm run test:workflow-assets`。",
-    targetLanguage: "zh",
-    aborted: false,
-    toolCallCount: 0,
-    hasProtocolViolation: false,
-    outputTruncated: false,
-  });
-  assert.equal(chineseWithIdentifiers.shouldRetry, false);
-
-  const withToolCalls = evaluateRuntimeV2LanguageRetry({
-    text: "Let me inspect ChatArea.tsx first.",
-    targetLanguage: "zh",
-    aborted: false,
-    toolCallCount: 1,
-    hasProtocolViolation: false,
-    outputTruncated: false,
-  });
-  assert.equal(withToolCalls.shouldRetry, false);
-
-  const truncatedReply = evaluateRuntimeV2LanguageRetry({
-    text: "I have inspected the file and started analyzing the issue",
-    targetLanguage: "zh",
-    aborted: false,
-    toolCallCount: 0,
-    hasProtocolViolation: false,
-    outputTruncated: true,
-  });
-  assert.equal(truncatedReply.shouldRetry, false);
+  assert.match(mode, /checks actually performed/);
+  assert.match(buildRuntimeV2ConcludePrompt("zh"), /工具已关闭.*用户要求的语言和格式/);
+  assert.match(buildRuntimeV2ConcludePrompt("en"), /Tools are closed.*requested language and format/);
 });
 
 test("buildRuntimeV2FinalProjection omits mechanical boilerplate when finalMarkdown exists and localizes empty fallback", () => {

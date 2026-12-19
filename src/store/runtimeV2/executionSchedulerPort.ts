@@ -4,11 +4,13 @@ import {
   comparableMutationVersion,
   deriveRuntimeV2SubagentConcurrency,
   RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN,
-  RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS,
+  runtimeV2SubagentScopeFits,
   runtimeV2DirectContractReviews,
+  runtimeV2SubagentCitationPrefix,
   runtimeV2SubagentModelHandle,
   runtimeV2SubagentStartHasRunway,
   runtimeV2JobMatchesSchedule,
+  runtimeV2OfferedReadSources,
   scheduleRuntimeV2Subagents,
   type RuntimeV2EventDraft,
   type RuntimeV2Command,
@@ -17,7 +19,7 @@ import {
   type SchedulerPort,
 } from "../../lib/runtime-v2";
 import type { RuntimeV2ExecutionPortsInput } from "./executionContext";
-import { attachFailureReasonCode, readFailureReasonCode } from "../../lib/workspaceToolFailure";
+import { attachFailureReasonCode, describeWorkspaceToolFailure, readFailureReasonCode } from "../../lib/workspaceToolFailure";
 import {
   aggregateForCurrentTurn,
   approvedPlanForCurrentTurn,
@@ -55,7 +57,7 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
   const automaticReviewAdmission = (command: RuntimeV2Command) => {
     const state = aggregateForCurrentTurn(input);
     if (!state || input.context.turnInputContextSignals?.subagentPreference !== "preferred" ||
-      command.payload.toolCallId || canonicalJson(state.run?.identity ?? null) !== canonicalJson(command.run) ||
+      canonicalJson(state.run?.identity ?? null) !== canonicalJson(command.run) ||
       state.turn.workspaceKey !== input.context.runWorkspace ||
       !runtimeV2SubagentStartHasRunway({ now: input.now(), lifecycleDeadlineAt: input.lifecycleDeadlineAt })) return;
 
@@ -111,11 +113,18 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
     if (!workspace || aggregate.run?.identity.runId !== command.run.runId ||
         aggregate.objective.capabilityRestrictions?.includes("workspace_read") ||
         aggregate.objective.approvalRequiredCapabilities?.includes("workspace_read") ||
-        !Array.isArray(scope) || scope.length < 2 || scope.length > RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS * 2) return false;
+        !Array.isArray(scope) || !scope.length) return false;
     const args = command.payload.arguments as Record<string, unknown> | undefined;
-    const paths = [...new Set([args?.allowed_paths, args?.parent_paths].flatMap(value =>
-      typeof value === "string" ? value.split("\n") : []))];
-    if (paths.length !== scope.length || !paths.every(path => normalizeValidationWorkspaceCwd(path, workspace) === path)) return false;
+    const scopes = [args?.allowed_paths, args?.parent_paths].map(value =>
+      typeof value === "string" ? value.split("\n") : []);
+    if (scopes.some(paths => !runtimeV2SubagentScopeFits(paths))) return false;
+    const paths = [...new Set(scopes.flat())];
+    if (scope.length > paths.length || !paths.every(path => normalizeValidationWorkspaceCwd(path, workspace) === path)) return false;
+    if (paths.length !== scope.length) {
+      const offered = runtimeV2OfferedReadSources(aggregate, command.payload.toolCallId, paths);
+      if (args?.access_mode !== "read" || offered.length !== scope.length || !offered.every(item =>
+        scope.some(entry => entry?.path === item.path && entry.id === item.id))) return false;
+    }
     const versionByPath = new Map<string, string>();
     for (const entry of scope) {
       if (!entry || !paths.includes(entry.path) || versionByPath.has(entry.path) ||
@@ -124,15 +133,25 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
             evidence.version === entry.version && normalizeValidationWorkspaceCwd(evidence.target, workspace) === entry.path)) return false;
       versionByPath.set(entry.path, entry.version);
     }
-    const current = await Promise.all([...versionByPath].map(async ([path, version]) =>
-      await defaultReadWorkspaceFileVersion(path, workspace) === version));
-    return current.every(Boolean);
+    for (const [path, version] of versionByPath) {
+      if (await defaultReadWorkspaceFileVersion(path, workspace) !== version) return false;
+    }
+    return true;
   };
   const rejectOptional = (command: Parameters<SchedulerPort["execute"]>[0]["command"], reason: string): never => {
-    const code = "subagent_optional_proposal_rejected";
+    const code = reason === "subagent_path_limit_exceeded" ? reason : "subagent_optional_proposal_rejected";
     const detail = reason === "proposal_scope_mismatch"
       ? "The requested paths, task kind or evidence did not match an offered planning scope. Continue the parent task directly and use authorized reads for any missing facts."
-      : "Continue the parent task directly. An optional child needs independent work on both sides, current primary evidence, a specific deliverable, and spare capacity.";
+      : reason === "already_delegated"
+        ? "This work is already assigned. Use its findings when available."
+      : reason === "source_evidence_mismatch" || reason === "stale_source_evidence"
+        ? "The assignment needs current primary evidence for the selected files."
+        : reason === "missing_implementation_operation"
+          ? "No child started. Your write proposal omitted implementation_operation. If you still want to delegate, resend the proposal with implementation_operation set to the exact create, modify or delete operation from the current contract or ready approved step."
+        : reason === "invalid_implementation_scope"
+          ? "Assign one pending contract or ready approved plan file with its exact operation and implementation_plan. Otherwise continue directly."
+          : describeWorkspaceToolFailure(reason, "en")?.modelHint ??
+            "An independent read needs an objective, narrow workspace-relative required_paths and spare capacity. Continue any independent work.";
     closeCollaborationToolCall(input, command, `SUBAGENT_SCHEDULE_REJECTED [code=${code}] [reason=${reason}]: ${detail}`);
     input.logStoreEvent("runtime_v2_subagent_schedule_rejected", {
       turnId: command.run.turnId, runId: command.run.runId, reason, reasonCode: code,
@@ -152,7 +171,8 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
         job.parentRunId === command.run.runId
       );
       const requestCapacity = automatic?.capacity ?? runtimeV2SubagentCapacityFromCommand(command);
-      if (command.payload.proactiveKey && existingJobs.filter(job => job.status === "queued" || job.status === "running").length >= requestCapacity) {
+      if ((command.payload.proactiveKey || command.payload.optionalImplementation) &&
+          existingJobs.filter(job => job.status === "queued" || job.status === "running").length >= requestCapacity) {
         rejectOptional(command, "slots_in_use");
       }
       if (requestCapacity <= 0) {
@@ -169,11 +189,20 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
       let candidateScopeKey = fallbackScheduleScopeKey(command);
       let decision;
       try {
-        const candidate = automatic?.candidate ?? runtimeV2ModelSelectedSubagentCandidate(command);
+        // Older checkpoints may carry a runtime-authored review without a tool call.
+        const candidate = automatic && !command.payload.toolCallId ? automatic.candidate : {
+          ...runtimeV2ModelSelectedSubagentCandidate(command),
+          ...(automatic ? { scheduleOrigin: automatic.candidate.scheduleOrigin } : {}),
+        };
+        if (automatic && (candidate.taskKind !== "review" || candidate.scopeKey !== automatic.candidate.scopeKey ||
+            candidate.allowedPaths.length !== 1 || candidate.allowedPaths[0] !== automatic.proof.target)) {
+          throw new Error("The selected review must match the committed file and its version.");
+        }
         candidateScopeKey = candidate.scopeKey;
         const aggregate = aggregateForCurrentTurn(input);
         const writeAuth = authorizeRuntimeV2WriteDelegation({
           aggregate,
+          optionalImplementation: command.payload.optionalImplementation === true,
           approved: typeof approvedPlanForCurrentTurn === "function" ? approvedPlanForCurrentTurn(input) : null,
           workspace: input.context?.runWorkspace || aggregate?.turn.workspaceKey || "",
           taskKind: candidate.taskKind,
@@ -241,6 +270,7 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
           // reopening a provider stream or creating another child identity.
           for (const job of jobs) {
             input.live.childAbortControllers.get(job.id)?.abort("automatic_delegation_retired");
+            input.live.childProgress?.get(job.id)?.();
             input.live.childRuns.delete(job.id);
             input.logStoreEvent("runtime_v2_subagent_schedule_rejected", {
               turnId: command.run.turnId, runId: command.run.runId, jobId: job.id, reason: "automatic_delegation_retired",
@@ -267,6 +297,7 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
               turnId: command.run.turnId, runId: command.run.runId, commandKey: command.idempotencyKey,
               scheduleOrigin: command.payload.scheduleOrigin, reason: signal.aborted ? "parent_canceled" : reason,
             });
+            closeCollaborationToolCall(input, command, "SUBAGENT_SCHEDULE_REJECTED: The committed review scope changed before dispatch. Continue with the current source.");
             return cancelUnopenedJobs(command, unopenedJobs, "只读审查启动条件已变化，父任务继续处理。");
           }
         }
@@ -315,8 +346,11 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
         }
         closeCollaborationToolCall(input, command, [
           "SUBAGENT_STARTED",
-          `Handles: ${jobs.map(runtimeV2SubagentModelHandle).join(", ")}`,
-          "Continue independent parent work. Use wait_subagents only when a child result becomes a dependency.",
+          ...jobs.map(job => JSON.stringify({
+            subagent_ids: runtimeV2SubagentModelHandle(job),
+            access: job.accessMode === "write"
+              ? "staged edit, pending review at join" : "read-only report, parent handles file changes",
+          })),
         ].join("\n"));
         return events;
       }
@@ -402,6 +436,7 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
         }
         const events: RuntimeV2EventDraft[] = [];
         const observedJobs: RuntimeV2SubagentJob[] = [];
+        const childSections: string[] = [];
         for (const result of results) {
           if (!result) continue;
           const committedJob = runSubagents.find((job) => job.id === result.job.id);
@@ -413,9 +448,13 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
             events.push({ type: "subagent.telemetry", run: command.run, telemetry: { jobId: result.job.id, phase: "first_token", at: telemetry.firstTokenAt } });
           }
           events.push({ type: "subagent.telemetry", run: command.run, telemetry: { jobId: result.job.id, phase: "closed", at: telemetry?.closedAt || input.now() } });
+          const interruption = {
+            ...(result.resourceInterruption ? { resourceInterruption: result.resourceInterruption } : {}),
+            ...(result.resourceInterruptionReason ? { resourceInterruptionReason: result.resourceInterruptionReason } : {}),
+          };
           events.push({
             type: "subagent.completed", run: command.run, jobId: result.job.id, status: result.status,
-            ...(result.resourceInterruption ? { resourceInterruption: result.resourceInterruption } : {}),
+            ...interruption,
             summary: result.summary,
             ...(result.inheritedEvidence.length > 0 ? { inheritedEvidence: result.inheritedEvidence } : {}),
             evidence: result.evidence,
@@ -426,18 +465,26 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
             firstTokenAt: telemetry?.firstTokenAt || null, closedAt: telemetry?.closedAt || input.now(),
             summary: result.summary, report: result.report,
           });
-          const handoff = recordRuntimeV2JoinedChildAnchor(input.live, result, input.context?.readOnlyStrategy === "analyze");
+          const handoff = recordRuntimeV2JoinedChildAnchor(
+            input.live, result, input.context?.readOnlyStrategy === "analyze",
+            runtimeV2SubagentCitationPrefix(scheduledSubagents || [], result.job),
+          );
+          childSections.push(handoff.toolContent);
           if (handoff.delivered) {
             events.push({
               type: "subagent.handoff_delivered", run: command.run, jobId: result.job.id,
               contextEntryId: handoff.contextEntryId, evidenceIds: handoff.evidenceIds,
+              ...(handoff.citationPrefix ? { citationPrefix: handoff.citationPrefix } : {}),
             });
           }
           input.logStoreEvent("runtime_v2_subagent_joined", {
             turnId: command.run.turnId, runId: command.run.runId, jobId: result.job.id, status: result.status,
+            ...(result.reasonCode ? { reasonCode: result.reasonCode } : {}),
+            ...interruption,
             firstTokenAt: telemetry?.firstTokenAt || null, closedAt: telemetry?.closedAt || null,
             evidenceTargets: result.evidence.map((evidence) => evidence.target), structuredReport: !!result.report,
           });
+          input.live.childProgress?.get(result.job.id)?.();
           input.live.childRuns.delete(result.job.id);
         }
         const aggregate = aggregateForCurrentTurn(input);
@@ -458,7 +505,7 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
         if (!hasToolCallId && observedJobs.length > 0 && remainingActiveJobs.length === 0) {
           writeRuntimeV2SettledBatchAnchor(input.live, allObservedJobs, observedJobs.length);
         }
-        closeCollaborationToolCall(input, command, formatRuntimeV2SubagentJoinResults(results, observedJobs));
+        closeCollaborationToolCall(input, command, formatRuntimeV2SubagentJoinResults(childSections, observedJobs));
         return events;
       }
       throw new Error(`Unsupported Runtime v2 scheduler command: ${command.kind}`);

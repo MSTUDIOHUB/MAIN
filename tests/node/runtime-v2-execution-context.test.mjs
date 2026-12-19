@@ -275,6 +275,7 @@ function collaborationSurfaceFixture(mode, payload = {}, options = {}) {
         collaborationRequestMode: "parallel", remainingSubagentCapacity: 1, ...payload,
       },
     },
+    actionWindow: options.actionWindow,
     available: [
       "glob_search", "grep_search", "read_file", "replace_in_file", "write_file",
       "run_command", "tool_search", "load_skill", "spawn_subagent", "wait_subagents",
@@ -286,8 +287,77 @@ function collaborationSurfaceFixture(mode, payload = {}, options = {}) {
   return selected.map((tool) => tool.function.name);
 }
 
+test("subagent instructions survive candidate preparation and scheduling with their final constraints intact", () => {
+  const runtime = loadTs(path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"));
+  const objective = "Check each exported symbol. ".repeat(100) + "Preserve existing entry points.";
+  const success = "Check compatibility. ".repeat(55) + "Preserve behavior on error.";
+  const output = "Describe the result. ".repeat(55) + "Include the evidence.";
+  const plan = "Keep the implementation compatible. ".repeat(130) + "Limit changes to this module.";
+  for (const write of [false, true]) {
+    const { run } = command("acting");
+    const candidate = subagentCandidate.runtimeV2ModelSelectedSubagentCandidate({
+      kind: "schedule_subagents", idempotencyKey: "start", run, phase: "acting",
+      payload: { toolCallId: "spawn", arguments: {
+        objective, required_paths: "src/module.ts", expected_output: output, success_criteria: success,
+        ...(write ? { task_kind: "implement", access_mode: "write", implementation_operation: "modify", implementation_plan: plan } : {}),
+      } },
+    });
+    const { jobs: [job] } = runtime.scheduleRuntimeV2Subagents({
+      parentRun: run, candidates: [candidate], maxActiveJobs: 1, requestedAt: 1, nextId: () => "child",
+    });
+    for (const task of [candidate, job]) {
+      assert.equal(task.objective, objective);
+      assert.equal(task.successCriteria, success);
+      assert.equal(task.expectedOutput, output);
+      assert.equal(task.implementationPlan, write ? plan : undefined);
+      assert.equal(task.accessMode, write ? "write" : "read");
+      assert.deepEqual(task.allowedPaths, ["src/module.ts"]);
+    }
+    assert.notEqual(runtime.runtimeV2SubagentSemanticIdentity(candidate),
+      runtime.runtimeV2SubagentSemanticIdentity({ ...candidate, objective: objective + " Include tests." }));
+  }
+});
+
 test("optional collaboration advertises only tools actionable in this request", () => {
+  const { TOOL_DEFINITIONS } = loadTs(path.join(workspaceRoot, "src/lib/toolSchemas.ts"));
+  const spawn = executionToolDefinitions.runtimeV2ToolDefinitions().find(tool => tool.function.name === "spawn_subagent");
+  const canonical = TOOL_DEFINITIONS.find(tool => tool.function.name === "spawn_subagent");
   for (const mode of ["execute", "validate", "analyze"]) {
+    const choice = { modelDelegationAllowed: true, collaborationRequiresProposal: true, delegationHints: [] };
+    const [optional] = providerTools.selectRuntimeV2ProviderToolDefinitions({
+      ports: { context: { runWorkspace: "/fixture" } },
+      command: { ...command("observing"), payload: { ...choice, mode, collaborationAllowed: true, remainingSubagentCapacity: 1 } },
+      available: [spawn],
+    });
+    assert.deepEqual(Object.keys(optional.function.parameters.properties).sort(), ["objective", "required_paths"]);
+    assert.match(optional.function.description, /read-only.*findings.*handle the edits/i);
+    assert.match(optional.function.parameters.properties.objective.description, /只读.*父任务/);
+    const read = { objective: "Review lifecycle", required_paths: "src/lifecycle.ts" };
+    for (const extra of [{ access_mode: "write" }, { evidence_refs: "stale" }]) {
+      const normalized = providerTools.normalizeRuntimeV2ProviderToolCalls([{
+        id: "unexpected-scope", name: "spawn_subagent", arguments: { ...read, ...extra },
+      }], [optional]);
+      assert.match(providerTools.runtimeV2ProviderToolArgumentViolation(normalized, [optional])?.reason ?? "",
+        /is not advertised/, "a narrower offer cannot silently strip an explicit scope or evidence constraint");
+    }
+    const withOffer = (offer) => providerTools.selectRuntimeV2ProviderToolDefinitions({
+      ports: { context: { runWorkspace: "/fixture" } },
+      command: { ...command("observing"), payload: { ...choice, ...offer, mode, collaborationAllowed: true, remainingSubagentCapacity: 1 } },
+      available: [spawn],
+    })[0].function.parameters.properties;
+    const observed = withOffer({ delegationSourceTargets: [{ path: "a.ts", id: "a" }, { path: "b.ts", id: "b" }] });
+    assert.deepEqual(Object.keys(observed).sort(), ["objective", "required_paths"]);
+    assert.ok(withOffer({ delegationHints: [{ primaryEvidence: [{ path: "a.ts", id: "a" }] }] }).evidence_refs);
+    assert.deepEqual(optional.function.parameters.required.toSorted(), ["objective", "required_paths"]);
+    assert.ok(optional.function.parameters.required.every(key => key in optional.function.parameters.properties));
+    assert.deepEqual(spawn.function.parameters.required, canonical.function.parameters.required);
+    assert.match(optional.function.description, /one focused.*assigned files/i);
+    assert.match(optional.function.parameters.properties.required_paths.description, /相对路径/);
+    assert.ok(spawn.function.parameters.properties.task_kind.enum.includes("implement"), "the canonical tool remains unchanged");
+    assert.ok(collaborationSurfaceFixture(mode, choice).includes("spawn_subagent"));
+    assert.ok(!collaborationSurfaceFixture(mode, { ...choice, collaborationAllowed: false }).includes("spawn_subagent"));
+    assert.ok(!collaborationSurfaceFixture(mode, choice, { workspace: "" }).includes("spawn_subagent"));
+    assert.ok(!collaborationSurfaceFixture(mode, choice, { actionWindow: "closed_recovery" }).includes("spawn_subagent"));
     const hint = { primaryEvidence: [{ id: "E1", path: "src/branch.ts" }] };
     const selected = collaborationSurfaceFixture(mode, { delegationHints: [hint] });
     assert.ok(selected.includes("spawn_subagent"), `${mode} exposes the evidenced proposal`);
@@ -956,6 +1026,41 @@ test("spawn scope normalization admits mixed relative and in-workspace absolute 
   ]]);
 });
 
+test("read-only spawn lists accept arrays and JSON-encoded arrays without widening invalid scopes or implementation", () => {
+  const paths = ["src/hooks/useCsvParser.ts", "src/types/order.ts"];
+  const tool = executionToolDefinitions.runtimeV2ToolDefinitions().find(entry => entry.function.name === "spawn_subagent");
+  const proposer = (args, normalize = false) => {
+    const call = { id: "model", name: "spawn_subagent", arguments: { objective: "Review parsing", ...args } };
+    const [input] = normalize ? providerTools.normalizeRuntimeV2ProviderToolCalls([call], [tool], "/fixture") : [call];
+    return subagentCandidate.runtimeV2ModelSelectedSubagentCandidate({
+      ...command("observing"), kind: "schedule_subagents", payload: { toolCallId: input.id, arguments: input.arguments },
+    });
+  };
+  const many = Array.from({ length: 64 }, (_, i) => "src/" + i + ".ts");
+  assert.deepEqual(proposer({ required_paths: many.join(",") }).allowedPaths, many);
+  const limit = Array.from({ length: 4 }, (_, i) => i + "a".repeat(i === 0 ? 999 : 998)).join(",");
+  assert.equal(limit.length, 4000);
+  assert.deepEqual(proposer({ required_paths: limit }).allowedPaths, limit.split(","));
+  assert.throws(() => proposer({ required_paths: limit + "x" }), /4000 characters/);
+  assert.throws(() => proposer({ required_paths: "x".repeat(1025) }), /1024 characters/);
+  assert.throws(() => proposer({
+    task_kind: "implement", access_mode: "write", implementation_operation: "modify",
+    implementation_plan: "Update signatures", success_criteria: "Pass tests", required_paths: many.slice(0, 7).join(","),
+  }), /at most 6/);
+  for (const normalize of [true, false]) {
+    for (const required_paths of [paths, JSON.stringify(paths)]) {
+      assert.deepEqual(proposer({ required_paths }, normalize).allowedPaths, paths);
+    }
+    for (const invalid of [["src", 3], ["src", "../admin"], ["src", "/"], ["src", "a,b"], ["src", "*"], ["src", ""], []]) {
+      assert.throws(() => proposer({ required_paths: JSON.stringify(invalid) }, normalize), /workspace-relative/);
+    }
+    assert.throws(() => proposer({
+      task_kind: "implement", access_mode: "write", implementation_operation: "modify",
+      implementation_plan: "Replace function body", success_criteria: "Pass tests", required_paths: JSON.stringify(paths),
+    }, normalize), /workspace-relative/);
+  }
+});
+
 test("spawn scope normalization preserves and rejects an out-of-workspace absolute path", () => {
   const workspace = "/tmp/runtime-v2-snake-workspace";
   const outsidePath = "/tmp/runtime-v2-outside/snake.py";
@@ -1142,6 +1247,87 @@ test("spawn scope rejects a mixed invalid and relative path instead of shrinking
       }),
       /workspace-relative.*required_paths|allowed_paths/i,
     );
+  }
+});
+
+test("a shell change invalidates cached searches and source without manufacturing a file receipt", () => {
+  for (const [command, status, stale] of [
+    ["mkdir -p lib && mv src/main.js lib/main.js && ls lib", "succeeded", true],
+    ["cp src/main.js lib/main.js", "succeeded", true],
+    ["ls src && cat src/main.js", "succeeded", false],
+    ["cp src/main.js lib/main.js", "blocked", false],
+    ["cp src/main.js lib/main.js && cat missing.txt", "failed", true],
+    ["cat missing.txt", "failed", false],
+  ]) {
+    const events = [], messages = [];
+    const execute = (id, name, args, content, outcome = "succeeded") => {
+      events.push({ type: "command.scheduled", command: { kind: "execute_tool", idempotencyKey: id,
+        payload: { toolCallId: id, toolName: name, arguments: args } } },
+        { type: "tool.completed", status: outcome, idempotencyKey: id,
+          ...(outcome === "failed" ? { failureKind: "execution_failed", failureReasonCode: "command_exit_nonzero" } : {}),
+          evidence: name === "read_file" ? [{ kind: "source", target: args.path, version: id }] : [] });
+      messages.push({ role: "assistant", content: "", tool_calls: [
+        { id, type: "function", function: { name, arguments: JSON.stringify(args) } },
+      ] }, { role: "tool", tool_call_id: id, content });
+    };
+    const search = { name: "glob_search", arguments: { pattern: "**/*.js" } };
+    execute("before", "read_file", { path: "src/main.js" }, "export default 1");
+    execute("search", search.name, search.arguments, "src/main.js");
+    execute("shell", "run_command", { command }, "shell result", status);
+    const effects = () => providerEffectFacts.deriveRuntimeV2ProviderEffectFacts({ events });
+    const cached = () => providerToolSurface.runtimeV2ProviderExactReadReceipt(search, messages, effects());
+    assert.equal(effects().committedMutationTargetsByToolCallId.size, 0);
+    assert.equal(effects().workspaceMayHaveChanged, stale, command);
+    assert.equal(effects().invalidatedSourceReadToolCallIds.has("before"), stale, command);
+    assert.equal(cached(), stale ? null : "src/main.js", command);
+    execute("fresh", search.name, search.arguments, "lib/main.js");
+    assert.equal(cached(), "lib/main.js");
+  }
+});
+
+test("partial operations preserve the failure and observed disk changes without offering stale patch source", () => {
+  const path = "src/item.js", version = "sha256-" + "a".repeat(64);
+  const content = "updated\nREAD_FILE_RESULT\nold patch body";
+  for (const [tool, reason, executed] of [
+    ["run_command", "command_exit_nonzero", true],
+    ["run_command", "command_timed_out", true],
+    ["apply_patch", "workspace_rollback_incomplete", true],
+    ["apply_patch", "workspace_mutation_source_mismatch", false],
+  ]) {
+    const events = [], messages = [{ role: "user", content: "Update a module and check it" }];
+    const pair = (id, name, args, text, receipt) => {
+      events.push({ type: "command.scheduled", command: { kind: "execute_tool", idempotencyKey: id,
+        payload: { toolCallId: id, toolName: name, arguments: args } } },
+        { type: "tool.completed", idempotencyKey: id, modelContent: text, evidence: [], ...receipt });
+      messages.push({ role: "assistant", content: "", tool_calls: [
+        { id, type: "function", function: { name, arguments: JSON.stringify(args) } },
+      ] }, { role: "tool", tool_call_id: id, content: text });
+    };
+    pair("edit", "apply_patch", { patch: "*** Update File: src/item.js" }, content,
+      { status: "succeeded", effectKind: "workspace_change", evidence: [{ kind: "mutation", target: path, version }] });
+    pair("op", tool, tool === "run_command" ? { command: "mv src/item.js app/item.js && false" } : { patch: "move" },
+      "Operation failed", {
+        status: executed ? "failed" : "blocked", failureKind: "execution_failed", failureReasonCode: reason,
+        ...(executed ? { observedWorkspaceVersions: [{ target: path, previousVersion: version, version: "deleted" }] } : {}),
+      });
+    pair("lookup", "glob_search", { pattern: "app/*" }, "app/item.js", { status: "succeeded" });
+    const facts = providerEffectFacts.deriveRuntimeV2ProviderEffectFacts({ events });
+    assert.equal(facts.latestWorkspaceCommand?.id, executed ? "op" : undefined, reason);
+    assert.equal(facts.committedMutationTargetsByToolCallId.size, 1);
+    const before = JSON.stringify(messages);
+    for (const preferWorkset of [false, true]) {
+      const view = providerHistory.boundRuntimeV2ProviderConversation(messages,
+        { contextLimit: 32_768, reservedOutputTokens: 4_096, preferWorkset }, facts);
+      if (executed) {
+        assert.equal(view.find(x => x.tool_call_id === "op")?.content,
+          'Operation failed\nObserved after the operation: [["src/item.js","absent"]]', reason);
+        assert.ok(!view.some(x => x.content?.includes("old patch body")), reason);
+        assert.ok(view.some(x => x.tool_calls?.some(call => call.id === "op")), reason);
+      } else if (!preferWorkset) {
+        assert.equal(view.find(x => x.tool_call_id === "edit").content, content);
+      }
+    }
+    assert.equal(JSON.stringify(messages), before);
   }
 });
 
@@ -1696,6 +1882,119 @@ test("a structured missing-source mutation failure survives restart as correctiv
   );
 });
 
+test("compacting a later edit never resurrects stale reads, but a restored full version is usable", () => {
+  const { sha256Hex } = loadTs(path.join(workspaceRoot, "src/lib/sha256.ts"));
+  const files = loadTs(path.join(workspaceRoot, "src/lib/readFileWindow.ts"));
+  const target = "src/index.ts";
+  const text = "const a = 1;\nconst b = 2;\n";
+  const version = `sha256-${sha256Hex(text)}`;
+  const changed = `sha256-${sha256Hex("replacement")}`;
+  const run = command("acting").run;
+  const read = { path: target };
+  const body = (args = {}) => files.ensureVersionedReadFileResultForModel(
+    target, files.formatReadFileWindowForModel(target, text, args), version,
+  );
+  const pair = (id, toolName, args, receipt) => [
+    { type: "command.scheduled", run, command: { run, kind: "execute_tool", idempotencyKey: id,
+      payload: { toolName, toolCallId: id, arguments: args } } },
+    { type: "tool.completed", run, idempotencyKey: id, status: "succeeded", ...receipt },
+  ];
+  const readPair = pair("read", "read_file", read, { evidence: [{ kind: "source", target, version }] });
+  const patch = (id, next) => pair(id, "apply_patch", {}, {
+    effectKind: "workspace_change", evidence: [{ kind: "mutation", target, version: next }],
+  });
+  const replaced = patch("change", changed);
+  const restored = patch("restore", version);
+  const shell = pair("shell", "run_command", { command: "npm run build" }, {
+    effectKind: "external_operation", operationName: "run_command", evidence: [],
+  });
+  // Only the first read survives the token budget. All effects remain in the ledger.
+  const messages = content => [
+    { role: "assistant", content: "", tool_calls: [{ id: "read", type: "function",
+      function: { name: "read_file", arguments: JSON.stringify(read) } }] },
+    { role: "tool", tool_call_id: "read", content },
+  ];
+  const facts = events => providerEffectFacts.deriveRuntimeV2ProviderEffectFacts({
+    run: { identity: run }, events: events.map((event, sequence) => ({ ...event, sequence })),
+  });
+  const coverage = (events, content = body()) => providerHistory.materializedRuntimeV2SourceCoverage(
+    messages(content), "/fixture", facts(events),
+  );
+  const stale = [...readPair, ...replaced];
+  const current = [...stale, ...restored];
+  assert.equal(coverage(readPair).length, 1);
+  assert.deepEqual(coverage(stale), []);
+  assert.equal(providerToolSurface.runtimeV2ProviderCoveredReadReceipt(
+    { id: "refresh", name: "read_file", arguments: read }, messages(body()), facts(stale),
+  ), null);
+  assert.equal(coverage(current)[0]?.version, version);
+  const transcript = [
+    ...messages(body()),
+    ...["change", "restore"].flatMap(id => [
+      { role: "assistant", content: "", tool_calls: [{ id, type: "function",
+        function: { name: "apply_patch", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: id, content: "Patch applied" },
+    ]),
+  ];
+  const effects = facts(current);
+  const bounded = providerHistory.boundRuntimeV2ProviderConversation(transcript, {
+    contextLimit: 8192, reservedOutputTokens: 1024, preferWorkset: true,
+  }, effects);
+  assert.equal(providerHistory.materializedRuntimeV2SourceCoverage(bounded, "/fixture", effects)[0]?.version, version);
+  assert.deepEqual(providerHistory.materializedRuntimeV2SourceCoverage(bounded.slice(2), "/fixture", effects), []);
+  assert.deepEqual(coverage(current, body({ start_line: 1, end_line: 1 })), []);
+  assert.deepEqual(coverage(current, body().replace("a = 1", "a = 9")), []);
+  assert.deepEqual(coverage([...stale, ...shell, ...restored]), []);
+  assert.deepEqual(coverage([...stale, ...patch("remove", "deleted"), ...restored]), []);
+  assert.deepEqual(coverage([readPair[0], { ...readPair[1], receiptOrigin: "replayed" }, ...replaced, ...restored]), []);
+});
+
+test("patch leases use parsed operations for a move, an addition and a mixed edit", async () => {
+  const { summarizePendingPatchTarget } = loadTs(path.join(workspaceRoot, "src/lib/pendingToolReview.ts"));
+  const live = executionTypes.createRuntimeV2LiveExecutionState();
+  const source = { target: "src/old.txt", version: "v1", complete: true,
+    windows: [{ startLine: 1, endLine: 2, content: "old\nsecond\n" }] };
+  const move = "*** Update File: src/old.txt\n*** Move to: lib/new.txt";
+  const add = "*** Add File: lib/new.txt\n+hello";
+  const edit = "*** Update File: src/old.txt\n@@\n-old\n+updated";
+  const patch = body => `*** Begin Patch\n${body}\n*** End Patch`;
+  const check = (body, coverage = [source]) => {
+    live.mutationSourceCoverageByToolCallId.set("change", coverage);
+    return correctiveMutationPolicy.validateRuntimeV2MutationLease({
+      ports: { live, context: { runWorkspace: "/fixture", turnId: "t1" }, get: () => ({}) },
+      toolCallId: "change", toolName: "apply_patch", args: { patch: patch(body) }, target: source.target,
+    });
+  };
+  assert.equal(summarizePendingPatchTarget(patch(move)), "src/old.txt → lib/new.txt");
+  assert.equal(check(move).allowed, true);
+  assert.equal(check(move, [{ ...source, complete: false }]).allowed, false);
+  assert.equal(check(move, [{ ...source, target: "src/sibling.txt" }]).allowed, false);
+  assert.equal(check(add).allowed, true);
+  assert.equal(check(edit + "\n" + add).allowed, true);
+  assert.equal(check(edit + "\n" + add, [{ ...source, target: "src/sibling.txt" }]).allowed, false);
+  const { applyWorkspacePatch } = loadTs(path.join(workspaceRoot, "src/lib/applyPatchTool.ts"));
+  const existing = [source, { ...source, target: "lib/new.txt" }];
+  for (const body of [add, move, edit + "\n" + add]) {
+    assert.equal(check(body, existing).allowed, true, "leave destination availability to verified preflight");
+    assert.equal(correctiveMutationPolicy.runtimeV2MaterializedSourceCoversMutation({
+      toolName: "apply_patch", args: { patch: patch(body) }, sourceCoverage: [source],
+    }), true);
+    for (const status of ["exists", "unknown"]) {
+      const actions = [];
+      const denied = await applyWorkspacePatch(patch(body), {
+        readFile: async () => "old\nsecond\n",
+        probePath: async file => file === source.target ? "exists" : status,
+        writeFile: async file => actions.push(file),
+        writeNewFile: async file => actions.push(file),
+        deletePath: async file => actions.push(file),
+      });
+      assert.equal(denied.ok, false);
+      assert.match(denied.error, /already exists|could not be verified/i);
+      assert.deepEqual(actions, []);
+    }
+  }
+});
+
 test("a changed patch source invalidates only that file's older read and replay before normal recovery", async () => {
   const target = "src/controller.js";
   const unaffected = "src/other.js";
@@ -2119,11 +2418,11 @@ test("Runtime v2 collaboration schema exposes read investigations and transactio
   );
   assert.match(
     selected.function.description,
-    /exclusive narrow path scope|stage.*transaction/i,
+    /互不重叠.*暂存修改.*汇合/,
   );
   assert.deepEqual(
     selected.function.parameters.required,
-    ["task_key", "task_kind", "name", "role", "objective", "success_criteria", "required_paths"],
+    ["objective", "required_paths"],
   );
 
   const minimal = subagentCandidate.runtimeV2ModelSelectedSubagentCandidate({
@@ -3029,7 +3328,6 @@ test("multi-owner direct Execute may edit directly while a recorded contract rem
       "apply_patch",
       "run_command",
       "record_execution_contract",
-      "ask_user_questions",
     ],
     "failed acceptance keeps inspection, correction, contract revision and finite checks available",
   );
@@ -3394,6 +3692,8 @@ test("source evidence never closes the ordinary inspect-edit surface by batch co
   });
   assert.match(prompt, /advance the user's complete objective/i);
   assert.match(prompt, /does not make its files mandatory edit targets/i);
+  assert.match(prompt, /when ready, carry out the requested action and verify it/i);
+  assert.doesNotMatch(prompt, /tool_search|update_tasks|record_execution_contract/i);
   assert.doesNotMatch(prompt, /observation branch is closed/i);
   assert.doesNotMatch(prompt, /call record_execution_contract now/i);
 });
@@ -3473,7 +3773,7 @@ test("every provider decision states the exact current tool surface", () => {
       [contractTool],
       true,
     ),
-    /exactly 1 tool: record_execution_contract.*requires exactly one structured action.*must be record_execution_contract/i,
+    /exactly 1 tool: record_execution_contract.*requires a structured tool call/i,
   );
   assert.match(
     providerRequest.runtimeV2CurrentToolSurfaceInstruction([
@@ -3482,6 +3782,9 @@ test("every provider decision states the exact current tool surface", () => {
     ]),
     /exactly 2 tools: read_file, record_execution_contract/i,
   );
+  const required = providerRequest.runtimeV2CurrentToolSurfaceInstruction([readTool, contractTool], true);
+  assert.match(required, /exactly 2 tools: read_file, record_execution_contract.*requires a structured tool call/i);
+  assert.doesNotMatch(required, /exactly one|only one|single action/i);
   assert.match(
     providerRequest.runtimeV2CurrentToolSurfaceInstruction([]),
     /exposes no tools.*do not emit a tool name/i,
@@ -3522,7 +3825,6 @@ test("a failed validation preserves diagnostic guidance without creating a read 
       active: true,
       failureSequence: 2,
       repeatedFailedValidations: 0,
-      consecutiveFailedValidations: 1,
       validationCommandUnavailable: false,
       failedValidationCommand: null,
       diagnosticSourceHints: [{
@@ -4987,56 +5289,6 @@ test("direct Execute validators keep the canonical tool schema", () => {
   );
 });
 
-test("source-only pressure prioritizes mutation without revoking safe tools", () => {
-  const available = [
-    "read_file",
-    "grep_search",
-    "write_file",
-    "apply_patch",
-    "replace_in_file",
-    "run_command",
-    "browser_evaluate",
-  ].map(definition);
-  const pressuredCommand = {
-    ...command("acting"),
-    payload: {
-      ...command("acting").payload,
-      effectPressure: {
-        schemaVersion: "runtime-v2-effect-pressure.v1",
-        reason: "source_only_frontier",
-        mutationBoundarySequence: 0,
-        sourceBoundarySequence: 12,
-        latestSourceEvidenceId: "source-main",
-      },
-    },
-  };
-
-  const withoutVisibleSource =
-    providerTools.prioritizeRuntimeV2ProviderToolDefinitions({
-      command: pressuredCommand,
-      tools: available,
-      hasMaterializedSourceEvidence: false,
-    }).map((tool) => tool.function.name);
-  assert.deepEqual(
-    withoutVisibleSource,
-    available.map((tool) => tool.function.name),
-  );
-
-  const withVisibleSource =
-    providerTools.prioritizeRuntimeV2ProviderToolDefinitions({
-      command: pressuredCommand,
-      tools: available,
-      hasMaterializedSourceEvidence: true,
-    }).map((tool) => tool.function.name);
-  assert.deepEqual(new Set(withVisibleSource.slice(0, 3)), new Set(["replace_in_file", "apply_patch", "write_file"]));
-  assert.deepEqual(withVisibleSource.slice(3), ["read_file", "grep_search", "run_command", "browser_evaluate"]);
-  assert.deepEqual(
-    new Set(withVisibleSource),
-    new Set(withoutVisibleSource),
-    "ordering must never change the authorized tool set",
-  );
-});
-
 test("a rejected action leaves one non-executable causal feedback anchor", () => {
   const live = executionTypes.createRuntimeV2LiveExecutionState();
   live.latestProviderAssistantReasoning = {
@@ -6029,6 +6281,19 @@ test("cross-file symbols keep exact current source in one causal workset", () =>
     "CURRENT_PRIVATE_REASONING",
     "only the immediate tool frontier may retain provider reasoning continuity",
   );
+
+  const peer = { ...messages[2].tool_calls[0], id: "read-peer",
+    function: { name: "read_file", arguments: JSON.stringify({ path: "src/peer.js" }) } };
+  const peers = [
+    ...messages.slice(0, 2),
+    { ...messages[2], tool_calls: [peer, ...messages[2].tool_calls] },
+    { role: "tool", tool_call_id: peer.id,
+      content: sourceResult("src/peer.js", "peer-v1", ["invoke('save_file_content', item);"]) },
+    ...messages.slice(3),
+  ];
+  assert.deepEqual(providerHistory.buildRuntimeV2DecisionView(peers)
+    .filter(item => item.role === "tool").map(item => item.tool_call_id),
+    ["read-peer", "read-main", "read-rust"], "the same symbol must not discard another path in the same read batch");
 });
 
 test("a transitive cross-file source chain stays in one causal workset", () => {
@@ -6217,6 +6482,38 @@ test("replace_in_file accepts an exact block from any visible source window", ()
     }),
     /MUTATION_SOURCE_NOT_VISIBLE/,
   );
+});
+
+test("a patch with mismatched context reuses visible versioned source while missing ranges stay blocked", () => {
+  const live = executionTypes.createRuntimeV2LiveExecutionState();
+  const target = "src/service.ts";
+  const ports = { get: () => ({ runtimeV2Checkpoints: {} }), context: { runWorkspace: "/tmp/test" }, live };
+  const patch = [
+    "*** Begin Patch", "*** Update File: " + target, "@@", "-const a = 1;", "+const a = 2;",
+    "@@", " function start() {", "- return value;", "+  return replacement;", " }", "*** End Patch",
+  ].join("\n");
+  const content = "const a = 1;\nfunction start() {\n  return value;\n}\n";
+  const check = (complete, source) => {
+    live.mutationSourceCoverageByToolCallId.set("patch", [{ target, version: "v1", totalLines: 4, complete,
+      windows: [{ startLine: 1, endLine: complete ? 4 : 1, content: source }] }]);
+    return correctiveMutationPolicy.validateRuntimeV2MutationLease({
+      ports, toolCallId: "patch", toolName: "apply_patch", args: { patch }, target,
+    });
+  };
+  const denied = check(true, content);
+  assert.equal(denied.allowed, false);
+  assert.equal(denied.reasonCode, "mutation_source_text_mismatch");
+  const feedback = authorization.runtimeV2MutationLeaseRejectionReason({ toolName: "apply_patch",
+    unexpectedTargets: denied.unexpectedTargets, leaseTargets: [target], recoveryExcerpt: denied.recoveryExcerpt });
+  assert.match(feedback, /CURRENT_VERSIONED_SOURCE/);
+  assert.match(feedback, /  return value;/);
+  assert.match(feedback, /Indentation difference.*1 space.*2 spaces/);
+  assert.doesNotMatch(feedback, /replacement|search_text|MUTATION_SOURCE_RANGE_NOT_VISIBLE/);
+  const partial = check(false, "const a = 1;\n");
+  assert.equal(partial.allowed, false);
+  assert.equal(partial.reasonCode, "mutation_target_lease_mismatch");
+  assert.equal(partial.recoveryExcerpt, null);
+  assert.equal(check(true, content.replace("  return", " return")).allowed, true);
 });
 
 test("replace_in_file mismatch returns exact nearby source instead of trapping recovery in a reread", () => {
@@ -6774,8 +7071,10 @@ test("preferred collaboration keeps the user's deliverable authoritative instead
       mode: "execute",
       collaborationPreferred: true,
       collaborationAction: "optional",
+      modelDelegationAllowed: true,
       maxActiveSubagents: 2,
       remainingSubagentCapacity: 2,
+      delegationSourceTargets: [{ path: "a.ts", id: "long-internal-ledger-id" }, { path: "b.ts", id: "other-internal-id" }],
     },
   }, "", {
     hasReadFile: true,
@@ -6785,11 +7084,75 @@ test("preferred collaboration keeps the user's deliverable authoritative instead
   });
 
   assert.match(prompt, /2 free child request slots/i);
-  assert.match(prompt, /distinct, actionable deliverable only/i);
-  assert.match(prompt, /required_paths, success_criteria, evidence_refs.*independent parent_work/i);
-  assert.doesNotMatch(prompt, /prioritize issuing|up to 2 spawn_subagent calls|as many/i);
-  assert.match(prompt, /keep known versions, a single diagnostic chain, and already delivered findings in the parent/i);
-  assert.match(prompt, /continue directly when the work is sequential or capacity is busy/i);
+  assert.match(prompt, /a\.ts.*b\.ts/);
+  assert.doesNotMatch(prompt, /long-internal-ledger-id|other-internal-id/);
+  assert.match(prompt, /required_paths.*matched by path/i);
+  assert.match(prompt, /independent work.*spawn_subagent alongside your own reads/i);
+  assert.doesNotMatch(prompt, /Read-only children can investigate/, "the spawn tool already explains the read scope");
+  assert.doesNotMatch(prompt, /prioritize issuing|up to 2 spawn_subagent calls|as many|must delegate/i);
+});
+
+test("the assembled execution request describes optional delegation only through currently available tools", () => {
+  const system = (subagentPreference, subagentRequirement = "optional") => {
+    const live = executionTypes.createRuntimeV2LiveExecutionState();
+    return providerHistory.providerHistory(live, {
+      get: () => ({
+        config: { local: { contextLimit: 16_384 } },
+        conversationTurns: [{ id: "turn", userPrompt: "Update the workspace" }],
+        agentMessages: [{ role: "user", runtimeTurnId: "turn", content: "Update the workspace" }],
+      }),
+      context: { turnId: "turn", runWorkspace: "/fixture", phaseLanguage: "en",
+        turnInputContextSignals: { subagentPreference, subagentRequirement } },
+      live, nextId: scope => scope,
+    }).messages[0].content;
+  };
+  const base = system("preferred");
+  const payload = { mode: "execute", collaborationPreferred: true, modelDelegationAllowed: true, remainingSubagentCapacity: 1 };
+  const surface = { hasReadFile: true, hasMutation: true, hasWaitSubagents: false };
+  const prompt = (extra, available) => base + providerRequest.providerModeInstruction(
+    { payload: { ...payload, ...extra } }, "", { ...surface, hasSpawnSubagent: available });
+  assert.doesNotMatch(prompt({}, false), /prefers parallel|prefers collaboration|spawn_subagent|COLLABORATION METHOD/i);
+  assert.match(prompt({}, true), /prefers collaboration.*spawn_subagent alongside your own reads/i);
+  assert.doesNotMatch(prompt({ allSubagentsSettled: true }, true), /prefers parallel|prefers collaboration|investigate new paths|spawn_subagent alongside/i);
+  assert.match(system("forbidden"), /explicitly disabled subagents/i);
+  assert.match(system("preferred", "required"), /explicitly requires delegation/i);
+});
+
+test("after implementation starts, child capacity remains available without repeating the investigation list", () => {
+  for (const mode of ["execute", "validate"]) {
+    const prompt = providerRequest.providerModeInstruction({
+      payload: { mode, collaborationPreferred: true, modelDelegationAllowed: true, remainingSubagentCapacity: 1,
+        delegationSourceTargets: [{ path: "seen.ts", id: "seen" }, { path: "reserved.ts", id: "reserved", parentOnly: true }] },
+    }, "", { workspaceChange: mode === "execute" ? "started" : undefined,
+      hasReadFile: true, hasMutation: true, hasSpawnSubagent: true, hasWaitSubagents: false });
+    assert.match(prompt, /prefers collaboration/);
+    assert.match(prompt, /1 free child request slot\b/);
+    assert.match(prompt, /parentOnly.*reserved\.ts/);
+    assert.doesNotMatch(prompt, /seen\.ts|delegate independent work early|overlap investigations/);
+  }
+});
+
+test("model-directed implementation guidance appears once on the admitted tool", () => {
+  const spawn = executionToolDefinitions.runtimeV2ToolDefinitions().find(tool => tool.function.name === "spawn_subagent");
+  const prompt = (mode, modelImplementationAllowed) => {
+    const payload = { mode, modelDelegationAllowed: true, modelImplementationAllowed, collaborationRequiresProposal: true,
+      collaborationPreferred: true, remainingSubagentCapacity: 1 };
+    const instruction = providerRequest.providerModeInstruction({ payload }, "", {
+      hasReadFile: true, hasMutation: true, hasSpawnSubagent: true, hasWaitSubagents: false,
+    });
+    const tool = providerTools.subagentSpawnTool(spawn, true, payload);
+    assert.doesNotMatch(instruction, /implementation_operation|implementation_plan/);
+    return tool.function.description;
+  };
+  for (const mode of ["execute", "validate"]) {
+    const text = prompt(mode, true);
+    assert.match(text, /task_kind="implement".*access_mode="write".*implementation_operation.*implementation_plan/);
+    assert.match(text, /one pending file/i);
+    assert.match(text, /join.*before.*validation/i);
+    assert.doesNotMatch(text, /optional children are read-only/i);
+    assert.doesNotMatch(prompt(mode, false), /implementation_plan/);
+  }
+  assert.doesNotMatch(prompt("analyze", true), /implementation_plan/);
 });
 
 test("a single available child slot runs in parallel with the parent", () => {
@@ -6797,12 +7160,18 @@ test("a single available child slot runs in parallel with the parent", () => {
     collaborationRequestMode: "parallel" } };
   const surface = { hasReadFile: true, hasMutation: true, hasSpawnSubagent: true, hasWaitSubagents: true };
   const available = providerRequest.providerModeInstruction(command, "", surface);
-  assert.match(available, /1 free child request slots/i);
-  assert.doesNotMatch(available, /sequentially rather than concurrently/i);
+  assert.match(available, /1 free child request slot\b/i);
+  assert.doesNotMatch(available, /lane runs requests sequentially/i);
   const occupied = providerRequest.providerModeInstruction({ payload: { ...command.payload,
     activeSubagents: [{ id: "source-review", objective: "Check an independent component" }],
   } }, "", surface);
   assert.match(occupied, /0 free child request slots/i);
+  assert.doesNotMatch(occupied, /delegate independent work early|spawn_subagent alongside/i);
+  const overlap = providerRequest.providerModeInstruction({ payload: { ...command.payload,
+    remainingSubagentCapacity: 2, activeSubagents: [{ id: "source-review", objective: "Check an independent component" }],
+  } }, "", surface);
+  assert.match(overlap, /1 free child request slot\b/i);
+  assert.doesNotMatch(overlap, /delegate independent work early|spawn_subagent alongside/i);
 });
 
 test("execution prompt stops asking for the same source after versioned evidence exists", () => {
@@ -6838,14 +7207,13 @@ test("execution prompt stops asking for the same source after versioned evidence
   }, "", surface);
 
   assert.match(missing, /Read the exact current target before modifying an existing file/);
-  assert.match(present, /For modifications to an existing file, use only its exact current source visible in this decision request/);
+  assert.match(present, /Edits to existing files require exact current source for the affected ranges/);
   assert.doesNotMatch(
     present,
     /No existing-file source is visible yet/,
   );
-  assert.match(cachedOnly, /source is cached but is not visible/);
-  assert.match(cachedOnly, /does not authorize edits to those files/);
-  assert.match(cachedOnly, /replay it without another disk read/);
+  assert.equal(cachedOnly, missing, "older evidence alone cannot promise a current cache entry");
+  assert.doesNotMatch(cachedOnly, /cached|replay it|without another disk read/);
 });
 
 test("source-only pressure asks for an effect while keeping concrete reads available", () => {
@@ -6886,10 +7254,10 @@ test("source-only pressure asks for an effect while keeping concrete reads avail
   assert.match(prompt, /Safe reads remain available/i);
   assert.match(prompt, /editable_source/i);
   assert.match(prompt, /src\/main\.js/);
-  assert.match(prompt, /sha256-main-v1/);
+  assert.doesNotMatch(prompt, /sha256-main-v1/);
   assert.match(prompt, /1-1111/);
-  assert.match(prompt, /replace_in_file/);
-  assert.match(prompt, /apply_patch/);
+  assert.doesNotMatch(prompt, /eligibleEditors|replace_in_file/);
+  assert.doesNotMatch(prompt, /apply_patch/);
   assert.doesNotMatch(prompt, /write_file/);
   assert.doesNotMatch(prompt, /prefix|tail/);
   assert.doesNotMatch(prompt, /round|attempt|Gemma|Qwen/i);
@@ -6971,7 +7339,7 @@ test("legacy corrective hints cannot close safe observations or replace source l
   assert.doesNotMatch(prompt, /observation branch is closed/i);
   assert.match(prompt, /Safe reads remain available/i);
   assert.match(prompt, /editable_source_v1/);
-  assert.match(prompt, /Each existing target needs its own versioned source lease/);
+  assert.match(prompt, /MAIN checks each file's version/);
   assert.equal(
     providerRequest.runtimeV2ExecutionReasoningRequest({
       configured: "auto",
@@ -7018,8 +7386,13 @@ test("execution prompt keeps positive source authority without reprinting reject
 
   assert.match(prompt, /editable_source_v1/);
   assert.match(prompt, /src\/main\.js/);
-  assert.match(prompt, /1-1110/);
-  assert.match(prompt, /replace_in_file/);
+  assert.match(prompt, /"src\/main\.js" full 1-1110/);
+  assert.doesNotMatch(prompt, /sha256-main-v1/);
+  assert.equal(providerRequest.runtimeV2EditableSourceAnchor([{
+    target: "src/other.js", version: "internal-only", complete: false,
+    windows: [{ startLine: 12, endLine: 14 }, { startLine: 3, endLine: 3 }],
+  }]), '[editable_source_v1]\n"src/other.js" partial 3,12-14');
+  assert.doesNotMatch(prompt, /eligibleEditors|replace_in_file/);
   assert.doesNotMatch(prompt, /start_line/);
   assert.doesNotMatch(prompt, /currently ineligible/i);
 });
@@ -7036,7 +7409,7 @@ test("Execute prompt permits a complete command report while retaining authoriza
   assert.match(prompt, /workspace change only when the user's current request authorizes that effect/i);
   assert.match(prompt, /command or external-operation task/i);
   assert.match(prompt, /actual successful receipts cover the user's full request/i);
-  assert.match(prompt, /successful intermediate action does not require you to stop/i);
+  assert.match(prompt, /continue past intermediate results/i);
   assert.match(prompt, /file mutations still require subsequent matching validation/i);
   assert.doesNotMatch(prompt, /A no-tool reply does not itself complete the Run/);
 });
@@ -7633,10 +8006,7 @@ test("joined child evidence gets a delivery receipt only after entering the cano
     String(context.content),
     /explicitly cite its exact evidence id/,
   );
-  assert.match(
-    String(live.messages.at(-1)?.content || ""),
-    /uncited child result remains delivered but not adopted/,
-  );
+  assert.doesNotMatch(String(live.messages.at(-1)?.content || ""), /delivered but not adopted/);
   assert.deepEqual(
     loggedEvents.find((entry) =>
       entry.name === "runtime_v2_subagent_auto_join"
@@ -7738,7 +8108,8 @@ test("main execution carries the native assistant/tool pair into the next model 
   assert.match(String(tool.content), new RegExp(sourceTail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 });
 
-test("parent requests receive the exact live project-rule snapshot, not legacy memory", () => {
+test("parent requests receive the exact live project-rule snapshot, not legacy memory", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 11, 18, 0, 15).getTime() });
   const live = executionTypes.createRuntimeV2LiveExecutionState();
   const workspaceInstructionContext = [
     "## AGENTS.md",
@@ -7811,6 +8182,15 @@ test("parent requests receive the exact live project-rule snapshot, not legacy m
   assert.match(runtimeSystem, /Keep the toolbar public API stable/);
   assert.match(runtimeSystem, /PROJECT BASELINE FACTS/);
   assert.match(runtimeSystem, /language="TypeScript"/);
+  assert.match(runtimeSystem, /Current Date: 2026-12-18 \(Friday\)/);
+  assert.match(runtimeSystem, /directory "src"/);
+  const projected = providerHistory.providerHistory(live, ports, null, true);
+  const afterEdit = projected.messages[0].content;
+  assert.doesNotMatch(afterEdit, /SHALLOW TOPOLOGY|directory "src"/);
+  assert.match(afterEdit, /language="TypeScript"/);
+  assert.match(afterEdit, /Keep the toolbar public API stable/);
+  assert.equal(live.messages[0].content, runtimeSystem, "the admission transcript remains unchanged");
+  assert.equal(projected.chars, projected.messages.reduce((sum, m) => sum + String(m.content).length, 0));
   assert.match(runtimeSystem, /does not grant permission/);
   assert.doesNotMatch(runtimeSystem, /session_memory/i);
 });
@@ -8882,6 +9262,33 @@ test("decision view keeps only the current non-source frontier", () => {
   );
 });
 
+test("a cached observation keeps its exact pair in a compact request, including mixed fresh results", () => {
+  const effects = {
+    committedMutationTargetsByToolCallId: new Map(), sourceReadVersionsByToolCallId: new Map(),
+    replayedToolCallIds: new Set(["second", "third"]), failedValidationToolCallIds: new Set(),
+  };
+  const call = (id, name, args) => ({ id, type: "function", function: { name, arguments: JSON.stringify(args) } });
+  const result = (id, content) => ({ role: "tool", tool_call_id: id, content });
+  const find = call("first", "grep_search", { path: ".", query: "currentValue" });
+  const cached = [{ ...find, id: "second" }, call("third", "glob_search", { pattern: "src/*.ts" })];
+  for (const latest of [cached, [...cached, call("fourth", "get_file_outline", { path: "src/b.ts" })]]) {
+    const reply = [{ role: "assistant", tool_calls: latest, content: "" },
+      result("second", "src/a.ts:25:currentValue"), result("third", "src/a.ts\nsrc/b.ts")];
+    if (latest.length === 3) reply.push(result("fourth", "export function run()"));
+    const messages = [{ role: "system", content: "workspace" }, { role: "user", content: "Locate currentValue." },
+      { role: "assistant", tool_calls: [find], content: "" }, result("first", reply[1].content), ...reply];
+    const original = structuredClone(messages);
+    for (const pruneStaleExamplesForAlternativeRecovery of [true, false]) {
+      const view = providerHistory.boundRuntimeV2ProviderConversation(messages, {
+        contextLimit: 8192, reservedOutputTokens: 2048, preferWorkset: true, pruneStaleExamplesForAlternativeRecovery,
+      }, effects);
+      assert.deepEqual(view.filter(message => message.role === "assistant" || message.role === "tool"), reply);
+    }
+    assert.deepEqual(messages, original);
+    assert.equal(effects.sourceReadVersionsByToolCallId.size, 0, "a search remains an observation");
+  }
+});
+
 test("distinct historical searches do not grow the decision workset", () => {
   const messages = [{
     role: "system",
@@ -9752,6 +10159,153 @@ test("a replay restores its same-boundary real source after workset eviction", (
   );
 });
 
+test("Execute budgets the editable source list with the retained receipts, even after a long investigation", () => {
+  const { createRuntimeV2ExecuteRequestAssembler } = loadTs("src/store/runtimeV2/executionProviderRequestContext.ts");
+  const { estimateMessagesTokens } = loadTs("src/lib/contextTrim.ts");
+  const facts = loadTs("src/store/runtimeV2/executionProviderEffectFacts.ts").deriveRuntimeV2ProviderEffectFacts(null);
+  const inputBudget = 4_000;
+  const toolSchemaTokens = 1_000;
+  const objective = { role: "user", content: "Repair the renderer and verify it", runtimeTurnId: "turn" };
+  const messages = [{ role: "system", content: "[MAIN RUNTIME V2] Review writes" }, objective];
+  for (let i = 0; i < 90; i++) {
+    const id = "read-" + i;
+    const target = `src/components/shared/Library/Modules/Client/renderer/common/subdirectory/scene/file-${i}.ts`;
+    facts.sourceReadVersionsByToolCallId.set(id, { target, version: "v-" + i });
+    messages.push(
+      { role: "assistant", content: "", tool_calls: [{ id, type: "function",
+        function: { name: "read_file", arguments: JSON.stringify({ path: target }) } }] },
+      { role: "tool", tool_call_id: id, content: `export const entry${i} = true;` },
+    );
+  }
+  const instruction = coverage => ({
+    role: "system",
+    content: providerRequest.providerModeInstruction({ payload: { mode: "execute" } }, "", {
+      hasReadFile: true, hasMutation: true, hasMaterializedSourceEvidence: !!coverage.length,
+      materializedSourceCoverage: coverage,
+    }),
+  });
+  const assemble = createRuntimeV2ExecuteRequestAssembler({
+    workspace: "/fixture", contextLimit: 8192, inputBudget, maxOutputTokens: 2048, toolSchemaTokens,
+    providerEffectFacts: facts, preferWorkset: false, pruneStaleExamplesForAlternativeRecovery: false,
+    decisionInstructionFor: instruction, protocolInstructions: [], visualMessages: [],
+    projectHistory: values => values, measureMessages: estimateMessagesTokens, clearCoverage: () => {},
+  });
+  const result = assemble(messages);
+  assert.equal(result.tokens, estimateMessagesTokens(result.messages) + toolSchemaTokens);
+  assert.ok(result.tokens <= inputBudget);
+  assert.deepEqual(result.standard.slice(0, 2), messages.slice(0, 2));
+  assert.deepEqual(result.standard.slice(-2), messages.slice(-2));
+  const ids = result.standard.filter(m => m.role === "tool").map(m => m.tool_call_id);
+  assert.ok(ids.length > 1 && ids.length < 90);
+  assert.deepEqual(result.coverage.map(item => item.target), ids.map(id => facts.sourceReadVersionsByToolCallId.get(id).target));
+  assert.deepEqual(result.messages.at(-1), instruction(result.coverage));
+  assert.throws(() => assemble([...messages, { ...objective, content: "x".repeat(30_000) }]), /RUNTIME_CONTEXT_BUDGET_EXCEEDED/);
+
+  // The next batch needs room for its own receipt, not all the older ones.
+  const { buildRuntimeV2NextRequestReadBudget } = loadTs("src/store/runtimeV2/executionNextRequestBudget.ts");
+  const { allocateRuntimeV2BatchReadBudget } = loadTs("src/store/runtimeV2/executionBatchReadBudget.ts");
+  const nextRequestReadBudget = buildRuntimeV2NextRequestReadBudget({
+    ports: {}, live: { latestProviderRequestSourceCoverage: result.coverage },
+    command: { payload: { mode: "execute" } }, providerTools: ["read_file", "write_file"].map(name => ({ function: { name } })),
+    canonicalDecisionConversation: messages, providerEffectFacts: facts, aggregate: null,
+    budget: { contextLimit: 8192, readWindowChars: 2000 }, inputBudget, toolSchemaTokens,
+    decisionBase: { aggregate: null, phaseLanguage: "en", projectValidationCommands: [],
+      executionContractAdvance: {}, validationCorrection: {}, preferredValidation: "", gameViewInstruction: () => "" },
+    decisionInstructionFor: instruction, concludeInstructions: [], gameView: { messages: [] },
+    projectHistory: values => values, measureMessages: estimateMessagesTokens,
+  });
+  const call = { id: "new", name: "read_file", arguments: { path: "src/new.ts" } };
+  const visibleText = "Details ".repeat(500);
+  const { admittedReadWindowChars } = allocateRuntimeV2BatchReadBudget({
+    selectedCalls: [call], discardedCalls: [], freshReadCalls: new Set([call]), coveredReadReceipts: new Map(),
+    providerResult: { visibleText }, nextRequestReadBudget, staticReadWindowChars: 2000,
+  });
+  assert.ok(admittedReadWindowChars > 0);
+  facts.sourceReadVersionsByToolCallId.set(call.id, { target: call.arguments.path, version: "new" });
+  const next = assemble([...messages,
+    { role: "assistant", content: visibleText, tool_calls: [{ id: call.id, type: "function",
+      function: { name: call.name, arguments: JSON.stringify(call.arguments) } }] },
+    { role: "tool", tool_call_id: call.id, content: "x".repeat(admittedReadWindowChars) },
+  ]);
+  assert.ok(next.tokens <= inputBudget && next.coverage.length < result.coverage.length);
+  assert.ok(next.coverage.some(item => item.target === call.arguments.path));
+});
+
+test("under budget pressure intact older sources fill spare room after the active work", () => {
+  const facts = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderEffectFacts.ts"))
+    .deriveRuntimeV2ProviderEffectFacts(null);
+  const pair = (id, name, target, content, version) => {
+    if (version) facts.sourceReadVersionsByToolCallId.set(id, { target, version });
+    return [
+      { role: "assistant", content: "", tool_calls: [{ id, type: "function",
+        function: { name, arguments: JSON.stringify({ path: target }) } }] },
+      { role: "tool", tool_call_id: id, content },
+    ];
+  };
+  const messages = [
+    { role: "system", content: "[MAIN RUNTIME V2]" },
+    { role: "user", content: "Update the library", runtimeTurnId: "turn" },
+    ...pair("noise", "grep_search", ".", "x".repeat(2_000)),
+    ...pair("same-old", "read_file", "first.ts", "superseded", "old"),
+    ...pair("older", "read_file", "first.ts", "a".repeat(140), "latest"),
+    ...pair("stale", "read_file", "changed.ts", "stale", "before"),
+    ...pair("background", "read_file", "second.ts", "b".repeat(220), "second"),
+    ...pair("mutation", "apply_patch", "changed.ts", "applied"),
+    ...pair("active", "read_file", "last.ts", "c".repeat(200), "last"),
+  ];
+  facts.committedMutationTargetsByToolCallId.set("mutation", ["changed.ts"]);
+  const measureMessages = values => values.reduce((sum, msg) => sum + msg.content.length, 0);
+  const bounded = inputBudget => {
+    const view = providerHistory.boundRuntimeV2ProviderConversation(messages, {
+      contextLimit: 32_768, reservedOutputTokens: 4096, inputBudget, measureMessages,
+    }, facts);
+    assert.ok(measureMessages(view) <= inputBudget);
+    const ids = view.filter(msg => msg.role === "tool").map(msg => msg.tool_call_id);
+    assert.deepEqual(ids, view.flatMap(msg => msg.tool_calls?.map(call => call.id) || []));
+    return ids;
+  };
+  assert.deepEqual(bounded(800), ["older", "background", "mutation", "active"]);
+  assert.deepEqual(bounded(420), ["older", "mutation", "active"]);
+  assert.deepEqual(bounded(260), ["mutation", "active"]);
+  facts.invalidatedSourceReadToolCallIds.add("older");
+  assert.ok(!bounded(800).includes("older"));
+});
+
+test("a partially retained source batch can restore its siblings without duplicating the assistant message", () => {
+  const facts = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderEffectFacts.ts"))
+    .deriveRuntimeV2ProviderEffectFacts(null);
+  const batch = entries => {
+    const tool_calls = Object.keys(entries).map(id => {
+      const target = id + ".ts";
+      facts.sourceReadVersionsByToolCallId.set(id, { target, version: id });
+      return { id, type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: target }) } };
+    });
+    return [{ role: "assistant", content: "", tool_calls }, ...Object.entries(entries).map(
+      ([tool_call_id, content]) => ({ role: "tool", tool_call_id, content }))];
+  };
+  const messages = [
+    { role: "system", content: "[MAIN RUNTIME V2]" },
+    { role: "user", content: "Update the library", runtimeTurnId: "turn" },
+    ...batch({ unrelated: "n".repeat(2000) }),
+    ...batch({ helper: "function resolveWidget() {}", config: "v".repeat(130) }),
+    ...batch({ caller: "resolveWidget()" }),
+  ];
+  const bounded = inputBudget => {
+    const measureMessages = values => values.reduce((sum, msg) => sum + msg.content.length, 0);
+    const view = providerHistory.boundRuntimeV2ProviderConversation(messages, {
+      contextLimit: 32768, reservedOutputTokens: 4096, inputBudget, measureMessages,
+    }, facts);
+    assert.ok(measureMessages(view) <= inputBudget);
+    const batches = view.filter(msg => msg.tool_calls).map(msg => msg.tool_calls.map(call => call.id));
+    assert.deepEqual(view.filter(msg => msg.role === "tool").map(msg => msg.tool_call_id), batches.flat());
+    return batches;
+  };
+  assert.deepEqual(bounded(125), [["helper"], ["caller"]]);
+  assert.deepEqual(bounded(350), [["helper", "config"], ["caller"]]);
+  facts.invalidatedSourceReadToolCallIds.add("config");
+  assert.deepEqual(bounded(350), [["helper"], ["caller"]]);
+});
+
 test("alternating cached source recovery converges to one bounded multi-file workset", () => {
   const sourceResult = (path, version, source) => [
     "READ_FILE_RESULT",
@@ -9853,6 +10407,33 @@ test("alternating cached source recovery converges to one bounded multi-file wor
     message.role === "tool" &&
     message.tool_call_id === "read-backend-replay"
   ), false);
+
+  // A follow-up can refer to an earlier proposal. Under pressure, the
+  // receipt answering a fresh cache hit may be older than a related read.
+  const proposal = { role: "assistant", content: "Move the shared lifecycle into the backend." };
+  const related = readPair("read-related", "src/shared.js", "shared-v1",
+    "EDITOR_DISTINCT_SOURCE BACKEND_DISTINCT_SOURCE " + "padding ".repeat(250));
+  effects.sourceReadVersionsByToolCallId.set("read-related", {
+    target: "src/shared.js", version: "shared-v1",
+  });
+  const followUp = [
+    messages[0], { role: "user", content: "Suggest a change." }, proposal,
+    ...messages.slice(1, 4), ...related, ...messages.slice(4),
+  ];
+  const measureMessages = items => items.reduce((sum, item) => sum + item.content.length, 0);
+  const projected = providerHistory.buildRuntimeV2DecisionView(followUp, effects);
+  assert.ok(projected.includes(proposal));
+  assert.ok(projected.some(item => item.tool_call_id === "read-related"));
+  const inputBudget = measureMessages(projected) - measureMessages(related);
+  const bounded = providerHistory.boundRuntimeV2ProviderConversation(followUp, {
+    inputBudget, contextLimit: 4096, reservedOutputTokens: 512, measureMessages,
+  }, effects);
+  assert.ok(measureMessages(bounded) <= inputBudget);
+  assert.deepEqual(bounded.filter(item => item.role === "tool").map(item => item.tool_call_id),
+    ["read-editor-original", "read-backend-original"]);
+  assert.ok(bounded.includes(proposal));
+  assert.deepEqual(bounded.flatMap(item => item.tool_calls?.map(call => call.id) ?? []),
+    ["read-editor-original", "read-backend-original"]);
 });
 
 test("a text-envelope fallback does not become sticky Turn capability state", () => {
@@ -9986,7 +10567,7 @@ test("late child handoff includes current parent context without unrelated paths
     tool_call_id: "unrelated",
     content: "unrelated content",
   }];
-  const capsule = subagentContext.buildRuntimeV2SubagentContextCapsule({
+  const { context: capsule } = subagentContext.buildRuntimeV2SubagentContextCapsule({
     aggregate: {
       phase: "validating",
       objective: {
@@ -10037,7 +10618,7 @@ test("late child handoff includes current parent context without unrelated paths
 });
 
 test("child handoff keeps complete canonical source windows when the run budget allows", () => {
-  const completeContent = `${"A".repeat(9_000)}COMPLETE_PARENT_WINDOW_TAIL`;
+  const completeContent = `${"A".repeat(22_000)}COMPLETE_PARENT_WINDOW_TAIL`;
   const completeWindow = [
     "READ_FILE_RESULT",
     "path: src/main.js",
@@ -10067,7 +10648,7 @@ test("child handoff keeps complete canonical source windows when the run budget 
     tool_call_id: "parent-complete-main",
     content: completeWindow,
   }];
-  const capsule = subagentContext.buildRuntimeV2SubagentContextCapsule({
+  const build = inputBudget => subagentContext.buildRuntimeV2SubagentContextCapsule({
     aggregate: {
       phase: "acting",
       objective: {
@@ -10077,10 +10658,14 @@ test("child handoff keeps complete canonical source windows when the run budget 
       },
       workPlan: null,
       sealedWorkPlan: null,
-      evidence: [],
+      evidence: [
+        { id: "stale", kind: "source", target: "src/main.js", version: "old" },
+        { id: "current", kind: "source", target: "src/main.js", version: "main-v1" },
+        { id: "elsewhere", kind: "source", target: "other.js", version: "main-v1" },
+      ],
     },
     job: {
-      taskKind: "review",
+      taskKind: "explore",
       allowedPaths: ["src"],
     },
     messages,
@@ -10094,11 +10679,17 @@ test("child handoff keeps complete canonical source windows when the run budget 
       failedValidationToolCallIds: new Set(),
       rejectedActionIdentities: new Set(),
     },
-    contextBudget: {
-      inputBudget: 100_000,
-    },
+    contextBudget: { inputBudget },
   });
 
+  const { context: capsule, sourceTargets, inheritedEvidence } = build(100_000);
+  assert.deepEqual(sourceTargets, ["src/main.js"]);
+  assert.deepEqual(inheritedEvidence.map(entry => entry.id), ["current"]);
+  assert.deepEqual(JSON.parse(capsule).parentEvidenceCatalog, [{ ...inheritedEvidence[0], id: "parent:current" }]);
+  const omitted = build(1_000);
+  assert.deepEqual(omitted.sourceTargets, []);
+  assert.deepEqual(omitted.inheritedEvidence, []);
+  assert.doesNotMatch(omitted.context, /COMPLETE_PARENT_WINDOW_TAIL/);
   assert.match(capsule, /source:src\/main\.js:main-v1/);
   assert.match(capsule, /COMPLETE_PARENT_WINDOW_TAIL/);
   assert.doesNotMatch(capsule, /parent-context-truncated/);
@@ -10135,7 +10726,7 @@ test("child baseline orientation replaces only a duplicate overview while retain
     content: `READ_FILE_RESULT\npath: src/main.ts\ncontentVersion: main-v1\ntruncated: false\ntotalLines: 1\ntotalChars: ${source.length}\nreturnedLines: 1-1\nreturnedChars: ${source.length}\n---CONTENT START---\n${source}\n---CONTENT END---`,
   }];
   for (const baselineWorkspace of [null, "/fixture/", "/another-workspace"]) {
-    const capsule = subagentContext.buildRuntimeV2SubagentContextCapsule({
+    const { context: capsule } = subagentContext.buildRuntimeV2SubagentContextCapsule({
       aggregate: {
         phase: "observing", objective: { text: "Explain the current project", acceptanceCriteria: ["Only the requested overview"], acceptanceCriterionIds: ["overview"] },
         workPlan: null, sealedWorkPlan: null,
@@ -10490,7 +11081,7 @@ test("requestRuntimeV2ProviderOnce appends prompt frontier conclude instruction 
     assert.equal(lastMsg.role, "user");
     assert.equal(
       lastMsg.content,
-      "All tools are closed. Deliver the final Markdown answer directly from the conversation and available evidence, and do not output <tool_call> tags."
+      "Tools are closed. Answer from the available evidence in the user's requested language and format."
     );
   } finally {
     streaming.streamChatCompletion = originalStream;
@@ -10579,7 +11170,7 @@ test("requestRuntimeV2ProviderOnce in conclude mode with context budget preserve
     assert.equal(lastMsg.role, "user");
     assert.equal(
       lastMsg.content,
-      "All tools are closed. Deliver the final Markdown answer directly from the conversation and available evidence, and do not output <tool_call> tags."
+      "Tools are closed. Answer from the available evidence in the user's requested language and format."
     );
   } finally {
     streaming.streamChatCompletion = originalStream;
@@ -11103,6 +11694,7 @@ test("successful command receipts with equal output cannot turn prior source rea
   const calls = [
     { id: "config", name: "read_file", arguments: { path: "config.json" }, content: source, evidence: { id: "source", kind: "source", target: "config.json", version: "config-v1" } },
     ...["service-cli update --check", "service-cli update"].map((command, index) => ({ id: `command-${index}`, name: "run_command", arguments: { command }, content: outputs[index], evidence: { id: `command-evidence-${index}`, kind: "tool", target: command, version: "identical-result-version" } })),
+    { id: "refreshed", name: "read_file", arguments: { path: "config.json" }, content: source, evidence: { id: "fresh-source", kind: "source", target: "config.json", version: "config-v1" } },
   ];
   const events = calls.flatMap((call, index) => [{
     type: "command.scheduled", sequence: index * 2, command: { idempotencyKey: call.id, kind: "execute_tool", payload: { toolCallId: call.id, toolName: call.name, arguments: call.arguments } },
@@ -11110,6 +11702,7 @@ test("successful command receipts with equal output cannot turn prior source rea
     type: "tool.completed", sequence: index * 2 + 1, idempotencyKey: call.id, status: "succeeded", evidence: [call.evidence], presentation: { observationSummary: call.content },
   }]);
   const effects = providerEffectFacts.deriveRuntimeV2ProviderEffectFacts({ events });
+  assert.deepEqual([...effects.invalidatedSourceReadToolCallIds], ["config"], "only the read after the CLI update grants current source authority");
   assert.deepEqual([...effects.repeatedObservationToolNames], ["run_command"], "equivalent receipt detection remains truthful without controlling task obligations");
   const live = executionTypes.createRuntimeV2LiveExecutionState();
   live.messages = [{ role: "system", content: "[MAIN RUNTIME V2] workspace authority" }, { role: "user", runtimeTurnId: "t1", content: "Inspect the CLI environment; install only missing dependencies and report the connection state." }, ...calls.flatMap((call) => [
@@ -11162,7 +11755,7 @@ test("mixed observation shell batches retain every ordered proposal", () => {
     { id: "project", name: "read_file", arguments: { path: "ProjectSettings/ProjectVersion.txt" } },
     { id: "reference", name: "read_file", arguments: { path: "references/workflow.md" } },
   ];
-  const selected = providerToolSurface.boundRuntimeV2ProviderToolCalls(calls, new Set(), new Set(), { allowMixedObservationShellBatch: true });
+  const selected = providerToolSurface.boundRuntimeV2ProviderToolCalls(calls, new Set(), new Set(), { allowSequentialEffects: true });
   assert.deepEqual(selected.accepted, calls);
   assert.deepEqual(selected.discarded, []);
   assert.equal(selected.selection, "sequential_shell_batch");
@@ -11176,17 +11769,17 @@ test("mixed observation shell freshness follows retained shell positions, not wh
   const readIdentity = providerToolSurface.runtimeV2ProviderToolCallIdentity(before);
   const shellIdentity = providerToolSurface.runtimeV2ProviderToolCallIdentity(shell);
   const calls = [before, shell, after];
-  const cached = providerToolSurface.boundRuntimeV2ProviderToolCalls(calls, new Set([readIdentity]), new Set(), { allowMixedObservationShellBatch: true });
+  const cached = providerToolSurface.boundRuntimeV2ProviderToolCalls(calls, new Set([readIdentity]), new Set(), { allowSequentialEffects: true });
   assert.deepEqual(cached.accepted, calls, "the pre-command cached companion and fresh later read are distinct observations");
   assert.deepEqual(cached.freshReadCalls, [after]);
-  const closed = providerToolSurface.boundRuntimeV2ProviderToolCalls(calls, new Set([readIdentity]), new Set([readIdentity]), { allowMixedObservationShellBatch: true });
+  const closed = providerToolSurface.boundRuntimeV2ProviderToolCalls(calls, new Set([readIdentity]), new Set([readIdentity]), { allowSequentialEffects: true });
   assert.deepEqual(closed.accepted, [shell, after], "a closed pre-command read cannot suppress the post-command observation");
   assert.deepEqual(closed.freshReadCalls, [after]);
-  const repeatedShell = providerToolSurface.boundRuntimeV2ProviderToolCalls(calls, new Set([readIdentity, shellIdentity]), new Set([readIdentity]), { allowMixedObservationShellBatch: true });
+  const repeatedShell = providerToolSurface.boundRuntimeV2ProviderToolCalls(calls, new Set([readIdentity, shellIdentity]), new Set([readIdentity]), { allowSequentialEffects: true });
   assert.deepEqual(repeatedShell.accepted, [], "a discarded old shell cannot reopen a closed read");
   assert.deepEqual(repeatedShell.freshReadCalls || [], []);
   const write = { id: "write", name: "replace_in_file", arguments: { path: "state.json", search_text: "old", replace_text: "new" } };
-  assert.deepEqual(providerToolSurface.boundRuntimeV2ProviderToolCalls([before, shell, write], new Set(), new Set(), { allowMixedObservationShellBatch: true }).accepted, [before], "same-batch source reads never authorize a proposed source edit");
+  assert.deepEqual(providerToolSurface.boundRuntimeV2ProviderToolCalls([before, shell, write], new Set(), new Set(), { allowSequentialEffects: true }).accepted, [before], "same-batch source reads never authorize a proposed source edit");
 });
 
 test("Execute provider admission keeps three independent spawns when the lane initially admits one child request", async () => {
@@ -11409,15 +12002,16 @@ test("runtimeV2CollaborationPayload exposes active allowedPaths, preserves up to
     subagentCapacity: 0,
   });
   assert.deepEqual(whileActive.activeSubagents, [{
-    id: "scope-1",
+    id: "child-1",
     name: "worker-1",
+    accessMode: "read",
     objective: "Inspect 1",
     allowedPaths: ["src/a.ts", "src/b.ts"],
   }]);
   assert.equal(whileActive.failedSubagents.length, 8, "failedSubagents keeps up to 8 entries even when capacity drops to 0");
   assert.deepEqual(
     whileActive.failedSubagents.map((entry) => entry.id),
-    ["scope-4", "scope-5", "scope-6", "scope-7", "scope-8", "scope-9", "scope-10", "scope-11"],
+    ["child-4", "child-5", "child-6", "child-7", "child-8", "child-9", "child-10", "child-11"],
   );
   assert.equal(whileActive.settledSubagentCount, 10);
   assert.equal(whileActive.allSubagentsSettled, false);
@@ -11446,6 +12040,37 @@ test("runtimeV2CollaborationPayload exposes active allowedPaths, preserves up to
   assert.equal(whenNoneSpawned.allSubagentsSettled, false);
 });
 
+test("guidance keeps assignment text outside source rows and avoids instructions for missing tools", () => {
+  const active = [{ id: "child", objective: "Inspect dependencies", allowedPaths: ["src/a.ts"] }];
+  const prompt = providerRequest.providerModeInstruction({
+    payload: { mode: "execute", activeSubagents: active },
+  }, "", {
+    hasMutation: true, hasCreateFile: true, hasReadFile: true, hasWaitSubagents: false,
+    hasMaterializedSourceEvidence: true,
+    materializedSourceCoverage: [{ target: "src/a.ts", complete: true, windows: [{ startLine: 1, endLine: 3 }] }],
+  });
+  assert.ok(prompt.split("\n").includes('"src/a.ts" full 1-3'));
+  assert.match(prompt, /Inspect dependencies/);
+  assert.doesNotMatch(prompt, /wait_subagents|tool_search|use write_file/);
+  const fragment = providerRequest.providerModeInstruction({
+    payload: { mode: "validate" },
+  }, "", { hasMutation: true, hasReadFile: true, unityProjectFragment: true });
+  assert.match(fragment, /Unity compilation did not run.*report what remains unverified/);
+  assert.doesNotMatch(fragment, /update_tasks|mcs|only when a real project validator/);
+});
+
+test("Analyze distinguishes work to take over from child work still in flight", () => {
+  const prompt = providerRequest.providerModeInstruction({ payload: {
+    mode: "analyze", activeSubagents: [{ id: "reading", objective: "Review caches" }],
+    failedSubagents: [{ id: "closed", objective: "Check cleanup", summary: "No report" }],
+  } }, "", { hasReadFile: true, hasWaitSubagents: true, turnTasksAnchor: "Existing checklist" });
+  assert.match(prompt, /reading.*Review caches/);
+  assert.match(prompt, /Check cleanup.*No report/);
+  assert.match(prompt, /take over/i);
+  assert.match(prompt, /independent work.*wait_subagents/i);
+  assert.match(prompt, /Existing checklist/);
+});
+
 test("providerModeInstruction gates collaboration hints on live activeSubagents, capacity, and allSubagentsSettled", () => {
   const activeInstruction = providerRequest.providerModeInstruction({
     payload: {
@@ -11467,9 +12092,29 @@ test("providerModeInstruction gates collaboration hints on live activeSubagents,
     hasWaitSubagents: true,
   });
   assert.match(activeInstruction, /Reviewer A \(review-a\) \[paths: src\/a\.ts, src\/b\.ts\]: Inspect module A/);
-  assert.match(activeInstruction, /continue independent parent work/i);
-  assert.match(activeInstruction, /name the child handle and describe that blocked action in dependency/i);
-  assert.match(activeInstruction, /Child-request capacity is currently 0/i);
+  assert.match(activeInstruction, /read-only Reviewer A/);
+  const paths = Array.from({ length: 23 }, (_, i) => `src/components/section-${i}/implementation.ts`);
+  const goal = "Trace the public API and report any missing registrations.";
+  const activeScope = providerRequest.providerModeInstruction({
+    payload: {
+      mode: "execute",
+      activeSubagents: [{ id: "api", allowedPaths: paths, objective: goal }],
+    },
+  }, "", { hasMutation: true, hasWaitSubagents: true });
+  assert.ok(activeScope.includes(paths.join(", ")), "show the admitted paths without splitting an entry");
+  assert.ok(activeScope.includes(goal), "a long scope must not crowd out the child's objective");
+  const staged = providerRequest.providerModeInstruction({
+    payload: { mode: "execute", activeSubagents: [{ id: "worker-a", name: "worker-a", accessMode: "write" }] },
+  }, "", { hasMutation: true, hasWaitSubagents: true });
+  assert.match(staged, /staged edit worker-a/);
+  assert.doesNotMatch(staged, /worker-a \(worker-a\)/);
+  assert.match(activeInstruction, /independent work.*wait_subagents.*only/i);
+  assert.match(activeInstruction, /optional read-only.*subagent_ids.*dependency/i);
+  const wait = executionToolDefinitions.runtimeV2ToolDefinitions().find(tool => tool.function.name === "wait_subagents");
+  assert.match(wait.function.description, /可选只读.*subagent_ids.*dependency/);
+  assert.doesNotMatch(wait.function.parameters.properties.subagent_ids.description, /omit to wait for all/i);
+  assert.deepEqual(wait.function.parameters.required, [], "ordinary waits may still join all required tasks");
+  assert.match(activeInstruction, /No child slots available/i);
   assert.doesNotMatch(activeInstruction, /explicitly prefers collaboration/i);
   assert.doesNotMatch(activeInstruction, /All spawned subagents have finished/i);
 
@@ -11480,6 +12125,7 @@ test("providerModeInstruction gates collaboration hints on live activeSubagents,
       remainingSubagentCapacity: 2,
       allSubagentsSettled: true,
       activeSubagents: [],
+      delegationSourceTargets: [{ path: "earlier-source.ts" }],
     },
   }, "", {
     hasReadFile: true,
@@ -11488,9 +12134,10 @@ test("providerModeInstruction gates collaboration hints on live activeSubagents,
     hasWaitSubagents: true,
   });
   assert.doesNotMatch(settledInstruction, /Child work is active/i, "stabilized wait_subagents schema alone must not claim child work is active");
-  assert.match(settledInstruction, /All spawned subagents have finished and settled; no active subagents remain/i);
-  assert.match(settledInstruction, /Do NOT call wait_subagents again/i);
+  assert.match(settledInstruction, /No active subagents remain.*use relevant findings directly/i);
+  assert.doesNotMatch(settledInstruction, /call wait_subagents|must.*verify each/i);
   assert.match(settledInstruction, /2 free child request slots/i);
+  assert.doesNotMatch(settledInstruction, /prefers collaboration|delegate independent work early|spawn_subagent alongside|earlier-source.ts/i);
 });
 
 test("executionSchedulerPort logs rejected spawns in catch, returns empty on wait with no active children, and writes batch-settled anchor on finalJoin", async () => {
@@ -11530,7 +12177,7 @@ test("executionSchedulerPort logs rejected spawns in catch, returns empty on wai
   await assert.rejects(
     port.prepareSchedule({
       command: {
-        idempotencyKey: "schedule-over-six-paths",
+        idempotencyKey: "schedule-over-limit",
         kind: "schedule_subagents",
         phase: "observing",
         run,
@@ -11539,13 +12186,13 @@ test("executionSchedulerPort logs rejected spawns in catch, returns empty on wai
           maxActiveSubagents: 2,
           arguments: {
             task_key: "over-limit-scope",
-            objective: "Inspect seven files",
-            required_paths: "a.ts,b.ts,c.ts,d.ts,e.ts,f.ts,g.ts",
+            objective: "Inspect the selected files",
+            required_paths: Array.from({ length: 20 }, (_, i) => "src/" + "a".repeat(200) + i + ".ts").join(","),
           },
         },
       },
     }),
-    /at most 6 narrow workspace-relative paths/i,
+    /4000 characters/i,
   );
   const rejectedLog = logged.find((entry) =>
     entry.name === "runtime_v2_subagent_schedule_rejected"
@@ -11554,7 +12201,7 @@ test("executionSchedulerPort logs rejected spawns in catch, returns empty on wai
   assert.equal(rejectedLog.payload.turnId, run.turnId);
   assert.equal(rejectedLog.payload.runId, run.runId);
   assert.equal(rejectedLog.payload.scopeKey, "over-limit-scope");
-  assert.match(rejectedLog.payload.reason, /at most 6 narrow workspace-relative paths/i);
+  assert.match(rejectedLog.payload.reason, /4000 characters/i);
 
   const waitEvents = await port.execute({
     command: {
@@ -11645,8 +12292,8 @@ test("executionSchedulerPort logs rejected spawns in catch, returns empty on wai
   );
   assert.ok(batchAnchor, "finalJoin without toolCallId must write subagent-batch-settled anchor");
   assert.match(String(batchAnchor.content), /Total settled subagents: 2 \(completed: 1, degraded: 1\)/);
-  assert.match(String(batchAnchor.content), /review-a \[src\/a\.ts\]: completed/);
-  assert.match(String(batchAnchor.content), /review-b \[src\/b\.ts\]: degraded/);
+  assert.match(String(batchAnchor.content), /child-ok \[src\/a\.ts\]: completed/);
+  assert.match(String(batchAnchor.content), /child-deg \[src\/b\.ts\]: degraded/);
   assert.match(String(batchAnchor.content), /No active subagents remain/i);
 });
 
@@ -11708,6 +12355,26 @@ test("buildRuntimeV2DecisionView preserves prior substantive audit across cancel
   assert.match(rendered, /DataConfigManager 忙等/);
   assert.match(rendered, /cross-turn grounding/);
   assert.ok(view.some((m) => m.tool_call_id === "call-tasks"), "latest update_tasks receipt must survive decision projection");
+});
+
+test("post-write receipts distinguish missing text from a full write without copying internal hashes", () => {
+  const { applyRuntimeV2PostWriteSourceReceipt: receipt } = loadTs(path.join(
+    workspaceRoot, "src/store/runtimeV2/executionMutationRejection.ts",
+  ));
+  const evidence = ["a", "b"].map(name => ({
+    kind: "mutation", target: `src/${name}.ts`, version: `sha256-${name.repeat(64)}`,
+  }));
+  const project = (toolName, items = evidence) => receipt({
+    toolName, output: "done", consoleReceipt: "done",
+    completion: { type: "tool.completed", status: "succeeded", effectKind: "workspace_change", evidence: items },
+  });
+  const patch = project("apply_patch");
+  assert.equal(patch.modelReceiptText.match(/read_file/g)?.length, 1);
+  assert.doesNotMatch(patch.modelReceiptText, /sha256-/);
+  assert.deepEqual(patch.completion.evidence, evidence);
+  assert.match(project("replace_in_file", [evidence[0]]).modelReceiptText, /read_file/);
+  assert.equal(project("write_file", [evidence[0]]).modelReceiptText, "done");
+  assert.equal(project("apply_patch", [{ ...evidence[0], version: "deleted" }]).modelReceiptText, "done");
 });
 
 test("post-write replace_in_file window grants follow-up lease on same target and preserves sibling file leases", () => {

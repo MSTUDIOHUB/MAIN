@@ -8,12 +8,14 @@ import type { PlanDocumentRef, SavePlanDocumentInput } from "./planDocuments";
 export type { PlanDocumentOwner, PlanDocumentRef, PlanDocumentScope, SavePlanDocumentInput } from "./planDocuments";
 import type { GithubSkillSource } from "./githubSkillSource";
 import type { WebSearchProvider } from "./networkRead";
-import { serializeRuntimeV2CheckpointMap } from "./runtime-v2/checkpoint";
+import { normalizeRuntimeV2Checkpoint, serializeRuntimeV2CheckpointMap } from "./runtime-v2/checkpoint";
+import { isRuntimeV2TurnTerminallyClosed } from "./runtime-v2/terminal";
 import { mergeRuntimeV2CheckpointMaps } from "./runtime-v2/checkpointMerge";
 import { redactTerminalCredentials } from "./terminalCredentials";
 import { resolveSessionWorkspaceKey } from "./sessionTypes";
 import type { WorkspaceInstructionReceipt } from "./workspaceInstruction";
 import { normalizeWorkspaceInstructionLedger } from "../store/workspaceTurnQueue";
+import { reconcileRecoveredWorkspacePlaceholders } from "../store/workspaceInstructionRecovery";
 import {
   createProjectSessionMutationCoordinator,
   isProjectSessionAdmissionProjectionOwned,
@@ -195,6 +197,27 @@ function projectSessionSaveNeedsTranscriptBase(session: unknown): boolean {
     projectSessionTranscriptRows(runtime?.conversationTurns).length === 0;
 }
 
+/** A non-empty cached transcript can still be older than a completed
+ * workspace Turn. Only fetch its full base when a verified, same-epoch tail
+ * is absent. Normal full saves and intentional Session resets stay cheap. */
+function missingTerminalTail(session: any, checkpoints: unknown, workspace?: string) {
+  const epoch = session?.planLifecycleEpoch ?? session?.runtimeSnapshot?.planLifecycle?.sessionEpoch;
+  if (!epoch || !workspace || !isProjectSessionObject(checkpoints) || projectSessionTranscriptIsPartial(session)) return;
+  const turns = projectSessionTranscriptRows(session?.runtimeSnapshot?.conversationTurns);
+  if (!turns.length) return;
+  const ids = new Set(turns.map(row => row?.id));
+  const latest = turns.reduce((time, turn) => Math.max(time, Number(turn?.createdAt) || 0), 0);
+  const workspaceKey = resolveSessionWorkspaceKey(workspace);
+  for (const [turnId, record] of Object.entries(checkpoints)) {
+    if (ids.has(turnId) || !(record?.events?.[0]?.at > latest)) continue;
+    const checkpoint = normalizeRuntimeV2Checkpoint(record, {
+      turnId, workspaceKey, sessionKey: `${workspaceKey}:${session.id}`, sessionEpoch: epoch,
+    });
+    if (checkpoint && checkpoint.aggregate.run?.identity.parentRunId === null &&
+        isRuntimeV2TurnTerminallyClosed(checkpoint.aggregate)) return checkpoint.owner;
+  }
+}
+
 export function prepareProjectSessionSnapshotForSave(session: any, existing: unknown, workspace?: string): any {
   const incoming = isProjectSessionObject(session) ? session : {};
   const current = isProjectSessionObject(existing) ? existing : {};
@@ -206,9 +229,36 @@ export function prepareProjectSessionSnapshotForSave(session: any, existing: unk
     : null;
   const incomingMessages = projectSessionTranscriptRows(incoming.messages);
   const incomingTurns = projectSessionTranscriptRows(incomingRuntime?.conversationTurns);
-  const existingMessages = projectSessionTranscriptRows(current.messages);
-  const existingTurns = projectSessionTranscriptRows(currentRuntime?.conversationTurns);
   const partial = projectSessionTranscriptIsPartial(incoming);
+  const scope = workspace ?? incoming.workspaceRoot ?? current.workspaceRoot;
+  const sessionId = projectSessionTranscriptRowId(incoming);
+  const sessionKey = typeof scope === "string" && sessionId
+    ? `${resolveSessionWorkspaceKey(scope)}:${sessionId}`
+    : incomingRuntime?.planLifecycle?.sessionKey;
+  const sessionEpoch = incoming.planLifecycleEpoch ?? incomingRuntime?.planLifecycle?.sessionEpoch;
+  // Reconcile the saved base before merging by ID. Otherwise a paged save can
+  // resurrect a retired placeholder and overwrite the block that owned its ID.
+  const base = {
+    ...currentRuntime,
+    taskFlow: projectSessionTranscriptRows(current.messages),
+    conversationTurns: projectSessionTranscriptRows(currentRuntime?.conversationTurns),
+  };
+  const existingTranscript = partial && typeof sessionKey === "string" && typeof sessionEpoch === "string"
+    ? reconcileRecoveredWorkspacePlaceholders(base, sessionKey, sessionEpoch) : base;
+  const existingMessages = projectSessionTranscriptRows(existingTranscript.taskFlow);
+  const existingTurns = projectSessionTranscriptRows(existingTranscript.conversationTurns);
+  const missing = missingTerminalTail(incoming, currentRuntime?.runtimeV2Checkpoints, scope);
+  if (missing && existingTurns.some(turn => turn.id === missing.turnId && turn.clientSubmissionId === missing.clientSubmissionId) &&
+      existingMessages.some(row => row.turnId === missing.turnId && row.visibility === "assistant_final") &&
+      incomingTurns.every(turn => existingTurns.some(saved => saved.id === turn.id))) {
+    // Preserve the whole newer projection including receipt IDs, not just
+    // the checkpoint. Still reject divergent histories through the usual merge.
+    return { ...incoming, ...current, runtimeSnapshot: { ...currentRuntime,
+      runtimeV2Checkpoints: serializeRuntimeV2CheckpointMap(mergeRuntimeV2CheckpointMaps(
+        currentRuntime?.runtimeV2Checkpoints, incomingRuntime?.runtimeV2Checkpoints,
+      )),
+    } };
+  }
 
   let messages = partial
     ? mergeProjectSessionTranscriptRows(existingMessages, incomingMessages)
@@ -229,12 +279,6 @@ export function prepareProjectSessionSnapshotForSave(session: any, existing: unk
     taskFlow: messages,
     conversationTurns: turns,
   };
-  const scope = workspace ?? incoming.workspaceRoot ?? current.workspaceRoot;
-  const sessionId = projectSessionTranscriptRowId(incoming);
-  const sessionKey = typeof scope === "string" && sessionId
-    ? `${resolveSessionWorkspaceKey(scope)}:${sessionId}`
-    : incomingRuntime?.planLifecycle?.sessionKey;
-  const sessionEpoch = incoming.planLifecycleEpoch ?? incomingRuntime?.planLifecycle?.sessionEpoch;
   if (typeof sessionKey === "string" && typeof sessionEpoch === "string") {
     const returned = [
       ...returnedWorkspaceInstructions(currentRuntime?.workspaceInstructionLedger, sessionKey, sessionEpoch),
@@ -1057,6 +1101,7 @@ export interface SystemMemoryInfo {
   available_gb: number;
   total_bytes: number;
   available_bytes: number;
+  pressure_level?: "normal" | "warning" | "critical";
 }
 
 export function getSystemMemory(): Promise<SystemMemoryInfo> {
@@ -1210,6 +1255,10 @@ export function getFileMetadata(path: string, workspace?: string): Promise<FileM
   return invoke<FileMetadata>("get_file_metadata", { path, workspace });
 }
 
+export function observeWorktreeVersions(workspace: string, paths: readonly string[]): Promise<readonly (readonly [string, string])[]> {
+  return invoke("observe_worktree_versions", { workspace, paths });
+}
+
 export function observeWorktreeAbsence(workspace: string, paths: readonly string[]): Promise<readonly string[]> {
   return invoke("observe_worktree_absence", { workspace, paths });
 }
@@ -1253,8 +1302,8 @@ export function inspectUnitySourceFragment(workspace: string): Promise<boolean> 
   return invoke("inspect_unity_source_fragment", { workspace });
 }
 
-export function writeFile(path: string, content: string, workspace?: string): Promise<void> {
-  return invoke<void>("write_file", { path, content, workspace });
+export function writeFile(path: string, content: string, workspace?: string, expectedVersion?: string): Promise<void> {
+  return invoke<void>("write_file", { path, content, workspace, ...(expectedVersion ? { expectedVersion } : {}) });
 }
 
 export function writeFileCreateNew(path: string, content: string, workspace?: string): Promise<void> {
@@ -1453,6 +1502,10 @@ export function saveProjectSession(
           ...(cachedLedger.returnedInstructions.length > 0 ? { workspaceInstructionLedger: cachedLedger.returnedInstructions } : {}),
           ...(cachedLedger.workspaceTurnQueue !== undefined ? { workspaceTurnQueue: cachedLedger.workspaceTurnQueue } : {}),
         } };
+      }
+      if (!existingSession?.messages?.length &&
+          missingTerminalTail(session, existingSession?.runtimeSnapshot?.runtimeV2Checkpoints, workspace)) {
+        existingSession = await invoke<any>("load_project_session", { workspace, sessionId });
       }
       const storageRevision = mayAdvanceQueuedRevision
         ? reconciledStorageRevision ??
@@ -1801,12 +1854,19 @@ export function runCommand(
     workspace,
     permissionApproval,
     workingDirectory,
-  }).then(output => ({
-    ...output,
-    command: redactTerminalCredentials(output.command),
-    stdout: redactTerminalCredentials(output.stdout),
-    stderr: redactTerminalCredentials(output.stderr),
-  }));
+  }).then(output => {
+    // A serialized receipt would spread into character keys, losing the
+    // exit status and bypassing redaction of the original streams.
+    if (!output || typeof output !== "object" || Array.isArray(output)) {
+      throw new Error("INVALID_COMMAND_RECEIPT: run_command expected a structured result.");
+    }
+    return {
+      ...output,
+      command: redactTerminalCredentials(output.command),
+      stdout: redactTerminalCredentials(output.stdout),
+      stderr: redactTerminalCredentials(output.stderr),
+    };
+  });
 }
 
 export function browserEvaluate(

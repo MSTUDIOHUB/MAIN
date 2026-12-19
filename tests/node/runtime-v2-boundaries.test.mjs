@@ -171,7 +171,8 @@ test("Runtime v2 Execute accepts natural final text only through real command re
   assert.match(coreSource, /isRuntimeV2ReadOnlyToolName/);
   assert.match(coreSource, /deriveRuntimeV2ExecutionContract\(aggregate\)/);
   assert.match(coreSource, /mutationCount > 0/);
-  assert.match(coreSource, /every\(\(result\) => result\.settled\)/);
+  assert.match(coreSource, /attempts\.find\(result => !result\.settled\)/);
+  assert.match(coreSource, /allSettled = closed && !unsettled/);
   assert.doesNotMatch(coreSource, /\["execute", "validate", "conclude"\]/);
   assert.match(coreSource, /event\.result\.toolCalls\.length/);
   assert.match(coreSource, /event\.result\.diagnostics\.length/);

@@ -1,5 +1,8 @@
 import type { AppConfig } from "./appTypes";
-import { getModelLaneCapacityObservation } from "./modelLaneCoordinator";
+import type { RuntimeV2CheckpointMap } from "./runtime-v2/checkpoint";
+import { projectSubagentFindings } from "./subagentFindings";
+import { subagentDisplayName } from "./subagentDisplayName";
+import { getModelLaneCapacityObservation, type ModelLaneCapacityObservation } from "./modelLaneCoordinator";
 export type { SubagentDelegationPreference } from "./turnIntake";
 import { appendRuntimeEvent, withEventSchema, type MainThreadEvent } from "./turnEvents";
 import { type CollaborationAccessMode, type CollaborationWorkItemV1 } from "./collaborationWorkItems";
@@ -135,7 +138,18 @@ export type SubagentRunPatch = Partial<Pick<
   | "progress"
 >>;
 
+export interface SubagentFinding {
+  readonly ref?: string;
+  readonly statement: string;
+  readonly paths: readonly string[];
+  readonly severity?: "blocking" | "advisory";
+}
+
 export interface SubagentRunRecord extends SubagentRunSnapshot {
+  /** Derived only for the panel, never serialized in SubagentRunSnapshot. */
+  findings: readonly SubagentFinding[];
+  readPaths: readonly string[];
+  adoptedFindingRefs: readonly string[];
   activities: SubagentActivity[];
   /** Child-owned evidence proven by a structured closure or hand-back event. */
   childEvidenceCount: number;
@@ -145,6 +159,8 @@ export interface SubagentRunRecord extends SubagentRunSnapshot {
   deliveredCount: number;
   /** Reserved for an explicit parent-adoption receipt; absence stays zero. */
   adoptedCount: number;
+  /** Distinct findings referenced by the parent's adoption receipts for this child. */
+  adoptedFindingCount: number;
   /** Runtime-owned terminal cause. Mutable model/status prose is not used. */
   terminalReason?: {
     code: string;
@@ -153,6 +169,7 @@ export interface SubagentRunRecord extends SubagentRunSnapshot {
 }
 
 export interface SubagentCapacityPolicy {
+  subagentCapacityReason?: ModelLaneCapacityObservation["subagentCapacityReason"];
   laneKey: string;
   profile: "local" | "cloud";
   provider: string;
@@ -374,6 +391,7 @@ export function resolveSubagentCapacityPolicy(
     // not advertise a child merely to transfer the parent's critical path to
     // another context and then make the parent wait for the same model.
     maxActiveRequests: observed.maxActiveSubagents,
+    ...(observed.subagentCapacityReason ? { subagentCapacityReason: observed.subagentCapacityReason } : {}),
     maxBurstActiveRequests: observed.maxActiveSubagents,
     maxConcurrentChildren: observed.maxActiveSubagents,
   };
@@ -423,8 +441,12 @@ function eventMatchesProjectedSubagent(
   return true;
 }
 
-export function projectSubagentRuns(events: readonly MainThreadEvent[]): SubagentRunRecord[] {
+export function projectSubagentRuns(
+  events: readonly MainThreadEvent[],
+  checkpoints?: Readonly<RuntimeV2CheckpointMap>,
+): SubagentRunRecord[] {
   const records = new Map<string, SubagentRunRecord>();
+  const adoptedFindings = new Map<string, Set<string>>();
 
   for (const event of events) {
     if (event.type === "subagent.created") {
@@ -443,11 +465,16 @@ export function projectSubagentRuns(events: readonly MainThreadEvent[]): Subagen
       ) continue;
       const created = {
         ...event.subagent,
+        name: subagentDisplayName(event.subagent),
         activities: [],
         childEvidenceCount: 0,
         returnedCount: 0,
         deliveredCount: 0,
         adoptedCount: 0,
+        adoptedFindingCount: 0,
+        adoptedFindingRefs: [],
+        findings: [],
+        readPaths: [],
         terminalReason: undefined,
       } satisfies SubagentRunRecord;
       records.set(
@@ -477,6 +504,10 @@ export function projectSubagentRuns(events: readonly MainThreadEvent[]): Subagen
         returnedCount: current.returnedCount,
         deliveredCount: current.deliveredCount,
         adoptedCount: current.adoptedCount,
+        adoptedFindingCount: current.adoptedFindingCount,
+        adoptedFindingRefs: current.adoptedFindingRefs,
+        findings: current.findings,
+        readPaths: current.readPaths,
         terminalReason: current.terminalReason,
       };
       records.set(
@@ -539,9 +570,19 @@ export function projectSubagentRuns(events: readonly MainThreadEvent[]): Subagen
       ) {
         continue;
       }
+      // A single evidence item can support several findings, and multiple
+      // parent responses can cite the same finding again.
+      if (Array.isArray(event.findingRefs) && event.findingRefs.length) {
+        const refs = adoptedFindings.get(event.subagentId) ?? new Set<string>();
+        for (const ref of event.findingRefs) {
+          if (typeof ref === "string" && ref.trim()) refs.add(ref.trim());
+        }
+        adoptedFindings.set(event.subagentId, refs);
+      }
       records.set(event.subagentId, {
         ...current,
         adoptedCount: current.adoptedCount + 1,
+        adoptedFindingCount: adoptedFindings.get(event.subagentId)?.size ?? 0,
         updatedAt: Math.max(current.updatedAt, event.timestampMs),
       });
       continue;
@@ -600,9 +641,16 @@ export function projectSubagentRuns(events: readonly MainThreadEvent[]): Subagen
 
     if (event.type === "subagent.dismissed") {
       records.delete(event.subagentId);
+      adoptedFindings.delete(event.subagentId);
     }
   }
 
+  for (const record of records.values()) {
+    const refs = adoptedFindings.get(record.id);
+    if (refs) record.adoptedFindingRefs = [...refs];
+    const checkpoint = checkpoints?.[record.parentTurnId];
+    if (checkpoint) projectSubagentFindings(record, checkpoint);
+  }
   return [...records.values()].sort((a, b) => a.createdAt - b.createdAt);
 }
 

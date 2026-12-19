@@ -1,14 +1,15 @@
 import type { TurnAggregateV1 } from "./aggregate";
 import { sha256Hex } from "../sha256";
+import { normalizeSubagentLists } from "../toolCallNormalization";
 import { normalizeValidationWorkspaceCwd } from "../validationContract";
-import { RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN, type RuntimeV2EvidenceReference } from "./contracts";
+import { RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN, type RuntimeV2Command, type RuntimeV2EvidenceReference } from "./contracts";
 import { deriveRuntimeV2ExecutionContractRevisions } from "./executionContract";
 import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
-import { runtimeV2PendingGuidance } from "./guidance";
+import { optionalImplementationTargets } from "./planSubagentAuthorization";
 import { comparableMutationVersion, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
 import {
   areRuntimeV2SubagentWriteScopesDisjoint,
-  RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS,
+  runtimeV2SubagentScopeFits,
   type RuntimeV2SubagentScopeCandidate,
 } from "./subagents";
 
@@ -19,6 +20,7 @@ export interface RuntimeV2OptionalDelegationScope extends RuntimeV2SubagentScope
   readonly proactiveKey: string;
   readonly primaryEvidence: readonly { readonly path: string; readonly id: string }[];
   readonly parentPaths: readonly string[];
+  readonly directContractReview?: RuntimeV2DirectContractReviewProof;
 }
 
 export interface RuntimeV2DelegationSourceTarget {
@@ -50,7 +52,7 @@ type RuntimeV2DirectContractReview = {
   };
 };
 
-/** An automatic review concerns one completed, versioned change. Pending work
+/** A contract review concerns one completed, versioned change. Pending work
  * in another contract item gives the parent room to advance independently. */
 export function runtimeV2DirectContractReviews(state: TurnAggregateV1): readonly RuntimeV2DirectContractReview[] {
   const runId = state.run?.identity.runId;
@@ -105,35 +107,6 @@ export function runtimeV2DirectContractReviews(state: TurnAggregateV1): readonly
   });
 }
 
-export function runtimeV2DirectContractReviewPayload(state: TurnAggregateV1, policy: {
-  readonly subagentPreference?: string;
-  readonly subagentCapacity?: number;
-  readonly subagentRequestMode?: "parallel" | "serialized";
-  readonly proactiveCollaboration?: RuntimeV2ProactiveCollaboration;
-}) {
-  const capacity = Math.floor(policy.subagentCapacity || 0);
-  const opportunity = policy.proactiveCollaboration;
-  if (policy.subagentPreference !== "preferred" || policy.subagentRequestMode !== "parallel" || capacity <= 0 ||
-    (state.phase !== "observing" && state.phase !== "acting") || runtimeV2PendingGuidance(state) ||
-    (opportunity && "reason" in opportunity && opportunity.reason === "insufficient_runway")) return;
-  const runId = state.run?.identity.runId;
-  const active = state.subagents.filter(job => job.parentRunId === runId && (job.status === "queued" || job.status === "running"));
-  if (active.length >= capacity) return;
-  const reviews = runtimeV2DirectContractReviews(state);
-  if (!reviews.length) return;
-  const attempted = new Set(state.events.flatMap(event => event.type === "command.scheduled" &&
-    event.command.kind === "schedule_subagents" && event.run.runId === runId ? [event.command.payload.proactiveKey] : []));
-  const review = reviews.find(({ proof, candidate }) => !attempted.has(candidate.proactiveKey) &&
-    !active.some(job => !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, [proof.target, proof.parentTarget])));
-  if (review) return {
-    scheduleOrigin: review.candidate.scheduleOrigin,
-    proactiveKey: review.candidate.proactiveKey,
-    directContractReview: review.proof,
-    maxActiveSubagents: capacity,
-    collaborationRequestMode: policy.subagentRequestMode,
-  };
-}
-
 function delegationScopes(value?: RuntimeV2ProactiveCollaboration): readonly RuntimeV2OptionalDelegationScope[] {
   return value && "candidate" in value ? [value.candidate, ...value.alternatives || []] : [];
 }
@@ -145,6 +118,9 @@ export function runtimeV2DelegationRequiresProposal(preference: string | undefin
 export function runtimeV2CanAdvertiseSubagentSpawn(payload: Readonly<Record<string, unknown>>): boolean {
   const requiresProposal = payload.collaborationRequiresProposal === true ||
     payload.collaborationRequiresProposal === undefined && payload.collaborationPreferred === true && payload.collaborationRequired !== true;
+  if (requiresProposal && payload.modelDelegationAllowed !== undefined) {
+    return payload.collaborationAllowed === true && payload.modelDelegationAllowed === true;
+  }
   return payload.collaborationAllowed === true && (!requiresProposal ||
     Array.isArray(payload.delegationHints) && payload.delegationHints.length > 0 ||
     Array.isArray(payload.delegationSourceTargets) && payload.delegationSourceTargets.length > 1);
@@ -174,7 +150,7 @@ function proposedList(value: unknown): readonly string[] {
   return typeof value === "string" ? [...new Set(value.split(/[,\n]/).map(item => item.trim()).filter(Boolean))] : [];
 }
 
-function requestPayloadForSpawn(state: TurnAggregateV1, toolCallId?: string) {
+function requestForSpawn(state: TurnAggregateV1, toolCallId?: string) {
   if (!toolCallId) return;
   const runId = state.run?.identity.runId;
   const response = [...state.events].reverse().find(event => event.type === "provider.responded" &&
@@ -182,22 +158,46 @@ function requestPayloadForSpawn(state: TurnAggregateV1, toolCallId?: string) {
   if (response?.type !== "provider.responded") return;
   const request = state.events.find(event => event.type === "command.scheduled" && event.run.runId === runId &&
     event.command.kind === "request_model" && event.command.idempotencyKey === response.idempotencyKey);
-  return request?.type === "command.scheduled" ? request.command.payload : undefined;
+  const call = response.result.toolCalls.find(item => item.id === toolCallId && item.name === "spawn_subagent");
+  if (request?.type === "command.scheduled" && call) return { request: request.command.payload, call };
 }
 
-/** A pending call from an older request can only inherit its exact offered hint. */
-function restoreLegacySourceProposal(input: {
-  readonly state: TurnAggregateV1;
-  readonly toolCallId?: string;
-  readonly args: Readonly<Record<string, unknown>>;
-  readonly targets: readonly RuntimeV2DelegationSourceTarget[];
-}): Readonly<Record<string, unknown>> {
-  const { state, toolCallId, args, targets } = input;
-  if (args.parent_paths !== undefined || typeof args.parent_work !== "string") return args;
-  const request = requestPayloadForSpawn(state, toolCallId);
-  if (!request || request.delegationSourceTargets !== undefined || !Array.isArray(request.delegationHints)) return args;
+/** Only the paths explicitly chosen in the original read proposal can
+ * combine fresh investigation with previously observed sources. */
+export function runtimeV2OfferedReadSources(
+  state: TurnAggregateV1, toolCallId: unknown, paths: readonly string[],
+): readonly Pick<RuntimeV2DelegationSourceTarget, "path" | "id">[] {
+  const origin = typeof toolCallId === "string" && requestForSpawn(state, toolCallId);
+  if (!origin || origin.request.modelDelegationAllowed !== true ||
+      !Array.isArray(origin.request.delegationSourceTargets)) return [];
+  const args = normalizeSubagentLists(origin.call.arguments);
+  if (!args || args.evidence_refs !== undefined || args.access_mode === "write" || args.task_kind === "implement") return [];
+  const selected = proposedList(args.required_paths);
+  if (selected.length !== paths.length || !selected.every(path => paths.includes(path))) return [];
+  return origin.request.delegationSourceTargets
+    .filter(target => selected.includes(target.path) && !target.parentOnly);
+}
 
+/** Resolve paths against the offer that produced this call, never newer evidence.
+ * The live ledger and the scheduler still check the selected IDs and versions. */
+function bindSourceProposal(
+  request: RuntimeV2Command["payload"] | undefined,
+  args: Readonly<Record<string, unknown>>,
+  targets: readonly RuntimeV2DelegationSourceTarget[],
+): Readonly<Record<string, unknown>> {
+  if (!request) return args;
   const paths = proposedList(args.required_paths);
+  if (Array.isArray(request.delegationSourceTargets)) {
+    if (request.modelDelegationAllowed !== true || args.evidence_refs !== undefined ||
+        args.access_mode === "write" || args.task_kind === "implement") return args;
+    const offered = new Map(request.delegationSourceTargets.filter(item => !item.parentOnly).map(({ path, id }) => [path, id]));
+    return paths.length && paths.every(path => offered.has(path))
+      ? { ...args, evidence_refs: paths.map(path => offered.get(path)).join("\n") }
+      : args;
+  }
+  // Older pending calls can only inherit their exact offered hint.
+  if (args.parent_paths !== undefined || typeof args.parent_work !== "string" ||
+      request.delegationSourceTargets !== undefined || !Array.isArray(request.delegationHints)) return args;
   const references = proposedList(args.evidence_refs);
   const allowed = proposedList(args.allowed_paths);
   const parentWork = args.parent_work;
@@ -230,17 +230,16 @@ function sourceDelegationProposal(input: {
   const parentPaths = proposedList(args.parent_paths);
   const allowed = input.allowed.length ? input.allowed : paths;
   const targets = new Map(input.targets.map(target => [target.path, target]));
-  if (!runId || !parentPaths.length) return reject("incomplete_proposal");
-  if (args.task_kind && args.task_kind !== "review") return reject("optional_requires_review_scope");
-  if (allowed.length > RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS || parentPaths.length > RUNTIME_V2_SUBAGENT_MAX_SCOPE_PATHS ||
-      !paths.every(path => allowed.includes(path))) return reject("invalid_source_scope");
-  if (!areRuntimeV2SubagentWriteScopesDisjoint(paths, parentPaths)) return reject("overlapping_parent_scope");
+  if (!runId || (args.parent_paths !== undefined && !parentPaths.length)) return reject("incomplete_proposal");
+  if (!paths.every(path => allowed.includes(path))) return reject("invalid_source_scope");
+  if (parentPaths.length && !areRuntimeV2SubagentWriteScopesDisjoint(paths, parentPaths)) return reject("overlapping_parent_scope");
   const scoped = [...new Set([...allowed, ...parentPaths])].map(path => targets.get(path));
   const primary = [...paths].sort().map(path => targets.get(path));
   if (!scoped.every(target => target !== undefined) || !primary.every(target => target !== undefined) ||
-      primary.length !== references.length || primary.some(target => target.parentOnly || !references.includes(target.id))) {
+      primary.length !== references.length || primary.some(target => !references.includes(target.id))) {
     return reject("source_evidence_mismatch");
   }
+  if (primary.some(target => target.parentOnly)) return reject("already_delegated");
   const scopeVersion = primary.map(({ path, version }) => [path, version]);
   const scopeKey = `proactive-v2:review:${sha256Hex(JSON.stringify([["source_review"], scopeVersion]))}`;
   const proactiveKey = sha256Hex(JSON.stringify([runId, scopeKey]));
@@ -261,16 +260,55 @@ function sourceDelegationProposal(input: {
       ...args,
       allowed_paths: allowed.join("\n"),
       required_paths: paths.join("\n"),
-      parent_paths: parentPaths.join("\n"),
+      ...(parentPaths.length ? { parent_paths: parentPaths.join("\n") } : {}),
       task_key: scopeKey,
-      task_kind: "review",
+      // Matching a source version supplies evidence, not a formal review mandate.
+      task_kind: args.task_kind ?? "explore",
       access_mode: "read",
     },
   };
 }
 
-/** A preferred turn may send a concrete proposal through spawn_subagent. The
- * decision binds its primary targets to a live, independent ledger scope. */
+/** The child can collect its own first evidence. No source receipt or write
+ * capability is inferred from the model's proposed paths. */
+function modelReadProposal(
+  state: TurnAggregateV1, args: Readonly<Record<string, unknown>>,
+  paths: readonly string[], allowed: readonly string[], versionedTargets: readonly string[],
+  observed: readonly RuntimeV2DelegationSourceTarget[],
+) {
+  const reject = (reason: string) => ({ optionalDelegationRejected: reason });
+  const runId = state.run?.identity.runId;
+  if (!runId) return reject("optional_requires_read_scope");
+  const parent = proposedList(args.parent_paths);
+  const scope = allowed.length ? allowed : paths;
+  if ([...paths, ...allowed, ...parent].some(path => path === "." || path.length > 1024 ||
+      /[*?`'"]/.test(path) || normalizeValidationWorkspaceCwd(path) !== path) ||
+      !paths.every(path => scope.includes(path))) return reject("invalid_source_scope");
+  if (parent.length && !areRuntimeV2SubagentWriteScopesDisjoint(paths, parent)) return reject("overlapping_parent_scope");
+  const primary = paths.map(path => path.toLowerCase()).sort();
+  const scopeKey = `model-read:${sha256Hex(JSON.stringify(primary))}`;
+  const proactiveKey = sha256Hex(JSON.stringify([runId, scopeKey]));
+  const jobs = state.subagents.filter(job => job.parentRunId === runId);
+  if (jobs.some(job => job.scopeKey === scopeKey || (job.status !== "queued" && job.status !== "running" &&
+      !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, scope)))) return reject("already_delegated");
+  if (jobs.some(job => (job.status === "queued" || job.status === "running") &&
+      !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, [...scope, ...parent]))) return reject("overlapping_scope");
+  const fresh = scope.filter(path => !observed.some(item => item.path === path));
+  if (versionedTargets.length && !areRuntimeV2SubagentWriteScopesDisjoint(versionedTargets, fresh)) {
+    return reject("source_evidence_mismatch");
+  }
+  return {
+    proactiveKey,
+    ...(observed.length ? { optionalSourceVersions: observed } : {}),
+    arguments: {
+      ...args, task_key: scopeKey, task_kind: args.task_kind ?? "explore", access_mode: "read",
+      required_paths: paths.join("\n"), allowed_paths: scope.join("\n"),
+    },
+  };
+}
+
+/** A proposal may start fresh investigation, or select a versioned review
+ * from the ledger. Supplied references must always match the latter. */
 export function runtimeV2OptionalDelegationProposal(input: {
   readonly state: TurnAggregateV1;
   readonly collaboration?: RuntimeV2ProactiveCollaboration;
@@ -279,22 +317,78 @@ export function runtimeV2OptionalDelegationProposal(input: {
 }): Readonly<Record<string, unknown>> {
   const reject = (reason: string) => ({ optionalDelegationRejected: reason });
   if (!input.collaboration) return reject("no_independent_scope");
-  if ("reason" in input.collaboration) return reject(input.collaboration.reason);
+  if ("reason" in input.collaboration && input.collaboration.reason !== "no_independent_scope") return reject(input.collaboration.reason);
+  const normalized = normalizeSubagentLists(input.arguments);
+  if (!normalized) return reject("invalid_source_scope");
+  const request = requestForSpawn(input.state, input.toolCallId)?.request;
   const args = "sourceTargets" in input.collaboration
-    ? restoreLegacySourceProposal({ state: input.state, toolCallId: input.toolCallId,
-        args: input.arguments, targets: input.collaboration.sourceTargets })
-    : input.arguments;
+    ? bindSourceProposal(request, normalized, input.collaboration.sourceTargets)
+    : normalized;
   const paths = proposedList(args.required_paths);
   const allowed = proposedList(args.allowed_paths);
   const references = proposedList(args.evidence_refs);
   const deliverable = typeof args.success_criteria === "string" ? args.success_criteria.trim() : "";
   const parentWork = typeof args.parent_work === "string" ? args.parent_work.trim() : "";
-  if (!paths.length || !references.length || !deliverable || !parentWork ||
-      typeof args.objective !== "string" || !args.objective.trim()) return reject("incomplete_proposal");
-  if (args.access_mode === "write" || args.task_kind === "implement") return reject("optional_requires_read_scope");
+  if (!paths.length || typeof args.objective !== "string" || !args.objective.trim()) return reject("incomplete_proposal");
+  if (args.access_mode === "write" || args.task_kind === "implement") {
+    if (!parentWork) return reject("incomplete_proposal");
+    if (request?.modelImplementationAllowed !== true || request.modelDelegationAllowed !== true ||
+        !runtimeV2CanAdvertiseSubagentSpawn(request) || !["execute", "validate"].includes(String(request.mode))) {
+      return reject("optional_requires_read_scope");
+    }
+    if (args.implementation_operation === undefined) return reject("missing_implementation_operation");
+    const [target] = paths;
+    const matches = optionalImplementationTargets(input.state).filter(item =>
+      item.target === target && item.operation === args.implementation_operation);
+    if (args.access_mode !== "write" || args.task_kind !== "implement" ||
+        typeof args.implementation_plan !== "string" || !args.implementation_plan.trim() ||
+        paths.length !== 1 || !target || normalizeValidationWorkspaceCwd(target) !== target ||
+        /[*?`'"]/.test(target) || allowed.some(path => path !== target) || matches.length !== 1) {
+      return reject("invalid_implementation_scope");
+    }
+    // Only a unique single-file item can supply its own acceptance criterion.
+    // Never infer an operation, write permission or parent work from a hint.
+    const criterion = deliverable || (args.success_criteria === undefined && matches[0].assignment?.expectedOutcome);
+    if (!criterion) return reject("incomplete_proposal");
+    const parent = proposedList(args.parent_paths);
+    if (parent.some(path => normalizeValidationWorkspaceCwd(path) !== path) ||
+        (parent.length && !areRuntimeV2SubagentWriteScopesDisjoint(paths, parent))) return reject("overlapping_parent_scope");
+    // The choice is optional, but an admitted writer owns a real dependency.
+    // Never mark it with the disposable proactiveKey used by advisory readers.
+    return { optionalImplementation: true, arguments: {
+      ...args, task_key: `model-write:${sha256Hex(JSON.stringify([args.implementation_operation, target]))}`,
+      required_paths: target, allowed_paths: target, success_criteria: criterion,
+    } };
+  }
+  const kind = args.task_kind ?? "explore";
+  if (typeof kind !== "string" || !["explore", "review", "validate"].includes(kind) ||
+      (args.access_mode !== undefined && args.access_mode !== "read")) return reject("optional_requires_read_scope");
+  if ([paths, allowed, proposedList(args.parent_paths)].some(list => !runtimeV2SubagentScopeFits(list))) {
+    return reject("subagent_path_limit_exceeded");
+  }
+  if (!references.length) {
+    if (!request || request.modelDelegationAllowed !== true || !runtimeV2CanAdvertiseSubagentSpawn(request)) return reject("incomplete_proposal");
+    // Do not let a missing citation turn an offered version-bound task into
+    // an unrestricted investigation, even when the offer changed mid-batch.
+    const versionedTargets = [
+      ...("sourceTargets" in input.collaboration ? input.collaboration.sourceTargets.map(target => target.path) : []),
+      ...(Array.isArray(request.delegationSourceTargets) ? request.delegationSourceTargets.map(target => target.path) : []),
+      ...delegationScopes(input.collaboration).flatMap(scope => scope.primaryEvidence.map(item => item.path)),
+      ...(Array.isArray(request.delegationHints) ? request.delegationHints.flatMap(hint =>
+        hint.primaryEvidence.map((item: { path: string }) => item.path)) : []),
+    ];
+    const current = "sourceTargets" in input.collaboration ? input.collaboration.sourceTargets : [];
+    const offered = args.evidence_refs === undefined && !allowed.length && !args.parent_paths
+      ? runtimeV2OfferedReadSources(input.state, input.toolCallId, paths) : [];
+    const observed = current.filter(item => !item.parentOnly &&
+      offered.some(source => source.path === item.path && source.id === item.id));
+    return modelReadProposal(input.state, args, paths, allowed, versionedTargets, observed);
+  }
+  if ("reason" in input.collaboration) return reject(input.collaboration.reason);
   if ("sourceTargets" in input.collaboration) {
     return sourceDelegationProposal({ state: input.state, targets: input.collaboration.sourceTargets, args, paths, allowed, references });
   }
+  if (!deliverable || !parentWork) return reject("incomplete_proposal");
   const matchesProposal = (candidate: Pick<RuntimeV2OptionalDelegationScope, "taskKind" | "primaryEvidence" | "allowedPaths">) =>
     (!args.task_kind || args.task_kind === candidate.taskKind) && candidate.primaryEvidence.length === paths.length &&
     candidate.primaryEvidence.every(evidence => paths.includes(evidence.path) &&
@@ -302,7 +396,6 @@ export function runtimeV2OptionalDelegationProposal(input: {
     references.every(ref => candidate.primaryEvidence.some(evidence => ref === evidence.id || ref === evidence.path)) &&
     allowed.every(path => candidate.allowedPaths.includes(path)) &&
     candidate.allowedPaths.length > 0 && (!allowed.length || paths.every(path => allowed.includes(path)));
-  const request = input.state.phase === "planning" ? requestPayloadForSpawn(input.state, input.toolCallId) : undefined;
   const offered = request?.mode === "plan" ? runtimeV2PlanDelegationHints(request.delegationHints) : null;
   const offeredScope = offered?.find(matchesProposal);
   if (offered && !offeredScope) return {
@@ -320,6 +413,10 @@ export function runtimeV2OptionalDelegationProposal(input: {
       !areRuntimeV2SubagentWriteScopesDisjoint(job.allowedPaths, allowed.length ? allowed : paths))) return reject("overlapping_scope");
   return {
     proactiveKey: scope.proactiveKey,
+    ...(scope.directContractReview ? {
+      scheduleOrigin: RUNTIME_V2_DIRECT_CONTRACT_REVIEW_ORIGIN,
+      directContractReview: scope.directContractReview,
+    } : {}),
     arguments: {
       ...args,
       task_key: scope.scopeKey,

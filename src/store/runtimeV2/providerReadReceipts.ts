@@ -6,6 +6,7 @@ import {
   replayReadFileWindowFromResult,
 } from "../../lib/readFileWindow";
 import type { RuntimeV2NormalizedToolCall } from "../../lib/runtime-v2";
+import { getShellToolCwd, SHELL_EXECUTION_TOOLS } from "../../lib/toolExecutionContract";
 import { sha256Hex } from "../../lib/sha256";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
 import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
@@ -46,8 +47,15 @@ function structuralIdentity(value: unknown): string {
 export function runtimeV2ProviderToolCallIdentity(
   call: Pick<RuntimeV2NormalizedToolCall, "name" | "arguments">,
 ): string {
+  let args = call.arguments;
+  if (SHELL_EXECUTION_TOOLS.has(call.name)) {
+    // The approval purpose stays on the original call. Only execution
+    // inputs identify a shell retry, including stdin and the time limit.
+    const { description: _purpose, workdir: _alias, Cwd: _legacy, ...inputs } = args;
+    args = { ...inputs, cwd: getShellToolCwd(args) };
+  }
   return `runtime-v2-provider-action-sha256-${sha256Hex(
-    `${call.name}:${structuralIdentity(call.arguments)}`,
+    `${call.name}:${structuralIdentity(args)}`,
   )}`;
 }
 
@@ -110,12 +118,7 @@ export function completedRuntimeV2ProviderToolCallIdentities(
     if (effects?.failedToolCallIds?.has(message.tool_call_id)) continue;
     const call = callsById.get(message.tool_call_id);
     if (!call) continue;
-    if (
-      call.name === "read_file" &&
-      effects?.invalidatedSourceReadToolCallIds?.has(message.tool_call_id)
-    ) {
-      continue;
-    }
+    if (effects?.invalidatedSourceReadToolCallIds?.has(message.tool_call_id)) continue;
     const mutationTargets = committedMutationTargets(
       message.tool_call_id,
       call.name,
@@ -229,12 +232,7 @@ export function runtimeV2ProviderReadIsFullyCovered(
     if (message.role !== "tool" || !message.tool_call_id) continue;
     const call = callsById.get(message.tool_call_id);
     if (!call) continue;
-    if (
-      call.name === "read_file" &&
-      effects?.invalidatedSourceReadToolCallIds?.has(message.tool_call_id)
-    ) {
-      continue;
-    }
+    if (effects?.invalidatedSourceReadToolCallIds?.has(message.tool_call_id)) continue;
     const mutationTargets = committedMutationTargets(
       message.tool_call_id,
       call.name,
@@ -327,12 +325,7 @@ export function runtimeV2ProviderCoveredSourceReplayIsClosed(
     if (message.role !== "tool" || !message.tool_call_id) continue;
     const call = callsById.get(message.tool_call_id);
     if (!call) continue;
-    if (
-      call.name === "read_file" &&
-      effects?.invalidatedSourceReadToolCallIds?.has(message.tool_call_id)
-    ) {
-      continue;
-    }
+    if (effects?.invalidatedSourceReadToolCallIds?.has(message.tool_call_id)) continue;
     const mutationTargets = committedMutationTargets(
       message.tool_call_id,
       call.name,
@@ -439,12 +432,7 @@ export function runtimeV2ProviderCoveredReadReceipt(
     if (message.role !== "tool" || !message.tool_call_id) continue;
     const call = callsById.get(message.tool_call_id);
     if (!call) continue;
-    if (
-      call.name === "read_file" &&
-      effects?.invalidatedSourceReadToolCallIds?.has(message.tool_call_id)
-    ) {
-      continue;
-    }
+    if (effects?.invalidatedSourceReadToolCallIds?.has(message.tool_call_id)) continue;
     const mutationTargets = committedMutationTargets(
       message.tool_call_id,
       call.name,
@@ -503,12 +491,7 @@ export function runtimeV2ProviderExactReadReceipt(
     if (effects?.unexecutedToolCallIds?.has(message.tool_call_id) || effects?.failedToolCallIds?.has(message.tool_call_id)) continue;
     const call = callsById.get(message.tool_call_id);
     if (!call) continue;
-    if (
-      call.name === "read_file" &&
-      effects?.invalidatedSourceReadToolCallIds?.has(message.tool_call_id)
-    ) {
-      continue;
-    }
+    if (effects?.invalidatedSourceReadToolCallIds?.has(message.tool_call_id)) continue;
     const mutationTargets = committedMutationTargets(
       message.tool_call_id,
       call.name,

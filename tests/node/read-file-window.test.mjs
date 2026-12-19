@@ -69,9 +69,20 @@ test("large read_file results return a 32K-bounded first window with truncation 
   assert.ok(metadata.returnedChars <= 32_000);
   assert.doesNotMatch(result, /nextRead:/);
   assert.match(result, /continue from nextStartLine/i);
-  assert.match(result, /full-file semantics/i);
-  assert.match(result, /do not use run_command merely to page file contents/i);
+  assert.match(result, /if needed.*same version/i);
+  assert.doesNotMatch(result, /until the same-version coverage is complete|run_command/i);
   assert.ok(result.length < 33_000);
+});
+
+test("a complete versioned file carries the contents without instructions to page it", () => {
+  const content = "export const key = 'test';\n";
+  const result = ensureVersionedReadFileResultForModel("src/key.js", content, "sha256-key");
+  const metadata = extractReadFileWindowMetadata(result);
+  assert.equal(metadata.truncated, false);
+  assert.equal(metadata.contentVersion, "sha256-key");
+  assert.equal(sourceBody(result), content);
+  assert.doesNotMatch(result, /note:|nextStartLine|nextStartChar|run_command/);
+  assert.equal(buildReadFileWindowContinuationGuidance(result), null);
 });
 
 test("an ordinary 894-line source file around 27KB stays in one observation", () => {

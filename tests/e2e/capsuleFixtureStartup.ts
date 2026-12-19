@@ -15,6 +15,7 @@ export async function installCapsuleFixtureStartup(page: Page) {
       unregisterCallback() {},
       invoke: async (command: string) => {
         if (command === "plugin:event|listen") return ++callback;
+        if (command === "list_canvas_boards") return [];
         if (["list_all_session_snapshots", "list_legacy_session_files", "list_project_sessions", "rebuild_project_sessions_index", "discover_personal_agent_skills"].includes(command)) return [];
         if (command === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
         return null;

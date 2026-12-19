@@ -1,0 +1,40 @@
+# MAIN 文档与排查入口
+
+**使用 MAIN**　从[用户手册](main-manual/overview.md)、[快速开始](main-manual/quickstart.md)或[问题排查](main-manual/troubleshooting.md)开始。
+
+**修改 MAIN**　[仓库维护说明](../AGENT.md)说明产品目标和取舍。[架构](ARCHITECTURE.md)解释谁负责作决定，[运行内核](RUNTIME_KERNEL_INVARIANTS.md)说明哪些保证需要保留。按下面的症状找一个入口即可。
+
+## 从问题找到代码
+
+排查具体回合时，用 Session、Turn 和 Run 标识把用户输入、当次模型请求、工具回执和可见结果串起来。可用 [日志分析脚本](../scripts/analyze-agent-runtime-log.mjs)定位异常，按[测试与回放](TESTING_AND_REPLAY.md)核对原因。共享记录前先脱敏。
+
+| 看到的现象 | 先查什么 | 相关回归 |
+| --- | --- | --- |
+| 讨论变成写入，或要求实施却被要求先做计划 | [意图接纳](../src/store/workspaceComposerIntentAdmission.ts)和[预检](../src/lib/intentPreflight.ts)是否保留本轮目标和限制 | [预检权限](../tests/node/intent-preflight-authority.test.mjs) |
+| 只读分析反复查找，全局聊天有答案却不结束 | [只读推进](../src/lib/runtime-v2/readOnlyProgress.ts)是否识别新证据，[回答选择](../src/lib/runtime-v2/providerAnswer.ts)是否接受了完整回答 | [只读流程](../tests/node/runtime-v2-read-only.test.mjs) |
+| 模型找不到工具，或工具可见却执行不了 | 分开检查[本次请求的工具目录](../src/store/runtimeV2/executionProviderTools.ts)、[按需发现](../src/lib/toolSearch.ts)和[实际授权](../src/store/runtimeV2/executionAuthorization.ts) | [工具可用性](../tests/node/runtime-v2-workspace-tool-availability.test.mjs) |
+| 同一任务换模型后参数丢失、工具调用变成文字 | 先比较[流式协议](../src/lib/streaming.ts)的原始输入与解析后的动作，再核对[下一次请求](../src/store/runtimeV2/executionProviderRequest.ts)是否保留调用与回执 | [原生工具历史](../tests/node/streaming-native-tool-history.test.mjs) |
+| 已获准的动作反复要求审批，或补丁意外跳过确认 | 区分[调用风险](../src/lib/toolCapabilities.ts)、具体参数、授权归属和[执行前复核](../src/store/runtimeV2/executionToolGateReceipt.ts) | [工具能力与审批](../tests/node/tool-capabilities.test.mjs) |
+| 刚读完文件又要求重读，补丁被拒绝 | 对比[下一次实际请求](../src/store/runtimeV2/executionProviderRequest.ts)中的源码范围、[写入预检](../src/store/runtimeV2/executionMutationPreflight.ts)和磁盘版本 | [上下文](../tests/node/runtime-v2-execution-context.test.mjs) |
+| 修复还在推进却停止，或完成后重复总结 | 对照同一 Run 的[阶段变化](../src/lib/runtime-v2/phaseTransition.ts)、[下一动作](../src/lib/runtime-v2/decision.ts)和[收尾判定](../src/store/runtimeV2/executionOutcome.ts) | [直接执行进展](../tests/node/runtime-v2-direct-progress.test.mjs) |
+| 验证失败被覆盖，修复后未复验 | 核对[验证命令](../src/lib/validationContract.ts)、[待复验项](../src/lib/runtime-v2/validationRetry.ts)和当前文件版本 | [自动验证](../tests/node/runtime-v2-automatic-validation.test.mjs) |
+| Unity 未打开就无法检查脚本 | 核对[编译路径选择](../src/lib/runtime-v2/csharpCompilation.ts)、[原生编译](../src-tauri/src/unity_dotnet_compile.rs)和实际需要的验收层次 | [编译与回退](../tests/node/runtime-v2-unity-compilation-fallback.test.mjs) |
+| 计划被反复要求确认或无法续接 | 比较[计划记录](../src/store/runtimeV2/planLedger.ts)、[批准版本和续接目标](../src/lib/runtime-v2/planContinuation.ts) | [计划续接](../tests/node/runtime-v2-plan-continuation.test.mjs) |
+| 子任务互相等待或报告未被采纳 | 区分[并发准入](../src/lib/modelLaneCoordinator.ts)、[交接](../src/lib/runtime-v2/subagentHandoff.ts)和[父任务汇合](../src/store/runtimeV2/executionSubagentJoin.ts) | [交付引用](../tests/node/runtime-v2-subagent-citation-delivery.test.mjs) |
+| 停止、排队、切换会话后出现重复回复 | 对照[队列](../src/store/workspaceTurnQueue.ts)、[检查点](../src/lib/runtime-v2/checkpoint.ts)和[最终投影](../src/store/runtimeV2/projectionTerminal.ts)的身份 | [会话恢复](../tests/node/session-runtime-restore.test.mjs) |
+| 已写入但任务清单或 Capsule 状态不对 | 比较[任务证据](../src/lib/runtime-v2/turnTaskEvidence.ts)、[验收事实](../src/lib/runtime-v2/terminalFacts.ts)和[展示投影](../src/store/runtimeV2/projectionPort.ts) | [活动展示](../tests/e2e/capsule-live-activity.spec.ts) |
+| 普通回复多出画布，打开后内容混入项目 | 分开检查[回答结构](../src/lib/canvasAnswer.ts)、[画布文档归属](../src/lib/canvasDocuments.ts)和用户动作 | [画布文档](../tests/node/canvas-documents.test.mjs) |
+
+这些测试用于定位问题。比如排查直接执行时，可以在仓库根目录运行 `node --test tests/node/runtime-v2-direct-progress.test.mjs`。只通过这条命令不能证明真实模型或桌面流程也已通过。
+
+## 按需深入
+
+- **对话与执行**　[语义路由](SEMANTIC_INTENT_ROUTING.md) · [回合生命周期](RUNTIME_LIFECYCLE.md) · [会话持久化](SESSION_PERSISTENCE.md) · [受信任执行](TRUSTED_EXECUTION.md)
+- **项目与工具**　[项目基线和规则](PROJECT_INIT_BASELINE_DESIGN_ZH.md) · [全局技能包](GLOBAL_SKILL_PACKAGES.md) · [Unity 工作流](UNITY_CLI_SKILL_WORKFLOW.md) · [AIMAX 网关](../cloud-gateway/aimax/README.md)
+- **交付**　[贡献指南](../CONTRIBUTING.md) · [测试与回放](TESTING_AND_REPLAY.md) · [桌面发布](Release_Guide_ZH.md) · [安全报告](../SECURITY.md)
+
+## 文档发生冲突时
+
+以用户当前请求确定任务，以当前工作树的生产调用点、实际请求和回执核对行为。若行为偏离了产品目标，记录偏差和复现条件，避免把缺陷写成标准。调整规则时在负责该主题的文档说明依据，其他入口用链接引用。
+
+[历史设计和事故记录](archive/README.md)与[版本说明](releases/README.md)保留当时的场景。测试夹具、工作区生成的需求文档和导入的知识库资料只提供样例或参考。它们不会给当前任务增加指定工具、轮次、审批或完成条件。

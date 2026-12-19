@@ -1,35 +1,51 @@
-# Semantic task routing
+# MAIN 如何理解一条请求
 
-Natural-language requests normally use a tool-free semantic preflight before the existing submission handoff. A lexical `RunIntentResolution` is diagnostic context only. Its confidence, continuation phrases, operation metadata, and answer-format words cannot choose the final mode, approve a Plan, or resume execution.
+主模式下，先看这一次请求要交付什么。把工作内容、回答形式、所需能力、禁止事项和逐次审批要求分开。模型可以建议执行路径。实际授权、操作和完成分别由运行时核对。
 
-The semantic result separates the objective, work type, answer format, required capabilities, and current forbidden capabilities. It describes the task; it does not grant approval, paths, source leases, or completion evidence. The original current request remains the Turn's user input and runtime objective. The preceding request is supplied as reference context so semantic interpretation can recognize a follow-up without a lexical continuation gate. It applies only to an actual continuation; historical restrictions and routes do not automatically become current restrictions or authority.
+## 相近的表述为什么会走不同路径
 
-The `operate` label alone neither requires an effect nor conflicts with a read-only ceiling. Declared `workspace_write`, `command`, or `external_interaction` requirements select Execute; `workspace_read` without those requirements selects Analyze, and a capability-free `operate` result selects Respond. The existing `implement` mapping and explicit Plan/resume boundaries remain unchanged. All forbidden capabilities and individual approval requirements still apply.
+| 请求 | 预期路径 | 完成依据 |
+| --- | --- | --- |
+| “根据下面的说明画一张关系图” | Respond，按需使用 Canvas | 依据已提供的材料给出完整回答 |
+| “看看当前工程的依赖并画图” | Analyze，申请工作区读取能力 | 读到相关源码和配置后回答，保留实际来源 |
+| “请直接拆分这些模块，验证编译” | Execute，可分步实施 | 本轮交付和当前版本的编译结果 |
+| “先写一份拆分方案让我审核” | Plan | 可审阅的方案。执行需要对应的后续批准 |
+| “只跑指定的测试，不改文件” | Execute，保留本轮写入限制 | 获准且匹配的实际命令和结果。不能改成写文件任务 |
+| “如果配置缺少该键才修改” | 条件修改 | 核对明确目标的当前内容。已满足且无其他义务时，可说明无需改动 |
 
-The preflight uses `answerFormat: "canvas"` to describe visual delivery. MAIN renders valid `present_canvas` blocks in the final Markdown reply independently of this hint. A diagram of supplied facts can use Respond. A diagram of current project code uses Analyze with `workspace_read` and can finish on the first complete answer after inspection. Separate requests to save files, run tests or change a project's UI retain their own capability and evidence requirements. Neither the format nor a `present_canvas` block can discharge an Execute obligation.
+这些例子用于检验行为。请勿把示例中的关键词、语言或项目结构做成分流规则。用户希望先了解原因时可以只调查，明确要求实施时即使涉及多个文件也可直接执行。任务复杂度、协作开关和 Canvas 格式都不能单独触发计划审核。
 
-Natural-language Plan admission requires an explicit request for a plan or revision, grounded by `planRequestExcerpt` in the current request. Complex implementation stays in Execute. A request to implement the latest investigation can select its exact Turn as reference context. The runtime rechecks Session identity, workspace and source versions before it carries over any evidence.
+## 决策如何传递
 
-Explicit Composer modes and slash modes remain capability ceilings. Their natural-language body still receives semantic interpretation, including current restrictions. An Execute ceiling permits an answer-only request to remain an answer. A narrower explicit mode cannot be elevated by a model's capability suggestion. Debug commands, exact user-choice actions, and trusted internal resumptions retain their existing typed control paths.
+1. [Composer 接纳](../src/store/workspaceComposerIntentAdmission.ts) 固定显式选择和提交内容。[turnSubmission.ts](../src/lib/submit/turnSubmission.ts) 协调分发。普通请求的语义预检属于已接纳的 Turn。队列凭证、会话代际、提交内容和控制器须仍然匹配。取消后、切换或恢复前的迟到结果不能跨身份使用。
+2. [intentPreflight.ts](../src/lib/intentPreflight.ts) 对本地和云端采用共同的结构化语义。用户原文保留为本轮目标。上一条请求、近期问答或指定调查可帮助理解指代。历史意图、权限、限制和结论不会自动沿用。引用上轮调查时用运行时提供的候选，再核实会话、工作区和文件版本。
+3. [提交分流](../src/store/submitRuntimeRunner.ts) 按已接纳的策略进入对应 runner。[执行目标](../src/store/runtimeV2/submissionContext.ts) 保留所需效果。命令、外部操作和文件修改有各自的证据。查阅资料、请求生成方案或要求执行方案不能互相替代。
+4. 每个实际动作都要经过本轮权限、必要的用户审批和执行器检查。已有足够证据时直接答复。只有存在影响范围、方法或成功条件的实质歧义，才需要澄清相应决定。后续收口见 [运行时生命周期](RUNTIME_LIFECYCLE.md)。
 
-Preflight uses two messages, no tools, no Skill bodies, no debug logs, and a 512-output-token request budget. Complete validated JSON is required, along with a normal provider stop. Invalid, truncated, aborted, tool-bearing, or failed responses are not salvaged from partial text and do not fall back to lexical routing. A workspace failure concludes the exact admitted Turn with a visible error and no tool execution. A materially ambiguous valid result concludes as blocked with its clarification question. Valid low-confidence semantics are preserved rather than replaced by a keyword result.
+### 如何读预检结果
 
-The complete semantic object and all three capability lists remain mandatory. Auxiliary `confidence` and `needsUserChoice` hints may be omitted: missing confidence records zero rather than invented certainty, and grounded clarification still determines whether a question is necessary. Explicit invalid hint types or values remain errors. A missing hint cannot grant a capability, approve an operation, or bypass a restriction.
+- `semantic` 包含 `objective`、`workType`、`answerFormat`、`requiredCapabilities`、`forbiddenCapabilities` 和 `approvalRequiredCapabilities`。后面三个列表分别表示需要、禁止和调用前询问。即便没有对应项也传空数组。可选的 `confidence` 和 `needsUserChoice` 不决定权限，缺省置信度记录为零。明确缺口需与输入关联。
+- `operate` 只需要工作区读取时可走 Analyze，没有能力需求时可走 Respond。`implement` 未声明其他操作时指向文件修改。一个命令出现在问题、引用或禁止执行的说明中，不足以证明用户要求运行它。词法判断和二级元数据不能替代顶层语义。
+- 自然语言请求计划或修订计划时，用 `planRequestExcerpt` 关联本轮原文。已有计划的讨论、修订和续接要区分，`planContinuation` 只能选择提供的候选。批准与续接另有身份和版本校验。显式模式限定能力上界，允许实施的模式也可只回答。主模式下的 `/计划`、`/问我` 和 `/规则` 等正文仍保留本轮限制。明确的用户选择、调试命令和受信任的内部恢复走各自的控制路径。
+- `answerFormat: "canvas"` 控制是否给模型 Canvas 说明。最终答复里的有效 `present_canvas` 由展示逻辑独立处理。普通 Markdown 表格无需追加画布。要求保存、改 UI 或运行测试时，图示本身不能代替实际操作。
+- 单独的条件修改可通过 `conditionalTargets` 关联本轮原文里列出的路径。要以“无需修改”收口，需取得全部目标的本轮带版本读取证据，且没有实际变更、附带效果或待验收义务。实施约定和获批计划仍按各自的条件处理。
 
-Preflight owns this bounded context, so transport adapters must preserve its complete current request rather than compact it again. It requests adapter-owned JSON mode where supported: Chat Completions uses `response_format`, Responses uses `text.format`, and Ollama uses `format: "json"`. This applies to the native proxy as well as frontend requests. JSON mode constrains syntax; the semantic validator still checks every required field and permission boundary. See the [public JSON mode contract](https://developers.openai.com/api/docs/guides/structured-outputs#json-mode).
+## 首次决策与恢复
 
-An explicit HTTP 400/422 rejection of the optional formatting field can retry the same request once without that field, only before any output and while uncanceled. Invalid schemas, unrelated failures, interrupted output, and invalid returned JSON do not trigger this compatibility retry. Messages, tools, reasoning settings, and explicit output limits remain the same. Rejection diagnostics record only fixed reason codes, field names, normalized finish reasons, character counts, and the captured owner identity; they do not persist provider text or replace the original request.
+预检使用不带工具定义的请求，包含当前完整输入和相关的有限上下文。普通请求可在同一次判断中携带短而完整的 `directAnswer`，或通过 `firstReads` 建议首批读取。前者只适用于不需要工具、路径、澄清或续接的普通回答。首批读取供主任务按需提出，最多六项，按实际目录、路径、权限、预算和回执检查。委派的调查可以由子任务自己取证，不要求父任务先读一遍。建议未采用时仍可正常选工具，不能用建议伪造已读证据。
 
-The existing FIFO claim, Session epoch, immutable envelope, and controller fence own the asynchronous handoff. A successful interpretation resumes the same Turn once. Canceled, inactive, replaced, or restored owners cannot adopt late results. Failure closure uses the existing workspace conclusion mechanism; it creates no second routing state or execution loop.
+预检只接受正常结束且通过校验的 JSON。首次格式错误或符合条件的截断可在同一阶段纠正一次，仅提交判断，沿用原请求，不重放失败正文。取消、协议错误、意外工具调用和传输错误不会进入该纠正。仍无法取得有效判断时显示失败，不能用关键词猜测并启动工具。
 
-Capability restrictions travel through the existing Run admission and canonical checkpoint. They narrow both advertised tools and execution authorization. They cannot be removed by approving one tool or by enabling automatic approval. Opaque operations that cannot prove compliance remain unavailable under a restriction. Existing path, approval, source-version, argument, and validation checks still apply independently.
+服务适配层负责 JSON 输出选项。兼容服务若在尚未输出且未取消时以 HTTP 400 或 422 明确拒绝可选格式字段，可保持原请求并去掉该字段重试一次。这与预检语义纠正分开。故障诊断保留原因码、字段和长度等信息，避免写入原始模型文本。
 
-Explicit per-call review requirements are separate from forbidden capabilities. `approvalRequiredCapabilities` records only the current user's requirement to approve matching operations individually; historical or quoted review instructions do not impose a new requirement. New semantic results must include this validated list. The list narrows authority and never approves a call. It travels with the canonical objective through admission, checkpoints, recovery, and child work. A matching operation must use the existing exact-owner review request even when its default policy permits it or session Auto Review is enabled. Denials remain denials, and accepting one request cannot preapprove the next matching call. Internal workspace bootstrap and cached source receipts must not provide alternate paths around a required review.
+可选的 [OMLX 首次流式响应](../src/lib/intentFirstResponse.ts) 可在同一流内先接收私有的 `MAIN_INTENT` 判断，再接收普通回答。只有校验与归属通过后，正文或读取建议才进入正常只读流程。开头无效时回到同一回合的预检，已接纳的 Chat 中途断流则由原路径继续。私有记录不显示给用户。
 
-Automatic workspace preparation is deferred when workspace reads require individual review; it produces no source evidence. The ordinary Execute reader can then propose a concrete call for review. Plan evidence readers and child readers currently have no independent review owner, so they block matching reads rather than inherit approval or perform them silently. This does not add interactive review support to those readers.
+## 工具可见性与授权
 
-This follows the published [application-owned tool execution flow](https://developers.openai.com/api/docs/guides/function-calling#the-tool-calling-flow) and the independently enforced runtime boundaries described in the [Codex security cookbook](https://learn.chatgpt.com/docs/enterprise/security-cookbook). It makes no claim about Codex's private intent router.
+[tool_search](../src/lib/toolSearch.ts) 可按需发现核心工具之外的能力。指定工具名或有针对性的搜索可让合格定义进入后续请求。`all` 只预览名称。每次仍按 [当前工具目录](../src/store/runtimeV2/executionProviderTools.ts) 和实际权限过滤。有资格的普通工作区分析、直接执行与验证可以直接提供 `update_tasks`。模型按需使用，列清单、主动提问和记录实施约定都不构成普通实施的统一前置条件。
 
-OMLX's experimental first-response switch is under the local provider's advanced compatibility settings and defaults off. It tries a single streamed request with one private `MAIN_INTENT` JSON record, followed by ordinary Chat text when applicable. The record can carry a bounded set of scoped read proposals for an investigation. Text and proposals enter the ordinary read-only provider port only after semantic validation and exact-owner admission. Read proposals pass the current schema, path, restrictions, review and executor checks. An invalid or ambiguous opening returns to semantic preflight on the same Turn. If already admitted Chat loses its stream, the ordinary empty-surface provider path completes the same Turn.
+- 工作区会话本身不授予读取权。没有能力需求的回答可省去项目准备。要求每次先询问时，预读取、缓存、MCP 自动发现和子任务都不能绕过审批。无法满足限制的操作保持不可用。用户明确要求的唯一操作不可用时说明冲突，其他授权路径仍可推进。
+- `load_skill`、工具搜索和连接发现提供上下文。MCP 查阅结果需对应已调用的目录操作、真实内容和成功回执。创建 Skill 仍需单次审批。禁止项目写入时只能明确选择可用的全局作用域。
+- 用户特别要求的逐次审批随 Run、恢复和子任务传递。即使开启自动审核，批准也只适用于对应的执行归属、目标与参数，不能消除已有禁止事项。详见 [受信任执行](TRUSTED_EXECUTION.md)。
 
-Workspace Session identity carries no automatic read authority. A capability-free reply can remain in that Session with bounded visible history and no workspace preparation. Source snapshots and optional integration are resolved only when the admitted task uses them.
+改动路由时可选用 [意图与权限测试](../tests/node/intent-preflight-authority.test.mjs)、[提交分流测试](../tests/node/submit-intent-routing.test.mjs) 和 [工具目录测试](../tests/node/runtime-v2-workspace-tool-availability.test.mjs)。重点对照仅更换回答格式与真正改变授权的两类输入。

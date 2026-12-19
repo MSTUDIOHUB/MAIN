@@ -459,7 +459,7 @@ function reviewCheckpoint(owner = turn, ownerRun = run, interview) {
   return { checkpoint, sealed, commit };
 }
 
-function planningCheckpointWithCompletedChild() {
+function planningCheckpointWithCompletedChild(citationPrefix) {
   const startedAt = Date.now();
   const evidenceId = "child:0123456789abcdef0123456789abcdef:E1";
   const evidence = {
@@ -554,6 +554,7 @@ function planningCheckpointWithCompletedChild() {
     jobId: child.id,
     contextEntryId: `child:${child.id}`,
     evidenceIds: [evidenceId],
+    ...(citationPrefix ? { citationPrefix } : {}),
   }));
   return { checkpoint, child, evidence, evidenceId, report };
 }
@@ -1558,7 +1559,7 @@ test("Plan admission selects Runtime v2 and the production runner owns the Plan 
   assert.doesNotMatch(planRunner, /PLAN_MODEL_DEADLINE_MS/);
 });
 
-test("optional preferred Plan starts without collaboration tools when no independent scope is evidenced", async () => {
+test("preferred Plan offers delegation without requiring the model to use it", async () => {
   const requests = [];
   let round = 0;
   const result = await runProductionPlanScenario(
@@ -1635,9 +1636,11 @@ test("optional preferred Plan starts without collaboration tools when no indepen
   );
 
   assert.equal(result.settlement.outcome.status, "paused");
+  assert.deepEqual(result.checkpoint.aggregate.subagents, []);
   const firstToolNames = requests[0].tools.map((tool) => tool.function.name);
   assert.deepEqual(firstToolNames, [
     "read_file",
+    "spawn_subagent",
     "submit_runtime_v2_work_plan",
   ]);
   assert.equal(requests[0].requestOptions.toolChoice, "required");
@@ -2581,8 +2584,37 @@ test("cold-restored required spawn timeout receipts never renew the single retry
   );
 });
 
+test("Plan preserves original short finding numbers across filtering without granting evidence authority", () => {
+  const { createRuntimeV2PlanCollaboration } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/planCollaboration.ts"));
+  const { checkpoint, child, evidenceId, report } = planningCheckpointWithCompletedChild("A");
+  const aggregate = {
+    ...checkpoint.aggregate,
+    subagents: [{ ...child, proactiveKey: "existing-owner", sourceToolCallId: "spawn-owner" }],
+    events: checkpoint.aggregate.events.map(event => event.type === "subagent.completed"
+      ? { ...event, report: { ...report, findings: [
+          { statement: "Inherited fact only.", evidenceIds: ["parent-evidence"] },
+          ...report.findings,
+        ] } }
+      : event),
+  };
+  const messages = [];
+  const evidence = [];
+  const evidenceContents = new Map();
+  const collaboration = createRuntimeV2PlanCollaboration({
+    runner: { context: {} }, ledger: { snapshot: () => aggregate },
+    run, messages, evidence, evidenceContents, deadlineAt: Date.now() + 60_000, logStoreEvent() {},
+  });
+  collaboration.syncChildEvidence();
+  assert.equal(messages.length, 1);
+  assert.match(messages[0].content, /\[A\.F2\] The restored child found/);
+  assert.doesNotMatch(messages[0].content, /A\.F1|Inherited fact only|parent-evidence/);
+  assert.match(messages[0].content, /changes\[\]\.basis/);
+  assert.deepEqual(evidence.map(item => [item.id, item.version]), [[evidenceId, null]]);
+  assert.deepEqual([...evidenceContents.keys()], [evidenceId]);
+});
+
 test("cold-restored required Plan rehydrates completed child evidence before its first provider request", async () => {
-  const restored = planningCheckpointWithCompletedChild();
+  const restored = planningCheckpointWithCompletedChild("A");
   let providerCalls = 0;
   let firstTranscript = "";
   let firstToolNames = [];
@@ -2609,7 +2641,7 @@ test("cold-restored required Plan rehydrates completed child evidence before its
           id: "submit-from-restored-child",
           name: "submit_runtime_v2_work_plan",
           arguments: JSON.stringify({
-            planMarkdown: `Adopt the restored child finding ${restored.evidenceId}.`,
+            planMarkdown: "Adopt the restored child finding [A.F1].",
             changes: [{
               title: "Create the bounded repaired owner",
               operation: "create",
@@ -2660,18 +2692,19 @@ test("cold-restored required Plan rehydrates completed child evidence before its
   assert.match(firstTranscript, /Cold-restored child report cites/);
   assert.match(
     firstTranscript,
-    /The restored child found the existing owner in src\/main\.js/,
+    /\[A\.F1\] The restored child found the existing owner in src\/main\.js/,
   );
   assert.equal(firstToolNames.includes("spawn_subagent"), true, "a completed child does not consume a total task quota");
   assert.equal(firstToolNames.includes("submit_runtime_v2_work_plan"), true);
   assert.equal(firstToolChoice, "required");
   assert.equal(result.settlement.outcome.status, "paused");
   assert.equal(result.checkpoint.aggregate.phase, "reviewing");
-  assert.ok(
-    result.checkpoint.aggregate.sealedWorkPlan.draft.steps[0].basis.includes(
-      restored.evidenceId,
-    ),
-  );
+  assert.deepEqual(result.checkpoint.aggregate.sealedWorkPlan.draft.steps[0].basis, [restored.evidenceId]);
+  const applied = result.checkpoint.aggregate.events.filter(event => event.type === "subagent.handoff_applied");
+  assert.equal(applied.length, 1);
+  assert.equal(applied[0].source, "work_plan");
+  assert.deepEqual(applied[0].evidenceIds, [restored.evidenceId]);
+  assert.equal(applied[0].findingRefs, undefined);
   assert.equal(
     result.checkpoint.aggregate.events.filter((entry) =>
       entry.type === "subagents.scheduled"
@@ -2824,9 +2857,11 @@ test("Plan applies child handoff only from a sealed WorkPlan basis, not a reject
   const restored = planningCheckpointWithCompletedChild();
   let providerRound = 0;
   const result = await runProductionPlanScenario(
-    async () => {
+    async (messages) => {
       providerRound += 1;
       if (providerRound === 1) {
+        assert.match(messages.map(message => message.content).join("\n"),
+          /Finding: The restored child found/, "a legacy delivery must not invent a short reference");
         return {
           content: `I inspected ${restored.evidenceId}, but this WorkPlan response was truncated.`,
           toolCalls: [{
@@ -3531,7 +3566,7 @@ test("production Plan runs, joins, and adopts one read-only child before review"
       assert.ok(names.includes("submit_runtime_v2_work_plan"));
       assert.equal(names.includes("write_file"), false);
       assert.match(transcript, /Report: The reviewed owner is in src\/main\.js/);
-      assert.match(transcript, /Finding: The reviewed owner is in src\/main\.js/);
+      assert.match(transcript, /Finding: \[A\.F1\] The reviewed owner is in src\/main\.js/);
       return {
         content: "",
         toolCalls: [{
@@ -3655,6 +3690,20 @@ test("production Plan runs, joins, and adopts one read-only child before review"
     "the first complete plan adopts the actual child finding instead of depending on semantic regeneration");
   assert.equal(result.savedDocuments.length, 1);
 
+});
+
+test("Plan rejects short references in structured basis without recording adoption", async () => {
+  const { checkpoint } = planningCheckpointWithCompletedChild("A");
+  const candidate = simplePlanSubmission();
+  candidate.changes[0].basis = ["A.F1"];
+  const result = await runProductionPlanScenario(async () =>
+    planProviderReply("short-child-basis", "submit_runtime_v2_work_plan", candidate),
+    planFixtureTool, { initialCheckpoint: checkpoint });
+  const { aggregate } = result.checkpoint;
+  assert.equal(aggregate.sealedWorkPlan, null);
+  assert.equal(aggregate.events.some(event => event.type === "subagent.handoff_applied"), false);
+  const draft = loadTs(path.join(workspaceRoot, "src/lib/planDocumentRecords.ts")).resolvePlanDraftFromAggregate(aggregate);
+  assert.ok(draft.diagnostics.some(diagnostic => diagnostic.code === "plan_collaboration_incomplete"));
 });
 
 test("a complete Plan that omits joined child adoption saves a draft without granting acceptance", async () => {
@@ -6534,6 +6583,34 @@ async function versionedPlanFixtureTool(name, args) {
   return ensureVersionedReadFileResultForModel(args.path, text, `sha256-${createHash("sha256").update(text).digest("hex")}`);
 }
 
+test("production Plan permits a model-selected investigation before any parent source receipt", { timeout: 30_000 }, async () => {
+  let round = 0;
+  let childStarted = false;
+  const result = await runProductionPlanScenario(async (messages, _settings, callbacks, _signal, tools) => {
+    if (messages.some(message => String(message.content).includes("You are a read-only child"))) {
+      childStarted = true;
+      callbacks.onLifecycle?.({ phase: "model_progress", chunkCount: 1, byteCount: 12 });
+      return { content: "No independent finding.", toolCalls: [], usage: {} };
+    }
+    if (++round === 1) {
+      assert.ok(tools.some(tool => tool.function.name === "spawn_subagent"));
+      assert.ok(tools.some(tool => tool.function.name === "read_file"));
+      assert.ok(messages.some(message => /omit evidence_refs/i.test(message.content)));
+      return planProviderReply("model-split", "spawn_subagent", {
+        task_kind: "explore", objective: "Find the test entry point.", required_paths: '["package.json","src/other.js"]',
+        success_criteria: "Return the exact command and its source.", parent_work: "Inspect src/main.js for the code change.",
+      });
+    }
+    if (round === 2) return planProviderReply("read-parent", "read_file", { path: "src/main.js" });
+    return planProviderReply("plan", "submit_runtime_v2_work_plan", simplePlanSubmission());
+  }, versionedPlanFixtureTool, { ...preferredPlanningDelegation, initialCheckpoint: planningCheckpointWithRequirement("optional") });
+  assert.equal(childStarted, true);
+  assert.equal(result.checkpoint.aggregate.subagents.length, 1);
+  assert.equal(result.checkpoint.aggregate.subagents[0].sourceToolCallId, "model-split");
+  assert.deepEqual(result.checkpoint.aggregate.subagents[0].allowedPaths, ["package.json", "src/other.js"]);
+  assert.equal(result.checkpoint.aggregate.phase, "reviewing");
+});
+
 test("production Plan starts an independently evidenced child only after the parent proposes it", { timeout: 30_000 }, async () => {
   let parentRound = 0;
   let childStarted = false;
@@ -6834,6 +6911,31 @@ test("ordinary advisory-only Plan seals as reviewable once without blocking on d
   assert.equal(result.state.activeActionRequest?.kind, "plan_review");
   assert.equal(result.checkpoint.aggregate.events.filter(entry => entry.type === "run.completed").length, 0);
   assert.equal(result.checkpoint.aggregate.events.filter(entry => entry.type === "turn.completed").length, 0);
+});
+
+test("ordinary Plan continues when a revision fixes only part of the remaining diagnostics", async () => {
+  const valid = simplePlanSubmission();
+  const remaining = structuredClone(valid);
+  remaining.validations[0].useProjectEditor = true;
+  const invalid = structuredClone(remaining);
+  invalid.changes[0].dependsOn = [1];
+  const candidates = [invalid, remaining, valid];
+  const run = async (start, options) => {
+    let next = start;
+    const result = await runProductionPlanScenario(async () => {
+      const candidate = candidates[next++];
+      assert.ok(candidate);
+      return planProviderReply(`revision-${next}`, "submit_runtime_v2_work_plan", candidate);
+    }, planFixtureTool, options);
+    assert.equal(next, 3);
+    assert.equal(result.checkpoint.aggregate.phase, "reviewing");
+    return result.checkpoint;
+  };
+  const checkpoint = await run(0);
+  const rejected = checkpoint.aggregate.events.filter(event => event.type === "tool.completed" &&
+    event.failureReasonCode === "runtime_v2_plan_submission_validation_rejected");
+  assert.equal(rejected.length, 2);
+  await run(2, { initialCheckpoint: checkpointThrough(checkpoint, rejected[1].sequence) });
 });
 
 test("ordinary Plan repairs dependency and project Editor structure once after an interrupted model response", async () => {

@@ -1,4 +1,5 @@
 import type { TaskBlock } from "../taskTypes";
+import type { IntentPreflightDiagnostic } from "../intentPreflight";
 import type { AttachedFile } from "../attachments";
 import type { FeishuRemoteContext } from "../remoteContextTypes";
 import {
@@ -260,6 +261,9 @@ export function buildMainDebugPrompt(feedback: string): string {
 }
 
 export interface SubmitPipelineOptions {
+  /** Independent user submission from a message bubble, never a continuation grant. */
+  fromHistory?: true;
+  editedTurnId?: string;
   preparedChatAnswer?: import("../submissionRuntimeContracts").RuntimeV2PreparedChatAnswer;
   preparedWorkspaceRead?: import("../submissionRuntimeContracts").RuntimeV2PreparedWorkspaceRead;
   sourceInvestigationTurnId?: string;
@@ -551,6 +555,8 @@ export interface SubmitBlockingPreflightEffect<
     previousRequest?: string;
     planContinuationCandidates?: readonly PlanContinuationCandidate[];
     signal?: AbortSignal;
+    isCurrent?: () => boolean;
+    onDiagnostic?: (diagnostic: IntentPreflightDiagnostic) => void;
     config: TConfig;
   };
   originalText: string;
@@ -1717,6 +1723,7 @@ export function resolveSubmitPreflightEffectAction<
 >(params: {
   effect: SubmitBlockingPreflightEffect<TConfig, TOptions>;
   preflight: IntentPreflightResult | null;
+  failureCode?: IntentPreflightDiagnostic["code"];
   latestInput: string;
   latestMainModeKey: MainModeKey;
   lockedComposerIntent?: MainIntentShortcut | null;
@@ -1733,7 +1740,9 @@ export function resolveSubmitPreflightEffectAction<
   });
 
   const isQueuedReplay = !!params.effect.originalOptions?.queuedUserMessageId;
-  if (staleness.stale && !isQueuedReplay) {
+  const independentDraft = params.effect.originalOptions?.fromHistory &&
+    params.latestMainModeKey === params.effect.originalMainModeKey;
+  if (staleness.stale && !isQueuedReplay && !independentDraft) {
     return {
       kind: "stale_discard",
       log: {
@@ -1758,12 +1767,18 @@ export function resolveSubmitPreflightEffectAction<
   }
 
   if (params.effect.request.hasWorkspace && !params.preflight) {
+    const english = params.effect.preferredLanguage === "en";
+    const summary = params.failureCode === "network_error"
+      ? english
+        ? "MAIN could not connect to the model service. Check that the service is running and the endpoint is correct, then retry. No tools ran."
+        : "无法连接模型服务。请确认服务已启动、连接地址正确后重试。本轮未执行工具。"
+      : english
+        ? "MAIN could not interpret this request because semantic routing failed or returned an incomplete result. No tools ran. Please retry."
+        : "语义解析请求失败或返回不完整结果，MAIN 未能确定本轮目标，尚未执行工具。请重试。";
     return {
       kind: "conclude_without_execution",
       resultKind: "error",
-      summary: params.effect.preferredLanguage === "en"
-          ? "MAIN could not interpret this request because semantic routing failed or returned an incomplete result. No tools ran. Please retry."
-          : "语义解析请求失败或返回不完整结果，MAIN 未能确定本轮目标，尚未执行工具。请重试。",
+      summary,
     };
   }
   let planContinuation = params.preflight?.planContinuation;
@@ -2825,7 +2840,7 @@ export function buildSubmitPipelineDecision(input: SubmitPipelineInput): SubmitP
     lockedComposerIntent: snapshot.lockedComposerIntent,
 
 
-    isQueuedReplay: !!options.queuedUserMessageId,
+    isQueuedReplay: !!options.queuedUserMessageId || !!options.fromHistory,
   });
   const hasSupplementalInput =
     (snapshot.contextMentions?.length || 0) > 0 ||

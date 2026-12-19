@@ -55,6 +55,17 @@ async function readCapsuleBeam(page: Page) {
 
 test.beforeEach(({ page }) => installCapsuleFixtureStartup(page));
 
+// These tests call the scenario bridge immediately. Navigation can finish
+// before the dev harness has registered its controls, particularly in WebKit.
+async function openCapsuleScenario(page: Page, name: "panel-stability" | "pending-tool-review" | "orphan-pending-review") {
+  const scenario = "execution-capsule-" + name;
+  await page.goto("/?e2eScenario=" + scenario);
+  await page.waitForFunction(expected => {
+    const bridge = (window as any).__CODELY_E2E__;
+    return bridge?.initialized && bridge.scenario === expected;
+  }, scenario);
+}
+
 test("Runtime v2 provider deadline settles in the browser event loop", async ({ page }) => {
   await page.goto("/?e2eScenario=execution-capsule-execution-progress");
   const result = await page.evaluate(async () => {
@@ -191,6 +202,52 @@ test("ExecutionCapsule does not invent execution step progress from plain tool a
   await expect(page.getByTestId("execution-capsule-execution-progress")).toHaveCount(0);
 });
 
+for (const mode of ["light", "dark", "black"] as const) {
+  test(`Capsule and task card distinguish saved edits from completed and blocked work in ${mode}`, async ({ page }) => {
+    await openCapsuleScenario(page, "panel-stability");
+    await page.evaluate(async themeMode => {
+      (window as any).__CODELY_E2E__.setThemeMode(themeMode);
+      const { default: React } = await import("/node_modules/.vite/deps/react.js");
+      const { default: { createRoot } } = await import("/node_modules/.vite/deps/react-dom_client.js");
+      const { default: Capsule } = await import("/src/components/ExecutionCapsule.tsx");
+      const { default: Card } = await import("/src/components/TurnTaskProgressCard.tsx");
+      const host = document.createElement("div");
+      host.id = "progress-comparison";
+      host.style.cssText = "position:fixed;top:0;left:0;width:360px;z-index:9999;background:var(--surface-1)";
+      document.body.appendChild(host);
+      const tasks = [
+        { id: "read", text: "读取配置", status: "completed" },
+        { id: "edit", text: "更新参数", status: "applied" },
+        { id: "test", text: "验证项目", status: "blocked" },
+      ];
+      createRoot(host).render(React.createElement(React.Fragment, {},
+        React.createElement(Capsule, {
+          title: "更新配置", status: "partial", language: "zh", themeMode,
+          planTasks: [], executionSteps: tasks, progressMode: "execution", canApprovePlan: false,
+        }),
+        React.createElement(Card, { tasks, turnStatus: "partial", language: "zh", processFontStyle: {} }),
+      ));
+    }, mode);
+    const panel = page.locator("#progress-comparison");
+    const badge = panel.getByTestId("execution-capsule-execution-badge");
+    await expect(badge).toContainText("步骤 2/3");
+    await expect(badge).toContainText("已写入 1");
+    await expect(badge).toHaveAttribute("title", /完成 1.*已写入 1.*受阻 1/);
+    await expect(panel.getByTestId("turn-task-list-toggle")).toContainText("任务进度 · 2/3");
+    await expect(panel.getByTestId("turn-task-list-toggle")).toContainText("完成 1 · 已写入 1 · 受阻 1");
+    await expect(panel.locator('[data-task-status="applied"]')).toContainText("已写入");
+    await expect(panel.locator('[data-task-status="blocked"]')).toContainText("受阻");
+    const toggle = panel.getByTestId("turn-task-list-toggle");
+    await toggle.hover();
+    await toggle.focus();
+    await toggle.press("Enter");
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await toggle.press("Space");
+    await expect(panel.getByTestId("turn-task-list")).toBeVisible();
+    expect(await panel.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  });
+}
+
 test("live editing activity appears below the latest model feedback in Capsule", async ({ page }) => {
   await page.goto("/?e2eScenario=execution-capsule-execution-progress");
 
@@ -282,7 +339,7 @@ test("approved child-run activity excludes its parent review pause", async ({ pa
 });
 
 test("preapproval Plan recovery keeps internal phases and heartbeats out of user UI", async ({ page }) => {
-  await page.goto("/?e2eScenario=execution-capsule-panel-stability");
+  await openCapsuleScenario(page, "panel-stability");
   await page.evaluate(() => (window as any).__CODELY_E2E__?.showPlanDraftRecovery?.());
 
   const capsule = page.getByTestId("agent-explanation-capsule");
@@ -329,8 +386,8 @@ test("PlanPanel counts only trusted evidence, not claimed completed checkboxes",
 });
 
 test("ExecutionCapsule keeps approval buttons visible for a long command with plan tasks", async ({ page }) => {
-  await page.goto("/?e2eScenario=execution-capsule-pending-tool-review");
-  await page.evaluate(() => (window as any).__CODELY_E2E__?.showPendingToolReviewPrompt?.());
+  await openCapsuleScenario(page, "pending-tool-review");
+  await page.evaluate(() => (window as any).__CODELY_E2E__.showPendingToolReviewPrompt());
 
   await expect(page.getByTestId("execution-capsule-tool-review")).toBeVisible();
   await expect(page.getByTestId("execution-capsule-tool-review")).toContainText("拒绝");
@@ -344,9 +401,46 @@ test("ExecutionCapsule keeps approval buttons visible for a long command with pl
   await expect(page.getByTestId("execution-capsule-current-plan-task")).toHaveCount(0);
 });
 
+test("a narrow English review preserves multiline arguments, redaction and action access", async ({ page }) => {
+  await page.setViewportSize({ width: 440, height: 690 });
+  await openCapsuleScenario(page, "pending-tool-review");
+  const prefix = "printf " + "a".repeat(380);
+  await page.evaluate(async prefix => {
+    (window as any).__CODELY_E2E__.showPendingToolReviewPrompt();
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    const { buildToolPermissionActionRequest } = await import("/src/lib/pendingToolReview.ts");
+    useAppStore.setState((state: any) => {
+      const command = prefix + "\necho --token example-placeholder\necho end";
+      const toolCall = {
+        ...state.pendingToolCall, arguments: { command }, risk: "destructive",
+        shellPermissionDecision: { ...state.pendingToolCall.shellPermissionDecision, command },
+      };
+      const request = buildToolPermissionActionRequest({ ...state.activeActionRequest, toolCall });
+      return {
+        config: { ...state.config, language: "en" }, autoApproveTools: true,
+        activeActionRequest: request, pendingToolCall: toolCall,
+        taskFlow: state.taskFlow.map((block: any) => block.id === state.pendingReviewTaskId
+          ? { ...block, target: request.target } : block),
+      };
+    });
+  }, prefix);
+  const card = page.getByTestId("execution-capsule-tool-review");
+  const detail = card.getByTestId("execution-capsule-tool-review-argument");
+  await expect(card).toContainText("Auto Review is on");
+  await expect(card).not.toContainText("example-placeholder");
+  expect(await detail.textContent()).toBe(prefix + "\necho --token [redacted]\necho end");
+  expect((await card.textContent())!.split("printf ")).toHaveLength(2);
+  for (const element of [card, detail]) {
+    expect(await element.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  }
+  await expect(card.getByTestId("execution-capsule-tool-approve-session")).toHaveCount(0);
+  const approve = card.getByTestId("execution-capsule-tool-approve-once");
+  await approve.scrollIntoViewIfNeeded();
+  await expect(approve).toBeInViewport();
+});
+
 test("Canvas keeps the approval Capsule visible and disables focus during a pending tool review", async ({ page }) => {
-  await page.goto("/?e2eScenario=execution-capsule-pending-tool-review");
-  await page.waitForFunction(() => typeof (window as any).__CODELY_E2E__?.showPendingToolReviewPrompt === "function");
+  await openCapsuleScenario(page, "pending-tool-review");
   await page.evaluate(() => (window as any).__CODELY_E2E__.showPendingToolReviewPrompt());
   const review = page.getByTestId("execution-capsule-tool-review");
   await expect(review).toBeVisible();
@@ -360,11 +454,71 @@ test("Canvas keeps the approval Capsule visible and disables focus during a pend
   await expect(review).toBeVisible();
 });
 
+test("an auto-reviewed destructive command adapts to the pane and discloses the command once", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 2048, height: 960 });
+  await openCapsuleScenario(page, "pending-tool-review");
+  // Render a pending request through the fixture only. Never submit it.
+  const command = 'rm -rf .tmp_syntaxcheck && ls -la | grep tmp_syntaxcheck || echo "CLEANED"';
+  await page.evaluate(async (command) => {
+    const bridge = (window as any).__CODELY_E2E__;
+    bridge.showPendingToolReviewPrompt();
+    bridge.setThemeMode("light");
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    useAppStore.setState((state: any) => ({
+      autoApproveTools: true,
+      autoApproveToolScopes: ["shell"],
+      activeActionRequest: { ...state.activeActionRequest, risk: "destructive", target: command },
+      pendingToolCall: {
+        ...state.pendingToolCall, risk: "destructive", arguments: { command },
+        shellPermissionDecision: { ...state.pendingToolCall.shellPermissionDecision, command, riskLevel: "high" },
+      },
+      taskFlow: state.taskFlow.map((block: any) => block.id === state.pendingReviewTaskId
+        ? { ...block, target: command } : block),
+    }));
+  }, command);
+  const review = page.getByTestId("execution-capsule-tool-review");
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  const detail = review.getByTestId("execution-capsule-tool-review-argument");
+  const risk = review.getByTestId("execution-capsule-tool-review-risk");
+  const capture = async (name: string) => {
+    await capsule.screenshot({ path: testInfo.outputPath(name + ".png"), animations: "disabled" });
+  };
+  await expect(detail).toHaveText(command);
+  await capture("wide-approval");
+  await expect(review.getByTestId("execution-capsule-tool-review-reason")).toContainText("自动审查已开启");
+  await expect(risk).toContainText("破坏性操作");
+  await expect(review.getByTestId("execution-capsule-tool-approve-session")).toHaveCount(0);
+  await expect(review.getByTestId("execution-capsule-tool-approve-once")).toBeVisible();
+  expect((await capsule.textContent())!.split(command)).toHaveLength(2);
+  const layout = () => review.evaluate(element => {
+    const shell = element.closest("[data-testid='execution-capsule-shell']")!;
+    const box = element.getBoundingClientRect();
+    const risk = element.querySelector("[data-testid='execution-capsule-tool-review-risk']")!.getBoundingClientRect();
+    const details = element.querySelector("[data-testid='execution-capsule-tool-review-argument']")!.getBoundingClientRect();
+    return {
+      fullWidth: Math.abs(box.width - shell.clientWidth) < 2,
+      columns: details.left >= risk.right,
+      fits: element.scrollWidth <= element.clientWidth && box.left >= 0 && box.right <= window.innerWidth,
+    };
+  });
+  await expect.poll(layout).toEqual({ fullWidth: true, columns: true, fits: true });
+  // Change only the available chat width, keeping the same viewport and review identity.
+  await page.locator('[data-workbench-panel="chat"]').evaluate(el => {
+    (el as HTMLElement).style.setProperty("--chat-content-width", "540px");
+  });
+  await expect.poll(layout).toEqual({ fullWidth: true, columns: false, fits: true });
+  await capture("narrow-approval");
+  await expect(detail).toHaveText(command);
+  expect(await page.evaluate(() => (window as any).__CODELY_E2E__.events.filter(
+    (e: any) => e.type === "pending_tool_review_resolved",
+  ))).toEqual([]);
+});
+
 for (const width of [1440, 640]) {
   for (const appearance of ["light", "dark", "black"] as const) {
-    test(`tool approval review layout is centered and left aligned: ${appearance} ${width}`, async ({ page }, testInfo) => {
+    test(`tool approval review fills its pane and stays left aligned: ${appearance} ${width}`, async ({ page }, testInfo) => {
       await page.setViewportSize({ width, height: 960 });
-      await page.goto("/?e2eScenario=execution-capsule-pending-tool-review");
+      await openCapsuleScenario(page, "pending-tool-review");
       await page.evaluate(async (mode) => {
         const bridge = (window as any).__CODELY_E2E__;
         bridge?.showPendingToolReviewPrompt?.();
@@ -394,15 +548,14 @@ for (const width of [1440, 640]) {
         const shell = element.closest("[data-testid='execution-capsule-shell']")!.getBoundingClientRect();
         const target = element.querySelector("[data-testid='execution-capsule-tool-review-target']")!.getBoundingClientRect();
         return {
-          readableWidth: card.width <= 672,
-          centered: Math.abs((card.left + card.right) / 2 - (shell.left + shell.right) / 2) < 1,
-          fullBody: target.width >= card.width - 28,
+          fillsPane: Math.abs(card.left - shell.left) <= 1 && Math.abs(card.right - shell.right) <= 1,
+          readableTarget: target.width >= card.width * (card.width >= 880 ? 0.6 : 0.85),
           withinViewport: card.left >= 0 && card.right <= window.innerWidth,
           noHorizontalOverflow: element.scrollWidth <= element.clientWidth,
         };
-      })).toEqual({ readableWidth: true, centered: true, fullBody: true, withinViewport: true, noHorizontalOverflow: true });
+      })).toEqual({ fillsPane: true, readableTarget: true, withinViewport: true, noHorizontalOverflow: true });
       for (const field of [
-        review.getByText("待审批", { exact: true }),
+        review,
         // This fixture supplies the tool-specific explanation in place of the generic prompt.
         review.getByTestId("execution-capsule-tool-review-reason"),
         page.getByTestId("execution-capsule-tool-review-risk"),
@@ -413,6 +566,7 @@ for (const width of [1440, 640]) {
         await expect(field).toHaveCSS("text-align", "left");
       }
       await expect(page.getByTestId("execution-capsule-tool-review-argument")).toHaveText("printf --help");
+      expect((await review.textContent())!.split("printf --help")).toHaveLength(2);
       const captureReview = async (section: string) => {
         const screenshotPath = testInfo.outputPath(`approval-review-${appearance}-${width}-${section}.png`);
         await page.getByTestId("agent-explanation-capsule").screenshot({ path: screenshotPath });
@@ -442,7 +596,7 @@ for (const width of [1440, 640]) {
 for (const review of ["shell", "file", "restored shell", "desktop"] as const) {
   test(`pending ${review} review can cancel the real App Turn without executing its tool`, async ({ page }) => {
     await installTauriSessionPersistenceMock(page, true);
-    await page.goto(`/?e2eScenario=${review !== "file" ? "execution-capsule-pending-tool-review" : "execution-capsule-orphan-pending-review"}`);
+    await openCapsuleScenario(page, review === "file" ? "orphan-pending-review" : "pending-tool-review");
     const identity = await page.evaluate(async (kind) => {
       const bridge = (window as any).__CODELY_E2E__;
       if (kind !== "file") bridge?.showPendingToolReviewPrompt?.();
@@ -511,7 +665,7 @@ for (const review of ["shell", "file", "restored shell", "desktop"] as const) {
 for (const replacement of ["request", "session"] as const) {
   test(`a stale review cancel click cannot stop a replacement ${replacement}`, async ({ page }) => {
     await installTauriSessionPersistenceMock(page);
-    await page.goto("/?e2eScenario=execution-capsule-pending-tool-review");
+    await openCapsuleScenario(page, "pending-tool-review");
     await page.evaluate(() => (window as any).__CODELY_E2E__?.showPendingToolReviewPrompt?.());
     await expect(page.getByTestId("execution-capsule-tool-cancel-turn")).toBeVisible();
     const result = await page.evaluate(async (drift) => {
@@ -559,7 +713,7 @@ for (const replacement of ["request", "session"] as const) {
 }
 
 test("destructive approval shows exact risk and target and cannot enable session approval", async ({ page }) => {
-  await page.goto("/?e2eScenario=execution-capsule-pending-tool-review");
+  await openCapsuleScenario(page, "pending-tool-review");
   await page.evaluate(() => {
     (window as any).__CODELY_E2E__?.showPendingToolReviewPrompt?.();
     (window as any).__CODELY_E2E__?.makePendingToolReviewDestructive?.();
@@ -585,7 +739,7 @@ test("destructive approval shows exact risk and target and cannot enable session
 });
 
 test("explicit manual command approval suppresses session automation and keeps once and End Turn available", async ({ page }) => {
-  await page.goto("/?e2eScenario=execution-capsule-pending-tool-review");
+  await openCapsuleScenario(page, "pending-tool-review");
   await page.evaluate(async () => {
     (window as any).__CODELY_E2E__?.showPendingToolReviewPrompt?.();
     const { useAppStore } = await import("/src/store/useAppStore.ts");
@@ -620,7 +774,7 @@ test("explicit manual command approval suppresses session automation and keeps o
 
 for (const risk of ["destructive", "explicit-command"] as const) {
   test(`Composer Auto Review leaves the pending ${risk} command for explicit approval`, async ({ page }) => {
-    await page.goto("/?e2eScenario=execution-capsule-pending-tool-review");
+    await openCapsuleScenario(page, "pending-tool-review");
     await page.evaluate(async (review) => {
       (window as any).__CODELY_E2E__.showPendingToolReviewPrompt();
       const { useAppStore } = await import("/src/store/useAppStore.ts");
@@ -719,7 +873,7 @@ type PermissionIdentity = {
 };
 
 async function showExactPendingToolReview(page: Page): Promise<PermissionIdentity> {
-  await page.goto("/?e2eScenario=execution-capsule-pending-tool-review");
+  await openCapsuleScenario(page, "pending-tool-review");
   await page.evaluate(() => (window as any).__CODELY_E2E__?.showPendingToolReviewPrompt?.());
   const capsule = page.getByTestId("execution-capsule-shell");
   await expect(page.getByTestId("execution-capsule-tool-review")).toBeVisible();
@@ -773,7 +927,7 @@ for (const action of ["approve_once", "approve_session", "reject"] as const) {
 }
 
 test("task tracking popover preserves authored checklist order with runtime-only current highlight", async ({ page }) => {
-  await page.goto("/?e2eScenario=execution-capsule-pending-tool-review");
+  await openCapsuleScenario(page, "pending-tool-review");
   await page.evaluate(() => (window as any).__CODELY_E2E__?.showPendingToolReviewPrompt?.());
 
   await expect(page.getByTestId("execution-capsule-tool-review")).toBeVisible();
@@ -813,7 +967,7 @@ test("task tracking popover preserves authored checklist order with runtime-only
 });
 
 test("ExecutionCapsule renders approval controls from pendingToolCall when the pending tool card is missing", async ({ page }) => {
-  await page.goto("/?e2eScenario=execution-capsule-orphan-pending-review");
+  await openCapsuleScenario(page, "orphan-pending-review");
 
   await expect.poll(async () => page.evaluate(() => (window as any).__CODELY_E2E__?.getSnapshot?.().agentStatus ?? null)).toBe("idle");
   await expect(page.getByTestId("execution-capsule-shell")).toHaveCount(0);
@@ -830,7 +984,7 @@ test("ExecutionCapsule renders approval controls from pendingToolCall when the p
 });
 
 test("a second permission request owned by a child run stays in the global Capsule", async ({ page }) => {
-  await page.goto("/?e2eScenario=execution-capsule-panel-stability");
+  await openCapsuleScenario(page, "panel-stability");
   await page.evaluate(() => (window as any).__CODELY_E2E__?.showChildRunToolApprovalPrompt?.());
 
   const capsule = page.getByTestId("agent-explanation-capsule");
@@ -893,7 +1047,7 @@ async function installTauriSessionPersistenceMock(page: Page, trackNativeExecuti
 }
 
 test("typed Plan review Capsule preserves the exact request and artifact identity", async ({ page }) => {
-  await page.goto("/?e2eScenario=execution-capsule-panel-stability");
+  await openCapsuleScenario(page, "panel-stability");
   await prepareFormalPlanReview(page, {
     runId: "run-e2e-plan-review",
     requestId: "request-e2e-plan-review",
@@ -951,7 +1105,7 @@ test("typed Plan review Capsule preserves the exact request and artifact identit
 
 test("pending Plan review makes Composer Queue-only and Enter cannot start a second Run", async ({ page }) => {
   await installTauriSessionPersistenceMock(page);
-  await page.goto("/?e2eScenario=execution-capsule-panel-stability");
+  await openCapsuleScenario(page, "panel-stability");
   await prepareFormalPlanReview(page, { reset: false });
 
   const textarea = page.getByTestId("composer-textarea");
@@ -1005,7 +1159,7 @@ async function getPanelSnapshot(page: Page) {
 
 for (const mode of panelModes) {
   test(`Plan review Capsule opens exact approval without changing the panel: ${mode}`, async ({ page }) => {
-    await page.goto("/?e2eScenario=execution-capsule-panel-stability");
+    await openCapsuleScenario(page, "panel-stability");
     await prepareFormalPlanReview(page);
     await page.evaluate((nextMode) => (window as any).__CODELY_E2E__?.setPanelMode?.(nextMode), mode);
 
@@ -1025,7 +1179,7 @@ for (const mode of panelModes) {
   });
 
   test(`ExecutionCapsule tool approval preserves right panel state: ${mode}`, async ({ page }) => {
-    await page.goto("/?e2eScenario=execution-capsule-panel-stability");
+    await openCapsuleScenario(page, "panel-stability");
     await page.evaluate((nextMode) => (window as any).__CODELY_E2E__?.setPanelMode?.(nextMode), mode);
     await page.evaluate(() => (window as any).__CODELY_E2E__?.showToolApprovalPrompt?.());
 
@@ -1042,7 +1196,7 @@ for (const mode of panelModes) {
 }
 
 test("Plan review Capsule approves the exact request while the right panel is closed", async ({ page }) => {
-  await page.goto("/?e2eScenario=execution-capsule-panel-stability");
+  await openCapsuleScenario(page, "panel-stability");
   await prepareFormalPlanReview(page, {
     runId: "run-e2e-plan-review-capsule",
     requestId: "request-e2e-plan-review-capsule",
@@ -1067,7 +1221,7 @@ test("Plan review Capsule approves the exact request while the right panel is cl
 });
 
 test("double-clicking confirmation remains one same-Turn ActionDecision", async ({ page }) => {
-  await page.goto("/?e2eScenario=execution-capsule-panel-stability");
+  await openCapsuleScenario(page, "panel-stability");
   await prepareFormalPlanReview(page);
 
   await page.getByTestId("plan-review-capsule-approve").click();
@@ -1119,7 +1273,7 @@ test("double-clicking confirmation remains one same-Turn ActionDecision", async 
 });
 
 test("plan approval without a live loop restarts execution on the same conversation turn", async ({ page }) => {
-  await page.goto("/?e2eScenario=execution-capsule-panel-stability");
+  await openCapsuleScenario(page, "panel-stability");
   await prepareFormalPlanReview(page);
   await page.evaluate(() => (window as any).__CODELY_E2E__?.dropPlanRunOwner?.());
 
@@ -1145,7 +1299,7 @@ test("plan approval without a live loop restarts execution on the same conversat
 });
 
 test("revoked plan approval cannot be executed by a stale store fallback", async ({ page }) => {
-  await page.goto("/?e2eScenario=execution-capsule-panel-stability");
+  await openCapsuleScenario(page, "panel-stability");
   await page.evaluate(() => (window as any).__CODELY_E2E__?.resetPlanApprovalPrompt?.());
   await page.evaluate(() => (window as any).__CODELY_E2E__?.dropPlanRunOwner?.());
   await page.evaluate(() => (window as any).__CODELY_E2E__?.approveThenRejectBeforeFallback?.());
@@ -1173,7 +1327,7 @@ test("revoked plan approval cannot be executed by a stale store fallback", async
 
 test("busy plan resume queues the visible request without replacing the active owner", async ({ page }) => {
   await installTauriSessionPersistenceMock(page);
-  await page.goto("/?e2eScenario=execution-capsule-panel-stability");
+  await openCapsuleScenario(page, "panel-stability");
 
   const result = await page.evaluate(() =>
     (window as any).__CODELY_E2E__?.attemptBusyPlanResume?.()
@@ -1188,7 +1342,7 @@ test("busy plan resume queues the visible request without replacing the active o
 });
 
 test("failed same-turn execution submission rolls back the started marker and preserves a retry checkpoint", async ({ page }) => {
-  await page.goto("/?e2eScenario=execution-capsule-panel-stability");
+  await openCapsuleScenario(page, "panel-stability");
   await prepareFormalPlanReview(page);
   await page.evaluate(() => (window as any).__CODELY_E2E__?.dropPlanRunOwner?.());
   await page.evaluate(() => (window as any).__CODELY_E2E__?.failNextPlanExecutionSubmission?.());
@@ -1236,7 +1390,7 @@ test("failed same-turn execution submission rolls back the started marker and pr
 });
 
 test("ExecutionCapsule appears for pending review but not pure running progress", async ({ page }) => {
-  await page.goto("/?e2eScenario=execution-capsule-panel-stability");
+  await openCapsuleScenario(page, "panel-stability");
 
   await page.evaluate(() => (window as any).__CODELY_E2E__?.setRunState?.("running"));
   await expect(page.getByTestId("execution-capsule-shell")).toHaveCount(0);
@@ -1254,7 +1408,7 @@ test("ExecutionCapsule appears for pending review but not pure running progress"
 });
 
 test("plan UI accents follow a non-purple theme across appearance modes", async ({ page }) => {
-  await page.goto("/?e2eScenario=execution-capsule-panel-stability");
+  await openCapsuleScenario(page, "panel-stability");
   await page.evaluate(() => (window as any).__CODELY_E2E__?.setTheme?.("green"));
   await prepareFormalPlanReview(page);
 

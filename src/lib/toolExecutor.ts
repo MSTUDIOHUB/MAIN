@@ -179,6 +179,17 @@ function shouldUseChatTempStorage(workspace: string, sessionKey?: string): boole
   return !workspace.trim() && !!sessionKey;
 }
 
+async function writeExistingWorkspaceFile(path: string, content: string, workspace: string, version: string) {
+  try {
+    await writeFile(path, content, workspace, version);
+  } catch (error) {
+    if (String(error).includes("WORKSPACE_WRITE_SOURCE_CHANGED:")) {
+      throw new WorkspaceMutationSourceMismatch(path, null, "File changed before the edit was committed.");
+    }
+    throw error;
+  }
+}
+
 function isGlobalChatContextReadToolCall(
   name: string,
   args: Record<string, unknown>,
@@ -233,6 +244,8 @@ function buildChatTempSuccessMessage(
 }
 
 export interface ToolExecutionOptions {
+  /** Preflight bytes for this invocation only. Native writes verify them under the write lock. */
+  preparedSources?: ReadonlyMap<string, string>;
   /** Internal Runtime preparation fact; model arguments never supply this. */
   writeFileTarget?: import("./workspaceMutationPreflight").WorkspaceWriteFileTargetFact;
   /** Exact current source version attached to the Runtime's delete review. */
@@ -1000,7 +1013,7 @@ export async function executeTool(
       if (!searchText) throw new Error("Missing required parameter 'search_text'.");
       const original = shouldUseChatTempStorage(workspace, sessionKey)
         ? await readChatTempFile(sessionKey!, replacePath)
-        : await readFile(replacePath, workspace);
+        : options.preparedSources?.get(replacePath) ?? await readFile(replacePath, workspace);
       if (!original.includes(searchText)) {
         throw new WorkspaceMutationSourceMismatch(
           replacePath, inferMutationRecoveryRange(original, searchText), "search_text no longer matches the file.",
@@ -1012,7 +1025,7 @@ export async function executeTool(
           "search_text is ambiguous because it occurs more than once. Expand it to one unique exact block before attempting the edit again.",
         );
       }
-      const updated = original.replace(searchText, replaceText);
+      const updated = original.replace(searchText, () => replaceText);
       if (updated === original) {
         throw new Error("替换结果为空变更，未执行写入。");
       }
@@ -1020,11 +1033,12 @@ export async function executeTool(
         const temporaryPath = await writeChatTempFile(sessionKey!, replacePath, updated);
         return buildChatTempSuccessMessage("updated", replacePath, temporaryPath);
       }
-      await writeFile(replacePath, updated, workspace);
+      const previousVersion = `sha256-${sha256Hex(original)}`;
+      await writeExistingWorkspaceFile(replacePath, updated, workspace, previousVersion);
       return JSON.stringify({
         success: true,
         changedPaths: [replacePath],
-        mutationVersions: [{ path: replacePath, version: `sha256-${sha256Hex(updated)}`, previousVersion: `sha256-${sha256Hex(original)}` }],
+        mutationVersions: [{ path: replacePath, version: `sha256-${sha256Hex(updated)}`, previousVersion }],
         message: `File ${replacePath} updated successfully.`,
       });
     }
@@ -1033,53 +1047,34 @@ export async function executeTool(
       const writePath = (args.path as string) || "";
       const writeContent = (args.content as string) || "";
       if (!writePath) throw new Error("Missing required parameter 'path'.");
-      if (options.writeFileTarget) {
-        const reviewed = options.writeFileTarget;
-        const temporary = shouldUseChatTempStorage(workspace, sessionKey);
-        if (reviewed.path !== writePath) throw new Error("WRITE_FILE_TARGET_FACT_MISMATCH");
-        let temporaryPath: string | undefined;
-        if (!reviewed.exists) {
-          if (temporary) temporaryPath = await writeChatTempFileCreateNew(sessionKey!, writePath, writeContent);
-          else await writeFileCreateNew(writePath, writeContent, workspace);
-        } else {
-          const current = temporary ? await readChatTempFile(sessionKey!, writePath) : await readFile(writePath, workspace);
-          if (current !== reviewed.content) throw new Error("WRITE_FILE_SOURCE_STALE: target changed after mutation preparation");
-          if (current === writeContent) {
-            return JSON.stringify({ success: true, noOp: true, message: `File ${writePath} already matched requested content.` });
-          }
-          if (temporary) temporaryPath = await writeChatTempFile(sessionKey!, writePath, writeContent);
-          else await writeFile(writePath, writeContent, workspace);
-        }
-        return temporaryPath
-          ? buildChatTempSuccessMessage("written", writePath, temporaryPath)
-          : JSON.stringify({ success: true, changedPaths: [writePath],
-              mutationVersions: [{ path: writePath, version: `sha256-${sha256Hex(writeContent)}`,
-                previousVersion: reviewed.exists ? `sha256-${sha256Hex(reviewed.content)}` : "deleted" }],
-              message: `File ${writePath} written successfully.` });
-      }
-      if (shouldUseChatTempStorage(workspace, sessionKey)) {
+      const reviewed = options.writeFileTarget;
+      if (reviewed && reviewed.path !== writePath) throw new Error("WRITE_FILE_TARGET_FACT_MISMATCH");
+      const temporary = shouldUseChatTempStorage(workspace, sessionKey);
+      let original = reviewed?.exists ? reviewed.content : undefined;
+      // A reviewed workspace replacement is rechecked natively, including
+      // the interval between staging and committing the file.
+      if (!reviewed || (reviewed.exists && (temporary || original === writeContent))) {
         try {
-          const original = await readChatTempFile(sessionKey!, writePath);
-          if (original === writeContent) {
-            return JSON.stringify({ success: true, noOp: true, message: `File ${writePath} already matched requested content.` });
-          }
-        } catch {
-          // Missing temp file is fine; the write below will create it.
+          original = temporary ? await readChatTempFile(sessionKey!, writePath) : await readFile(writePath, workspace);
+        } catch (error) {
+          const missing = String(error instanceof Error ? error.message : error).startsWith("READ_TARGET_NOT_FOUND:");
+          if (reviewed || (!temporary && !missing)) throw error;
         }
-        const temporaryPath = await writeChatTempFile(sessionKey!, writePath, writeContent);
+        if (reviewed?.exists && original !== reviewed.content) {
+          throw new WorkspaceMutationSourceMismatch(writePath, null, "File changed after mutation preparation.");
+        }
+      }
+      if (original === writeContent) {
+        return JSON.stringify({ success: true, noOp: true, message: `File ${writePath} already matched requested content.` });
+      }
+      if (temporary) {
+        const write = original === undefined ? writeChatTempFileCreateNew : writeChatTempFile;
+        const temporaryPath = await write(sessionKey!, writePath, writeContent);
         return buildChatTempSuccessMessage("written", writePath, temporaryPath);
       }
-      let previousVersion: string | null = null;
-      try {
-        const original = await readFile(writePath, workspace);
-        if (original === writeContent) {
-          return JSON.stringify({ success: true, noOp: true, message: `File ${writePath} already matched requested content.` });
-        }
-        previousVersion = `sha256-${sha256Hex(original)}`;
-      } catch (error) {
-        if (String(error instanceof Error ? error.message : error).startsWith("READ_TARGET_NOT_FOUND:")) previousVersion = "deleted";
-      }
-      await writeFile(writePath, writeContent, workspace);
+      const previousVersion = original === undefined ? "deleted" : `sha256-${sha256Hex(original)}`;
+      if (original === undefined) await writeFileCreateNew(writePath, writeContent, workspace);
+      else await writeExistingWorkspaceFile(writePath, writeContent, workspace, previousVersion);
       return JSON.stringify({
         success: true,
         changedPaths: [writePath],
@@ -1096,11 +1091,12 @@ export async function executeTool(
           ? await readChatTempFile(sessionKey!, path)
           : await readFile(path, workspace);
       };
-      const writePatchFile = async (path: string, content: string) => {
+      const writePatchFile = async (path: string, content: string, expectedContent: string) => {
         if (shouldUseChatTempStorage(workspace, sessionKey)) {
+          if (await readPatchFile(path) !== expectedContent) throw new WorkspaceMutationSourceMismatch(path, null, "File changed after patch preview.");
           await writeChatTempFile(sessionKey!, path, content);
         } else {
-          await writeFile(path, content, workspace);
+          await writeExistingWorkspaceFile(path, content, workspace, `sha256-${sha256Hex(expectedContent)}`);
         }
       };
       const writeNewPatchFile = async (path: string, content: string) => {
@@ -1110,11 +1106,12 @@ export async function executeTool(
           await writeFileCreateNew(path, content, workspace);
         }
       };
-      const deletePatchPath = async (path: string) => {
+      const deletePatchPath = async (path: string, expectedContent: string) => {
         if (shouldUseChatTempStorage(workspace, sessionKey)) {
+          if (await readPatchFile(path) !== expectedContent) throw new WorkspaceMutationSourceMismatch(path, null, "File changed after patch preview.");
           await deleteChatTempPath(sessionKey!, path);
         } else {
-          await deleteWorkspacePath(path, workspace);
+          await deleteWorkspacePath(path, workspace, `sha256-${sha256Hex(expectedContent)}`);
         }
       };
       const probePatchPath = async (path: string) => {
@@ -1145,7 +1142,7 @@ export async function executeTool(
         writeNewFile: writeNewPatchFile,
         deletePath: deletePatchPath,
         probePath: probePatchPath,
-      });
+      }, options.preparedSources);
       if (!result.ok) {
         if (result.sourceMismatch) {
           const { target, oldText, currentContent } = result.sourceMismatch;

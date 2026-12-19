@@ -1,6 +1,7 @@
+import { runtimeV2SequentialBatchKind } from "./providerToolSurface";
 import type { RuntimeV2Command, RuntimeV2NormalizedToolCall, TurnAggregateV1 } from "../../lib/runtime-v2";
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
-import { isRuntimeV2ReadOnlyToolCall, RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { isReadOnlyShellInspectionToolCall } from "../../lib/repetitionGuard";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import { reusableRuntimeV2ContractValidation } from "../../lib/runtime-v2/executionContractCoverage";
@@ -15,7 +16,7 @@ export interface RuntimeV2ShellBatchInterruption {
 }
 
 /** Reconstruct sequencing from the canonical provider/command/receipt ledger.
- * Reads may accompany shell actions in one ordered observation batch.
+ * A batch can contain shell actions and reads, or ordered file writes.
  * A failed predecessor fences dependent siblings. A bound Editor observation
  * queries current state independently and still goes through its own authorization. */
 export function runtimeV2SequentialShellBatchInterruption(
@@ -33,9 +34,7 @@ export function runtimeV2SequentialShellBatchInterruption(
     const calls = event.result.toolCalls;
     const currentIndex = calls.findIndex((call) => call.id === callId);
     if (currentIndex < 0) continue;
-    const sequentialObservation = calls.some((call) => call.name === "run_command") &&
-      calls.every((call) => call.name === "run_command" || isRuntimeV2ReadOnlyToolCall(call));
-    if (currentIndex === 0 || !sequentialObservation) return null;
+    if (currentIndex === 0 || !runtimeV2SequentialBatchKind(calls)) return null;
     if (calls[currentIndex]!.boundEditorObservation || RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(calls[currentIndex]!.name)) return null;
     batchIndex = index;
     const current = calls[currentIndex]!;

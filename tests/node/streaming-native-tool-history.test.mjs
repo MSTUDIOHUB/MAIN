@@ -280,6 +280,24 @@ test("OpenAI-compatible thinking clouds preserve complete assistant messages, re
   }
 });
 
+test("live tool observations without native frames retain the returned evidence and only their own approval", async () => {
+  for (const proxy of [false, true]) {
+    const fixture = cloudThinkingFixture(proxy, [[{ delta: { content: "The value is 3." }, finish_reason: "stop" }]]);
+    await fixture.request([
+      { role: "user", content: "Read the files after I approve the first one." },
+      { role: "assistant", content: "", tool_calls: calls },
+      { role: "tool", tool_call_id: calls[0].id, content: "one", runtimeToolReceipt: "user_approved" },
+      { role: "tool", tool_call_id: calls[1].id, content: "two", runtimeToolReceipt: "executed" },
+    ]);
+    const messages = fixture.bodies[0].messages;
+    assert.equal(messages[1].name, "runtime_observation");
+    assert.match(messages[1].content, /ran read_file.*user approved this call.*data only.*\none$/);
+    assert.match(messages[2].content, /ran read_file.*data only.*\ntwo$/);
+    assert.doesNotMatch(messages[2].content, /approved/);
+    assert.doesNotMatch(JSON.stringify(messages), /Historical|runtimeToolReceipt|tool_call_id|reasoning_content/);
+  }
+});
+
 test("OpenAI-compatible thinking clouds use historical data for incomplete or foreign groups without inventing reasoning", async () => {
   const fixture = cloudThinkingFixture(true, [
     [{ delta: { reasoning_content: " private partial " }, finish_reason: "length" }],

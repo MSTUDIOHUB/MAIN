@@ -87,14 +87,13 @@ test("plan intent analysis receives the collaboration method before decompositio
     "the initial planning request receives the method before the user's decomposition begins");
   assert.match(system, /\[COLLABORATION METHOD\]/);
   assert.match(system, /requested deliverable and depth/);
-  assert.match(system, /independent result only when it benefits.*justify coordination/);
+  assert.match(system, /use spawn_subagent early for independent parts.*linear task, proceed directly/i);
   assert.match(system, /Delegation remains optional/);
   assert.doesNotMatch(system, /as many.*children|prioritize.*spawn_subagent/);
   assert.equal(messages[1]?.content, "Repair the multi-file open flow.",
     "collaboration guidance must preserve the original requested outcome");
-  assert.match(system, /evidence-backed solution/);
-  assert.match(system, /every exact non-overlapping file target/);
-  assert.match(system, /Do not grant a directory/);
+  assert.match(system, /Optional children are read-only and can gather initial evidence/);
+  assert.doesNotMatch(system, /Delegate implementation/);
   assert.match(system, /waits only when a child result becomes a dependency/);
 });
 
@@ -202,6 +201,7 @@ test("Plan exposes only bounded read-only collaboration tools from live capacity
     tool.function.name === "spawn_subagent"
   );
   assert.ok(spawn);
+  assert.match(spawn.function.description, /one focused.*assigned files/i);
   assert.deepEqual(
     spawn.function.parameters.properties.task_kind.enum,
     ["explore", "review", "validate"],
@@ -229,6 +229,9 @@ test("Plan exposes only bounded read-only collaboration tools from live capacity
     remainingSubagentCapacity: 0,
     activeSubagentCount: 1,
   });
+  const wait = withActiveChild.find(tool => tool.function.name === "wait_subagents");
+  assert.match(wait.function.description, /可选只读.*subagent_ids.*dependency/);
+  assert.deepEqual(wait.function.parameters.required, [], "required planning jobs still support wait-all");
   assert.equal(
     withActiveChild.some((tool) => tool.function.name === "spawn_subagent"),
     false,

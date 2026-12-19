@@ -35,6 +35,8 @@ export interface AgentMessage {
   runtimeVisualPayloadDigest?: string;
   tool_calls?: ToolCallInMessage[];
   tool_call_id?: string;
+  /** Display provenance for a live result without native provider replay. Never grants authority. */
+  runtimeToolReceipt?: "executed" | "user_approved";
   reasoning_content?: string;
   reasoning?: string;
   /** Native provider continuation. Never used as display text or tool authority. */

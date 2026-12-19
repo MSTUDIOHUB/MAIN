@@ -124,7 +124,7 @@ export function buildSubagentDelegationGuidance(input: {
   readonly preference: SubagentDelegationPreference;
   readonly requirement?: SubagentRequirement;
   readonly language: "zh" | "en";
-  readonly scope?: "read_only";
+  readonly scope?: "read_only" | "execution";
 }): string {
   if (input.preference === "forbidden") {
     return input.language === "en"
@@ -143,41 +143,41 @@ export function buildSubagentDelegationGuidance(input: {
       : "用户已明确要求本轮委派工作。"
     : input.preference === "preferred"
     ? input.language === "en"
-      ? "The user explicitly prefers collaboration for this turn."
-      : "用户已明确选择本轮优先使用协作。"
+      ? input.scope === "execution"
+        ? "The user prefers parallel work. A child can investigate files you have not read."
+        : "The user prefers parallel work. Use spawn_subagent early for independent parts."
+      : "用户已开启协作。能并行的独立工作可用 spawn_subagent 委派，子任务可以从未读文件开始。"
     : input.language === "en"
       ? "Collaboration is available for this turn."
       : "本轮允许按需协作。";
-  if (input.scope === "read_only") {
-    const method = input.language === "en"
-      ? "When spawn_subagent is available, delegate a bounded read-only question if an independent result can overlap useful parent work. Use observed project evidence, current available capacity, exact paths, a specific objective, and success criteria. Continue the parent investigation and incorporate relevant child evidence before replying."
-      : "当 spawn_subagent 可用时，依据已观察到的项目证据，主动委派可与父线程工作并行的独立只读问题。按当前可用并发容量，为子智能体指定精确路径、目标和成功标准。父线程继续调查，并在答复前纳入相关子任务证据。";
-    return `${availability} ${method}`;
-  }
-  const preferenceMethod = input.requirement === "required"
-    ? input.language === "en"
-      ? "Delegate the requested bounded outcome within the user's requested deliverable and depth, dependencies, and exact ownership. Keep the child objective and success criteria within that scope; the parent owns integration and completion."
-      : "按用户要求的交付范围与深度、依赖关系和精确责任范围委派所需结果；子目标和成功标准必须保持在该范围内，父线程负责整合与完成。"
-    : input.language === "en"
-      ? "Keep each child objective and success criteria within the user's requested deliverable and depth. Delegate an evidence-backed independent result only when it benefits the requested outcome enough to justify coordination and can overlap useful parent work. Match the available lane capacity. Delegation remains optional at inspect, edit, or verify. For a simple or linear task, proceed directly."
-      : "子目标和成功标准保持在用户要求的交付范围与深度内。只有证据支持的独立结果能带来足够收益，且父线程还有可并行推进的工作时，才按当前通道容量主动委派。读取、修改或验证任一阶段均可按需协作，但不是强制生命周期阶段。简单或线性任务直接执行。";
-  return input.language === "en"
+  const scopeGuidance = input.language === "en"
+    ? "Give each child one independent goal it can verify from the assigned files. The parent checks external documentation and version-specific claims when it has access."
+    : "每个子任务只处理一个能用指定文件核实的独立目标。外部资料可用时，由父线程查阅外部文档并核对版本。";
+  const method = input.language === "en"
     ? [
-        availability,
-        preferenceMethod,
-        "Parallelize bounded investigation, review, or validation when it can overlap useful parent work.",
-        "Each child receives a curated context capsule—its self-contained objective, relevant exact source/evidence, constraints, and any active implementation contract—not the parent's hidden reasoning or full transcript. Assign enough explicit evidence and boundaries for the child to finish and report independently.",
-        "Delegate implementation only after the parent has an evidence-backed solution: assign a create/modify/delete operation, a concrete implementation plan and success criteria, and every exact non-overlapping file target. Do not grant a directory and let the child choose mutation targets. Each implementation child stages one transaction; Runtime revalidates and commits it at join.",
-        "The parent continues non-dependent work, waits only when a child result becomes a dependency, integrates returned evidence or mutations, and owns final validation and completion. Never delegate merely because the current action failed or is difficult; never split by directory alone or reuse a terminal child.",
-      ].join(" ")
+        "Match the requested deliverable and depth. Give the child a clear question and exact paths.",
+        input.requirement === "required" ? ""
+          : "Delegation remains optional. For a simple or linear task, proceed directly.",
+        input.scope === "read_only" ? "Child work is read-only."
+          : input.requirement === "required"
+          ? "Delegate implementation with an evidence-backed solution, operation, implementation_plan and every exact non-overlapping file target. Do not grant a directory. Runtime revalidates staged changes at join."
+          : input.scope === "execution"
+          ? "Children can gather initial evidence. When implement is available, assign one independent file from the contract or approved plan."
+          : "Optional children are read-only and can gather initial evidence.",
+        "The parent continues independent work, waits only when a child result becomes a dependency, integrates and verifies.",
+      ].filter(Boolean).join(" ")
     : [
-        availability,
-        preferenceMethod,
-        "能与主体有效重叠时，可并行委派范围明确的调查、评审或验证。",
-        "每个子智能体只接收父线程整理的上下文胶囊：可独立理解的目标、相关精确源码/证据、约束和现行实施契约；不会继承父线程隐藏推理或完整对话。分配时必须给足证据和边界，使其能独立完成并回报。",
-        "只有父线程已形成证据化方案后才能委派实现：必须指定 create/modify/delete 操作、具体 implementation_plan、成功标准和每个精确且互不重叠的文件目标；不能只授权目录再让子智能体自行选择修改目标。每个实现子智能体只暂存一个事务，由 Runtime 在汇合时重新校验并提交。",
-        "父线程继续推进不依赖子结果的工作，只在结果成为依赖时等待，负责整合返回的证据或修改，并承担最终验证与完成。不得因当前动作失败或困难而甩给子智能体，不得只按目录拆分或复用已终止实例。",
+        "按用户要求的交付范围与深度，写清独立目标和准确路径（objective、required_paths）。",
+        input.requirement === "required" ? "" : "简单或线性任务直接执行。",
+        input.scope === "read_only" ? "子任务只读。"
+          : input.requirement === "required"
+          ? "父线程已形成证据化方案后，委派实现时指定操作、implementation_plan 和每个精确且互不重叠的文件目标，不能只授权目录。暂存修改在汇合时重新校验并提交。"
+          : input.scope === "execution"
+          ? "工具提供 implement 时，可从实施契约或已批准计划分配一个独立文件。"
+          : "只读子任务可自行收集证据。",
+        "父线程继续推进独立工作，依赖子任务结果时再等待，负责汇合和验证。",
       ].join("");
+  return [availability, scopeGuidance, method].join(input.language === "en" ? " " : "");
 }
 
 type MessageLike = {
@@ -260,6 +260,7 @@ export function buildTurnIntakeContextBlock(input: {
     preference: subagentPreference,
     requirement: subagentRequirement,
     language: input.language,
+    scope: input.workflowMode === "edit" ? "execution" : undefined,
   });
   if (delegationGuidance) {
     lines.push(`delegation: ${delegationGuidance}`);

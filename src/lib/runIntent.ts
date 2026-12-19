@@ -4,6 +4,17 @@ export type { SemanticCapability } from "./turnCapabilities";
 
 export type LegacyWorkflowMode = "chat" | "edit" | "plan";
 
+/** A review often ends with its recommendations. Keep them in both bounded
+ * references, marking the gap so fragments cannot read like one statement. */
+export function excerptInvestigationFindings(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const gap = "\n[…]\n";
+  const head = Math.floor((limit - gap.length) / 2);
+  const tail = limit - gap.length - head;
+  return text.slice(0, head).replace(/[\uD800-\uDBFF]$/, "") + gap +
+    text.slice(-tail).replace(/^[\uDC00-\uDFFF]/, "");
+}
+
 /**
  * `chat` is the container for a workspace-free conversation only. A
  * workspace-bound read-only intent remains read-only through its capability
@@ -103,10 +114,22 @@ export interface SemanticTaskIntent {
   objective: string;
   workType: "answer" | "investigate" | "implement" | "operate" | "plan";
   answerFormat: typeof SEMANTIC_ANSWER_FORMATS[number];
+  /** Named files whose current contents can settle a conditional edit. */
+  conditionalTargets?: readonly string[];
   requiredCapabilities: readonly SemanticCapability[];
   forbiddenCapabilities: readonly SemanticCapability[];
   /** Current request requires human approval for each matching invocation. */
   approvalRequiredCapabilities: readonly SemanticCapability[];
+}
+
+/** Use the actual requested effect for both routing and its receipt.
+ * A broad implementation label is the fallback when no effect was named. */
+export function semanticOperationKind(workType: SemanticTaskIntent["workType"] | undefined,
+  required: readonly SemanticCapability[]): CommandDirectiveKind {
+  if (required.includes("workspace_write")) return "file_modify";
+  if (required.includes("command")) return "shell";
+  if (required.includes("external_interaction")) return "mcp";
+  return workType === "implement" ? "file_modify" : "none";
 }
 
 /** Store-scoped plan descriptors used for language interpretation only. */
@@ -869,7 +892,7 @@ function inferGitAction(input: string): string {
 
 function inferShellAction(input: string): string {
   if (/deploy|部署|发布|上线/i.test(input)) return "deploy";
-  if (/\b(?:test|pytest|vitest|jest|playwright)\b|测试|验证/i.test(input)) return "test";
+  if (/\b(?:tests?|pytest|vitest|jest|playwright)\b|测试|验证/i.test(input)) return "test";
   if (/\b(?:build|package|release)\b|构建|打包|发布/i.test(input)) return "build";
   if (/\b(?:start|dev|serve)\b|启动|服务/i.test(input)) return "start";
   return "run";
@@ -952,7 +975,7 @@ function inferCommandMetadata(
     );
   const exactCommand = explicitShellCommandFromRequest(input);
   const remoteShellOperation = /(?:同步|部署|上传|发布).{0,32}(?:服务器|远程|生产|线上|server|remote|production)|(?:服务器|远程|生产|线上|server|remote|production).{0,32}(?:同步|部署|上传|发布)/i.test(normalizedInput);
-  const naturalShellOperation = /\b(?:run|execute|start)\b.{0,24}\b(?:command|script|deploy|test|build|server)\b/i.test(lower) ||
+  const naturalShellOperation = /\b(?:run|execute|start)\b.{0,24}\b(?:command|script|deploy|tests?|build|server)\b/i.test(lower) ||
     /(?:执行|运行|启动).{0,16}(?:命令|脚本|测试|构建|服务|部署)/i.test(normalizedInput);
 
   if (options.controlAction === "approve_plan") {

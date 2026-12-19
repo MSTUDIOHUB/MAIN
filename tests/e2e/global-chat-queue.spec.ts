@@ -4,14 +4,16 @@ const firstPrompt = "请给我一句简短的问候。";
 const followUp = "请把问候改成午后问候。";
 const attachmentName = "greeting-notes.txt";
 const knowledgeName = "问候资料";
+type ModelReply = string | { output: { type: string; id: string; call_id: string; name: string; arguments: string }[] };
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(({ attachmentName, knowledgeName }) => {
     localStorage.clear();
-    const requests: Array<{ body: string; finish: (text: string) => void }> = [];
+    const requests: Array<{ body: string; finish: (text: ModelReply) => void }> = [];
     (window as any).__GLOBAL_CHAT_QUEUE_IO__ = {
       requests,
-      finish: (index: number, text: string) => requests[index].finish(text),
+      webCalls: [],
+      finish: (index: number, text: ModelReply) => requests[index].finish(text),
     };
 
     (window as any).__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
@@ -20,12 +22,19 @@ test.beforeEach(async ({ page }) => {
       transformCallback: () => 1,
       unregisterCallback() {},
       invoke: async (command: string, args: Record<string, unknown> = {}) => {
+        const io = (window as any).__GLOBAL_CHAT_QUEUE_IO__;
+        if (io.webMode && (command === "web_search" || command === "web_fetch")) {
+          io.webCalls.push(command);
+          if (command === "web_search") throw new Error("HTTP 500 Internal Server Error");
+          return { url: args.url, content: "Release 3 adds a new import option.", retrieval: { usable: true } };
+        }
         if (command === "plugin:event|listen") return 1;
         if (command === "plugin:dialog|open") return [`/tmp/${attachmentName}`];
         if (command === "get_system_memory") return { total_gb: 32, available_gb: 24 };
         if (command === "get_chat_temp_root") return "/tmp/e2e-chat-queue";
         if (command === "set_workspace_root") return args.path;
         if (command === "save_project_session") return args.session;
+        if (command === "list_canvas_boards") return [];
         if (command === "save_canvas_board") return Number(args.expectedRevision) + 1;
         if (command === "knowledge_list_bases") return [{
           id: "greeting-notes", name: knowledgeName, description: "", enabled: true, sourceCount: 1,
@@ -37,16 +46,16 @@ test.beforeEach(async ({ page }) => {
         if (["list_all_session_snapshots", "list_legacy_session_files", "list_project_sessions"].includes(command)) return [];
         if (command === "proxy_request" || command === "proxy_request_detailed") {
           const body = String(args.body ?? "");
-          let answer: string;
+          let answer: ModelReply;
           if (body.includes("hidden semantic title generator")) {
             answer = JSON.stringify({ title: "问候测试", summary: "返回一句问候" });
           } else if (body.includes("Interpret MAIN's current user request.")) {
             answer = JSON.stringify({
               semantic: {
-                objective: "按用户要求给出简短问候",
+                objective: io.webMode ? "从公开网页查阅更新说明" : "按用户要求给出简短问候",
                 workType: "answer",
                 answerFormat: "answer",
-                requiredCapabilities: [],
+                requiredCapabilities: io.webMode === "execute" ? ["network", "command"] : io.webMode ? ["network"] : [],
                 forbiddenCapabilities: [],
                 approvalRequiredCapabilities: [],
               },
@@ -54,9 +63,9 @@ test.beforeEach(async ({ page }) => {
               needsUserChoice: false,
             });
           } else {
-            answer = await new Promise<string>(finish => requests.push({ body, finish }));
+            answer = await new Promise<ModelReply>(finish => requests.push({ body, finish }));
           }
-          const response = JSON.stringify({ output_text: answer });
+          const response = typeof answer === "string" ? JSON.stringify({ output_text: answer }) : JSON.stringify(answer);
           return command === "proxy_request_detailed" ? { status: 200, body: response } : response;
         }
         return null;
@@ -71,13 +80,88 @@ async function waitForModelCalls(page: Page, count: number) {
   await expect.poll(() => page.evaluate(() => (window as any).__GLOBAL_CHAT_QUEUE_IO__.requests.length)).toBe(count);
 }
 
-async function finishModelCall(page: Page, index: number, text: string) {
+async function finishModelCall(page: Page, index: number, text: ModelReply) {
   await page.evaluate(({ index, text }) => (window as any).__GLOBAL_CHAT_QUEUE_IO__.finish(index, text), { index, text });
 }
 
 async function visibleTurns(page: Page) {
   return page.evaluate(() => (window as any).__CODELY_E2E__.getSnapshot().visibleConversationTurns);
 }
+
+async function switchToCloudWithSearchEnabled(page: Page) {
+  await page.evaluate(() => (window as any).__CODELY_E2E__.setActiveProfile("local"));
+  const web = page.getByTestId("composer-web-search-toggle");
+  if (await web.getAttribute("aria-pressed") !== "true") await web.click();
+  await page.evaluate(() => (window as any).__CODELY_E2E__.setActiveProfile("cloud"));
+  await expect(web).toHaveCount(0);
+}
+
+test("cloud hides web search and switching back restores the local selection with its panel closed", async ({ page }) => {
+  const toggle = page.getByTestId("composer-web-search-toggle");
+  const panel = page.getByTestId("composer-web-search-panel");
+  await expect(page.getByTestId("composer-cloud-usage-trigger")).toBeVisible();
+  await expect(toggle).toHaveCount(0);
+  await switchToCloudWithSearchEnabled(page);
+  await expect(panel).toHaveCount(0);
+  await page.evaluate(() => (window as any).__CODELY_E2E__.setActiveProfile("local"));
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(panel).toHaveCount(0);
+});
+
+for (const [mode, explicit] of [["chat", false], ["execute", false], ["execute", true]] as const) {
+  test(`global ${mode} closes the first grounded answer after ${explicit ? "explicit" : "incidental"} search fails and a direct page succeeds`, async ({ page }) => {
+    await page.evaluate(value => { (window as any).__GLOBAL_CHAT_QUEUE_IO__.webMode = value; }, mode);
+    await switchToCloudWithSearchEnabled(page);
+    await page.getByTestId("composer-textarea").fill(explicit ? "联网搜索最新的更新说明，概括主要变化。" : "帮我查一下最新的更新说明，概括主要变化。");
+    await page.getByTestId("composer-send-button").click();
+    await waitForModelCalls(page, 1);
+    const call = (name: string, args: object) => ({
+      output: [{ type: "function_call", id: "fc_" + name, call_id: "call_" + name, name, arguments: JSON.stringify(args) }],
+    });
+    await finishModelCall(page, 0, call("web_search", { query: "release notes" }));
+    await waitForModelCalls(page, 2);
+    await finishModelCall(page, 1, call("web_fetch", { url: "https://example.test/releases" }));
+    await waitForModelCalls(page, 3);
+    const reply = "第三版增加了新的导入选项。";
+    await finishModelCall(page, 2, reply);
+    await expect(page.getByTestId("assistant-final")).toContainText(reply);
+    if (explicit) await expect(page.getByTestId("assistant-final")).toContainText("未取得搜索结果");
+    await expect(page.getByTestId("composer-stop-button")).toHaveCount(0);
+    const result = await page.evaluate(async () => {
+      const io = (window as any).__GLOBAL_CHAT_QUEUE_IO__;
+      const { useAppStore } = await import("/src/store/useAppStore.ts");
+      const s = useAppStore.getState();
+      const events = s.runtimeV2Checkpoints[s.currentTurnId].events;
+      return { modelCalls: io.requests.length, webCalls: io.webCalls, strategy: events[0].strategy,
+        outcome: events.filter(e => e.type === "turn.completed").map(e => e.outcome.resultKind),
+        finals: events.filter(e => e.type === "projection.published" && e.audience === "final").length };
+    });
+    expect(result).toEqual({ modelCalls: 3, webCalls: ["web_search", "web_fetch"], strategy: mode,
+      outcome: [explicit ? "partial" : "success"], finals: 1 });
+  });
+}
+
+test("an unanswered web request receives specific feedback then stops without showing an unverified reply", async ({ page }) => {
+  await page.evaluate(() => { (window as any).__GLOBAL_CHAT_QUEUE_IO__.webMode = "execute"; });
+  await switchToCloudWithSearchEnabled(page);
+  await page.getByTestId("composer-textarea").fill("联网搜索最近的更新说明。");
+  await page.getByTestId("composer-send-button").click();
+  await waitForModelCalls(page, 1);
+  const unverified = "已经核实版本号为十二。";
+  await finishModelCall(page, 0, unverified);
+  await waitForModelCalls(page, 2);
+  const body = await page.evaluate(() => (window as any).__GLOBAL_CHAT_QUEUE_IO__.requests[1].body);
+  expect(body).toContain("The web lookup lacks sufficient verified results");
+  await finishModelCall(page, 1, unverified);
+  const final = page.getByTestId("assistant-final");
+  await expect(final).toHaveCount(1);
+  await expect(final).toContainText("未取得可用的网页资料");
+  await expect(final).not.toContainText(unverified);
+  await expect(page.getByTestId("composer-stop-button")).toHaveCount(0);
+  await waitForModelCalls(page, 2);
+});
 
 async function startChatTurn(page: Page) {
   const textarea = page.getByTestId("composer-textarea");
@@ -165,6 +249,96 @@ test("stopping Chat restores the queued message alongside the current draft", as
   await expect(textarea).toHaveValue(`${draft}\n\n${followUp}`);
   await expect(page.getByTestId("composer-send-button")).toBeEnabled();
   await waitForModelCalls(page, 1);
+});
+
+test("editing a stopped message replaces it in chat and model context without changing the current draft", async ({ page }) => {
+  const textarea = await startChatTurn(page);
+  const draft = "给下一条消息留的草稿。";
+  const changed = "请用两句话介绍这座城市。";
+  await expect(page.getByTestId("message-actions")).toHaveCount(0);
+  await page.getByTestId("composer-stop-button").click();
+  await expect.poll(() => visibleTurns(page)).toEqual([expect.objectContaining({ resultKind: "canceled" })]);
+  await textarea.fill(draft);
+  await page.getByTitle("附加文件", { exact: true }).click();
+  await expect(page.getByText(attachmentName, { exact: true })).toBeVisible();
+  const message = page.getByTestId("user-message-content");
+  const actions = page.getByTestId("message-actions");
+  const editor = page.getByTestId("message-edit-textarea");
+  const edit = page.getByTestId("message-edit-button");
+  await page.mouse.move(1, 1);
+  await expect(actions).toHaveCSS("opacity", "0");
+  const before = await message.boundingBox();
+  await message.hover();
+  await expect(actions).toHaveCSS("opacity", "1");
+  expect(await message.boundingBox()).toEqual(before);
+  await edit.click();
+  await expect(editor).toBeFocused();
+  await expect(editor).toHaveValue(firstPrompt);
+  await editor.fill(changed);
+  await editor.press("Escape");
+  await expect(message).toHaveText(firstPrompt);
+  await expect(edit).toBeFocused();
+  await textarea.focus();
+  await page.mouse.move(1, 1);
+  await edit.focus();
+  await expect(actions).toHaveCSS("opacity", "1");
+  await edit.press("Enter");
+  await expect(editor).toHaveValue(firstPrompt);
+  await editor.fill("   ");
+  await expect(page.getByTestId("message-edit-send")).toBeDisabled();
+  await editor.fill(changed);
+  await page.getByTestId("message-edit-send").click();
+  await waitForModelCalls(page, 2);
+  const body = await page.evaluate(() => (window as any).__GLOBAL_CHAT_QUEUE_IO__.requests[1].body);
+  expect(body).toContain(changed);
+  expect(body).not.toContain(firstPrompt);
+  expect(body).not.toContain(draft);
+  expect(body).not.toContain(attachmentName);
+  await finishModelCall(page, 0, "来自已停止任务的迟到内容");
+  await finishModelCall(page, 1, "这座城市依山傍水。清晨可以沿河散步。");
+  await expect(page.getByTestId("assistant-final").last()).toContainText("沿河散步");
+  await expect(message).toHaveText([changed]);
+  await expect(page.getByTestId("message-actions")).toHaveCount(0);
+  await expect(page.locator("body")).not.toContainText("迟到内容");
+  await expect(textarea).toHaveValue(draft);
+  await expect(page.getByText(attachmentName, { exact: true })).toBeVisible();
+});
+
+test("retry of an interrupted message reviews missing originals and possible prior effects before sending", async ({ page }) => {
+  await startChatTurn(page);
+  await page.getByTestId("composer-stop-button").click();
+  await expect(page.getByTestId("message-retry-button")).toBeEnabled();
+  await page.evaluate(async () => {
+    const { useAppStore } = await import("/src/store/useAppStore.ts");
+    const { taskFlow, conversationTurns } = useAppStore.getState();
+    const turn = conversationTurns[0];
+    useAppStore.setState({
+      taskFlow: taskFlow.map(block => block.type === "user" ? { ...block, contextItems: [{
+        kind: "image", id: "image:0", label: "旧截图", thumbnailDataUrl: "data:image/jpeg;base64,AAAA",
+      }] } : block),
+      conversationTurns: [{ ...turn, durableContext: {
+        schemaVersion: 1, turnId: turn.id, committedAt: Date.now(), visibleUserMessages: [turn.userPrompt],
+        finalAssistantAnswer: turn.summary, execution: { decisions: [], modifiedFiles: ["example.txt"],
+          validations: [], failures: [], unfinished: [], advisories: [], artifacts: [] },
+      } }],
+    });
+  });
+  await page.getByTestId("user-message-content").hover();
+  await page.getByTestId("message-retry-button").click();
+  const review = page.getByTestId("message-edit");
+  await expect(review).toContainText("旧截图");
+  await expect(review).toContainText("可能重复执行");
+  await waitForModelCalls(page, 1);
+  const edited = "只解释现有结果。";
+  const field = review.getByTestId("message-edit-textarea");
+  await field.fill(edited);
+  await field.press("Control+Enter");
+  await waitForModelCalls(page, 2);
+  const request = await page.evaluate(() => (window as any).__GLOBAL_CHAT_QUEUE_IO__.requests[1].body);
+  expect(request).toContain(edited);
+  expect(request).not.toContain("data:image/jpeg");
+  await finishModelCall(page, 1, "这是已有的结果。");
+  await expect(page.getByTestId("assistant-final").last()).toContainText("已有的结果");
 });
 
 test("Chat restores a queued attachment when stopped and keeps it out of guidance", async ({ page }) => {

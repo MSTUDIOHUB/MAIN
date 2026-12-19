@@ -21,27 +21,106 @@ let ordinal = 0;
 const sessions = [];
 test.afterEach(() => { for (const session of sessions.splice(0)) discovery.clearUnlockedToolsForSession(session); fileReads.length = 0; });
 
-function fixture(workspace, { web = true, mcp = [], mutableWorkspace = "/different-live-project" } = {}) {
+function fixture(workspace, { web = true, mcp = [], strategy = "execute", approvalRequiredCapabilities = [], capabilityRestrictions = [], mutableWorkspace = "/different-live-project" } = {}) {
   const sessionKey = `scope-availability-${++ordinal}`;
   sessions.push(sessionKey);
   const turn = { workspaceKey: workspace || "__MAIN_GLOBAL_CHAT__", sessionKey, sessionEpoch: "epoch", clientSubmissionId: "submission", turnId: "turn" };
   const run = { sessionKey, sessionEpoch: "epoch", turnId: "turn", runId: "run", parentRunId: null, attemptId: "attempt" };
   let aggregate = runtime.transition(null, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "turn.admitted", sequence: 0, eventId: "admit", at: 1,
-    turn, strategy: "execute", objective: "Inspect the current service.", acceptanceCriteria: [], constraints: [] });
+    turn, strategy, approvalRequiredCapabilities, capabilityRestrictions, objective: "Inspect the current service.", acceptanceCriteria: [], constraints: [] });
   aggregate = runtime.transition(aggregate, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, type: "run.started", sequence: 1, eventId: "start", at: 2, run, phase: "observing" });
+  const command = { run, kind: "request_model", idempotencyKey: "model", phase: "observing", payload: { mode: strategy } };
+  aggregate = runtime.transition(aggregate, { schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION,
+    type: "command.scheduled", sequence: 2, eventId: "request", at: 3, run, command });
   const state = { currentWorkspace: mutableWorkspace, config: {}, webSearchEnabled: web, webSearchProvider: "bing",
     mcpServers: [{ name: "Fixture", url: "http://fixture.invalid/mcp", type: "http", enabled: true }],
     mcpDiscoveredTools: mcp, mcpToolServerMap: {},
-    runtimeV2Checkpoints: { turn: runtime.createRuntimeV2Checkpoint({ aggregate, revision: 2, updatedAt: 2 }) } };
+    runtimeV2Checkpoints: { turn: runtime.createRuntimeV2Checkpoint({ aggregate, revision: 3, updatedAt: 3 }) } };
   const ports = { get: () => state, live: createRuntimeV2LiveExecutionState(), context: {
-    turnId: "turn", runWorkspace: workspace, runSessionKey: sessionKey, runtimeRunIntent: "execute", phaseLanguage: "en",
+    turnId: "turn", runWorkspace: workspace, runSessionKey: sessionKey, runtimeRunIntent: strategy, phaseLanguage: "en",
     networkRead: { enabled: web, provider: "bing" },
     turnInputContextSignals: { attachedFilePaths: [".MAIN-chat-attachments/brief.txt"], mentionedFilePaths: [], imageParts: 0 },
   } };
-  const command = { run, kind: "request_model", idempotencyKey: "model", phase: "observing", payload: { mode: "execute" } };
   return { state, ports, command, sessionKey, authorization: () => auth.authorizationFor(ports),
+    definitions: () => auth.providerToolDefinitionsForCommand(ports, command),
     selected: () => auth.providerToolDefinitionsForCommand(ports, command).map(tool => tool.function.name) };
 }
+
+test("workspace Analyze and Execute offer the optional checklist directly without exposing it to attachment-only reads", () => {
+  const f = fixture("/repo");
+  for (const mode of ["execute", "validate"]) {
+    const definitions = auth.providerToolDefinitionsForCommand(f.ports, { ...f.command, payload: { mode } });
+    assert.ok(definitions.some(tool => tool.function.name === "update_tasks"), mode);
+    assert.doesNotMatch(definitions.find(tool => tool.function.name === "tool_search").function.description, /update_tasks/);
+  }
+  assert.ok(fixture("/repo", { strategy: "analyze" }).selected().includes("update_tasks"));
+  const attachments = fixture("", { strategy: "analyze" });
+  discovery.unlockToolsForSession(attachments.sessionKey, ["update_tasks"]);
+  assert.ok(!attachments.selected().includes("update_tasks"));
+});
+
+test("Execute discovers contract and question tools on demand without changing permission scope", () => {
+  const f = fixture("/repo");
+  const auth = f.authorization();
+  const initial = f.selected();
+  assert.ok(initial.includes("tool_search"));
+  const description = () => f.definitions().find(tool => tool.function.name === "tool_search").function.description;
+  assert.match(description(), /record_execution_contract.*staged delegation.*ask_user_questions/);
+  const analyze = fixture("/repo", { strategy: "analyze" }).selected();
+  const restricted = fixture("/repo", { capabilityRestrictions: ["workspace_write"] }).selected();
+  for (const tool of ["write_file", "replace_in_file", "apply_patch", "delete_workspace_path"]) {
+    assert.ok(initial.includes(tool));
+    assert.ok(!analyze.includes(tool));
+    assert.ok(!restricted.includes(tool));
+  }
+  for (const name of ["record_execution_contract", "ask_user_questions"]) {
+    assert.ok(!initial.includes(name));
+    const result = JSON.parse(discovery.executeToolSearch({ query: name, limit: 1 }, {
+      sessionKey: f.sessionKey, toolCatalog: auth.toolCatalog,
+    }));
+    assert.deepEqual(result.newlyUnlocked, [name]);
+    assert.ok(f.selected().includes(name));
+    assert.ok(!description().includes(name), "no duplicate discovery hint once the tool is visible");
+    assert.strictEqual(auth, f.authorization());
+    assert.ok(!fixture("/repo").selected().includes(name));
+  }
+});
+
+test("discovery follows the issuing request, run, and current permissions even for a previously loaded tool", () => {
+  for (const strategy of ["execute", "analyze"]) {
+    const f = fixture("/repo", { strategy, capabilityRestrictions: ["command"] });
+    discovery.unlockToolsForSession(f.sessionKey, ["run_command", "write_file", "record_execution_contract"]);
+    assert.equal(auth.discoverableRuntimeV2ToolNames(f.ports, "old-run").size, 0);
+    const names = auth.discoverableRuntimeV2ToolNames(f.ports, f.command.run.runId);
+    assert.ok(names.has("get_project_skeleton"));
+    assert.ok(!names.has("run_command"));
+    assert.ok(names.has("update_tasks"));
+    for (const tool of ["write_file", "record_execution_contract"]) {
+      assert.equal(names.has(tool), strategy === "execute", tool);
+    }
+  }
+});
+
+test("review guidance stays on the affected schema without changing the catalog or another session", () => {
+  const reviewed = fixture("/repo", { approvalRequiredCapabilities: ["workspace_read"] });
+  const plain = fixture("/repo");
+  const description = (f, name) => auth.providerToolDefinitionsForCommand(f.ports, f.command)
+    .find(tool => tool.function.name === name).function.description;
+  assert.match(description(reviewed, "read_file"), /request approval/);
+  assert.equal(description(reviewed, "write_file"), description(plain, "write_file"));
+  assert.equal(description(plain, "read_file"), reviewed.authorization().toolDefinitions
+    .find(tool => tool.function.name === "read_file").function.description);
+});
+
+test("a search miss does not direct a restricted model toward unavailable commands or a different workflow", () => {
+  const f = fixture("/repo", { strategy: "analyze", capabilityRestrictions: ["command"] });
+  const wire = discovery.executeToolSearch({ query: "deployment_fixture" }, {
+    sessionKey: f.sessionKey, toolCatalog: f.authorization().toolCatalog,
+    availableToolNames: auth.discoverableRuntimeV2ToolNames(f.ports, f.command.run.runId),
+  });
+  assert.equal(JSON.parse(wire).matchedCount, 0);
+  assert.doesNotMatch(wire, /run_command|write_file|提交计划/);
+});
 
 test("global catalog omits workspace-only built-ins using the frozen Run scope", () => {
   const f = fixture("");
@@ -67,7 +146,12 @@ test("tool search and old session unlocks cannot resurrect workspace-only tools 
     assert.ok(!discovered.includes(name), name);
     assert.ok(!f.selected().includes(name), name);
   }
-  for (const name of attachmentTools) assert.ok(f.selected().includes(name), `discovered ${name} remains callable for explicit files`);
+  assert.deepEqual(result.newlyUnlocked, []);
+  assert.ok(!f.selected().includes("record_execution_contract"), "a catalog listing must not load unrelated schemas");
+  for (const name of attachmentTools) {
+    discovery.executeToolSearch({ query: name }, { sessionKey: f.sessionKey, toolCatalog: f.authorization().toolCatalog });
+    assert.ok(f.selected().includes(name), `discovered ${name} remains callable for explicit files`);
+  }
 });
 
 test("global web-off does not add network tools even after an old unlock", () => {
@@ -81,7 +165,7 @@ test("global web-off does not add network tools even after an old unlock", () =>
 
 test("real project scope preserves the existing core tool order and discovery", () => {
   const f = fixture("/fixture", { mutableWorkspace: "" });
-  assert.deepEqual(f.selected(), ["glob_search", "grep_search", "read_file", "replace_in_file", "write_file", "run_command", "tool_search", "record_execution_contract", "update_tasks", "ask_user_questions"]);
+  assert.deepEqual(f.selected(), ["glob_search", "grep_search", "read_file", "replace_in_file", "write_file", "apply_patch", "delete_workspace_path", "run_command", "tool_search", "update_tasks"]);
   assert.equal(f.authorization().toolCatalog.lookup("get_project_skeleton").status, "resolved");
   discovery.executeToolSearch({ query: "get_project_skeleton" }, { sessionKey: f.sessionKey, toolCatalog: f.authorization().toolCatalog });
   assert.ok(f.selected().includes("get_project_skeleton"));

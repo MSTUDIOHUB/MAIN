@@ -6,22 +6,26 @@ import { canFinalizeApprovedWorkPlanWithoutModel } from "./terminalFacts";
 import { latestRuntimeV2Answer } from "./providerAnswer";
 import {
   deriveRuntimeV2ExecutionContract,
+  scheduledCommandsByKey,
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
 } from "./executionContract";
 import { RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME } from "./reviewFindings";
-import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "./turnTasks";
+import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "./turnTaskReceipt";
 import { latestRuntimeV2DirectExecuteValidationSequence, runtimeV2DirectExecuteReadyForConclusion, summarizeRuntimeV2ExecuteEvidence } from "./phaseTransition";
 import { isWorkspaceMutationToolName } from "../workspaceMutationTools";
 import {
   isRuntimeV2ReadOnlyToolName,
   MAIN_SELF_CONTROL_WRITE_TOOL_NAMES,
   RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES,
+  RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES,
 } from "./workspaceReadPolicy";
 import { analyzeValidationCommand } from "../validationContract";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
 import { effectiveRuntimeV2CompletionRequirement } from "./completionRequirement";
 import { normalizedEvidenceUrl } from "./readOnlyProgress";
+import { runtimeV2PendingGuidance } from "./guidance";
+import { canReviewStaticUnityChanges, directUnityFailureForReport } from "./unityCompilation";
 import { ASK_USER_QUESTIONS } from "../userQuestions";
 
 /** Facts supplied by a store adapter after it has inspected actual tool and
@@ -47,8 +51,9 @@ type RequestedOperation = Extract<RuntimeV2CompletionRequirement, { kind: "reque
 function matchedRequestedOperation(requirement: RequestedOperation | undefined, name: string, args: Readonly<Record<string, unknown>>, operationName?: string): string | null {
   if (!requirement || (requirement.toolName && requirement.toolName !== name && requirement.toolName !== operationName)) return null;
   if (requirement.channel === "network") {
-    if (name !== requirement.toolName) return null;
+    if (requirement.toolName && name !== requirement.toolName) return null;
     if (!requirement.targetUrls?.length) return "requested";
+    if (name !== "web_fetch") return null;
     const url = normalizedEvidenceUrl(args.url);
     return requirement.targetUrls.includes(url) ? url : null;
   }
@@ -74,17 +79,27 @@ function matchedRequestedOperation(requirement: RequestedOperation | undefined, 
   return "requested";
 }
 
+/** Use the same accepted receipts for routing and for settlement. */
+export function runtimeV2CommandToolAvailable(request: RequestedOperation, available: (name: string) => boolean): boolean {
+  return available("run_command") || [...RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES].some(name =>
+    matchedRequestedOperation(request, name, {}) !== null && available(name));
+}
+
+type WebGap = "search" | "sources" | "incomplete" | "unverified" | "disabled";
+
 /** One canonical action frontier shared by command and mutation completion.
  * No control-plane receipt or skipped sibling can manufacture an effect. */
+type ActionReceipt = Extract<TurnAggregateV1["events"][number], { type: "tool.completed" | "validation.completed" }>;
+
 function completedRuntimeV2ActionFacts(
   aggregate: TurnAggregateV1,
   afterSequence = -1,
   requirement?: RequestedOperation,
-): { hasOperation: boolean; allSettled: boolean } {
+): { hasOperation: boolean; allSettled: boolean; unsettled?: ActionReceipt; webGap?: WebGap; lookupFailed?: boolean } {
   if (!aggregate.run) return { hasOperation: false, allSettled: false };
 
   // Unlike recovery fingerprints, this key preserves every normalized tool
-  // argument. Only the same action can resolve its earlier failed receipt.
+  // argument. Failed operations remain distinct from alternative web sources.
   const actionKey = (toolName: string, args: unknown): string => JSON.stringify(
     [toolName, args],
     (_key, value) => value && typeof value === "object" && !Array.isArray(value)
@@ -93,7 +108,11 @@ function completedRuntimeV2ActionFacts(
   );
   const commands = new Map<string, { key: string; name: string; args: Readonly<Record<string, unknown>>; readOnly: boolean }>();
   const completedKeys = new Set<string>();
-  const results = new Map<string, { settled: boolean; operation: string | null }>();
+  const results = new Map<string, {
+    settled: boolean; operation: string | null; receipt: ActionReceipt;
+    webSource?: number; webMiss?: number; failedLookup?: boolean; unusable?: boolean;
+  }>();
+  const webRequest = requirement?.channel === "network" && aggregate.networkRead?.enabled === true;
   for (const event of aggregate.events) {
     if (!("run" in event) || event.run.runId !== aggregate.run.identity.runId) continue;
     if (event.type === "command.scheduled") {
@@ -127,18 +146,34 @@ function completedRuntimeV2ActionFacts(
     );
     const readOnly = command.readOnly || event.type === "tool.completed" && event.effectKind === "observation";
     const networkRead = RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(command.name);
-    const hasNetworkResult = networkRead && executed && event.type === "tool.completed" &&
-      event.evidence.some(evidence => evidence.kind === "tool");
+    const webObservation = networkRead && event.type === "tool.completed" &&
+      (!event.effectKind || event.effectKind === "observation");
+    const webAttempt = webObservation && executed;
+    const hasNetworkResult = webAttempt && event.evidence.some(evidence => evidence.kind === "tool" && !!evidence.version);
+    const failedLookup = webAttempt && event.status === "failed" &&
+      (!event.failureKind || event.failureKind === "execution_failed");
+    const emptyLookup = webAttempt && succeeded && event.evidence.length === 0;
+    const unusable = webObservation && succeeded && !emptyLookup && !hasNetworkResult;
+    // A real connector lookup is an external operation with a read-only
+    // receipt. The catalog supplies its operation name at the tool boundary.
+    const connectorRead = requirement?.channel === "external" && event.type === "tool.completed" &&
+      event.effectKind === "observation" && !!event.operationName && !MAIN_SELF_CONTROL_WRITE_TOOL_NAMES.has(event.operationName) &&
+      !!event.modelContent?.trim() &&
+      event.evidence.some(item => item.kind === "tool" && !!item.version);
     const matchesEffect = requirement?.channel === "network"
       ? !!aggregate.networkRead?.enabled && hasNetworkResult
-      : requirement?.channel !== "external" || (event.type === "tool.completed" && event.effectKind === "external_operation");
+      : requirement?.channel !== "external" || connectorRead || (event.type === "tool.completed" && event.effectKind === "external_operation");
     results.set(command.key, {
+      receipt: event,
       settled: succeeded && (networkRead ? hasNetworkResult : readOnly || hasEffect),
+      ...(webRequest && succeeded && hasNetworkResult ? { webSource: event.sequence } : {}),
+      ...(webRequest && (failedLookup || emptyLookup) ? { webMiss: event.sequence, failedLookup } : {}),
+      ...(webRequest && unusable ? { unusable: true } : {}),
       operation: succeeded && matchesEffect && hasEffect &&
         command.name !== RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME &&
         command.name !== RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME &&
         command.name !== UPDATE_RUNTIME_V2_TASKS_TOOL_NAME &&
-        (!readOnly || requirement?.channel === "command" || requirement?.channel === "network")
+        (!readOnly || connectorRead || requirement?.channel === "command" || requirement?.channel === "network")
         ? matchedRequestedOperation(requirement, command.name, command.args, event.type === "tool.completed" ? event.operationName : undefined) : null,
     });
   }
@@ -148,27 +183,96 @@ function completedRuntimeV2ActionFacts(
     : requirement?.channel === "command" && requirement.action === "git:commit_push" && !requirement.exactCommand
       ? operations.has("commit") && operations.has("push")
       : operations.has("requested");
-  return {
-    hasOperation,
-    allSettled: [...commands.keys()].every((key) => completedKeys.has(key)) &&
-      [...results.values()].every((result) => result.settled),
-  };
+  const closed = [...commands.keys()].every(key => completedKeys.has(key));
+  const attempts = [...results.values()];
+  const unsettled = attempts.find(result => !result.settled)?.receipt;
+  const allSettled = closed && !unsettled;
+  if (allSettled && requirement?.channel === "network" && !webRequest) {
+    return { hasOperation: false, allSettled: false, webGap: "disabled" };
+  }
+  if (webRequest && closed && attempts.every(result => result.settled || result.webMiss !== undefined || result.unusable)) {
+    // Failed discovery is history, not a permanent obligation to rerun that
+    // exact query. Only newer, real evidence for the admitted lookup suffices.
+    const newest = attempts.reduce((seq, result) => Math.max(seq, result.webSource ?? -1), -1);
+    if (hasOperation && attempts.every(result => result.settled || (result.webMiss ?? Infinity) < newest)) {
+      return { hasOperation, allSettled: true };
+    }
+    const webGap = newest < 0 ? "unverified" : !hasOperation && requirement.targetUrls?.length ? "sources"
+      : requirement.toolName === "web_search" && !hasOperation ? "search" : "incomplete";
+    return { hasOperation, allSettled: false, webGap, lookupFailed: attempts.some(result => result.failedLookup) };
+  }
+  return { hasOperation, allSettled, unsettled };
 }
 
-/** A requested command or external operation can settle without a file artifact. */
+export function runtimeV2PostValidationActions(aggregate: TurnAggregateV1) {
+  return completedRuntimeV2ActionFacts(aggregate, latestRuntimeV2DirectExecuteValidationSequence(aggregate));
+}
+
+function standaloneOperation(aggregate: TurnAggregateV1): boolean {
+  return !!aggregate.run && aggregate.strategy === "execute" &&
+    !aggregate.workPlan && !aggregate.sealedWorkPlan &&
+    !aggregate.objective.acceptanceEvidenceRequirements?.some(requirement => requirement !== null) &&
+    !deriveRuntimeV2ExecutionContract(aggregate) &&
+    summarizeRuntimeV2ExecuteEvidence(aggregate, {
+      isMutationToolName: isWorkspaceMutationToolName,
+    }).mutationCount === 0;
+}
+
+/** Keep an answer grounded in a fallback source without claiming a missing
+ * requested operation. A missing source gets one chance to be read, never
+ * an unbounded series of summaries of the same receipts. */
+export function unresolvedRuntimeV2WebAnswer(aggregate: TurnAggregateV1): { gap: WebGap; needsCorrection: boolean } | undefined {
+  const requirement = effectiveRuntimeV2CompletionRequirement(aggregate);
+  if (requirement?.kind !== "requested_operation" || requirement.channel !== "network" ||
+      aggregate.run?.status !== "running" || aggregate.recovery.exhausted ||
+      aggregate.objective.desktopValidationRequested || runtimeV2PendingGuidance(aggregate) ||
+      !standaloneOperation(aggregate) || !latestRuntimeV2Answer(aggregate) ||
+      deriveRuntimeV2ReviewDispositionLedger(aggregate).pendingBlockingCount) return;
+  const facts = completedRuntimeV2ActionFacts(aggregate, -1, requirement);
+  if (!facts.webGap) return;
+  const gap = facts.webGap;
+  const response = [...aggregate.events].reverse().find(event => event.type === "provider.responded");
+  if (response?.type !== "provider.responded") return;
+  const request = aggregate.events.find(event => event.type === "command.scheduled" &&
+    event.command.kind === "request_model" && event.command.idempotencyKey === response.idempotencyKey);
+  if (request?.type !== "command.scheduled") return;
+  const needsCorrection = gap !== "disabled" && !(facts.lookupFailed && gap !== "unverified") &&
+    request.command.payload.webReadGap !== gap;
+  return { gap, needsCorrection };
+}
+
+/** A conditional edit may already be satisfied. The model decides whether to
+ * stop after inspecting every named target. A cached observation, a failed
+ * action, or any outstanding effect is not evidence for this outcome. */
+function inspectedConditionalTargets(aggregate: TurnAggregateV1): boolean {
+  const requirement = aggregate.objective.completionRequirement;
+  if (requirement?.kind !== "workspace_change" || !requirement.conditionalTargets?.length ||
+      requirement.editorDiagnostics || requirement.requireUnityEditor || requirement.repairCompilation ||
+      aggregate.objective.desktopValidationRequested || runtimeV2PendingGuidance(aggregate) ||
+      deriveRuntimeV2ReviewDispositionLedger(aggregate).breaksAcceptance) return false;
+  const missing = new Set(requirement.conditionalTargets);
+  const commands = scheduledCommandsByKey(aggregate);
+  for (const event of aggregate.events) {
+    if (!("run" in event) || event.run.runId !== aggregate.run?.identity.runId) continue;
+    if (event.type === "guidance.admitted" || event.type === "validation.completed") return false;
+    if (event.type !== "tool.completed") continue;
+    if (event.effectKind === "external_operation" || event.effectKind === "workspace_change") return false;
+    if (event.status !== "succeeded" || event.receiptOrigin === "replayed" || !event.modelContent?.trim()) continue;
+    if (commands.get(event.idempotencyKey)?.payload.toolName !== "read_file") continue;
+    for (const evidence of event.evidence) {
+      if (evidence.kind === "source" && evidence.version) missing.delete(evidence.target);
+    }
+  }
+  return !missing.size && completedRuntimeV2ActionFacts(aggregate).allSettled;
+}
+
+/** A requested operation or a verified conditional check can settle without a file artifact. */
 export function runtimeV2CommandTaskReadyForConclusion(
   aggregate: TurnAggregateV1,
 ): boolean {
   const requirement = effectiveRuntimeV2CompletionRequirement(aggregate);
-  if (
-    aggregate.strategy !== "execute" || !aggregate.run ||
-    aggregate.workPlan || aggregate.sealedWorkPlan ||
-    aggregate.objective.acceptanceEvidenceRequirements?.some((requirement) => requirement !== null) ||
-    deriveRuntimeV2ExecutionContract(aggregate) ||
-    summarizeRuntimeV2ExecuteEvidence(aggregate, {
-      isMutationToolName: isWorkspaceMutationToolName,
-    }).mutationCount > 0
-  ) return false;
+  if (!standaloneOperation(aggregate)) return false;
+  if (requirement?.kind === "workspace_change") return inspectedConditionalTargets(aggregate);
   if (requirement?.kind === "requested_operation") {
     const facts = completedRuntimeV2ActionFacts(aggregate, -1, requirement);
     return facts.hasOperation && facts.allSettled;
@@ -190,21 +294,30 @@ export function runtimeV2CommandTaskReadyForConclusion(
   return facts.hasOperation && facts.allSettled;
 }
 
+/** Share the evidence boundary with the provider without closing the action surface. */
+export function runtimeV2NaturalConclusionReady(aggregate: TurnAggregateV1): boolean {
+  // The compiler failure already limits this outcome to partial. Once all
+  // declared checks have passed, an unsuccessful supplementary observation
+  // remains in history without forcing a rewrite of the partial report.
+  const partialUnityReport = !!directUnityFailureForReport(aggregate) ||
+    canReviewStaticUnityChanges(aggregate) && runtimeV2DirectExecuteReadyForConclusion(aggregate);
+  return runtimeV2CommandTaskReadyForConclusion(aggregate) || (
+    aggregate.strategy === "execute" && !aggregate.workPlan && !aggregate.sealedWorkPlan &&
+    (partialUnityReport || !deriveRuntimeV2ExecutionContract(aggregate) &&
+      runtimeV2DirectExecuteReadyForConclusion(aggregate) &&
+      runtimeV2PostValidationActions(aggregate).allSettled)
+  );
+}
+
 /** Ordinary Execute may finish through a clean natural response after real
  * command results or current mutation validation. Neither receipts nor an
  * intermediate pass forces the model to stop its remaining authorized work. */
 export function latestRuntimeV2ProviderConclusionText(
   aggregate: TurnAggregateV1,
 ): string {
-  const naturalFinalReady = runtimeV2CommandTaskReadyForConclusion(aggregate) || (
-    aggregate.strategy === "execute" && !aggregate.workPlan && !aggregate.sealedWorkPlan &&
-    !deriveRuntimeV2ExecutionContract(aggregate) &&
-    runtimeV2DirectExecuteReadyForConclusion(aggregate) &&
-    completedRuntimeV2ActionFacts(aggregate, latestRuntimeV2DirectExecuteValidationSequence(aggregate)).allSettled
-  );
   return (
     latestRuntimeV2Answer(aggregate, true) ||
-    (naturalFinalReady
+    (runtimeV2NaturalConclusionReady(aggregate)
       ? latestRuntimeV2Answer(aggregate)
       : "")
   );
@@ -288,7 +401,9 @@ export function decideRuntimeV2TerminalOutcome(
     if (facts.mutationCount === 0 && commandReady) {
       return {
         resultKind: "success",
-        resultReason: "已取得所请求操作的成功回执，并根据实际结果生成报告。",
+        resultReason: requirement?.kind === "workspace_change"
+          ? "已检查指定文件，模型判断无需修改，未写入文件。"
+          : "已取得所请求操作的成功回执，并根据实际结果生成报告。",
       };
     }
     return facts.mutationCount > 0

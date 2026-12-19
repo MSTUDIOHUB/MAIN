@@ -16,12 +16,38 @@ export interface UserContextItem {
   path?: string;
   status?: UserContextItemStatus;
   previewDataUrl?: string;
+  /** Message-scoped originals for resubmission, omitted by the persistence sanitizer. */
+  attachment?: AttachedFile;
+  knowledgeReference?: import("./knowledgeReferences").KnowledgeReference;
   /** Small persisted preview generated independently from the model input. */
   thumbnailDataUrl?: string;
 }
 
 function normalizePathForDisplay(value: string): string {
   return String(value || "").replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+/** Presentation only. Keep the original label and path for history and resubmission. */
+export function getMentionPillLabel(item: UserContextItem, siblings: readonly UserContextItem[]) {
+  const pathOf = (entry: UserContextItem) =>
+    normalizePathForDisplay(entry.path || entry.label.replace(/^@\s*/, ""));
+  const path = pathOf(item);
+  const name = getAttachmentDisplayName(path);
+  const peers = siblings
+    .filter(entry => entry.kind === "mention" && entry !== item)
+    .map(pathOf)
+    .filter(other => other !== path && getAttachmentDisplayName(other) === name);
+  let directory = "";
+  if (peers.length) {
+    const parts = path.split("/").slice(0, -1).filter(Boolean);
+    for (let depth = 1; depth <= parts.length; depth++) {
+      directory = parts.slice(-depth).join("/");
+      if (!peers.some(other => `/${other}`.endsWith(`/${directory}/${name}`))) break;
+    }
+  }
+  const dot = name.lastIndexOf(".");
+  const splitAt = dot > 0 && dot < name.length - 1 ? dot : name.length;
+  return { stem: name.slice(0, splitAt), extension: name.slice(splitAt), directory };
 }
 
 function compactOutsideWorkspacePath(path: string): string {
@@ -56,7 +82,8 @@ export function buildUserContextItems(input: {
     const id = reference.kind === "base" ? `knowledge:${reference.kbId}` : `knowledge:${reference.kbId}:${reference.sourceId}`;
     if (seen.has(id)) continue;
     seen.add(id);
-    items.push({ id, kind: "knowledge", label: reference.label || (reference.kind === "base" ? reference.kbId : reference.sourceId), status: "ready" });
+    items.push({ id, kind: "knowledge", label: reference.label || (reference.kind === "base" ? reference.kbId : reference.sourceId),
+      status: "ready", knowledgeReference: { ...reference } });
   }
 
   for (const mention of input.contextMentions || []) {
@@ -83,6 +110,7 @@ export function buildUserContextItems(input: {
     items.push({
       id,
       kind: "attachment",
+      attachment: { ...file },
       label: isCanvasFileReference(file) ? file.path : file.displayName || formatUserContextPathLabel(path, input.workspace),
       path,
       status: "ready",

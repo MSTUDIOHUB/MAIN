@@ -207,7 +207,7 @@ export function decideRuntimeV2CommandFailureRecovery(input: {
     };
   }
   if (input.command.kind === "schedule_subagents" &&
-      (input.command.payload.proactiveKey || input.command.payload.optionalDelegationRejected)) {
+      (input.command.payload.proactiveKey || input.command.payload.optionalImplementation || input.command.payload.optionalDelegationRejected)) {
     return { kind: "continue", publish: true };
   }
   if (

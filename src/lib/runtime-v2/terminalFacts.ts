@@ -1,5 +1,7 @@
 import { workspacePathsReferToSameFile } from "../workspacePaths";
+import { canonicalJson } from "../canonicalJson";
 import { describeWorkspaceToolFailure } from "../workspaceToolFailure";
+import { unityCommandArguments, unityValidationInvocation } from "../unityValidation";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2ResultKind } from "./contracts";
 import type { RuntimeV2Event } from "./events";
@@ -7,6 +9,7 @@ import {
   deriveRuntimeV2ExecutionContract,
   runtimeV2ExecutionContractMutationTargets,
   runtimeV2ExecutionContractSlots,
+  scheduledCommandsByKey,
 } from "./executionContract";
 import { runtimeV2ContractValidationAttempts } from "./executionContractCoverage";
 import {
@@ -22,13 +25,18 @@ import {
 import {
   deriveUnityCompilation,
   deriveUnityShaderImport,
+  latestScopedUnityValidation,
   runtimeV2UnityCompilationValidationFallback,
+  unityCompilerLocation,
   unityCompilationMessage,
+  unityValidationHasObservedDrift,
   type UnityCompilationResult,
   unresolvedUnityEditorCheck,
 } from "./unityCompilation";
+import { runtimeV2UnityPlayModeCovered } from "./unityPlayMode";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import {
+  deriveRuntimeV2ValidationBoundary,
   runtimeV2DeliveredWorkspacePaths,
   runtimeV2ValidationBoundaryMatchesCurrent,
   runtimeV2WorkspaceChangeReceipts,
@@ -36,12 +44,21 @@ import {
 
 export interface RuntimeV2TerminalUnityCheckFact {
   readonly kind: "csharp" | "shader_import";
+  readonly source?: UnityCompilationResult["source"];
+  readonly compilerChecks?: {
+    readonly dotnet: VerificationStatus;
+    readonly editor: VerificationStatus;
+    readonly location: string;
+    readonly origin?: "new" | "preexisting" | "unknown";
+  };
   readonly status: UnityCompilationResult["status"] | "pending";
   readonly errorCount: number | null;
   readonly targets: readonly string[];
   readonly message?: string;
   readonly verifiedByUnityValidation?: true;
 }
+
+type VerificationStatus = "passed" | "failed" | "unverified" | "not_run";
 
 export interface RuntimeV2TerminalManualCheckFact {
   readonly command: string;
@@ -77,6 +94,7 @@ export interface RuntimeV2TerminalAcceptanceFacts {
     readonly unexecutedReasons: readonly string[];
   };
   readonly unityChecks: readonly RuntimeV2TerminalUnityCheckFact[];
+  readonly playModeStatus: VerificationStatus;
   readonly contractChecks: readonly RuntimeV2TerminalContractCheckFact[];
   readonly manualChecklist: readonly RuntimeV2TerminalManualCheckFact[];
   readonly reviewLedger: RuntimeV2ReviewDispositionLedger;
@@ -122,6 +140,39 @@ function uniqueOrderedPaths(paths: readonly string[]): readonly string[] {
 }
 
 const terminalFactsCache = new WeakMap<TurnAggregateV1, RuntimeV2TerminalAcceptanceFacts>();
+
+// Discovery, a compiler pass, or a successful unrelated shell command cannot
+// attest Play Mode. Only use executed checks from the current version boundary.
+function playModeVerdict(
+  state: TurnAggregateV1,
+  current: readonly Extract<RuntimeV2Event, { type: "validation.completed" }>[],
+  declared: readonly RuntimeV2TerminalContractCheckFact[],
+): VerificationStatus {
+  if (!current.length) return "not_run";
+  const commands = scheduledCommandsByKey(state);
+  const suites = new Set<string>();
+  const attempts = [...current].reverse().filter(event => {
+    const command = commands.get(event.idempotencyKey);
+    if (!event.authority || event.run.runId !== state.run?.identity.runId ||
+        command?.kind !== "execute_validation" || command.payload.toolName !== "run_command") return false;
+    const text = String((command.payload.arguments as { command?: string })?.command || "");
+    const invocation = unityValidationInvocation(text);
+    if (!invocation || invocation.kind === "recompile" ||
+        canonicalJson(command.payload.validationAuthority) !== canonicalJson(event.authority)) return false;
+    const args = unityCommandArguments(text);
+    if (invocation.kind === "batch" && !args?.some((arg, i) =>
+      /^(--mode|-testplatform)$/i.test(arg) && args[i + 1]?.toLowerCase() === "playmode")) return false;
+    const key = canonicalJson([command.payload.arguments, event.authority.contractSlot]);
+    if (suites.has(key)) return false;
+    suites.add(key);
+    return true;
+  });
+  if (!attempts.length) return "not_run";
+  if (declared.length ? declared.some(check => check.status === "failed") : attempts.some(event => !event.passed)) return "failed";
+  if (declared.some(check => check.status !== "passed") || !runtimeV2UnityPlayModeCovered(state)) return "unverified";
+  return attempts.every(event => event.passed && !event.failureKind && event.evidence.some(item => item.kind === "validation") &&
+    !unityValidationHasObservedDrift(state, event.validatedMutationVersions ?? [])) ? "passed" : "unverified";
+}
 
 export function deriveRuntimeV2TerminalAcceptanceFacts(
   aggregate: TurnAggregateV1,
@@ -242,15 +293,31 @@ export function deriveRuntimeV2TerminalAcceptanceFacts(
   const compilationFallback = runtimeV2UnityCompilationValidationFallback(aggregate);
   for (const check of [deriveUnityCompilation(aggregate), deriveUnityShaderImport(aggregate)]) {
     if (!check) continue;
+    const result = check.receipt?.result;
+    const drifted = (result?.status === "passed" || result?.status === "failed") && unityValidationHasObservedDrift(aggregate,
+      deriveRuntimeV2ValidationBoundary(aggregate, check.targets).validatedMutationVersions);
+    const status = drifted ? "pending" : result?.status ?? "pending";
+    let compilerChecks: RuntimeV2TerminalUnityCheckFact["compilerChecks"];
+    if (check.kind === "csharp" && result?.source === "dotnet_roslyn") {
+      const editor = compilationFallback ?? latestScopedUnityValidation(aggregate, true);
+      compilerChecks = {
+        dotnet: status === "project_fragment" ? "not_run" : status === "passed" || status === "failed" ? status : "unverified",
+        editor: !editor ? "not_run" : !editor.passed ? "failed"
+          : !editor.failureKind && editor.evidence.some(item => item.kind === "validation") ? "passed" : "unverified",
+        location: status === "failed" ? unityCompilerLocation(result) : "",
+        origin: result.diagnostics?.[0]?.origin,
+      };
+    }
     if (check.kind === "csharp" && compilationFallback) {
       unityChecks.push({ kind: check.kind, status: "passed", errorCount: null, targets: [...check.targets],
-        verifiedByUnityValidation: true });
+        verifiedByUnityValidation: true, compilerChecks });
       continue;
     }
-    const result = check.receipt?.result;
     unityChecks.push({
       kind: check.kind,
-      status: result?.status ?? "pending",
+      source: result?.source,
+      compilerChecks,
+      status,
       errorCount: result?.status === "passed" ? result.errorCount ?? 0 :
         result?.status === "failed" ? result.errorCount ?? null : null,
       targets: [...check.targets],
@@ -274,11 +341,13 @@ export function deriveRuntimeV2TerminalAcceptanceFacts(
   const requiredCount = coverage?.requiredValidationIndexes.length ?? executionContract?.validations.length ?? 0;
   const missingRequiredCount = coverage?.missingRequiredValidationIndexes.length ?? contractCoverage?.missingValidationIndexes.length ?? 0;
   const passedRequiredCount = coverage?.passedRequiredValidationIndexes.length ?? requiredCount - missingRequiredCount;
-  const allRequiredPassed = coverage
-    ? coverage.allRequiredValidationsPassed
-    : requiredCount > 0
-      ? missingRequiredCount === 0 && currentFailed.length === 0
-      : currentFailed.length === 0;
+  // Attempt counts are historical. A re-run can resolve a failure, and
+  // a successful file check can still leave another delivered file unchecked.
+  const directVerdict = !hasExecutionContract && aggregate.strategy === "execute" && deliveredFiles.length > 0 &&
+    aggregate.objective.completionRequirement?.kind === "workspace_change"
+    ? runtimeV2DirectExecuteReadyForConclusion(aggregate) : undefined;
+  const allRequiredPassed = directVerdict ?? coverage?.allRequiredValidationsPassed ??
+    (missingRequiredCount === 0 && currentFailed.length === 0);
   const unexecutedReasons: string[] = [];
   if ((hasApprovedWorkPlan || hasExecutionContract) && requiredCount > 0 && passedRequiredCount < requiredCount && allValidationAttempts.length === 0) {
     if (missingTargets.length > 0) {
@@ -324,7 +393,7 @@ export function deriveRuntimeV2TerminalAcceptanceFacts(
         reviewLedger.pendingBlockingCount === 0 &&
         !reviewLedger.breaksAcceptance
       : deliveredFiles.length > 0 &&
-        currentFailed.length === 0 &&
+        allRequiredPassed &&
         !hasUnresolvedUnity &&
         !hasActiveSubagent &&
         reviewLedger.pendingBlockingCount === 0 &&
@@ -352,6 +421,8 @@ export function deriveRuntimeV2TerminalAcceptanceFacts(
       unexecutedReasons,
     },
     unityChecks,
+    playModeStatus: playModeVerdict(aggregate, currentValidations,
+      contractChecks.filter((_, index) => executionContract?.validations[index]?.kind === "unity_playmode")),
     contractChecks,
     manualChecklist,
     reviewLedger,
@@ -361,6 +432,28 @@ export function deriveRuntimeV2TerminalAcceptanceFacts(
   };
   terminalFactsCache.set(aggregate, facts);
   return facts;
+}
+
+export function runtimeV2UnityVerificationStages(facts: RuntimeV2TerminalAcceptanceFacts, language: "zh" | "en") {
+  const compile = facts.unityChecks.find(check => check.kind === "csharp" && check.status !== "not_unity_project");
+  const checks = compile?.compilerChecks;
+  if (!compile && facts.playModeStatus === "not_run") return [];
+  const zh = language === "zh";
+  const compilation = !compile || ["project_fragment", "deferred_closed", "pending"].includes(compile.status)
+    ? "not_run" : compile.status === "passed" || compile.status === "failed" ? compile.status : "unverified";
+  const labels = zh
+    ? { passed: "通过", failed: "失败", unverified: "未确认", not_run: "未执行" }
+    : { passed: "passed", failed: "failed", unverified: "unverified", not_run: "not run" };
+  const origin = checks?.origin === "new" ? (zh ? "本轮新增" : "New in this turn")
+    : checks?.origin === "preexisting" ? (zh ? "修改前已有" : "Pre-existing") : "";
+  const stage = (id: string, name: string, status: VerificationStatus, detail = "") =>
+    ({ id, name, status, label: labels[status], detail });
+  return [
+    stage("dotnet", zh ? ".NET C# 静态编译" : ".NET C# static compilation", checks?.dotnet ?? "not_run",
+      checks?.location ? [checks.location, origin].filter(Boolean).join(" · ") : ""),
+    stage("editor", zh ? "Unity Editor 验证" : "Unity Editor verification", checks?.editor ?? compilation),
+    stage("playmode", "Play Mode", facts.playModeStatus),
+  ];
 }
 
 function formatUnityCheckLine(
@@ -520,7 +613,14 @@ export function renderRuntimeV2AcceptanceSection(
   }
 
   for (const unity of facts.unityChecks) {
-    lines.push(formatUnityCheckLine(unity, language));
+    if (unity.compilerChecks && unity.status !== "project_fragment" && unity.status !== "not_unity_project") {
+      const stages = runtimeV2UnityVerificationStages(facts, language);
+      const summary = stages.map(stage => `${stage.name} ${stage.label}`).join(" · ");
+      lines.push(`- ${summary}`);
+      for (const stage of stages) if (stage.detail) lines.push(`  - ${markdownCode(stage.detail)}`);
+    } else {
+      lines.push(formatUnityCheckLine(unity, language));
+    }
   }
 
   if (facts.manualChecklist.length > 0) {
@@ -609,13 +709,9 @@ export function canFinalizeApprovedWorkPlanWithoutModel(
   if (aggregate.workPlan?.status !== "approved" || !aggregate.planReviewCommit) {
     return false;
   }
-  if ((aggregate.subagents || []).some((job) => job.status === "queued" || job.status === "running")) {
-    return false;
-  }
+  if (aggregate.pendingToolCalls.length || aggregate.scheduledCommands.length ||
+      aggregate.objective.completionRequirement?.kind === "requested_operation") return false;
   const facts = deriveRuntimeV2TerminalAcceptanceFacts(aggregate);
   if (facts.hasPostApprovalGuidance) return false;
-  if (facts.reviewLedger.pendingBlockingCount > 0) return false;
-  if (aggregate.objective.completionRequirement?.kind === "requested_operation") return false;
-  if (facts.reviewLedger.breaksAcceptance) return true;
   return facts.allDeliveredAndVerified;
 }

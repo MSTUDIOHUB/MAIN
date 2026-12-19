@@ -1,6 +1,53 @@
 import { expect, test } from "@playwright/test";
 import { installCapsuleFixtureStartup } from "./capsuleFixtureStartup";
 
+test("conversation width follows the chat pane and remembers the reader's choice", async ({ page }) => {
+  await installCapsuleFixtureStartup(page);
+  await page.setViewportSize({ width: 2260, height: 980 });
+  await page.goto("/?e2eScenario=process-display");
+  const chat = page.locator('[data-workbench-panel="chat"]');
+  const history = chat.locator(".main-conversation-body");
+  const composer = page.getByTestId("composer-shell");
+  const width = async (element: typeof chat) => (await element.boundingBox())!.width;
+  const openSettings = async () => {
+    await page.getByTestId("model-settings-button").click();
+    await page.getByTestId("settings-tab-general").click();
+  };
+  await expect(history).toBeVisible();
+  const initialWidth = await width(history);
+  expect(initialWidth).toBeGreaterThan((await width(chat)) * 0.65);
+  expect(await width(composer)).toBeCloseTo(initialWidth, 0);
+
+  await openSettings();
+  const slider = page.getByTestId("chat-width-slider");
+  await slider.fill("57");
+  const customWidth = (await width(chat)) * 0.57;
+  await expect.poll(() => width(history)).toBeCloseTo(customWidth, 0);
+  await expect.poll(() => width(composer)).toBeCloseTo(customWidth, 0);
+  await page.getByTestId("settings-close").click();
+  await page.reload();
+  await expect(history).toBeVisible();
+  await expect.poll(() => width(history)).toBeCloseTo(customWidth, 0);
+
+  const draft = page.getByTestId("composer-textarea");
+  await draft.fill("这段草稿会随聊天区宽度改变而换行。".repeat(18));
+  const originalHeight = (await draft.boundingBox())!.height;
+  await page.setViewportSize({ width: 850, height: 820 });
+  await expect.poll(() => width(composer)).toBeGreaterThan((await width(chat)) - 60);
+  expect(await width(history)).toBeLessThanOrEqual(await width(chat));
+  await expect.poll(async () => (await draft.boundingBox())!.height).toBeGreaterThan(originalHeight);
+  expect(await draft.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThan(2);
+  await page.setViewportSize({ width: 2260, height: 980 });
+  await expect.poll(async () => (await draft.boundingBox())!.height).toBeCloseTo(originalHeight, 0);
+  await openSettings();
+  await expect(slider).toHaveValue("57");
+  await page.getByTestId("chat-width-full").click();
+  await expect.poll(() => width(history)).toBeGreaterThan((await width(chat)) - 60);
+  await expect.poll(() => width(composer)).toBeGreaterThan((await width(chat)) - 60);
+  await page.getByTestId("chat-width-auto").click();
+  await expect.poll(() => width(history)).toBeCloseTo(initialWidth, 0);
+});
+
 test("panel dragging and transient execution updates avoid rewriting workbench preferences", async ({ page }) => {
   await installCapsuleFixtureStartup(page);
   await page.goto("/?e2eScenario=plan-reload-resume");

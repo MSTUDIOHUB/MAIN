@@ -42,11 +42,12 @@ const admission = loadTs("src/store/runtimeV2/executionProviderSurfaceRejection.
 const outcome = loadTs("src/store/runtimeV2/executionOutcome.ts");
 const { getCapsuleLiveActivitySnapshot } = loadTs("src/lib/capsuleLiveActivity.ts");
 
-test("a failed shell predecessor cannot be filtered away to release a later command", () => {
+for (const name of ["run_command", "write_file"]) test(`a failed ${name} cannot be filtered away to release a later effect`, () => {
   const p = ports(); let id = 0; p.nextId = prefix => `${prefix}-${++id}`;
-  const calls = [{ id: "failed", name: "run_command", arguments: { command: "missing-generator" } }, { id: "dependent", name: "run_command", arguments: { command: "consume-generated-file" } }];
+  const calls = ["failed", "dependent"].map(id => ({ id, name,
+    arguments: name === "run_command" ? { command: id } : { path: id + ".txt", content: id } }));
   const { runtimeV2ProviderToolCallIdentity } = loadTs("src/store/runtimeV2/providerToolSurface.ts");
-  const rejected = admission.rejectRuntimeV2FailedShellPredecessor({ ports: p, command: command("execute"), result: { toolCalls: calls, diagnostics: [] },
+  const rejected = admission.rejectRuntimeV2FailedPredecessor({ ports: p, accepted: [], command: command("execute"), result: { toolCalls: calls, diagnostics: [] },
     rejectedIdentities: new Set([runtimeV2ProviderToolCallIdentity(calls[0])]) });
   assert.equal(rejected.toolCalls.length, 0);
   assert.deepEqual(rejected.actionReceipts.map(item => item.status), ["rejected", "not_executed"]);
@@ -254,7 +255,53 @@ function assertOutboundRecoveryPair(messages, draft) {
   return { feedback: messages[index], authority: authority[0] };
 }
 
+test("source evidence does not promote a write over further reads on the wire", async () => {
+  await withStreamFixture("omlx", completedStream, async (fixture, calls) => {
+    fixture.context.runtimeRunIntent = "execute";
+    fixture.context.runWorkspace = "/fixture";
+    fixture.live.latestProviderRequestSourceCoverage = [{ target: "index.ts", version: "v", complete: true, windows: [] }];
+    const tools = ["read_file", "write_file", "grep_search"].map(name => ({
+      type: "function", function: { name, description: name, parameters: { type: "object", properties: {} } },
+    }));
+    await request.requestRuntimeV2ProviderOnce({ live: fixture.live, ports: fixture,
+      command: command("execute", { effectPressure: { reason: "source_only_frontier" } }),
+      tools, textEnvelope: false, toolChoice: null, signal: new AbortController().signal });
+    assert.deepEqual(calls[0].tools.map(t => t.function.name), ["read_file", "write_file", "grep_search"]);
+  });
+});
+
+test("a requested translation survives the default UI language without spending another model call", async () => {
+  const translation = "Please submit the report by Friday.";
+  await withStreamFixture("omlx", () => ({ ...completedStream(), content: translation, semanticContent: translation }), async (fixture, calls) => {
+    fixture.context.phaseLanguage = "zh";
+    fixture.live.messages = [];
+    const state = { ...fixture.get(), conversationTurns: [{ id: "turn", userPrompt: "翻译成英文，只给译文。请在周五之前提交报告。" }] };
+    fixture.get = () => state;
+    const answer = await request.requestRuntimeV2ProviderOnce({ live: fixture.live, ports: fixture, command: command("chat"),
+      tools: [], textEnvelope: false, toolChoice: null, signal: new AbortController().signal });
+    assert.equal(calls.length, 1);
+    assert.equal(answer.visibleText, translation);
+    assert.match(calls[0].messages[0].content, /默认.*简体中文.*用户/);
+  });
+});
+
 for (const surface of ["Chat", "workspace"]) {
+test(`${surface} only spends context on Canvas when requested`, async () => {
+  for (const answerFormat of ["answer", "canvas"]) {
+    await withStreamFixture("omlx", completedStream, async (fixture, calls) => {
+      fixture.live.messages = [];
+      fixture.context.semanticIntent = { answerFormat };
+      fixture.context.runtimeRunIntent = surface === "Chat" ? "respond" : "analyze";
+      fixture.context.runWorkspace = surface === "Chat" ? null : "/fixture";
+      await request.requestRuntimeV2ProviderOnce({ live: fixture.live, ports: fixture, command: command(surface === "Chat" ? "chat" : "analyze"),
+        tools: [], textEnvelope: false, toolChoice: null, signal: new AbortController().signal });
+      const prompt = calls[0].messages[0].content;
+      assert.equal(prompt.includes("present_canvas"), answerFormat === "canvas");
+      assert.equal(prompt.includes('"view":"structure"'), answerFormat === "canvas");
+    });
+  }
+});
+
 test(`${surface} cold requests preserve decision provenance and carry the shared continuity contract on the wire`, async () => {
   await withStreamFixture("omlx", completedStream, async (fixture, calls) => {
     const conversation = [
@@ -279,11 +326,7 @@ test(`${surface} cold requests preserve decision provenance and carry the shared
     assert.match(contract, /undecided.*deferred.*pending/i);
     assert.match(contract, /silence.*(?:not|never).*consent/i);
     assert.match(contract, /later user changes.*supersed/i);
-    assert.match(contract, /summaries.*documents.*confirmed.*pending/i);
-    assert.match(contract, /earlier assistant.*incorrectly.*confirmation.*correct/i);
-    assert.match(contract, /recording or summarizing.*confirmed choice.*cite.*user selected.*accepted.*delegated.*stated scope/i);
-    assert.match(contract, /inferred extensions pending.*never label.*extension confirmed.*asking.*user agrees/i);
-    assert.match(contract, /without requiring.*question.*approval.*every turn/i);
+    assert.match(contract, /summaries cite the user.*correct mistaken attributions/i);
     assert.equal(wire.filter((message) => typeof message.content === "string" && message.content.includes("[CONVERSATION CONTINUITY]")).length, 1);
     for (const original of conversation) {
       const exact = wire.filter((message) => message.content === original.content);
@@ -298,6 +341,8 @@ test(`${surface} cold requests preserve decision provenance and carry the shared
 test("empty-surface live request retries as a complete answer and includes the failed draft", async () => {
   await withStreamFixture("omlx", (attempt) => attempt === 1 ? truncatedStream() : completedStream(), async (fixture, calls) => {
     const result = await emptySurface.requestRuntimeV2ProviderWithEmptySurface({ ports: fixture, command: command(), signal: new AbortController().signal });
+    assert.equal(Object.hasOwn(result, "nextRequestReadBudget"), false, "live estimators and a copy of the prompt cannot enter the ledger");
+    assert.equal(Object.hasOwn(result, "reasoningActionScope"), false);
     assert.equal(calls.length, 2);
     assert.equal(calls[0].settings.reasoningRequest, "auto");
     assert.equal(calls[1].settings.reasoningRequest, "off");
@@ -308,7 +353,7 @@ test("empty-surface live request retries as a complete answer and includes the f
     assert.doesNotMatch(feedback.content, /Submit exactly one.*tool/);
     assert.match(authority.content, /CURRENT_TOOL_SURFACE: this decision exposes no tools/);
     assert.equal(calls[1].messages.at(-1).role, "user");
-    assert.match(calls[1].messages.at(-1).content, /^All tools are closed\. Deliver the final Markdown answer/);
+    assert.match(calls[1].messages.at(-1).content, /^Tools are closed\. Answer from the available evidence/);
     assert.doesNotMatch(JSON.stringify(calls[1].messages), /rrrrrrrr/);
     assert.equal(result.diagnostics.length, 0);
     assert.equal(fixture.live.latestVisibleText, completedStream().content);
@@ -349,12 +394,34 @@ test("Execute action recovery still submits an advertised tool after a reasoning
   });
 });
 
+test("a direct Execute can recover from uninterrupted reasoning without imposing a wall deadline on useful output", async () => {
+  const tool = { type: "function", function: { name: "read_file", description: "read", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } };
+  await withStreamFixture("omlx", attempt => attempt === 1
+    ? { content: "", reasoningContent: "private", clientStopReason: "reasoning_only_timeout", toolCalls: [] }
+    : { content: "", finishReason: "tool_calls", toolCalls: [{ id: "r", name: "read_file", arguments: { path: "a.ts" } }] },
+  async (fixture, calls) => {
+    fixture.context.runtimeRunIntent = "execute";
+    const input = { live: fixture.live, ports: fixture, tools: [tool], textEnvelope: false, signal: new AbortController().signal };
+    const result = await request.requestRuntimeV2ProviderOnce({ ...input, command: command("execute") });
+    assert.equal(calls[0].options.reasoningOnlyTimeoutMs, 60_000);
+    assert.equal(calls[1].settings.reasoningRequest, "off");
+    assert.equal(calls[1].options.reasoningOnlyTimeoutMs, undefined);
+    assert.equal(result.toolCalls.length, 1);
+    assert.equal(result.reasoningActionScope, undefined, "a direct action cannot pin decoding on future tool calls");
+    await request.requestRuntimeV2ProviderOnce({ ...input, command: command("execute") });
+    await request.requestRuntimeV2ProviderOnce({ ...input, command: command("validate") });
+    assert.deepEqual(calls.map(c => c.settings.reasoningRequest), ["auto", "off", "auto", "auto"]);
+    assert.deepEqual(calls.slice(2).map(c => c.options.reasoningOnlyTimeoutMs), [60_000, 60_000]);
+  });
+});
+
 test("ordinary request modes delegate active reasoning to the provider output budget", async () => {
   for (const mode of ["execute", "validate", "chat", "analyze", "conclude"]) {
     await withStreamFixture("omlx", completedStream, async (fixture, calls) => {
       await request.requestRuntimeV2ProviderOnce({ live: fixture.live, ports: fixture, command: command(mode), tools: [], textEnvelope: false, toolChoice: null, signal: new AbortController().signal });
       assert.equal(calls[0].settings.reasoningRequest, "auto");
       assert.equal(calls[0].options.reasoningOnlyCharLimit, null, mode);
+      assert.equal(calls[0].options.reasoningOnlyTimeoutMs, undefined, mode);
     });
   }
 });
@@ -440,7 +507,8 @@ test("visible required-action recovery preserves settings for an adapter without
     const { feedback, authority } = assertOutboundRecoveryPair(calls[1].messages, "visible incomplete action draft");
     assert.match(feedback.content, /Submit the next required structured tool call\(s\) now/);
     assert.equal(calls[1].messages.at(-1), authority, "required-action authority follows the causal draft/feedback pair");
-    assert.match(authority.content, /requires exactly one structured action, and it must be read_file/);
+    assert.match(authority.content, /exactly 1 tool: read_file.*requires a structured tool call/);
+    assert.doesNotMatch(authority.content, /exactly one structured action/);
     assert.equal(calls[1].maxOutputTokens, requestPolicy.RUNTIME_V2_EXECUTION_RECOVERY_MAX_OUTPUT_TOKENS);
     assert.equal(result.toolCalls[0].name, "read_file");
   });
@@ -592,7 +660,7 @@ test(`complete ${mode} replies retain causal feedback on the actual wire without
     assert.equal(calls[0].messages[feedbackIndex - 1].content, reply);
     assert.match(calls[0].messages[feedbackIndex].content, /not empty/i);
     assert.match(calls[0].messages[feedbackIndex].content, /source.*(?:does not|not).*mutation|source.*not.*obligation/i);
-    assert.doesNotMatch(JSON.stringify(calls[0].messages), /exactly one structured action|submit the mutation now/i);
+    assert.doesNotMatch(JSON.stringify(calls[0].messages), /requires a structured tool call|exactly one structured action|submit the mutation now/i);
   });
 });
 }

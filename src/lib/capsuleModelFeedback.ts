@@ -1,6 +1,7 @@
 import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
 import type { RuntimeV2Strategy } from "./runtime-v2/contracts";
 import type { TaskBlock } from "./taskTypes";
+import { isSameCanonicalRunIdentity } from "./turnRuntimeContract";
 
 export interface CapsuleActivityLine {
   title: string;
@@ -16,6 +17,7 @@ export interface CapsuleModelFeedbackItem {
   readonly at: number | null;
   readonly content: string;
   readonly streaming?: boolean;
+  readonly historyOnly?: boolean;
 }
 
 export interface CapsuleDisplayProjection {
@@ -96,7 +98,14 @@ export function collectTurnModelFeedbackHistory(input: {
   if (!displayTurnId) return [];
 
   const projectionTimestampByKey = new Map<string, number>();
+  const run = input.aggregate?.run?.identity;
+  let latestToolFeedbackKey: string | undefined;
   for (const event of input.aggregate?.events || []) {
+    // Keep a preamble through its tools and the next wait. Only a new tool
+    // decision in this run supersedes it, even when that decision is silent.
+    if (event.type === "provider.responded" && event.result.toolCalls.length && run && isSameCanonicalRunIdentity(run, event.run)) {
+      latestToolFeedbackKey = `${run.turnId}:provider-commentary:${event.idempotencyKey}`;
+    }
     if (
       event.type === "projection.published" &&
       event.audience === "chat_milestone" &&
@@ -124,6 +133,7 @@ export function collectTurnModelFeedbackHistory(input: {
       key: projectionKey ? `projection:${projectionKey}` : `block:${block.id}`,
       at,
       content,
+      ...(latestToolFeedbackKey && projectionKey !== latestToolFeedbackKey ? { historyOnly: true } : {}),
     });
   }
 
@@ -159,12 +169,12 @@ export function buildCapsuleDisplayProjection(input: {
 }): CapsuleDisplayProjection {
   const { baseActivityLine, statusLabel } = input;
   if (input.hasActionKind) return { activityLine: { ...baseActivityLine, title: statusLabel } };
-  if (input.showActivityAsPrimary) return { activityLine: baseActivityLine };
-
   const primaryFeedback = input.feedbackHistory[input.feedbackHistory.length - 1];
+  if (input.showActivityAsPrimary || primaryFeedback?.historyOnly) return { activityLine: baseActivityLine };
   if (!primaryFeedback) {
     return {
-      activityLine: input.hasRunningTool ? { ...baseActivityLine, statusTitle: statusLabel } : baseActivityLine,
+      activityLine: input.hasRunningTool && statusLabel !== baseActivityLine.title
+        ? { ...baseActivityLine, statusTitle: statusLabel } : baseActivityLine,
     };
   }
   const { detail, ...activity } = baseActivityLine;

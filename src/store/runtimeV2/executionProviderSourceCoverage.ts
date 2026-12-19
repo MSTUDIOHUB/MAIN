@@ -4,7 +4,6 @@ import type { RuntimeV2ProviderEffectFacts } from "./executionProviderEffectFact
 import { minimumSourceWindowCover } from "./executionProviderSourceCover";
 import {
   collectTranscriptToolGroups,
-  sourceTargetsOverlap,
   transcriptSourceWindow,
 } from "./executionProviderSourceTranscript";
 import type {
@@ -60,21 +59,8 @@ export function materializedRuntimeV2SourceCoverage(
   }>();
   const ambiguousTargets = new Set<string>();
   const groups = collectTranscriptToolGroups(messages);
-  const committedMutationBoundaries = effects
-    ? groups.flatMap((group) =>
-        group.calls.flatMap((call) =>
-          (effects.committedMutationTargetsByToolCallId.get(call.id) || [])
-            .map((target) => ({ target, order: group.order }))
-        )
-      )
-    : [];
-  // `messages` is the already projected (and, for provider requests, already
-  // context-bounded) decision view. Re-running semantic source selection here
-  // can undo an explicit replay-recovery bundle after the replay receipts
-  // themselves were compacted out of that view. Every exact source pair that
-  // survived projection is therefore materialized directly; effect facts
-  // below still prevent replayed or pre-mutation receipts from minting write
-  // authority.
+  // The full ledger determines freshness. Only the projected messages can
+  // prove which exact bytes are visible in this request.
   const projectedSources = minimumSourceWindowCover(
     groups.flatMap((group) =>
       group.calls.flatMap((call) => {
@@ -84,36 +70,7 @@ export function materializedRuntimeV2SourceCoverage(
     ),
   );
   for (const source of projectedSources) {
-    // Cached or historical source may remain visible for reasoning, but a
-    // write lease is created only by a real versioned read newer than the
-    // latest committed mutation of the same target. Exact built-in editors
-    // report every changed target, so an unrelated file edit does not make a
-    // still-materialized receipt stale. Replayed receipts never mint
-    // authority, and the executor still requires exact replace/patch source.
-    const latestTargetMutationOrder = Math.max(
-      -1,
-      ...committedMutationBoundaries
-        .filter((boundary) =>
-          sourceTargetsOverlap(boundary.target, source.path)
-        )
-        .map((boundary) => boundary.order),
-    );
-    const isPostMutationSelfSource = effects?.committedMutationTargetsByToolCallId
-      .get(source.callId)
-      ?.some((target) => sourceTargetsOverlap(target, source.path)) === true;
-    const staleByLaterMutation = isPostMutationSelfSource
-      ? source.order < latestTargetMutationOrder
-      : source.order <= latestTargetMutationOrder;
-    if (
-      effects &&
-      (
-        source.replayed ||
-        staleByLaterMutation ||
-        !effects.sourceReadVersionsByToolCallId.has(source.callId)
-      )
-    ) {
-      continue;
-    }
+    if (effects && (source.replayed || !effects.sourceReadVersionsByToolCallId.has(source.callId))) continue;
     const target = normalizeRuntimeV2WorkspacePath(
       source.path,
       workspace,

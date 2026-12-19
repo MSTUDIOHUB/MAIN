@@ -59,6 +59,7 @@ function loadTranspiledModuleSync(sourcePath) {
 const {
   buildUserContextItems,
   formatUserContextPathLabel,
+  getMentionPillLabel,
   sanitizeUserContextItemsForPersist,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/userContextItems.ts"));
 const {
@@ -96,6 +97,26 @@ test("builds mention, attachment, and image pills for a sent user message", () =
 test("path labels prefer workspace-relative paths and compact outside paths", () => {
   assert.equal(formatUserContextPathLabel("/repo/src/lib/orchestrator.ts", "/repo"), "src/lib/orchestrator.ts");
   assert.equal(formatUserContextPathLabel("/Users/michael/Desktop/DataFiles/report.csv", "/repo"), ".../DataFiles/report.csv");
+});
+
+test("sent mentions shorten both path styles and historical labels without changing stored references", () => {
+  const files = [
+    { kind: "mention", path: "C:\\Game\\Assets\\Client\\Data\\Model.CS", label: "Assets/Client/Data/Model.CS" },
+    { kind: "mention", label: "@ Assets/Server/Data/Model.CS" },
+    { kind: "mention", label: "Tools/Model.CS" },
+    { kind: "mention", label: "src/.env" },
+    { kind: "mention", label: "src/Makefile" },
+    { kind: "attachment", label: "other/.env" },
+  ];
+  const originals = structuredClone(files);
+  assert.deepEqual(files.slice(0, 5).map(file => getMentionPillLabel(file, files)), [
+    { stem: "Model", extension: ".CS", directory: "Client/Data" },
+    { stem: "Model", extension: ".CS", directory: "Server/Data" },
+    { stem: "Model", extension: ".CS", directory: "Tools" },
+    { stem: ".env", extension: "", directory: "" },
+    { stem: "Makefile", extension: "", directory: "" },
+  ]);
+  assert.deepEqual(files, originals);
 });
 
 test("context item sanitizer keeps only a hard-capped generated thumbnail", () => {

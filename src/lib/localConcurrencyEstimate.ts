@@ -1,3 +1,5 @@
+import type { SystemMemoryInfo } from "./ipc";
+
 export const LOCAL_CONCURRENCY_HARD_CEILING = 8;
 
 const GIB = 1024 ** 3;
@@ -19,7 +21,7 @@ export interface LocalConcurrencyEstimate {
   readonly recommendedSubagents: number; // Math.max(0, totalRequestsLimit - 1)
   readonly memoryReserveBytes: number;   // max(4 GiB, totalBytes * 0.10)
   readonly criticalMemoryBytes: number;  // max(4 GiB, totalBytes * 0.08)
-  readonly perStreamBudgetBytes: number; // ~2.25 GiB bounded KV delta per extra stream (smoothly scaled [1.75 GiB, 3.0 GiB] with contextLimit, defaulting to 2.25 GiB at ~128K-150K)
+  readonly perStreamBudgetBytes: number; // Estimated from context until overlapping requests yield a measurement.
   readonly source: "configured" | "memory" | "fallback";
   readonly totalGb: number | null;
   readonly availableGb: number | null;
@@ -65,9 +67,11 @@ export function estimateLocalConcurrencyFromMemory(input: {
   readonly availableBytes?: number | null;
   readonly contextLimit?: number | null;
   readonly configuredMaxActiveRequests?: number | null;
+  readonly pressureLevel?: SystemMemoryInfo["pressure_level"];
+  readonly measuredStreamBytes?: number;
 }): LocalConcurrencyEstimate {
   const totalBytes = finitePositiveNumber(input.totalBytes);
-  const availableBytes = finitePositiveNumber(input.availableBytes);
+  const availableBytes = input.availableBytes === 0 ? 0 : finitePositiveNumber(input.availableBytes);
   const configured = positiveSafeInteger(input.configuredMaxActiveRequests);
   const effectiveTotalBytes = totalBytes ?? availableBytes;
   const memoryReserveBytes = effectiveTotalBytes !== null
@@ -76,7 +80,11 @@ export function estimateLocalConcurrencyFromMemory(input: {
   const criticalMemoryBytes = effectiveTotalBytes !== null
     ? Math.max(MIN_CRITICAL_MEMORY_BYTES, effectiveTotalBytes * CRITICAL_MEMORY_RATIO)
     : MIN_CRITICAL_MEMORY_BYTES;
-  const perStreamBudgetBytes = estimatePerStreamBudgetBytes(input.contextLimit);
+  // Reclaim and unrelated activity can mask a stream's cost. Never divide by
+  // a zero delta, even for backends that share almost all model allocations.
+  const perStreamBudgetBytes = input.measuredStreamBytes === undefined
+    ? estimatePerStreamBudgetBytes(input.contextLimit)
+    : Math.max(GIB / 2, input.measuredStreamBytes);
   const totalGb = totalBytes !== null ? totalBytes / GIB : null;
   const availableGb = availableBytes !== null ? availableBytes / GIB : null;
 
@@ -96,9 +104,13 @@ export function estimateLocalConcurrencyFromMemory(input: {
 
   if (availableBytes !== null) {
     const headroom = Math.max(0, availableBytes - memoryReserveBytes);
-    const totalRequestsLimit = Math.min(
+    // A healthy OS pressure signal allows a single measured overlap before
+    // pricing further streams. On byte-only hosts keep room for a small request.
+    const canProbe = input.pressureLevel === "normal" || availableBytes > criticalMemoryBytes + GIB;
+    const pressured = input.pressureLevel === "warning" || input.pressureLevel === "critical";
+    const totalRequestsLimit = pressured ? 1 : Math.min(
       LOCAL_CONCURRENCY_HARD_CEILING,
-      Math.max(1, Math.floor(headroom / perStreamBudgetBytes) + 1),
+      Math.max(canProbe ? 2 : 1, Math.floor(headroom / perStreamBudgetBytes) + 1),
     );
     return {
       totalRequestsLimit,

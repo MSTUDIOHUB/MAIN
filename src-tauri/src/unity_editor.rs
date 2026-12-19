@@ -1,4 +1,8 @@
 //! MAIN-owned Unity authoring and verification against an exact project.
+#[path = "unity_batch_compile.rs"]
+mod batch_compile;
+#[path = "unity_dotnet_compile.rs"]
+mod dotnet_compile;
 #[path = "unity_shader_includes.rs"]
 mod shader_includes;
 pub(crate) use shader_includes::check_shader_includes;
@@ -1476,7 +1480,7 @@ fn compile_closed(
     editor: &ProjectEditor,
     deadline_at: u64,
     canceled: &AtomicBool,
-) -> Result<Value, String> {
+) -> Result<batch_compile::Verdict, String> {
     let temp = tempfile::tempdir().map_err(|_| "UNITY_COMPILE_LOG_UNAVAILABLE".to_string())?;
     let log_path = temp.path().join("unity-compile.log");
     let result = run_batch_editor(
@@ -1487,23 +1491,24 @@ fn compile_closed(
         deadline_at,
         canceled,
     )?;
-    let exit = result.exit_code;
-    let log = fs::File::open(log_path)
-        .map_err(|_| format!("UNITY_BATCH_COMPILE_LOG_UNAVAILABLE (exit {exit})"))?;
-    let diagnostics = batch_compile_diagnostics(project, log);
-    if !diagnostics.is_empty() {
-        return Ok(json!({"status": "failed", "editor": "closed", "diagnostics": diagnostics}));
+    if result.timed_out {
+        return Err("UNITY_OPERATION_TIMEOUT: batch compilation exceeded its deadline.".into());
     }
-    if result.success && exit == 0 {
-        return Ok(json!({"status": "passed", "editor": "closed", "diagnostics": []}));
+    let mut log = Vec::new();
+    match fs::File::open(log_path) {
+        Ok(file) => {
+            file.take(8 * 1024 * 1024).read_to_end(&mut log)
+                .map_err(|_| "UNITY_BATCH_COMPILE_LOG_UNAVAILABLE: could not read the batch log.")?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("UNITY_BATCH_COMPILE_LOG_UNAVAILABLE: could not open the batch log.".into()),
     }
-    Err(format!(
-        "UNITY_BATCH_COMPILE_VERDICT_UNAVAILABLE (exit {exit})"
-    ))
+    Ok(batch_compile::classify(project, result.exit_code, result.success,
+        &log, &result.stdout, &result.stderr))
 }
 
 const EDITOR_CHECK_TARGET_LIMIT: usize = 24;
-const EDITOR_CHECK_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const EDITOR_CHECK_FILE_BYTES: u64 = crate::WORKSPACE_VERSION_BYTE_LIMIT;
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1562,16 +1567,11 @@ fn workspace_check_versions(project: &Path, targets: &[String], compilation_only
             }
             let version = match fs::File::open(resolved.path()) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Ok(file) if file.metadata().is_ok_and(|meta| meta.is_file()) => {
-                    let mut bytes = Vec::new();
-                    file.take(EDITOR_CHECK_FILE_BYTES + 1)
-                        .read_to_end(&mut bytes)
-                        .map_err(|_| "UNITY_CHECK_TARGET_UNAVAILABLE".to_string())?;
-                    if bytes.len() as u64 > EDITOR_CHECK_FILE_BYTES {
-                        return Err("UNITY_CHECK_TARGET_TOO_LARGE".to_string());
-                    }
-                    Some(format!("sha256-{:x}", Sha256::digest(bytes)))
-                }
+                Ok(file) if file.metadata().is_ok_and(|meta| meta.is_file()) => Some(
+                    crate::workspace_content_version(file)
+                        .map_err(|_| "UNITY_CHECK_TARGET_UNAVAILABLE".to_string())?
+                        .ok_or_else(|| "UNITY_CHECK_TARGET_TOO_LARGE".to_string())?,
+                ),
                 _ => return Err("UNITY_CHECK_TARGET_UNAVAILABLE".to_string()),
             };
             Ok(json!({"path":target, "version":version}))
@@ -1697,6 +1697,7 @@ fn csharp_target_project(workspace: &Path, target: &str) -> Result<PathBuf, Stri
 
 fn run_scoped_csharp_check(
     workspace: &Path,
+    kind: &str,
     defer_closed: bool,
     targets: &[String],
     expected_versions: &HashMap<String, Option<String>>,
@@ -1727,9 +1728,16 @@ fn run_scoped_csharp_check(
     let local_versions = expected_versions.iter().map(|(target, version)| {
         Ok((relative(target)?, version.clone()))
     }).collect::<Result<HashMap<_, _>, String>>()?;
-    let mut output = run_editor_check_in_workspace(workspace, &project, defer_closed, "csharp", &local_targets, &local_versions, None, console_binding, deadline_at, canceled)
+    let mut output = run_editor_check_in_workspace(workspace, &project, defer_closed, kind, &local_targets, &local_versions, None, console_binding, deadline_at, canceled)
         .unwrap_or_else(|message| json!({"status": "unavailable", "kind": "csharp", "message": message}));
     if root != "." {
+        if let Some(sources) = output.get_mut("addedSources").and_then(Value::as_array_mut) {
+            for path in sources {
+                if let Some(local) = path.as_str() {
+                    *path = json!(format!("{root}/{local}"));
+                }
+            }
+        }
         for (list, field) in [("targets", "path"), ("diagnostics", "file")] {
             if let Some(items) = output.get_mut(list).and_then(Value::as_array_mut) {
                 for item in items {
@@ -1772,6 +1780,8 @@ fn run_editor_check_in_workspace(
     canceled: &AtomicBool,
 ) -> Result<Value, String> {
     available_time(deadline_at, canceled, 1)?;
+    let offline = kind == "dotnet_csharp";
+    let kind = if offline { "csharp" } else { kind };
     let Some(editor) = ProjectEditor::read(project)? else {
         if unity_fragment_source(project, targets) {
             return Ok(json!({
@@ -1795,6 +1805,18 @@ fn run_editor_check_in_workspace(
             "status":"unavailable", "kind":kind,
             "message":"UNITY_CHECK_TARGET_CHANGED: checked bytes differ from the expected version."
         }));
+    }
+    // Offline means no Editor discovery, launch, or fallback, even on failure.
+    if offline {
+        let mut result = dotnet_compile::verify(workspace, project, &editor, &before, deadline_at, canceled)?;
+        if editor_check_versions(project, targets)? != before ||
+            !ProjectEditor::read(project)?.is_some_and(|current|
+                current.version == editor.version && current.tuanjie_version == editor.tuanjie_version) {
+            return Err("UNITY_CHECK_TARGET_CHANGED: the project changed during validation.".into());
+        }
+        result["targets"] = json!(before);
+        result["kind"] = json!(kind);
+        return Ok(result);
     }
     if workspace != project {
         inspect_editor_check_permission(workspace, "unity status")?;
@@ -1851,13 +1873,13 @@ fn run_editor_check_in_workspace(
         } else {
             "unity run ."
         };
-        inspect_editor_check_permission(project, operation)?;
-        if workspace != project {
-            inspect_editor_check_permission(workspace, operation)?;
-        }
-        // Readiness can take several seconds. Check that the pending validation
-        // still owns these sources before asking the connected Editor to compile.
-        if pid.is_some() {
+        // Readiness and an earlier batch attempt can take several seconds.
+        // Recheck the operation and all owned inputs before each dispatch.
+        let verify_inputs = || -> Result<(), String> {
+            inspect_editor_check_permission(project, operation)?;
+            if workspace != project {
+                inspect_editor_check_permission(workspace, operation)?;
+            }
             if !ProjectEditor::read(project)?.is_some_and(|current|
                 current.version == editor.version && current.tuanjie_version == editor.tuanjie_version) {
                 return Err("UNITY_PROJECT_VERSION_CHANGED: the project's Editor version changed before validation.".into());
@@ -1865,6 +1887,10 @@ fn run_editor_check_in_workspace(
             if editor_check_versions(project, targets)? != before {
                 return Err("UNITY_CHECK_TARGET_CHANGED: a checked file changed before validation.".into());
             }
+            Ok(())
+        };
+        if pid.is_some() {
+            verify_inputs()?;
         }
         match pid {
             Some(pid) => compile_connected(project, deadline_at, canceled).map(|mut result| {
@@ -1875,7 +1901,10 @@ fn run_editor_check_in_workspace(
                 }
                 result
             }),
-            None => compile_closed(project, &editor, deadline_at, canceled),
+            None => batch_compile::verify(deadline_at, canceled, || {
+                verify_inputs()?;
+                compile_closed(project, &editor, deadline_at, canceled)
+            }),
         }
     };
     let mut result = match outcome {
@@ -1931,7 +1960,7 @@ fn inspect_editor_check_permission(project: &Path, operation: &str) -> Result<()
         })
     {
         return Err(
-            "UNITY_COMPILE_POLICY_DENIED: project permissions deny the Editor check.".to_string(),
+            "UNITY_COMPILE_POLICY_DENIED: project permissions deny the verification command.".to_string(),
         );
     }
     Ok(())
@@ -2689,7 +2718,16 @@ pub fn run_unity_compile_project(
     canceled: &AtomicBool,
 ) -> Result<Value, String> {
     match kind {
-        "csharp" => run_scoped_csharp_check(project, defer_closed, targets, expected_versions,
+        "dotnet_csharp" if console_binding.is_none() && shader_import_targets.is_none() => {
+            if targets.iter().any(|path| !path.to_ascii_lowercase().ends_with(".cs")) {
+                return Err("DOTNET_INVALID_TARGET: only C# source changes can be verified offline.".into());
+            }
+            let mut result = run_scoped_csharp_check(project, kind, false, targets, expected_versions,
+                None, deadline_at, canceled)?;
+            result["source"] = json!("dotnet_roslyn");
+            Ok(result)
+        }
+        "csharp" => run_scoped_csharp_check(project, kind, defer_closed, targets, expected_versions,
             console_binding, deadline_at, canceled),
         "csharp_baseline" => {
             let binding = console_binding
@@ -2704,7 +2742,7 @@ pub fn run_unity_compile_project(
             }) {
                 return Err("UNITY_INVALID_BASELINE_TARGET: expected Unity C# source paths.".into());
             }
-            run_scoped_csharp_check(project, true, targets, expected_versions,
+            run_scoped_csharp_check(project, "csharp", true, targets, expected_versions,
                 Some(binding), deadline_at, canceled)
         }
         "shader_import" => run_editor_check_in_workspace(project, project, defer_closed, kind, targets,
@@ -3052,7 +3090,7 @@ mod tests {
         assert_eq!(csharp_target_project(&root, &target).unwrap(), root.join("Game"));
         let canceled = AtomicBool::new(false);
         let stale = HashMap::from([(target.clone(), Some(format!("sha256-{}", "a".repeat(64))))]);
-        let bound = run_scoped_csharp_check(&root, false, std::slice::from_ref(&target), &stale, None, u64::MAX, &canceled).unwrap();
+        let bound = run_scoped_csharp_check(&root, "csharp", false, std::slice::from_ref(&target), &stale, None, u64::MAX, &canceled).unwrap();
         assert_eq!(bound["projectRoot"], "Game");
         assert_eq!(bound["status"], "unavailable");
         assert!(bound["message"].as_str().unwrap().starts_with("UNITY_CHECK_TARGET_CHANGED:"));
@@ -3070,9 +3108,34 @@ mod tests {
         ).unwrap();
         assert_eq!(drift["status"], "unavailable");
         assert!(drift["message"].as_str().unwrap().starts_with("UNITY_EDITOR_INSTANCE_CHANGED:"));
-        let mixed = run_scoped_csharp_check(&root, false, &[target, other], &HashMap::new(), None, u64::MAX, &canceled).unwrap();
+        let mixed = run_scoped_csharp_check(&root, "csharp", false, &[target, other], &HashMap::new(), None, u64::MAX, &canceled).unwrap();
         assert!(mixed["message"].as_str().unwrap().starts_with("UNITY_MULTIPLE_PROJECT_TARGETS:"));
         assert!(csharp_target_project(&root, "../Game/Assets/Player.cs").is_err());
+    }
+
+    #[test]
+    fn offline_compiler_needs_project_inputs_and_current_versions_even_when_unbound() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(fixture.path()).unwrap();
+        let project = root.join("Game");
+        fs::create_dir_all(project.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(project.join("Assets")).unwrap();
+        fs::write(project.join("ProjectSettings/ProjectVersion.txt"), "m_EditorVersion: 6000.6.5f1\n").unwrap();
+        fs::write(project.join("Assets/Logic.cs"), "class Logic {}").unwrap();
+        let target = "Game/Assets/Logic.cs".to_owned();
+        let check = |expected| run_unity_compile_project(
+            &root, false, "dotnet_csharp", std::slice::from_ref(&target), &expected,
+            None, None, u64::MAX, &AtomicBool::new(false),
+        ).unwrap();
+        let missing = check(HashMap::new());
+        assert_eq!(missing["source"], "dotnet_roslyn");
+        assert_eq!(missing["kind"], "csharp");
+        assert_eq!(missing["projectRoot"], "Game");
+        assert_eq!(missing["status"], "unavailable");
+        assert!(missing.get("editor").is_none());
+        assert!(missing["message"].as_str().unwrap().starts_with("DOTNET_PROJECT_UNAVAILABLE"));
+        let stale = check(HashMap::from([(target.clone(), Some(format!("sha256-{}", "a".repeat(64))))]));
+        assert!(stale["message"].as_str().unwrap().starts_with("UNITY_CHECK_TARGET_CHANGED:"));
     }
 
     #[test]

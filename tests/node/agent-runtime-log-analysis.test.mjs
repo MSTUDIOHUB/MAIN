@@ -341,6 +341,38 @@ test("runtime log analysis reconstructs Runtime v2 tools, children, projections,
   });
 });
 
+test("child truncations and retry attempts count once under the parent, independently of join status", () => {
+  const child = (runId, suffix, payload) => ({
+    event: `store.runtime_v2_subagent_${suffix}`, payload: { runId, ...payload },
+  });
+  const legacy = { stopSource: "provider", visibleTextChars: 0, reasoningChars: 27088, partialToolCalls: 0 };
+  const report = analyzeAgentRuntimeEvents([
+    child("p:child:a", "output_truncated", legacy),
+    child("p:child:a", "provider_result", { diagnosticCodes: ["output_truncated"] }),
+    child("p:child:a", "incomplete_response", { diagnosticCodes: ["output_truncated"] }),
+    child("q", "request_opened", { jobId: "x" }),
+    child("p", "joined", { jobId: "a", status: "degraded" }),
+    child("p:child:b", "output_truncated", { ...legacy, reasoningChars: 21278 }),
+    child("p", "joined", { jobId: "b", status: "degraded" }),
+    child("q:child:x", "output_truncated", { reasoningOnly: true }),
+    child("q:child:x", "reasoning_retry", {}),
+    child("q:child:x", "output_truncated", { ...legacy, reasoningOnly: false }),
+    child("q", "joined", { jobId: "x", status: "failed", evidenceTargets: ["x"] }),
+    child("separate", "output_truncated", { parentRunId: "q", ...legacy, partialToolCalls: 1 }),
+    child("q:child:y", "output_truncated", { ...legacy, visibleTextChars: 12 }),
+    child("q:child:y", "output_truncated", { ...legacy, stopSource: "client_guard" }),
+    child("q:child:y", "output_truncated", { stopSource: "provider", reasoningChars: 10 }),
+    child("q", "joined", { jobId: "y", status: "completed", structuredReport: true }),
+  ]);
+  const counts = run => [run.degradedSubagents, run.subagentOutputTruncations,
+    run.subagentReasoningOnlyTruncations, run.subagentReasoningRetries];
+  const parent = id => report.runs.find(run => run.runId === id);
+  assert.deepEqual(counts(parent("p")), [2, 2, 2, 0]);
+  assert.deepEqual(counts(parent("q")), [0, 6, 1, 1]);
+  assert.deepEqual(counts(parent("p:child:a")), [0, 0, 0, 0]);
+  assert.deepEqual(counts(report.aggregate), [2, 8, 3, 1]);
+});
+
 test("latest child handoff incident detects discarded work and false transport exhaustion", () => {
   const runId = "run-child-handoff";
   const childRunId =

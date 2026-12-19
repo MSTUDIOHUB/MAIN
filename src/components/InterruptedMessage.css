@@ -1,0 +1,82 @@
+.message-actions {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  padding-right: 8px;
+  color: var(--surface-text-muted);
+  transition: opacity 120ms ease;
+}
+
+@media (hover: hover) {
+  .interrupted-message-row:not(:hover):not(:focus-within) .message-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+.message-actions button,
+.message-edit button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  min-width: 30px;
+  border-radius: 8px;
+  cursor: pointer;
+  color: var(--surface-text-muted);
+}
+
+.message-actions button:enabled:hover,
+.message-edit button:enabled:hover {
+  color: var(--surface-text-strong);
+  background: var(--surface-elevated);
+}
+
+.message-actions button:focus-visible,
+.message-edit button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.message-actions button:disabled,
+.message-edit button:disabled {
+  cursor: default;
+  opacity: .45;
+}
+
+.message-edit {
+  width: min(100%, max(85%, 360px));
+  padding: 14px;
+  border-radius: 16px 4px 16px 16px;
+  border: 1px solid var(--accent);
+  background: var(--surface-1);
+  color: var(--surface-text-muted);
+  font-size: 12px;
+}
+
+.message-edit textarea {
+  display: block;
+  width: 100%;
+  max-height: min(40vh, 320px);
+  margin-bottom: 12px;
+  resize: none;
+  outline: none;
+  background: transparent;
+  color: var(--surface-text);
+  line-height: 1.7;
+}
+
+.message-edit button {
+  padding: 0 12px;
+}
+
+.message-edit button:last-child {
+  background: var(--surface-text-strong);
+  color: var(--surface-1);
+  font-weight: 600;
+}
+
+.message-edit button:last-child:enabled:hover {
+  background: var(--surface-text);
+  color: var(--surface-1);
+}

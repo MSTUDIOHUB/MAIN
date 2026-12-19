@@ -317,11 +317,12 @@ export function buildToolResultPresentation(input: {
   if (isTerminalToolName(input.toolName)) {
     return buildTerminalPresentation(input.toolName, message, language);
   }
-  if (input.toolName === "delete_workspace_path") {
+  if (input.toolName === "delete_workspace_path" || input.toolName === "write_file") {
     const result = parseJsonObject(unwrapToolFeedbackEnvelope(message));
     if (result?.success === true && result.noOp === true) {
-      const statusLabel = language === "zh" ? "已不存在" : "Already absent";
-      const text = language === "zh" ? "目标文件已不存在，无需删除。" : "The target file is already absent.";
+      const [statusLabel, text] = input.toolName === "write_file"
+        ? language === "zh" ? ["内容一致", "文件内容已经一致，无需写入。"] : ["Unchanged", "The file already has this content."]
+        : language === "zh" ? ["已不存在", "目标文件已不存在，无需删除。"] : ["Already absent", "The target file is already absent."];
       return { kind: "text", sections: [{ label: "", text }], meta: [text], text, parsed: true, statusLabel };
     }
   }

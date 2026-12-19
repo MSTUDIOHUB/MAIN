@@ -316,10 +316,10 @@ test("/问我 stays in the Plan interview and carries the early clarification in
   const answer = "先解决桌面端启动慢的问题";
   h.set({ conversationTurns: [{ ...h.get().conversationTurns[0], userPrompt: prompt }] });
   h.context.planInterviewMode = "grill";
-  h.context.intentClarification = {
+  h.context.semanticIntent = { clarification: {
     kind: "missing_input", field: "goal", evidence: "把系统做得更好",
     question: "你希望优先改进什么？",
-  };
+  } };
   const { handleRuntimeV2IntentClarification } = h.load("src/store/runtimeV2/intentClarification.ts");
   assert.equal((await handleRuntimeV2IntentClarification(h.input, "plan")).outcome.status, "paused");
   const paused = h.get().runtimeV2Checkpoints[h.context.turnId].aggregate;
@@ -623,6 +623,47 @@ const readinessRead = (id, file) => ({ id, name: "read_file", arguments: JSON.st
 const unavailableVerificationSearch = (id, query) => ({ content: "", toolCalls: [{ id, name: "tool_search", arguments: JSON.stringify({ query }) }] });
 const validationProbe = { kind: "finite_command", command: "unity command console get --level error", expectedOutcome: "The console is clear." };
 
+test("fresh source evidence separates Plan verification failures before requesting a policy change", async () => {
+  const h = harness({ workspace: "/fixture", versionedReads: true, responses: [
+    questionCall(),
+    { content: "", toolCalls: [readinessRead("entry", "src/main.js")] },
+    readinessSubmission("manual", manualReadinessCheck),
+    { content: "", toolCalls: [readinessRead("tests", "package.json")] },
+    readinessSubmission("retry", { ...manualReadinessCheck, expectedOutcome: "Inspect the collector locally." }),
+    readinessSubmission("ready", executableReadinessCheck),
+  ] });
+  await h.run();
+  assert.equal((await h.answer("executable")).ok, true);
+  const result = await h.run();
+  assert.equal(result.outcome.status, "paused");
+  assert.equal(h.get().activeActionRequest.kind, "plan_review");
+  assert.equal(h.calls.length, 6);
+});
+
+test("a correction reducing outstanding validation problems can continue in the same Plan", async () => {
+  const invalid = readinessSubmission("invalid-1", validationProbe);
+  const plan = JSON.parse(invalid.toolCalls[0].arguments);
+  plan.validations.push({ ...validationProbe, command: "npm run dev" });
+  invalid.toolCalls[0].arguments = JSON.stringify(plan);
+  const second = structuredClone(invalid);
+  second.toolCalls[0].id = "invalid-2";
+  const h = harness({ workspace: "/fixture", responses: [questionCall(), invalid, second,
+    { content: JSON.stringify({ planMarkdown: "Inspect the remaining check.",
+      validations: [validationProbe] }), toolCalls: [] },
+    readinessSubmission("ready", executableReadinessCheck),
+  ] });
+  await h.run();
+  assert.equal((await h.answer("executable")).ok, true);
+  const result = await h.run();
+  const aggregate = h.get().runtimeV2Checkpoints[h.context.turnId].aggregate;
+  const rejected = aggregate.events.filter(e => e.type === "tool.completed" &&
+    e.failureReasonCode === "runtime_v2_plan_submission_validation_rejected");
+  const counts = rejected.map(e => JSON.parse(e.modelContent.slice("WORK_PLAN_REJECTED: ".length)).diagnostics.length);
+  assert.ok(counts[2] < counts[1], JSON.stringify(counts));
+  assert.equal(result.outcome.status, "paused");
+  assert.equal(h.get().activeActionRequest.kind, "plan_review");
+});
+
 test("Plan pivots after equivalent settled capability searches and reopens discovery when a safe read adds evidence", async () => {
   const responses = [questionCall(), readinessSubmission("unbounded-probe", validationProbe),
     unavailableVerificationSearch("find-runner", "nonexistent-verifier-a"),
@@ -717,15 +758,17 @@ test("Plan tool discovery reports current access, preserves unlocks and never su
   assert.deepEqual(first.alreadyAvailable, ["get_project_skeleton"]);
   assert.deepEqual(repeated.newlyUnlocked, []);
   assert.deepEqual(repeated.alreadyAvailable, ["get_project_skeleton"]);
-  assert.deepEqual(child.alreadyAvailable, []);
-  assert.deepEqual(child.unlockedTools, [], "discovery cannot unlock a collaboration tool without its live preconditions");
-  assert.deepEqual(child.matchedAdvertised, []);
+  assert.ok(h.calls[0][4].some(tool => tool.function.name === "spawn_subagent"), "delegation is available before discovery");
+  assert.deepEqual(child.alreadyAvailable, ["spawn_subagent"]);
+  assert.deepEqual(child.unlockedTools, [], "discovery cannot grant extra collaboration permissions");
+  assert.deepEqual(child.matchedAdvertised, ["spawn_subagent"]);
+  assert.ok(!h.calls[0][4].some(tool => tool.function.name === "wait_subagents"));
   assert.equal(empty.matchedCount, 0);
-  assert.doesNotMatch(empty.hint, /run_command|query='all'/);
+  assert.doesNotMatch(JSON.stringify(empty), /run_command|query='all'/);
   assert.match(h.calls[3][0].map(message => message.content).join("\n"), /non_novel_evidence/);
   assert.deepEqual(h.logs.filter(item => item.event === "runtime_v2_plan_tool_discovery_completed").map(item => [
     item.data.outcome, item.data.matchedAdvertisedCount, item.data.newlyUnlockedCount,
-  ]), [["already_available", 1, 0], ["already_available", 1, 0], ["no_match", 0, 0], ["no_match", 0, 0]]);
+  ]), [["already_available", 1, 0], ["already_available", 1, 0], ["already_available", 1, 0], ["no_match", 0, 0]]);
   assert.ok(h.calls[4][4].some(tool => tool.function.name === "read_file"));
   assert.ok(h.calls[4][4].some(tool => tool.function.name === "submit_runtime_v2_work_plan"));
 });

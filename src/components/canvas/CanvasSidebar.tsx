@@ -26,6 +26,7 @@ interface CanvasSidebarProps {
   language: "zh" | "en";
   isWorkspaceDropActive: boolean;
   surfaceSwitcher: ReactNode;
+  library?: ReactNode;
   onAddWorkspace: () => void;
   onSelectWorkspace: (path: string) => void;
   onSelectGlobalChat: () => void;
@@ -82,7 +83,7 @@ function CanvasRailAction({ label, className, onClick, disabled, children }: {
 
 export default function CanvasSidebar({
   width, activeScope, activeSessionId, globalScope, workspaces, getSessions, language,
-  isWorkspaceDropActive, surfaceSwitcher, onAddWorkspace, onSelectWorkspace, onSelectGlobalChat,
+  isWorkspaceDropActive, surfaceSwitcher, library, onAddWorkspace, onSelectWorkspace, onSelectGlobalChat,
   onCreateSession, onSelectSession, onDeleteSession, onOpenSkills, onOpenKnowledge, onOpenSettings, update,
 }: CanvasSidebarProps) {
   const copy = labels[language];
@@ -172,6 +173,7 @@ export default function CanvasSidebar({
     <aside className="canvas-sidebar" data-testid="workspace-sidebar" data-workbench-panel="sidebar"
       data-drop-active={isWorkspaceDropActive} style={{ width }}>
       <div className="canvas-rail-head">{surfaceSwitcher}</div>
+      {library}
       <div className="canvas-rail-global">{renderScope(globalScope, copy.global)}</div>
       <nav className="canvas-rail-projects" aria-label={copy.workspaces}>
         {workspaces.map(workspace => renderScope(workspace.path, workspace.name, workspace.status))}

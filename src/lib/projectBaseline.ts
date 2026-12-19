@@ -1,7 +1,7 @@
 import { sha256Hex } from "./sha256";
 
 export const PROJECT_BASELINE_SCHEMA_VERSION = 1;
-export const PROJECT_BASELINE_PARSER_VERSION = 3;
+export const PROJECT_BASELINE_PARSER_VERSION = 4;
 
 export interface ProjectBaselineLimits {
   readonly maxAnchorBytes: number;
@@ -286,7 +286,10 @@ async function scanTopology(io: ProjectBaselineIo, workspace: string, limits: Pr
   return { topology: topology.sort((a, b) => compareText(a.path, b.path) || compareText(a.kind, b.kind)), truncated };
 }
 
-async function discoverCandidates(io: ProjectBaselineIo, workspace: string, omissions: ProjectBaselineOmission[], metadataOnly: boolean): Promise<AnchorCandidate[]> {
+const DOTNET_MANIFEST = /\.(?:slnx?|csproj|fsproj|vbproj)$/i;
+
+async function discoverCandidates(io: ProjectBaselineIo, workspace: string, omissions: ProjectBaselineOmission[],
+  metadataOnly: boolean, topology: readonly ProjectBaselineTopologyEntry[]): Promise<AnchorCandidate[]> {
   const rootListing = await safeListWithStatus(io, workspace, "");
   const rootEntries = rootListing.entries;
   const rootHasEntries = rootListing.ok && rootEntries.length > 0;
@@ -330,7 +333,7 @@ async function discoverCandidates(io: ProjectBaselineIo, workspace: string, omis
   for (const entry of rootEntries) {
     const path = joinRelative("", String(entry?.name || ""));
     if (!path || entry.kind !== "file") continue;
-    if (!metadataOnly && /\.(?:sln|csproj|fsproj|vbproj)$/.test(path.toLowerCase())) candidates.push({ path, kind: "manifest" });
+    if (!metadataOnly && DOTNET_MANIFEST.test(path)) candidates.push({ path, kind: "manifest" });
   }
   for (const candidate of NESTED_METADATA_ANCHORS) {
     const [directory, fileName] = candidate.path.split("/");
@@ -356,14 +359,26 @@ async function discoverCandidates(io: ProjectBaselineIo, workspace: string, omis
   for (const candidate of candidates) if (!isProjectBaselineSensitivePath(candidate.path)) unique.set(candidate.path, candidate);
   const priority = NESTED_METADATA_ANCHORS.map(candidate => candidate.path);
   const order = (path: string) => priority.includes(path) ? priority.indexOf(path) : priority.length;
-  return [...unique.values()].sort((a, b) => order(a.path) - order(b.path) || compareText(a.path, b.path));
+  const ordered = [...unique.values()].sort((a, b) => order(a.path) - order(b.path) || compareText(a.path, b.path));
+  // Reuse the bounded, symlink-free topology. Nested projects must not evict
+  // workspace rules or root metadata from the existing byte and count limits.
+  const manifests = new Set(STATIC_ANCHORS.filter(item => item.kind === "manifest").map(item => item.path));
+  for (const entry of topology) {
+    if (entry.kind !== "file" || !entry.path.includes("/") || unique.has(entry.path)) continue;
+    if (/(?:^|\/)(?:Library|Temp|Logs|obj|bin|\.build)\//i.test(entry.path)) continue;
+    const name = entry.path.slice(entry.path.lastIndexOf("/") + 1);
+    if (DOTNET_MANIFEST.test(name) || manifests.has(name)) ordered.push({ path: entry.path, kind: "manifest" });
+    else if (name === "tsconfig.json" || name === "pytest.ini") ordered.push({ path: entry.path, kind: "config" });
+  }
+  return ordered;
 }
 
-async function loadAnchors(io: ProjectBaselineIo, workspace: string, limits: ProjectBaselineLimits, omissions: ProjectBaselineOmission[], metadataOnly: boolean) {
+async function loadAnchors(io: ProjectBaselineIo, workspace: string, limits: ProjectBaselineLimits, omissions: ProjectBaselineOmission[],
+  metadataOnly: boolean, topology: readonly ProjectBaselineTopologyEntry[]) {
   const loaded: LoadedAnchor[] = [];
   let totalBytes = 0;
   let truncated = false;
-  for (const candidate of await discoverCandidates(io, workspace, omissions, metadataOnly)) {
+  for (const candidate of await discoverCandidates(io, workspace, omissions, metadataOnly, topology)) {
     if (candidate.path.length > limits.maxPathLength) continue;
     if (loaded.length >= limits.maxAnchors) {
       omissions.push({ path: candidate.path, reason: "anchor_count_limit" });
@@ -466,7 +481,7 @@ function buildFacts(loaded: LoadedAnchor[], topology: readonly ProjectBaselineTo
     add(languages, language, anchor, "manifest");
     if (manager) add(packageManagers, manager, anchor, "manifest");
   }
-  for (const anchor of loaded.filter(item => /\.(?:sln|csproj|fsproj|vbproj)$/i.test(item.path))) {
+  for (const anchor of loaded.filter(item => DOTNET_MANIFEST.test(item.path))) {
     add(languages, anchor.path.endsWith(".fsproj") ? "F#" : anchor.path.endsWith(".vbproj") ? "Visual Basic" : "C#", anchor, "manifest_extension");
     add(packageManagers, "dotnet", anchor, "manifest_extension");
   }
@@ -580,7 +595,7 @@ export async function buildProjectBaselineContext(input: { readonly workspace: s
   const omissions: ProjectBaselineOmission[] = [];
   const diagnostics: ProjectBaselineDiagnostic[] = [];
   const scanned = input.metadataOnly ? { topology: [], truncated: false } : await scanTopology(input.io, canonicalPath, limits, omissions);
-  const anchorsResult = await loadAnchors(input.io, canonicalPath, limits, omissions, input.metadataOnly === true);
+  const anchorsResult = await loadAnchors(input.io, canonicalPath, limits, omissions, input.metadataOnly === true, scanned.topology);
   const factsResult = buildFacts(anchorsResult.loaded, scanned.topology, limits, diagnostics);
   const vcsCandidate = !input.metadataOnly && input.io.resolveVcsRoot ? await input.io.resolveVcsRoot(canonicalPath).catch(() => null) : null;
   const vcsRoot = vcsCandidate ? normalizeCanonicalPath(await input.io.canonicalizeWorkspace(vcsCandidate)) : null;

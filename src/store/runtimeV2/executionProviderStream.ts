@@ -1,34 +1,19 @@
 import type { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import type { AgentMessage } from "../../lib/agentMessages";
-import { compactDebugString } from "../../lib/debugLog";
-import { buildCommentaryLanguageAnchor, shouldPublishPublicCommentary } from "../../lib/languageContract";
+import { shouldPublishPublicCommentary } from "../../lib/languageContract";
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
-import { hasRuntimeV2ToolMarkup, type RuntimeV2Command } from "../../lib/runtime-v2";
-import {
-  streamChatCompletion,
-  type OpenAiToolChoice,
-  type StreamResult,
-  type StreamSettings,
-} from "../../lib/streaming";
+import { hasRuntimeV2ToolMarkup } from "../../lib/runtime-v2";
+import type { streamChatCompletion } from "../../lib/streaming";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import {
   aggregateForCurrentTurn,
-  appendRuntimeV2ProviderFeedbackHistory,
   materializedRuntimeV2SourceCoverage,
-  upsertRuntimeV2ContextAnchor,
   type RuntimeV2ExecutionPortsInput,
   type RuntimeV2LiveExecutionState,
 } from "./executionContext";
 import { collectOutboundRejectedActionIdentities } from "./executionProviderFeedback";
-import {
-  buildRuntimeV2LanguageRetryFeedback,
-  canRuntimeV2RequestConcludeWithProse,
-  evaluateRuntimeV2LanguageRetry,
-  runtimeV2ProviderOutputWasTruncated,
-} from "./executionProviderRequestPolicy";
 import { runtimeV2TranscriptSkillGuidanceWindows } from "./executionProviderSkillTranscript";
 import { boundReadOnlyHistory } from "./readOnlyHistory";
-import type { VisualTransportRequestBinding } from "../../lib/visualContext";
 import type { ProviderContextAudit } from "../../lib/providerContextAudit";
 
 export function createRuntimeV2WireCallbacks(input: {
@@ -41,7 +26,7 @@ export function createRuntimeV2WireCallbacks(input: {
   phaseLanguage?: "zh" | "en";
 }) {
   return (
-    attempt: "initial" | "reasoning_retry" | "language_retry",
+    attempt: "initial" | "reasoning_retry",
   ): Parameters<typeof streamChatCompletion>[2] => {
     let dispatchAt = 0;
     let dispatchCount = 0;
@@ -176,138 +161,4 @@ export function createRuntimeV2RetryMessageRebuilder(input: {
     );
     return recoveryMessages;
   };
-}
-
-export async function retryRuntimeV2ProviderLanguageMismatch(input: {
-  live: RuntimeV2LiveExecutionState;
-  ports: RuntimeV2ExecutionPortsInput;
-  command: RuntimeV2Command;
-  requestMode: string;
-  result: StreamResult;
-  streamedText: string;
-  resetStreamedText: () => void;
-  providerTools: ToolDefinition[];
-  requestSettings: StreamSettings;
-  textEnvelope: boolean;
-  effectiveToolChoice: OpenAiToolChoice | null;
-  maxOutputTokens: number;
-  timeoutMs?: number;
-  signal: AbortSignal;
-  reasoningOnlyCharLimit: number | null;
-  actionOnlyCharLimit?: number;
-  activity: ReturnType<typeof beginCapsuleModelActivity>;
-  rebuildRetryMessages: (retryHistoryStart: number) => any[];
-  visualTransportBinding?: VisualTransportRequestBinding;
-  wireCallbacks: (
-    attempt: "initial" | "reasoning_retry" | "language_retry",
-  ) => Parameters<typeof streamChatCompletion>[2];
-}): Promise<StreamResult> {
-  const proseConclusionAllowed = canRuntimeV2RequestConcludeWithProse({
-    aggregate: aggregateForCurrentTurn(input.ports),
-    requestMode: input.requestMode,
-    readOnly: input.command.payload.readOnly === true,
-  });
-  const languageRetryCheck = evaluateRuntimeV2LanguageRetry({
-    text: input.result.semanticContent || input.streamedText,
-    targetLanguage: input.ports.context.phaseLanguage,
-    aborted: input.signal.aborted,
-    toolCallCount: input.result.toolCalls.length,
-    hasProtocolViolation: !!input.result.protocolViolation,
-    outputTruncated: runtimeV2ProviderOutputWasTruncated({
-      finishReason: input.result.finishReason,
-      clientStopReason: input.result.clientStopReason,
-      toolCallCount: input.result.toolCalls.length,
-      availableToolCount: input.providerTools.length,
-    }),
-    proseConclusionAllowed,
-  });
-  if (!languageRetryCheck.shouldRetry) {
-    return input.result;
-  }
-  input.activity.preparing();
-  const targetLanguage = input.ports.context.phaseLanguage;
-  const mismatchedVisibleText = (
-    input.result.semanticContent || input.streamedText
-  ).trim();
-  input.ports.logStoreEvent("runtime_v2_provider_language_retry", {
-    turnId: input.command.run.turnId,
-    runId: input.command.run.runId,
-    commandKey: input.command.idempotencyKey,
-    phase: input.command.phase,
-    mode: input.requestMode,
-    targetLanguage,
-    detectedLanguage: languageRetryCheck.detectedLanguage,
-    hanCount: languageRetryCheck.hanCount,
-    latinWords: languageRetryCheck.latinWords,
-    samplePreview: compactDebugString(mismatchedVisibleText, 160),
-  });
-  input.resetStreamedText();
-  const languageRetryHistoryStart = input.live.messages.length;
-  appendRuntimeV2ProviderFeedbackHistory(input.live, {
-    visibleText: mismatchedVisibleText,
-    code: "language_mismatch",
-    feedback: buildRuntimeV2LanguageRetryFeedback(targetLanguage, {
-      hasToolsAvailable: !input.textEnvelope && input.providerTools.length > 0,
-    }),
-  });
-  const languageRetryMessages = input.rebuildRetryMessages(languageRetryHistoryStart);
-  try {
-    return await streamChatCompletion(
-      languageRetryMessages,
-      input.requestSettings,
-      input.wireCallbacks("language_retry"),
-      input.signal,
-      input.textEnvelope ? [] : input.providerTools,
-      input.maxOutputTokens,
-      {
-        usageOwner: input.command.run,
-        ...(input.effectiveToolChoice ? { toolChoice: input.effectiveToolChoice } : {}),
-        ...(input.visualTransportBinding ? { visualTransportBinding: input.visualTransportBinding } : {}),
-        timeoutMs: input.timeoutMs,
-        contextOwnership: "caller",
-        reasoningOnlyCharLimit: input.reasoningOnlyCharLimit,
-        actionOnlyCharLimit: input.actionOnlyCharLimit,
-      },
-    );
-  } finally {
-    input.live.messages.splice(languageRetryHistoryStart);
-  }
-}
-
-export function suppressMismatchedToolCommentary(input: {
-  readonly visibleText: string;
-  readonly toolCallCount: number;
-  readonly targetLanguage: "zh" | "en";
-  readonly live: RuntimeV2LiveExecutionState;
-  readonly ports: RuntimeV2ExecutionPortsInput;
-  readonly command: RuntimeV2Command;
-  readonly mode: string;
-}): string {
-  if (input.toolCallCount === 0 || !input.visibleText.trim()) {
-    return input.visibleText;
-  }
-  const check = shouldPublishPublicCommentary(
-    input.visibleText,
-    input.targetLanguage,
-  );
-  if (check.allow || check.reason !== "language_mismatch") {
-    return input.visibleText;
-  }
-  input.ports.logStoreEvent("runtime_v2_commentary_language_suppressed", {
-    turnId: input.command.run.turnId,
-    runId: input.command.run.runId,
-    commandKey: input.command.idempotencyKey,
-    phase: input.command.phase,
-    mode: input.mode,
-    targetLanguage: input.targetLanguage,
-    detectedLanguage: check.detectedLanguage,
-    hanCount: check.hanCount,
-    latinWords: check.latinWords,
-    toolCount: input.toolCallCount,
-  });
-  upsertRuntimeV2ContextAnchor(input.live, {
-    key: "language-contract",
-    content: buildCommentaryLanguageAnchor(input.targetLanguage),
-  });
-  return input.visibleText;
 }

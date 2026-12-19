@@ -3,8 +3,6 @@ import { buildRuntimeLanguageDirective } from "../../lib/languageContract";
 import { PLAN_CLARIFICATION_GUIDANCE, PLAN_QUESTION_TOOL, REQUIRED_PLAN_INTERVIEW_GUIDANCE } from "./planQuestionTool";
 import type { StreamResult } from "../../lib/streaming";
 import {
-  READ_ONLY_SUBAGENT_ACCESS_MODES,
-  READ_ONLY_SUBAGENT_TASK_KINDS,
   TOOL_DEFINITIONS,
   type ToolDefinition,
 } from "../../lib/toolSchemas";
@@ -21,7 +19,7 @@ import { RUNTIME_V2_EDITOR_READ_TOOL_NAMES, RUNTIME_V2_WORKSPACE_NETWORK_READ_TO
 import { normalizeNetworkRead } from "../../lib/networkRead";
 import { normalizeKnowledgeReferences, renderKnowledgeContextAnchor } from "../../lib/knowledgeReferences";
 import { containsProviderTextEnvelopePrompt } from "./executionProviderContext";
-import { buildRuntimeV2TextEnvelopeCatalog } from "./executionProviderTools";
+import { buildRuntimeV2TextEnvelopeCatalog, subagentSpawnTool } from "./executionProviderTools";
 import { renderPlanSkillContext } from "./planSkillContext";
 import { workspaceEditorObservationTools } from "../../lib/workspaceMcp";
 import { SUBMIT_WORK_PLAN_TOOL, SUBMIT_WORK_PLAN_TOOL_NAME } from "./planSubmissionToolSchema";
@@ -104,46 +102,10 @@ export function planModelTools(context: RuntimeV2SubmissionContext): ToolDefinit
   });
 }
 
-function planCollaborationTool(name: "spawn_subagent" | "wait_subagents"):
-  ToolDefinition | null {
-  const source = TOOL_DEFINITIONS.find((definition) =>
-    definition.function.name === name
-  );
-  if (!source) return null;
-  if (name === "wait_subagents") return source;
-  const properties = { ...source.function.parameters.properties };
-  delete properties.implementation_operation;
-  delete properties.implementation_plan;
-  return {
-    ...source,
-    function: {
-      ...source.function,
-      description: [
-        "Create one bounded read-only planning child for independent investigation, review, or validation design.",
-        "Each child accepts at most 6 narrow workspace-relative paths in required_paths and allowed_paths (never '.' or '*'); split larger module reviews across multiple spawn_subagent calls.",
-        "Continue unrelated discovery. Wait for an optional child only when a specific plan decision depends on its result. A child explicitly required by the user must be joined before submitting the WorkPlan.",
-        "Planning children cannot modify or stage workspace files.",
-      ].join(" "),
-      parameters: {
-        ...source.function.parameters,
-        properties: {
-          ...properties,
-          task_kind: {
-            ...properties.task_kind,
-            enum: [...READ_ONLY_SUBAGENT_TASK_KINDS],
-          },
-          access_mode: {
-            ...properties.access_mode,
-            enum: [...READ_ONLY_SUBAGENT_ACCESS_MODES],
-          },
-        },
-      },
-    },
-  };
-}
-
-const PLAN_SPAWN_SUBAGENT_TOOL = planCollaborationTool("spawn_subagent");
-const PLAN_WAIT_SUBAGENTS_TOOL = planCollaborationTool("wait_subagents");
+const spawnTool = TOOL_DEFINITIONS.find(tool => tool.function.name === "spawn_subagent");
+const PLAN_SPAWN_SUBAGENT_TOOL = spawnTool && subagentSpawnTool(spawnTool, false);
+const PLAN_OPTIONAL_SPAWN_TOOL = spawnTool && subagentSpawnTool(spawnTool, true);
+const PLAN_WAIT_SUBAGENTS_TOOL = TOOL_DEFINITIONS.find(tool => tool.function.name === "wait_subagents");
 
 export function planToolSearchCandidates(
   context: RuntimeV2SubmissionContext,
@@ -161,6 +123,7 @@ export function selectPlanModelTools(input: {
   readonly submissionRepairPending?: boolean;
   readonly collaborationAllowed: boolean;
   readonly spawnAllowed?: boolean;
+  readonly requiresProposal?: boolean;
   readonly collaborationRequired?: boolean;
   readonly collaborationRequirementMet?: boolean;
   readonly remainingSubagentCapacity: number;
@@ -178,13 +141,14 @@ export function selectPlanModelTools(input: {
       : [];
   }
   const tools = [...(input.baseTools || PLAN_MODEL_TOOLS)];
+  const spawn = input.requiresProposal ? PLAN_OPTIONAL_SPAWN_TOOL : PLAN_SPAWN_SUBAGENT_TOOL;
   if (
     input.collaborationAllowed &&
     input.spawnAllowed !== false &&
     input.remainingSubagentCapacity > 0 &&
-    PLAN_SPAWN_SUBAGENT_TOOL
+    spawn
   ) {
-    tools.splice(tools.length - 1, 0, PLAN_SPAWN_SUBAGENT_TOOL);
+    tools.splice(tools.length - 1, 0, spawn);
   }
   if (input.activeSubagentCount > 0 && PLAN_WAIT_SUBAGENTS_TOOL) {
     tools.splice(tools.length - 1, 0, PLAN_WAIT_SUBAGENTS_TOOL);
@@ -317,7 +281,7 @@ export function providerPlanMessages(input: {
           input.context.allowVoluntaryPlanQuestions) && PLAN_CLARIFICATION_GUIDANCE,
         PLAN_ASSUMPTION_GUIDANCE,
         "Do not invent file paths or modify project files during planning. Never guess unverified filenames from a folder name; list the subdirectory or search first when its files are not yet in workspace overview.",
-        "When the model lane has spare capacity, delegate independent read-only questions grounded in project evidence. Assign exact scopes and continue useful parent work. Reuse returned source evidence before reading the same files again.",
+        "When spawn_subagent is available, a child can inspect one component while you resolve dependencies and check external references. Reuse returned evidence before reading the same files again.",
         "Reuse prior read receipts. Inspect the smallest missing fact before expanding scope.",
         input.context.runWorkspace ? "If get_project_skeleton is available, use detail:symbols to locate relevant modules, and read their exact symbols or line ranges before citing source evidence." : "",
         ...(input.context.projectBaselineContext?.facts.runtimes.some(runtime => ["unity", "tuanjie"].includes(runtime.name)) ? [

@@ -216,7 +216,7 @@ export function normalizeRuntimeV2ProviderToolCalls(
     tools.map((tool) => [
       tool.function.name,
       {
-        properties: tool.function.parameters.properties,
+        ...tool.function.parameters,
         required: new Set(tool.function.parameters.required),
       },
     ]),
@@ -233,7 +233,9 @@ export function normalizeRuntimeV2ProviderToolCalls(
     const normalizedArguments = Object.fromEntries(
       Object.entries(canonicalArguments).flatMap(([key, value]) => {
         const propertySchema = schema.properties[key];
-        if (!propertySchema) return [];
+        // Keep unexpected arguments on closed schemas for the normal
+        // validator. Removing them can change the requested scope.
+        if (!propertySchema) return schema.additionalProperties === false ? [[key, value]] : [];
         const normalizedValue = normalizedSchemaScalar(propertySchema, value);
         const identityValue = schema.required.has(key)
           ? normalizedValue

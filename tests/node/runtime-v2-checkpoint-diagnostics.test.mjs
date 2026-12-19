@@ -165,6 +165,45 @@ test('durable JSON omits optional request fields without invalidating the checkp
   assert.equal(diagnostics[0].code, 'aggregate_digest_mismatch');
 });
 
+test('v5 restores an old empty-surface answer only when its original live budget digest matches', () => {
+  const run = { ...turn, runId: 'run', attemptId: 'attempt', parentRunId: null };
+  let state = checkpoint().aggregate;
+  const append = (type, fields) => {
+    const sequence = state.nextSequence;
+    state = runtime.transition(state, { type, run, schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence,
+      eventId: 'event-' + sequence, at: 1 + sequence, ...fields });
+  };
+  append('run.started', { phase: 'planning' });
+  const command = { kind: 'request_model', idempotencyKey: 'answer', phase: 'planning', run, payload: { mode: 'conclude' } };
+  append('command.scheduled', { command });
+  append('provider.responded', { idempotencyKey: command.idempotencyKey, result: {
+    visibleText: 'Delivered', diagnostics: [], toolCalls: [], nextRequestReadBudget: {
+      inputBudget: 8000, staticReadWindowChars: 1024, protectedAnchorMessages: [{ role: 'system', content: 'private context' }],
+      measureMessages() { return 0; }, measureNextFixedTokens() { return 0; },
+    },
+  } });
+  const raw = JSON.parse(JSON.stringify({ ...persisted(), events: state.events, revision: state.nextSequence,
+    updatedAt: state.updatedAt, aggregateDigest: runtime.runtimeV2AggregateDigest(state) }));
+  const restored = runtime.normalizeRuntimeV2Checkpoint(raw, turn);
+  assert.ok(restored);
+  assert.deepEqual(restored.events.at(-1).result, { visibleText: 'Delivered', diagnostics: [], toolCalls: [] });
+  assert.equal(restored.aggregateDigest, runtime.runtimeV2AggregateDigest(restored.aggregate));
+  const saved = JSON.parse(JSON.stringify(runtime.serializeRuntimeV2CheckpointMap({ turn: restored }))).turn;
+  assert.doesNotMatch(JSON.stringify(saved), /nextRequestReadBudget|private context/);
+  assert.equal(runtime.normalizeRuntimeV2Checkpoint(saved, turn).aggregateDigest, restored.aggregateDigest);
+  for (const alter of [
+    value => { value.events.at(-1).result.visibleText = 'changed'; },
+    value => { value.events.at(-1).result.nextRequestReadBudget.inputBudget++; },
+    value => { value.events.at(-1).result.nextRequestReadBudget.measureMessages = null; },
+    value => { value.events[0].objective = 'changed'; },
+    value => { value.aggregateDigest = 'wrong'; },
+  ]) {
+    const tampered = structuredClone(raw);
+    alter(tampered);
+    assert.equal(runtime.normalizeRuntimeV2Checkpoint(tampered, turn), null);
+  }
+});
+
 test('async live appends preserve the replay digest and reject stale writes', async () => {
   const { createAsyncRuntimeV2CheckpointAppender } = load('src/lib/runtime-v2/checkpoint.ts');
   const appendLive = createAsyncRuntimeV2CheckpointAppender();

@@ -233,6 +233,18 @@ test("changing the delivery format alone cannot grant or remove capabilities or 
   }
 });
 
+test("delegating a workspace review uses the same permissions as doing the review directly", async () => {
+  const wire = candidate({ workType: "investigate", requiredCapabilities: ["workspace_read"] });
+  const preflight = loadPreflight(null, async messages => {
+    const prompt = messages.find(message => message.role === "system").content;
+    assert.match(prompt, /workspace_read[^.]*subagents/i);
+    return { content: JSON.stringify(wire), finishReason: "stop", toolCalls: [] };
+  });
+  const result = await preflight({ ...params, hasWorkspace: true, input: "Delegate one file and review the other in parallel." });
+  assert.equal(result?.intent, "analyze");
+  assert.equal(result.commandDirective.kind, "none");
+});
+
 test("public web research uses network capability without becoming an interactive operation", async () => {
   for (const [workType, intent] of [["answer", "respond"], ["investigate", "analyze"], ["operate", "respond"]]) {
     const wire = candidate({
@@ -286,6 +298,9 @@ test("declared effect capabilities and implementation retain Execute independent
     ["operate", ["command"], "shell"],
     ["operate", ["external_interaction"], "mcp"],
     ["implement", [], "file_modify"],
+    ["implement", ["external_interaction"], "mcp"],
+    ["implement", ["command"], "shell"],
+    ["implement", ["workspace_write", "external_interaction"], "file_modify"],
   ]) {
     const result = await loadPreflight(candidate({ workType, requiredCapabilities, forbiddenCapabilities: [] }))(params);
     assert.equal(result.intent, "execute");
@@ -542,6 +557,68 @@ test("current restrictions and explicit mode conflict cannot elevate authority",
   assert.equal(explanation.commandDirective.kind, "none");
   assert.equal(explanation.requiresApproval, false);
   assert.equal(explanation.needsUserChoice, false);
+});
+
+test("the same first decision may answer a short chat or propose reads on local and cloud", async () => {
+  const text = "Please submit the report by Friday.";
+  for (const config of [params.config, { activeProfile: "cloud", cloud: { provider: "DeepSeek", endpoint: "https://api.deepseek.com/v1", model: "fixture" } }]) {
+    let calls = 0;
+    const run = loadPreflight(null, async (messages, _, _callbacks, _signal, tools) => {
+      calls++;
+      assert.deepEqual(tools, []);
+      assert.match(messages[0].content, /directAnswer/);
+      return { content: JSON.stringify({ ...candidate(), directAnswer: text }), finishReason: "stop", toolCalls: [] };
+    });
+    const input = { ...params, input: "翻译成英文，只给译文。请在周五之前提交报告。", config, firstResponse: { replyLanguage: "zh" } };
+    const result = await run(input);
+    const read = { signal: new AbortController().signal, onText() {} };
+    assert.equal((await result.preparedChatAnswer.read(read)).visibleText, text);
+    assert.equal(await result.preparedChatAnswer.read(read), null);
+    assert.equal(calls, 1);
+    const proposal = { name: "read_file", arguments: { path: "src/test.ts" } };
+    const response = { ...candidate({ workType: "investigate", requiredCapabilities: ["workspace_read"] }), firstReads: [proposal], directAnswer: text };
+    const investigation = await loadPreflight(response)({ ...input, hasWorkspace: true });
+    assert.equal(investigation.preparedChatAnswer, undefined);
+    assert.equal(investigation.preparedWorkspaceRead.toolCalls[0].name, "read_file");
+    response.firstReads = [{ name: "run_command", arguments: { command: "pwd" } }];
+    assert.equal((await loadPreflight(response)({ ...input, hasWorkspace: true })).preparedWorkspaceRead, undefined);
+    for (const semantic of [{ answerFormat: "canvas" }, { workType: "implement", requiredCapabilities: ["workspace_write"] },
+      { requiredCapabilities: ["network"] }, { workType: "plan" }]) {
+      const guarded = await loadPreflight({ ...candidate(semantic), directAnswer: text })(input);
+      assert.equal(guarded.preparedChatAnswer, undefined);
+    }
+  }
+});
+
+test("conditional target hints are scoped to the request and cannot replace other required work", async () => {
+  for (const [conditionalTargets, other, accepted, workType = "implement"] of [
+    [["config.json"], [], true], [["config.json"], [], true, "operate"], [["unrelated.json"], [], false],
+    [["config.json"], ["command"], false], [["config.json", "unknown"], [], false],
+    [[], [], false], [undefined, [], false], ["config.json", [], false], [[null], [], false], [[""], [], false],
+  ]) {
+    const result = await loadPreflight({ conditionalTargets, ...candidate({ workType,
+      requiredCapabilities: ["workspace_read", "workspace_write", ...other], forbiddenCapabilities: [] }) })({
+      ...params, input: "If debug is true in config.json, disable it. Otherwise leave the file alone.",
+    });
+    assert.deepEqual(result.semantic.conditionalTargets, accepted ? ["config.json"] : undefined);
+  }
+});
+
+test("one safe format correction keeps the current request and cannot grant tools", async () => {
+  for (const bad of ["invalid PRIVATE_DATA", JSON.stringify({ semantic: { objective: "PRIVATE_DATA" } })]) {
+    const calls = [];
+    const run = loadPreflight(null, async (messages, _settings, _callbacks, _signal, tools) => {
+      assert.deepEqual(tools, []);
+      calls.push(structuredClone(messages));
+      return { content: calls.length === 1 ? bad : JSON.stringify(candidate()), finishReason: "stop", toolCalls: [] };
+    });
+    const result = await run(params);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].at(-1).content, calls[1].at(-1).content);
+    assert.doesNotMatch(JSON.stringify(calls[1]), /PRIVATE_DATA/);
+    assert.equal(result.intent, "respond");
+    assert.equal(result.requiresApproval, false);
+  }
 });
 
 test("semantic schema is mandatory and never falls back to lexical command inference", async () => {

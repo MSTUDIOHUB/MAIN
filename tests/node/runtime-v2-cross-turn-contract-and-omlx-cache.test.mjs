@@ -630,7 +630,7 @@ test("alternative recovery keeps historical findings and recognizes only actual 
     visibleSourceTargets: ["Assets/Foo.cs"],
   });
   assert.match(fb, /^SOURCE_ALREADY_VISIBLE:/);
-  const mixedBatchReceipts = feedback.runtimeV2DeferredToolReceipts({
+  const mixedBatchReceipts = feedback.buildRuntimeV2UnexecutedActionReceipts({
     calls: [{ id: "tc-old", ...readCall }, { id: "tc-deferred", name: "grep_search", arguments: { pattern: "new" } }],
     nextId: () => "scoped-call",
     workspace: "/repo",

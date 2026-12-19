@@ -98,9 +98,6 @@ const {
   getUnlockedToolsForSession,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/toolSearch.ts"));
 const { buildToolDefinitions } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/toolSchemas.ts"));
-const { prioritizeRuntimeV2ProviderToolDefinitions } = loadTranspiledModuleSync(
-  path.join(workspaceRoot, "src/store/runtimeV2/executionProviderTools.ts"),
-);
 const {
   listWorkspaceCheckpoints,
   recordWorkspaceFileCheckpoint,
@@ -165,31 +162,14 @@ test("Phase 1: filterToCoreAndUnlockedTools exposes only the core tools by defau
   clearUnlockedToolsForSession(sessionKey);
 });
 
-test("Phase 1: source-only pressure softly prioritizes mutation without revoking tools or changing ordinary ordering", () => {
-  const wanted = ["read_file", "grep_search", "write_file", "replace_in_file", "apply_patch", "run_command"];
-  const allTools = buildToolDefinitions([]);
-  const sampleTools = wanted.map(name => allTools.find(tool => tool.function.name === name));
-  assert.ok(sampleTools.every(Boolean), "the fixture uses real advertised tool definitions");
-  /** @type {import('../../src/lib/runtime-v2/contracts.ts').RuntimeV2Command} */
-  const command = {
-    kind: "request_model", idempotencyKey: "rectification-model", phase: "acting",
-    run: { sessionKey: "session", sessionEpoch: "epoch", turnId: "turn", runId: "run", parentRunId: null, attemptId: "attempt" },
-    payload: { mode: "execute" },
-  };
-  const names = (tools) => tools.map(tool => tool.function.name);
-  for (const hasMaterializedSourceEvidence of [false, true]) {
-    assert.deepEqual(names(prioritizeRuntimeV2ProviderToolDefinitions({ command, tools: sampleTools, hasMaterializedSourceEvidence })), wanted,
-      "source visibility alone must not reorder an ordinary request");
-  }
-  const pressured = { ...command, payload: { ...command.payload, effectPressure: {
-    schemaVersion: "runtime-v2-effect-pressure.v1", reason: "source_only_frontier", mutationBoundarySequence: 0, sourceBoundarySequence: 12,
-  } } };
-  assert.deepEqual(names(prioritizeRuntimeV2ProviderToolDefinitions({ command: pressured, tools: sampleTools, hasMaterializedSourceEvidence: false })), wanted,
-    "pressure without visible source must not favor an unleased mutation");
-  const ordered = names(prioritizeRuntimeV2ProviderToolDefinitions({ command: pressured, tools: sampleTools, hasMaterializedSourceEvidence: true }));
-  assert.deepEqual(new Set(ordered.slice(0, 3)), new Set(["write_file", "replace_in_file", "apply_patch"]));
-  assert.deepEqual(ordered.slice(3), ["read_file", "grep_search", "run_command"]);
-  assert.deepEqual(new Set(ordered), new Set(wanted), "soft ordering cannot withdraw safe reads, commands, or an alternative editor");
+test("mentioning a tool exposes only that schema without changing the session catalog", () => {
+  const definitions = buildToolDefinitions([]);
+  const sessionKey = "direct-tool-mention";
+  const tools = (prompt) => filterToCoreAndUnlockedTools(definitions, { sessionKey, prompt }).map(tool => tool.function.name);
+  assert.ok(tools("Use git_status").includes("git_status"));
+  assert.ok(!tools("Use git_status").includes("git_diff"));
+  assert.ok(!tools("Look for changes").includes("git_status"));
+  assert.equal(getUnlockedToolsForSession(sessionKey).size, 0);
 });
 
 test("Phase 3: workspaceCheckpoints records pre-mutation snapshots and rewinds to initial baseline cleanly", async () => {

@@ -4,7 +4,9 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 import { oneLight, vscDarkPlus } from "react-syntax-highlighter/dist/esm/styles/prism";
-import { IconClose, IconExpand } from "./Icons";
+import { IconCanvas, IconClose, IconExpand } from "./Icons";
+import type { CanvasAnswerTable } from "../lib/canvasAnswer";
+import type { CanvasDocument } from "../lib/canvasAnswerMarkdown";
 import ChatFileLink from "./ChatFileLink";
 import MermaidBlock from "./MermaidBlock";
 import { linkWorkspaceFilesInMarkdown } from "../lib/chat/rehypeWorkspaceFileLinks";
@@ -540,12 +542,19 @@ function Blockquote({ children }: { children: React.ReactNode }) {
   );
 }
 
+interface TableActions {
+  canvasTables?: CanvasDocument["tables"];
+  onOpenTable?: (answer: CanvasAnswerTable) => void;
+}
+
 function TableBlock({
   children,
   node,
   source,
   baseFontSize,
-}: {
+  canvasTables,
+  onOpenTable,
+}: TableActions & {
   children: React.ReactNode;
   node?: any;
   source: string;
@@ -554,6 +563,14 @@ function TableBlock({
   const [copied, setCopied] = useState(false);
   const uiLanguage = useAppStore((s) => s.config.language) === "en" ? "en" : "zh";
   const tableMarkdown = useMemo(() => extractMarkdownNodeSource(source, node?.position), [node?.position, source]);
+  const match = useMemo(() => {
+    if (!canvasTables || !tableMarkdown) return;
+    const candidates = canvasTables.filter(table => normalizeMarkdownForDisplay(table.raw) === tableMarkdown);
+    if (candidates.length < 2) return candidates[0]?.answer;
+    const before = source.slice(0, node.position.start.offset).replace(/\r\n/g, "\n");
+    return candidates[before.split(tableMarkdown).length - 1]?.answer;
+  }, [canvasTables, tableMarkdown, source, node]);
+  const openLabel = uiLanguage === "zh" ? "在画布中打开表格" : "Open table in Canvas";
   const copyLabel = copied
     ? uiLanguage === "zh" ? "已复制" : "Copied"
     : uiLanguage === "zh" ? "复制" : "Copy";
@@ -575,7 +592,15 @@ function TableBlock({
       className="group/table relative my-4 overflow-x-auto rounded-lg border"
       style={{ borderColor: "var(--surface-border)", backgroundColor: "var(--surface-2)", color: "var(--surface-text)" }}
     >
-      <div className="absolute right-2 top-2 z-10 opacity-0 transition-opacity group-hover/table:opacity-100">
+      <div className="absolute right-2 top-2 z-10 flex gap-1 opacity-0 transition-opacity group-hover/table:opacity-100 group-focus-within/table:opacity-100">
+        {match && onOpenTable && (
+          <button type="button" title={openLabel} aria-label={openLabel}
+            data-testid="markdown-table-canvas" data-block-id={match.id}
+            className="flex items-center rounded-md border border-[var(--surface-border)] bg-[var(--surface-2)] px-2 text-[var(--surface-text-muted)] shadow-sm hover:text-[var(--accent-light)]"
+            onClick={() => onOpenTable(match)}>
+            <IconCanvas className="size-3.5" aria-hidden="true" />
+          </button>
+        )}
         <button
           type="button"
           onClick={copyTable}
@@ -601,7 +626,9 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
   sourceId,
   presentation = "document",
   linkWorkspaceFiles = false,
-}: {
+  canvasTables,
+  onOpenTable,
+}: TableActions & {
   content: string;
   baseFontSize?: number;
   sourceId?: string;
@@ -654,7 +681,8 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
     blockquote: ({ children }: any) => <Blockquote>{children}</Blockquote>,
     hr: () => <hr className="my-5 border-t border-[#27272a]" />,
     table: ({ children, node }: any) => (
-      <TableBlock node={node} source={normalized} baseFontSize={baseFontSize}>{children}</TableBlock>
+      <TableBlock node={node} source={normalized} baseFontSize={baseFontSize}
+        canvasTables={canvasTables} onOpenTable={onOpenTable}>{children}</TableBlock>
     ),
     thead: ({ children }: any) => (
       <thead style={{ backgroundColor: "var(--surface-3)", color: "var(--surface-text-strong)" }}>{children}</thead>
@@ -685,7 +713,7 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
         </span>
       );
     },
-  }), [baseFontSize, compact, normalized, sourceId, workspace]);
+  }), [baseFontSize, compact, normalized, sourceId, workspace, canvasTables, onOpenTable]);
 
   if (!normalized) return null;
 

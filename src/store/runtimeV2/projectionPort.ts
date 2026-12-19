@@ -22,7 +22,7 @@ import type {
   TurnAggregateV1,
 } from "../../lib/runtime-v2";
 import { runtimeV2ExecutionContractLogFields } from "./executionContractAdvance";
-import { reconcileRuntimeV2SubagentEvents } from "./subagentProjection";
+import { reconcileRuntimeV2SubagentEvents, subagentCommandTarget } from "./subagentProjection";
 import { reconcileRuntimeV2TimelineBlocks } from "./projectionTimeline";
 import type { runtimeV2UnityGameViewAttachment } from "./executionUnityGameView";
 import {
@@ -69,40 +69,14 @@ function commandTool(command: RuntimeV2Command | undefined): string {
   return command.kind;
 }
 
-function commandTarget(command: RuntimeV2Command | undefined): string {
-  if (!command) return "";
+function commandTarget(command: RuntimeV2Command, aggregate: TurnAggregateV1): string {
+  const childTarget = subagentCommandTarget(command, aggregate);
+  if (childTarget !== undefined) return childTarget;
   const args = command.payload.arguments;
   if (args && typeof args === "object" && !Array.isArray(args)) {
     return getToolTarget(commandTool(command), args as Record<string, unknown>);
   }
   return String(command.payload.target || command.payload.objective || "").trim();
-}
-
-function timelineTarget(command: RuntimeV2Command): string {
-  if (command.kind === "execute_tool" || command.kind === "execute_validation") {
-    return commandTarget(command);
-  }
-  if (command.kind === "join_subagents") {
-    const jobIds = Array.isArray(command.payload.jobIds)
-      ? command.payload.jobIds.map(String).map((value) => value.trim()).filter(Boolean)
-      : [];
-    return jobIds.join(", ");
-  }
-  if (command.kind === "schedule_subagents") {
-    const args =
-      command.payload.arguments &&
-        typeof command.payload.arguments === "object" &&
-        !Array.isArray(command.payload.arguments)
-        ? command.payload.arguments as Record<string, unknown>
-        : {};
-    return String(
-      args.name || args.task_key || args.objective || "",
-    ).trim();
-  }
-  if (command.kind === "collect_observation") {
-    return command.run.sessionKey;
-  }
-  return "";
 }
 
 function projectionProgressKey(aggregate: TurnAggregateV1, projection: RuntimeV2Projection): string {
@@ -248,7 +222,8 @@ function buildTimelineToolBlock(input: {
   language: "zh" | "en";
 }): Extract<TaskBlock, { type: "tool" }> {
   const run = input.aggregate.run!.identity;
-  const target = timelineTarget(input.command);
+  const target = input.command.kind === "collect_observation"
+    ? run.sessionKey : commandTarget(input.command, input.aggregate);
   const tool = commandTool(input.command);
   return {
     id: input.id,
@@ -278,6 +253,37 @@ function buildTimelineToolBlock(input: {
   };
 }
 
+
+/** Rebuild only previously published rows. No provider, command dispatch,
+ * active state or permissions participate in a cold transcript repair. */
+export function restoredExecutionTimeline(
+  aggregate: TurnAggregateV1, language: "zh" | "en", nextId: () => number,
+): TaskBlock[] {
+  const run = aggregate.run?.identity;
+  if (!run) return [];
+  const commands = new Map<string, RuntimeV2Command>();
+  const rows: TaskBlock[] = [];
+  const seen = new Set<string>();
+  for (const event of aggregate.events) {
+    if (event.type === "command.scheduled" && event.command.run.runId === run.runId) {
+      commands.set(`${run.turnId}:command:${event.command.idempotencyKey}`, event.command);
+    }
+    if (event.type !== "projection.published" || event.run.runId !== run.runId || !event.projection) continue;
+    const projection = event.projection;
+    if (seen.has(projection.dedupeKey)) continue;
+    if (event.audience === "timeline") {
+      const command = commands.get(projection.dedupeKey);
+      if (!command || isInternalTimelineCommand(command)) continue;
+      rows.push(buildTimelineToolBlock({ aggregate, command, projection, id: nextId(), language }));
+    } else if (event.audience === "chat_milestone" && shouldPublishPublicCommentary(projection.markdown, language).allow) {
+      rows.push({ id: nextId(), turnId: run.turnId, type: "agent", content: projection.markdown,
+        streaming: false, hiddenProcess: false, visibility: "assistant_update", runtimeProjectionKey: projection.dedupeKey });
+    } else continue;
+    seen.add(projection.dedupeKey);
+  }
+  return reconcileRuntimeV2TimelineBlocks(rows, aggregate, aggregate.updatedAt, language)
+    .filter(row => row.type !== "tool" || row.toolStatus !== "running");
+}
 
 function ensureRuntimeV2RunStartedEvent(
   events: readonly MainThreadEvent[],
@@ -392,7 +398,7 @@ export function createRuntimeV2ProjectionPort(
           runtimeEvents = closeRuntimeV2CapsuleEvents(runtimeEvents, aggregate, timestampMs);
           const command = aggregate.scheduledCommands[0];
           const tool = commandTool(command);
-          const target = commandTarget(command) || aggregate.evidence[aggregate.evidence.length - 1]?.target || "";
+          const target = (command && commandTarget(command, aggregate)) || aggregate.evidence[aggregate.evidence.length - 1]?.target || "";
           const title = runStatusTitle(aggregate, command, target, input.language);
           const structuredAction = command
             ? runtimeV2StructuredActionMarkdown(command, aggregate)

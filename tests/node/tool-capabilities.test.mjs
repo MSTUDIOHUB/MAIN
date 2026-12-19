@@ -536,6 +536,24 @@ test("generic MCP query tools refine risk from SQL-shaped arguments", () => {
   );
 });
 
+test("patch removals use the same one-shot permission as direct deletion", () => {
+  const registry = buildToolCapabilityRegistry({
+    toolDefinitions: [tool("apply_patch")],
+    policy: { ...createDefaultToolPermissionPolicy(), autoExecuteRiskLevels: ["workspace_write"] },
+  });
+  for (const patch of [
+    "*** Begin Patch\n*** Delete File: src/old.ts\n*** End Patch",
+    "*** Begin Patch\n*** Update File: src/old.ts\n*** Move to: src/new.ts\n*** End Patch",
+    "--- a/src/old.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-old",
+  ]) {
+    assert.equal(getToolRiskLevelForCall("apply_patch", { patch }, registry), "destructive");
+    assert.equal(isToolAutoExecutableForCall("apply_patch", { patch }, registry), false);
+  }
+  const patch = "*** Begin Patch\n*** Update File: src/item.ts\n@@\n-old\n+*** Delete File: example\n*** End Patch";
+  assert.equal(getToolRiskLevelForCall("apply_patch", { patch }, registry), "workspace_write");
+  assert.equal(isToolAutoExecutableForCall("apply_patch", { patch }, registry), true);
+});
+
 test("dangerous shell command calls are elevated to destructive risk", () => {
   const registry = buildToolCapabilityRegistry({
     toolDefinitions: [tool("run_command", "Run shell command")],

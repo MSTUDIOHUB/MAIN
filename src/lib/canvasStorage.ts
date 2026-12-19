@@ -19,17 +19,32 @@ function workspaceScan<T>(command: string) {
 export const scanCanvasDependencies = workspaceScan<ImpactSnapshot>("canvas_dependency_graph");
 export const scanCanvasStructure = workspaceScan<StructureSnapshot>("canvas_code_structure");
 
-export interface StoredCanvasBoard {
+export interface CanvasBoardMeta {
+  id: string;
+  name: string;
+  /** Present only for a private editing draft of an answer block. */
+  origin: string | null;
+}
+
+export interface StoredCanvasBoard extends CanvasBoardMeta {
   revision: number;
   board: CanvasBoard;
 }
 
-export function loadCanvasBoard(scope: string): Promise<StoredCanvasBoard | null> {
-  return invoke("load_canvas_board", { scope });
+export function listCanvasBoards(scope: string): Promise<CanvasBoardMeta[]> {
+  return invoke("list_canvas_boards", { scope });
 }
 
-export function saveCanvasBoard(scope: string, expectedRevision: number, board: CanvasBoard): Promise<number> {
-  return invoke("save_canvas_board", { scope, expectedRevision, board });
+export function loadCanvasBoard(scope: string, boardId: string): Promise<StoredCanvasBoard | null> {
+  return invoke("load_canvas_board", { scope, boardId });
+}
+
+export function saveCanvasBoard(scope: string, meta: CanvasBoardMeta, expectedRevision: number, board: CanvasBoard): Promise<number> {
+  return invoke("save_canvas_board", { scope, meta, expectedRevision, board });
+}
+
+export function deleteCanvasBoard(scope: string, boardId: string, expectedRevision: number): Promise<void> {
+  return invoke("delete_canvas_board", { scope, boardId, expectedRevision });
 }
 
 export function readCanvasImage(scope: string, path: string): Promise<string> {

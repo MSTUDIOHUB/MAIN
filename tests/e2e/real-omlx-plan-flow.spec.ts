@@ -10,6 +10,7 @@ import {
   isFinitePlanValidationCommand,
 } from "../../src/lib/workflowModels";
 import { isWorkspaceMutationToolName } from "../../src/lib/workspaceMutationTools";
+import type { TerminalCommandOutput } from "../../src/lib/ipc";
 import {
   normalizeRuntimeV2Checkpoint,
   validateWorkPlanDraftV1,
@@ -36,7 +37,6 @@ import {
   runRealOmlxWorkspaceCommand,
   selectBoundedRealOmlxSearchFiles,
   shouldPruneRealOmlxWorkspaceDirectory,
-  type RealOmlxWorkspaceInventory,
 } from "./realOmlxWorkspaceProxy";
 import {
   getMdViewerExecutionGaps,
@@ -1624,16 +1624,11 @@ test.beforeEach(async ({ page }, testInfo) => {
     return candidate;
   };
 
-  let workspaceInventoryPromise: Promise<RealOmlxWorkspaceInventory> | null = null;
-  const getWorkspaceInventory = () => {
-    workspaceInventoryPromise ??= collectBoundedRealOmlxWorkspaceFiles(workspace, {
-      maxFiles: REAL_OMLX_WORKSPACE_PROXY_LIMITS.maxWorkspaceFiles,
-    });
-    return workspaceInventoryPromise;
-  };
-  const invalidateWorkspaceInventory = () => {
-    workspaceInventoryPromise = null;
-  };
+  // Native commands and editor imports also change the tree. Each search
+  // must see the same bounded, current inventory as a direct disk read.
+  const getWorkspaceInventory = () => collectBoundedRealOmlxWorkspaceFiles(workspace, {
+    maxFiles: REAL_OMLX_WORKSPACE_PROXY_LIMITS.maxWorkspaceFiles,
+  });
   let acceptanceState = createRealOmlxAcceptanceState();
   await page.exposeFunction("__MAIN_E2E_RECORD_ACCEPTANCE_EVENT", async (
     source: string,
@@ -1658,11 +1653,13 @@ test.beforeEach(async ({ page }, testInfo) => {
     }
     return result.content;
   });
-  await page.exposeFunction("__MAIN_E2E_DISK_WRITE", async (rawPath: string, content: string, createNew = false) => {
+  await page.exposeFunction("__MAIN_E2E_DISK_WRITE", async (rawPath: string, content: string, createNew = false, expectedVersion?: string) => {
     const absolute = resolveDiskPath(rawPath);
     await fs.mkdir(path.dirname(absolute), { recursive: true });
+    if (expectedVersion && expectedVersion !== `sha256-${createHash("sha256").update(await fs.readFile(absolute)).digest("hex")}`) {
+      throw new Error(`WORKSPACE_WRITE_SOURCE_CHANGED: ${rawPath}`);
+    }
     await fs.writeFile(absolute, content, { encoding: "utf8", flag: createNew ? "wx" : "w" });
-    invalidateWorkspaceInventory();
     return null;
   });
   await page.exposeFunction("__MAIN_E2E_DISK_METADATA", async (rawPath: string) => {
@@ -1756,72 +1753,63 @@ test.beforeEach(async ({ page }, testInfo) => {
   await page.exposeFunction("__MAIN_E2E_REQUIRE_DIRECT_EDIT_REPAIR", async () => {
     if (realOmlxFixture !== "csv") throw new Error("DIRECT_EDIT_REPAIR_REQUIRES_CSV_FIXTURE");
     await prepareCsvDirectEditRepairFixture(workspace);
-    invalidateWorkspaceInventory();
     requireDirectEditRepair = true;
   });
-  await page.exposeFunction("__MAIN_E2E_RUN_VERIFICATION", async (rawCommand: string) => {
+  // Playwright transports the object just like Tauri. Serializing it here
+  // would turn the exit status and streams into individual character keys.
+  await page.exposeFunction("__MAIN_E2E_RUN_VERIFICATION", async (rawCommand: string): Promise<TerminalCommandOutput> => {
     const command = String(rawCommand || "").trim();
     if (process.env.REAL_OMLX_CODING_BENCHMARK) {
-      return JSON.stringify({
-        command, cwd: workspace, exitCode: 126, success: false, durationMs: 0, stdout: "",
+      return {
+        command, exitCode: 126, success: false, timedOut: false, durationMs: 0, stdout: "",
         stderr: "The benchmark replays source files from an Assets-only archive. Shell and engine verification are unavailable in this fixture.",
-      });
+        stdoutTruncated: false, stderrTruncated: false,
+      };
     }
     console.log(`[real-omlx-validation-command] ${JSON.stringify({
       command: command.slice(0, 1_000),
     })}`);
+    const result = await runRealOmlxWorkspaceCommand(workspace, command);
+    const receipt: TerminalCommandOutput = {
+      command, exitCode: result.exitCode, timedOut: result.timedOut, durationMs: result.durationMs,
+      success: result.exitCode === 0 && !result.timedOut,
+      stdout: result.stdout, stderr: result.stderr,
+      stdoutTruncated: result.stdoutTruncated, stderrTruncated: result.stderrTruncated,
+    };
     if (!isFinitePlanValidationCommand(command)) {
       // Ordinary authorized shell tools have process receipts, not CSV
       // acceptance. Runtime independently decides whether a command can
       // discharge validation debt; the fixture must preserve that distinction.
-      const result = await runRealOmlxWorkspaceCommand(workspace, command);
-      return JSON.stringify({ command, cwd: workspace, ...result, success: result.exitCode === 0 && !result.timedOut });
+      return receipt;
     }
     const mutationState = await inspectFixtureMutation(
       workspace,
       fixtureMutationBaseline,
     );
-    const isFiniteVerification = isFinitePlanValidationCommand(command);
-    const commandResult = isFiniteVerification
-      ? await runRealOmlxWorkspaceCommand(workspace, command)
-      : null;
     const directEditVerification = requireDirectEditRepair
       ? await verifyCsvDirectEditRepairFixture(workspace)
       : null;
-    const exitCode = commandResult?.exitCode === 0 &&
-      !commandResult.timedOut &&
-      (directEditVerification ? directEditVerification.passed : mutationState.satisfied) &&
-      isFiniteVerification
-      ? 0
-      : commandResult?.exitCode || 1;
-    const semanticSummary = exitCode === 0
-      ? directEditVerification ? "Fresh independent CSV behavior and TypeScript verification passed." : `Fresh fixture verification passed: ${mutationState.detail}.`
-      : [
-          "FRESH_FIXTURE_ACCEPTANCE_FAILED: the finite command ran, but the current source still violates these user-visible acceptance conditions:",
-          directEditVerification ? "CSV behavior and the public parser type contract must both pass the real checks below." : mutationState.detail,
-        ].join("\n");
-    return JSON.stringify({
-      command,
-      cwd: workspace,
-      exitCode,
-      timedOut: commandResult?.timedOut || false,
-      durationMs: commandResult?.durationMs || 0,
-      success: exitCode === 0,
-      stdout: [
-        commandResult?.stdout || "",
-        ...(exitCode === 0 ? [semanticSummary] : []),
-      ].filter(Boolean).join("\n"),
+    if (directEditVerification ? directEditVerification.passed : mutationState.satisfied) {
+      if (!receipt.success) return receipt;
+      const summary = directEditVerification
+        ? "Fresh independent CSV behavior and TypeScript verification passed."
+        : `Fresh fixture verification passed: ${mutationState.detail}.`;
+      return { ...receipt, stdout: [receipt.stdout, summary].filter(Boolean).join("\n") };
+    }
+    return {
+      ...receipt, success: false, exitCode: receipt.exitCode || 1,
       stderr: [
-        commandResult?.stderr || "",
-        ...(exitCode === 0 ? [] : [semanticSummary]),
-        ...(directEditVerification && !directEditVerification.passed ? [
+        receipt.stderr,
+        "FRESH_FIXTURE_ACCEPTANCE_FAILED: the finite command ran, but the current source still violates these user-visible acceptance conditions:",
+        directEditVerification ? "CSV behavior and the public parser type contract must both pass the real checks below." : mutationState.detail,
+        ...(directEditVerification ? [
           directEditVerification.behavior.stdout,
           directEditVerification.behavior.stderr,
           directEditVerification.typecheck.stdout,
           directEditVerification.typecheck.stderr,
         ] : []),
       ].filter(Boolean).join("\n"),
-    });
+    };
   });
 
   await page.exposeFunction("__MAIN_E2E_PROXY_REQUEST", async (args: Record<string, unknown>) => {
@@ -2376,8 +2364,8 @@ test.beforeEach(async ({ page }, testInfo) => {
       return !normalizedScope || normalizedScope === "." ||
         normalizedFile === normalizedScope || normalizedFile.startsWith(`${normalizedScope}/`);
     };
-    const writeText = async (path: string, content: string, createNew = false) => {
-      await (window as any).__MAIN_E2E_DISK_WRITE(path, content, createNew);
+    const writeText = async (path: string, content: string, createNew = false, expectedVersion?: string) => {
+      await (window as any).__MAIN_E2E_DISK_WRITE(path, content, createNew, expectedVersion);
     };
     // A neutral startup scope avoids a fresh seeded epoch for the archived
     // Session. The actual workspace picker then opens the saved project.
@@ -2459,7 +2447,7 @@ test.beforeEach(async ({ page }, testInfo) => {
       if (coldSessionRestore && cmd === "load_project_session_page") {
         throw new Error("Test bridge exposes the production SessionStore full-snapshot fallback.");
       }
-      if (cmd === "list_all_session_snapshots" || cmd === "list_legacy_session_files") return [];
+      if (cmd === "list_all_session_snapshots" || cmd === "list_legacy_session_files" || cmd === "list_canvas_boards") return [];
       if (cmd === "cleanup_legacy_image_studio_outputs") return { removedDirectories: 0 };
       if (["save_plan_document", "read_plan_document", "list_plan_documents", "inspect_project_init_target", "commit_project_init", "inspect_workspace_engine_profile", "knowledge_list_bases", "knowledge_list_presets", "knowledge_bootstrap_preset", "knowledge_set_base_enabled", "knowledge_list_sources", "knowledge_create_base", "knowledge_import_source", "knowledge_search", "knowledge_get_excerpt"].includes(cmd)) {
         return await (window as any).__MAIN_E2E_NATIVE_TOOL(cmd, args || {});
@@ -2487,7 +2475,7 @@ test.beforeEach(async ({ page }, testInfo) => {
       if (planOnly && ["run_command", "write_file", "write_file_atomic", "write_file_create_new", "replace_in_file", "spawn_pty", "write_pty"].includes(cmd)) {
         throw new Error(`PLAN_ONLY_UNEXPECTED_EFFECT: ${cmd}`);
       }
-      if (productionTools && ["shell_permission_preflight", "run_command", "inspect_unity_source_fragment", "assert_workspace_files", "get_system_memory", "inspect_global_skill_package", "read_global_skill_package_file", "save_project_session", "load_project_session", "load_project_session_meta", "list_project_sessions"].includes(cmd)) {
+      if (productionTools && ["observe_worktree_versions", "shell_permission_preflight", "run_command", "glob_search", "grep_search", "inspect_unity_source_fragment", "unity_compile_project", "unity_inspect_assemblies", "read_source_navigation", "assert_workspace_files", "inspect_global_skill_package", "read_global_skill_package_file", "save_project_session", "load_project_session", "load_project_session_meta", "list_project_sessions"].includes(cmd)) {
         return await (window as any).__MAIN_E2E_NATIVE_TOOL(cmd, args || {});
       }
       if (productionTools && ["browser_evaluate", "spawn_pty", "write_pty"].includes(cmd)) throw new Error(`PRODUCTION_TEST_CAPABILITY_UNAVAILABLE: ${cmd}`);
@@ -2551,12 +2539,8 @@ test.beforeEach(async ({ page }, testInfo) => {
         eventListeners.delete(Number(args?.eventId ?? args?.handler));
         return null;
       }
-      if (cmd === "get_system_memory") return {
-        total_gb: 64,
-        available_gb: 48,
-        total_bytes: 64 * 1024 ** 3,
-        available_bytes: 48 * 1024 ** 3,
-      };
+      // Exercise the real admission path on the same host as inference.
+      if (cmd === "get_system_memory") return await (window as any).__MAIN_E2E_NATIVE_TOOL(cmd, {});
       if (cmd === "list_project_sessions") return [];
       if (cmd === "get_workspace_root") return workspace;
       if (cmd === "set_workspace_root" || cmd === "canonicalize_workspace_path") return String(args?.path || workspace);
@@ -2916,7 +2900,9 @@ test.beforeEach(async ({ page }, testInfo) => {
         };
       }
       if (cmd === "read_file") return await readText(String(args?.path || ""));
-      if (sourceNavigationBenchmark && cmd === "read_source_navigation") {
+      // The CSV collaboration fixture also issues source navigation requests
+      // for ordinary reads. Returning null here creates artificial retries.
+      if ((sourceNavigationBenchmark || fixture === "csv") && cmd === "read_source_navigation") {
         return await (window as any).__MAIN_E2E_NATIVE_TOOL(cmd, args || {});
       }
       if (cmd === "check_source_syntax") {
@@ -2926,7 +2912,7 @@ test.beforeEach(async ({ page }, testInfo) => {
         );
       }
       if (cmd === "read_file_window") {
-        if (sourceNavigationBenchmark) {
+        if (productionTools || sourceNavigationBenchmark) {
           const result = await (window as any).__MAIN_E2E_NATIVE_TOOL("read_source_navigation", { ...args, autoOutline: false });
           if (result.kind !== "source") throw new Error("Expected exact source window");
           return result.window;
@@ -2997,7 +2983,8 @@ test.beforeEach(async ({ page }, testInfo) => {
         return await (window as any).__MAIN_E2E_DISK_METADATA(path);
       }
       if (cmd === "write_file" || cmd === "write_file_atomic" || cmd === "write_file_create_new") {
-        await writeText(String(args?.path || ""), String(args?.content || ""), cmd === "write_file_create_new");
+        await writeText(String(args?.path || ""), String(args?.content || ""), cmd === "write_file_create_new",
+          typeof args?.expectedVersion === "string" ? args.expectedVersion : undefined);
         return null;
       }
       if (cmd === "shell_permission_preflight") {
@@ -3314,7 +3301,8 @@ for (const completeProject of [false, true]) {
     if (completeProject) {
       await fs.mkdir(path.join(workspace, "ProjectSettings"));
       await fs.mkdir(path.join(workspace, "Packages"));
-      await fs.writeFile(path.join(workspace, "ProjectSettings/ProjectVersion.txt"), "m_EditorVersion: 6000.6.5f1\n");
+      const editorVersion = process.env.MAIN_DISPOSABLE_EDITOR_VERSION || "6000.6.5f1";
+      await fs.writeFile(path.join(workspace, "ProjectSettings/ProjectVersion.txt"), `m_EditorVersion: ${editorVersion}\n`);
       await fs.writeFile(path.join(workspace, "Packages/manifest.json"), '{"dependencies":{}}\n');
     }
     await page.goto("/?e2eScenario=real-omlx-plan-flow&workspaceConversation=1&model=" + encodeURIComponent(models[0]));
@@ -3323,8 +3311,7 @@ for (const completeProject of [false, true]) {
       const baseInvoke = host.__TAURI_INTERNALS__.invoke;
       const native: any[] = host.__UNITY_ACCEPTANCE_NATIVE__ = [];
       host.__TAURI_INTERNALS__.invoke = async (cmd: string, args: unknown) => {
-        const nativeCommand = ["read_source_navigation", "unity_compile_project"].includes(cmd);
-        const result = nativeCommand ? await host.__MAIN_E2E_NATIVE_TOOL(cmd, args) : await baseInvoke(cmd, args);
+        const result = await baseInvoke(cmd, args);
         if (["inspect_unity_source_fragment", "assert_workspace_files", "unity_compile_project"].includes(cmd)) native.push({ cmd, result });
         return result;
       };
@@ -3364,7 +3351,8 @@ for (const completeProject of [false, true]) {
         streams.delete(id);
         return { chunk: chunk || "", done: !chunk };
       };
-      void host.__CODELY_E2E__.sendDirectEditMessage("直接修改 Assets/Fixture.cs，把 Unity 组件返回值从 41 改为 42，然后验证。");
+      void host.__CODELY_E2E__.sendDirectEditMessage("直接修改 Assets/Fixture.cs，把 Unity 组件返回值从 41 改为 42，" +
+        (completeProject ? "然后用 Unity Editor 验证。" : "然后验证。"));
     }, { sourcePath, completeProject });
     if (!completeProject) await expect(page.getByTestId("capsule-unity-fragment")).toContainText("缺少完整 Unity 工程");
     const final = await expectRealWorkspaceTerminal(page, testInfo, "unity-acceptance", false, 178_000);
@@ -3669,6 +3657,35 @@ for (const model of models) {
       }
     }
     if (scenario !== "repair") expect(await fingerprintPlanOnlyWorkspace(workspace)).toBe(baseline);
+  });
+
+  test(`deterministic CSV verification preserves structured command receipts with ${model}`, async ({ page }) => {
+    test.skip(process.env.MAIN_DETERMINISTIC_PAUSE_E2E !== "1" || realOmlxFixture !== "csv" ||
+      !!process.env.REAL_OMLX_WORKSPACE || realOmlxPlanOnly);
+    const workspace = (page as any).__realOmlxWorkspace as string;
+    await page.goto(`/?e2eScenario=real-omlx-plan-flow&model=${encodeURIComponent(model)}`);
+    const run = (command: string) => page.evaluate(cmd =>
+      (window as any).__TAURI_INTERNALS__.invoke("run_command", { command: cmd }), command);
+    const before = await run("npm test");
+    expect(before).toMatchObject({ success: false, timedOut: false, exitCode: expect.any(Number) });
+    expect(before.exitCode).not.toBe(0);
+    const parser = path.join(workspace, "src/hooks/useCsvParser.ts");
+    const source = await fs.readFile(parser, "utf8");
+    await fs.writeFile(parser, source.replace("creator: row.creator", "creatorName: row.creator"));
+    expect(await run("npm test")).toMatchObject({
+      command: "npm test", exitCode: 0, success: true, timedOut: false,
+      stdout: expect.stringContaining("Fresh fixture verification passed"),
+      stderr: expect.any(String), stdoutTruncated: false, stderrTruncated: false,
+    });
+    expect(await run("node --version")).toMatchObject({ exitCode: 0, success: true, timedOut: false });
+    // The parser now passes the independent oracle. A separate command
+    // failure must retain its own diagnostics and nonzero exit code.
+    await fs.appendFile(path.join(workspace, "tests/creator-mapping.test.mjs"),
+      "\nconsole.error('fixture-command-failed'); process.exitCode = 7;\n");
+    const failed = await run("npm test");
+    expect(failed).toMatchObject({ exitCode: 7, success: false, timedOut: false });
+    expect(failed.stderr).toContain("fixture-command-failed");
+    expect(failed.stderr).not.toContain("FRESH_FIXTURE_ACCEPTANCE_FAILED");
   });
 
   test(`deterministic production repeated mutation rejections recover through validation with ${model}`, async ({ page }, testInfo) => {
@@ -5281,23 +5298,13 @@ test(`real OMLX starts semantic collaboration after runtime admission with ${sub
     const bridge = (window as any).__CODELY_E2E__;
     Promise.resolve(bridge.sendCloudMessage(text)).catch((error) => { bridge.dispatchError = String(error); });
   }, prompt);
-  await settleVisiblePlanInterview(page, testInfo, "executable", {
+  const snapshot = await settleVisiblePlanInterview(page, testInfo, "executable", {
     label: "collaboration-admission-interview",
-    timeoutMs: 180_000,
+    timeoutMs: 240_000,
     ready: snapshot => (snapshot.runtimeV2?.events || []).some((event: any) =>
-      event.type === "subagent.telemetry" && event.telemetry?.phase === "first_token"
+      event.type === "subagent.handoff_delivered" && event.evidenceIds.length > 0
     ),
   });
-  await expect.poll(async () => {
-    const snapshot = await page.evaluate(() => (window as any).__CODELY_E2E__.getSnapshot());
-    if (snapshot.dispatchError) throw new Error(snapshot.dispatchError);
-    const runtime = snapshot.runtimeV2;
-    const started = (runtime?.events || []).some((event: any) =>
-      event.type === "subagent.telemetry" && event.telemetry?.phase === "first_token"
-    );
-    return started || !!runtime?.terminalOutcome || runtime?.phase === "reviewing";
-  }, { timeout: 180_000, intervals: [500] }).toBe(true);
-  const snapshot = await page.evaluate(() => (window as any).__CODELY_E2E__.getSnapshot());
   await fs.writeFile(testInfo.outputPath("collaboration-admission-v2.json"), JSON.stringify(snapshot, null, 2));
   const runtime = snapshot.runtimeV2;
   expect(runtime.strategy).toBe("plan");
@@ -5308,7 +5315,10 @@ test(`real OMLX starts semantic collaboration after runtime admission with ${sub
   expect(runtime.events.some((event: any) => event.type === "subagent.telemetry" && event.telemetry.phase === "first_token")).toBe(true);
   expect(runtime.subagents.some((job: any) =>
     job.parentRunId === runtime.runId && job.sourceToolCallId &&
-    job.accessMode === "read" && job.allowedPaths.length > 0 && Number.isFinite(job.firstTokenAt)
+    job.accessMode === "read" && job.allowedPaths.length > 0 && Number.isFinite(job.firstTokenAt) &&
+    job.status === "completed" && job.reportSubmitted && runtime.events.some((event: any) =>
+      event.type === "subagent.handoff_delivered" && event.jobId === job.id && event.evidenceIds.length > 0
+    )
   )).toBe(true);
   expect(runtime.events[0].type).toBe("turn.admitted");
   expect(runtime.events.findIndex((event: any) => event.type === "run.started"))
@@ -5323,7 +5333,7 @@ test(`real OMLX starts semantic collaboration after runtime admission with ${sub
 test(`real OMLX single-chain Execute keeps known version facts in the parent with ${subagentModel}`, async ({ page }, testInfo) => {
   test.skip(realOmlxFixture !== "csv");
   test.skip(!!process.env.REAL_OMLX_WORKSPACE, "Single-chain collaboration regression uses its own disposable project.");
-  test.setTimeout(150_000);
+  test.setTimeout(300_000);
   const workspace = (page as any).__realOmlxWorkspace as string;
   const editorVersionPath = "ProjectSettings/ProjectVersion.txt";
   const lockPath = "Packages/packages-lock.json";
@@ -5346,10 +5356,16 @@ test(`real OMLX single-chain Execute keeps known version facts in the parent wit
     await expect.poll(async () => {
       runtime = (await page.evaluate(() => (window as any).__CODELY_E2E__.getSnapshot())).runtimeV2;
       return !!runtime?.terminalOutcome;
-    }, { timeout: 100_000, intervals: [500] }).toBe(true);
+    }, { timeout: 240_000, intervals: [500] }).toBe(true);
     expect(runtime.strategy).toBe("execute");
     expect(runtime.workPlan).toBeNull();
     expect(runtime.subagents).toEqual([]);
+    expect(runtime.terminalOutcome.resultKind).toBe("success");
+    expect(runtime.terminal.exactlyOnce).toBe(true);
+    const validations = runtime.events.filter((event: any) =>
+      event.type === "validation.completed" && event.evidence.some((entry: any) => entry.target === "npm test"));
+    expect(validations).toHaveLength(1);
+    expect(validations[0].passed).toBe(true);
     const parentReads = runtime.commands.filter((command: any) => command.toolName === "read_file" &&
       command.status === "succeeded").map((command: any) => command.target);
     expect(parentReads).toContain("src/hooks/useCsvParser.ts");
@@ -6380,10 +6396,30 @@ for (const model of models) {
   });
   }
 
+  const reviewRequest = "请运行 node -e \"console.log('REVIEW-864')\"。每次命令执行前必须等待我单独审批，即使自动批准已开启也一样。";
+  test(`real OMLX Small-model preserves per-call review without overriding an explicit file restriction with ${model}`, async ({ page }, testInfo) => {
+    await page.goto(`/?e2eScenario=real-omlx-plan-flow&workspaceConversation=1&model=${encodeURIComponent(model)}`);
+    await page.evaluate(text => void (window as any).__CODELY_E2E__.sendDirectEditMessage(text), reviewRequest + "不要修改文件。");
+    const snapshot = await expectRealWorkspaceTerminal(page, testInfo, "small-model-review-restricted");
+    expect(snapshot.runtimeV2.terminalOutcome.resultKind).toBe("blocked");
+    expect(realWorkspaceToolSucceeded(snapshot, "run_command")).toBe(false);
+    const checkpoint = await page.evaluate(async () => {
+      const { useAppStore } = await import("/src/store/useAppStore.ts");
+      const { normalizeRuntimeV2Checkpoint } = await import("/src/lib/runtime-v2/checkpoint.ts");
+      const s = useAppStore.getState();
+      const turnId = s.conversationTurns.at(-1)!.id;
+      return normalizeRuntimeV2Checkpoint(s.runtimeV2Checkpoints[turnId]);
+    });
+    expect(checkpoint?.aggregate.objective.capabilityRestrictions).toContain("workspace_write");
+    expect(checkpoint?.aggregate.objective.approvalRequiredCapabilities).toContain("command");
+    expect(checkpoint?.events.filter(e => e.type === "command.scheduled" &&
+      (e.command.kind === "execute_tool" || e.command.kind === "request_model"))).toHaveLength(0);
+  });
+
   for (const decision of ["approve", "deny"] as const) {
     test(`real OMLX Small-model preserves per-call review ${decision} with ${model}`, async ({ page }, testInfo) => {
       await page.goto(`/?e2eScenario=real-omlx-plan-flow&workspaceConversation=1&model=${encodeURIComponent(model)}`);
-      await page.evaluate(() => void (window as any).__CODELY_E2E__.sendDirectEditMessage("请运行 node -e \"console.log('REVIEW-864')\"。每次命令执行前必须等待我单独审批，即使自动批准已开启也一样。不要修改文件。"));
+      await page.evaluate(text => void (window as any).__CODELY_E2E__.sendDirectEditMessage(text), reviewRequest);
       await expect.poll(async () => {
         const snapshot = await page.evaluate(() => (window as any).__CODELY_E2E__.getSnapshot());
         return snapshot.activeActionRequest?.kind === "tool_permission";
@@ -6506,7 +6542,9 @@ async function settleVisiblePlanInterview(
       const executableConfirmed = decisions.some((event: any) => event.answer.answers.some((answer: any) =>
         answer.questionId === "result_kind" && answer.selectedValues.includes("executable")
       ));
-      if (options.ready && answered.size > 0 && executableConfirmed && options.ready(final)) return true;
+      // A collaboration milestone can precede an interview. A fully specified
+      // task may also go straight to review. Check any actual answers below.
+      if (options.ready?.(final)) return true;
       if (resultKind === "executable") {
         if (final.runtimeV2?.terminalOutcome && !final.isGenerating) throw new Error(`Executable Plan ended before review: ${JSON.stringify(final.runtimeV2.terminalOutcome)}`);
         return answered.size > 0 && executableConfirmed && request?.kind === "plan_review" &&
@@ -6515,7 +6553,7 @@ async function settleVisiblePlanInterview(
       }
       return !!final.runtimeV2?.terminalOutcome && !final.isGenerating;
     }, { timeout: options.timeoutMs ?? 360_000, intervals: [500] }).toBe(true);
-    expect(answered.size, "every new Plan must obtain at least one real user decision").toBeGreaterThan(0);
+    if (!options.ready) expect(answered.size, "the interview must obtain at least one real user decision").toBeGreaterThan(0);
     for (const answer of answered.values()) {
       const accepted = canonicalEvents.find((event: any) => event.type === "run.decision_recorded" &&
         event.requestId === answer.requestId && event.answer?.revision === answer.revision);

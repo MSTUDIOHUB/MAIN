@@ -35,6 +35,25 @@ export interface TurnTaskProgressModel {
   overallStatus: TurnTaskChecklistStatus;
 }
 
+export function formatTurnTaskDetail(model: TurnTaskProgressModel, language: "zh" | "en") {
+  const zh = language === "zh";
+  const { completedCount, appliedCount, failedCount, blockedCount } = model;
+  return [
+    completedCount > 0 && (zh ? `完成 ${completedCount}` : `${completedCount} done`),
+    appliedCount > 0 && (zh ? `已写入 ${appliedCount}` : `${appliedCount} applied`),
+    failedCount > 0 && (zh ? `失败 ${failedCount}` : `${failedCount} failed`),
+    blockedCount > 0 && (zh ? `受阻 ${blockedCount}` : `${blockedCount} blocked`),
+  ].filter(Boolean).join(" · ");
+}
+
+export function turnTaskStateLabel(status: string, language: "zh" | "en") {
+  const zh = language === "zh";
+  if (status === "applied") return zh ? "已写入" : "Applied";
+  if (status === "failed") return zh ? "失败" : "Failed";
+  if (status === "blocked") return zh ? "受阻" : "Blocked";
+  return "";
+}
+
 function normalizeExplicitTaskStatus(status: string): TurnTaskChecklistStatus {
   const value = String(status || "").toLowerCase();
   if (value === "completed" || value === "done" || value === "skipped") return "completed";

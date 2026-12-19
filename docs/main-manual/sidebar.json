@@ -50,28 +50,28 @@
           "path": "main-modes.md",
           "title": "MAIN 工作流",
           "sidebarTitle": "MAIN 工作流",
-          "description": "直接提出需求，或先计划、审阅再执行。"
+          "description": "从一个实际问题了解只读分析、直接修复、先审阅方案和使用画布的区别。"
         },
         {
           "slug": "run-modes",
           "path": "run-modes.md",
           "title": "对话与计划",
           "sidebarTitle": "工作方式",
-          "description": "直接提出需求，或先审阅方案再批准执行。"
+          "description": "按目标选择自然语言、/计划、/问我或 /规则。"
         },
         {
           "slug": "agent-loop",
           "path": "agent-loop.md",
           "title": "Agent 如何工作",
           "sidebarTitle": "Agent 循环",
-          "description": "了解一次 Turn 如何读取上下文、调用工具、暂停续跑并形成结论。"
+          "description": "了解 MAIN 怎样选用工具、协作、处理失败和展示任务进度。"
         },
         {
           "slug": "permissions-and-approval",
           "path": "permissions-and-approval.md",
           "title": "权限与审批",
           "sidebarTitle": "权限与审批",
-          "description": "理解用户审批与 Rust 最终安全校验的双重边界。"
+          "description": "了解任务授权、自动审查、单次审批和执行前的检查。"
         },
         {
           "slug": "context-and-memory",
@@ -93,28 +93,28 @@
           "path": "workspaces-and-sessions.md",
           "title": "工作区与会话",
           "sidebarTitle": "工作区与会话",
-          "description": "管理工作区、历史会话和可恢复的任务回合。"
+          "description": "选择项目会话或全局聊天，排队、引导、修改或重试中断的指令。"
         },
         {
           "slug": "canvas",
           "path": "canvas.md",
           "title": "MAIN Canvas 使用指南",
           "sidebarTitle": "Canvas 画布",
-          "description": "用 Canvas 整理对话与资料、生成表格、连接节点和运行外部工具。"
+          "description": "从回答打开画布，整理资料、查看依赖、对照 C# 改动、运行关联测试或调整参数。"
         },
         {
           "slug": "coding-workflows",
           "path": "coding-workflows.md",
           "title": "代码工作流",
           "sidebarTitle": "代码工作流",
-          "description": "用 MAIN 修 bug、写功能、重构、运行测试并验证结果。"
+          "description": "直接修复代码、选择检查方式并核对结果，了解怎样离线编译 Unity C# 脚本。"
         },
         {
           "slug": "plan-mode",
           "path": "plan-mode.md",
-          "title": "计划模式",
-          "sidebarTitle": "计划模式",
-          "description": "让 MAIN 先产出计划，再经过你批准后执行。"
+          "title": "计划",
+          "sidebarTitle": "计划",
+          "description": "用 /计划 调查并形成方案，或用 /问我 先确认关键取舍。实施计划单独审批。"
         },
         {
           "slug": "terminal-and-tools",
@@ -135,7 +135,7 @@
           "path": "knowledge-base.md",
           "title": "知识库",
           "sidebarTitle": "知识库",
-          "description": "导入资料并让 MAIN 在需要时按需检索。"
+          "description": "按消息引用个人资料，为工作区关联引擎 API。"
         }
       ]
     },
@@ -157,21 +157,21 @@
           "path": "cloud-models.md",
           "title": "云端模型",
           "sidebarTitle": "云端模型",
-          "description": "连接 OpenAI Compatible、Anthropic、Gemini 和其他云端网关。"
+          "description": "配置 OpenAI Compatible、Anthropic、Gemini 和 Responses API。"
         },
         {
           "slug": "mcp",
           "path": "mcp.md",
           "title": "MCP 服务器",
           "sidebarTitle": "MCP",
-          "description": "通过 MCP 连接 Unity 等外部工具和引擎。"
+          "description": "连接 MCP 服务器，扫描工具并诊断连接。"
         },
         {
           "slug": "skills-and-protocols",
           "path": "skills-and-protocols.md",
           "title": "技能与协议包",
-          "sidebarTitle": "技能与协议包",
-          "description": "使用 Agent Skills、工作区 SKILL.md 和协议包扩展 MAIN。"
+          "sidebarTitle": "技能与协议",
+          "description": "在 MAIN 添加和管理技能，在消息里按需选用。"
         },
         {
           "slug": "feishu-remote-control",
@@ -193,7 +193,7 @@
           "path": "settings-reference.md",
           "title": "设置参考",
           "sidebarTitle": "设置参考",
-          "description": "对照说明设置页中的每个标签页。"
+          "description": "快速找到设置页中的模型、主题、MCP、飞书和数据入口。"
         },
         {
           "slug": "tools-reference",
@@ -207,7 +207,7 @@
           "path": "troubleshooting.md",
           "title": "故障排查",
           "sidebarTitle": "故障排查",
-          "description": "从 Turn 结论、工具证据和 Debug Log 排查任务问题。"
+          "description": "根据活动记录、验证结果和调试日志定位常见问题。"
         },
         {
           "slug": "changelog",

@@ -28,8 +28,7 @@ export interface CreateSubmitRuntimeContextInput {
   preparedChatAnswer?: import("../lib/submissionRuntimeContracts").RuntimeV2PreparedChatAnswer;
   preparedWorkspaceRead?: import("../lib/submissionRuntimeContracts").RuntimeV2PreparedWorkspaceRead;
   sourceInvestigationTurnId?: string;
-  semanticWorkType?: import("../lib/runIntent").SemanticTaskIntent["workType"];
-  intentClarification?: import("../lib/turnClarification").TurnClarification;
+  semanticIntent?: import("../lib/runIntent").SemanticTaskIntent;
 
 
   effectiveCommandDirective: CommandDirective | null;
@@ -83,8 +82,7 @@ export function createSubmitRuntimeContext(
     preparedChatAnswer: input.preparedChatAnswer,
     preparedWorkspaceRead: input.preparedWorkspaceRead,
     sourceInvestigationTurnId: input.sourceInvestigationTurnId,
-    semanticWorkType: input.semanticWorkType,
-    intentClarification: input.intentClarification,
+    semanticIntent: input.semanticIntent,
 
 
     effectiveCommandDirective: input.effectiveCommandDirective,

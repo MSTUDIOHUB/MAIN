@@ -16,7 +16,7 @@ export function planDelegationOffer(
     event.type === "command.scheduled" && event.run.runId === runId &&
     event.command.kind === "schedule_subagents" && event.command.payload.rejectedPlanDelegationOfferKey === key);
   const hints = rejected ? [] : candidates;
-  const spawnAllowed = runtimeV2CanAdvertiseSubagentSpawn({ ...collaboration, delegationHints: hints });
+  const spawnAllowed = !rejected && runtimeV2CanAdvertiseSubagentSpawn({ ...collaboration, delegationHints: hints });
   const scopes = hints.map(hint => ({
     task_kind: hint.taskKind,
     required_paths: hint.primaryEvidence.map(item => item.path).join("\n"),
@@ -25,8 +25,12 @@ export function planDelegationOffer(
     objective: hint.objective,
     parent_work_paths: hint.parentPaths,
   }));
-  const guidance = scopes.length
-    ? `Optional planning scopes for spawn_subagent: ${JSON.stringify(scopes)}. Copy task_kind, required_paths and evidence_refs from one listed scope together. Keep allowed_paths within the listed paths. Do any other reading yourself. Set success_criteria and describe independent parent_work, naming a listed parent work path when given. Only wait when a specific plan decision depends on the result.`
-    : "";
+  const guidance = [
+    scopes.length ? `Optional planning scopes for spawn_subagent: ${JSON.stringify(scopes)}. To select a suggestion, use its task_kind, required_paths and evidence_refs. Give success_criteria and independent parent_work within the listed scope.` : "",
+    collaboration.modelDelegationAllowed === true
+      ? "You may also propose your own read-only investigation before reading the files yourself. Use narrow workspace-relative required_paths and omit evidence_refs for a fresh investigation."
+      : "",
+    "State the objective. Wait when a plan decision depends on the result.",
+  ].filter(Boolean).join(" ");
   return { hints, rejected, spawnAllowed, guidance };
 }

@@ -8,7 +8,7 @@ import {
   type RuntimeV2ConsoleDiagnostic,
 } from "./editorConsoleEvidence";
 import {
-  deriveUnityCompilation, runtimeV2UnityBaselineReceipt, unityCheckTargetInProject, unityCompilationTarget,
+  deriveUnityCompilation, hasCompleteUnityDiagnostics, runtimeV2UnityBaselineReceipt, unityCheckTargetInProject, unityCompilationTarget, unityErrorsOutsideDirectTargets,
   UNITY_BASELINE_CHECK_KIND, UNITY_COMPILE_PROJECT_TOOL, type UnityCompilationResult,
 } from "./unityCompilation";
 
@@ -108,7 +108,10 @@ function sourcePathsForDiagnostics(state: TurnAggregateV1, diagnostics: readonly
 function compilationDiagnostic(state: TurnAggregateV1, sequence: number, result: UnityCompilationResult): UnityRepairDiagnostic {
   const diagnostics = Array.isArray(result.diagnostics) ? result.diagnostics.flatMap(item =>
     item && typeof item.file === "string" && typeof item.code === "string" ? [{ kind: "csharp" as const, path: item.file, code: item.code }] : []) : [];
-  const paths = sourcePathsForDiagnostics(state, diagnostics);
+  // Console repairs need assembly ownership to establish independent scopes.
+  // An ordinary edit with errors in several files only needs dependency
+  // inspection for actual reference diagnostics.
+  const paths = isRuntimeV2EditorDiagnosticRepair(state) || state.workPlan ? sourcePathsForDiagnostics(state, diagnostics) : [];
   return { sequence, result, sourcePaths: paths.length > 1 ? paths :
     sourcePathsForDiagnostics(state, diagnostics.filter(item => ASSEMBLY_ERROR_CODE.test(item.code))) };
 }
@@ -120,16 +123,18 @@ function directDiagnosticKey(diagnostics: readonly RuntimeV2ConsoleDiagnostic[])
 
 /** A file can move within its source without changing the compiler's finding. */
 function compilerVerdictKey(result: UnityCompilationResult, workspace: string): string | undefined {
-  const editor = result.editorPid || result.editorInstanceId;
-  if (result.projectRoot !== "." || result.kind !== "csharp" || result.editor !== "connected" ||
-      !editor || !result.editorVersion || (result.status !== "failed" && result.status !== "passed")) return;
+  // Batch mode launches a fresh process for each check of the same project.
+  const editor = result.editor === "connected" ? result.editorPid || result.editorInstanceId
+    : result.editor === "closed" && result.source === "unity_editor_batch" ? [result.source] : undefined;
+  if (result.projectRoot !== "." || result.kind !== "csharp" || !editor || !result.editorVersion ||
+      (result.status !== "failed" && result.status !== "passed")) return;
   const diagnostics = Array.isArray(result.diagnostics) ? result.diagnostics.flatMap(item => {
     if (!item || typeof item.code !== "string" || typeof item.message !== "string") return [];
     const file = typeof item.file === "string" ? normalizeValidationWorkspaceCwd(item.file, workspace) ?? item.file : null;
     return [JSON.stringify([file, item.code.toUpperCase(), item.message.replace(/\s+/g, " ").trim()])];
   }) : [];
   // A failure without typed findings cannot demonstrate that the fault repeated.
-  if (result.status === "failed" && (!diagnostics.length || (result.errorCount ?? 0) > diagnostics.length)) return;
+  if (result.status === "failed" && (!hasCompleteUnityDiagnostics(result) || diagnostics.length !== result.diagnostics.length)) return;
   return runtimeV2EvidenceVersion([workspace, editor, result.editorVersion, result.status, [...new Set(diagnostics)].sort()]);
 }
 
@@ -180,8 +185,8 @@ export function runtimeV2UnityCompilerDecision(state: TurnAggregateV1 | null) {
   const observations = runtimeV2UnityRepairObservations(state);
   const key = observations.get(current.sequence);
   if (!key) return;
-  const previous = [...observations].reverse().find(([sequence, value]) => sequence < current.sequence && value.startsWith("unity-compiler:"));
-  return { key, repeated: previous?.[1] === key };
+  const repeated = [...observations].some(([sequence, value]) => sequence < current.sequence && value === key);
+  return { key, repeated };
 }
 
 function samePayload(actual: RuntimeV2Command["payload"], expected: UnityRepairPayload): boolean {
@@ -223,7 +228,7 @@ function computeUnityRepairContext(state: TurnAggregateV1): UnityRepairContext {
   const compile = deriveUnityCompilation(state);
   const editorVersion = scope?.editorVersion ?? compile?.receipt?.result.editorVersion;
   const editorPid = scope?.editorPid ?? compile?.receipt?.result.editorPid;
-  if (!editorVersion) return {};
+  if (!editorVersion || unityErrorsOutsideDirectTargets(state)) return {};
   let diagnostic: UnityRepairDiagnostic | undefined;
   if (compile) {
     const check = compile.receipt;

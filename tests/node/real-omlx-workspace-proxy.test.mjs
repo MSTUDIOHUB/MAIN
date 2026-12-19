@@ -1,4 +1,5 @@
 import test from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
@@ -171,6 +172,17 @@ test("real OMLX batch reads bound per-file bytes, aggregate bytes, and retained 
   assert.ok(batch.totalBytes <= 1_000);
   assert.ok(batch.skipped.some((entry) => entry.reason === "total_budget"));
   assert.equal(batch.truncated, true);
+});
+
+test("real OMLX file windows identify the original bytes even when displaying normalized lines", async (t) => {
+  const workspace = await createTempWorkspace(t);
+  const bytes = Buffer.from("\uFEFFone\r\n二\r\nthree\r\n", "utf8");
+  await writeFixtureFile(workspace, "src/lines.txt", bytes);
+  const window = await proxy.readRealOmlxWorkspaceFileWindow(workspace, "src/lines.txt", {
+    startLine: 2, endLine: 2,
+  });
+  assert.equal(window.content, "二");
+  assert.equal(window.contentVersion, "sha256-" + createHash("sha256").update(bytes).digest("hex"));
 });
 
 test("real OMLX file windows honor line/character bounds without full-file decoding", async (t) => {

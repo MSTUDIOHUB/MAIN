@@ -2,7 +2,7 @@ import { toString } from "mdast-util-to-string";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
-import { readCanvasAnswer, type CanvasAnswer } from "./canvasAnswer";
+import { readCanvasAnswer, type CanvasAnswer, type CanvasAnswerTable } from "./canvasAnswer";
 
 const parser = unified().use(remarkParse).use(remarkGfm);
 const maxDocument = 160_000;
@@ -11,7 +11,10 @@ const maxVisuals = 8;
 const canvasFence = /^ {0,3}(?:`{3,}|~{3,})[ \t]*present_canvas[ \t]*\r?$/im;
 export interface CanvasDocument {
   markdown: string;
+  /** Only these blocks can request a Capsule or enter its pager. */
   blocks: CanvasAnswer[];
+  /** Ordinary tables stay in Markdown. The reader can open one from its own toolbar. */
+  tables?: { raw: string; answer: CanvasAnswerTable }[];
 }
 
 // Only the live, public surface is redacted while a structured block is incomplete.
@@ -33,6 +36,7 @@ export function parseCanvasDocument(markdown: string, language: "zh" | "en"): Ca
       !/present_canvas|mermaid|\|[ \t]*:?-|-[ \t]*\|/i.test(markdown)) return { markdown, blocks: [] };
   const explicit: CanvasAnswer[] = [];
   const automatic: CanvasAnswer[] = [];
+  const tables: NonNullable<CanvasDocument["tables"]> = [];
   const hidden: Array<[number, number]> = [];
   let heading = "";
   try {
@@ -44,7 +48,8 @@ export function parseCanvasDocument(markdown: string, language: "zh" | "en"): Ca
       }
       if (node.type !== "code" && node.type !== "table") continue;
       const lang = node.type === "code" ? node.lang?.toLowerCase() : undefined;
-      const sourceIndex = explicit.length + automatic.length;
+      // Keep counting ordinary tables for stable references in replies saved before the split.
+      const sourceIndex = explicit.length + automatic.length + tables.length;
       if (sourceIndex >= maxVisuals && lang !== "present_canvas") continue;
       const start = node.position?.start.offset;
       const end = node.position?.end.offset;
@@ -56,7 +61,7 @@ export function parseCanvasDocument(markdown: string, language: "zh" | "en"): Ca
         const [columns, ...rows] = node.children.map(row => row.children.map(c => toString(c, { includeHtml: false }).trim()));
         const title = heading || columns.slice(0, 3).join(" · ").slice(0, 100) || (language === "zh" ? "数据表" : "Table");
         const table = readCanvasAnswer({ view: "table", title, columns, rows }, id);
-        if (table) automatic.push(table);
+        if (table?.view === "table") tables.push({ raw: raw.trim().replace(/\r\n/g, "\n"), answer: table });
         continue;
       }
       const fence = raw.match(/^(`{3,}|~{3,})/)?.[1];
@@ -79,5 +84,11 @@ export function parseCanvasDocument(markdown: string, language: "zh" | "en"): Ca
     return { markdown, blocks: [] };
   }
   for (const [start, end] of hidden.reverse()) markdown = markdown.slice(0, start) + markdown.slice(end);
-  return { markdown: hidden.length ? markdown.trim() : markdown, blocks: [...explicit, ...automatic].slice(0, maxVisuals) };
+  const blocks = [...explicit, ...automatic].filter(block => block.view !== "table" ||
+    !tables.some(({ answer }) => JSON.stringify([answer.columns, answer.rows]) === JSON.stringify([block.columns, block.rows])));
+  return {
+    markdown: hidden.length ? markdown.trim() : markdown,
+    blocks: blocks.slice(0, maxVisuals),
+    ...(tables.length ? { tables } : {}),
+  };
 }

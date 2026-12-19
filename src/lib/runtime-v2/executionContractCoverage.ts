@@ -1,3 +1,4 @@
+import { runtimeV2ObservedWorkspaceVersions } from "./toolReceipt";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2Event } from "./events";
 import { deriveRuntimeV2ExecutionContract, deriveRuntimeV2ExecutionContractRevisions, RUNTIME_V2_FILE_ASSERTION_TOOL_NAME, runtimeV2ExecutionContractSlots, scheduledCommandsByKey, type RuntimeV2ExecutionContract, type RuntimeV2ExecutionContractValidation } from "./executionContract";
@@ -65,6 +66,14 @@ export function deriveRuntimeV2ExecutionContractMutationCoverage(
   const observations = new Map<string, { sequence: number; version: string }>();
   const absentDeleteObservations = new Map<string, number>();
   for (const event of state.events) {
+    if (event.type === "tool.completed") {
+      for (const item of runtimeV2ObservedWorkspaceVersions(event)) {
+        const path = pathFor(item.target);
+        if (path && isRuntimeV2FileVersion(item.version)) {
+          observations.set(path, { sequence: event.sequence, version: comparableMutationVersion(item.version)! });
+        }
+      }
+    }
     if (event.type !== "observation.recorded" && (event.type !== "tool.completed" || event.status !== "succeeded" ||
         event.receiptOrigin === "replayed")) continue;
     const evidence = event.type === "observation.recorded" ? [event.evidence] : event.evidence;
@@ -75,10 +84,6 @@ export function deriveRuntimeV2ExecutionContractMutationCoverage(
       }
     }
     if (event.type === "tool.completed") {
-      for (const item of event.observedWorkspaceRemovals || []) {
-        const path = pathFor(item.target);
-        if (path) observations.set(path, { sequence: event.sequence, version: "deleted" });
-      }
       if (event.observedAbsentDeleteTarget && event.effectKind === "observation" &&
           event.run.sessionEpoch === state.turn.sessionEpoch && event.run.sessionKey === state.turn.sessionKey &&
           event.run.turnId === state.turn.turnId) {

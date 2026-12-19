@@ -90,8 +90,7 @@ export interface SubmissionRuntimeContext {
   sourceInvestigationTurnId?: string;
   preparedChatAnswer?: RuntimeV2PreparedChatAnswer;
   preparedWorkspaceRead?: RuntimeV2PreparedWorkspaceRead;
-  semanticWorkType?: import("./runIntent").SemanticTaskIntent["workType"];
-  intentClarification?: import("./turnClarification").TurnClarification;
+  semanticIntent?: import("./runIntent").SemanticTaskIntent;
 
 
   effectiveCommandDirective: CommandDirective | null;

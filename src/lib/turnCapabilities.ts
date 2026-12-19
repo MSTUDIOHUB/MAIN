@@ -50,10 +50,11 @@ export function inferExplicitWorkspaceReadGuardsFromText(text: string): {
   readonly forbiddenWorkspaceRead: boolean;
   readonly approvalRequiredWorkspaceRead: boolean;
 } {
-  const input = String(text || "").trim();
-  if (!input) {
-    return { forbiddenWorkspaceRead: false, approvalRequiredWorkspaceRead: false };
-  }
+  // Quoted data and examples do not create new restrictions. The semantic
+  // restrictions from the original, unmodified request still apply.
+  const input = String(text || "").replace(
+    /```[\s\S]*?```|^[ \t]*>.*$|`[^`\n]*`|“[^”\n]*”|‘[^’\n]*’|「[^」\n]*」|『[^』\n]*』|"[^"\n]*"|(?<!\w)'[^'\n]*'(?!\w)/gm, " ",
+  );
   return {
     forbiddenWorkspaceRead: EXPLICIT_FORBIDDEN_WORKSPACE_READ_PATTERNS.some((pattern) => pattern.test(input)),
     approvalRequiredWorkspaceRead: EXPLICIT_APPROVAL_WORKSPACE_READ_PATTERNS.some((pattern) => pattern.test(input)),

@@ -5,8 +5,23 @@ import { isRuntimeV2UnexecutedToolReceipt } from "../../lib/runtime-v2/toolRecei
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
 import { buildToolResultPresentation } from "../../lib/toolResultPresentation";
 import { describeWorkspaceToolFailure } from "../../lib/workspaceToolFailure";
+import { UNITY_COMPILE_PROJECT_TOOL, unityEditorCheckSourceSummary, type UnityCompilationResult } from "../../lib/runtime-v2/unityCompilation";
 
 type Completion = Extract<RuntimeV2Event, { type: "tool.completed" | "validation.completed" }>;
+
+function compilationSummary(completion: Completion, language: "zh" | "en") {
+  if (completion.type !== "tool.completed" || completion.presentation?.toolName !== UNITY_COMPILE_PROJECT_TOOL ||
+      !completion.modelContent || completion.status !== "failed") return;
+  try {
+    const result: UnityCompilationResult = JSON.parse(completion.modelContent);
+    if (result?.status !== "failed" && result?.status !== "unavailable") return;
+    const route = unityEditorCheckSourceSummary(result, language);
+    if (route) return route;
+    // Legacy closed-Editor interruptions carried a reason code but no source.
+    const exit = /^UNITY_BATCH_COMPILE_VERDICT_UNAVAILABLE \(exit (-?\d+)\)$/.exec(result.message || "");
+    if (exit) return language === "zh" ? `未取得编译结论 · 退出码 ${exit[1]}` : `No compiler verdict · exit ${exit[1]}`;
+  } catch { /* Fall back to the saved presentation for older receipts. */ }
+}
 
 /** UI copy only. Canonical receipts and provider feedback retain their exact
  * contents; a transport settlement never becomes an attempted operation. */
@@ -36,11 +51,7 @@ export function runtimeV2ToolOutcomePresentation(completion: Completion, languag
         if (described) {
           return language === "zh" ? `执行失败：${described.cardMessage}` : `Execution failed: ${described.cardMessage}`;
         }
-        return completion.modelContent && /(?:at most 6|最多\s*6|exceeds?.*limit|allowed_paths.*6)/i.test(completion.modelContent)
-          ? language === "zh"
-            ? "执行失败：子智能体单次路径超出 6 个上限，需按模块拆分后派发。"
-            : "Execution failed: Subagent path scope exceeded the 6-path limit; split across multiple subagents."
-          : language === "zh" ? "执行失败，原始输出已保留在调试详情中。" : "Execution failed. The original output is available in debug details.";
+        return language === "zh" ? "执行失败，原始输出已保留在调试详情中。" : "Execution failed. The original output is available in debug details.";
       })()
     : readableRead ? readMessage || "" : presentation?.message || (failed
       ? language === "zh" ? "验证未通过，请检查失败输出。" : "Validation did not pass; inspect the failure output."
@@ -52,7 +63,7 @@ export function runtimeV2ToolOutcomePresentation(completion: Completion, languag
     presentation?.observationSummary,
     completion.type === "tool.completed" ? completion.modelContent : undefined,
   ].filter((value, index, all) => value && all.indexOf(value) === index).join("\n");
-  const receiptSummary = notExecuted || blocked ? undefined : presentation?.receiptSummary;
+  const receiptSummary = notExecuted || blocked ? undefined : compilationSummary(completion, language) || presentation?.receiptSummary;
   return { toolOutcome, message, diagnosticDetails, target: readableRead?.displayTarget,
     observationSummary: receiptSummary || (completion.type === "validation.completed" && !notExecuted
       ? presentation?.observationSummary || message : readableRead?.meta[0] || message) } as const;

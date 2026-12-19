@@ -160,7 +160,7 @@ function projection(
   };
 }
 
-/** Durable phase projection for older consumers. The live UI reads the
+/** Live phase projection derived from the latest committed event. The live UI reads the
  * actual request and tool activity independently of public commentary. */
 export function buildRuntimeV2CapsuleProjection(
   aggregate: TurnAggregateV1,
@@ -238,7 +238,7 @@ export function buildRuntimeV2FinalProjection(
     facts.hasExecutionContract ||
     facts.missingTargets.length > 0 ||
     facts.deliveredFiles.length > 0 ||
-    facts.automatedValidations.totalCount > 0 ||
+    (resultKind !== "success" && facts.automatedValidations.totalCount > 0) ||
     facts.unityChecks.length > 0 ||
     facts.reviewLedger.findings.length > 0;
   if (

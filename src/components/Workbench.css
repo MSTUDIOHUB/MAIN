@@ -18,9 +18,10 @@
 }
 .sidebar-chat-icon { color: var(--surface-text-subtle); }
 [aria-current] .sidebar-chat-icon { color: var(--accent-light); }
+:root { --workbench-header-height: 52px; }
 [data-workbench-panel="chat"] { container: conversation / inline-size; }
 [data-workbench-panel="chat"] .main-conversation-header {
-  height: 52px;
+  height: var(--workbench-header-height);
   gap: 14px;
   padding-inline: 18px;
   background: var(--surface-0);
@@ -40,7 +41,11 @@
 .main-conversation-tools { flex: none; max-width: calc(100% - 64px); margin-left: auto; }
 .main-conversation-tools .panel-tab-icon-button { height: 30px; width: 30px; }
 .main-conversation-tools .panel-tab-icon-button svg { width: 16px; height: 16px; }
-.main-conversation-body { margin-inline: auto; max-width: 860px; }
+/* Use the chat container, so opening panels and resizing the Canvas split reflow the whole column. */
+.chat-content-width { width: 100%; max-width: var(--chat-content-width); }
+.main-conversation-body { margin-inline: auto; }
+.chat-transcript { padding-inline: 20px; }
+.chat-overlay-inset { inset-inline: 20px; }
 /* Preserve identifiers when the adjacent Canvas narrows chat. The table wrapper owns horizontal scrolling. */
 .main-conversation-body .markdown-body table,
 .main-conversation-body .markdown-body table :is(code, .chat-workspace-file-link) { overflow-wrap: break-word; }
@@ -69,11 +74,11 @@
 [data-workbench-panel="chat"] [data-testid="composer-input-shell"] {
   border-radius: 17px;
   background: var(--surface-2);
-  box-shadow: 0 4px 18px rgb(0 0 0 / 7%);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--surface-text-muted) 28%, var(--surface-border)), 0 4px 18px rgb(0 0 0 / 7%);
   transition: box-shadow .18s;
 }
 [data-workbench-panel="chat"] [data-testid="composer-input-shell"]:focus-within {
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--surface-text-muted) 38%, var(--surface-border)), 0 6px 22px rgb(0 0 0 / 10%);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--surface-text-muted) 58%, var(--surface-border)), 0 6px 22px rgb(0 0 0 / 10%);
 }
 [data-workbench-panel="chat"] [data-testid="composer-send-button"]:not(:disabled) {
   background: var(--surface-text-strong);
@@ -114,9 +119,9 @@
 }
 @container conversation (max-width: 500px) {
   .main-conversation-header .main-model-settings { padding-inline: 4px; }
-  .chat-transcript { padding-inline: 13px; padding-top: 8px; }
+  .chat-transcript { padding-inline: 12px; padding-top: 8px; }
   .main-conversation-body .turn-state-anchor .text-right { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  [data-workbench-panel="chat"] > .absolute:has(> [data-testid="composer-shell"]) { left: 12px; right: 12px; }
+  .chat-overlay-inset { inset-inline: 12px; }
   [data-testid="composer-input-toolbar"] { gap: 4px; padding-inline: 9px; }
   [data-testid="composer-input-toolbar"] > div:first-child { gap: 4px; }
   .chat-agent-content { padding-inline: 0; }
@@ -139,7 +144,8 @@ html[data-workspace-file-drag] .canvas-file-drop-hint ~ .canvas-empty { visibili
     position: relative;
     inset: auto;
     box-shadow: none;
-    width: clamp(230px, var(--file-panel-width, 320px), min(25vw, calc(var(--canvas-pane-width) - 430px)));
+    min-width: 230px;
+    max-width: calc(var(--canvas-pane-width) - 430px);
   }
 }
 @media (max-width: 1259px) {

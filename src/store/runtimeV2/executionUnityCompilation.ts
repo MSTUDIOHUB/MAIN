@@ -5,6 +5,8 @@ import { deriveUnityCompilation, deriveUnityShaderImport, runtimeV2PipelineCompi
 import { freshRuntimeV2PipelineConsoleSample, runtimeV2EditorConsoleEvidence, runtimeV2EditorDiagnosticScope, sameRuntimeV2ConsoleEditor, type RuntimeV2EditorConsoleEvidence } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { UNITY_CLI_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { workspaceUnityCliConsoleBinding, workspaceUnityOfficialConsoleBinding } from "../../lib/workspaceMcp";
+import { useStaticCSharpCompiler } from "../../lib/runtime-v2/csharpCompilation";
+import { checkCSharp, CSHARP_TIMEOUT_MS } from "./executionCSharpCompilation";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import { authorizeToolForCurrentTurn } from "./executionAuthorization";
 import { authorizationFor, runtimeV2ToolApprovalCapability, runtimeV2ToolCapabilityRestriction } from "./executionAuthorizationContext";
@@ -80,6 +82,8 @@ export async function executeUnityCompilation(
         item.idempotencyKey === command.idempotencyKey && item.payload.runtimeOwnedUnityCompile === true)) {
     throw new Error("UNITY_COMPILE_AUTHORITY_INVALID");
   }
+  const staticCheck = !shader && useStaticCSharpCompiler(aggregate, boundary.targets);
+  const timeoutMs = staticCheck ? CSHARP_TIMEOUT_MS : UNITY_COMPILE_TIMEOUT_MS;
   const authorization = authorizationFor(ports);
   const consoleScope = runtimeV2EditorDiagnosticScope(aggregate);
   const consoleBinding = consoleScope?.editorPid ? {
@@ -106,14 +110,19 @@ export async function executeUnityCompilation(
     })) === true;
   let result = await executeRuntimeV2ToolWithDeadline({
     toolName: UNITY_COMPILE_PROJECT_TOOL,
-    toolTimeoutMs: UNITY_COMPILE_TIMEOUT_MS + 2_000,
+    toolTimeoutMs: timeoutMs + 2_000,
     lifecycleDeadlineAt: ports.lifecycleDeadlineAt,
     now: ports.now,
     activity: { run: command.run, commandKey: command.idempotencyKey, signal, toolName: UNITY_COMPILE_PROJECT_TOOL,
       target: boundary.targets[0] },
     task: async (): Promise<UnityCompilationResult> => {
       const startedAt = Date.now();
-      const deadlineAt = Math.min(startedAt + UNITY_COMPILE_TIMEOUT_MS, ports.lifecycleDeadlineAt ?? Infinity);
+      const deadlineAt = Math.min(startedAt + timeoutMs, ports.lifecycleDeadlineAt ?? Infinity);
+      if (staticCheck) return checkCSharp(ports, aggregate, signal, deadlineAt, boundary.targets, boundary.expectedVersions);
+      const requirement = aggregate.objective.completionRequirement;
+      if (requirement?.kind === "workspace_change" && requirement.avoidUnityEditor) {
+        return { status: "unavailable", kind, message: "UNITY_EDITOR_EXCLUDED: Editor checks are excluded for this request." };
+      }
       if (shader && !boundary.importTargets) return { status: "unavailable", kind,
         message: "UNITY_SHADER_INCLUDE_OWNER_UNVERIFIED: read the exact dependent Shader source before verifying these changes." };
       let nativeResult: UnityCompilationResult = {
@@ -152,7 +161,7 @@ export async function executeUnityCompilation(
                 nativeResult = { status: "unavailable", message: "UNITY_EDITOR_INSTANCE_CHANGED: the Editor result did not match the Console binding and checked source versions." };
               }
             } else {
-              nativeResult = output.status === "failed" && verifiedTargets && verifiedEditor
+              nativeResult = (output.status === "failed" || output.status === "unavailable" && !!output.batchAttempts) && verifiedTargets && verifiedEditor
                 ? { ...output, source }
                 : output;
             }
@@ -194,7 +203,8 @@ export async function executeUnityCompilation(
   const projectFragment = result.status === "project_fragment";
   const success = result.status === "passed" || silent;
   const message = result.status === "passed"
-    ? (shader ? (en ? "Shader import verified" : "已验证 Shader 导入") : (en ? "Compilation passed" : "编译通过"))
+    ? staticCheck ? (en ? ".NET C# static compilation passed" : ".NET C# 静态编译通过")
+      : (shader ? (en ? "Shader import verified" : "已验证 Shader 导入") : (en ? "Compilation passed" : "编译通过"))
     : unityCompilationMessage(result) || (en ? "No verified Editor check result." : "未取得可验证的 Editor 检查结果。");
   const sourceSummary = unityEditorCheckSourceSummary(result, en ? "en" : "zh");
   ports.logStoreEvent("runtime_v2_unity_compilation_completed", {
@@ -203,12 +213,15 @@ export async function executeUnityCompilation(
     status: result.status, checkKind: kind, projectRoot: result.projectRoot ?? null, editor: result.editor ?? null, editorPid: result.editorPid ?? null, editorInstanceId: result.editorInstanceId ?? null, targets: boundary.targets,
     errorCount: result.status === "passed" ? result.errorCount ?? 0 :
       result.status === "failed" ? result.errorCount ?? (result.diagnostics?.length || null) : null,
-    reasonCode: /^UNITY_[A-Z_]+(?=:)/.exec(result.message ?? "")?.[0] ?? null,
-    source: result.source ?? null,
+    reasonCode: /^(?:UNITY|DOTNET)_[A-Z_]+\b/.exec(result.message ?? "")?.[0] ?? null,
+    batchAttempts: result.batchAttempts ?? null, batchExitCode: result.batchExitCode ?? null,
+    diagnostics: result.diagnostics?.slice(0, 12).map(({ file, line, code }) => ({ file, line, code })),
+    source: result.source ?? null, sdkVersion: result.sdkVersion, assemblies: result.assemblies,
+    addedSourceCount: result.addedSources?.length, origins: result.diagnostics?.slice(0, 12).map(item => item.origin),
   });
   return {
     type: "tool.completed", run: command.run, idempotencyKey: command.idempotencyKey,
-    status: success ? "succeeded" : projectFragment ? "blocked" : "failed", evidence: [],
+    status: success ? "succeeded" : projectFragment ? "blocked" : "failed", effectKind: "observation", evidence: [],
     modelContent: JSON.stringify(result),
     ...(success ? {} : projectFragment ? { failureKind: "target_invalid", failureReasonCode: "unity_project_fragment" } : { failureKind: "execution_failed", failureReasonCode: shader
       ? (result.status === "failed" ? "unity_shader_import_failed" : "unity_shader_import_unavailable")

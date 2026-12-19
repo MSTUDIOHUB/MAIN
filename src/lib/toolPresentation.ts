@@ -35,7 +35,7 @@ const TOOL_VERB_LABELS: Record<string, { zh: string; en: string }> = {
   execute_command: { zh: "执行命令", en: "Run command" },
   run_command: { zh: "运行命令", en: "Run command" },
   assert_workspace_files: { zh: "检查文件断言", en: "Check file assertions" },
-  unity_compile_project: { zh: "检查引擎编译", en: "Check Editor compilation" },
+  unity_compile_project: { zh: "检查 C# 编译", en: "Check C# compilation" },
   capture_unity_game_view: { zh: "截取 Unity 游戏画面", en: "Capture Unity Game View" },
   [ENABLE_UNITY_OFFICIAL_MCP_TOOL]: { zh: "启用 Unity 官方 MCP", en: "Enable Unity Official MCP" },
   [UNITY_OFFICIAL_MCP_CONSOLE_TOOL]: { zh: "通过 Unity 官方 MCP 读取 Console", en: "Read Console through Unity Official MCP" },

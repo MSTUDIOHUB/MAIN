@@ -70,7 +70,7 @@ test("Capsule model activity builds prompt-digest context and preserves it throu
   assert.equal(getCapsuleLiveActivitySnapshot().length, 0);
 });
 
-test("Failed card presentation avoids duplicate 执行失败 badge, explains missing targets & subagent limits, and advertises 6-path limit", () => {
+test("Failed card presentation avoids duplicate 执行失败 badge, explains missing targets & subagent limits, and uses typed path limits", () => {
   const { buildLiveTurnProcessTimelineModel } = load("src/lib/turnProcessArchive.ts");
   const { reconcileRuntimeV2TimelineBlocks } = load("src/store/runtimeV2/projectionTimeline.ts");
   const { TOOL_DEFINITIONS } = load("src/lib/toolSchemas.ts");
@@ -102,7 +102,7 @@ test("Failed card presentation avoids duplicate 执行失败 badge, explains mis
           run,
           payload: {
             toolName: "spawn_subagent",
-            arguments: { allowed_paths: "a,b,c,d,e,f,g" },
+            arguments: { allowed_paths: Array.from({ length: 20 }, (_, i) => "src/" + "a".repeat(200) + i + ".ts").join(",") },
           },
         },
       },
@@ -112,7 +112,8 @@ test("Failed card presentation avoids duplicate 执行失败 badge, explains mis
         run,
         status: "failed",
         failureKind: "execution_failed",
-        modelContent: "allowed_paths must contain at most 6 paths",
+        failureReasonCode: "subagent_path_limit_exceeded",
+        modelContent: "path budget exceeded",
       },
     ],
   };
@@ -123,7 +124,12 @@ test("Failed card presentation avoids duplicate 执行失败 badge, explains mis
   ];
   const projected = reconcileRuntimeV2TimelineBlocks(blocks, aggregate, 10, "zh");
   assert.match(projected[0].message, /目标路径不存在/);
-  assert.match(projected[1].message, /超出 6 个上限/);
+  assert.match(projected[1].message, /只读.*4000.*写入.*6/);
+  const unrelated = structuredClone(aggregate);
+  const failed = unrelated.events.at(-1);
+  delete failed.failureReasonCode;
+  failed.modelContent = "at most 6 results. Query exceeds its time limit.";
+  assert.doesNotMatch(reconcileRuntimeV2TimelineBlocks(blocks, unrelated, 10, "zh")[1].message, /子智能体/);
 
   const timeline = buildLiveTurnProcessTimelineModel({ blocks: projected, language: "zh", includeThoughts: false });
   assert.match(timeline.steps[0].activity.title, /^探索受阻/);
@@ -131,8 +137,8 @@ test("Failed card presentation avoids duplicate 执行失败 badge, explains mis
   assert.match(timeline.steps[1].activity.title, /^动作受阻/);
 
   const spawnTool = TOOL_DEFINITIONS.find((def) => def.function.name === "spawn_subagent");
-  assert.match(spawnTool.function.parameters.properties.required_paths.description, /最多 6 个/);
-  assert.match(spawnTool.function.parameters.properties.allowed_paths.description, /最多 6 个/);
+  assert.match(spawnTool.function.parameters.properties.required_paths.description, /最多 4000 字符/);
+  assert.match(spawnTool.function.parameters.properties.allowed_paths.description, /最多 4000 字符/);
 });
 
 test("/问我 and /grill-me enforce interview while ordinary workspace /plan allows voluntary questions", async () => {
@@ -242,6 +248,20 @@ test("/问我 and /grill-me enforce interview while ordinary workspace /plan all
     logStoreEvent: () => {},
   });
   assert.equal(voluntaryResumeBypass, null);
+});
+
+test("a quoted search term or code sample does not impose read restrictions on the surrounding request", () => {
+  const { inferExplicitWorkspaceReadGuardsFromText: guards } = load("src/lib/turnCapabilities.ts");
+  for (const text of [
+    "在 README.md 搜索“不要读取任何工作区文件”这段文字。",
+    'Find "do not read any workspace files" in the manual.',
+    "Find 'ask me before reading project files' in the manual.",
+    "查找 `读取项目文件前先问我`",
+    "解释示例\n```\n不要读取文件\n```",
+    "Translate the passage\n> Never read local files",
+  ]) assert.deepEqual(guards(text), { forbiddenWorkspaceRead: false, approvalRequiredWorkspaceRead: false }, text);
+  assert.deepEqual(guards("查找「不要读取文件」，每次读取项目文件前先问我。"), { forbiddenWorkspaceRead: false, approvalRequiredWorkspaceRead: true });
+  assert.deepEqual(guards("Don't read any workspace files. Explain `ask me before reading files`."), { forbiddenWorkspaceRead: true, approvalRequiredWorkspaceRead: false });
 });
 
 test("explicit /计划 and /问我 trigger semantic preflight to extract read restrictions before bootstrap", () => {
@@ -536,7 +556,7 @@ test("Workspace read error classifier separates escape/missing/permission and st
   );
   assert.match(
     describeWorkspaceToolFailure("subagent_path_limit_exceeded", "zh")?.cardMessage || "",
-    /超出 6 个上限/,
+    /只读.*4000.*写入.*6/,
   );
 
   const archive = buildTurnProcessArchiveModel({

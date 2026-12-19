@@ -10,7 +10,30 @@ import {
   withEventSchema,
   type MainThreadEvent,
 } from "../../lib/turnEvents";
-import type { TurnAggregateV1 } from "../../lib/runtime-v2";
+import type { RuntimeV2Command, TurnAggregateV1 } from "../../lib/runtime-v2";
+import { runtimeV2JobMatchesSchedule } from "../../lib/runtime-v2/subagents";
+import { subagentDisplayName } from "../../lib/subagentDisplayName";
+
+export function subagentCommandTarget(command: RuntimeV2Command, aggregate: TurnAggregateV1): string | undefined {
+  if (command.kind === "join_subagents") {
+    const { jobIds } = command.payload;
+    if (!Array.isArray(jobIds)) return "";
+    return aggregate.subagents
+      .filter(job => job.parentRunId === command.run.runId && jobIds.includes(job.id))
+      .map(subagentDisplayName).join(", ");
+  }
+  if (command.kind !== "schedule_subagents") return;
+  const job = aggregate.subagents.find(candidate => runtimeV2JobMatchesSchedule(candidate, command));
+  if (job) return subagentDisplayName(job);
+  // The initial timeline row precedes scheduler admission.
+  const proposed = (command.payload.arguments || {}) as Record<string, unknown>;
+  return subagentDisplayName({
+    name: String(proposed.name || ""),
+    scopeKey: String(proposed.task_key || ""),
+    allowedPaths: String(proposed.allowed_paths || proposed.required_paths || "").split(/[,\n]/).map(path => path.trim()).filter(Boolean),
+    objective: String(proposed.objective || ""),
+  });
+}
 
 function runtimeV2SubagentLane(state: any): {
   profile: "local" | "cloud";
@@ -138,7 +161,7 @@ export function reconcileRuntimeV2SubagentEvents(
           id: job.id,
           parentTurnId: run.turnId,
           threadId: run.sessionKey,
-          name: job.name || job.scopeKey,
+          name: subagentDisplayName(job),
           role: job.role || (
             implementation
               ? language === "zh" ? "实现负责人" : "Implementation owner"
@@ -273,6 +296,7 @@ export function reconcileRuntimeV2SubagentEvents(
               receiptId: runtimeEvent.eventId,
               sourceEventId: runtimeEvent.sourceEventId,
               evidenceIds: [...runtimeEvent.evidenceIds],
+              ...(runtimeEvent.findingRefs?.length ? { findingRefs: [...runtimeEvent.findingRefs] } : {}),
             },
       ));
       continue;
