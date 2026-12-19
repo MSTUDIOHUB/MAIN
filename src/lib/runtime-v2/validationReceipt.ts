@@ -253,6 +253,24 @@ export function resolveRuntimeV2DirectExecuteValidationAuthority(input: {
   };
 }
 
+export function runtimeV2ValidationHasObservedDrift(
+  aggregate: RuntimeV2ValidationBoundaryAggregate,
+  versions: readonly RuntimeV2ValidatedMutationVersion[],
+): boolean {
+  const pathFor = (target: string) => normalizeValidationWorkspaceCwd(target, aggregate.turn?.workspaceKey);
+  const validated = new Map(versions.map(version => [pathFor(version.target), version]));
+  return aggregate.events.some(event => {
+    const evidence = event.type === "observation.recorded" ? [event.evidence] :
+      event.type === "tool.completed" && event.status === "succeeded" && event.receiptOrigin !== "replayed" ? event.evidence : [];
+    return evidence.some(item => {
+      if (item.kind !== "source" || !isRuntimeV2FileVersion(item.version)) return false;
+      const expected = validated.get(pathFor(item.target));
+      return expected !== undefined && event.sequence > expected.mutationSequence &&
+        comparableMutationVersion(item.version) !== comparableMutationVersion(expected.version);
+    });
+  });
+}
+
 export function deriveRuntimeV2ValidationBoundary(
   aggregate: RuntimeV2ValidationBoundaryAggregate,
   targetPaths: readonly string[],

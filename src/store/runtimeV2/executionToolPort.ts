@@ -78,10 +78,13 @@ import { RUNTIME_V2_FILE_ASSERTION_TOOL_NAME } from "../../lib/runtime-v2/execut
 import { executeRuntimeV2FileAssertions } from "./executionFileAssertions";
 import { isTrustedValidationPreflightRejection, preflightRuntimeV2ContractValidators, validationCommandFixHint, TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE, TRUSTED_VALIDATION_PREFLIGHT_REASON } from "./executionValidationCommand";
 
-export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): ToolPort {
-  return withRuntimeV2ModelReceipt(input, {
+export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): ToolPort {
+  return withRuntimeV2ModelReceipt(ports, {
     async execute({ command, signal }) {
       signal.throwIfAborted();
+      const budget = ports.live.parentDecisionBudget;
+      const input = !budget || budget === ports.context.runtimeContextBudget ? ports
+        : { ...ports, context: { ...ports.context, runtimeContextBudget: budget } };
       const editorCheck = executeRuntimeV2UnityTool(input, command, signal);
       if (editorCheck) return editorCheck;
       const activity = (toolName: string, target: string) => ({

@@ -26,7 +26,8 @@ export function turnValidationSummary(
   const labels: string[] = [];
   let failed = false;
   let pending = false;
-  if (validation.totalCount) {
+  if (facts.documentReadbackVerified) labels.push(zh ? "文档已回读" : "Documents read back");
+  if (validation.totalCount && (!facts.documentReadbackVerified || validation.currentPassedCount)) {
     const current = state.events.filter(isRuntimeV2ValidationAttempt).filter(event => event.sequence > facts.latestMutationSequence);
     const fileOnly = current.length && current.every(event => event.presentation?.toolName === "assert_workspace_files");
     const direct = !facts.hasApprovedWorkPlan && !facts.hasExecutionContract;

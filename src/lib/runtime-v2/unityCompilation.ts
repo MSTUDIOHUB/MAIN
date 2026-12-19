@@ -6,10 +6,9 @@ import { analyzeValidationCommand, commandContainsShellExecutable, normalizeVali
 import { unityCommandArguments, unityValidationInvocation } from "../unityValidation";
 import { FILE_EDIT_TOOL_NAMES, resolveWorkspaceMutationRequests, UNITY_CREATE_SCENE_TOOL } from "../workspaceMutationTools";
 import type { TurnAggregateV1 } from "./aggregate";
-import type { RuntimeV2ValidatedMutationVersion } from "./contracts";
 import { approvedRuntimeV2PlanContinuation } from "./planContinuationBaseline";
 import { freshRuntimeV2PipelineConsoleSample, runtimeV2EditorDiagnosticScope, isRuntimeV2EditorDiagnosticRepair, sameRuntimeV2ConsoleEditor } from "./editorConsoleEvidence";
-import { comparableMutationVersion, deriveRuntimeV2ValidationBoundary, isRuntimeV2FileVersion, runtimeV2DirectExecuteMutationTargets, runtimeV2ValidationBoundaryMatchesCurrent, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
+import { comparableMutationVersion, deriveRuntimeV2ValidationBoundary, isRuntimeV2FileVersion, runtimeV2DirectExecuteMutationTargets, runtimeV2ValidationBoundaryMatchesCurrent, runtimeV2ValidationHasObservedDrift, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
 import { pendingTurnTaskTargets } from "./turnTaskReceipt";
 import { runtimeV2ObservedWorkspaceVersions, runtimeV2ToolMayChangeWorkspace } from "./toolReceipt";
 import { extractExactReadFileWindow } from "../readFileWindow";
@@ -558,24 +557,6 @@ function unityFragmentBlocksAcceptance(aggregate: TurnAggregateV1): boolean {
     (aggregate.strategy === "execute" && !aggregate.workPlan && Boolean(deriveRuntimeV2ExecutionContract(aggregate)));
 }
 
-export function unityValidationHasObservedDrift(
-  aggregate: TurnAggregateV1,
-  versions: readonly RuntimeV2ValidatedMutationVersion[],
-): boolean {
-  const pathFor = (target: string) => normalizeValidationWorkspaceCwd(target, aggregate.turn.workspaceKey);
-  const validated = new Map(versions.map(version => [pathFor(version.target), version]));
-  return aggregate.events.some(event => {
-    const evidence = event.type === "observation.recorded" ? [event.evidence] :
-      event.type === "tool.completed" && event.status === "succeeded" && event.receiptOrigin !== "replayed" ? event.evidence : [];
-    return evidence.some(item => {
-      if (item.kind !== "source" || !isRuntimeV2FileVersion(item.version)) return false;
-      const expected = validated.get(pathFor(item.target));
-      return expected !== undefined && event.sequence > expected.mutationSequence &&
-        comparableMutationVersion(item.version) !== comparableMutationVersion(expected.version);
-    });
-  });
-}
-
 /** The native compiler is a finite build for an ordinary static direct edit.
  * It cannot settle a named validator, a Console repair or a behavioral test.
  * Require the actual runtime-owned receipt for every delivered version. */
@@ -607,7 +588,7 @@ function currentDirectUnityBuild(state: TurnAggregateV1, status: "passed" | "fai
   const paths = runtimeV2DirectExecuteMutationTargets(state);
   // A recreated file drops out of net delivery but still invalidates the build.
   const versions = deriveRuntimeV2ValidationBoundary(state, check.targets).validatedMutationVersions;
-  if (!paths.length || unityValidationHasObservedDrift(state, versions) ||
+  if (!paths.length || runtimeV2ValidationHasObservedDrift(state, versions) ||
       state.events.some(item => item.sequence > check.sequence && isRuntimeV2ValidationAttempt(item) && !item.passed)) return;
   const covered = paths.every(target => {
     const path = unityCompilationTarget(target, state.turn.workspaceKey);
@@ -660,7 +641,7 @@ export function latestScopedUnityValidation(aggregate: TurnAggregateV1, compiler
       compilation.targets.every(path => path in compilation.expectedVersions &&
         targetPaths.some(target => normalizeValidationWorkspaceCwd(target, workspace) === path));
   });
-  if (latest && !unityValidationHasObservedDrift(aggregate, latest.validatedMutationVersions ?? [])) return latest;
+  if (latest && !runtimeV2ValidationHasObservedDrift(aggregate, latest.validatedMutationVersions ?? [])) return latest;
 }
 
 export function unresolvedUnityCompilation(aggregate: TurnAggregateV1 | null) {

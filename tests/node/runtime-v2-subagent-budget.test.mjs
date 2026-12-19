@@ -52,6 +52,15 @@ const { isStreamOutputLimited } = loadTsWithMocks(
 const { ModelLaneResourceInterruption } = loadTsWithMocks(
   path.join(workspaceRoot, "src/lib/modelLaneCoordinator.ts"), new Map(),
 );
+const { estimateMessagesTokens, estimateTokens } = loadTsWithMocks(
+  path.join(workspaceRoot, "src/lib/contextTrim.ts"), new Map(),
+);
+const { boundRuntimeMessageGroupsToInputBudget, boundRuntimeMessagesToContext, computeRuntimeContextBudget } = loadTsWithMocks(
+  path.join(workspaceRoot, "src/lib/runtimeContextBudget.ts"), new Map(),
+);
+const { runtimeV2ContextBoundToolArguments } = loadTsWithMocks(
+  path.join(workspaceRoot, "src/store/runtimeV2/executionText.ts"), new Map(),
+);
 
 function fixtureChildReportTool(evidenceIds) {
   return {
@@ -88,7 +97,7 @@ function fixtureChildReportTool(evidenceIds) {
 }
 
 async function runChildFixture({ finalKind = "cited", readSource = true, sourceToolName = "read_file", sourceFails = false,
-  scheduledJob, schedulerLive, readResult, onFirstRequest, parentSignal, overrideStep,
+  scheduledJob, schedulerLive, readResult, onFirstRequest, parentSignal, overrideStep, contextBudgetRefresh,
   reasoningToggle = true, paths = ["src/main.js"], taskKind = "explore" } = {}) {
   const runtime = loadTsWithMocks(
     path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"),
@@ -98,6 +107,9 @@ async function runChildFixture({ finalKind = "cited", readSource = true, sourceT
   const requestedTools = [];
   const requestedMessages = [];
   const settingsHistory = [];
+  const laneRequests = [];
+  const toolArguments = [];
+  let handoffBudget;
   const logs = [];
   let executedTools = 0;
   let modelProgressMarks = 0;
@@ -189,20 +201,23 @@ async function runChildFixture({ finalKind = "cited", readSource = true, sourceT
   };
   const mocks = new Map([
     ["../../lib/providerLaneSettings", {
-      deriveBudgetedStreamSettings: () => ({ reasoningRequest: "auto", preserveAssistantReasoning: true }),
+      deriveBudgetedStreamSettings: (_config, budget) => ({
+        reasoningRequest: "auto", preserveAssistantReasoning: true, contextLimit: budget?.contextLimit,
+      }),
       deriveProviderAdapterCapabilities: () => ({ reasoningToggle }),
     }],
-    ["../../lib/runtimeContextBudget", {
-      boundRuntimeMessagesToContext: (messages) => [...messages],
-    }],
+    ["../../lib/runtimeContextBudget", { boundRuntimeMessageGroupsToInputBudget, boundRuntimeMessagesToContext }],
     ["../../lib/modelLaneCoordinator", {
       ModelLaneResourceInterruption,
-      acquireModelLane: async () => ({
-        markFirstToken() { modelProgressMarks += 1; },
-        reportFailure() {},
-        release() {},
-        setPressureHandler() {},
-      }),
+      acquireModelLane: async request => {
+        laneRequests.push(request);
+        return {
+          markFirstToken() { modelProgressMarks += 1; },
+          reportFailure() {},
+          release() {},
+          setPressureHandler() {},
+        };
+      },
     }],
     ["../../lib/sanitize", {
       sanitizeAssistantDisplayContent: (value) => String(value || ""),
@@ -223,7 +238,8 @@ async function runChildFixture({ finalKind = "cited", readSource = true, sourceT
       }],
     }],
     ["../../lib/toolExecutor", {
-      executeTool: async () => {
+      executeTool: async (_tool, args) => {
+        toolArguments.push(args);
         executedTools += 1;
         if (sourceFails) throw new Error("source read failed");
         return readResult ?? "export const saveReady = true;";
@@ -253,7 +269,7 @@ async function runChildFixture({ finalKind = "cited", readSource = true, sourceT
       childScopeAllows: () => true,
       compactTextEnvelopeCatalog: () => "",
       containsProviderTextEnvelopePrompt: () => "",
-      runtimeV2ContextBoundToolArguments: (_name, args) => args,
+      runtimeV2ContextBoundToolArguments,
       runtimeV2ParallelReadCount: (calls) => calls.length,
     }],
     ["./executionAggregate", {
@@ -264,7 +280,10 @@ async function runChildFixture({ finalKind = "cited", readSource = true, sourceT
       runtimeV2ValidationEvidenceVersion: () => "validation-version",
     }],
     ["./executionSubagentContext", {
-      buildRuntimeV2SubagentContextCapsule: () => ({ context: "", inheritedEvidence: [], sourceTargets: [] }),
+      buildRuntimeV2SubagentContextCapsule: ({ contextBudget }) => {
+        handoffBudget = contextBudget;
+        return { context: "", inheritedEvidence: [], sourceTargets: [] };
+      },
     }],
     ["./providerToolSurface", {
       boundRuntimeV2ProviderToolCalls: (calls) => ({
@@ -294,11 +313,12 @@ async function runChildFixture({ finalKind = "cited", readSource = true, sourceT
     provenStructuredToolTransports: new Set(),
   };
   const result = await runner.startRuntimeV2ReadOnlyChild({
-    get: () => ({ config: {} }),
+    get: () => ({ config: { activeProfile: "local" } }),
     context: {
       phaseLanguage: "en",
       runWorkspace: "/fixture",
       runSessionKey: "session",
+      contextBudgetRefresh,
       runtimeContextBudget: {
         contextLimit: 32_768,
         outputBudget: 16_384,
@@ -343,7 +363,11 @@ async function runChildFixture({ finalKind = "cited", readSource = true, sourceT
     summary: null,
   }, parentSignal ?? new AbortController().signal);
 
-  return { result, requestedOutputBudgets, requestedTools, requestedMessages, settingsHistory, executedTools, logs, modelProgressMarks, reportedEvidenceId, reasoningTokensBeforeAction, minimumActionAndReportTokens };
+  return {
+    result, requestedOutputBudgets, requestedTools, requestedMessages, settingsHistory, executedTools, logs,
+    modelProgressMarks, reportedEvidenceId, reasoningTokensBeforeAction, minimumActionAndReportTokens,
+    laneRequests, toolArguments, handoffBudget,
+  };
 }
 
 test("a child step is bounded to the parent request ceiling and still reports cited evidence", async () => {
@@ -440,6 +464,91 @@ const reasoningLimit = {
   content: "", semanticContent: "", actionableContent: "", reasoningContent: "private unfinished analysis",
   finishReason: "length", toolCalls: [], usage: { outputTokens: 8_192 },
 };
+
+test("a child pins the shared budget through reasoning retries and tool receipts, then adopts it on the next decision", async () => {
+  const budget = modelLoaded => computeRuntimeContextBudget({
+    configuredContextLimit: 20_480, providerContextLimit: 49_152, modelLoaded,
+    availableMemoryBytes: 8 * 1024 ** 3,
+  });
+  const cold = budget(false);
+  const warm = budget(true);
+  let shared = cold;
+  const snapshots = [];
+  const read = path => ({
+    content: "", finishReason: "tool_calls",
+    toolCalls: [{ id: path, index: 0, name: "read_file", arguments: JSON.stringify({ path }) }],
+  });
+  const { result, laneRequests, settingsHistory, requestedOutputBudgets, handoffBudget, toolArguments } = await runChildFixture({
+    paths: ["src/main.js", "src/next.js", "src/last.js"],
+    contextBudgetRefresh: {
+      snapshot() {
+        snapshots.push(shared);
+        return shared;
+      },
+    },
+    overrideStep(round) {
+      if (round === 1) return read("src/main.js");
+      if (round === 2) {
+        shared = warm;
+        return reasoningLimit;
+      }
+      if (round === 3) return read("src/next.js");
+      if (round === 4) return read("src/last.js");
+    },
+  });
+  assert.equal(result.status, "completed");
+  assert.equal(handoffBudget, cold);
+  assert.deepEqual(snapshots, [cold, cold, warm, warm]);
+  assert.deepEqual(requestedOutputBudgets, [4_096, 4_096, 4_096, 8_192, 8_192]);
+  assert.deepEqual(settingsHistory.map(s => s.contextLimit), [20_480, 20_480, 20_480, 49_152, 49_152]);
+  assert.deepEqual(laneRequests.map(r => r.contextLimit), settingsHistory.map(s => s.contextLimit));
+  assert.deepEqual(toolArguments.map(args => args.max_chars), [cold.readWindowChars, cold.readWindowChars, warm.readWindowChars]);
+});
+
+test("a child cannot dispatch when its native schemas alone push the request beyond the admitted input", async () => {
+  const { requestedMessages } = await runChildFixture();
+  const inputBudget = estimateMessagesTokens(requestedMessages[0]);
+  const { result, laneRequests, logs } = await runChildFixture({
+    contextBudgetRefresh: { snapshot: () => ({
+      contextLimit: inputBudget + 8_192, inputBudget, outputBudget: 8_192, readWindowChars: 4_000,
+    }) },
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(laneRequests.length, 0);
+  assert.ok(logs.some(entry => entry.eventName === "runtime_v2_subagent_context_budget_exceeded"));
+});
+
+test("an oversized child summary can yield to the exact latest call and receipt within the same budget", async () => {
+  const paths = ["src/main.js", "src/next.js"];
+  const options = {
+    paths,
+    readResult: "本次校验的源码。".repeat(25),
+    overrideStep(round) {
+      if (round <= paths.length) return {
+        content: "", finishReason: "tool_calls",
+        toolCalls: [{ id: "read", index: 0, name: "read_file", arguments: JSON.stringify({ path: paths[round - 1] }) }],
+      };
+      const content = "The entry point is in src/next.js.";
+      return { content, semanticContent: content, finishReason: "stop", toolCalls: [] };
+    },
+  };
+  const baseline = await runChildFixture(options);
+  const contextLimit = baseline.laneRequests[1].requestTokenBudget;
+  assert.ok(baseline.laneRequests[2].requestTokenBudget > contextLimit);
+  const { result, requestedMessages, laneRequests } = await runChildFixture({
+    ...options,
+    contextBudgetRefresh: { snapshot: () => ({
+      contextLimit, inputBudget: contextLimit - 8_192, outputBudget: 8_192, readWindowChars: 4_000,
+    }) },
+  });
+  assert.equal(result.status, "completed");
+  assert.ok(laneRequests.every(request => request.requestTokenBudget <= contextLimit));
+  const retained = requestedMessages[2].filter(message => message.role === "tool" || message.tool_calls);
+  assert.equal(retained.length, 2);
+  assert.equal(retained[0].tool_calls[0].id, retained[1].tool_call_id);
+  assert.match(retained[1].content, /src\/next\.js/);
+  assert.ok(retained[1].content.endsWith(options.readResult));
+});
 
 test("a review that has read all six sources gets a fresh cited decision after reasoning-only exhaustion", async () => {
   const paths = Array.from({ length: 6 }, (_, i) => `src/file${i}.js`);
@@ -855,6 +964,7 @@ test("a missing native child report falls back to a required text envelope", asy
     "child:0123456789abcdef0123456789abcdef:E1";
   const reportTool = fixtureChildReportTool([evidenceId]);
   const attempts = [];
+  const laneTokenBudgets = [];
   const logs = [];
   const provider = loadTsWithMocks(
     path.join(
@@ -864,12 +974,15 @@ test("a missing native child report falls back to a required text envelope", asy
     new Map([
       ["../../lib/modelLaneCoordinator", {
         ModelLaneResourceInterruption,
-        acquireModelLane: async () => ({
-          markFirstToken() {},
-          reportFailure() {},
-          setPressureHandler() {},
-          release() {},
-        }),
+        acquireModelLane: async request => {
+          laneTokenBudgets.push(request.requestTokenBudget);
+          return {
+            markFirstToken() {},
+            reportFailure() {},
+            setPressureHandler() {},
+            release() {},
+          };
+        },
       }],
       ["../../lib/providerLaneSettings", {
         deriveBudgetedStreamSettings: () => ({}),
@@ -1015,6 +1128,10 @@ test("a missing native child report falls back to a required text envelope", asy
   });
 
   assert.equal(attempts.length, 2);
+  assert.deepEqual(laneTokenBudgets, [
+    estimateMessagesTokens(attempts[0].messages) + estimateTokens(JSON.stringify([reportTool])) + 4_096,
+    estimateMessagesTokens(attempts[1].messages) + 4_096,
+  ]);
   assert.deepEqual(
     attempts[0].tools.map((tool) => tool.function.name),
     ["submit_runtime_v2_subagent_report"],

@@ -15,7 +15,9 @@ import { isRuntimeV2UnexecutedToolReceipt, runtimeV2ObservedWorkspaceVersions, r
 import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
 import { runtimeV2WorkspaceChangeReceipts } from "../../lib/runtime-v2/validationReceipt";
 import { sourceTargetsOverlap } from "./executionProviderSourceTranscript";
-import { RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES, UNITY_GAME_VIEW_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { RUNTIME_V2_KNOWLEDGE_READ_TOOL_NAMES, RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES, UNITY_GAME_VIEW_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
+import type { KnowledgeReference } from "../../lib/knowledgeReferences";
+import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
 import { MUTATION_SOURCE_CHANGED_REASON } from "./executionMutationRejection";
 
 interface SourceVersionFact {
@@ -27,6 +29,11 @@ interface SourceVersionFact {
 
 export interface RuntimeV2ProviderEffectFacts {
   readonly workspaceMayHaveChanged: boolean;
+  /** Manual lookups belong to the admitted references, independently of file edits. */
+  readonly knowledge?: {
+    readonly references: readonly KnowledgeReference[];
+    readonly receipts: ReadonlyMap<string, { name: string; content: string }>;
+  };
   /** Last command that could have changed paths since the latest file edit. */
   readonly latestWorkspaceCommand?: {
     readonly id: string;
@@ -124,6 +131,10 @@ export function deriveRuntimeV2ProviderEffectFacts(
   aggregate: TurnAggregateV1 | null,
 ): RuntimeV2ProviderEffectFacts {
   const writes = new Set(aggregate ? runtimeV2WorkspaceChangeReceipts(aggregate) : []);
+  const packet = aggregate?.knowledgeContext;
+  const knowledge = packet?.references.length && packet.state !== "stale" && packet.state !== "error"
+    ? { references: packet.references, receipts: new Map<string, { name: string; content: string }>() }
+    : undefined;
   const toolCallIdsByCommand = new Map<string, string>();
   const commandsByIdempotencyKey =
     new Map<string, RuntimeV2Command>();
@@ -309,6 +320,12 @@ export function deriveRuntimeV2ProviderEffectFacts(
       command?.payload.toolName || "",
     ).trim();
     if (toolCallId && event.status !== "succeeded") failedToolCallIds.add(toolCallId);
+    if (knowledge && toolCallId && RUNTIME_V2_KNOWLEDGE_READ_TOOL_NAMES.has(toolName) &&
+        command?.kind === "execute_tool" && aggregate?.run && isSameCanonicalRunIdentity(event.run, aggregate.run.identity) &&
+        isSameCanonicalRunIdentity(command.run, event.run) && event.status === "succeeded" &&
+        event.receiptOrigin !== "replayed" && event.modelContent && event.evidence.some(item => item.kind === "tool")) {
+      knowledge.receipts.set(toolCallId, { name: toolName, content: event.modelContent });
+    }
     const mutationLeaseFailure = SOURCE_PREREQUISITE_REJECTION_CODES.has(event.failureReasonCode || "");
     const changedSourceRejection = event.failureKind === "source_mismatch" &&
       event.failureReasonCode === MUTATION_SOURCE_CHANGED_REASON;
@@ -485,6 +502,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
     if (fact.laterWriteVersion && fact.laterWriteVersion !== fact.version) invalidatedSourceReadToolCallIds.add(id);
   }
   return {
+    ...(knowledge?.receipts.size ? { knowledge } : {}),
     unexecutedToolCallIds,
     workspaceMayHaveChanged,
     latestWorkspaceCommand,

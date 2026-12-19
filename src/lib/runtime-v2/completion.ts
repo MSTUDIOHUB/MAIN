@@ -1,4 +1,5 @@
 import type { TurnAggregateV1 } from "./aggregate";
+import { verifiedDirectDocumentReadbackSequence } from "./documentReadback";
 import type { RuntimeV2CompletionRequirement, RuntimeV2ResultKind } from "./contracts";
 import { deriveRuntimeV2PlanExecutionCoverage } from "./planExecution";
 import { deriveRuntimeV2ReviewDispositionLedger } from "./reviewFindings";
@@ -507,8 +508,9 @@ export function decideRuntimeV2TerminalOutcome(
       }
       return {
         resultKind: "success",
-        resultReason:
-          "最新工作区效果已由后续有限验证确认，并已生成基于实际证据的完成报告。",
+        resultReason: verifiedDirectDocumentReadbackSequence(aggregate) >= 0
+          ? "已完整回读最新版本的交付文档，并根据实际证据生成完成报告。"
+          : "最新工作区效果已由后续有限验证确认，并已生成基于实际证据的完成报告。",
       };
     }
     if (commandReady) {

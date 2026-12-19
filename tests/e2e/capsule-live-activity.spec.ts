@@ -25,6 +25,7 @@ async function mountPlanTransport(page: Page, fromComposer: boolean | "chat" | "
     const streams: Array<{ streamId: string; body: any }> = [];
     const oneShotRequests: unknown[] = [];
     const reads: string[] = [];
+    const writes: string[] = [];
     const canceledStreams: string[] = [];
     const planDocuments = new Map<string, any>();
     const emit = (event: string, payload: unknown) => {
@@ -39,6 +40,7 @@ async function mountPlanTransport(page: Page, fromComposer: boolean | "chat" | "
     (window as any).__CAPSULE_PLAN_IO__ = {
       streams,
       reads,
+      writes,
       canceledStreams,
       oneShotRequests,
       chunk,
@@ -116,7 +118,13 @@ async function mountPlanTransport(page: Page, fromComposer: boolean | "chat" | "
           const result = { path: args.path, content: sceneContent, contentVersion, startLine: 1, endLine: 2, totalLines: 2, totalChars: sceneContent.length, returnedChars: sceneContent.length, truncated: false, nextStartLine: null };
           return command === "read_source_navigation" ? { kind: "source", window: result } : result;
         }
-        if (command === "read_file" && args.path.endsWith(scenePath)) return sceneContent;
+        if (command === "read_file" && args.path.endsWith(scenePath)) return writes.at(-1) ?? sceneContent;
+        if (command === "check_source_syntax") return { applicable: false };
+        if (command === "write_file" && args.path.endsWith(scenePath)) {
+          if (args.expectedVersion !== contentVersion) throw new Error("WORKSPACE_WRITE_SOURCE_CHANGED");
+          writes.push(args.content);
+          return null;
+        }
         if (["read_file", "read_file_window", "read_source_navigation"].includes(command)) throw new Error("ENOENT");
         if (command === "proxy_request" || command === "proxy_request_detailed") {
           let body: string;
@@ -1027,6 +1035,96 @@ test("Execute offers a checklist after investigation and renders only tasks the 
   if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
   await expect(card.getByTestId("turn-task-item")).toHaveCount(3);
   await expect(card).toContainText("修复场景名称");
+});
+
+async function startSceneRename(page: Page) {
+  await mountPlanTransport(page, "workspace");
+  const composer = page.getByTestId("composer-textarea");
+  await composer.fill("修复两个场景中的命名错误，并核对结果。");
+  await composer.press("Enter");
+  await expectStreams(page, 1);
+  await page.evaluate(path => (window as any).__CAPSULE_PLAN_IO__.finishText(0, JSON.stringify({
+    semantic: { objective: "修复两个场景中的命名错误", workType: "implement", answerFormat: "answer",
+      requiredCapabilities: ["workspace_read", "workspace_write"], forbiddenCapabilities: [], approvalRequiredCapabilities: [] },
+    firstReads: [{ name: "read_file", arguments: { path } }],
+  })), scenePath);
+  await expect.poll(() => page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.reads.length)).toBe(1);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.releaseRead());
+  await expectStreams(page, 2);
+}
+
+test("Execute replaces a withheld stream with its reason until new activity takes over", async ({ page }, testInfo) => {
+  await startSceneRename(page);
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  const draft = "两个场景中的命名问题已经修复。";
+  await page.evaluate(content => (window as any).__CAPSULE_PLAN_IO__.delta(1, { content }), draft);
+  await expect(capsule.getByTestId("capsule-primary-feedback")).toHaveText(draft);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(1, "已完成核对。"));
+  await expectStreams(page, 3);
+  const notice = "回复暂未发布，尚未确认执行结果";
+  await expect(capsule.getByTestId("capsule-primary-status")).toHaveText(notice);
+  await expect(capsule.getByTestId("capsule-secondary-activity")).toContainText("等待模型响应");
+  await expect(page.getByTestId("assistant-final")).toHaveCount(0);
+  await expect(page.getByTestId("assistant-live-output")).toHaveCount(0);
+  await expect(capsule).not.toContainText(draft);
+  await page.getByRole("button", { name: "查看模型反馈历史" }).click();
+  await expect(page.getByTestId("effective-progress-popover")).toBeVisible();
+  await expect(page.getByTestId("capsule-feedback-row").filter({ hasText: draft })).toHaveCount(0);
+  await expect(page.getByTestId("capsule-feedback-row").filter({ hasText: notice })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  for (const theme of ["light", "dark", "black"] as const) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(capsule.getByTestId("capsule-primary-status")).toBeInViewport({ ratio: 1 });
+    await capsule.screenshot({ path: testInfo.outputPath(`withheld-reply-${theme}.png`), animations: "disabled" });
+  }
+  await page.evaluate(reasoning => (window as any).__CAPSULE_PLAN_IO__.delta(2, { reasoning_content: reasoning }), privateReasoning);
+  await expect(capsule).toHaveAttribute("data-activity-kind", "receiving");
+  await expect(capsule).toContainText(notice);
+  await expect(capsule).not.toContainText(privateReasoning);
+  await page.evaluate(path => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(2, "read_file", { path });
+    io.finish(2);
+  }, executionReadPath);
+  await expect(capsule).toHaveAttribute("data-activity-kind", "tool");
+  await expect(capsule).toContainText("LightingScene.unity");
+  await expect(capsule).not.toContainText(notice);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.releaseRead());
+  await expectStreams(page, 4);
+  await expect(capsule).not.toContainText(notice);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(3, "场景命名已全部修复。"));
+  await expectStreams(page, 5);
+  await expect(capsule.getByTestId("capsule-primary-status")).toHaveText(notice);
+  await page.getByTestId("composer-stop-button").click();
+  await expect(capsule).toBeHidden();
+});
+
+test("Execute shows a verification hold after an edit and clears it on new public output", async ({ page }, testInfo) => {
+  await startSceneRename(page);
+  await page.evaluate(path => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(1, "replace_in_file", { path, search_text: "sceneName: SampleScene", replace_text: "sceneName: MainScene" });
+    io.finish(1);
+  }, scenePath);
+  await expectStreams(page, 3);
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.writes)).toEqual([sceneContent.replace("SampleScene", "MainScene")]);
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  const draft = "已修改场景名称，并通过全部检查。";
+  await page.evaluate(content => (window as any).__CAPSULE_PLAN_IO__.delta(2, { content }), draft);
+  await expect(capsule.getByTestId("capsule-primary-feedback")).toHaveText(draft);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(2, ""));
+  await expectStreams(page, 4);
+  await expect(capsule.getByTestId("capsule-primary-status")).toHaveText("回复暂未发布，仍需完成必要验证");
+  await expect(capsule).not.toContainText(draft);
+  await expect(page.getByTestId("assistant-final")).toHaveCount(0);
+  await capsule.screenshot({ path: testInfo.outputPath("withheld-verification.png"), animations: "disabled" });
+  const update = "我会再检查另一个场景。";
+  await page.evaluate(content => (window as any).__CAPSULE_PLAN_IO__.delta(3, { content }), update);
+  await expect(capsule.getByTestId("capsule-primary-feedback")).toHaveText(update);
+  await expect(capsule).not.toContainText("回复暂未发布");
+  await page.getByTestId("composer-stop-button").click();
+  await expect(capsule).toBeHidden();
 });
 
 test("a conditional edit can finish after the proposed read confirms no edit is needed", async ({ page }) => {

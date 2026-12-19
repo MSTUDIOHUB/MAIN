@@ -13,10 +13,11 @@ import {
   type RuntimeV2Command,
   type TurnAggregateV1,
 } from "../../lib/runtime-v2";
-import { sourceValidationHints } from "../../lib/projectValidationOptions";
+import { isNonExecutableDocumentPath, sourceValidationHints } from "../../lib/projectValidationOptions";
 import { latestRuntimeV2WorkspaceChange, runtimeV2DirectExecuteMutationTargets } from "../../lib/runtime-v2/validationReceipt";
 import { unresolvedDirectChecks } from "../../lib/runtime-v2/validationRetry";
 import { deriveUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
+import { runtimeV2DocumentReadback } from "../../lib/runtime-v2/documentReadback";
 import { runtimeV2DeclaredUnityPlayModeInstruction } from "../../lib/runtime-v2/unityPlayMode";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import {
@@ -126,6 +127,7 @@ export function prepareRuntimeV2DecisionInstruction(
   const direct = aggregate?.strategy === "execute" && !aggregate.workPlan && !aggregate.sealedWorkPlan && !executionContract &&
     (requestMode === "execute" || requestMode === "validate");
   const checked = direct && runtimeV2DirectExecuteReadyForConclusion(aggregate);
+  const documentReadback = direct && !checked ? runtimeV2DocumentReadback(aggregate) : null;
   const pending = checked && !canReportValidation ? runtimeV2PostValidationActions(aggregate).unsettled : undefined;
   const tool = pending?.presentation?.toolName;
   const validationOutcome = canReportValidation && (requestMode === "validate" || checked)
@@ -143,6 +145,8 @@ export function prepareRuntimeV2DecisionInstruction(
   const compilation = deriveUnityCompilation(aggregate);
   const changed = needsChecks ? runtimeV2DirectExecuteMutationTargets(aggregate) : [];
   const hints = !input.projectValidationCommands.length && !compilation ? sourceValidationHints(changed) : [];
+  const suggestContentCheck = !documentReadback && !hints.length && !retry.length && changed.length &&
+    changed.every(path => isNonExecutableDocumentPath(path)) && !aggregate?.objective.acceptanceEvidenceRequirements?.some(Boolean);
   const uncompiled = compilation?.receipt?.result.status === "passed"
     ? changed.filter(path => !compilation.targets.includes(path)) : [];
   const lastCheck = needsChecks && requestMode === "validate" && [...aggregate.events].reverse().find(event =>
@@ -174,6 +178,9 @@ export function prepareRuntimeV2DecisionInstruction(
           : "For multi-step work, share a short checklist with update_tasks alongside the first substantive action and keep it current."
         : "",
       input.projectValidationReceipt,
+      suggestContentCheck
+        ? "For a prose deliverable, a finite command can assert expected file contents and exit nonzero on mismatch. File statistics alone cannot establish correctness. Keep any other requested work and checks in scope."
+        : "",
       uncompiled.length
         ? `Changed files outside the compiler check (${uncompiled.length}): ${JSON.stringify(uncompiled.slice(0, 12))}. Check these directly, for example with a finite assertion on the expected contents or relationships.`
         : "",
@@ -194,6 +201,8 @@ export function prepareRuntimeV2DecisionInstruction(
       providerModeInstruction(input.command, input.preferredValidation, {
         workspaceChange,
         validationOutcome,
+        missingDocuments: documentReadback?.missingTargets,
+        documentReadbackTargets: toolNames.has("read_file") ? documentReadback?.pendingTargets : undefined,
         hasReadFile: toolNames.has("read_file"),
         hasProjectSkeleton: toolNames.has("get_project_skeleton"),
         editorDiagnosticRepair: input.editorDiagnosticRepair,

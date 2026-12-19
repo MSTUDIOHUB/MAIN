@@ -28,6 +28,7 @@ import type {
   RuntimeV2Command,
   RuntimeV2NormalizedProviderResult,
   RuntimeV2NormalizedToolCall,
+  RuntimeV2TransportVariant,
   TurnAggregateV1,
 } from "../../lib/runtime-v2";
 import type {
@@ -223,13 +224,35 @@ export function appendRuntimeV2ProviderNativeHistory(
   return true;
 }
 
+/** Log the same presentation decision that the controller persists. Replaying
+ * history calls rememberRuntimeV2ProviderResult directly, without new telemetry. */
+export function recordLiveRuntimeV2ProviderResult(
+  ports: RuntimeV2ExecutionPortsInput,
+  command: RuntimeV2Command,
+  result: RuntimeV2NormalizedProviderResult,
+  tools: readonly unknown[],
+  transport: RuntimeV2TransportVariant | null,
+  canConcludeWithProse?: boolean,
+  responseChars = result.visibleText?.length ?? 0,
+): RuntimeV2NormalizedProviderResult {
+  const withheldReason = rememberRuntimeV2ProviderResult(ports, result, command, tools, canConcludeWithProse);
+  ports.logStoreEvent("runtime_v2_provider_result", {
+    turnId: command.run.turnId, runId: command.run.runId,
+    commandKey: command.idempotencyKey, transport,
+    toolNames: result.toolCalls.map(call => call.name),
+    responseChars, visibleChars: ports.live.latestVisibleText.length,
+    ...(withheldReason ? { withheldReason } : {}),
+  });
+  return withheldReason ? { ...result, withheldReason } : result;
+}
+
 export function rememberRuntimeV2ProviderResult(
   ports: RuntimeV2ExecutionPortsInput,
   result: RuntimeV2NormalizedProviderResult,
   command?: { payload?: { mode?: string; conclusionKind?: string; allowedToolNames?: readonly string[] } } | null,
   tools?: readonly unknown[] | null,
   canConcludeWithProse = false,
-): void {
+): RuntimeV2NormalizedProviderResult["withheldReason"] {
   ports.live.latestProviderResult = result;
   const nativeAssistant = appendRuntimeV2ProviderNativeHistory(ports.live, result);
   const toolsClosed =
@@ -279,8 +302,10 @@ export function rememberRuntimeV2ProviderResult(
         "No effect ran and no completion evidence was produced. Continue from the committed evidence using an advertised action for the user's authorized objective; do not repeat an empty reply.",
       ].join("\n"),
     });
+    const withheldProse = !!ports.live.latestVisibleText && !result.actionReceipts?.length;
     ports.live.latestVisibleText = "";
-    return;
+    if (!withheldProse) return;
+    return command.payload.mode === "validate" ? "awaiting_verification" : "awaiting_execution_evidence";
   }
   if (ports.live.latestVisibleText && !nativeAssistant) {
     appendRuntimeV2AssistantTextHistory(

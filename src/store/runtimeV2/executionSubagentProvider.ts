@@ -1,10 +1,12 @@
 import type { AgentMessage } from "../../lib/agentMessages";
+import { estimateMessagesTokens, estimateTokens } from "../../lib/contextTrim";
 import { buildRuntimeLanguageDirective } from "../../lib/languageContract";
 import { acquireModelLane, ModelLaneResourceInterruption } from "../../lib/modelLaneCoordinator";
 import type { SubagentLiveProgressHandle } from "../../lib/subagentLiveProgress";
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
 import { deriveBudgetedStreamSettings, deriveProviderAdapterCapabilities } from "../../lib/providerLaneSettings";
-import { boundRuntimeMessagesToContext } from "../../lib/runtimeContextBudget";
+import { boundRuntimeMessageGroupsToInputBudget, boundRuntimeMessagesToContext } from "../../lib/runtimeContextBudget";
+import { isRuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudgetError";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
 import { isStreamOutputLimited, streamChatCompletion } from "../../lib/streaming";
 import { classifyProviderRequestFailure } from "../../lib/providerRequestFailure";
@@ -90,6 +92,9 @@ export async function requestRuntimeV2ChildStep(input: {
     attempted: [],
   };
   let lastError: unknown = null;
+  const budget = input.ports.context.runtimeContextBudget;
+  const maxOutputTokens = runtimeV2ChildOutputTokenLimit(budget);
+  const inputBudget = budget ? budget.contextLimit - maxOutputTokens : null;
   while (Date.now() < input.deadlineAt) {
     const attempt = input.retryWithoutReasoning ?? selectNextProviderTransportAttempt(profile, epoch);
     if (!attempt) break;
@@ -132,31 +137,26 @@ export async function requestRuntimeV2ChildStep(input: {
             }]
           : []),
       ];
-      const budget = input.ports.context.runtimeContextBudget;
-      const maxOutputTokens = runtimeV2ChildOutputTokenLimit(budget);
-      const boundedRequestMessages = budget
+      // Text transports already include their catalog in the messages.
+      const wireTools = attempt.textEnvelope ? [] : [...input.tools];
+      const toolSchemaTokens = wireTools.length ? estimateTokens(JSON.stringify(wireTools)) : 0;
+      let boundedRequestMessages = budget
         ? boundRuntimeMessagesToContext(requestMessages, {
             contextLimit: budget.contextLimit,
-            reservedOutputTokens: maxOutputTokens,
+            reservedOutputTokens: maxOutputTokens + toolSchemaTokens,
           })
         : requestMessages;
+      let estimatedInputTokens = estimateMessagesTokens(boundedRequestMessages) + toolSchemaTokens;
+      if (inputBudget !== null && estimatedInputTokens > inputBudget) {
+        // The recovery summary can itself overflow. Fit whole receipt pairs
+        // from the original transcript before declaring the request too large.
+        boundedRequestMessages = boundRuntimeMessageGroupsToInputBudget(requestMessages, inputBudget - toolSchemaTokens);
+        estimatedInputTokens = estimateMessagesTokens(boundedRequestMessages) + toolSchemaTokens;
+      }
       let streamedText = "";
       const state = input.ports.get();
       const settings = deriveBudgetedStreamSettings(state.config, budget);
-      const requestTokenBudget = Math.max(
-        2_048,
-        Math.ceil(
-          boundedRequestMessages.reduce(
-            (total, message) =>
-              total + (
-                typeof message.content === "string"
-                  ? message.content.length
-                  : JSON.stringify(message.content).length
-              ),
-            0,
-          ) / 4,
-        ) + maxOutputTokens,
-      );
+      const requestTokenBudget = Math.max(2_048, estimatedInputTokens + maxOutputTokens);
       const requestController = new AbortController();
       let output = input.progress?.beginRequest();
       const activity = beginCapsuleModelActivity(input.job.run, input.job.id, requestController.signal);
@@ -272,7 +272,7 @@ export async function requestRuntimeV2ChildStep(input: {
                   },
                 },
                 requestController.signal,
-                attempt.textEnvelope ? [] : [...input.tools],
+                wireTools,
                 maxOutputTokens,
                 {
                   usageOwner: input.job.run,
@@ -470,6 +470,13 @@ export async function requestRuntimeV2ChildStep(input: {
         releaseLane();
       }
     } catch (error) {
+      if (isRuntimeContextBudgetExceededError(error)) {
+        input.ports.logStoreEvent("runtime_v2_subagent_context_budget_exceeded", {
+          turnId: input.job.run.turnId, runId: input.job.run.runId, jobId: input.job.id,
+          transport: attempt.variant, inputBudget, error: error.message,
+        });
+        throw error;
+      }
       if (error instanceof ModelLaneResourceInterruption) {
         input.ports.logStoreEvent("runtime_v2_subagent_resource_interrupted", {
           sessionKey: input.job.run.sessionKey, turnId: input.job.run.turnId, runId: input.job.run.runId,

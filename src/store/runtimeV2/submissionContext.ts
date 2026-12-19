@@ -5,6 +5,7 @@ import { normalizeTurnApprovalCapabilities, normalizeTurnCapabilityRestrictions,
 import type { SkillCatalogSnapshot } from "../../lib/agentSkills";
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
 import type { ProjectBaselineContext } from "../../lib/projectBaseline";
+import { documentTargetsMatchRequest } from "../../lib/projectValidationOptions";
 import type { TurnInputContextSignals } from "../../lib/turnIntake";
 import type { RuntimeV2PreparedChatAnswer, RuntimeV2PreparedWorkspaceRead } from "../../lib/submissionRuntimeContracts";
 
@@ -61,11 +62,10 @@ export interface RuntimeV2SubmissionContext {
   readonly timerInterval: unknown;
   readonly harnessRunId: string;
   readonly turnInputContextSignals: TurnInputContextSignals;
-  /**
-   * One immutable budget resolved at Run admission. Every provider request,
-   * history compactor, and bounded read in this Run consumes this same value.
-   */
+  /** Immutable for one model decision and the actions it admits. */
   readonly runtimeContextBudget?: RuntimeContextBudget | null;
+  /** Shared only by this live Run. A checkpoint restores its own budget. */
+  readonly contextBudgetRefresh?: import("./contextBudgetRefresh").RuntimeV2BudgetRefresh;
   /** Optional parent-owned objective slice. Preserve its original criterion
    * ids instead of re-admitting a synthesized prompt as a new objective. */
   readonly executeAdmission?: {
@@ -171,7 +171,15 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
   if (selfControlOp && !workspaceChange) return selfControlOp;
   if (workspaceChange || (!context.semanticIntent && looksLikeExplicitWorkspaceMutationRequest(request))) {
     const conditionalTargets = !editorDiagnostics && !context.executeAdmission && context.semanticIntent?.conditionalTargets;
+    const documents = context.semanticIntent?.documentTargets;
+    const documentTargets = documents?.length && !context.executeAdmission && !context.sourceInvestigationTurnId &&
+      !editorDiagnostics && !conditionalTargets &&
+      !context.semanticIntent?.clarification && (!directive || directive.kind === "file_modify") &&
+      !directive?.exactCommand && !explicitShellCommandFromRequest(request) &&
+      required.every(cap => cap === "workspace_read" || cap === "workspace_write") &&
+      documentTargetsMatchRequest(request, documents) ? documents : undefined;
     return { kind: "workspace_change", ...(conditionalTargets ? { conditionalTargets } : {}),
+      ...(documentTargets ? { documentTargets } : {}),
       ...unityEditorPreference(request), ...compilationRepairRequest(request), ...(editorDiagnostics ? { editorDiagnostics: true } : {}),
       ...(explicitlyRequestsEditorWait(request) ? { waitForEditorVerification: true } : {}) };
   }

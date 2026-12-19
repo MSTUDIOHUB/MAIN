@@ -119,6 +119,7 @@ import {
   buildCapsuleDisplayProjection,
   collectTurnModelFeedbackHistory,
   isTurnInterimFeedbackBlock,
+  pendingCapsuleReply,
   shouldStreamCommentaryInCapsule,
   type CapsuleActivityLine,
 } from "../lib/capsuleModelFeedback";
@@ -4758,7 +4759,12 @@ export default function ChatArea({
   // most recently started tool still in flight.
   const runningTools = currentActivities.filter(activity => activity.kind === "tool");
   const currentTool = runningTools[runningTools.length - 1];
-  const currentModelRequest = currentActivities.find(activity => activity.kind === "model");
+  const pendingReply = capsuleIsRunActive && activityOwner && !hasBlockingCapsuleAction
+    ? pendingCapsuleReply(capsuleAggregate, language) : undefined;
+  // Admission and transient activity cleanup can land in different renders.
+  // Stop showing that command's draft as soon as the decision is committed.
+  const modelActivity = currentActivities.find(activity => activity.kind === "model");
+  const currentModelRequest = modelActivity?.commandKey === pendingReply?.commandKey ? undefined : modelActivity;
   const requestStage = currentModelRequest?.stage;
   const modelRun = currentModelRequest?.run;
   const modelCommandKey = currentModelRequest?.commandKey;
@@ -4865,6 +4871,7 @@ export default function ChatArea({
     hasActionKind: hasBlockingCapsuleAction,
     hasRunningTool: Boolean(currentTool || legacyTool),
     showActivityAsPrimary: approvedPlanExecution,
+    pendingReplyStatus: liveAssistantCommentary ? undefined : pendingReply?.statusTitle,
     baseActivityLine: capsuleActivityLine,
     statusLabel: capsuleStatusProjection.label,
   });

@@ -89,6 +89,9 @@ export type RuntimeV2ProviderActionWindow =
   | "closed_recovery";
 
 export interface RuntimeV2LiveExecutionState {
+  /** Keep dispatched actions on their parent decision's budget, even if a
+   * concurrent child starts a new decision with a larger context. */
+  parentDecisionBudget?: import("../../lib/runtimeContextBudget").RuntimeContextBudget | null;
   unityGameViewCapture?: import("./executionUnityGameView").RuntimeV2UnityGameViewCapture;
   unityGameViewImageRejected?: true;
   latestProviderRequestRejectedIdentities?: ReadonlySet<string>;

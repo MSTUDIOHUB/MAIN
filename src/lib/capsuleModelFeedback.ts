@@ -25,6 +25,33 @@ export interface CapsuleDisplayProjection {
   readonly activityLine: CapsuleActivityLine;
 }
 
+/** A held reply explains the next wait. Only the committed Run owns the
+ * notice, so a new action, decision or Run supersedes it even after reload. */
+export function pendingCapsuleReply(
+  aggregate: TurnAggregateV1 | undefined,
+  language: "zh" | "en",
+): { commandKey: string; statusTitle: string } | undefined {
+  if (aggregate?.run?.status !== "running" || aggregate.terminalOutcome) return;
+  for (let index = aggregate.events.length - 1; index >= 0; index--) {
+    const event = aggregate.events[index];
+    if (!("run" in event) || !isSameCanonicalRunIdentity(aggregate.run.identity, event.run)) return;
+    if (event.type === "soft_signal.observed" || (event.type === "projection.published" && event.audience !== "final")) continue;
+    if (event.type === "command.completed" && event.status === "succeeded") continue;
+    if (event.type === "command.scheduled" && event.command.kind === "request_model" &&
+        (event.command.payload.mode === "execute" || event.command.payload.mode === "validate")) continue;
+    if (event.type !== "provider.responded") return;
+    const commandKey = event.idempotencyKey;
+    switch (event.result.withheldReason) {
+      case "awaiting_verification":
+        return { commandKey, statusTitle: language === "zh" ? "回复暂未发布，仍需完成必要验证" : "Reply on hold until required checks are complete" };
+      case "awaiting_execution_evidence":
+        return { commandKey, statusTitle: language === "zh" ? "回复暂未发布，尚未确认执行结果" : "Reply on hold until the execution result is confirmed" };
+      default:
+        return;
+    }
+  }
+}
+
 export function isWorkPlanMilestoneBlock(block: TaskBlock | null | undefined): boolean {
   if (!block || block.type !== "agent") return false;
   const key = block.runtimeProjectionKey;
@@ -164,11 +191,15 @@ export function buildCapsuleDisplayProjection(input: {
   readonly hasActionKind: boolean;
   readonly hasRunningTool: boolean;
   readonly showActivityAsPrimary?: boolean;
+  readonly pendingReplyStatus?: string;
   readonly baseActivityLine: CapsuleActivityLine;
   readonly statusLabel: string;
 }): CapsuleDisplayProjection {
   const { baseActivityLine, statusLabel } = input;
   if (input.hasActionKind) return { activityLine: { ...baseActivityLine, title: statusLabel } };
+  if (!input.hasRunningTool && input.pendingReplyStatus) {
+    return { activityLine: { ...baseActivityLine, statusTitle: input.pendingReplyStatus } };
+  }
   const primaryFeedback = input.feedbackHistory[input.feedbackHistory.length - 1];
   if (input.showActivityAsPrimary || primaryFeedback?.historyOnly) return { activityLine: baseActivityLine };
   if (!primaryFeedback) {

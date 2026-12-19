@@ -172,6 +172,10 @@ export function renderRuntimeV2AcceptanceSection(
     }
     return zh ? "必需验收未执行" : "required validation did not run";
   };
+  if (facts.documentReadbackVerified) {
+    lines.push(zh ? "- 文档核验：已完整回读所有交付文档，内容与最新写入版本一致。"
+      : "- Document verification: Complete readbacks matched the latest written versions of all delivered documents.");
+  }
   if (auto.totalCount > 0) {
     if (auto.requiredCount > 0) {
       lines.push(
@@ -205,7 +209,7 @@ export function renderRuntimeV2AcceptanceSection(
         ? "- 命令操作验证：所请求命令及后续状态核验均已成功完成。"
         : "- Command verification: the requested operation and post-change command check succeeded.",
     );
-  } else {
+  } else if (!facts.documentReadbackVerified) {
     lines.push(
       zh
         ? "- 最新修改后的自动验证：0 次通过。"

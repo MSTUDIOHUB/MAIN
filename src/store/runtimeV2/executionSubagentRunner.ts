@@ -36,6 +36,7 @@ import {
   type RuntimeV2ExecutionPortsInput,
 } from "./executionContext";
 import type { RuntimeV2StagedChildMutation } from "./executionTypes";
+import { withRuntimeV2BudgetSnapshot } from "./contextBudgetRefresh";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import {
   deriveRuntimeV2ProviderEffectFacts,
@@ -143,6 +144,8 @@ async function runRuntimeV2Child(input: {
   readonly ports: RuntimeV2ExecutionPortsInput;
   readonly signal: AbortSignal;
 }): Promise<RuntimeV2ChildResult> {
+  let decisionPorts: RuntimeV2ExecutionPortsInput | undefined = withRuntimeV2BudgetSnapshot(input.ports);
+  const initialBudget = decisionPorts.context.runtimeContextBudget;
   const telemetry = input.ports.live.childTelemetry.get(input.job.id);
   const tools = filterRuntimeV2CapabilityRestrictedTools(input.ports, runtimeV2ChildTools(
     input.job,
@@ -163,8 +166,7 @@ async function runRuntimeV2Child(input: {
     effectFacts,
     workspace: input.ports.context.runWorkspace || "",
     projectBaselineContext,
-    contextBudget:
-      input.ports.context.runtimeContextBudget || undefined,
+    contextBudget: initialBudget || undefined,
   });
   input.ports.logStoreEvent("runtime_v2_subagent_context_handoff", {
     turnId: input.job.run.turnId,
@@ -235,13 +237,11 @@ async function runRuntimeV2Child(input: {
       renderProjectBaselineContext(projectBaselineContext, undefined, !effectFacts.workspaceMayHaveChanged),
       renderSkillCatalogContext(
         input.ports.context.skillCatalog,
-        skillCatalogContextCharBudget(
-          input.ports.context.runtimeContextBudget?.contextLimit,
-        ),
+        skillCatalogContextCharBudget(initialBudget?.contextLimit),
       ),
       renderExplicitSkillActivationContext(
         input.ports.context.skillCatalog,
-        { maxChars: skillCatalogContextCharBudget(input.ports.context.runtimeContextBudget?.contextLimit) },
+        { maxChars: skillCatalogContextCharBudget(initialBudget?.contextLimit) },
       ),
       context ? `PARENT_CONTEXT_CAPSULE:\n${context}` : "",
     ].filter(Boolean).join("\n"),
@@ -270,10 +270,14 @@ async function runRuntimeV2Child(input: {
   const rejectedClosedObservationFingerprints = new Set<string>();
   try {
     while (!input.signal.aborted && Date.now() < deadlineAt) {
+      // Retries and citation repair keep this decision's budget. A fresh
+      // decision after tool results can adopt a completed parent refresh.
+      const ports = decisionPorts ??= withRuntimeV2BudgetSnapshot(input.ports);
       let result: RuntimeV2ChildStepResult;
       try {
         result = await requestRuntimeV2ChildStep({
           ...input,
+          ports,
           messages,
           tools: allAllowedTargetsStaged(input.job.allowedPaths, stagedMutations)
             ? []
@@ -385,6 +389,7 @@ async function runRuntimeV2Child(input: {
       // A citation correction stays on the recovered decision. Once the
       // child takes a fresh action, later steps use the normal model settings.
       retryWithoutReasoning = undefined;
+      decisionPorts = undefined;
       const acceptedCalls = boundRuntimeV2ChildToolCalls(
         calls,
         completedRuntimeV2ProviderToolCallIdentities(messages),
@@ -431,7 +436,7 @@ async function runRuntimeV2Child(input: {
         }
         if (!await childToolAllowed({
           job: input.job,
-          ports: input.ports,
+          ports,
           name: call.name,
           args: { ...call.arguments },
         })) {
@@ -451,7 +456,7 @@ async function runRuntimeV2Child(input: {
           let stage;
           try {
             stage = await stageRuntimeV2ChildMutation({
-              ports: input.ports,
+              ports,
               job: input.job,
               call,
               observedTargets,
@@ -517,21 +522,21 @@ async function runRuntimeV2Child(input: {
             runtimeV2ContextBoundToolArguments(
               call.name,
               { ...call.arguments },
-              input.ports.context.runtimeContextBudget,
+              ports.context.runtimeContextBudget,
               { parallelReadCount },
             ),
-            input.ports.context.runWorkspace || "",
-            input.ports.context.runSessionKey,
+            ports.context.runWorkspace || "",
+            ports.context.runSessionKey,
             {
-              toolCatalog: authorizationFor(input.ports).toolCatalog,
-              skillCatalog: input.ports.context.skillCatalog,
+              toolCatalog: authorizationFor(ports).toolCatalog,
+              skillCatalog: ports.context.skillCatalog,
               ...(call.name === "read_file" ? { sourceReadIntent: sourceReadIntent(call.arguments) } : {}),
             },
           );
           const output = runtimeV2ChildToolOutputContent(
             call.name,
             rawOutput,
-            input.ports.context.runtimeContextBudget,
+            ports.context.runtimeContextBudget,
             { parallelReadCount },
           );
           if (isSourceNavigationResult(rawOutput)) {

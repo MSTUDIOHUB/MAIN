@@ -41,6 +41,7 @@ const {
   shouldStreamCommentaryInCapsule,
   collectTurnModelFeedbackHistory,
   buildCapsuleDisplayProjection,
+  pendingCapsuleReply,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/capsuleModelFeedback.ts"));
 
 test("identifies work-plan milestones separately from interim model feedback blocks", () => {
@@ -331,6 +332,51 @@ test("a newer tool decision without public text moves the old preamble to histor
   const fresh = history("入口已确认。");
   assert.deepEqual(fresh.map(item => item.content), [content, "入口已确认。"]);
   assert.equal(project(fresh, waiting, false).primaryFeedback.content, "入口已确认。");
+});
+
+test("a held reply explains only the active Run's next wait and yields to subsequent facts", () => {
+  const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "r", parentRunId: null, attemptId: "a" };
+  const held = { type: "provider.responded", run, idempotencyKey: "draft", result: { withheldReason: "awaiting_verification" } };
+  const next = { type: "command.scheduled", run, command: { kind: "request_model", payload: { mode: "validate" } } };
+  const aggregate = { run: { status: "running", identity: run }, events: [
+    held, { type: "soft_signal.observed", run }, { type: "projection.published", run, audience: "capsule_live" }, next,
+  ] };
+  assert.deepEqual(pendingCapsuleReply(aggregate, "zh"), {
+    commandKey: "draft", statusTitle: "回复暂未发布，仍需完成必要验证",
+  });
+  for (const status of ["paused", "reviewing", "completed"]) {
+    assert.equal(pendingCapsuleReply({ ...aggregate, run: { identity: run, status } }, "en"), undefined);
+  }
+  for (const field of Object.keys(run)) {
+    const identity = { ...run, [field]: "other" };
+    assert.equal(pendingCapsuleReply({ ...aggregate, run: { ...aggregate.run, identity } }, "en"), undefined, field);
+  }
+  for (const event of [
+    { type: "provider.responded", result: { visibleText: "Accepted reply" } },
+    { type: "provider.responded", result: { diagnostics: [{ code: "rejected" }] } },
+    { type: "command.completed", status: "failed" },
+    { type: "projection.published", audience: "final" },
+    { type: "command.scheduled", command: { kind: "request_model", payload: { mode: "conclude" } } },
+    { type: "command.scheduled", command: { kind: "execute_tool" } },
+    ...["run.paused", "run.resumed", "guidance.admitted", "observation.recorded", "tool.completed",
+      "validation.completed", "subagent.completed", "phase.changed", "turn.completed"].map(type => ({ type })),
+  ]) {
+    const updated = { ...aggregate, events: [...aggregate.events, { run, ...event }] };
+    assert.equal(pendingCapsuleReply(updated, "zh"), undefined, event.type);
+  }
+});
+
+test("a hold replaces stale feedback without claiming a model message or outranking a tool or approval", () => {
+  const pendingReplyStatus = "Reply on hold until required checks are complete";
+  const feedbackHistory = [{ key: "previous", at: 1, content: "Earlier update" }];
+  const baseActivityLine = { title: "Waiting", detail: "Checking files", waitingSince: 2 };
+  const input = { pendingReplyStatus, feedbackHistory, baseActivityLine,
+    hasActionKind: false, hasRunningTool: false, statusLabel: "Awaiting permission" };
+  assert.deepEqual(buildCapsuleDisplayProjection(input), { activityLine: { ...baseActivityLine, statusTitle: pendingReplyStatus } });
+  assert.equal(buildCapsuleDisplayProjection({ ...input, hasActionKind: true }).activityLine.title, input.statusLabel);
+  const tool = { title: "Reading", target: "index.ts" };
+  assert.deepEqual(buildCapsuleDisplayProjection({ ...input, hasRunningTool: true, baseActivityLine: tool }).activityLine, tool);
+  assert.deepEqual(feedbackHistory.map(item => item.content), ["Earlier update"]);
 });
 
 test("shows current approved Plan execution activity with earlier feedback kept in history", () => {

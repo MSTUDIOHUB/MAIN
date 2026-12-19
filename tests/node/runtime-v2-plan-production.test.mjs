@@ -1207,6 +1207,7 @@ async function runProductionPlanScenario(
       phaseLanguage: "zh",
       abortCtrl,
       timerInterval: undefined,
+      contextBudgetRefresh: options.contextBudgetRefresh,
       runtimeContextBudget: options.runtimeContextBudget || {
         contextLimit: 32_768,
         outputBudget: 4_096,
@@ -7259,6 +7260,31 @@ test("Plan new source progress clears recovery and cold restore retains the exac
     assert.equal(restored.checkpoint.aggregate.phase, "reviewing");
     assert.deepEqual(restored.checkpoint.aggregate.evidence.filter((item) => /^E/.test(item.id)).map((item) => item.id), ["E1", "E2", "E3"]);
   } finally { Date.now = originalNow; }
+});
+
+test("Plan takes a new budget before the next decision and leaves the previous tool on its original window", async () => {
+  const initial = { contextLimit: 20480, inputBudget: 16384, outputBudget: 4096, readWindowChars: 18000 };
+  const loaded = { contextLimit: 49152, inputBudget: 40960, outputBudget: 8192, readWindowChars: 46080 };
+  let current = initial;
+  const requests = [];
+  const windows = [];
+  const result = await runProductionPlanScenario(async (_messages, settings, _callbacks, _signal, _tools, maxTokens) => {
+    requests.push([settings.contextLimit, maxTokens]);
+    if (requests.length <= 2) return planProviderReply("read-" + requests.length, "read_file", { path: "src/file-" + requests.length + ".js" });
+    return planProviderReply("submit", "submit_runtime_v2_work_plan", simplePlanSubmission());
+  }, async (name, args) => {
+    if (name === "read_file" && !args.__raw) windows.push(args.max_chars);
+    return planFixtureTool(name, args);
+  }, {
+    runtimeContextBudget: initial,
+    contextBudgetRefresh: {
+      afterResponse: async () => { current = loaded; },
+      snapshot: () => current,
+    },
+  });
+  assert.equal(result.checkpoint.aggregate.phase, "reviewing");
+  assert.deepEqual(requests, [[20480, 4096], [49152, 8192], [49152, 8192]]);
+  assert.deepEqual(windows, [initial.readWindowChars, loaded.readWindowChars]);
 });
 
 test("Plan retains affordable evidence after more than ten discovery requests", async () => {

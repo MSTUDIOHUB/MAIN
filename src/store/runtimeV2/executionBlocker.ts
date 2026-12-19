@@ -1,5 +1,5 @@
 import { parseSessionRuntimeKey } from "../../lib/sessionTypes";
-import type { TurnAggregateV1 } from "../../lib/runtime-v2";
+import type { RuntimeV2Command, RuntimeV2Event, TurnAggregateV1 } from "../../lib/runtime-v2";
 import { appendRuntimeV2Checkpoint, normalizeRuntimeV2Checkpoint } from "../../lib/runtime-v2/checkpoint";
 import type { UserChoiceActionRequest, UserChoiceResolutionIdentity } from "../../lib/actionRequest";
 import { isExactUserChoiceResolutionIdentity } from "../../lib/actionRequest";
@@ -10,7 +10,11 @@ import { deriveRuntimeV2PlanExecutionCoverage } from "../../lib/runtime-v2/planE
 import { deriveRuntimeV2TerminalAcceptanceFacts } from "../../lib/runtime-v2/terminalFacts";
 import { runtimeV2UnityPlayModeUnavailable } from "../../lib/runtime-v2/unityPlayMode";
 import { runtimeV2ProviderAnswerText } from "../../lib/runtime-v2/providerAnswer";
-import { latestRuntimeV2WorkspaceChange } from "../../lib/runtime-v2/validationReceipt";
+import { comparableMutationVersion, deriveRuntimeV2WorkspaceNetChanges, latestRuntimeV2WorkspaceChange } from "../../lib/runtime-v2/validationReceipt";
+import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, validateRuntimeV2TurnTasksSubmission } from "../../lib/runtime-v2/turnTaskReceipt";
+import { isRuntimeV2ReadOnlyToolName } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { isReadOnlyShellInspectionToolCall } from "../../lib/repetitionGuard";
+import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
 
 const REPORT_PENDING_VALIDATION = "report_pending_validation";
@@ -105,28 +109,76 @@ function describePendingVerification(aggregate: TurnAggregateV1, language: "zh" 
   };
 }
 
+/** An inspection may leave a draft useful for manual handoff. It grants no acceptance credit. */
+function preservesHandoff(
+  aggregate: TurnAggregateV1,
+  command: RuntimeV2Command,
+  receipt: Extract<RuntimeV2Event, { type: "tool.completed" }>,
+): boolean {
+  if (receipt.status !== "succeeded" || (receipt.effectKind && receipt.effectKind !== "observation") ||
+      receipt.observedWorkspaceVersions?.length || receipt.observedWorkspaceRemovals?.length) return false;
+  const name = String(command.payload.toolName || "");
+  const args = (command.payload.arguments ?? {}) as Record<string, unknown>;
+  if (name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
+    const checklist = validateRuntimeV2TurnTasksSubmission(args);
+    return !receipt.evidence.length && checklist.ok && !checklist.tasks.some(task => task.status === "failed");
+  }
+  if (isReadOnlyShellInspectionToolCall(name, args)) return receipt.evidence.every(item => item.kind === "tool");
+  if (!isRuntimeV2ReadOnlyToolName(name)) return false;
+  if (receipt.receiptOrigin === "replayed") return !receipt.evidence.length;
+  // A read can introduce new facts, including drift without a workspace write.
+  const changes = deriveRuntimeV2WorkspaceNetChanges(aggregate);
+  return receipt.evidence.length > 0 && receipt.evidence.every(item => {
+    const path = normalizeValidationWorkspaceCwd(item.target, aggregate.turn.workspaceKey);
+    return item.kind === "source" && item.version && changes.some(change =>
+      change.status !== "unverified" && change.target === path && change.version === comparableMutationVersion(item.version));
+  });
+}
+
 function latestBoundaryProviderHandoff(aggregate: TurnAggregateV1): string {
   const latestMutationSequence = latestRuntimeV2WorkspaceChange(aggregate)?.sequence ?? -1;
-  const runId = aggregate.run?.identity.runId;
+  const run = aggregate.run?.identity;
+  if (!run) return "";
+  const commands = scheduledCommandsByKey(aggregate);
+  const inspections = new Map<string, string>();
+  let report: Extract<RuntimeV2Event, { type: "provider.responded" }> | undefined;
   for (let index = aggregate.events.length - 1; index >= 0; index -= 1) {
     const event = aggregate.events[index]!;
     if (event.sequence <= latestMutationSequence) break;
+    if ("run" in event && (event.run.runId !== run.runId || event.run.attemptId !== run.attemptId)) break;
     if (
-      event.type === "tool.completed" ||
       event.type === "validation.completed" ||
       event.type === "observation.recorded" ||
+      event.type === "guidance.admitted" ||
+      (event.type === "run.decision_recorded" && event.requestId !== aggregate.run?.blocker?.requestId) ||
+      (event.type === "command.completed" && event.status !== "succeeded") ||
       event.type === "subagent.completed" ||
+      event.type === "subagent.handoff_delivered" ||
       event.type === "run.started"
     ) {
       break;
     }
+    if (event.type === "tool.completed") {
+      const command = commands.get(event.idempotencyKey);
+      if (command?.kind !== "execute_tool" || !preservesHandoff(aggregate, command, event)) break;
+      inspections.set(String(command.payload.toolCallId), String(command.payload.toolName));
+      continue;
+    }
+    // Guidance or evidence arriving while a request was in flight also supersedes its draft.
+    if (report && event.type === "command.scheduled" && event.command.idempotencyKey === report.idempotencyKey) {
+      return sanitizeAssistantDisplayContent(runtimeV2ProviderAnswerText(aggregate, report)).trim().slice(0, 12_000);
+    }
     if (event.type !== "provider.responded") continue;
-    if (runId && event.run.runId !== runId) break;
-    const text = runtimeV2ProviderAnswerText(aggregate, event);
-    if (text) return sanitizeAssistantDisplayContent(text).trim().slice(0, 12_000);
-    if (event.result.toolCalls.length > 0) break;
-    if (event.result.actionReceipts?.length) continue;
-    break;
+    if (report) break;
+    const { toolCalls, actionReceipts, diagnostics } = event.result;
+    if (!toolCalls.length && !actionReceipts?.length) {
+      report = event;
+      continue;
+    }
+    if (diagnostics.some(item => item.code !== "repeated_action_rejected") ||
+        actionReceipts?.some(item => item.status !== "rejected") ||
+        toolCalls.some(call => inspections.get(call.id) !== call.name)) break;
+    inspections.clear();
   }
   return "";
 }

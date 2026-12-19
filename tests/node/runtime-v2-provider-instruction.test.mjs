@@ -12,6 +12,7 @@ const command = (mode, reason) => ({ kind: "request_model", payload: { mode,
 test("pending validation does not describe a rejected duplicate as a failed patch", () => {
   const instruction = providerModeInstruction(command("validate", "repeated_action_rejected"), "", surface);
   assert.match(instruction, /Verify the latest committed mutation/);
+  assert.match(instruction, /repeated action did not run/);
   assert.match(instruction, /finite validation tool/);
   assert.match(instruction, /Reads and ordinary shell actions remain available but do not replace validation/);
   assert.doesNotMatch(instruction, /Previous action made no progress|latest tool error or file snippet|smaller edit/);

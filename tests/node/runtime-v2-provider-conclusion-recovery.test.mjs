@@ -193,6 +193,39 @@ test("requests without an action or conclusion surface keep drafts internal", as
   }
 });
 
+test("an Execute or Validate draft stays live until admission and cannot survive abort or cleanup", async () => {
+  for (const mode of ["execute", "validate"]) {
+    const draft = completedStream();
+    await withStreamFixture("omlx", (_attempt, callbacks) => {
+      callbacks.onRequestDispatched?.()?.();
+      callbacks.onPublicText?.(draft.content);
+      return draft;
+    }, async fixture => {
+      const controller = new AbortController();
+      let cleanup;
+      try {
+        const result = await request.requestRuntimeV2ProviderOnce({
+          live: fixture.live, ports: fixture, command: { ...command(mode), idempotencyKey: mode },
+          tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object" } } }],
+          textEnvelope: false, toolChoice: null, signal: controller.signal,
+          deferPresentationCleanup: finish => { cleanup = finish; },
+        });
+        assert.equal(result.canConcludeWithProse, false);
+        assert.equal(result.withheldReason, undefined, "admission has not happened yet");
+        assert.equal(getCapsuleLiveActivitySnapshot()[0]?.publicCommentary, draft.content);
+        assert.equal(typeof cleanup, "function");
+        if (mode === "validate") controller.abort();
+        else cleanup();
+        assert.deepEqual(getCapsuleLiveActivitySnapshot(), []);
+        cleanup();
+        assert.deepEqual(getCapsuleLiveActivitySnapshot(), []);
+      } finally {
+        controller.abort();
+      }
+    });
+  }
+});
+
 test("native tool commentary survives transport completion until the command settles", async () => {
   const commentary = "I will inspect the entry point before making changes.";
   await withStreamFixture("omlx", (_attempt, callbacks) => {
@@ -337,6 +370,29 @@ test(`${surface} cold requests preserve decision provenance and carry the shared
   });
 });
 }
+
+test("closed tool surfaces carry the same reply decision into the live state, ledger and log", async () => {
+  for (const [mode, extra, expected] of [
+    ["execute", {}, "awaiting_execution_evidence"],
+    ["validate", {}, "awaiting_verification"],
+    ["execute", { conclusionKind: "read_only" }, undefined],
+    ["conclude", {}, undefined],
+  ]) {
+    await withStreamFixture("ollama", completedStream, async fixture => {
+      const logs = [];
+      fixture.logStoreEvent = (event, data) => { if (event === "runtime_v2_provider_result") logs.push(data); };
+      const result = await emptySurface.requestRuntimeV2ProviderWithEmptySurface({
+        ports: fixture, command: command(mode, extra), signal: new AbortController().signal,
+      });
+      assert.equal(result.withheldReason, expected);
+      assert.equal("canConcludeWithProse" in result, false);
+      assert.equal(logs.length, 1);
+      assert.equal(logs[0].withheldReason, expected);
+      assert.equal(logs[0].responseChars, completedStream().content.length);
+      assert.equal(fixture.live.latestVisibleText, expected ? "" : completedStream().content);
+    });
+  }
+});
 
 test("empty-surface live request retries as a complete answer and includes the failed draft", async () => {
   await withStreamFixture("omlx", (attempt) => attempt === 1 ? truncatedStream() : completedStream(), async (fixture, calls) => {

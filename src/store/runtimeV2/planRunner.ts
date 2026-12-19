@@ -7,6 +7,7 @@ import { runtimeV2CheckpointWriteFailureReason } from "../../lib/runtime-v2/chec
 import { bootstrapRuntimeV2Plan } from "./planBootstrap";
 import { executeReadOnlyPlanTool, settlePlanTool } from "./planEvidencePort";
 import { requestPlanModel } from "./planProviderPort";
+import { withRuntimeV2BudgetSnapshot } from "./contextBudgetRefresh";
 import {
   derivePlanAdmissionRejectionRecovery,
   handleRuntimeV2PlanProviderAdmissionRejection,
@@ -221,6 +222,7 @@ export async function runSubmitRuntimeV2Plan(
         const recoveredResponse = recoveredQuestion?.result ?? recoveredSubmission?.result;
         if (!recoveredResponse && !await waitForPlanProviderRetry({ aggregate: ledger.snapshot()!, deadlineAt,
           recoveryStartedAt: recovery?.startedAt, signal: input.context.abortCtrl.signal })) continue;
+        if (!recoveredResponse) input = withRuntimeV2BudgetSnapshot(input);
         response = recoveredResponse ? { ...recoveredResponse,
           advertisedToolNames: recoveredResponse.toolCalls.map(call => call.name), transport: effectiveTransport,
         } : await requestPlanModel({

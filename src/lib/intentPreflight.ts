@@ -170,10 +170,16 @@ export function normalizePreflightResult(
   if (candidate.needsUserChoice && !question) return invalid("question");
   const implementation = operation === "file_modify";
   const targets = candidate.conditionalTargets;
-  if (implementation && Array.isArray(targets) && targets.length &&
-      targets.every(path => typeof path === "string" && path.trim() && currentInput.includes(path)) &&
-      required.every(cap => cap === "workspace_read" || cap === "workspace_write")) {
+  const workspaceOnly = implementation && required.every(cap => cap === "workspace_read" || cap === "workspace_write");
+  const namedInRequest = (path: unknown) => typeof path === "string" && path.trim() && currentInput.includes(path);
+  if (workspaceOnly && Array.isArray(targets) && targets.length && targets.every(namedInRequest)) {
     semantic.conditionalTargets = [...new Set<string>(targets)];
+  }
+  const documents = candidate.documentTargets;
+  if (workspaceOnly && semantic.workType === "implement" && !planContinuation && !candidate.continueInvestigation &&
+      !semantic.conditionalTargets && currentInput.trim() && Array.isArray(documents) && documents.length &&
+      documents.every(path => path === null || namedInRequest(path))) {
+    semantic.documentTargets = documents;
   }
   const forbidden = semantic.forbiddenCapabilities;
   const explicitPolicy = explicitIntent ? getIntentPolicy(explicitIntent).toolPolicy : undefined;
@@ -377,6 +383,7 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
     'Only explicit bans belong in forbiddenCapabilities. Put "ask before" requests in approvalRequiredCapabilities. MAIN handles consent at execution.',
     "Select plan only for a requested plan or revision and quote the request in top-level planRequestExcerpt. Use canvas for requested interactive visuals.",
     'If the user makes an edit conditional on file contents and allows no change, list the exact user paths in top-level "conditionalTargets":["file path"].',
+    'Only if the entire requested change is standalone prose, with no code, data, configuration, commands or separate checks required, include top-level "documentTargets" with one exact user path per document (null for an unspecified filename). Omit when uncertain.',
     'If the user must choose between named targets, include top-level "clarification":{"kind":"target_ambiguity","field":"target","evidence":"exact excerpt","choices":["A","B"],"question":"..."}.',
     ...(params.previousInvestigation ? [
       'Set top-level "continueInvestigation" to true to implement findings from previousInvestigation, otherwise false. Recheck findings.',

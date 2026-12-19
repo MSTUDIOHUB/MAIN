@@ -57,6 +57,7 @@ const authorization = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/execu
 const providerPort = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderPort.ts"));
 const toolPort = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionToolPort.ts"));
 const providerHistory = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderHistory.ts"));
+const { pendingCapsuleReply } = loadTs(path.join(workspaceRoot, "src/lib/capsuleModelFeedback.ts"));
 const batchBudget = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionBatchReadBudget.ts"));
 const providerToolSurface = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/providerToolSurface.ts"));
 const contextTrim = loadTs(path.join(workspaceRoot, "src/lib/contextTrim.ts"));
@@ -280,13 +281,61 @@ test("an Execute draft containing a Canvas diagram stays pending and logs length
     const [row] = f.logs.filter(entry => entry.event === "runtime_v2_provider_result");
     assert.equal(row.data.responseChars, content.length);
     assert.equal(row.data.visibleChars, 0);
+    assert.equal(row.data.withheldReason, "awaiting_execution_evidence");
     assert.doesNotMatch(JSON.stringify(row.data), /框架关系图|present_canvas/);
     const { aggregate } = f.getCheckpoint();
+    assert.deepEqual(pendingCapsuleReply(aggregate, "zh"), {
+      commandKey: row.data.commandKey, statusTitle: "回复暂未发布，尚未确认执行结果",
+    });
     assert.equal(aggregate.events.some(event => event.type === "turn.completed"), false);
     assert.ok(aggregate.events.some(event => event.type === "soft_signal.observed" && event.signal === "no_tool_call"));
   } finally {
     streaming.streamChatCompletion = originalStream;
   }
+});
+
+test("validation logs distinguish pending prose from empty, diagnostic and tool responses", async () => {
+  const originalStream = streaming.streamChatCompletion;
+  const read = { id: "inspect", type: "function", function: { name: "read_file", arguments: '{"path":"src/example.ts"}' } };
+  try {
+    for (const [content, extra, expected] of [
+      ["PRIVATE_REPORT", {}, "awaiting_verification"],
+      ["", {}, undefined],
+      ["PRIVATE_REPORT", { protocolViolation: "native_tool_calls_invalid" }, undefined],
+      ["PRIVATE_REPORT", { finishReason: "tool_calls", toolCalls: [read] }, undefined],
+    ]) {
+      streaming.streamChatCompletion = async () => ({
+        content, semanticContent: content, finishReason: "stop", toolCalls: [], ...extra,
+      });
+      const f = createTightExecuteFixture({ objective: "Fix the mapping and test it." });
+      await f.controller.admit({
+        turn: f.turn, run: f.run, strategy: "execute", objective: f.objective, initialPhase: "validating",
+        completionRequirement: { kind: "workspace_change" }, constraints: [], acceptanceCriteria: ["Test the mapping"],
+      });
+      await f.controller.driveOnce();
+      const row = f.logs.find(entry => entry.event === "runtime_v2_provider_result").data;
+      assert.equal(row.visibleChars, 0);
+      assert.equal(row.withheldReason, expected);
+      assert.equal("withheldReason" in row, !!expected);
+      assert.doesNotMatch(JSON.stringify(row), /PRIVATE_REPORT/);
+      const restored = runtime.normalizeRuntimeV2Checkpoint(JSON.parse(JSON.stringify(f.getCheckpoint())), f.turn);
+      const event = restored.aggregate.events.find(item => item.type === "provider.responded");
+      assert.equal(event.result.withheldReason, expected);
+      assert.deepEqual(pendingCapsuleReply(restored.aggregate, "en"), expected
+        ? { commandKey: row.commandKey, statusTitle: "Reply on hold until required checks are complete" }
+        : undefined);
+    }
+  } finally {
+    streaming.streamChatCompletion = originalStream;
+  }
+});
+
+test("accepted prose has no withholding reason", () => {
+  const f = createTightExecuteFixture();
+  const result = { visibleText: "Verification passed.", toolCalls: [], diagnostics: [] };
+  const reason = providerHistory.rememberRuntimeV2ProviderResult(f.ports, result, { payload: { mode: "validate" } }, [], true);
+  assert.equal(reason, undefined);
+  assert.equal(f.live.latestVisibleText, result.visibleText);
 });
 
 const readBatchScenarios = [
@@ -926,6 +975,140 @@ test("a covered pending read restores its budgeted receipt without another file 
     assert.equal(missing.status, "blocked");
     assert.equal(missing.failureReasonCode, "reserved_read_receipt_unavailable");
     assert.deepEqual(reads, [cachedPath]);
+  } finally {
+    streaming.streamChatCompletion = originalStream;
+    toolExecutor.executeTool = originalExecute;
+    authorization.authorizeToolForCurrentTurn = originalAuthorize;
+  }
+});
+
+test("provider and tool ports deliver a document readback and keep the complete natural answer", async () => {
+  const preflight = loadTs("src/store/runtimeV2/executionMutationPreflight.ts");
+  const originalPrepare = preflight.prepareRuntimeV2Mutation;
+  const originalStream = streaming.streamChatCompletion;
+  const originalExecute = toolExecutor.executeTool;
+  const originalAuthorize = authorization.authorizeToolForCurrentTurn;
+  const path = "Docs/guide.md";
+  const content = "# Usage\nSee the manual 🚀\n";
+  const version = "sha256-" + crypto.createHash("sha256").update(content).digest("hex");
+  const report = "稿".repeat(1339);
+  const prompts = [];
+  const actions = [
+    ["write_file", { path, content }],
+    ["update_tasks", { tasks: [{ title: "Write the guide", status: "completed", kind: "change", targets: [path] },
+      { title: "Check the guide", status: "completed", kind: "verify" }] }],
+    ["read_file", { path, view: "source" }],
+  ];
+  streaming.streamChatCompletion = async messages => {
+    const action = actions[prompts.length];
+    prompts.push(messages.map(item => item.content).join("\n"));
+    if (!action) return { content: report, semanticContent: report, finishReason: "stop", toolCalls: [], diagnostics: [] };
+    const [name, args] = action;
+    return { content: "", semanticContent: "", finishReason: "tool_calls", diagnostics: [],
+      toolCalls: [{ id: name + "-1", type: "function", function: { name, arguments: JSON.stringify(args) } }] };
+  };
+  authorization.authorizeToolForCurrentTurn = async () => ({ allowed: true });
+  preflight.prepareRuntimeV2Mutation = async () => ({ allowed: true, writeFileTarget: { path, exists: false } });
+  toolExecutor.executeTool = async (name, args) => {
+    assert.equal(args.path, path);
+    if (name === "write_file") return JSON.stringify({ success: true, changedPaths: [path],
+      mutationVersions: [{ path, version, previousVersion: "deleted" }] });
+    assert.equal(name, "read_file");
+    return readFileWindow.ensureVersionedReadFileResultForModel(path, content, version);
+  };
+  try {
+    const f = createTightExecuteFixture({ objective: "Write a usage guide at " + path });
+    await f.controller.admit({ turn: f.turn, run: f.run, strategy: "execute", objective: f.objective,
+      completionRequirement: { kind: "workspace_change", documentTargets: [path] }, constraints: [],
+      acceptanceCriteria: [f.objective], acceptanceEvidenceRequirements: [null], initialPhase: "acting" });
+    for (const [name] of actions) {
+      await f.controller.driveOnce();
+      assert.equal(f.getCheckpoint().aggregate.pendingToolCalls[0]?.name, name);
+      await f.controller.driveOnce();
+      const event = f.getCheckpoint().aggregate.events.findLast(item => item.type === "tool.completed");
+      assert.equal(event?.status, "succeeded", JSON.stringify(event));
+      if (name === "write_file") await f.controller.changePhase("validating", "mutation_committed");
+    }
+    assert.match(prompts[2], /read_file.*Docs\/guide.md/);
+    assert.doesNotMatch(prompts[2], /revise the list with update_tasks/);
+    await f.controller.driveOnce();
+    const { aggregate } = f.getCheckpoint();
+    const row = f.logs.findLast(entry => entry.event === "runtime_v2_provider_result").data;
+    assert.equal(row.visibleChars, report.length);
+    assert.equal(row.withheldReason, undefined);
+    assert.equal(runtime.latestRuntimeV2ProviderConclusionText(aggregate), report);
+    assert.equal(runtime.deriveRuntimeV2TerminalAcceptanceFacts(aggregate).documentReadbackVerified, true);
+    assert.equal(aggregate.events.some(event => event.type === "validation.completed"), false);
+  } finally {
+    streaming.streamChatCompletion = originalStream;
+    toolExecutor.executeTool = originalExecute;
+    authorization.authorizeToolForCurrentTurn = originalAuthorize;
+    preflight.prepareRuntimeV2Mutation = originalPrepare;
+  }
+});
+
+test("a post-load probe changes the next provider request and future reads without resizing the admitted read", async () => {
+  const { computeRuntimeContextBudget } = loadTs("src/lib/runtimeContextBudget.ts");
+  const { createRuntimeV2BudgetRefresh } = loadTs("src/store/runtimeV2/contextBudgetRefresh.ts");
+  const originalStream = streaming.streamChatCompletion;
+  const originalExecute = toolExecutor.executeTool;
+  const originalAuthorize = authorization.authorizeToolForCurrentTurn;
+  const available_bytes = 7.5 * 1024 ** 3;
+  const cold = computeRuntimeContextBudget({ configuredContextLimit: 20480, modelLoaded: false, availableMemoryBytes: available_bytes });
+  const f = createTightExecuteFixture({ objective: "Inspect both files and compare the two classes.", budget: cold });
+  let release;
+  const memory = new Promise(resolve => { release = resolve; });
+  let probes = 0;
+  const config = f.getState().config;
+  f.ports.context.contextBudgetRefresh = createRuntimeV2BudgetRefresh({
+    config, budget: cold, signal: f.ports.context.abortCtrl.signal, turnId: f.turn.turnId,
+    runId: f.run.runId, logStoreEvent: f.ports.logStoreEvent,
+  }, {
+    getSystemMemory: () => memory,
+    requestJson: async () => {
+      probes++;
+      return { models: [{ name: config.local.model, context_length: 131072 }] };
+    },
+  });
+  const dispatches = [];
+  const readCaps = [];
+  streaming.streamChatCompletion = async (_messages, settings, _callbacks, _signal, _tools, maxOutputTokens) => {
+    dispatches.push([settings.contextLimit, maxOutputTokens]);
+    const id = dispatches.length;
+    return {
+      content: "", semanticContent: "", visibleText: "", finishReason: "tool_calls", diagnostics: [],
+      toolCalls: [{ id: "read-" + id, type: "function", function: { name: "read_file",
+        arguments: JSON.stringify({ path: "Assets/File" + id + ".cs", view: "source" }) } }],
+    };
+  };
+  authorization.authorizeToolForCurrentTurn = async () => ({ allowed: true, reason: null });
+  toolExecutor.executeTool = async (name, args) => {
+    assert.equal(name, "read_file");
+    if (!args.__raw) readCaps.push(args.max_chars);
+    return makeLosslessReadPayload(args.path, args.__raw ? undefined : args.max_chars);
+  };
+  try {
+    await f.controller.admit({
+      turn: f.turn, run: f.run, strategy: "execute", objective: f.objective,
+      constraints: [], acceptanceCriteria: ["Inspect both classes"], initialPhase: "observing",
+    });
+    await f.controller.driveOnce();
+    const first = f.getCheckpoint().aggregate.pendingToolCalls[0].admittedReadWindowChars;
+    assert.equal(probes, 1);
+    release({ available_bytes, pressure_level: "normal" });
+    await new Promise(resolve => setImmediate(resolve));
+    await f.controller.driveOnce();
+    assert.deepEqual(readCaps, [first]);
+    assert.equal(f.logs.some(row => row.event === "runtime_v2_context_budget_refreshed"), false);
+    await f.controller.driveOnce();
+    const second = f.getCheckpoint().aggregate.pendingToolCalls[0].admittedReadWindowChars;
+    await f.controller.driveOnce();
+    assert.deepEqual(dispatches, [[20480, 4096], [49152, 9830]]);
+    assert.deepEqual(readCaps, [first, second]);
+    assert.ok(second > first);
+    assert.equal(f.ports.context.runtimeContextBudget, cold);
+    assert.equal(probes, 1);
+    assert.equal(f.logs.filter(row => row.event === "runtime_v2_context_budget_refreshed").length, 1);
   } finally {
     streaming.streamChatCompletion = originalStream;
     toolExecutor.executeTool = originalExecute;

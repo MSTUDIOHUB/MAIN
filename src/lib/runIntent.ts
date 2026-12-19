@@ -116,6 +116,8 @@ export interface SemanticTaskIntent {
   answerFormat: typeof SEMANTIC_ANSWER_FORMATS[number];
   /** Named files whose current contents can settle a conditional edit. */
   conditionalTargets?: readonly string[];
+  /** Standalone prose deliverables. A null entry leaves the filename to the author. */
+  documentTargets?: readonly (string | null)[];
   requiredCapabilities: readonly SemanticCapability[];
   forbiddenCapabilities: readonly SemanticCapability[];
   /** Current request requires human approval for each matching invocation. */

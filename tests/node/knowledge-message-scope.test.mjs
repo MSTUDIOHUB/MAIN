@@ -354,6 +354,7 @@ test("a manually selected engine manual reaches read-only API questions, Chat, E
     "./runtimeV2/planRunner": { runSubmitRuntimeV2Plan: returnContext },
     "./runtimeV2/workspaceReadRunner": { runSubmitRuntimeV2WorkspaceRead: returnContext },
     "./runtimeV2/submissionContext": { withRuntimeV2ContextBudget: context => context },
+    "./runtimeV2/contextBudgetRefresh": { createRuntimeV2BudgetRefresh: () => undefined },
     "./runtimeV2/intentClarification": { handleRuntimeV2IntentClarification: async () => null },
     "./prepareKnowledgeContext": { prepareKnowledgeContext },
     "../lib/contextTrim": { estimateMessagesTokens: () => 0 },

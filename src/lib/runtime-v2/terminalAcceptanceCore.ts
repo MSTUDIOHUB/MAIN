@@ -2,6 +2,7 @@ import { workspacePathsReferToSameFile } from "../workspacePaths";
 import { canonicalJson } from "../canonicalJson";
 import { unityCommandArguments, unityValidationInvocation } from "../unityValidation";
 import type { TurnAggregateV1 } from "./aggregate";
+import { verifiedDirectDocumentReadbackSequence } from "./documentReadback";
 import type { RuntimeV2Event } from "./events";
 import {
   deriveRuntimeV2ExecutionContract,
@@ -27,7 +28,6 @@ import {
   runtimeV2UnityCompilationValidationFallback,
   unityCompilerLocation,
   unityCompilationMessage,
-  unityValidationHasObservedDrift,
   type UnityCompilationResult,
   unresolvedUnityEditorCheck,
 } from "./unityCompilation";
@@ -38,6 +38,7 @@ import {
   runtimeV2DeliveredWorkspacePaths,
   runtimeV2ValidationBoundaryMatchesCurrent,
   runtimeV2WorkspaceChangeReceipts,
+  runtimeV2ValidationHasObservedDrift,
 } from "./validationReceipt";
 
 export interface RuntimeV2TerminalUnityCheckFact {
@@ -74,6 +75,7 @@ export interface RuntimeV2TerminalAcceptanceFacts {
   readonly hasApprovedWorkPlan: boolean;
   readonly hasExecutionContract: boolean;
   readonly isManualVerification: boolean;
+  readonly documentReadbackVerified: boolean;
   readonly deliveredFiles: readonly string[];
   readonly plannedTargets: readonly string[];
   readonly missingTargets: readonly string[];
@@ -170,7 +172,7 @@ function playModeVerdict(
   if (declared.length ? declared.some(check => check.status === "failed") : attempts.some(event => !event.passed)) return "failed";
   if (declared.some(check => check.status !== "passed") || !runtimeV2UnityPlayModeCovered(state)) return "unverified";
   return attempts.every(event => event.passed && !event.failureKind && event.evidence.some(item => item.kind === "validation") &&
-    !unityValidationHasObservedDrift(state, event.validatedMutationVersions ?? [])) ? "passed" : "unverified";
+    !runtimeV2ValidationHasObservedDrift(state, event.validatedMutationVersions ?? [])) ? "passed" : "unverified";
 }
 
 export function deriveRuntimeV2TerminalAcceptanceCore(
@@ -293,7 +295,7 @@ export function deriveRuntimeV2TerminalAcceptanceCore(
   for (const check of [deriveUnityCompilation(aggregate), deriveUnityShaderImport(aggregate)]) {
     if (!check) continue;
     const result = check.receipt?.result;
-    const drifted = (result?.status === "passed" || result?.status === "failed") && unityValidationHasObservedDrift(aggregate,
+    const drifted = (result?.status === "passed" || result?.status === "failed") && runtimeV2ValidationHasObservedDrift(aggregate,
       deriveRuntimeV2ValidationBoundary(aggregate, check.targets).validatedMutationVersions);
     const status = drifted ? "pending" : result?.status ?? "pending";
     let compilerChecks: RuntimeV2TerminalUnityCheckFact["compilerChecks"];
@@ -399,6 +401,7 @@ export function deriveRuntimeV2TerminalAcceptanceCore(
         !reviewLedger.breaksAcceptance;
 
   const core: RuntimeV2TerminalAcceptanceCore = {
+    documentReadbackVerified: verifiedDirectDocumentReadbackSequence(aggregate) >= 0,
     hasApprovedWorkPlan,
     hasExecutionContract,
     isManualVerification,

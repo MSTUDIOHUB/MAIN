@@ -95,7 +95,8 @@ export async function requestPlanModel(input: {
     input.submissionRepairPending || isPlanSubmissionStage(input.stage)
   );
   const budget = input.context.runtimeContextBudget;
-  const settings = deriveBudgetedStreamSettings(input.get().config, budget);
+  const config = input.get().config;
+  const settings = deriveBudgetedStreamSettings(config, budget);
   const openAiCloudChat = isOpenAiCloudChatCompletions(settings);
   const useJsonObject = prefersJsonObjectStructuredOutput(settings);
   const requestedTransport = submissionStage && (!input.submissionRepairPending || input.explicitFallback)
@@ -254,7 +255,7 @@ export async function requestPlanModel(input: {
         })
       : projectPlanSkillGuidance(unboundedRequestMessages);
     const requestMetrics = planRequestMetrics({ messages: requestMessages, tools: offeredTools, responseFormat });
-    const requestTokenBudget = Math.max(2_048, Math.ceil(requestMetrics.promptChars / 4) + (maxOutputTokens || 4_096));
+    const requestTokenBudget = Math.max(2_048, requestMetrics.estimatedInputTokens + (maxOutputTokens || 4_096));
     activity.setContext(buildCapsuleModelActivityContext({
       aggregate: input.ledger.snapshot(),
       messages: requestMessages,
@@ -302,7 +303,7 @@ export async function requestPlanModel(input: {
       reasoningOnlyTimeoutMs: reasoningOnlyTimeoutMs ?? null,
     });
     const streamOutcome = await executePlanProviderStream({
-      config: input.get().config,
+      config,
       contextLimit: budget?.contextLimit,
       requestTokenBudget,
       parentRunId: input.run.runId,
@@ -397,6 +398,9 @@ export async function requestPlanModel(input: {
         structuredResponseAdapted: !!structuredCandidate,
       }),
     });
+    if (!providerNormalized.diagnostics.length && providerNormalized.toolCalls.some(call => call.name !== SUBMIT_WORK_PLAN_TOOL_NAME)) {
+      void input.context.contextBudgetRefresh?.afterResponse(config);
+    }
     const normalizedCalls = normalizeRuntimeV2ProviderToolCalls(providerNormalized.toolCalls, planTools, input.context.runWorkspace);
     const normalized: RuntimeV2NormalizedProviderResult = { ...providerNormalized, toolCalls:
       canAskPlanQuestions && advertisedToolNames.includes(SUBMIT_WORK_PLAN_TOOL_NAME)

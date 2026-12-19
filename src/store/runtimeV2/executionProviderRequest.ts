@@ -121,8 +121,12 @@ export async function requestRuntimeV2ProviderOnce(
   let deferred = false;
   try {
     const result = await withRuntimeV2GameViewFallback(input.ports, input.command, input.signal, () => performRuntimeV2ProviderRequest(input, activity));
+    // Keep streamed text until the command commits its presentation decision.
+    // Only admission can say why a reply was withheld.
+    const awaitingAdmission = (input.command.payload.mode === "execute" || input.command.payload.mode === "validate") &&
+      !result.canConcludeWithProse && !result.toolCalls.length && !result.diagnostics.length && result.visibleText?.trim();
     if (input.deferPresentationCleanup && !input.signal.aborted && !input.textEnvelope &&
-        runtimeV2PublicProgressCommentary(result)) {
+        (awaitingAdmission || runtimeV2PublicProgressCommentary(result))) {
       input.deferPresentationCleanup(activity.finish);
       deferred = true;
     }
@@ -479,7 +483,7 @@ async function performRuntimeV2ProviderRequest(
     input.live.latestProviderRequestSkillGuidanceWindows = [];
     return { ...input.preparedRead, nextRequestReadBudget };
   }
-  const requestTokenBudget = Math.max(2_048, Math.ceil(approximateMessageChars / 4) + maxOutputTokens);
+  const requestTokenBudget = Math.max(2_048, estimatedInputTokens + maxOutputTokens);
   const logRequestTiming = runtimeV2ProviderTimingLogger(input.command, input.textEnvelope, input.ports.logStoreEvent);
   activity.setContext(buildCapsuleModelActivityContext({
     aggregate,
@@ -731,6 +735,10 @@ async function performRuntimeV2ProviderRequest(
   const providerResult = result.providerAssistantReplay && !outputTruncated
     ? { ...normalized, providerAssistantReplay: result.providerAssistantReplay }
     : normalized;
+  if (!input.signal.aborted && !normalized.diagnostics.length &&
+      (normalized.toolCalls.length || (!canConcludeWithProse && normalized.visibleText?.trim()))) {
+    void input.ports.context.contextBudgetRefresh?.afterResponse(state.config);
+  }
   input.ports.logStoreEvent("runtime_v2_provider_normalized_shape", {
     turnId: input.command.run.turnId, runId: input.command.run.runId,
     mode: input.command.payload.mode,

@@ -108,7 +108,8 @@ export interface RuntimeV2RunIdentity {
 
 export type RuntimeV2CompletionRequirement =
   | { readonly kind: "workspace_change"; readonly conditionalTargets?: readonly string[]; readonly editorDiagnostics?: true; readonly waitForEditorVerification?: true; readonly avoidUnityEditor?: true; readonly requireUnityEditor?: true;
-      readonly repairCompilation?: true; readonly fixedChangeScope?: true }
+      readonly repairCompilation?: true; readonly fixedChangeScope?: true;
+      readonly documentTargets?: readonly (string | null)[] }
   | { readonly kind: "requested_operation"; readonly channel: "command" | "external";
       readonly exactCommand?: string; readonly toolName?: string; readonly action?: string }
   | { readonly kind: "requested_operation"; readonly channel: "network";
@@ -297,6 +298,8 @@ export interface RuntimeV2ProviderDiagnostic {
 export interface RuntimeV2NormalizedProviderResult {
   readonly visibleText?: string;
   readonly commentary?: string;
+  /** Set by MAIN at admission for display only. Never contributes evidence. */
+  readonly withheldReason?: "awaiting_verification" | "awaiting_execution_evidence";
   readonly toolCalls: readonly RuntimeV2NormalizedToolCall[];
   readonly diagnostics: readonly RuntimeV2ProviderDiagnostic[];
   /** Provider-only continuation for this response's existing event owner. */

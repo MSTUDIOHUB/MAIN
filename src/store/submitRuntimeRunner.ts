@@ -16,6 +16,7 @@ import { runSubmitRuntimeV2Execute } from "./runtimeV2/executeRunner";
 import { runSubmitRuntimeV2Plan } from "./runtimeV2/planRunner";
 import { runSubmitRuntimeV2WorkspaceRead } from "./runtimeV2/workspaceReadRunner";
 import { withRuntimeV2ContextBudget } from "./runtimeV2/submissionContext";
+import { createRuntimeV2BudgetRefresh } from "./runtimeV2/contextBudgetRefresh";
 import { handleRuntimeV2IntentClarification } from "./runtimeV2/intentClarification";
 import { prepareKnowledgeContext } from "./prepareKnowledgeContext";
 import { estimateMessagesTokens } from "../lib/contextTrim";
@@ -123,6 +124,10 @@ export async function runSubmitRuntime(
   if (hasWorkspaceManual) input.context.preparedChatAnswer?.dispose?.();
   const runtimeContext = {
     ...budgetedContext,
+    contextBudgetRefresh: createRuntimeV2BudgetRefresh({
+      config: runtimeConfig, budget: runtimeContextBudget, signal: input.context.abortCtrl.signal,
+      turnId: input.context.turnId, runId: input.context.harnessRunId, logStoreEvent: input.logStoreEvent,
+    }, { getSystemMemory: refreshModelLaneMemorySnapshot }),
     knowledgeContext,
     skillCatalog,
     ...(hasWorkspaceManual ? { preparedChatAnswer: undefined, preparedWorkspaceRead: undefined } : {}),

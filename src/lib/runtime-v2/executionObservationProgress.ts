@@ -2,6 +2,7 @@ import { extractReadFileWindowMetadata, recordReadWindowCoverage } from "../read
 import type { TurnAggregateV1 } from "./aggregate";
 import { scheduledCommandsByKey } from "./executionContract";
 import { runtimeV2ToolMayChangeWorkspace } from "./toolReceipt";
+import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "./turnTaskReceipt";
 import { hasRuntimeV2ValidationVerdict } from "./validationAttempt";
 import { comparableMutationVersion } from "./validationReceipt";
 import { validationKey } from "./validationRetry";
@@ -27,7 +28,8 @@ export function runtimeV2NovelExecutionObservationSequences(state: TurnAggregate
   };
   for (const event of state.events) {
     if ("run" in event && event.run.runId !== state.run?.identity.runId) continue;
-    if (event.type === "tool.completed" && event.receiptOrigin === "replayed") continue;
+    if (event.type === "tool.completed" && (event.receiptOrigin === "replayed" ||
+        commands.get(event.idempotencyKey)?.payload.toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME)) continue;
     if (event.type === "validation.completed") {
       // Timings and receipt ids change on every run, even for the same check.
       if (hasRuntimeV2ValidationVerdict(event)) {
