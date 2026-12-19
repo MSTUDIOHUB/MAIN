@@ -50,6 +50,24 @@ function ruleFor(path: string) {
   return rules.find(rule => rule.sources.test(path.toLowerCase()));
 }
 
+const UNITY_COMPILED_OR_IMPORTED_ASSET_RE =
+  /\.(?:shader|cginc|hlsl|asmdef|asmref|unity|prefab|uxml|uss)$/i;
+const PROJECT_VALIDATION_MANIFEST_NAME_RE =
+  /^(?:package\.json|tsconfig(?:\.[^/]+)?\.json|Cargo\.toml|go\.mod|pyproject\.toml|pytest\.ini|pom\.xml|build\.gradle(?:\.kts)?|Package\.swift|pubspec\.yaml|Gemfile|composer\.json)$/i;
+const DOTNET_PROJECT_MANIFEST_RE = /\.(?:csproj|fsproj|vbproj|slnx?)$/i;
+
+/** Return true when a workspace path belongs to an executable/compiled language,
+ * Unity compiled/imported asset, or build/test manifest that requires validation. */
+export function hasExecutableLanguageValidationRule(path: string): boolean {
+  const normalized = String(path || "").replace(/\\/g, "/").trim();
+  if (!normalized) return false;
+  if (ruleFor(normalized)) return true;
+  if (UNITY_COMPILED_OR_IMPORTED_ASSET_RE.test(normalized)) return true;
+  const basename = normalized.slice(normalized.lastIndexOf("/") + 1);
+  return PROJECT_VALIDATION_MANIFEST_NAME_RE.test(basename) ||
+    DOTNET_PROJECT_MANIFEST_RE.test(basename);
+}
+
 function isUnitySource(path: string): boolean {
   return /(?:^|\/)(?:Assets|Packages)\//i.test(path);
 }

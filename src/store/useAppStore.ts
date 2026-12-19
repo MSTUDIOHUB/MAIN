@@ -1420,12 +1420,14 @@ export interface AppState {
   // Sessions — nested by workspace path
   sessionsByWorkspace: Record<string, Session[]>;
   workspaces: WorkspaceEntry[];
+  workspaceGitStatusVersion: Record<string, number>;
   activeSessionByWorkspace: Record<string, number | null>;
   runtimeBySessionKey: Record<string, SessionRuntimeState>;
   currentWorkspace: string;
   selectedWorkspace: string;
   currentSessionId: number | null;
   addWorkspaceEntry: (path: string) => void;
+  bumpWorkspaceGitStatusVersion: (workspacePath: string) => void;
   setWorkspacePinned: (path: string, pinned: boolean) => void;
   removeWorkspaceEntry: (path: string) => void;
   getCurrentSessionKey: () => string | null;
@@ -9825,6 +9827,7 @@ export const useAppStore = create<AppState>()(
   // Sessions — nested by workspace
   sessionsByWorkspace: defaultSessionsByWorkspace,
   workspaces: [],
+  workspaceGitStatusVersion: {},
   activeSessionByWorkspace: {},
   runtimeBySessionKey: {},
   currentWorkspace: "",
@@ -9854,6 +9857,16 @@ export const useAppStore = create<AppState>()(
         },
       };
     });
+  },
+  bumpWorkspaceGitStatusVersion: (workspacePath) => {
+    const normalizedPath = String(workspacePath || "").trim();
+    if (!normalizedPath) return;
+    set((state) => ({
+      workspaceGitStatusVersion: {
+        ...state.workspaceGitStatusVersion,
+        [normalizedPath]: (state.workspaceGitStatusVersion[normalizedPath] || 0) + 1,
+      },
+    }));
   },
   setWorkspacePinned: (path, pinned) => {
     set((state) => ({
@@ -11321,6 +11334,7 @@ export const useAppStore = create<AppState>()(
       mcpToolServerMap: {},
       sessionsByWorkspace: {},
       workspaces: [],
+      workspaceGitStatusVersion: {},
       activeSessionByWorkspace: {},
       runtimeBySessionKey: {},
       selectedWorkspace: "",

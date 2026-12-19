@@ -155,11 +155,27 @@ export function deriveRuntimeV2ProviderEffectFacts(
   const workspaceReads = new Set<string>();
   let workspaceMayHaveChanged = writes.size > 0;
   let latestWorkspaceCommand: RuntimeV2ProviderEffectFacts["latestWorkspaceCommand"];
-  const invalidateWorkspaceReads = () => {
+  const invalidateWorkspaceReads = (
+    verifiedUnchanged?: readonly { readonly target: string; readonly version: string }[],
+  ) => {
     latestWorkspaceCommand = undefined;
     workspaceMayHaveChanged = true;
-    for (const id of workspaceReads) invalidatedSourceReadToolCallIds.add(id);
-    workspaceReads.clear();
+    for (const id of [...workspaceReads]) {
+      const fact = sourceReadVersionsByToolCallId.get(id);
+      const effectiveVersion = fact?.laterWriteVersion || fact?.version;
+      const stillUnchanged = Boolean(
+        verifiedUnchanged?.length &&
+        fact &&
+        effectiveVersion &&
+        verifiedUnchanged.some(entry =>
+          entry.version === effectiveVersion &&
+          workspacePathsReferToSameFile(entry.target, fact.target)
+        ),
+      );
+      if (stillUnchanged) continue;
+      invalidatedSourceReadToolCallIds.add(id);
+      workspaceReads.delete(id);
+    }
     replayedSourceReceiptCountSinceMutation = 0;
   };
   const correctiveReplayTargetsByToolCallId =
@@ -209,6 +225,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
         // restoring a checkpoint written by the old unexecuted-action bug.
         if (
           receipt.status === "rejected" &&
+          receipt.reasonCode !== "already_completed" &&
           receipt.reasonCode !== "already_rejected" &&
           receipt.reasonCode !== "source_already_visible"
         ) {
@@ -373,7 +390,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
       (evidence) => evidence.kind === "source",
     );
     if (runtimeV2ToolMayChangeWorkspace(command, event)) {
-      invalidateWorkspaceReads();
+      invalidateWorkspaceReads(event.verifiedUnchangedWorkspaceVersions);
       if (toolCallId) latestWorkspaceCommand = { id: toolCallId, observed: runtimeV2ObservedWorkspaceVersions(event) };
     }
     if (toolCallId && (source || targets.length || RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES.has(toolName))) {

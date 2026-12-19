@@ -12464,3 +12464,56 @@ test("post-write replace_in_file window grants follow-up lease on same target an
   assert.equal(coverage[0].version, version2);
   assert.equal(coverage[0].complete, true);
 });
+
+test("verifiedUnchangedWorkspaceVersions preserves matching source lease across shell commands while changed or omitted paths invalidate", () => {
+  const { deriveRuntimeV2ProviderEffectFacts } = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderEffectFacts.ts"));
+  const v1 = `sha256-${"a".repeat(64)}`;
+  const v2 = `sha256-${"b".repeat(64)}`;
+  const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t1", runId: "r1", parentRunId: null, attemptId: "a1" };
+  const baseEvents = [
+    {
+      type: "command.scheduled", sequence: 1, run,
+      command: { idempotencyKey: "k-read", kind: "execute_tool", phase: "acting", run, payload: { toolCallId: "call-read-ignore", toolName: "write_file", arguments: { path: ".gitignore", content: "Library/" } } },
+    },
+    {
+      type: "tool.completed", sequence: 2, run, idempotencyKey: "k-read", status: "succeeded", effectKind: "workspace_change",
+      evidence: [{ id: "M1", kind: "mutation", target: ".gitignore", version: v1, previousVersion: "deleted" }],
+    },
+    {
+      type: "command.scheduled", sequence: 3, run,
+      command: { idempotencyKey: "k-shell", kind: "execute_tool", phase: "acting", run, payload: { toolCallId: "call-shell", toolName: "run_command", arguments: { command: "git add -A", cwd: "." } } },
+    },
+  ];
+
+  // Matching verifiedUnchangedWorkspaceVersions preserves the lease.
+  const preserved = deriveRuntimeV2ProviderEffectFacts({
+    run: { identity: run, phase: "acting", status: "running" },
+    events: [...baseEvents, {
+      type: "tool.completed", sequence: 4, run, idempotencyKey: "k-shell", status: "succeeded",
+      effectKind: "external_operation", operationName: "run_command", evidence: [],
+      verifiedUnchangedWorkspaceVersions: [{ target: ".gitignore", version: v1 }],
+    }],
+  });
+  assert.equal(preserved.invalidatedSourceReadToolCallIds.has("call-read-ignore"), false);
+
+  // Omitted probe entry invalidates conservatively.
+  const omitted = deriveRuntimeV2ProviderEffectFacts({
+    run: { identity: run, phase: "acting", status: "running" },
+    events: [...baseEvents, {
+      type: "tool.completed", sequence: 4, run, idempotencyKey: "k-shell", status: "succeeded",
+      effectKind: "external_operation", operationName: "run_command", evidence: [],
+    }],
+  });
+  assert.equal(omitted.invalidatedSourceReadToolCallIds.has("call-read-ignore"), true);
+
+  // Mismatched hash invalidates conservatively.
+  const drifted = deriveRuntimeV2ProviderEffectFacts({
+    run: { identity: run, phase: "acting", status: "running" },
+    events: [...baseEvents, {
+      type: "tool.completed", sequence: 4, run, idempotencyKey: "k-shell", status: "succeeded",
+      effectKind: "external_operation", operationName: "run_command", evidence: [],
+      verifiedUnchangedWorkspaceVersions: [{ target: ".gitignore", version: v2 }],
+    }],
+  });
+  assert.equal(drifted.invalidatedSourceReadToolCallIds.has("call-read-ignore"), true);
+});

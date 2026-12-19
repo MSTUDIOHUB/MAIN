@@ -743,6 +743,7 @@ export default function App() {
 
   const sessionsByWorkspace = useAppStore((s) => s.sessionsByWorkspace);
   const workspaces = useAppStore((s) => s.workspaces);
+  const workspaceGitStatusVersion = useAppStore((s) => s.workspaceGitStatusVersion);
   const activeSessionByWorkspace = useAppStore((s) => s.activeSessionByWorkspace);
   const currentWorkspace = useAppStore((s) => s.currentWorkspace);
   const currentSessionId = useAppStore((s) => s.currentSessionId);
@@ -4869,6 +4870,7 @@ export default function App() {
         />}
         onSelectWorkbenchSurface={selectWorkbenchSurface}
         workspaceStatuses={workspaceStatuses}
+        workspaceGitStatusVersion={workspaceGitStatusVersion}
         sessionStatuses={sessionStatuses}
         isWorkspaceDropActive={isWorkspaceDropActive}
         updateStatus={mainUpdateStatus}

@@ -357,22 +357,22 @@ export default function WorkspaceTreePanel({
               }
               void openWorkspaceFile(node.path);
             }}
-            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-[#d4d4d8] transition-colors hover:bg-[#18181b]"
+            className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-[12px] text-[var(--surface-text)] transition-colors hover:bg-[var(--surface-3)] hover:text-[var(--surface-text-strong)]"
             style={{ paddingLeft: `${10 + depth * 14}px` }}
             title={node.path}
           >
             {node.is_dir ? (
               isExpanded ? (
-                <IconChevronDown className="h-3.5 w-3.5 shrink-0 text-[#71717a]" />
+                <IconChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--surface-text-subtle)]" />
               ) : (
-                <IconChevronRight className="h-3.5 w-3.5 shrink-0 text-[#71717a]" />
+                <IconChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--surface-text-subtle)]" />
               )
             ) : (
               <span className="h-3.5 w-3.5 shrink-0" />
             )}
             <TreeIcon className={`${treeIconClass} ${iconMeta.className}`} />
             <span className="min-w-0 truncate font-mono">{node.name}</span>
-            {isLoading && <span className="ml-auto text-[10px] text-[#71717a]">{copy.loading}</span>}
+            {isLoading && <span className="ml-auto text-[10px] text-[var(--surface-text-subtle)]">{copy.loading}</span>}
           </button>
           {node.is_dir && isExpanded && renderTree(node.path, depth + 1)}
         </div>
@@ -383,46 +383,43 @@ export default function WorkspaceTreePanel({
   return (
     <div
       className={embedded
-        ? "relative flex h-full min-w-0 flex-col bg-[#050505]"
-        : `relative z-10 flex shrink-0 flex-col border-r border-[#27272a] ${
-          isBlackTheme ? "bg-[rgba(7,7,8,0.76)] backdrop-blur-xl backdrop-saturate-150" : "bg-[#09090b]"
+        ? "relative flex h-full min-w-0 flex-col bg-transparent text-[var(--surface-text)]"
+        : `workbench-panel-shell relative z-10 flex shrink-0 flex-col border-r ${
+          isBlackTheme ? "backdrop-blur-xl backdrop-saturate-150" : ""
         }`
       }
       style={embedded ? undefined : { width: `${width}px` }}
     >
       {!embedded && (
-      <div className={`min-h-[72px] shrink-0 border-b border-[#27272a] px-3 py-3 ${
-        isBlackTheme ? "bg-[rgba(10,10,12,0.58)]" : "bg-[#09090b]"
-      }`}>
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0 flex items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#27272a] bg-[#000000] text-[#e4e4e7]">
-              <IconFolder className="h-4 w-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-[12px] font-semibold text-[#e4e4e7]">{copy.title}</div>
-              <div className="truncate text-[11px] text-[#71717a]" title={currentWorkspace || copy.subtitle}>
-                {workspaceName || copy.subtitle}
-              </div>
-            </div>
-          </div>
-          {onClose && (
+      <header className="workbench-panel-header">
+        <IconFolder aria-hidden="true" className="workbench-panel-header-icon" />
+        <h2 className="workbench-panel-header-title">{copy.title}</h2>
+        {workspaceName && (
+          <span className="workbench-panel-header-meta" title={currentWorkspace || undefined}>
+            {workspaceName}
+          </span>
+        )}
+        {onClose && (
+          <div className="workbench-panel-header-actions">
             <button
+              type="button"
               onClick={onClose}
-              className="rounded-md border border-[#27272a] bg-[#000000] p-1.5 text-[#a1a1aa] transition-colors hover:bg-[#18181b] hover:text-[#e4e4e7]"
+              className="workbench-panel-icon-button"
               title={copy.close}
+              aria-label={copy.close}
             >
-              <IconClose className="h-4 w-4" />
+              <IconClose aria-hidden="true" className="h-4 w-4" />
             </button>
-          )}
-        </div>
-      </div>
+          </div>
+        )}
+      </header>
       )}
 
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[#27272a] px-3 py-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--surface-border-soft)] px-3 py-2">
         <button
+          type="button"
           onClick={() => void refreshLoadedDirectories()}
-          className="rounded-md border border-[#27272a] bg-[#000000] px-2.5 py-1 text-[11px] text-[#a1a1aa] transition-colors hover:bg-[#18181b] hover:text-[#e4e4e7]"
+          className="workbench-panel-chip-button"
         >
           {copy.refresh}
         </button>
@@ -431,13 +428,14 @@ export default function WorkspaceTreePanel({
           type="button"
           onClick={() => void handleClearPlanFiles()}
           disabled={!currentWorkspace || planCleanup === "pending"}
-          className="rounded-md border border-[#27272a] bg-[#000000] px-2.5 py-1 text-[11px] text-[#a1a1aa] transition-colors hover:bg-[#18181b] hover:text-[#e4e4e7] disabled:opacity-60"
+          className="workbench-panel-chip-button"
         >
           {planCleanup === "pending" ? copy.clearingPlans : copy.clearPlans}
         </button>
         <button
+          type="button"
           onClick={() => void deleteBrowserValidationArtifacts()}
-          className="rounded-md border border-[#27272a] bg-[#000000] px-2.5 py-1 text-[11px] text-[#a1a1aa] transition-colors hover:bg-[#18181b] hover:text-[#e4e4e7]"
+          className="workbench-panel-chip-button"
         >
           {copy.clearBrowserValidation}
         </button>

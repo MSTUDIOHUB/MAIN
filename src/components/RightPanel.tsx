@@ -24,7 +24,7 @@ import { buildLineDiff, getDiffStats } from "../lib/diff";
 import { getE2EResumeExecutionHandler, getE2ESavePlanDocumentHandler } from "../lib/e2eHooks";
 import { resolveGlobalChatSessionKey, resolveSessionRuntimeKey, resolveSessionWorkspaceKey, type DiffRevertRequest, type TaskBlock, useAppStore } from "../store/useAppStore";
 import { deleteChatTempPath, exportTextFile, getPtyStatus, onPtyData, readPtyBuffer, resizePty, spawnPty, writePty, type GitDiffEntry } from "../lib/ipc";
-import { buildPlanTaskEvidenceAudit, collectChangeEntries, isPlanConversationTurn, type PlanArtifact, type PlanExecutionEvidenceEntry, type PlanTask } from "../lib/workflowModels";
+import { buildPlanTaskEvidenceAudit, isPlanConversationTurn, type PlanArtifact, type PlanExecutionEvidenceEntry, type PlanTask } from "../lib/workflowModels";
 import { safeConfirmAsync } from "../lib/safeConfirm";
 import SubagentsPanel from "./SubagentsPanel";
 import { useActiveThemePalette, useEffectiveThemeMode } from "./useThemePalette";
@@ -594,6 +594,7 @@ function DiffReviewPanel({
   themeMode?: "light" | "dark" | "black";
 }) {
   const isLightTheme = themeMode === "light";
+  const themePalette = useActiveThemePalette();
   const files = useMemo(() => collectReviewFileDiffs(taskFlow, activeDiffTask, gitDiffEntries), [activeDiffTask, gitDiffEntries, taskFlow]);
   const revertDiffGroups = useAppStore((s) => s.revertDiffGroups);
   const [collapsedFiles, setCollapsedFiles] = useState<Set<string>>(() => new Set());
@@ -655,63 +656,47 @@ function DiffReviewPanel({
 
   if (files.length === 0) {
     return (
-      <div data-testid="diff-panel" className={`flex h-full items-center justify-center px-6 text-center text-[13px] ${
-        isLightTheme ? "bg-[#ffffff] text-[#71717a]" : "bg-[#101010] text-[#8f8f98]"
-      }`}>
-        {language === "zh" ? "当前会话暂无可查看的文件修改。" : "No file changes are available in this session."}
+      <div data-testid="diff-panel" className="flex h-full items-center justify-center bg-transparent px-6 text-center text-[13px] text-[var(--surface-text-muted)]">
+        {language === "zh" ? "暂无文件变更" : "No file changes"}
       </div>
     );
   }
 
   return (
-    <div data-testid="diff-panel" className={`flex h-full flex-col ${
-      isLightTheme ? "bg-[#ffffff] text-[#18181b]" : "bg-[#101010] text-[#d4d4d8]"
-    }`}>
-      <div data-testid="diff-panel-title" className={`flex shrink-0 items-center justify-between border-b px-4 py-3 ${
-        isLightTheme ? "border-[#e4e4e7]" : "border-[#252525]"
-      }`}>
+    <div data-testid="diff-panel" className="flex h-full flex-col bg-transparent text-[var(--surface-text)]">
+      <div data-testid="diff-panel-title" className="flex min-h-[42px] shrink-0 items-center justify-between gap-2 border-b border-[var(--surface-border-soft)] px-4 py-2">
         <div className="min-w-0 flex items-center gap-2">
-          <span className={`text-[18px] font-bold ${isLightTheme ? "text-[#18181b]" : "text-[#f4f4f5]"}`}>
+          <span className="shrink-0 text-[12.5px] font-semibold text-[var(--surface-text-strong)]">
             {gitDiffEntries.length > 0 ? "Git" : language === "zh" ? "未暂存" : "Changes"}
           </span>
-          <span className={`rounded-full px-2.5 py-1 text-[12px] font-bold ${
-            isLightTheme ? "bg-[#e4e4e7] text-[#3f3f46]" : "bg-[#2b2b2d] text-[#d4d4d8]"
-          }`}>
+          <span className="shrink-0 rounded-md bg-[var(--surface-3)] px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-[var(--surface-text-muted)]">
             {files.length}
           </span>
-          <span className={`truncate font-mono text-[12px] ${isLightTheme ? "text-[#16a34a]" : "text-[#34d399]"}`}>+{totals.added}</span>
-          <span className={`font-mono text-[12px] ${isLightTheme ? "text-[#dc2626]" : "text-[#ff5c5c]"}`}>-{totals.removed}</span>
+          <span className={`shrink-0 font-mono text-[11.5px] font-medium tabular-nums ${isLightTheme ? "text-[#15803d]" : "text-[#4ade80]"}`}>+{totals.added}</span>
+          <span className={`shrink-0 font-mono text-[11.5px] font-medium tabular-nums ${isLightTheme ? "text-[#dc2626]" : "text-[#f87171]"}`}>-{totals.removed}</span>
           {activeDiffTarget && (
-            <span className={`truncate font-mono text-[12px] ${isLightTheme ? "text-[#71717a]" : "text-[#a1a1aa]"}`} title={activeDiffTarget}>
+            <span className="truncate font-mono text-[11.5px] text-[var(--surface-text-muted)]" title={activeDiffTarget}>
               {activeDiffTarget}
             </span>
           )}
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5">
           {revertableFiles.length > 0 && (
             <button
               type="button"
               data-testid="diff-revert-all"
               disabled={hasRevertingFile}
               onClick={() => void handleRevertFiles(revertableFiles)}
-              className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                isLightTheme
-                  ? "border-[#fca5a5] bg-[#fef2f2] text-[#991b1b] hover:bg-[#fee2e2] hover:border-[#f87171]"
-                  : "border-[#7f1d1d]/40 bg-[#1a0b0d] text-[#fca5a5] hover:border-[#ef4444]/45 hover:bg-[#2a1013]"
-              }`}
+              className="workbench-panel-chip-button is-danger"
             >
-              <IconUndo data-icon="undo" aria-hidden="true" className="h-4 w-4" />
+              <IconUndo data-icon="undo" aria-hidden="true" className="h-3.5 w-3.5" />
               {language === "zh" ? "撤销全部" : "Revert all"}
             </button>
           )}
           <button
             type="button"
             onClick={toggleAll}
-            className={`rounded-md border px-2.5 py-1 text-[11px] transition-colors ${
-              isLightTheme
-                ? "border-[#e4e4e7] bg-[#f4f4f5] text-[#52525b] hover:bg-[#e4e4e7] hover:text-[#18181b]"
-                : "border-[#2f2f32] bg-[#181818] text-[#a1a1aa] hover:bg-[#242428] hover:text-[#f4f4f5]"
-            }`}
+            className="workbench-panel-chip-button"
           >
             {allCollapsed ? (language === "zh" ? "展开全部" : "Expand all") : (language === "zh" ? "折叠全部" : "Collapse all")}
           </button>
@@ -733,10 +718,8 @@ function DiffReviewPanel({
               ? language === "zh" ? "撤销中" : "Reverting"
               : "";
           return (
-            <section key={file.key} className={`border-b ${isLightTheme ? "border-[#e4e4e7]" : "border-[#202020]"}`}>
-              <div className={`flex items-center justify-between gap-3 px-4 py-3 transition-colors ${
-                isLightTheme ? "bg-[#ffffff] hover:bg-[#f4f4f5]" : "bg-[#101010] hover:bg-[#181818]"
-              }`}>
+            <section key={file.key} className="border-b border-[var(--surface-border-soft)]">
+              <div className="flex items-center justify-between gap-3 px-4 py-2.5 transition-colors hover:bg-[var(--surface-3)]/45">
                 <button
                   type="button"
                   onClick={() => setCollapsedFiles((prev) => {
@@ -748,17 +731,15 @@ function DiffReviewPanel({
                   className="flex min-w-0 flex-1 items-center gap-2 text-left"
                 >
                   {collapsed ? (
-                    <IconChevronRight className={`h-4 w-4 ${isLightTheme ? "text-[#71717a]" : "text-[#a1a1aa]"}`} />
+                    <IconChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--surface-text-subtle)]" />
                   ) : (
-                    <IconChevronUp className={`h-4 w-4 ${isLightTheme ? "text-[#71717a]" : "text-[#a1a1aa]"}`} />
+                    <IconChevronUp className="h-3.5 w-3.5 shrink-0 text-[var(--surface-text-subtle)]" />
                   )}
-                  <span className={`truncate font-mono text-[14px] font-bold ${isLightTheme ? "text-[#18181b]" : "text-[#f4f4f5]"}`}>
+                  <span className="truncate font-mono text-[12.5px] font-semibold text-[var(--surface-text-strong)]">
                     {file.displayPath}
                   </span>
                   {file.isGitPreview && (
-                    <span className={`rounded-full border px-1.5 py-0.5 text-[10px] ${
-                      isLightTheme ? "border-[#e4e4e7] text-[#71717a]" : "border-[#2f2f32] text-[#a1a1aa]"
-                    }`}>
+                    <span className="shrink-0 rounded-full border border-[var(--surface-border)] bg-[var(--surface-3)]/60 px-1.5 py-0.5 text-[10px] font-medium text-[var(--surface-text-muted)]">
                       Git
                     </span>
                   )}
@@ -780,10 +761,10 @@ function DiffReviewPanel({
                       {statusLabel}
                     </span>
                   )}
-                  <span className="font-mono text-[14px] font-bold">
-                    <span className={isLightTheme ? "text-[#16a34a]" : "text-[#34d399]"}>+{file.added}</span>
-                    <span className={`mx-1 ${isLightTheme ? "text-[#a1a1aa]" : "text-[#52525b]"}`}> </span>
-                    <span className={isLightTheme ? "text-[#dc2626]" : "text-[#ff5c5c]"}>-{file.removed}</span>
+                  <span className="font-mono text-[12px] font-medium tabular-nums">
+                    <span className={isLightTheme ? "text-[#15803d]" : "text-[#4ade80]"}>+{file.added}</span>
+                    <span className="mx-1 text-[var(--surface-text-subtle)]"> </span>
+                    <span className={isLightTheme ? "text-[#dc2626]" : "text-[#f87171]"}>-{file.removed}</span>
                   </span>
                   {showRevertButton && (
                     <button
@@ -792,16 +773,12 @@ function DiffReviewPanel({
                       data-diff-path={file.path}
                       disabled={isReverting || file.revertStatus === "reverted"}
                       onClick={() => void handleRevertFiles([file])}
-                      className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                        isLightTheme
-                          ? "border-[#fca5a5] bg-[#fef2f2] text-[#991b1b] hover:bg-[#fee2e2] hover:border-[#f87171]"
-                          : "border-[#7f1d1d]/40 bg-[#1a0b0d] text-[#fca5a5] hover:border-[#ef4444]/45 hover:bg-[#2a1013]"
-                      }`}
+                      className="workbench-panel-chip-button is-danger"
                       title={file.hasPendingReview
                         ? language === "zh" ? "拒绝这次待审批修改" : "Reject this pending change"
                         : language === "zh" ? "撤销这个文件的修改" : "Revert this file change"}
                     >
-                      <IconUndo data-icon="undo" aria-hidden="true" className="h-4 w-4" />
+                      <IconUndo data-icon="undo" aria-hidden="true" className="h-3.5 w-3.5" />
                       {isReverting
                         ? language === "zh" ? "处理中" : "Working"
                         : file.hasPendingReview
@@ -821,26 +798,23 @@ function DiffReviewPanel({
 
               {!collapsed && (
                 file.isBinaryLike ? (
-                  <div className={`flex h-20 items-center justify-center border-t text-[13px] font-semibold ${
-                    isLightTheme ? "border-[#e4e4e7] bg-[#f4f4f5] text-[#71717a]" : "border-[#252525] bg-[#242424] text-[#a1a1aa]"
-                  }`}>
+                  <div className="flex h-20 items-center justify-center border-t border-[var(--surface-border-soft)] bg-[var(--surface-1)] text-[12.5px] font-medium text-[var(--surface-text-muted)]">
                     {language === "zh" ? "无内容" : "No content"}
                   </div>
                 ) : (
-                  <div className={`overflow-x-auto font-mono text-[13px] leading-[22px] ${
-                    isLightTheme ? "bg-[#ffffff]" : "bg-[#121212]"
-                  }`} style={{ fontFamily: CODE_FONT_FAMILY }}>
+                  <div
+                    className="overflow-x-auto border-t border-[var(--surface-border-soft)] font-mono text-[12.5px] leading-[21px]"
+                    style={{ fontFamily: CODE_FONT_FAMILY, backgroundColor: themePalette.codeSurface.background }}
+                  >
                     {rows.map((row) => (
                       row.kind === "fold" ? (
-                        <div key={row.id} className={`flex min-w-max border-y ${
-                          isLightTheme ? "border-[#e2e8f0] bg-[#f8fafc] text-[#64748b]" : "border-[#20242a] bg-[#1b1f26] text-[#a1a1aa]"
+                        <div key={row.id} className={`flex min-w-max border-y border-[var(--surface-border-soft)] text-[var(--surface-text-muted)] ${
+                          isLightTheme ? "bg-[color-mix(in_srgb,var(--surface-3)_45%,var(--surface-2))]" : "bg-[var(--surface-1)]"
                         }`}>
-                          <div className={`flex w-[72px] shrink-0 items-center justify-center border-r ${
-                            isLightTheme ? "border-[#e2e8f0] text-[#64748b]" : "border-[#252a31] text-[#a1a1aa]"
-                          }`}>
+                          <div className="flex w-[72px] shrink-0 items-center justify-center border-r border-[var(--surface-border-soft)] text-[var(--surface-text-subtle)]">
                             <IconChevronDown className="h-3.5 w-3.5" />
                           </div>
-                          <div className="px-4 py-1.5 text-[13px] font-semibold">
+                          <div className="px-4 py-1 text-[11.5px] font-medium">
                             {language === "zh" ? `${row.count} 行未修改` : `${row.count} unmodified lines`}
                           </div>
                         </div>
@@ -850,44 +824,38 @@ function DiffReviewPanel({
                           className={`flex min-w-max ${
                             row.type === "added"
                               ? isLightTheme
-                                ? "bg-[#e6f4ea] text-[#137333]"
-                                : "bg-[#173522] text-[#86d9a3]"
+                                ? "bg-[color-mix(in_srgb,#16a34a_11%,var(--surface-2))] text-[#146c2e]"
+                                : "bg-[color-mix(in_srgb,#22c55e_14%,var(--surface-0))] text-[#86efac]"
                               : row.type === "removed"
                               ? isLightTheme
-                                ? "bg-[#fce8e6] text-[#c5221f]"
-                                : "bg-[#3a1d1f] text-[#ff6464]"
-                              : isLightTheme
-                              ? "text-[#3c4043]"
-                              : "text-[#a6a6ad]"
+                                ? "bg-[color-mix(in_srgb,#dc2626_10%,var(--surface-2))] text-[#b91c1c]"
+                                : "bg-[color-mix(in_srgb,#ef4444_16%,var(--surface-0))] text-[#fca5a5]"
+                              : "text-[var(--surface-text)]"
                           }`}
                         >
                           <div className={`w-[48px] shrink-0 select-none border-r pr-2 text-right ${
                             row.type === "added"
                               ? isLightTheme
-                                ? "border-[#ceebd6] text-[#137333]"
-                                : "border-[#252525] text-[#34d399]"
+                                ? "border-[color-mix(in_srgb,#16a34a_22%,var(--surface-border-soft))] text-[#15803d]"
+                                : "border-[var(--surface-border-soft)] text-[#4ade80]"
                               : row.type === "removed"
                               ? isLightTheme
-                                ? "border-[#fad2cf] text-[#c5221f]"
-                                : "border-[#252525] text-[#ff4d4d]"
-                              : isLightTheme
-                              ? "border-[#f1f3f4] text-[#9aa0a6]"
-                              : "border-[#252525] text-[#8f8f98]"
+                                ? "border-[color-mix(in_srgb,#dc2626_20%,var(--surface-border-soft))] text-[#dc2626]"
+                                : "border-[var(--surface-border-soft)] text-[#f87171]"
+                              : "border-[var(--surface-border-soft)] text-[var(--surface-text-subtle)]"
                           }`}>
                             {row.type === "added" ? row.newLine : row.oldLine}
                           </div>
                           <div className={`w-[24px] shrink-0 select-none text-center ${
                             row.type === "added"
                               ? isLightTheme
-                                ? "text-[#137333]"
-                                : "text-[#34d399]"
+                                ? "text-[#15803d]"
+                                : "text-[#4ade80]"
                               : row.type === "removed"
                               ? isLightTheme
-                                ? "text-[#c5221f]"
-                                : "text-[#ff4d4d]"
-                              : isLightTheme
-                              ? "text-[#bdc1c6]"
-                              : "text-[#52525b]"
+                                ? "text-[#dc2626]"
+                                : "text-[#f87171]"
+                              : "text-[var(--surface-text-subtle)]"
                           }`}>
                             {row.type === "added" ? "+" : row.type === "removed" ? "-" : ""}
                           </div>
@@ -1072,12 +1040,6 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
     ),
     [latestPlanTurn, taskFlow],
   );
-  const changeSummary = useMemo(() => {
-    const scopedTaskFlow = latestPlanTurn
-      ? taskFlow.filter((block) => block.turnId === latestPlanTurn.id)
-      : taskFlow;
-    return collectChangeEntries(scopedTaskFlow, getDiffStats);
-  }, [latestPlanTurn, taskFlow]);
   const runtimeV2PlanPanel = useMemo(
     () => {
       if (!latestPlanTurn) return null;
@@ -1315,34 +1277,23 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
       return {
         icon: IconColumns,
         title: language === "zh" ? "变更对比" : "Diff Viewer",
-        description: viewedDiffTask?.target || (
-          changeSummary.entries.length > 0
-            ? language === "zh"
-              ? `${changeSummary.entries.length} 个文件改动`
-              : `${changeSummary.entries.length} changed file${changeSummary.entries.length > 1 ? "s" : ""}`
-            : language === "zh" ? "查看当前待审批或最近一次文件变更。" : "Inspect the current pending or latest file diff."
-        ),
       };
     }
     if (rightPanelTab === "terminal") {
       return {
         icon: IconTerminal,
         title: language === "zh" ? "集成终端" : "Terminal",
-        description: language === "zh" ? "这里会同步显示当前线程中的终端输出。" : "Terminal output for the current thread appears here.",
       };
     }
     return {
       icon: IconFileText,
       title: language === "zh" ? "计划" : "Plan",
     };
-  }, [changeSummary.entries.length, language, rightPanelTab, viewedDiffTask?.target]);
+  }, [language, rightPanelTab]);
 
   const terminalSessionKey = resolveSessionRuntimeKey(resolveSessionWorkspaceKey(currentWorkspace), currentSessionId) || undefined;
   const effectiveThemeMode = useEffectiveThemeMode();
   const themePalette = useActiveThemePalette();
-  const isBlackTheme = effectiveThemeMode === "black";
-
-  const isLightTheme = effectiveThemeMode === "light";
   const storePanelVisible =
     (showPlanPanel && hasPlanPanelContent) ||
     showDiff ||
@@ -1382,62 +1333,38 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
 
   return (
     <>
-      <div data-testid="right-panel-resizer" className={`right-panel-resizer w-1 cursor-col-resize z-20 transition-colors ${
-        isLightTheme ? "hover:bg-[#d4d4d8] active:bg-[#a1a1aa]" : "hover:bg-[#3f3f46] active:bg-[#555]"
-      }`} onMouseDown={startResizing} />
+      <div data-testid="right-panel-resizer" className="right-panel-resizer w-1 cursor-col-resize z-20 transition-colors" onMouseDown={startResizing} />
       <div
         data-testid="right-panel"
         data-workbench-panel="right"
         data-panel-tab={rightPanelTab}
         data-turn-lifecycle={rightPanelTab === "plan" ? planPresentation.lifecycle : undefined}
         data-action-kind={rightPanelTab === "plan" ? planPresentation.actionKind : undefined}
-        className={`right-panel-shell flex min-w-0 flex-col shrink-0 border-l z-10 ${
+        className={`right-panel-shell workbench-panel-shell flex min-w-0 flex-col shrink-0 border-l z-10 ${
           rightPanelTab === "plan"
             ? "border-[var(--surface-border-soft)] bg-[var(--surface-2)] text-[var(--surface-text)]"
-            : isLightTheme
-            ? "border-[#e4e4e7] bg-[#ffffff] text-[#18181b]"
-            : isBlackTheme
-            ? "border-[#27272a] bg-[rgba(0,0,0,0.96)] text-[#d4d4d8]"
-            : "border-[#27272a] bg-[#000000] text-[#d4d4d8]"
+            : ""
         }`}
         style={{ "--right-panel-width": `${rightPanelWidth}px` } as React.CSSProperties}
       >
-        {rightPanelTab !== "plan" && rightPanelTab !== "subagents" && <div className={`min-h-[56px] shrink-0 border-b px-3 py-2 flex items-center justify-between gap-3 ${
-          isLightTheme
-            ? "border-[#e4e4e7] bg-[#fafafa]"
-            : isBlackTheme
-            ? "border-[#27272a] bg-[#050506]"
-            : "border-[#27272a] bg-[#09090b]"
-        }`}>
-          <div className="min-w-0 flex items-center gap-3">
-            <div className={`flex h-8 w-8 items-center justify-center rounded-lg border ${
-              isLightTheme
-                ? "border-[#e4e4e7] bg-[#ffffff] text-[#18181b]"
-                : "border-[#27272a] bg-[#050505] text-[#e4e4e7]"
-            }`}>
-              <HeaderIcon className="h-4 w-4" />
+        {rightPanelTab !== "plan" && rightPanelTab !== "subagents" && (
+          <header data-testid="right-panel-header" className="workbench-panel-header">
+            <HeaderIcon aria-hidden="true" className="workbench-panel-header-icon" />
+            <h2 className="workbench-panel-header-title">{panelMeta.title}</h2>
+            <div className="workbench-panel-header-actions">
+              <button
+                type="button"
+                data-testid="right-panel-close"
+                title={language === "zh" ? "关闭右侧面板" : "Close right panel"}
+                aria-label={language === "zh" ? "关闭右侧面板" : "Close right panel"}
+                onClick={handleCloseRightPanel}
+                className="workbench-panel-icon-button"
+              >
+                <IconClose aria-hidden="true" className="h-4 w-4" />
+              </button>
             </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <div className={`truncate text-[12px] font-semibold ${
-                  isLightTheme ? "text-[#18181b]" : "text-[#e4e4e7]"
-                }`}>{panelMeta.title}</div>
-              </div>
-              <div className="truncate text-[11px] text-[#71717a]">{panelMeta.description}</div>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            data-testid="right-panel-close"
-            aria-label={language === "zh" ? "关闭右侧面板" : "Close right panel"}
-            onClick={handleCloseRightPanel}
-            className={`p-1 transition-colors ${
-            isLightTheme ? "text-[#71717a] hover:text-[#18181b]" : "text-[#a1a1aa] hover:text-white"
-          }`}>
-            <IconClose className="w-4 h-4" />
-          </button>
-        </div>}
+          </header>
+        )}
         {rightPanelTab === "plan" && !hasPlanPanelContent && <PlanPanelToolbar language={language} onClose={handleCloseRightPanel} />}
 
         <div className="min-h-0 flex-1 overflow-hidden">
@@ -1501,15 +1428,15 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
           )}
 
           {rightPanelTab === "terminal" && (
-            <div className="flex h-full flex-col bg-[#050505]">
-              <div className="border-b border-[#18181b] px-4 py-3 text-[12px] text-[#a1a1aa]">{language === "zh" ? "终端输出" : "Terminal Output"}</div>
-              <div className="flex-1 overflow-hidden bg-[#000000] p-1" style={{ backgroundColor: themePalette.terminalTheme.background }}>
-                <IntegratedTerminal
-                  terminalTheme={themePalette.terminalTheme}
-                  workspace={currentWorkspace}
-                  sessionKey={terminalSessionKey}
-                />
-              </div>
+            <div
+              className="flex h-full min-h-0 flex-col px-2.5 py-2"
+              style={{ backgroundColor: themePalette.terminalTheme.background }}
+            >
+              <IntegratedTerminal
+                terminalTheme={themePalette.terminalTheme}
+                workspace={currentWorkspace}
+                sessionKey={terminalSessionKey}
+              />
             </div>
           )}
 

@@ -3350,7 +3350,10 @@ fn parse_git_branch_line(line: &str) -> GitBranchInfo {
     let mut info = GitBranchInfo::default();
     let mut text = line.strip_prefix("## ").unwrap_or(line).trim();
 
-    if let Some(rest) = text.strip_prefix("No commits yet on ") {
+    if let Some(rest) = text
+        .strip_prefix("No commits yet on ")
+        .or_else(|| text.strip_prefix("Initial commit on "))
+    {
         info.branch = Some(rest.trim().to_string());
         return info;
     }
@@ -16966,12 +16969,14 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
 
     #[test]
     fn parse_git_branch_line_handles_repo_without_head_commit() {
-        let info = parse_git_branch_line("## No commits yet on main");
-
-        assert_eq!(info.branch.as_deref(), Some("main"));
-        assert_eq!(info.upstream, None);
-        assert_eq!(info.ahead, 0);
-        assert_eq!(info.behind, 0);
+        for line in ["## No commits yet on main", "## Initial commit on master"] {
+            let info = parse_git_branch_line(line);
+            let expected = if line.ends_with("main") { "main" } else { "master" };
+            assert_eq!(info.branch.as_deref(), Some(expected));
+            assert_eq!(info.upstream, None);
+            assert_eq!(info.ahead, 0);
+            assert_eq!(info.behind, 0);
+        }
     }
 
     #[test]

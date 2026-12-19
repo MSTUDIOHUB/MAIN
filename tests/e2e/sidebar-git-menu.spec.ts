@@ -93,12 +93,14 @@ test.beforeEach(async ({ page }) => {
     };
     let diffMode: "normal" | "empty" = "normal";
     let proxyMode: "success" | "fail" = "success";
+    let plainIsRepo = false;
 
     (window as any).__GIT_SIDEBAR_TEST__ = {
       calls,
       getStatus: () => status,
       setDiffMode: (mode: "normal" | "empty") => { diffMode = mode; },
       setProxyMode: (mode: "success" | "fail") => { proxyMode = mode; },
+      setPlainIsRepo: (value: boolean) => { plainIsRepo = value; },
     };
 
     (window as any).__TAURI_EVENT_PLUGIN_INTERNALS__ ??= {
@@ -156,9 +158,31 @@ test.beforeEach(async ({ page }) => {
         });
       }
       if (cmd === "get_git_status") {
-        return args?.workspace === gitWorkspace
-          ? { ...status, insertions: args?.includeStats ? status.insertions : 0, deletions: args?.includeStats ? status.deletions : 0 }
-          : {
+        if (args?.workspace === gitWorkspace) {
+          return { ...status, insertions: args?.includeStats ? status.insertions : 0, deletions: args?.includeStats ? status.deletions : 0 };
+        }
+        if (plainIsRepo) {
+          return {
+            isRepo: true,
+            gitAvailable: true,
+            repoRoot: plainWorkspace,
+            branch: "main",
+            upstream: null,
+            ahead: 0,
+            behind: 0,
+            changedFiles: 0,
+            insertions: 0,
+            deletions: 0,
+            untrackedFiles: 0,
+            stagedFiles: 0,
+            unstagedFiles: 0,
+            conflictedFiles: 0,
+            clean: true,
+            hasOrigin: false,
+            error: null,
+          };
+        }
+        return {
               isRepo: false,
               gitAvailable: true,
               repoRoot: null,
@@ -340,4 +364,21 @@ test("sidebar Git icon stays transparent across themes and empty commit falls ba
   expect(commitCall?.args.message).toContain("Git 菜单");
   expect(commitCall?.args.message).not.toContain("src/");
   expect(commitCall?.args.message).not.toContain("`");
+});
+
+test("sidebar Git icon appears dynamically when a plain workspace becomes a Git repo on window focus", async ({ page }) => {
+  await page.goto("/");
+
+  const plainRow = page.getByTestId("sidebar-workspace-row").filter({ hasText: "E2E Plain Workspace" });
+  await expect(plainRow).toBeVisible();
+  await expect(page.getByTestId("sidebar-git-button")).toHaveCount(1);
+  await expect(plainRow.getByTestId("sidebar-git-button")).toHaveCount(0);
+
+  await page.evaluate(() => {
+    (window as any).__GIT_SIDEBAR_TEST__.setPlainIsRepo(true);
+    window.dispatchEvent(new Event("focus"));
+  });
+
+  await expect(page.getByTestId("sidebar-git-button")).toHaveCount(2);
+  await expect(plainRow.getByTestId("sidebar-git-button")).toHaveCount(1);
 });

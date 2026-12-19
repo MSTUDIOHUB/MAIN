@@ -2,7 +2,7 @@ import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2CompletionRequirement, RuntimeV2ResultKind } from "./contracts";
 import { deriveRuntimeV2PlanExecutionCoverage } from "./planExecution";
 import { deriveRuntimeV2ReviewDispositionLedger } from "./reviewFindings";
-import { canFinalizeApprovedWorkPlanWithoutModel } from "./terminalFacts";
+import { canFinalizeApprovedWorkPlanWithoutModel } from "./terminalAcceptanceCore";
 import { latestRuntimeV2Answer } from "./providerAnswer";
 import {
   deriveRuntimeV2ExecutionContract,
@@ -11,8 +11,11 @@ import {
 } from "./executionContract";
 import { RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME } from "./reviewFindings";
 import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "./turnTaskReceipt";
-import { latestRuntimeV2DirectExecuteValidationSequence, runtimeV2DirectExecuteReadyForConclusion, summarizeRuntimeV2ExecuteEvidence } from "./phaseTransition";
+import { latestRuntimeV2DirectExecuteValidationSequence, runtimeV2DirectExecuteReadyForConclusion, summarizeRuntimeV2ExecuteEvidence } from "./executeEvidence";
 import { isWorkspaceMutationToolName } from "../workspaceMutationTools";
+import { hasExecutableLanguageValidationRule } from "../projectValidationOptions";
+import { pendingTurnTaskTargets } from "./turnTaskReceipt";
+import { unresolvedDirectChecks } from "./validationRetry";
 import {
   isRuntimeV2ReadOnlyToolName,
   MAIN_SELF_CONTROL_WRITE_TOOL_NAMES,
@@ -21,12 +24,13 @@ import {
 } from "./workspaceReadPolicy";
 import { analyzeValidationCommand } from "../validationContract";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
-import { runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
+import { latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
 import { effectiveRuntimeV2CompletionRequirement } from "./completionRequirement";
 import { normalizedEvidenceUrl } from "./readOnlyProgress";
 import { runtimeV2PendingGuidance } from "./guidance";
-import { canReviewStaticUnityChanges, directUnityFailureForReport } from "./unityCompilation";
+import { canReviewStaticUnityChanges, directUnityFailureForReport, requiresUnityCorrection } from "./unityCompilation";
 import { ASK_USER_QUESTIONS } from "../userQuestions";
+import { isReadOnlyShellInspectionToolCall } from "../repetitionGuard";
 
 /** Facts supplied by a store adapter after it has inspected actual tool and
  * validation receipts. Provider wording is intentionally reduced to a
@@ -91,6 +95,20 @@ type WebGap = "search" | "sources" | "incomplete" | "unverified" | "disabled";
  * No control-plane receipt or skipped sibling can manufacture an effect. */
 type ActionReceipt = Extract<TurnAggregateV1["events"][number], { type: "tool.completed" | "validation.completed" }>;
 
+const RECOVERABLE_SHELL_PREFLIGHT_REASONS = new Set([
+  "shell_variable_expansion",
+  "shell_pathname_expansion",
+  "shell_working_directory_change",
+]);
+
+function isRecoverableShellPreflightRejection(
+  event: Extract<ActionReceipt, { type: "tool.completed" }>,
+): boolean {
+  if (event.status !== "blocked") return false;
+  const reasonCode = String(event.failureReasonCode || "").trim();
+  return RECOVERABLE_SHELL_PREFLIGHT_REASONS.has(reasonCode);
+}
+
 function completedRuntimeV2ActionFacts(
   aggregate: TurnAggregateV1,
   afterSequence = -1,
@@ -110,6 +128,7 @@ function completedRuntimeV2ActionFacts(
   const completedKeys = new Set<string>();
   const results = new Map<string, {
     settled: boolean; operation: string | null; receipt: ActionReceipt;
+    commandName: string; sequence: number; recoverableCommandFailure?: boolean; readOnlyShell?: boolean;
     webSource?: number; webMiss?: number; failedLookup?: boolean; unusable?: boolean;
   }>();
   const webRequest = requirement?.channel === "network" && aggregate.networkRead?.enabled === true;
@@ -163,8 +182,19 @@ function completedRuntimeV2ActionFacts(
     const matchesEffect = requirement?.channel === "network"
       ? !!aggregate.networkRead?.enabled && hasNetworkResult
       : requirement?.channel !== "external" || connectorRead || (event.type === "tool.completed" && event.effectKind === "external_operation");
+    const recoverableCommandFailure =
+      event.type === "tool.completed" &&
+      command.name === "run_command" &&
+      isRecoverableShellPreflightRejection(event);
+    const readOnlyShell =
+      command.name === "run_command" &&
+      isReadOnlyShellInspectionToolCall(command.name, command.args);
     results.set(command.key, {
       receipt: event,
+      commandName: command.name,
+      sequence: event.sequence,
+      ...(recoverableCommandFailure ? { recoverableCommandFailure: true } : {}),
+      ...(readOnlyShell ? { readOnlyShell: true } : {}),
       settled: succeeded && (networkRead ? hasNetworkResult : readOnly || hasEffect),
       ...(webRequest && succeeded && hasNetworkResult ? { webSource: event.sequence } : {}),
       ...(webRequest && (failedLookup || emptyLookup) ? { webMiss: event.sequence, failedLookup } : {}),
@@ -189,6 +219,32 @@ function completedRuntimeV2ActionFacts(
   const allSettled = closed && !unsettled;
   if (allSettled && requirement?.channel === "network" && !webRequest) {
     return { hasOperation: false, allSettled: false, webGap: "disabled" };
+  }
+  if (requirement?.channel === "command" && closed && hasOperation && !allSettled) {
+    const specificRequirement = Boolean(
+      requirement.exactCommand || (requirement.action && requirement.action !== "git:git"),
+    );
+    const newestSupersedingCommandSeq = attempts.reduce(
+      (seq, result) => result.settled && (
+        (specificRequirement && result.operation !== null) ||
+        (result.commandName === "run_command" && !result.readOnlyShell)
+      ) ? Math.max(seq, result.sequence) : seq,
+      -1,
+    );
+    const newestAnyCommandSeq = attempts.reduce(
+      (seq, result) => result.settled && result.commandName === "run_command" ? Math.max(seq, result.sequence) : seq,
+      -1,
+    );
+    if (
+      attempts.every(result =>
+        result.settled || (
+          result.recoverableCommandFailure === true &&
+          result.sequence < (result.readOnlyShell ? newestAnyCommandSeq : newestSupersedingCommandSeq)
+        ),
+      )
+    ) {
+      return { hasOperation, allSettled: true };
+    }
   }
   if (webRequest && closed && attempts.every(result => result.settled || result.webMiss !== undefined || result.unusable)) {
     // Failed discovery is history, not a permanent obligation to rerun that
@@ -266,12 +322,69 @@ function inspectedConditionalTargets(aggregate: TurnAggregateV1): boolean {
   return !missing.size && completedRuntimeV2ActionFacts(aggregate).allSettled;
 }
 
+function supportingCommandMutationsSatisfied(
+  aggregate: TurnAggregateV1,
+  requirement: RuntimeV2CompletionRequirement | undefined,
+): boolean {
+  if (
+    !aggregate.run ||
+    aggregate.strategy !== "execute" ||
+    aggregate.workPlan ||
+    aggregate.sealedWorkPlan ||
+    aggregate.objective.acceptanceEvidenceRequirements?.some(req => req !== null) ||
+    aggregate.objective.desktopValidationRequested ||
+    deriveRuntimeV2ExecutionContract(aggregate) ||
+    requirement?.kind !== "requested_operation" ||
+    requirement.channel !== "command"
+  ) {
+    return false;
+  }
+  if (
+    unresolvedDirectChecks(aggregate).length > 0 ||
+    requiresUnityCorrection(aggregate) ||
+    pendingTurnTaskTargets(aggregate).length > 0
+  ) {
+    return false;
+  }
+  if (
+    summarizeRuntimeV2ExecuteEvidence(aggregate, {
+      isMutationToolName: isWorkspaceMutationToolName,
+    }).failedValidationCount > 0
+  ) {
+    return false;
+  }
+  const deliveredPaths = runtimeV2DeliveredWorkspacePaths(aggregate);
+  if (
+    deliveredPaths.length === 0 ||
+    deliveredPaths.some(path => hasExecutableLanguageValidationRule(path))
+  ) {
+    return false;
+  }
+  const latestMutationSequence = latestRuntimeV2WorkspaceChange(aggregate)?.sequence ?? -1;
+  if (latestMutationSequence < 0) return false;
+  const scheduled = scheduledCommandsByKey(aggregate);
+  const runId = aggregate.run.identity.runId;
+  const hasPostMutationCommandSuccess = aggregate.events.some(event =>
+    event.type === "tool.completed" &&
+    event.run.runId === runId &&
+    event.sequence > latestMutationSequence &&
+    event.status === "succeeded" &&
+    event.receiptOrigin !== "replayed" &&
+    scheduled.get(event.idempotencyKey)?.payload.toolName === "run_command"
+  );
+  if (!hasPostMutationCommandSuccess) return false;
+  const facts = completedRuntimeV2ActionFacts(aggregate, -1, requirement);
+  return facts.hasOperation && facts.allSettled;
+}
+
 /** A requested operation or a verified conditional check can settle without a file artifact. */
 export function runtimeV2CommandTaskReadyForConclusion(
   aggregate: TurnAggregateV1,
 ): boolean {
   const requirement = effectiveRuntimeV2CompletionRequirement(aggregate);
-  if (!standaloneOperation(aggregate)) return false;
+  if (!standaloneOperation(aggregate)) {
+    return supportingCommandMutationsSatisfied(aggregate, requirement);
+  }
   if (requirement?.kind === "workspace_change") return inspectedConditionalTargets(aggregate);
   if (requirement?.kind === "requested_operation") {
     const facts = completedRuntimeV2ActionFacts(aggregate, -1, requirement);
@@ -398,7 +511,17 @@ export function decideRuntimeV2TerminalOutcome(
           "最新工作区效果已由后续有限验证确认，并已生成基于实际证据的完成报告。",
       };
     }
-    if (facts.mutationCount === 0 && commandReady) {
+    if (commandReady) {
+      if (reviewLedger.breaksAcceptance) {
+        const blockingDetail = reviewLedger.deferredUnresolvedFindings
+          .filter((item) => item.breaksAcceptance)
+          .map((item) => `${item.findingId}(${item.dispositionSummary || item.statement})`)
+          .join("；");
+        return {
+          resultKind: "partial",
+          resultReason: `已确认存在阻碍验收条件成立的未解决缺陷：${blockingDetail}。`,
+        };
+      }
       return {
         resultKind: "success",
         resultReason: requirement?.kind === "workspace_change"

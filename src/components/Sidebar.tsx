@@ -136,6 +136,7 @@ interface SidebarProps {
   canvasLibrary?: React.ReactNode;
   onSelectWorkbenchSurface?: (canvas: boolean) => void;
   workspaceStatuses?: Record<string, string>;
+  workspaceGitStatusVersion?: Record<string, number>;
   sessionStatuses?: Record<string, string>;
   isWorkspaceDropActive?: boolean;
   updateStatus?: SidebarUpdateStatus;
@@ -227,6 +228,7 @@ export default function Sidebar({
   canvasLibrary,
   onSelectWorkbenchSurface,
   workspaceStatuses = {},
+  workspaceGitStatusVersion = {},
   sessionStatuses = {},
   isWorkspaceDropActive = false,
   updateStatus = "idle",
@@ -448,6 +450,98 @@ export default function Sidebar({
 
     return () => { cancelled = true; };
   }, [workspacePathsKey]);
+
+  const gitStatusesRef = useRef(gitStatuses);
+  gitStatusesRef.current = gitStatuses;
+  const gitMenuWorkspaceRef = useRef<string | null>(null);
+  gitMenuWorkspaceRef.current = gitMenu?.workspacePath ?? null;
+  const inFlightGitRefreshesRef = useRef<Set<string>>(new Set());
+  const gitRefreshTimersRef = useRef<Record<string, number>>({});
+  const lastGitVersionRef = useRef<Record<string, number>>({});
+  const prevWorkspaceStatusesRef = useRef<Record<string, string>>({});
+  const lastFocusRefreshAtRef = useRef(0);
+
+  const scheduleGitStatusRefresh = useCallback((workspacePath: string) => {
+    const normalized = String(workspacePath || "").trim();
+    if (!normalized) return;
+    if (gitRefreshTimersRef.current[normalized] !== undefined) {
+      window.clearTimeout(gitRefreshTimersRef.current[normalized]);
+    }
+    gitRefreshTimersRef.current[normalized] = window.setTimeout(() => {
+      delete gitRefreshTimersRef.current[normalized];
+      if (inFlightGitRefreshesRef.current.has(normalized)) return;
+      inFlightGitRefreshesRef.current.add(normalized);
+      const includeStats = gitMenuWorkspaceRef.current === normalized;
+      void refreshGitStatus(normalized, includeStats).finally(() => {
+        inFlightGitRefreshesRef.current.delete(normalized);
+      });
+    }, 250);
+  }, [refreshGitStatus]);
+
+  useEffect(() => {
+    return () => {
+      Object.values(gitRefreshTimersRef.current).forEach((timerId) => {
+        window.clearTimeout(timerId);
+      });
+      gitRefreshTimersRef.current = {};
+    };
+  }, []);
+
+  useEffect(() => {
+    const paths = workspacePathsKey.split("\n").filter(Boolean);
+    if (paths.length === 0) return;
+    const prevVersions = lastGitVersionRef.current;
+    paths.forEach((path) => {
+      const nextVersion = workspaceGitStatusVersion[path] || 0;
+      const prevVersion = prevVersions[path] || 0;
+      if (nextVersion > prevVersion) {
+        prevVersions[path] = nextVersion;
+        scheduleGitStatusRefresh(path);
+      }
+    });
+  }, [scheduleGitStatusRefresh, workspaceGitStatusVersion, workspacePathsKey]);
+
+  useEffect(() => {
+    const paths = workspacePathsKey.split("\n").filter(Boolean);
+    if (paths.length === 0) return;
+    const prevStatuses = prevWorkspaceStatusesRef.current;
+    const nextSnapshot: Record<string, string> = {};
+    paths.forEach((path) => {
+      const prevStatus = prevStatuses[path] || "idle";
+      const nextStatus = workspaceStatuses[path] || "idle";
+      nextSnapshot[path] = nextStatus;
+      if (prevStatus !== "idle" && nextStatus === "idle") {
+        scheduleGitStatusRefresh(path);
+      }
+    });
+    prevWorkspaceStatusesRef.current = nextSnapshot;
+  }, [scheduleGitStatusRefresh, workspacePathsKey, workspaceStatuses]);
+
+  useEffect(() => {
+    const refreshOnFocus = () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (now - lastFocusRefreshAtRef.current < 3_000) return;
+      lastFocusRefreshAtRef.current = now;
+      const paths = workspacePathsKey.split("\n").filter(Boolean);
+      const targets = new Set<string>();
+      if (currentWorkspace && paths.includes(currentWorkspace)) {
+        targets.add(currentWorkspace);
+      }
+      paths.forEach((path) => {
+        if (!gitStatusesRef.current[path]?.isRepo) {
+          targets.add(path);
+        }
+      });
+      targets.forEach((path) => scheduleGitStatusRefresh(path));
+    };
+    window.addEventListener("focus", refreshOnFocus);
+    document.addEventListener("visibilitychange", refreshOnFocus);
+    return () => {
+      window.removeEventListener("focus", refreshOnFocus);
+      document.removeEventListener("visibilitychange", refreshOnFocus);
+    };
+  }, [currentWorkspace, scheduleGitStatusRefresh, workspacePathsKey]);
 
   useEffect(() => {
     if (!gitFeedback) return;
