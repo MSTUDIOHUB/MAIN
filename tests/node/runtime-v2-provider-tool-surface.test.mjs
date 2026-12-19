@@ -1279,3 +1279,29 @@ test("provider tool batches retain one novel companion update_tasks call without
   assert.deepEqual(repeatedPrimary.accepted, []);
   assert.equal(repeatedPrimary.selection, "all_attempted");
 });
+
+test("execute and validate keep enable_unity_official_mcp exposed to prevent tool_schema prefix cache churn", () => {
+  const { selectRuntimeV2ProviderToolDefinitions } = loadTs(path.join(
+    process.cwd(),
+    "src/store/runtimeV2/executionProviderTools.ts",
+  ));
+  const available = [
+    { type: "function", function: { name: "read_file", description: "read", parameters: { type: "object", properties: {} } } },
+    { type: "function", function: { name: "run_command", description: "run", parameters: { type: "object", properties: {} } } },
+    { type: "function", function: { name: "enable_unity_official_mcp", description: "enable", parameters: { type: "object", properties: {} } } },
+  ];
+  const makePorts = () => ({
+    context: { runWorkspace: "/fixture", runSessionKey: "s1", turnId: "t1" },
+    live: {},
+    get: () => ({ runtimeV2Checkpoints: {} }),
+  });
+  const namesFor = (mode) => selectRuntimeV2ProviderToolDefinitions({
+    ports: makePorts(),
+    command: { kind: "request_model", payload: { mode } },
+    available,
+    discovery: true,
+  }).map((tool) => tool.function.name);
+  assert.ok(namesFor("execute").includes("enable_unity_official_mcp"));
+  assert.ok(namesFor("validate").includes("enable_unity_official_mcp"));
+  assert.deepEqual(namesFor("execute"), namesFor("validate"));
+});

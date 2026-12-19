@@ -169,6 +169,11 @@ export type RuntimeV2Event =
         readonly previousVersion: string;
         readonly version: string;
       }[];
+      /** Paths whose disk sha256 matched the prior known version after a shell command. */
+      readonly verifiedUnchangedWorkspaceVersions?: readonly {
+        readonly target: string;
+        readonly version: string;
+      }[];
       /** Historical absence-only receipts. */
       readonly observedWorkspaceRemovals?: readonly {
         readonly target: string;

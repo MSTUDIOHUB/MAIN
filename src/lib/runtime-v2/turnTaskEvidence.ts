@@ -1,7 +1,7 @@
 import type { TurnAggregateV1 } from "./aggregate";
 import { deriveRuntimeV2ExecutionContract, scheduledCommandsByKey } from "./executionContract";
 import { deriveRuntimeV2ExecutionContractMutationCoverage } from "./executionContractCoverage";
-import { runtimeV2DirectExecuteReadyForConclusion } from "./phaseTransition";
+import { runtimeV2DirectExecuteReadyForConclusion } from "./executeEvidence";
 import { deriveUnityCompilation, runtimeV2UnityCompilationValidationFallback, unresolvedUnityEditorCheck } from "./unityCompilation";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { isRuntimeV2FileVersion, latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";

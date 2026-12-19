@@ -41,6 +41,126 @@
 .main-conversation-tools { flex: none; max-width: calc(100% - 64px); margin-left: auto; }
 .main-conversation-tools .panel-tab-icon-button { height: 30px; width: 30px; }
 .main-conversation-tools .panel-tab-icon-button svg { width: 16px; height: 16px; }
+.right-panel-resizer {
+  background-color: transparent;
+  background-image: linear-gradient(var(--surface-border), var(--surface-border));
+  background-size: 100% 1px;
+  background-position: left top calc(var(--workbench-header-height) - 1px);
+  background-repeat: no-repeat;
+}
+.right-panel-resizer:hover,
+.right-panel-resizer:active {
+  background-color: var(--accent);
+}
+.workbench-panel-shell {
+  background: var(--surface-1);
+  color: var(--surface-text);
+  border-color: var(--surface-border);
+}
+[data-theme="light"] .workbench-panel-shell {
+  background: var(--surface-2);
+}
+.workbench-panel-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--workbench-header-height);
+  padding: 0 12px 0 16px;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--surface-border);
+}
+.workbench-panel-header-icon {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  color: var(--surface-text-muted);
+}
+.workbench-panel-header-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--surface-text-strong);
+}
+.workbench-panel-header-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--surface-text-subtle);
+}
+.workbench-panel-header-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.workbench-panel-icon-button {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  color: var(--surface-text-muted);
+  cursor: pointer;
+  transition: color .15s, background-color .15s;
+}
+.workbench-panel-icon-button:hover {
+  background: var(--surface-3);
+  color: var(--surface-text-strong);
+}
+.workbench-panel-icon-button:focus-visible {
+  outline: 2px solid var(--accent-light);
+  outline-offset: -2px;
+}
+.workbench-panel-chip-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--surface-border);
+  background: var(--surface-2);
+  color: var(--surface-text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color .15s, background-color .15s, border-color .15s;
+}
+.workbench-panel-chip-button:hover:not(:disabled) {
+  background: var(--surface-3);
+  color: var(--surface-text-strong);
+}
+.workbench-panel-chip-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.workbench-panel-chip-button:focus-visible {
+  outline: 2px solid var(--accent-light);
+  outline-offset: -1px;
+}
+.workbench-panel-chip-button.is-danger {
+  border-color: color-mix(in srgb, #ef4444 30%, var(--surface-border));
+  background: color-mix(in srgb, #ef4444 9%, transparent);
+  color: #fca5a5;
+}
+[data-theme="light"] .workbench-panel-chip-button.is-danger {
+  border-color: color-mix(in srgb, #dc2626 32%, var(--surface-border));
+  background: color-mix(in srgb, #dc2626 8%, var(--surface-2));
+  color: #b91c1c;
+}
+.workbench-panel-chip-button.is-danger:hover:not(:disabled) {
+  border-color: color-mix(in srgb, #ef4444 48%, var(--surface-border));
+  background: color-mix(in srgb, #ef4444 16%, transparent);
+}
+[data-theme="light"] .workbench-panel-chip-button.is-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, #dc2626 14%, var(--surface-2));
+}
 /* Use the chat container, so opening panels and resizing the Canvas split reflow the whole column. */
 .chat-content-width { width: 100%; max-width: var(--chat-content-width); }
 .main-conversation-body { margin-inline: auto; }
@@ -154,4 +274,92 @@ html[data-workspace-file-drag] .canvas-file-drop-hint ~ .canvas-empty { visibili
     opacity: .36;
     pointer-events: none;
   }
+}
+
+/* Session fork provenance banner, turn fork action, and sidebar inline rename */
+.sidebar-session-rename-input {
+  background: var(--surface-1);
+  color: var(--surface-text-strong, var(--surface-text));
+  border: 1px solid var(--accent);
+}
+.sidebar-session-rename-input:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  outline-offset: 0;
+}
+
+.session-fork-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--surface-border-soft);
+  background: var(--surface-1);
+  color: var(--surface-text-muted);
+  padding: 7px 12px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.session-fork-banner-link {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  color: var(--accent-light, var(--accent));
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+}
+.session-fork-banner-link:hover {
+  color: var(--surface-text-strong, var(--surface-text));
+}
+.session-fork-banner-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.turn-footer-actions {
+  opacity: 1;
+  transition: opacity 150ms ease;
+}
+@media (hover: hover) {
+  .turn-footer-actions {
+    opacity: 0;
+  }
+  .group\/turn:hover .turn-footer-actions,
+  .group\/turn:focus-within .turn-footer-actions,
+  .turn-footer-actions:focus-within,
+  .turn-footer-actions:has([data-copied], [data-failed]) {
+    opacity: 1;
+  }
+}
+
+.turn-action-icon-button {
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--surface-text-muted);
+  cursor: pointer;
+}
+.turn-action-icon-button:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--surface-border-soft);
+  color: var(--surface-text);
+}
+.turn-action-icon-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  background: var(--surface-2);
+  border-color: var(--surface-border-soft);
+  color: var(--surface-text);
+}
+.turn-action-icon-button[data-copied] {
+  color: var(--accent-light, var(--accent));
+}
+.turn-action-icon-button[data-failed] {
+  color: #f87171;
 }

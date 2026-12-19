@@ -6,6 +6,7 @@ import {
 } from "../../lib/workspaceMutationTools";
 import { normalizeRuntimeV2WorkspacePath } from "./executionProviderContext";
 import type { RuntimeV2NormalizedProviderResult, RuntimeV2NormalizedToolCall, TurnAggregateV1 } from "../../lib/runtime-v2";
+import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "../../lib/runtime-v2/turnTaskReceipt";
 import { runtimeV2ProviderToolCallIdentity } from "./providerToolSurface";
 
 interface RuntimeV2RepeatedActionFeedbackInput {
@@ -77,7 +78,14 @@ export function runtimeV2RepeatedActionFeedback(
   if (input.failureDetail && !input.missingSourceTargets?.length) lines.push(`Original failure: ${input.failureDetail.slice(0, 800)}`);
   if (completed) {
     if (targets.length) lines.push(`targets: ${JSON.stringify(targets.slice(0, 4))}`);
-    lines.push("effect: none", "Reuse a committed result. Continue any remaining work or validation against the current version.");
+    if (input.call.name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
+      lines.push(
+        "effect: none",
+        "The checklist already matches these exact statuses; do not call update_tasks again unless a task status changes. Proceed with any remaining work, verification, or final report.",
+      );
+    } else {
+      lines.push("effect: none", "Reuse a committed result. Continue any remaining work or validation against the current version.");
+    }
   } else if (targets.length > 0) {
     const visibleTargets = new Set(
       (input.visibleSourceTargets || [])

@@ -263,7 +263,7 @@ export function runtimeV2ValidationRecoveryDecision(input: {
     };
   }
   const previousPressure = request.command.payload.recoveryPressure as typeof pressure | undefined;
-  if (previousPressure?.reason !== "non_actionable_response" || previousPressure.stage !== "alternative" ||
+  if (previousPressure?.stage !== "alternative" ||
       pressure.occurrence <= previousPressure.occurrence) return null;
   // The alternative recovery was actually offered and produced no validation
   // action at this frontier. Pause rather than resending that same work.
@@ -411,7 +411,9 @@ export function isPostAlternativeRepetitionStall(
     } else {
       const receipts = event.result.actionReceipts;
       if (event.result.toolCalls.length || !receipts?.length || receipts.some(receipt =>
-        receipt.status !== "rejected" || receipt.reasonCode !== "already_rejected" || receipt.call.name === "read_file" ||
+        receipt.status !== "rejected" ||
+        (receipt.reasonCode !== "already_rejected" && receipt.reasonCode !== "already_completed") ||
+        receipt.call.name === "read_file" ||
         (!latestKey && receipt.priorFeedbackObserved !== true),
       )) return false;
       key = JSON.stringify(receipts.map(receipt => receipt.actionIdentity).sort());

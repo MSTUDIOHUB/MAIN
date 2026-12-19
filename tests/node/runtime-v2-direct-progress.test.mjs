@@ -1066,3 +1066,139 @@ test("the absence of an execution contract cannot turn a separately reported exi
   });
   assert.equal(reject.reasonCode, "compiler_repair_scope");
 });
+
+test("command task with non-code supporting file and superseded recoverable preflight error settles directly as success", () => {
+  const { runtimeV2ExecuteTerminalDecision } = load("src/store/runtimeV2/executionOutcome.ts");
+  const { deriveRuntimeV2TerminalAcceptanceFacts, renderRuntimeV2AcceptanceSection } = load("src/lib/runtime-v2/terminalFacts.ts");
+  const makeRun = (completionRequirement = { kind: "requested_operation", channel: "command" }) => {
+    const f = start({ objective: "Initialize repository and make initial commit", completionRequirement });
+    const runCmd = (command, status = "succeeded", extra = {}) => {
+      const id = `cmd-${f.state.nextSequence}`;
+      const cmdObj = { kind: "execute_tool", idempotencyKey: id, phase: f.state.phase, run,
+        payload: { toolName: "run_command", arguments: { command, cwd: ".", description: command }, toolCallId: id } };
+      f.emit("command.scheduled", { command: cmdObj });
+      f.emit("tool.completed", {
+        idempotencyKey: id, status,
+        evidence: status === "succeeded" ? [{ id: `ev-${f.state.nextSequence}`, kind: "tool", target: command, version: hash(command) }] : [],
+        presentation: { toolName: "run_command", target: command },
+        ...extra,
+      });
+    };
+    const answer = (visibleText = "Repository initialized, .gitignore added, and initial commit verified.") => {
+      const reqId = `req-${f.state.nextSequence}`;
+      f.emit("command.scheduled", { command: { kind: "request_model", idempotencyKey: reqId, phase: f.state.phase, run, payload: { mode: "execute" } } });
+      f.emit("provider.responded", { idempotencyKey: reqId, result: { toolCalls: [], diagnostics: [], visibleText } });
+    };
+    return { f, runCmd, answer };
+  };
+
+  // Positive: non-code supporting file (.gitignore), recoverable shell_variable_expansion superseded by succeeding commit + verify.
+  const ok = makeRun();
+  ok.runCmd("git init");
+  ok.f.edit(".gitignore", hash("1"));
+  ok.runCmd('git -c user.name="$USER" commit -m "init"', "blocked", {
+    failureKind: "not_authorized",
+    failureReasonCode: "shell_variable_expansion",
+  });
+  ok.runCmd('git commit -m "init" && git log --oneline && git status --short');
+  ok.answer();
+  assert.equal(runtime.runtimeV2CommandTaskReadyForConclusion(ok.f.state), true);
+  assert.equal(runtime.decideRuntimeV2ExecutePhaseTransition(ok.f.state, { isMutationToolName: name => name === "write_file" }), null);
+  const okOutcome = runtimeV2ExecuteTerminalDecision({ aggregate: ok.f.state, signal: new AbortController().signal, language: "zh" });
+  assert.equal(okOutcome?.resultKind, "success");
+  assert.match(okOutcome?.finalMarkdown || "", /initial commit verified/);
+  const okFacts = deriveRuntimeV2TerminalAcceptanceFacts(ok.f.state);
+  assert.equal(okFacts.commandOperationVerified, true);
+  assert.match(renderRuntimeV2AcceptanceSection(okFacts, "zh"), /命令操作验证/);
+
+  // Negative 1: editing an executable code file (.ts / .cs) STILL requires validation and enters validating.
+  for (const codePath of ["src/index.ts", "Assets/Scripts/Player.cs"]) {
+    const code = makeRun();
+    code.runCmd("git init");
+    code.f.edit(codePath, hash("2"));
+    code.runCmd("git status --short");
+    assert.equal(runtime.runtimeV2CommandTaskReadyForConclusion(code.f.state), false, codePath);
+    assert.equal(
+      runtime.decideRuntimeV2ExecutePhaseTransition(code.f.state, { isMutationToolName: name => name === "write_file" })?.to,
+      "validating",
+      codePath,
+    );
+  }
+
+  // Negative 2: editing a non-code file with NO succeeding command after the edit does NOT settle as success.
+  const noPostCmd = makeRun();
+  noPostCmd.runCmd("git init");
+  noPostCmd.f.edit(".editorconfig", hash("3"));
+  assert.equal(runtime.runtimeV2CommandTaskReadyForConclusion(noPostCmd.f.state), false);
+
+  // Negative 3: explicit permission denial keeps allSettled false even after a later succeeding command.
+  const permDenied = makeRun();
+  permDenied.runCmd("git init");
+  permDenied.f.edit(".gitignore", hash("4"));
+  permDenied.runCmd("git remote add origin https://example.test/repo.git", "blocked", {
+    failureKind: "not_authorized",
+    failureReasonCode: "permission",
+  });
+  permDenied.runCmd("git status --short");
+  assert.equal(runtime.runtimeV2CommandTaskReadyForConclusion(permDenied.f.state), false);
+
+  // Negative 4: failure AFTER the latest succeeding command keeps allSettled false.
+  const trailingFail = makeRun();
+  trailingFail.runCmd("git init");
+  trailingFail.f.edit(".gitignore", hash("5"));
+  trailingFail.runCmd("git commit -m init");
+  trailingFail.runCmd("git status --short", "failed", {
+    failureKind: "execution_failed",
+    failureReasonCode: "command_exit_nonzero",
+  });
+  assert.equal(runtime.runtimeV2CommandTaskReadyForConclusion(trailingFail.f.state), false);
+
+  // Positive 2: narrow requirement (action: "git:init") still settles when a later recoverable mutating command error is corrected by a succeeding mutating command.
+  const narrowOk = makeRun({ kind: "requested_operation", channel: "command", action: "git:init" });
+  narrowOk.runCmd("git init");
+  narrowOk.f.edit(".gitignore", hash("6"));
+  narrowOk.runCmd('git -c user.name="$USER" commit -m "init"', "blocked", {
+    failureKind: "not_authorized",
+    failureReasonCode: "shell_variable_expansion",
+  });
+  narrowOk.runCmd('git commit -m "init"');
+  assert.equal(runtime.runtimeV2CommandTaskReadyForConclusion(narrowOk.f.state), true);
+
+  // Negative 5: read-only inspection (ls / git status --short) does NOT supersede a failed mutating command.
+  for (const requirement of [
+    { kind: "requested_operation", channel: "command" },
+    { kind: "requested_operation", channel: "command", action: "git:init" },
+  ]) {
+    for (const [failureStatus, failureKind, failureReasonCode] of [
+      ["failed", "execution_failed", "command_exit_nonzero"],
+      ["blocked", "not_authorized", "shell_variable_expansion"],
+    ]) {
+      for (const inspection of ["ls", "git status --short"]) {
+        const readOnlyAfterFail = makeRun(requirement);
+        readOnlyAfterFail.runCmd("git init");
+        readOnlyAfterFail.f.edit(".gitignore", hash("7"));
+        readOnlyAfterFail.runCmd('git commit -m "init"', failureStatus, {
+          failureKind,
+          failureReasonCode,
+        });
+        readOnlyAfterFail.runCmd(inspection);
+        assert.equal(
+          runtime.runtimeV2CommandTaskReadyForConclusion(readOnlyAfterFail.f.state),
+          false,
+          `${JSON.stringify(requirement)} / ${failureReasonCode} / ${inspection}`,
+        );
+      }
+    }
+  }
+
+  // Negative 6: a real execution failure (command_exit_nonzero) is NOT superseded even by a different succeeding mutating command.
+  const realFailDifferentMutation = makeRun();
+  realFailDifferentMutation.runCmd("git init");
+  realFailDifferentMutation.f.edit(".gitignore", hash("8"));
+  realFailDifferentMutation.runCmd('git commit -m "init"', "failed", {
+    failureKind: "execution_failed",
+    failureReasonCode: "command_exit_nonzero",
+  });
+  realFailDifferentMutation.runCmd("git add .");
+  assert.equal(runtime.runtimeV2CommandTaskReadyForConclusion(realFailDifferentMutation.f.state), false);
+});

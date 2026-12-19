@@ -1,9 +1,3 @@
-.right-panel-resizer:has(+ [data-panel-tab="subagents"]) {
-  background-image: linear-gradient(var(--surface-border), var(--surface-border));
-  background-size: 100% 1px;
-  background-position: left top calc(var(--workbench-header-height) - 1px);
-  background-repeat: no-repeat;
-}
 .sa-panel {
   --sa-accent: color-mix(in srgb, var(--accent-light) 70%, var(--surface-text-strong));
   --sa-tint: color-mix(in srgb, var(--accent) 7%, transparent);

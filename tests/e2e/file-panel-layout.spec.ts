@@ -679,3 +679,87 @@ test("paused unapproved plan turns do not block plan file cleanup while actively
   await page.evaluate(() => (window as any).__FILE_PANEL_TEST__.finishPlanCleanup(true));
   await expect(panel.getByTestId("workspace-clear-plan-files-notice")).toHaveText("当前有正在执行的计划任务，对应计划文件已跳过清理。");
 });
+
+test("diff, terminal, and file panel headers align with the main header divider across themes", async ({ page }, testInfo) => {
+  await page.goto("/?e2eScenario=diff-reload-summary");
+  const measureHeader = async (headerSelector: string, closeSelector: string) =>
+    page.evaluate(({ headerSelector, closeSelector }) => {
+      const bounds = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
+      const center = (selector: string) => {
+        const { top, height } = bounds(selector);
+        return top + height / 2;
+      };
+      return {
+        edge: bounds(".main-conversation-header").bottom - bounds(headerSelector).bottom,
+        close: center('button[aria-label="集成终端"] svg') - center(closeSelector),
+      };
+    }, { headerSelector, closeSelector });
+
+  for (const theme of ["light", "dark", "black"] as const) {
+    await page.evaluate((mode) => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    if (theme === "light") {
+      await page.evaluate(async () => {
+        const storeUrl = performance.getEntriesByType("resource")
+          .filter((entry) => new URL(entry.name).pathname === "/src/store/useAppStore.ts")
+          .at(-1)?.name ?? "/src/store/useAppStore.ts";
+        const { useAppStore } = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
+        useAppStore.setState((state) => ({
+          config: {
+            ...state.config,
+            lightTheme: {
+              preset: "catppuccin",
+              background: "#EAECF0",
+              foreground: "#4C4F69",
+              accent: "#8839EF",
+            },
+          },
+        }));
+      });
+      await expect.poll(() =>
+        page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--surface-0").trim().toUpperCase()),
+      ).toBe("#EAECF0");
+    }
+
+    // Diff panel header alignment
+    await page.locator('button[aria-label="变更比对"]').click();
+    await expect(page.getByTestId("diff-panel")).toBeVisible();
+    const diffMetrics = await measureHeader('[data-testid="right-panel-header"]', '[data-testid="right-panel-close"] svg');
+    expect(Math.abs(diffMetrics.edge)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(diffMetrics.close)).toBeLessThanOrEqual(0.5);
+    if (theme === "light") {
+      await page.screenshot({ path: testInfo.outputPath("aligned-diff-catppuccin.png"), animations: "disabled", clip: { x: 860, y: 0, width: 640, height: 320 } });
+    }
+
+    // Terminal panel header alignment & removed filler text
+    await page.locator('button[aria-label="集成终端"]').click();
+    await expect(page.getByTestId("integrated-terminal")).toBeVisible();
+    const terminalPanel = page.getByTestId("right-panel");
+    await expect(terminalPanel).not.toContainText("这里会同步显示当前线程中的终端输出。");
+    await expect(terminalPanel).not.toContainText("终端输出");
+    const termMetrics = await measureHeader('[data-testid="right-panel-header"]', '[data-testid="right-panel-close"] svg');
+    expect(Math.abs(termMetrics.edge)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(termMetrics.close)).toBeLessThanOrEqual(0.5);
+    if (theme === "light") {
+      await page.screenshot({ path: testInfo.outputPath("aligned-terminal-catppuccin.png"), animations: "disabled", clip: { x: 860, y: 0, width: 640, height: 240 } });
+    }
+    await page.getByTestId("right-panel-close").click();
+
+    // File panel (tree + viewer) header alignment & removed filler text
+    await page.locator('button[aria-label="文件"]').click();
+    const filePanel = page.getByTestId("file-panel");
+    await expect(filePanel).toBeVisible();
+    await expect(filePanel).not.toContainText("查看当前工作区文件。");
+    const fileTreeMetrics = await measureHeader('[data-testid="file-panel-header"]', '[data-testid="file-panel-header"] button[aria-label="关闭文件面板"] svg');
+    expect(Math.abs(fileTreeMetrics.edge)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(fileTreeMetrics.close)).toBeLessThanOrEqual(0.5);
+
+    await filePanel.getByRole("button", { name: "README.md", exact: true }).click();
+    await expect(filePanel).toContainText("Initial workspace note.");
+    const fileViewerMetrics = await measureHeader('[data-testid="file-panel-header"]', '[data-testid="file-panel-header"] button[aria-label="关闭文件面板"] svg');
+    expect(Math.abs(fileViewerMetrics.edge)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(fileViewerMetrics.close)).toBeLessThanOrEqual(0.5);
+    await filePanel.getByRole("button", { name: "返回", exact: true }).click();
+    await filePanel.getByRole("button", { name: "关闭文件面板" }).click();
+  }
+});

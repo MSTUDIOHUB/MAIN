@@ -54,8 +54,11 @@ export function formatRuntimeV2TurnTasksAnchor(
     (task) => task.status === "completed" || task.status === "skipped",
   ).length;
   const progress = `[turn_tasks_v1] Active task checklist (${completedCount}/${explicit.length} done): ${JSON.stringify(explicit)}.`;
-  return aggregate.strategy === "analyze" ? progress
-    : `${progress} Applied and blocked come from receipts. Finish outstanding changes or revise the list with update_tasks (pending, in_progress, completed, skipped, failed). Never repeat successful writes for the list.`;
+  if (aggregate.strategy === "analyze") return progress;
+  if (explicit.length > 0 && completedCount === explicit.length) {
+    return `${progress} All checklist items are already marked done. Do not call update_tasks again unless a task status actually changes or new work is added.`;
+  }
+  return `${progress} Applied and blocked come from receipts. Finish outstanding changes or revise the list with update_tasks (pending, in_progress, completed, skipped, failed). Never repeat successful writes for the list.`;
 }
 
 function collectActiveExecutionTargets(aggregate: TurnAggregateV1): string[] {

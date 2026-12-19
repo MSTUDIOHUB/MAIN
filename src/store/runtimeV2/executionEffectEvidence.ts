@@ -7,7 +7,8 @@ import { getMcpToolOrigin } from "../../lib/mcpClient";
 import { normalizeMcpWorkspace } from "../../lib/workspaceMcp";
 import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
-import type { RuntimeV2ToolEffectKind } from "../../lib/runtime-v2";
+import type { RuntimeV2Command, RuntimeV2EventDraft, RuntimeV2ToolEffectKind } from "../../lib/runtime-v2";
+import { runtimeV2ToolMayChangeWorkspace } from "../../lib/runtime-v2/toolReceipt";
 import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "../../lib/runtime-v2/turnTaskReceipt";
 import { deriveRuntimeV2WorkspaceNetChanges, isRuntimeV2FileVersion } from "../../lib/runtime-v2/validationReceipt";
 import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, RUNTIME_V2_SOURCE_READ_TOOL_NAMES, isRuntimeV2ReadOnlyToolName } from "../../lib/runtime-v2/workspaceReadPolicy";
@@ -23,6 +24,62 @@ import {
 } from "./executionAuthorizationContext";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import { aggregateForCurrentTurn } from "./executionAggregate";
+import { deriveRuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
+
+export async function observeRuntimeV2WorkspaceVersions(ports: RuntimeV2ExecutionPortsInput): Promise<{
+  changed: { target: string; previousVersion: string; version: string }[];
+  unchanged: { target: string; version: string }[];
+}> {
+  const workspace = ports.context.runWorkspace;
+  const aggregate = aggregateForCurrentTurn(ports);
+  if (!workspace || !aggregate || runtimeV2ToolCapabilityRestriction(ports, "read_file") ||
+      runtimeV2ToolApprovalCapability(ports, "read_file")) {
+    return { changed: [], unchanged: [] };
+  }
+  const mutationVersions = new Map<string, string>();
+  for (const change of deriveRuntimeV2WorkspaceNetChanges(aggregate)) {
+    if (change.version && isRuntimeV2FileVersion(change.version)) {
+      mutationVersions.set(change.target, change.version);
+    }
+  }
+  const candidates = new Map<string, string>(mutationVersions);
+  const effects = deriveRuntimeV2ProviderEffectFacts(aggregate);
+  for (const [callId, fact] of effects.sourceReadVersionsByToolCallId) {
+    if (effects.invalidatedSourceReadToolCallIds.has(callId)) continue;
+    const effectiveVersion = fact.laterWriteVersion || fact.version;
+    if (!isRuntimeV2FileVersion(effectiveVersion)) continue;
+    const normalized = normalizeValidationWorkspaceCwd(fact.target, workspace) ||
+      fact.target.replace(/\\/g, "/").replace(/^\.\//, "");
+    if (!normalized || candidates.has(normalized)) continue;
+    candidates.set(normalized, effectiveVersion);
+  }
+  const entries = [...candidates.entries()].map(([target, version]) => ({ target, version }));
+  const changed: { target: string; previousVersion: string; version: string }[] = [];
+  const unchanged: { target: string; version: string }[] = [];
+  // The native probe admits at most 32 paths per invocation.
+  for (let start = 0; start < entries.length; start += 32) {
+    const batch = entries.slice(start, start + 32);
+    try {
+      const current = new Map(await observeWorktreeVersions(workspace, batch.map(entry => entry.target)));
+      for (const { target, version: previousVersion } of batch) {
+        const version = current.get(target);
+        if (!version) continue;
+        if (version === previousVersion && isRuntimeV2FileVersion(version)) {
+          unchanged.push({ target, version });
+        } else if (
+          mutationVersions.has(target) &&
+          version !== previousVersion &&
+          (isRuntimeV2FileVersion(version) || version === "deleted")
+        ) {
+          changed.push({ target, previousVersion, version });
+        }
+      }
+    } catch {
+      // Keep existing version checks for entries the native probe could not confirm.
+    }
+  }
+  return { changed, unchanged };
+}
 
 export async function observeRuntimeV2WorkspaceVersionChanges(ports: RuntimeV2ExecutionPortsInput) {
   const workspace = ports.context.runWorkspace;
@@ -134,6 +191,41 @@ export function runtimeV2ToolEvidenceProjection(input: {
         ? { operationName: "resolve_review_finding" }
         : {}),
   };
+}
+
+export async function attachRuntimeV2WorkspaceObservations<T extends RuntimeV2EventDraft>(
+  ports: RuntimeV2ExecutionPortsInput,
+  command: RuntimeV2Command,
+  completion: T,
+): Promise<T> {
+  if (completion.type !== "tool.completed" || !runtimeV2ToolMayChangeWorkspace(command, completion)) {
+    return completion;
+  }
+  const { changed, unchanged } = await observeRuntimeV2WorkspaceVersions(ports);
+  if (!changed.length && !unchanged.length) return completion;
+  return {
+    ...completion,
+    ...(changed.length ? { observedWorkspaceVersions: changed } : {}),
+    ...(unchanged.length ? { verifiedUnchangedWorkspaceVersions: unchanged } : {}),
+  };
+}
+
+export function notifyRuntimeV2WorkspaceGitStatusMayChange(input: {
+  readonly ports: RuntimeV2ExecutionPortsInput;
+  readonly command: RuntimeV2Command;
+  readonly completion: RuntimeV2EventDraft;
+  readonly effectKind: RuntimeV2ToolEffectKind | undefined;
+  readonly status: "succeeded" | "failed" | "blocked";
+}): void {
+  if (
+    input.status === "succeeded" &&
+    input.ports.context.runWorkspace &&
+    (input.effectKind === "workspace_change" ||
+      (input.completion.type === "tool.completed" &&
+        runtimeV2ToolMayChangeWorkspace(input.command, input.completion)))
+  ) {
+    input.ports.get()?.bumpWorkspaceGitStatusVersion?.(input.ports.context.runWorkspace);
+  }
 }
 
 export function recordRuntimeV2CommittedToolEffect(input: {

@@ -66,6 +66,7 @@ import {
   loadProjectSession,
   loadProjectSessionMeta,
   loadProjectSessionPage,
+  prepareProjectSessionSnapshotForSave,
   type ProjectSessionPage,
   readAttachmentImageDataUrl,
   rebuildProjectSessionsIndex,
@@ -73,6 +74,10 @@ import {
   setWorkspaceRoot as setWorkspaceRootIpc,
   canonicalizeWorkspacePath,
 } from "./lib/ipc";
+import {
+  buildForkedSessionSnapshot,
+  normalizeManualSessionTitle,
+} from "./lib/sessionFork";
 import { resolveSessionTranscriptPageMetadata } from "./lib/sessionTranscriptPaging";
 import { parseSessionRuntimeKey } from "./lib/sessionTypes";
 import {
@@ -738,6 +743,7 @@ export default function App() {
 
   const sessionsByWorkspace = useAppStore((s) => s.sessionsByWorkspace);
   const workspaces = useAppStore((s) => s.workspaces);
+  const workspaceGitStatusVersion = useAppStore((s) => s.workspaceGitStatusVersion);
   const activeSessionByWorkspace = useAppStore((s) => s.activeSessionByWorkspace);
   const currentWorkspace = useAppStore((s) => s.currentWorkspace);
   const currentSessionId = useAppStore((s) => s.currentSessionId);
@@ -773,12 +779,14 @@ export default function App() {
   const lastSessionRuntimeSignatureRef = useRef<string>("");
   const sessionRestoreTokenRef = useRef(0);
   const autosaveSuspendedForSessionRef = useRef<string>("");
+  const forkInFlightRef = useRef(false);
   const sessionStartupMigrationRef = useRef<Promise<void> | null>(null);
   const [sessionMigrationReady, setSessionMigrationReady] = useState(false);
   const [sessionMigrationError, setSessionMigrationError] = useState<string | null>(null);
   const [sessionMigrationAttempt, setSessionMigrationAttempt] = useState(0);
   const [pendingSessionDelete, setPendingSessionDelete] = useState<PendingSessionDelete>(null);
   const [pendingWorkspaceAction, setPendingWorkspaceAction] = useState<PendingWorkspaceAction | null>(null);
+  const [isForkingSession, setIsForkingSession] = useState(false);
 
   // ── Agent State (from store, replaces all inline implementations) ─────
   const taskFlow = useAppStore((s) => s.taskFlow);
@@ -3358,6 +3366,381 @@ export default function App() {
     });
   }, [config.language, workspaces]);
 
+  const handleRenameSession = useCallback((scopeKey: string, sessionId: number, rawTitle: string) => {
+    const nextTitle = normalizeManualSessionTitle(rawTitle);
+    if (!nextTitle || isWorkspaceClearSubmissionBarrierActive(scopeKey)) return;
+    const state = useAppStore.getState();
+    const target = (state.sessionsByWorkspace[scopeKey] || []).find((item: any) => item.id === sessionId);
+    if (!target) return;
+    if (String(target.title || "").trim() === nextTitle && target.titleSource === "manual") {
+      return;
+    }
+
+    const preservedUpdatedAt = target.updatedAt;
+    const preservedUpdatedAtMs = target.updatedAtMs;
+    updateSession(scopeKey, sessionId, {
+      title: nextTitle,
+      titleSource: "manual",
+      ...(preservedUpdatedAt !== undefined ? { updatedAt: preservedUpdatedAt } : {}),
+      ...(preservedUpdatedAtMs !== undefined ? { updatedAtMs: preservedUpdatedAtMs } : {}),
+    });
+
+    if (!state.config.sessionRecordingEnabled || target.recordingDisabled || isEmptyTemporarySession(target)) {
+      return;
+    }
+
+    const isActive =
+      resolveSessionWorkspaceKey(state.currentWorkspace) === scopeKey &&
+      state.currentSessionId === sessionId;
+    let payload: Record<string, any> | null = null;
+    if (isActive) {
+      const built = buildStoredSessionSnapshot(
+        useAppStore.getState(),
+        scopeKey,
+        sessionId,
+        sessionTranscriptCacheRef.current,
+      );
+      if (built && hasPersistableSessionTranscript(built)) {
+        payload = {
+          ...built,
+          title: nextTitle,
+          titleSource: "manual",
+          ...(preservedUpdatedAt !== undefined ? { updatedAt: preservedUpdatedAt } : {}),
+          ...(preservedUpdatedAtMs !== undefined ? { updatedAtMs: preservedUpdatedAtMs } : {}),
+        };
+      }
+    }
+    if (!payload) {
+      if (target.storageStatus !== "ok" && !hasPersistableSessionTranscript(target)) {
+        return;
+      }
+      payload = {
+        id: target.id,
+        title: nextTitle,
+        titleSource: "manual",
+        ...(target.storageRevision != null ? { storageRevision: target.storageRevision } : {}),
+        ...(preservedUpdatedAt !== undefined ? { updatedAt: preservedUpdatedAt } : {}),
+        ...(preservedUpdatedAtMs !== undefined ? { updatedAtMs: preservedUpdatedAtMs } : {}),
+        ...(target.date !== undefined ? { date: target.date } : {}),
+      };
+    }
+
+    void saveProjectSession(scopeKey, payload)
+      .then((saved) => {
+        const latest = useAppStore.getState();
+        const latestSession = (latest.sessionsByWorkspace[scopeKey] || []).find((item: any) => item.id === sessionId);
+        if (!latestSession) return;
+        const keepNewerTitle = latestSession.title !== nextTitle;
+        latest.updateSession(scopeKey, sessionId, {
+          ...(keepNewerTitle ? {} : { title: nextTitle, titleSource: "manual" as const }),
+          ...(saved?.storageRevision != null ? { storageRevision: saved.storageRevision } : {}),
+          storageStatus: "ok",
+          recordingDisabled: false,
+          ...(saved?.projectId ? { projectId: saved.projectId } : {}),
+          ...(saved?.workspaceRoot ? { workspaceRoot: saved.workspaceRoot } : {}),
+        });
+      })
+      .catch((error) => {
+        appendDebugLog("warn", "session.storage", {
+          phase: "rename_save_failed",
+          scopeKey,
+          sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+  }, [updateSession]);
+
+  const handleForkSession = useCallback(async (
+    scopeKey: string,
+    sourceSessionId: number,
+    options?: { targetTurnId?: string },
+  ) => {
+    if (!scopeKey || isWorkspaceClearSubmissionBarrierActive(scopeKey) || forkInFlightRef.current) {
+      return;
+    }
+    forkInFlightRef.current = true;
+    setIsForkingSession(true);
+    try {
+      const initialState = useAppStore.getState();
+      const sourceSession = (initialState.sessionsByWorkspace[scopeKey] || []).find(
+        (item: any) => item.id === sourceSessionId,
+      );
+      if (!sourceSession) return;
+      const liveScope = resolveSessionWorkspaceKey(initialState.currentWorkspace);
+      const sourceSessionKey = resolveSessionRuntimeKey(scopeKey, sourceSessionId);
+      const isSourceCurrent = liveScope === scopeKey && initialState.currentSessionId === sourceSessionId;
+      const liveSourceRuntime: Record<string, any> | null = isSourceCurrent
+        ? {
+            ...buildSessionRuntimeSnapshotFromStoreState(initialState),
+            isGenerating: initialState.isGenerating,
+            agentStatus: initialState.agentStatus,
+            activeActionRequest: initialState.activeActionRequest,
+            workspaceTurnQueue: initialState.workspaceTurnQueue,
+            currentTurnId: initialState.currentTurnId,
+            transcriptPartial: initialState.transcriptPartial,
+          }
+        : sourceSessionKey && initialState.runtimeBySessionKey?.[sourceSessionKey]
+          ? { ...initialState.runtimeBySessionKey[sourceSessionKey] }
+          : sourceSession.runtimeSnapshot
+            ? { ...sourceSession.runtimeSnapshot }
+            : null;
+
+      const cachedTranscript = sourceSessionKey ? getCachedSessionTranscript(sourceSessionKey) : null;
+      const liveSourceCandidate = {
+        ...sourceSession,
+        messages: liveSourceRuntime?.taskFlow ?? sourceSession.messages,
+        runtimeSnapshot: liveSourceRuntime ?? sourceSession.runtimeSnapshot,
+      };
+      const needsDiskHydration =
+        sourceSession.storageStatus === "ok" &&
+        (
+          !hasRecoverableSessionTranscript(liveSourceCandidate) ||
+          liveSourceRuntime?.transcriptPartial === true ||
+          sourceSession.transcriptPartial === true ||
+          cachedTranscript?.hasMore === true
+        );
+
+      let effectiveSourceSession = sourceSession;
+      let effectiveSourceRuntime: Record<string, any> | null = liveSourceRuntime;
+      if (needsDiskHydration) {
+        let diskSnapshot: any = null;
+        try {
+          diskSnapshot = await loadProjectSession(scopeKey, sourceSessionId);
+        } catch (error) {
+          appendDebugLog("warn", "session.fork", {
+            phase: "load_source_failed",
+            scopeKey,
+            sourceSessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return;
+        }
+        if (isWorkspaceClearSubmissionBarrierActive(scopeKey)) return;
+        const hasDiskTranscript = hasRecoverableSessionTranscript(diskSnapshot);
+        if (hasDiskTranscript) {
+          const incomingForMerge = hasRecoverableSessionTranscript(liveSourceCandidate)
+            ? {
+                ...liveSourceCandidate,
+                transcriptPartial: true,
+                runtimeSnapshot: {
+                  ...(liveSourceRuntime || {}),
+                  transcriptPartial: true,
+                },
+              }
+            : null;
+          const mergedSnapshot = incomingForMerge
+            ? prepareProjectSessionSnapshotForSave(incomingForMerge, diskSnapshot, scopeKey)
+            : diskSnapshot;
+          const mergedEpoch =
+            resolveSessionPlanLifecycleEpoch(sourceSession) ||
+            resolveSessionPlanLifecycleEpoch(diskSnapshot) ||
+            mergedSnapshot?.runtimeSnapshot?.planLifecycle?.sessionEpoch ||
+            "";
+          const filtered = sourceSessionKey && mergedEpoch
+            ? filterReturnedWorkspaceTranscript({
+                conversationTurns: mergedSnapshot?.runtimeSnapshot?.conversationTurns || [],
+                taskFlow: mergedSnapshot?.messages || mergedSnapshot?.runtimeSnapshot?.taskFlow || [],
+                ledger: mergedSnapshot?.runtimeSnapshot?.workspaceInstructionLedger,
+                sessionKey: sourceSessionKey,
+                sessionEpoch: mergedEpoch,
+              })
+            : {
+                conversationTurns: mergedSnapshot?.runtimeSnapshot?.conversationTurns || [],
+                taskFlow: mergedSnapshot?.messages || mergedSnapshot?.runtimeSnapshot?.taskFlow || [],
+              };
+          effectiveSourceSession = {
+            ...diskSnapshot,
+            ...sourceSession,
+            modelConfig: sourceSession.modelConfig ?? diskSnapshot.modelConfig,
+            activeSkills: sourceSession.activeSkills ?? diskSnapshot.activeSkills,
+            messages: filtered.taskFlow,
+          };
+          effectiveSourceRuntime = {
+            ...(diskSnapshot.runtimeSnapshot || {}),
+            ...(liveSourceRuntime || {}),
+            conversationTurns: filtered.conversationTurns,
+            taskFlow: filtered.taskFlow,
+            isGenerating: liveSourceRuntime?.isGenerating ?? false,
+            agentStatus: liveSourceRuntime?.agentStatus ?? "idle",
+            activeActionRequest: liveSourceRuntime?.activeActionRequest ?? null,
+            workspaceTurnQueue: liveSourceRuntime?.workspaceTurnQueue ?? diskSnapshot?.runtimeSnapshot?.workspaceTurnQueue ?? null,
+            currentTurnId: liveSourceRuntime?.currentTurnId ?? diskSnapshot?.runtimeSnapshot?.currentTurnId ?? null,
+            transcriptPartial: false,
+          };
+        }
+      }
+
+      const latestBeforeBuild = useAppStore.getState();
+      if (isWorkspaceClearSubmissionBarrierActive(scopeKey)) return;
+      const latestSource = (latestBeforeBuild.sessionsByWorkspace[scopeKey] || []).find(
+        (item: any) => item.id === sourceSessionId,
+      );
+      if (!latestSource) return;
+
+      const lang = latestBeforeBuild.config.language === "en" ? "en" : "zh";
+      const fallbackTitle = lang === "en" ? "New Conversation" : "新会话";
+      const sourceDisplayTitle = normalizeConversationDisplayTitle(
+        latestSource.title || effectiveSourceSession.title || "",
+        48,
+        fallbackTitle,
+      );
+
+      const forkResult = buildForkedSessionSnapshot({
+        scopeKey,
+        sourceSession: {
+          ...effectiveSourceSession,
+          ...latestSource,
+          messages: effectiveSourceSession.messages,
+        },
+        sourceTitle: sourceDisplayTitle,
+        sourceRuntime: effectiveSourceRuntime,
+        existingSessions: latestBeforeBuild.sessionsByWorkspace[scopeKey] || [],
+        language: lang,
+        sessionRecordingEnabled: latestBeforeBuild.config.sessionRecordingEnabled,
+        targetTurnId: options?.targetTurnId,
+        sanitizeTaskBlocks: sanitizeTaskBlocksForPersist,
+      });
+      if (!forkResult.ok) {
+        appendDebugLog("info", "session.fork", {
+          phase: "skipped",
+          scopeKey,
+          sourceSessionId,
+          targetTurnId: options?.targetTurnId || null,
+          reason: forkResult.reason,
+        });
+        return;
+      }
+
+      // Preserve the outgoing session's live runtime WITHOUT aborting or canceling it.
+      if (latestBeforeBuild.currentSessionId) {
+        latestBeforeBuild.saveCurrentRuntimeToSession();
+        persistCurrentSessionInBackground();
+      }
+
+      const { session: forkedSession, sessionKey: forkedSessionKey, keptTurnCount } = forkResult;
+      const isGlobalChat = scopeKey === GLOBAL_CHAT_KEY;
+      if (!isGlobalChat) addWorkspaceEntry(scopeKey);
+      markAllSessionsInactive(scopeKey);
+      openSessionScope(scopeKey);
+      addSession(scopeKey, forkedSession as any);
+      setCurrentSessionId(forkedSession.id);
+      autosaveSuspendedForSessionRef.current = forkedSessionKey;
+      sessionRecoveryAttemptRef.current = "";
+      lastSessionRuntimeSignatureRef.current = "";
+
+      const restoredPatch = buildRestoredSessionRuntimePatch({
+        snapshot: forkedSession.runtimeSnapshot,
+        fallbackState: {
+          ...useAppStore.getState(),
+          lockedComposerIntent: null,
+        },
+        workspacePath: scopeKey,
+        expectedSessionKey: forkedSessionKey,
+        expectedSessionEpoch: forkedSession.planLifecycleEpoch,
+        taskFlow: forkedSession.messages,
+        conversationTurns: forkedSession.runtimeSnapshot.conversationTurns,
+        currentTurnId: forkedSession.runtimeSnapshot.currentTurnId ?? null,
+        resetPanels: true,
+      });
+      useAppStore.setState(restoredPatch);
+      useAppStore.getState().setWorkflowMode(isGlobalChat ? "chat" : "edit");
+      useAppStore.getState().saveCurrentRuntimeToSession();
+
+      const hydratedState = useAppStore.getState();
+      const hydratedRuntimeRef = hydratedState.runtimeBySessionKey?.[forkedSessionKey];
+      const hydratedMessages = sanitizeTaskBlocksForPersist(hydratedState.taskFlow || []);
+      const hydratedRuntimeSnapshot = {
+        ...buildSessionRuntimeSnapshotFromStoreState(hydratedState),
+        runtimeEventSchemaVersion: MAIN_THREAD_EVENT_SCHEMA_VERSION,
+        runtimeEvents: hydratedState.runtimeEvents,
+        harnessRunMarker: hydratedState.harnessRunMarker,
+        activeActionRequest: hydratedState.activeActionRequest,
+        taskFlow: hydratedMessages,
+        agentMessages: sanitizeAgentMessagesForPersist(hydratedState.agentMessages),
+        contextMemoryState: hydratedState.contextMemoryState,
+        conversationTurns: hydratedState.conversationTurns,
+        currentTurnId: hydratedState.currentTurnId,
+        selectedMainModeKey: resolveSessionModeAffinity(
+          { sessionModeAffinity: hydratedState.selectedMainModeKey },
+          "main_mode",
+        ),
+        sessionModeAffinity: resolveSessionModeAffinity(
+          forkedSession as SessionModeAffinityLike,
+          hydratedState.selectedMainModeKey,
+        ),
+        planArtifacts: hydratedState.planArtifacts,
+        planTasks: hydratedState.planTasks,
+        planExecutionEvidenceLedger: hydratedState.planExecutionEvidenceLedger,
+        planExecutionEvidenceCount: hydratedState.planExecutionEvidenceCount,
+        planStage: hydratedState.planStage,
+        isPlanApproved: hydratedState.isPlanApproved,
+        showPlanPanel: hydratedState.showPlanPanel,
+        showDiff: hydratedState.showDiff,
+        showTerminal: hydratedState.showTerminal,
+        showFilePanel: hydratedState.showFilePanel,
+        rightPanelTab: normalizeStoredRightPanelTab(hydratedState.rightPanelTab),
+        selectedDiffTaskId: hydratedState.selectedDiffTaskId,
+        transcriptPartial: false,
+        transcriptLoadedTurns: keptTurnCount,
+        transcriptTotalTurns: keptTurnCount,
+      };
+      cacheSessionTranscript(forkedSessionKey, {
+        scopeKey,
+        sessionId: forkedSession.id,
+        planLifecycleEpoch: forkedSession.planLifecycleEpoch,
+        taskFlow: hydratedMessages,
+        conversationTurns: hydratedState.conversationTurns,
+        runtimeSnapshot: hydratedRuntimeSnapshot,
+        runtimeRef: hydratedRuntimeRef,
+        hasMore: false,
+        nextBeforeTurnIndex: null,
+        totalTurns: keptTurnCount,
+      });
+      lastSessionRuntimeSignatureRef.current = `${scopeKey}:${forkedSession.id}:${stableRuntimeSignature({
+        messages: hydratedMessages,
+        runtimeSnapshot: hydratedRuntimeSnapshot,
+        transcriptPartial: false,
+        transcriptLoadedTurns: keptTurnCount,
+        transcriptTotalTurns: keptTurnCount,
+      })}`;
+      autosaveSuspendedForSessionRef.current = "";
+      useAppStore.getState().markWorkspaceClearSubmissionReplayReady(scopeKey, forkedSession.id);
+
+      if (hydratedState.config.sessionRecordingEnabled && !forkedSession.recordingDisabled) {
+        void saveProjectSession(scopeKey, forkedSession)
+          .then((saved) => {
+            useAppStore.getState().updateSession(scopeKey, forkedSession.id, {
+              ...(saved?.storageRevision != null ? { storageRevision: saved.storageRevision } : {}),
+              storageStatus: "ok",
+              recordingDisabled: false,
+              ...(saved?.projectId ? { projectId: saved.projectId } : {}),
+              ...(saved?.workspaceRoot ? { workspaceRoot: saved.workspaceRoot } : {}),
+            });
+          })
+          .catch((error) => {
+            appendDebugLog("warn", "session.storage", {
+              phase: "fork_save_failed",
+              scopeKey,
+              sessionId: forkedSession.id,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+      }
+    } finally {
+      forkInFlightRef.current = false;
+      setIsForkingSession(false);
+    }
+  }, [
+    addSession,
+    addWorkspaceEntry,
+    cacheSessionTranscript,
+    getCachedSessionTranscript,
+    markAllSessionsInactive,
+    openSessionScope,
+    persistCurrentSessionInBackground,
+    setCurrentSessionId,
+  ]);
+
   const sendFeishuText = useCallback(async (
     target: string | Pick<FeishuInboundMessage, "chatId" | "userId" | "messageId">,
     text: string,
@@ -4442,6 +4825,14 @@ export default function App() {
       </div>
     </div>
   );
+  const activeForkedFrom = activeSessionRecord?.forkedFrom || null;
+  const forkSourceExists = !!(
+    activeForkedFrom &&
+    (sessionsByWorkspace[activeSessionScope] || []).some(
+      (session: any) => session.id === activeForkedFrom.sourceSessionId,
+    )
+  );
+
   return (
     <div
       ref={layoutRef}
@@ -4479,6 +4870,7 @@ export default function App() {
         />}
         onSelectWorkbenchSurface={selectWorkbenchSurface}
         workspaceStatuses={workspaceStatuses}
+        workspaceGitStatusVersion={workspaceGitStatusVersion}
         sessionStatuses={sessionStatuses}
         isWorkspaceDropActive={isWorkspaceDropActive}
         updateStatus={mainUpdateStatus}
@@ -4498,6 +4890,9 @@ export default function App() {
         onCreateSession={handleCreateSessionForScope}
         onSelectSession={handleSelectSession}
         onDeleteSession={handleDeleteSession}
+        onForkSession={(scopeKey, id) => void handleForkSession(scopeKey, id)}
+        onRenameSession={handleRenameSession}
+        isForkingSession={isForkingSession}
       />
       <ChatArea
         taskFlow={taskFlow}
@@ -4535,6 +4930,19 @@ export default function App() {
         onChatNeedsAttention={setChatNeedsAttention}
         canvasReturn={canvasReturn}
         activeCanvasAnswer={activeCanvasTarget}
+        forkedFrom={activeForkedFrom}
+        forkSourceExists={forkSourceExists}
+        onNavigateToForkSource={
+          activeForkedFrom && forkSourceExists
+            ? () => void handleSelectSession(activeSessionScope, activeForkedFrom.sourceSessionId)
+            : undefined
+        }
+        onForkFromTurn={
+          currentSessionId
+            ? (turnId: string) => void handleForkSession(activeSessionScope, currentSessionId, { targetTurnId: turnId })
+            : undefined
+        }
+        isForkingSession={isForkingSession}
       />
       {canvasMode && <>
         <CanvasDivider language={canvasLanguage} ratio={canvasChatRatio} onResize={setCanvasChatRatio} onCommit={storeCanvasRatio} />

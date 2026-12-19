@@ -9,6 +9,9 @@ import { runtimeV2DirectExecuteContractCoverage } from "../../lib/runtime-v2/pha
 import { deriveRuntimeV2PlanExecutionCoverage } from "../../lib/runtime-v2/planExecution";
 import { deriveRuntimeV2TerminalAcceptanceFacts } from "../../lib/runtime-v2/terminalFacts";
 import { runtimeV2UnityPlayModeUnavailable } from "../../lib/runtime-v2/unityPlayMode";
+import { runtimeV2ProviderAnswerText } from "../../lib/runtime-v2/providerAnswer";
+import { latestRuntimeV2WorkspaceChange } from "../../lib/runtime-v2/validationReceipt";
+import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
 
 const REPORT_PENDING_VALIDATION = "report_pending_validation";
 const REPORT_PENDING_EDITOR_VERIFICATION = "report_pending_editor_verification";
@@ -102,6 +105,32 @@ function describePendingVerification(aggregate: TurnAggregateV1, language: "zh" 
   };
 }
 
+function latestBoundaryProviderHandoff(aggregate: TurnAggregateV1): string {
+  const latestMutationSequence = latestRuntimeV2WorkspaceChange(aggregate)?.sequence ?? -1;
+  const runId = aggregate.run?.identity.runId;
+  for (let index = aggregate.events.length - 1; index >= 0; index -= 1) {
+    const event = aggregate.events[index]!;
+    if (event.sequence <= latestMutationSequence) break;
+    if (
+      event.type === "tool.completed" ||
+      event.type === "validation.completed" ||
+      event.type === "observation.recorded" ||
+      event.type === "subagent.completed" ||
+      event.type === "run.started"
+    ) {
+      break;
+    }
+    if (event.type !== "provider.responded") continue;
+    if (runId && event.run.runId !== runId) break;
+    const text = runtimeV2ProviderAnswerText(aggregate, event);
+    if (text) return sanitizeAssistantDisplayContent(text).trim().slice(0, 12_000);
+    if (event.result.toolCalls.length > 0) break;
+    if (event.result.actionReceipts?.length) continue;
+    break;
+  }
+  return "";
+}
+
 export function finishPendingExecutionVerification(aggregate: TurnAggregateV1, language: "zh" | "en") {
   const blocker = aggregate.run?.blocker;
   if (blocker?.decision !== "continue" || !isVerificationBlocker(aggregate) ||
@@ -111,7 +140,22 @@ export function finishPendingExecutionVerification(aggregate: TurnAggregateV1, l
   const resultReason = language === "zh"
     ? `${retained ? "已保留修改并结束本轮。" : "已结束本轮。"}${pending}`
     : `${retained ? "This turn ended with changes retained." : "This turn ended."} ${pending}`;
-  return { resultKind: retained ? "partial" as const : "blocked" as const, resultReason };
+  const providerHandoff = latestBoundaryProviderHandoff(aggregate);
+  if (!providerHandoff) {
+    return { resultKind: retained ? "partial" as const : "blocked" as const, resultReason };
+  }
+  const heading = retained
+    ? (language === "zh" ? "### 部分完成：已保留修改" : "### Partially completed: changes retained")
+    : (language === "zh" ? "### 已阻塞" : "### Blocked");
+  const handoffHeading = language === "zh"
+    ? "#### 模型交接（未经自动验收）"
+    : "#### Model handoff (not automatically verified)";
+  const finalMarkdown = [
+    heading,
+    resultReason,
+    `${handoffHeading}\n\n${providerHandoff}`,
+  ].join("\n\n");
+  return { resultKind: retained ? "partial" as const : "blocked" as const, resultReason, finalMarkdown };
 }
 
 export function createRuntimeV2ExecutionBlockerView(aggregate: TurnAggregateV1, language: "zh" | "en", taskId: number) {

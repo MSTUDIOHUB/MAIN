@@ -108,3 +108,73 @@ test("a current successful mutation supersedes its earlier failed attempt in fee
   assert.doesNotMatch(receipt.feedback, /Original failure|Old source did not match|call read_file/);
   assert.equal(f.state.events.filter(event => event.type === "tool.completed").length, 2);
 });
+
+test("already_completed update_tasks stays already_completed across reflections, stops nudging when all done, and trips post-alternative stall", () => {
+  const { deriveRuntimeV2ProviderEffectFacts } = load("src/store/runtimeV2/executionProviderEffectFacts.ts");
+  const { formatRuntimeV2TurnTasksAnchor } = load("src/lib/runtime-v2/turnTasks.ts");
+  const { isPostAlternativeRepetitionStall } = load("src/store/runtimeV2/executionOutcome.ts");
+  const tasksCall = {
+    id: "tasks-call",
+    name: "update_tasks",
+    arguments: { tasks: [{ id: "t1", title: "Init repo", status: "completed" }] },
+  };
+  const f = fixture();
+  const cmd = { kind: "execute_tool", idempotencyKey: "k-tasks", phase: "acting", run,
+    payload: { toolName: "update_tasks", arguments: tasksCall.arguments, toolCallId: tasksCall.id } };
+  f.append("command.scheduled", { run, command: cmd });
+  f.append("tool.completed", {
+    run, idempotencyKey: cmd.idempotencyKey, status: "succeeded", effectKind: "observation",
+    evidence: [], modelContent: JSON.stringify({ tasks: tasksCall.arguments.tasks }),
+  });
+
+  const anchor = formatRuntimeV2TurnTasksAnchor(f.state);
+  assert.match(anchor, /All checklist items are already marked done/);
+  assert.match(anchor, /Do not call update_tasks again/);
+
+  const firstReceipt = receipts({
+    calls: [tasksCall], aggregate: f.state,
+    completedIdentities: new Set([identity(tasksCall)]),
+    rejectedIdentities: new Set(),
+    sourceAlreadyVisibleIdentities: new Set(),
+    workspace: "/fixture", visibleSourceTargets: [],
+    observed: new Set(), nextId: () => "tasks-rej-1",
+  })[0];
+  assert.equal(firstReceipt.reasonCode, "already_completed");
+  assert.match(firstReceipt.feedback, /checklist already matches/i);
+  f.reflect(firstReceipt);
+
+  const effects = deriveRuntimeV2ProviderEffectFacts(f.state);
+  assert.equal(effects.rejectedActionIdentities.has(identity(tasksCall)), false);
+
+  f.append("phase.changed", { run, phase: "validating", reason: "validation_pending" });
+  const secondKey = "req-alt-1";
+  f.append("command.scheduled", { run, command: {
+    kind: "request_model", idempotencyKey: secondKey, phase: "validating", run,
+    payload: { recoveryPressure: { reason: "repeated_action_rejected", occurrence: 3, stage: "alternative" } },
+  } });
+  const secondReceipt = receipts({
+    calls: [tasksCall], aggregate: f.state,
+    completedIdentities: new Set([identity(tasksCall)]),
+    rejectedIdentities: effects.rejectedActionIdentities,
+    sourceAlreadyVisibleIdentities: new Set(),
+    workspace: "/fixture", visibleSourceTargets: [],
+    observed: new Set([identity(tasksCall)]), nextId: () => "tasks-rej-2",
+  })[0];
+  assert.equal(secondReceipt.reasonCode, "already_completed");
+  f.append("provider.responded", { run, idempotencyKey: secondKey,
+    result: { toolCalls: [], diagnostics: [], visibleText: "", actionReceipts: [secondReceipt] } });
+
+  const thirdKey = "req-alt-2";
+  f.append("command.scheduled", { run, command: {
+    kind: "request_model", idempotencyKey: thirdKey, phase: "validating", run,
+    payload: { recoveryPressure: { reason: "repeated_action_rejected", occurrence: 4, stage: "alternative" } },
+  } });
+  const thirdReceipt = { ...secondReceipt, call: { ...secondReceipt.call, id: "tasks-rej-3" }, priorFeedbackObserved: true };
+  f.append("provider.responded", { run, idempotencyKey: thirdKey,
+    result: { toolCalls: [], diagnostics: [], visibleText: "", actionReceipts: [thirdReceipt] } });
+
+  assert.equal(
+    isPostAlternativeRepetitionStall(f.state, { reason: "repeated_action_rejected", occurrence: 4, stage: "alternative" }),
+    true,
+  );
+});

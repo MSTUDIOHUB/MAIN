@@ -50,6 +50,14 @@ export interface SessionModelConfig {
   activeProfile: "local" | "cloud";
 }
 
+export interface SessionForkLineage {
+  sourceSessionId: number;
+  sourceTitle: string;
+  sourceTurnId?: string | null;
+  sourceTurnNumber?: number | null;
+  forkedAt: number;
+}
+
 export interface ProviderCompatibilityRuntimeLaneState {
   forceXmlTools: boolean;
   fallbackExpiresAt: number | null;

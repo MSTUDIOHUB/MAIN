@@ -1,4 +1,3 @@
-import { runtimeV2ToolMayChangeWorkspace } from "../../lib/runtime-v2/toolReceipt";
 import { compactDebugString } from "../../lib/debugLog";
 import { analyzeValidationCommand } from "../../lib/validationContract";
 import { sha256Hex } from "../../lib/sha256";
@@ -24,7 +23,6 @@ import {
   RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
   UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
   type RuntimeV2ExecutionValidationAuthority,
-  type RuntimeV2Command,
   type ToolPort,
 } from "../../lib/runtime-v2";
 import { executeResolveReviewFindingReceiptJson } from "./executionPlanAuthorization";
@@ -65,7 +63,7 @@ import {
   recordAdmittedRuntimeV2Contract,
 } from "./executionContract";
 import { logRuntimeV2SkillLoad } from "./executionToolDefinitions";
-import { boundUnityWorkspaceWriteVersions, observeRuntimeV2WorkspaceVersionChanges, recordRuntimeV2CommittedToolEffect } from "./executionEffectEvidence";
+import { attachRuntimeV2WorkspaceObservations, boundUnityWorkspaceWriteVersions, notifyRuntimeV2WorkspaceGitStatusMayChange, recordRuntimeV2CommittedToolEffect } from "./executionEffectEvidence";
 import { continuedPlanDriftReceipt, prepareRuntimeV2AuthorizedMutation, projectValidationManifestDriftReceipt, resolveRuntimeV2ToolEffectGate, runtimeV2ToolAuthorizationRejectionReceipt, runtimeV2ToolPreExecutionReceipt } from "./executionToolGateReceipt";
 import { runtimeV2StructuredToolOutcome, unityValidationToolTimeoutMs } from "./executionToolOutcome";
 import { runtimeV2BoundEditorObservation, runtimeV2CatalogToolSource, discoverableRuntimeV2ToolNames } from "./executionAuthorizationContext";
@@ -81,11 +79,6 @@ import { executeRuntimeV2FileAssertions } from "./executionFileAssertions";
 import { isTrustedValidationPreflightRejection, preflightRuntimeV2ContractValidators, validationCommandFixHint, TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE, TRUSTED_VALIDATION_PREFLIGHT_REASON } from "./executionValidationCommand";
 
 export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): ToolPort {
-  async function withWorkspaceObservations(command: RuntimeV2Command, completion: ReturnType<typeof toolCompletionFor>) {
-    if (completion.type !== "tool.completed" || !runtimeV2ToolMayChangeWorkspace(command, completion)) return completion;
-    const observedWorkspaceVersions = await observeRuntimeV2WorkspaceVersionChanges(input);
-    return observedWorkspaceVersions.length ? { ...completion, observedWorkspaceVersions } : completion;
-  }
   return withRuntimeV2ModelReceipt(input, {
     async execute({ command, signal }) {
       signal.throwIfAborted();
@@ -420,7 +413,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
             id: nextEvidenceId(input.live), kind: "mutation", ...item,
           })) };
         }
-        completion = await withWorkspaceObservations(command, completion);
+        completion = await attachRuntimeV2WorkspaceObservations(input, command, completion);
         if (completion.type === "tool.completed" && completion.status === "succeeded" && editorObservation?.kind === "console") {
           const editorConsole = runtimeV2EditorConsoleEvidence({ workspace: input.context.runWorkspace || "",
             binding: editorObservation.binding, args: toolName === UNITY_MCP_CONSOLE_TOOL
@@ -498,6 +491,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
             : [],
           ...(navigation ? { navigationReason: rawOutput.reason, symbolCount: rawOutput.symbols?.length ?? 0, resultChars: content.length } : {}),
         });
+        notifyRuntimeV2WorkspaceGitStatusMayChange({ ports: input, command, completion, effectKind, status: semanticStatus });
         logRuntimeV2SkillLoad({
           toolName,
           succeeded: semanticStatus === "succeeded",
@@ -536,7 +530,7 @@ export function createRuntimeV2ToolPort(input: RuntimeV2ExecutionPortsInput): To
           sessionKey: command.run.sessionKey, target: /^(?:run_command|knowledge_search|web_search|web_fetch)$/.test(toolName) ? null : target || null,
           errorType: error instanceof Error ? error.name : typeof error, errorMessage: compactDebugString(rawErr, 320), ...(failureReasonCode ? { failureReasonCode } : {}),
         });
-        return withWorkspaceObservations(command, toolCompletionFor(
+        return attachRuntimeV2WorkspaceObservations(input, command, toolCompletionFor(
           input, command, toolName, args, failureTarget, failureContent,
           rejectedBeforeValidation ? "blocked" : "failed", rejectedBeforeValidation || playModeUnavailable ? "not_executed" : sourceMismatch ? "source_mismatch" : classified?.failureKind || "execution_failed", undefined, undefined, failureReasonCode,
         ));

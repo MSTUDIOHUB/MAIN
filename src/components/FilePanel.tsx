@@ -18,7 +18,7 @@ import MarkdownRenderer from "./MarkdownRenderer";
 import WorkspaceTreePanel from "./WorkspaceTreePanel";
 import ToggleSwitch from "./ToggleSwitch";
 import { useAppStore } from "../store/useAppStore";
-import { useEffectiveThemeMode } from "./useThemePalette";
+import { useActiveThemePalette, useEffectiveThemeMode } from "./useThemePalette";
 import { getFilePreviewStrategy, IMAGE_FILE_EXTENSIONS } from "../lib/filePreviewStrategy";
 import { getFileMetadata } from "../lib/ipc";
 import { useExternalFileOpen } from "../lib/useExternalFileOpen";
@@ -341,75 +341,31 @@ function getTablePreview(content: string, path: string) {
   };
 }
 
-function getFileViewerPalette(isLight: boolean, isBlack: boolean) {
-  return isLight
-    ? {
-        rootBg: "#f7f7f8",
-        headerBg: "#ffffff",
-        headerBorder: "#d8d8dd",
-        surfaceBg: "#ffffff",
-        surfaceAltBg: "#f5f5f6",
-        surfaceBorder: "#d9d9df",
-        text: "#18181b",
-        muted: "#5f636d",
-        subtle: "#7a7f8b",
-        buttonBg: "#ffffff",
-        buttonBorder: "#d4d4dc",
-        buttonActiveBg: "#18181b",
-        buttonActiveText: "#ffffff",
-        codeBg: "#fbfbfc",
-        lineNumber: "#5f8d4e",
-        dangerBg: "#fff1f2",
-        dangerBorder: "#fecdd3",
-        dangerText: "#be123c",
-        tableHeaderBg: "#f0f1f4",
-        tableRowAlt: "#fafafa",
-      }
-    : isBlack
-    ? {
-        rootBg: "#000000",
-        headerBg: "#050506",
-        headerBorder: "#141418",
-        surfaceBg: "#070708",
-        surfaceAltBg: "#0b0b0d",
-        surfaceBorder: "#17171c",
-        text: "#e7e7ea",
-        muted: "#a5a5ae",
-        subtle: "#74747e",
-        buttonBg: "#030304",
-        buttonBorder: "#202026",
-        buttonActiveBg: "#f4f4f5",
-        buttonActiveText: "#09090b",
-        codeBg: "#000000",
-        lineNumber: "#74747e",
-        dangerBg: "rgba(127,29,29,0.14)",
-        dangerBorder: "#7f1d1d",
-        dangerText: "#f48771",
-        tableHeaderBg: "#070708",
-        tableRowAlt: "#030304",
-      }
-    : {
-        rootBg: "#050505",
-        headerBg: "#09090b",
-        headerBorder: "#18181b",
-        surfaceBg: "#09090b",
-        surfaceAltBg: "#101014",
-        surfaceBorder: "#18181b",
-        text: "#e4e4e7",
-        muted: "#a1a1aa",
-        subtle: "#71717a",
-        buttonBg: "#09090b",
-        buttonBorder: "#27272a",
-        buttonActiveBg: "#f4f4f5",
-        buttonActiveText: "#09090b",
-        codeBg: "#09090b",
-        lineNumber: "#71717a",
-        dangerBg: "rgba(127,29,29,0.16)",
-        dangerBorder: "#7f1d1d",
-        dangerText: "#f48771",
-        tableHeaderBg: "#111118",
-        tableRowAlt: "#0d0d11",
-      };
+function getFileViewerPalette(isLight: boolean, codeBg: string) {
+  return {
+    rootBg: "transparent",
+    headerBg: "transparent",
+    headerBorder: "var(--surface-border-soft)",
+    surfaceBg: isLight ? "var(--surface-2)" : "var(--surface-1)",
+    surfaceAltBg: isLight
+      ? "color-mix(in srgb, var(--surface-3) 42%, var(--surface-2))"
+      : "var(--surface-2)",
+    surfaceBorder: "var(--surface-border)",
+    text: "var(--surface-text-strong)",
+    muted: "var(--surface-text-muted)",
+    subtle: "var(--surface-text-subtle)",
+    buttonBg: "var(--surface-2)",
+    buttonBorder: "var(--surface-border)",
+    buttonActiveBg: "var(--surface-text-strong)",
+    buttonActiveText: "var(--surface-0)",
+    codeBg,
+    lineNumber: "var(--surface-text-subtle)",
+    dangerBg: isLight ? "#fff1f2" : "rgba(127,29,29,0.16)",
+    dangerBorder: isLight ? "#fecdd3" : "#7f1d1d",
+    dangerText: isLight ? "#be123c" : "#f48771",
+    tableHeaderBg: "var(--surface-3)",
+    tableRowAlt: "var(--surface-1)",
+  };
 }
 
 function getFileDisplayMeta(category: FileCategory, fileLang: string, filePath: string, isLight: boolean) {
@@ -464,7 +420,6 @@ function FileViewerPanel({
   fileName,
   themeMode,
   uiLanguage,
-  onClose,
   onLoadNextWindow,
 }: {
   filePath: string;
@@ -485,7 +440,6 @@ function FileViewerPanel({
   fileName: string;
   themeMode: "light" | "dark" | "black";
   uiLanguage: "zh" | "en";
-  onClose: () => void;
   onLoadNextWindow: () => void;
 }) {
   const [copied, setCopied] = useState(false);
@@ -528,8 +482,11 @@ function FileViewerPanel({
   };
 
   const isLight = themeMode === "light";
-  const isBlack = themeMode === "black";
-  const palette = useMemo(() => getFileViewerPalette(isLight, isBlack), [isBlack, isLight]);
+  const themePalette = useActiveThemePalette();
+  const palette = useMemo(
+    () => getFileViewerPalette(isLight, themePalette.codeSurface.background),
+    [isLight, themePalette.codeSurface.background],
+  );
   const langBadge = useMemo(() => getFileDisplayMeta(fileCategory, fileLang, filePath, isLight), [fileCategory, fileLang, filePath, isLight]);
   const jsonPreview = useMemo(() => fileCategory === "json" ? getJsonPreview(fileContent, filePath) : null, [fileCategory, fileContent, filePath]);
   const tablePreview = useMemo(() => fileCategory === "table" ? getTablePreview(fileContent, filePath) : null, [fileCategory, fileContent, filePath]);
@@ -537,7 +494,12 @@ function FileViewerPanel({
   const firstSourceLine = fileWindow?.startLine || 1;
   const hasPreviewToggle = firstSourceLine === 1 && (fileCategory === "json" || fileCategory === "table");
   const showPreview = hasPreviewToggle && viewMode === "preview";
-  const BadgeIcon = langBadge.Icon;
+  const relativePath = useMemo(() => {
+    if (workspace && filePath.startsWith(workspace)) {
+      return filePath.slice(workspace.length).replace(/^[/\\]+/, "") || fileName;
+    }
+    return filePath;
+  }, [fileName, filePath, workspace]);
   const hasMoreFileContent = !!fileWindow?.truncated && !!fileWindow.nextStartLine;
   const previewSizeBytes = fileSizeBytes ?? fileWindow?.totalChars ?? (fileContent ? fileContent.length : undefined);
   const previewStrategy = useMemo(() => getFilePreviewStrategy({
@@ -788,38 +750,14 @@ function FileViewerPanel({
       style={{ backgroundColor: palette.rootBg, color: palette.text, contain: "layout paint style" }}
     >
       <div
-        className="flex items-center justify-between gap-3 border-b px-4 py-3"
+        className="flex min-h-[38px] items-center justify-between gap-2 border-b px-4 py-1.5"
         style={{ borderColor: palette.headerBorder, backgroundColor: palette.headerBg }}
       >
-        <div className="min-w-0 flex items-center gap-2.5">
-          <span
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border"
-            style={{ borderColor: langBadge.border, backgroundColor: langBadge.bg, color: langBadge.color }}
-          >
-            <BadgeIcon className="h-4 w-4" />
-          </span>
-          <div className="min-w-0">
-            <div className="flex min-w-0 items-center gap-2">
-              <div className="truncate text-[13px] font-semibold" style={{ color: palette.text }}>{fileName}</div>
-              <span
-                className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.14em]"
-                style={{ borderColor: langBadge.border, backgroundColor: langBadge.bg, color: langBadge.color }}
-              >
-                {langBadge.label}
-              </span>
-            </div>
-            <div className="truncate font-mono text-[11px]" style={{ color: palette.subtle }}>{filePath}</div>
-          </div>
+        <div className="min-w-0 truncate font-mono text-[11px]" style={{ color: palette.subtle }} title={filePath}>
+          {relativePath}
         </div>
         <div className="flex shrink-0 items-center gap-2">
           {renderExternalOpenButton("compact")}
-          <button
-            onClick={onClose}
-            className="shrink-0 rounded-md border px-2 py-1 text-[11px] transition-opacity hover:opacity-75"
-            style={buttonBaseStyle}
-          >
-            {uiLanguage === "zh" ? "返回" : "Back"}
-          </button>
         </div>
       </div>
       <div className="flex-1 overflow-y-auto p-4">
@@ -975,8 +913,11 @@ export default function FilePanel({ onStartResizing }: FilePanelProps) {
 
   if (!showFilePanel) return null;
 
-  const title = fileViewerPath ? (language === "zh" ? "文件查看" : "File Viewer") : (language === "zh" ? "文件" : "Files");
-  const description = fileViewerPath || workspaceName || currentWorkspace || (language === "zh" ? "查看当前工作区文件。" : "Browse the current workspace files.");
+  const isLightTheme = effectiveThemeMode === "light";
+  const viewerBadge = fileViewerPath
+    ? getFileDisplayMeta(effectiveCategory, fileLang, fileViewerPath, isLightTheme)
+    : null;
+  const ViewerIcon = viewerBadge?.Icon ?? IconFolder;
 
   return (
       <aside
@@ -984,7 +925,7 @@ export default function FilePanel({ onStartResizing }: FilePanelProps) {
         data-workbench-panel="files"
         data-file-mode={fileViewerPath ? "viewer" : "tree"}
         data-file-language={fileViewerPath ? fileLang : undefined}
-        className="file-panel-shell bg-[#000000] flex min-w-0 shrink-0 flex-col border-l border-r border-[#27272a] z-10"
+        className="file-panel-shell workbench-panel-shell flex min-w-0 shrink-0 flex-col border-l border-r z-10"
         style={{ "--file-panel-width": width == null ? undefined : `${width}px` } as React.CSSProperties}
       >
         <div
@@ -995,25 +936,49 @@ export default function FilePanel({ onStartResizing }: FilePanelProps) {
           aria-label={language === "zh" ? "调整文件面板宽度" : "Resize file panel"}
           onMouseDown={onStartResizing}
         />
-        <div className="min-h-[56px] shrink-0 border-b border-[#27272a] bg-[#09090b] px-3 py-2 flex items-center justify-between gap-3">
-          <div className="min-w-0 flex items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#27272a] bg-[#050505] text-[#e4e4e7]">
-              <IconFolder className="h-4 w-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="truncate text-[12px] font-semibold text-[#e4e4e7]">{title}</div>
-              <div className="truncate text-[11px] text-[#71717a]" title={description}>{description}</div>
-            </div>
-          </div>
-          <button
-            onClick={closeFilePanel}
-            className="text-[#a1a1aa] hover:text-white transition-colors p-1"
-            title={language === "zh" ? "关闭文件面板" : "Close file panel"}
-            aria-label={language === "zh" ? "关闭文件面板" : "Close file panel"}
+        <header data-testid="file-panel-header" className="workbench-panel-header">
+          <ViewerIcon aria-hidden="true" className="workbench-panel-header-icon" />
+          <h2
+            className="workbench-panel-header-title"
+            title={fileViewerPath || currentWorkspace || undefined}
           >
-            <IconClose className="w-4 h-4" />
-          </button>
-        </div>
+            {fileViewerPath ? fileName : (language === "zh" ? "文件" : "Files")}
+          </h2>
+          {fileViewerPath && viewerBadge ? (
+            <span
+              className="shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
+              style={{ borderColor: viewerBadge.border, backgroundColor: viewerBadge.bg, color: viewerBadge.color }}
+            >
+              {viewerBadge.label}
+            </span>
+          ) : (
+            workspaceName && (
+              <span className="workbench-panel-header-meta" title={currentWorkspace}>
+                {workspaceName}
+              </span>
+            )
+          )}
+          <div className="workbench-panel-header-actions">
+            {fileViewerPath && (
+              <button
+                type="button"
+                onClick={clearFileViewer}
+                className="workbench-panel-chip-button"
+              >
+                {language === "zh" ? "返回" : "Back"}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={closeFilePanel}
+              className="workbench-panel-icon-button"
+              title={language === "zh" ? "关闭文件面板" : "Close file panel"}
+              aria-label={language === "zh" ? "关闭文件面板" : "Close file panel"}
+            >
+              <IconClose aria-hidden="true" className="h-4 w-4" />
+            </button>
+          </div>
+        </header>
 
         <div className="min-h-0 flex-1 overflow-hidden">
           {fileViewerPath ? (
@@ -1029,7 +994,6 @@ export default function FilePanel({ onStartResizing }: FilePanelProps) {
               fileName={fileName}
               themeMode={effectiveThemeMode}
               uiLanguage={language}
-              onClose={clearFileViewer}
               onLoadNextWindow={loadNextFileViewerWindow}
             />
           ) : (
