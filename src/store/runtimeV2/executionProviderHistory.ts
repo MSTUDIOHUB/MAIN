@@ -1,5 +1,6 @@
 import { buildRuntimeLanguageDirective } from "../../lib/languageContract";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
+import { isRuntimeV2ProviderAnswerHandoff } from "../../lib/runtime-v2/providerAnswer";
 import { CANVAS_ANSWER_INSTRUCTION } from "../../lib/canvasAnswerInstruction";
 import { isChatContext, isReadOnlyContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
 import { renderKnowledgeContextAnchor } from "../../lib/knowledgeReferences";
@@ -150,6 +151,7 @@ export function restoreRuntimeV2ProviderRecoveryHistory(
       return;
     }
     if (event.type === "command.completed" && event.status === "succeeded") continue;
+    if (isRuntimeV2ProviderAnswerHandoff(event, aggregate.events)) continue;
     if (event.type === "soft_signal.observed" || event.type === "projection.published" || event.type === "guidance.admitted") continue;
     // Tool, validation, source, child, phase and Run boundaries all supersede
     // this reply, including failed work. Recovery pressure is not freshness.
@@ -233,10 +235,10 @@ export function recordLiveRuntimeV2ProviderResult(
   result: RuntimeV2NormalizedProviderResult,
   tools: readonly unknown[],
   transport: RuntimeV2TransportVariant | null,
-  canConcludeWithProse?: boolean,
+  reporting?: boolean | "partial",
   responseChars = result.visibleText?.length ?? 0,
 ): RuntimeV2NormalizedProviderResult {
-  const withheldReason = rememberRuntimeV2ProviderResult(ports, result, command, tools, canConcludeWithProse);
+  const withheldReason = rememberRuntimeV2ProviderResult(ports, result, command, tools, reporting);
   ports.logStoreEvent("runtime_v2_provider_result", {
     turnId: command.run.turnId, runId: command.run.runId,
     commandKey: command.idempotencyKey, transport,
@@ -252,7 +254,7 @@ export function rememberRuntimeV2ProviderResult(
   result: RuntimeV2NormalizedProviderResult,
   command?: { payload?: { mode?: string; conclusionKind?: string; allowedToolNames?: readonly string[] } } | null,
   tools?: readonly unknown[] | null,
-  canConcludeWithProse = false,
+  reporting: boolean | "partial" = false,
 ): RuntimeV2NormalizedProviderResult["withheldReason"] {
   ports.live.latestProviderResult = result;
   const nativeAssistant = appendRuntimeV2ProviderNativeHistory(ports.live, result);
@@ -284,8 +286,15 @@ export function rememberRuntimeV2ProviderResult(
     result.toolCalls.length === 0 &&
     (command?.payload?.mode === "execute" || command?.payload?.mode === "validate") &&
     command.payload.conclusionKind !== "read_only" &&
-    !(canConcludeWithProse && ports.live.latestVisibleText)
+    !(reporting === true && ports.live.latestVisibleText)
   ) {
+    // A requested partial report awaits the runner's evidence decision.
+    // Keep the reply without injecting contradictory correction instructions.
+    if (reporting === "partial" && ports.live.latestVisibleText && !result.actionReceipts?.length) {
+      if (!nativeAssistant) appendRuntimeV2AssistantTextHistory(ports.live, ports.live.latestVisibleText);
+      ports.live.latestVisibleText = "";
+      return command.payload.mode === "validate" ? "awaiting_verification" : "awaiting_execution_evidence";
+    }
     // A complete reply is not an empty or malformed provider response. It is
     // still insufficient to discharge Execute's effect/validation boundary.
     // Preserve that distinction beside the actual reply in the same transcript

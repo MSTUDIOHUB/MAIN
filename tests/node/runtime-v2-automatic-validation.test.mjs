@@ -99,7 +99,10 @@ test("correcting an ad hoc assertion permits a natural answer without closing th
   check(5);
   f.edit("calc.py", hash("b"), hash("a"));
   assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), false);
+  assert.equal(turnValidationSummary(f.state, "zh").compact, "待验证");
+  assert.equal(turnValidationSummary(f.state, "zh").label, "当前版本待验证");
   check(5);
+  assert.equal(turnValidationSummary(f.state, "zh").compact, "检查通过");
   f.request(null, {}, "The total now returns 5 for 2 and 3.");
   f.replay();
   assert.equal(runtime.latestRuntimeV2ProviderConclusionText(f.state), "The total now returns 5 for 2 and 3.");
@@ -462,6 +465,7 @@ test("a successful rerun supersedes earlier failed attempts in the verdict, but 
     f.validate(f.next(), passed);
     f.replay();
     assert.equal(turnValidationSummary(f.state, "en").level, passed ? "passed" : "failed");
+    assert.equal(turnValidationSummary(f.state, "zh").compact, passed ? "检查通过" : "验证未通过");
   }
   const facts = runtime.deriveRuntimeV2TerminalAcceptanceFacts(f.state);
   assert.equal(facts.automatedValidations.totalCount, 2);
@@ -535,10 +539,10 @@ test("C# checks separate baseline from acceptance and use the authorized compile
     calls.push([name, args.checkKind]);
     return response;
   } } });
-  async function dispatch(f, command) {
+  async function dispatch(f, command, workspaceMcpSnapshot) {
     f.emit("command.scheduled", { command });
     const checkpoint = runtime.createRuntimeV2Checkpoint({ revision: f.state.nextSequence, aggregate: f.state, updatedAt: f.state.updatedAt });
-    const ports = { context: { runWorkspace: turn.workspaceKey, runSessionKey: turn.sessionKey, turnId: turn.turnId },
+    const ports = { context: { runWorkspace: turn.workspaceKey, runSessionKey: turn.sessionKey, turnId: turn.turnId, workspaceMcpSnapshot },
       live: nativeLoad("src/store/runtimeV2/executionTypes.ts").createRuntimeV2LiveExecutionState(),
       get: () => ({ runtimeV2Checkpoints: { [turn.turnId]: checkpoint } }), now: Date.now, logStoreEvent() {} };
     const receipt = await nativeLoad("src/store/runtimeV2/executionToolPort.ts").createRuntimeV2ToolPort(ports)
@@ -555,13 +559,19 @@ test("C# checks separate baseline from acceptance and use the authorized compile
   }
   assert.equal(calls.length, 0);
   const f = fixture({ completionRequirement, capabilityRestrictions: ["external_interaction", "network"] });
-  assert.equal((await dispatch(f, f.next(request))).status, "failed");
+  const workspaceMcpSnapshot = { workspace: turn.workspaceKey, mcpServers: [], mcpDiscoveredTools: [], mcpToolServerMap: {},
+    unityMcpProbe: "not_connected", unityOfficialMcpIssue: "disabled", unityCliIssue: "not_connected" };
+  const availability = { mcp: "not_connected", officialMcp: "disabled", cli: "not_connected" };
+  assert.equal((await dispatch(f, f.next(request), workspaceMcpSnapshot)).status, "failed");
   f.replay();
   assert.equal(csharp.csharpBaselineReceipt(f.state).result.errorCount, 1);
+  assert.deepEqual(csharp.csharpBaselineReceipt(f.state).result.availability, availability);
   assert.equal(unity.deriveUnityCompilation(f.state), null);
   f.edit(issue.file, hash("b"), hash("1"));
   response = { ...result, targets: [{ path: issue.file, version: hash("b") }] };
-  assert.equal((await dispatch(f, f.next(request))).diagnostics[0].origin, "preexisting");
+  assert.equal((await dispatch(f, f.next(request), workspaceMcpSnapshot)).diagnostics[0].origin, "preexisting");
+  f.replay();
+  assert.deepEqual(unity.deriveUnityCompilation(f.state).receipt.result.availability, availability);
   f.edit(issue.file, hash("c"), hash("b"));
   response = { ...response, status: "passed", errorCount: 0, diagnostics: [] };
   assert.equal((await dispatch(f, f.next(request))).status, "unavailable", "stale result");
@@ -613,8 +623,198 @@ test("syntax-checking one language cannot silently cover a change to another sou
   f.validate(f.next(), true);
   assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
   assert.equal(turnValidationSummary(f.state, "zh").level, "pending");
+  assert.equal(turnValidationSummary(f.state, "zh").compact, "待验证");
+  assert.equal(turnValidationSummary(f.state, "zh").label, "部分检查已通过，其余待验证");
+  assert.equal(turnValidationSummary(f.state, "en").compact, "Checks pending");
   assert.equal(runtime.deriveRuntimeV2TerminalAcceptanceFacts(f.state).allDeliveredAndVerified, false);
   f.request("run_command", { command: "python3 -m py_compile grid.py", cwd: "backend" });
   f.validate(f.next(), true);
   assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), true);
+});
+
+test("isolated test binds the actual source, runs through command review, and never earns delivery or full validation", async () => {
+  const toolName = "run_isolated_test";
+  const requestDigest = hash("d");
+  const inputs = [{ path: "src/calc.py", version: hash("a") }];
+  const args = { description: "Probe addition", command: "python3 probe.py", sources: ["src/calc.py"],
+    files: [{ path: "probe.py", content: "from src.calc import add\nprint(add(1, 2))" }], expected_stdout: "3\n" };
+  let calls = [];
+  let nativeResult = { success: true, stdout: "3\n", stderr: "", exitCode: 0, timedOut: false, canceled: false,
+    sources: inputs, stdoutTruncated: false, stderrTruncated: false, sourcesCurrent: true, cleanup: { verified: true }, requestDigest };
+  const isolated = createTsModuleLoader({ "@tauri-apps/api/core": { invoke: async (name, payload) => {
+    calls.push(name);
+    assert.equal(payload.workspace, turn.workspaceKey);
+    assert.deepEqual(payload.request.sources, inputs);
+    assert.deepEqual(payload.request.files, args.files);
+    if (name === "isolated_test_preflight") return { command: args.command, decision: "ask", segmentDecisions: [], requiresApproval: true, requestDigest };
+    assert.equal(name, toolName);
+    assert.equal(payload.permissionApproval.scope, "once");
+    assert.equal(payload.permissionApproval.requestDigest, requestDigest);
+    return nativeResult;
+  } } });
+  const { createRuntimeV2ToolPort } = isolated("src/store/runtimeV2/executionToolPort.ts");
+  const { deriveRuntimeV2TerminalAcceptanceFacts, renderRuntimeV2AcceptanceSection } = isolated("src/lib/runtime-v2/terminalFacts.ts");
+  const { createRuntimeV2LiveExecutionState } = isolated("src/store/runtimeV2/executionTypes.ts");
+  const { bindIsolatedTestRequest } = isolated("src/lib/runtime-v2/isolatedTest.ts");
+  const f = fixture();
+  assert.throws(() => bindIsolatedTestRequest(f.state, args), /exact workspace-relative/);
+  f.edit("src/calc.py", hash("a"));
+  f.edit("tests/test_calc.py", hash("b"));
+  f.request(toolName, args);
+  const command = f.next();
+  assert.equal(command.kind, "execute_tool");
+  f.emit("command.scheduled", { command });
+  const live = createRuntimeV2LiveExecutionState();
+  live.messages.push({ role: "assistant", content: "", tool_calls: [{ id: command.payload.toolCallId, type: "function",
+    function: { name: toolName, arguments: JSON.stringify(args) } }] });
+  const checkpoint = runtime.createRuntimeV2Checkpoint({ aggregate: f.state, revision: 1, updatedAt: f.state.updatedAt });
+  const ports = { context: { runWorkspace: turn.workspaceKey, runSessionKey: turn.sessionKey, turnId: turn.turnId,
+    phaseLanguage: "en", runtimeRunIntent: "execute" }, live, now: Date.now, nextId: k => k, logStoreEvent() {},
+    get: () => ({ runtimeV2Checkpoints: { turn: checkpoint }, currentTurnExecutionConsent: { turnId: "turn", granted: true },
+      autoApproveTools: true, autoApproveToolScopes: ["shell"] }) };
+  const receipt = await createRuntimeV2ToolPort(ports).execute({ command, signal: new AbortController().signal });
+  assert.equal(receipt.status, "succeeded", JSON.stringify(receipt));
+  assert.deepEqual(calls, ["isolated_test_preflight", toolName]);
+  assert.equal(receipt.isolatedTest.outcome, "output_matched");
+  assert.deepEqual(receipt.evidence, []);
+  assert.equal(receipt.effectKind, "observation");
+  f.emit(receipt.type, receipt);
+  f.replay();
+  const facts = deriveRuntimeV2TerminalAcceptanceFacts(f.state);
+  assert.deepEqual(facts.deliveredFiles, ["src/calc.py", "tests/test_calc.py"]);
+  assert.equal(facts.automatedValidations.totalCount, 0);
+  assert.equal(facts.isolatedTests[0].current, true);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+  assert.match(renderRuntimeV2AcceptanceSection(facts), /局部测试.*calc.py.*输出断言通过.*已清理/);
+  f.edit("src/calc.py", hash("c"), hash("a"));
+  assert.equal(deriveRuntimeV2TerminalAcceptanceFacts(f.state).isolatedTests[0].current, false);
+
+  const { verifyIsolatedTestOutput } = isolated("src/lib/isolatedTest.ts");
+  const binding = bindIsolatedTestRequest(checkpoint.aggregate, args);
+  const verify = (patch, req = binding) => verifyIsolatedTestOutput({ ...nativeResult, ...patch }, req, { requestDigest });
+  assert.equal(verify({ stdout: "PASS" }, { ...binding, expectedStdout: undefined }).outcome, "exited_zero");
+  assert.equal(verify({ stdout: "PASS" }).outcome, "output_mismatch");
+  assert.equal(verify({ stdoutTruncated: true }).outcome, "output_unavailable");
+  assert.equal(verify({ exitCode: 2 }).outcome, "process_failed");
+  assert.equal(verify({ exitCode: -1, launchError: "unavailable" }).outcome, "launch_failed");
+  assert.equal(verify({ timedOut: true }).outcome, "timed_out");
+  assert.equal(verify({ cleanup: { verified: false } }).cleanup.verified, false);
+  assert.throws(() => verify({ sources: [] }), /INVALID_ISOLATED/);
+  assert.throws(() => verify({ requestDigest: hash("a") }), /INVALID_ISOLATED/);
+});
+
+test("a scratch-only command cannot deliver a project, and a later check cannot erase an unconfirmed cleanup", () => {
+  const f = fixture();
+  const toolName = "run_isolated_test";
+  const args = { sources: [], command: "node check.js", description: "Probe a hypothesis",
+    files: [{ path: "check.js", content: "console.log('PASS')" }] };
+  for (const verified of [false, true]) {
+    f.request(toolName, args);
+    const command = f.next();
+    assert.equal(command.kind, "execute_tool");
+    f.emit("command.scheduled", { command });
+    f.emit("tool.completed", { idempotencyKey: command.idempotencyKey, status: verified ? "succeeded" : "failed",
+      ...(!verified && { failureKind: "execution_failed", failureReasonCode: "isolated_test_cleanup_unconfirmed" }),
+      presentation: { toolName, target: args.command }, effectKind: "observation", evidence: [],
+      isolatedTest: { sources: [], sourcesCurrent: true, outcome: "exited_zero", exitCode: 0, requestDigest: hash("a"),
+        cleanup: { verified } } });
+  }
+  f.replay();
+  const terminal = load("src/lib/runtime-v2/terminalFacts.ts");
+  const facts = terminal.deriveRuntimeV2TerminalAcceptanceFacts(f.state);
+  assert.deepEqual(facts.deliveredFiles, []);
+  assert.equal(facts.automatedValidations.totalCount, 0);
+  assert.equal(facts.allDeliveredAndVerified, false);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+  const report = runtime.buildRuntimeV2FinalProjection(f.state, "projection", "blocked", "no_delivery", undefined, "zh");
+  assert.match(report.markdown, /仅临时文件.*未核对断言.*清理未确认/);
+  assert.match(report.markdown, /临时目录已清理/);
+});
+
+test("isolated approvals disclose pinned sources and temporary code without showing credentials", () => {
+  const review = load("src/lib/pendingToolReview.ts");
+  const detail = review.getPendingToolReviewArgumentDisclosure({ name: "run_isolated_test", arguments: {
+    command: "node probe.js", sources: [{ path: "src/lib.js", version: hash("e") }],
+    files: [{ path: "probe.js", content: "const token=REDACTION_SENTINEL; doCheck();" }],
+  } }).detail;
+  assert.match(detail, /node probe.js/);
+  assert.match(detail, /src\/lib.js/);
+  assert.ok(detail.includes(hash("e")));
+  assert.match(detail, /doCheck/);
+  assert.doesNotMatch(detail, /REDACTION_SENTINEL/);
+});
+
+test("a failed isolated check returns its binding and a retry reauthorizes the reconstructed input, including inherited parts", async () => {
+  const toolName = "run_isolated_test";
+  const f = fixture();
+  f.edit("src/queue.cs", hash("a"));
+  const requests = [], runs = [], logs = [];
+  const isolated = createTsModuleLoader({ "@tauri-apps/api/core": { invoke: async (name, payload) => {
+    const { request } = payload;
+    if (name === "isolated_test_preflight") {
+      requests.push(request);
+      return { command: request.command, decision: "ask", segmentDecisions: [], requiresApproval: true,
+        requestDigest: runtime.runtimeV2EvidenceVersion(request) };
+    }
+    assert.equal(name, toolName);
+    assert.deepEqual(request, requests.at(-1));
+    const requestDigest = runtime.runtimeV2EvidenceVersion(request);
+    assert.equal(payload.permissionApproval.requestDigest, requestDigest);
+    assert.equal(payload.permissionApproval.scope, "once");
+    runs.push(requestDigest);
+    const success = runs.length === 2;
+    return { requestDigest, success, exitCode: success ? 0 : 1, timedOut: false, canceled: false,
+      stdout: success ? "3\n" : "probe.cs(2,5): error CS0103: not defined", stderr: "common workload warning",
+      sources: request.sources, stdoutTruncated: false, stderrTruncated: false, sourcesCurrent: true, cleanup: { verified: true } };
+  } } });
+  const { createRuntimeV2ToolPort } = isolated("src/store/runtimeV2/executionToolPort.ts");
+  const { authorizeToolForCurrentTurn } = isolated("src/store/runtimeV2/executionAuthorization.ts");
+  const { createRuntimeV2LiveExecutionState } = isolated("src/store/runtimeV2/executionTypes.ts");
+  const live = createRuntimeV2LiveExecutionState();
+  const ports = { context: { runWorkspace: turn.workspaceKey, runSessionKey: turn.sessionKey, turnId: turn.turnId,
+    phaseLanguage: "en", runtimeRunIntent: "execute" }, live, now: Date.now, nextId: k => k,
+    logStoreEvent: (name, data) => logs.push({ name, data }),
+    get: () => ({ runtimeV2Checkpoints: { turn: runtime.createRuntimeV2Checkpoint({ aggregate: f.state,
+      revision: f.state.nextSequence, updatedAt: f.state.updatedAt }) }, currentTurnExecutionConsent: { turnId: "turn", granted: true },
+      autoApproveTools: true, autoApproveToolScopes: ["shell"] }) };
+  const common = { description: "Inspect queue", command: "dotnet run" };
+  const schedule = args => {
+    f.request(toolName, args);
+    const command = f.next();
+    f.emit("command.scheduled", { command });
+    live.messages.push({ role: "assistant", content: "", tool_calls: [{ id: command.payload.toolCallId, type: "function",
+      function: { name: toolName, arguments: JSON.stringify(args) } }] });
+    return command;
+  };
+  async function execute(args) {
+    const command = schedule(args);
+    const receipt = await createRuntimeV2ToolPort(ports).execute({ command, signal: new AbortController().signal });
+    f.emit(receipt.type, receipt);
+    f.replay();
+    return receipt;
+  }
+  const first = await execute({ ...common, sources: ["src/queue.cs"], expected_stdout: "3\n",
+    files: [{ path: "probe.cs", content: "// git status\nLog(count);" }, { path: "probe.csproj", content: "<Project/>" }] });
+  assert.equal(first.status, "failed");
+  const retry_from = first.isolatedTest.fixtureId;
+  assert.ok(first.modelContent.includes(retry_from));
+  assert.match(first.modelContent, /"cleanup_verified":true/);
+  assert.match(first.modelContent, /"origin":"temporary"/);
+  f.edit("src/queue.cs", hash("b"), hash("a"));
+  const second = await execute({ ...common, retry_from, edits: [{ path: "probe.cs", search_text: "Log(", replace_text: "Console.WriteLine(" }] });
+  assert.equal(second.isolatedTest.outcome, "output_matched");
+  assert.notEqual(first.isolatedTest.fixtureId, second.isolatedTest.fixtureId);
+  assert.notEqual(runs[0], runs[1]);
+  assert.deepEqual(requests[1].sources, [{ path: "src/queue.cs", version: hash("b") }]);
+  assert.deepEqual(requests[1].files, [{ path: "probe.cs", content: "// git status\nConsole.WriteLine(count);" }, requests[0].files[1]]);
+  assert.deepEqual(logs.filter(log => log.name === "runtime_v2_isolated_test_finished").map(log => log.data.reusedInputs), [false, true]);
+  assert.deepEqual(logs.filter(log => log.name === "runtime_v2_tool_execution_completed").map(log => log.data.status), ["failed", "succeeded"]);
+  const args = { ...common, retry_from, edits: [{ path: "probe.cs", search_text: "status", replace_text: "reset --hard" }] };
+  const command = schedule(args);
+  const review = await authorizeToolForCurrentTurn(ports, toolName, args, { command, target: "" });
+  assert.equal(review.allowed, false);
+  assert.equal(review.approvalRequired, true);
+  assert.equal(review.isolatedRequest.files[0].content, "// git reset --hard\nLog(count);");
+  assert.deepEqual(review.isolatedRequest, requests.at(-1));
+  assert.equal(runs.length, 2);
 });

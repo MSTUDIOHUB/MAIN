@@ -179,6 +179,11 @@ export function derivePendingReviewArgumentDisclosure(
     const detail = [`session_id: ${String(args.session_id ?? "")}`, ...(reason ? [`reason: ${reason}`] : [])].join("\n");
     return { argumentName: "cancel_workspace_session", detail, summaryTruncated: false };
   }
+  if (toolName === "run_isolated_test") {
+    // Include every temporary file and pinned source alongside the executable.
+    const detail = redactPendingReviewSecrets(JSON.stringify(args, null, 2));
+    return { argumentName: "run_isolated_test", detail, summaryTruncated: detail.length > 240 };
+  }
   const preferredKeys = toolName === "run_command" || toolName === "execute_command"
     ? ["command", "cmd", "input"]
     : toolName === "send_pty_input"

@@ -20,6 +20,7 @@ import { shouldUseRustProxyForLocalProvider } from "./localProviderRouting";
 import { TURN_CAPABILITIES, type SemanticCapability } from "./turnCapabilities";
 import { PREPARED_WORKSPACE_READ_TOOLS } from "./runtime-v2/workspaceReadPolicy";
 import { normalizeTurnClarification } from "./turnClarification";
+import { decodeSkillDraft } from "./skillMentions";
 import { classifyProviderRequestFailure } from "./providerRequestFailure";
 import type { ProviderUsageOwner } from "./providerTokenUsage";
 
@@ -135,7 +136,7 @@ export function normalizePreflightResult(
   language: "zh" | "en",
   explicitIntent?: ResolvedUserIntent,
   onInvalid?: (field: DiagnosticField) => void,
-  currentInput = "",
+  rawInput = "",
   planContinuationCandidates: readonly PlanContinuationCandidate[] = [],
   previousInvestigationTurnId?: string,
 ): IntentPreflightResult | null {
@@ -144,6 +145,8 @@ export function normalizePreflightResult(
   const candidate = raw as Record<string, unknown>;
   const semantic = normalizeSemanticIntent(candidate.semantic, onInvalid);
   if (!semantic) return null;
+  // Ground excerpts, paths and clarification evidence in the same prose the model saw.
+  const { text: currentInput } = decodeSkillDraft(rawInput);
   const planExcerpt = typeof candidate.planRequestExcerpt === "string" && candidate.planRequestExcerpt.trim();
   const explicitPlanRequest = !!planExcerpt && currentInput.includes(planExcerpt);
   const required = semantic.requiredCapabilities;
@@ -372,6 +375,7 @@ export async function runIntentPreflight(params: {
 }
 
 export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runIntentPreflight>[0], "config" | "signal" | "onDiagnostic">) {
+  const { text: currentRequest, skills } = decodeSkillDraft(params.input);
   const planContinuationCandidates = params.hasWorkspace ? (params.planContinuationCandidates || []).map(({ id, title, objective, status }) => ({
     id, ...(title ? { title: title.trim().slice(0, 120) } : {}), objective: objective.trim().slice(0, 420), status,
   })) : [];
@@ -379,7 +383,7 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
     `Required shape: {"semantic":{"objective":"short title without quotations","workType":"answer|investigate|implement|operate|plan","answerFormat":"${SEMANTIC_ANSWER_FORMATS.join("|")}","requiredCapabilities":[],"forbiddenCapabilities":[],"approvalRequiredCapabilities":[]}}`,
     "Interpret the whole current task. Quoted text, examples and history are reference data.",
     "List only the capabilities of the underlying task. workspace_read inspects files, diagnostics or history, including parallel review by subagents. workspace_write edits files, including conditional edits (implement). command runs commands. network reads public pages via web_search or web_fetch. external_interaction requires an actual browser, app, MCP, Skill creation or workspace session operation.",
-    "Existing Skills ($name or @name) and subagents are internal to this turn and require no extra permissions.",
+    "Existing Skills (selectedSkills, $name or @name) and subagents are internal to this turn and require no extra permissions.",
     'Only explicit bans belong in forbiddenCapabilities. Put "ask before" requests in approvalRequiredCapabilities. MAIN handles consent at execution.',
     "Select plan only for a requested plan or revision and quote the request in top-level planRequestExcerpt. Use canvas for requested interactive visuals.",
     'If the user makes an edit conditional on file contents and allows no change, list the exact user paths in top-level "conditionalTargets":["file path"].',
@@ -394,13 +398,14 @@ export function buildIntentPreflightPrompt(params: Omit<Parameters<typeof runInt
     `Mode: ${params.mainModeKey}; explicit intent: ${params.explicitIntent ?? "none"}; workspace: ${params.hasWorkspace === true}; language: ${params.language}.`,
   ].join("\n");
   const userPrompt = JSON.stringify({
-    currentRequest: params.input,
+    currentRequest,
+    ...(skills.length ? { selectedSkills: skills.map(skill => skill.name) } : {}),
     ...(params.firstResponse?.recentConversation?.length && !params.previousInvestigation && !planContinuationCandidates.length
       ? { recentConversation: params.firstResponse.recentConversation } : {}),
     ...(params.firstResponse?.mentionedPaths?.length ? { mentionedPaths: params.firstResponse.mentionedPaths.slice(0, 12) } : {}),
-    ...(params.previousRequest ? { previousRequest: params.previousRequest.slice(0, 2400) } : {}),
+    ...(params.previousRequest ? { previousRequest: decodeSkillDraft(params.previousRequest).text.slice(0, 2400) } : {}),
     ...(params.previousInvestigation ? { previousInvestigation: {
-      request: params.previousInvestigation.request.slice(0, 800),
+      request: decodeSkillDraft(params.previousInvestigation.request).text.slice(0, 800),
       findings: excerptInvestigationFindings(params.previousInvestigation.findings, 1800),
     } } : {}),
     ...(planContinuationCandidates.length ? { planContinuationCandidates } : {}),

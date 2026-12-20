@@ -39,6 +39,16 @@ function scopedFlags(args: string[], valued: readonly string[], switches: readon
   return flags;
 }
 
+/** A direct CLI status query has no compiler inputs as outputs. This is
+ * only a freshness hint, never permission to execute a shell command. */
+export function isUnityStatusQuery(command: unknown): boolean {
+  if (typeof command !== "string" || !/^unity(?:\.exe)?[ \t]/i.test(command.trimStart()) ||
+      /[^\w./:= \t-]/.test(command)) return false;
+  const args = unityCommandArguments(command);
+  return args?.[0] === "status" && !!scopedFlags(args.slice(1),
+    ["--project-path", "--format", "--timeout"], ["--non-interactive", "--no-pager", "--until-ready"]);
+}
+
 /** Runtime has a structured verdict contract only for these CLI invocations.
  * Other Editor commands remain ordinary actions, with no validation authority. */
 export function unityValidationInvocation(command: string): UnityValidationInvocation | null {

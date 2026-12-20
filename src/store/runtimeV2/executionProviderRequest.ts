@@ -1,4 +1,5 @@
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
+import { compilerHandoffStatus } from "./executionCompilerHandoff";
 import { createTerminalCredentialProjection, projectTerminalCredentialModelMessages } from "../../lib/terminalCredentialHistory";
 import { boundReadOnlyHistory } from "./readOnlyHistory";
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
@@ -111,6 +112,7 @@ type RuntimeV2ProviderRequestResult = RuntimeV2NormalizedProviderResult & {
   /** Consumed by the provider port after it admits the normalized tool call. */
   readonly reasoningActionScope?: string;
   readonly canConcludeWithProse?: boolean;
+  readonly canReportPartial?: boolean;
   /** Process-local next-request budget snapshot used to size admitted tool batches. */
   readonly nextRequestReadBudget?: RuntimeV2NextRequestReadBudgetContext;
 };
@@ -228,7 +230,12 @@ async function performRuntimeV2ProviderRequest(
   const canConcludeWithProse = canRuntimeV2RequestConcludeWithProse({
     aggregate, requestMode, readOnly: readOnly || input.command.payload.readOnly === true,
   });
-  const canReportValidation = (requestMode === "validate" || requestMode === "execute") && canConcludeWithProse;
+  const executing = requestMode === "validate" || requestMode === "execute";
+  // Allow a report without forcing one more tool. Keep normal acceptance
+  // closed until the runner checks the response against the latest ledger.
+  const canReportPartial = !!(executing && !canConcludeWithProse && aggregate && !editorRepair &&
+    compilerHandoffStatus(aggregate, true)?.delivered && !projectFiniteValidationCommands(input.ports, aggregate).length);
+  const canReportValidation = executing && (canConcludeWithProse || canReportPartial);
   const structuredActionRequired = !readOnly && !canReportValidation && (
     trailingRepetitionFeedback ||
     !!actionWindow ||
@@ -296,6 +303,7 @@ async function performRuntimeV2ProviderRequest(
     executionContractAdvance,
     validationCorrection,
     canReportValidation,
+    canReportPartial,
     projectValidationCommands,
     phaseLanguage: input.ports.context.phaseLanguage,
     gameViewInstruction: gameView.instruction,
@@ -497,7 +505,7 @@ async function performRuntimeV2ProviderRequest(
   }));
   activity.setResponseCapabilities({
     canCallTools: providerTools.length > 0,
-    canConcludeWithProse,
+    canConcludeWithProse: canConcludeWithProse || canReportPartial,
   });
   activity.acquiringLane();
   const laneStartedAt = Date.now();
@@ -589,7 +597,8 @@ async function performRuntimeV2ProviderRequest(
       activity.preparing();
       reasoningFallbackApplied = true;
       const partialToolCall = result.streamDiagnostics?.firstToolElapsedMs != null;
-      const reasoningOnly = !!result.reasoningContent?.trim() && !partialToolCall &&
+      const reasoningOnly = (!!result.reasoningContent?.trim() || result.clientStopReason === "reasoning_only_timeout" ||
+        result.clientStopReason === "reasoning_char_limit") && !partialToolCall &&
         !(result.actionableContent || result.semanticContent || result.content).trim();
       if (reasoningOnly) {
         input.live.consecutiveReasoningTruncations += 1;
@@ -624,7 +633,7 @@ async function performRuntimeV2ProviderRequest(
       );
       const truncatedVisibleText = result.semanticContent || streamedText;
       streamedText = "";
-      const recoveryRequiresAction = !toolsClosed && (structuredActionRequired || !canConcludeWithProse);
+      const recoveryRequiresAction = !toolsClosed && (structuredActionRequired || !canConcludeWithProse && !canReportPartial);
       const recoveryHistoryStart = input.live.messages.length;
       appendRuntimeV2ProviderFeedbackHistory(input.live, {
         visibleText: truncatedVisibleText,
@@ -753,6 +762,7 @@ async function performRuntimeV2ProviderRequest(
   return {
     ...providerResult,
     canConcludeWithProse,
+    canReportPartial,
     ...(carryReasoningFallback && normalized.toolCalls.length > 0 && !normalized.diagnostics.length
       ? { reasoningActionScope }
       : {}),

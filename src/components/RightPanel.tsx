@@ -13,11 +13,10 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { save } from "@tauri-apps/plugin-dialog";
-import PlanPanel, { PlanPanelToolbar } from "./PlanPanel";
-import PlanDocumentCard from "./PlanDocumentCard";
+import PlanPanel, { PlanPanelToolbar, VersionedPlanPanel } from "./PlanPanel";
 import { continuePlanDraft } from "../store/planDraftContinuation";
 import { resolvePlanDocumentFromAggregate, resolvePlanDraftFromAggregate, resolveSessionPlanDocument } from "../lib/planDocumentRecords";
-import { isPlanCleanupPending, isPlanDocumentAvailable, isPlanPreviewAvailable } from "../lib/planFileAvailability";
+import { isPlanCleanupPending, isPlanDocumentAvailable, isPlanPreviewAvailable, planFileRevisionKey } from "../lib/planFileAvailability";
 import { samePlanDocumentRef } from "../lib/planDocuments";
 import { createTerminalCredentialProjection } from "../lib/terminalCredentialHistory";
 import { buildLineDiff, getDiffStats } from "../lib/diff";
@@ -1370,15 +1369,11 @@ export default function RightPanel({ activeDiffTask, rightPanelWidth, startResiz
         <div className="min-h-0 flex-1 overflow-hidden">
           {rightPanelTab === "plan" && hasPlanPanelContent && (
             !runtimeV2PlanReview && versionedPlanRef ? (
-              <div data-testid="versioned-plan-panel" className="plan-panel-versioned flex h-full min-h-0 flex-col">
-                <PlanPanelToolbar language={language} onClose={handleCloseRightPanel} />
-                <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-5">
-                  <PlanDocumentCard reference={versionedPlanRef} draft={versionedDraft} language={language}
-                    inlineMarkdown={versionedPlanDocument && samePlanDocumentRef(versionedPlanDocument.documentRef, versionedPlanRef) ? versionedPlanDocument.markdown : undefined}
-                    continuationDisabled={cleanupPending || agentStatus !== "idle" || isGenerating || activeActionRequest?.status === "pending"}
-                    onCompleteValidation={versionedDraft ? async (supplement) => (await continuePlanDraft({ get: useAppStore.getState, record: versionedDraft, supplement })).accepted : undefined} />
-                </div>
-              </div>
+              <VersionedPlanPanel key={planFileRevisionKey(versionedPlanRef)} onClose={handleCloseRightPanel}
+                reference={versionedPlanRef} draft={versionedDraft} language={language}
+                inlineMarkdown={versionedPlanDocument && samePlanDocumentRef(versionedPlanDocument.documentRef, versionedPlanRef) ? versionedPlanDocument.markdown : undefined}
+                continuationDisabled={cleanupPending || agentStatus !== "idle" || isGenerating || activeActionRequest?.status === "pending"}
+                onCompleteValidation={versionedDraft ? async (supplement) => (await continuePlanDraft({ get: useAppStore.getState, record: versionedDraft, supplement })).accepted : undefined} />
             ) : (
             <PlanPanel
               presentation={planPresentation}

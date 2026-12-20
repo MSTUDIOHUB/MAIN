@@ -435,6 +435,11 @@ test("hasPendingRuntimeV2ImplementationTasks holds phase in acting until explici
     result: { visibleText: "已完成可执行的修复。", toolCalls: [], diagnostics: [] },
   });
   assert.equal(hasPendingRuntimeV2ImplementationTasks(aggregate), false);
+  const observation = decideNextCommands(aggregate)[0];
+  append({ type: "command.scheduled", run, command: observation });
+  append({ type: "provider.responded", run, idempotencyKey: observation.idempotencyKey,
+    result: { visibleText: "", toolCalls: [{ id: "check", name: "read_file", arguments: { path: "Assets/A.cs" } }], diagnostics: [] } });
+  assert.equal(hasPendingRuntimeV2ImplementationTasks(aggregate), false, "an observation cannot reopen released advisory tasks");
 });
 
 test("deriveRuntimeV2TurnTasks and buildTurnTaskProgressModel settle lingering in_progress tasks on partial, canceled, and error turns", () => {

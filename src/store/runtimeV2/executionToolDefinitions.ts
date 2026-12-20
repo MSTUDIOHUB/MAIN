@@ -136,6 +136,7 @@ const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
   "git_status",
   "git_diff",
   "run_command",
+  "run_isolated_test",
   "browser_evaluate",
   "computer_use",
   "get_project_skeleton",

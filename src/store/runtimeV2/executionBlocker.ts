@@ -7,9 +7,9 @@ import { renderUserChoiceAnswer, validateUserChoiceAnswer, type UserChoiceAnswer
 import { deriveRuntimeV2ExecutionContract, scheduledCommandsByKey } from "../../lib/runtime-v2/executionContract";
 import { runtimeV2DirectExecuteContractCoverage } from "../../lib/runtime-v2/phaseTransition";
 import { deriveRuntimeV2PlanExecutionCoverage } from "../../lib/runtime-v2/planExecution";
-import { deriveRuntimeV2TerminalAcceptanceFacts } from "../../lib/runtime-v2/terminalFacts";
-import { runtimeV2UnityPlayModeUnavailable } from "../../lib/runtime-v2/unityPlayMode";
-import { runtimeV2ProviderAnswerText } from "../../lib/runtime-v2/providerAnswer";
+import { deriveRuntimeV2TerminalAcceptanceFacts, runtimeV2UnityVerificationStages, unityAcceptanceGap } from "../../lib/runtime-v2/terminalFacts";
+import { decodeSkillDraft, displaySkillMentions } from "../../lib/skillMentions";
+import { isRuntimeV2ProviderAnswerHandoff, runtimeV2ProviderAnswerText } from "../../lib/runtime-v2/providerAnswer";
 import { comparableMutationVersion, deriveRuntimeV2WorkspaceNetChanges, latestRuntimeV2WorkspaceChange } from "../../lib/runtime-v2/validationReceipt";
 import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, validateRuntimeV2TurnTasksSubmission } from "../../lib/runtime-v2/turnTaskReceipt";
 import { isRuntimeV2ReadOnlyToolName } from "../../lib/runtime-v2/workspaceReadPolicy";
@@ -57,6 +57,10 @@ function describePendingVerification(aggregate: TurnAggregateV1, language: "zh" 
   const zh = language === "zh";
   const facts = deriveRuntimeV2TerminalAcceptanceFacts(aggregate);
   const { deliveredFiles, automatedValidations, unityChecks, missingTargets } = facts;
+  const stages = runtimeV2UnityVerificationStages(facts, language);
+  const console = stages.find(stage => stage.id === "console");
+  const editor = stages.find(stage => stage.id === "editor");
+  const gap = unityAcceptanceGap(facts, language);
   const passedChecks = [
     ...unityChecks.filter((check) => check.status === "passed").map((check) => check.source === "dotnet_roslyn"
       ? (zh ? ".NET C# 静态编译通过" : ".NET C# static compilation passed") : check.kind === "csharp"
@@ -69,13 +73,15 @@ function describePendingVerification(aggregate: TurnAggregateV1, language: "zh" 
   const verified = [
     deliveredFiles.length > 0 && (zh ? `已保存 ${deliveredFiles.length} 个文件的修改` : `Changes saved in ${deliveredFiles.length} file(s)`),
     ...(passedChecks.length > 0 ? passedChecks : [zh ? "本轮尚无通过的验证记录" : "This turn has no recorded passing checks yet"]),
+    console && [`${console.name} ${console.label}`, console.detail].filter(Boolean).join(" · "),
   ].filter(Boolean).join(zh ? "。" : ". ");
   const commands = scheduledCommandsByKey(aggregate);
   const capture = [...aggregate.events].reverse().find((event) => event.sequence > facts.latestMutationSequence &&
     event.type === "tool.completed" && event.run.runId === aggregate.run?.identity.runId &&
     commands.get(event.idempotencyKey)?.payload.toolName === "capture_unity_game_view");
-  const criteria = [...new Set((aggregate.run?.blocker?.reasonCode === "unity_editor_verification_pending"
-    ? [] : pendingAcceptanceCriteria(aggregate)).flatMap((text) => {
+  const criteria = [...new Set((gap || aggregate.run?.blocker?.reasonCode === "unity_editor_verification_pending"
+    ? [] : pendingAcceptanceCriteria(aggregate)).flatMap((raw) => {
+    const text = displaySkillMentions(decodeSkillDraft(raw).text);
     const listed = [...text.matchAll(/^\s*(?:[-*•]\s+|\d{1,2}[.)、]\s*)([^\r\n]+)/gm)].map((item) => item[1]!);
     return (listed.length > 0 ? listed : [text]).map((item) => item.replace(/\s+/g, " ").trim()).filter(Boolean);
   }))].slice(0, 2).map((text) => text.length <= 140 ? text : `${text.slice(0, 139)}…`);
@@ -89,7 +95,9 @@ function describePendingVerification(aggregate: TurnAggregateV1, language: "zh" 
       return ["pending", "unavailable", "deferred_closed"].includes(check.status)
         ? [zh ? `仍需取得${checkName}结果` : `${checkName} result is pending`] : [];
     }),
-    runtimeV2UnityPlayModeUnavailable(aggregate) && (zh ? "仍需取得 Unity Play Mode 测试结果" : "Unity Play Mode test results are pending"),
+    facts.editorRequired && editor?.status === "not_run" && !facts.editorExcluded &&
+      (zh ? "仍需取得当前版本的 Unity Editor 编译结果" : "Unity Editor compilation for the current revision is pending"),
+    facts.playModeRequired && facts.playModeStatus !== "passed" && (zh ? "仍需取得 Unity Play Mode 测试结果" : "Unity Play Mode test results are pending"),
     missingTargets.length > 0 && (zh ? `还有 ${missingTargets.length} 个计划目标待交付` : `${missingTargets.length} planned target(s) are awaiting delivery`),
     automatedValidations.missingRequiredCount > 0 && (zh
       ? `还有 ${automatedValidations.missingRequiredCount} 项必选验收待通过`
@@ -101,7 +109,8 @@ function describePendingVerification(aggregate: TurnAggregateV1, language: "zh" 
       ? (zh ? "已取得 Game View 截图，画面仍待验收" : "Game View captured, with visual acceptance still pending")
       : (zh ? "仍需取得可供核验的 Game View 截图" : "A usable Game View screenshot is pending")),
   ].filter(Boolean).join(separator);
-  const pendingSummary = pending ? `${pending}${zh ? "。" : "."}` : (zh ? "当前修改仍缺与任务目标对应的自动验收结果。" : "The current changes still need an automated result that covers the task goal.");
+  const pendingSummary = [pending && `${pending}${zh ? "。" : "."}`, gap].filter(Boolean).join(zh ? "" : " ") ||
+    (zh ? "当前修改仍缺与任务目标对应的自动验收结果。" : "The current changes still need an automated result that covers the task goal.");
   const scene = criteria.map((criterion) => zh ? `「${criterion}」` : `“${criterion}”`).join(zh ? "、" : ", ");
   return {
     verified: `${verified}${zh ? "。" : "."}`,
@@ -154,6 +163,7 @@ function latestBoundaryProviderHandoff(aggregate: TurnAggregateV1): string {
       (event.type === "command.completed" && event.status !== "succeeded") ||
       event.type === "subagent.completed" ||
       event.type === "subagent.handoff_delivered" ||
+      (event.type === "subagent.handoff_applied" && !isRuntimeV2ProviderAnswerHandoff(event, aggregate.events)) ||
       event.type === "run.started"
     ) {
       break;
@@ -166,7 +176,10 @@ function latestBoundaryProviderHandoff(aggregate: TurnAggregateV1): string {
     }
     // Guidance or evidence arriving while a request was in flight also supersedes its draft.
     if (report && event.type === "command.scheduled" && event.command.idempotencyKey === report.idempotencyKey) {
-      return sanitizeAssistantDisplayContent(runtimeV2ProviderAnswerText(aggregate, report)).trim().slice(0, 12_000);
+      // The report is available in the draft disclosure. A withheld claim
+      // of success must not become part of the accepted final answer.
+      if (report.result.withheldReason) return "";
+      return displaySkillMentions(sanitizeAssistantDisplayContent(runtimeV2ProviderAnswerText(aggregate, report))).trim().slice(0, 12_000);
     }
     if (event.type !== "provider.responded") continue;
     if (report) break;

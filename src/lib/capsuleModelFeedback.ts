@@ -2,6 +2,12 @@ import type { TurnAggregateV1 } from "./runtime-v2/aggregate";
 import type { RuntimeV2Strategy } from "./runtime-v2/contracts";
 import type { TaskBlock } from "./taskTypes";
 import { isSameCanonicalRunIdentity } from "./turnRuntimeContract";
+import { isRuntimeV2ProviderAnswerHandoff } from "./runtime-v2/providerAnswer";
+import { describeCapsuleToolActivity } from "./capsuleToolActivity";
+import { describeWorkspaceToolFailure } from "./workspaceToolFailure";
+import { playModeIssueDescription } from "./runtime-v2/unityVerificationGuidance";
+import { isIsolatedTestAttempt } from "./runtime-v2/validationAttempt";
+import { isolatedTestStatus } from "./isolatedTest";
 
 export interface CapsuleActivityLine {
   title: string;
@@ -25,31 +31,77 @@ export interface CapsuleDisplayProjection {
   readonly activityLine: CapsuleActivityLine;
 }
 
-/** A held reply explains the next wait. Only the committed Run owns the
- * notice, so a new action, decision or Run supersedes it even after reload. */
-export function pendingCapsuleReply(
-  aggregate: TurnAggregateV1 | undefined,
-  language: "zh" | "en",
-): { commandKey: string; statusTitle: string } | undefined {
+function latestCapsuleDecision(aggregate: TurnAggregateV1 | undefined, afterTool = false) {
   if (aggregate?.run?.status !== "running" || aggregate.terminalOutcome) return;
   for (let index = aggregate.events.length - 1; index >= 0; index--) {
     const event = aggregate.events[index];
     if (!("run" in event) || !isSameCanonicalRunIdentity(aggregate.run.identity, event.run)) return;
     if (event.type === "soft_signal.observed" || (event.type === "projection.published" && event.audience !== "final")) continue;
     if (event.type === "command.completed" && event.status === "succeeded") continue;
+    if (afterTool && (event.type === "phase.changed" || event.type === "recovery.recorded")) continue;
+    if (isRuntimeV2ProviderAnswerHandoff(event, aggregate.events)) continue;
     if (event.type === "command.scheduled" && event.command.kind === "request_model" &&
         (event.command.payload.mode === "execute" || event.command.payload.mode === "validate")) continue;
-    if (event.type !== "provider.responded") return;
-    const commandKey = event.idempotencyKey;
-    switch (event.result.withheldReason) {
-      case "awaiting_verification":
-        return { commandKey, statusTitle: language === "zh" ? "回复暂未发布，仍需完成必要验证" : "Reply on hold until required checks are complete" };
-      case "awaiting_execution_evidence":
-        return { commandKey, statusTitle: language === "zh" ? "回复暂未发布，尚未确认执行结果" : "Reply on hold until the execution result is confirmed" };
-      default:
-        return;
-    }
+    return event;
   }
+}
+
+/** A held reply explains the next wait. Only the committed Run owns the
+ * notice, so a new action, decision or Run supersedes it even after reload. */
+export function pendingCapsuleReply(
+  aggregate: TurnAggregateV1 | undefined,
+  language: "zh" | "en",
+): { commandKey: string; statusTitle: string } | undefined {
+  const event = latestCapsuleDecision(aggregate);
+  if (event?.type !== "provider.responded") return;
+  const commandKey = event.idempotencyKey;
+  switch (event.result.withheldReason) {
+    case "awaiting_verification":
+      return { commandKey, statusTitle: language === "zh" ? "回复暂未发布，仍需完成必要验证" : "Reply on hold until required checks are complete" };
+    case "awaiting_execution_evidence":
+      return { commandKey, statusTitle: language === "zh" ? "回复暂未发布，尚未确认执行结果" : "Reply on hold until the execution result is confirmed" };
+  }
+}
+
+/** A receipt may explain a silent wait. It never enters the model transcript
+ * or feedback history. Only localized labels and structured causes are public. */
+export function capsuleToolResultStatus(aggregate: TurnAggregateV1 | undefined, language: "zh" | "en") {
+  const event = latestCapsuleDecision(aggregate, true);
+  if (!event || (event.type !== "tool.completed" && event.type !== "validation.completed")) return;
+  const zh = language === "zh";
+  if (event.type === "validation.completed") {
+    if (event.reusedValidationEventId) return;
+    const playModeIssue = playModeIssueDescription(event.failureReasonCode, zh);
+    if (playModeIssue) return playModeIssue;
+    if (event.failureKind === "not_executed" || event.failureKind === "not_authorized" || event.failureKind === "protocol_invalid") {
+      return describeWorkspaceToolFailure(event.failureReasonCode, language)?.cardMessage ??
+        (zh ? "本次验证未执行" : "This check did not run");
+    }
+    if (!event.passed) return zh ? "本次验证未通过" : "This check failed";
+    if (event.evidence.some(item => item.kind === "validation")) return zh ? "本次检查通过" : "This check passed";
+    return;
+  }
+  if (event.receiptOrigin === "replayed") return;
+  if (isIsolatedTestAttempt(event)) {
+    const test = event.isolatedTest;
+    const title = test.sourcesCurrent ? (zh ? "局部测试" : "Local check")
+      : zh ? "局部测试（源文件版本已变化）" : "Local check (source versions changed)";
+    const count = aggregate?.events.filter(item => isIsolatedTestAttempt(item) &&
+      isSameCanonicalRunIdentity(item.run, event.run)).length || 1;
+    return `${title}${count > 1 ? ` #${count}` : ""} · ${isolatedTestStatus(test, language, true)}`;
+  }
+  if (event.status === "succeeded") {
+    if (event.effectKind === "workspace_change" && event.evidence.some(item => item.kind === "mutation")) {
+      return zh ? "已保存文件修改" : "File changes saved";
+    }
+    return;
+  }
+  const reason = describeWorkspaceToolFailure(event.failureReasonCode, language)?.cardMessage;
+  if (reason) return reason;
+  if (event.failureReasonCode === "unity_compilation_unavailable") return zh ? "未取得 C# 编译结果" : "No C# compilation verdict";
+  const { title } = describeCapsuleToolActivity({ toolName: event.presentation?.toolName ?? "", language });
+  const status = event.status === "blocked" ? (zh ? "已受阻" : "blocked") : (zh ? "未成功" : "failed");
+  return `${title} · ${status}`;
 }
 
 export function isWorkPlanMilestoneBlock(block: TaskBlock | null | undefined): boolean {
@@ -192,6 +244,7 @@ export function buildCapsuleDisplayProjection(input: {
   readonly hasRunningTool: boolean;
   readonly showActivityAsPrimary?: boolean;
   readonly pendingReplyStatus?: string;
+  readonly toolResultStatus?: string;
   readonly baseActivityLine: CapsuleActivityLine;
   readonly statusLabel: string;
 }): CapsuleDisplayProjection {
@@ -201,6 +254,9 @@ export function buildCapsuleDisplayProjection(input: {
     return { activityLine: { ...baseActivityLine, statusTitle: input.pendingReplyStatus } };
   }
   const primaryFeedback = input.feedbackHistory[input.feedbackHistory.length - 1];
+  if (!input.hasRunningTool && input.toolResultStatus && (!primaryFeedback || primaryFeedback.historyOnly)) {
+    return { activityLine: { ...baseActivityLine, statusTitle: input.toolResultStatus } };
+  }
   if (input.showActivityAsPrimary || primaryFeedback?.historyOnly) return { activityLine: baseActivityLine };
   if (!primaryFeedback) {
     return {

@@ -262,7 +262,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
           if (receipt.type !== "tool.completed" || receipt.sequence >= event.sequence || receipt.status !== "failed" || receipt.failureKind !== "execution_failed") return false;
           const command = commandsByIdempotencyKey.get(receipt.idempotencyKey);
           const name = String(command?.payload.toolName || "");
-          return command && (name === "run_command" || isWorkspaceMutationToolName(name) || name === "mcp_call" || name === "computer_use") &&
+          return command && (name === "run_command" || name === "run_isolated_test" || isWorkspaceMutationToolName(name) || name === "mcp_call" || name === "computer_use") &&
             runtimeV2ProviderToolCallIdentity({ name, arguments: command.payload.arguments as Record<string, unknown> || {} }) === identity;
         });
         if (!executedFailure) {

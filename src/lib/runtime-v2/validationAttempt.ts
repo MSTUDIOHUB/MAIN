@@ -15,3 +15,14 @@ export function hasRuntimeV2ValidationVerdict(
 ): boolean {
   return isRuntimeV2ValidationAttempt(event) && event.failureKind !== "protocol_invalid" && event.failureKind !== "not_authorized";
 }
+
+/** Isolated execution has its own narrow receipt. A replay or denied request
+ * supplies neither a fresh diagnostic nor a project validation verdict. */
+export function isIsolatedTestAttempt<T extends {
+  readonly type: string; readonly receiptOrigin?: string;
+  readonly presentation?: { readonly toolName?: string };
+  readonly isolatedTest?: import("../isolatedTest").IsolatedTestReceipt;
+}>(event: T): event is T & { readonly type: "tool.completed"; readonly isolatedTest: import("../isolatedTest").IsolatedTestReceipt } {
+  return event.type === "tool.completed" && event.receiptOrigin !== "replayed" &&
+    event.presentation?.toolName === "run_isolated_test" && !!event.isolatedTest;
+}

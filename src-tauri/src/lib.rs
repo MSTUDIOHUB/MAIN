@@ -69,6 +69,8 @@ mod system_memory;
 pub mod task_graph;
 mod terminal_credentials;
 pub mod trusted_execution;
+#[doc(hidden)]
+pub mod isolated_test;
 mod unity_assembly_dependencies;
 mod unity_editor;
 mod unity_cli_update;
@@ -14386,6 +14388,12 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
+        .setup(|app| {
+            if let Ok(cache) = app.path().app_cache_dir() {
+                tauri::async_runtime::spawn_blocking(move || isolated_test::recover(&cache));
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_workspace_root,
             set_workspace_root,
@@ -14422,6 +14430,9 @@ pub fn run() {
             clear_pty_buffer,
             get_pty_status,
             run_command,
+            isolated_test::isolated_test_preflight,
+            isolated_test::run_isolated_test,
+            isolated_test::cancel_isolated_test,
             unity_editor::unity_create_scene,
             unity_editor::inspect_unity_source_fragment,
             unity_editor::unity_compile_project,

@@ -1,3 +1,4 @@
+import { currentUnityEditorIssue } from "../../lib/runtime-v2/unityEditorIssue";
 import { compactDebugString } from "../../lib/debugLog";
 import type { RuntimeV2Command, RuntimeV2EventDraft, RuntimeV2ExecutionValidationAuthority } from "../../lib/runtime-v2";
 import { authorizationFor, runtimeV2ToolApprovalCapability, runtimeV2ToolCapabilityRestriction } from "./executionAuthorizationContext";
@@ -8,12 +9,12 @@ import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import { isWorkspaceMutationToolName, resolveWorkspaceMutationRequests } from "../../lib/workspaceMutationTools";
 import { checkCarriedWorkPlanTargets } from "./approvedPlanContinuation";
 import { aggregateForCurrentTurn } from "./executionAggregate";
-import { deriveUnityCompilation, deriveUnityShaderImport, unityCompilationMessage, unityCompilationTarget, type ApprovedPlanExecutionRepair } from "../../lib/runtime-v2/unityCompilation";
+import { deriveUnityCompilation, unityCompilationMessage, unityCompilationTarget, type ApprovedPlanExecutionRepair } from "../../lib/runtime-v2/unityCompilation";
 import { projectEditorPlayModeFilter, unityCommandArguments } from "../../lib/unityValidation";
 import { commandContainsShellExecutable, normalizeValidationWorkspaceCwd, unityEditorShellRoute, unityValidationInvocations } from "../../lib/validationContract";
 import { isRuntimeV2EditorDiagnosticRepair } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { readFileWindow, runUnityEditorOperation } from "../../lib/ipc";
-import { deriveRuntimeV2ExecutionContract, scheduledCommandsByKey } from "../../lib/runtime-v2/executionContract";
+import { deriveRuntimeV2ExecutionContract } from "../../lib/runtime-v2/executionContract";
 import { reusableRuntimeV2ContractValidation, runtimeV2ContractSlotForCall, runtimeV2ContractValidationAttempts } from "../../lib/runtime-v2/executionContractCoverage";
 import { validateToolAgainstPhaseAndPlan } from "./executionAuthorization";
 import { resolveRuntimeV2ToolAuthorization } from "./executionExternalLocalRead";
@@ -61,27 +62,7 @@ async function unavailableUnityEditorReceipt(input: Parameters<typeof resolveRun
   const requirement = state.objective.completionRequirement;
   if (requirement?.kind === "requested_operation" && requirement.channel === "command") return;
   const { projectRoot } = route;
-  const commands = scheduledCommandsByKey(state);
-  const checks = [deriveUnityCompilation(state)?.receipt, deriveUnityShaderImport(state)?.receipt];
-  let reason: "unity_editor_closed" | "unity_editor_unreachable" | undefined;
-  for (const event of [...state.events].reverse()) {
-    if (!("run" in event) || event.run.runId !== command.run.runId) continue;
-    if (event.type === "guidance.admitted" || event.type === "run.resumed") break;
-    if (event.type !== "tool.completed" && event.type !== "validation.completed") continue;
-    if (event.type === "tool.completed" && event.editorConsole) break;
-    const check = checks.find(item => item?.sequence === event.sequence && item.result.projectRoot === projectRoot);
-    if (check?.result.editor) {
-      if (check.result.editor === "closed") reason = "unity_editor_closed";
-      break;
-    }
-    const prior = commands.get(event.idempotencyKey)?.payload;
-    if (prior?.toolName !== toolName || unityEditorShellRoute(prior.arguments as Record<string, unknown> || {}, workspace)?.projectRoot !== projectRoot) continue;
-    if (event.failureReasonCode === "unity_editor_closed" || event.failureReasonCode === "unity_editor_unreachable") {
-      reason = event.failureReasonCode;
-      break;
-    }
-    if (event.type === "tool.completed" ? event.status === "succeeded" : event.passed) break;
-  }
+  let reason = currentUnityEditorIssue(state, projectRoot);
   if (!reason) {
     if (!authorizationFor(ports).capabilityRegistry.tools.read_file?.enabled ||
         runtimeV2ToolCapabilityRestriction(ports, "read_file") || runtimeV2ToolApprovalCapability(ports, "read_file") ||
@@ -178,7 +159,8 @@ export function runtimeV2ToolPreExecutionReceipt(input: {
   const { ports, command, toolName, args, target } = input;
   ports.logStoreEvent("runtime_v2_tool_execution_started", {
     turnId: command.run.turnId, runId: command.run.runId,
-    commandKind: command.kind, toolName, target: target || null,
+    commandKey: command.idempotencyKey, commandKind: command.kind, toolName,
+    target: toolName === "run_isolated_test" ? null : target || null,
   });
   const interrupted = interruptedRuntimeV2ShellBatchReceipt(input);
   if (interrupted) return interrupted;

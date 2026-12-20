@@ -1,7 +1,27 @@
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2Event } from "./events";
+import { isSameCanonicalRunIdentity } from "../turnRuntimeContract";
 
 type Response = Extract<RuntimeV2Event, { type: "provider.responded" }>;
+
+/** The controller appends one acknowledgement per cited child. Only those
+ * bound to this exact response are bookkeeping rather than fresh evidence. */
+export function isRuntimeV2ProviderAnswerHandoff(event: RuntimeV2Event, events: readonly RuntimeV2Event[]): boolean {
+  if (event.type !== "subagent.handoff_applied" || event.source !== "provider_result") return false;
+  const position = events[event.sequence] === event ? event.sequence : events.indexOf(event);
+  for (let i = position - 1; i >= 0; --i) {
+    const previous = events[i]!;
+    if (!("run" in previous) || !isSameCanonicalRunIdentity(event.run, previous.run)) return false;
+    if (previous.type === "subagent.handoff_applied" && previous.source === "provider_result" &&
+        previous.sourceEventId === event.sourceEventId) continue;
+    if (previous.type === "soft_signal.observed" || previous.type === "projection.published" && previous.audience !== "final" ||
+        previous.type === "command.completed" && previous.status === "succeeded") continue;
+    return previous.type === "provider.responded" && previous.eventId === event.sourceEventId &&
+      !previous.result.toolCalls.length && !previous.result.diagnostics.length &&
+      !previous.result.actionReceipts?.length && !!previous.result.visibleText?.trim();
+  }
+  return false;
+}
 
 export function stripResidueToolMarkup(
   text: string,
@@ -125,23 +145,18 @@ export function latestRuntimeV2Answer(state: TurnAggregateV1, conclusionOnly = f
 } = {}): string {
   if (state.pendingToolCalls.length || state.scheduledCommands.length ||
     (!input.allowPendingChildJoin && state.subagents?.some((job) => job.status === "queued" || job.status === "running"))) return "";
-  let adoptedResponseId: string | null = null;
   for (let i = state.events.length - 1; i >= 0; i -= 1) {
     const event = state.events[i]!;
     if (event.type === "subagent.handoff_applied") {
-      // This receipt acknowledges evidence used by its exact parent answer;
-      // it introduces no newer evidence that would invalidate that answer.
-      if (event.source !== "provider_result" ||
-        (adoptedResponseId !== null && adoptedResponseId !== event.sourceEventId)) return "";
-      adoptedResponseId = event.sourceEventId;
+      if (!isRuntimeV2ProviderAnswerHandoff(event, state.events)) return "";
       continue;
     }
     if (event.type === "tool.completed" || event.type === "validation.completed" || event.type === "run.started" ||
       event.type === "observation.recorded" || event.type === "subagent.completed" || event.type === "subagent.handoff_delivered" ||
+      (event.type === "command.completed" && event.status !== "succeeded") ||
       (event.type === "command.scheduled" && event.command.kind === "request_model")) return "";
     if (event.type !== "provider.responded") continue;
-    if (state.run && event.run.runId !== state.run.identity.runId) return "";
-    if (adoptedResponseId !== null && adoptedResponseId !== event.eventId) return "";
+    if (state.run && !isSameCanonicalRunIdentity(event.run, state.run.identity)) return "";
     const request = state.events.find((item) => item.type === "command.scheduled" && item.command.idempotencyKey === event.idempotencyKey);
     const isConclude = request?.type === "command.scheduled" &&
       (request.command.payload.mode === "conclude" ||
@@ -151,4 +166,38 @@ export function latestRuntimeV2Answer(state: TurnAggregateV1, conclusionOnly = f
     return runtimeV2ProviderAnswerText(state, event, conclusionOnly || isConclude);
   }
   return "";
+}
+
+/** Settlement and the user-visible report must identify the same answer.
+ * A model can finish its work while still acting. A phase change, new
+ * evidence or another request supersedes the answer in either mode. */
+export function currentRuntimeV2ValidationAnswer(state: TurnAggregateV1) {
+  const run = state.run?.identity;
+  if (!run) return;
+  const response = [...state.events].reverse().find(event => event.type === "provider.responded");
+  if (response?.type !== "provider.responded" || response.result.toolCalls.length || response.result.diagnostics.length ||
+      response.result.actionReceipts?.length || !isSameCanonicalRunIdentity(response.run, run)) return;
+  const request = state.events.find(event => event.type === "command.scheduled" &&
+    event.command.kind === "request_model" && event.command.idempotencyKey === response.idempotencyKey);
+  if (request?.type !== "command.scheduled" || !isSameCanonicalRunIdentity(request.run, run) ||
+      !isSameCanonicalRunIdentity(request.command.run, run) || request.sequence >= response.sequence) return;
+  const { phase, payload } = request.command;
+  const validating = phase === "validating" && payload.mode === "validate";
+  const acting = phase === "acting" && payload.mode === "execute" &&
+    response.result.withheldReason === "awaiting_execution_evidence";
+  // A separate finite check can open normal reporting while a native
+  // prerequisite still limits the final status. Only expose such an answer
+  // for display after settlement, never to change the live decision.
+  const settled = state.run?.status === "completed" && !response.result.withheldReason &&
+    (payload.mode === "conclude" || phase === "acting" && payload.mode === "execute");
+  if (!validating && !acting && !settled) return;
+  if (state.events.some(event => event.sequence > request.sequence && (
+    event.type === "subagent.completed" || event.type === "subagent.handoff_delivered" ||
+    event.type === "observation.recorded" || event.type === "tool.completed" || event.type === "validation.completed" ||
+    event.type === "guidance.admitted" || event.type === "run.paused" || event.type === "run.resumed" ||
+    event.type === "phase.changed" && event.phase !== "finalizing" ||
+    event.type === "command.scheduled" && event.command.kind !== "finalize_turn"
+  ))) return;
+  const text = latestRuntimeV2Answer(state);
+  if (text) return { request: request.command, response, text };
 }

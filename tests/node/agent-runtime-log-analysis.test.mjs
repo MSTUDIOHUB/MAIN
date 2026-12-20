@@ -558,3 +558,22 @@ test("a fragment and a shader check do not count as a C# compiler run", () => {
   assert.equal(compiled.unityCompilationExecuted, true);
   assert.equal(compiled.unityCompilationStatus, "failed");
 });
+
+test("isolated test diagnostics and cleanups count once per command, separately from project checks", () => {
+  const step = (name, payload) => ({ event: "store.runtime_v2_" + name, timestamp: "1796009980.000",
+    payload: { turnId: "turn", runId: "r", commandKey: "a", ...payload } });
+  const failed = step("isolated_test_finished", { outcome: "process_failed", cleanupVerified: true,
+    diagnosticKind: "compiler", diagnosticCode: "CS1002", diagnosticOrigin: "temporary" });
+  const { runs, aggregate } = analyzeAgentRuntimeEvents([
+    step("tool_execution_started", { commandKind: "execute_tool", toolName: "run_isolated_test" }),
+    failed, failed, step("tool_execution_completed", { commandKind: "execute_tool", status: "failed", toolName: "run_isolated_test" }),
+    step("isolated_test_finished", { commandKey: "b", outcome: "exited_zero", cleanupVerified: false, reusedInputs: true }),
+    step("isolated_test_finished", { runId: "r2", commandKey: "a", outcome: "output_matched", cleanupVerified: true }),
+  ]);
+  assert.equal(runs.find(run => run.runId === "r").isolatedTests.attempts, 2);
+  assert.deepEqual(aggregate.isolatedTests, { attempts: 3, reusedInputs: 1, cleanupVerified: 2, cleanupUnconfirmed: 1,
+    outcomes: { process_failed: 1, exited_zero: 1, output_matched: 1 }, diagnostics: { "compiler.temporary.CS1002": 1 } });
+  assert.equal(aggregate.validationPasses, 0);
+  assert.equal(aggregate.validationFailures, 0);
+  assert.equal(aggregate.validationToolCalls, 0);
+});

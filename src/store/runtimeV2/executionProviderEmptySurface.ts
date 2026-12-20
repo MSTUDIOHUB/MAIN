@@ -41,7 +41,7 @@ export async function requestRuntimeV2ProviderWithEmptySurface(input: {
   readonly preparedChatAnswer?: RuntimeV2PreparedChatAnswer;
 }): Promise<RuntimeV2NormalizedProviderResult> {
   let result: RuntimeV2NormalizedProviderResult;
-  let canConcludeWithProse: boolean | undefined;
+  let reporting: boolean | "partial" | undefined;
   try {
     result = await executeRuntimeV2ProviderWithDeadline({
       ports: input.ports,
@@ -68,7 +68,8 @@ export async function requestRuntimeV2ProviderWithEmptySurface(input: {
           maxOutputTokens: runtimeV2ExecutionProviderOutputTokenLimit(input.command, false, input.ports.context.runtimeContextBudget),
         });
         // Keep process-local request state (including estimators) out of provider.responded.
-        const { reasoningActionScope: _scope, nextRequestReadBudget: _budget, canConcludeWithProse: allowed, ...response } = await requestRuntimeV2ProviderOnce({
+        const { reasoningActionScope: _scope, nextRequestReadBudget: _budget, canConcludeWithProse: allowed,
+          canReportPartial, ...response } = await requestRuntimeV2ProviderOnce({
           live: input.ports.live,
           ports: input.ports,
           command: input.command,
@@ -78,7 +79,7 @@ export async function requestRuntimeV2ProviderWithEmptySurface(input: {
           signal: request.signal,
           timeoutMs: request.timeoutMs,
         });
-        canConcludeWithProse = allowed;
+        reporting = canReportPartial ? "partial" : allowed;
         return response;
       },
     });
@@ -103,5 +104,5 @@ export async function requestRuntimeV2ProviderWithEmptySurface(input: {
       () => input.ports.nextId("provider-tool-call"),
     ),
   };
-  return recordLiveRuntimeV2ProviderResult(input.ports, input.command, result, [], null, canConcludeWithProse);
+  return recordLiveRuntimeV2ProviderResult(input.ports, input.command, result, [], null, reporting);
 }

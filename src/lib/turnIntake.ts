@@ -1,3 +1,5 @@
+import { decodeSkillDraft } from "./skillMentions";
+
 export type SubagentDelegationPreference =
   | "unspecified"
   | "forbidden"
@@ -40,8 +42,12 @@ const SUBAGENT_IMPERATIVE_RE = /(?:^|[，,。.!！？?；;]\s*|(?:过程中|同�
 const SUBAGENT_PARALLEL_RE = /(?:(?:多个|两个|多开|并行|协同|分工).{0,32}(?:sub[\s_-]?agents?|子智能体|子代理|多\s*agents?|智能体)|(?:sub[\s_-]?agents?|子智能体|子代理|多\s*agents?|智能体).{0,32}(?:多个|两个|多开|并行|协同|分工)|(?:parallel|multiple|two|several|collaborat(?:e|ion)|divide\s+the\s+work).{0,32}(?:sub[\s_-]?agents?|agents?))/i;
 const SUBAGENT_ALLOWED_RE = /(?:(?:可以|可用|允许|同意|可开启|可使用).{0,28}(?:sub[\s_-]?agents?|子智能体|子代理|多智能体|多\s*agents?)|(?:may|can|allowed\s+to|feel\s+free\s+to).{0,28}(?:use\s+|spawn\s+)?(?:sub[\s_-]?agents?|agents?))/i;
 
+function delegationRequest(input: string): string {
+  return decodeSkillDraft(String(input || "")).text.replace(/\s+/g, " ").trim();
+}
+
 export function resolveSubagentDelegationPreference(input: string): SubagentDelegationPreference {
-  const text = String(input || "").replace(/\s+/g, " ").trim();
+  const text = delegationRequest(input);
   if (!text || !SUBAGENT_REFERENCE_RE.test(text)) return "unspecified";
   const requiredDirective = SUBAGENT_REQUIRED_RE.exec(text) ||
     SUBAGENT_IMPERATIVE_RE.exec(text);
@@ -73,7 +79,7 @@ export function normalizeSubagentRequirement(
 /** Lexical classification is isolated at Turn admission. Downstream Runtime
  * policy consumes only this typed fact and never reparses user prose. */
 export function resolveSubagentRequirement(input: string): SubagentRequirement {
-  const text = String(input || "").replace(/\s+/g, " ").trim();
+  const text = delegationRequest(input);
   if (!text || !SUBAGENT_REFERENCE_RE.test(text)) return "optional";
   const requiredDirective = SUBAGENT_REQUIRED_RE.exec(text) ||
     SUBAGENT_IMPERATIVE_RE.exec(text);

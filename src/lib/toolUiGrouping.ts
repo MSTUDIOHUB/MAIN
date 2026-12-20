@@ -449,6 +449,7 @@ const EDIT_OPERATION_TOOL_NAMES = new Set([
 const COMMAND_OPERATION_TOOL_NAMES = new Set([
   "execute_command",
   "run_command",
+  "run_isolated_test",
   "send_pty_input",
   "read_pty_buffer",
   "read_pty_tail",

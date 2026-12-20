@@ -258,6 +258,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       (aggregate?.strategy === "execute" || aggregate?.workPlan?.status === "approved");
     if (name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) return mode === "execute" || mode === "validate";
     if (name === UNITY_CREATE_SCENE_TOOL) return unitySceneApproved === true;
+    if (name === "run_isolated_test") return hasWorkspace && aggregate?.strategy === "execute";
     if (name === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME) return hasCompletedReviewSubagent;
     if (name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME || name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
       return aggregate?.strategy === "execute";

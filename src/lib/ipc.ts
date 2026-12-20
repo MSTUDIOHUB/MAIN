@@ -490,6 +490,7 @@ export interface ShellPermissionSegmentDecision {
 }
 
 export interface ShellPermissionDecision {
+  requestDigest?: string;
   command: string;
   decision: ShellPermissionDecisionKind;
   source: "builtin_default" | "workspace_file" | string;
@@ -505,6 +506,7 @@ export interface ShellPermissionDecision {
 }
 
 export interface ShellPermissionApproval {
+  requestDigest?: string;
   command: string;
   approvedAtMs?: number | null;
   scope?: "once" | "session" | string | null;
@@ -1843,6 +1845,27 @@ export async function runUnityEditorOperation(
 
 export function inspectUnityAssemblies(workspace: string, sourcePaths: readonly string[]): Promise<unknown> {
   return invoke("unity_inspect_assemblies", { workspace, sourcePaths });
+}
+
+export function isolatedTestPreflight(workspace: string, request: import("./isolatedTest").IsolatedTestRequest) {
+  return invoke<ShellPermissionDecision>("isolated_test_preflight", { workspace, request });
+}
+
+export async function runIsolatedTest(
+  workspace: string, request: import("./isolatedTest").IsolatedTestRequest, permissionApproval: ShellPermissionApproval,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const operationId = crypto.randomUUID();
+  const cancel = () => { void invoke("cancel_isolated_test", { operationId }).catch(() => {}); };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    return await invoke<import("./isolatedTest").IsolatedTestOutput>("run_isolated_test", {
+      workspace, request, permissionApproval, operationId,
+    });
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
 }
 
 export function runCommand(

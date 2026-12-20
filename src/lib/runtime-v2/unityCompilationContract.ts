@@ -17,9 +17,12 @@ export interface UnityEditorAvailability {
 
 export interface UnityCompilationResult {
   readonly status: "passed" | "failed" | "unavailable" | "deferred_closed" | "not_unity_project" | "project_fragment";
+  readonly availability?: UnityEditorAvailability;
   readonly source?: "unity_cli" | "unity_editor_batch" | "unity_mcp" | "dotnet_roslyn";
   readonly sdkVersion?: string;
   readonly assemblies?: readonly string[];
+  /** A generated assembly depends on a package absent from a readable lock. */
+  readonly missingPackage?: { readonly assembly: string; readonly package: string; readonly reference: string };
   readonly addedSources?: readonly string[];
   readonly editor?: "connected" | "closed";
   readonly editorPid?: number | null;

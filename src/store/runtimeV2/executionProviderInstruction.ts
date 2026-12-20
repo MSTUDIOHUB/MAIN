@@ -60,6 +60,7 @@ export function providerModeInstruction(
     readonly hasReadFile: boolean;
     readonly hasProjectSkeleton?: boolean;
     readonly workspaceChange?: "pending" | "started";
+    readonly priorActionBlocked?: boolean;
     readonly validationOutcome?: string;
     readonly documentReadbackTargets?: readonly string[];
     readonly missingDocuments?: readonly (string | null)[];
@@ -326,7 +327,10 @@ export function providerModeInstruction(
           : "Verify the latest committed mutation with a finite validation tool. Test the requested behavior. Reads and ordinary shell actions remain available but do not replace validation."
   );
   return [
-    recoveryGuidance,
+    toolSurface.validationOutcome && recoveringCompleteReply ? "" : recoveryGuidance,
+    (mode === "execute" || mode === "validate") && (toolSurface.priorActionBlocked || toolSurface.validationCorrectionActive || recoveryStage === "alternative")
+      ? "For a significant blocker or change of approach, briefly explain the observed issue and next step to the user alongside your next native tool call. Skip routine updates and separate progress-only replies."
+      : "",
     validationStep,
     toolSurface.unityProjectFragment
       ? "Unity compilation did not run for this project fragment. Check the requested changes with available evidence and report what remains unverified."

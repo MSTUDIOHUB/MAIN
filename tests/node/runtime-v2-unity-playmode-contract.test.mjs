@@ -54,6 +54,7 @@ function fixture() {
 test("direct Execute runs one version-bound native Unity suite and concludes on exact named evidence", async () => {
   let state = fixture();
   assert.deepEqual(runtimeV2DeclaredUnityPlayModeSourceGaps(state), { missing: [testSource], changed: [] });
+  assert.match(turnValidationSummary(state, "en").stages.at(-1).reason, /source versions/);
   assert.equal(runtime.decideNextCommands(state)[0].kind, "request_model", "the runtime cannot invent a test's source version");
   state = completedTool(state, "read_file", "test-file", { path: testSource }, [
     { id: "test-source", kind: "source", target: testSource, version: hash("c") },
@@ -111,7 +112,15 @@ test("direct Execute runs one version-bound native Unity suite and concludes on 
       assert.equal(receipt.passed, false);
       assert.equal(receipt.failureKind, "not_executed");
       assert.equal(receipt.failureReasonCode, expected);
-      assert.equal(turnValidationSummary(append(state, receipt.type, receipt), "en").stages.at(-1).status, "not_run");
+      const failed = append(state, receipt.type, receipt);
+      const play = turnValidationSummary(failed, "en").stages.at(-1);
+      const facts = runtime.deriveRuntimeV2TerminalAcceptanceFacts(failed);
+      assert.equal(facts.playModeIssue, expected);
+      assert.equal(play.status, "not_run");
+      const answer = runtime.renderRuntimeV2AcceptanceSection(facts, "en");
+      assert.ok(play.reason && answer.includes(play.reason));
+      assert.ok(play.manual && answer.includes(play.manual));
+      assert.doesNotMatch(answer, /fixture|was closed/);
     }
     unavailable = undefined;
     const receipt = await execute();
@@ -121,6 +130,7 @@ test("direct Execute runs one version-bound native Unity suite and concludes on 
     state = append(state, receipt.type, receipt);
     assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(state), true);
     assert.equal(turnValidationSummary(state, "zh").stages.at(-1).status, "passed");
+    assert.match(runtime.renderRuntimeV2AcceptanceSection(runtime.deriveRuntimeV2TerminalAcceptanceFacts(state), "en"), /Play Mode passed/);
     const changed = append(state, "observation.recorded", { run,
       evidence: { id: "stale-suite", kind: "source", target: testSource, version: hash("d") } });
     assert.notEqual(turnValidationSummary(changed, "zh").stages.at(-1).status, "passed");

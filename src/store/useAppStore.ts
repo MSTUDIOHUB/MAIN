@@ -7000,6 +7000,7 @@ export function sanitizeTaskBlocksForPersist(blocks: TaskBlock[]): TaskBlock[] {
           content: stripVisualObservationProtocolComments(String(b.content)),
           ...(b.hiddenProcess ? { hiddenProcess: true } : {}),
           ...(b.visibility ? { visibility: b.visibility } : {}),
+          ...(b.runtimeProjectionKey ? { runtimeProjectionKey: b.runtimeProjectionKey } : {}),
           ...(publicProgress ? { publicProgress } : {}),
           ...(b.archivedAfterChoice ? { archivedAfterChoice: true } : {}),
           ...(b.archivedProposal ? { archivedProposal: true } : {}),

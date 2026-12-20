@@ -1,5 +1,7 @@
 //! Read the literal subset of generated Unity project files used by Roslyn.
 //! Never evaluate MSBuild, import targets, expand properties or load analyzers.
+#[path = "unity_dotnet_packages.rs"]
+mod packages;
 use super::super::{
     attribute, available_time, editor_install_candidates, is_unity_asset_path, ProjectEditor,
 };
@@ -23,6 +25,37 @@ const MISSING: &str =
 const LIMIT: &str = "DOTNET_PROJECT_LIMIT: the offline compiler input exceeds the supported size.";
 const MISSING_REF: &str = "DOTNET_REFERENCE_UNAVAILABLE: a required assembly is missing or outside trusted reference roots.";
 
+#[derive(Debug)]
+pub(super) enum InputError {
+    Other(String),
+    MissingPackage {
+        message: String,
+        assembly: String,
+        package: String,
+        reference: String,
+    },
+}
+
+impl From<&str> for InputError {
+    fn from(value: &str) -> Self {
+        Self::Other(value.to_owned())
+    }
+}
+
+impl From<String> for InputError {
+    fn from(value: String) -> Self {
+        Self::Other(value)
+    }
+}
+
+impl From<InputError> for String {
+    fn from(value: InputError) -> Self {
+        match value {
+            InputError::Other(message) | InputError::MissingPackage { message, .. } => message,
+        }
+    }
+}
+
 #[derive(Default, PartialEq)]
 pub(super) struct Assembly {
     pub name: String,
@@ -33,6 +66,8 @@ pub(super) struct Assembly {
     pub declared: BTreeSet<String>,
     pub dependencies: BTreeSet<String>,
     pub references: BTreeMap<PathBuf, (u64, SystemTime)>,
+    // The selected UPM identity and DLL contents must survive the second snapshot.
+    rebound: BTreeMap<String, packages::Binding>,
 }
 
 pub(super) fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
@@ -53,7 +88,7 @@ pub(super) fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 struct Project {
     assembly: Assembly,
     version: String,
-    hints: Vec<String>,
+    hints: Vec<(String, String)>,
 }
 
 fn project_name(filename: &str) -> Result<&str, String> {
@@ -79,7 +114,7 @@ fn parse(file: &Path, solution: bool) -> Result<Project, String> {
     let mut project = Project::default();
     let assembly = &mut project.assembly;
     let mut stack = Vec::new();
-    let mut references = 0;
+    let mut reference = None;
     loop {
         let event = reader.read_event().map_err(|_| INVALID)?;
         match &event {
@@ -100,7 +135,12 @@ fn parse(file: &Path, solution: bool) -> Result<Project, String> {
                     }
                 } else if direct == Some(b"ItemGroup") && stack.len() == 2 {
                     match name.as_ref() {
-                        b"Reference" => references += 1,
+                        b"Reference" => {
+                            if matches!(event, Event::Empty(_)) {
+                                return Err(MISSING_REF.into());
+                            }
+                            reference = Some(attr(b"Include")?);
+                        }
                         b"Compile" => {
                             let path = attr(b"Include")?;
                             let path = Path::new(&path);
@@ -148,11 +188,17 @@ fn parse(file: &Path, solution: bool) -> Result<Project, String> {
                     && stack[2] == b"Reference"
                     && stack[3] == b"HintPath"
                 {
-                    project.hints.push(text.replace('\\', "/"));
+                    project.hints.push((
+                        reference.take().ok_or(MISSING_REF)?,
+                        text.replace('\\', "/"),
+                    ));
                 }
             }
             Event::Eof => break,
             Event::End(_) => {
+                if stack.len() == 3 && stack[2] == b"Reference" && reference.is_some() {
+                    return Err(MISSING_REF.into());
+                }
                 stack.pop();
             }
             Event::DocType(_) | Event::GeneralRef(_) | Event::CData(_) => {
@@ -160,9 +206,6 @@ fn parse(file: &Path, solution: bool) -> Result<Project, String> {
             }
             _ => {}
         }
-    }
-    if references != project.hints.len() {
-        return Err(MISSING_REF.into());
     }
     if !stack.is_empty()
         || !assembly
@@ -292,7 +335,8 @@ fn bind_references(
     root: &Path,
     editor: &ProjectEditor,
     project: &mut Project,
-) -> Result<(), String> {
+    packages: &mut packages::PackageReferences,
+) -> Result<(), InputError> {
     let trusted: Vec<_> = editor_install_candidates(editor)
         .into_iter()
         .filter_map(|binary| {
@@ -310,7 +354,7 @@ fn bind_references(
     if project.hints.is_empty() || project.hints.len() > 2048 {
         return Err(MISSING_REF.into());
     }
-    for hint in &project.hints {
+    for (include, hint) in &project.hints {
         let path = root.join(hint);
         let under = |base: &Path| path.starts_with(base) || path.starts_with(compiler_path(base));
         let trusted_root = under(root) || trusted.iter().any(|install| under(install));
@@ -324,6 +368,14 @@ fn bind_references(
         {
             return Err(MISSING_REF.into());
         }
+        let path =
+            if let Some(binding) = packages.resolve(&path, include, &project.assembly.name)? {
+                let current = binding.path.clone();
+                project.assembly.rebound.insert(hint.clone(), binding);
+                current
+            } else {
+                path
+            };
         let resolved = path.canonicalize().map_err(|_| {
             format!(
                 "{MISSING_REF} {}",
@@ -361,7 +413,7 @@ pub(super) fn snapshot(
     targets: &[Value],
     deadline: u64,
     canceled: &AtomicBool,
-) -> Result<Vec<Assembly>, String> {
+) -> Result<Vec<Assembly>, InputError> {
     let mut projects = assemblies(root)?;
     let (mut sources, metadata) = inventory(root, deadline, canceled)?;
     // Both a pre-create baseline and a deletion may have no file on disk.
@@ -421,7 +473,7 @@ pub(super) fn snapshot(
     for (name, project) in &mut projects {
         let deps = &mut project.assembly.dependencies;
         let mut linked = BTreeSet::new();
-        project.hints.retain(|hint| {
+        project.hints.retain(|(_, hint)| {
             let path = Path::new(hint);
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 return true;
@@ -478,6 +530,7 @@ pub(super) fn snapshot(
         return Err(LIMIT.into());
     }
     let mut assemblies = Vec::new();
+    let mut packages = packages::PackageReferences::new(root, editor);
     while !required.is_empty() {
         available_time(deadline, canceled, 1)?;
         let name = required
@@ -489,7 +542,7 @@ pub(super) fn snapshot(
         if !project.version.is_empty() && project.version != editor.version {
             return Err(INVALID.into());
         }
-        bind_references(root, editor, &mut project)?;
+        bind_references(root, editor, &mut project, &mut packages)?;
         required.remove(&name);
         assemblies.push(project.assembly);
     }

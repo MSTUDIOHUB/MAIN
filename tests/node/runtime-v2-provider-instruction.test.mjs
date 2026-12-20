@@ -25,6 +25,17 @@ test("an actual failed Execute action retains its recovery instruction", () => {
   assert.match(instruction, /smaller edit/);
 });
 
+test("a blocker can prompt a short update on the next native action without asking for another reply", () => {
+  for (const mode of ["execute", "validate"]) {
+    const next = { kind: "request_model", payload: { mode } };
+    assert.doesNotMatch(providerModeInstruction(next, "", surface), /progress-only/);
+    const instruction = providerModeInstruction(next, "", { ...surface, priorActionBlocked: true });
+    assert.match(instruction, /alongside your next native tool call/);
+    assert.match(instruction, /Skip routine updates and separate progress-only replies/);
+  }
+  assert.doesNotMatch(providerModeInstruction(command("conclude", "tool_execution_failed"), "", { ...surface, priorActionBlocked: true }), /progress-only/);
+});
+
 test("successful discovery keeps the ordinary execution budget and never invents a tool failure", () => {
   const { runtimeV2ExecutionProviderOutputTokenLimit } = loadTs("src/store/runtimeV2/executionProviderRequestPolicy.ts");
   const discovery = command("execute", "non_novel_evidence");

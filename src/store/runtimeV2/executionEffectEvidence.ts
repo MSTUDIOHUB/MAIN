@@ -152,7 +152,7 @@ export function runtimeV2ToolEvidenceProjection(input: {
   readonly operationName?: string;
 } {
   // The checklist lives in the receipt. Editing it cannot add evidence or renew recovery.
-  if (input.toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
+  if (input.toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME || input.toolName === "run_isolated_test") {
     return { targets: [], kind: "tool", effectKind: "observation" };
   }
   if (input.toolName === ENABLE_UNITY_OFFICIAL_MCP_TOOL && input.result?.enabled === true) {

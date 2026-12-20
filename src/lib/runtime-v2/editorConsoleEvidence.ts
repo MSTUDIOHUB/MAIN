@@ -61,13 +61,42 @@ function pipelineConsoleSample(value: unknown): RuntimeV2PipelineConsoleSample |
 
 export function freshRuntimeV2PipelineConsoleSample(sample: RuntimeV2PipelineConsoleSample | undefined) {
   return sample && nonnegativeInteger(sample.ageMs) !== undefined && sample.ageMs <= PIPELINE_SAMPLE_MAX_AGE_MS &&
+    nonnegativeInteger(sample.errors) !== undefined && nonnegativeInteger(sample.warnings) !== undefined &&
+    typeof sample.compilationFailed === "boolean" &&
     Number.isFinite(sample.sampledAt) && sample.compiling === false ? sample : undefined;
 }
 
-export function sameRuntimeV2ConsoleEditor(left: EditorBinding, right: EditorBinding) {
+type ConsoleIdentity = EditorBinding & Pick<RuntimeV2EditorConsoleEvidence, "pipeline">;
+
+export function sameRuntimeV2ConsoleEditor(left: ConsoleIdentity, right: ConsoleIdentity) {
+  if (left.pipeline?.session && right.pipeline?.session && left.pipeline.session !== right.pipeline.session) return false;
   return left.editorVersion === right.editorVersion && (left.editorPid !== undefined && right.editorPid !== undefined
     ? left.editorPid === right.editorPid
     : left.instanceId === right.instanceId);
+}
+
+/** Raw official Console reads expose the Pipeline envelope directly. Rows
+ * remain historical hints, even when every retained entry was returned. */
+export function runtimeV2OfficialConsoleEvidence(
+  workspace: string, binding: EditorBinding, result: Record<string, unknown> | null,
+) {
+  if (!result || result.isError === true || result.success === false || !Array.isArray(result.entries) ||
+      !pipelineConsoleSample(result.groundTruth)) return;
+  const counts = consoleRecord(result.counts);
+  const items = result.entries.slice(0, 100).flatMap(value => {
+    const row = consoleRecord(value);
+    if (!row || typeof row.message !== "string" || (row.level !== "error" && row.level !== "warn")) return [];
+    return [{ type: row.level === "warn" ? "Warning" : "Error", message: row.message.slice(0, 2000) }];
+  });
+  const errors = items.filter(item => item.type === "Error").length;
+  const retainedWindowComplete = result.dropped === false && result.reset === false && result.entries.length === items.length &&
+    counts?.error === errors && counts.warn === items.length - errors;
+  return runtimeV2EditorConsoleEvidence({ workspace, binding, args: {}, result: { success: true, data: {
+    items, groundTruth: result.groundTruth, consoleEvidence: {
+      rowSource: "retained", retainedWindowComplete, retainedErrors: counts?.error, retainedWarnings: counts?.warn,
+      session: result.session, cursor: result.cursor,
+    },
+  } } });
 }
 
 function isPipelineBinding(binding: EditorBinding) {
@@ -174,7 +203,7 @@ export function runtimeV2EditorDiagnosticScope(state: TurnAggregateV1): RuntimeV
   if (!isRuntimeV2EditorDiagnosticRepair(state)) return;
   if (scopes.has(state)) return scopes.get(state);
   const observed = state.events.flatMap(event => {
-    if (event.type !== "tool.completed" || event.status !== "succeeded" ||
+    if (event.type !== "tool.completed" || event.status !== "succeeded" || event.receiptOrigin === "replayed" ||
         event.run.runId !== state.run?.identity.runId || !event.editorConsole) return [];
     const scope = currentConsoleEvidence(event.editorConsole);
     const live = freshRuntimeV2PipelineConsoleSample(scope.pipeline?.live);
@@ -190,11 +219,14 @@ export function runtimeV2EditorDiagnosticScope(state: TurnAggregateV1): RuntimeV
   }
   const initial = observed[bindingStart];
   const firstWrite = runtimeV2WorkspaceChangeReceipts(state).find(event => event.sequence > (initial?.sequence ?? -1))?.sequence ?? Infinity;
-  const candidates = observed.slice(bindingStart);
-  const scope = initial && (initial.scope.complete && initial.scope.diagnostics.length ? initial.scope : candidates.find(item => item.sequence < firstWrite &&
-    item.scope.complete && item.scope.diagnostics.length && sameRuntimeV2ConsoleEditor(item.scope, initial.scope))?.scope ??
-    candidates.find(item => item.sequence < firstWrite && sameRuntimeV2ConsoleEditor(item.scope, initial.scope) &&
-      freshRuntimeV2PipelineConsoleSample(item.scope.pipeline?.live)?.compilationFailed)?.scope ?? initial.scope);
+  const candidates = observed.slice(bindingStart).filter(item => initial && item.sequence < firstWrite &&
+    sameRuntimeV2ConsoleEditor(item.scope, initial.scope));
+  const failures = candidates.filter(item => freshRuntimeV2PipelineConsoleSample(item.scope.pipeline?.live)?.compilationFailed);
+  // A status-only sample must not hide a more informative observation of
+  // the same failure. Never borrow a diagnostic from after the edit.
+  const scope = candidates.find(item => item.scope.complete && item.scope.diagnostics.length)?.scope ??
+    failures.find(item => item.scope.retainedDiagnostics?.some(row => row.kind === "csharp" && row.path))?.scope ??
+    failures[0]?.scope ?? initial?.scope;
   if (!scope || scope.diagnostics.every(item => item.kind !== "shader_import" || item.path)) {
     scopes.set(state, scope);
     return scope;
@@ -220,6 +252,32 @@ export function runtimeV2EditorDiagnosticScope(state: TurnAggregateV1): RuntimeV
   return resolved;
 }
 
+/** Retained entries can identify a candidate only when corroborated by
+ * versioned project source from the same pre-edit workspace state. */
+export function hasRuntimeV2ConsoleSourceRead(
+  state: TurnAggregateV1, scope: RuntimeV2EditorConsoleEvidence, previousWrite: number, firstWrite: number,
+): boolean {
+  const hintedPaths = new Set(scope.retainedDiagnostics?.flatMap(item => item.kind === "csharp" && item.path ? [item.path] : []));
+  if (!hintedPaths.size) return false;
+  // Source and Console observations may arrive in either order. Both
+  // must describe the pre-edit state of the current run.
+  const reads = new Set(state.events.flatMap(event =>
+    event.sequence > previousWrite && event.sequence < firstWrite && event.type === "command.scheduled" &&
+    event.command.run.runId === state.run?.identity.runId && event.command.kind === "execute_tool" && event.command.payload.toolName === "read_file"
+      ? [event.command.idempotencyKey] : []));
+  return state.events.some(event => {
+    if (event.sequence >= firstWrite || event.type !== "tool.completed" ||
+        event.run.runId !== state.run?.identity.runId || event.status !== "succeeded" || event.receiptOrigin === "replayed" || !event.modelContent ||
+        !reads.has(event.idempotencyKey)) return false;
+    const source = extractExactReadFileWindow(event.modelContent);
+    const path = source && normalizeValidationWorkspaceCwd(source.metadata.path, state.turn.workspaceKey);
+    const version = source?.metadata.contentVersion?.replace(/^sha256-/, "");
+    return !!path && hintedPaths.has(path) && /^[a-f0-9]{64}$/.test(version || "") && event.evidence.some(item =>
+      item.kind === "source" && normalizeValidationWorkspaceCwd(item.target, state.turn.workspaceKey) === path &&
+      item.version?.replace(/^sha256-/, "") === version);
+  });
+}
+
 export function runtimeV2EditorDiagnosticFocus(state: TurnAggregateV1, checked: readonly RuntimeV2ConsoleDiagnostic["kind"][]) {
   const modified = new Set(runtimeV2WorkspaceChangeReceipts(state).flatMap(event => event.evidence.flatMap(item => {
     const target = item.kind === "mutation" && normalizeValidationWorkspaceCwd(item.target, state.turn.workspaceKey);
@@ -236,10 +294,10 @@ export function runtimeV2EditorRepairInstruction(
 ): string {
   if (!state || !isRuntimeV2EditorDiagnosticRepair(state)) return "";
   const focus = runtimeV2EditorDiagnosticFocus(state, checked);
-  if (focus?.path) return `Console repair still needs a verified fix. Start with ${JSON.stringify(focus.path)}${focus.line ? ` at line ${focus.line}` : ""}${focus.code ? ` (${focus.code})` : ""}. Reuse the current source window when available, make the smallest justified change, and continue from the Editor's check.`;
+  if (focus?.path) return `Unresolved Console diagnostic at ${JSON.stringify(focus.path)}${focus.line ? ` line ${focus.line}` : ""}${focus.code ? ` (${focus.code})` : ""}. Reuse current source and Editor evidence when available.`;
   if (focus?.shaderName) return `Locate the declaration of Shader ${JSON.stringify(focus.shaderName)} in the workspace and inspect the reported source before editing.`;
   if (latestRuntimeV2WorkspaceChange(state)) return "Continue from the actual C# compilation and Shader import receipts. Runtime exceptions also require a corresponding reproduction or test.";
   return consoleTool
-    ? `Read the bound Editor Console with ${consoleTool}. Choose one diagnostic target, make the smallest justified change, and continue from the Editor check.`
+    ? `The bound ${consoleTool} reader provides current Editor evidence. Reuse valid results. Retained history alone cannot establish a live failure or a successful repair.`
     : "A connected Unity Console reader is unavailable. Use available project evidence to investigate and report any missing Editor verification.";
 }

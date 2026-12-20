@@ -72,6 +72,7 @@ tree-sitter-c = "0.24.2"
 tree-sitter-cpp = "0.23.4"
 tree-sitter-gdscript = "6.1.0"
 pulldown-cmark = { version = "0.13", default-features = false }
+cildec = "0.1.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.4"
@@ -81,6 +82,12 @@ security-framework = "3.7.0"
 
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-window-state = "2.4.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_JobObjects", "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

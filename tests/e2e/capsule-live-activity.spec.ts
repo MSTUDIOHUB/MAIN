@@ -1100,6 +1100,37 @@ test("Execute replaces a withheld stream with its reason until new activity take
   await expect(capsule).toBeHidden();
 });
 
+test("Execute shows a silent tool failure as activity only until a public update arrives", async ({ page }, testInfo) => {
+  await startSceneRename(page);
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  await page.evaluate(() => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(1, "read_file", { path: "Assets/Scenes/Missing.unity" });
+    io.finish(1);
+  });
+  await expectStreams(page, 3);
+  const status = capsule.getByTestId("capsule-primary-status");
+  await expect(status).toContainText("目标路径不存在");
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[2].body.messages
+    .some((message: any) => message.content?.includes?.("alongside your next native tool call")))).toBe(true);
+  await expect(capsule.getByTestId("capsule-primary-feedback")).toHaveCount(0);
+  await page.evaluate(reasoning => (window as any).__CAPSULE_PLAN_IO__.delta(2, { reasoning_content: reasoning }), privateReasoning);
+  await expect(capsule).not.toContainText(privateReasoning);
+  await expect(capsule).not.toContainText(privateOutput);
+  for (const theme of ["light", "dark", "black"] as const) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(status).toBeInViewport({ ratio: 1 });
+    await capsule.screenshot({ path: testInfo.outputPath(`tool-status-${theme}.png`), animations: "disabled" });
+  }
+  const update = "场景路径无法读取，我会核对目录。";
+  await page.evaluate(content => (window as any).__CAPSULE_PLAN_IO__.delta(2, { content }), update);
+  await expect(capsule.getByTestId("capsule-primary-feedback")).toHaveText(update);
+  await expect(capsule).not.toContainText("目标路径不存在");
+  await expectStreams(page, 3);
+  await page.getByTestId("composer-stop-button").click();
+});
+
 test("Execute shows a verification hold after an edit and clears it on new public output", async ({ page }, testInfo) => {
   await startSceneRename(page);
   await page.evaluate(path => {
@@ -1110,6 +1141,7 @@ test("Execute shows a verification hold after an edit and clears it on new publi
   await expectStreams(page, 3);
   expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.writes)).toEqual([sceneContent.replace("SampleScene", "MainScene")]);
   const capsule = page.getByTestId("agent-explanation-capsule");
+  await expect(capsule.getByTestId("capsule-primary-status")).toHaveText("已保存文件修改");
   const draft = "已修改场景名称，并通过全部检查。";
   await page.evaluate(content => (window as any).__CAPSULE_PLAN_IO__.delta(2, { content }), draft);
   await expect(capsule.getByTestId("capsule-primary-feedback")).toHaveText(draft);
@@ -1150,4 +1182,59 @@ test("a conditional edit can finish after the proposed read confirms no edit is 
   await page.evaluate(reply => (window as any).__CAPSULE_PLAN_IO__.finishText(1, reply), reply);
   await expect(page.getByTestId("assistant-final")).toHaveText([reply]);
   await expectStreams(page, 2);
+});
+
+test("local retries replace generic cleanup notices with the current diagnostic and keep cleanup warnings", async ({ page }, testInfo) => {
+  await startSceneRename(page);
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  const status = capsule.getByTestId("capsule-primary-status");
+  await page.evaluate(async () => {
+    const storeUrl = performance.getEntriesByType("resource")
+      .filter(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts").at(-1)!.name;
+    const { useAppStore } = await import(storeUrl);
+    useAppStore.setState({ autoApproveTools: true, autoApproveToolScopes: ["shell"] });
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    const api = (window as any).__TAURI_INTERNALS__;
+    const invoke = api.invoke;
+    io.probes = [];
+    api.invoke = async (command: string, args: any) => {
+      if (command === "isolated_test_preflight") return {
+        decision: "ask", requiresApproval: true, command: args.request.command, segmentDecisions: [],
+        requestDigest: "sha256-" + (io.probes.length ? "b" : "a").repeat(64),
+      };
+      if (command !== "run_isolated_test") return invoke(command, args);
+      io.probes.push(args.request);
+      const first = io.probes.length === 1;
+      return {
+        requestDigest: args.permissionApproval.requestDigest, sources: args.request.sources,
+        sourcesCurrent: true, success: false, canceled: false, exitCode: first ? 1 : 134, timedOut: false,
+        stdout: first ? "Probe.cs(9,3): error CS0103: PRIVATE_DETAIL" : "",
+        stderr: first ? "" : "Stack overflow.\n   at Main()\n   at Main()",
+        stdoutTruncated: false, stderrTruncated: false, cleanup: { verified: first },
+      };
+    };
+    io.tool(1, "run_isolated_test", { description: "Check queue", command: "dotnet run",
+      files: [{ path: "Probe.cs", content: "unknown();" }] });
+    io.finish(1);
+  });
+  await expectStreams(page, 3);
+  await expect(status).toHaveText("局部测试 · 临时文件 Probe.cs:9 CS0103");
+  await expect(capsule).not.toContainText(/PRIVATE_DETAIL|临时目录已清理/);
+  await capsule.screenshot({ path: testInfo.outputPath("local-compiler-diagnostic.png"), animations: "disabled" });
+  await page.evaluate(() => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    const context = io.streams[2].body.messages.map((item: any) => item.content).join("\n");
+    const id = /"test_id":"([^"]+)"/.exec(context)?.[1];
+    if (!id) throw new Error("Missing previous probe on the model wire");
+    io.tool(2, "run_isolated_test", { description: "Check the revised probe", command: "dotnet run",
+      retry_from: id, edits: [{ path: "Probe.cs", search_text: "unknown", replace_text: "Main" }] });
+    io.finish(2);
+  });
+  await expectStreams(page, 4);
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.probes[1].files[0].content)).toBe("Main();");
+  await expect(status).toHaveText("局部测试 #2 · 测试进程栈溢出，清理未确认，可能有残留");
+  await expect(capsule).not.toContainText(/PRIVATE_DETAIL|临时目录已清理|CS0103/);
+  await capsule.screenshot({ path: testInfo.outputPath("local-cleanup-warning.png"), animations: "disabled" });
+  await page.getByTestId("composer-stop-button").click();
+  await expect(capsule).toBeHidden();
 });

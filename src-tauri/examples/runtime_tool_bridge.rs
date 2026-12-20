@@ -413,6 +413,20 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
             )?;
             serde_json::to_value(decision).map_err(|e| e.to_string())
         }
+        "isolated_test_preflight" => {
+            let packet = serde_json::from_value(args["request"].clone()).map_err(|e| e.to_string())?;
+            serde_json::to_value(tauri_app_lib::isolated_test::inspect(&root, &packet)?)
+                .map_err(|e| e.to_string())
+        }
+        "run_isolated_test" => {
+            let packet = serde_json::from_value(args["request"].clone()).map_err(|e| e.to_string())?;
+            let approval = serde_json::from_value(args["permissionApproval"].clone()).map_err(|e| e.to_string())?;
+            let cache = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let output = tokio::task::spawn_blocking(move || tauri_app_lib::isolated_test::execute(
+                &root, cache.path(), packet, approval, &AtomicBool::new(false),
+            )).await.map_err(|e| e.to_string())??;
+            serde_json::to_value(output).map_err(|e| e.to_string())
+        }
         "assert_workspace_files" => {
             let assertions = serde_json::from_value(args["assertions"].clone()).map_err(|e| e.to_string())?;
             let result = tauri_app_lib::check_workspace_files(&root, assertions)?;

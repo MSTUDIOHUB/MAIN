@@ -31,6 +31,10 @@ html[data-theme="light"] img[src="/engine-logos/unity.svg"] {
   background: var(--turn-boundary-color);
 }
 
+.turn-validation-pending {
+  color: color-mix(in srgb, #e88d0b 60%, var(--surface-text-strong));
+}
+
 .turn-state-anchor {
   border-color: var(--turn-state-anchor-border);
   background: var(--turn-state-anchor-bg);
@@ -1062,7 +1066,7 @@ html[data-theme="light"] #root {
   color: var(--inline-chip-text, #f5f5f5);
 }
 
-:is(.chat-transcript, .sa-document) :is(.markdown-inline-code, .chat-inline-code) {
+:is(.chat-transcript, .reader-document) :is(.markdown-inline-code, .chat-inline-code) {
   --chat-inline-code-size: 0.94em;
   --chat-inline-code-leading: normal;
   border: 0;
@@ -1074,7 +1078,7 @@ html[data-theme="light"] #root {
   overflow-wrap: anywhere;
 }
 
-:is(.chat-transcript, .sa-document) [data-markdown-heading-level] .markdown-inline-code {
+:is(.chat-transcript, .reader-document) [data-markdown-heading-level] .markdown-inline-code {
   padding: 0;
   background: none;
 }

@@ -514,6 +514,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cildec"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa8ed235a4fd6644c38c94bf4827ebe5f6f6cc55eddd20db77cf0063d92070c2"
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4547,6 +4553,7 @@ name = "tauri-app"
 version = "2.6.4"
 dependencies = [
  "base64 0.22.1",
+ "cildec",
  "flate2",
  "futures-util",
  "glob",
@@ -4588,6 +4595,7 @@ dependencies = [
  "tree-sitter-typescript",
  "url",
  "walkdir",
+ "windows-sys 0.61.2",
  "zip 2.4.2",
 ]
 

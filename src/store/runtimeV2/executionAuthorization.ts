@@ -4,7 +4,7 @@ import {
   isLocalFileReadApproved,
   isPerCallOnlyToolRisk,
 } from "../../lib/toolCapabilities";
-import { shellPermissionPreflight } from "../../lib/ipc";
+import { isolatedTestPreflight, shellPermissionPreflight } from "../../lib/ipc";
 import { parseApplyPatch } from "../../lib/applyPatchTool";
 import { getShellToolCwd } from "../../lib/toolExecutionContract";
 import {
@@ -49,6 +49,7 @@ import {
 } from "./executionValidationCorrection";
 import {
   authorizationFor,
+  isolatedRequestForReview,
   runtimeV2ToolCapabilityRestriction,
   runtimeV2ToolApprovalCapability,
   isRuntimeV2EffectRisk,
@@ -96,6 +97,11 @@ export function validateToolAgainstPhaseAndPlan(input: {
   readonly deferDirectDeleteSourceLease?: boolean;
 }): RuntimeV2PlanToolAuthorizationResult {
   const aggregate = aggregateForCurrentTurn(input.ports);
+  if (input.toolName === "run_isolated_test" && (aggregate?.strategy !== "execute" ||
+      input.command.kind !== "execute_tool" || !input.ports.context.runWorkspace || runtimeV2CatalogToolSource(authorizationFor(input.ports), input.toolName) !== "built_in")) {
+    return { allowed: false, reason: "An isolated check needs a direct execution workspace. It cannot replace a reviewed validator.",
+      failureKind: "not_authorized", reasonCode: "isolated_test_scope" };
+  }
   if (input.toolName === "computer_use") {
     const rejection = desktopControlPreapprovalRejection(input);
     if (rejection) return rejection;
@@ -450,11 +456,17 @@ export async function authorizeToolForCurrentTurn(
   // A dangerous shell command is classified as destructive, but still needs
   // the shell guard's exact decision/approval packet at the execution boundary.
   if (shellCommand) {
+    const local = exposedName === "run_isolated_test"
+      ? isolatedRequestForReview(aggregate, input.context, scopedCall?.command, args) : undefined;
+    if (local && "denial" in local) return local.denial;
+    const isolatedRequest = local?.request;
     const shell = await resolveShellAutoApproval({
       toolName: exposedName,
-      args,
+      args: isolatedRequest ? { ...isolatedRequest } : args,
       workspace: input.context.runWorkspace || "",
-      preflight: scopedCall?.command.kind === "execute_validation"
+      preflight: isolatedRequest
+        ? () => isolatedTestPreflight(input.context.runWorkspace || "", isolatedRequest)
+        : scopedCall?.command.kind === "execute_validation"
         ? (command, workspace) => shellPermissionPreflight(command, workspace, {
           cwd: getShellToolCwd(args),
         })
@@ -468,7 +480,8 @@ export async function authorizeToolForCurrentTurn(
         ...(shell.decision ? { shellPermissionDecision: shell.decision } : {}),
       };
     }
-    if (manualReview) return { ...manualReview, ...(shell.decision ? { shellPermissionDecision: shell.decision } : {}) };
+    const binding = isolatedRequest ? { isolatedRequest } : {};
+    if (manualReview) return { ...manualReview, ...binding, ...(shell.decision ? { shellPermissionDecision: shell.decision } : {}) };
     const autoReviewAllowed = state.autoApproveTools === true &&
       isAllowedBySessionAutoApprove(
         risk,
@@ -482,6 +495,7 @@ export async function authorizeToolForCurrentTurn(
       (shell.decision?.decision === "ask" && !autoReviewAllowed)) {
       return {
         allowed: false,
+        ...binding,
         reason: "该 Shell 命令需要单独审批，未执行。",
         allowExternalLocalRead: false,
         approvalRequired: true,
@@ -493,6 +507,7 @@ export async function authorizeToolForCurrentTurn(
       allowed: true,
       reason: null,
       allowExternalLocalRead: false,
+      ...binding,
       ...(shell.approval ? { shellPermissionApproval: shell.approval } : {}),
     };
   }

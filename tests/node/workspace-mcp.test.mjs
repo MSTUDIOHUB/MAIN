@@ -60,8 +60,12 @@ test("Unity observations require the exact project and version and select it bef
   try {
     const found = await client.discoverAllMcpTools([configured]);
     const view = snapshot({ manualServers: [configured], manualTools: found.tools, manualToolServerMap: found.toolServerMap });
-    assert.deepEqual((await mcp.bindWorkspaceUnityMcpView(view, "6000.0.1f1")).mcpDiscoveredTools, []);
+    const unmatched = await mcp.bindWorkspaceUnityMcpView(view, "6000.0.1f1");
+    assert.deepEqual(unmatched.mcpDiscoveredTools, []);
+    assert.equal(mcp.workspaceUnityAvailability(unmatched, "/a").mcp, "not_bound");
     const bound = await mcp.bindWorkspaceUnityMcpView(view, instance.unity_version);
+    assert.equal(mcp.workspaceUnityAvailability(bound, "/a").mcp, "bound");
+    assert.equal(mcp.workspaceUnityAvailability(bound, "/a").cli, "not_probed");
     assert.deepEqual(mcp.workspaceEditorObservationTools(bound).map(tool => tool.function.name), ["unity_mcp_scene", "unity_mcp_console"]);
     let cliProbes = 0;
     assert.equal(await mcp.bindWorkspaceUnityCliConsole(bound, instance.unity_version, async () => { cliProbes++; }), bound);
@@ -114,10 +118,37 @@ test("workspace Console discovery uses a verified Unity CLI when MCP is disabled
   assert.ok(Object.isFrozen(bound.unityCliConsole));
 
   const unavailable = await mcp.bindWorkspaceUnityCliConsole(view, editorVersion, async () => null);
-  assert.equal(unavailable, view);
-  assert.equal(await mcp.bindWorkspaceUnityCliConsole(view, editorVersion, async () => ({
+  assert.equal(unavailable.unityCliIssue, "inconclusive");
+  assert.deepEqual(mcp.workspaceEditorObservationTools(unavailable), []);
+  const mismatched = await mcp.bindWorkspaceUnityCliConsole(view, editorVersion, async () => ({
     editorPid: 30663, editorVersion: "2022.3.62t16",
-  })), view);
+  }));
+  assert.equal(mismatched.unityCliIssue, "not_bound");
+  assert.deepEqual(mcp.workspaceEditorObservationTools(mismatched), []);
+});
+
+test("workspace probes distinguish unavailable, unconnected, unbound and skipped without disclosing IPC output", async () => {
+  const view = snapshot();
+  const editorVersion = "6000.6.5f1";
+  assert.equal(mcp.workspaceUnityAvailability(await mcp.bindWorkspaceUnityCliConsole(view, undefined,
+    () => assert.fail("no version to match")), "/a"), undefined);
+  const admitted = await mcp.bindWorkspaceUnityMcpView(view, editorVersion);
+  for (const [code, cli] of [
+    ["UNITY_CLI_UNAVAILABLE", "unavailable"], ["UNITY_CONSOLE_EDITOR_UNAVAILABLE", "not_connected"],
+    ["UNITY_CONSOLE_SCOPE_MISMATCH", "not_bound"], ["UNITY_OPERATION_TIMEOUT", "timeout"],
+    ["UNITY_CONSOLE_UNAVAILABLE", "console_unavailable"], ["Unknown failure", "inconclusive"],
+  ]) {
+    const probed = await mcp.bindWorkspaceUnityCliConsole(admitted, editorVersion, async () => {
+      throw new Error(code + ": PRIVATE /hidden/path");
+    });
+    assert.deepEqual(mcp.workspaceEditorObservationTools(probed), []);
+    assert.equal(mcp.workspaceUnityAvailability(probed, "/b"), undefined);
+    assert.deepEqual(mcp.workspaceUnityAvailability(probed, "/a"), { cli, mcp: "not_connected", officialMcp: undefined });
+    assert.doesNotMatch(JSON.stringify(probed), /PRIVATE|hidden/);
+    const connected = await mcp.bindWorkspaceUnityCliConsole(probed, editorVersion, async () => ({ editorVersion, editorPid: 9 }));
+    assert.equal(mcp.workspaceUnityAvailability(connected, "/a").cli, "connected");
+    assert.equal(connected.unityCliIssue, undefined);
+  }
 });
 
 test("attached MCP provenance takes precedence over a legacy server map", () => {

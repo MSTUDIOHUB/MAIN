@@ -375,15 +375,19 @@ function LiveTask({ job }: { job: Job }) {
       </div>}
     </div>
     <Assignment text={run.objective} zh={zh} />
-    {!!recent.length && <>
-      <h3>{zh ? "最近调用" : "Recent calls"}</h3>
-      <ol className="sa-steps sa-recent">
-        {recent.map((item, index) => <li key={index} title={[item.name, item.target].filter(Boolean).join(" · ")}>
-          <span>{toolLabel(item.name, zh)}</span>
-          <strong className="truncate">{item.target?.split("/").pop()}</strong>
-          <time>{formatTime(item.startedAt, zh ? "zh" : "en")}</time>
-        </li>)}
-      </ol>
-    </>}
+    {!!recent.length && <table className="sa-recent">
+      <thead><tr>
+        <th scope="col">{zh ? "最近结束的调用" : "Recently finished calls"}</th>
+        <th scope="col">{zh ? "开始时间" : "Started"}</th>
+      </tr></thead>
+      <tbody>
+        {recent.map((item, index) => <tr key={index}>
+          <td className="truncate" title={[item.name, item.target].filter(Boolean).join(" · ")}>
+            {toolLabel(item.name, zh)} {item.target && <strong>{item.target.split("/").pop()}</strong>}
+          </td>
+          <td><time>{formatTime(item.startedAt, zh ? "zh" : "en")}</time></td>
+        </tr>)}
+      </tbody>
+    </table>}
   </>;
 }

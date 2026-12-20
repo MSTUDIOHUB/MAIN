@@ -3,6 +3,7 @@ import type { RuntimeV2CompletionRequirement } from "../../lib/runtime-v2/contra
 import { requestedRuntimeV2NetworkRead, requestedRuntimeV2SelfControlOperation } from "../../lib/runtime-v2/completionRequirement";
 import { normalizeTurnApprovalCapabilities, normalizeTurnCapabilityRestrictions, type TurnCapability } from "../../lib/turnCapabilities";
 import type { SkillCatalogSnapshot } from "../../lib/agentSkills";
+import { decodeSkillDraft } from "../../lib/skillMentions";
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
 import type { ProjectBaselineContext } from "../../lib/projectBaseline";
 import { documentTargetsMatchRequest } from "../../lib/projectValidationOptions";
@@ -218,18 +219,22 @@ export function resolveRuntimeV2ObjectiveAdmission(
   fallbackObjective: string,
 ): RuntimeV2ObjectiveAdmission {
   const supplied = context.executeAdmission;
-  const completionRequirement = executeCompletionRequirement(context, fallbackObjective);
+  // The Turn retains its encoded Skill references. Only its prose can request effects.
+  const raw = String(fallbackObjective || "");
+  const { text: request } = decodeSkillDraft(raw);
+  const objective = request.trim() || raw.trim();
+  const completionRequirement = executeCompletionRequirement(context, request);
   const restrictions = context.capabilityRestrictions === undefined ? {} : {
     capabilityRestrictions: normalizeTurnCapabilityRestrictions(context.capabilityRestrictions),
   };
   const review = context.approvalRequiredCapabilities === undefined ? {} : {
     approvalRequiredCapabilities: normalizeTurnApprovalCapabilities(context.approvalRequiredCapabilities),
   };
-  const desktop = context.runtimeRunIntent === "execute" && explicitlyRequestsDesktopControl(fallbackObjective)
+  const desktop = context.runtimeRunIntent === "execute" && explicitlyRequestsDesktopControl(request)
     ? { desktopValidationRequested: true as const } : {};
   if (supplied?.acceptanceCriteria.length) {
     return {
-      objective: String(supplied.objective || fallbackObjective).trim(),
+      objective: String(supplied.objective || objective).trim(),
       ...(completionRequirement ? { completionRequirement } : {}),
       ...restrictions,
       ...review,
@@ -240,7 +245,6 @@ export function resolveRuntimeV2ObjectiveAdmission(
       })),
     };
   }
-  const objective = String(fallbackObjective || "").trim();
   return {
     objective,
     ...(completionRequirement ? { completionRequirement } : {}),

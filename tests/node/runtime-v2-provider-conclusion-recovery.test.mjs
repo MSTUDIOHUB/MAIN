@@ -138,6 +138,10 @@ test("reasoning-only truncation can recover a no-tool conclusion through adapter
   assert.equal(request.shouldRetryRuntimeV2WithoutReasoning(input), true);
   assert.equal(request.shouldRetryRuntimeV2WithoutReasoning({ ...input, providerSupportsReasoningToggle: false }), false);
   assert.equal(request.shouldRetryRuntimeV2WithoutReasoning({ ...input, reasoningChars: 0 }), false);
+  const guard = { ...input, finishReason: null, reasoningChars: 0, clientStopReason: "reasoning_only_timeout" };
+  assert.equal(request.shouldRetryRuntimeV2WithoutReasoning(guard), true);
+  assert.equal(request.shouldRetryRuntimeV2WithoutReasoning({ ...guard, reasoningRequest: "off" }), true);
+  assert.equal(request.shouldRetryRuntimeV2WithoutReasoning({ ...guard, toolCallCount: 1 }), false);
   assert.equal(request.shouldRetryRuntimeV2WithoutReasoning({ ...input, finishReason: "stop" }), false);
 });
 
@@ -386,6 +390,7 @@ test("closed tool surfaces carry the same reply decision into the live state, le
       });
       assert.equal(result.withheldReason, expected);
       assert.equal("canConcludeWithProse" in result, false);
+      assert.equal("canReportPartial" in result, false);
       assert.equal(logs.length, 1);
       assert.equal(logs[0].withheldReason, expected);
       assert.equal(logs[0].responseChars, completedStream().content.length);
@@ -450,10 +455,10 @@ test("Execute action recovery still submits an advertised tool after a reasoning
   });
 });
 
-test("a direct Execute can recover from uninterrupted reasoning without imposing a wall deadline on useful output", async () => {
+for (const reasoningContent of ["private", undefined]) test(`a direct Execute can recover a reasoning timeout with ${reasoningContent ? "present" : "elided"} reasoning`, async () => {
   const tool = { type: "function", function: { name: "read_file", description: "read", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } };
   await withStreamFixture("omlx", attempt => attempt === 1
-    ? { content: "", reasoningContent: "private", clientStopReason: "reasoning_only_timeout", toolCalls: [] }
+    ? { content: "", reasoningContent, clientStopReason: "reasoning_only_timeout", toolCalls: [] }
     : { content: "", finishReason: "tool_calls", toolCalls: [{ id: "r", name: "read_file", arguments: { path: "a.ts" } }] },
   async (fixture, calls) => {
     fixture.context.runtimeRunIntent = "execute";

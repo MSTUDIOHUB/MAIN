@@ -1298,7 +1298,7 @@ pub async fn execute_trusted_shell(
     })
 }
 
-async fn capture_bounded_output<R>(
+pub(crate) async fn capture_bounded_output<R>(
     mut pipe: R,
     max_output_bytes: usize,
     label: &'static str,
@@ -1327,7 +1327,9 @@ where
     Ok((String::from_utf8_lossy(&captured).to_string(), truncated))
 }
 
-async fn finish_bounded_captures(
+pub(crate) const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) async fn finish_bounded_captures(
     mut stdout_task: JoinHandle<Result<(String, bool), TrustedExecutionError>>,
     mut stderr_task: JoinHandle<Result<(String, bool), TrustedExecutionError>>,
     process_group_id: Option<u32>,
@@ -1341,7 +1343,7 @@ async fn finish_bounded_captures(
         })??;
         Ok::<_, TrustedExecutionError>((stdout, stderr))
     };
-    match timeout(Duration::from_secs(2), captures).await {
+    match timeout(PIPE_DRAIN_TIMEOUT, captures).await {
         Ok(result) => result,
         Err(_) => {
             // A descendant retaining an inherited pipe after the shell exits
@@ -1360,7 +1362,7 @@ async fn finish_bounded_captures(
 }
 
 #[cfg(unix)]
-fn terminate_process_group(process_group_id: Option<u32>) {
+pub(crate) fn terminate_process_group(process_group_id: Option<u32>) {
     let Some(process_group_id) = process_group_id.and_then(|value| i32::try_from(value).ok())
     else {
         return;
@@ -1373,7 +1375,7 @@ fn terminate_process_group(process_group_id: Option<u32>) {
 }
 
 #[cfg(not(unix))]
-fn terminate_process_group(_process_group_id: Option<u32>) {}
+pub(crate) fn terminate_process_group(_process_group_id: Option<u32>) {}
 
 fn build_shell_command(command: &str) -> Command {
     if cfg!(target_os = "windows") {

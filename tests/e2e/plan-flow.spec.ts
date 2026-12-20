@@ -88,6 +88,59 @@ test("Plan review feedback opens in the Capsule and can be submitted", async ({ 
     });
 });
 
+test("plan toolbar navigates, copies the saved Markdown and returns from reading without approval", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1280, height: 440 });
+  await page.goto("/?e2eScenario=plan-flow");
+  const panel = page.getByTestId("plan-review-panel");
+  const outline = panel.getByRole("button", { name: "计划目录" });
+  const expand = panel.getByRole("button", { name: "展开阅读" });
+  await panel.getByTestId("plan-save-button").click();
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: async (value: string) => { (window as any).planCopy = value; } },
+    });
+  });
+  await panel.getByRole("button", { name: "复制计划" }).click();
+  await expect(panel.getByRole("button", { name: "已复制" })).toBeVisible();
+  const { copied, saved } = await page.evaluate(() => ({
+    copied: (window as any).planCopy, saved: (window as any).__CODELY_E2E__.lastSavedDocument.content,
+  }));
+  expect(copied).toContain("## 验证方式");
+  expect(copied).toBe(saved);
+
+  await outline.click();
+  const menu = panel.getByRole("navigation", { name: "计划目录" });
+  await expect(menu.getByRole("button")).toHaveText(["Design", "目标", "关键改动", "数据流", "验证方式"]);
+  await menu.getByRole("button", { name: "验证方式" }).click();
+  await expect(menu).toBeHidden();
+  await expect(panel.getByText(/使用 E2E 点击批准/)).toBeInViewport();
+  await expand.click();
+  const reader = page.getByRole("dialog");
+  await expect(reader.getByText(/使用 E2E 点击批准/)).toBeInViewport();
+  await expect(reader.getByTestId("plan-approve-button")).toHaveCount(0);
+  await reader.getByRole("button", { name: "Design" }).click();
+  await expect(reader.locator("article").getByText("Design")).toBeInViewport();
+  await page.setViewportSize({ width: 1280, height: 850 });
+  for (const theme of ["light", "dark", "black"]) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await reader.screenshot({ path: testInfo.outputPath(`plan-reader-${theme}.png`) });
+  }
+  await page.setViewportSize({ width: 360, height: 480 });
+  await reader.getByRole("button", { name: "计划目录" }).click();
+  await expect(reader.getByRole("navigation")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(reader.getByRole("navigation")).toBeHidden();
+  await expect(reader).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(reader).toHaveCount(0);
+  await expect(expand).toBeFocused();
+  await expect.poll(() => panel.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await expect(panel.locator("article").getByText("Design")).toBeInViewport();
+  await expect(panel.getByTestId("plan-stage-badge")).toHaveText("待审批");
+  await expect(panel.getByTestId("plan-save-button")).toHaveAttribute("data-save-state", "saved");
+});
+
 test("Plan reading and Capsule review stay legible in light, dark, and black themes", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto("/?e2eScenario=plan-flow");

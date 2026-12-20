@@ -14,7 +14,7 @@ import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "./turnTaskReceipt";
 import { analyzeValidationCommand } from "../validationContract";
 import { deriveReadOnlyRecoveryWindow } from "./readOnlyProgress";
 import { exhaustedRuntimeV2ResultKind, unresolvedRuntimeV2WebAnswer } from "./completion";
-import { runtimeV2ProviderAnswerText } from "./providerAnswer";
+import { isRuntimeV2ProviderAnswerHandoff, runtimeV2ProviderAnswerText } from "./providerAnswer";
 import { RUNTIME_V2_PROVIDER_VISIBLE_TEXT_LIMIT, type RuntimeV2Command, type RuntimeV2ExecutionValidationAuthority, type RuntimeV2ResultKind } from "./contracts";
 import type { RuntimeV2Event } from "./events";
 import { boundedCommand, makeCommand } from "./decisionCommand";
@@ -341,7 +341,7 @@ export function deriveRuntimeV2ProviderRecoveryWindow(
       event.type === "work_plan.approved" ||
       event.type === "work_plan.invalidated" ||
       (event.type === "subagent.completed" && novelSequences.has(event.sequence)) ||
-      event.type === "subagent.handoff_applied" ||
+      (event.type === "subagent.handoff_applied" && !isRuntimeV2ProviderAnswerHandoff(event, state.events)) ||
       event.type === "run.started" || event.type === "run.resumed"
     ) {
       break;

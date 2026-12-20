@@ -1,7 +1,10 @@
+import { decodeSkillDraft, displaySkillMentions } from "../skillMentions";
+import { isolatedTestLines } from "./isolatedTest";
 import { describeWorkspaceToolFailure } from "../workspaceToolFailure";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2ResultKind } from "./contracts";
 import { runtimeV2CommandTaskReadyForConclusion } from "./completion";
+import { playModeIssueDescription, unityVerificationGuidance } from "./unityVerificationGuidance";
 import {
   canFinalizeApprovedWorkPlanWithoutModel,
   deriveRuntimeV2TerminalAcceptanceCore,
@@ -38,6 +41,9 @@ export function deriveRuntimeV2TerminalAcceptanceFacts(
   const facts: RuntimeV2TerminalAcceptanceFacts = {
     ...core,
     commandOperationVerified,
+    commandOperationPending: aggregate.objective?.completionRequirement?.kind === "requested_operation" &&
+      aggregate.objective.completionRequirement.channel === "command" &&
+      !commandOperationVerified && core.unityChecks.length > 0 && core.deliveredFiles.length > 0,
   };
   terminalFactsCache.set(aggregate, facts);
   return facts;
@@ -46,7 +52,8 @@ export function deriveRuntimeV2TerminalAcceptanceFacts(
 export function runtimeV2UnityVerificationStages(facts: RuntimeV2TerminalAcceptanceFacts, language: "zh" | "en") {
   const compile = facts.unityChecks.find(check => check.kind === "csharp" && check.status !== "not_unity_project");
   const checks = compile?.compilerChecks;
-  if (!compile && facts.playModeStatus === "not_run") return [];
+  if (!compile && !facts.consoleObservation && !facts.consoleRepairPending &&
+      facts.playModeStatus === "not_run" && !facts.playModeRequired) return [];
   const zh = language === "zh";
   const compilation = !compile || ["project_fragment", "deferred_closed", "pending"].includes(compile.status)
     ? "not_run" : compile.status === "passed" || compile.status === "failed" ? compile.status : "unverified";
@@ -55,14 +62,50 @@ export function runtimeV2UnityVerificationStages(facts: RuntimeV2TerminalAccepta
     : { passed: "passed", failed: "failed", unverified: "unverified", not_run: "not run" };
   const origin = checks?.origin === "new" ? (zh ? "本轮新增" : "New in this turn")
     : checks?.origin === "preexisting" ? (zh ? "修改前已有" : "Pre-existing") : "";
-  const stage = (id: string, name: string, status: VerificationStatus, detail = "") =>
-    ({ id, name, status, label: labels[status], detail });
+  const editor = checks?.editor ?? compilation;
+  const guidance = unityVerificationGuidance(facts, compile, editor, zh);
+  const stage = (id: keyof typeof guidance, name: string, status: VerificationStatus, detail = "") =>
+    ({ id, name, status, label: labels[status], detail, ...guidance[id] });
+  const route = compile?.source === "unity_cli" ? "Unity CLI" : compile?.source === "unity_mcp" ? "Unity MCP"
+    : compile?.source === "unity_editor_batch" ? (zh ? "批处理" : "Batch mode") : "";
+  const console = facts.consoleObservation;
+  const source = console?.source === "cli" ? "Unity CLI" : console?.source === "official_mcp"
+    ? (zh ? "官方 Unity MCP" : "Official Unity MCP") : console?.source === "mcp" ? "Unity MCP" : "";
+  const retained = console?.retainedErrors
+    ? (zh ? `历史记录保留 ${console.retainedErrors} 条错误` : `${console.retainedErrors} retained historical error(s)`) +
+      (console.retainedCodes.length ? ` (${console.retainedCodes.join(", ")})` : "") : "";
+  const flag = console?.compilationFailed === undefined ? "" : console.compilationFailed
+    ? (zh ? "采样时编译失败" : "Compilation failure reported at sampling")
+    : (zh ? "采样时未报告编译失败" : "No compilation failure reported at sampling");
   return [
-    stage("dotnet", zh ? ".NET C# 静态编译" : ".NET C# static compilation", checks?.dotnet ?? "not_run",
-      checks?.location ? [checks.location, origin].filter(Boolean).join(" · ") : ""),
-    stage("editor", zh ? "Unity Editor 验证" : "Unity Editor verification", checks?.editor ?? compilation),
-    stage("playmode", "Play Mode", facts.playModeStatus),
+    ...(compile ? [
+      stage("dotnet", zh ? ".NET C# 静态编译" : ".NET C# static compilation", checks?.dotnet ?? "not_run",
+        checks?.location ? [checks.location, origin].filter(Boolean).join(" · ") : ""),
+      stage("editor", compile.verifiedByUnityValidation ? (zh ? "Unity Editor 项目验证" : "Unity Editor project verification")
+        : (zh ? "Unity Editor 专项编译检查" : "Unity Editor compilation check"), editor, route),
+    ] : []),
+    ...(console ? [{
+      id: "console" as const, name: zh ? "实时 Console" : "Live Console", status: "observed" as const,
+      label: zh ? `${console.errors} 个错误` : `${console.errors} error${console.errors === 1 ? "" : "s"}`,
+      detail: [source, flag, retained].filter(Boolean).join(" · "), reason: "", manual: "",
+    }] : []),
+    ...(facts.playModeRequired || facts.playModeStatus !== "not_run" ? [stage("playmode", "Play Mode", facts.playModeStatus)] : []),
   ];
+}
+
+/** A missing obligation may coexist with passing compiler and Console facts. */
+export function unityAcceptanceGap(facts: RuntimeV2TerminalAcceptanceFacts, language: "zh" | "en") {
+  const zh = language === "zh";
+  if (facts.commandOperationPending) return zh
+    ? "本轮按命令任务验收，尚未确认修改后的命令执行结果。"
+    : "This turn requires command verification. The command result after the edit has not been confirmed.";
+  if (facts.consoleRepairPending) return zh
+    ? "尚未核实同一 Editor 中原始报错与本次修改后的复查结果。"
+    : "The original diagnostics and the post-edit check have not been verified against the same Editor.";
+  if (facts.behaviorCheckPending && !facts.playModeRequired && facts.playModeStatus === "not_run") return zh
+    ? "本轮要求验证运行行为，当前版本尚无通过的行为测试结果。"
+    : "The requested runtime behavior has no passing test for the current revision.";
+  return "";
 }
 
 function formatUnityCheckLine(
@@ -160,6 +203,7 @@ export function renderRuntimeV2AcceptanceSection(
     );
   }
 
+  lines.push(...isolatedTestLines(facts.isolatedTests || [], language));
   const auto = facts.automatedValidations;
   const formatUnexecutedReason = (code: string) => {
     if (code === "pending_contract_targets") {
@@ -209,7 +253,10 @@ export function renderRuntimeV2AcceptanceSection(
         ? "- 命令操作验证：所请求命令及后续状态核验均已成功完成。"
         : "- Command verification: the requested operation and post-change command check succeeded.",
     );
-  } else if (!facts.documentReadbackVerified) {
+  } else if (facts.isolatedTests?.length && !facts.documentReadbackVerified) {
+    lines.push(zh ? "- 局部测试只反映隔离环境中的结果。当前版本没有通过项目级自动验收的记录。"
+      : "- Local checks cover only the isolated environment. No project-level automated check passed for the current changes.");
+  } else if (!facts.documentReadbackVerified && !facts.unityChecks.length && !facts.consoleObservation) {
     lines.push(
       zh
         ? "- 最新修改后的自动验证：0 次通过。"
@@ -224,23 +271,38 @@ export function renderRuntimeV2AcceptanceSection(
     const checks = facts.contractChecks.map(check => {
       const reason = check.reasonCode === "desktop_validation_not_requested"
         ? (zh ? "本轮未要求真实桌面验证" : "Real desktop validation was not requested")
-        : describeWorkspaceToolFailure(check.reasonCode, language)?.cardMessage || check.detail;
+        : playModeIssueDescription(check.reasonCode, zh) || describeWorkspaceToolFailure(check.reasonCode, language)?.cardMessage || check.detail;
       const detail = reason?.trim().replace(/\s+/g, " ").slice(0, 400);
-      return `  - ${check.expectedOutcome.replace(/\s+/g, " ")} · ${statuses[check.status]}${detail ? ` · ${detail}` : ""}`;
+      return `  - ${decodeSkillDraft(check.expectedOutcome).text.replace(/\s+/g, " ")} · ${statuses[check.status]}${detail ? ` · ${detail}` : ""}`;
     });
     lines.push(`${zh ? "- 当前契约验收清单" : "- Current contract checks"}\n${checks.join("\n")}`);
   }
 
+  const stages = runtimeV2UnityVerificationStages(facts, language);
+  const staticCheck = facts.unityChecks.some(check => check.compilerChecks &&
+    check.status !== "project_fragment" && check.status !== "not_unity_project");
+  if (staticCheck) {
+    lines.push(`- ${stages.filter(stage => stage.id === "dotnet" || stage.id === "editor")
+      .map(stage => [stage.name, stage.label, stage.detail].filter(Boolean).join(" ")).join(" · ")}`);
+  }
   for (const unity of facts.unityChecks) {
-    if (unity.compilerChecks && unity.status !== "project_fragment" && unity.status !== "not_unity_project") {
-      const stages = runtimeV2UnityVerificationStages(facts, language);
-      const summary = stages.map(stage => `${stage.name} ${stage.label}`).join(" · ");
-      lines.push(`- ${summary}`);
-      for (const stage of stages) if (stage.detail) lines.push(`  - ${markdownCode(stage.detail)}`);
-    } else {
-      lines.push(formatUnityCheckLine(unity, language));
+    if (staticCheck && unity.kind === "csharp") continue;
+    const route = unity.kind === "csharp" ? stages.find(stage => stage.id === "editor")?.detail : "";
+    lines.push([formatUnityCheckLine(unity, language), route].filter(Boolean).join(" · "));
+  }
+  for (const stage of stages) {
+    if (stage.id === "console") {
+      lines.push(`- ${stage.name} ${stage.label}${stage.detail ? ` · ${stage.detail}` : ""}`);
+      continue;
+    }
+    const text = [stage.reason, stage.manual].filter(Boolean).join(zh ? "" : " ");
+    if (text || stage.id === "playmode") {
+      const title = staticCheck && stage.id !== "playmode" ? stage.name : `${stage.name} ${stage.label}`;
+      lines.push(`- ${title}${text ? ` · ${text}` : ""}`);
     }
   }
+  const gap = unityAcceptanceGap(facts, language);
+  if (gap && !reason?.includes(gap)) lines.push(`- ${gap}`);
 
   if (facts.manualChecklist.length > 0) {
     lines.push(
@@ -269,7 +331,7 @@ export function renderRuntimeV2AcceptanceSection(
   if (reason && !/^[a-z][a-z0-9_:-]*$/.test(reason)) {
     lines.push(`- ${reason}`);
   }
-  return lines.join("\n");
+  return displaySkillMentions(lines.join("\n"));
 }
 
 function deterministicHeader(
@@ -304,7 +366,7 @@ export function buildRuntimeV2DeterministicPlanSummary(
   language: "zh" | "en" = "zh",
 ): string {
   const zh = language === "zh";
-  const planTitle = aggregate.sealedWorkPlan?.draft.objective?.trim();
+  const planTitle = decodeSkillDraft(aggregate.sealedWorkPlan?.draft.objective || "").text.trim();
   const titleLine = deterministicHeader(facts, resultKind, language);
   const introLine = planTitle
     ? zh

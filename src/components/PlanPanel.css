@@ -1,4 +1,5 @@
 .plan-review-panel, .plan-panel-versioned {
+  container-type: inline-size;
   background: var(--surface-2);
   color: var(--surface-text);
 }
@@ -123,4 +124,13 @@
   gap: 6px;
   padding: 9px 14px;
   border-top: 1px solid var(--surface-border-soft);
+}
+
+.plan-panel-scroll > .reader-document { padding: 0; }
+.plan-panel-toolbar .reader-actions { margin-right: 2px; }
+.plan-panel-toolbar .plan-panel-icon-button:last-child { margin-left: 4px; }
+
+@container (width < 390px) {
+  .plan-panel-toolbar { gap: 5px; padding-inline: 10px 8px; }
+  .plan-panel-toolbar :is(.plan-panel-icon-button, .reader-actions button) { width: 26px; }
 }

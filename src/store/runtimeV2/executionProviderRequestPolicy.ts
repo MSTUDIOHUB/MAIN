@@ -127,8 +127,10 @@ export function shouldRetryRuntimeV2WithoutReasoning(input: {
   readonly providerSupportsReasoningToggle: boolean;
   readonly structuredActionRequired?: boolean;
 }): boolean {
-  const boundedReasoningDraft =
-    input.providerSupportsReasoningToggle && input.reasoningChars > 0;
+  // A client guard is authoritative even when the transport elides private
+  // reasoning or returns only whitespace. No raw reasoning is required.
+  const boundedReasoningDraft = input.providerSupportsReasoningToggle &&
+    (input.reasoningChars > 0 || input.clientStopReason === "reasoning_only_timeout" || input.clientStopReason === "reasoning_char_limit");
   const boundedVisibleDraft =
     input.structuredActionRequired === true &&
     Number(input.actionChars) > 0;

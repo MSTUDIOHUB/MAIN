@@ -795,6 +795,7 @@ test("Unity Official MCP and a manual HTTP server keep separate tool identities 
   const calls = [];
   let officialFailure = "";
   let officialPid = 30663;
+  let rawConsole;
   const originalWindow = globalThis.window;
   globalThis.window = { __TAURI_INTERNALS__: { invoke: async (command, args) => {
     calls.push({ command, args });
@@ -802,7 +803,7 @@ test("Unity Official MCP and a manual HTTP server keep separate tool identities 
     if (!args.call) return { editorPid: officialPid, tools: [mcpTool("console", "Read or clear Unity Console")] };
     if (officialFailure) return { structuredContent: { success: false, message: officialFailure } };
     if (args.expectedPid !== officialPid) throw new Error("UNITY_OFFICIAL_MCP_EDITOR_UNAVAILABLE");
-    if (!args.consoleObservation) return { content: [{ type: "text", text: "official status" }] };
+    if (!args.consoleObservation) return rawConsole ? { structuredContent: rawConsole } : { content: [{ type: "text", text: "official status" }] };
     return { structuredContent: pipelineConsole };
   } } };
   t.after(() => { globalThis.window = originalWindow; });
@@ -820,11 +821,19 @@ test("Unity Official MCP and a manual HTTP server keep separate tool identities 
   const run = { sessionKey: "session-mcp", sessionEpoch: "epoch-mcp", turnId: "turn-mcp", runId: "run-official-console",
     parentRunId: null, attemptId: "attempt-official-console" };
   assert.equal(authorizationContext.runtimeV2ToolVisibleToProvider(ports, official.exposedName), true);
+  const { resolveRuntimeV2ObjectiveAdmission } = loadTs("src/store/runtimeV2/submissionContext.ts");
+  const { encodeSkillDraft } = loadTs("src/lib/skillMentions.ts");
+  const prompt = encodeSkillDraft("解决console窗口里的报错", [{ name: "unity-pipeline", reference: "s:12345678" }]);
+  const admission = resolveRuntimeV2ObjectiveAdmission({
+    runtimeRunIntent: "execute", semanticIntent: { workType: "investigate" },
+    requiredCapabilities: ["workspace_read", "command"], effectiveCommandDirective: { kind: "shell" },
+  }, prompt);
+  assert.deepEqual(admission.completionRequirement, { kind: "workspace_change", editorDiagnostics: true });
   const repair = runtime.transition(null, {
     schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: 0, eventId: "console-repair", at: 1,
     type: "turn.admitted", turn: { workspaceKey: workspace, sessionKey: run.sessionKey, sessionEpoch: run.sessionEpoch,
-      clientSubmissionId: "console-repair-submission", turnId: run.turnId }, strategy: "execute", objective: "修复console窗口的错误",
-    constraints: [], acceptanceCriteria: [], completionRequirement: { kind: "workspace_change", editorDiagnostics: true },
+      clientSubmissionId: "console-repair-submission", turnId: run.turnId }, strategy: "execute", ...admission,
+    acceptanceCriteria: admission.acceptanceCriteria.map(criterion => criterion.text),
   });
   state.runtimeV2Checkpoints[run.turnId] = runtime.createRuntimeV2Checkpoint({ revision: 1, aggregate: repair, updatedAt: repair.updatedAt });
   const repairTools = authorizationContext.providerToolDefinitionsForCommand(ports, { kind: "request_model", payload: { mode: "execute" } })
@@ -854,6 +863,24 @@ test("Unity Official MCP and a manual HTTP server keep separate tool identities 
     { ...options, isUnityOfficialMcpEnabled: () => false }), /OFFICIAL_MCP_DISABLED/);
   assert.equal(await toolExecutor.executeTool(official.exposedName, { command: "status" }, workspace, run.sessionKey, options), "official status");
   assert.equal(calls.length, 3);
+
+  rawConsole = { entries: [{ level: "error", message: pipelineConsole.data.items[0].message }],
+    groundTruth: pipelineConsole.data.groundTruth, counts: { error: 1, warn: 0 },
+    session: "capture", cursor: 8, reset: false, dropped: false };
+  state.currentTurnExecutionConsent = { turnId: run.turnId, granted: true };
+  const rawRead = await toolPort.execute({ ...call, command: { ...call.command, idempotencyKey: "official-raw-read",
+    payload: { toolName: official.exposedName, toolCallId: "raw-console", arguments: { command: "get", args: {} } } } });
+  assert.equal(rawRead.status, "succeeded", rawRead.modelContent);
+  assert.deepEqual(rawRead.editorConsole, completion.editorConsole);
+  assert.deepEqual(JSON.parse(JSON.parse(rawRead.modelContent).presentation.message), rawConsole, "preserve the provider's original result");
+  const { workspaceUnityOfficialConsoleRead } = loadTs("src/lib/workspaceMcp.ts");
+  const status = { command: "status" };
+  assert.equal(workspaceUnityOfficialConsoleRead(snapshot, workspace, official, status), snapshot.unityOfficialMcp);
+  assert.equal(workspaceUnityOfficialConsoleRead(snapshot, workspace, official, { command: "clear" }), null);
+  assert.equal(workspaceUnityOfficialConsoleRead(snapshot, "/different", official, status), null);
+  assert.equal(workspaceUnityOfficialConsoleRead({ ...snapshot, disabledToolKeys: ["console"] }, workspace, official, status), null);
+  assert.equal(workspaceUnityOfficialConsoleRead(snapshot, workspace,
+    catalog.entries.find(entry => entry.serverUrl === manual._mainMcpOrigin.serverUrl), status), null);
 
   officialPid = 30664;
   const restarted = await toolPort.execute({ ...call, command: { ...call.command, idempotencyKey: "old-pid-console" } });

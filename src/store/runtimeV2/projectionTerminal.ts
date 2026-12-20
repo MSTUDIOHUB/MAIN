@@ -23,6 +23,7 @@ import {
 } from "../../lib/harnessCrashTelemetry";
 import { PROVIDER_REQUEST_REJECTED } from "../../lib/providerRequestFailure";
 import { RUNTIME_CONTEXT_BUDGET_EXCEEDED } from "../../lib/runtimeContextBudgetError";
+import { displaySkillMentions } from "../../lib/skillMentions";
 
 /** Mirror only an accepted canonical final to its exact outer crash marker. */
 export function syncRuntimeV2TerminalHarnessMarker(input: {
@@ -122,28 +123,15 @@ export function localizedRuntimeV2FinalProjection(
     finalize?.type === "command.scheduled"
       ? String(finalize.command.payload.finalMarkdown || "").trim()
       : "";
-  if (language === "en" && outcome?.resultKind === "partial" && finalizedMarkdown &&
-      projection.markdown.startsWith(`### 已部分完成\n\n${finalizedMarkdown}\n\n#### 验收与交付事实\n\n`)) {
-    return buildRuntimeV2FinalProjection(aggregate, projection.id, outcome.resultKind, outcome.reason, finalizedMarkdown, "en");
+  if (language === "en" && outcome && (!finalizedMarkdown || outcome.resultKind === "partial")) {
+    // Localize only a reproducible runtime projection. A matching heading
+    // alone cannot authorize replacing provider-authored text after reload.
+    const render = (locale: "zh" | "en") => buildRuntimeV2FinalProjection(
+      aggregate, projection.id, outcome.resultKind, outcome.reason, finalizedMarkdown || undefined, locale);
+    if (projection.markdown === render("zh").markdown) projection = render("en");
   }
-  if (
-    language === "en" &&
-    outcome &&
-    !finalizedMarkdown &&
-    /^### (?:已完成|已部分完成|需要继续处理|执行遇到错误|已取消)\b/.test(
-      projection.markdown.trim(),
-    )
-  ) {
-    return buildRuntimeV2FinalProjection(
-      aggregate,
-      projection.id,
-      outcome.resultKind,
-      outcome.reason,
-      undefined,
-      "en",
-    );
-  }
-  return projection;
+  const markdown = displaySkillMentions(projection.markdown);
+  return markdown === projection.markdown ? projection : { ...projection, markdown };
 }
 
 function terminalTurnStatus(resultKind: RuntimeV2ResultKind): "done" | "error" {

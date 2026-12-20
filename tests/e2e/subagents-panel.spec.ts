@@ -259,6 +259,7 @@ test.describe("subagent activity and right panel", () => {
   test("shows per-child model output, observations and pending collection without exposing the stream", async ({ page }, testInfo) => {
     await page.goto("/?e2eScenario=subagents-panel&theme=dark");
     await page.getByTestId("subagent-activity-subagent-mendel").click();
+    await page.clock.setFixedTime(new Date());
     const detail = page.getByTestId("subagent-detail");
     await page.evaluate(async () => {
       const resource = (path: string) => performance.getEntriesByType("resource")
@@ -272,16 +273,37 @@ test.describe("subagent activity and right panel", () => {
           ? { ...event, subagent: { ...event.subagent, runId: run.runId, parentRunId: run.parentRunId } } : event),
       }));
       const handle = beginSubagentLiveProgress(run, "subagent-mendel", new AbortController().signal);
-      for (const file of ["src/components/ChatArea.tsx", "src/components/RightPanel.tsx"]) {
+      for (const file of ["src/components/ChatArea.tsx", "src/components/RightPanel.tsx", "src/components/PlanPanel.tsx", "src/components/SubagentReport.tsx"]) {
         handle.beginTool("read_file", file)();
         handle.observeSource(file);
       }
-      const request = handle.beginRequest();
-      request.report({ reasoningChars: 382 });
-      Object.assign(window, { fixtureChild: { handle, request } });
+      const finish = handle.beginTool("read_file", "src/components/SubagentsPanel.tsx");
+      Object.assign(window, { fixtureChild: { handle, finish } });
+    });
+    const history = detail.getByRole("table");
+    await expect(history.getByRole("columnheader")).toHaveText(["最近结束的调用", "开始时间"]);
+    await expect(history.locator("tbody tr")).toHaveCount(4);
+    await expect(history).not.toContainText("SubagentsPanel.tsx");
+    await expect(detail.getByRole("status")).toHaveText("正在阅读");
+    await expect(detail).toContainText("SubagentsPanel.tsx");
+    await page.evaluate(() => {
+      const child = (window as any).fixtureChild;
+      child.finish();
+      child.handle.observeSource("src/components/SubagentsPanel.tsx");
+      child.request = child.handle.beginRequest();
+      child.request.report({ reasoningChars: 382 });
     });
     await expect(detail).toContainText("正在推理");
     await expect(detail).toContainText("382");
+    await expect(history.locator("strong")).toHaveText(["SubagentsPanel.tsx", "SubagentReport.tsx", "PlanPanel.tsx", "RightPanel.tsx", "ChatArea.tsx"]);
+    expect(new Set(await history.locator("time").allTextContents()).size).toBe(1);
+    for (const theme of ["light", "dark", "black"] as const) {
+      await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+      await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+      if (theme === "black") await page.setViewportSize({ width: 830, height: 800 });
+      await expect.poll(() => history.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+      await detail.screenshot({ path: testInfo.outputPath(`calls-${theme}.png`), animations: "disabled" });
+    }
     await page.evaluate(() => (window as any).fixtureChild.request.report({ reasoningChars: 382, answerChars: 824 }));
     await expect(detail).toContainText("正在撰写");
     await expect(detail).toContainText("824");

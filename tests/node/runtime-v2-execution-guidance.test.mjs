@@ -780,6 +780,10 @@ test('an exact contracted path already absent settles without approval or mutati
     await f.readTarget(target);
     assert.equal((await f.recordContract('delete', target)).status, 'succeeded');
     f.files.delete(target);
+    const receipts = [];
+    f.ports.logStoreEvent = (name, data) => {
+      if (name === 'runtime_v2_tool_execution_completed') receipts.push(data);
+    };
     for (const id of ['first-delete', 'repeat-delete']) {
       const receipt = await f.execute({ id, name: 'delete_workspace_path', arguments: { path: target } });
       assert.equal(receipt.observedAbsentDeleteTarget, target);
@@ -787,6 +791,8 @@ test('an exact contracted path already absent settles without approval or mutati
       assert.deepEqual(receipt.evidence, []);
       assert.equal(buildToolResultPresentation({ toolName: 'delete_workspace_path', message: receipt.modelContent, language: 'zh' }).statusLabel, '已不存在');
     }
+    assert.equal(receipts.length, 2);
+    assert.ok(receipts.every(entry => entry.noOp && entry.commandKey && !entry.mutationCommitted && !entry.effectCommitted));
     assert.equal(f.state.pendingReviewResolve, undefined);
     assert.deepEqual(f.deletions, []);
     const restored = runtime.normalizeRuntimeV2Checkpoint(JSON.parse(JSON.stringify(f.state.runtimeV2Checkpoints.turn))).aggregate;
@@ -893,5 +899,128 @@ test('Plan write_file uses actual create/modify facts and preserves that operati
         assert.deepEqual(restored.aggregate.events.find(event => event.type === 'tool.completed' && event.mutationRequests)?.mutationRequests, [{ target, operation: 'modify' }]);
       }
     } finally { f.restore(); }
+  }
+});
+
+for (const phase of ['acting', 'validating']) test('a missing compiler prerequisite allows one honest partial report on the ' + phase + ' wire', async () => {
+  const file = 'Assets/Runtime/Queue.cs';
+  const f = fixture({ objective: 'Repair the queue implementation in ' + file });
+  try {
+    const run = f.run;
+    f.append({ type: 'phase.changed', phase: 'acting', run, reason: 'edit authorized' });
+    const schedule = command => {
+      f.append({ type: 'command.scheduled', command, run });
+      return command.idempotencyKey;
+    };
+    const version = runtime.runtimeV2EvidenceVersion('class Queue {}');
+    f.append({ type: 'tool.completed', run, status: 'succeeded', effectKind: 'workspace_change',
+      idempotencyKey: schedule(f.command('execute_tool', { toolName: 'write_file', arguments: { path: file } })),
+      evidence: [{ kind: 'mutation', id: 'change', target: file, version, previousVersion: 'deleted' }] });
+    if (phase === 'validating') f.append({ type: 'phase.changed', phase, run, reason: 'check queue' });
+    const compile = runtime.decideNextCommands(f.aggregate(), { checkUnityCompilation: true })[0];
+    assert.equal(compile.payload.toolName, 'unity_compile_project');
+    f.append({ type: 'tool.completed', run, status: 'failed', effectKind: 'observation', evidence: [],
+      idempotencyKey: schedule(compile), failureKind: 'execution_failed', failureReasonCode: 'unity_compilation_unavailable',
+      modelContent: JSON.stringify({ status: 'unavailable', kind: 'csharp', source: 'dotnet_roslyn', projectRoot: '.',
+        message: 'DOTNET_REFERENCE_UNAVAILABLE: Missing assembly' }) });
+    f.append({ type: 'tool.completed', run, status: 'succeeded', effectKind: 'observation', evidence: [],
+      idempotencyKey: schedule(f.command('execute_tool', { toolName: 'run_isolated_test', arguments: {} })),
+      presentation: { toolName: 'run_isolated_test' }, isolatedTest: { outcome: 'exited_zero', fixtureId: 'check-queue',
+        exitCode: 0, sourcesCurrent: true, sources: [{ path: file, version }], cleanup: { verified: true } } });
+    f.action('Updated the queue. Local probe exited normally. Check in the Editor once the reference is restored.');
+    const result = await f.request();
+    const wire = JSON.stringify(f.wires.at(-1));
+    assert.match(wire, /report partial results/);
+    assert.match(wire, /check-queue/);
+    assert.doesNotMatch(wire, /Submit the next required structured|without prose preamble/);
+    assert.notEqual(f.offers.at(-1).choice, 'required');
+    assert.equal(result.withheldReason, phase === 'acting' ? 'awaiting_execution_evidence' : 'awaiting_verification');
+    assert.equal('canReportPartial' in result, false);
+    assert.equal(f.live.messages.some(item => String(item.content).includes('non_actionable_response')), false);
+    const { runtimeV2ValidationRecoveryDecision } = loadTs(path.join(root, 'src/store/runtimeV2/executionOutcome.ts'));
+    const decision = hasProjectValidation => runtimeV2ValidationRecoveryDecision({
+      aggregate: f.aggregate(), language: 'en', hasProjectValidation,
+    });
+    assert.equal(decision(false)?.resultKind, 'partial');
+    assert.equal(decision(true), null);
+  } finally { f.restore(); }
+});
+
+test('an unsupported reasoning toggle preserves the client stop reason and cannot invent a provider token limit', async () => {
+  const f = fixture({ objective: 'Inspect the affected file and update the queue.' });
+  let attempts = 0;
+  try {
+    streaming.streamChatCompletion = async () => {
+      attempts++;
+      return { content: '', finishReason: null, clientStopReason: 'reasoning_only_timeout', toolCalls: [], usage: null };
+    };
+    await assert.rejects(f.request(), /reasoning_only_timeout/);
+    assert.equal(attempts, 1);
+    const feedback = f.live.messages.at(-1).content;
+    assert.match(feedback, /reasoning_only_timeout/);
+    assert.doesNotMatch(feedback, /provider output limit/i);
+  } finally { f.restore(); }
+});
+
+test('initial scratch-only checks and targeted retries survive real schema validation and a bounded batch result', async () => {
+  const f = fixture({ objective: 'Repair the queue and check the design with a temporary probe.' });
+  const name = 'run_isolated_test';
+  const previous = { isolatedTestPreflight: ipc.isolatedTestPreflight, runIsolatedTest: ipc.runIsolatedTest };
+  try {
+    f.ports.context.runtimeContextBudget.readWindowChars = 1600;
+    f.state.autoApproveTools = true;
+    f.state.autoApproveToolScopes = ['shell'];
+    const packets = [];
+    ipc.isolatedTestPreflight = async (_, request) => ({
+      command: request.command, decision: 'ask', segmentDecisions: [], requiresApproval: true, requestDigest: runtime.runtimeV2EvidenceVersion(request),
+    });
+    ipc.runIsolatedTest = async (_, request, approval) => {
+      packets.push(request);
+      const success = packets.length === 2;
+      return { requestDigest: approval.requestDigest, success, exitCode: success ? 0 : 1, timedOut: false, canceled: false,
+        stdout: success ? '1\n' : 'probe.cs(1,1): error CS0103: unknown\n' + 'x'.repeat(4000), stderr: 'workload warning',
+        sources: request.sources, stdoutTruncated: false, stderrTruncated: false, sourcesCurrent: true, cleanup: { verified: true } };
+    };
+    const common = { description: 'Check the fixture', command: 'dotnet run' };
+    f.action({ name, arguments: { ...common, files: [{ path: 'probe.cs', content: 'Log(1);' }], expected_stdout: '1\n' } });
+    const action = await f.request();
+    assert.equal(action.toolCalls[0]?.name, name, JSON.stringify(action.diagnostics));
+    f.live.parallelReadCountByToolCallId.set(action.toolCalls[0].id, 2);
+    const receipt = await f.execute(action.toolCalls[0]);
+    assert.equal(receipt.isolatedTest?.outcome, 'process_failed', JSON.stringify(receipt.presentation)?.slice(0, 150));
+    const bounded = receipt.modelContent.split('\n').slice(1).join('\n');
+    assert.ok(bounded.length <= 800);
+    const window = JSON.parse(bounded);
+    assert.equal(window.truncated, true);
+    const header = JSON.parse(window.content.split('\n')[0]);
+    assert.equal(header.test_id, receipt.isolatedTest.fixtureId);
+    assert.equal(header.diagnostic.origin, 'temporary');
+    assert.equal(header.cleanup_verified, true);
+    assert.deepEqual(header.sources, []);
+    f.action({ name, arguments: { ...common, retry_from: header.test_id,
+      edits: [{ path: 'probe.cs', search_text: 'Log', replace_text: 'Console.WriteLine' }] } });
+    const retry = await f.request();
+    assert.ok(JSON.stringify(f.wires.at(-1)).includes(header.test_id));
+    assert.equal(retry.toolCalls[0]?.name, name, JSON.stringify(retry.diagnostics));
+    const fixed = await f.execute(retry.toolCalls[0]);
+    assert.equal(fixed.isolatedTest?.outcome, 'output_matched');
+    assert.deepEqual(packets[1].files, [{ path: 'probe.cs', content: 'Console.WriteLine(1);' }]);
+    f.action({ name, arguments: { ...common, retry_from: fixed.isolatedTest.fixtureId,
+      edits: [{ path: 'probe.cs', search_text: 'o', replace_text: 'x' }] } });
+    const invalid = await f.execute((await f.request()).toolCalls[0]);
+    assert.equal(invalid.status, 'blocked');
+    assert.equal(invalid.failureKind, 'protocol_invalid');
+    assert.equal(invalid.failureReasonCode, 'isolated_test_invalid_input');
+    assert.match(invalid.modelContent, /TOOL_NOT_EXECUTED: Match one exact block/);
+    assert.equal(invalid.isolatedTest, undefined);
+    assert.equal(packets.length, 2);
+    const { capsuleToolResultStatus } = loadTs(path.join(root, 'src/lib/capsuleModelFeedback.ts'));
+    assert.match(capsuleToolResultStatus(f.aggregate(), 'zh'), /输入.*测试未执行/);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.deletions, []);
+    assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.aggregate()), false);
+  } finally {
+    Object.assign(ipc, previous);
+    f.restore();
   }
 });

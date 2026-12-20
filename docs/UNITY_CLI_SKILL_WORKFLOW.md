@@ -17,6 +17,26 @@ work in scope. Use the matching connected Editor or an authorized batch route
 where supported. **Batch mode starts an Editor process.** Respect requests to
 keep the Editor closed and identify any engine-specific checks left unverified.
 
+## Console repairs and verification
+
+Keep selected Skill references with the turn. Intake evaluates the user's
+request separately so a Skill name cannot change a repair into a command.
+The model can use the available project evidence in any order.
+
+- A request to fix a reported C# compiler error can finish offline when
+  Roslyn verifies the delivered source versions and covers the entire request.
+  The result identifies static compilation and leaves Editor checks unrun.
+- Resolving live Console errors needs evidence from the matching Editor.
+  CLI and official MCP use the same Pipeline counters. A retained error can
+  outlive the failure. Use a fresh, idle sample for the current error count.
+  For a Pipeline compiler repair, verify the original failure, the project
+  and file versions covered by the Editor check, and the post-check sample.
+  Switching connectors is valid when the Editor identity and available
+  session identifiers agree.
+- Reuse verified observations. An older progress note cannot reopen a
+  verified repair. Outstanding named changes, explicit commands, behavior
+  checks and required Play Mode cases still need their own evidence.
+
 ## Offline C# compilation and repair
 
 `src-tauri/src/unity_dotnet_project.rs` resolves the local C# projects, optional
@@ -26,6 +46,17 @@ on staged inputs. It does not evaluate MSBuild targets, run project analyzers or
 source generators, execute the output DLL or restore missing packages. Missing
 or ambiguous inputs yield an unavailable check. Report the missing prerequisite
 and preserve any completed work.
+
+For a stale Unity package cache hint, `unity_dotnet_packages.rs` checks the
+current project resolution, package lock, manifest, package-relative DLL
+path and managed assembly identity. The compiler may use a uniquely identified
+replacement for this invocation only. It leaves generated project files intact.
+When a generated project references a package missing from a readable lock,
+the native receipt identifies the project, package, DLL and checked targets.
+While that target remains in the build, adding another script cannot restore
+the missing package. Recheck after dependency or project changes. Confirm
+the intended dependencies in Package Manager and regenerate project files in
+Unity. An unresolved assembly reference supplies no C# compiler verdict.
 
 A comparable pre-edit compilation can distinguish existing diagnostics from new
 ones. Only a result covering the changed source versions can verify the edit.
@@ -45,6 +76,14 @@ simulated results. Neither command starts Unity Editor.
 ```sh
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib unity_editor::dotnet_compile::tests -- --include-ignored
 node --test tests/node/runtime-v2-automatic-validation.test.mjs tests/node/runtime-v2-unity-compilation-fallback.test.mjs tests/node/runtime-v2-unity-playmode-contract.test.mjs
+```
+
+To exercise the native tool bridge and restore the offline result in MAIN,
+run the following from a POSIX shell with a local .NET SDK.
+
+```sh
+cargo build --locked --manifest-path src-tauri/Cargo.toml --example runtime_tool_bridge
+MAIN_NATIVE_TOOL_BRIDGE_TEST=1 node --test tests/node/runtime-v2-offline-csharp.test.mjs
 ```
 
 The [restart](../tests/fixtures/unity/testcli-restart/README.md) and

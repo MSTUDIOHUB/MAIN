@@ -16,6 +16,7 @@ export const CORE_DEFAULT_TOOL_NAMES: ReadonlySet<string> = new Set([
   "grep_search",
   "glob_search",
   "run_command",
+  "run_isolated_test",
   "load_skill",
   TOOL_SEARCH_TOOL_NAME,
 ]);

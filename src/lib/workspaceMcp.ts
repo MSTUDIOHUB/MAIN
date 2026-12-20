@@ -46,7 +46,8 @@ export async function bindWorkspaceUnityMcpView(
     .map(getMcpToolOrigin)
     .filter(origin => origin?.connector === "unity")
     .map(origin => origin!.serverUrl));
-  if (!servers.size) return snapshot;
+  if (!servers.size) return editorVersion
+    ? Object.freeze({ ...snapshot, unityMcpProbe: "not_connected" as const }) : snapshot;
   const matches = editorVersion ? await Promise.all([...servers].map(serverUrl =>
     bindUnityMcpWorkspace({ serverUrl, canonicalWorkspace: snapshot.workspace, editorVersion }).catch(() => null)
   )) : [];
@@ -59,6 +60,7 @@ export async function bindWorkspaceUnityMcpView(
       (unityBindings[origin.serverUrl] && origin.remoteName !== "set_active_instance");
   });
   return Object.freeze({ ...snapshot, unityBindings, mcpDiscoveredTools: tools,
+    unityMcpProbe: editorVersion ? (Object.keys(unityBindings).length ? "bound" as const : "not_bound" as const) : undefined,
     mcpToolServerMap: Object.fromEntries(tools.map(tool => [tool.name, getMcpToolOrigin(tool)?.serverUrl || snapshot.mcpToolServerMap[tool.name]])) });
 }
 
@@ -153,10 +155,18 @@ export async function bindWorkspaceUnityCliConsole(
   if (!snapshot.workspace || !editorVersion || snapshot.unityCliConsole?.editorVersion === editorVersion ||
       workspaceUnityOfficialConsoleBinding(snapshot) ||
       editorObservationBinding(snapshot, UNITY_MCP_CONSOLE_TOOL)) return snapshot;
-  const result = await probe(snapshot.workspace, editorVersion).catch(() => null) as Partial<UnityCliConsoleBinding> | null;
+  let result: Partial<UnityCliConsoleBinding> | null;
+  try {
+    result = await probe(snapshot.workspace, editorVersion) as Partial<UnityCliConsoleBinding> | null;
+  } catch (error) {
+    return Object.freeze({ ...snapshot, unityCliConsole: undefined, unityCliIssue: unityCliProbeIssue(error) });
+  }
   const pid = result?.editorPid;
-  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 || result?.editorVersion !== editorVersion) return snapshot;
-  return Object.freeze({ ...snapshot, unityCliConsole: Object.freeze({
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 || result?.editorVersion !== editorVersion) {
+    return Object.freeze({ ...snapshot, unityCliConsole: undefined,
+      unityCliIssue: result?.editorVersion && result.editorVersion !== editorVersion ? "not_bound" as const : "inconclusive" as const });
+  }
+  return Object.freeze({ ...snapshot, unityCliIssue: undefined, unityCliConsole: Object.freeze({
     instanceId: `unity-cli:${pid}`, editorPid: pid, editorVersion,
   }) });
 }
@@ -209,6 +219,22 @@ export function workspaceUnityOfficialConsoleBinding(snapshot: WorkspaceMcpSnaps
   const keys = [UNITY_OFFICIAL_MCP_CONSOLE_TOOL, remoteName, `${serverName}:${remoteName}`,
     `${serverName}/${remoteName}`, `${serverUrl}:${remoteName}`, `${serverUrl}#${remoteName}`].map(key => key.toLowerCase());
   return snapshot.disabledToolKeys?.some(key => keys.includes(key.trim().toLowerCase())) ? null : binding;
+}
+
+/** Only attach evidence after an authorized official call. This must not
+ * change the capability or approval policy of the general MCP tool. */
+export function workspaceUnityOfficialConsoleRead(
+  snapshot: WorkspaceMcpSnapshot | null | undefined, workspace: string | undefined,
+  entry: ToolCatalogEntry, args: Readonly<Record<string, unknown>>,
+) {
+  if (!workspace || snapshot?.workspace !== normalizeMcpWorkspace(workspace) || entry.source !== "mcp" ||
+      entry.serverUrl !== UNITY_OFFICIAL_MCP_SERVER.url || (args.command !== "get" && args.command !== "status") ||
+      Object.keys(args).some(key => key !== "command" && key !== "args") ||
+      ("args" in args && (!args.args || typeof args.args !== "object" || Array.isArray(args.args)))) return null;
+  const origin = entry.mcpTool && getMcpToolOrigin(entry.mcpTool);
+  if (origin?.connector !== "unity_official" || origin.remoteName !== "console" || origin.serverUrl !== entry.serverUrl) return null;
+  const binding = workspaceUnityOfficialConsoleBinding(snapshot);
+  return binding?.workspace === snapshot.workspace ? binding : null;
 }
 
 export function workspaceUnityCliConsoleBinding(

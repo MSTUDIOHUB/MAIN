@@ -70,6 +70,12 @@ function preparationReceipt(
   const status = reasonCode ? "blocked" : "succeeded";
   const content = reasonCode ? message : JSON.stringify({ success: true, noOp: true, path: target, message });
   recordToolResultHistory({ ports, command, toolName, target, status, content });
+  if (!reasonCode) ports.logStoreEvent("runtime_v2_tool_execution_completed", {
+    turnId: command.run.turnId, runId: command.run.runId, sessionKey: command.run.sessionKey,
+    commandKey: command.idempotencyKey, commandKind: command.kind, toolName, target, status,
+    noOp: true, effectKind: "observation", mutationCommitted: false, effectCommitted: false,
+    validationPassed: null, evidenceVersions: [],
+  });
   const completion = toolCompletionFor(ports, command, toolName, args, target, content, status,
     reasonCode ? "protocol_invalid" : undefined, undefined, undefined, reasonCode);
   return completion.type === "tool.completed" && !reasonCode

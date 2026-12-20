@@ -17,6 +17,7 @@ import { isNonExecutableDocumentPath, sourceValidationHints } from "../../lib/pr
 import { latestRuntimeV2WorkspaceChange, runtimeV2DirectExecuteMutationTargets } from "../../lib/runtime-v2/validationReceipt";
 import { unresolvedDirectChecks } from "../../lib/runtime-v2/validationRetry";
 import { deriveUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
+import { isolatedTestReminder } from "../../lib/runtime-v2/isolatedTest";
 import { runtimeV2DocumentReadback } from "../../lib/runtime-v2/documentReadback";
 import { runtimeV2DeclaredUnityPlayModeInstruction } from "../../lib/runtime-v2/unityPlayMode";
 import type { ToolDefinition } from "../../lib/toolSchemas";
@@ -70,6 +71,7 @@ export interface RuntimeV2DecisionInstructionInput {
   readonly phaseLanguage: "zh" | "en";
   readonly gameViewInstruction: () => string;
   readonly canReportValidation?: boolean;
+  readonly canReportPartial?: boolean;
 }
 
 export type RuntimeV2DecisionInstructionBase = Omit<
@@ -130,7 +132,11 @@ export function prepareRuntimeV2DecisionInstruction(
   const documentReadback = direct && !checked ? runtimeV2DocumentReadback(aggregate) : null;
   const pending = checked && !canReportValidation ? runtimeV2PostValidationActions(aggregate).unsettled : undefined;
   const tool = pending?.presentation?.toolName;
-  const validationOutcome = canReportValidation && (requestMode === "validate" || checked)
+  const validationOutcome = input.canReportPartial
+    ? input.phaseLanguage === "zh"
+      ? "编译前提缺失。完成剩余需求和可行的检查后，可以直接交付部分结果。说明实际改动、验证范围、未验证项和人工验证方法。局部测试不能解决项目编译阻塞。"
+      : "Compilation prerequisites are missing. Finish outstanding work and feasible checks, then report partial results, actual coverage, gaps and manual checks. Local probes cannot resolve the project compilation gap."
+    : canReportValidation && (requestMode === "validate" || checked)
     ? input.phaseLanguage === "zh"
       ? "现在可以直接答复，说明结果、验证情况和未确认项。若仍有具体需求未满足或发现回归，继续处理。"
       : "You can now report the result, checks and any gaps. Continue if a specific requirement remains unmet or you found a regression."
@@ -165,12 +171,14 @@ export function prepareRuntimeV2DecisionInstruction(
     ? runtimeV2DirectExecuteContractCoverage(aggregate) : null;
   const playMode = requestMode === "validate" ? runtimeV2DeclaredUnityPlayModeInstruction(aggregate) : "";
   const citations = childCitationInstruction(input);
+  const localCheck = aggregate && toolNames.has("run_isolated_test") ? isolatedTestReminder(aggregate) : "";
   return coverage => ({
     role: "system" as const,
     runtimeSystemOrigin: "main_runtime_v2" as const,
     content: [
       input.approvedPlan?.frontierInstruction || "",
       input.editorInstruction,
+      localCheck,
       playMode,
       suggestChecklist
         ? input.phaseLanguage === "zh"
@@ -200,6 +208,8 @@ export function prepareRuntimeV2DecisionInstruction(
         : "",
       providerModeInstruction(input.command, input.preferredValidation, {
         workspaceChange,
+        priorActionBlocked: latestResult?.type === "tool.completed" ? latestResult.status !== "succeeded"
+          : latestResult?.type === "validation.completed" && !latestResult.passed,
         validationOutcome,
         missingDocuments: documentReadback?.missingTargets,
         documentReadbackTargets: toolNames.has("read_file") ? documentReadback?.pendingTargets : undefined,

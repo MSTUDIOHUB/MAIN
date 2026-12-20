@@ -48,7 +48,8 @@ for (const theme of ["light", "dark", "black"]) {
         const compile = schedule({ checkUnityCompilation: true });
         append("tool.completed", { idempotencyKey: compile.idempotencyKey, status: "succeeded", evidence: [], modelContent: JSON.stringify({
           status: "passed", kind: "csharp", projectRoot: ".", targets: [{ path, version }],
-          ...(dotnet ? { source: "dotnet_roslyn", errorCount: 0, sdkVersion: "9.0.100", assemblies: ["Game"] }
+          ...(dotnet ? { source: "dotnet_roslyn", errorCount: 0, sdkVersion: "9.0.100", assemblies: ["Game"],
+            availability: { mcp: "not_connected", officialMcp: "disabled", cli: "not_connected" } }
             : { editor: "connected", editorPid: 42, editorVersion: "6000.6.5f1" }),
         }) });
       }
@@ -91,7 +92,25 @@ for (const theme of ["light", "dark", "black"]) {
       await expect(stages).toBeVisible();
       await expect(stages.locator('[data-stage="dotnet"]')).toContainText(dotnet ? "通过" : "未执行");
       await expect(stages.locator('[data-stage="editor"]')).toContainText(dotnet ? "未执行" : "通过");
-      await expect(stages.locator('[data-stage="playmode"]')).toContainText("未执行");
+      await expect(stages.locator('[data-stage="playmode"]')).toHaveCount(0);
+      const guidance = page.getByTestId("turn-verification-guidance");
+      if (dotnet) {
+        const disclosure = guidance.locator("summary");
+        await disclosure.focus();
+        await page.keyboard.press("Enter");
+        await expect(guidance.locator('[data-stage="playmode"]')).toHaveCount(0);
+        const editor = guidance.locator('[data-stage="editor"]');
+        await expect(editor).toContainText("自定义 Unity MCP 未连接");
+        await expect(editor).toContainText("官方 Unity MCP 未启用");
+        await expect(editor).toContainText("Unity CLI 未连接到此项目");
+        await expect(editor).not.toContainText("未启动");
+        await expect(editor).not.toContainText("打开工程");
+        await guidance.screenshot({ path: testInfo.outputPath(`check-details-${theme}.png`), animations: "disabled" });
+        await disclosure.click();
+        await expect(guidance.locator("dl")).toBeHidden();
+      } else {
+        await expect(guidance).toHaveCount(0);
+      }
       await expect(details).toContainText("当前修改仍缺与任务目标对应的自动验收结果");
       await expect(details).toContainText("请按实际场景核对「条件可用」");
       await expect(details).toContainText("如果已手动确认结果，或打算稍后再验证，选“保留修改并结束”");

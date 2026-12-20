@@ -399,18 +399,86 @@ function start(admission = {}) {
   };
 }
 
+const missing = { source: "dotnet_roslyn", editor: undefined, editorVersion: undefined, targets: undefined,
+  message: "DOTNET_REFERENCE_UNAVAILABLE: Missing.dll" };
+
+test("a scoped package absent from the lock blocks the same cumulative build until an input could change", () => {
+  const source = "Assets/Weather/Sky.cs";
+  const other = "Assets/Tools/Wind.cs";
+  const gap = { ...missing, status: "unavailable", kind: "csharp", projectRoot: ".",
+    targets: [{ path: source, version: hash("0") }],
+    missingPackage: { assembly: "Weather", package: "com.example.cloud", reference: "Missing.dll" } };
+  function setup(before, result = gap) {
+    const f = start();
+    if (before) {
+      f.emit("command.scheduled", { command: { run, kind: "execute_tool", phase: "acting", idempotencyKey: "baseline",
+        payload: { toolName: "unity_compile_project", runtimeOwnedCSharpBaseline: true, targets: [source] } } });
+      f.emit("tool.completed", { idempotencyKey: "baseline", status: "succeeded", effectKind: "observation",
+        evidence: [], modelContent: JSON.stringify(result) });
+      f.edit(source, hash("a"));
+    } else {
+      f.edit(source, hash("0"), hash("b"));
+      checkResult(f, "unavailable", result);
+    }
+    f.edit(other, hash("b"));
+    f.edit("Assets/Tools/IWind.cs", hash("c"), "deleted");
+    return f;
+  }
+  for (const before of [true, false]) {
+    for (const refresh of [
+      f => f.edit("Weather.csproj", hash("d")),
+      f => f.edit("Packages/packages-lock.json", hash("d")),
+      f => f.edit("Assets/Tools/Wind.asmref", hash("d")),
+      f => f.edit(source, "deleted", before ? hash("a") : hash("0")),
+      f => f.execute("run_command", { command: "restore" }, { effectKind: "external_operation", operationName: "run_command" }),
+    ]) {
+      const f = setup(before);
+      const restored = runtime.replayRuntimeV2Events(f.state.events);
+      const check = deriveUnityCompilation(restored);
+      assert.equal(check.receipt?.result.status, "unavailable");
+      assert.equal(check.expectedVersions[other], hash("b"));
+      assert.equal(check.expectedVersions["Assets/Tools/IWind.cs"], hash("c"));
+      assert.ok(!runtime.decideNextCommands(restored, editorCheck)[0]?.payload.runtimeOwnedUnityCompile);
+      assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(restored), false);
+      const markdown = runtime.buildRuntimeV2FinalProjection(restored, "p", "partial", "incomplete").markdown;
+      assert.match(markdown, /Weather\.csproj.*com\.example\.cloud.*Missing\.dll.*packages-lock\.json/);
+      refresh(f);
+      assert.ok(runtime.decideNextCommands(f.state, editorCheck)[0]?.payload.runtimeOwnedUnityCompile);
+    }
+  }
+  for (const patch of [{ missingPackage: undefined }, { targets: [] }, { targets: "corrupt" }, { targets: [null] },
+    { targets: [{ path: other, version: hash("0") }] }, { targets: [{ path: source, version: null }] }]) {
+    const f = setup(true, { ...gap, ...patch });
+    assert.ok(runtime.decideNextCommands(f.state, editorCheck)[0]?.payload.runtimeOwnedUnityCompile);
+  }
+});
+
 test("a missing compiler prerequisite survives source edits without validating them, until its environment can change", () => {
-  const missing = { source: "dotnet_roslyn", editor: undefined, editorVersion: undefined, targets: undefined,
-    message: "DOTNET_REFERENCE_UNAVAILABLE: Missing.dll" };
   for (const refresh of [
     f => f.edit("Game.csproj", hash("1")),
+    f => f.edit("Project.slnx", hash("1")),
+    f => f.edit("Packages/packages-lock.json", hash("1")),
+    f => f.edit("Library/PackageManager/projectResolution.json", hash("1")),
+    f => f.edit("Library/PackageCache/com.example.plugin@abc/package.json", hash("1")),
+    f => f.edit("ProjectSettings/ProjectVersion.txt", hash("1")),
     f => f.edit("Assets/Game.asmdef", hash("1")),
+    f => f.edit("Assets/Game.asmdef.meta", hash("1")),
+    f => f.edit("Assets/Editor/Inspector.cs", hash("1")),
+    f => f.edit("Packages/com.example/Runtime/Utils.cs", hash("1")),
+    f => f.edit(targets[0], "deleted", hash("b")),
     f => f.edit("Assets/Plugins/Missing.dll", hash("1")),
     f => f.execute("run_command", { command: "restore && check" }, { status: "failed",
       failureKind: "execution_failed", failureReasonCode: "command_exit_nonzero",
       observedWorkspaceVersions: [{ target: "Game.csproj", previousVersion: hash("0"), version: hash("1") }] }),
     f => f.execute("run_command", { command: "dotnet restore" }, { effectKind: "external_operation", operationName: "run_command" }),
     f => f.emit("guidance.admitted", { text: "References restored. Check again." }),
+    f => {
+      const requestId = "restore";
+      f.emit("run.paused", { blocker: { requestId, reasonCode: "external_state_required",
+        evidenceSequence: deriveUnityCompilation(f.state).receipt.sequence, message: "Restore", options: ["recheck", "stop"] } });
+      f.emit("run.decision_recorded", { requestId, choice: "recheck" });
+      f.emit("run.resumed", { requestId });
+    },
   ]) {
     const f = start();
     f.edit(targets[0], hash("a"));
@@ -428,6 +496,79 @@ test("a missing compiler prerequisite survives source edits without validating t
     assert.ok(!runtime.decideNextCommands(replay, editorCheck)[0]?.payload.runtimeOwnedUnityCompile);
     refresh(f);
     assert.ok(runtime.decideNextCommands(f.state, editorCheck)[0]?.payload.runtimeOwnedUnityCompile);
+  }
+});
+
+test("unrelated writes and their removal do not retry a missing Unity compiler prerequisite", () => {
+  for (const root of [".", "Apps/Example"]) {
+    const local = path => root === "." ? path : root + "/" + path;
+    const f = start();
+    f.edit(local(targets[0]), hash("a"));
+    checkResult(f, "unavailable", { ...missing, projectRoot: root });
+    const first = deriveUnityCompilation(f.state).receipt.sequence;
+    for (const path of [local("README.md"), local("QA/Probe.csproj"), local("QA/Program.cs"),
+      local("QA/results.json"), local("Assets/Image.png"), ...(root === "." ? [] : ["Game.csproj", "Other/Lib.dll"])]) {
+      f.edit(path, hash("d"), "deleted");
+      assert.equal(deriveUnityCompilation(f.state).receipt?.sequence, first, path);
+      f.edit(path, "deleted", hash("d"));
+      assert.equal(deriveUnityCompilation(f.state).receipt?.sequence, first, path);
+    }
+    f.execute("run_command", { command: "unity status --project-path ." },
+      { effectKind: "external_operation", operationName: "run_command" });
+    const replay = runtime.replayRuntimeV2Events(f.state.events);
+    assert.equal(deriveUnityCompilation(replay).receipt?.sequence, first);
+    assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(replay), false);
+    f.edit(local("Example.csproj"), hash("1"));
+    assert.ok(runtime.decideNextCommands(f.state, editorCheck)[0]?.payload.runtimeOwnedUnityCompile);
+  }
+});
+
+test("an opaque process can restore dependencies before a failure even if tracked files are unchanged", () => {
+  for (const command of ["dotnet restore", "unity status && repair", "unity status > Game.csproj",
+    "unity status --unknown", "./unity status", "unity status $(restore)"]) {
+    const f = start();
+    f.edit(targets[0], hash("a"));
+    checkResult(f, "unavailable", missing);
+    f.execute("run_command", { command }, { effectKind: "external_operation", operationName: "run_command",
+      status: "failed", failureKind: "execution_failed", failureReasonCode: "command_timed_out",
+      verifiedUnchangedWorkspaceVersions: [{ target: targets[0], version: hash("a") }] });
+    assert.ok(runtime.decideNextCommands(f.state, editorCheck)[0]?.payload.runtimeOwnedUnityCompile, command);
+  }
+});
+
+test("old Roslyn passes and diagnostics never carry over to new source or reference versions", () => {
+  for (const status of ["passed", "failed"]) {
+    for (const path of [targets[0], "Runtime.csproj", "Library/ScriptAssemblies/Weather.dll"]) {
+      const f = start();
+      f.edit(targets[0], hash("a"));
+      checkResult(f, status, { source: "dotnet_roslyn", editor: undefined, editorVersion: undefined,
+        sdkVersion: "9.0.100", assemblies: ["Runtime"], errorCount: status === "passed" ? 0 : 1,
+        diagnostics: status === "passed" ? [] : [{ file: targets[0], line: 1, column: 1, code: "CS0001", message: "error" }] });
+      assert.equal(deriveUnityCompilation(f.state).receipt.result.status, status);
+      f.edit(path, hash("b"), hash("a"));
+      assert.ok(runtime.decideNextCommands(f.state, editorCheck)[0]?.payload.runtimeOwnedUnityCompile, path);
+    }
+  }
+});
+
+test("only an unchanged missing prerequisite from a scoped pre-edit check can carry over to the same source", () => {
+  for (const { status = "unavailable", target = targets[0], change, replayed, reused = false } of [
+    { reused: true }, { status: "passed" }, { status: "failed" }, { replayed: true }, { target: targets[1] },
+    { change: "Game.csproj" }, { change: "Packages/manifest.json" }, { change: "notes.md", reused: true },
+  ]) {
+    const f = start();
+    const idempotencyKey = "baseline";
+    f.emit("command.scheduled", { command: { run, kind: "execute_tool", phase: "acting", idempotencyKey,
+      payload: { toolName: "unity_compile_project", runtimeOwnedCSharpBaseline: true, targets: [targets[0]] } } });
+    f.emit("tool.completed", { idempotencyKey, status: "succeeded", effectKind: "observation", evidence: [],
+      ...(replayed && { receiptOrigin: "replayed" }),
+      modelContent: JSON.stringify({ ...missing, kind: "csharp", projectRoot: ".", status }) });
+    assert.equal(deriveUnityCompilation(f.state), null);
+    if (change) f.edit(change, hash("1"));
+    f.edit(target, hash("b"));
+    const replay = runtime.replayRuntimeV2Events(f.state.events);
+    assert.equal(deriveUnityCompilation(replay).receipt?.result.status, reused ? "unavailable" : undefined);
+    assert.equal(!!runtime.decideNextCommands(replay, editorCheck)[0]?.payload.runtimeOwnedUnityCompile, !reused);
   }
 });
 

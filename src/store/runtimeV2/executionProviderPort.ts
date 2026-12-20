@@ -160,7 +160,7 @@ export function createRuntimeV2ProviderPort(
         // Therefore the current supported transport is never interrupted by a
         // shorter adapter retry timer.
         try {
-          const { reasoningActionScope, nextRequestReadBudget, canConcludeWithProse, ...providerResult } = await executeRuntimeV2ProviderWithDeadline<Awaited<ReturnType<typeof requestRuntimeV2ProviderOnce>>>({
+          const { reasoningActionScope, nextRequestReadBudget, canConcludeWithProse, canReportPartial, ...providerResult } = await executeRuntimeV2ProviderWithDeadline<Awaited<ReturnType<typeof requestRuntimeV2ProviderOnce>>>({
             ports: input,
             command,
             requestDeadlineAt,
@@ -211,16 +211,13 @@ export function createRuntimeV2ProviderPort(
           if (result.toolCalls.length > 0 && !preparedResult) {
             input.live.provenStructuredToolTransports.add(attempt.variant);
           }
-          if (
-            result.toolCalls.length === 0 &&
-            result.diagnostics.some((diagnostic) =>
-              diagnostic.code === "output_truncated"
-            )
-          ) {
+          const truncated = result.diagnostics.find(diagnostic => diagnostic.code === "output_truncated");
+          if (result.toolCalls.length === 0 && truncated) {
             const protocolError = runtimeV2ProviderProtocolError({
               ports: input,
               command,
               code: "output_truncated",
+              detail: truncated.message,
               requestedToolNames: [],
               allowedToolNames,
             });
@@ -464,7 +461,7 @@ export function createRuntimeV2ProviderPort(
             if (covered) input.live.coveredReadToolResults.set(call.id, covered);
           });
           return recordLiveRuntimeV2ProviderResult(input, command, result, tools, attempt.variant,
-            canConcludeWithProse, providerResult.visibleText?.length ?? 0);
+            canReportPartial ? "partial" : canConcludeWithProse, providerResult.visibleText?.length ?? 0);
         } catch (error) {
           if (isRuntimeV2LifecycleDeadlineError(error)) {
             lastError = error;

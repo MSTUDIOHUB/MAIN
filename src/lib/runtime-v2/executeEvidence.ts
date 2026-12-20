@@ -18,7 +18,7 @@ import { getShellToolCwd } from "../toolExecutionContract";
 import { analyzeValidationCommand, checkedSourceFiles, unityValidationInvocations } from "../validationContract";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { isRuntimeV2UnexecutedToolReceipt } from "./toolReceipt";
-import { hasPendingRuntimeV2ImplementationTasks, pendingTurnTaskTargets } from "./turnTaskReceipt";
+import { hasPendingRuntimeV2ImplementationTasks, latestTurnTaskReceipt, pendingTurnTaskTargets } from "./turnTaskReceipt";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
 import { canonicalJson } from "../canonicalJson";
 import {
@@ -56,7 +56,15 @@ export function hasPendingDirectExecutionContractTargets(
 }
 
 export function hasPendingDirectExecutionWork(state: TurnAggregateV1): boolean {
-  return hasPendingDirectExecutionContractTargets(state) || hasPendingRuntimeV2ImplementationTasks(state);
+  if (hasPendingDirectExecutionContractTargets(state)) return true;
+  if (!hasPendingRuntimeV2ImplementationTasks(state)) return false;
+  // Progress notes written before a verified change can be stale. A
+  // completed repair may still need separate behavioral validation.
+  const list = latestTurnTaskReceipt(state);
+  return state.strategy !== "execute" || !!state.workPlan || !list ||
+    list.event.sequence >= (latestRuntimeV2WorkspaceChange(state)?.sequence ?? -1) ||
+    pendingTurnTaskTargets(state).length > 0 ||
+    !(verifiedUnityConsoleRepair(state) || runtimeV2DirectExecuteReadyForConclusion(state));
 }
 
 export interface RuntimeV2ExecutePhaseTransitionInput {

@@ -1,4 +1,5 @@
 import type { MainModeKey } from "./mainModes";
+import { decodeSkillDraft } from "./skillMentions";
 import type { SemanticCapability } from "./turnCapabilities";
 export type { SemanticCapability } from "./turnCapabilities";
 
@@ -957,7 +958,7 @@ export function inferCommandDirective(
     controlAction?: RunIntentControlAction;
   } = {},
 ): CommandDirective {
-  return scopeCommandDirectiveToIntent(inferCommandMetadata(input, intent, options), intent);
+  return scopeCommandDirectiveToIntent(inferCommandMetadata(decodeSkillDraft(input).text, intent, options), intent);
 }
 
 function inferCommandMetadata(
@@ -1536,7 +1537,7 @@ export function resolveTurnRunIntent(
 ): RunIntentResolution {
   const language = context.language === "en" ? "en" : "zh";
   const isWorkspaceTurn = context.hasWorkspace === true;
-  const normalizedInput = normalizeInput(input);
+  const normalizedInput = normalizeInput(decodeSkillDraft(input).text);
   const finalize = (resolution: Parameters<typeof finalizeRunIntentResolution>[2]) =>
     finalizeRunIntentResolution(input, context, resolution);
 

@@ -23,6 +23,7 @@ const COMMAND_REPAIR: Record<NonNullable<WorkPlanValidationOrigin["commandReject
   non_fail_fast_connector: "Run checks separately or use a fail-fast chain that preserves the failing exit status.",
   mixed_service_and_acceptance: "Separate service setup from the finite check. Only the check can supply required acceptance.",
   unbounded_command_segment: "This command segment is not recognized as a finite check. Editor operations and value-printing probes do not supply a verdict. Use a runnable test with a pass/fail result.",
+  inline_check_unscoped: "The script has a conditional exit. Specify a project check with explicit targets and an observable expected result.",
   inline_assertion_missing_failure_semantics: "Make a failed assertion produce a non-zero exit status. Printing the value does not verify it.",
   no_validation_segment: "Include a command that actually performs the required check.",
   service_observation: "A service startup is advisory. Use a separate finite check that exits with a pass/fail result.",

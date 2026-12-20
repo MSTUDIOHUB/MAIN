@@ -16,6 +16,8 @@ import {
   type ToolCatalogEntry,
 } from "../../lib/toolCatalog";
 import type { RuntimeV2Command } from "../../lib/runtime-v2";
+import { bindIsolatedTestRequest } from "../../lib/runtime-v2/isolatedTest";
+import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
 import { isRuntimeV2EditorDiagnosticRepair } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { requiresCurrentUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
 import { getShellPermissionCommandForTool } from "../../lib/shellAutoApproval";
@@ -60,12 +62,32 @@ export interface RuntimeV2ToolAuthorizationResult {
   readonly allowed: boolean;
   readonly reason: string | null;
   readonly allowExternalLocalRead: boolean;
+  readonly invalidInputReason?: "isolated_test_invalid_input";
+  readonly isolatedRequest?: import("../../lib/isolatedTest").IsolatedTestRequest;
   readonly shellPermissionApproval?: import("../../lib/ipc").ShellPermissionApproval;
   readonly shellPermissionDecision?: import("../../lib/ipc").ShellPermissionDecision;
   readonly approvalRequired?: boolean;
   readonly approvalRequiredCapability?: import("../../lib/turnCapabilities").TurnCapability;
   readonly risk?: ToolRiskLevel;
   readonly localFileReadPath?: string;
+}
+
+/** Resolve the entire packet before shell policy, including a retry's
+ * inherited files. Invalid inputs cannot be fixed by granting permission. */
+export function isolatedRequestForReview(
+  aggregate: ReturnType<typeof aggregateForCurrentTurn>, context: RuntimeV2ExecutionPortsInput["context"],
+  command: RuntimeV2Command | undefined, args: Record<string, unknown>,
+): { request: ReturnType<typeof bindIsolatedTestRequest> } | { denial: RuntimeV2ToolAuthorizationResult } {
+  if (!aggregate?.run || !command || !isSameCanonicalRunIdentity(aggregate.run.identity, command.run) ||
+      (context.runScopeKey?.trim() || context.runWorkspace) !== aggregate.turn.workspaceKey) {
+    return { denial: { allowed: false, reason: "Isolated check owner changed.", allowExternalLocalRead: false } };
+  }
+  try {
+    return { request: bindIsolatedTestRequest(aggregate, args) };
+  } catch (error) {
+    return { denial: { allowed: false, reason: error instanceof Error ? error.message : String(error),
+      invalidInputReason: "isolated_test_invalid_input", allowExternalLocalRead: false } };
+  }
 }
 
 function resolvedRuntimeV2CatalogEntry(

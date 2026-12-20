@@ -1,15 +1,15 @@
 import type { TurnAggregateV1 } from "./aggregate";
-import { requiresUnityCorrection, verifiedDirectUnityBuild } from "./unityCompilation";
+import { requiresUnityCorrection } from "./unityCompilation";
 import { deriveRuntimeV2ExecutionContract } from "./executionContract";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
-import { hasPendingRuntimeV2ImplementationTasks } from "./turnTaskReceipt";
 import { runtimeV2CommandTaskReadyForConclusion } from "./completion";
 import { deriveRuntimeV2PlanExecutionCoverage } from "./planExecution";
 import { approvedRuntimeV2PlanContinuation } from "./planContinuationBaseline";
 import { latestRuntimeV2WorkspaceChange } from "./validationReceipt";
 import {
   currentPhaseEvents,
-  hasPendingDirectExecutionContractTargets,
+  hasPendingDirectExecutionWork,
+  runtimeV2DirectExecuteReadyForConclusion,
   isRuntimeV2ValidationToolCall,
   latestSequence,
   latestValidation,
@@ -55,9 +55,7 @@ export function decideRuntimeV2ExecutePhaseTransition(
     ? deriveRuntimeV2PlanExecutionCoverage(state)
     : null;
   if (state.strategy === "plan" && !approvedPlanCoverage) return null;
-  const contractTargetsPending = hasPendingDirectExecutionContractTargets(state);
-  const turnTasksPending = hasPendingRuntimeV2ImplementationTasks(state);
-  const implementationPending = contractTargetsPending || turnTasksPending;
+  const implementationPending = hasPendingDirectExecutionWork(state);
 
   const pendingMutation = state.pendingToolCalls.some((call) =>
     input.isMutationToolName(call.name)
@@ -129,15 +127,16 @@ export function decideRuntimeV2ExecutePhaseTransition(
   ) {
     const latestPhaseMutationSequence = committedMutation && phaseEvents.includes(committedMutation) ? committedMutation.sequence : -1;
     const latestMutationSequence = Math.max(continued?.sequence ?? -1, committedMutation?.sequence ?? -1);
-    const latestValidationSequence = Math.max(verifiedDirectUnityBuild(state)?.sequence ?? -1, latestSequence(
+    const latestValidationSequence = latestSequence(
       state.events
         .filter(isRuntimeV2ValidationAttempt)
         .map((event) => event.sequence),
-    ));
+    );
     if (
       latestMutationSequence > latestValidationSequence &&
       !implementationPending &&
       !runtimeV2CommandTaskReadyForConclusion(state) &&
+      !(state.strategy === "execute" && !state.workPlan && runtimeV2DirectExecuteReadyForConclusion(state)) &&
       (
         state.strategy !== "plan" ||
         approvedPlanCoverage?.allMutationTargetsCovered

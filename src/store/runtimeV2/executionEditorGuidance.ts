@@ -2,7 +2,7 @@ import { csharpBaselineReceipt, useStaticCSharpCompiler } from "../../lib/runtim
 import { compilerRepairCandidates } from "../../lib/runtime-v2/compilerRepairScope";
 import { deriveRuntimeV2ExecutionContract } from "../../lib/runtime-v2/executionContract";
 import type { TurnAggregateV1 } from "../../lib/runtime-v2/aggregate";
-import { deriveUnityCompilation, deriveUnityShaderImport, hasRuntimeV2UnityProjectFragment, unresolvedUnityCompilation, unityCompilationMessage, unityCompilationTarget, unityErrorsOutsideDirectTargets } from "../../lib/runtime-v2/unityCompilation";
+import { deriveUnityCompilation, deriveUnityShaderImport, hasRuntimeV2UnityProjectFragment, runtimeV2PipelineCompilerBaseline, unresolvedUnityCompilation, unityCompilationMessage, unityCompilationTarget, unityErrorsOutsideDirectTargets, verifiedUnityConsoleRepair } from "../../lib/runtime-v2/unityCompilation";
 import { freshRuntimeV2PipelineConsoleSample, isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorDiagnosticScope, runtimeV2EditorRepairInstruction } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { runtimeV2DirectExecuteReadyForConclusion } from "../../lib/runtime-v2/phaseTransition";
 import { UNITY_CONSOLE_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
@@ -207,9 +207,13 @@ export function runtimeV2ExecutionEditorGuidance(aggregate: TurnAggregateV1 | nu
         : "",
     shaderGuidance,
     offline ? "" : editorRepairComplete ? "Verified Editor receipts cover the Console repair. Report the actual files changed and the completed checks."
+      : editorRepair && aggregate && verifiedUnityConsoleRepair(aggregate)
+        ? "Current Editor checks cover the Console repair. Reuse them and address any remaining targets or required tests."
       : compiler?.status === "failed" ? ""
+      : latestCompiler?.status === "passed" && aggregate && consoleScope?.pipeline && !runtimeV2PipelineCompilerBaseline(aggregate)
+        ? "The original live compiler failure could not be verified before the edit. Repeated Console reads can only describe the current state. Report the verified checks and this limitation."
       : compiler?.status === "passed" && consoleScope?.pipeline && consoleTool
-        ? `Confirm the live error count with the bound ${consoleTool} reader. Use its fresh Editor sample to close the Console check and report any errors still present.`
+        ? `The Console repair still lacks a verified result. ${consoleTool} provides live Editor errors. Historical rows alone cannot prove the current state.`
       : compilerBaseline ? `The live Editor sample has already confirmed a compilation failure.${retainedCompilerHint ? ` The retained buffer points to ${JSON.stringify(retainedCompilerHint.path)}${retainedCompilerHint.line ? ` at line ${retainedCompilerHint.line}` : ""}. Confirm the candidate issue against current source and assembly definitions.` : " Inspect the current project source for the failing compilation boundary."} The next authorized source change will be checked by the Editor.`
       : runtimeV2EditorRepairInstruction(aggregate, [
         ...(compiler?.status === "passed" ? ["csharp" as const] : []),

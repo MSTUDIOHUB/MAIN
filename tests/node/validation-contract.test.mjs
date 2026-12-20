@@ -321,3 +321,20 @@ test("an advisory diagnostic assertion stays non-accepting even when its text wa
   assert.equal(evaluation.acceptanceSatisfied, false);
   assert.equal(evaluation.canSatisfyAcceptance, false);
 });
+
+test("a conditional Python exit is a local check without proof of project coverage", () => {
+  for (const code of [
+    'import sys; ok = data.count("(") == data.count(")"); sys.exit(0 if ok else 1)',
+    'import sys\nsys.exit(2 if errors else 0)',
+  ]) {
+    const analysis = analyzeValidationCommand("python3 -c '" + code + "'");
+    assert.equal(analysis.rejectionReason, "inline_check_unscoped");
+    assert.equal(analysis.spec, null);
+  }
+  for (const code of ['import sys; sys.exit(0 if ok else 0)', 'print("assert False")',
+    'import sys; print("sys.exit(0 if ok else 1)")', 'import sys; sys.exit(0 if True else 1)',
+    'print("PASS") # assert x', 'import sys; sys.exit(0 if ok else 256)']) {
+    assert.equal(analyzeValidationCommand("python3 -c '" + code + "'").rejectionReason,
+      "inline_assertion_missing_failure_semantics", code);
+  }
+});

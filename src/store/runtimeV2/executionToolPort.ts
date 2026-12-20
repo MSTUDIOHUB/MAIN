@@ -1,3 +1,4 @@
+import { executeIsolatedTest } from "./executionIsolatedTest";
 import { compactDebugString } from "../../lib/debugLog";
 import { analyzeValidationCommand } from "../../lib/validationContract";
 import { sha256Hex } from "../../lib/sha256";
@@ -27,7 +28,7 @@ import {
 } from "../../lib/runtime-v2";
 import { executeResolveReviewFindingReceiptJson } from "./executionPlanAuthorization";
 import { ENABLE_UNITY_OFFICIAL_MCP_TOOL, isMainSelfControlToolName, RUNTIME_V2_SOURCE_READ_TOOL_NAMES, UNITY_CLI_CONSOLE_TOOL, UNITY_GAME_VIEW_TOOL, UNITY_MCP_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
-import { enableRuntimeV2UnityOfficialMcp, recoverRuntimeV2UnityConsole, runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
+import { enableRuntimeV2UnityOfficialMcp, recoverRuntimeV2UnityConsole, runtimeV2WorkspaceMcpSnapshot, runtimeV2ConnectorForCall } from "./executionUnityOfficialMcp";
 import { executeRuntimeV2MainSelfControlTool } from "./executionMainSelfControl";
 import {
   RUNTIME_V2_VALIDATION_TOOL_NAMES,
@@ -66,13 +67,12 @@ import { logRuntimeV2SkillLoad } from "./executionToolDefinitions";
 import { attachRuntimeV2WorkspaceObservations, boundUnityWorkspaceWriteVersions, notifyRuntimeV2WorkspaceGitStatusMayChange, recordRuntimeV2CommittedToolEffect } from "./executionEffectEvidence";
 import { continuedPlanDriftReceipt, prepareRuntimeV2AuthorizedMutation, projectValidationManifestDriftReceipt, resolveRuntimeV2ToolEffectGate, runtimeV2ToolAuthorizationRejectionReceipt, runtimeV2ToolPreExecutionReceipt } from "./executionToolGateReceipt";
 import { runtimeV2StructuredToolOutcome, unityValidationToolTimeoutMs } from "./executionToolOutcome";
-import { runtimeV2BoundEditorObservation, runtimeV2CatalogToolSource, discoverableRuntimeV2ToolNames } from "./executionAuthorizationContext";
+import { runtimeV2CatalogToolSource, discoverableRuntimeV2ToolNames } from "./executionAuthorizationContext";
 import { parseResultRecord } from "./executionEvidence";
 import { executeRuntimeV2UnityTool } from "./executionUnityRepair";
 import { ASK_USER_QUESTIONS, settleExecutionQuestion } from "./executionQuestionControl";
 import { boundRuntimeV2UnityPlayMode, executeManagedUnityPlayMode, rejectedUnityPlayModeBinding, unityPlayModeConsoleFailure, unityPlayModePrerequisiteFailureReason } from "./executionUnityPlayMode";
-import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorConsoleDebugSummary, runtimeV2EditorConsoleEvidence, type RuntimeV2PipelineConsoleSample } from "../../lib/runtime-v2/editorConsoleEvidence";
-import { UNITY_MCP_CONSOLE_ARGS, UNITY_MCP_REPAIR_CONSOLE_ARGS } from "../../lib/workspaceMcp";
+import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorConsoleDebugSummary, type RuntimeV2PipelineConsoleSample } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { captureRuntimeV2UnityGameView } from "./executionUnityGameView";
 import { RUNTIME_V2_FILE_ASSERTION_TOOL_NAME } from "../../lib/runtime-v2/executionContract";
 import { executeRuntimeV2FileAssertions } from "./executionFileAssertions";
@@ -263,6 +263,8 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           const manifestDrift = await projectValidationManifestDriftReceipt({ ports: input, command, toolName, args, target, signal });
           if (manifestDrift) return manifestDrift;
         }
+        if (toolName === "run_isolated_test") return await executeIsolatedTest(input, command, args, target, authorization, signal,
+          { parallelReadCount, maxWindowChars: admittedReadWindowChars });
         const unityTimeout = unityValidationToolTimeoutMs(toolName, args);
         const approval = command.payload.validationAuthority as RuntimeV2ExecutionValidationAuthority | undefined;
         const managedEditorTest = command.kind === "execute_validation" && approval?.useProjectEditor === true;
@@ -365,8 +367,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
               sourceVersion || "",
             )
           : rawOutput;
-        const editorObservation = runtimeV2BoundEditorObservation(input, toolName, args);
-        const connectorTool = runtimeV2CatalogToolSource(authorizationFor(input), toolName) === "mcp" || !!editorObservation;
+        const connectorTool = runtimeV2ConnectorForCall(toolExecutionOptions, input.context.runWorkspace || "", toolName, executionArgs);
         const connectorResult = connectorTool ? parseResultRecord(rawOutput) : null;
         const unityConsoleSnapshot = toolName === UNITY_CLI_CONSOLE_TOOL || toolName === UNITY_OFFICIAL_MCP_CONSOLE_TOOL;
         const unverified = unityConsoleSnapshot ? connectorResult?.success !== true
@@ -401,7 +402,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         const language = input.context.phaseLanguage;
         const receiptSummary = toolName === "knowledge_search" || toolName === "knowledge_get_excerpt"
           ? outcome.status === "succeeded" ? knowledgeToolReceiptSummary(content, language) : undefined
-          : editorObservation && toolName !== UNITY_CLI_CONSOLE_TOOL
+          : connectorTool?.observation && toolName !== UNITY_CLI_CONSOLE_TOOL
             ? language === "zh" ? "Unity MCP 已调用" : "Unity MCP called"
             : undefined;
         if (completion.type === "tool.completed" && completion.presentation && receiptSummary) {
@@ -420,10 +421,8 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           })) };
         }
         completion = await attachRuntimeV2WorkspaceObservations(input, command, completion);
-        if (completion.type === "tool.completed" && completion.status === "succeeded" && editorObservation?.kind === "console") {
-          const editorConsole = runtimeV2EditorConsoleEvidence({ workspace: input.context.runWorkspace || "",
-            binding: editorObservation.binding, args: toolName === UNITY_MCP_CONSOLE_TOOL
-              ? toolExecutionOptions.unityConsoleRepairScope ? UNITY_MCP_REPAIR_CONSOLE_ARGS : UNITY_MCP_CONSOLE_ARGS : args, result: connectorResult });
+        if (completion.type === "tool.completed" && completion.status === "succeeded" && connectorResult) {
+          const editorConsole = connectorTool?.consoleEvidence(connectorResult);
           if (editorConsole) completion = { ...completion, editorConsole };
         }
         if (completion.type === "tool.completed" && completion.effectKind === "workspace_change" &&
@@ -454,7 +453,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         completion = postWrite.completion;
         // An ordinary command can exit successfully even when its pipeline
         // hides a failed check. Keep the exit status and the validator's reason.
-        const shellOnly = command.phase === "validating" && command.kind === "execute_tool" && toolName === "run_command"
+        const shellOnly = command.kind === "execute_tool" && toolName === "run_command"
           ? analyzeValidationCommand(String(args.command || "")).rejectionReason : undefined;
         const modelReceiptText = completion.type === "tool.completed" && completion.observedAbsentDeleteTarget
           ? completion.modelContent || postWrite.modelReceiptText : postWrite.modelReceiptText;
@@ -468,7 +467,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           toolName,
           target,
           status: semanticStatus,
-          content: shellOnly ? `Shell result only (${shellOnly}). ${validationCommandFixHint(shellOnly)}\n${modelReceiptText}` : modelReceiptText,
+          content: shellOnly && (command.phase === "validating" || shellOnly === "inline_check_unscoped") ? `Shell result only (${shellOnly}). ${validationCommandFixHint(shellOnly)}\n${modelReceiptText}` : modelReceiptText,
           runtimeToolReceipt: authorization.approvalRequiredCapability ? "user_approved" : "executed",
         });
         input.logStoreEvent("runtime_v2_tool_execution_completed", {
@@ -533,7 +532,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         recordToolResultHistory({ ports: input, command, toolName, target: failureTarget, status: "failed", content: failureContent });
         input.logStoreEvent("runtime_v2_tool_execution_failed", {
           turnId: command.run.turnId, runId: command.run.runId, commandKind: command.kind, toolName, commandKey: command.idempotencyKey,
-          sessionKey: command.run.sessionKey, target: /^(?:run_command|knowledge_search|web_search|web_fetch)$/.test(toolName) ? null : target || null,
+          sessionKey: command.run.sessionKey, target: /^(?:run_command|run_isolated_test|knowledge_search|web_search|web_fetch)$/.test(toolName) ? null : target || null,
           errorType: error instanceof Error ? error.name : typeof error, errorMessage: compactDebugString(rawErr, 320), ...(failureReasonCode ? { failureReasonCode } : {}),
         });
         return attachRuntimeV2WorkspaceObservations(input, command, toolCompletionFor(
