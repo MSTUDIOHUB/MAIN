@@ -53,6 +53,27 @@ optional, scenario-specific Play Mode tests. Their project names, paths and
 expected cases belong to the fixtures. Run them only for those scenarios, on
 disposable copies with permission to launch or use Unity.
 
+## Unity integration in MAIN
+
+System Settings → Unity integration separates Unity 6 from generic MCP
+servers. The diagnostic buttons are optional. A project request can describe
+an outcome without naming a Skill, running a manual scan or specifying a
+tool sequence.
+
+- `src/lib/workspaceUnity.ts` binds the current project to a verified Editor.
+  With official MCP off, `src-tauri/src/unity_cli_catalog.rs` obtains the
+  compact CLI catalog. The model can search the admitted snapshot with
+  `tool_search` when `run_command` is available. Execution keeps its usual
+  command and permission checks.
+- The optional official MCP path uses `unity mcp --tool-groups` with the
+  same Pipeline service. A successful listing supplies the Editor binding
+  and grouped tools without a second CLI inventory. Concurrent readers of
+  the same listing share in-flight work. A later Run observes fresh state.
+  Calls with effects are never replayed by discovery.
+- Skill previews use the task and workspace runtime to order metadata.
+  The model can request relevant guidance and references with `load_skill`.
+  Package policy and individual Skill metadata can require manual selection.
+
 ## When using the Unity CLI and Skills
 
 The following CLI and distribution observations were recorded on 2026-10-22.

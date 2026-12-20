@@ -241,7 +241,7 @@ export async function requestRuntimeV2ChildStep(input: {
                     lane: "child",
                     compacted: boundedRequestMessages.length < requestMessages.length,
                     log: input.ports.logStoreEvent,
-                  }, input.ports.context, input.ports.live.authorization?.toolCatalog),
+                  }, input.ports.context, input.ports.live.authorization?.toolCatalog, input.job.objective),
                   onToken: (token) => {
                     activeLane.markFirstToken();
                     streamedText += token;

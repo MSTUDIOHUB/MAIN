@@ -238,6 +238,7 @@ async function runRuntimeV2Child(input: {
       renderSkillCatalogContext(
         input.ports.context.skillCatalog,
         skillCatalogContextCharBudget(initialBudget?.contextLimit),
+        input.job.objective,
       ),
       renderExplicitSkillActivationContext(
         input.ports.context.skillCatalog,

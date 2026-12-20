@@ -157,7 +157,7 @@ const ENABLE_UNITY_OFFICIAL_MCP_DEFINITION: ToolDefinition = {
   type: "function",
   function: {
     name: ENABLE_UNITY_OFFICIAL_MCP_TOOL,
-    description: "Request the user's approval to turn on Unity Official MCP in System Settings and discover its tools for this Unity 6 workspace. Use when the task needs an official Unity MCP capability.",
+    description: "Request approval to enable the optional Unity Official MCP adapter in Settings. It groups the same Editor operations as Unity CLI. Direct CLI commands work independently.",
     parameters: { type: "object", properties: {}, required: [] },
   },
 };

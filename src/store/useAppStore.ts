@@ -96,7 +96,8 @@ import { inspectGlobalSkillPackage, promoteLegacySkillPackage } from "../lib/ipc
 import { globalSkillPackageId, migrateLegacySkillRegistrations, upsertGlobalSkillRegistration } from "../lib/globalSkillPackages";
 import { applyGithubSkillPackageCandidate, type GithubSkillUpdateCandidate, type GithubSkillUpdateResult } from "../lib/githubSkillUpdates";
 import { normalizeGithubSkillSource } from "../lib/githubSkillSource";
-import { bindWorkspaceUnityCliConsole, bindWorkspaceUnityMcpView, bindWorkspaceUnityOfficialMcp, resolveWorkspaceMcpView } from "../lib/workspaceMcp";
+import { bindWorkspaceUnityIntegration } from "../lib/workspaceUnity";
+import { bindWorkspaceUnityMcpView, resolveWorkspaceMcpView, workspaceUnityAvailability } from "../lib/workspaceMcp";
 import { sanitizePlanArtifactContent } from "../lib/sanitize";
 import { stripVisualObservationProtocolComments } from "../lib/sanitize";
 import {
@@ -8499,7 +8500,7 @@ function buildRefreshWorkspaceAdmission(
       ? await buildProjectBaselineContext({ workspace, io: projectBaselineIpcIo, metadataOnly: true }).catch(() => null)
       : null;
     const baseline = snapshot.baseline || (refreshedMetadata?.anchors.length ? refreshedMetadata : null);
-    const editorVersion = baseline?.facts.runtimes.find(fact => fact.name === "unity")?.version;
+    const editorVersion = options.avoidUnityEditor ? undefined : baseline?.facts.runtimes.find(fact => fact.name === "unity")?.version;
     // Scoped reads reuse the local catalog. Only an actual editor project
     // needs a new live binding. Never expose unbound editor operations.
     const refresh = discovery || (canRefresh && editorVersion ? discover() : null);
@@ -8514,25 +8515,12 @@ function buildRefreshWorkspaceAdmission(
     const boundMcp = await Promise.race([
       bindWorkspaceUnityMcpView(mcpView, editorVersion),
       new Promise<null>(resolve => setTimeout(() => resolve(null), 800)),
-    ]) || await bindWorkspaceUnityMcpView(mcpView, undefined);
-    const officialVersion = editorVersion?.startsWith("6000.") &&
-      !baseline?.facts.runtimes.some(fact => fact.name === "tuanjie") ? editorVersion : undefined;
-    let officialMcpView = boundMcp;
-    if (officialVersion) {
-      if (get().config.unityOfficialMcpEnabled) {
-        try {
-          const official = await bindWorkspaceUnityOfficialMcp(boundMcp, officialVersion, AbortSignal.timeout(10_000));
-          if (get().config.unityOfficialMcpEnabled) officialMcpView = official;
-        } catch (error) {
-          logStoreEvent("workspace_unity_official_mcp_unavailable", { workspace, reason: String(error) });
-        }
-      } else {
-        officialMcpView = Object.freeze({ ...boundMcp, unityOfficialMcpOfferVersion: officialVersion });
-      }
-    }
-    const mcpSnapshot = await bindWorkspaceUnityCliConsole(officialVersion
-      ? Object.freeze({ ...officialMcpView, unityGameViewSupported: true })
-      : officialMcpView, editorVersion);
+    ]) || Object.freeze({ ...await bindWorkspaceUnityMcpView(mcpView, undefined), unityMcpProbe: "timeout" as const });
+    const mcpSnapshot = await bindWorkspaceUnityIntegration(boundMcp, editorVersion, {
+      tuanjie: !!baseline?.facts.runtimes.some(fact => fact.name === "tuanjie"),
+      officialEnabled: () => get().config.unityOfficialMcpEnabled === true,
+      signal: AbortSignal.timeout(10_000),
+    });
     logStoreEvent("workspace_mcp_admitted", {
       workspace,
       configured: mcpView.mcpServers.length,
@@ -8541,6 +8529,8 @@ function buildRefreshWorkspaceAdmission(
       boundEditors: Object.keys(mcpSnapshot.unityBindings || {}).length,
       unityOfficialMcp: !!mcpSnapshot.unityOfficialMcp,
       unityCliConsole: !!mcpSnapshot.unityCliConsole,
+      unityCliCommands: mcpSnapshot.unityCliCatalog?.commands.length,
+      unityAvailability: workspaceUnityAvailability(mcpSnapshot, workspace),
     });
     return {
       instructions: snapshot.instructions,

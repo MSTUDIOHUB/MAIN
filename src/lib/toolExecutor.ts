@@ -414,6 +414,8 @@ export async function executeTool(
       toolCatalog: options.toolCatalog,
       availableToolNames: options.availableToolNames,
       advertisedToolNames: options.advertisedToolNames,
+      unityCliCatalog: workspace && options.workspaceMcpSnapshot?.workspace === normalizeMcpWorkspace(workspace)
+        ? options.workspaceMcpSnapshot.unityCliCatalog : undefined,
     });
   }
   if (executionName === UNITY_CREATE_SCENE_TOOL) {

@@ -7,6 +7,14 @@ export const UNITY_COMPILE_PROJECT_TOOL = "unity_compile_project";
 export const UNITY_BASELINE_CHECK_KIND = "csharp_baseline";
 export type UnityEditorCheckKind = "csharp" | "shader_import";
 
+/** The workspace-scoped observations available at check time. These are
+ * routing facts, never evidence that compilation or a test ran. */
+export interface UnityEditorAvailability {
+  readonly mcp?: "bound" | "not_connected" | "not_bound" | "timeout";
+  readonly officialMcp?: "disabled" | "bound" | "not_connected" | "not_bound" | "unavailable" | "timeout";
+  readonly cli?: "connected" | "not_probed" | "not_connected" | "not_bound" | "unavailable" | "console_unavailable" | "timeout" | "inconclusive";
+}
+
 export interface UnityCompilationResult {
   readonly status: "passed" | "failed" | "unavailable" | "deferred_closed" | "not_unity_project" | "project_fragment";
   readonly source?: "unity_cli" | "unity_editor_batch" | "unity_mcp" | "dotnet_roslyn";

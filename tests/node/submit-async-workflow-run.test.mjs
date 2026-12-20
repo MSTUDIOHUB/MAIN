@@ -2254,3 +2254,18 @@ test("bootstrap finalization repairs a missing Turn terminal after an error Run 
     entry[0] === "log" && entry[1] === "submit_bootstrap_partial_terminal_repair"
   ), true);
 });
+
+test("the user's explicit offline Editor restriction reaches discovery at workspace admission", async () => {
+  const requests = [];
+  const text = "不要启动 Unity Editor。修复当前 C# 脚本";
+  const harness = createHarness({ state: { conversationTurns: [executionTurn({ userPrompt: text })] }, input: {
+    text, effectiveRunIntent: "execute", runtimeRunIntent: "execute",
+    refreshWorkspaceAdmission: async (_workspace, _prompt, options) => {
+      requests.push(options);
+      return { instructions: null, baseline: null };
+    },
+  } });
+  await runSubmitAsyncWorkflowRun(harness.input);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].avoidUnityEditor, true);
+});

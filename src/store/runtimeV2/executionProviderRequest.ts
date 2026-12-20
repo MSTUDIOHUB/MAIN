@@ -22,7 +22,8 @@ import {
   streamChatCompletion,
   type OpenAiToolChoice,
 } from "../../lib/streaming";
-import { runtimeV2ExecutionEditorGuidance } from "./executionEditorGuidance";
+import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
+import { runtimeV2UnityRouteGuidance, runtimeV2ExecutionEditorGuidance } from "./executionEditorGuidance";
 import { runtimeV2UnityCompilerDecision } from "../../lib/runtime-v2/unityRepairLoop";
 import { runtimeV2GameViewRequestContext, withRuntimeV2GameViewFallback } from "./executionUnityGameView";
 import type { ToolDefinition } from "../../lib/toolSchemas";
@@ -286,7 +287,9 @@ async function performRuntimeV2ProviderRequest(
     aggregate,
     preferredValidation,
     approvedPlan,
-    editorInstruction: editorGuidance.instruction,
+    editorInstruction: [editorGuidance.instruction, runtimeV2UnityRouteGuidance(
+      aggregate, toolNames, runtimeV2WorkspaceMcpSnapshot(input.ports), input.ports.context.runWorkspace,
+    )].filter(Boolean).join("\n"),
     editorDiagnosticRepair: editorRepair,
     projectValidationReceipt,
     executionContract,

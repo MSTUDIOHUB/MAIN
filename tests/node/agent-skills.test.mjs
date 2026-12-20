@@ -502,6 +502,7 @@ test("one protocol package admits every safe entry with per-entry bases and comb
     ".protocols/unity/skills/one/SKILL.md": "---\nname: unity-one\ndescription: First Unity workflow\n---\nONE\n",
     ".protocols/unity/skills/two/SKILL.md": "---\nname: unity-two\ndescription: Second Unity workflow\n---\nTWO\n",
     ".protocols/unity/skills/two/agents/openai.yaml": "policy:\n  allow_implicit_invocation: false\n",
+    ".protocols/unity/skills/three/SKILL.md": "---\nname: unity-three\ndisable-model-invocation: true\n---\nTHREE\n",
   };
   const reads = [];
   const { loadSkillCatalog, listSkillCatalog, loadSkillContent } = await loadAgentSkillsModule({
@@ -515,16 +516,18 @@ test("one protocol package admits every safe entry with per-entry bases and comb
   const skill = {
     id: "unity", name: "Unity bundle", desc: "fallback", content: "", active: true, type: "package",
     packagePath: ".protocols/unity", entryPoint: "skills/one/SKILL.md",
-    entryPoints: ["skills/one/SKILL.md", "skills/two/SKILL.md", "../escape/SKILL.md", "/escape/SKILL.md", "skills/one/../../../escape/SKILL.md", ""],
+    entryPoints: ["skills/one/SKILL.md", "skills/two/SKILL.md", "skills/three/SKILL.md", "../escape/SKILL.md", "/escape/SKILL.md", "skills/one/../../../escape/SKILL.md", ""],
     workspaceScope: "/repo",
   };
   const snapshot = await loadSkillCatalog({ workspace: "/repo", skills: [skill] });
   assert.deepEqual(snapshot.entries.map((entry) => entry.id), [
-    "package:unity:skills/one/SKILL.md", "package:unity:skills/two/SKILL.md",
+    "package:unity:skills/one/SKILL.md", "package:unity:skills/two/SKILL.md", "package:unity:skills/three/SKILL.md",
   ]);
   assert.equal(snapshot.entries[1].basePath, ".protocols/unity/skills/two");
   assert.equal(loadSkillContent(snapshot, snapshot.entries[1].id).content, files[".protocols/unity/skills/two/SKILL.md"]);
   assert.deepEqual(listSkillCatalog(snapshot).entries.map((entry) => entry.name), ["unity-one"]);
+  const manual = await loadSkillCatalog({ workspace: "/repo", skills: [skill], userPrompt: "Use $unity-three" });
+  assert.deepEqual(manual.explicitSkillIds, ["package:unity:skills/three/SKILL.md"]);
   assert.ok(snapshot.warnings.some((warning) => /unsafe/.test(warning)));
   assert.ok(!reads.some((target) => target.includes("escape")));
 

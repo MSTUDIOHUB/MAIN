@@ -17,7 +17,7 @@ interface CliUpdateFixture {
   managedDuringApply?: boolean;
 }
 
-async function openMcpSettings(
+async function openSettings(
   page: Page, theme: "dark" | "light" | "black", httpEnabled: boolean,
   activeWorkspace = workspace, officialError?: string, cliUpdate?: CliUpdateFixture,
 ) {
@@ -25,6 +25,8 @@ async function openMcpSettings(
   const editorVersion = versionText ? /^m_EditorVersion:\s*(\S+)/m.exec(versionText)?.[1] : "6000.6.5f1";
   expect(editorVersion).toMatch(/^6000\./);
   if (liveWorkspace) {
+    await page.exposeFunction("discoverLiveUnityCli", (args: Record<string, unknown>) =>
+      invokeRuntimeToolBridge(workspace, "unity_cli_catalog", args));
     await page.exposeFunction("discoverLiveUnityMcp", (args: Record<string, unknown>) =>
       invokeRuntimeToolBridge(workspace, "unity_official_mcp", args));
   }
@@ -65,7 +67,22 @@ async function openMcpSettings(
             ? { kind: "unity", projectRoot: ".", descriptorPath: "ProjectSettings/ProjectVersion.txt", projectVersion: editorVersion, manualPresetId: "unity6" }
             : null;
         }
+        if (command === "cancel_unity_editor_operation") {
+          calls.push({ command });
+          return;
+        }
+        if (command === "unity_cli_catalog") {
+          calls.push({ command, workspace: args.workspace, editorVersion: args.editorVersion });
+          if (host.catalogError) throw new Error(host.catalogError);
+          if (host.holdScan) await new Promise(resolve => { host.resumeScan = resolve; });
+          if (live) return host.discoverLiveUnityCli(args);
+          return { editorPid: host.cliPid ?? 1234, editorVersion, commands: [
+            { name: "console get", description: "Read entries" },
+            { name: "test run", description: "Run tests" },
+          ] };
+        }
         if (command === "unity_official_mcp") {
+          if (host.holdScan) await new Promise(resolve => { host.resumeScan = resolve; });
           calls.push({ command, workspace: args.workspace, editorVersion: args.editorVersion });
           if (officialError) throw new Error(officialError);
           if (cliUpdate && currentVersion === "1.0.0-beta.14") {
@@ -92,7 +109,7 @@ async function openMcpSettings(
   }, { workspace, editorVersion, manualUrl, live: !!liveWorkspace, officialError, cliUpdate });
   await page.goto("/");
   await expect(page.getByRole("button", { name: /^(系统设置|Settings)$/ })).toBeVisible();
-  await page.evaluate(async ({ activeWorkspace, theme, manualUrl, httpEnabled, workspace, otherWorkspace }) => {
+  await page.evaluate(async ({ activeWorkspace, theme, manualUrl, httpEnabled, workspace, otherWorkspace, projectName }) => {
     const storeUrl = performance.getEntriesByType("resource")
       .find(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts")!.name;
     const { useAppStore } = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
@@ -102,7 +119,7 @@ async function openMcpSettings(
       currentSessionId: null,
       selectedWorkspace: activeWorkspace,
       workspaces: [
-        { name: "TestCli", path: workspace, addedAt: 1, lastActiveAt: 1 },
+        { name: projectName, path: workspace, addedAt: 1, lastActiveAt: 1 },
         { name: "Other", path: otherWorkspace, addedAt: 2, lastActiveAt: 2 },
       ],
       config: { ...state.config, themeMode: theme, language: "zh", unityOfficialMcpEnabled: false },
@@ -110,24 +127,185 @@ async function openMcpSettings(
       mcpDiscoveredTools: [],
       mcpToolServerMap: {},
     }));
-  }, { activeWorkspace, theme, manualUrl, httpEnabled, workspace, otherWorkspace });
+  }, { activeWorkspace, theme, manualUrl, httpEnabled, workspace, otherWorkspace, projectName: liveWorkspace ? path.basename(liveWorkspace) : "TestCli" });
   await page.getByRole("button", { name: "系统设置", exact: true }).click();
-  await page.getByTestId("settings-tab-mcp").click();
-  await page.getByRole("switch", { name: "Unity 官方 MCP", exact: true }).check();
-  return { editorVersion, scan: page.getByRole("button", { name: "扫描工具", exact: true }),
-    workspaceSelect: page.getByRole("combobox", { name: "扫描工作区", exact: true }),
-    officialStatus: page.getByTestId("unity-official-mcp-scan-status") };
+  return editorVersion;
 }
 
-test("scans a selected Unity workspace without opening its session or enabling HTTP in Dark", async ({ page }) => {
-  const { editorVersion, scan, officialStatus, workspaceSelect } = await openMcpSettings(page, "dark", false, "");
-  await expect(workspaceSelect).toHaveValue("");
+async function openUnitySettings(...params: Parameters<typeof openSettings>) {
+  const [page] = params;
+  const editorVersion = await openSettings(...params);
+  await page.getByTestId("settings-tab-unity").click();
+  return {
+    editorVersion,
+    check: page.getByRole("button", { name: "检查 CLI 更新", exact: true }),
+    editor: page.getByRole("button", { name: "检查 Editor 连接", exact: true }),
+    cliStatus: page.getByTestId("unity-cli-scan-status"),
+    mcp: page.getByRole("switch", { name: "Unity 官方 MCP", exact: true }),
+    scan: page.getByRole("button", { name: "扫描 MCP 工具", exact: true }),
+    workspaceSelect: page.getByRole("combobox", { name: "Unity 工程", exact: true }),
+    officialStatus: page.getByTestId("unity-official-mcp-scan-status"),
+  };
+}
+
+async function openMcpSettings(...params: Parameters<typeof openSettings>) {
+  const [page] = params;
+  await openSettings(...params);
+  await page.getByTestId("settings-tab-mcp").click();
+  return { scan: page.getByRole("button", { name: "扫描工具", exact: true }) };
+}
+
+async function calls(page: Page): Promise<string[]> {
+  return page.evaluate(() => (window as any).mcpSettingsCalls.map((call: { command: string }) => call.command));
+}
+
+for (const theme of ["light", "dark", "black"] as const) {
+  test(`checks the selected Editor on demand with MCP off in ${theme}`, async ({ page }, testInfo) => {
+    const { check, editor, cliStatus, mcp, scan, workspaceSelect } = await openUnitySettings(page, theme, false);
+    await expect(mcp).not.toBeChecked();
+    await expect(scan).toHaveCount(0);
+    await expect(workspaceSelect).toHaveValue(workspace);
+    expect(await calls(page)).toEqual([]);
+    await check.click();
+    await expect(page.getByTestId("unity-cli-update-status")).toContainText("1.1.0");
+    await editor.click();
+    await expect(cliStatus).toContainText(/Pipeline 已连接，发现 [1-9]\d* 条命令/);
+    await page.getByText("查看 CLI 命令", { exact: true }).click();
+    await page.getByRole("searchbox").fill("console get");
+    await expect(page.getByText("console get", { exact: true })).toBeVisible();
+    await expect(page.getByText("test run", { exact: true })).toHaveCount(0);
+    await mcp.check();
+    await expect(scan).toBeVisible();
+    await expect(cliStatus).toContainText("Pipeline 已连接");
+    await page.screenshot({ path: testInfo.outputPath(`unity-integration-${theme}.png`), animations: "disabled" });
+    await mcp.uncheck();
+    await expect(cliStatus).toContainText("Pipeline 已连接");
+    expect(await calls(page)).toEqual(["unity_cli_check_update", "unity_cli_catalog"]);
+    await workspaceSelect.selectOption(otherWorkspace);
+    await expect(cliStatus).toHaveCount(0);
+    await editor.click();
+    await expect(cliStatus).toContainText("所选工作区未识别为 Unity 6 工程");
+    expect(await calls(page)).toEqual(["unity_cli_check_update", "unity_cli_catalog"]);
+  });
+}
+
+test("offers CLI checks without a registered workspace in English", async ({ page }) => {
+  await page.setViewportSize({ width: 1120, height: 720 });
+  await openSettings(page, "dark", false, "");
+  await page.evaluate(() => {
+    const store = (window as any).mcpSettingsStore;
+    store.setState({ workspaces: [], config: { ...store.getState().config, language: "en" } });
+  });
+  await page.getByTestId("settings-tab-unity").click();
+  await expect(page.getByRole("button", { name: "Check Editor connection" })).toBeDisabled();
+  await expect(page.getByText("Add a Unity 6 project folder", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "Check for CLI updates" }).click();
+  await expect(page.getByTestId("unity-cli-update-status")).toContainText("Unity CLI 1.1.0");
+  await expect(page.getByRole("switch", { name: "Unity Official MCP" })).not.toBeChecked();
+  expect(await calls(page)).toEqual(["unity_cli_check_update"]);
+});
+
+if (liveWorkspace) test("inspects the same running Editor over CLI and optional MCP with the native bridge", async ({ page }, testInfo) => {
+  const { editor, editorVersion, mcp, scan, cliStatus, officialStatus } = await openUnitySettings(page, "dark", false);
+  await expect(mcp).not.toBeChecked();
+  await editor.click();
+  await expect(cliStatus).toContainText(/Pipeline 已连接，发现 [1-9]\d* 条命令/, { timeout: 12_000 });
+  const connection = (await cliStatus.innerText()).match(/Unity (\S+) · PID (\d+)/);
+  expect(connection?.[1]).toBe(editorVersion);
+  await page.getByText("查看 CLI 命令", { exact: true }).click();
+  await page.getByRole("searchbox").fill("console get");
+  await expect(page.getByText("console get", { exact: true })).toBeVisible();
+  await page.getByText("查看 CLI 命令", { exact: true }).click();
+  await mcp.check();
   await scan.click();
-  await expect(officialStatus).toHaveText("请选择本次扫描的工作区。");
+  await expect(officialStatus).toContainText(/连接成功，发现 [1-9]\d* 个工具/, { timeout: 12_000 });
+  await expect(officialStatus).toContainText(connection![0]);
+  await expect(cliStatus).toContainText(connection![0]);
+  await page.getByText("查看 MCP 工具", { exact: true }).click();
+  await expect(page.getByText("console", { exact: true })).toBeVisible();
+  await page.getByText("查看 MCP 工具", { exact: true }).click();
+  expect(await calls(page)).toEqual(["unity_cli_catalog", "unity_official_mcp"]);
+  await page.screenshot({ path: testInfo.outputPath("unity-integration-live.png"), animations: "disabled" });
+});
+
+test("keeps CLI and optional MCP reports independent and discards an old Editor PID", async ({ page }) => {
+  test.skip(!!liveWorkspace, "Requires controllable Editor PIDs");
+  const { mcp, scan, editor, cliStatus, officialStatus } = await openUnitySettings(page, "dark", false);
+  await editor.click();
+  await mcp.check();
+  await scan.click();
+  await expect(cliStatus).toContainText("发现 2 条命令");
+  await expect(officialStatus).toContainText("发现 1 个工具");
+  await page.evaluate(() => { (window as any).cliPid = 2345; });
+  await editor.click();
+  await expect(cliStatus).toContainText("PID 2345");
+  await expect(officialStatus).toHaveCount(0);
+  expect(await calls(page)).toEqual(["unity_cli_catalog", "unity_official_mcp", "unity_cli_catalog"]);
+});
+
+test("drops stale command results on workspace change and cancels a disabled MCP scan", async ({ page }) => {
+  test.skip(!!liveWorkspace, "Uses a delayed fixture");
+  const { editor, mcp, scan, workspaceSelect, officialStatus, cliStatus } = await openUnitySettings(page, "black", false);
+  await page.evaluate(() => { (window as any).holdScan = true; });
+  await editor.click();
+  await expect(editor).toBeDisabled();
+  await expect.poll(() => calls(page)).toEqual(["unity_cli_catalog"]);
+  await workspaceSelect.selectOption(otherWorkspace);
+  await page.evaluate(() => { (window as any).resumeScan(); (window as any).resumeScan = null; });
+  await expect(cliStatus).toHaveCount(0);
+  await workspaceSelect.selectOption(workspace);
+  await mcp.check();
+  await scan.click();
+  await page.waitForFunction(() => !!(window as any).resumeScan);
+  await mcp.uncheck();
+  await page.evaluate(() => (window as any).resumeScan());
+  await mcp.check();
+  await expect(officialStatus).toHaveCount(0);
+  await expect(cliStatus).toHaveCount(0);
+  expect((await calls(page)).filter(command => command === "cancel_unity_editor_operation")).toHaveLength(2);
+});
+
+test("shows only registered official Skill package policy and opens Skills for management", async ({ page }) => {
+  await openUnitySettings(page, "light", false);
+  const status = page.getByTestId("unity-skills-status");
+  await expect(status).toContainText("未登记来自 Unity-Technologies/skills");
+  await page.evaluate(() => {
+    const store = (window as any).mcpSettingsStore;
+    const source = { repository: "Unity-Technologies/skills", branch: "main" };
+    const skill = { type: "package", name: "Unity", desc: "", content: "", packageStorage: { kind: "global", packageId: "b".repeat(64) } };
+    store.setState({ skills: [
+      { ...skill, id: "my-unity", name: "Unity local", active: true },
+      { ...skill, id: "official-unity", githubSource: source, active: true, allowImplicitInvocation: false },
+    ] });
+  });
+  await expect(status).toContainText("仅手动");
+  await expect(status).not.toContainText("Unity local");
+  await page.evaluate(() => (window as any).mcpSettingsStore.getState().toggleSkill("official-unity"));
+  await expect(status).toContainText("已停用");
+  await page.getByRole("button", { name: "打开技能中心" }).click();
+  await expect(page.getByRole("dialog").getByRole("button", { name: "添加技能" })).toBeVisible();
+  expect(await calls(page)).toEqual([]);
+});
+
+test("identifies a missing project package without requiring MCP or installing it", async ({ page }) => {
+  const { editor, cliStatus } = await openUnitySettings(page, "light", false);
+  await page.evaluate(() => { (window as any).catalogError = "UNITY_CLI_PIPELINE_MISSING"; });
+  await editor.click();
+  await expect(cliStatus).toContainText("缺少 Unity Pipeline 包");
+  await expect(page.getByTestId("unity-pipeline-install-command")).toHaveText(`unity pipeline install --project-path '${workspace}'`);
+  expect(await calls(page)).toEqual(["unity_cli_catalog"]);
+});
+
+test("scans a selected Unity workspace without opening its session or enabling HTTP in Dark", async ({ page }) => {
+  const { editorVersion, scan, officialStatus, workspaceSelect } = await openUnitySettings(page, "dark", false, "");
+  await expect(workspaceSelect).toHaveValue("");
+  await page.getByRole("switch", { name: "Unity 官方 MCP" }).check();
+  await expect(scan).toBeDisabled();
   await workspaceSelect.selectOption(workspace);
   await expect(officialStatus).toHaveCount(0);
   await scan.click();
   await expect(officialStatus).toHaveText(/连接成功，发现 [1-9]\d* 个工具/);
+  await page.getByText("查看 MCP 工具", { exact: true }).click();
   await expect(page.getByText("console", { exact: true })).toBeVisible();
   await expect(page.getByText("尚未配置 MCP 服务器", { exact: true })).toHaveCount(0);
   const evidence = await page.evaluate(() => {
@@ -143,15 +321,21 @@ test("scans a selected Unity workspace without opening its session or enabling H
   await page.getByRole("switch", { name: "Unity 官方 MCP", exact: true }).uncheck();
   await expect(officialStatus).toHaveCount(0);
   await expect(page.getByText("console", { exact: true })).toHaveCount(0);
-  await scan.click();
+  await page.getByTestId("settings-tab-mcp").click();
+  await page.getByRole("button", { name: "扫描工具", exact: true }).click();
   await expect(page.getByRole("status").filter({ hasText: "请先启用要扫描的 MCP 服务。" })).toBeVisible();
 });
 
 test("scans both official and manual servers and keeps their tools distinguishable in Light", async ({ page }) => {
-  const { scan, officialStatus } = await openMcpSettings(page, "light", true);
+  const { scan, officialStatus, mcp } = await openUnitySettings(page, "light", true);
+  await mcp.check();
   await scan.click();
   await expect(officialStatus).toHaveText(/连接成功，发现 [1-9]\d* 个工具/);
+  await page.getByTestId("settings-tab-mcp").click();
+  await expect(page.getByRole("switch", { name: "Unity 官方 MCP" })).toHaveCount(0);
+  await page.getByRole("button", { name: "扫描工具", exact: true }).click();
   await expect(page.getByRole("status").filter({ hasText: "从 1 个 HTTP MCP 服务器发现 1 个工具" })).toBeVisible();
+  expect((await calls(page)).filter(name => name === "unity_official_mcp")).toHaveLength(1);
   await expect(page.getByText("manual_ping", { exact: true })).toBeAttached();
   const sharedTools = await page.evaluate(() => (window as any).mcpSettingsStore.getState()
     .mcpDiscoveredTools.map((tool: { name: string }) => tool.name));
@@ -159,10 +343,14 @@ test("scans both official and manual servers and keeps their tools distinguishab
 });
 
 test("shows an official workspace prerequisite without masking HTTP discovery in Black", async ({ page }) => {
-  const { scan, officialStatus, workspaceSelect } = await openMcpSettings(page, "black", true);
+  const { scan, officialStatus, workspaceSelect, mcp } = await openUnitySettings(page, "black", true);
+  await mcp.check();
   await workspaceSelect.selectOption(otherWorkspace);
   await scan.click();
   await expect(officialStatus).toHaveText("所选工作区未识别为 Unity 6 工程。请选择 Unity 6 工程目录。");
+  await page.getByTestId("settings-tab-mcp").click();
+  await expect(page.getByRole("switch", { name: "Unity 官方 MCP" })).toHaveCount(0);
+  await page.getByRole("button", { name: "扫描工具", exact: true }).click();
   await expect(page.getByRole("status").filter({ hasText: "从 1 个 HTTP MCP 服务器发现 1 个工具" })).toBeVisible();
   const calls = await page.evaluate(() => (window as any).mcpSettingsCalls);
   expect(calls.some((call: { command: string }) => call.command === "unity_official_mcp")).toBe(false);
@@ -176,7 +364,8 @@ for (const [failure, message, theme] of [
   ["UNITY_OFFICIAL_MCP_PIPELINE_MISSING", "所选项目缺少 Unity Pipeline 包。在终端运行以下命令，等待 Unity 完成导入和编译后重新扫描。", "light"],
 ] as const) {
   test(`reports the exact official MCP scan failure ${failure}`, async ({ page }) => {
-    const { scan, officialStatus, workspaceSelect } = await openMcpSettings(page, theme, false, workspace, failure);
+    const { scan, officialStatus, workspaceSelect, mcp } = await openUnitySettings(page, theme, false, workspace, failure);
+    await mcp.check();
     await scan.click();
     await expect(officialStatus).toHaveText(message);
     const installCommand = page.getByTestId("unity-pipeline-install-command");
@@ -188,10 +377,11 @@ for (const [failure, message, theme] of [
   });
 }
 
-test("updates Unity CLI on request and rescans the selected workspace", async ({ page }) => {
-  const { editorVersion, officialStatus, workspaceSelect } = await openMcpSettings(page, "dark", false, otherWorkspace, undefined, {
+test("updates Unity CLI on request without a new connection or MCP scan", async ({ page }) => {
+  const { check, officialStatus, workspaceSelect } = await openUnitySettings(page, "dark", false, otherWorkspace, undefined, {
     currentVersion: "1.0.0-beta.14", latestVersion: "1.1.0",
   });
+  await check.click();
   const updateStatus = page.getByTestId("unity-cli-update-status");
   await expect(updateStatus).toHaveText("Unity CLI 1.0.0-beta.14 可更新至 1.1.0。");
   const callsBeforeUpdate = await page.evaluate(() => (window as any).mcpSettingsCalls.map((call: { command: string }) => call.command));
@@ -199,7 +389,7 @@ test("updates Unity CLI on request and rescans the selected workspace", async ({
   await workspaceSelect.selectOption(workspace);
   await page.getByRole("button", { name: "更新 Unity CLI", exact: true }).click();
   await expect(updateStatus).toHaveText("Unity CLI 已更新至 1.1.0。");
-  await expect(officialStatus).toHaveText(/连接成功，发现 [1-9]\d* 个工具/);
+  await expect(officialStatus).toHaveCount(0);
   const evidence = await page.evaluate(() => ({
     calls: (window as any).mcpSettingsCalls,
     activeWorkspace: (window as any).mcpSettingsStore.getState().currentWorkspace,
@@ -210,7 +400,6 @@ test("updates Unity CLI on request and rescans the selected workspace", async ({
       command: "unity_cli_apply_update",
       args: { expectedPath: "/tmp/main-mcp-settings-cli/bin/unity", expectedVersion: "1.0.0-beta.14", targetVersion: "1.1.0" },
     },
-    { command: "unity_official_mcp", workspace, editorVersion },
   ]);
 });
 
@@ -218,11 +407,13 @@ for (const [fixture, diagnostic] of [
   [{ applyError: "fixture network failure" }, "fixture network failure"],
   [{ keepPreviousVersion: true }, "UNITY_CLI_UPDATE_UNVERIFIED"],
 ] as const) test(`reports a failed CLI update (${diagnostic}) without rescanning or claiming success`, async ({ page }) => {
-  const { scan, officialStatus } = await openMcpSettings(page, "light", false, workspace, undefined, {
+  const { scan, officialStatus, check, mcp } = await openUnitySettings(page, "light", false, workspace, undefined, {
     currentVersion: "1.0.0-beta.14", latestVersion: "1.1.0", ...fixture,
   });
+  await check.click();
   const updateStatus = page.getByTestId("unity-cli-update-status");
   await expect(updateStatus).toHaveText("Unity CLI 1.0.0-beta.14 可更新至 1.1.0。");
+  await mcp.check();
   await scan.click();
   await expect(officialStatus).toHaveText("MAIN 找到的 Unity CLI 是 1.0.0-beta.14。官方 MCP 需要 1.0 正式版或更新版本。");
   const updateButton = page.getByRole("button", { name: "更新 Unity CLI", exact: true });
@@ -236,9 +427,10 @@ for (const [fixture, diagnostic] of [
 });
 
 test("a manual CLI check finds newer releases even when the installed CLI supports MCP", async ({ page }) => {
-  await openMcpSettings(page, "dark", false, "", undefined, {
+  const { check } = await openUnitySettings(page, "dark", false, "", undefined, {
     currentVersion: "1.1.0", latestVersion: "1.1.0",
   });
+  await check.click();
   const updateStatus = page.getByTestId("unity-cli-update-status");
   const updateButton = page.getByRole("button", { name: "更新 Unity CLI", exact: true });
   await expect(updateStatus).toContainText("1.1.0");
@@ -252,11 +444,12 @@ test("a manual CLI check finds newer releases even when the installed CLI suppor
 });
 
 for (const managedDuringApply of [false, true]) test(`shows the package manager command when Unity CLI ownership is detected during ${managedDuringApply ? "apply" : "check"}`, async ({ page }) => {
-  const { officialStatus } = await openMcpSettings(page, "black", false, workspace, undefined, {
+  const { officialStatus, check } = await openUnitySettings(page, "black", false, workspace, undefined, {
     currentVersion: "1.1.0", latestVersion: "1.2.0", packageManagerCommand: "brew upgrade unity-cli",
     managedDuringApply,
   });
   const updateButton = page.getByRole("button", { name: "更新 Unity CLI", exact: true });
+  await check.click();
   if (managedDuringApply) await updateButton.click();
   await expect(page.getByText(/brew upgrade unity-cli/)).toBeVisible();
   await expect(updateButton).toHaveCount(0);
@@ -267,9 +460,11 @@ for (const managedDuringApply of [false, true]) test(`shows the package manager 
 });
 
 test("keeps official MCP scanning available when the latest CLI version is unavailable", async ({ page }) => {
-  const { scan, officialStatus } = await openMcpSettings(page, "black", false, workspace, undefined, {
+  const { scan, officialStatus, check, mcp } = await openUnitySettings(page, "black", false, workspace, undefined, {
     currentVersion: "1.1.0", latestVersion: null,
   });
+  await check.click();
+  await mcp.check();
   await expect(page.getByTestId("unity-cli-update-status"))
     .toHaveText("当前 Unity CLI 版本为 1.1.0。暂时无法查询最新版本。");
   await expect(page.getByRole("button", { name: "更新 Unity CLI", exact: true })).toHaveCount(0);

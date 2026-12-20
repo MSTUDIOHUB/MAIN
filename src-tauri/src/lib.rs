@@ -78,7 +78,8 @@ pub use unity_assembly_dependencies::inspect_unity_assembly_dependencies;
 pub use unity_cli_update::{apply_unity_cli_update, check_unity_cli_updates};
 #[doc(hidden)]
 pub use unity_editor::{
-    probe_unity_source_fragment, run_scoped_unity_test_project, run_unity_cli_console, run_unity_compile_project, run_unity_official_mcp,
+    probe_unity_source_fragment, run_scoped_unity_test_project, run_unity_cli_catalog, run_unity_cli_console,
+    run_unity_compile_project, run_unity_official_mcp,
     run_unity_test_project, UnityConsoleCheckBinding, UnityPlayModeExpectation,
 };
 #[doc(hidden)]
@@ -14426,6 +14427,7 @@ pub fn run() {
             unity_editor::unity_compile_project,
             unity_assembly_dependencies::unity_inspect_assemblies,
             unity_editor::unity_probe_editor,
+            unity_editor::unity_cli_catalog,
             unity_editor::unity_cli_console,
             unity_editor::capture_unity_game_view,
             unity_editor::unity_official_mcp,

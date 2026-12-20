@@ -105,7 +105,7 @@ const EDITOR_WAIT_EXCLUSION = /(?:不要|不必|无需|不用|别|do not|don['�
 
 // Only an explicit request for Editor verification selects that route for
 // ordinary script changes. Never infer it from a project name or a past quote.
-function unityEditorPreference(request: string) {
+export function unityEditorPreference(request: string) {
   const text = request.replace(/```[\s\S]*?(?:```|$)|^\s*>.*$|“[^”]*”|「[^」]*」|"[^"\n]*"/gm, " ");
   if (/(?:不(?:要|用|必|需(?:要)?|得)?|禁止|无需|别|避免)\s*(?:再|自动|在后台)?\s*(?:(?:启动|打开|运行|调用|使用|依赖|通过|进入)\s*)?(?:Unity\s*(?:Editor|编辑器)?|编辑器)|\b(?:without|avoid|never|do not|don['’]t|no)\s+(?:(?:open|run|launch|start|use|us|invok)(?:ing|e)?\s+)?(?:the\s+)?(?:Unity\b|Editor\b)/i.test(text)) {
     return { avoidUnityEditor: true as const };

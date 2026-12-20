@@ -1020,3 +1020,31 @@ test("consecutive reasoning_without_action truncations auto-downgrade reasoning 
     "off",
   );
 });
+
+test("Editor tasks receive the workspace CLI route without naming a tool, loading every command or requiring MCP", async () => {
+  for (const textEnvelope of [false, true]) {
+    await withStreamFixture("omlx", completedStream, async (fixture, calls) => {
+      fixture.context.runtimeRunIntent = "execute";
+      fixture.context.runWorkspace = "/game";
+      fixture.context.workspaceMcpSnapshot = {
+        workspace: "/game", unityGameViewSupported: true, unityOfficialMcpIssue: "disabled",
+        unityCliCatalog: { editorPid: 7812, editorVersion: "6000.7.0f1",
+          commands: [{ name: "canvas layout", description: "FULL_EDITOR_CATALOG_ENTRY" }] },
+      };
+      fixture.live.messages.splice(1, 3, { role: "user", content: "调整开始菜单的按钮间距，在游戏中检查。" });
+      const tools = ["run_command", "tool_search"].map(name => ({
+        type: "function", function: { name, description: name, parameters: { type: "object", properties: {} } },
+      }));
+      const input = { live: fixture.live, ports: fixture, command: command("execute"),
+        tools, textEnvelope, toolChoice: null, signal: new AbortController().signal };
+      await request.requestRuntimeV2ProviderOnce(input);
+      const wire = JSON.stringify(calls[0].messages);
+      assert.match(wire, /Unity CLI is the primary Editor interface/);
+      assert.match(wire, /--project-path \. --pid 7812/);
+      assert.match(wire, /tool_search can filter/);
+      assert.doesNotMatch(wire, /FULL_EDITOR_CATALOG_ENTRY/);
+      await request.requestRuntimeV2ProviderOnce({ ...input, tools: tools.slice(1) });
+      assert.doesNotMatch(JSON.stringify(calls[1].messages), /--pid 7812/);
+    });
+  }
+});

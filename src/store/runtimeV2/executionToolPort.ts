@@ -226,7 +226,10 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         const toolExecutionOptions: ToolExecutionOptions = {
           networkRead: readOnlyNetworkPolicy(input),
           toolCatalog: authorizationFor(input).toolCatalog,
-          ...(toolName === "tool_search" ? { availableToolNames: discoverableRuntimeV2ToolNames(input, command.run.runId) } : {}),
+          ...(toolName === "tool_search" ? {
+            availableToolNames: discoverableRuntimeV2ToolNames(input, command.run.runId),
+            advertisedToolNames: input.live.advertisedToolNames,
+          } : {}),
           workspaceMcpSnapshot: runtimeV2WorkspaceMcpSnapshot(input),
           ...(toolName === UNITY_MCP_CONSOLE_TOOL && isRuntimeV2EditorDiagnosticRepair(aggregateForCurrentTurn(input)) ? { unityConsoleRepairScope: true } : {}),
           unityConsoleSignal: signal,

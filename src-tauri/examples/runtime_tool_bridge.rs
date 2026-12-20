@@ -327,6 +327,12 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
             args["expectedVersion"].as_str().ok_or("Missing expected CLI version")?,
             args["targetVersion"].as_str().ok_or("Missing target CLI version")?,
         )?).map_err(|error| error.to_string()),
+        "unity_cli_catalog" => tauri_app_lib::run_unity_cli_catalog(
+            &root,
+            args["editorVersion"].as_str().ok_or("Missing admitted Editor version")?,
+            args["deadlineAt"].as_u64().ok_or("Missing Editor deadline")?,
+            &AtomicBool::new(false),
+        ),
         "unity_cli_console" => tauri_app_lib::run_unity_cli_console(
             &root,
             args["editorVersion"]

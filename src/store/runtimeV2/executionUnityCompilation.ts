@@ -28,42 +28,37 @@ export async function confirmRuntimeV2BoundUnityConsole(
   retryStaleSample = false,
 ) {
   const snapshot = runtimeV2WorkspaceMcpSnapshot(ports);
-  const official = ports.get().config.unityOfficialMcpEnabled && workspaceUnityOfficialConsoleBinding(snapshot);
   const cli = workspaceUnityCliConsoleBinding(snapshot, workspace, {});
-  const candidates = [
-    { toolName: UNITY_OFFICIAL_MCP_CONSOLE_TOOL, binding: official },
-    { toolName: UNITY_CLI_CONSOLE_TOOL, binding: cli },
-  ];
+  const binding = cli || (ports.get().config.unityOfficialMcpEnabled && workspaceUnityOfficialConsoleBinding(snapshot));
+  const toolName = cli ? UNITY_CLI_CONSOLE_TOOL : UNITY_OFFICIAL_MCP_CONSOLE_TOOL;
+  if (!binding || !sameRuntimeV2ConsoleEditor(scope, binding) || runtimeV2ToolApprovalCapability(ports, toolName, {})) return;
   const remainingMs = Math.min(7_000, deadlineAt - Date.now());
   if (remainingMs <= 0) return;
   const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(remainingMs)]);
-  for (const { toolName, binding } of candidates) {
-    if (probeSignal.aborted) return;
-    if (!binding || !sameRuntimeV2ConsoleEditor(scope, binding) || runtimeV2ToolApprovalCapability(ports, toolName, {})) continue;
-    try {
-      if (!(await authorizeToolForCurrentTurn(ports, toolName, {})).allowed) continue;
-      const probe = async () => {
-        const output = await executeTool(toolName, {}, workspace, ports.context.runSessionKey, {
-          toolCatalog: authorizationFor(ports).toolCatalog,
-          workspaceMcpSnapshot: snapshot,
-          unityConsoleSignal: probeSignal,
-          isUnityOfficialMcpEnabled: () => ports.get().config.unityOfficialMcpEnabled === true,
-        });
-        probeSignal.throwIfAborted();
-        const evidence = runtimeV2EditorConsoleEvidence({ workspace, binding, args: {}, result: parseResultRecord(output) });
-        return freshRuntimeV2PipelineConsoleSample(evidence?.pipeline?.live);
-      };
-      let sample = await probe();
-      if (sample && sample.sampledAt < startedAt && retryStaleSample && !probeSignal.aborted) sample = await probe();
-      if (sample && sample.sampledAt >= startedAt) {
-        ports.logStoreEvent("runtime_v2_unity_console_confirmed", {
-          sessionKey: ports.context.runSessionKey, turnId: ports.context.turnId, toolName,
-        });
-        return sample;
-      }
-    } catch {
-      signal.throwIfAborted();
+  if (probeSignal.aborted) return;
+  try {
+    if (!(await authorizeToolForCurrentTurn(ports, toolName, {})).allowed) return;
+    const probe = async () => {
+      const output = await executeTool(toolName, {}, workspace, ports.context.runSessionKey, {
+        toolCatalog: authorizationFor(ports).toolCatalog,
+        workspaceMcpSnapshot: snapshot,
+        unityConsoleSignal: probeSignal,
+        isUnityOfficialMcpEnabled: () => ports.get().config.unityOfficialMcpEnabled === true,
+      });
+      probeSignal.throwIfAborted();
+      const evidence = runtimeV2EditorConsoleEvidence({ workspace, binding, args: {}, result: parseResultRecord(output) });
+      return freshRuntimeV2PipelineConsoleSample(evidence?.pipeline?.live);
+    };
+    let sample = await probe();
+    if (sample && sample.sampledAt < startedAt && retryStaleSample && !probeSignal.aborted) sample = await probe();
+    if (sample && sample.sampledAt >= startedAt) {
+      ports.logStoreEvent("runtime_v2_unity_console_confirmed", {
+        sessionKey: ports.context.runSessionKey, turnId: ports.context.turnId, toolName,
+      });
+      return sample;
     }
+  } catch {
+    signal.throwIfAborted();
   }
 }
 

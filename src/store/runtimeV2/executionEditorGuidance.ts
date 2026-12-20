@@ -7,6 +7,7 @@ import { freshRuntimeV2PipelineConsoleSample, isRuntimeV2EditorDiagnosticRepair,
 import { runtimeV2DirectExecuteReadyForConclusion } from "../../lib/runtime-v2/phaseTransition";
 import { UNITY_CONSOLE_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { decodeRuntimeV2UnityAssemblyReport, runtimeV2UnityCompilerDecision, runtimeV2UnityRepairContext, type RuntimeV2UnityAssemblyReference, type RuntimeV2UnityAssemblyReport } from "../../lib/runtime-v2/unityRepairLoop";
+import { normalizeMcpWorkspace, type WorkspaceMcpSnapshot } from "../../lib/workspaceMcp";
 import { unityPredefinedScriptReferenceIssues } from "../../lib/unityAssemblyReferences";
 
 function packageAssemblyIdentity(definition: RuntimeV2UnityAssemblyReference["resolved"] | RuntimeV2UnityAssemblyReference["candidate"]) {
@@ -122,6 +123,29 @@ function staticCompilerGuidance(state: TurnAggregateV1) {
       : "Use read_file at the diagnostic and inspect the affected declarations. Fix the cause within the authorized scope, preserving API and behavior. MAIN will recompile automatically after the edit.",
     compiler.status === "passed" ? "" : unityCompilationMessage(compiler),
   ].filter(Boolean).join("\n");
+}
+
+/** Compact facts for both native and text-envelope providers. Keep the
+ * inventory and project-supplied descriptions out of the system message. */
+export function runtimeV2UnityRouteGuidance(
+  aggregate: TurnAggregateV1 | null, tools: ReadonlySet<string>, snapshot: WorkspaceMcpSnapshot | null | undefined,
+  workspace: string | undefined,
+) {
+  const requirement = aggregate?.objective.completionRequirement;
+  if (!workspace || snapshot?.workspace !== normalizeMcpWorkspace(workspace) || !tools.has("run_command") ||
+      (requirement?.kind === "workspace_change" && requirement.avoidUnityEditor)) return "";
+  const editor = snapshot.unityCliCatalog ?? snapshot.unityCliConsole ?? snapshot.unityOfficialMcp;
+  if (!editor) {
+    if (!snapshot.unityGameViewSupported || !snapshot.unityCliIssue) return "";
+    return `Unity CLI discovery for this project returned ${snapshot.unityCliIssue}. Live CLI and Unity Official MCP share the same Editor and Pipeline connection. Source work can proceed independently.`;
+  }
+  if (!editor.editorVersion.startsWith("6000.")) return "";
+  return [
+    `Unity CLI is the primary Editor interface. This workspace was connected to Unity ${editor.editorVersion} at PID ${editor.editorPid}. For direct calls use run_command with cwd "." and unity command <name> --project-path . --pid ${editor.editorPid}.`,
+    snapshot.unityCliCatalog && tools.has("tool_search")
+      ? `tool_search can filter the ${snapshot.unityCliCatalog.commands.length} Editor commands already discovered.` : "",
+    snapshot.unityOfficialMcp ? "Unity Official MCP groups the same Pipeline operations. Choose one interface for an action and verify uncertain effects before retrying." : "",
+  ].filter(Boolean).join(" ");
 }
 
 export function runtimeV2ExecutionEditorGuidance(aggregate: TurnAggregateV1 | null, toolNames: ReadonlySet<string>) {

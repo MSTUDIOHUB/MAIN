@@ -20,6 +20,7 @@ import { MAX_TURN_IMAGE_PARTS } from "../../lib/visualContext";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
 import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
 import { approvedContinuationSkillHistory } from "./executionSkillHistory";
+import { mainSkillCatalogQuery } from "./skillCatalogQuery";
 import {
   buildSubagentDelegationGuidance,
 } from "../../lib/turnIntake";
@@ -545,6 +546,7 @@ function systemInstruction(input: RuntimeV2ExecutionPortsInput, includeTopology 
   const skillCatalog = renderSkillCatalogContext(
     chat && !input.context.skillCatalog?.explicitSkillIds.length ? null : input.context.skillCatalog,
     skillContextBudget,
+    mainSkillCatalogQuery(input),
   );
   const explicitSkills = renderExplicitSkillActivationContext(
     input.context.skillCatalog,

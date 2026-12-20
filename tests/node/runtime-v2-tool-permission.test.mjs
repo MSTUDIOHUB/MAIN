@@ -196,7 +196,9 @@ test("Unity Official MCP activation asks once, updates the current Run on approv
     assert.equal(f.ports.live.permissionRejection, null);
     assert.ok(!toolNames("execute").includes(toolName));
     assert.ok(toolNames("execute").includes("unity_cli_console"));
-    assert.equal(toolNames("execute").includes("unity_official_mcp_console"), allowed);
+    assert.ok(!toolNames("execute").includes("unity_official_mcp_console"), "a bound CLI already provides the typed Console read");
+    assert.equal(!!f.ports.live.workspaceMcpOverride.unityOfficialMcp, allowed);
+    assert.equal(f.ports.live.workspaceMcpOverride.mcpDiscoveredTools.length, allowed ? 1 : 0);
   }
 });
 

@@ -152,6 +152,8 @@ export interface RuntimeV2LiveExecutionState {
    * reason to renegotiate an already proven wire format. */
   readonly provenStructuredToolTransports: Set<RuntimeV2TransportVariant>;
   authorization: RuntimeV2ExecutionAuthorization | null;
+  /** Presentation only. Search eligibility is derived from current permissions. */
+  advertisedToolNames?: ReadonlySet<string>;
   workspaceMcpOverride?: import("../../lib/workspaceMcp").WorkspaceMcpSnapshot;
   /** A user-denied exact permission request is a lifecycle boundary, not a
    * provider/tool error. The owning runner consumes this fact into one

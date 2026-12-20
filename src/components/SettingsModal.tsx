@@ -25,7 +25,7 @@ import {
   buildCompanionSkillFromPreset,
   getExternalToolPresetById,
 } from "../lib/externalToolPresets";
-import { applyUnityCliUpdate, checkUnityCliUpdate, scanWorkspaceUnityOfficialMcp, type UnityCliUpdateStatus } from "../lib/unityOfficialMcp";
+import UnityIntegrationSettings, { unityIntegrationTitle } from "./UnityIntegrationSettings";
 import {
   buildOpenAiResponsesProbeRequestCandidates,
   buildAnthropicRequestBody,
@@ -194,34 +194,7 @@ const SETTINGS_COPY = {
     mcpServerTitle: "MCP 服务器",
     mcpScanTools: "扫描工具",
     mcpScanning: "扫描中...",
-    mcpDescription: "扫描已启用的 Unity 官方 MCP、HTTP MCP 与本地 Stdio MCP 服务。",
-    unityOfficialMcp: "Unity 官方 MCP",
-    unityOfficialMcpDetail: "通过 Unity CLI 1.0 正式版或更新版本和项目中的 Unity Pipeline 包连接 Editor。",
-    unityOfficialMcpWorkspace: "扫描工作区",
-    unityOfficialMcpSelectWorkspace: "选择已添加的工作区",
-    unityOfficialMcpNoWorkspaces: "在左侧添加 Unity 6 工程目录后，即可在这里选择。",
-    unityOfficialMcpScanning: "正在扫描 Unity 官方 MCP…",
-    unityOfficialMcpWorkspaceRequired: "请选择本次扫描的工作区。",
-    unityOfficialMcpProjectMismatch: "所选工作区未识别为 Unity 6 工程。请选择 Unity 6 工程目录。",
-    unityOfficialMcpEditorUnavailable: "找不到所选工作区的 Editor。请在 Unity 中打开该项目后重新扫描。",
-    unityOfficialMcpEditorStarting: "所选项目的 Editor 正在启动或加载 Unity Pipeline。等待 Unity 完成导入和编译后重新扫描。",
-    unityOfficialMcpPipelineMissing: "所选项目缺少 Unity Pipeline 包。在终端运行以下命令，等待 Unity 完成导入和编译后重新扫描。",
-    unityOfficialMcpPipelineUnavailable: "无法连接所选项目的 Unity Pipeline 服务。请在 Project Settings → Pipeline → Editor 检查服务后重新扫描。",
-    unityOfficialMcpCliUnavailable: "找不到 Unity CLI。请确认 MAIN 能从登录 PATH 找到 unity 命令。",
-    unityOfficialMcpCliTooOld: (version: string) => `MAIN 找到的 Unity CLI 是 ${version}。官方 MCP 需要 1.0 正式版或更新版本。`,
-    unityOfficialMcpScanFailed: (code: string) => `官方 MCP 扫描失败（${code}）。`,
-    unityCliCheckUpdate: "检查 CLI 更新",
-    unityCliChecking: "正在检查 Unity CLI 更新…",
-    unityCliUpdate: "更新 Unity CLI",
-    unityCliUpdating: "正在更新 Unity CLI…",
-    unityCliAvailable: (current: string, latest: string) => `Unity CLI ${current} 可更新至 ${latest}。`,
-    unityCliLatest: (version: string) => `Unity CLI ${version} 暂无可用的稳定版更新。`,
-    unityCliUnchecked: (version: string) => `当前 Unity CLI 版本为 ${version}。暂时无法查询最新版本。`,
-    unityCliUpdated: (version: string) => `Unity CLI 已更新至 ${version}。`,
-    unityCliCheckFailed: (error: string) => `无法检查 Unity CLI 更新（${error}）。`,
-    unityCliUpdateFailed: (error: string) => `Unity CLI 更新失败（${error}）。`,
-    unityCliUpdateStale: "CLI 或可用版本已变化，请重新检查更新。",
-    unityCliManagedUpdate: "此安装由包管理器维护。请使用以下命令更新。",
+    mcpDescription: "扫描已启用的 HTTP 和本地 Stdio MCP 服务。Unity 官方 MCP 可在「Unity 集成」中配置。",
     mcpNoServersConfigured: "暂无 HTTP MCP 服务器",
     mcpNoServersHint: "点击右上角的＋添加服务器",
     remove: "移除",
@@ -240,7 +213,7 @@ const SETTINGS_COPY = {
     mcpDiscoveryFailed: (message: string) => `HTTP MCP 扫描失败（${message}）`,
     mcpTestingStatus: "正在测试连接...",
     mcpTestSuccess: (count: number) => `连接成功，发现 ${count} 个工具`,
-    mcpTestEmptyTools: "连接成功，但未返回任何工具。请确认 Unity 会话已连接并暴露工具。",
+    mcpTestEmptyTools: "连接成功，但服务器未返回任何工具。",
     mcpTestUnreachable: "无法连接服务器。请确认服务已启动并监听该地址。",
     mcpTestRouteMismatch: "地址路由不匹配。请检查 URL 是否应包含 /mcp。",
     mcpTestHeaderMismatch: "请求头不兼容。该服务器要求 Accept: application/json, text/event-stream。",
@@ -470,34 +443,7 @@ const SETTINGS_COPY = {
     mcpServerTitle: "MCP Servers",
     mcpScanTools: "Scan Tools",
     mcpScanning: "Scanning...",
-    mcpDescription: "Scan enabled Unity Official MCP, HTTP MCP, and local Stdio MCP services.",
-    unityOfficialMcp: "Unity Official MCP",
-    unityOfficialMcpDetail: "Connect to the Editor using Unity CLI 1.0 stable or later and the project's Unity Pipeline package.",
-    unityOfficialMcpWorkspace: "Workspace to scan",
-    unityOfficialMcpSelectWorkspace: "Choose a workspace",
-    unityOfficialMcpNoWorkspaces: "Add a Unity 6 project folder in the sidebar to select it here.",
-    unityOfficialMcpScanning: "Scanning Unity Official MCP…",
-    unityOfficialMcpWorkspaceRequired: "Choose a workspace for this scan.",
-    unityOfficialMcpProjectMismatch: "The selected workspace was not recognized as a Unity 6 project. Select a Unity 6 project folder.",
-    unityOfficialMcpEditorUnavailable: "Could not find the selected workspace's Editor. Open that project in Unity and scan again.",
-    unityOfficialMcpEditorStarting: "The selected project's Editor is starting or loading Unity Pipeline. Wait for Unity to finish importing and compiling, then scan again.",
-    unityOfficialMcpPipelineMissing: "The selected project needs the Unity Pipeline package. Run this command in a terminal, then scan again after Unity finishes importing and compiling.",
-    unityOfficialMcpPipelineUnavailable: "Could not reach the selected project's Unity Pipeline service. Check the service under Project Settings → Pipeline → Editor, then scan again.",
-    unityOfficialMcpCliUnavailable: "Unity CLI was unavailable. Make sure MAIN can find the unity command on the login PATH.",
-    unityOfficialMcpCliTooOld: (version: string) => `MAIN found Unity CLI ${version}. Official MCP requires 1.0 stable or later.`,
-    unityOfficialMcpScanFailed: (code: string) => `Official MCP scan failed (${code}).`,
-    unityCliCheckUpdate: "Check for CLI updates",
-    unityCliChecking: "Checking for Unity CLI updates…",
-    unityCliUpdate: "Update Unity CLI",
-    unityCliUpdating: "Updating Unity CLI…",
-    unityCliAvailable: (current: string, latest: string) => `Unity CLI ${current} can be updated to ${latest}.`,
-    unityCliLatest: (version: string) => `Unity CLI ${version} has no stable update available.`,
-    unityCliUnchecked: (version: string) => `Unity CLI ${version} is installed. The latest version could not be checked.`,
-    unityCliUpdated: (version: string) => `Unity CLI updated to ${version}.`,
-    unityCliCheckFailed: (error: string) => `Could not check for Unity CLI updates (${error}).`,
-    unityCliUpdateFailed: (error: string) => `Unity CLI update failed (${error}).`,
-    unityCliUpdateStale: "The installed or available CLI version changed. Check for updates again.",
-    unityCliManagedUpdate: "This installation is managed by a package manager. Use the following command to update it.",
+    mcpDescription: "Scan enabled HTTP and local Stdio MCP services. Configure Unity Official MCP in Unity integration.",
     mcpNoServersConfigured: "No HTTP MCP servers",
     mcpNoServersHint: "Use the plus button to add a server",
     remove: "Remove",
@@ -516,7 +462,7 @@ const SETTINGS_COPY = {
     mcpDiscoveryFailed: (message: string) => `HTTP MCP scan failed (${message})`,
     mcpTestingStatus: "Testing connection...",
     mcpTestSuccess: (count: number) => `Connected. Found ${count} tool(s).`,
-    mcpTestEmptyTools: "Connected, but no tools were returned. Check Unity session exposure.",
+    mcpTestEmptyTools: "Connected, but the server returned no tools.",
     mcpTestUnreachable: "Cannot reach this server. Make sure it is running and listening on this URL.",
     mcpTestRouteMismatch: "Route mismatch. Check whether the URL should include /mcp.",
     mcpTestHeaderMismatch: "Header mismatch. This server expects Accept: application/json, text/event-stream.",
@@ -811,21 +757,7 @@ type McpTestUiState = {
   toolCount: number;
 };
 
-type UnityOfficialScan = {
-  workspace: string;
-} & (
-  | { phase: "testing" }
-  | { phase: "success"; tools: MCPTool[] }
-  | { phase: "error"; message: string; installCommand?: string }
-);
-
-type UnityCliUpdateNotice =
-  | { kind: "updated"; version: string }
-  | { kind: "error"; action: "check" | "update"; message: string };
-
 function McpServerPanel({
-  unityOfficialMcpEnabled,
-  onUnityOfficialMcpChange,
   mcpServers,
   setMcpServers,
   mcpDiscoveredTools,
@@ -833,8 +765,6 @@ function McpServerPanel({
   language,
   t,
 }: {
-  unityOfficialMcpEnabled: boolean;
-  onUnityOfficialMcpChange: (enabled: boolean) => void;
   mcpServers: MCPServer[];
   setMcpServers: (servers: MCPServer[]) => void;
   mcpDiscoveredTools: MCPTool[];
@@ -882,20 +812,6 @@ function McpServerPanel({
     | { kind: "noTools"; type: "error" }
     | { kind: "failed"; type: "error"; message: string }
   ) | null>(null);
-  const workspaces = useAppStore((state) => state.workspaces);
-  const sidebarWorkspace = useAppStore((state) => state.selectedWorkspace || state.currentWorkspace);
-  const [requestedWorkspace, setRequestedWorkspace] = useState("");
-  const workspace = workspaces.find((entry) => entry.path === requestedWorkspace)?.path
-    || workspaces.find((entry) => entry.path === sidebarWorkspace)?.path
-    || (workspaces.length === 1 ? workspaces[0].path : "");
-  const [unityOfficialScan, setUnityOfficialScan] = useState<UnityOfficialScan | null>(null);
-  const unityScanController = useRef<AbortController | null>(null);
-  const [cliStatus, setCliStatus] = useState<UnityCliUpdateStatus | null>(null);
-  const [cliActivity, setCliActivity] = useState<"checking" | "updating" | null>(null);
-  const [cliNotice, setCliNotice] = useState<UnityCliUpdateNotice | null>(null);
-  const cliRequest = useRef(0);
-  const scanWorkspace = useRef(workspace);
-  scanWorkspace.current = workspace;
   const [testStateByServer, setTestStateByServer] = useState<Record<string, McpTestUiState>>({});
   const [stoppingByServer, setStoppingByServer] = useState<Record<string, boolean>>({});
   const skills = useAppStore((state) => state.skills);
@@ -931,18 +847,7 @@ function McpServerPanel({
     if (server.type === "http") return true;
     return server.type === "stdio" && server.url !== "stdio:unity-official-mcp" && isStdioServerApproved(server);
   });
-  const showDiscoverMsg = discoverMsg && (discoverMsg.kind === "noServers" ? !hasEnabledManual && !unityOfficialMcpEnabled : hasEnabledManual);
-  const officialScan = unityOfficialMcpEnabled && unityOfficialScan?.workspace === workspace ? unityOfficialScan : null;
-  const discoveredTools = officialScan?.phase === "success" ? [...officialScan.tools, ...mcpDiscoveredTools] : mcpDiscoveredTools;
-  const canUpdateCli = cliStatus?.updateAvailable && cliStatus.latestVersion && !cliStatus.packageManagerCommand;
-  const cliStatusText = cliActivity === "checking" ? copy.unityCliChecking
-    : cliActivity === "updating" ? copy.unityCliUpdating
-    : cliNotice?.kind === "updated" ? copy.unityCliUpdated(cliNotice.version)
-    : cliNotice?.kind === "error" ? cliNotice.action === "check" ? copy.unityCliCheckFailed(cliNotice.message)
-      : cliNotice.message === "UNITY_CLI_UPDATE_STALE" ? copy.unityCliUpdateStale : copy.unityCliUpdateFailed(cliNotice.message)
-    : cliStatus?.updateAvailable && cliStatus.latestVersion ? copy.unityCliAvailable(cliStatus.currentVersion, cliStatus.latestVersion)
-    : cliStatus?.latestVersion ? copy.unityCliLatest(cliStatus.currentVersion)
-    : cliStatus ? copy.unityCliUnchecked(cliStatus.currentVersion) : "";
+  const showDiscoverMsg = discoverMsg && (discoverMsg.kind === "noServers" ? !hasEnabledManual : hasEnabledManual);
 
   const getDiscoverMsgText = () => {
     if (!discoverMsg) return "";
@@ -970,33 +875,6 @@ function McpServerPanel({
     const timer = setTimeout(() => setDiscoverMsg(null), 5000);
     return () => clearTimeout(timer);
   }, [discoverMsg]);
-
-  useEffect(() => {
-    setUnityOfficialScan(null);
-    return () => unityScanController.current?.abort();
-  }, [workspace, unityOfficialMcpEnabled]);
-
-  const handleCheckCli = useCallback(async () => {
-    const request = ++cliRequest.current;
-    setCliActivity("checking");
-    setCliNotice(null);
-    setCliStatus(null);
-    try {
-      const status = await checkUnityCliUpdate();
-      if (cliRequest.current === request) setCliStatus(status);
-    } catch (error) {
-      if (cliRequest.current === request) setCliNotice({ kind: "error", action: "check",
-        message: (error instanceof Error ? error.message : String(error)).slice(0, 320) });
-    } finally {
-      if (cliRequest.current === request) setCliActivity(null);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (unityOfficialMcpEnabled) void handleCheckCli();
-    else setCliActivity(null);
-    return () => { cliRequest.current += 1; };
-  }, [unityOfficialMcpEnabled, handleCheckCli]);
 
   useEffect(() => {
     const activeNames = new Set(mcpServers.map((server) => server.name));
@@ -1116,68 +994,15 @@ function McpServerPanel({
     }
   };
 
-  const scanOfficialMcp = async () => {
-    const controller = new AbortController();
-    unityScanController.current = controller;
-    setUnityOfficialScan({ workspace, phase: "testing" });
-    try {
-      const { tools } = await scanWorkspaceUnityOfficialMcp(workspace, controller.signal);
-      if (!controller.signal.aborted) setUnityOfficialScan({ workspace, phase: "success", tools });
-    } catch (error) {
-      if (controller.signal.aborted) return;
-      const [code, detail] = (error instanceof Error ? error.message : String(error)).split(": ", 2);
-      const message = {
-        UNITY_OFFICIAL_MCP_WORKSPACE_REQUIRED: copy.unityOfficialMcpWorkspaceRequired,
-        UNITY_OFFICIAL_MCP_PROJECT_MISMATCH: copy.unityOfficialMcpProjectMismatch,
-        UNITY_OFFICIAL_MCP_EDITOR_UNAVAILABLE: copy.unityOfficialMcpEditorUnavailable,
-        UNITY_OFFICIAL_MCP_EDITOR_STARTING: copy.unityOfficialMcpEditorStarting,
-        UNITY_OFFICIAL_MCP_PIPELINE_MISSING: copy.unityOfficialMcpPipelineMissing,
-        UNITY_OFFICIAL_MCP_PIPELINE_UNAVAILABLE: copy.unityOfficialMcpPipelineUnavailable,
-        UNITY_CLI_UNAVAILABLE: copy.unityOfficialMcpCliUnavailable,
-        UNITY_OFFICIAL_MCP_CLI_TOO_OLD: detail && copy.unityOfficialMcpCliTooOld(detail),
-      }[code] || copy.unityOfficialMcpScanFailed(/^[A-Z0-9_]+$/.test(code) ? code : "MCP_UNAVAILABLE");
-      const installCommand = code === "UNITY_OFFICIAL_MCP_PIPELINE_MISSING"
-        ? `unity pipeline install --project-path '${workspace.replace(/'/g, /^[a-z]:|^\\\\/i.test(workspace) ? "''" : "'\\''")}'`
-        : undefined;
-      setUnityOfficialScan({ workspace, phase: "error", message, installCommand });
-      console.warn("[MCP] Unity Official MCP scan failed", { code });
-    } finally {
-      if (unityScanController.current === controller) unityScanController.current = null;
-    }
-  };
-
-  const handleUpdateCli = async () => {
-    if (!canUpdateCli || cliActivity || isDiscovering) return;
-    const request = ++cliRequest.current;
-    setCliActivity("updating");
-    setCliNotice(null);
-    try {
-      const updated = await applyUnityCliUpdate(cliStatus);
-      if (cliRequest.current !== request) return;
-      setCliStatus(updated);
-      if (updated.packageManagerCommand) return;
-      setCliNotice({ kind: "updated", version: updated.currentVersion });
-      if (workspace && scanWorkspace.current === workspace) await scanOfficialMcp();
-    } catch (error) {
-      if (cliRequest.current === request) setCliNotice({ kind: "error", action: "update",
-        message: (error instanceof Error ? error.message : String(error)).slice(0, 320) });
-    } finally {
-      if (cliRequest.current === request) setCliActivity(null);
-    }
-  };
-
   const handleDiscover = async () => {
-    if (!hasEnabledManual && !unityOfficialMcpEnabled) {
+    if (!hasEnabledManual) {
       setDiscoverMsg({ kind: "noServers", type: "info" });
       return;
     }
     setIsDiscovering(true);
     setDiscoverMsg(null);
     try {
-      await Promise.all([
-        hasEnabledManual && scanManualMcp(),
-        unityOfficialMcpEnabled && scanOfficialMcp(),
-      ]);
+      await scanManualMcp();
     } finally {
       setIsDiscovering(false);
     }
@@ -1308,7 +1133,7 @@ function McpServerPanel({
         <div className="flex shrink-0 items-center gap-2">
           <button
             onClick={handleDiscover}
-            disabled={isDiscovering || cliActivity === "updating"}
+            disabled={isDiscovering}
             className="h-8 px-3 text-[12px] font-medium bg-[var(--surface-2)] text-[var(--surface-text)] hover:bg-[var(--surface-1)] border border-[var(--surface-border)] rounded-md transition-colors disabled:opacity-50"
           >
             {isDiscovering ? copy.mcpScanning : copy.mcpScanTools}
@@ -1466,77 +1291,6 @@ function McpServerPanel({
         {copy.mcpDescription}
       </p>
 
-      <div className="bg-[#000000] border border-[#27272a] rounded-lg p-4 space-y-3">
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <div className="text-[13px] font-bold text-[#e4e4e7]">{copy.unityOfficialMcp}</div>
-            <p className="mt-1 text-[11px] text-[#71717a]">{copy.unityOfficialMcpDetail}</p>
-          </div>
-          <ToggleSwitch
-            aria-label={copy.unityOfficialMcp}
-            checked={unityOfficialMcpEnabled}
-            disabled={cliActivity === "updating"}
-            onCheckedChange={onUnityOfficialMcpChange}
-          />
-        </div>
-        {unityOfficialMcpEnabled && (workspaces.length > 0 ? (
-          <div className="space-y-1">
-            <label htmlFor="unity-official-mcp-workspace" className="block text-[12px] text-[#a1a1aa]">{copy.unityOfficialMcpWorkspace}</label>
-            <select
-              id="unity-official-mcp-workspace"
-              className={settingsSelectClass}
-              title={workspace}
-              value={workspace}
-              disabled={cliActivity === "updating"}
-              onChange={(event) => setRequestedWorkspace(event.target.value)}
-            >
-              <option value="" disabled>{copy.unityOfficialMcpSelectWorkspace}</option>
-              {workspaces.map((entry) => <option key={entry.path} value={entry.path}>{entry.name} · {entry.path}</option>)}
-            </select>
-          </div>
-        ) : <p className="text-[11px] text-[#a1a1aa]">{copy.unityOfficialMcpNoWorkspaces}</p>)}
-        {officialScan && (
-          <>
-            <p role="status" data-testid="unity-official-mcp-scan-status" className={`text-[11px] ${officialScan.phase === "success"
-              ? "text-[#86d9a3]" : officialScan.phase === "error" ? "text-[#f48771]" : "text-[#a1a1aa]"}`}>
-              {officialScan.phase === "success" ? copy.mcpTestSuccess(officialScan.tools.length)
-                : officialScan.phase === "error" ? officialScan.message : copy.unityOfficialMcpScanning}
-            </p>
-            {officialScan.phase === "error" && officialScan.installCommand && (
-              <code data-testid="unity-pipeline-install-command" className="block break-all text-[11px] text-[#e4e4e7]">
-                {officialScan.installCommand}
-              </code>
-            )}
-          </>
-        )}
-        {unityOfficialMcpEnabled && (
-          <div className="space-y-2 border-t border-[#27272a] pt-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p role="status" data-testid="unity-cli-update-status" className={`text-[11px] ${cliNotice?.kind === "error" ? "text-[#f48771]" : "text-[#a1a1aa]"}`}>
-                {cliStatusText}
-              </p>
-              <div className="flex flex-wrap gap-2">
-                <button type="button" onClick={handleCheckCli} disabled={!!cliActivity}
-                  className="rounded-md border border-[#27272a] bg-[#18181b] px-3 py-1.5 text-[12px] text-[#e4e4e7] disabled:opacity-50">
-                  {copy.unityCliCheckUpdate}
-                </button>
-                {canUpdateCli && (
-                  <button type="button" onClick={handleUpdateCli} disabled={!!cliActivity || isDiscovering}
-                    className="rounded-md theme-bg theme-bg-hover px-3 py-1.5 text-[12px] font-bold text-white disabled:opacity-50">
-                    {copy.unityCliUpdate}
-                  </button>
-                )}
-              </div>
-            </div>
-            {cliStatus?.packageManagerCommand && (cliStatus.updateAvailable || !cliStatus.latestVersion) && (
-              <p className="text-[11px] text-[#a1a1aa]">{copy.unityCliManagedUpdate}{" "}
-                <code className="text-[#e4e4e7]">{cliStatus.packageManagerCommand}</code>
-              </p>
-            )}
-          </div>
-        )}
-      </div>
-
       {/* ── Server list ────────────────────────────────────── */}
       <div className="space-y-2">
         {mcpServers.length === 0 ? (
@@ -1664,13 +1418,13 @@ function McpServerPanel({
       )}
 
       {/* ── Discovered tools ───────────────────────────────── */}
-      {discoveredTools.length > 0 && (
+      {mcpDiscoveredTools.length > 0 && (
         <div className="space-y-2">
-          <p className="text-[12px] font-bold text-[#a1a1aa] uppercase tracking-wider">{copy.discoveredTools} ({discoveredTools.length})</p>
+          <p className="text-[12px] font-bold text-[#a1a1aa] uppercase tracking-wider">{copy.discoveredTools} ({mcpDiscoveredTools.length})</p>
           <div className="bg-[#000000] border border-[#27272a] rounded-lg divide-y divide-[#18181b] max-h-[200px] overflow-y-auto">
-            {discoveredTools.map((tool) => {
+            {mcpDiscoveredTools.map((tool) => {
               const origin = getMcpToolOrigin(tool);
-              const serverName = origin?.connector === "unity_official" ? copy.unityOfficialMcp : origin?.serverName;
+              const serverName = origin?.serverName;
               return (
                 <div key={`${origin?.serverUrl || ""}:${origin?.serverName || ""}:${tool.name}`} className="px-4 py-2.5">
                   <div className="flex items-center gap-2">
@@ -4136,6 +3890,7 @@ export default function SettingsModal({
             <button data-testid="settings-tab-local" onClick={() => setSettingsTab('local')} className={`text-left px-4 py-2.5 text-[13px] font-medium rounded-md transition-colors ${settingsTab === 'local' ? 'theme-bg shadow-sm' : 'text-[#a1a1aa] hover:text-[#e4e4e7] hover:bg-[#18181b]'}`}>{t.localSetup}</button>
             <button data-testid="settings-tab-cloud" onClick={() => setSettingsTab('cloud')} className={`text-left px-4 py-2.5 text-[13px] font-medium rounded-md transition-colors ${settingsTab === 'cloud' ? 'theme-bg shadow-sm' : 'text-[#a1a1aa] hover:text-[#e4e4e7] hover:bg-[#18181b]'}`}>{t.cloudSetup}</button>
             <button data-testid="settings-tab-context" onClick={() => setSettingsTab('context')} className={`text-left px-4 py-2.5 text-[13px] font-medium rounded-md transition-colors ${settingsTab === 'context' ? 'theme-bg shadow-sm' : 'text-[#a1a1aa] hover:text-[#e4e4e7] hover:bg-[#18181b]'}`}>{t.contextSetup}</button>
+            <button data-testid="settings-tab-unity" onClick={() => setSettingsTab('unity')} className={`text-left px-4 py-2.5 text-[13px] font-medium rounded-md transition-colors ${settingsTab === 'unity' ? 'theme-bg shadow-sm' : 'text-[#a1a1aa] hover:text-[#e4e4e7] hover:bg-[#18181b]'}`}>{unityIntegrationTitle[language]}</button>
             <button data-testid="settings-tab-mcp" onClick={() => setSettingsTab('mcp')} className={`text-left px-4 py-2.5 text-[13px] font-medium rounded-md transition-colors ${settingsTab === 'mcp' ? 'theme-bg shadow-sm' : 'text-[#a1a1aa] hover:text-[#e4e4e7] hover:bg-[#18181b]'}`}>{copy.mcpServerTitle}</button>
             <button data-testid="settings-tab-im" onClick={() => setSettingsTab('im')} className={`text-left px-4 py-2.5 text-[13px] font-medium rounded-md transition-colors ${settingsTab === 'im' ? 'theme-bg shadow-sm' : 'text-[#a1a1aa] hover:text-[#e4e4e7] hover:bg-[#18181b]'}`}>{t.imAdapters}</button>
             <button data-testid="settings-tab-data" onClick={() => setSettingsTab('data')} className={`text-left px-4 py-2.5 text-[13px] font-medium rounded-md transition-colors ${settingsTab === 'data' ? 'theme-bg shadow-sm' : 'text-[#a1a1aa] hover:text-[#e4e4e7] hover:bg-[#18181b]'}`}>{t.dataManagement}</button>
@@ -4489,10 +4244,14 @@ export default function SettingsModal({
             {/* CONTEXT / COMPRESSION SETTINGS */}
             {settingsTab === 'context' && contextTabContent}
 
+            {settingsTab === 'unity' && <UnityIntegrationSettings
+              language={language}
+              mcpEnabled={config.unityOfficialMcpEnabled === true}
+              onMcpEnabledChange={enabled => setConfig({ unityOfficialMcpEnabled: enabled })}
+            />}
+
             {/* MCP SERVER SETTINGS */}
             {settingsTab === 'mcp' && <McpServerPanel
-              unityOfficialMcpEnabled={config.unityOfficialMcpEnabled === true}
-              onUnityOfficialMcpChange={enabled => setConfig({ unityOfficialMcpEnabled: enabled })}
               mcpServers={mcpServers}
               setMcpServers={setMcpServers}
               mcpDiscoveredTools={mcpDiscoveredTools}

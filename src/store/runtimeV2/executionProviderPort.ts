@@ -104,6 +104,7 @@ export function createRuntimeV2ProviderPort(
       const preparedAnswer = preparedChatAnswer;
       preparedChatAnswer = undefined;
       const allowedToolNames = tools.map((tool) => tool.function.name);
+      input.live.advertisedToolNames = new Set(allowedToolNames);
       const requestDeadlineAt = runtimeV2ExecutionProviderDeadlineAt(
         Date.now(),
         input.lifecycleDeadlineAt,

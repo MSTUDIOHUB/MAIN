@@ -1,6 +1,7 @@
 import {
   bindWorkspaceUnityCliConsole, bindWorkspaceUnityOfficialMcp, normalizeMcpWorkspace, probeWorkspaceUnityCliConsole,
-  withoutWorkspaceUnityOfficialMcp, workspaceEditorObservationTools, type WorkspaceMcpSnapshot,
+  withoutWorkspaceUnityOfficialMcp, workspaceEditorObservationTools, unityCliProbeIssue, unityOfficialMcpProbeIssue,
+  type WorkspaceMcpSnapshot,
 } from "../../lib/workspaceMcp";
 import { UNITY_CONSOLE_TOOL_NAMES, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
@@ -55,15 +56,22 @@ export async function recoverRuntimeV2UnityConsole(
   const official = failedTool === UNITY_OFFICIAL_MCP_CONSOLE_TOOL;
   const prior = official ? snapshot?.unityOfficialMcp : snapshot?.unityCliConsole;
   if (!snapshot || !prior || signal.aborted) return undefined;
-  const base = official ? withoutWorkspaceUnityOfficialMcp(snapshot) : Object.freeze({ ...snapshot, unityCliConsole: undefined });
+  const disconnected = reason.includes(official ? "UNITY_OFFICIAL_MCP_EDITOR_UNAVAILABLE" : "UNITY_CONSOLE_EDITOR_UNAVAILABLE");
+  // Both bindings address the same PID. Neither survives an Editor restart.
+  const base: WorkspaceMcpSnapshot = disconnected
+    ? Object.freeze({ ...withoutWorkspaceUnityOfficialMcp(snapshot), unityCliCatalog: undefined, unityCliConsole: undefined,
+        unityCliIssue: "not_connected", unityOfficialMcpIssue: snapshot.unityOfficialMcp ? "not_connected" : snapshot.unityOfficialMcpIssue })
+    : official
+      ? Object.freeze({ ...withoutWorkspaceUnityOfficialMcp(snapshot), unityOfficialMcpIssue: unityOfficialMcpProbeIssue(reason) })
+      : Object.freeze({ ...snapshot, unityCliConsole: undefined, unityCliIssue: unityCliProbeIssue(reason) });
   let fallback: WorkspaceMcpSnapshot | undefined;
-  if (official && reason.includes("UNITY_OFFICIAL_MCP_EDITOR_UNAVAILABLE") && ports.get().config.unityOfficialMcpEnabled) {
+  if (official && disconnected && ports.get().config.unityOfficialMcpEnabled) {
     const rebound = await bindWorkspaceUnityOfficialMcp(base, prior.editorVersion,
       AbortSignal.any([signal, AbortSignal.timeout(10_000)])).catch(() => undefined);
     if (rebound?.unityOfficialMcp && rebound.unityOfficialMcp.editorPid !== prior.editorPid &&
         ports.get().config.unityOfficialMcpEnabled) fallback = rebound;
   }
-  if (!fallback && !signal.aborted && (official || reason.includes("UNITY_CONSOLE_EDITOR_UNAVAILABLE"))) {
+  if (!fallback && !signal.aborted && (official || disconnected)) {
     const rebound = await bindWorkspaceUnityCliConsole(base, prior.editorVersion,
       (workspace, version) => probeWorkspaceUnityCliConsole(workspace, version, signal));
     if (official || (rebound.unityCliConsole && rebound.unityCliConsole.editorPid !== prior.editorPid)) fallback = rebound;

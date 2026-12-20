@@ -24,6 +24,7 @@ import {
   WORKSPACE_SESSION_WRITE_TOOL_NAMES,
 } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { filterToCoreAndUnlockedTools, TOOL_SEARCH_TOOL_NAME } from "../../lib/toolSearch";
+import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
 import {
@@ -276,6 +277,10 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       collaboration.has(name);
   });
 
+  const editor = input.ports.live && runtimeV2WorkspaceMcpSnapshot(input.ports);
+  const directCli = editor?.unityCliCatalog && executeCandidates.some(tool => tool.function.name === "run_command");
+  const deferMcpActivation = (directCli || editor?.unityCliIssue) &&
+    executeCandidates.some(tool => tool.function.name === TOOL_SEARCH_TOOL_NAME);
   const contract = deriveRuntimeV2ExecutionContract(aggregate);
   const contractDeleteTargets = contract
     ? [...new Set(contract.changes.filter(change => change.operation === "delete").flatMap(change => change.targets))]
@@ -288,7 +293,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
       ...globalNetworkTools, ...activeKnowledgeTools,
       ...visibleObservations, ...executeCandidates.map(tool => tool.function.name).filter(isMcpEffect),
-      ...(executeCandidates.some(tool => tool.function.name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) ? [ENABLE_UNITY_OFFICIAL_MCP_TOOL] : []),
+      ...(!deferMcpActivation && executeCandidates.some(tool => tool.function.name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) ? [ENABLE_UNITY_OFFICIAL_MCP_TOOL] : []),
       ...(unitySceneApproved ? [UNITY_CREATE_SCENE_TOOL] : [])]),
   });
   const contractMutationTargets = runtimeV2ExecutionContractMutationTargets(contract);
@@ -303,6 +308,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       const hints = [
         deferred(RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) && "record_execution_contract defines checks and changes for staged delegation",
         deferred(ASK_USER_QUESTIONS) && "ask_user_questions resolves user decisions",
+        directCli && "connected Unity CLI commands searchable by name or function without rescanning",
+        deferred(ENABLE_UNITY_OFFICIAL_MCP_TOOL) && "Unity Official MCP activation with approval",
       ].filter(Boolean);
       if (!hints.length) return definition;
       return { ...definition, function: { ...definition.function,
