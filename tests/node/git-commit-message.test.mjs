@@ -60,6 +60,8 @@ const {
   sanitizeGitCommitMessage,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/gitCommitMessage.ts"));
 
+const { buildLineDiff } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/diff.ts"));
+
 const baseStatus = {
   changedFiles: 2,
   insertions: 10,
@@ -183,25 +185,63 @@ feat: update sidebar UI
     sanitizeGitCommitMessage("feat: format output\n\n- Update `Sidebar.tsx` and **gitCommitMessage.ts**"),
     "feat: format output\n\n- Update Sidebar.tsx and gitCommitMessage.ts"
   );
+
+  // Test inline <think> / <thinking> stripping and last <commit_message> extraction
+  const thinkTagInput = [
+    "<think>",
+    "feat(fake): draft that should be ignored",
+    "</think>",
+    "<commit_message>",
+    "fix(auth): prevent stale token reuse",
+    "- Refresh expired OAuth credentials before retrying",
+    "</commit_message>",
+  ].join("\n");
+  assert.equal(
+    sanitizeGitCommitMessage(thinkTagInput),
+    "fix(auth): prevent stale token reuse\n\n- Refresh expired OAuth credentials before retrying",
+  );
+
+  const thinkWithoutCommitTag = [
+    "<thinking>Analyzing changed lines...</thinking>",
+    "refactor(diff): split large files by unique anchors",
+    "- Keep localized hunks compact for long source files",
+  ].join("\n");
+  assert.equal(
+    sanitizeGitCommitMessage(thinkWithoutCommitTag),
+    "refactor(diff): split large files by unique anchors\n\n- Keep localized hunks compact for long source files",
+  );
+
+  const repeatedTagInput = [
+    "Drafting inside <commit_message>chore: ignore me</commit_message> then finalizing:",
+    "<commit_message>",
+    "fix(git): handle unstaged deletions accurately",
+    "",
+    "- Inspect both porcelain status columns before classifying files",
+    "</commit_message>",
+  ].join("\n");
+  assert.equal(
+    sanitizeGitCommitMessage(repeatedTagInput),
+    "fix(git): handle unstaged deletions accurately\n\n- Inspect both porcelain status columns before classifying files",
+  );
 });
 
-test("buildFallbackGitCommitMessage covers status groups", () => {
+test("buildFallbackGitCommitMessage stays project-agnostic and truthful", () => {
   const zhMessage = buildFallbackGitCommitMessage([
-      { path: "src/components/Sidebar.tsx", status: "M", old: "", new: "", existed: true, fullFile: true },
-      { path: "src/lib/gitCommitMessage.ts", status: "M", old: "", new: "", existed: true, fullFile: true },
-    ], "zh", baseStatus);
-  assert.equal(zhMessage.split("\n")[0], "更新 Git 提交体验");
-  assert.match(zhMessage, /提交信息生成/);
-  assert.match(zhMessage, /Git 菜单/);
-  assert.doesNotMatch(zhMessage, /覆盖 \d+ 个文件|src\/|`|新增\/调整|移除\/替换/);
+    { path: "src/components/Sidebar.tsx", status: "M", old: "", new: "", existed: true, fullFile: true },
+    { path: "src/lib/gitCommitMessage.ts", status: "M", old: "", new: "", existed: true, fullFile: true },
+  ], "zh", baseStatus);
+  assert.equal(zhMessage.split("\n")[0], "更新 Sidebar、gitCommitMessage");
+  assert.match(zhMessage, /Sidebar/);
+  assert.match(zhMessage, /gitCommitMessage/);
+  assert.doesNotMatch(zhMessage, /更新 Git 提交体验|优化 Git 菜单|提交信息生成改为摘要式|覆盖 \d+ 个文件|`|新增\/调整|移除\/替换/);
 
   const addedMessage = buildFallbackGitCommitMessage(
     [{ path: "src/lib/gitDiff.ts", status: "A", old: "", new: "export const diff = true;", existed: false, fullFile: true }],
     "en",
     baseStatus,
   );
-  assert.equal(addedMessage.split("\n")[0], "Add git diff preview");
-  assert.match(addedMessage, /Update app logic/);
+  assert.equal(addedMessage.split("\n")[0], "Add gitDiff");
+  assert.match(addedMessage, /Add gitDiff/);
   assert.doesNotMatch(addedMessage, /export const|`|src\/lib\/gitDiff/);
 
   const deletedMessage = buildFallbackGitCommitMessage(
@@ -209,8 +249,8 @@ test("buildFallbackGitCommitMessage covers status groups", () => {
     "en",
     baseStatus,
   );
-  assert.equal(deletedMessage.split("\n")[0], "Remove Old");
-  assert.match(deletedMessage, /Update app logic/);
+  assert.equal(deletedMessage.split("\n")[0], "Remove old");
+  assert.match(deletedMessage, /Remove old/);
   assert.doesNotMatch(deletedMessage, /export const|removes\/replaces|`/);
 
   const untrackedMessage = buildFallbackGitCommitMessage(
@@ -218,8 +258,8 @@ test("buildFallbackGitCommitMessage covers status groups", () => {
     "zh",
     baseStatus,
   );
-  assert.equal(untrackedMessage.split("\n")[0], "新增 notes");
-  assert.match(untrackedMessage, /汇总项目文件的主要变更/);
+  assert.equal(untrackedMessage.split("\n")[0], "新增 todo");
+  assert.match(untrackedMessage, /新增 todo 相关文件/);
 
   const mixedMessage = buildFallbackGitCommitMessage([
     { path: "docs/main-manual/overview.md", status: "M", old: "old manual", new: "new manual", existed: true, fullFile: true },
@@ -229,12 +269,10 @@ test("buildFallbackGitCommitMessage covers status groups", () => {
     { path: "src/components/ThemeStyles.tsx", status: "M", old: "old theme", new: "new theme", existed: true, fullFile: true },
     { path: "tests/node/git-commit-message.test.mjs", status: "M", old: "old test", new: "new test", existed: true, fullFile: true },
   ], "zh", { changedFiles: 6, insertions: 120, deletions: 40 });
-  assert.equal(mixedMessage.split("\n")[0], "更新 MAIN 手册与 Git 提交体验");
-  assert.match(mixedMessage, /精简 MAIN 手册内容并补充截图资源/);
-  assert.match(mixedMessage, /提交信息生成/);
-  assert.match(mixedMessage, /Git 菜单/);
-  assert.match(mixedMessage, /主题样式/);
-  assert.doesNotMatch(mixedMessage, /覆盖 \d+ 个文件|行新增|行删除|docs\/main-manual|`|新增\/调整|移除\/替换/);
+  assert.equal(mixedMessage.split("\n")[0], "更新 docs、Sidebar");
+  assert.match(mixedMessage, /更新 docs/);
+  assert.match(mixedMessage, /新增 main-workbench/);
+  assert.doesNotMatch(mixedMessage, /精简 MAIN 手册内容并补充截图资源|更新 MAIN 手册与 Git 提交体验|覆盖 \d+ 个文件|行新增|行删除|`/);
 });
 
 test("generateGitCommitMessage prefers detailed model output and rejects thin output", async () => {
@@ -302,9 +340,8 @@ test("generateGitCommitMessage prefers detailed model output and rejects thin ou
     requestJson: async () => ({ choices: [{ message: { content: "Commit message: Update sidebar git menu" } }] }),
   });
   assert.equal(thinModel.source, "fallback");
-  assert.equal(thinModel.message.split("\n")[0], "Update Git commit workflow");
-  assert.match(thinModel.message, /generated commit messages|commit message generation/);
-  assert.match(thinModel.message, /Git menu/);
+  assert.equal(thinModel.fallbackReason, "invalid_model_output");
+  assert.equal(thinModel.message.split("\n")[0], "Update Sidebar and gitCommitMessage");
   assert.doesNotMatch(thinModel.message, /src\/|`|adds\/updates|removes\/replaces/);
 
   const fallback = await generateGitCommitMessage({
@@ -316,10 +353,213 @@ test("generateGitCommitMessage prefers detailed model output and rejects thin ou
     requestJson: async () => { throw new Error("offline"); },
   });
   assert.equal(fallback.source, "fallback");
-  assert.equal(fallback.message.split("\n")[0], "更新 Git 提交体验");
-  assert.match(fallback.message, /提交信息生成/);
-  assert.match(fallback.message, /Git 菜单/);
-  assert.doesNotMatch(fallback.message, /覆盖 \d+ 个文件|src\/|`|新增\/调整|移除\/替换/);
+  assert.equal(fallback.fallbackReason, "offline");
+  assert.equal(fallback.message.split("\n")[0], "更新 Sidebar、gitCommitMessage");
+  assert.doesNotMatch(fallback.message, /更新 Git 提交体验|覆盖 \d+ 个文件|src\/|`|新增\/调整|移除\/替换/);
+});
+
+test("generateGitCommitMessage accepts concise Chinese output without English filenames", async () => {
+  const entries = Array.from({ length: 5 }, (_, idx) => ({
+    path: `src/feature/module${idx}.ts`,
+    status: "M",
+    old: `export const v = ${idx};`,
+    new: `export const v = ${idx + 1};`,
+    existed: true,
+    fullFile: true,
+  }));
+  const generated = await generateGitCommitMessage({
+    config: {
+      activeProfile: "cloud",
+      cloud: {
+        protocol: "openai",
+        apiFormat: "chat_completions",
+        provider: "OpenAI",
+        endpoint: "https://api.openai.test/v1",
+        model: "commit-model",
+        apiKey: "test",
+      },
+    },
+    language: "zh",
+    workspace: "/tmp/repo",
+    status: { changedFiles: 5, insertions: 5, deletions: 5 },
+    entries,
+    requestJson: async () => commitModelResponse([
+      "<commit_message>",
+      "feat(settings): 统一侧栏弹层样式",
+      "",
+      "- 对齐系统设置的卡片与表单视觉",
+      "- 优化提交摘要的中文输出校验",
+      "</commit_message>",
+    ].join("\n")),
+  });
+
+  assert.equal(generated.source, "model");
+  assert.match(generated.message, /统一侧栏弹层样式/);
+  assert.match(generated.message, /对齐系统设置的卡片与表单视觉/);
+});
+
+test("oMLX local requests disable thinking and ChatGPT OAuth Responses enables streaming", async () => {
+  let omlxBody = null;
+  const omlxResult = await generateGitCommitMessage({
+    config: {
+      activeProfile: "local",
+      local: {
+        provider: "OMLX",
+        endpoint: "http://127.0.0.1:8000/v1",
+        model: "Qwen3.6-35B-A3B-6bit",
+        apiKey: "test",
+      },
+    },
+    language: "zh",
+    workspace: "/tmp/repo",
+    status: { changedFiles: 1, insertions: 1, deletions: 1 },
+    entries: [{ path: "src/app.ts", status: "M", old: "a", new: "b", existed: true, fullFile: true }],
+    requestJson: async (request) => {
+      omlxBody = request.body;
+      return commitModelResponse("<commit_message>\nfix(app): 修正状态初始化\n\n- 更新默认状态赋值避免空值\n</commit_message>");
+    },
+  });
+  assert.equal(omlxResult.source, "model");
+  assert.equal(omlxBody.thinking_budget, 0);
+  assert.deepEqual(omlxBody.chat_template_kwargs, { enable_thinking: false });
+  assert.equal(omlxBody.max_tokens, 1200);
+
+  let oauthBody = null;
+  const oauthResult = await generateGitCommitMessage({
+    config: {
+      activeProfile: "cloud",
+      cloudExperimentalLoginEnabled: true,
+      cloud: {
+        protocol: "openai",
+        apiFormat: "responses",
+        provider: "OpenAI",
+        endpoint: "https://chatgpt.com/backend-api/codex",
+        model: "gpt-5-codex",
+        auth: { mode: "openai_chatgpt_oauth", tokenRef: "token-1" },
+      },
+    },
+    language: "en",
+    workspace: "/tmp/repo",
+    status: { changedFiles: 1, insertions: 1, deletions: 1 },
+    entries: [{ path: "src/app.ts", status: "M", old: "a", new: "b", existed: true, fullFile: true }],
+    requestJson: async (request) => {
+      oauthBody = request.body;
+      return { output_text: "<commit_message>\nfix(app): correct initial state\n\n- Ensure default state value avoids nulls\n</commit_message>" };
+    },
+  });
+  assert.equal(oauthResult.source, "model");
+  assert.equal(oauthBody.stream, true);
+  assert.equal(oauthBody.store, false);
+  assert.equal(oauthBody.user_prompt_id, "main-commit-message");
+});
+
+test("buildLineDiff splits large files with distant localized edits and omits lockfile diffs", async () => {
+  const lines = Array.from({ length: 4_000 }, (_, i) => `const line_${i} = ${i};`);
+  const nextLines = [...lines];
+  nextLines[9] = "const line_9 = 'changed_top';";
+  nextLines[3_989] = "const line_3989 = 'changed_bottom';";
+  const oldText = lines.join("\n");
+  const newText = nextLines.join("\n");
+
+  const diffLines = buildLineDiff(oldText, newText);
+  const removed = diffLines.filter((line) => line.type === "removed").length;
+  const added = diffLines.filter((line) => line.type === "added").length;
+  assert.equal(removed, 2);
+  assert.equal(added, 2);
+
+  let requestCount = 0;
+  let userPrompt = "";
+  const generated = await generateGitCommitMessage({
+    config: {
+      activeProfile: "cloud",
+      cloud: {
+        protocol: "openai",
+        apiFormat: "chat_completions",
+        provider: "OpenAI",
+        endpoint: "https://api.openai.test/v1",
+        model: "commit-model",
+        apiKey: "test",
+      },
+    },
+    language: "en",
+    workspace: "/tmp/repo",
+    status: { changedFiles: 2, insertions: 2, deletions: 2 },
+    entries: [
+      { path: "src/huge.ts", status: "M", old: oldText, new: newText, existed: true, fullFile: true },
+      { path: "package-lock.json", status: "M", old: "{}", new: `{"big":"${"x".repeat(50_000)}"}`, existed: true, fullFile: true },
+    ],
+    requestJson: async (request) => {
+      requestCount += 1;
+      userPrompt = String(request.body.messages.at(-1)?.content || "");
+      return commitModelResponse([
+        "<commit_message>",
+        "fix(huge): update boundary constants",
+        "",
+        "- Adjust top and bottom constants without altering surrounding logic",
+        "</commit_message>",
+      ].join("\n"));
+    },
+  });
+
+  assert.equal(generated.source, "model");
+  assert.equal(requestCount, 1);
+  assert.match(userPrompt, /package-lock\.json \(lockfile\/generated, diff omitted\)/);
+  assert.doesNotMatch(userPrompt, /### File: package-lock\.json/);
+  assert.match(userPrompt, /changed_top/);
+  assert.match(userPrompt, /changed_bottom/);
+});
+
+test("empty content with reasoning salvages commit tag or reports fallback reason, and missing config reports no_model_configured", async () => {
+  const config = {
+    activeProfile: "local",
+    local: {
+      provider: "OMLX",
+      endpoint: "http://127.0.0.1:8000/v1",
+      model: "Qwen3.6-35B-A3B-6bit",
+    },
+  };
+  const entries = [{ path: "src/a.ts", status: "M", old: "a", new: "b", existed: true, fullFile: true }];
+
+  const salvaged = await generateGitCommitMessage({
+    config,
+    language: "en",
+    workspace: "/tmp/repo",
+    status: { changedFiles: 1, insertions: 1, deletions: 1 },
+    entries,
+    requestJson: async () => ({
+      choices: [{
+        message: {
+          content: "",
+          reasoning_content: "Drafting...\n<commit_message>\nfix(a): adjust exported flag\n\n- Flip default value for flag in module a\n</commit_message>",
+        },
+      }],
+    }),
+  });
+  assert.equal(salvaged.source, "model");
+  assert.match(salvaged.message, /fix\(a\): adjust exported flag/);
+
+  const exhausted = await generateGitCommitMessage({
+    config,
+    language: "en",
+    workspace: "/tmp/repo",
+    status: { changedFiles: 1, insertions: 1, deletions: 1 },
+    entries,
+    requestJson: async () => ({
+      choices: [{ message: { content: "", reasoning_content: "still thinking forever..." } }],
+    }),
+  });
+  assert.equal(exhausted.source, "fallback");
+  assert.match(exhausted.fallbackReason || "", /reasoning tokens/);
+
+  const unconfigured = await generateGitCommitMessage({
+    config: { activeProfile: "cloud", cloud: { endpoint: "", model: "" } },
+    language: "zh",
+    workspace: "/tmp/repo",
+    status: { changedFiles: 1, insertions: 1, deletions: 1 },
+    entries,
+  });
+  assert.equal(unconfigured.source, "fallback");
+  assert.equal(unconfigured.fallbackReason, "no_model_configured");
 });
 
 test("commit summary concurrency is provider-aware and supports bounded overrides", () => {
@@ -372,7 +612,7 @@ test("large local diffs cap model requests and preserve representative summary o
       requestCount += 1;
       const messages = request.body.messages || [];
       const system = String(messages[0]?.content || "");
-      if (/Summarize the changes in the provided git diff chunk/i.test(system)) {
+      if (/Summarize the concrete code, behavior, or UI changes in this git diff chunk/i.test(system)) {
         const sequence = chunkSequence++;
         await new Promise((resolve) => setTimeout(resolve, (4 - sequence) * 3));
         return commitModelResponse(`ordered-summary-${sequence}`);
@@ -387,7 +627,9 @@ test("large local diffs cap model requests and preserve representative summary o
   assert.equal(chunkSequence, 4);
   assert.ok(finalCombinedSummary.indexOf("ordered-summary-0") < finalCombinedSummary.indexOf("ordered-summary-1"));
   assert.ok(finalCombinedSummary.indexOf("ordered-summary-1") < finalCombinedSummary.indexOf("ordered-summary-2"));
+  assert.match(finalCombinedSummary, /Changed files:/);
   assert.match(finalCombinedSummary, /additional diff chunks were not sent as individual model requests/);
+  assert.doesNotMatch(finalCombinedSummary, /Local aggregation coverage|更新 |调整 /);
 });
 
 test("concurrent local commit generations share one provider capacity pool", async () => {
@@ -409,7 +651,7 @@ test("concurrent local commit generations share one provider capacity pool", asy
     inFlight -= 1;
     const messages = request.body.messages || [];
     const system = String(messages[0]?.content || "");
-    return /Summarize the changes in the provided git diff chunk/i.test(system)
+    return /Summarize the concrete code, behavior, or UI changes in this git diff chunk/i.test(system)
       ? commitModelResponse("bounded local summary")
       : commitModelResponse(detailedCommitResponse);
   };

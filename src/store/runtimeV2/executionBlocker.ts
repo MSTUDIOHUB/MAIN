@@ -284,7 +284,9 @@ export function projectRuntimeV2ExecutionBlocker(input: { aggregate: TurnAggrega
 }
 
 /** Exact control entry: durable decision precedes dispatch, no resolver closure. */
-const pendingDecisions = new WeakMap<() => any, Set<string>>();
+// Desktop and paired clients have distinct Store getters, but resolve the
+// same immutable pending request. Serialize on the request they both saw.
+const pendingDecisions = new WeakMap<object, Set<string>>();
 export async function resolveRuntimeV2ExecutionBlocker(input: {
   get: () => any; set: (value: any) => void;
   identity: UserChoiceResolutionIdentity; choice: string; source?: "editor_reconnected"; sessionEpoch: string; answer?: UserChoiceAnswer;
@@ -306,9 +308,9 @@ export async function resolveRuntimeV2ExecutionBlocker(input: {
   if (!checkpoint || !aggregate || !blocker || aggregate.turn.sessionEpoch !== input.sessionEpoch || request.executionBlocker.sessionEpoch !== input.sessionEpoch || aggregate.run?.status !== "paused" || aggregate.run.identity.runId !== request.runId || blocker.requestId !== request.requestId || !blocker.options.includes(choice as any) || (blocker.clarification && choice !== "stop" && !reply)) return false;
   if (blocker.decision && (blocker.decision !== choice || blocker.decisionReply !== reply)) return false;
   const key = `${input.sessionEpoch}:${request.turnId}:${request.runId}:${request.requestId}:${checkpoint.revision}`;
-  const pending = pendingDecisions.get(input.get) || new Set<string>();
+  const pending = pendingDecisions.get(request) || new Set<string>();
   if (pending.has(key)) return false;
-  pendingDecisions.set(input.get, pending);
+  pendingDecisions.set(request, pending);
   pending.add(key);
   try {
   const current = () => input.get().currentTurnId === request.turnId && input.get().activeActionRequest?.requestId === request.requestId &&

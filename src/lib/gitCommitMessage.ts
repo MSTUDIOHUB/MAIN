@@ -5,24 +5,32 @@ import {
   buildGeminiRequestForAuthMode,
   buildOpenAiResponsesInputCandidates,
   buildOpenAiResponsesRequestExtras,
+  ensureOpenAiChatGptCodexRequestBody,
   extractAnthropicResponseText,
   extractGeminiResponseText,
   extractOpenAiResponsesInstructions,
   extractOpenAiResponseText,
-  parseOpenAiResponsesSseText,
   normalizeCloudAuthMode,
-  resolveEffectiveCloudApiFormat,
   normalizeCloudProtocol,
+  parseOpenAiResponsesSsePayload,
+  parseOpenAiResponsesSseText,
+  resolveEffectiveCloudApiFormat,
   type ProtocolChatMessage,
 } from "./cloudProtocol";
-import type { GitDiffEntry, GitStatus } from "./ipc";
 import { buildLineDiff } from "./diff";
+import type { GitDiffEntry, GitStatus } from "./ipc";
+import { shouldUseRustProxyForLocalProvider } from "./localProviderRouting";
+import {
+  resolveKimiReasoningEffort,
+  supportsOpenAiThinkingToggle,
+} from "./openAiChatReplay";
 
 type Language = "zh" | "en";
 
 interface CommitMessageConfig {
   [key: string]: unknown;
   activeProfile?: "local" | "cloud";
+  cloudExperimentalLoginEnabled?: boolean;
   local?: {
     provider?: string;
     endpoint?: string;
@@ -59,6 +67,7 @@ export interface GenerateGitCommitMessageParams {
     headers: Record<string, string>;
     body: Record<string, unknown>;
     isCloud: boolean;
+    provider?: string;
     authMode?: unknown;
     tokenRef?: string;
   }) => Promise<unknown>;
@@ -67,18 +76,49 @@ export interface GenerateGitCommitMessageParams {
 export interface GeneratedGitCommitMessage {
   message: string;
   source: "model" | "fallback";
+  fallbackReason?: string;
 }
 
-const MAX_DIFF_FILES = 30;
+const MAX_MANIFEST_FILES = 100;
+const MAX_DIFF_FILES = 40;
+const DEFAULT_CHUNK_SIZE = 20_000;
+const MULTI_FILE_TOTAL_DIFF_BUDGET = 48_000;
+const MIN_PER_FILE_DIFF_CHARS = 3_500;
+const MAX_ADDED_PREVIEW_LINES = 80;
+const MAX_DELETED_PREVIEW_LINES = 25;
+const COMMIT_MAX_OUTPUT_TOKENS = 1_200;
+
 const DEFAULT_LOCAL_CHUNK_SUMMARY_CONCURRENCY = 1;
 const DEFAULT_BATCHED_LOCAL_CHUNK_SUMMARY_CONCURRENCY = 2;
 const DEFAULT_CLOUD_CHUNK_SUMMARY_CONCURRENCY = 3;
 const MAX_LOCAL_CHUNK_SUMMARIES = 4;
 const MAX_CLOUD_CHUNK_SUMMARIES = 12;
 
-const MAX_FALLBACK_FILES = 8;
-const MAX_FALLBACK_GROUPS = 4;
+const MAX_FALLBACK_BULLETS = 4;
+const MAX_FALLBACK_LABELS = 3;
 const COMMIT_SUBJECT_MAX_LENGTH = 72;
+
+const GENERIC_PATH_SEGMENTS = new Set([
+  "src",
+  "lib",
+  "app",
+  "apps",
+  "packages",
+  "package",
+  "components",
+  "component",
+  "modules",
+  "module",
+  "internal",
+  "common",
+  "shared",
+  "utils",
+  "util",
+  "helpers",
+  "helper",
+  "index",
+  "main",
+]);
 
 interface ModelRequestCapacityPool {
   active: number;
@@ -172,193 +212,237 @@ async function withModelRequestCapacity<T>(
   }
 }
 
-function trimToLength(value: string, maxLength: number) {
+function trimToLength(value: string, maxLength: number): string {
   const trimmed = value.trim();
   return trimmed.length <= maxLength ? trimmed : trimmed.slice(0, maxLength).trim();
 }
 
-function titleCaseWord(value: string) {
-  if (!value) return value;
-  return `${value[0].toUpperCase()}${value.slice(1)}`;
+function normalizeEntryPath(rawPath: string): string {
+  return String(rawPath || "").replace(/\\/g, "/").replace(/^\/+/, "");
 }
 
-function splitPathTokens(path: string): string[] {
-  return path
-    .replace(/\.[a-z0-9]+$/i, "")
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .split(/[\\/._\-\s]+/)
-    .map((token) => token.trim())
-    .filter((token) => token.length > 1 && !/^(src|lib|app|test|tests|node|components)$/i.test(token));
+function isLowSignalDiffPath(rawPath: string): boolean {
+  const normalized = normalizeEntryPath(rawPath).toLowerCase();
+  const baseName = normalized.split("/").pop() || normalized;
+  if (
+    baseName === "package-lock.json" ||
+    baseName === "pnpm-lock.yaml" ||
+    baseName === "yarn.lock" ||
+    baseName === "bun.lock" ||
+    baseName === "bun.lockb" ||
+    baseName === "cargo.lock" ||
+    baseName === "gemfile.lock" ||
+    baseName === "poetry.lock" ||
+    baseName === "composer.lock"
+  ) {
+    return true;
+  }
+  return /\.(?:min\.js|min\.css|map|snap|lock)$/i.test(baseName);
 }
 
-function inferCommitTopicFromPaths(entries: GitDiffEntry[], language: Language) {
-  const paths = entries.map((entry) => entry.path.toLowerCase());
-  const joined = paths.join("\n");
-  if (/sidebar/.test(joined) && /git/.test(joined)) return language === "zh" ? "Git 菜单" : "sidebar git menu";
-  if (/git/.test(joined) && /diff/.test(joined)) return language === "zh" ? "Git Diff" : "git diff preview";
-  if (/top[-_]?island/.test(joined)) return "ExecutionCapsule";
-  if (/diff/.test(joined)) return language === "zh" ? "Diff 视图" : "diff view";
-  if (/tool|schema|executor/.test(joined)) return language === "zh" ? "工具执行" : "tool execution";
+function getDiffPriority(entry: GitDiffEntry): number {
+  const normalized = normalizeEntryPath(entry.path).toLowerCase();
+  if (/^(?:tests?|__tests__|spec)\//i.test(normalized) || /\.(?:test|spec)\.[^./]+$/i.test(normalized)) {
+    return 2;
+  }
+  if (/^(?:docs?)\//i.test(normalized) || /\.md$/i.test(normalized)) {
+    return 3;
+  }
+  if (
+    /^(?:src|lib|app|apps|packages|src-tauri|server|client|scripts)\//i.test(normalized) ||
+    /\.(?:ts|tsx|js|jsx|mjs|cjs|rs|py|go|java|cs|cpp|c|h|hpp|vue|svelte|css|scss|html|json|toml|ya?ml)$/i.test(normalized)
+  ) {
+    return 1;
+  }
+  return 4;
+}
 
-  const counts = new Map<string, number>();
+function getCleanPathStem(rawPath: string): string {
+  const normalized = normalizeEntryPath(rawPath);
+  const segments = normalized.split("/").filter(Boolean);
+  if (segments.length === 0) return "";
+  const fileName = segments[segments.length - 1];
+  const stem = fileName.replace(/\.(?:[^.]+)$/, "").replace(/\.(?:test|spec)$/i, "");
+  if (stem && !GENERIC_PATH_SEGMENTS.has(stem.toLowerCase())) {
+    return stem;
+  }
+  for (let i = segments.length - 2; i >= 0; i--) {
+    const seg = segments[i];
+    if (!GENERIC_PATH_SEGMENTS.has(seg.toLowerCase())) return seg;
+  }
+  return stem || fileName;
+}
+
+function getCleanAreaLabel(rawPath: string): string {
+  const normalized = normalizeEntryPath(rawPath);
+  const segments = normalized.split("/").filter(Boolean);
+  if (segments.length <= 1) {
+    return getCleanPathStem(normalized) || normalized;
+  }
+  const meaningfulDirs = segments.slice(0, -1).filter((seg) => !GENERIC_PATH_SEGMENTS.has(seg.toLowerCase()));
+  if (meaningfulDirs.length > 0) {
+    return meaningfulDirs[0];
+  }
+  return getCleanPathStem(normalized) || segments[0];
+}
+
+function uniqueOrdered(values: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const value of values) {
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function formatLabelList(labels: string[], language: Language): string {
+  const shown = labels.slice(0, MAX_FALLBACK_LABELS);
+  const remaining = labels.length - shown.length;
+  if (shown.length === 0) return language === "zh" ? "项目文件" : "project files";
+  if (language === "zh") {
+    const joined = shown.join("、");
+    return remaining > 0 ? `${joined}等` : joined;
+  }
+  if (shown.length === 1) return shown[0];
+  if (remaining > 0) return `${shown.join(", ")}, and more`;
+  if (shown.length === 2) return `${shown[0]} and ${shown[1]}`;
+  return `${shown.slice(0, -1).join(", ")}, and ${shown[shown.length - 1]}`;
+}
+
+function inferPrimaryTopic(entries: GitDiffEntry[], language: Language): string {
+  if (entries.length === 0) return language === "zh" ? "项目文件" : "project files";
+  if (entries.length === 1) {
+    return getCleanPathStem(entries[0].path) || (language === "zh" ? "项目文件" : "project files");
+  }
+
+  const areaCounts = new Map<string, { label: string; count: number }>();
   for (const entry of entries) {
-    for (const token of splitPathTokens(entry.path)) {
-      counts.set(token, (counts.get(token) || 0) + 1);
+    const area = getCleanAreaLabel(entry.path);
+    const key = area.toLowerCase();
+    const prev = areaCounts.get(key);
+    if (prev) {
+      prev.count += 1;
+    } else {
+      areaCounts.set(key, { label: area, count: 1 });
     }
   }
-  const [best] = Array.from(counts.entries()).sort((a, b) => b[1] - a[1])[0] || [];
-  if (best) return language === "zh" ? best : best.split(/\s+/).map(titleCaseWord).join(" ");
-  return language === "zh" ? "项目文件" : "project files";
-}
-
-interface CommitChangeGroup {
-  key: string;
-  zhLabel: string;
-  enLabel: string;
-  priority: number;
-  paths: string[];
-  keywords: string[];
-}
-
-const COMMIT_CHANGE_GROUP_SPECS: Array<Omit<CommitChangeGroup, "paths"> & { test: (path: string) => boolean }> = [
-  {
-    key: "manual",
-    zhLabel: "MAIN 使用手册",
-    enLabel: "MAIN manual",
-    priority: 100,
-    keywords: ["main", "manual", "docs", "手册", "文档", "截图"],
-    test: (path) => /^docs\/main-manual(?:\/|$)/i.test(path),
-  },
-  {
-    key: "commit_generation",
-    zhLabel: "提交信息生成",
-    enLabel: "commit message generation",
-    priority: 95,
-    keywords: ["commit", "message", "generation", "提交", "信息", "生成"],
-    test: (path) => /gitCommitMessage|git-commit-message|sidebar-git-menu\.spec/i.test(path),
-  },
-  {
-    key: "git_menu",
-    zhLabel: "Git 菜单",
-    enLabel: "Git menu",
-    priority: 90,
-    keywords: ["git", "menu", "sidebar", "菜单", "侧边栏"],
-    test: (path) => /Sidebar\.tsx|sidebar-git/i.test(path),
-  },
-  {
-    key: "theme",
-    zhLabel: "主题样式",
-    enLabel: "theme styling",
-    priority: 70,
-    keywords: ["theme", "style", "主题", "样式"],
-    test: (path) => /ThemeStyles|theme|\.css$/i.test(path),
-  },
-  {
-    key: "tests",
-    zhLabel: "测试覆盖",
-    enLabel: "test coverage",
-    priority: 40,
-    keywords: ["test", "coverage", "测试", "验证"],
-    test: (path) => /^tests\//i.test(path),
-  },
-  {
-    key: "docs",
-    zhLabel: "项目文档",
-    enLabel: "project docs",
-    priority: 30,
-    keywords: ["docs", "文档"],
-    test: (path) => /^docs\//i.test(path),
-  },
-  {
-    key: "source",
-    zhLabel: "应用逻辑",
-    enLabel: "app logic",
-    priority: 20,
-    keywords: ["app", "logic", "应用", "逻辑"],
-    test: (path) => /^src\//i.test(path),
-  },
-];
-
-function buildCommitChangeGroups(entries: GitDiffEntry[]): CommitChangeGroup[] {
-  const groups = new Map<string, CommitChangeGroup>();
-  for (const entry of entries) {
-    const normalizedPath = entry.path.replace(/\\/g, "/");
-    const spec = COMMIT_CHANGE_GROUP_SPECS.find((candidate) => candidate.test(normalizedPath));
-    if (!spec) continue;
-    const group = groups.get(spec.key) || {
-      key: spec.key,
-      zhLabel: spec.zhLabel,
-      enLabel: spec.enLabel,
-      priority: spec.priority,
-      paths: [],
-      keywords: spec.keywords,
-    };
-    group.paths.push(normalizedPath);
-    groups.set(spec.key, group);
+  const rankedAreas = Array.from(areaCounts.values()).sort((a, b) => b.count - a.count);
+  if (rankedAreas.length === 1) {
+    return rankedAreas[0].label;
   }
-  return Array.from(groups.values()).sort((a, b) => b.priority - a.priority);
+  if (rankedAreas.length >= 2 && rankedAreas[0].count / entries.length >= 0.6) {
+    return rankedAreas[0].label;
+  }
+
+  const topTwo = rankedAreas.slice(0, 2).map((item) => item.label);
+  return formatLabelList(topTwo, language);
 }
 
-function hasCommitGroup(groups: CommitChangeGroup[], key: string) {
-  return groups.some((group) => group.key === key);
-}
-
-function inferCommitTopic(entries: GitDiffEntry[], language: Language) {
-  const groups = buildCommitChangeGroups(entries);
-  const hasManual = hasCommitGroup(groups, "manual");
-  const hasGitMenu = hasCommitGroup(groups, "git_menu");
-  const hasCommitGeneration = hasCommitGroup(groups, "commit_generation");
+function summarizeStatusBucket(
+  action: "added" | "modified" | "deleted" | "renamed",
+  entries: GitDiffEntry[],
+  language: Language,
+): string {
+  const stemLabels = uniqueOrdered(entries.map((entry) => getCleanPathStem(entry.path)));
+  const areaLabels = uniqueOrdered(entries.map((entry) => getCleanAreaLabel(entry.path)));
+  const labels = stemLabels.length <= MAX_FALLBACK_LABELS ? stemLabels : areaLabels;
+  const target = formatLabelList(labels, language);
 
   if (language === "zh") {
-    if (hasManual && (hasGitMenu || hasCommitGeneration)) return "MAIN 手册与 Git 提交体验";
-    if (hasGitMenu && hasCommitGeneration) return "Git 提交体验";
-    if (hasCommitGeneration) return "提交信息生成";
-    if (hasGitMenu) return "Git 菜单";
-    if (hasManual) return "MAIN 使用手册";
-    if (hasCommitGroup(groups, "theme")) return "主题样式";
-  } else {
-    if (hasManual && (hasGitMenu || hasCommitGeneration)) return "MAIN manual and Git commit workflow";
-    if (hasGitMenu && hasCommitGeneration) return "Git commit workflow";
-    if (hasCommitGeneration) return "commit message generation";
-    if (hasGitMenu) return "Git menu";
-    if (hasManual) return "MAIN manual";
-    if (hasCommitGroup(groups, "theme")) return "theme styling";
+    if (action === "added") return `- 新增 ${target} 相关文件`;
+    if (action === "deleted") return `- 移除 ${target} 相关文件`;
+    if (action === "renamed") return `- 调整 ${target} 文件命名或位置`;
+    return `- 更新 ${target} 相关改动`;
+  }
+  if (action === "added") return `- Add ${target}`;
+  if (action === "deleted") return `- Remove ${target}`;
+  if (action === "renamed") return `- Rename or move ${target}`;
+  return `- Update ${target}`;
+}
+
+export function buildFallbackGitCommitMessage(
+  entries: GitDiffEntry[],
+  language: Language = "zh",
+  status?: GitStatus | null,
+): string {
+  const topic = inferPrimaryTopic(entries, language);
+  const statuses = new Set(entries.map((entry) => entry.status));
+  const changedFiles = status?.changedFiles || entries.length;
+  const onlyAdded = statuses.size > 0 && Array.from(statuses).every((value) => value === "A" || value === "U");
+  const onlyDeleted = statuses.size > 0 && Array.from(statuses).every((value) => value === "D");
+
+  const subject = (() => {
+    if (language === "zh") {
+      if (onlyAdded) return trimToLength(`新增 ${topic}`, COMMIT_SUBJECT_MAX_LENGTH);
+      if (onlyDeleted) return trimToLength(`删除 ${topic}`, COMMIT_SUBJECT_MAX_LENGTH);
+      if (changedFiles > 1) return trimToLength(`更新 ${topic}`, COMMIT_SUBJECT_MAX_LENGTH);
+      return trimToLength(`调整 ${topic}`, COMMIT_SUBJECT_MAX_LENGTH);
+    }
+    if (onlyAdded) return trimToLength(`Add ${topic}`, COMMIT_SUBJECT_MAX_LENGTH);
+    if (onlyDeleted) return trimToLength(`Remove ${topic}`, COMMIT_SUBJECT_MAX_LENGTH);
+    return trimToLength(`Update ${topic}`, COMMIT_SUBJECT_MAX_LENGTH);
+  })();
+
+  const added: GitDiffEntry[] = [];
+  const modified: GitDiffEntry[] = [];
+  const renamed: GitDiffEntry[] = [];
+  const deleted: GitDiffEntry[] = [];
+
+  for (const entry of entries) {
+    if (entry.status === "A" || entry.status === "U") added.push(entry);
+    else if (entry.status === "D") deleted.push(entry);
+    else if (entry.status === "R") renamed.push(entry);
+    else modified.push(entry);
   }
 
-  return inferCommitTopicFromPaths(entries, language);
+  const bullets: string[] = [];
+  if (modified.length > 0) bullets.push(summarizeStatusBucket("modified", modified, language));
+  if (added.length > 0) bullets.push(summarizeStatusBucket("added", added, language));
+  if (renamed.length > 0) bullets.push(summarizeStatusBucket("renamed", renamed, language));
+  if (deleted.length > 0) bullets.push(summarizeStatusBucket("deleted", deleted, language));
+
+  if (bullets.length === 0) {
+    bullets.push(language === "zh" ? "- 汇总工作区中的文件改动" : "- Summarize workspace file changes");
+  }
+
+  return `${subject}\n\n${bullets.slice(0, MAX_FALLBACK_BULLETS).join("\n")}`;
 }
 
 function buildUnifiedDiff(entry: GitDiffEntry, contextSize = 3): string {
+  const path = normalizeEntryPath(entry.path);
   if (entry.binary) {
-    return `### [Binary] ${entry.path}\n`;
+    return `### [Binary] ${path}\n`;
   }
 
-  const pathHeader = `### File: ${entry.path}\n`;
+  const pathHeader = `### File: ${path}\n`;
 
   if (entry.status === "A" || entry.status === "U") {
     const lines = entry.new ? entry.new.split(/\r?\n/) : [];
-    const limit = 40;
-    const truncated = lines.length > limit;
-    const linesToShow = lines.slice(0, limit);
+    const truncated = lines.length > MAX_ADDED_PREVIEW_LINES;
+    const linesToShow = lines.slice(0, MAX_ADDED_PREVIEW_LINES);
     let diffText = pathHeader + `Status: Added / Untracked\n`;
-    diffText += `--- /dev/null\n+++ b/${entry.path}\n@@ -0,0 +1,${linesToShow.length} @@\n`;
+    diffText += `--- /dev/null\n+++ b/${path}\n@@ -0,0 +1,${linesToShow.length} @@\n`;
     diffText += linesToShow.map((line) => `+${line}`).join("\n");
     if (truncated) {
-      diffText += `\n... (truncated ${lines.length - limit} lines)`;
+      diffText += `\n... (truncated ${lines.length - MAX_ADDED_PREVIEW_LINES} lines)`;
     }
     return diffText + "\n";
   }
 
   if (entry.status === "D") {
     const lines = entry.old ? entry.old.split(/\r?\n/) : [];
-    const limit = 10;
-    const truncated = lines.length > limit;
-    const linesToShow = lines.slice(0, limit);
+    const truncated = lines.length > MAX_DELETED_PREVIEW_LINES;
+    const linesToShow = lines.slice(0, MAX_DELETED_PREVIEW_LINES);
     let diffText = pathHeader + `Status: Deleted\n`;
-    diffText += `--- a/${entry.path}\n+++ /dev/null\n@@ -1,${linesToShow.length} +0,0 @@\n`;
+    diffText += `--- a/${path}\n+++ /dev/null\n@@ -1,${linesToShow.length} +0,0 @@\n`;
     diffText += linesToShow.map((line) => `-${line}`).join("\n");
     if (truncated) {
-      diffText += `\n... (truncated ${lines.length - limit} lines)`;
+      diffText += `\n... (truncated ${lines.length - MAX_DELETED_PREVIEW_LINES} lines)`;
     }
     return diffText + "\n";
   }
@@ -444,86 +528,103 @@ function buildUnifiedDiff(entry: GitDiffEntry, contextSize = 3): string {
   }
 
   if (hunks.length === 0) {
-    return pathHeader + `Status: Modified (No content changes)\n`;
+    return pathHeader + `Status: ${entry.status === "R" ? "Renamed" : "Modified"} (No text changes)\n`;
   }
 
-  let result = pathHeader + `Status: Modified\n`;
-  result += `--- a/${entry.path}\n+++ b/${entry.path}\n`;
+  let result = pathHeader + `Status: ${entry.status === "R" ? "Renamed" : "Modified"}\n`;
+  result += `--- a/${path}\n+++ b/${path}\n`;
   result += hunks.join("\n") + "\n";
   return result;
 }
 
-function summarizeFallbackGroup(group: CommitChangeGroup, language: Language) {
-  const hasScreenshots = group.paths.some((path) => /assets\/screenshots\//i.test(path));
-  const hasMarkdown = group.paths.some((path) => /\.md$/i.test(path));
+function buildFileManifest(entries: GitDiffEntry[], status?: GitStatus | null): string {
+  const lines = [
+    `Files changed: ${status?.changedFiles ?? entries.length}`,
+    `Insertions: ${status?.insertions ?? 0}`,
+    `Deletions: ${status?.deletions ?? 0}`,
+    "",
+    "Changed files:",
+  ];
 
-  if (language === "zh") {
-    if (group.key === "manual") {
-      if (hasScreenshots && hasMarkdown) return "- 精简 MAIN 手册内容并补充截图资源";
-      if (hasScreenshots) return "- 补充 MAIN 手册截图资源";
-      return "- 精简 MAIN 手册内容与页面说明";
-    }
-    if (group.key === "commit_generation") return "- 将提交信息生成改为摘要式输出，并补充质量校验";
-    if (group.key === "git_menu") return "- 优化 Git 菜单的提交输入、弹层布局和提交后状态";
-    if (group.key === "theme") return "- 调整侧边栏与 Git 图标相关主题样式";
-    if (group.key === "tests") return "- 补充相关自动化测试覆盖";
-    if (group.key === "docs") return "- 更新项目文档说明";
-    return `- 更新${group.zhLabel}`;
+  const shownEntries = entries.slice(0, MAX_MANIFEST_FILES);
+  for (const entry of shownEntries) {
+    const path = normalizeEntryPath(entry.path);
+    const suffix = entry.binary
+      ? " (binary)"
+      : isLowSignalDiffPath(path)
+        ? " (lockfile/generated, diff omitted)"
+        : "";
+    lines.push(`- ${entry.status} ${path}${suffix}`);
   }
-
-  if (group.key === "manual") {
-    if (hasScreenshots && hasMarkdown) return "- Streamline MAIN manual content and add screenshot assets";
-    if (hasScreenshots) return "- Add screenshot assets for the MAIN manual";
-    return "- Streamline MAIN manual content and page descriptions";
+  if (entries.length > MAX_MANIFEST_FILES) {
+    lines.push(`... and ${entries.length - MAX_MANIFEST_FILES} more files`);
   }
-  if (group.key === "commit_generation") return "- Summarize generated commit messages and add quality checks";
-  if (group.key === "git_menu") return "- Improve Git menu commit input, popover layout, and post-commit state";
-  if (group.key === "theme") return "- Adjust sidebar and Git icon theme styling";
-  if (group.key === "tests") return "- Add related automated test coverage";
-  if (group.key === "docs") return "- Update project documentation";
-  return `- Update ${group.enLabel}`;
+  return lines.join("\n");
 }
 
-export function buildFallbackGitCommitMessage(
+function buildDiffChunks(
   entries: GitDiffEntry[],
-  language: Language = "zh",
   status?: GitStatus | null,
-): string {
-  const topic = inferCommitTopic(entries, language);
-  const statuses = new Set(entries.map((entry) => entry.status));
-  const changedFiles = status?.changedFiles || entries.length;
-  const onlyAdded = statuses.size > 0 && Array.from(statuses).every((value) => value === "A" || value === "U");
-  const onlyDeleted = statuses.size > 0 && Array.from(statuses).every((value) => value === "D");
-  const subject = (() => {
-    if (language === "zh") {
-      if (onlyAdded) return trimToLength(`新增 ${topic}`, COMMIT_SUBJECT_MAX_LENGTH);
-      if (onlyDeleted) return trimToLength(`删除 ${topic}`, COMMIT_SUBJECT_MAX_LENGTH);
-      if (changedFiles > 1) return trimToLength(`更新 ${topic}`, COMMIT_SUBJECT_MAX_LENGTH);
-      return trimToLength(`调整 ${topic}`, COMMIT_SUBJECT_MAX_LENGTH);
-    }
+  chunkSize: number = DEFAULT_CHUNK_SIZE,
+): { chunks: string[]; fileManifest: string } {
+  const fileManifest = buildFileManifest(entries, status);
+  const headerText = `${fileManifest}\n\nDetailed diff of changes:\n`;
 
-    if (onlyAdded) return trimToLength(`Add ${topic}`, COMMIT_SUBJECT_MAX_LENGTH);
-    if (onlyDeleted) return trimToLength(`Remove ${topic}`, COMMIT_SUBJECT_MAX_LENGTH);
-    return trimToLength(`Update ${topic}`, COMMIT_SUBJECT_MAX_LENGTH);
-  })();
+  const detailedCandidates = entries
+    .filter((entry) => !entry.binary && !isLowSignalDiffPath(entry.path))
+    .map((entry, originalIndex) => ({ entry, originalIndex, priority: getDiffPriority(entry) }))
+    .sort((a, b) => a.priority - b.priority || a.originalIndex - b.originalIndex)
+    .slice(0, MAX_DIFF_FILES)
+    .map((item) => item.entry);
 
-  if (language === "zh") {
-    const groups = buildCommitChangeGroups(entries);
-    const bullets = groups.length > 0
-      ? groups.slice(0, MAX_FALLBACK_GROUPS).map((group) => summarizeFallbackGroup(group, language))
-      : ["- 汇总项目文件的主要变更"];
-    return `${subject}\n\n${bullets.join("\n")}`;
+  if (detailedCandidates.length === 0) {
+    return { chunks: [headerText], fileManifest };
   }
 
-  const groups = buildCommitChangeGroups(entries);
-  const bullets = groups.length > 0
-    ? groups.slice(0, MAX_FALLBACK_GROUPS).map((group) => summarizeFallbackGroup(group, language))
-    : ["- Summarize the main project file changes"];
-  return `${subject}\n\n${bullets.join("\n")}`;
+  const applyPerFileCap = entries.length > 1;
+  const maxFileDiffChars = Math.max(
+    MIN_PER_FILE_DIFF_CHARS,
+    Math.floor(MULTI_FILE_TOTAL_DIFF_BUDGET / Math.min(detailedCandidates.length, MAX_DIFF_FILES)),
+  );
+
+  const chunks: string[] = [];
+  let currentChunk: string[] = [headerText];
+  let currentLength = headerText.length;
+
+  for (const entry of detailedCandidates) {
+    const normalizedPath = normalizeEntryPath(entry.path);
+    let diffText = buildUnifiedDiff(entry);
+    if (applyPerFileCap && diffText.length > maxFileDiffChars) {
+      diffText = `${diffText.slice(0, maxFileDiffChars).trimEnd()}\n... (truncated remaining diff for ${normalizedPath})\n`;
+    }
+
+    const lines = diffText.split("\n");
+    for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+      const line = lines[lineIndex];
+      if (currentLength + line.length + 1 > chunkSize && currentChunk.length > 1) {
+        chunks.push(currentChunk.join("\n"));
+        const continuation = lineIndex > 0 ? `### File: ${normalizedPath} (continued)\n` : "";
+        currentChunk = continuation ? [headerText, continuation] : [headerText];
+        currentLength = headerText.length + continuation.length;
+      }
+      currentChunk.push(line);
+      currentLength += line.length + 1;
+    }
+  }
+
+  if (currentChunk.length > 1) {
+    chunks.push(currentChunk.join("\n"));
+  }
+
+  return {
+    chunks: chunks.length > 0 ? chunks : [headerText],
+    fileManifest,
+  };
 }
 
 export function sanitizeGitCommitSubject(raw: string): string | null {
   const cleaned = raw
+    .replace(/<(?:think|thinking)>[\s\S]*?<\/(?:think|thinking)>/gi, "")
     .replace(/```[\s\S]*?```/g, (block) => block.replace(/```[a-z]*|```/gi, ""))
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -541,7 +642,7 @@ export function sanitizeGitCommitSubject(raw: string): string | null {
   return trimToLength(subject, COMMIT_SUBJECT_MAX_LENGTH);
 }
 
-function stripInlineCommitMarkdown(value: string) {
+function stripInlineCommitMarkdown(value: string): string {
   return value
     .replace(/`([^`]+)`/g, "$1")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
@@ -550,40 +651,42 @@ function stripInlineCommitMarkdown(value: string) {
 }
 
 export function sanitizeGitCommitMessage(raw: string): string | null {
-  let cleaned = raw.trim();
+  let cleaned = String(raw || "").trim();
+  if (!cleaned) return null;
 
-  // Try to extract content inside <commit_message>...</commit_message> tags
-  const tagStart = cleaned.toLowerCase().indexOf("<commit_message>");
+  // Strip reasoning blocks emitted inline by thinking models before extracting
+  // the actual commit message.
+  cleaned = cleaned.replace(/<(?:think|thinking)>[\s\S]*?<\/(?:think|thinking)>/gi, "").trim();
+
+  // Extract content inside the LAST <commit_message>...</commit_message> block
+  // so earlier prose references do not hijack extraction.
+  const openTag = "<commit_message>";
+  const closeTag = "</commit_message>";
+  const lower = cleaned.toLowerCase();
+  const tagStart = lower.lastIndexOf(openTag);
   if (tagStart !== -1) {
-    const contentStart = tagStart + "<commit_message>".length;
-    const tagEnd = cleaned.toLowerCase().indexOf("</commit_message>", contentStart);
-    if (tagEnd !== -1) {
-      cleaned = cleaned.slice(contentStart, tagEnd).trim();
-    } else {
-      cleaned = cleaned.slice(contentStart).trim();
-    }
+    const contentStart = tagStart + openTag.length;
+    const tagEnd = lower.indexOf(closeTag, contentStart);
+    cleaned = tagEnd !== -1
+      ? cleaned.slice(contentStart, tagEnd).trim()
+      : cleaned.slice(contentStart).trim();
   }
 
-  // Remove code block fences if any
-  cleaned = cleaned.replace(/```[\s\S]*?```/g, (block) => {
-    return block.replace(/```[a-z]*|```/gi, "");
-  });
+  // Strip stray unclosed thinking prefix if present.
+  if (/^<(?:think|thinking)>/i.test(cleaned)) {
+    return null;
+  }
 
+  cleaned = cleaned.replace(/```[\s\S]*?```/g, (block) => block.replace(/```[a-z]*|```/gi, ""));
   cleaned = cleaned.trim();
   if (cleaned.startsWith("```") && cleaned.endsWith("```")) {
     cleaned = cleaned.slice(3, -3).trim();
   }
 
   const lines = cleaned.split(/\r?\n/);
-
-  // Find the first line starting with a conventional commit type prefix (optionally numbered or bolded)
   const ccRegex = /^(?:\d+\.\s*)?(?:\*\*)?(feat|fix|chore|refactor|docs|style|test|perf|ci|build|revert)(?:\(.+?\))?(?:\*\*)?\s*:\s*/i;
-  const ccIndex = lines.findIndex(line => ccRegex.test(line.trim()));
-
-  let startingIndex = 0;
-  if (ccIndex !== -1) {
-    startingIndex = ccIndex;
-  }
+  const ccIndex = lines.findIndex((line) => ccRegex.test(line.trim()));
+  const startingIndex = ccIndex !== -1 ? ccIndex : 0;
 
   const resultLines: string[] = [];
   let foundFirstLine = false;
@@ -601,100 +704,149 @@ export function sanitizeGitCommitMessage(raw: string): string | null {
         .trim();
       if (!trimmed) continue;
 
-      // Clean leading list numbers/dots/spaces/bold tags from conventional commit prefix
       const cleanPrefixMatch = trimmed.match(/^(?:\d+\.\s*)?(?:\*\*)?((?:feat|fix|chore|refactor|docs|style|test|perf|ci|build|revert)(?:\(.+?\))?)(?:\*\*)?\s*:\s*(.*)$/i);
       if (cleanPrefixMatch) {
         trimmed = `${cleanPrefixMatch[1].toLowerCase()}: ${cleanPrefixMatch[2].trim()}`;
       }
 
       foundFirstLine = true;
+      resultLines.push(trimToLength(stripInlineCommitMarkdown(trimmed), COMMIT_SUBJECT_MAX_LENGTH));
+      continue;
     }
+
     resultLines.push(stripInlineCommitMarkdown(trimmed));
   }
 
-  const finalMessage = resultLines.join("\n").trim();
+  // Ensure standard Git format: blank line between subject and non-empty body.
+  if (resultLines.length >= 2 && resultLines[1] !== "") {
+    resultLines.splice(1, 0, "");
+  }
+
+  const finalMessage = resultLines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
   if (finalMessage.length < 3) return null;
   return finalMessage;
 }
 
-function isDetailedEnoughGitCommitMessage(message: string, entries: GitDiffEntry[], status?: GitStatus | null) {
-  const lines = message.split(/\r?\n/);
-  const meaningfulLines = lines.map((line) => line.trim()).filter(Boolean);
-  if (meaningfulLines.length < 2) return false;
+function getWeightedTextLength(value: string): { weighted: number; hasCjk: boolean } {
+  const cjkMatches = value.match(/[\u4e00-\u9fff]/g);
+  const cjkCount = cjkMatches ? cjkMatches.length : 0;
+  return {
+    weighted: value.length + cjkCount,
+    hasCjk: cjkCount > 0,
+  };
+}
 
-  const bodyLines = meaningfulLines.slice(1).filter((line) => {
-    const normalized = line.replace(/^[-*]\s+/, "").trim();
-    return normalized.length >= 16;
-  });
-  const changedFiles = entries.length > 0 ? entries.length : status?.changedFiles ?? 0;
-  const requiredBodyLines = changedFiles <= 1 ? 1 : changedFiles <= 3 ? 2 : 3;
-  if (bodyLines.length < requiredBodyLines) return false;
+function isGenericCommitText(value: string): boolean {
+  const normalized = value.replace(/^[-*•]\s+/, "").replace(/[。.!！]+$/, "").trim().toLowerCase();
+  return /^(?:update(?:d)?\s+files?|modify\s+files?|change\s+files?|improve\s+code|update\s+code|misc(?:ellaneous)?\s+changes?|更新文件|修改文件|更新代码|修改代码|改进代码|优化代码)$/.test(normalized);
+}
 
-  const bodyText = bodyLines.join("\n").toLowerCase();
-  if (/files changed|insertions?|deletions?|新增\/调整|移除\/替换/i.test(bodyText) || /覆盖\s*\d+\s*个文件|行新增|行删除/.test(bodyText)) {
+function isAcceptableGitCommitMessage(
+  message: string,
+  entries: GitDiffEntry[],
+  status?: GitStatus | null,
+): boolean {
+  const meaningfulLines = message.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (meaningfulLines.length === 0) return false;
+
+  const subject = meaningfulLines[0];
+  if (!subject || subject.length < 4) return false;
+  if (/^(?:thinking|here(?:'s| is)|analyze user input|let me|思考过程|分析)\b/i.test(subject)) {
     return false;
   }
 
-  const coverageHints = new Set<string>();
-  for (const group of buildCommitChangeGroups(entries)) {
-    coverageHints.add(group.zhLabel.toLowerCase());
-    coverageHints.add(group.enLabel.toLowerCase());
-    for (const keyword of group.keywords) coverageHints.add(keyword.toLowerCase());
-  }
-  for (const entry of entries.slice(0, MAX_FALLBACK_FILES)) {
-    for (const token of splitPathTokens(entry.path)) {
-      if (token.length >= 3) coverageHints.add(token.toLowerCase());
+  const bodyLines = meaningfulLines.slice(1);
+  if (bodyLines.length > 0) {
+    const bodyText = bodyLines.join("\n").toLowerCase();
+    if (/files changed|insertions?|deletions?|新增\/调整|移除\/替换/i.test(bodyText) || /覆盖\s*\d+\s*个文件|行新增|行删除/.test(bodyText)) {
+      return false;
     }
-    const basename = entry.path.split(/[\\/]/).pop()?.replace(/\.[a-z0-9]+$/i, "") || "";
-    if (basename.length >= 3) coverageHints.add(basename.toLowerCase());
   }
 
-  if (coverageHints.size === 0) return true;
-  return Array.from(coverageHints).some((hint) => bodyText.includes(hint));
+  const validBodyLines = bodyLines.filter((line) => {
+    const stripped = line.replace(/^[-*•]\s+/, "").trim();
+    if (!stripped || isGenericCommitText(stripped)) return false;
+    const { weighted, hasCjk } = getWeightedTextLength(stripped);
+    return hasCjk ? weighted >= 10 : stripped.length >= 12;
+  });
+
+  const changedFiles = entries.length > 0 ? entries.length : status?.changedFiles ?? 0;
+  if (changedFiles <= 1) {
+    if (validBodyLines.length >= 1) return true;
+    const ccMatch = subject.match(/^(?:feat|fix|refactor|style|docs|test|perf|ci|build|chore|revert)(?:\([^)]+\))?:\s*(.{6,})$/i);
+    return Boolean(ccMatch && !isGenericCommitText(ccMatch[1]));
+  }
+
+  return validBodyLines.length >= 1;
 }
 
+function extractReasoningText(payload: unknown, isOllama: boolean): string {
+  if (!payload || typeof payload !== "object") return "";
+  const record = payload as Record<string, any>;
+  const raw = isOllama
+    ? record.message?.reasoning_content ||
+      record.message?.reasoning ||
+      record.message?.thinking ||
+      record.message?.thought ||
+      ""
+    : record.choices?.[0]?.message?.reasoning_content ||
+      record.choices?.[0]?.message?.reasoning ||
+      record.choices?.[0]?.message?.thinking ||
+      record.reasoning_content ||
+      record.reasoning ||
+      "";
+  return typeof raw === "string" ? raw : "";
+}
 
-function buildDiffChunks(entries: GitDiffEntry[], status?: GitStatus | null, chunkSize: number = 30_000): string[] {
-  const chunks: string[] = [];
-  let currentChunk: string[] = [];
-  let currentLength = 0;
+function extractTaggedCommitMessage(value: string): string | null {
+  const lower = value.toLowerCase();
+  const start = lower.lastIndexOf("<commit_message>");
+  if (start === -1) return null;
+  const end = lower.indexOf("</commit_message>", start + "<commit_message>".length);
+  if (end === -1) return null;
+  return value.slice(start, end + "</commit_message>".length).trim();
+}
 
-  const header = [
-    `Files changed: ${status?.changedFiles ?? entries.length}`,
-    `Insertions: ${status?.insertions ?? 0}`,
-    `Deletions: ${status?.deletions ?? 0}`,
-    "",
-    "Changed files:",
-  ];
-
-  for (const entry of entries.slice(0, MAX_DIFF_FILES)) {
-    header.push(`- ${entry.status} ${entry.path}${entry.binary ? " (binary)" : ""}`);
+function buildCommitReasoningExtras(options: {
+  isCloud: boolean;
+  provider: string;
+  endpoint: string;
+  model: string;
+  apiKey: string;
+  customHeaders?: string;
+  cloudProtocol: "openai" | "anthropic" | "gemini";
+  cloudApiFormat: "chat_completions" | "responses";
+  cloudAuthMode?: ReturnType<typeof normalizeCloudAuthMode>;
+  cloudTokenRef?: string;
+}): Record<string, unknown> {
+  if (!options.isCloud && options.provider.trim().toLowerCase() === "omlx") {
+    return {
+      thinking_budget: 0,
+      chat_template_kwargs: { enable_thinking: false },
+    };
   }
-  header.push("", "Detailed diff of changes:");
 
-  const headerText = header.join("\n") + "\n";
-  currentChunk.push(headerText);
-  currentLength += headerText.length;
+  const capabilitySettings = {
+    baseUrl: options.endpoint,
+    apiProtocol: options.isCloud ? options.cloudProtocol : ("openai" as const),
+    apiFormat: options.cloudApiFormat,
+    authMode: options.cloudAuthMode,
+    tokenRef: options.cloudTokenRef,
+    apiKey: options.apiKey,
+    customHeaders: options.customHeaders,
+    provider: options.provider,
+    model: options.model,
+    reasoningRequest: "off" as const,
+  };
 
-  for (const entry of entries.slice(0, MAX_DIFF_FILES)) {
-    const diffText = buildUnifiedDiff(entry);
-    const lines = diffText.split("\n");
-    for (const line of lines) {
-      if (currentLength + line.length + 1 > chunkSize && currentChunk.length > 1) {
-        chunks.push(currentChunk.join("\n"));
-        currentChunk = [headerText];
-        currentLength = headerText.length;
-      }
-      currentChunk.push(line);
-      currentLength += line.length + 1;
-    }
+  const kimiEffort = resolveKimiReasoningEffort(capabilitySettings);
+  if (kimiEffort) {
+    return { reasoning_effort: kimiEffort };
   }
-
-  if (currentChunk.length > 1) {
-    chunks.push(currentChunk.join("\n"));
+  if (supportsOpenAiThinkingToggle(capabilitySettings)) {
+    return { thinking: { type: "disabled" } };
   }
-
-  return chunks.length > 0 ? chunks : [headerText];
+  return {};
 }
 
 async function defaultRequestJson(request: {
@@ -703,10 +855,14 @@ async function defaultRequestJson(request: {
   headers: Record<string, string>;
   body: Record<string, unknown>;
   isCloud: boolean;
+  provider?: string;
   authMode?: unknown;
   tokenRef?: string;
 }): Promise<unknown> {
-  try {
+  const hasTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  const useRustProxy = hasTauri && (request.isCloud || shouldUseRustProxyForLocalProvider(request.provider, request.url));
+
+  if (useRustProxy) {
     const { invoke } = await import("@tauri-apps/api/core");
     const result = await invoke<string>("proxy_request", {
       url: request.url,
@@ -716,23 +872,35 @@ async function defaultRequestJson(request: {
       authMode: request.authMode,
       tokenRef: request.tokenRef,
     });
-    const contentType = (result.match(/^__CONTENT_TYPE__:(.*)\n/) || [])[1]?.trim() || "";
+    const contentTypeMatch = result.match(/^__CONTENT_TYPE__:(.*)\n/);
+    const contentType = contentTypeMatch?.[1]?.trim() || "";
+    const payloadText = contentTypeMatch ? result.slice(contentTypeMatch[0].length) : result;
     if (contentType.includes("text/event-stream")) {
-      return { output_text: parseOpenAiResponsesSseText(result.replace(/^__CONTENT_TYPE__:.*\n/, "")) };
+      const parsed = parseOpenAiResponsesSsePayload(payloadText);
+      const hasOutputText = typeof parsed.output_text === "string" && parsed.output_text.trim().length > 0;
+      const hasOutputItems = Array.isArray(parsed.output) && parsed.output.length > 0;
+      if (hasOutputText || hasOutputItems) return parsed;
+      return { output_text: parseOpenAiResponsesSseText(payloadText) };
     }
-    return JSON.parse(result);
-  } catch {
-    const response = await fetch(request.url, {
-      method: request.method,
-      headers: request.headers,
-      body: JSON.stringify(request.body),
-    });
-    if (!response.ok) throw new Error(`Commit message request failed: ${response.status}`);
-    return response.json();
+    return JSON.parse(payloadText);
   }
+
+  const response = await fetch(request.url, {
+    method: request.method,
+    headers: request.headers,
+    body: JSON.stringify(request.body),
+  });
+  if (!response.ok) {
+    const errorText = await response.text().catch(() => "");
+    throw new Error(`Commit message request failed (${response.status})${errorText ? `: ${errorText.slice(0, 200)}` : ""}`);
+  }
+  return response.json();
 }
 
-export async function invokeModelWithMessages(params: GenerateGitCommitMessageParams, messages: ProtocolChatMessage[]): Promise<string | null> {
+export async function invokeModelWithMessages(
+  params: GenerateGitCommitMessageParams,
+  messages: ProtocolChatMessage[],
+): Promise<string | null> {
   const isCloud = params.config.activeProfile === "cloud";
   const activeConfig = isCloud ? params.config.cloud : params.config.local;
   const endpoint = String(activeConfig?.endpoint || "").trim();
@@ -752,63 +920,108 @@ export async function invokeModelWithMessages(params: GenerateGitCommitMessagePa
     apiFormat: isCloud ? params.config.cloud?.apiFormat : "chat_completions",
     authMode: cloudAuthMode,
   });
+  const isOllamaLocal = !isCloud && provider.toLowerCase() === "ollama";
   const isAnthropicCloud = isCloud && cloudProtocol === "anthropic";
   const isGeminiCloud = isCloud && cloudProtocol === "gemini";
   const cloudTokenRef = cloudExperimentalLoginEnabled ? params.config.cloud?.auth?.tokenRef : undefined;
+  const apiKey = isCloud ? params.config.cloud?.apiKey || "" : params.config.local?.apiKey || "";
+  const customHeaders = isCloud ? params.config.cloud?.customHeaders : undefined;
+
   let url = "";
   let body: Record<string, unknown> = {};
   let headers: Record<string, string> = {};
 
-  if (!isCloud && provider === "Ollama") {
+  if (isOllamaLocal) {
     url = `${endpoint.replace(/\/v1\/?$/i, "")}/api/chat`;
-    body = { model, messages, stream: false, options: { temperature: 0.1, top_p: 0.8 } };
+    body = {
+      model,
+      messages,
+      stream: false,
+      options: { temperature: 0.2, top_p: 0.85, num_predict: COMMIT_MAX_OUTPUT_TOKENS },
+    };
     headers = { "Content-Type": "application/json" };
   } else if (isAnthropicCloud) {
     url = buildCloudMessagesApiUrl(endpoint, "anthropic");
-    body = buildAnthropicRequestBody({ messages, model, maxTokens: 800, stream: false });
-    headers = buildCloudHeaders("anthropic", params.config.cloud?.apiKey || "", true, params.config.cloud?.customHeaders, cloudAuthMode);
+    body = buildAnthropicRequestBody({ messages, model, maxTokens: COMMIT_MAX_OUTPUT_TOKENS, stream: false });
+    headers = buildCloudHeaders("anthropic", apiKey, true, customHeaders, cloudAuthMode);
   } else if (isGeminiCloud) {
-    const request = buildGeminiRequestForAuthMode(endpoint, { messages, model, maxTokens: 800 }, cloudAuthMode);
+    const request = buildGeminiRequestForAuthMode(
+      endpoint,
+      { messages, model, maxTokens: COMMIT_MAX_OUTPUT_TOKENS },
+      cloudAuthMode,
+    );
     url = request.url;
     body = request.body;
-    headers = buildCloudHeaders("gemini", params.config.cloud?.apiKey || "", true, params.config.cloud?.customHeaders, cloudAuthMode);
+    headers = buildCloudHeaders("gemini", apiKey, true, customHeaders, cloudAuthMode);
   } else {
     url = buildCloudMessagesApiUrl(endpoint, "openai", cloudApiFormat);
-    body = cloudApiFormat === "responses"
-      ? {
-          model,
-          ...(extractOpenAiResponsesInstructions(messages) ? { instructions: extractOpenAiResponsesInstructions(messages) } : {}),
-          input: buildOpenAiResponsesInputCandidates(messages)[0].input,
-          ...buildOpenAiResponsesRequestExtras({
-            disableResponseStorage: params.config.cloud?.disableResponseStorage,
-            reasoningEffort: "none",
-          }),
-          ...(cloudAuthMode === "openai_chatgpt_oauth" ? { user_prompt_id: "main-commit-message" } : {}),
-        }
-      : { model, messages, stream: false, max_tokens: 800 };
-    headers = buildCloudHeaders("openai", isCloud ? params.config.cloud?.apiKey || "" : params.config.local?.apiKey || "", true, isCloud ? params.config.cloud?.customHeaders : undefined, cloudAuthMode);
+    if (cloudApiFormat === "responses") {
+      const instructions = extractOpenAiResponsesInstructions(messages);
+      const baseBody: Record<string, unknown> = {
+        model,
+        ...(instructions ? { instructions } : {}),
+        input: buildOpenAiResponsesInputCandidates(messages)[0].input,
+        ...buildOpenAiResponsesRequestExtras({
+          disableResponseStorage: params.config.cloud?.disableResponseStorage,
+          reasoningEffort: "none",
+        }),
+      };
+      body = cloudAuthMode === "openai_chatgpt_oauth"
+        ? ensureOpenAiChatGptCodexRequestBody(baseBody, { userPromptId: "main-commit-message" })
+        : baseBody;
+    } else {
+      const reasoningExtras = buildCommitReasoningExtras({
+        isCloud,
+        provider,
+        endpoint,
+        model,
+        apiKey,
+        customHeaders,
+        cloudProtocol,
+        cloudApiFormat,
+        cloudAuthMode,
+        cloudTokenRef,
+      });
+      body = {
+        model,
+        messages,
+        stream: false,
+        max_tokens: COMMIT_MAX_OUTPUT_TOKENS,
+        temperature: 0.2,
+        ...reasoningExtras,
+      };
+    }
+    headers = buildCloudHeaders("openai", apiKey, true, customHeaders, cloudAuthMode);
   }
 
   const requestJson = params.requestJson || defaultRequestJson;
-  let timerId: any;
+  const timeoutMs = isCloud ? 60_000 : 90_000;
+  let timerId: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timerId = globalThis.setTimeout(() => reject(new Error("Commit message generation timed out")), 60_000);
-  });
-  try {
-    // Capacity is global per profile/provider/endpoint/model, so two UI
-    // actions cannot each create their own unbounded local-model fan-out. If
-    // the UI timeout wins, this promise continues holding its slot until the
-    // underlying Rust/fetch request actually settles; a non-cancellable curl
-    // fallback must not be mistaken for released model capacity.
-    const requestPromise = withModelRequestCapacity(params.config, () =>
-      requestJson({ url, method: "POST", headers, body, isCloud, authMode: cloudAuthMode, tokenRef: cloudTokenRef })
+    timerId = globalThis.setTimeout(
+      () => reject(new Error("Commit message generation timed out")),
+      timeoutMs,
     );
-    const payload = await Promise.race([
-      requestPromise,
-      timeout,
-    ]);
+  });
 
-    const raw = !isCloud && provider === "Ollama"
+  try {
+    // Capacity is global per profile/provider/endpoint/model so concurrent UI
+    // actions share one bounded pool.
+    const requestPromise = withModelRequestCapacity(params.config, () =>
+      requestJson({
+        url,
+        method: "POST",
+        headers,
+        body,
+        isCloud,
+        provider,
+        authMode: cloudAuthMode,
+        tokenRef: cloudTokenRef,
+      }),
+    );
+    const payload = await Promise.race([requestPromise, timeout]);
+
+    const raw = isOllamaLocal
       ? String((payload as { message?: { content?: unknown } })?.message?.content || "")
       : isAnthropicCloud
         ? extractAnthropicResponseText(payload)
@@ -816,83 +1029,47 @@ export async function invokeModelWithMessages(params: GenerateGitCommitMessagePa
           ? extractGeminiResponseText(payload)
           : extractOpenAiResponseText(payload, cloudApiFormat);
 
+    if (!raw.trim() && !isAnthropicCloud && !isGeminiCloud) {
+      const reasoningText = extractReasoningText(payload, isOllamaLocal);
+      const salvaged = reasoningText ? extractTaggedCommitMessage(reasoningText) : null;
+      if (salvaged) return salvaged;
+      if (reasoningText) {
+        throw new Error("Model returned empty content (reasoning tokens may have exhausted max_tokens)");
+      }
+    }
+
     return raw;
   } finally {
-    globalThis.clearTimeout(timerId);
+    if (timerId !== undefined) globalThis.clearTimeout(timerId);
   }
 }
 
-async function requestModelCommitMessage(params: GenerateGitCommitMessageParams, diffContext: string): Promise<string | null> {
+async function requestModelCommitMessage(
+  params: GenerateGitCommitMessageParams,
+  diffContext: string,
+): Promise<string | null> {
   const messages: ProtocolChatMessage[] = [
     {
       role: "system",
       content: [
-        "You are an expert developer. Generate a clean, concise, yet detailed Git commit message (a subject and description body) based on the provided git diff.",
-        "Your output MUST be wrapped inside <commit_message> and </commit_message> tags.",
-        "Do NOT include any introductory text, explanations, or thinking process. Go straight to the <commit_message> tag.",
+        "You are an expert developer writing a Git commit message strictly from the provided changed files and diff hunks.",
+        "Base every statement on the actual diff shown. Never invent unshown changes.",
+        "Wrap your output in <commit_message> and </commit_message> tags with NO preamble, explanations, or thinking outside the tags.",
         "",
-        "Format of the commit message inside the tags:",
-        "<subject line starting with conventional commit type (feat/fix/chore/refactor/docs/style/test/perf/ci/build/revert), under 72 characters>",
+        "Format inside <commit_message>:</commit_message>:",
+        "<type>(<optional-scope>): <concise summary of the core change, <= 72 chars>",
         "",
-        "<2-4 short plain-text summary bullets, grouped by change theme>",
+        "- <2-4 concise plain-text bullets describing concrete behavioral, functional, or UI changes grouped by theme (1-2 bullets is fine for a single small file)>",
         "",
-        "CRITICAL RULES:",
-        "- Do not return a subject-only message. Include a blank line and 2-4 body bullets.",
-        "- Summarize by theme, feature, workflow, or component. Do not list every changed file.",
-        "- Do not include file-count/stat lines such as 'covers N files', insertions, deletions, or raw Git stats.",
-        "- Do not quote exact changed lines or frontmatter values. Do not use inline code/backticks.",
-        "- Each bullet should explain a meaningful outcome from the diff, not generic wording such as 'update files' or 'improve code'.",
-        "- Do NOT wrap the commit message in markdown code blocks (no ```). Only use the <commit_message> tags.",
-        "- Do NOT include markdown headers, tables, numbering (like '1.', '2.', '3.'), explanations, conversational preambles, or postscripts. Return ONLY the xml-wrapped commit message.",
-        "- Do NOT explain your process or mention 'Analyze User Input'. Just output the commit message directly.",
+        "Allowed types: feat, fix, refactor, style, docs, test, perf, ci, build, chore, revert.",
+        "Rules:",
+        "- Do not wrap output in markdown code fences and do not use inline backticks or bold markers.",
+        "- Do not repeat raw Git stats (file counts, insertions, deletions).",
+        "- Summarize what changed and why by theme or component; avoid generic filler like 'update files' or 'improve code'.",
         params.language === "zh"
-          ? "- Use clear, professional Chinese. Keep descriptions concise."
-          : "- Use clear, professional English. Keep descriptions concise."
+          ? "- Write clear, natural Simplified Chinese (keep technical identifiers accurate when helpful)."
+          : "- Write clear, natural English.",
       ].join("\n"),
-    },
-    {
-      role: "user",
-      content: [
-        "Files changed: 2",
-        "Insertions: 10",
-        "Deletions: 2",
-        "",
-        "Changed files:",
-        "- M src/components/Sidebar.tsx",
-        "- M src/lib/gitCommitMessage.ts",
-        "",
-        "Diff excerpts:",
-        "### M src/components/Sidebar.tsx",
-        "--- old",
-        "// old sidebar code",
-        "--- new",
-        "// new sidebar code with dynamic theme",
-        "### M src/lib/gitCommitMessage.ts",
-        "--- old",
-        "// old git commit message code",
-        "--- new",
-        "// new git commit message code with XML tagging"
-      ].join("\n"),
-    },
-    {
-      role: "assistant",
-      content: params.language === "zh"
-        ? [
-            "<commit_message>",
-            "feat(git): 优化 Git 提交体验",
-            "",
-            "- 改进 Git 菜单的提交输入和提交后状态处理",
-            "- 强化提交信息生成的摘要输出和格式稳定性",
-            "</commit_message>"
-          ].join("\n")
-        : [
-            "<commit_message>",
-            "feat(git): improve Git commit workflow",
-            "",
-            "- Improve Git menu commit input and post-commit state handling",
-            "- Strengthen summarized commit generation and output formatting",
-            "</commit_message>"
-          ].join("\n"),
     },
     {
       role: "user",
@@ -905,13 +1082,20 @@ async function requestModelCommitMessage(params: GenerateGitCommitMessageParams,
   return sanitizeGitCommitMessage(raw);
 }
 
-async function requestModelChunkSummary(params: GenerateGitCommitMessageParams, chunkText: string): Promise<string | null> {
+async function requestModelChunkSummary(
+  params: GenerateGitCommitMessageParams,
+  chunkText: string,
+): Promise<string | null> {
   const messages: ProtocolChatMessage[] = [
     {
       role: "system",
       content: [
-        "You are an expert developer. Summarize the changes in the provided git diff chunk.",
-        "Output ONLY a plain-text summary of the changes. Do NOT use markdown. Do NOT use headers. Be concise and focus on the 'what' and 'why'."
+        "Summarize the concrete code, behavior, or UI changes in this git diff chunk.",
+        "Output 3-6 concise plain-text bullet lines naming the relevant modules or components, what changed, and why.",
+        "Base everything strictly on the diff shown. Do not use markdown code fences, headers, or backticks.",
+        params.language === "zh"
+          ? "Write the summary in concise Simplified Chinese."
+          : "Write the summary in concise English.",
       ].join("\n"),
     },
     {
@@ -920,37 +1104,39 @@ async function requestModelChunkSummary(params: GenerateGitCommitMessageParams, 
     },
   ];
   const raw = await invokeModelWithMessages(params, messages);
-  return raw ? raw.trim() : null;
+  return raw ? raw.replace(/<(?:think|thinking)>[\s\S]*?<\/(?:think|thinking)>/gi, "").trim() : null;
 }
 
-async function requestModelFinalCommitMessage(params: GenerateGitCommitMessageParams, combinedSummary: string): Promise<string | null> {
+async function requestModelFinalCommitMessage(
+  params: GenerateGitCommitMessageParams,
+  fileManifest: string,
+  combinedSummary: string,
+): Promise<string | null> {
   const messages: ProtocolChatMessage[] = [
     {
       role: "system",
       content: [
-        "You are an expert developer. Generate a clean, concise, yet detailed Git commit message (a subject and description body) based on the provided summaries of changes.",
-        "Your output MUST be wrapped inside <commit_message> and </commit_message> tags.",
-        "Do NOT include any introductory text, explanations, or thinking process. Go straight to the <commit_message> tag.",
+        "You are an expert developer synthesizing a final Git commit message from the full changed-files list and ordered diff chunk summaries.",
+        "Wrap your output in <commit_message> and </commit_message> tags with NO preamble, explanations, or thinking outside the tags.",
         "",
-        "Format of the commit message inside the tags:",
-        "<subject line starting with conventional commit type (feat/fix/chore/refactor/docs/style/test/perf/ci/build/revert), under 72 characters>",
+        "Format inside <commit_message>:</commit_message>:",
+        "<type>(<optional-scope>): <concise summary of the core change, <= 72 chars>",
         "",
-        "<2-4 short plain-text summary bullets, grouped by change theme>",
+        "- <2-4 concise plain-text bullets describing concrete behavioral, functional, or UI changes grouped by theme>",
         "",
-        "CRITICAL RULES:",
-        "- Do not return a subject-only message. Include a blank line and 2-4 body bullets.",
-        "- Summarize by theme, feature, workflow, or component. Do not list every changed file.",
-        "- Do NOT wrap the commit message in markdown code blocks (no ```). Only use the <commit_message> tags.",
-        "- Do NOT include markdown headers, tables, numbering (like '1.', '2.', '3.'), explanations, conversational preambles, or postscripts. Return ONLY the xml-wrapped commit message.",
-        "- Do NOT explain your process or mention 'Analyze User Input'. Just output the commit message directly.",
+        "Allowed types: feat, fix, refactor, style, docs, test, perf, ci, build, chore, revert.",
+        "Rules:",
+        "- Do not invent unshown changes. Do not wrap output in code fences or use inline backticks.",
+        "- Do not repeat raw Git stats (file counts, insertions, deletions).",
+        "- Avoid generic filler like 'update files' or 'improve code'.",
         params.language === "zh"
-          ? "- Use clear, professional Chinese. Keep descriptions concise."
-          : "- Use clear, professional English. Keep descriptions concise."
+          ? "- Write clear, natural Simplified Chinese (keep technical identifiers accurate when helpful)."
+          : "- Write clear, natural English.",
       ].join("\n"),
     },
     {
       role: "user",
-      content: "Combined diff summaries:\n\n" + combinedSummary,
+      content: `${fileManifest}\n\nCombined diff summaries:\n\n${combinedSummary}`,
     },
   ];
 
@@ -998,7 +1184,7 @@ function selectRepresentativeDiffChunks(
 
   const selectedIndexes = new Set<number>();
   for (let index = 0; index < maxChunks; index += 1) {
-    selectedIndexes.add(Math.round(index * (chunks.length - 1) / Math.max(1, maxChunks - 1)));
+    selectedIndexes.add(Math.round((index * (chunks.length - 1)) / Math.max(1, maxChunks - 1)));
   }
   const selected = [...selectedIndexes]
     .sort((left, right) => left - right)
@@ -1010,10 +1196,38 @@ function selectRepresentativeDiffChunks(
   };
 }
 
+function hasConfiguredModel(config: CommitMessageConfig): boolean {
+  const isCloud = config.activeProfile === "cloud";
+  const activeConfig = isCloud ? config.cloud : config.local;
+  const endpoint = String(activeConfig?.endpoint || "").trim();
+  const model = String(activeConfig?.model || "").trim();
+  const cloudAuthMode = isCloud && config.cloudExperimentalLoginEnabled === true
+    ? normalizeCloudAuthMode(config.cloud?.auth?.mode)
+    : "api_key";
+  return Boolean((endpoint || (isCloud && cloudAuthMode === "gemini_google_oauth")) && model);
+}
 
-export async function generateGitCommitMessage(params: GenerateGitCommitMessageParams): Promise<GeneratedGitCommitMessage> {
+export async function generateGitCommitMessage(
+  params: GenerateGitCommitMessageParams,
+): Promise<GeneratedGitCommitMessage> {
+  let fallbackReason: string | undefined;
+
+  if (!hasConfiguredModel(params.config)) {
+    fallbackReason = "no_model_configured";
+    console.info("[gitCommitMessage] generation_completed", {
+      workspace: params.workspace,
+      source: "fallback",
+      fallbackReason,
+    });
+    return {
+      message: buildFallbackGitCommitMessage(params.entries, params.language, params.status),
+      source: "fallback",
+      fallbackReason,
+    };
+  }
+
   try {
-    const chunks = buildDiffChunks(params.entries, params.status);
+    const { chunks, fileManifest } = buildDiffChunks(params.entries, params.status);
     let finalModelMessage: string | null = null;
     const concurrency = resolveChunkSummaryConcurrency(params.config);
 
@@ -1056,41 +1270,45 @@ export async function generateGitCommitMessage(params: GenerateGitCommitMessageP
         concurrency,
         (chunk) => requestModelChunkSummary(params, chunk),
       );
-      const validSummaries = chunkSummaries.filter(Boolean);
+      const validSummaries = chunkSummaries.filter((summary): summary is string => Boolean(summary));
       if (validSummaries.length > 0) {
-        const deterministicCoverage = selectedChunks.omittedCount > 0
-          ? [
-              params.language === "zh"
-                ? `本地聚合覆盖：另有 ${selectedChunks.omittedCount} 个 diff 分块未逐块调用模型。`
-                : `Local aggregation coverage: ${selectedChunks.omittedCount} additional diff chunks were not sent as individual model requests.`,
-              buildFallbackGitCommitMessage(params.entries, params.language, params.status),
-            ].join("\n")
+        const omittedNote = selectedChunks.omittedCount > 0
+          ? `Note: ${selectedChunks.omittedCount} additional diff chunks were not sent as individual model requests; use the Changed files list above for full scope.`
           : "";
         finalModelMessage = await requestModelFinalCommitMessage(
           params,
-          [...validSummaries, deterministicCoverage].filter(Boolean).join("\n\n"),
+          fileManifest,
+          [...validSummaries, omittedNote].filter(Boolean).join("\n\n"),
         );
+      } else {
+        fallbackReason = "empty_chunk_summaries";
       }
     }
 
-    if (finalModelMessage && isDetailedEnoughGitCommitMessage(finalModelMessage, params.entries, params.status)) {
+    if (finalModelMessage && isAcceptableGitCommitMessage(finalModelMessage, params.entries, params.status)) {
       console.info("[gitCommitMessage] generation_completed", {
         workspace: params.workspace,
         source: "model",
       });
       return { message: finalModelMessage, source: "model" };
     }
-  } catch (e) {
-    console.error("Failed model git commit generation", e);
-    // Fall through to deterministic local generation.
+
+    if (!fallbackReason) {
+      fallbackReason = "invalid_model_output";
+    }
+  } catch (error) {
+    fallbackReason = error instanceof Error ? error.message : String(error || "model_request_failed");
+    console.error("Failed model git commit generation", error);
   }
 
   console.info("[gitCommitMessage] generation_completed", {
     workspace: params.workspace,
     source: "fallback",
+    fallbackReason,
   });
   return {
     message: buildFallbackGitCommitMessage(params.entries, params.language, params.status),
     source: "fallback",
+    fallbackReason,
   };
 }

@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   IconBook,
   IconCanvas,
   IconCheck,
   IconChevronDown,
   IconChevronRight,
+  IconClose,
   IconConversation,
   IconEdit,
   IconEllipsis,
@@ -37,6 +38,7 @@ import {
   readStoredSidebarChatSectionHeight,
   SIDEBAR_CHAT_HEIGHT_STORAGE_KEY,
 } from "../lib/sidebarLayout";
+import "./SidebarGitMenu.css";
 
 interface GitMenuState {
   workspacePath: string;
@@ -64,27 +66,8 @@ interface RenamingSessionState {
   draft: string;
 }
 
-interface GitMenuThemeClasses {
-  bg: string;
-  border: string;
-  text: string;
-  hover: string;
-  subtleText: string;
-  mutedText: string;
-  inputBg: string;
-  divider: string;
-  strongText: string;
-  lineText: string;
-  dangerText: string;
-  successText: string;
-  warningText: string;
-  dangerBg: string;
-  successBg: string;
-  warningBg: string;
-}
-
 interface GitFeedbackState {
-  type: "success" | "error";
+  type: "success" | "warning" | "error";
   text: string;
 }
 
@@ -412,8 +395,8 @@ export default function Sidebar({
 
   useEffect(() => {
     if (commitTextareaRef.current && gitActionMode === "commit") {
-      commitTextareaRef.current.style.height = 'auto';
-      commitTextareaRef.current.style.height = `${commitTextareaRef.current.scrollHeight + 2}px`;
+      commitTextareaRef.current.style.height = "auto";
+      commitTextareaRef.current.style.height = `${Math.min(commitTextareaRef.current.scrollHeight + 2, 220)}px`;
     }
   }, [gitCommitMessage, gitActionMode]);
 
@@ -545,10 +528,21 @@ export default function Sidebar({
 
   useEffect(() => {
     if (!gitFeedback) return;
-    const timeoutMs = gitFeedback.type === "error" ? 5_000 : 3_000;
+    const timeoutMs = gitFeedback.type === "success" ? 3_500 : 6_000;
     const timer = window.setTimeout(() => setGitFeedback(null), timeoutMs);
     return () => window.clearTimeout(timer);
   }, [gitFeedback]);
+
+  const closeGitMenu = useCallback((restoreFocus = false) => {
+    const targetWorkspace = gitMenuWorkspaceRef.current;
+    setGitMenu(null);
+    setGitActionMode(null);
+    if (restoreFocus && targetWorkspace) {
+      const trigger = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-sidebar-git-trigger='true']"))
+        .find((el) => el.getAttribute("data-workspace") === targetWorkspace);
+      trigger?.focus({ preventScroll: true });
+    }
+  }, []);
 
   useEffect(() => {
     if (!gitMenu) return;
@@ -556,13 +550,12 @@ export default function Sidebar({
       const target = event.target as HTMLElement | null;
       if (target?.closest("[data-sidebar-git-trigger='true']")) return;
       if (gitMenuRef.current?.contains(target as Node)) return;
-      setGitMenu(null);
-      setGitActionMode(null);
+      closeGitMenu(false);
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        setGitMenu(null);
-        setGitActionMode(null);
+        event.preventDefault();
+        closeGitMenu(true);
       }
     };
     document.addEventListener("mousedown", handlePointerDown);
@@ -571,7 +564,7 @@ export default function Sidebar({
       document.removeEventListener("mousedown", handlePointerDown);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [gitMenu]);
+  }, [gitMenu, closeGitMenu]);
 
   useEffect(() => {
     if (!workspaceMenu) return;
@@ -729,31 +722,26 @@ export default function Sidebar({
   const activeGitLoading = gitMenu ? !!gitLoading[gitMenu.workspacePath] : false;
   const gitOperationsDisabled = !activeGitStatus?.gitAvailable || !activeGitStatus?.isRepo || gitActionBusy || generatingCommitMessage || activeGitLoading;
   const panelIconButtonClass = "panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150";
-  const gitMenuIconButtonClass = "git-menu-theme-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150";
-  const gitMenuActionButtonClass = "git-menu-theme-button flex w-full items-center gap-2 rounded-[7px] border px-2 py-2 text-left text-[13px] transition-all duration-150 disabled:cursor-not-allowed disabled:opacity-40";
-  const gitMenuInlineButtonClass = "git-menu-theme-button rounded-[7px] border px-2 py-1 text-[11px] transition-all duration-150 disabled:cursor-not-allowed disabled:opacity-40";
 
-  const buildGitMenuPlacement = useCallback((rect: DOMRect, workspacePath: string): GitMenuState => {
-    const menuWidth = 300;
+  const buildGitMenuPlacement = useCallback((rect: DOMRect, workspacePath: string, measuredHeight = 360): GitMenuState => {
     const gap = 8;
     const margin = 12;
     const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1280;
     const viewportHeight = typeof window !== "undefined" ? window.innerHeight : 800;
+    const menuWidth = Math.min(328, viewportWidth - 2 * margin);
     const sidebarRect = sidebarRef.current?.getBoundingClientRect();
     const preferredLeft = Math.max(rect.right + gap, (sidebarRect?.right ?? rect.right) + gap);
     const left = preferredLeft + menuWidth <= viewportWidth - margin
       ? preferredLeft
-      : Math.max(margin, Math.min(viewportWidth - menuWidth - margin, preferredLeft));
+      : Math.max(margin, viewportWidth - menuWidth - margin);
 
-    // Determine `top` based on standard anchor at `rect.top` 
-    // Shift up only if it exceeds the available space.
-    // Ensure the menu has at least 300px available below it to grow.
+    const availableHeight = Math.max(180, viewportHeight - 2 * margin);
+    const effectiveHeight = Math.min(Math.max(measuredHeight, 120), availableHeight);
     const top = Math.min(
       Math.max(margin, rect.top),
-      Math.max(margin, viewportHeight - 300 - margin)
+      Math.max(margin, viewportHeight - effectiveHeight - margin),
     );
-
-    const maxHeight = viewportHeight - top - margin;
+    const maxHeight = Math.max(180, viewportHeight - top - margin);
 
     return {
       workspacePath,
@@ -763,22 +751,35 @@ export default function Sidebar({
     };
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!gitMenu) return;
-    const trigger = Array.from(document.querySelectorAll("[data-sidebar-git-trigger='true']"))
-      .find(el => el.getAttribute("data-workspace") === gitMenu.workspacePath);
-    if (trigger) {
+    const reposition = () => {
+      const trigger = Array.from(document.querySelectorAll("[data-sidebar-git-trigger='true']"))
+        .find((el) => el.getAttribute("data-workspace") === gitMenu.workspacePath);
+      if (!trigger) return;
       const rect = trigger.getBoundingClientRect();
+      const measuredHeight = gitMenuRef.current?.offsetHeight || 360;
       setGitMenu((prev) => {
         if (!prev) return null;
-        const next = buildGitMenuPlacement(rect, prev.workspacePath);
+        const next = buildGitMenuPlacement(rect, prev.workspacePath, measuredHeight);
         if (next.top === prev.top && next.left === prev.left && next.maxHeight === prev.maxHeight) {
           return prev;
         }
         return next;
       });
-    }
-  }, [gitActionMode, activeGitStatus, gitMenu?.workspacePath, buildGitMenuPlacement]);
+    };
+    reposition();
+    window.addEventListener("resize", reposition);
+    const panel = gitMenuRef.current;
+    const observer = panel && typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver(reposition)
+      : null;
+    if (panel && observer) observer.observe(panel);
+    return () => {
+      window.removeEventListener("resize", reposition);
+      observer?.disconnect();
+    };
+  }, [gitActionMode, activeGitStatus, gitFeedback, gitMenu?.workspacePath, buildGitMenuPlacement]);
 
   const openGitMenu = (event: React.MouseEvent<HTMLButtonElement>, workspacePath: string) => {
     event.stopPropagation();
@@ -848,29 +849,52 @@ export default function Sidebar({
     }
   };
 
+  const generateAndFillCommitMessage = async (workspacePath: string): Promise<string | null> => {
+    setGeneratingCommitMessage(true);
+    setGitFeedback(null);
+    try {
+      const entries = await getGitDiff(workspacePath);
+      if (entries.length === 0) {
+        setGitFeedback({
+          type: "warning",
+          text: config.language === "en" ? "No changes detected to summarize." : "没有检测到可分析的更改。",
+        });
+        return null;
+      }
+      const generated = await generateGitCommitMessage({
+        config,
+        language: config.language === "en" ? "en" : "zh",
+        workspace: workspacePath,
+        status: activeGitStatus,
+        entries,
+      });
+      setGitCommitMessage(generated.message);
+      if (generated.source === "fallback") {
+        setGitFeedback({
+          type: "warning",
+          text: config.language === "en"
+            ? "Model unavailable; filled a local summary you can edit before committing."
+            : "模型暂不可用，已填充本地摘要，可编辑后再提交。",
+        });
+      }
+      return generated.message;
+    } catch (error) {
+      setGitFeedback({
+        type: "error",
+        text: getErrorMessage(error) || (config.language === "en" ? "Generation failed." : "生成失败。"),
+      });
+      return null;
+    } finally {
+      setGeneratingCommitMessage(false);
+    }
+  };
+
   const handleGitCommit = async (event?: React.FormEvent | React.KeyboardEvent) => {
     if (event) event.preventDefault();
     if (!gitMenu?.workspacePath) return;
-    let message = gitCommitMessage.trim();
+    const message = gitCommitMessage.trim();
     if (!message) {
-      setGeneratingCommitMessage(true);
-      setGitFeedback(null);
-      try {
-        const entries = await getGitDiff(gitMenu.workspacePath).catch(() => []);
-        const generated = await generateGitCommitMessage({
-          config,
-          language: config.language === "en" ? "en" : "zh",
-          workspace: gitMenu.workspacePath,
-          status: activeGitStatus,
-          entries,
-        });
-        message = generated.message;
-        setGitCommitMessage(message);
-      } catch (error) {
-        setGitFeedback({ type: "error", text: getErrorMessage(error) || (config.language === "en" ? "Generation failed." : "生成失败。") });
-      } finally {
-        setGeneratingCommitMessage(false);
-      }
+      await generateAndFillCommitMessage(gitMenu.workspacePath);
       return;
     }
     const success = await runGitAction(() => gitCommitAll(gitMenu.workspacePath, message), `${gitCopy.commitDone} ${message}`);
@@ -882,23 +906,7 @@ export default function Sidebar({
 
   const handleGenerateCommitMessageClick = async () => {
     if (!gitMenu?.workspacePath) return;
-    setGeneratingCommitMessage(true);
-    setGitFeedback(null);
-    try {
-      const entries = await getGitDiff(gitMenu.workspacePath).catch(() => []);
-      const generated = await generateGitCommitMessage({
-        config,
-        language: config.language === "en" ? "en" : "zh",
-        workspace: gitMenu.workspacePath,
-        status: activeGitStatus,
-        entries,
-      });
-      setGitCommitMessage(generated.message);
-    } catch (error) {
-      setGitFeedback({ type: "error", text: getErrorMessage(error) || (config.language === "en" ? "Generation failed." : "生成失败。") });
-    } finally {
-      setGeneratingCommitMessage(false);
-    }
+    await generateAndFillCommitMessage(gitMenu.workspacePath);
   };
 
   const handleTextareaKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1193,69 +1201,6 @@ export default function Sidebar({
   const sortedGlobalSessions = sortSessions(globalSessions);
   const effectiveThemeMode = useEffectiveThemeMode();
   const isBlackTheme = effectiveThemeMode === "black";
-  const isLightTheme = effectiveThemeMode === "light";
-
-  const gitMenuThemeClasses: GitMenuThemeClasses = useMemo(() => {
-    if (isBlackTheme) {
-      return {
-        bg: "bg-[rgba(12,12,14,0.95)]",
-        border: "border-[#3f3f46]",
-        text: "text-[#e4e4e7]",
-        hover: "hover:bg-[rgba(40,40,45,0.6)]",
-        subtleText: "text-[#71717a]",
-        mutedText: "text-[#a1a1aa]",
-        inputBg: "bg-[#111113]",
-        divider: "border-[#3f3f46]",
-        strongText: "text-[#f4f4f5]",
-        lineText: "text-[#d4d4d8]",
-        dangerText: "text-[#fca5a5]",
-        successText: "text-[#86d9a3]",
-        warningText: "text-[#facc15]",
-        dangerBg: "bg-[#2a1010]",
-        successBg: "bg-[#112018]",
-        warningBg: "bg-[#3a2412]",
-      };
-    }
-    if (isLightTheme) {
-      return {
-        bg: "bg-[var(--surface-2)]",
-        border: "border-[var(--surface-border)]",
-        text: "text-[var(--surface-text)]",
-        hover: "hover:bg-[var(--surface-3)]",
-        subtleText: "text-[var(--surface-text-subtle)]",
-        mutedText: "text-[var(--surface-text-muted)]",
-        inputBg: "bg-[var(--surface-1)]",
-        divider: "border-[var(--surface-border-soft)]",
-        strongText: "text-[var(--surface-text-strong)]",
-        lineText: "text-[var(--surface-text)]",
-        dangerText: "text-[#b91c1c]",
-        successText: "text-[#047857]",
-        warningText: "text-[#a16207]",
-        dangerBg: "bg-[#fef2f2]",
-        successBg: "bg-[#ecfdf5]",
-        warningBg: "bg-[#fefce8]",
-      };
-    }
-    // dark (default)
-    return {
-      bg: "bg-[var(--surface-2)]",
-      border: "border-[var(--surface-border)]",
-      text: "text-[var(--surface-text)]",
-      hover: "hover:bg-[var(--surface-3)]",
-      subtleText: "text-[var(--surface-text-subtle)]",
-      mutedText: "text-[var(--surface-text-muted)]",
-      inputBg: "bg-[var(--surface-1)]",
-      divider: "border-[var(--surface-border-soft)]",
-      strongText: "text-[var(--surface-text-strong)]",
-      lineText: "text-[var(--surface-text)]",
-      dangerText: "text-[#fca5a5]",
-      successText: "text-[#86d9a3]",
-      warningText: "text-[#facc15]",
-      dangerBg: "bg-[#2a1010]",
-      successBg: "bg-[#112018]",
-      warningBg: "bg-[#3a2412]",
-    };
-  }, [isBlackTheme, isLightTheme]);
 
   const switchViewLabel = config.language === "en"
     ? (canvasMode ? "Switch view · Back to MAIN chat" : "Switch view · Open MAIN Canvas")
@@ -1528,6 +1473,8 @@ export default function Sidebar({
                             data-sidebar-git-trigger="true"
                             data-workspace={workspacePath}
                             data-testid="sidebar-git-button"
+                            aria-expanded={gitMenu?.workspacePath === workspacePath}
+                            aria-controls={gitMenu?.workspacePath === workspacePath ? "sidebar-git-popover" : undefined}
                             onClick={(event) => openGitMenu(event, workspacePath)}
                             disabled={gitIconDisabled}
                             className={`${panelIconButtonClass} ${gitMenu?.workspacePath === workspacePath ? "is-active" : "opacity-80 group-hover:opacity-100"}`}
@@ -1766,7 +1713,7 @@ export default function Sidebar({
               role="menuitem"
               tabIndex={-1}
               data-testid={`session-delete-${menuSession.id}`}
-              className={`${itemClass} ${gitMenuThemeClasses.dangerText}`}
+              className={`${itemClass} sidebar-menu-danger`}
               onClick={() => closeAndRun(() => onDeleteSession?.(currentMenu.scopeKey, menuSession.id))}
             >
               <IconTrash aria-hidden="true" className="h-4 w-4 shrink-0" />
@@ -1838,7 +1785,7 @@ export default function Sidebar({
               <IconFolderMinus aria-hidden="true" className="h-4 w-4" />
               {config.language === "en" ? "Remove from Workspace" : "从工作区移除"}
             </button>
-            <button type="button" role="menuitem" tabIndex={-1} className={`${itemClass} ${gitMenuThemeClasses.dangerText}`}
+            <button type="button" role="menuitem" tabIndex={-1} className={`${itemClass} sidebar-menu-danger`}
               onClick={() => select(() => onClearWorkspaceSessions(workspaceMenuEntry.path))}>
               <IconTrash aria-hidden="true" className="h-4 w-4" />
               {config.language === "en" ? "Clear All Sessions" : "清空所有会话"}
@@ -1848,192 +1795,268 @@ export default function Sidebar({
         );
       })()}
 
-      {gitMenu && typeof document !== "undefined" && createPortal((
-        <div
-          ref={gitMenuRef}
-          data-testid="sidebar-git-menu"
-          className={`fixed z-[1000] w-[300px] overflow-y-auto rounded-md border ${gitMenuThemeClasses.bg} ${gitMenuThemeClasses.border} ${gitMenuThemeClasses.text}`}
-          style={{ left: `${gitMenu.left}px`, top: `${gitMenu.top}px`, maxHeight: `${gitMenu.maxHeight}px` }}
-          onClick={(event) => event.stopPropagation()}
-        >
-          <div className={`border-b ${gitMenuThemeClasses.divider} px-3 py-2`}>
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2">
-                  <IconGitBranch className="h-4 w-4 shrink-0 theme-text" />
-                  <span className="truncate text-[12px] font-bold">{gitCopy.title}</span>
-                </div>
-                <div className="flex items-center gap-1">
-                  {gitMenuCachedTime && (
-                    <span className={`text-[10px] ${gitMenuThemeClasses.mutedText}`}>
-                      {config.language === "en" ? "Cached" : "缓存"} · {new Date(gitMenuCachedTime).toLocaleTimeString()}
-                    </span>
-                  )}
-                  <button
-                    onClick={() => void refreshGitStatus(gitMenu.workspacePath, true)}
-                    className={gitMenuIconButtonClass}
-                    title={config.language === "en" ? "Refresh" : "刷新"}
-                  >
-                    <IconRefresh className="h-3.5 w-3.5" />
-                  </button>
-                  {activeGitLoading && (
-                    <span className={`text-[10px] ${gitMenuThemeClasses.mutedText}`}>{config.language === "en" ? "Loading" : "加载中"}</span>
-                  )}
-                </div>
+      {gitMenu && typeof document !== "undefined" && (() => {
+        const isEn = config.language === "en";
+        const ahead = activeGitStatus?.ahead ?? 0;
+        const behind = activeGitStatus?.behind ?? 0;
+        const conflictedFiles = activeGitStatus?.conflictedFiles ?? 0;
+        const changedFiles = activeGitStatus?.changedFiles ?? 0;
+        const statusUnavailable = Boolean(
+          activeGitStatus?.error || !activeGitStatus?.gitAvailable || !activeGitStatus?.isRepo,
+        );
+        const headerStatus = activeGitLoading
+          ? { tone: "is-accent", label: isEn ? "Loading" : "加载中" }
+          : statusUnavailable
+            ? { tone: "is-error", label: isEn ? "Unavailable" : "异常" }
+            : conflictedFiles > 0
+              ? { tone: "is-error", label: isEn ? "Conflicts" : "冲突" }
+              : activeGitStatus?.clean
+                ? { tone: "is-success", label: gitCopy.clean }
+                : { tone: "is-warning", label: isEn ? `${changedFiles} changed` : `${changedFiles} 项更改` };
+
+        return createPortal((
+          <div
+            ref={gitMenuRef}
+            id="sidebar-git-popover"
+            role="dialog"
+            aria-modal="false"
+            aria-label={gitCopy.title}
+            data-testid="sidebar-git-menu"
+            className="sidebar-git-popover"
+            style={{ left: `${gitMenu.left}px`, top: `${gitMenu.top}px`, maxHeight: `${gitMenu.maxHeight}px` }}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <header className="git-popover-header">
+              <div className="git-popover-heading">
+                <IconGitBranch className="h-4 w-4 shrink-0 text-[var(--git-accent)]" aria-hidden="true" />
+                <span className="git-popover-title">{gitCopy.title}</span>
+                <span className={`git-popover-status ${headerStatus.tone}`}>{headerStatus.label}</span>
               </div>
-              <div className={`mt-2 space-y-1 text-[11px] ${gitMenuThemeClasses.mutedText}`}>
-                <div className="flex min-w-0 items-center justify-between gap-2">
-                  <span className={gitMenuThemeClasses.subtleText}>{gitCopy.branch}</span>
-                  <span className={`truncate ${gitMenuThemeClasses.strongText}`} title={activeGitStatus?.branch || ""}>
-                    {activeGitStatus?.branch || "HEAD"}
+              <div className="git-popover-header-actions">
+                <button
+                  type="button"
+                  onClick={() => void refreshGitStatus(gitMenu.workspacePath, true)}
+                  disabled={activeGitLoading}
+                  className="git-popover-icon-btn"
+                  title={isEn ? "Refresh" : "刷新"}
+                  aria-label={isEn ? "Refresh Git status" : "刷新 Git 状态"}
+                >
+                  <IconRefresh className={`h-3.5 w-3.5 ${activeGitLoading ? "animate-spin" : ""}`} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => closeGitMenu(true)}
+                  className="git-popover-icon-btn"
+                  title={isEn ? "Close" : "关闭"}
+                  aria-label={isEn ? "Close Git menu" : "关闭 Git 菜单"}
+                >
+                  <IconClose className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </header>
+
+            <div className="git-popover-body">
+              {gitMenuCachedTime && (
+                <div className="git-popover-meta-time">
+                  <span>{isEn ? "Updated" : "更新于"} · {new Date(gitMenuCachedTime).toLocaleTimeString()}</span>
+                  <span className="truncate" title={gitMenu.workspacePath}>{getWorkspaceName(gitMenu.workspacePath)}</span>
+                </div>
+              )}
+
+              <section className="git-popover-card" aria-label={gitCopy.branch}>
+                <div className="git-popover-row">
+                  <span className="git-popover-row-label">{gitCopy.branch}</span>
+                  <span className="git-popover-row-value is-strong">
+                    <span className="git-popover-branch-text" title={activeGitStatus?.branch || ""}>
+                      {activeGitStatus?.branch || "HEAD"}
+                    </span>
+                    {ahead > 0 && <span className="git-popover-badge is-ahead">↑{ahead}</span>}
+                    {behind > 0 && <span className="git-popover-badge is-behind">↓{behind}</span>}
                   </span>
                 </div>
-                <div className="flex min-w-0 items-center justify-between gap-2">
-                  <span className={gitMenuThemeClasses.subtleText}>{gitCopy.upstream}</span>
-                  <span className="truncate" title={activeGitStatus?.upstream || ""}>
-                    {activeGitStatus?.upstream || gitCopy.noUpstream}
+                <div className="git-popover-row">
+                  <span className="git-popover-row-label">{gitCopy.upstream}</span>
+                  <span className="git-popover-row-value">
+                    <span className="git-popover-branch-text" title={activeGitStatus?.upstream || ""}>
+                      {activeGitStatus?.upstream || gitCopy.noUpstream}
+                    </span>
                   </span>
                 </div>
-                {(activeGitStatus?.ahead || activeGitStatus?.behind) ? (
-                  <div className="flex items-center justify-end gap-1.5">
-                    {activeGitStatus?.ahead > 0 && <span className={`rounded px-1.5 py-0.5 ${gitMenuThemeClasses.successBg} ${gitMenuThemeClasses.successText}`}>ahead {activeGitStatus.ahead}</span>}
-                    {activeGitStatus?.behind > 0 && <span className={`rounded px-1.5 py-0.5 ${gitMenuThemeClasses.warningBg} ${gitMenuThemeClasses.warningText}`}>behind {activeGitStatus.behind}</span>}
-                  </div>
-                ) : null}
-              </div>
-            </div>
+              </section>
 
-            <div className={`border-b ${gitMenuThemeClasses.divider} px-3 py-2`}>
-              <button
-                type="button"
-                data-testid="sidebar-git-summary-button"
-                onClick={handleSummaryDiffClick}
-                className="git-menu-theme-button flex w-full items-center justify-between gap-3 rounded-[7px] border px-3 py-2 text-left transition-all duration-150"
-              >
-                <div className="min-w-0">
-                  <div className={`text-[11px] font-semibold ${gitMenuThemeClasses.subtleText}`}>{gitCopy.changed}</div>
-                  <div className="mt-0.5 text-[16px] font-bold">
-                    {activeGitStatus?.changedFiles ?? 0}
-                    <span className={`ml-1 text-[11px] font-medium ${gitMenuThemeClasses.mutedText}`}>
-                      {config.language === "en" ? "files" : "个文件"}
-                    </span>
-                  </div>
-                </div>
-                <div className="shrink-0 font-mono text-[13px] font-bold">
-                  <span className={gitMenuThemeClasses.successText}>+{activeGitStatus?.insertions ?? 0}</span>
-                  <span className="mx-1.5" />
-                  <span className={gitMenuThemeClasses.dangerText}>-{activeGitStatus?.deletions ?? 0}</span>
-                </div>
-              </button>
-            </div>
-
-            <div className={`grid grid-cols-2 gap-x-3 gap-y-1 border-b ${gitMenuThemeClasses.divider} px-3 py-2 text-[11px] ${gitMenuThemeClasses.mutedText}`}>
-              <div className="flex justify-between gap-2"><span>{gitCopy.staged}</span><span>{activeGitStatus?.stagedFiles ?? 0}</span></div>
-              <div className="flex justify-between gap-2"><span>{gitCopy.unstaged}</span><span>{activeGitStatus?.unstagedFiles ?? 0}</span></div>
-              <div className="flex justify-between gap-2"><span>{gitCopy.untracked}</span><span>{activeGitStatus?.untrackedFiles ?? 0}</span></div>
-              <div className="flex justify-between gap-2"><span>{gitCopy.conflicts}</span><span className={activeGitStatus?.conflictedFiles ? gitMenuThemeClasses.dangerText : ""}>{activeGitStatus?.conflictedFiles ?? 0}</span></div>
-            </div>
-
-            {(activeGitStatus?.error || !activeGitStatus?.gitAvailable || !activeGitStatus?.isRepo) && (
-              <div className={`border-b ${gitMenuThemeClasses.divider} ${gitMenuThemeClasses.dangerBg} px-3 py-2 text-[11px] leading-relaxed ${gitMenuThemeClasses.dangerText}`}>
-                {activeGitStatus?.error || (!activeGitStatus?.gitAvailable ? gitCopy.installGit : gitCopy.noRepo)}
-              </div>
-            )}
-
-            {gitFeedback && (
-              <div className={`border-b ${gitMenuThemeClasses.divider} px-3 py-2 text-[11px] leading-relaxed ${
-                gitFeedback.type === "success" ? `${gitMenuThemeClasses.successBg} ${gitMenuThemeClasses.successText}` : `${gitMenuThemeClasses.dangerBg} ${gitMenuThemeClasses.dangerText}`
-              }`}>
-                {gitFeedback.text}
-              </div>
-            )}
-
-            <div className="space-y-1 px-2 py-2">
-              <button
-                type="button"
-                disabled={gitOperationsDisabled || activeGitStatus?.clean || activeGitStatus?.conflictedFiles > 0}
-                onClick={() => {
-                  setGitActionMode((mode) => mode === "commit" ? null : "commit");
-                  setGitFeedback(null);
-                }}
-                className={`${gitMenuActionButtonClass} ${gitActionMode === "commit" ? "is-active" : ""}`}
-              >
-                <IconGitCommit className="h-4 w-4" />
-                {gitCopy.commit}
-              </button>
-              {gitActionMode === "commit" && (
-                <form onSubmit={handleGitCommit} className="space-y-2 px-2 pb-2">
-                  <textarea
-                    ref={commitTextareaRef}
-                    autoFocus
-                    value={gitCommitMessage}
-                    onChange={(event) => setGitCommitMessage(event.target.value)}
-                    onKeyDown={handleTextareaKeyDown}
-                    rows={3}
-                    className={`w-full rounded border ${gitMenuThemeClasses.divider} ${gitMenuThemeClasses.inputBg} p-2 text-[12px] ${gitMenuThemeClasses.lineText} outline-none focus:border-[var(--accent)] resize-none overflow-y-auto transition-all`}
-                    style={{ minHeight: '60px', maxHeight: '250px' }}
-                    placeholder={gitCopy.autoCommitPlaceholder || gitCopy.commitPlaceholder}
-                  />
-                  <div className="flex items-center justify-between">
-                    <button
-                      type="button"
-                      disabled={gitOperationsDisabled || generatingCommitMessage}
-                      onClick={handleGenerateCommitMessageClick}
-                      className={`${gitMenuInlineButtonClass} flex items-center gap-1 px-2 py-1`}
-                      title={gitCopy.aiGenerate}
-                    >
-                      <IconZap className={`h-3 w-3 ${generatingCommitMessage ? "animate-pulse" : ""}`} />
-                      <span>{generatingCommitMessage ? gitCopy.generating : gitCopy.aiGenerate}</span>
-                    </button>
-                    <div className="flex items-center gap-2">
-                      <button type="button" onClick={() => setGitActionMode(null)} className={gitMenuInlineButtonClass}>{gitCopy.cancel}</button>
-                      <button disabled={gitActionBusy || generatingCommitMessage} className={`${gitMenuInlineButtonClass} is-active font-semibold`}>
-                        {gitCopy.confirm}
-                      </button>
+              <section className="git-popover-card" aria-label={gitCopy.changed}>
+                <button
+                  type="button"
+                  data-testid="sidebar-git-summary-button"
+                  onClick={handleSummaryDiffClick}
+                  className="git-popover-summary-btn"
+                >
+                  <div className="min-w-0">
+                    <div className="git-popover-row-label">{gitCopy.changed}</div>
+                    <div className="git-popover-summary-count">
+                      <span>{changedFiles}</span>
+                      <span className="git-popover-summary-unit">{isEn ? "files" : "个文件"}</span>
                     </div>
                   </div>
-                </form>
-              )}
-
-              <button
-                type="button"
-                disabled={gitOperationsDisabled}
-                onClick={handleGitPush}
-                className={gitMenuActionButtonClass}
-              >
-                <IconGitPush className="h-4 w-4" />
-                {gitCopy.push}
-              </button>
-
-              <button
-                type="button"
-                disabled={gitOperationsDisabled}
-                onClick={() => {
-                  setGitActionMode((mode) => mode === "branch" ? null : "branch");
-                  setGitFeedback(null);
-                }}
-                className={`${gitMenuActionButtonClass} ${gitActionMode === "branch" ? "is-active" : ""}`}
-              >
-                <IconGitBranch className="h-4 w-4" />
-                {gitCopy.createBranch}
-              </button>
-              {gitActionMode === "branch" && (
-                <form onSubmit={handleGitCreateBranch} className="space-y-2 px-2 pb-2">
-                  <input
-                    autoFocus
-                    value={gitBranchName}
-                    onChange={(event) => setGitBranchName(event.target.value)}
-                    className={`h-8 w-full rounded border ${gitMenuThemeClasses.divider} ${gitMenuThemeClasses.inputBg} px-2 text-[12px] ${gitMenuThemeClasses.lineText} outline-none focus:border-[var(--accent)]`}
-                    placeholder={gitCopy.branchPlaceholder}
-                  />
-                  <div className="flex items-center justify-end gap-2">
-                    <button type="button" onClick={() => setGitActionMode(null)} className={gitMenuInlineButtonClass}>{gitCopy.cancel}</button>
-                    <button disabled={gitActionBusy} className={`${gitMenuInlineButtonClass} is-active font-semibold`}>{gitCopy.confirm}</button>
+                  <div className="git-popover-summary-right">
+                    <span className="git-popover-diff-stats">
+                      <span className="is-added">+{activeGitStatus?.insertions ?? 0}</span>
+                      <span className="is-deleted">-{activeGitStatus?.deletions ?? 0}</span>
+                    </span>
+                    <IconChevronRight className="git-popover-chevron h-3.5 w-3.5" aria-hidden="true" />
                   </div>
-                </form>
+                </button>
+                <div className="git-popover-section git-popover-metrics">
+                  <div className="git-popover-metric">
+                    <span>{gitCopy.staged}</span>
+                    <span className="git-popover-metric-val">{activeGitStatus?.stagedFiles ?? 0}</span>
+                  </div>
+                  <div className="git-popover-metric">
+                    <span>{gitCopy.unstaged}</span>
+                    <span className="git-popover-metric-val">{activeGitStatus?.unstagedFiles ?? 0}</span>
+                  </div>
+                  <div className="git-popover-metric">
+                    <span>{gitCopy.untracked}</span>
+                    <span className="git-popover-metric-val">{activeGitStatus?.untrackedFiles ?? 0}</span>
+                  </div>
+                  <div className="git-popover-metric">
+                    <span>{gitCopy.conflicts}</span>
+                    <span className={`git-popover-metric-val ${conflictedFiles > 0 ? "is-danger" : ""}`}>{conflictedFiles}</span>
+                  </div>
+                </div>
+              </section>
+
+              {statusUnavailable && (
+                <div className="git-popover-notice is-error" role="alert">
+                  {activeGitStatus?.error || (!activeGitStatus?.gitAvailable ? gitCopy.installGit : gitCopy.noRepo)}
+                </div>
               )}
+
+              {gitFeedback && (
+                <div
+                  className={`git-popover-notice ${
+                    gitFeedback.type === "success"
+                      ? "is-success"
+                      : gitFeedback.type === "warning"
+                        ? "is-warning"
+                        : "is-error"
+                  }`}
+                  role={gitFeedback.type === "error" ? "alert" : "status"}
+                >
+                  {gitFeedback.text}
+                </div>
+              )}
+
+              <section className="git-popover-card" aria-label={isEn ? "Actions" : "操作"}>
+                <div className="git-popover-section">
+                  <button
+                    type="button"
+                    disabled={gitOperationsDisabled || activeGitStatus?.clean || conflictedFiles > 0}
+                    aria-expanded={gitActionMode === "commit"}
+                    onClick={() => {
+                      setGitActionMode((mode) => (mode === "commit" ? null : "commit"));
+                      setGitFeedback(null);
+                    }}
+                    className={`git-popover-action ${gitActionMode === "commit" ? "is-selected" : ""}`}
+                  >
+                    <span className="git-popover-action-label">
+                      <IconGitCommit className="h-4 w-4" aria-hidden="true" />
+                      {gitCopy.commit}
+                    </span>
+                    <IconChevronRight className="git-popover-action-chevron h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                  {gitActionMode === "commit" && (
+                    <form onSubmit={handleGitCommit} className="git-popover-form">
+                      <textarea
+                        ref={commitTextareaRef}
+                        autoFocus
+                        value={gitCommitMessage}
+                        onChange={(event) => setGitCommitMessage(event.target.value)}
+                        onKeyDown={handleTextareaKeyDown}
+                        rows={3}
+                        className="git-popover-field"
+                        placeholder={gitCopy.autoCommitPlaceholder || gitCopy.commitPlaceholder}
+                      />
+                      <div className="git-popover-form-footer">
+                        <button
+                          type="button"
+                          disabled={gitOperationsDisabled || generatingCommitMessage}
+                          onClick={handleGenerateCommitMessageClick}
+                          className="git-popover-btn"
+                          title={gitCopy.aiGenerate}
+                        >
+                          <IconZap className={`h-3 w-3 ${generatingCommitMessage ? "animate-pulse" : ""}`} aria-hidden="true" />
+                          <span>{generatingCommitMessage ? gitCopy.generating : gitCopy.aiGenerate}</span>
+                        </button>
+                        <div className="git-popover-form-actions">
+                          <button type="button" onClick={() => setGitActionMode(null)} className="git-popover-btn">
+                            {gitCopy.cancel}
+                          </button>
+                          <button type="submit" disabled={gitActionBusy || generatingCommitMessage} className="git-popover-btn is-primary">
+                            {gitCopy.confirm}
+                          </button>
+                        </div>
+                      </div>
+                    </form>
+                  )}
+                </div>
+
+                <div className="git-popover-section">
+                  <button
+                    type="button"
+                    disabled={gitOperationsDisabled}
+                    onClick={handleGitPush}
+                    className="git-popover-action"
+                  >
+                    <span className="git-popover-action-label">
+                      <IconGitPush className="h-4 w-4" aria-hidden="true" />
+                      {gitCopy.push}
+                    </span>
+                  </button>
+                </div>
+
+                <div className="git-popover-section">
+                  <button
+                    type="button"
+                    disabled={gitOperationsDisabled}
+                    aria-expanded={gitActionMode === "branch"}
+                    onClick={() => {
+                      setGitActionMode((mode) => (mode === "branch" ? null : "branch"));
+                      setGitFeedback(null);
+                    }}
+                    className={`git-popover-action ${gitActionMode === "branch" ? "is-selected" : ""}`}
+                  >
+                    <span className="git-popover-action-label">
+                      <IconGitBranch className="h-4 w-4" aria-hidden="true" />
+                      {gitCopy.createBranch}
+                    </span>
+                    <IconChevronRight className="git-popover-action-chevron h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                  {gitActionMode === "branch" && (
+                    <form onSubmit={handleGitCreateBranch} className="git-popover-form">
+                      <input
+                        autoFocus
+                        value={gitBranchName}
+                        onChange={(event) => setGitBranchName(event.target.value)}
+                        className="git-popover-field"
+                        placeholder={gitCopy.branchPlaceholder}
+                      />
+                      <div className="git-popover-form-actions justify-end">
+                        <button type="button" onClick={() => setGitActionMode(null)} className="git-popover-btn">
+                          {gitCopy.cancel}
+                        </button>
+                        <button type="submit" disabled={gitActionBusy} className="git-popover-btn is-primary">
+                          {gitCopy.confirm}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              </section>
             </div>
           </div>
-        ), document.body)}
+        ), document.body);
+      })()}
 
       <div
         onMouseDown={onStartResizing}

@@ -1,5 +1,5 @@
-import type { EngineManualFamilyId, EngineManualPresetId } from "./engineManualSkills";
-import type { KnowledgeBase } from "./ipc";
+export type EngineManualFamilyId = "unity6" | "tuanjie" | "ue6_verse" | "godot";
+export type EngineManualPresetId = EngineManualFamilyId | `${"unity" | "godot" | "tuanjie"}-${number}.${number}`;
 
 type EngineManualDetails = { zh: string; en: string; example: string; logo: string };
 
@@ -46,6 +46,11 @@ export function getEngineManualDetails(value: string): EngineManualDetails | und
   return family ? engineManualDetails[family] : undefined;
 }
 
-export function isEngineManualIndexed(base: KnowledgeBase): boolean {
+export function isEngineManualIndexed(base: {
+  indexRevision: string;
+  sourceCount: number;
+  tocEntryCount?: number;
+  officialPageCount?: number;
+}): boolean {
   return Boolean(base.indexRevision) && ((base.tocEntryCount ?? 0) > 0 || (base.officialPageCount ?? base.sourceCount) > 0);
 }

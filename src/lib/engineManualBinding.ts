@@ -3,24 +3,49 @@ import type { KnowledgeBase } from "./ipc";
 import type { KnowledgeReference } from "./knowledgeReferences";
 import type { EngineManualPresetId } from "./engineManualSkills";
 
-function workspaceBindingKey(workspace: string): string {
-  return `main:workspace-engine-manual:${workspace.trim()}`;
+// Remote requests and the desktop composer share one JS context. Local
+// storage does not dispatch a storage event back to the window that wrote it.
+const bindingListeners = new Set<() => void>();
+export function subscribeWorkspaceEngineManual(listener: () => void): () => void {
+  bindingListeners.add(listener);
+  return () => { bindingListeners.delete(listener); };
 }
 
-export function getWorkspaceEngineManualBinding(workspace?: string | null): EngineManualPresetId | null {
+function workspaceBindingKey(workspace: string, paused = false): string {
+  return `main:workspace-engine-manual${paused ? "-paused" : ""}:${workspace.trim()}`;
+}
+
+function readWorkspaceManual(workspace: string | null | undefined, paused: boolean): EngineManualPresetId | null {
   if (!workspace?.trim()) return null;
   try {
-    return engineManualPresetId(globalThis.localStorage.getItem(workspaceBindingKey(workspace)) ?? "");
+    return engineManualPresetId(globalThis.localStorage.getItem(workspaceBindingKey(workspace, paused)) ?? "");
   } catch {
     return null;
   }
 }
 
+export function getWorkspaceEngineManualBinding(workspace?: string | null): EngineManualPresetId | null {
+  return readWorkspaceManual(workspace, false);
+}
+
+// Only the composer may offer to resume a paused version. Runtime lookups use the active key alone.
+export function getPausedWorkspaceEngineManual(workspace?: string | null): EngineManualPresetId | null {
+  return readWorkspaceManual(workspace, true);
+}
+
 export function setWorkspaceEngineManualBinding(workspace: string, presetId: EngineManualPresetId | null): void {
   if (!workspace.trim()) return;
   const key = workspaceBindingKey(workspace);
-  if (presetId) globalThis.localStorage.setItem(key, presetId);
-  else globalThis.localStorage.removeItem(key);
+  const pausedKey = workspaceBindingKey(workspace, true);
+  if (presetId) {
+    globalThis.localStorage.setItem(key, presetId);
+    globalThis.localStorage.removeItem(pausedKey);
+  } else {
+    const previous = getWorkspaceEngineManualBinding(workspace);
+    if (previous) globalThis.localStorage.setItem(pausedKey, previous);
+    globalThis.localStorage.removeItem(key);
+  }
+  bindingListeners.forEach(listener => listener());
 }
 
 export async function resolveActiveEngineKnowledgeReferences(input: {

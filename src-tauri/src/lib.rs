@@ -59,6 +59,10 @@ pub mod mcp;
 pub mod memory;
 pub mod network_guard;
 pub mod planner;
+pub mod remote_control;
+mod remote_git;
+mod remote_pty;
+mod remote_tray;
 pub mod runtime;
 pub mod session_store;
 pub mod skill_packages;
@@ -374,6 +378,9 @@ struct FeishuAdapterProcess {
 }
 
 struct PtySession {
+    owner_session_key: Option<String>,
+    remote_inputs: remote_pty::RemoteInputs,
+    opened_remotely: bool,
     master: Box<dyn portable_pty::MasterPty + Send>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     buffer: Arc<Mutex<PtyBuffer>>,
@@ -470,6 +477,7 @@ pub struct TerminalCommandOutput {
 struct GitProcessOutput {
     stdout: String,
     stderr: String,
+    truncated: bool,
     exit_code: i32,
     timed_out: bool,
     success: bool,
@@ -3244,7 +3252,15 @@ fn run_git_process(
     args: &[&str],
     timeout: Duration,
 ) -> Result<GitProcessOutput, String> {
-    let mut process = ProcessCommand::new("git");
+    run_git_command(ProcessCommand::new("git"), workspace, args, timeout)
+}
+
+fn run_git_command(
+    mut process: ProcessCommand,
+    workspace: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<GitProcessOutput, String> {
     process
         .args(args)
         .current_dir(workspace)
@@ -3289,6 +3305,7 @@ fn run_git_process(
     Ok(GitProcessOutput {
         stdout: stdout.text,
         stderr: stderr.text,
+        truncated: stdout.truncated || stderr.truncated,
         exit_code,
         timed_out,
         success: !timed_out && status.success(),
@@ -3452,6 +3469,33 @@ fn parse_git_numstat(output: &str) -> GitNumstatCounts {
     counts
 }
 
+fn unquote_git_porcelain_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn parse_git_porcelain_entries(output: &str, filter: Option<&str>) -> Vec<GitPorcelainEntry> {
     let filter_type = filter.unwrap_or("");
     let mut entries = Vec::new();
@@ -3461,27 +3505,27 @@ fn parse_git_porcelain_entries(output: &str, filter: Option<&str>) -> Vec<GitPor
             continue;
         }
 
-        let status_chars = line.chars().take(2).collect::<String>();
+        let mut chars = line.chars();
+        let x = chars.next().unwrap_or(' ');
+        let y = chars.next().unwrap_or(' ');
         let path_part = line[2..].trim_start();
         let (original_path, display_path) = if let Some(arrow_pos) = path_part.find(" -> ") {
             (
-                Some(path_part[..arrow_pos].trim().to_string()),
-                path_part[arrow_pos + 4..].trim().to_string(),
+                Some(unquote_git_porcelain_path(&path_part[..arrow_pos])),
+                unquote_git_porcelain_path(&path_part[arrow_pos + 4..]),
             )
         } else {
-            (None, path_part.to_string())
+            (None, unquote_git_porcelain_path(path_part))
         };
 
-        let primary_status = if status_chars.starts_with('R') {
-            "R"
-        } else if status_chars.starts_with('A') {
-            "A"
-        } else if status_chars.starts_with('D') {
-            "D"
-        } else if status_chars.starts_with('?') {
+        let primary_status = if x == '?' && y == '?' {
             "U"
-        } else if status_chars.starts_with('M') || status_chars.starts_with('C') {
-            "M"
+        } else if x == 'R' || y == 'R' {
+            "R"
+        } else if x == 'D' || y == 'D' {
+            "D"
+        } else if x == 'A' || y == 'A' {
+            "A"
         } else {
             "M"
         };
@@ -3662,7 +3706,11 @@ fn get_git_file_list(
     };
 
     let repo_root = PathBuf::from(repo.trim());
-    let status_output = run_git_process(&repo_root, &["status", "--porcelain=v1"], timeout)?;
+    let status_output = run_git_process(
+        &repo_root,
+        &["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"],
+        timeout,
+    )?;
 
     if !status_output.success {
         return Ok(Vec::new());
@@ -3762,7 +3810,11 @@ fn get_git_diff(
         Err(_) => return Ok(Vec::new()),
     };
     let repo_root = PathBuf::from(repo.trim());
-    let status_output = run_git_process(&repo_root, &["status", "--porcelain=v1"], timeout)?;
+    let status_output = run_git_process(
+        &repo_root,
+        &["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"],
+        timeout,
+    )?;
     if !status_output.success {
         return Ok(Vec::new());
     }
@@ -5135,6 +5187,20 @@ fn ingest_attachment_bytes(
         display_name,
         size_bytes: bytes.len() as u64,
     })
+}
+
+#[tauri::command]
+fn read_workspace_image(
+    state: State<WorkspaceState>,
+    workspace: String,
+    path: String,
+) -> Result<String, String> {
+    let root = resolve_workspace_root(&state, Some(workspace))?;
+    let source = resolve_existing_path(&path, &root)?;
+    if source.metadata().map_err(|e| e.to_string())?.len() > 8 * 1024 * 1024 {
+        return Err("图片超过 8 MiB 预览限制".to_string());
+    }
+    read_attachment_image_data_url(source.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -6744,12 +6810,38 @@ fn spawn_pty(
         .sessions
         .lock()
         .map_err(|_| "无法获取 PTY 会话锁".to_string())?;
-    let key = normalize_pty_session_key(session_key);
+    let key = normalize_pty_session_key(session_key.clone());
+    let root = resolve_workspace_root(&workspace_state, workspace)?;
+
+    // A browser can open the terminal between RightPanel's status check and
+    // this call. Reuse it only for that exact session, preserving the desktop
+    // restart semantics for terminals created on the desktop.
+    if let Some(existing) = guard.get_mut(&key) {
+        if existing.opened_remotely && existing.owner_session_key == session_key
+            && existing.workspace == root
+            && existing.child.try_wait().map_err(|e| e.to_string())?.is_none()
+        {
+            return Ok(());
+        }
+    }
 
     if let Some(mut existing) = guard.remove(&key) {
         let _ = existing.shutdown();
     }
+    let session = create_pty_session(app, key.clone(), session_key, root, cols, rows, false)?;
+    guard.insert(key, session);
+    Ok(())
+}
 
+fn create_pty_session(
+    app: AppHandle,
+    key: String,
+    owner_session_key: Option<String>,
+    root: PathBuf,
+    cols: u16,
+    rows: u16,
+    opened_remotely: bool,
+) -> Result<PtySession, String> {
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize {
@@ -6768,7 +6860,6 @@ fn spawn_pty(
         apply_login_shell_args(&mut cmd, &shell);
     }
     apply_pty_terminal_env(&mut cmd);
-    let root = resolve_workspace_root(&workspace_state, workspace)?;
     cmd.cwd(&root);
     let child = pair
         .slave
@@ -6789,22 +6880,20 @@ fn spawn_pty(
     let shared_writer = Arc::new(Mutex::new(writer));
     start_pty_reader_thread(reader, Arc::clone(&shared_buffer), app, key.clone());
 
-    guard.insert(
-        key,
-        PtySession {
-            master: pair.master,
-            writer: shared_writer,
-            buffer: shared_buffer,
-            child,
-            workspace: root,
-            pending_command: String::new(),
-            foreground_generation: 0,
-            foreground_generation_start_offset: 0,
-            delivered_control_ids: HashSet::new(),
-        },
-    );
-
-    Ok(())
+    Ok(PtySession {
+        owner_session_key,
+        remote_inputs: remote_pty::RemoteInputs::default(),
+        opened_remotely,
+        master: pair.master,
+        writer: shared_writer,
+        buffer: shared_buffer,
+        child,
+        workspace: root,
+        pending_command: String::new(),
+        foreground_generation: 0,
+        foreground_generation_start_offset: 0,
+        delivered_control_ids: HashSet::new(),
+    })
 }
 
 #[tauri::command]
@@ -6885,6 +6974,23 @@ fn write_pty(
     let session = guard
         .get_mut(&key)
         .ok_or_else(|| "PTY 尚未启动，请先调用 spawn_pty".to_string())?;
+    write_pty_to_session(
+        session, input, permission_approval, working_directory, user_terminal,
+        allow_foreground_input, expected_foreground_pid, expected_foreground_generation, control_id,
+    )
+}
+
+fn write_pty_to_session(
+    session: &mut PtySession,
+    input: String,
+    permission_approval: Option<harness::permissions::ShellPermissionApproval>,
+    working_directory: Option<String>,
+    user_terminal: Option<bool>,
+    allow_foreground_input: Option<bool>,
+    expected_foreground_pid: Option<u32>,
+    expected_foreground_generation: Option<u64>,
+    control_id: Option<String>,
+) -> Result<PtyWriteResult, String> {
     let shell_pid = session.child.process_id();
     let foreground_pid = pty_foreground_process_id(session.master.as_ref());
     let foreground_state = pty_foreground_state(true, shell_pid, foreground_pid);
@@ -14379,20 +14485,40 @@ pub fn run() {
     let workspace_root = default_workspace_root()
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    tauri::Builder::default()
+    let quitting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let quitting_for_window = Arc::clone(&quitting);
+    let quitting_for_run = Arc::clone(&quitting);
+
+    let app = tauri::Builder::default()
         .manage(WorkspaceState::new(workspace_root))
         .manage(PtyManager::default())
         .manage(FeishuAdapterManager::default())
+        .manage(remote_control::RemoteControlManager::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_window_state::Builder::default().build())
-        .setup(|app| {
+        .plugin(tauri_plugin_window_state::Builder::default()
+            // Closing to the tray is temporary. Never restore a hidden window
+            // on the next launch after quitting from the tray menu.
+            .with_state_flags(tauri_plugin_window_state::StateFlags::all()
+                - tauri_plugin_window_state::StateFlags::VISIBLE)
+            .build())
+        .setup(move |app| {
             if let Ok(cache) = app.path().app_cache_dir() {
                 tauri::async_runtime::spawn_blocking(move || isolated_test::recover(&cache));
             }
             Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if remote_tray::hide_on_close(window, &quitting_for_window) {
+                    api.prevent_close();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_workspace_root,
@@ -14470,6 +14596,10 @@ pub fn run() {
             get_git_status,
             get_git_file_list,
             get_git_diff,
+            remote_git::remote_git_snapshot,
+            remote_git::remote_git_mutate,
+            remote_git::remote_git_diff,
+            remote_pty::remote_pty,
             git_commit_all,
             git_push_current_branch,
             git_create_branch,
@@ -14548,6 +14678,7 @@ pub fn run() {
             ingest_attachment_file,
             ingest_attachment_bytes,
             read_attachment_image_data_url,
+            read_workspace_image,
             list_project_sessions,
             rebuild_project_sessions_index,
             save_project_session,
@@ -14568,10 +14699,35 @@ pub fn run() {
             send_feishu_card,
             patch_feishu_card,
             test_feishu_adapter_connection,
-            apply_app_icon_variant
+            apply_app_icon_variant,
+            remote_control::remote_control_get_state,
+            remote_control::remote_probe::remote_control_probe_relay,
+            remote_control::remote_control_update_config,
+            remote_control::remote_control_start_if_enabled,
+            remote_control::remote_control_create_pairing,
+            remote_control::remote_control_revoke_phone,
+            remote_control::remote_control_send_payload,
+            remote_control::remote_control_trigger_push,
+            remote_control::remote_control_test_push,
+            remote_control::remote_control_read_audit_log,
+            remote_control::remote_control_clear_audit_log
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(move |app_handle, event| {
+        match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => remote_tray::restore(app_handle),
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+                quitting_for_run.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(rc) = app_handle.try_state::<remote_control::RemoteControlManager>() {
+                    rc.shutdown();
+                }
+            }
+            _ => {}
+        }
+    });
 }
 
 // endregion
@@ -17027,18 +17183,21 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
     fn parse_git_porcelain_entries_filters_status_groups() {
         let output = [
             " M src/modified.ts",
+            " M \"src/my file.ts\"",
             "A  src/added.ts",
             "D  src/deleted.ts",
+            " D src/unstaged-deleted.ts",
             "R  src/old.ts -> src/new.ts",
             "?? notes.md",
         ]
         .join("\n");
 
         let changed = parse_git_porcelain_entries(&output, Some("changed"));
-        assert_eq!(changed.len(), 2);
+        assert_eq!(changed.len(), 3);
         assert_eq!(changed[0].path, "src/modified.ts");
-        assert_eq!(changed[1].path, "src/new.ts");
-        assert_eq!(changed[1].original_path.as_deref(), Some("src/old.ts"));
+        assert_eq!(changed[1].path, "src/my file.ts");
+        assert_eq!(changed[2].path, "src/new.ts");
+        assert_eq!(changed[2].original_path.as_deref(), Some("src/old.ts"));
 
         let added = parse_git_porcelain_entries(&output, Some("added"));
         assert_eq!(added.len(), 2);
@@ -17046,8 +17205,11 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
         assert_eq!(added[1].status, "U");
 
         let deleted = parse_git_porcelain_entries(&output, Some("deleted"));
-        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted.len(), 2);
         assert_eq!(deleted[0].path, "src/deleted.ts");
+        assert_eq!(deleted[0].status, "D");
+        assert_eq!(deleted[1].path, "src/unstaged-deleted.ts");
+        assert_eq!(deleted[1].status, "D");
     }
 
     #[test]

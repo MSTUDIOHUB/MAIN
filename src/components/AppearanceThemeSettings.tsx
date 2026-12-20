@@ -38,7 +38,7 @@ function ColorHexPill({
   testId: string;
   onChangeHex: (nextHex: string) => void;
 }) {
-  const normalizedValue = normalizeHexColor(value, "#9333EA");
+  const normalizedValue = normalizeHexColor(value, CLASSIC_ACCENT_SWATCHES.purple.accent);
   const [draft, setDraft] = useState(normalizedValue);
 
   useEffect(() => {
@@ -57,9 +57,9 @@ function ColorHexPill({
   };
 
   return (
-    <div className="inline-flex items-center gap-2 rounded-full border border-[var(--surface-border)] bg-[var(--surface-3)] py-1 pl-1.5 pr-3 transition-colors focus-within:border-[var(--accent)]">
+    <div className="inline-flex h-[34px] shrink-0 items-center gap-2 rounded-lg border border-[var(--surface-border)] bg-[var(--surface-0)] pl-1.5 pr-2 transition-colors focus-within:border-[var(--accent)] focus-within:ring-2 focus-within:ring-[var(--accent-subtle)]">
       <label
-        className="relative flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-md border border-black/15 shadow-inner"
+        className="relative flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-[5px] border border-[var(--surface-border)]"
         style={{ backgroundColor: normalizedValue }}
         title={label}
       >
@@ -102,7 +102,52 @@ function ColorHexPill({
             (e.target as HTMLInputElement).blur();
           }
         }}
-        className="w-[74px] bg-transparent font-mono text-[12px] font-medium uppercase tracking-wide text-[var(--surface-text-strong)] outline-none"
+        className="w-[62px] bg-transparent font-mono text-xs font-medium uppercase tracking-wide text-[var(--surface-text-strong)] outline-none"
+      />
+    </div>
+  );
+}
+
+function ThemeColorRow({ variant, themeName, field, label, value, help, onChange }: {
+  variant: "light" | "dark" | "black";
+  themeName: string;
+  field: "background" | "foreground" | "accent";
+  label: string;
+  value: string;
+  help?: string;
+  onChange: (hex: string) => void;
+}) {
+  const selected = field === "accent" ? findMatchingClassicAccentKey(value) : null;
+  return (
+    <div className="settings-row flex-wrap">
+      <div className="min-w-0 flex-1 basis-[120px]">
+        <span className="settings-label">{label}</span>
+        {help && <p className="settings-help">{help}</p>}
+      </div>
+      {field === "accent" && (
+        <div className="flex flex-wrap items-center justify-end gap-2.5 @max-[520px]/settings-content:order-last @max-[520px]/settings-content:w-full">
+          {CLASSIC_ACCENT_KEYS.map((key) => {
+            const swatch = CLASSIC_ACCENT_SWATCHES[key];
+            return (
+              <button
+                key={key}
+                type="button"
+                title={swatch.name}
+                aria-label={swatch.name}
+                aria-pressed={selected === key}
+                onClick={() => onChange(swatch.accent)}
+                className="h-5 w-5 cursor-pointer rounded-full ring-offset-2 ring-offset-[var(--settings-card-bg)] hover:ring-2 hover:ring-[var(--surface-border)] aria-pressed:ring-2 aria-pressed:ring-[var(--surface-text-strong)]"
+                style={{ backgroundColor: swatch.accent }}
+              />
+            );
+          })}
+        </div>
+      )}
+      <ColorHexPill
+        value={value}
+        label={`${themeName} ${label}`}
+        testId={`theme-color-${variant}-${field}`}
+        onChangeHex={onChange}
       />
     </div>
   );
@@ -139,19 +184,16 @@ function ThemeCardCodePreview({
     [variant, lightTheme, darkTheme, blackTheme, legacyThemeKey],
   );
 
-  const isLight = variant === "light";
-  const keywordColor = isLight ? "#7C3AED" : "#C084FC";
-  const stringColor = isLight ? "#059669" : "#6EE7B7";
-  const fnColor = isLight ? "#2563EB" : "#60A5FA";
+  const { magenta: keywordColor, green: stringColor, blue: fnColor } = previewPalette.terminalTheme;
 
   return (
-    <div className="border-t border-[var(--surface-border-soft)]">
+    <>
       <button
         type="button"
         data-testid={`theme-code-preview-toggle-${variant}`}
         aria-expanded={open}
         onClick={() => setOpen((prev) => !prev)}
-        className="flex w-full items-center gap-1.5 px-4 py-2.5 text-left text-[12px] font-medium text-[var(--surface-text-muted)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--surface-text-strong)]"
+        className="settings-row w-full cursor-pointer text-left text-xs font-medium text-[var(--settings-muted)] transition-colors last:rounded-b-xl hover:bg-[var(--surface-3)] hover:text-[var(--surface-text-strong)]"
       >
         <span>{label}</span>
         {open ? (
@@ -164,7 +206,7 @@ function ThemeCardCodePreview({
       {open && (
         <div
           data-testid={`theme-code-preview-panel-${variant}`}
-          className="border-t border-[var(--surface-border-soft)] px-4 py-3"
+          className="settings-block rounded-b-xl"
           style={{
             backgroundColor: previewPalette.surfaces.surface0,
             color: previewPalette.surfaces.text,
@@ -219,7 +261,7 @@ function ThemeCardCodePreview({
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }
 
@@ -235,7 +277,6 @@ function VariantThemeCard({
   language,
   t,
   onUpdateVariant,
-  onSyncLegacyThemeKey,
 }: {
   variant: ThemeVariantKind;
   title: string;
@@ -248,7 +289,6 @@ function VariantThemeCard({
   language: "zh" | "en";
   t: any;
   onUpdateVariant: (next: ThemeVariantConfig) => void;
-  onSyncLegacyThemeKey: (accentHex: string) => void;
 }) {
   const presets = getThemePresetsForVariant(variant);
   const currentPresetValue = resolveMatchingPresetId(variant, variantConfig);
@@ -262,7 +302,6 @@ function VariantThemeCard({
       foreground: preset.foreground,
       accent: preset.accent,
     });
-    onSyncLegacyThemeKey(preset.accent);
   };
 
   const handleFieldChange = (field: "background" | "foreground" | "accent", nextHex: string) => {
@@ -275,38 +314,20 @@ function VariantThemeCard({
       ...updated,
       preset: matchedPreset,
     });
-    if (field === "accent") {
-      onSyncLegacyThemeKey(nextHex);
-    }
   };
 
   return (
-    <div className="space-y-2" data-testid={`theme-card-${variant}`}>
-      <div className="flex items-center gap-2 px-1">
-        <span className="text-[13px] font-bold text-[var(--surface-text-strong)]">{title}</span>
-        {isActiveBadge && (
-          <span className="rounded-full border theme-subtle-border theme-subtle-bg px-2 py-0.5 text-[10px] font-semibold">
-            {t.themeActiveBadge}
-          </span>
-        )}
+    <section className="settings-group" data-testid={`theme-card-${variant}`}>
+      <div className="flex items-center gap-2">
+        <h4 className="settings-heading">{title}</h4>
+        {isActiveBadge && <span className="settings-status is-success">{t.themeActiveBadge}</span>}
       </div>
-
-      <div className="overflow-hidden rounded-xl border border-[var(--surface-border)] bg-[var(--surface-1)]">
-        {/* Preset */}
-        <div className="flex items-center justify-between gap-4 px-4 py-3">
-          <label
-            htmlFor={`theme-preset-${variant}`}
-            className="text-[13px] font-medium text-[var(--surface-text)]"
-          >
-            {t.themePreset}
-          </label>
-          <div className="flex items-center gap-2">
+      <div className="settings-card">
+        <div className="settings-row is-responsive">
+          <label htmlFor={`theme-preset-${variant}`} className="settings-label">{t.themePreset}</label>
+          <div className="settings-inline-select flex items-center gap-2">
             {currentPresetValue === "custom" && (
-              <button
-                type="button"
-                onClick={() => handlePresetChange("default")}
-                className="rounded-full border border-[var(--surface-border)] bg-[var(--surface-2)] px-2.5 py-1 text-[11px] font-medium text-[var(--surface-text-muted)] transition-colors hover:bg-[var(--surface-3)] hover:text-[var(--surface-text-strong)]"
-              >
+              <button type="button" onClick={() => handlePresetChange("default")} className="settings-button">
                 {t.themeResetPreset}
               </button>
             )}
@@ -315,7 +336,7 @@ function VariantThemeCard({
               data-testid={`theme-preset-select-${variant}`}
               value={currentPresetValue}
               onChange={(e) => handlePresetChange(e.target.value)}
-              className="min-w-[164px] cursor-pointer rounded-full border border-[var(--surface-border)] bg-[var(--surface-3)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--surface-text-strong)] outline-none transition-colors focus:border-[var(--accent)]"
+              className="settings-field"
             >
               {presets.map((preset) => (
                 <option key={preset.id} value={preset.id}>
@@ -329,69 +350,17 @@ function VariantThemeCard({
           </div>
         </div>
 
-        {/* Background */}
-        <div className="flex items-center justify-between gap-4 border-t border-[var(--surface-border-soft)] px-4 py-3">
-          <span className="text-[13px] font-medium text-[var(--surface-text)]">
-            {t.themeBackground}
-          </span>
-          <ColorHexPill
-            value={variantConfig.background}
-            label={`${title} ${t.themeBackground}`}
-            testId={`theme-color-${variant}-background`}
-            onChangeHex={(hex) => handleFieldChange("background", hex)}
+        {([["background", t.themeBackground], ["foreground", t.themeForeground], ["accent", t.themeAccent]] as const).map(([field, label]) => (
+          <ThemeColorRow
+            key={field}
+            variant={variant}
+            themeName={title}
+            field={field}
+            label={label}
+            value={variantConfig[field]}
+            onChange={(hex) => handleFieldChange(field, hex)}
           />
-        </div>
-
-        {/* Foreground */}
-        <div className="flex items-center justify-between gap-4 border-t border-[var(--surface-border-soft)] px-4 py-3">
-          <span className="text-[13px] font-medium text-[var(--surface-text)]">
-            {t.themeForeground}
-          </span>
-          <ColorHexPill
-            value={variantConfig.foreground}
-            label={`${title} ${t.themeForeground}`}
-            testId={`theme-color-${variant}-foreground`}
-            onChangeHex={(hex) => handleFieldChange("foreground", hex)}
-          />
-        </div>
-
-        {/* Accent */}
-        <div className="border-t border-[var(--surface-border-soft)] px-4 py-3">
-          <div className="flex items-center justify-between gap-4">
-            <span className="text-[13px] font-medium text-[var(--surface-text)]">
-              {t.themeAccent}
-            </span>
-            <ColorHexPill
-              value={variantConfig.accent}
-              label={`${title} ${t.themeAccent}`}
-              testId={`theme-color-${variant}-accent`}
-              onChangeHex={(hex) => handleFieldChange("accent", hex)}
-            />
-          </div>
-          <div className="mt-2.5 flex flex-wrap items-center justify-end gap-2">
-            {CLASSIC_ACCENT_KEYS.map((key) => {
-              const swatch = CLASSIC_ACCENT_SWATCHES[key];
-              const isSelected =
-                normalizeHexColor(variantConfig.accent, "") === swatch.accent.toUpperCase();
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  title={swatch.name}
-                  aria-label={`${swatch.name}`}
-                  onClick={() => handleFieldChange("accent", swatch.accent)}
-                  className={`h-4 w-4 cursor-pointer rounded-full transition-transform ${
-                    isSelected
-                      ? "scale-110 ring-2 ring-[var(--surface-text-strong)] ring-offset-2 ring-offset-[var(--surface-1)]"
-                      : "opacity-80 hover:scale-105 hover:opacity-100"
-                  }`}
-                  style={{ backgroundColor: swatch.accent }}
-                />
-              );
-            })}
-          </div>
-        </div>
-
+        ))}
         <ThemeCardCodePreview
           variant={variant}
           lightTheme={lightTheme}
@@ -402,7 +371,7 @@ function VariantThemeCard({
           label={t.themeCodePreview}
         />
       </div>
-    </div>
+    </section>
   );
 }
 
@@ -513,22 +482,16 @@ export default function AppearanceThemeSettings({
   const widthPercent = chatWidth === "auto" ? AUTO_CHAT_WIDTH_PERCENT : chatWidth;
 
   return (
-    <div className="space-y-5 border-t border-[var(--surface-border)] pt-5">
-      {/* Appearance Card */}
-      <div className="space-y-2">
-        <div className="px-1">
-          <span className="text-[13px] font-bold text-[var(--surface-text-strong)]">
-            {t.themeMode}
-          </span>
-        </div>
-
-        <div className="overflow-hidden rounded-xl border border-[var(--surface-border)] bg-[var(--surface-1)]">
-          {/* Theme mode segmented switcher */}
-          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-            <span className="text-[13px] font-medium text-[var(--surface-text)]">
+    <>
+      <section className="settings-group">
+        <h4 className="settings-heading">{t.themeMode}</h4>
+        <div className="settings-card">
+          <div className="settings-row is-responsive">
+            <span id="settings-theme-mode" className="settings-label">
               {language === "en" ? "Theme" : "主题模式"}
             </span>
-            <div className="inline-flex flex-wrap items-center gap-1 rounded-full border border-[var(--surface-border)] bg-[var(--surface-3)] p-1">
+            <div role="group" aria-labelledby="settings-theme-mode"
+              className="grid grid-cols-2 gap-1 rounded-[10px] border border-[var(--surface-border)] bg-[var(--surface-0)] p-1 @min-[410px]/settings-content:grid-cols-4">
               {modeOptions.map((option) => {
                 const isSelected = currentMode === option.id;
                 return (
@@ -538,9 +501,9 @@ export default function AppearanceThemeSettings({
                     data-testid={`theme-mode-${option.id}`}
                     aria-pressed={isSelected}
                     onClick={() => setConfig({ ...config, themeMode: option.id })}
-                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-semibold transition-all ${
+                    className={`inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium transition-colors ${
                       isSelected
-                        ? "bg-[var(--surface-2)] text-[var(--surface-text-strong)] shadow-sm ring-1 ring-[var(--surface-border)]"
+                        ? "bg-[var(--surface-3)] text-[var(--surface-text-strong)] shadow-sm ring-1 ring-[var(--surface-border)]"
                         : "text-[var(--surface-text-muted)] hover:text-[var(--surface-text-strong)]"
                     }`}
                   >
@@ -552,14 +515,14 @@ export default function AppearanceThemeSettings({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-[var(--surface-border-soft)] px-4 py-3">
-            <div className="min-w-0 flex-1 basis-[240px]">
-              <label htmlFor="chat-width" className="text-[13px] font-medium text-[var(--surface-text)]">
+          <div className="settings-row is-responsive">
+            <div className="min-w-0">
+              <label htmlFor="chat-width" className="settings-label">
                 {t.chatWidth}
               </label>
-              <p className="mt-0.5 text-[11.5px] text-[var(--surface-text-subtle)]">{t.chatWidthDesc}</p>
+              <p className="settings-help">{t.chatWidthDesc}</p>
             </div>
-            <div className="flex w-full max-w-[260px] flex-col gap-2">
+            <div className="settings-inline-select flex flex-col gap-2">
               <div className="flex items-center gap-1">
                 {(["auto", 100] as const).map(value => (
                   <button
@@ -568,7 +531,7 @@ export default function AppearanceThemeSettings({
                     data-testid={value === "auto" ? "chat-width-auto" : "chat-width-full"}
                     aria-pressed={chatWidth === value}
                     onClick={() => setConfig({ chatWidth: value })}
-                    className="cursor-pointer rounded-full border border-transparent px-2.5 py-1 text-[12px] font-medium text-[var(--surface-text-muted)] hover:text-[var(--surface-text-strong)] aria-pressed:border-[var(--surface-border)] aria-pressed:bg-[var(--surface-3)] aria-pressed:text-[var(--surface-text-strong)]"
+                    className="rounded-md border border-transparent px-2.5 py-1 text-xs font-medium text-[var(--surface-text-muted)] hover:text-[var(--surface-text-strong)] aria-pressed:border-[var(--surface-border)] aria-pressed:bg-[var(--surface-3)] aria-pressed:text-[var(--surface-text-strong)]"
                   >
                     {value === "auto" ? t.chatWidthAuto : t.chatWidthFull}
                   </button>
@@ -596,12 +559,10 @@ export default function AppearanceThemeSettings({
           </div>
 
           {/* Chat Font Size */}
-          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-[var(--surface-border-soft)] px-4 py-3">
+          <div className="settings-row is-responsive">
             <div className="min-w-0">
-              <div className="text-[13px] font-medium text-[var(--surface-text)]">
-                {t.chatFontSize}
-              </div>
-              <p className="mt-0.5 text-[11.5px] text-[var(--surface-text-subtle)]">
+              <label htmlFor="chat-font-size" className="settings-label">{t.chatFontSize}</label>
+              <p className="settings-help">
                 {t.chatFontSizeDesc}
               </p>
             </div>
@@ -609,8 +570,9 @@ export default function AppearanceThemeSettings({
               const fontSize = Math.min(20, Math.max(10, Number(config.chatFontSize ?? 13) || 13));
               const sliderProgress = `${((fontSize - 10) / 10) * 100}%`;
               return (
-                <div className="flex w-full max-w-[260px] items-center gap-3">
+                <div className="settings-inline-select flex items-center gap-3">
                   <input
+                    id="chat-font-size"
                     data-testid="chat-font-size-slider"
                     type="range"
                     min={10}
@@ -621,11 +583,11 @@ export default function AppearanceThemeSettings({
                     onChange={(e) =>
                       setConfig({ ...config, chatFontSize: parseInt(e.target.value, 10) })
                     }
-                    className="theme-slider w-full cursor-pointer"
+                    className="theme-slider min-w-0 flex-1 cursor-pointer"
                   />
                   <span
                     data-testid="chat-font-size-badge"
-                    className="shrink-0 rounded-full border border-[var(--surface-border)] bg-[var(--surface-3)] px-3 py-1 font-mono text-[12px] font-semibold text-[var(--surface-text-strong)]"
+                    className="shrink-0 font-mono text-xs font-semibold text-[var(--surface-text-strong)]"
                   >
                     {fontSize} px
                   </span>
@@ -634,7 +596,7 @@ export default function AppearanceThemeSettings({
             })()}
           </div>
         </div>
-      </div>
+      </section>
 
       {/* Light Theme Card */}
       {showLightCard && (
@@ -656,7 +618,6 @@ export default function AppearanceThemeSettings({
               theme: resolveNextLegacyThemeKey(nextLight.accent),
             })
           }
-          onSyncLegacyThemeKey={() => {}}
         />
       )}
 
@@ -680,79 +641,34 @@ export default function AppearanceThemeSettings({
               theme: resolveNextLegacyThemeKey(nextDark.accent),
             })
           }
-          onSyncLegacyThemeKey={() => {}}
         />
       )}
 
       {/* Black Theme Card (Pure Black locked surface, customizable Accent) */}
       {showBlackCard && (
-        <div className="space-y-2" data-testid="theme-card-black">
-          <div className="flex items-center justify-between gap-2 px-1">
-            <span className="text-[13px] font-bold text-[var(--surface-text-strong)]">
-              {t.blackThemeCard}
-            </span>
-            <span className="rounded-full border border-[var(--surface-border)] bg-[var(--surface-2)] px-2.5 py-0.5 font-mono text-[10.5px] text-[var(--surface-text-muted)]">
+        <section className="settings-group" data-testid="theme-card-black">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="settings-heading">{t.blackThemeCard}</h4>
+            <span className="settings-help font-mono">
               {language === "en" ? "Pure Black #000000" : "纯黑底色 #000000"}
             </span>
           </div>
-
-          <div className="overflow-hidden rounded-xl border border-[var(--surface-border)] bg-[var(--surface-1)]">
-            <div className="px-4 py-3">
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <span className="text-[13px] font-medium text-[var(--surface-text)]">
-                    {t.themeAccent}
-                  </span>
-                  <p className="mt-0.5 text-[11.5px] text-[var(--surface-text-subtle)]">
-                    {language === "en"
-                      ? "Pure black keeps OLED #000000 background and lets you customize the highlight color."
-                      : "黑色主题保留纯黑背景与高对比文字，仅自定义主题高亮色。"}
-                  </p>
-                </div>
-                <ColorHexPill
-                  value={blackTheme.accent}
-                  label={`${t.blackThemeCard} ${t.themeAccent}`}
-                  testId="theme-color-black-accent"
-                  onChangeHex={(hex) =>
-                    setConfig({
-                      ...config,
-                      blackTheme: { accent: hex },
-                      theme: resolveNextLegacyThemeKey(hex),
-                    })
-                  }
-                />
-              </div>
-
-              <div className="mt-2.5 flex flex-wrap items-center justify-end gap-2">
-                {CLASSIC_ACCENT_KEYS.map((key) => {
-                  const swatch = CLASSIC_ACCENT_SWATCHES[key];
-                  const isSelected =
-                    normalizeHexColor(blackTheme.accent, "") === swatch.accent.toUpperCase();
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      title={swatch.name}
-                      aria-label={swatch.name}
-                      onClick={() =>
-                        setConfig({
-                          ...config,
-                          blackTheme: { accent: swatch.accent },
-                          theme: key,
-                        })
-                      }
-                      className={`h-4 w-4 cursor-pointer rounded-full transition-transform ${
-                        isSelected
-                          ? "scale-110 ring-2 ring-[var(--surface-text-strong)] ring-offset-2 ring-offset-[var(--surface-1)]"
-                          : "opacity-80 hover:scale-105 hover:opacity-100"
-                      }`}
-                      style={{ backgroundColor: swatch.accent }}
-                    />
-                  );
-                })}
-              </div>
-            </div>
-
+          <div className="settings-card">
+            <ThemeColorRow
+              variant="black"
+              themeName={t.blackThemeCard}
+              field="accent"
+              label={t.themeAccent}
+              help={language === "en"
+                ? "Pure black keeps the OLED background and lets you customize the highlight color."
+                : "黑色主题保留纯黑背景与高对比文字，仅自定义主题高亮色。"}
+              value={blackTheme.accent}
+              onChange={(hex) => setConfig({
+                ...config,
+                blackTheme: { accent: hex },
+                theme: resolveNextLegacyThemeKey(hex),
+              })}
+            />
             <ThemeCardCodePreview
               variant="black"
               lightTheme={lightTheme}
@@ -763,8 +679,8 @@ export default function AppearanceThemeSettings({
               label={t.themeCodePreview}
             />
           </div>
-        </div>
+        </section>
       )}
-    </div>
+    </>
   );
 }

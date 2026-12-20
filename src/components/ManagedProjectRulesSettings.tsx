@@ -72,21 +72,21 @@ export default function ManagedProjectRulesSettings({ language, themeMode, busy 
     }
   };
   return (
-    <div className="flex items-start justify-between gap-4 border-t border-[#27272a] pt-5">
-      <div>
-        <p className="text-[13px] font-bold">{label}</p>
-        <p className="mt-1 text-[12px] opacity-70">
+    <div className="settings-row">
+      <div className="min-w-0">
+        <label className="settings-label" htmlFor="managed-project-rules">{label}</label>
+        <p className="settings-help" id="managed-project-rules-description">
           {workspace
             ? (zh ? "仅更新当前工作区 AGENTS.md 的 MAIN 受管区块。" : "Updates the MAIN-managed section of AGENTS.md in this workspace.")
             : (zh ? "打开工作区后可以设置。" : "Open a workspace to configure this option.")}
         </p>
         {enabled && reviewNeeded && (
-          <button type="button" className="mt-1 text-[12px] underline" disabled={busy} onClick={() => void beginReview()}>
+          <button type="button" className="settings-button mt-2" disabled={busy} onClick={() => void beginReview()}>
             {zh ? "审阅受管区块" : "Review managed section"}
           </button>
         )}
       </div>
-      <ToggleSwitch checked={enabled} aria-label={label} disabled={!workspace || busy}
+      <ToggleSwitch id="managed-project-rules" checked={enabled} aria-describedby="managed-project-rules-description" disabled={!workspace || busy}
         onCheckedChange={next => {
           if (next) void beginReview();
           else useAppStore.getState().setManagedProjectRulesPreference(workspace, null);

@@ -108,12 +108,65 @@ impl NetworkGrant {
         })
     }
 
+    /// Grant a user-configured public WebSocket relay origin. Public relays must
+    /// use `wss://` (never plaintext `ws://`); proxy virtual DNS answers remain
+    /// accepted only for configured domain hostnames.
+    pub fn for_user_configured_public_websocket_origin(
+        raw: &str,
+        allow_authorization: bool,
+    ) -> Result<Self, NetworkGuardError> {
+        let url = validate_websocket_url_for_policy(raw, NetworkAddressPolicy::PublicOnly)?;
+        let allow_proxy_virtual_dns = matches!(url.host(), Some(Host::Domain(_)));
+        Ok(Self {
+            allowed_origins: vec![NetworkOrigin::from_url(&url)?],
+            allow_authorization,
+            address_policy: NetworkAddressPolicy::PublicOnly,
+            allow_proxy_virtual_dns,
+        })
+    }
+
+    /// Grant one exact user-configured local/LAN WebSocket relay origin. Both
+    /// `ws://` and `wss://` are accepted strictly for loopback, RFC1918, IPv6
+    /// ULA, localhost, `.local`, and `.lan` endpoints.
+    pub fn for_explicit_local_websocket_origin(
+        raw: &str,
+        allow_authorization: bool,
+    ) -> Result<Self, NetworkGuardError> {
+        let url = validate_websocket_url_for_policy(raw, NetworkAddressPolicy::ExplicitLocal)?;
+        if !is_explicit_local_url_shape(&url) {
+            return Err(NetworkGuardError::ForbiddenHost(normalized_host(&url)?));
+        }
+        Ok(Self {
+            allowed_origins: vec![NetworkOrigin::from_url(&url)?],
+            allow_authorization,
+            address_policy: NetworkAddressPolicy::ExplicitLocal,
+            allow_proxy_virtual_dns: false,
+        })
+    }
+
     pub fn allows_proxy_virtual_dns(&self) -> bool {
         self.allow_proxy_virtual_dns
     }
 
     pub fn authorize_url(&self, raw: &str) -> Result<AuthorizedNetworkTarget, NetworkGuardError> {
         let url = validate_network_url_for_policy(raw, self.address_policy)?;
+        let origin = NetworkOrigin::from_url(&url)?;
+        if !self.allowed_origins.contains(&origin) {
+            return Err(NetworkGuardError::OriginNotGranted(origin));
+        }
+        Ok(AuthorizedNetworkTarget {
+            url,
+            origin,
+            address_policy: self.address_policy,
+            allow_proxy_virtual_dns: self.allow_proxy_virtual_dns,
+        })
+    }
+
+    pub fn authorize_websocket_url(
+        &self,
+        raw: &str,
+    ) -> Result<AuthorizedNetworkTarget, NetworkGuardError> {
+        let url = validate_websocket_url_for_policy(raw, self.address_policy)?;
         let origin = NetworkOrigin::from_url(&url)?;
         if !self.allowed_origins.contains(&origin) {
             return Err(NetworkGuardError::OriginNotGranted(origin));
@@ -214,11 +267,23 @@ pub fn validate_network_url(raw: &str) -> Result<Url, NetworkGuardError> {
     validate_network_url_for_policy(raw, NetworkAddressPolicy::PublicOnly)
 }
 
+pub fn validate_websocket_url(raw: &str) -> Result<Url, NetworkGuardError> {
+    validate_websocket_url_for_policy(raw, NetworkAddressPolicy::PublicOnly)
+}
+
 /// Identify the narrow endpoint shapes eligible for an explicit local-model or
 /// local-MCP grant. Public hostnames never gain private-network access merely
 /// because DNS returned an internal address.
 pub fn is_explicit_local_network_url(raw: &str) -> bool {
     let Ok(url) = validate_network_url_for_policy(raw, NetworkAddressPolicy::ExplicitLocal) else {
+        return false;
+    };
+    is_explicit_local_url_shape(&url)
+}
+
+pub fn is_explicit_local_websocket_url(raw: &str) -> bool {
+    let Ok(url) = validate_websocket_url_for_policy(raw, NetworkAddressPolicy::ExplicitLocal)
+    else {
         return false;
     };
     is_explicit_local_url_shape(&url)
@@ -239,18 +304,10 @@ fn is_explicit_local_url_shape(url: &Url) -> bool {
     }
 }
 
-fn validate_network_url_for_policy(
-    raw: &str,
+fn validate_url_host_and_ip(
+    url: Url,
     policy: NetworkAddressPolicy,
 ) -> Result<Url, NetworkGuardError> {
-    let trimmed = raw.trim();
-    let url =
-        Url::parse(trimmed).map_err(|error| NetworkGuardError::InvalidUrl(error.to_string()))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(NetworkGuardError::UnsupportedScheme(
-            url.scheme().to_string(),
-        ));
-    }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(NetworkGuardError::CredentialsNotAllowed);
     }
@@ -271,6 +328,40 @@ fn validate_network_url_for_policy(
         }
         _ => Ok(url),
     }
+}
+
+fn validate_network_url_for_policy(
+    raw: &str,
+    policy: NetworkAddressPolicy,
+) -> Result<Url, NetworkGuardError> {
+    let trimmed = raw.trim();
+    let url =
+        Url::parse(trimmed).map_err(|error| NetworkGuardError::InvalidUrl(error.to_string()))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(NetworkGuardError::UnsupportedScheme(
+            url.scheme().to_string(),
+        ));
+    }
+    validate_url_host_and_ip(url, policy)
+}
+
+fn validate_websocket_url_for_policy(
+    raw: &str,
+    policy: NetworkAddressPolicy,
+) -> Result<Url, NetworkGuardError> {
+    let trimmed = raw.trim();
+    let url =
+        Url::parse(trimmed).map_err(|error| NetworkGuardError::InvalidUrl(error.to_string()))?;
+    match (policy, url.scheme()) {
+        (NetworkAddressPolicy::PublicOnly, "wss") => {}
+        (NetworkAddressPolicy::ExplicitLocal, "ws" | "wss") => {}
+        _ => {
+            return Err(NetworkGuardError::UnsupportedScheme(
+                url.scheme().to_string(),
+            ));
+        }
+    }
+    validate_url_host_and_ip(url, policy)
 }
 
 pub fn validate_resolved_addresses(addresses: &[IpAddr]) -> Result<(), NetworkGuardError> {
@@ -567,6 +658,49 @@ mod tests {
         assert!(matches!(
             target.validate_resolved_addresses(&[private]),
             Err(NetworkGuardError::ForbiddenAddress(address)) if address == private
+        ));
+    }
+
+    #[test]
+    fn websocket_grants_enforce_wss_publicly_and_keep_http_strict() {
+        let public_ws = NetworkGrant::for_user_configured_public_websocket_origin(
+            "wss://remote.mstudiohub.com/ws",
+            false,
+        )
+        .unwrap();
+        assert!(public_ws
+            .authorize_websocket_url("wss://remote.mstudiohub.com/ws?roomId=abc")
+            .is_ok());
+        assert!(NetworkGrant::for_user_configured_public_websocket_origin(
+            "ws://remote.mstudiohub.com/ws",
+            false,
+        )
+        .is_err());
+        assert!(NetworkGrant::for_user_configured_public_websocket_origin(
+            "wss://user:pass@remote.mstudiohub.com/ws",
+            false,
+        )
+        .is_err());
+        assert!(NetworkGrant::for_user_configured_public_websocket_origin(
+            "ws://169.254.169.254/ws",
+            false,
+        )
+        .is_err());
+
+        for local in ["ws://127.0.0.1:8787/ws", "ws://192.168.1.10:8787/ws"] {
+            assert!(is_explicit_local_websocket_url(local));
+            let grant = NetworkGrant::for_explicit_local_websocket_origin(local, false).unwrap();
+            assert!(grant.authorize_websocket_url(local).is_ok());
+            assert!(NetworkGrant::for_user_configured_public_websocket_origin(local, false).is_err());
+        }
+        assert!(NetworkGrant::for_explicit_local_websocket_origin(
+            "ws://169.254.169.254/ws",
+            false,
+        )
+        .is_err());
+        assert!(matches!(
+            validate_network_url("wss://example.com"),
+            Err(NetworkGuardError::UnsupportedScheme(scheme)) if scheme == "wss"
         ));
     }
 }

@@ -33,6 +33,7 @@ import { compressImage } from "./utils/imageUtils";
 import WorkspaceActionDialog, { type WorkspaceDestructiveAction } from "./components/WorkspaceActionDialog";
 import {
   useAppStore,
+  bindWorkspaceSession,
   translations,
   THEMES,
   GLOBAL_CHAT_KEY,
@@ -137,6 +138,7 @@ import {
   type FeishuCardActionEvent,
   type FeishuInboundMessage,
 } from "./lib/imAdapters";
+import { mountRemoteControlController } from "./store/remoteControlController";
 
 const CanvasWorkspace = lazy(() => import("./components/canvas/CanvasWorkspace"));
 const CANVAS_SIDEBAR_WIDTH = 64;
@@ -2081,8 +2083,13 @@ export default function App() {
     });
 
     const dispatch = (onQueuedReplayPreflight?: (settled: Promise<{ kind: string }>) => void) => {
-      const latest = useAppStore.getState();
+      const remote = queuedReplay?.remoteWeb;
+      const latest = remote
+        ? bindWorkspaceSession(visibleSessionKey, remote.sessionEpoch, remote.modelId)
+        : useAppStore.getState();
+      if (!latest) return false;
       return latest.sendMessage(submissionText, images, {
+        ...(remote ? { webSearchEnabledOverride: remote.webSearchEnabled } : {}),
         ...(composerIntent?.fromHistory ? { fromHistory: true as const, editedTurnId: composerIntent.editedTurnId, onQueuedReplayPreflight } : {}),
         contextMentionsSnapshot,
         attachedFilesSnapshot,
@@ -4384,6 +4391,14 @@ export default function App() {
     config.language,
     sessionMigrationReady,
   ]);
+
+  useEffect(() => {
+    if (!sessionMigrationReady) return;
+    return mountRemoteControlController({
+      refreshSessions: refreshSessionsForScope,
+      isRestoring: key => autosaveSuspendedForSessionRef.current === key,
+    });
+  }, [sessionMigrationReady, refreshSessionsForScope]);
 
   useEffect(() => {
     if (!sessionMigrationReady) return;

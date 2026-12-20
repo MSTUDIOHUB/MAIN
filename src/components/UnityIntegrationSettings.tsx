@@ -87,13 +87,6 @@ type ScanResult =
   | { phase: "success"; editorPid: number; editorVersion: string; entries: readonly { name: string; description?: string }[] }
   | { phase: "error"; error: string };
 
-const section = "space-y-3 rounded-lg border border-[var(--surface-border)] bg-[var(--surface-0)] p-4";
-const row = "flex flex-wrap items-center justify-between gap-3";
-const heading = "text-[13px] font-semibold text-[var(--surface-text-strong)]";
-const button = "shrink-0 rounded-md border border-[var(--surface-border)] bg-[var(--surface-2)] px-3 py-1.5 text-[12px] font-medium text-[var(--surface-text)] hover:bg-[var(--surface-1)] transition-colors disabled:opacity-50";
-const field = "w-full min-w-0 rounded-md border border-[var(--surface-border)] bg-[var(--surface-2)] px-2.5 py-2 text-[13px] text-[var(--surface-text)] outline-none focus:border-[var(--accent)]";
-const errorText = "text-[color:color-mix(in_srgb,#e55644_72%,var(--surface-text-strong))]";
-
 function describeScanError(copy: Copy, error: string) {
   const [code, detail] = error.split(": ", 2);
   const issue = code.replace(/^UNITY_(OFFICIAL_MCP|CLI)_/, "");
@@ -125,20 +118,22 @@ function ScanReport({ copy, workspace, channel, result }: {
   const entries = open && result.phase === "success" ? result.entries.filter(item =>
     !query || item.name.toLowerCase().includes(query) || (typeof item.description === "string" && item.description.toLowerCase().includes(query))) : [];
   const missing = result.phase === "error" && /^UNITY_(CLI|OFFICIAL_MCP)_PIPELINE_MISSING\b/.test(result.error);
-  return <div className="space-y-2">
+  return <div className="settings-block">
     <p role="status" data-testid={cli ? "unity-cli-scan-status" : "unity-official-mcp-scan-status"}
-      className={result.phase === "error" ? errorText : "text-[var(--surface-text)]"}>
-      {result.phase === "testing" ? cli ? copy.inspecting : copy.scanning
-        : result.phase === "error" ? describeScanError(copy, result.error)
-        : <>{cli ? copy.editorConnected(result.entries.length) : copy.mcpConnected(result.entries.length)}
-          <span className="ml-2 font-mono text-[11px] text-[var(--surface-text-muted)]">Unity {result.editorVersion} · PID {result.editorPid}</span></>}
+      className={`settings-status ${result.phase === "testing" ? "" : `is-${result.phase}`}`}>
+      <span>
+        {result.phase === "testing" ? cli ? copy.inspecting : copy.scanning
+          : result.phase === "error" ? describeScanError(copy, result.error)
+          : <>{cli ? copy.editorConnected(result.entries.length) : copy.mcpConnected(result.entries.length)}
+            <span className="ml-2 font-mono text-[11px] text-[var(--settings-muted)]">Unity {result.editorVersion} · PID {result.editorPid}</span></>}
+      </span>
     </p>
-    {missing && <code data-testid="unity-pipeline-install-command" className="block break-all text-[var(--surface-text)]">
+    {missing && <code data-testid="unity-pipeline-install-command" className="break-all text-xs text-[var(--surface-text)]">
       {`unity pipeline install --project-path '${workspace.replace(/'/g, /^[a-z]:|^\\\\/i.test(workspace) ? "''" : "'\\''")}'`}
     </code>}
-    {result.phase === "success" && <details onToggle={event => setOpen(event.currentTarget.open)}>
-      <summary className="cursor-pointer font-medium theme-text">{cli ? copy.showCommands : copy.showTools}</summary>
-      <input type="search" className={`${field} my-2`} value={filter} aria-label={copy.search}
+    {result.phase === "success" && <details className="min-w-0 text-xs leading-relaxed text-[var(--settings-muted)]" onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary className="cursor-pointer font-medium text-[var(--settings-accent)]">{cli ? copy.showCommands : copy.showTools}</summary>
+      <input type="search" className="settings-field my-2 w-full" value={filter} aria-label={copy.search}
         placeholder={copy.search} onChange={event => setFilter(event.target.value)} />
       <ul className="max-h-52 overflow-y-auto divide-y divide-[var(--surface-border-soft)]">
         {entries.map(item => <li className="break-words py-1.5" key={item.name}>
@@ -246,54 +241,73 @@ export default function UnityIntegrationSettings({ language, mcpEnabled, onMcpEn
     : cliStatus.updateAvailable && cliStatus.latestVersion ? copy.available(cliStatus.currentVersion, cliStatus.latestVersion)
     : cliStatus.latestVersion ? copy.latest(cliStatus.currentVersion) : copy.unchecked(cliStatus.currentVersion);
 
-  return <div className="space-y-4 text-[12px] leading-relaxed text-[var(--surface-text-muted)]">
-    <h3 className="text-[13px] font-bold tracking-wide">{unityIntegrationTitle[language]}</h3>
-    <section className={section}>
-      <div className={row}>
-        <div className="min-w-0 flex-1"><h4 className={heading}>Unity CLI</h4><p>{copy.cliDetail}</p></div>
-        <button type="button" className={button} disabled={!!cliActivity || busy} onClick={() => void checkOrUpdate()}>{copy.check}</button>
-        {canUpdate && <button type="button" className="theme-bg theme-bg-hover rounded-md px-3 py-1.5 font-semibold disabled:opacity-50"
-          disabled={!!cliActivity || busy} onClick={() => void checkOrUpdate(cliStatus)}>{copy.update}</button>}
+  return <div className="settings-page">
+    <section className="settings-card">
+      <div className="settings-row flex-wrap">
+        <div className="min-w-0 flex-1 basis-[200px]">
+          <h4 className="settings-label">Unity CLI</h4>
+          <p className="settings-help">{copy.cliDetail}</p>
+        </div>
+        <div className="settings-actions">
+          <button type="button" className="settings-button" disabled={!!cliActivity || busy} onClick={() => void checkOrUpdate()}>{copy.check}</button>
+          {canUpdate && <button type="button" className="settings-button is-primary"
+            disabled={!!cliActivity || busy} onClick={() => void checkOrUpdate(cliStatus)}>{copy.update}</button>}
+        </div>
       </div>
-      {statusText && <p role="status" data-testid="unity-cli-update-status" className={notice?.error ? errorText : ""}>{statusText}</p>}
-      {cliStatus && !cliActivity && <code className="block break-all text-[11px]">{cliStatus.executablePath}</code>}
-      {cliStatus?.packageManagerCommand && (cliStatus.updateAvailable || !cliStatus.latestVersion) && (
-        <p>{copy.managedUpdate} <code className="break-all text-[var(--surface-text)]">{cliStatus.packageManagerCommand}</code></p>
-      )}
+      {statusText && <div className="settings-block">
+        <p role="status" data-testid="unity-cli-update-status"
+          className={`settings-status ${notice?.error ? "is-error" : cliActivity || !cliStatus?.latestVersion ? "" : "is-success"}`}>
+          {statusText}
+        </p>
+        {cliStatus && !cliActivity && <code className="break-all text-xs text-[var(--settings-muted)]">{cliStatus.executablePath}</code>}
+        {cliStatus?.packageManagerCommand && (cliStatus.updateAvailable || !cliStatus.latestVersion) && (
+          <p className="settings-help">{copy.managedUpdate} <code className="break-all text-[var(--surface-text)]">{cliStatus.packageManagerCommand}</code></p>
+        )}
+      </div>}
     </section>
-    <section className={section}>
-      <div>
-        <label className={`block ${heading}`} htmlFor="unity-workspace">{copy.project}</label>
-        {workspaces.length > 0 && <p>{copy.projectHint}</p>}
+    <section className="settings-card">
+      <div className="settings-block">
+        <div>
+          <label className="settings-label" htmlFor="unity-workspace">{copy.project}</label>
+          <p className="settings-help" id="unity-workspace-hint">{workspaces.length ? copy.projectHint : copy.noWorkspaces}</p>
+        </div>
+        {workspaces.length > 0 && <select id="unity-workspace" className="settings-field w-full" title={workspace}
+          aria-describedby="unity-workspace-hint" value={workspace} onChange={event => setSelection(event.target.value)}>
+          <option value="" disabled>{copy.selectProject}</option>
+          {workspaces.map(entry => <option key={entry.path} value={entry.path}>{entry.name} · {entry.path}</option>)}
+        </select>}
       </div>
-      {workspaces.length ? <select id="unity-workspace" className={field} title={workspace}
-        value={workspace} onChange={event => setSelection(event.target.value)}>
-        <option value="" disabled>{copy.selectProject}</option>
-        {workspaces.map(entry => <option key={entry.path} value={entry.path}>{entry.name} · {entry.path}</option>)}
-      </select> : <p>{copy.noWorkspaces}</p>}
-      <div className={row}>
-        <div className="min-w-0 flex-1"><h4 className={heading}>{copy.editor}</h4><p>{copy.editorDetail}</p></div>
-        <button type="button" className={button} disabled={!workspace || busy || !!cliActivity}
+      <div className="settings-row flex-wrap">
+        <div className="min-w-0 flex-1 basis-[200px]">
+          <h4 className="settings-label">{copy.editor}</h4>
+          <p className="settings-help">{copy.editorDetail}</p>
+        </div>
+        <button type="button" className="settings-button" disabled={!workspace || busy || !!cliActivity}
           onClick={() => void scan("cli")}>{copy.checkEditor}</button>
       </div>
       {reports.cli && <ScanReport key={`cli-${reports.cli.phase}`} copy={copy} workspace={workspace} channel="cli" result={reports.cli} />}
-      <div className={`${row} border-t border-[var(--surface-border)] pt-3`}>
-        <div className="min-w-0 flex-1">
-          <h4 className={heading}>{copy.mcp}<span className="ml-2 text-[11px] font-normal text-[var(--surface-text-muted)]">{copy.optional}</span></h4>
-          <p id="unity-mcp-detail">{copy.mcpDetail}</p>
+      <div className="settings-row flex-wrap">
+        <div className="min-w-0 flex-1 basis-[200px]">
+          <h4 className="settings-label">{copy.mcp}<span className="ml-2 text-xs font-normal text-[var(--settings-muted)]">{copy.optional}</span></h4>
+          <p className="settings-help" id="unity-mcp-detail">{copy.mcpDetail}</p>
         </div>
-        {mcpEnabled && <button type="button" className={button} disabled={!workspace || busy || !!cliActivity}
-          onClick={() => void scan("mcp")}>{copy.scanMcp}</button>}
-        <ToggleSwitch aria-label={copy.mcp} aria-describedby="unity-mcp-detail" checked={mcpEnabled} onCheckedChange={onMcpEnabledChange} />
+        <div className="settings-actions">
+          {mcpEnabled && <button type="button" className="settings-button" disabled={!workspace || busy || !!cliActivity}
+            onClick={() => void scan("mcp")}>{copy.scanMcp}</button>}
+          <ToggleSwitch aria-label={copy.mcp} aria-describedby="unity-mcp-detail" checked={mcpEnabled} onCheckedChange={onMcpEnabledChange} />
+        </div>
       </div>
       {mcpEnabled && reports.mcp && <ScanReport key={`mcp-${reports.mcp.phase}`} copy={copy} workspace={workspace} channel="mcp" result={reports.mcp} />}
     </section>
-    <section className={section}>
-      <div className={row}>
-        <div className="min-w-0 flex-1"><h4 className={heading}>Unity Skills</h4><p>{copy.skillsDetail}</p></div>
-        <button type="button" className={button} onClick={() => useAppStore.getState().setIsSkillsOpen(true)}>{copy.manage}</button>
+    <section className="settings-card">
+      <div className="settings-row flex-wrap">
+        <div className="min-w-0 flex-1 basis-[200px]">
+          <h4 className="settings-label">Unity Skills</h4>
+          <p className="settings-help">{copy.skillsDetail}</p>
+        </div>
+        <button type="button" className="settings-button" onClick={() => useAppStore.getState().setIsSkillsOpen(true)}>{copy.manage}</button>
       </div>
-      <div data-testid="unity-skills-status" className="break-words">
+      <div data-testid="unity-skills-status" className="settings-block break-words text-xs leading-relaxed text-[var(--settings-muted)]">
         {packages.length ? packages.map(skill => <p key={skill.id}>{skill.name} · {skill.githubSource?.repository} @ {skill.githubSource?.branch} · {
           !skill.active ? copy.disabled : skill.allowImplicitInvocation === false ? copy.manual : copy.automatic}</p>) : copy.unregistered}
       </div>

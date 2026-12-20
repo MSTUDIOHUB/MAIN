@@ -3,7 +3,12 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from "react"
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { save } from "@tauri-apps/plugin-dialog";
-import { IconSettings, IconClose, IconPlus, IconTrash, IconCloud, IconSave, IconCheck, IconGitHub, IconChevronDown, IconChevronUp } from "./Icons";
+import { RemoteControlSettings } from "./RemoteControlSettings";
+import {
+  IconSettings, IconClose, IconPlus, IconTrash, IconCloud, IconSave, IconCheck, IconGitHub, IconChevronDown, IconChevronUp,
+  IconParameter, IconTerminal, IconGauge, IconPackage, IconConnector, IconChat, IconPhone, IconFolder, IconFileText, IconInfo,
+} from "./Icons";
+import "./SettingsModal.css";
 import {
   type MCPDiagnosticCategory,
   type MCPServer,
@@ -117,10 +122,7 @@ function isSameCloudConnectionTarget(current: any, target: any): boolean {
     && String(current.customHeaders || "") === String(target.customHeaders || "");
 }
 
-const settingsSectionRowClass = "grid gap-3 lg:grid-cols-[minmax(190px,300px)_minmax(0,1fr)] lg:items-start lg:gap-8";
-const settingsControlColumnClass = "w-full lg:ml-auto lg:max-w-[620px]";
-const settingsOptionBaseClass = "border bg-[#000000] text-[#a1a1aa] transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[#09090b]";
-const settingsOptionSelectedClass = "theme-text theme-subtle-border bg-transparent ring-1 ring-inset ring-[var(--accent-light)] hover:bg-[var(--accent-subtle)]";
+
 
 function defaultCloudEndpointForProtocol(protocol: "openai" | "anthropic" | "gemini"): string {
   return getDefaultCloudEndpoint(protocol);
@@ -150,13 +152,7 @@ function resolveCloudRuntimeEndpoint(server: any, protocol: "openai" | "anthropi
   if (shouldReplaceCloudEndpointForProtocol(endpoint, protocol)) return defaultCloudEndpointForProtocol(protocol);
   return endpoint;
 }
-const settingsOptionIdleClass = "border-[#27272a] hover:border-[#3f3f46] hover:bg-[#18181b] hover:text-white";
-const settingsSelectClass = "w-full rounded-md border border-[#27272a] bg-[#000000] p-2.5 text-[14px] text-white outline-none theme-ring transition-all cursor-pointer focus:border-[var(--accent)] focus:ring-1 focus:ring-inset focus:ring-[var(--accent-light)] disabled:cursor-not-allowed disabled:opacity-60";
-const mcpServerFieldClass = "h-9 w-full rounded-md border border-[var(--surface-border)] bg-[var(--surface-2)] px-2.5 text-[13px] text-[var(--surface-text)] outline-none placeholder:text-[var(--surface-text-subtle)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent-light)]";
 
-function settingsOptionButtonClass(isSelected: boolean, extra = "") {
-  return `${settingsOptionBaseClass} ${isSelected ? settingsOptionSelectedClass : settingsOptionIdleClass} ${extra}`.trim();
-}
 
 type SettingsUpdateStatus = "idle" | "checking" | "upToDate" | "available" | "downloading" | "installing" | "error";
 
@@ -186,7 +182,7 @@ const SETTINGS_COPY = {
     test: "测试",
     displayLanguage: "显示语言",
     responseLanguagePolicy: "回复语言策略",
-    responseLanguagePolicyDesc: "控制模型回复是跟随输入语言，还是优先使用系统显示语言（可被显式语言指令临时覆盖）。",
+    responseLanguagePolicyDesc: "可以在消息中指定本次回复的语言。",
     responseLanguageFollowInput: "跟随输入语言（兼容旧行为）",
     responseLanguageSystemPreferred: "系统语言优先（显式指令可切换）",
     enabled: "已启用",
@@ -250,7 +246,7 @@ const SETTINGS_COPY = {
     mcpPresetSkillInstalled: "已安装",
 
     dataPanelDesc: "管理本地数据。设置与会话索引保存在 localStorage，完整会话记录保存在 MAIN 应用数据目录，不写入项目的 .MAIN 目录。",
-    dataTip: "所有数据保存在浏览器本地存储中。重置设置不会删除已解压到 .protocols/ 目录的协议包文件，如需彻底清理请手动删除该目录。",
+    dataTip: "重置设置不会删除已解压到 .protocols/ 目录的协议包文件，如需彻底清理请手动删除该目录。",
 
     debugDesc: "记录前端 console、界面崩溃、Rust 代理请求和流式读取错误。日志会自动隐藏常见密钥字段。",
     debugRecordFullTurnProcess: "记录详细调度日志",
@@ -303,12 +299,12 @@ const SETTINGS_COPY = {
     maxBar: (value: string, hasSafety: boolean) => `满格约 ${value}${hasSafety ? "，已按当前可用内存预留安全余量" : ""}`,
     contextTip: "此设置用于本地模型的背景压缩与上下文窗口。满格会参考当前可用内存动态计算，并预留约 1GB / 10% 安全余量。",
 
-    providerEngine: "Provider Engine",
-    apiEndpoint: "API Endpoint",
+    providerEngine: "推理服务",
+    apiEndpoint: "API 地址",
     apiKeyOptionalOmlx: "API Key",
     optionalOmlxAuth: "可选，OMLX 服务鉴权用",
     noAuthPlaceholder: "留空则不发送鉴权头",
-    localModel: "Local Model",
+    localModel: "本地模型",
     localModelUnselected: "未选择模型",
     scanningModels: "正在扫描模型...",
     noModels: "未发现模型 — 请先启动本地推理服务",
@@ -321,7 +317,7 @@ const SETTINGS_COPY = {
     cloudLabDesc: "默认仅显示 API Key 配置。开启后显示 OpenAI / Gemini 账号登录等实验入口。",
     cloudLabOn: "实验入口已开启",
     cloudLabOff: "仅 API Key",
-    modelName: "Model Name",
+    modelName: "模型名称",
     currentServer: "当前服务器：",
     unnamedServer: "未命名服务器",
     unsaved: "未保存",
@@ -330,21 +326,21 @@ const SETTINGS_COPY = {
     refreshing: "刷新中...",
     fetchedModels: (count: number) => `已拉取 ${count} 个模型`,
     noCloudServerTitle: "还没有云端服务器",
-    noCloudServerDesc: "从左侧新增服务器后，再在这里手动刷新模型列表。",
+    noCloudServerDesc: "添加服务器并填写 API 地址，然后刷新模型列表或手动输入模型名称。",
     servers: "服务器",
     configs: (count: number) => `${count} 个配置`,
     addServerTitle: "新增服务器",
-    serverSearchPlaceholder: "搜索名称、Endpoint、模型",
+    serverSearchPlaceholder: "搜索名称、地址或模型",
     noServerConfigs: "暂无服务器配置",
     noMatchingServers: "没有匹配的服务器",
     unsavedServer: "未保存服务器",
-    noEndpoint: "未填写 Endpoint",
+    noEndpoint: "未填写 API 地址",
     serverConfig: "服务器配置",
     unsavedChanges: "有未保存更改",
     savedConfig: "当前服务器配置已保存",
-    cloudServerName: "Server Name",
+    cloudServerName: "服务器名称",
     cloudServerNamePlaceholder: "例如 OpenAI / OpenRouter / 公司网关",
-    apiProtocol: "API Protocol",
+    apiProtocol: "API 协议",
     apiProtocolDesc: "选择云端服务遵循的协议格式。聚合平台通常走 OpenAI Compatible，Claude 原生接口走 Anthropic。",
     apiFormat: "API Format",
     apiFormatDesc: "弱兼容网关可先尝试 Chat Completions；如果服务像 Codex 一样使用 `wire_api = responses`，请切换到 Responses API。",
@@ -360,7 +356,7 @@ const SETTINGS_COPY = {
     apiKeyDescOpenAi: "OpenAI 兼容协议会默认同时发送 Authorization: Bearer 和 x-api-key 请求头，以兼容更多聚合网关。",
     apiKeyDescGemini: "Gemini API Key 会使用 x-goog-api-key 请求头。",
     authMethod: "认证方式",
-    authMethodDesc: "API Key 是稳定主线。",
+    authMethodDesc: "使用服务商提供的 API Key 连接。",
     authMethodDescLab: "API Key 是稳定主线；账号登录是实验入口，只保存 token 引用，真实 token 留在后端安全存储。",
     authApiKey: "API Key",
     authOpenAiLogin: "OpenAI 登录",
@@ -400,10 +396,10 @@ const SETTINGS_COPY = {
     responsesCodexDesc: "`Responses + gpt-5.4` 现在会尽量贴近 Codex 请求形态：使用顶层 `instructions`、发送 `store: false` / `reasoning.effort`，并让采样参数走服务端默认值。",
     cloudStartTitle: "从 0 开始添加云端服务器",
     cloudStartDesc: "当前没有任何云端接口配置。点击新增后填写名称、协议、Endpoint 和 API Key。",
-    cloudSaveRequired: "请先填写 Server Name 和 API Endpoint",
+    cloudSaveRequired: "请先填写服务器名称和 API 地址",
     cloudSaved: "已保存服务器配置",
     cloudSelectServerFirst: "请先新建或选择一个服务器",
-    cloudEndpointRequired: "请先填写 API Endpoint",
+    cloudEndpointRequired: "请先填写 API 地址",
     cloudModelsPulled: (count: number, model: string) => `已拉取 ${count} 个模型，当前选择 ${model}`,
     cloudOpenAiProbeFallbackWarning: (model: string) => `模型列表已刷新，但登录探测未找到稳定可用模型。已保留当前选择 ${model}，建议点击“测试”或重新登录。`,
     cloudNoModels: "未发现可用模型，请检查 Endpoint、协议和 API Key",
@@ -499,7 +495,7 @@ const SETTINGS_COPY = {
     mcpPresetSkillInstalled: "Installed",
 
     dataPanelDesc: "Manage local data. Settings and session indexes are stored in localStorage; full conversations are stored in MAIN app data and are not written into the project's .MAIN folder.",
-    dataTip: "All data is stored locally in the browser. Resetting settings will not delete protocol packages extracted into .protocols/. Delete that folder manually for a full cleanup.",
+    dataTip: "Resetting settings will not delete protocol packages extracted into .protocols/. Delete that folder manually for a full cleanup.",
 
     debugDesc: "Records frontend console output, UI crashes, Rust agent requests, and streaming errors. Common secret fields are redacted automatically.",
     debugRecordFullTurnProcess: "Detailed scheduling logs",
@@ -579,7 +575,7 @@ const SETTINGS_COPY = {
     refreshing: "Refreshing...",
     fetchedModels: (count: number) => `Fetched ${count} model(s)`,
     noCloudServerTitle: "No cloud servers yet",
-    noCloudServerDesc: "Add a server from the left, then refresh the model list here.",
+    noCloudServerDesc: "Add a server and enter its API endpoint, then refresh the list or enter a model name.",
     servers: "Servers",
     configs: (count: number) => `${count} config(s)`,
     addServerTitle: "Add Server",
@@ -1127,14 +1123,14 @@ function McpServerPanel({
   };
 
   return (
-    <div className="space-y-6">
-      <div className="relative flex items-center justify-between gap-3">
-        <h3 className="text-[13px] font-bold text-[#a1a1aa] uppercase tracking-wider">{copy.mcpServerTitle}</h3>
+    <div className="settings-page">
+      <div className="relative settings-row is-toolbar is-responsive">
+        <p className="settings-help">{copy.mcpDescription}</p>
         <div className="flex shrink-0 items-center gap-2">
           <button
             onClick={handleDiscover}
             disabled={isDiscovering}
-            className="h-8 px-3 text-[12px] font-medium bg-[var(--surface-2)] text-[var(--surface-text)] hover:bg-[var(--surface-1)] border border-[var(--surface-border)] rounded-md transition-colors disabled:opacity-50"
+            className="settings-button"
           >
             {isDiscovering ? copy.mcpScanning : copy.mcpScanTools}
           </button>
@@ -1147,7 +1143,7 @@ function McpServerPanel({
             aria-controls={addServerOpen ? "mcp-add-server" : undefined}
             title={copy.addServer}
             onClick={() => addServerOpen ? closeAddServer(true) : openBlankAddServer()}
-            className={`flex size-8 items-center justify-center rounded-md border border-[var(--surface-border)] bg-[var(--surface-2)] text-[var(--surface-text)] transition-colors hover:bg-[var(--surface-1)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${addServerOpen ? "theme-subtle-border theme-subtle-bg" : ""}`}
+            className="settings-button is-primary is-icon"
           >
             <IconPlus className="size-4" aria-hidden="true" />
           </button>
@@ -1200,13 +1196,13 @@ function McpServerPanel({
               <span>{copy.mcpServerName}</span>
               <input ref={newServerNameInput} value={newName} onChange={(event) => setNewName(event.target.value)}
                 placeholder={copy.serverNamePlaceholder} aria-invalid={duplicateServerName || duplicateStdioUrl || undefined}
-                className={mcpServerFieldClass} />
+                className="settings-field" />
             </label>
             {newTransport === "http" ? (
               <label className="block space-y-1 text-[12px]">
                 <span>{copy.mcpServerAddress}</span>
                 <input type="url" value={newUrl} onChange={(event) => setNewUrl(event.target.value)}
-                  placeholder="http://localhost:8080/mcp" className={`${mcpServerFieldClass} font-mono`} />
+                  placeholder="http://localhost:8080/mcp" className="settings-field font-mono" />
               </label>
             ) : (
               <>
@@ -1217,7 +1213,7 @@ function McpServerPanel({
                     value={newCommand}
                     onChange={(event) => setNewCommand(event.target.value)}
                     placeholder={copy.mcpStdioCommandPlaceholder}
-                    className={`${mcpServerFieldClass} font-mono`}
+                    className="settings-field font-mono"
                   />
                 </label>
                 <label className="block space-y-1 text-[12px]">
@@ -1227,7 +1223,7 @@ function McpServerPanel({
                     value={newArgs}
                     onChange={(event) => setNewArgs(event.target.value)}
                     placeholder={copy.mcpStdioArgsPlaceholder}
-                    className={`${mcpServerFieldClass} font-mono`}
+                    className="settings-field font-mono"
                   />
                 </label>
                 <label className="block space-y-1 text-[12px]">
@@ -1237,7 +1233,7 @@ function McpServerPanel({
                     value={newEnv}
                     onChange={(event) => setNewEnv(event.target.value)}
                     placeholder={copy.mcpStdioEnvPlaceholder}
-                    className="w-full rounded-md border border-[var(--surface-border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-[12px] font-mono text-[var(--surface-text)] outline-none placeholder:text-[var(--surface-text-subtle)] focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent-light)]"
+                    className="settings-field font-mono"
                   />
                 </label>
                 <label className="block space-y-1 text-[12px]">
@@ -1246,7 +1242,7 @@ function McpServerPanel({
                     value={newCwd}
                     onChange={(event) => setNewCwd(event.target.value)}
                     placeholder={copy.mcpStdioCwdPlaceholder}
-                    className={`${mcpServerFieldClass} font-mono`}
+                    className="settings-field font-mono"
                   />
                 </label>
                 {activePreset && (
@@ -1254,7 +1250,7 @@ function McpServerPanel({
                     {activePreset.setupGuide[language]}
                   </p>
                 )}
-                <label className="flex cursor-pointer items-start gap-2 rounded-md border border-[var(--surface-border)] bg-[var(--surface-2)] px-2.5 py-2 text-[11.5px] leading-snug">
+                <label className="flex cursor-pointer items-start gap-2 rounded-md border border-[var(--surface-border)] bg-[var(--surface-2)] px-2.5 py-2 text-[12px] leading-snug">
                   <input
                     type="checkbox"
                     data-testid="mcp-stdio-approve-checkbox"
@@ -1266,10 +1262,10 @@ function McpServerPanel({
                 </label>
               </>
             )}
-            {(duplicateServerName || duplicateStdioUrl) && <p role="status" className="text-[11px] text-[#f48771]">{copy.mcpDuplicateServer}</p>}
+            {(duplicateServerName || duplicateStdioUrl) && <p role="status" className="text-[11px] text-[var(--settings-danger)]">{copy.mcpDuplicateServer}</p>}
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => closeAddServer(true)}
-                className="rounded-md px-3 py-1.5 text-[12px] hover:bg-[var(--surface-2)]">{copy.cancel}</button>
+                className="settings-button">{copy.cancel}</button>
               <button
                 type="submit"
                 disabled={
@@ -1278,7 +1274,7 @@ function McpServerPanel({
                   || duplicateStdioUrl
                   || (newTransport === "http" ? !newUrl.trim() : !newCommand.trim())
                 }
-                className="rounded-md theme-bg theme-bg-hover px-3 py-1.5 text-[12px] font-semibold text-white disabled:opacity-40"
+                className="settings-button is-primary"
               >
                 {copy.add}
               </button>
@@ -1287,16 +1283,13 @@ function McpServerPanel({
         )}
       </div>
 
-      <p className="text-[11.5px] text-[#71717a] leading-relaxed">
-        {copy.mcpDescription}
-      </p>
 
       {/* ── Server list ────────────────────────────────────── */}
       <div className="space-y-2">
         {mcpServers.length === 0 ? (
-          <div className="bg-[#000000] border border-[#27272a] border-dashed rounded-lg p-6 text-center">
-            <p className="text-[12px] text-[#71717a]">{copy.mcpNoServersConfigured}</p>
-            <p className="text-[11px] text-[#3f3f46] mt-1">{copy.mcpNoServersHint}</p>
+          <div className="settings-card p-6 text-center">
+            <p className="settings-label">{copy.mcpNoServersConfigured}</p>
+            <p className="settings-help">{copy.mcpNoServersHint}</p>
           </div>
         ) : (
           mcpServers.map((server) => {
@@ -1310,33 +1303,33 @@ function McpServerPanel({
               ? [server.command || "", ...(server.args || [])].filter(Boolean).join(" ") || server.url
               : server.url;
             const statusDotClass = !enabled
-              ? "bg-[#3f3f46]"
+              ? "bg-[var(--surface-border)]"
               : isStdio && !stdioApproved
-                ? "bg-[#f59e0b]"
-                : "bg-[#22c55e]";
+                ? "bg-[var(--settings-warning)]"
+                : "bg-[var(--settings-success)]";
             return (
             <div
               key={server.name}
               data-mcp-server-card={server.name}
-              className="bg-[#000000] border border-[#27272a] rounded-lg p-4 flex items-center justify-between group"
+              className="settings-card settings-row is-responsive group"
             >
               <div className="flex-1 min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className={`inline-block w-2 h-2 rounded-full shrink-0 ${statusDotClass}`} title={isStdio ? "STDIO" : "HTTP"} />
-                  <span className="text-[13px] font-bold text-[#e4e4e7] truncate">{server.name}</span>
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#18181b] text-[#71717a] border border-[#27272a] uppercase font-mono">
+                  <span className="settings-label truncate">{server.name}</span>
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-3)] text-[var(--settings-muted)] border border-[var(--surface-border)] uppercase font-mono">
                     {isStdio ? "STDIO" : "HTTP"}
                   </span>
-                  <span className={`text-[10px] px-1.5 py-0.5 rounded border font-bold ${enabled ? "theme-subtle-border theme-subtle-bg" : "border-[#27272a] bg-[#09090b] text-[#71717a]"}`}>
+                  <span className={`text-[10px] px-1.5 py-0.5 rounded border font-bold ${enabled ? "theme-subtle-border theme-subtle-bg" : "border-[var(--surface-border)] bg-[var(--surface-0)] text-[var(--settings-muted)]"}`}>
                     {enabled ? copy.mcpEnabled : copy.mcpDisabled}
                   </span>
                   {isStdio && !stdioApproved && (
-                    <span className="text-[10px] px-1.5 py-0.5 rounded border border-[#78350f] bg-[#1c1306] text-[#fbbf24] font-bold">
+                    <span className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--settings-line)] text-[var(--settings-warning)] font-bold">
                       {copy.mcpNeedsApproval}
                     </span>
                   )}
                 </div>
-                <p className="text-[11px] text-[#71717a] font-mono mt-1 truncate" title={stdioSummary}>
+                <p className="text-[11px] text-[var(--settings-muted)] font-mono mt-1 truncate" title={stdioSummary}>
                   {stdioSummary}
                   {isStdio && server.cwd ? ` · cwd: ${server.cwd}` : ""}
                 </p>
@@ -1344,23 +1337,23 @@ function McpServerPanel({
                   <p
                     className={`mt-1 text-[11px] ${
                       serverTestState.phase === "success"
-                        ? "text-[#86d9a3]"
+                        ? "text-[var(--settings-success)]"
                         : serverTestState.phase === "testing"
-                          ? "text-[#a1a1aa]"
-                          : "text-[#f48771]"
+                          ? "text-[var(--settings-muted)]"
+                          : "text-[var(--settings-danger)]"
                     }`}
                   >
                     {serverTestState.message}
                   </p>
                 )}
               </div>
-              <div className="ml-4 flex shrink-0 items-center gap-2">
+              <div className="settings-actions">
                 {isStdio && !stdioApproved && (
                   <button
                     type="button"
                     onClick={() => handleApproveStdioServer(server.name)}
                     data-testid={`mcp-server-approve-${server.name}`}
-                    className="h-7 rounded-md border border-[#78350f] bg-[#1c1306] px-2.5 text-[11px] font-bold text-[#fbbf24] transition-colors hover:bg-[#2a1c08] hover:text-white"
+                    className="settings-button"
                   >
                     {copy.mcpApprove}
                   </button>
@@ -1371,7 +1364,7 @@ function McpServerPanel({
                     onClick={() => void handleStopStdioServer(server.name)}
                     disabled={isStoppingServer}
                     data-testid={`mcp-server-stop-${server.name}`}
-                    className="h-7 rounded-md border border-[#27272a] bg-[#18181b] px-2.5 text-[11px] font-bold text-[#a1a1aa] transition-colors hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                    className="settings-button"
                     title={copy.mcpStopServer}
                     aria-label={`${copy.mcpStopServer} ${server.name}`}
                   >
@@ -1388,7 +1381,7 @@ function McpServerPanel({
                   onClick={() => handleTestServer(server)}
                   disabled={isTestingServer}
                   data-testid={`mcp-test-${server.name}`}
-                  className="h-7 min-w-[44px] rounded-md border border-[#27272a] bg-[#18181b] px-2.5 text-[11px] font-bold text-[#a1a1aa] transition-colors hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                  className="settings-button"
                   title={copy.test}
                   aria-label={`${copy.test} ${server.name}`}
                 >
@@ -1396,7 +1389,7 @@ function McpServerPanel({
                 </button>
                 <button
                   onClick={() => handleRemoveServer(server.name)}
-                  className="flex h-7 w-7 items-center justify-center rounded-md border border-transparent text-[#71717a] transition-colors hover:border-[#3f1f1f] hover:bg-[#181111] hover:text-[#f87171]"
+                  className="settings-button is-icon is-danger"
                   title={copy.remove}
                   aria-label={copy.remove}
                 >
@@ -1412,7 +1405,7 @@ function McpServerPanel({
       {/* ── Discovery result ───────────────────────────────── */}
       {showDiscoverMsg && (
         <p role="status" className={`text-[12px] ${discoverMsg.type === "error"
-          ? "text-[#f48771]" : discoverMsg.type === "success" ? "text-[#86d9a3]" : "text-[#a1a1aa]"}`}>
+          ? "text-[var(--settings-danger)]" : discoverMsg.type === "success" ? "text-[var(--settings-success)]" : "text-[var(--settings-muted)]"}`}>
           {getDiscoverMsgText()}
         </p>
       )}
@@ -1420,19 +1413,19 @@ function McpServerPanel({
       {/* ── Discovered tools ───────────────────────────────── */}
       {mcpDiscoveredTools.length > 0 && (
         <div className="space-y-2">
-          <p className="text-[12px] font-bold text-[#a1a1aa] uppercase tracking-wider">{copy.discoveredTools} ({mcpDiscoveredTools.length})</p>
-          <div className="bg-[#000000] border border-[#27272a] rounded-lg divide-y divide-[#18181b] max-h-[200px] overflow-y-auto">
+          <p className="settings-heading">{copy.discoveredTools} ({mcpDiscoveredTools.length})</p>
+          <div className="settings-card divide-y divide-[var(--settings-line)] max-h-[220px] overflow-y-auto">
             {mcpDiscoveredTools.map((tool) => {
               const origin = getMcpToolOrigin(tool);
               const serverName = origin?.serverName;
               return (
                 <div key={`${origin?.serverUrl || ""}:${origin?.serverName || ""}:${tool.name}`} className="px-4 py-2.5">
                   <div className="flex items-center gap-2">
-                    <span className="text-[12px] font-bold text-[#e4e4e7] font-mono">{tool.name}</span>
-                    {serverName && <span className="text-[11px] text-[#71717a]">{serverName}</span>}
+                    <span className="text-[12px] font-bold text-[var(--surface-text-strong)] font-mono">{tool.name}</span>
+                    {serverName && <span className="text-[11px] text-[var(--settings-muted)]">{serverName}</span>}
                   </div>
                   {tool.description && (
-                    <p className="text-[11px] text-[#71717a] mt-0.5 line-clamp-2">{tool.description}</p>
+                    <p className="text-[11px] text-[var(--settings-muted)] mt-0.5 line-clamp-2">{tool.description}</p>
                   )}
                 </div>
               );
@@ -1442,24 +1435,24 @@ function McpServerPanel({
       )}
 
       {/* ── External tool presets ──────────────────────────── */}
-      <section data-testid="mcp-tool-presets" className="space-y-3 border-t border-[#27272a] pt-5">
+      <section data-testid="mcp-tool-presets" className="settings-group">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h4 className="text-[12px] font-bold text-[#a1a1aa] uppercase tracking-wider">{copy.mcpPresetsTitle}</h4>
-            <p className="mt-1 text-[11px] text-[#71717a]">{copy.mcpPresetsDesc}</p>
+            <h4 className="settings-heading">{copy.mcpPresetsTitle}</h4>
+            <p className="settings-help">{copy.mcpPresetsDesc}</p>
           </div>
           <button
             type="button"
             data-testid="mcp-presets-recheck"
             onClick={() => void runExecutableProbe()}
             disabled={isProbingExecutables}
-            className="h-7 rounded-md border border-[#27272a] bg-[#18181b] px-2.5 text-[11px] font-medium text-[#e4e4e7] transition-colors hover:bg-[#27272a] disabled:opacity-50"
+            className="settings-button"
           >
             {isProbingExecutables ? copy.mcpPresetsRechecking : copy.mcpPresetsRecheck}
           </button>
         </div>
 
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <div className="settings-columns">
           {EXTERNAL_TOOL_PRESETS.map((preset) => {
             const existingServer = mcpServers.find(
               (server) => server.name === preset.serverName || server.presetId === preset.id,
@@ -1471,16 +1464,16 @@ function McpServerPanel({
               <div
                 key={preset.id}
                 data-testid={`mcp-preset-card-${preset.id}`}
-                className="flex flex-col justify-between gap-3 rounded-lg border border-[#27272a] bg-[#000000] p-4"
+                className="settings-card settings-block justify-between"
               >
                 <div className="space-y-2">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="text-[13px] font-bold text-[#e4e4e7]">{preset.name[language]}</div>
-                      <p className="mt-0.5 text-[11px] leading-relaxed text-[#71717a]">{preset.description[language]}</p>
+                      <div className="settings-label">{preset.name[language]}</div>
+                      <p className="settings-help">{preset.description[language]}</p>
                     </div>
                   </div>
-                  <div className="rounded border border-[#27272a] bg-[#09090b] px-2 py-1 text-[11px] font-mono text-[#a1a1aa] truncate" title={commandText}>
+                  <div className="rounded border border-[var(--surface-border)] bg-[var(--surface-0)] px-2 py-1 text-[11px] font-mono text-[var(--settings-muted)] truncate" title={commandText}>
                     {commandText}
                   </div>
                   <div className="flex flex-wrap gap-1.5">
@@ -1493,10 +1486,10 @@ function McpServerPanel({
                           ? copy.mcpPresetExeInstalled
                           : copy.mcpPresetExeMissing;
                       const badgeClass = !probe && isProbingExecutables
-                        ? "border-[#27272a] bg-[#09090b] text-[#a1a1aa]"
+                        ? "border-[var(--surface-border)] bg-[var(--surface-0)] text-[var(--settings-muted)]"
                         : found
-                          ? "border-[#14532d] bg-[#052e16] text-[#86efac]"
-                          : "border-[#3f3f46] bg-[#18181b] text-[#a1a1aa]";
+                          ? "border-[var(--settings-line)] text-[var(--settings-success)]"
+                          : "border-[var(--surface-border)] bg-[var(--surface-3)] text-[var(--settings-muted)]";
                       return (
                         <span
                           key={exe}
@@ -1514,7 +1507,7 @@ function McpServerPanel({
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[#18181b] pt-2.5">
+                <div className="settings-actions justify-end">
                   <button
                     type="button"
                     data-testid={`mcp-preset-skill-${preset.id}`}
@@ -1523,11 +1516,7 @@ function McpServerPanel({
                       if (installedSkillNames.has(preset.companionSkill.name)) return;
                       useAppStore.getState().addSkill(buildCompanionSkillFromPreset(preset, language));
                     }}
-                    className={`h-7 rounded-md border px-2.5 text-[11px] font-semibold transition-colors ${
-                      isSkillInstalled
-                        ? "border-[#14532d] bg-[#052e16] text-[#86efac] cursor-default"
-                        : "border-[#27272a] bg-[#18181b] text-[#e4e4e7] hover:bg-[#27272a]"
-                    }`}
+                    className="settings-button"
                   >
                     {isSkillInstalled ? copy.mcpPresetSkillInstalled : copy.mcpPresetInstallSkill}
                   </button>
@@ -1540,11 +1529,7 @@ function McpServerPanel({
                       if (isAdded) return;
                       handleOpenPresetAdd(preset);
                     }}
-                    className={`h-7 rounded-md px-2.5 text-[11px] font-semibold transition-colors ${
-                      isAdded
-                        ? "border border-[#27272a] bg-[#09090b] text-[#71717a] cursor-default"
-                        : "theme-bg theme-bg-hover text-white"
-                    }`}
+                    className={`settings-button ${isAdded ? "" : "is-primary"}`}
                   >
                     {isAdded ? copy.mcpPresetAdded : copy.mcpPresetConfigureAdd}
                   </button>
@@ -1570,35 +1555,34 @@ function DataManagerPanel({ t, language }: { t: any; language: "zh" | "en" }) {
   const [confirmReset, setConfirmReset] = useState(false);
 
   return (
-    <div className="space-y-6">
-      <h3 className="text-[13px] font-bold text-[#a1a1aa] uppercase tracking-wider">{t.dataManagement}</h3>
-
-      <p className="text-[11.5px] text-[#71717a] leading-relaxed">
-        {copy.dataPanelDesc}
-      </p>
+    <div className="settings-page">
+      <p className="settings-help">{copy.dataPanelDesc}</p>
 
       {/* Clear Chat History */}
-      <div className="bg-[#000000] border border-[#27272a] rounded-lg p-4 space-y-3">
-        <div className="flex items-center gap-2">
-          <svg className="w-4 h-4 text-[#f59e0b]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-          </svg>
-          <span className="text-[13px] font-bold text-[#e4e4e7]">{t.clearHistory}</span>
+      <div className="settings-card settings-row is-responsive">
+        <div>
+          <div className="settings-label flex items-center gap-2">
+            <svg aria-hidden="true" className="size-4 text-[var(--settings-danger)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+            </svg>
+            {t.clearHistory}
+          </div>
+          <p className="settings-help">{t.clearHistoryDesc}</p>
+          {confirmClear && <p className="mt-2 text-xs font-medium text-[var(--settings-danger)]" role="alert">{t.clearHistoryConfirm}</p>}
+          {clearHistoryError && <p className="mt-2 text-xs text-[var(--settings-danger)]" role="alert">{clearHistoryError}</p>}
         </div>
-        <p className="text-[11.5px] text-[#71717a] leading-relaxed">{t.clearHistoryDesc}</p>
         {!confirmClear ? (
           <button
             onClick={() => {
               setClearHistoryError("");
               setConfirmClear(true);
             }}
-            className="px-4 py-2 text-[12px] font-bold bg-[#18181b] text-[#f59e0b] border border-[#292524] rounded-md hover:bg-[#2e1f0f] transition-colors"
+            className="settings-button is-danger"
           >
             {t.clearHistory}
           </button>
         ) : (
-          <div className="flex items-center gap-3">
-            <p className="text-[12px] text-[#f87171] font-bold">{t.clearHistoryConfirm}</p>
+          <div className="settings-actions">
             <button
               onClick={async () => {
                 setClearingHistory(true);
@@ -1613,55 +1597,54 @@ function DataManagerPanel({ t, language }: { t: any; language: "zh" | "en" }) {
                 }
               }}
               disabled={clearingHistory}
-              className="px-4 py-2 text-[12px] font-bold bg-[#7f1d1d] text-white border border-[#991b1b] rounded-md hover:bg-[#991b1b] transition-colors"
+              className="settings-button is-danger"
             >
               {clearingHistory ? `${copy.confirmClear}…` : copy.confirmClear}
             </button>
             <button
               onClick={() => setConfirmClear(false)}
               disabled={clearingHistory}
-              className="px-4 py-2 text-[12px] font-bold bg-[#18181b] text-[#a1a1aa] border border-[#27272a] rounded-md hover:text-white transition-colors"
+              className="settings-button"
             >
               {copy.cancel}
             </button>
           </div>
         )}
-        {clearHistoryError ? (
-          <p className="text-[11.5px] text-[#f87171] leading-relaxed">{clearHistoryError}</p>
-        ) : null}
       </div>
 
       {/* Reset All Settings */}
-      <div className="bg-[#000000] border border-[#27272a] rounded-lg p-4 space-y-3">
-        <div className="flex items-center gap-2">
-          <svg className="w-4 h-4 text-[#f87171]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" /><line x1="12" y1="9" x2="12" y2="13" /><line x1="12" y1="17" x2="12.01" y2="17" />
-          </svg>
-          <span className="text-[13px] font-bold text-[#e4e4e7]">{t.resetSettings}</span>
+      <div className="settings-card settings-row is-responsive">
+        <div>
+          <div className="settings-label flex items-center gap-2">
+            <svg aria-hidden="true" className="size-4 text-[var(--settings-danger)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" /><line x1="12" y1="9" x2="12" y2="13" /><line x1="12" y1="17" x2="12.01" y2="17" />
+            </svg>
+            {t.resetSettings}
+          </div>
+          <p className="settings-help">{t.resetSettingsDesc}</p>
+          {confirmReset && <p className="mt-2 text-xs font-medium text-[var(--settings-danger)]" role="alert">{t.resetSettingsConfirm}</p>}
         </div>
-        <p className="text-[11.5px] text-[#71717a] leading-relaxed">{t.resetSettingsDesc}</p>
         {!confirmReset ? (
           <button
             onClick={() => setConfirmReset(true)}
-            className="px-4 py-2 text-[12px] font-bold bg-[#18181b] text-[#f87171] border border-[#7f1d1d] rounded-md hover:bg-[#7f1d1d] transition-colors"
+            className="settings-button is-danger"
           >
             {t.resetSettings}
           </button>
         ) : (
-          <div className="flex items-center gap-3">
-            <p className="text-[12px] text-[#f87171] font-bold">{t.resetSettingsConfirm}</p>
+          <div className="settings-actions">
             <button
               onClick={() => {
                 resetAllSettings();
                 setConfirmReset(false);
               }}
-              className="px-4 py-2 text-[12px] font-bold bg-[#7f1d1d] text-white border border-[#991b1b] rounded-md hover:bg-[#991b1b] transition-colors"
+              className="settings-button is-danger"
             >
               {copy.confirmReset}
             </button>
             <button
               onClick={() => setConfirmReset(false)}
-              className="px-4 py-2 text-[12px] font-bold bg-[#18181b] text-[#a1a1aa] border border-[#27272a] rounded-md hover:text-white transition-colors"
+              className="settings-button"
             >
               {copy.cancel}
             </button>
@@ -1670,11 +1653,7 @@ function DataManagerPanel({ t, language }: { t: any; language: "zh" | "en" }) {
       </div>
 
       {/* Tip */}
-      <div className="p-3 bg-[#000000] border border-[#27272a] rounded-md">
-        <p className="text-[11px] text-[#71717a] leading-relaxed">
-          <span className="text-[#a1a1aa]">{copy.tipLabel}</span>：{copy.dataTip}
-        </p>
-      </div>
+      <p className="settings-help">{copy.dataTip}</p>
     </div>
   );
 }
@@ -1731,31 +1710,14 @@ function DebugLogPanel({
   };
 
   return (
-    <div className="space-y-5">
-      <div className="flex items-center justify-between gap-3">
-        <div>
-          <h3 className="text-[13px] font-bold text-[#a1a1aa] uppercase tracking-wider">{t.debugLog}</h3>
-          <p className="mt-1 text-[11.5px] text-[#71717a] leading-relaxed">
-            {copy.debugDesc}
-          </p>
-        </div>
-        <button
-          onClick={refresh}
-          className="shrink-0 rounded-md border border-[#27272a] bg-[#18181b] px-3 py-1.5 text-[12px] font-bold text-[#a1a1aa] transition-colors hover:text-white"
-        >
-          {copy.refresh}
-        </button>
-      </div>
-
-      <div className="flex items-center justify-between gap-4 rounded-lg border border-[#27272a] bg-[#000000] px-4 py-3">
-        <div>
-          <p className="text-[12.5px] font-bold text-[#e4e4e7]">{copy.debugRecordFullTurnProcess}</p>
-          <p className="mt-1 text-[11.5px] leading-relaxed text-[#a1a1aa]">{copy.debugRecordFullTurnProcessDesc}</p>
-        </div>
-        <div className="flex items-center gap-3">
-          <span className={`text-[12px] font-bold ${recordFullTurnProcess ? "theme-text" : "text-[#a1a1aa]"}`}>
-            {recordFullTurnProcess ? copy.enabled : copy.disabled}
-          </span>
+    <div className="settings-page">
+      <p className="settings-help">{copy.debugDesc}</p>
+      <div className="settings-card">
+        <div className="settings-row">
+          <div>
+            <p className="settings-label">{copy.debugRecordFullTurnProcess}</p>
+            <p className="settings-help">{copy.debugRecordFullTurnProcessDesc}</p>
+          </div>
           <ToggleSwitch
             checked={recordFullTurnProcess}
             data-testid="debug-full-turn-process-switch"
@@ -1763,38 +1725,47 @@ function DebugLogPanel({
             onCheckedChange={(checked) => setConfig({ ...config, debugRecordFullTurnProcess: checked })}
           />
         </div>
+        <div className="settings-block">
+          <div>
+            <p className="settings-label">{copy.debugFile}</p>
+            <p className="settings-help break-all font-mono">{snapshot.path || "localStorage:main.debugLog.v1"}</p>
+          </div>
+          <div className="settings-actions">
+            <button onClick={refresh} className="settings-button">{copy.refresh}</button>
+            <button onClick={handleCopy} className="settings-button">
+              {copy.copyLog}
+            </button>
+            <button onClick={handleExport} className="settings-button">
+              {copy.exportLog}
+            </button>
+            <button onClick={handleClear} className="settings-button is-danger">
+              {copy.clearLog}
+            </button>
+            {status && <span className="text-[12px] text-[var(--settings-success)]">{status}</span>}
+            {snapshot.truncated && <span className="text-[12px] text-[var(--settings-warning)]">{copy.logTailOnly}</span>}
+          </div>
+          <textarea
+            data-testid="debug-log-content"
+            aria-label={t.debugLog}
+            readOnly
+            value={logText || copy.noDebugLog}
+            className="settings-field settings-log resize-none font-mono"
+          />
+        </div>
       </div>
-
-      <div className="rounded-lg border border-[#27272a] bg-[#000000] p-3">
-        <div className="mb-2 text-[11px] font-bold text-[#a1a1aa]">{copy.debugFile}</div>
-        <div className="break-all font-mono text-[11px] text-[#71717a]">{snapshot.path || "localStorage:main.debugLog.v1"}</div>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2">
-        <button onClick={handleCopy} className="rounded-md border border-[#27272a] bg-[#18181b] px-3 py-2 text-[12px] font-bold text-[#e4e4e7] transition-colors hover:border-[#3f3f46]">
-          {copy.copyLog}
-        </button>
-        <button onClick={handleExport} className="rounded-md border border-[#27272a] bg-[#18181b] px-3 py-2 text-[12px] font-bold text-[#e4e4e7] transition-colors hover:border-[#3f3f46]">
-          {copy.exportLog}
-        </button>
-        <button onClick={handleClear} className="rounded-md border border-[#3f1f1f] bg-[#181111] px-3 py-2 text-[12px] font-bold text-[#fca5a5] transition-colors hover:border-[#7f1d1d]">
-          {copy.clearLog}
-        </button>
-        {status && <span className="text-[12px] text-[#86d9a3]">{status}</span>}
-        {snapshot.truncated && <span className="text-[12px] text-[#fbbf24]">{copy.logTailOnly}</span>}
-      </div>
-
-      <textarea
-        readOnly
-        value={logText || copy.noDebugLog}
-        className="h-[320px] w-full resize-none rounded-lg border border-[#27272a] bg-[#000000] p-3 font-mono text-[11px] leading-5 text-[#a1a1aa] outline-none"
-      />
     </div>
   );
 }
 
 function FeishuGuideModal({ t, language, onClose }: { t: any; language: "zh" | "en"; onClose: () => void }) {
   const isEn = language === "en";
+  const guideRef = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = guideRef.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, []);
+
   const feishuSteps = isEn
     ? [
         "Open Feishu Developer Console and create an enterprise self-built app.",
@@ -1848,10 +1819,10 @@ function FeishuGuideModal({ t, language, onClose }: { t: any; language: "zh" | "
       ];
 
   const renderList = (items: string[]) => (
-    <ol className="space-y-2 text-[13px] leading-relaxed text-[#d4d4d8]">
+    <ol className="space-y-2 text-[13px] leading-relaxed text-[var(--surface-text-strong)]">
       {items.map((item, index) => (
         <li key={item} className="flex gap-3">
-          <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-[#3f3f46] bg-[#18181b] text-[11px] font-bold text-[#a1a1aa]">{index + 1}</span>
+          <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-[var(--surface-border)] bg-[var(--surface-3)] text-[11px] font-bold text-[var(--settings-muted)]">{index + 1}</span>
           <span>{item}</span>
         </li>
       ))}
@@ -1859,37 +1830,35 @@ function FeishuGuideModal({ t, language, onClose }: { t: any; language: "zh" | "
   );
 
   return (
-    <div className="absolute inset-0 z-[70] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-      <div className="flex max-h-[86vh] w-[min(920px,94vw)] flex-col overflow-hidden rounded-xl border border-[#27272a] bg-[#09090b] shadow-2xl">
-        <div className="flex items-center justify-between border-b border-[#27272a] bg-[#000000] px-5 py-4">
-          <h3 className="text-[16px] font-bold text-white">{t.feishuGuideTitle}</h3>
-          <button onClick={onClose} className="text-[#a1a1aa] transition-colors hover:text-white"><IconClose className="h-4 w-4" /></button>
-        </div>
-        <div className="grid gap-5 overflow-y-auto p-5 md:grid-cols-2">
-          <section className="rounded-lg border border-[#27272a] bg-[#000000] p-4">
-            <h4 className="mb-3 text-[13px] font-bold uppercase tracking-wider text-[#a1a1aa]">{t.feishuGuideFeishuSteps}</h4>
-            {renderList(feishuSteps)}
-          </section>
-          <section className="rounded-lg border border-[#27272a] bg-[#000000] p-4">
-            <h4 className="mb-3 text-[13px] font-bold uppercase tracking-wider text-[#a1a1aa]">{t.feishuGuideMainSteps}</h4>
-            {renderList(mainSteps)}
-          </section>
-          <section className="rounded-lg border border-[#27272a] bg-[#000000] p-4 md:col-span-2">
-            <h4 className="mb-3 text-[13px] font-bold uppercase tracking-wider text-[#a1a1aa]">{t.feishuGuideCommands}</h4>
-            <div className="grid gap-2 md:grid-cols-2">
-              {commands.map((item) => (
-                <div key={item} className="rounded-md border border-[#18181b] bg-[#09090b] px-3 py-2 text-[13px] leading-relaxed text-[#d4d4d8]">{item}</div>
-              ))}
-            </div>
-          </section>
-        </div>
-        <div className="flex justify-end border-t border-[#27272a] bg-[#000000] px-5 py-4">
-          <button onClick={onClose} className="rounded-md border border-[#27272a] bg-[#18181b] px-4 py-2 text-[12px] font-bold text-[#e4e4e7] transition-colors hover:border-[#3f3f46]">
-            {t.feishuGuideClose}
-          </button>
-        </div>
+    <dialog ref={guideRef} className="settings-guide" aria-labelledby="feishu-guide-title" onCancel={onClose}>
+      <div className="flex items-center justify-between border-b border-[var(--surface-border)] bg-[var(--surface-0)] px-5 py-4">
+        <h3 id="feishu-guide-title" className="text-base font-semibold">{t.feishuGuideTitle}</h3>
+        <button onClick={onClose} aria-label={t.feishuGuideClose} className="settings-close"><IconClose className="h-4 w-4" /></button>
       </div>
-    </div>
+      <div className="grid gap-5 overflow-y-auto p-5 md:grid-cols-2">
+        <section className="settings-card p-4">
+          <h4 className="settings-heading mb-3">{t.feishuGuideFeishuSteps}</h4>
+          {renderList(feishuSteps)}
+        </section>
+        <section className="settings-card p-4">
+          <h4 className="settings-heading mb-3">{t.feishuGuideMainSteps}</h4>
+          {renderList(mainSteps)}
+        </section>
+        <section className="settings-card p-4 md:col-span-2">
+          <h4 className="settings-heading mb-3">{t.feishuGuideCommands}</h4>
+          <div className="grid gap-2 md:grid-cols-2">
+            {commands.map((item) => (
+              <div key={item} className="rounded-md border border-[var(--settings-line)] bg-[var(--surface-0)] px-3 py-2 text-[13px] leading-relaxed text-[var(--surface-text-strong)]">{item}</div>
+            ))}
+          </div>
+        </section>
+      </div>
+      <div className="settings-footer">
+        <button onClick={onClose} className="settings-button">
+          {t.feishuGuideClose}
+        </button>
+      </div>
+    </dialog>
   );
 }
 
@@ -2081,119 +2050,113 @@ function FeishuAdapterPanel({ config, setConfig, t }: { config: any; setConfig: 
     });
   };
 
-  const statusColor = status.status === "connected"
-    ? "bg-[#14532d] text-[#86d9a3] border-[#166534]"
-    : status.status === "error"
-    ? "bg-[#3f1111] text-[#fca5a5] border-[#7f1d1d]"
-    : "bg-[#18181b] text-[#a1a1aa] border-[#27272a]";
+  const statusLabel = (language === "zh"
+    ? { idle: "空闲", starting: "连接中", connected: "已连接", stopped: "已停止", error: "连接异常" }
+    : { idle: "Idle", starting: "Connecting", connected: "Connected", stopped: "Stopped", error: "Connection error" }
+  )[status.status] ?? status.status;
+  const statusColor = status.status === "connected" ? "is-success" : status.status === "error" ? "is-error" : "";
 
   return (
-    <div className="space-y-6">
+    <div className="settings-page">
       {showGuide && <FeishuGuideModal t={t} language={language} onClose={() => setShowGuide(false)} />}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h3 className="text-[13px] font-bold uppercase tracking-wider text-[#a1a1aa]">{t.feishuAdapter}</h3>
-          <p className="mt-1 text-[11.5px] leading-relaxed text-[#71717a]">{t.feishuAdapterDesc}</p>
+      <section className="settings-group">
+        <div className="flex items-center justify-between gap-3">
+          <h4 className="settings-heading">{t.feishuAdapter}</h4>
+          <button onClick={() => setShowGuide(true)} className="settings-button">
+            {t.feishuOpenGuide}
+          </button>
         </div>
-        <button onClick={() => setShowGuide(true)} className="rounded-md border border-[#27272a] bg-[#18181b] px-3 py-2 text-[12px] font-bold text-[#e4e4e7] transition-colors hover:border-[#3f3f46]">
-          {t.feishuOpenGuide}
-        </button>
-      </div>
-
-      <div className="rounded-lg border border-[#27272a] bg-[#000000] p-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <label className="flex items-center gap-3">
+        <div className="settings-card">
+          <div className="settings-row">
+            <div>
+              <div className="flex flex-wrap items-center gap-3">
+                <p className="settings-label">{t.feishuEnable}</p>
+                <span className={`settings-status ${statusColor}`}>{statusLabel}</span>
+              </div>
+              <p className="settings-help">{t.feishuAdapterDesc}</p>
+              {status.message && <p role="status" className="settings-help mt-1">{status.message}</p>}
+            </div>
             <ToggleSwitch
               checked={feishu.enabled}
               aria-label={t.feishuEnable}
               onCheckedChange={(checked) => updateFeishu({ enabled: checked })}
             />
-            <span className="text-[13px] font-bold text-[#e4e4e7]">{t.feishuEnable}</span>
-          </label>
-          <span className={`rounded-full border px-3 py-1 text-[11px] font-bold uppercase tracking-wider ${statusColor}`}>
-            {t.feishuStatus}: {status.status}
-          </span>
-        </div>
-        {status.message && <p className="mt-3 text-[11.5px] leading-relaxed text-[#71717a]">{status.message}</p>}
-      </div>
+          </div>
+          <div className="settings-block">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="settings-label">{t.feishuNodeRuntime}</div>
+                <p className={`mt-1 text-[12px] leading-relaxed ${!nodeRuntime ? "text-[var(--settings-muted)]" : nodeRuntime.found ? "text-[var(--settings-success)]" : "text-[var(--settings-danger)]"}`}>
+                  {nodeRuntime?.message || t.feishuNodeRuntimeChecking}
+                  {nodeRuntime?.executable ? ` (${nodeRuntime.executable})` : ""}
+                </p>
+                <p className="settings-help">{t.feishuNodeRuntimeDesc}</p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button onClick={refreshNodeRuntime} className="settings-button">
+                  {t.feishuRefreshNodeRuntime}
+                </button>
+                <button onClick={handleSetupNodeRuntime} className="settings-button">
+                  {t.feishuSetupNodeRuntime}
+                </button>
+              </div>
+            </div>
+            {nodeSetupMsg && <p className={`mt-3 text-[12px] ${nodeSetupMsg.type === "error" ? "text-[var(--settings-danger)]" : "text-[var(--settings-success)]"}`}>{nodeSetupMsg.text}</p>}
+          </div>
+          <div className="settings-block">
+            <div className="settings-columns">
+              <div>
+                <label className="mb-2 block settings-label">{t.feishuAppId}</label>
+                <input aria-label={t.feishuAppId} value={feishu.appId} onChange={(e) => updateFeishu({ appId: e.target.value })} className="settings-field font-mono" />
+              </div>
+              <div>
+                <label className="mb-2 block settings-label">{t.feishuAppSecret}</label>
+                <input aria-label={t.feishuAppSecret} type="password" value={feishu.appSecret} onChange={(e) => updateFeishu({ appSecret: e.target.value })} className="settings-field font-mono" />
+              </div>
+              <div className="col-span-full">
+                <label className="mb-2 block settings-label">{t.feishuDomain}</label>
+                <input aria-label={t.feishuDomain} value={feishu.domain} onChange={(e) => updateFeishu({ domain: e.target.value })} className="settings-field font-mono" />
+              </div>
+            </div>
 
-      <div className="rounded-lg border border-[#27272a] bg-[#000000] p-4">
+            <div className="settings-actions">
+              <button onClick={handleTest} disabled={isTesting || !feishu.appId.trim() || !feishu.appSecret.trim()} className="settings-button is-primary">
+                {isTesting ? t.feishuTestingConnection : t.feishuTestConnection}
+              </button>
+
+              {testMsg && <span className={`text-[12px] ${testMsg.type === "error" ? "text-[var(--settings-danger)]" : "text-[var(--settings-success)]"}`}>{testMsg.text}</span>}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <div className="settings-card settings-block">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <div className="text-[12px] font-bold uppercase tracking-wider text-[#a1a1aa]">{t.feishuNodeRuntime}</div>
-            <p className={`mt-1 text-[11.5px] leading-relaxed ${nodeRuntime?.found ? "text-[#86d9a3]" : "text-[#fca5a5]"}`}>
-              {nodeRuntime?.message || t.feishuNodeRuntimeChecking}
-              {nodeRuntime?.executable ? ` (${nodeRuntime.executable})` : ""}
-            </p>
-            <p className="mt-1 text-[11px] leading-relaxed text-[#71717a]">{t.feishuNodeRuntimeDesc}</p>
+            <div className="settings-label">{t.feishuPairingCode}</div>
+            <div className="mt-1 font-mono text-[22px] font-semibold tracking-wider text-[var(--surface-text-strong)]">{feishu.pairingCode}</div>
+            <p className="settings-help">{t.feishuPairingCodeDesc}</p>
           </div>
-          <div className="flex flex-wrap gap-2">
-            <button onClick={refreshNodeRuntime} className="rounded-md border border-[#27272a] bg-[#18181b] px-3 py-2 text-[12px] font-bold text-[#e4e4e7] transition-colors hover:border-[#3f3f46]">
-              {t.feishuRefreshNodeRuntime}
-            </button>
-            <button onClick={handleSetupNodeRuntime} className="rounded-md border border-[#14532d] bg-[#052e16] px-3 py-2 text-[12px] font-bold text-[#86d9a3] transition-colors hover:border-[#166534]">
-              {t.feishuSetupNodeRuntime}
-            </button>
-          </div>
-        </div>
-        {nodeSetupMsg && <p className={`mt-3 text-[12px] ${nodeSetupMsg.type === "error" ? "text-[#fca5a5]" : "text-[#86d9a3]"}`}>{nodeSetupMsg.text}</p>}
-      </div>
-
-      <div className="grid gap-4 md:grid-cols-2">
-        <div>
-          <label className="mb-2 block text-[13px] font-bold text-[#e4e4e7]">{t.feishuAppId}</label>
-          <input value={feishu.appId} onChange={(e) => updateFeishu({ appId: e.target.value })} className="w-full rounded-md border border-[#27272a] bg-[#000000] p-2.5 font-mono text-[14px] text-white outline-none theme-ring" />
-        </div>
-        <div>
-          <label className="mb-2 block text-[13px] font-bold text-[#e4e4e7]">{t.feishuAppSecret}</label>
-          <input type="password" value={feishu.appSecret} onChange={(e) => updateFeishu({ appSecret: e.target.value })} className="w-full rounded-md border border-[#27272a] bg-[#000000] p-2.5 font-mono text-[14px] text-white outline-none theme-ring" />
-        </div>
-        <div className="md:col-span-2">
-          <label className="mb-2 block text-[13px] font-bold text-[#e4e4e7]">{t.feishuDomain}</label>
-          <input value={feishu.domain} onChange={(e) => updateFeishu({ domain: e.target.value })} className="w-full rounded-md border border-[#27272a] bg-[#000000] p-2.5 font-mono text-[14px] text-white outline-none theme-ring" />
-        </div>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2">
-        <button onClick={handleTest} disabled={isTesting || !feishu.appId.trim() || !feishu.appSecret.trim()} className="rounded-md border border-[#27272a] bg-[#18181b] px-3 py-2 text-[12px] font-bold text-[#e4e4e7] transition-colors hover:border-[#3f3f46] disabled:opacity-40">
-          {isTesting ? t.feishuTestingConnection : t.feishuTestConnection}
-        </button>
-        <button onClick={() => updateFeishu({ enabled: true })} disabled={feishu.enabled} className="rounded-md border border-[#27272a] bg-[#18181b] px-3 py-2 text-[12px] font-bold text-[#e4e4e7] transition-colors hover:border-[#3f3f46] disabled:opacity-40">
-          {t.feishuStart}
-        </button>
-        <button onClick={() => updateFeishu({ enabled: false })} disabled={!feishu.enabled} className="rounded-md border border-[#3f1f1f] bg-[#181111] px-3 py-2 text-[12px] font-bold text-[#fca5a5] transition-colors hover:border-[#7f1d1d] disabled:opacity-40">
-          {t.feishuStop}
-        </button>
-        {testMsg && <span className={`text-[12px] ${testMsg.type === "error" ? "text-[#fca5a5]" : "text-[#86d9a3]"}`}>{testMsg.text}</span>}
-      </div>
-
-      <div className="rounded-lg border border-[#27272a] bg-[#000000] p-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="text-[12px] font-bold uppercase tracking-wider text-[#a1a1aa]">{t.feishuPairingCode}</div>
-            <div className="mt-1 font-mono text-[28px] font-bold text-[#e4e4e7]">{feishu.pairingCode}</div>
-            <p className="mt-1 text-[11.5px] text-[#71717a]">{t.feishuPairingCodeDesc}</p>
-          </div>
-          <button onClick={() => updateFeishu({ pairingCode: createFeishuPairingCode() })} className="rounded-md border border-[#27272a] bg-[#18181b] px-3 py-2 text-[12px] font-bold text-[#e4e4e7] transition-colors hover:border-[#3f3f46]">
+          <button onClick={() => updateFeishu({ pairingCode: createFeishuPairingCode() })} className="settings-button">
             {t.feishuRegenerateCode}
           </button>
         </div>
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-2">
-        <div className="rounded-lg border border-[#27272a] bg-[#000000] p-4">
-          <h4 className="mb-3 text-[12px] font-bold uppercase tracking-wider text-[#a1a1aa]">{t.feishuPendingPairings}</h4>
+      <div className="settings-columns">
+        <div className="settings-card p-4">
+          <h4 className="settings-label mb-2">{t.feishuPendingPairings}</h4>
           {pairingRequests.length === 0 ? (
-            <p className="text-[12px] text-[#71717a]">{t.feishuNoPendingPairings}</p>
+            <p className="text-[12px] text-[var(--settings-muted)]">{t.feishuNoPendingPairings}</p>
           ) : (
             <div className="space-y-2">
               {pairingRequests.map((request: any) => (
-                <div key={request.openId} className="rounded-md border border-[#18181b] bg-[#09090b] p-3">
-                  <div className="font-mono text-[12px] text-[#e4e4e7]">{request.name}</div>
-                  <div className="mt-1 truncate font-mono text-[10px] text-[#71717a]">{request.openId}</div>
+                <div key={request.openId} className="rounded-md border border-[var(--settings-line)] bg-[var(--surface-0)] p-3">
+                  <div className="font-mono text-[12px] text-[var(--surface-text-strong)]">{request.name}</div>
+                  <div className="mt-1 truncate font-mono text-[10px] text-[var(--settings-muted)]">{request.openId}</div>
                   <div className="mt-3 flex gap-2">
-                    <button onClick={() => handleApprovePairing(request)} className="rounded-md border border-[#14532d] bg-[#052e16] px-2.5 py-1.5 text-[11px] font-bold text-[#86d9a3]">{t.feishuApprovePairing}</button>
-                    <button onClick={() => handleRejectPairing(request)} className="rounded-md border border-[#3f1f1f] bg-[#181111] px-2.5 py-1.5 text-[11px] font-bold text-[#fca5a5]">{t.feishuRejectPairing}</button>
+                    <button onClick={() => handleApprovePairing(request)} className="settings-button is-primary">{t.feishuApprovePairing}</button>
+                    <button onClick={() => handleRejectPairing(request)} className="settings-button is-danger">{t.feishuRejectPairing}</button>
                   </div>
                 </div>
               ))}
@@ -2201,19 +2164,19 @@ function FeishuAdapterPanel({ config, setConfig, t }: { config: any; setConfig: 
           )}
         </div>
 
-        <div className="rounded-lg border border-[#27272a] bg-[#000000] p-4">
-          <h4 className="mb-3 text-[12px] font-bold uppercase tracking-wider text-[#a1a1aa]">{t.feishuPairedUsers}</h4>
+        <div className="settings-card p-4">
+          <h4 className="settings-label mb-2">{t.feishuPairedUsers}</h4>
           {feishu.pairedUsers.length === 0 ? (
-            <p className="text-[12px] text-[#71717a]">{t.feishuNoPairedUsers}</p>
+            <p className="text-[12px] text-[var(--settings-muted)]">{t.feishuNoPairedUsers}</p>
           ) : (
             <div className="space-y-2">
               {feishu.pairedUsers.map((user: any) => (
-                <div key={user.openId} className="flex items-center justify-between gap-3 rounded-md border border-[#18181b] bg-[#09090b] p-3">
+                <div key={user.openId} className="flex items-center justify-between gap-3 rounded-md border border-[var(--settings-line)] bg-[var(--surface-0)] p-3">
                   <div className="min-w-0">
-                    <div className="truncate font-mono text-[12px] text-[#e4e4e7]">{user.name}</div>
-                    <div className="mt-1 truncate font-mono text-[10px] text-[#71717a]">{user.openId}</div>
+                    <div className="truncate font-mono text-[12px] text-[var(--surface-text-strong)]">{user.name}</div>
+                    <div className="mt-1 truncate font-mono text-[10px] text-[var(--settings-muted)]">{user.openId}</div>
                   </div>
-                  <button onClick={() => handleRemoveUser(user.openId)} className="shrink-0 rounded-md border border-[#3f1f1f] bg-[#181111] px-2.5 py-1.5 text-[11px] font-bold text-[#fca5a5]">{t.feishuRemovePairing}</button>
+                  <button onClick={() => handleRemoveUser(user.openId)} className="settings-button is-danger">{t.feishuRemovePairing}</button>
                 </div>
               ))}
             </div>
@@ -2221,8 +2184,8 @@ function FeishuAdapterPanel({ config, setConfig, t }: { config: any; setConfig: 
         </div>
       </div>
 
-      <div className="rounded-md border border-[#27272a] bg-[#000000] p-3">
-        <p className="text-[11px] leading-relaxed text-[#71717a]">{t.feishuRoutingCurrentWorkspace}</p>
+      <div className="settings-help">
+        <p className="text-[11px] leading-relaxed text-[var(--settings-muted)]">{t.feishuRoutingCurrentWorkspace}</p>
       </div>
     </div>
   );
@@ -3718,81 +3681,59 @@ export default function SettingsModal({
 
   // ── Context tab content (shared component) ──
   const contextTabContent = (
-    <div className="space-y-6">
-      <h3 className="text-[13px] font-bold text-[#a1a1aa] uppercase tracking-wider">{t.contextSetup}</h3>
-
-      {/* Header row */}
-      <div className="flex items-start justify-between mb-3">
-        <div>
-          <div className="flex items-center gap-2 mb-1">
-            <span className="text-[14px] text-[#34d399]">⚡</span>
-            <label className="text-[13px] font-bold text-[#e4e4e7]">{t.contextLimit}</label>
-          </div>
-          <p className="text-[11px] text-[#a1a1aa] leading-relaxed max-w-[460px]">{t.contextLimitDesc}</p>
-        </div>
-        <div className="text-right">
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#166534] bg-[#052e16] px-2.5 py-1 text-[11px] font-bold text-[#86efac]">
-            <span className="h-1.5 w-1.5 rounded-full bg-[#34d399] animate-pulse" />
-            {language === "zh" ? "全动态自动护航" : "Auto Managed"}
-          </span>
-        </div>
-      </div>
-
-      {/* Auto-Managed Info Card */}
-      <div className="bg-[#09090b] border border-[#27272a] rounded-xl p-5 space-y-4 shadow-inner">
-        <div className="flex items-center justify-between border-b border-[#18181b] pb-3">
-          <div>
-            <span className="text-[10px] uppercase font-bold tracking-wider text-[#71717a]">
-              {language === "zh" ? "当前模型最大 Context Window" : "Detected Model Context Window"}
-            </span>
-            <div className="font-mono text-[18px] font-bold text-[#f4f4f5] mt-0.5">
-              ~ {displayedContextLimit.toLocaleString()} Tokens
-            </div>
-          </div>
-          <div className="text-right">
-            <span className="text-[10px] uppercase font-bold tracking-wider text-[#71717a]">
-              {language === "zh" ? "状态" : "Status"}
-            </span>
-            <div className="text-[12px] font-semibold text-[#34d399]">
-              {language === "zh" ? "无需手动配置" : "Zero Config Active"}
-            </div>
-          </div>
-        </div>
-
-        <div className="border-b border-[#18181b] pb-4 space-y-3">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+    <div className="settings-page">
+      <section className="settings-group">
+        <h4 className="settings-heading">{language === "zh" ? "上下文窗口" : "Context window"}</h4>
+        <div className="settings-card">
+          <div className="settings-row">
             <div>
-              <span className="text-[10px] uppercase font-bold tracking-wider text-[#71717a]">
-                {language === "zh" ? "当前系统内存" : "System Memory"}
-              </span>
-              <div data-testid="context-system-memory" className="font-mono text-[14px] font-semibold text-[#f4f4f5] mt-1">
-                {systemMemoryText}
-              </div>
+              <p className="settings-help">{language === "zh" ? "当前模型的上下文上限" : "Current model context limit"}</p>
+              <p className="mt-1 text-base font-semibold tabular-nums text-[var(--surface-text-strong)]">≈ {displayedContextLimit.toLocaleString()} tokens</p>
             </div>
-            <div className="md:text-right">
-              <span className="text-[10px] uppercase font-bold tracking-wider text-[#71717a]">
-                {language === "zh" ? "本地子智能体并发估算" : "Estimated Subagent Concurrency"}
-              </span>
-              <div data-testid="context-concurrency-estimate" className="text-[13px] font-semibold text-[#e4e4e7] mt-1">
-                {concurrencyEstimateText}
-              </div>
-            </div>
+            <span className="settings-status is-success">{language === "zh" ? "自动管理" : "Managed automatically"}</span>
           </div>
-          <p data-testid="context-concurrency-note" className="text-[11px] text-[#71717a] leading-relaxed">
-            {concurrencyNoteText}
-          </p>
-
-          <div className="rounded-lg border border-[#27272a] bg-[#121215] p-3.5 space-y-2.5">
+          <div className="settings-block">
             <div>
-              <label htmlFor="local-concurrency-select" className="block text-[12px] font-bold text-[#e4e4e7]">
-                {language === "zh" ? "本地并发子智能体上限（可选覆盖）" : "Local Concurrent Subagents Override"}
-              </label>
-              <p className="mt-0.5 text-[11px] text-[#a1a1aa]">
-                {language === "zh"
-                  ? "内存压力达到警告或严重级别时，即使设置了手动上限，MAIN 也会暂停新增子智能体。"
-                  : "MAIN pauses new subagents at warning or critical memory pressure, even with a manual cap."}
+              <p className="settings-label">{language === "zh" ? "文件读取" : "File reads"}</p>
+              <p className="settings-help">
+                {language === "zh" ? "根据剩余 Token 动态分页大文件，避免单次读取耗尽上下文预算。" : "Automatically windows large reads that would consume too much of the remaining context budget."}
               </p>
             </div>
+            <div>
+              <p className="settings-label">{language === "zh" ? "渐进压缩" : "Progressive compaction"}</p>
+              <p className="settings-help">
+                {language === "zh" ? "在上下文压力升高时自动精简工具日志与重复回显。" : "Strips redundant tool logs automatically as context pressure rises."}
+              </p>
+            </div>
+            <div>
+              <p className="settings-label">{language === "zh" ? "任务状态保留" : "Task state"}</p>
+              <p className="settings-help">
+                {language === "zh" ? "压缩旧记录时保留结构化任务状态，减少长回合丢失关键上下文。" : "Preserves structured task state while older history is compacted."}
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section className="settings-group">
+        <h4 className="settings-heading">{language === "zh" ? "本地子智能体并发" : "Local subagent concurrency"}</h4>
+        <div className="settings-card">
+          <div className="settings-block">
+            <div className="settings-columns">
+              <div>
+                <p className="settings-help">{language === "zh" ? "系统内存" : "System memory"}</p>
+                <p data-testid="context-system-memory" className="settings-label tabular-nums">{systemMemoryText}</p>
+              </div>
+              <div>
+                <p className="settings-help">{language === "zh" ? "并发估算" : "Estimated concurrency"}</p>
+                <p data-testid="context-concurrency-estimate" className="settings-label">{concurrencyEstimateText}</p>
+              </div>
+            </div>
+            <p data-testid="context-concurrency-note" className="settings-help">{concurrencyNoteText}</p>
+          </div>
+          <div className="settings-block">
+            <label htmlFor="local-concurrency-select" className="settings-label">
+              {language === "zh" ? "并发上限" : "Concurrency limit"}
+            </label>
             <select
               id="local-concurrency-select"
               data-testid="local-concurrency-select"
@@ -3800,7 +3741,7 @@ export default function SettingsModal({
               disabled={isModelRuntimeLocked}
               title={isModelRuntimeLocked ? modelRuntimeLockText : undefined}
               onChange={handleLocalConcurrencyChange}
-              className={settingsSelectClass}
+              className="settings-field"
             >
               <option value="">
                 {language === "zh"
@@ -3823,13 +3764,18 @@ export default function SettingsModal({
                 );
               })}
             </select>
+            <p className="settings-help">
+              {language === "zh"
+                ? "内存压力达到警告或严重级别时，即使设置了手动上限，MAIN 也会暂停新增子智能体。"
+                : "MAIN pauses new subagents at warning or critical memory pressure, even with a manual cap."}
+            </p>
             {isModelRuntimeLocked && (
-              <p data-testid="context-concurrency-lock-notice" className="rounded-md border border-[#3f2f1f] bg-[#18110a] px-3 py-2 text-[11.5px] text-[#fbbf24]">
+              <p data-testid="context-concurrency-lock-notice" className="settings-notice">
                 {modelRuntimeLockText}
               </p>
             )}
             {config.activeProfile === "cloud" && (
-              <p data-testid="context-concurrency-cloud-note" className="text-[11px] text-[#a1a1aa]">
+              <p data-testid="context-concurrency-cloud-note" className="settings-help">
                 {language === "zh"
                   ? "提示：当前活跃配置为 Cloud，此并发设置仅在使用 Local 本地模型时生效。"
                   : "Note: Cloud profile is active; this concurrency setting applies only to the Local profile."}
@@ -3837,79 +3783,86 @@ export default function SettingsModal({
             )}
           </div>
         </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
-          <div className="rounded-lg border border-[#27272a] bg-[#121215] p-3">
-            <div className="flex items-center gap-1.5 text-[12px] font-bold text-[#34d399] mb-1">
-              <span>🛡️</span>
-              <span>{language === "zh" ? "动态文件门控" : "File Read Gate"}</span>
-            </div>
-            <p className="text-[11px] text-[#a1a1aa] leading-snug">
-              {language === "zh" ? "根据剩余 Token 动态分页大文件，避免单次读取耗尽上下文预算。" : "Automatically windows large reads that would consume too much of the remaining context budget."}
-            </p>
-          </div>
-
-          <div className="rounded-lg border border-[#27272a] bg-[#121215] p-3">
-            <div className="flex items-center gap-1.5 text-[12px] font-bold text-[#60a5fa] mb-1">
-              <span>⚡</span>
-              <span>{language === "zh" ? "主动渐进压缩" : "Proactive Compaction"}</span>
-            </div>
-            <p className="text-[11px] text-[#a1a1aa] leading-snug">
-              {language === "zh" ? "在上下文压力升高时自动精简工具日志与重复回显。" : "Strips redundant tool logs automatically as context pressure rises."}
-            </p>
-          </div>
-
-          <div className="rounded-lg border border-[#27272a] bg-[#121215] p-3">
-            <div className="flex items-center gap-1.5 text-[12px] font-bold text-[#a78bfa] mb-1">
-              <span>🧠</span>
-              <span>{language === "zh" ? "状态记忆保留" : "Context State Preservation"}</span>
-            </div>
-            <p className="text-[11px] text-[#a1a1aa] leading-snug">
-              {language === "zh" ? "压缩旧记录时保留结构化任务状态，减少长回合丢失关键上下文。" : "Preserves structured task state while older history is compacted."}
-            </p>
-          </div>
-        </div>
-      </div>
+      </section>
     </div>
   );
 
+  const navigationRef = useRef<HTMLElement>(null);
+  React.useLayoutEffect(() => {
+    const nav = navigationRef.current;
+    if (!nav) return;
+    const revealPage = () => nav.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    revealPage();
+    const observer = new ResizeObserver(revealPage);
+    observer.observe(nav);
+    return () => observer.disconnect();
+  }, [isOpen, settingsTab, language]);
+
+  const tabs = [
+    { id: "general", title: t.general, icon: IconParameter },
+    { id: "local", title: t.localSetup, icon: IconTerminal },
+    { id: "cloud", title: t.cloudSetup, icon: IconCloud },
+    { id: "context", title: t.contextSetup, icon: IconGauge },
+    { id: "unity", title: unityIntegrationTitle[language], icon: IconPackage, groupStart: true },
+    { id: "mcp", title: copy.mcpServerTitle, icon: IconConnector },
+    { id: "im", title: t.imAdapters, icon: IconChat },
+    { id: "remote", title: t.remoteControl, icon: IconPhone },
+    { id: "data", title: t.dataManagement, icon: IconFolder, groupStart: true },
+    { id: "debug", title: t.debugLog, icon: IconFileText },
+    { id: "about", title: t.about, icon: IconInfo },
+  ];
+  const isModelPage = settingsTab === "cloud" || settingsTab === "local";
+  const profileActive = config.activeProfile === settingsTab;
+
   return isOpen ? (
-    <div className="absolute inset-0 bg-black/80 flex items-center justify-center z-50 p-4 backdrop-blur-sm">
-      <div
-        className="bg-[#09090b] border border-[#27272a] rounded-xl shadow-2xl w-[min(1170px,94vw)] flex flex-col overflow-hidden"
-        style={{ height: "min(920px, calc(100vh - 32px))", maxHeight: "calc(100vh - 32px)" }}
-      >
-        <div className="shrink-0 px-5 py-4 border-b border-[#27272a] flex items-center justify-between bg-[#000000]">
-          <h2 className="text-base font-bold text-white flex items-center gap-2"><IconSettings className="w-5 h-5" /> {t.settings}</h2>
-          <button data-testid="settings-close" onClick={handleCancelSettings} className="text-[#a1a1aa] hover:text-white transition-colors"><IconClose className="w-4 h-4" /></button>
+    <div className="settings-overlay">
+      <div className="settings-dialog" data-testid="settings-dialog" role="dialog" aria-labelledby="settings-title">
+        <div className="settings-sidebar">
+          <h2 id="settings-title"><IconSettings className="size-[19px]" aria-hidden="true" />{t.settings}</h2>
+          <nav ref={navigationRef} className="settings-nav" aria-label={t.settings}>
+            {tabs.map(({ id, title, icon: Icon, groupStart }) => (
+              <button
+                type="button"
+                key={id}
+                data-testid={`settings-tab-${id}`}
+                data-group-start={groupStart}
+                aria-current={settingsTab === id ? "page" : undefined}
+                className={settingsTab === id ? "theme-bg" : undefined}
+                onClick={() => setSettingsTab(id)}
+              >
+                <Icon className="size-[17px]" aria-hidden="true" />
+                {title}
+              </button>
+            ))}
+          </nav>
         </div>
-
-        <div className="flex min-h-0 flex-1">
-          <div className="w-52 shrink-0 overflow-y-auto border-r border-[#27272a] bg-[#000000] p-2 flex flex-col gap-1">
-            <button data-testid="settings-tab-general" onClick={() => setSettingsTab('general')} className={`text-left px-4 py-2.5 text-[13px] font-medium rounded-md transition-colors ${settingsTab === 'general' ? 'theme-bg shadow-sm' : 'text-[#a1a1aa] hover:text-[#e4e4e7] hover:bg-[#18181b]'}`}>{t.general}</button>
-            <button data-testid="settings-tab-local" onClick={() => setSettingsTab('local')} className={`text-left px-4 py-2.5 text-[13px] font-medium rounded-md transition-colors ${settingsTab === 'local' ? 'theme-bg shadow-sm' : 'text-[#a1a1aa] hover:text-[#e4e4e7] hover:bg-[#18181b]'}`}>{t.localSetup}</button>
-            <button data-testid="settings-tab-cloud" onClick={() => setSettingsTab('cloud')} className={`text-left px-4 py-2.5 text-[13px] font-medium rounded-md transition-colors ${settingsTab === 'cloud' ? 'theme-bg shadow-sm' : 'text-[#a1a1aa] hover:text-[#e4e4e7] hover:bg-[#18181b]'}`}>{t.cloudSetup}</button>
-            <button data-testid="settings-tab-context" onClick={() => setSettingsTab('context')} className={`text-left px-4 py-2.5 text-[13px] font-medium rounded-md transition-colors ${settingsTab === 'context' ? 'theme-bg shadow-sm' : 'text-[#a1a1aa] hover:text-[#e4e4e7] hover:bg-[#18181b]'}`}>{t.contextSetup}</button>
-            <button data-testid="settings-tab-unity" onClick={() => setSettingsTab('unity')} className={`text-left px-4 py-2.5 text-[13px] font-medium rounded-md transition-colors ${settingsTab === 'unity' ? 'theme-bg shadow-sm' : 'text-[#a1a1aa] hover:text-[#e4e4e7] hover:bg-[#18181b]'}`}>{unityIntegrationTitle[language]}</button>
-            <button data-testid="settings-tab-mcp" onClick={() => setSettingsTab('mcp')} className={`text-left px-4 py-2.5 text-[13px] font-medium rounded-md transition-colors ${settingsTab === 'mcp' ? 'theme-bg shadow-sm' : 'text-[#a1a1aa] hover:text-[#e4e4e7] hover:bg-[#18181b]'}`}>{copy.mcpServerTitle}</button>
-            <button data-testid="settings-tab-im" onClick={() => setSettingsTab('im')} className={`text-left px-4 py-2.5 text-[13px] font-medium rounded-md transition-colors ${settingsTab === 'im' ? 'theme-bg shadow-sm' : 'text-[#a1a1aa] hover:text-[#e4e4e7] hover:bg-[#18181b]'}`}>{t.imAdapters}</button>
-            <button data-testid="settings-tab-data" onClick={() => setSettingsTab('data')} className={`text-left px-4 py-2.5 text-[13px] font-medium rounded-md transition-colors ${settingsTab === 'data' ? 'theme-bg shadow-sm' : 'text-[#a1a1aa] hover:text-[#e4e4e7] hover:bg-[#18181b]'}`}>{t.dataManagement}</button>
-            <button data-testid="settings-tab-debug" onClick={() => setSettingsTab('debug')} className={`text-left px-4 py-2.5 text-[13px] font-medium rounded-md transition-colors ${settingsTab === 'debug' ? 'theme-bg shadow-sm' : 'text-[#a1a1aa] hover:text-[#e4e4e7] hover:bg-[#18181b]'}`}>{t.debugLog}</button>
-            <button data-testid="settings-tab-about" onClick={() => setSettingsTab('about')} className={`mt-auto text-left px-4 py-2.5 text-[13px] font-medium rounded-md transition-colors ${settingsTab === 'about' ? 'theme-bg shadow-sm' : 'text-[#a1a1aa] hover:text-[#e4e4e7] hover:bg-[#18181b]'}`}>{t.about}</button>
+        <div className="settings-content" key={settingsTab} data-testid="settings-content" aria-labelledby="settings-page-title">
+          <div className="settings-topbar">
+            <h3 id="settings-page-title">{tabs.find(tab => tab.id === settingsTab)?.title}</h3>
+            {isModelPage && (
+              <button
+                data-testid={`${settingsTab}-active-profile-button`}
+                onClick={() => canChangeCurrentModel && setConfig({ ...config, activeProfile: settingsTab })}
+                disabled={!canChangeCurrentModel}
+                aria-pressed={profileActive}
+                title={!canChangeCurrentModel ? modelRuntimeLockText : undefined}
+                className={`settings-button ${profileActive ? "is-selected" : ""}`}
+              >
+                {profileActive && <IconCheck className="size-3.5" aria-hidden="true" />}
+                {profileActive ? copy.activeProfile : copy.setAsActive}
+              </button>
+            )}
+            <button type="button" data-testid="settings-close" disabled={isApplyingAppIcon} aria-label={language === "zh" ? "关闭设置" : "Close settings"} onClick={handleCancelSettings} className="settings-close">
+              <IconClose className="size-[18px]" aria-hidden="true" />
+            </button>
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto bg-[#09090b] p-6 pb-8">
-
             {/* GENERAL SETTINGS + THEME */}
             {settingsTab === 'general' && (
-              <div className="space-y-5">
-                <div className="flex items-center justify-between"><h3 className="text-[13px] font-bold text-[#a1a1aa] uppercase tracking-wider">{t.general}</h3></div>
-                <ManagedProjectRulesSettings language={language} themeMode={effectiveThemeMode} busy={isModelRuntimeLocked} />
-                <div className={settingsSectionRowClass}>
-                  <div>
-                    <label className="block text-[13px] font-bold text-[#e4e4e7]">{copy.displayLanguage}</label>
-                  </div>
-                  <div className={settingsControlColumnClass}>
-                    <select
+              <div className="settings-page">
+                <section className="settings-card">
+                  <div className="settings-row is-responsive">
+                    <label htmlFor="settings-language" className="settings-label">{copy.displayLanguage}</label>
+                    <select id="settings-language"
                       value={config.language}
                       onChange={(e) =>
                         setConfig({
@@ -3918,20 +3871,17 @@ export default function SettingsModal({
                           responseLanguagePolicy: "prefer_system_language_with_explicit_switch",
                         })
                       }
-                      className={settingsSelectClass}
+                      className="settings-field settings-inline-select"
                     >
                       <option value="en">English</option><option value="zh">简体中文</option>
                     </select>
                   </div>
-                </div>
-
-                <div className={`${settingsSectionRowClass} border-t border-[#27272a] pt-5`}>
-                  <div>
-                    <label className="block text-[13px] font-bold text-[#e4e4e7]">{copy.responseLanguagePolicy}</label>
-                    <p className="mt-1.5 text-[12px] leading-relaxed text-[#a1a1aa]">{copy.responseLanguagePolicyDesc}</p>
-                  </div>
-                  <div className={settingsControlColumnClass}>
-                    <select
+                  <div className="settings-row is-responsive">
+                    <div>
+                      <label htmlFor="settings-response-language" className="settings-label">{copy.responseLanguagePolicy}</label>
+                      <p className="settings-help">{copy.responseLanguagePolicyDesc}</p>
+                    </div>
+                    <select id="settings-response-language"
                       value={config.responseLanguagePolicy || "follow_input_language"}
                       onChange={(e) =>
                         setConfig({
@@ -3942,32 +3892,20 @@ export default function SettingsModal({
                               : "follow_input_language",
                         })
                       }
-                      className={settingsSelectClass}
+                      className="settings-field settings-inline-select"
                     >
                       <option value="follow_input_language">{copy.responseLanguageFollowInput}</option>
                       <option value="prefer_system_language_with_explicit_switch">{copy.responseLanguageSystemPreferred}</option>
                     </select>
                   </div>
-                </div>
-
-                {/* APPEARANCE & THEME PRESETS */}
-                <AppearanceThemeSettings
-                  config={config}
-                  setConfig={setConfig}
-                  language={language === "en" ? "en" : "zh"}
-                  t={t}
-                />
-
-                {/* SESSION RECORDING */}
-                <div className={`${settingsSectionRowClass} border-t border-[#27272a] pt-5`}>
-                  <div>
-                    <span className="block text-[13px] font-bold text-[#e4e4e7]">{t.sessionRecording}</span>
-                    <span className="mt-1.5 block text-[12px] leading-relaxed text-[#a1a1aa]">{t.sessionRecordingDesc}</span>
-                  </div>
-                  <div className={`${settingsControlColumnClass} flex items-center justify-between rounded-lg border border-[#27272a] bg-[#000000] px-4 py-3`}>
-                    <span className={`min-w-0 text-[12px] font-bold ${config.sessionRecordingEnabled !== false ? "theme-text" : "text-[#a1a1aa]"}`}>
-                      {config.sessionRecordingEnabled !== false ? copy.enabled : copy.disabled}
-                    </span>
+                </section>
+                <section className="settings-card">
+                  <ManagedProjectRulesSettings language={language} themeMode={effectiveThemeMode} busy={isModelRuntimeLocked} />
+                  <div className="settings-row">
+                    <div>
+                      <p className="settings-label">{t.sessionRecording}</p>
+                      <p className="settings-help">{t.sessionRecordingDesc}</p>
+                    </div>
                     <ToggleSwitch
                       checked={config.sessionRecordingEnabled !== false}
                       data-testid="session-recording-switch"
@@ -3975,130 +3913,126 @@ export default function SettingsModal({
                       onCheckedChange={(checked) => setConfig({ ...config, sessionRecordingEnabled: checked })}
                     />
                   </div>
-                </div>
+                </section>
+                <AppearanceThemeSettings
+                  config={config}
+                  setConfig={setConfig}
+                  language={language === "en" ? "en" : "zh"}
+                  t={t}
+                />
               </div>
             )}
 
             {/* ABOUT / UPDATES */}
             {settingsTab === 'about' && (
-              <div className="space-y-5">
-                <div>
-                  <h3 className="text-[13px] font-bold text-[#a1a1aa] uppercase tracking-wider">{t.about}</h3>
-                  <p className="mt-1.5 text-[12px] leading-relaxed text-[#71717a]">{copy.aboutDesc}</p>
-                </div>
-
-                <div className={settingsSectionRowClass}>
-                  <div>
-                    <label className="block text-[13px] font-bold text-[#e4e4e7]">{copy.appIconStyle}</label>
-                  </div>
-                  <div className={`${settingsControlColumnClass} space-y-2`}>
-                    <div className="flex flex-wrap gap-3">
-                      {appIconOptions.map((option) => {
-                        const selected = draftAppIconVariant === option.value;
-                        return (
-                          <button
-                            key={option.value}
-                            type="button"
-                            aria-pressed={selected}
-                            aria-label={option.label}
-                            title={option.label}
-                            onClick={() => {
-                              setDraftAppIconVariant(option.value);
-                              setAppIconApplyMsg(null);
-                            }}
-                            className={settingsOptionButtonClass(selected, "relative flex h-[86px] w-[86px] items-center justify-center rounded-md p-2")}
-                          >
-                            <img
-                              src={option.src}
-                              alt=""
-                              className="h-16 w-16 shrink-0 rounded-[14px] border border-[#3f3f46] bg-[#000000] object-cover"
-                              draggable={false}
-                            />
-                            {selected && (
-                              <span className="absolute right-1.5 top-1.5 inline-flex h-5 w-5 items-center justify-center rounded-full border border-[var(--accent-subtle-border)] bg-[#09090b] theme-text">
-                                <IconCheck className="h-3.5 w-3.5" />
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
+              <div className="settings-page">
+                <p className="settings-help">{copy.aboutDesc}</p>
+                <div className="settings-card">
+                  <div className="settings-row is-responsive">
+                    <div>
+                      <label className="block settings-label">{copy.appIconStyle}</label>
                     </div>
-                    {appIconApplyMsg && (
-                      <p className="text-[11.5px] leading-relaxed text-[#fbbf24]">{appIconApplyMsg.text}</p>
-                    )}
-                  </div>
-                </div>
-
-                <div className={`${settingsSectionRowClass} border-t border-[#27272a] pt-5`}>
-                  <div>
-                    <label className="block text-[13px] font-bold text-[#e4e4e7]">{t.currentVersion}</label>
-                    <p className="mt-1.5 text-[12px] leading-relaxed text-[#a1a1aa]">{copy.latestCheck}: {lastUpdateCheckedText}</p>
-                  </div>
-                  <div className={settingsControlColumnClass}>
-                    <div className="rounded-md border border-[#27272a] bg-[#000000] px-3 py-2.5 font-mono text-[13px] text-[#e4e4e7]">
-                      {appVersion || copy.unknownVersion}
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap gap-3">
+                        {appIconOptions.map((option) => {
+                          const selected = draftAppIconVariant === option.value;
+                          return (
+                            <button
+                              key={option.value}
+                              type="button"
+                              aria-pressed={selected}
+                              aria-label={option.label}
+                              title={option.label}
+                              onClick={() => {
+                                setDraftAppIconVariant(option.value);
+                                setAppIconApplyMsg(null);
+                              }}
+                              className={`settings-button is-swatch relative ${selected ? "is-selected" : ""}`}
+                            >
+                              <img
+                                src={option.src}
+                                alt=""
+                                className="h-16 w-16 shrink-0 rounded-[14px] border border-[var(--surface-border)] bg-[var(--surface-0)] object-cover"
+                                draggable={false}
+                              />
+                              {selected && (
+                                <span className="absolute right-1.5 top-1.5 inline-flex h-5 w-5 items-center justify-center rounded-full border border-[var(--accent-subtle-border)] bg-[var(--surface-0)] theme-text">
+                                  <IconCheck className="h-3.5 w-3.5" />
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {appIconApplyMsg && (
+                        <p className="text-[12px] leading-relaxed text-[var(--settings-warning)]">{appIconApplyMsg.text}</p>
+                      )}
                     </div>
                   </div>
-                </div>
 
-                <div className={`${settingsSectionRowClass} border-t border-[#27272a] pt-5`}>
-                  <div>
-                    <label className="block text-[13px] font-bold text-[#e4e4e7]">{t.checkForUpdates}</label>
-                    <p className="mt-1.5 text-[12px] leading-relaxed text-[#a1a1aa]">{updateStatusDesc}</p>
-                  </div>
-                  <div className={`${settingsControlColumnClass} space-y-3`}>
-                    <div className={`rounded-md border px-3 py-2.5 text-[12px] ${
-                      updateStatus === "error"
-                        ? "border-[#3f1f1f] bg-[#181111] text-[#fca5a5]"
-                        : updateStatus === "available"
-                          ? "theme-subtle-border theme-subtle-bg theme-text"
-                          : "border-[#27272a] bg-[#000000] text-[#a1a1aa]"
-                    }`}>
-                      {updateStatusText}
+                  <div className="settings-row">
+                    <div>
+                      <label className="block settings-label">{t.currentVersion}</label>
+                      <p className="settings-help">{copy.latestCheck}: {lastUpdateCheckedText}</p>
                     </div>
-                    {availableUpdateVersion && (updateStatus === "available" || updateStatus === "error") && (
-                      <section aria-label={copy.releaseNotes} className="space-y-2" data-testid="settings-release-notes">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <h4 className="text-[12px] font-semibold" style={{ color: "var(--surface-text)" }}>{copy.releaseNotes}</h4>
-                          <button type="button" data-testid="settings-release-notes-open" onClick={handleOpenGitHubReleases} className="rounded-md border px-2 py-1 text-[11px] theme-ring" style={{ borderColor: "var(--surface-border)", color: "var(--surface-text-muted)" }}>{copy.viewReleaseNotes}</button>
+                    <span className="settings-label font-mono">{appVersion || copy.unknownVersion}</span>
+                  </div>
+
+                  <div className="settings-block">
+                    <div>
+                      <label className="block settings-label">{t.checkForUpdates}</label>
+                      <p className="settings-help">{updateStatusDesc}</p>
+                    </div>
+                    <div className="space-y-3">
+                      {updateStatusText !== updateStatusDesc && (
+                        <div role="status" className={`settings-status ${updateStatus === "error" ? "is-error" : updateStatus === "upToDate" ? "is-success" : ""}`}>
+                          {updateStatusText}
                         </div>
-                        <div className="max-h-72 overflow-auto rounded-md border p-3" style={{ borderColor: "var(--surface-border)", background: "var(--surface-0)", color: "var(--surface-text)" }}>
-                          {releaseNotes ? <MarkdownRenderer content={releaseNotes} baseFontSize={12} sourceId={`main-release-${availableUpdateVersion}`} />
-                            : <p className="text-[12px] leading-relaxed">{copy.releaseNotesUnavailable}</p>}
-                        </div>
-                      </section>
-                    )}
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        data-testid="settings-check-update"
-                        onClick={onCheckForUpdate}
-                        disabled={updateBusy || !onCheckForUpdate}
-                        className="rounded-md border border-[#27272a] bg-[#18181b] px-3 py-2 text-[12px] font-bold text-[#e4e4e7] transition-colors hover:border-[#3f3f46] hover:text-white disabled:cursor-wait disabled:opacity-50"
-                      >
-                        {updateStatus === "checking" ? t.checkingForUpdates : t.checkForUpdates}
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="settings-open-github-releases"
-                        aria-label={copy.openGitHubReleases}
-                        title={copy.openGitHubReleases}
-                        onClick={handleOpenGitHubReleases}
-                        className="inline-flex h-9 w-9 items-center justify-center rounded-md border border-[#27272a] bg-[#18181b] text-[#e4e4e7] transition-colors hover:border-[#3f3f46] hover:text-white"
-                      >
-                        <IconGitHub className="h-4 w-4" />
-                      </button>
-                      {availableUpdateVersion && updateStatus !== "checking" && (
+                      )}
+                      {availableUpdateVersion && (updateStatus === "available" || updateStatus === "error") && (
+                        <section aria-label={copy.releaseNotes} className="space-y-2" data-testid="settings-release-notes">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h4 className="text-[12px] font-semibold" style={{ color: "var(--surface-text)" }}>{copy.releaseNotes}</h4>
+                            <button type="button" data-testid="settings-release-notes-open" onClick={handleOpenGitHubReleases} className="settings-button">{copy.viewReleaseNotes}</button>
+                          </div>
+                          <div className="max-h-72 overflow-auto rounded-md border p-3" style={{ borderColor: "var(--surface-border)", background: "var(--surface-0)", color: "var(--surface-text)" }}>
+                            {releaseNotes ? <MarkdownRenderer content={releaseNotes} baseFontSize={12} sourceId={`main-release-${availableUpdateVersion}`} />
+                              : <p className="text-[12px] leading-relaxed">{copy.releaseNotesUnavailable}</p>}
+                          </div>
+                        </section>
+                      )}
+                      <div className="flex flex-wrap gap-2">
                         <button
                           type="button"
-                          data-testid="settings-install-update"
-                          onClick={onInstallUpdate}
-                          disabled={updateBusy || !onInstallUpdate}
-                          className="rounded-md border border-[var(--accent-subtle-border)] bg-[var(--accent-subtle)] px-3 py-2 text-[12px] font-bold text-white transition-colors hover:bg-[var(--accent)] disabled:cursor-wait disabled:opacity-50"
+                          data-testid="settings-check-update"
+                          onClick={onCheckForUpdate}
+                          disabled={updateBusy || !onCheckForUpdate}
+                          className="settings-button"
                         >
-                          {t.installAndRestart}
+                          {updateStatus === "checking" ? t.checkingForUpdates : t.checkForUpdates}
                         </button>
-                      )}
+                        <button
+                          type="button"
+                          data-testid="settings-open-github-releases"
+                          aria-label={copy.openGitHubReleases}
+                          title={copy.openGitHubReleases}
+                          onClick={handleOpenGitHubReleases}
+                          className="settings-button is-icon"
+                        >
+                          <IconGitHub className="h-4 w-4" />
+                        </button>
+                        {availableUpdateVersion && updateStatus !== "checking" && (
+                          <button
+                            type="button"
+                            data-testid="settings-install-update"
+                            onClick={onInstallUpdate}
+                            disabled={updateBusy || !onInstallUpdate}
+                            className="settings-button is-primary"
+                          >
+                            {t.installAndRestart}
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -4107,68 +4041,93 @@ export default function SettingsModal({
 
             {/* LOCAL AI SETTINGS */}
             {settingsTab === 'local' && (
-              <div className="space-y-6">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-[13px] font-bold text-[#a1a1aa] uppercase tracking-wider">{t.localSetup}</h3>
-                  <button
-                    data-testid="local-active-profile-button"
-                    onClick={() => canChangeCurrentModel && setConfig({ ...config, activeProfile: 'local' })}
-                    disabled={!canChangeCurrentModel}
-                    aria-pressed={config.activeProfile === 'local'}
-                    title={!canChangeCurrentModel ? modelRuntimeLockText : undefined}
-                    className={settingsOptionButtonClass(config.activeProfile === 'local', "rounded px-2.5 py-1.5 text-[11px] font-bold uppercase tracking-wider disabled:cursor-not-allowed disabled:opacity-45")}
-                  >
-                    {config.activeProfile === 'local' ? copy.activeProfile : copy.setAsActive}
-                  </button>
-                </div>
+              <div className="settings-page">
                 {isModelRuntimeLocked && (
-                  <p data-testid="model-runtime-lock-notice" className="rounded-md border border-[#3f2f1f] bg-[#18110a] px-3 py-2 text-[11.5px] text-[#fbbf24]">
+                  <p data-testid="model-runtime-lock-notice" className="settings-notice">
                     {modelRuntimeLockText}
                   </p>
                 )}
-                <div>
-                  <label className="block text-[13px] font-bold text-[#e4e4e7] mb-2">{copy.providerEngine}</label>
-                  <select data-testid="local-provider-select" value={config.local.provider} onChange={handleProviderChange} disabled={!canChangeCurrentModel} className={settingsSelectClass}>
-                    <option value="LM Studio">LM Studio</option>
-                    <option value="Ollama">Ollama</option>
-                    <option value="OMLX">OMLX (MLX for Mac)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[13px] font-bold text-[#e4e4e7] mb-2">{copy.apiEndpoint}</label>
-                  <input data-testid="local-endpoint-input" type="text" value={config.local.endpoint} disabled={!canChangeCurrentModel} onChange={(e) => setConfig({ ...config, local: { ...config.local, endpoint: e.target.value } })} className="w-full bg-[#000000] border border-[#27272a] rounded-md p-2.5 text-[14px] text-white focus:outline-none theme-ring font-mono disabled:cursor-not-allowed disabled:opacity-60" />
-                </div>
-                {config.local.provider === "OMLX" && (
+                <section className="settings-card settings-block">
                   <div>
-                    <label className="block text-[13px] font-bold text-[#e4e4e7] mb-2">{copy.apiKeyOptionalOmlx} <span className="text-[#71717a] font-normal">({copy.optionalOmlxAuth})</span></label>
-                    <input
-                      type="password"
-                      value={config.local.apiKey || ""}
-                      disabled={!canChangeCurrentModel}
-                      onChange={(e) => setConfig({ ...config, local: { ...config.local, apiKey: e.target.value } })}
-                      placeholder={copy.noAuthPlaceholder}
-                      className="w-full bg-[#000000] border border-[#27272a] rounded-md p-2.5 text-[14px] text-white focus:outline-none theme-ring font-mono placeholder:text-[#3f3f46] disabled:cursor-not-allowed disabled:opacity-60"
-                    />
+                    <label className="block settings-label mb-2">{copy.providerEngine}</label>
+                    <select aria-label={copy.providerEngine} data-testid="local-provider-select" value={config.local.provider} onChange={handleProviderChange} disabled={!canChangeCurrentModel} className="settings-field">
+                      <option value="LM Studio">LM Studio</option>
+                      <option value="Ollama">Ollama</option>
+                      <option value="OMLX">OMLX (MLX for Mac)</option>
+                    </select>
                   </div>
-                )}
+                  <div>
+                    <label className="block settings-label mb-2">{copy.apiEndpoint}</label>
+                    <input aria-label={copy.apiEndpoint} data-testid="local-endpoint-input" type="text" value={config.local.endpoint} disabled={!canChangeCurrentModel} onChange={(e) => setConfig({ ...config, local: { ...config.local, endpoint: e.target.value } })} className="settings-field font-mono" />
+                  </div>
+                  {config.local.provider === "OMLX" && (
+                    <div>
+                      <label className="block settings-label mb-2">{copy.apiKeyOptionalOmlx} <span className="text-[var(--settings-muted)] font-normal">({copy.optionalOmlxAuth})</span></label>
+                      <input aria-label={copy.apiKeyOptionalOmlx}
+                        type="password"
+                        value={config.local.apiKey || ""}
+                        disabled={!canChangeCurrentModel}
+                        onChange={(e) => setConfig({ ...config, local: { ...config.local, apiKey: e.target.value } })}
+                        placeholder={copy.noAuthPlaceholder}
+                        className="settings-field font-mono"
+                      />
+                    </div>
+                  )}
+                  {/* Auto-detected model selector */}
+                  <div>
+                    <label className="block settings-label mb-2">{copy.localModel}</label>
+                    <div className="flex gap-2">
+                      <select
+                        aria-label={copy.localModel} data-testid="local-model-select"
+                        value={config.local.model || ""}
+                        onChange={(e) => setConfig({ ...config, local: { ...config.local, model: e.target.value } })}
+                        disabled={isFetchingModels || !canChangeCurrentModel}
+                        className="settings-field flex-1 basis-48"
+                      >
+                        {isFetchingModels ? (
+                          <option value="">{copy.scanningModels}</option>
+                        ) : availableModels.length === 0 ? (
+                          <option value="">{copy.noModels}</option>
+                        ) : (
+                          <>
+                            <option value="">{copy.localModelUnselected}</option>
+                            {availableModels.map(m => (<option key={m} value={m}>{m}</option>))}
+                          </>
+                        )}
+                      </select>
+                      <button
+                        onClick={() => fetchModels()}
+                        disabled={isFetchingModels || !canChangeCurrentModel}
+                        className="settings-button"
+                      >
+                        {isFetchingModels ? copy.mcpScanning : copy.scanModels}
+                      </button>
+                    </div>
+                    {localFetchMsg && (
+                      <p className={`mt-2 text-[12px] ${localFetchMsg.type === 'error' ? 'text-[var(--settings-danger)]' : 'text-[var(--settings-success)]'}`}>
+                        {localFetchMsg.text}
+                      </p>
+                    )}
+                  </div>
+                </section>
                 <details
                   data-testid="local-advanced-compatibility"
                   open={isLocalAdvancedOpen}
                   onToggle={(e) => setIsLocalAdvancedOpen((e.currentTarget as HTMLDetailsElement).open)}
-                  className="group rounded-md border border-[#27272a] bg-[#09090b] p-3 [&>summary::-webkit-details-marker]:hidden"
+                  className="settings-advanced"
                 >
-                  <summary style={{ listStyle: "none" }} className="flex cursor-pointer select-none items-center justify-between gap-3">
+                  <summary>
                     <span className="min-w-0">
-                      <span className="block text-[13px] font-bold text-[#e4e4e7]">{copy.advancedCompatibility}</span>
-                      <span className="mt-1 block text-[11.5px] text-[#71717a]">{copy.advancedCompatibilityDesc}</span>
+                      <span className="block settings-label">{copy.advancedCompatibility}</span>
+                      <span className="mt-1 block settings-help">{copy.advancedCompatibilityDesc}</span>
                     </span>
-                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[#27272a] bg-[#000000] text-[#a1a1aa] transition-colors">
+                    <span className="text-[var(--settings-muted)]">
                       {isLocalAdvancedOpen ? <IconChevronUp className="h-4 w-4" /> : <IconChevronDown className="h-4 w-4" />}
                     </span>
                   </summary>
                   <div className="mt-4 space-y-4">
                     {config.local.provider === "OMLX" && (
-                      <label className="flex items-center justify-between gap-3 text-[13px] theme-text">
+                      <label className="flex items-center justify-between gap-3 settings-label">
                         {config.language === "en" ? "Stream the first reply with intent detection (experimental)" : "识别意图时流式生成首轮回复（实验）"}
                         <ToggleSwitch
                           checked={config.experimentalOmlxFirstResponse === true}
@@ -4178,12 +4137,12 @@ export default function SettingsModal({
                       </label>
                     )}
                     <div>
-                      <label className="mb-2 block text-[13px] font-bold text-[#e4e4e7]">{copy.toolProtocol}</label>
-                      <p className="mb-2 text-[11.5px] text-[#71717a]">
+                      <label className="mb-2 block settings-label">{copy.toolProtocol}</label>
+                      <p className="mb-2 settings-help">
                         {config.local.provider === "Ollama" ? copy.localToolProtocolOllamaHint : copy.toolProtocolDesc}
                       </p>
                       <select
-                        data-testid="local-tool-protocol-select"
+                        aria-label={copy.toolProtocol} data-testid="local-tool-protocol-select"
                         value={normalizeLocalToolProtocol(config.local.toolProtocol, config.local.provider)}
                         disabled={!canChangeCurrentModel}
                         onChange={(e) => setConfig({
@@ -4193,7 +4152,7 @@ export default function SettingsModal({
                             toolProtocol: normalizeLocalToolProtocol(e.target.value, config.local.provider),
                           },
                         })}
-                        className={settingsSelectClass}
+                        className="settings-field"
                       >
                         <option value="auto">Auto</option>
                         <option value="native">Native</option>
@@ -4202,42 +4161,6 @@ export default function SettingsModal({
                     </div>
                   </div>
                 </details>
-                {/* Auto-detected model selector */}
-                <div>
-                  <label className="block text-[13px] font-bold text-[#e4e4e7] mb-2">{copy.localModel}</label>
-                  <div className="flex gap-2">
-                    <select
-                      data-testid="local-model-select"
-                      value={config.local.model || ""}
-                      onChange={(e) => setConfig({ ...config, local: { ...config.local, model: e.target.value } })}
-                      disabled={isFetchingModels || !canChangeCurrentModel}
-                      className={`${settingsSelectClass} min-w-0 flex-1`}
-                    >
-                      {isFetchingModels ? (
-                        <option value="">{copy.scanningModels}</option>
-                      ) : availableModels.length === 0 ? (
-                        <option value="">{copy.noModels}</option>
-                      ) : (
-                        <>
-                          <option value="">{copy.localModelUnselected}</option>
-                          {availableModels.map(m => (<option key={m} value={m}>{m}</option>))}
-                        </>
-                      )}
-                    </select>
-                    <button
-                      onClick={() => fetchModels()}
-                      disabled={isFetchingModels || !canChangeCurrentModel}
-                      className="px-3 py-2 text-[12px] font-bold bg-[#18181b] text-[#a1a1aa] hover:text-white border border-[#27272a] rounded-md transition-colors shrink-0 disabled:opacity-50"
-                    >
-                      {isFetchingModels ? copy.mcpScanning : copy.scanModels}
-                    </button>
-                  </div>
-                  {localFetchMsg && (
-                    <p className={`mt-2 text-[12px] ${localFetchMsg.type === 'error' ? 'text-[#f48771]' : 'text-[#86d9a3]'}`}>
-                      {localFetchMsg.text}
-                    </p>
-                  )}
-                </div>
               </div>
             )}
 
@@ -4276,42 +4199,28 @@ export default function SettingsModal({
             {/* IM ADAPTER SETTINGS */}
             {settingsTab === 'im' && <FeishuAdapterPanel config={config} setConfig={setConfig} t={t} />}
 
+            {/* MOBILE REMOTE CONTROL SETTINGS */}
+            {settingsTab === 'remote' && <RemoteControlSettings language={language} />}
+
             {/* CLOUDED API SETTINGS */}
             {settingsTab === 'cloud' && (
-              <div className="space-y-5">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h3 className="text-[13px] font-bold text-[#a1a1aa] uppercase tracking-wider">{t.cloudSetup}</h3>
-                    <p className="mt-1 text-[11.5px] text-[#71717a]">{copy.cloudDesc}</p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      data-testid="cloud-active-profile-button"
-                      onClick={() => canChangeCurrentModel && setConfig({ ...config, activeProfile: 'cloud' })}
-                      disabled={!canChangeCurrentModel}
-                      aria-pressed={config.activeProfile === 'cloud'}
-                      title={!canChangeCurrentModel ? modelRuntimeLockText : undefined}
-                      className={settingsOptionButtonClass(config.activeProfile === 'cloud', "rounded px-2.5 py-1.5 text-[11px] font-bold uppercase tracking-wider disabled:cursor-not-allowed disabled:opacity-45")}
-                    >
-                      {config.activeProfile === 'cloud' ? copy.activeProfile : copy.setAsActive}
-                    </button>
-                  </div>
-                </div>
+              <div className="settings-page">
+                {cloudDraftServer && <p className="settings-help">{copy.cloudDesc}</p>}
                 {isModelRuntimeLocked && (
-                  <p data-testid="model-runtime-lock-notice" className="rounded-md border border-[#3f2f1f] bg-[#18110a] px-3 py-2 text-[11.5px] text-[#fbbf24]">
+                  <p data-testid="model-runtime-lock-notice" className="settings-notice">
                     {modelRuntimeLockText}
                   </p>
                 )}
 
-                <section data-testid="cloud-model-panel" className="rounded-lg border border-[#27272a] bg-[#000000] p-4">
+                <section data-testid="cloud-model-panel" className="settings-card p-4">
                   {cloudDraftServer ? (
                     <>
                       <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
                         <div className="min-w-0">
-                          <label className="block text-[13px] font-bold text-[#e4e4e7]">{copy.modelName}</label>
-                          <p className="mt-1 text-[11.5px] text-[#71717a]">
-                            {copy.currentServer}<span className="text-[#a1a1aa]">{cloudDraftServer.name || copy.unnamedServer}</span>
-                            {cloudDraftMode === "new" && <span className="ml-2 rounded border border-[#3f3f46] px-1.5 py-0.5 text-[9px] font-bold uppercase text-[#a1a1aa]">{copy.unsaved}</span>}
+                          <label className="block settings-label">{copy.modelName}</label>
+                          <p className="mt-1 settings-help">
+                            {copy.currentServer}<span className="text-[var(--settings-muted)]">{cloudDraftServer.name || copy.unnamedServer}</span>
+                            {cloudDraftMode === "new" && <span className="ml-2 rounded border border-[var(--surface-border)] px-1.5 py-0.5 text-[9px] font-bold uppercase text-[var(--settings-muted)]">{copy.unsaved}</span>}
                           </p>
                         </div>
                         {cloudAvailableModels.length > 0 && (
@@ -4330,20 +4239,20 @@ export default function SettingsModal({
                               setCloudModelInputMode("manual");
                             }}
                             disabled={!canEditCloudDraftServer}
-                            className={settingsOptionButtonClass(false, "rounded px-2.5 py-1.5 text-[11px] font-bold disabled:cursor-not-allowed disabled:opacity-45")}
+                            className="settings-button"
                           >
                             {cloudModelInputMode === "select" ? copy.manualInput : copy.dropdownSelect}
                           </button>
                         )}
                       </div>
-                      <div className="flex flex-col gap-2 sm:flex-row">
+                      <div className="flex flex-wrap gap-2">
                         {cloudAvailableModels.length > 0 && cloudModelInputMode === "select" ? (
                           <select
-                            data-testid="cloud-model-select"
+                            aria-label={copy.modelName} data-testid="cloud-model-select"
                             value={draftCloudConfig.model || ""}
                             onChange={(e) => confirmCloudModelSelection(e.target.value)}
                             disabled={isFetchingCloudModels || !canEditCloudDraftServer}
-                            className={`${settingsSelectClass} min-w-0 flex-1`}
+                            className="settings-field flex-1 basis-48"
                           >
                             {cloudAvailableModels.map((model) => (
                               <option key={model} value={model}>{model}</option>
@@ -4351,54 +4260,55 @@ export default function SettingsModal({
                           </select>
                         ) : (
                           <input
-                            data-testid="cloud-model-input"
+                            aria-label={copy.modelName} data-testid="cloud-model-input"
                             type="text"
                             value={draftCloudConfig.model || ""}
                             onChange={(e) => confirmCloudModelSelection(e.target.value)}
                             disabled={!canEditCloudDraftServer}
                             placeholder={cloudModelPlaceholder}
-                            className="min-w-0 flex-1 rounded-md border border-[#27272a] bg-[#000000] p-2.5 font-mono text-[14px] text-white outline-none theme-ring placeholder:text-[#3f3f46] disabled:cursor-not-allowed disabled:opacity-60"
+                            className="settings-field flex-1 basis-48 font-mono"
                           />
                         )}
                         <button
                           data-testid="cloud-model-refresh"
                           onClick={() => refreshCloudModels()}
                           disabled={isFetchingCloudModels || !canEditCloudDraftServer}
-                          className="shrink-0 rounded-md border border-[#27272a] bg-[#18181b] px-3 py-2 text-[12px] font-bold text-[#a1a1aa] transition-colors hover:text-white disabled:opacity-50"
+                          className="settings-button"
                         >{isFetchingCloudModels ? copy.refreshing : copy.refresh}</button>
                         <button
                           data-testid="cloud-model-test"
                           onClick={testCloudConnection}
                           disabled={isTestingCloudConnection || !canEditCloudDraftServer}
-                          className="shrink-0 rounded-md border border-[#27272a] bg-[#18181b] px-3 py-2 text-[12px] font-bold text-[#a1a1aa] transition-colors hover:text-white disabled:opacity-50"
+                          className="settings-button"
                         >{isTestingCloudConnection ? copy.testing : copy.test}</button>
                       </div>
                       {cloudAvailableModels.length > 0 && (
-                        <p data-testid="cloud-model-fetched-count" className="mt-2 text-[11px] text-[#71717a]">{copy.fetchedModels(cloudAvailableModels.length)}</p>
+                        <p data-testid="cloud-model-fetched-count" className="mt-2 text-[11px] text-[var(--settings-muted)]">{copy.fetchedModels(cloudAvailableModels.length)}</p>
                       )}
                       {activeCloudConnectionStatus && (
-                        <p data-testid="cloud-model-connected-status" className="mt-2 flex items-center gap-1.5 text-[12px] font-medium text-[#86d9a3]">
+                        <p data-testid="cloud-model-connected-status" className="mt-2 flex items-center gap-1.5 text-[12px] font-medium text-[var(--settings-success)]">
                           <IconCheck className="h-3.5 w-3.5" />
                           <span>{activeCloudConnectionStatus.text}</span>
                         </p>
                       )}
-                      {cloudFetchMsg && <p className={`mt-2 text-[12px] ${cloudFetchMsg.type === 'error' ? 'text-[#f48771]' : cloudFetchMsg.type === 'warning' ? 'text-[#fbbf24]' : 'text-[#86d9a3]'}`}>{cloudFetchMsg.text}</p>}
-                      {cloudProbeMsg && <p className={`mt-2 text-[12px] ${cloudProbeMsg.type === 'error' ? 'text-[#f48771]' : cloudProbeMsg.type === 'warning' ? 'text-[#fbbf24]' : 'text-[#86d9a3]'}`}>{cloudProbeMsg.text}</p>}
+                      {cloudFetchMsg && <p className={`mt-2 text-[12px] ${cloudFetchMsg.type === 'error' ? 'text-[var(--settings-danger)]' : cloudFetchMsg.type === 'warning' ? 'text-[var(--settings-warning)]' : 'text-[var(--settings-success)]'}`}>{cloudFetchMsg.text}</p>}
+                      {cloudProbeMsg && <p className={`mt-2 text-[12px] ${cloudProbeMsg.type === 'error' ? 'text-[var(--settings-danger)]' : cloudProbeMsg.type === 'warning' ? 'text-[var(--settings-warning)]' : 'text-[var(--settings-success)]'}`}>{cloudProbeMsg.text}</p>}
                     </>
                   ) : (
                     <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                       <div className="flex min-w-0 items-start gap-3">
-                        <div className="flex h-9 w-9 items-center justify-center rounded-md border border-[#27272a] bg-[#09090b] text-[#71717a]">
+                        <div className="flex h-9 w-9 items-center justify-center rounded-md border border-[var(--surface-border)] bg-[var(--surface-0)] text-[var(--settings-muted)]">
                           <IconCloud className="h-4 w-4" />
                         </div>
                         <div className="min-w-0">
-                          <p className="text-[13px] font-bold text-[#e4e4e7]">{copy.noCloudServerTitle}</p>
-                          <p className="mt-1 text-[11.5px] text-[#71717a]">{copy.noCloudServerDesc}</p>
+                          <p className="settings-label">{copy.noCloudServerTitle}</p>
+                          <p className="mt-1 settings-help">{copy.noCloudServerDesc}</p>
                         </div>
                       </div>
                       <button
+                        data-testid={cloudServers.length ? undefined : "cloud-server-add"}
                         onClick={addCloudServer}
-                        className="inline-flex items-center justify-center gap-2 rounded-md theme-bg theme-bg-hover px-3 py-2 text-[12px] font-bold text-white transition-colors"
+                        className="settings-button is-primary"
                       >
                         <IconPlus className="h-3.5 w-3.5" /> {copy.addServerTitle}
                       </button>
@@ -4406,32 +4316,33 @@ export default function SettingsModal({
                   )}
                 </section>
 
-                <div className="grid gap-4 lg:grid-cols-[280px_minmax(0,1fr)]">
-                  <aside className="min-w-0 rounded-lg border border-[#27272a] bg-[#000000] p-3">
+                {(cloudDraftServer || cloudServers.length > 0) && <div className="settings-server-layout">
+                  <aside className="settings-card p-3">
                     <div className="mb-3 flex items-center justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="text-[12px] font-bold uppercase tracking-wider text-[#a1a1aa]">{copy.servers}</div>
-                        <div className="text-[11px] text-[#71717a]">{copy.configs(cloudServers.length)}</div>
+                        <div className="settings-label">{copy.servers}</div>
+                        <div className="text-[11px] text-[var(--settings-muted)]">{copy.configs(cloudServers.length)}</div>
                       </div>
                       <button
                         data-testid="cloud-server-add"
                         onClick={addCloudServer}
-                        className="flex h-8 w-8 items-center justify-center rounded-md border border-[#27272a] bg-[#18181b] text-[#e4e4e7] transition-colors hover:border-[#3f3f46]"
+                        className="settings-button is-icon"
                         title={copy.addServerTitle}
                       >
                         <IconPlus className="h-4 w-4" />
                       </button>
                     </div>
                     <input
+                      aria-label={copy.serverSearchPlaceholder}
                       data-testid="cloud-server-search"
                       value={cloudServerSearch}
                       onChange={(e) => setCloudServerSearch(e.target.value)}
                       placeholder={copy.serverSearchPlaceholder}
-                      className="mb-3 w-full rounded-md border border-[#27272a] bg-[#09090b] p-2 text-[12px] text-white outline-none theme-ring placeholder:text-[#3f3f46]"
+                      className="settings-field mb-3"
                     />
-                    <div data-testid="cloud-server-list" className="max-h-[420px] space-y-2 overflow-y-auto pr-1">
+                    <div data-testid="cloud-server-list" className="settings-server-list max-h-[420px] space-y-1 overflow-y-auto">
                       {visibleCloudServers.length === 0 ? (
-                        <div className="rounded-md border border-dashed border-[#27272a] p-4 text-center text-[12px] text-[#71717a]">
+                        <div className="rounded-md border border-dashed border-[var(--surface-border)] p-4 text-center text-[12px] text-[var(--settings-muted)]">
                           {cloudServers.length === 0 && !cloudDraftServer ? copy.noServerConfigs : copy.noMatchingServers}
                         </div>
                       ) : (
@@ -4454,22 +4365,23 @@ export default function SettingsModal({
                                   selectCloudServer(server.id);
                                 }
                               }}
-                              className={`group w-full rounded-md border p-3 text-left transition-all ${isSelectedServer ? "theme-subtle-border bg-transparent ring-1 ring-inset ring-[var(--accent-light)] hover:bg-[var(--accent-subtle)]" : "border-[#27272a] bg-[#09090b] hover:border-[#3f3f46]"}`}
+                              aria-pressed={isSelectedServer}
+                              className="settings-server-item group"
                             >
                               <div className="flex items-start gap-2">
-                                <IconCloud className={`mt-0.5 h-4 w-4 ${isSelectedServer ? "theme-text" : "text-[#71717a]"}`} />
+                                <IconCloud className={`mt-0.5 h-4 w-4 ${isSelectedServer ? "theme-text" : "text-[var(--settings-muted)]"}`} />
                                 <div className="min-w-0 flex-1">
                                   <div className="flex items-center gap-2">
-                                    <span className="truncate text-[13px] font-bold text-[#e4e4e7]">{server.name || (isUnsavedServer ? copy.unsavedServer : copy.unnamedServer)}</span>
+                                    <span className="truncate settings-label">{server.name || (isUnsavedServer ? copy.unsavedServer : copy.unnamedServer)}</span>
                                     {isActiveServer && <span className="shrink-0 rounded border theme-subtle-border px-1.5 py-0.5 text-[9px] font-bold uppercase theme-text">{copy.activeProfile}</span>}
-                                    {isUnsavedServer && <span className="shrink-0 rounded border border-[#3f3f46] px-1.5 py-0.5 text-[9px] font-bold uppercase text-[#a1a1aa]">{copy.unsaved}</span>}
+                                    {isUnsavedServer && <span className="shrink-0 rounded border border-[var(--surface-border)] px-1.5 py-0.5 text-[9px] font-bold uppercase text-[var(--settings-muted)]">{copy.unsaved}</span>}
                                   </div>
                                   <div className="mt-1 flex items-center gap-1.5">
-                                    <span className="rounded bg-[#18181b] px-1.5 py-0.5 text-[9px] font-bold uppercase text-[#a1a1aa]">{normalizeCloudProtocol(server.protocol) === "anthropic" ? "Anthropic" : normalizeCloudProtocol(server.protocol) === "gemini" ? "Gemini" : "OpenAI"}</span>
-                                    {cloudExperimentalLoginEnabled && normalizeCloudAuthMode(server.auth?.mode) !== "api_key" && <span className="rounded bg-[#18181b] px-1.5 py-0.5 text-[9px] font-bold uppercase text-[#86d9a3]">Login</span>}
-                                    {server.model && <span className="truncate text-[10px] text-[#71717a]">{server.model}</span>}
+                                    <span className="rounded bg-[var(--surface-3)] px-1.5 py-0.5 text-[9px] font-bold uppercase text-[var(--settings-muted)]">{normalizeCloudProtocol(server.protocol) === "anthropic" ? "Anthropic" : normalizeCloudProtocol(server.protocol) === "gemini" ? "Gemini" : "OpenAI"}</span>
+                                    {cloudExperimentalLoginEnabled && normalizeCloudAuthMode(server.auth?.mode) !== "api_key" && <span className="rounded bg-[var(--surface-3)] px-1.5 py-0.5 text-[9px] font-bold uppercase text-[var(--settings-success)]">Login</span>}
+                                    {server.model && <span className="truncate text-[10px] text-[var(--settings-muted)]">{server.model}</span>}
                                   </div>
-                                  <div className="mt-1 truncate font-mono text-[10px] text-[#71717a]">{server.endpoint || copy.noEndpoint}</div>
+                                  <div className="mt-1 truncate font-mono text-[10px] text-[var(--settings-muted)]">{server.endpoint || copy.noEndpoint}</div>
                                 </div>
                                 <button
                                   type="button"
@@ -4489,7 +4401,7 @@ export default function SettingsModal({
                                     }
                                   }}
                                   disabled={!canRemoveServer}
-                                  className="mt-0.5 rounded p-1 text-[#71717a] opacity-0 transition-colors hover:bg-[#181111] hover:text-[#fca5a5] disabled:cursor-not-allowed disabled:opacity-30 group-hover:opacity-100"
+                                  className="mt-0.5 rounded p-1 text-[var(--settings-muted)] opacity-0 transition-colors focus-visible:opacity-100 hover:bg-[var(--surface-4)] hover:text-[var(--settings-danger)] disabled:cursor-not-allowed disabled:opacity-30 group-hover:opacity-100"
                                   title={!canRemoveServer ? modelRuntimeLockText : language === "zh" ? "删除服务器" : "Delete server"}
                                 >
                                   <IconTrash className="h-3.5 w-3.5" />
@@ -4505,46 +4417,46 @@ export default function SettingsModal({
                   <div className="min-w-0 space-y-5">
                     {cloudDraftServer ? (
                       <>
-                    <section className="rounded-lg border border-[#27272a] bg-[#000000] p-4">
+                    <section className="settings-card p-4">
                       <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
                         <div>
-                          <div className="text-[12px] font-bold uppercase tracking-wider text-[#a1a1aa]">{copy.serverConfig}</div>
+                          <div className="settings-label">{copy.serverConfig}</div>
                           {cloudSaveMsg ? (
-                            <p className={`mt-1 text-[11.5px] ${cloudSaveMsg.type === 'error' ? 'text-[#f48771]' : 'text-[#86d9a3]'}`}>{cloudSaveMsg.text}</p>
+                            <p className={`mt-1 text-[12px] ${cloudSaveMsg.type === 'error' ? 'text-[var(--settings-danger)]' : 'text-[var(--settings-success)]'}`}>{cloudSaveMsg.text}</p>
                           ) : hasCloudDraftChanges ? (
-                            <p className="mt-1 text-[11.5px] text-[#facc15]">{copy.unsavedChanges}</p>
+                            <p className="mt-1 text-[12px] text-[var(--settings-warning)]">{copy.unsavedChanges}</p>
                           ) : isLockedCloudDraftServer ? (
-                            <p className="mt-1 text-[11.5px] text-[#fbbf24]">{modelRuntimeLockText}</p>
+                            <p className="mt-1 text-[12px] text-[var(--settings-warning)]">{modelRuntimeLockText}</p>
                           ) : (
-                            <p className="mt-1 text-[11.5px] text-[#71717a]">{copy.savedConfig}</p>
+                            <p className="mt-1 settings-help">{copy.savedConfig}</p>
                           )}
                         </div>
                         <button
                           data-testid="cloud-server-save"
                           onClick={saveCloudServer}
                           disabled={!canSaveCloudServer}
-                          className="inline-flex items-center justify-center gap-2 rounded-md theme-bg theme-bg-hover px-3 py-2 text-[12px] font-bold text-white transition-colors disabled:cursor-not-allowed disabled:opacity-40"
+                          className="settings-button is-primary"
                         >
                           <IconSave className="h-3.5 w-3.5" /> {copy.save}
                         </button>
                       </div>
                       <div className="space-y-4">
                         <div>
-                          <label className="mb-2 block text-[13px] font-bold text-[#e4e4e7]">{copy.cloudServerName}</label>
+                          <label className="mb-2 block settings-label">{copy.cloudServerName}</label>
                           <input
-                            data-testid="cloud-server-name-input"
+                            aria-label={copy.cloudServerName} data-testid="cloud-server-name-input"
                             type="text"
                             value={cloudDraftServer.name ?? ""}
                             disabled={!canEditCloudDraftServer}
                             onChange={(e) => updateCloudDraftServer({ name: e.target.value })}
                             placeholder={copy.cloudServerNamePlaceholder}
-                            className="w-full rounded-md border border-[#27272a] bg-[#000000] p-2.5 text-[14px] text-white outline-none theme-ring placeholder:text-[#3f3f46] disabled:cursor-not-allowed disabled:opacity-60"
+                            className="settings-field"
                           />
                         </div>
 
                         <div data-testid="cloud-auth-mode-section">
-                          <label className="mb-2 block text-[13px] font-bold text-[#e4e4e7]">{copy.authMethod}</label>
-                          <p className="mb-2 text-[11.5px] text-[#71717a]">{cloudExperimentalLoginEnabled ? copy.authMethodDescLab : copy.authMethodDesc}</p>
+                          <label className="mb-2 block settings-label">{copy.authMethod}</label>
+                          <p className="mb-2 settings-help">{cloudExperimentalLoginEnabled ? copy.authMethodDescLab : copy.authMethodDesc}</p>
                           <div className={`grid gap-2 ${cloudExperimentalLoginEnabled ? "sm:grid-cols-3" : "sm:grid-cols-1"}`}>
                             {[
                               { mode: "api_key", label: copy.authApiKey },
@@ -4559,7 +4471,7 @@ export default function SettingsModal({
                                 data-testid={`cloud-auth-mode-${item.mode}`}
                                 onClick={() => handleCloudAuthModeChange(item.mode)}
                                 disabled={!canEditCloudDraftServer}
-                                className={settingsOptionButtonClass(cloudAuthMode === item.mode, "rounded-md px-3 py-2 text-[12px] font-bold disabled:cursor-not-allowed disabled:opacity-45")}
+                                className={`settings-button ${cloudAuthMode === item.mode ? "is-selected" : ""}`}
                               >
                                 {item.label}
                               </button>
@@ -4568,33 +4480,33 @@ export default function SettingsModal({
                         </div>
 
                         {cloudExperimentalLoginEnabled && cloudUsesOAuth && (
-                          <div data-testid="cloud-oauth-panel" className="rounded-md border border-[#27272a] bg-[#09090b] p-3">
+                          <div data-testid="cloud-oauth-panel" className="rounded-md border border-[var(--surface-border)] bg-[var(--surface-0)] p-3">
                             <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                               <div className="min-w-0">
-                                <div className="text-[12px] font-bold text-[#e4e4e7]">
+                                <div className="text-[12px] font-bold text-[var(--surface-text-strong)]">
                                   {cloudAuthMode === "openai_chatgpt_oauth" ? copy.openAiExperimentalLoginTitle : copy.geminiExperimentalLoginTitle}
                                 </div>
-                                <p className="mt-1 text-[11px] leading-relaxed text-[#71717a]">
+                                <p className="mt-1 text-[11px] leading-relaxed text-[var(--settings-muted)]">
                                   {cloudAuthMode === "openai_chatgpt_oauth" ? copy.openAiExperimentalLoginDesc : copy.geminiExperimentalLoginDesc}
                                 </p>
                                 {cloudAuthMode === "gemini_google_oauth" && (
-                                  <p className="mt-1 text-[11px] text-[#fbbf24]">{copy.geminiCloudProjectHint}</p>
+                                  <p className="mt-1 text-[11px] text-[var(--settings-warning)]">{copy.geminiCloudProjectHint}</p>
                                 )}
                                 <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
-                                  <span className={`rounded border px-2 py-0.5 ${cloudAuth.status === "connected" ? "border-[#14532d] bg-[#052e16] text-[#86d9a3]" : "border-[#3f3f46] bg-[#18181b] text-[#a1a1aa]"}`}>
+                                  <span className={`rounded border px-2 py-0.5 ${cloudAuth.status === "connected" ? "border-[var(--settings-line)] text-[var(--settings-success)]" : "border-[var(--surface-border)] bg-[var(--surface-3)] text-[var(--settings-muted)]"}`}>
                                     {cloudAuth.status === "connected" ? copy.authConnected : cloudAuth.status === "expired" ? copy.authExpired : copy.authDisconnected}
                                   </span>
                                   {(cloudAuth.email || cloudAuth.accountId) && (
-                                    <span className="truncate font-mono text-[#a1a1aa]">{cloudAuth.email || cloudAuth.accountId}</span>
+                                    <span className="truncate font-mono text-[var(--settings-muted)]">{cloudAuth.email || cloudAuth.accountId}</span>
                                   )}
                                 </div>
                                 {cloudAuth.storage && (
-                                  <p className="mt-2 text-[11px] text-[#71717a]">
+                                  <p className="mt-2 text-[11px] text-[var(--settings-muted)]">
                                     {cloudAuth.storage === "keychain" ? copy.authStorageKeychain : copy.authStorageFile}
                                   </p>
                                 )}
                                 {cloudAuthMode === "gemini_google_oauth" && (cloudAuth.projectId || cloudAuth.tier || cloudAuth.codeAssistMessage) && (
-                                  <p className="mt-2 text-[11px] text-[#71717a]">
+                                  <p className="mt-2 text-[11px] text-[var(--settings-muted)]">
                                     {[
                                       cloudAuth.projectId ? `Project: ${cloudAuth.projectId}` : "",
                                       cloudAuth.tier ? `Tier: ${cloudAuth.tier}` : "",
@@ -4609,7 +4521,7 @@ export default function SettingsModal({
                                     type="button"
                                     onClick={logoutCloudAuth}
                                     disabled={cloudAuthBusy || !canEditCloudDraftServer}
-                                    className="rounded-md border border-[#27272a] bg-[#18181b] px-3 py-2 text-[12px] font-bold text-[#a1a1aa] transition-colors hover:text-white disabled:opacity-50"
+                                    className="settings-button"
                                   >
                                     {copy.logout}
                                   </button>
@@ -4619,7 +4531,7 @@ export default function SettingsModal({
                                     data-testid="cloud-auth-login"
                                     onClick={beginCloudAuth}
                                     disabled={cloudAuthBusy || !canEditCloudDraftServer}
-                                    className="rounded-md theme-bg theme-bg-hover px-3 py-2 text-[12px] font-bold text-white transition-colors disabled:opacity-50"
+                                    className="settings-button is-primary"
                                   >
                                     {cloudAuthBusy ? copy.loggingIn : copy.login}
                                   </button>
@@ -4636,7 +4548,7 @@ export default function SettingsModal({
                               </button>
                             )}
                             {cloudAuthMsg && (
-                              <p className={`mt-2 text-[12px] ${cloudAuthMsg.type === "error" ? "text-[#f48771]" : cloudAuthMsg.type === "warning" ? "text-[#fbbf24]" : "text-[#86d9a3]"}`}>
+                              <p className={`mt-2 text-[12px] ${cloudAuthMsg.type === "error" ? "text-[var(--settings-danger)]" : cloudAuthMsg.type === "warning" ? "text-[var(--settings-warning)]" : "text-[var(--settings-success)]"}`}>
                                 {cloudAuthMsg.text}
                               </p>
                             )}
@@ -4644,13 +4556,14 @@ export default function SettingsModal({
                         )}
 
                         <div>
-                          <label className="mb-2 block text-[13px] font-bold text-[#e4e4e7]">{copy.apiProtocol}</label>
-                          <p className="mb-2 text-[11.5px] text-[#71717a]">{copy.apiProtocolDesc}</p>
+                          <label className="mb-2 block settings-label">{copy.apiProtocol}</label>
+                          <p className="mb-2 settings-help">{copy.apiProtocolDesc}</p>
                           <select
+                            aria-label={copy.apiProtocol}
                             value={cloudProtocol}
                             onChange={handleCloudProtocolChange}
                             disabled={!canEditCloudDraftServer}
-                            className={settingsSelectClass}
+                            className="settings-field"
                           >
                             <option value="openai">OpenAI Compatible</option>
                             <option value="anthropic">Anthropic</option>
@@ -4659,10 +4572,10 @@ export default function SettingsModal({
                         </div>
 
                         <div>
-                          <label className="mb-2 block text-[13px] font-bold text-[#e4e4e7]">{copy.apiEndpoint}</label>
-                          <p className="mb-2 text-[11.5px] text-[#71717a]">{cloudEndpointHint}</p>
+                          <label className="mb-2 block settings-label">{copy.apiEndpoint}</label>
+                          <p className="mb-2 settings-help">{cloudEndpointHint}</p>
                           <input
-                            data-testid="cloud-server-endpoint-input"
+                            aria-label={copy.apiEndpoint} data-testid="cloud-server-endpoint-input"
                             type="text"
                             value={draftCloudConfig.endpoint || ""}
                             disabled={cloudAuthMode === "gemini_google_oauth" || !canEditCloudDraftServer}
@@ -4670,16 +4583,16 @@ export default function SettingsModal({
                               updateCloudDraftServer({ endpoint: e.target.value }, { clearModels: true });
                             }}
                             placeholder={cloudEndpointPlaceholder}
-                            className="w-full rounded-md border border-[#27272a] bg-[#000000] p-2.5 font-mono text-[14px] text-white outline-none theme-ring placeholder:text-[#3f3f46] disabled:cursor-not-allowed disabled:opacity-60"
+                            className="settings-field font-mono"
                           />
                         </div>
 
                         {!cloudUsesOAuth && (
                           <div>
-                            <label className="mb-2 block text-[13px] font-bold text-[#e4e4e7]">API Key <span className="font-normal text-[#71717a]">({copy.apiKeyOptional})</span></label>
-                            <p className="mb-2 text-[11.5px] text-[#71717a]">{cloudProtocol === "anthropic" ? copy.apiKeyDescAnthropic : cloudProtocol === "gemini" ? copy.apiKeyDescGemini : copy.apiKeyDescOpenAi}</p>
+                            <label className="mb-2 block settings-label">API Key <span className="font-normal text-[var(--settings-muted)]">({copy.apiKeyOptional})</span></label>
+                            <p className="mb-2 settings-help">{cloudProtocol === "anthropic" ? copy.apiKeyDescAnthropic : cloudProtocol === "gemini" ? copy.apiKeyDescGemini : copy.apiKeyDescOpenAi}</p>
                             <input
-                              data-testid="cloud-server-api-key-input"
+                              aria-label="API Key" data-testid="cloud-server-api-key-input"
                               type="password"
                               value={draftCloudConfig.apiKey || ""}
                               disabled={!canEditCloudDraftServer}
@@ -4687,7 +4600,7 @@ export default function SettingsModal({
                                 updateCloudDraftServer({ apiKey: e.target.value }, { clearModels: true });
                               }}
                               placeholder={cloudApiKeyPlaceholder}
-                              className="w-full rounded-md border border-[#27272a] bg-[#000000] p-2.5 font-mono text-[14px] text-white outline-none theme-ring placeholder:text-[#3f3f46] disabled:cursor-not-allowed disabled:opacity-60"
+                              className="settings-field font-mono"
                             />
                           </div>
                         )}
@@ -4696,46 +4609,47 @@ export default function SettingsModal({
                           data-testid="cloud-advanced-compatibility"
                           open={isCloudAdvancedOpen}
                           onToggle={(e) => setIsCloudAdvancedOpen((e.currentTarget as HTMLDetailsElement).open)}
-                          className="group rounded-md border border-[#27272a] bg-[#09090b] p-3 [&>summary::-webkit-details-marker]:hidden"
+                          className="settings-advanced"
                         >
-                          <summary style={{ listStyle: "none" }} className="flex cursor-pointer select-none items-center justify-between gap-3">
+                          <summary>
                             <span className="min-w-0">
-                              <span className="block text-[13px] font-bold text-[#e4e4e7]">{copy.advancedCompatibility}</span>
-                              <span className="mt-1 block text-[11.5px] text-[#71717a]">{copy.advancedCompatibilityDesc}</span>
+                              <span className="block settings-label">{copy.advancedCompatibility}</span>
+                              <span className="mt-1 block settings-help">{copy.advancedCompatibilityDesc}</span>
                             </span>
-                            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[#27272a] bg-[#000000] text-[#a1a1aa] transition-colors">
+                            <span className="text-[var(--settings-muted)]">
                               {isCloudAdvancedOpen ? <IconChevronUp className="h-4 w-4" /> : <IconChevronDown className="h-4 w-4" />}
                             </span>
                           </summary>
                           <div className="mt-4 space-y-4">
                             {cloudProtocol === "openai" && (
                               <div>
-                                <label className="mb-2 block text-[13px] font-bold text-[#e4e4e7]">{copy.apiFormat}</label>
-                                <p className="mb-2 text-[11.5px] text-[#71717a]">{copy.apiFormatDesc}</p>
+                                <label className="mb-2 block settings-label">{copy.apiFormat}</label>
+                                <p className="mb-2 settings-help">{copy.apiFormatDesc}</p>
                                 <select
-                                  data-testid="cloud-api-format-select"
+                                  aria-label={copy.apiFormat} data-testid="cloud-api-format-select"
                                   value={cloudApiFormat}
                                   onChange={handleCloudApiFormatChange}
                                   disabled={cloudApiFormatLockedByOAuth || !canEditCloudDraftServer}
-                                  className={settingsSelectClass}
+                                  className="settings-field"
                                 >
                                   <option value="chat_completions">OpenAI Chat Completions</option>
                                   <option value="responses">OpenAI Responses API</option>
                                 </select>
                                 {cloudApiFormatLockedByOAuth && (
-                                  <p className="mt-2 text-[11px] text-[#fbbf24]">{copy.apiFormatLockedByOpenAiOAuth}</p>
+                                  <p className="mt-2 text-[11px] text-[var(--settings-warning)]">{copy.apiFormatLockedByOpenAiOAuth}</p>
                                 )}
                               </div>
                             )}
 
                             <div>
-                              <label className="mb-2 block text-[13px] font-bold text-[#e4e4e7]">{copy.toolProtocol}</label>
-                              <p className="mb-2 text-[11.5px] text-[#71717a]">{copy.toolProtocolDesc}</p>
+                              <label className="mb-2 block settings-label">{copy.toolProtocol}</label>
+                              <p className="mb-2 settings-help">{copy.toolProtocolDesc}</p>
                               <select
+                                aria-label={copy.toolProtocol}
                                 value={normalizeCloudToolProtocol(draftCloudConfig.toolProtocol)}
                                 onChange={(e) => updateCloudDraftServer({ toolProtocol: normalizeCloudToolProtocol(e.target.value) })}
                                 disabled={!canEditCloudDraftServer}
-                                className={settingsSelectClass}
+                                className="settings-field"
                               >
                                 <option value="auto">Auto</option>
                                 <option value="native">Native</option>
@@ -4746,13 +4660,14 @@ export default function SettingsModal({
                             {cloudProtocol === "openai" && cloudApiFormat === "responses" && (
                               <>
                                 <div>
-                                  <label className="mb-1.5 block text-[12px] text-[#a1a1aa]">{copy.reasoningEffort}</label>
-                                  <p className="mb-2 text-[11px] text-[#71717a]">{copy.reasoningEffortDesc}</p>
+                                  <label className="mb-1.5 block text-[12px] text-[var(--settings-muted)]">{copy.reasoningEffort}</label>
+                                  <p className="mb-2 text-[11px] text-[var(--settings-muted)]">{copy.reasoningEffortDesc}</p>
                                   <select
+                                    aria-label={copy.reasoningEffort}
                                     value={normalizeOpenAiReasoningEffort(draftCloudConfig.reasoningEffort)}
                                     onChange={(e) => updateCloudDraftServer({ reasoningEffort: normalizeOpenAiReasoningEffort(e.target.value) })}
                                     disabled={!canEditCloudDraftServer}
-                                    className={settingsSelectClass}
+                                    className="settings-field"
                                   >
                                     <option value="none">None</option>
                                     <option value="minimal">Minimal</option>
@@ -4763,40 +4678,40 @@ export default function SettingsModal({
                                   </select>
                                 </div>
 
-                                <label className="flex items-start gap-3 rounded-md border border-[#27272a] bg-[#000000] p-3">
+                                <label className="flex items-center justify-between gap-3">
+                                  <span className="min-w-0">
+                                    <span className="block text-[12px] font-medium text-[var(--surface-text-strong)]">{copy.disableResponseStorage}</span>
+                                    <span className="mt-1 block text-[11px] text-[var(--settings-muted)]">{copy.disableResponseStorageDesc}</span>
+                                  </span>
                                   <ToggleSwitch
                                     checked={draftCloudConfig.disableResponseStorage !== false}
                                     disabled={!canEditCloudDraftServer}
                                     aria-label={copy.disableResponseStorage}
                                     onCheckedChange={(checked) => updateCloudDraftServer({ disableResponseStorage: checked })}
-                                    className="mt-0.5"
                                   />
-                                  <span className="min-w-0">
-                                    <span className="block text-[12px] font-medium text-[#e4e4e7]">{copy.disableResponseStorage}</span>
-                                    <span className="mt-1 block text-[11px] text-[#71717a]">{copy.disableResponseStorageDesc}</span>
-                                  </span>
                                 </label>
 
-                                <p className="text-[11px] leading-relaxed text-[#71717a]">{cloudAuthMode === "openai_chatgpt_oauth" ? `Codex endpoint: ${OPENAI_CHATGPT_CODEX_ENDPOINT}` : copy.responsesCodexDesc}</p>
+                                <p className="text-[11px] leading-relaxed text-[var(--settings-muted)]">{cloudAuthMode === "openai_chatgpt_oauth" ? `Codex endpoint: ${OPENAI_CHATGPT_CODEX_ENDPOINT}` : copy.responsesCodexDesc}</p>
                               </>
                             )}
 
                             <div>
-                              <label className="mb-2 block text-[13px] font-bold text-[#e4e4e7]">{copy.additionalHeaders} <span className="font-normal text-[#71717a]">({copy.optional})</span></label>
-                              <p className="mb-2 text-[11.5px] text-[#71717a]">{copy.additionalHeadersDesc} {language === "zh" ? "例如" : "For example"} {`{"HTTP-Referer":"https://example.com","X-Title":"MAIN"}`}</p>
+                              <label className="mb-2 block settings-label">{copy.additionalHeaders} <span className="font-normal text-[var(--settings-muted)]">({copy.optional})</span></label>
+                              <p className="mb-2 settings-help">{copy.additionalHeadersDesc} {language === "zh" ? "例如" : "For example"} {`{"HTTP-Referer":"https://example.com","X-Title":"MAIN"}`}</p>
                               <textarea
+                                aria-label={copy.additionalHeaders}
                                 value={draftCloudConfig.customHeaders || ""}
                                 disabled={!canEditCloudDraftServer}
                                 onChange={(e) => {
                                   updateCloudDraftServer({ customHeaders: e.target.value }, { clearModels: true });
                                 }}
                                 placeholder='{"HTTP-Referer":"https://example.com","X-Title":"MAIN"}'
-                                className="min-h-[92px] w-full resize-y rounded-md border border-[#27272a] bg-[#000000] p-2.5 font-mono text-[13px] text-white outline-none theme-ring placeholder:text-[#3f3f46] disabled:cursor-not-allowed disabled:opacity-60"
+                                className="settings-field min-h-[92px] resize-y font-mono"
                               />
                               {parsedCloudCustomHeaders.error ? (
-                                <p className="mt-2 text-[12px] text-[#f48771]">{parsedCloudCustomHeaders.error}</p>
+                                <p className="mt-2 text-[12px] text-[var(--settings-danger)]">{parsedCloudCustomHeaders.error}</p>
                               ) : (
-                                <p className="mt-2 text-[11px] text-[#71717a]">{copy.customHeadersCount(Object.keys(parsedCloudCustomHeaders.headers).length)}</p>
+                                <p className="mt-2 text-[11px] text-[var(--settings-muted)]">{copy.customHeadersCount(Object.keys(parsedCloudCustomHeaders.headers).length)}</p>
                               )}
                             </div>
                           </div>
@@ -4805,30 +4720,28 @@ export default function SettingsModal({
                     </section>
                       </>
                     ) : (
-                      <section className="rounded-lg border border-dashed border-[#27272a] bg-[#000000] p-8 text-center">
-                        <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-md border border-[#27272a] bg-[#09090b] text-[#71717a]">
+                      <section className="settings-card p-8 text-center">
+                        <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-md border border-[var(--surface-border)] bg-[var(--surface-0)] text-[var(--settings-muted)]">
                           <IconCloud className="h-4 w-4" />
                         </div>
-                        <p className="text-[13px] font-bold text-[#e4e4e7]">{copy.cloudStartTitle}</p>
-                        <p className="mt-1 text-[11.5px] text-[#71717a]">{copy.cloudStartDesc}</p>
+                        <p className="settings-label">{copy.cloudStartTitle}</p>
+                        <p className="mt-1 settings-help">{copy.cloudStartDesc}</p>
                         <button
                           onClick={addCloudServer}
-                          className="mt-4 inline-flex items-center justify-center gap-2 rounded-md theme-bg theme-bg-hover px-3 py-2 text-[12px] font-bold text-white transition-colors"
+                          className="settings-button is-primary"
                         >
                           <IconPlus className="h-3.5 w-3.5" /> {copy.addServerTitle}
                         </button>
                       </section>
                     )}
                   </div>
-                </div>
-
+                </div>}
               </div>
             )}
-          </div>
         </div>
-        <div className="shrink-0 px-6 py-4 border-t border-[#27272a] bg-[#000000] flex justify-end gap-3">
-          <button onClick={handleCancelSettings} disabled={isApplyingAppIcon} className="px-5 py-1.5 text-[13px] text-[#a1a1aa] hover:text-white transition-colors disabled:cursor-wait disabled:opacity-50">{copy.cancel}</button>
-          <button onClick={handleDoneSettings} disabled={isApplyingAppIcon} className="px-6 py-1.5 theme-bg theme-bg-hover text-[13px] font-bold rounded-md transition-colors shadow-sm disabled:cursor-wait disabled:opacity-60">{copy.done}</button>
+        <div className="settings-footer">
+          <button onClick={handleCancelSettings} disabled={isApplyingAppIcon} className="settings-button">{copy.cancel}</button>
+          <button onClick={handleDoneSettings} disabled={isApplyingAppIcon} className="settings-button is-primary">{copy.done}</button>
         </div>
       </div>
     </div>

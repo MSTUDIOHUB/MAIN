@@ -16,6 +16,8 @@ import {
   type ContextMemoryState,
 } from "./contextMemory";
 import { looksLikeSyntheticContinuationText } from "./syntheticContinuation";
+import { estimateTokens } from "./tokenEstimation";
+export { estimateTokens };
 
 export interface TrimMessage {
   role: "system" | "user" | "assistant" | "tool";
@@ -91,17 +93,6 @@ export interface ContextTokenBreakdown {
 interface CompressionSummaryOptions {
   maxItems: number;
   maxCharsPerItem: number;
-}
-
-/**
- * Rough token estimate for mixed CJK/Latin text.
- * - English: ~4 chars per token
- * - Chinese: ~1.5 chars per token
- * - We use a conservative ~2.5 chars/token for mixed content.
- * - Overhead per message (~10 tokens for role, formatting, etc.)
- */
-export function estimateTokens(text: string): number {
-  return Math.ceil(text.length / 2.5);
 }
 
 /** Estimate tokens for multimodal content (text + images). */

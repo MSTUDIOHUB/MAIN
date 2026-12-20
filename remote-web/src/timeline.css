@@ -1,0 +1,139 @@
+.timeline {
+  container-type: inline-size;
+  flex: 1 1 0;
+  min-height: 48px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+}
+.timeline .transcript {
+  --agent-offset: 36px;
+  position: relative;
+  margin: 0 auto;
+  width: calc(100% - 40px);
+  max-width: var(--chat-content-width, 886px);
+  display: flex;
+  flex-direction: column;
+  padding: 32px 0;
+  gap: 16px;
+  font-size: var(--chat-font-size, 13px);
+  color: var(--surface-text);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.timeline .transcript > article { flex: none; }
+.timeline .history-button { align-self: center; color: var(--muted); font-size: 12px; }
+.timeline .user-message { max-width: 85%; align-self: flex-end; }
+.timeline .user-bubble {
+  border-radius: 16px 4px 16px 16px;
+  padding: 16px;
+  background: var(--accent-subtle, var(--accent-soft));
+  border: 1px solid var(--accent-subtle-border, var(--border));
+}
+.timeline .pre-wrap { white-space: pre-wrap; }
+.timeline .user-guidance { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+.timeline .user-guidance .icon { width: 13px; height: 13px; }
+.timeline .user-skill { color: var(--accent-light); font-size: 12px; margin-right: .6em; }
+.timeline .user-context {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  margin: 5px 5px 0 0;
+  border-radius: 7px;
+  background: var(--surface-2);
+  padding: 3px 7px;
+  font-size: 12px;
+}
+.timeline .user-context[data-status]:not([data-status=ready]) { color: var(--amber); }
+.timeline .user-context .icon { width: 14px; height: 14px; }
+.timeline .user-context button.message-file { padding: 0; border: none; font-size: inherit; }
+.timeline .user-context button.message-file .icon { display: none; }
+.timeline .agent-message { display: grid; grid-template-columns: var(--agent-offset) 1fr; align-items: start; }
+.timeline .agent-mark { width: 24px; height: 24px; margin-top: 4px; color: var(--accent-light); filter: drop-shadow(0 0 8px var(--accent-subtle, var(--accent-soft))); }
+.timeline .chat-agent-content { padding: 8px; }
+.timeline .message-actions { display: flex; margin: 2px -6px -6px; color: var(--muted); }
+.timeline .message-actions:empty { display: none; }
+.timeline .user-message .message-actions { justify-content: flex-end; }
+.timeline .system-message { align-self: center; color: var(--muted); font-size: 12px; background: var(--surface); border-radius: 12px; border: 1px solid var(--border); padding: 5px 12px; }
+.timeline .activity-dot, .timeline .streaming-mark {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.timeline .activity-dot[data-status=done] { background: var(--green); }
+.timeline .activity-dot[data-status=failed] { background: var(--red); }
+.timeline .activity-dot[data-status=blocked] { background: var(--amber); }
+.timeline .activity-dot[data-status=running], .timeline .streaming-mark { background: var(--accent-light); }
+@keyframes timeline-pulse { 50% { opacity: .3; } }
+@media (prefers-reduced-motion:no-preference) {
+  .timeline .activity-dot[data-status=running], .timeline .streaming-mark { animation: timeline-pulse 1.35s ease-in-out infinite; }
+}
+.timeline .turn-activity { margin-inline-start: var(--agent-offset); font-size: 12px; color: var(--muted); }
+.turn-activity .icon { width: 14px; height: 14px; }
+.turn-activity .activity-toggle {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  background: var(--surface-1);
+  border: 1px solid var(--surface-border-soft);
+  border-radius: 12px;
+  padding: 7px 12px;
+  font-size: inherit;
+  text-align: start;
+}
+.activity-toggle strong { flex: none; color: var(--text); font-weight: 550; }
+.activity-toggle .activity-summary { flex: 1; }
+.activity-toggle .activity-issues { max-width: 45%; color: var(--text); }
+.activity-toggle .activity-summary, .activity-toggle .activity-issues, .turn-diff span:first-of-type {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.turn-activity .activity-details {
+  margin: 6px 0 0 12px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border);
+}
+.turn-activity .activity-details > * + * { margin-top: 6px; }
+.turn-activity summary { cursor: pointer; }
+.activity-step summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 2px;
+  list-style: none;
+}
+.activity-step summary::-webkit-details-marker { display: none; }
+.activity-step summary > span { flex: 1; color: var(--text); }
+.activity-step[open] summary .disclosure { transform: rotate(90deg); }
+.activity-step[data-status=failed] summary > .icon:first-child { color: var(--red); }
+.activity-step + .activity-step { border-top: 1px solid var(--border); }
+.activity-evidence { margin: 6px 0 6px 18px; padding: 8px 10px; background: var(--surface); border-radius: 10px; }
+.activity-label { display: flex; justify-content: space-between; gap: 8px; }
+.activity-output { margin-top: 4px; max-height: 14em; overflow: auto; white-space: pre-wrap; font: 11.5px/1.6 ui-monospace, Menlo, monospace; }
+.turn-changes { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 5px; }
+.turn-activity .turn-diff { max-width: 100%; background: var(--surface); padding-inline: 9px; font-size: inherit; text-align: start; }
+.turn-diff span:not(:first-of-type) { flex: none; }
+@media (hover:hover) and (pointer:fine) {
+  .timeline article:not(:hover):not(:focus-within) .message-actions { opacity: 0; }
+  .timeline .user-message { position: relative; max-width: min(85%, calc(100% - 74px)); }
+  .timeline .user-message .message-actions { position: absolute; right: 100%; bottom: 0; margin: 0; }
+}
+@container (max-width: 500px) {
+  .timeline .transcript { --agent-offset: 27px; width: calc(100% - 24px); padding: 14px 0 22px; gap: 12px; font-size: 14px; }
+  .timeline .user-bubble { padding: 10px 13px; }
+  .timeline .agent-mark { width: 21px; margin-top: 0; }
+  .timeline .chat-agent-content { padding: 0; }
+  .turn-activity .activity-toggle { padding: 9px; gap: 6px; }
+  .turn-activity .activity-details { padding-left: 8px; margin-left: 6px; }
+  .turn-activity .activity-evidence { margin-left: 0; }
+}
+@container (max-width: 351px) {
+  .timeline .transcript { width: calc(100% - 12px); }
+}

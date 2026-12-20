@@ -1,0 +1,1282 @@
+// Run with node --test remote-web/tests/workbench.test.mjs after installing both packages.
+import test, { after, before } from "node:test";
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { chromium, expect, webkit } from "@playwright/test";
+import { createServer } from "vite";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+let browser, server, origin;
+before(async () => {
+  server = await createServer({
+    root, mode: "test", server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
+  });
+  await server.listen();
+  origin = server.resolvedUrls.local[0];
+  browser = await (process.env.MAIN_REMOTE_TEST_WEBKIT === "1" ? webkit : chromium).launch();
+});
+after(async () => {
+  await browser?.close();
+  await server?.close();
+});
+
+async function open(t, options = {}) {
+  const context = await browser.newContext({
+    viewport: { width: 768, height: 880 }, serviceWorkers: "block", hasTouch: true,
+  });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  t.after(() => assert.deepEqual(errors, []));
+  await page.addInitScript(({ legacy }) => {
+    const secret = new Uint8Array(32);
+    const creds = {
+      phoneId: "phone_test", relayOrigin: location.origin, roomId: "web-test-room",
+      roomEpoch: 1, pairedAt: Date.now(), phoneAuthToken: "fixture-auth-token", phoneKeyB64: "A".repeat(43),
+    };
+    if (legacy && !sessionStorage.getItem("started")) {
+      localStorage.setItem("main.remote.paired.v1", JSON.stringify(creds));
+      sessionStorage.setItem("started", "1");
+    }
+    const workspace = { path: "/demo", name: "Orbit", available: true };
+    const sessionTarget = { workspaceKey: workspace.path, sessionKey: "session-1", sessionEpoch: "epoch-1" };
+    const session = {
+      type: "snapshot", protocolVersion: 1, seq: 1,
+      workspace, workspaces: [workspace], sessionTarget, stopTarget: null, activeSessionId: 1,
+      sessions: [{ id: 1, title: "测试", active: true }, { id: 2, title: "第二个会话", active: false }],
+      activeSessionKey: sessionTarget.sessionKey, agentStatus: "idle", isGenerating: false,
+      models: [{ id: "m", label: "Model name", active: true }], canGuide: false, guidanceTarget: null,
+      blocks: [
+        { type: "user", id: 1, content: "请修复购物车总数下限" },
+        { type: "agent", id: 2, turnId: "turn-a", content: "已确认最小购买数量为 1。" },
+        { type: "tool", id: 3, toolName: "编辑", toolStatus: "executed", diff: {
+          path: "cart.ts", lines: [{ type: "added", text: "return Math.max(1, n - 1);" }], added: 1, removed: 0,
+        } },
+      ],
+      activeActionRequest: null, planArtifacts: [], reasoningVisible: false, pendingWarning: null, language: "zh",
+    };
+    const app = window.fixture = { creds, frames: [], connections: 0, session };
+    let seq = 0;
+    window.WebSocket = class {
+      static OPEN = 1;
+      static CONNECTING = 0;
+      readyState = 0;
+      constructor(url) { if (new URL(url).pathname === '/ws') { app.socket = this; app.connections++; } }
+      open() { this.readyState = 1; this.onopen({}); }
+      receive(data) { this.onmessage({ data: JSON.stringify(data) }); }
+      async payload(payload) {
+        const { encryptCipherFrame } = await import(location.origin + "/src/crypto.ts");
+        const { splitRemotePayload } = await import(location.origin + "/@fs/" + window.framingPath);
+        for (const chunk of splitRemotePayload(payload)) {
+          const frame = await encryptCipherFrame({
+            secret, roomId: creds.roomId, fromRole: "desktop", phoneId: creds.phoneId, dir: "d2c",
+            seq: ++seq, epoch: 1, noncePrefix: new Uint8Array(4), payload: chunk,
+          });
+          this.receive(frame);
+        }
+      }
+      async send(raw) {
+        if (raw === "ping") { this.onmessage({ data: "pong" }); return; }
+        const frame = JSON.parse(raw);
+        if (frame.type !== "cipher") {
+          app.frames.push(frame);
+          return;
+        }
+        const { decryptCipherFrame } = await import(location.origin + "/src/crypto.ts");
+        const payload = await decryptCipherFrame({
+          secret, expectedRoomId: creds.roomId, expectedFromRole: "phone", expectedPhoneId: creds.phoneId,
+          expectedDir: "c2d", minSeqExclusive: 0, pairing: false, frame,
+        });
+        app.frames.push(payload);
+        if (payload.type === "request_snapshot") await this.payload(session);
+        if (payload.type === "workbench" && payload.action.kind === "history") {
+          await this.payload({ type: "workbench_result", commandId: payload.commandId, ok: true,
+            result: { kind: "history", more: false, blocks: Array.from({ length: 20 }, (_, i) =>
+              ({ id: i + 1, type: "user", content: "早期消息 " + (i + 1) })) } });
+        }
+        if (payload.type === "workbench" && payload.action.kind === "message") {
+          await this.payload({ type: "workbench_result", commandId: payload.commandId, ok: true,
+            result: { kind: "message", text: "完整消息" } });
+        }
+        if (payload.type === "workbench" && payload.action.kind === "knowledge") {
+          await this.payload({ type: "workbench_result", commandId: payload.commandId, ok: true, result: {
+            kind: "knowledge", entries: [{ id: "guides", enabled: true, indexRevision: "rev4", name: "项目规范" },
+              { id: "private", enabled: false, indexRevision: "rev5", name: "未启用" }],
+          } });
+        }
+        if (payload.type === "workbench" && payload.action.kind === "read") {
+          await this.payload({ type: "workbench_result", commandId: payload.commandId, ok: true,
+            result: { kind: "read", path: payload.action.path, line: 1, total: 1, version: "r1", text: "export const total = 1;" } });
+        }
+        if (payload.type === "workbench" && payload.action.kind === "list") {
+          await this.payload({ type: "workbench_result", commandId: payload.commandId, ok: true,
+            result: { kind: "list", path: "", files: [{ name: "cart.ts", directory: false }] } });
+        }
+      }
+      close(code = 1006) { this.readyState = 3; this.onclose?.({ code }); }
+    };
+  }, options);
+  await page.addInitScript(path => { window.framingPath = path; },
+    fileURLToPath(new URL("../../src/lib/remoteControl/framing.ts", import.meta.url)));
+  await page.goto(origin + (options.qr ? "#r=web-test-room&t=mock-pair&pk=" + "A".repeat(43) : ""));
+  if (options.legacy || options.qr) await page.waitForFunction(() => !!window.fixture.socket);
+  return page;
+}
+
+async function connect(t) {
+  const page = await open(t, { legacy: true });
+  await page.evaluate(() => {
+    const { socket } = window.fixture;
+    socket.open();
+    socket.receive({ type: "hello_ok", protocolVersion: 1, roomEpoch: 1, desktopOnline: true });
+  });
+  await expect(page.locator(".chat")).toBeVisible();
+  return page;
+}
+
+test("project names only toggle their own sessions across navigation, reordering and folded screens", async t => {
+  const page = await connect(t);
+  const sidebar = page.locator(".sidebar");
+  const button = name => sidebar.getByRole("button", { name, exact: true });
+  const group = (name, expanded) => expect(button(name)).toHaveAttribute("aria-expanded", String(expanded));
+  await page.evaluate(async () => {
+    const { session, socket } = window.fixture;
+    const project = (name, title) => ({ name, path: "/" + name, available: true, recentSessions: [{ id: 1, title }] });
+    session.workspaces = [session.workspace, project("Delta", "跨项目检查"), project("Luna", "动画"),
+      { ...project("Chats", "闲聊"), global: true }];
+    await socket.payload({ ...session, seq: 2 });
+  });
+  await button("Orbit").click();
+  await button("Delta").click();
+  await group("Orbit", false);
+  await group("Delta", false);
+  await expect(button("测试")).toBeHidden();
+  await expect(button("跨项目检查")).toBeHidden();
+  await expect(button("动画")).toBeVisible();
+  await button("聊天").click();
+  await expect(button("闲聊")).toBeHidden();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("button", { name: "项目", exact: true }).click();
+  await button("Luna").click();
+  await button("Delta").click();
+  await group("Orbit", false);
+  await group("Luna", false);
+  await group("Delta", true);
+  assert.equal(await page.evaluate(() => window.fixture.frames.some(m => m.type === "switch_session")), false);
+  await button("跨项目检查").click();
+  await page.waitForFunction(() => window.fixture.frames.some(m => m.type === "switch_session"));
+  const cmd = await page.evaluate(() => window.fixture.frames.find(m => m.type === "switch_session"));
+  assert.deepEqual([cmd.workspaceKey, cmd.sessionId], ["/Delta", 1]);
+  await page.evaluate(async commandId => {
+    const { session, socket } = window.fixture;
+    const [orbit, delta, luna, global] = session.workspaces;
+    const target = { sessionKey: "/Delta:1", sessionEpoch: "epoch-B", workspaceKey: delta.path };
+    await socket.payload({ type: "command_ack", commandId, ok: true });
+    await socket.payload({ ...session, seq: 3, workspace: delta, sessionTarget: target,
+      activeSessionKey: target.sessionKey, sessions: [{ ...delta.recentSessions[0], active: true }],
+      workspaces: [luna, { ...orbit, recentSessions: session.sessions }, delta, global] });
+    await socket.payload({ type: "delta", baseSeq: 3, seq: 4, upsertBlocks: [
+      { type: "agent", id: 8, content: "更新后继续" },
+    ] });
+  }, cmd.commandId);
+  await expect(page.getByText("更新后继续")).toBeVisible();
+  await page.setViewportSize({ width: 820, height: 880 });
+  await group("Orbit", false);
+  await group("Luna", false);
+  await group("聊天", false);
+  await group("Delta", true);
+  await expect(button("跨项目检查")).toHaveAttribute("aria-current", "true");
+  await button("Orbit").click();
+  await expect(button("测试")).toBeVisible();
+  await group("Luna", false);
+  await group("聊天", false);
+  await button("Delta").click();
+  await button("打开项目 Luna").click();
+  await page.waitForFunction(() => window.fixture.frames.some(m => m.type === "switch_session" && m.workspaceKey === "/Luna"));
+  await page.evaluate(async () => {
+    const { socket, frames, session } = window.fixture;
+    const cmd = frames.find(m => m.type === "switch_session" && m.workspaceKey === "/Luna" && m.sessionId === 0);
+    const [orbit, delta, luna, global] = session.workspaces;
+    await socket.payload({ type: "command_ack", commandId: cmd.commandId, ok: true });
+    await socket.payload({ ...session, seq: 5, workspace: luna, activeSessionKey: "/Luna:1",
+      sessionTarget: { sessionKey: "/Luna:1", sessionEpoch: "epoch-C", workspaceKey: luna.path },
+      sessions: [{ ...luna.recentSessions[0], active: true }, { id: 2, title: "更早的历史" }],
+      workspaces: [luna, delta, { ...orbit, recentSessions: session.sessions }, global] });
+  });
+  await expect(button("更早的历史")).toBeVisible();
+  await group("Luna", true);
+  await group("Delta", false);
+  await group("聊天", false);
+  await group("Orbit", true);
+});
+
+test("unpaired guide copies only the relay origin, shows the registration policy and recovers after failure", async t => {
+  const page = await browser.newPage({
+    viewport: { width: 390, height: 844 }, serviceWorkers: "block", hasTouch: true,
+  });
+  t.after(() => page.close());
+  page.setDefaultTimeout(4500);
+  let mode = "open";
+  const checks = [];
+  await page.context().addCookies([{ name: "fixture", value: "private", url: origin }]);
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", { value: {
+      writeText: async text => { window.copied = text; },
+    } });
+  });
+  await page.route("**/health", route => {
+    checks.push(route.request());
+    if (mode === "failed") return route.fulfill({ status: 404, body: "error code: 1042" });
+    const json = mode === "legacy"
+      ? { ok: true, protocolVersion: 1, inviteRequired: false }
+      : { ok: true, service: "main-remote-relay", protocolVersion: 1, registrationMode: mode };
+    return route.fulfill({ json });
+  });
+  await page.goto(origin + "?private=test-value#pk=test-secret");
+  await expect(page.getByText("此中继无需邀请码。")).toBeVisible();
+  await expect(page.getByText(/系统设置 → 手机远程控制/)).toBeVisible();
+  await expect(page.getByText(/连接并生成二维码/)).toBeVisible();
+  await expect(page.getByRole("heading", { name: "用手机相机扫码" })).toBeVisible();
+  const relayOrigin = new URL(origin).origin;
+  await expect(page.locator(".pair-guide code")).toHaveText(relayOrigin);
+  await expect(page.locator(".pair-guide")).not.toContainText("test-secret");
+  assert.equal(checks.length, 1);
+  assert.equal(checks[0].url(), relayOrigin + "/health");
+  assert.equal(await checks[0].headerValue("referer"), null);
+  assert.equal(await checks[0].headerValue("cookie"), null);
+  for (const [width, height, theme] of [[390, 844, "light"], [768, 880, "dark"], [320, 380, "black"]]) {
+    await page.setViewportSize({ width, height });
+    await page.getByLabel("网页主题").selectOption(theme);
+    assert.ok(await page.locator(".pair-guide").evaluate(el => el.scrollWidth <= el.clientWidth));
+    await page.getByRole("heading", { name: "用手机相机扫码" }).scrollIntoViewIfNeeded();
+    if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) {
+      await page.screenshot({ path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "pair-" + width + ".png" });
+    }
+  }
+  const button = page.getByRole("button", { name: "复制中继地址" });
+  await expect(button).toHaveText("");
+  await button.click();
+  assert.equal(await page.evaluate(() => window.copied), relayOrigin);
+  mode = "closed";
+  await page.reload();
+  await expect(page.getByText(/尚未开放注册/)).toBeVisible();
+  mode = "failed";
+  const recheck = page.getByRole("button", { name: "重新检查中继" });
+  await recheck.click();
+  await expect(page.getByText(/无法确认此地址/)).toBeVisible();
+  mode = "invite";
+  await recheck.click();
+  await expect(page.getByText(/电脑上填写管理员提供的邀请码/)).toBeVisible();
+  await expect(recheck).toHaveCount(0);
+  mode = "legacy";
+  await page.reload();
+  await expect(page.getByText(/请根据电脑端的提示连接/)).toBeVisible();
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = async () => { throw new Error("blocked"); };
+  });
+  await button.click();
+  await expect(page.getByText(/请手动选中/)).toBeVisible();
+});
+
+test("legacy pairing migrates to IndexedDB, 4001 pauses until explicit takeover, revocation forgets credentials", async t => {
+  const page = await connect(t);
+  const saved = () => page.evaluate(async () => {
+    const { loadCredentials } = await import(location.origin + "/src/storage.ts");
+    return !!await loadCredentials();
+  });
+  assert.equal(await page.evaluate(() => localStorage.getItem("main.remote.paired.v1") === null), true);
+  assert.equal(await saved(), true);
+  await page.evaluate(() => window.fixture.socket.close(4001));
+  await expect(page.getByText("接管连接")).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await page.waitForTimeout(1500);
+  assert.equal(await page.evaluate(() => window.fixture.connections), 1);
+  await page.getByText("接管连接").click();
+  await page.waitForFunction(() => window.fixture.connections === 2);
+  await page.evaluate(() => {
+    window.fixture.socket.open();
+    window.fixture.socket.receive({ type: "revoked" });
+  });
+  await expect(page.getByText("设备已移除")).toBeVisible();
+  await expect(page.locator(".chat")).toHaveCount(0);
+  assert.equal(await saved(), false);
+});
+
+test("Strict Mode consumes QR once, retry before submission and prompt rescan after a submitted pairing", async t => {
+  const page = await open(t, { qr: true });
+  assert.equal(new URL(page.url()).hash, "");
+  await page.evaluate(() => window.fixture.socket.close());
+  await page.getByRole("button", { name: "重试配对" }).click();
+  await page.evaluate(() => window.fixture.socket.open());
+  await page.waitForFunction(() => window.fixture.frames[0]?.type === "phone_pair");
+  await page.evaluate(() => window.fixture.socket.close());
+  await expect(page.getByText(/二维码可能已使用/)).toBeVisible();
+  assert.equal(await page.evaluate(() => window.fixture.connections), 2);
+});
+
+test("opening the QR link in the same unpaired tab or rescanning there submits once per code", async t => {
+  const page = await open(t);
+  for (const attempt of [1, 2]) {
+    await expect(page.locator(".pair-guide")).toBeVisible();
+    await page.evaluate(n => { location.hash = "r=web-test-room&t=mock-" + n + "&pk=" + "A".repeat(43); }, attempt);
+    await page.waitForFunction(n => window.fixture.connections === n, attempt);
+    assert.equal(new URL(page.url()).hash, "");
+    await page.evaluate(() => window.fixture.socket.open());
+    await page.waitForFunction(n => window.fixture.frames.length === n, attempt);
+    assert.equal(await page.evaluate(() => window.fixture.frames.at(-1).type), "phone_pair");
+    await page.evaluate(() => window.fixture.socket.close());
+  }
+  await expect(page.locator(".pair-guide")).toBeVisible();
+  assert.equal(await page.evaluate(() => window.fixture.connections), 2);
+});
+
+test("desktop storage rejection is visible and never treated as a successful pairing", async t => {
+  const page = await open(t, { qr: true });
+  await page.evaluate(() => {
+    window.fixture.socket.open();
+    window.fixture.socket.receive({ type: "pair_rejected", reason: "desktop_storage_failed" });
+  });
+  await expect(page.getByText(/电脑未保存配对信息/)).toBeVisible();
+  assert.equal(await page.evaluate(() => window.fixture.connections), 1);
+});
+
+test("actual QR handshake persists only in IndexedDB and reload uses saved data", async t => {
+  const page = await open(t, { qr: true });
+  await page.evaluate(() => window.fixture.socket.open());
+  await page.waitForFunction(() => window.fixture.frames[0]?.type === "phone_pair");
+  await page.evaluate(async () => {
+    const { encryptCipherFrame } = await import(location.origin + "/src/crypto.ts");
+    const { creds, socket } = window.fixture;
+    const pairCipher = await encryptCipherFrame({
+      secret: new Uint8Array(32), roomId: creds.roomId, fromRole: "desktop", phoneId: "pairing", dir: "d2c",
+      seq: 1, epoch: 0, noncePrefix: new Uint8Array(4), pairing: true,
+      payload: { ...creds, relayProtocolVersion: 1 },
+    });
+    socket.receive({ type: "pair_ok", pairCipher, phoneId: creds.phoneId });
+    socket.receive({ type: "peer_presence", desktopOnline: true });
+  });
+  await expect(page.locator(".chat")).toBeVisible();
+  assert.equal(await page.evaluate(() => !JSON.stringify(localStorage).match(/phoneKeyB64|phoneAuthToken/)), true);
+  await page.reload();
+  await page.waitForFunction(() => !!window.fixture.socket);
+  await page.evaluate(() => window.fixture.socket.open());
+  await page.waitForFunction(() => window.fixture.frames[0]?.type === "phone_hello");
+});
+
+test("one mounted workspace survives folding, message rejection, edits before acknowledgement and large updates", async t => {
+  const page = await connect(t);
+  const composer = page.locator(".compose-box textarea");
+  const send = page.getByRole("button", { name: "发送", exact: true });
+  await composer.fill("第一条");
+  await send.click();
+  const ack = async (n, ok) => {
+    await page.waitForFunction(n => window.fixture.frames.filter(m => m.type === "send_instruction").length >= n, n);
+    await page.evaluate(async ([n, ok]) => {
+      const { socket, frames } = window.fixture;
+      const command = frames.filter(m => m.type === "send_instruction")[n - 1];
+      await socket.payload({ type: "command_ack", commandId: command.commandId, ok, message: "未执行" });
+    }, [n, ok]);
+  };
+  await ack(1, false);
+  await expect(send).toBeEnabled();
+  await expect(composer).toHaveValue("第一条");
+  await send.click();
+  await composer.fill("下一条");
+  await ack(2, true);
+  await expect(send).toBeEnabled();
+  await expect(composer).toHaveValue("下一条");
+  await page.locator(".tool-strip").getByRole("button", { name: "Diff", exact: true }).click();
+  for (const [width, columns] of [[360, 1], [768, 3], [1024, 3], [600, 2], [360, 1], [844, 3], [1440, 3]]) {
+    await page.setViewportSize({ width, height: width === 844 ? 390 : 830 });
+    await expect(page.locator(".pane:visible")).toHaveCount(columns);
+    await expect(page.locator(".diff-lines")).toBeVisible();
+    assert.equal(await page.evaluate(() => document.body.scrollWidth <= innerWidth), true);
+    await expect(composer).toHaveValue("下一条");
+  }
+  await page.locator(".tool-strip").getByRole("button", { name: "文件", exact: true }).click();
+  await expect(page.locator(".pane:visible")).toHaveCount(4);
+  assert.equal(await page.evaluate(() => window.fixture.connections), 1);
+  await page.evaluate(async () => {
+    const { socket, session } = window.fixture;
+    await socket.payload({ ...session, seq: 2, blocks: [1, 2, 3].map(id => ({ type: "agent", id, content: "测".repeat(12000) })) });
+    await socket.payload({ type: "delta", baseSeq: 2, seq: 3, upsertBlocks: [{ type: "agent", id: 4, content: "FINAL" }] });
+  });
+  await expect(page.getByText("FINAL")).toBeVisible();
+  await expect(page.locator(".agent-message")).toHaveCount(4);
+  await send.click();
+  await ack(3, true);
+  await expect(composer).toHaveValue("");
+});
+
+test("approval requires matching plan text and structured questions retain selections across layout changes", async t => {
+  const page = await connect(t);
+  await page.evaluate(async () => {
+    const { socket } = window.fixture;
+    await socket.payload({ type: "delta", baseSeq: 1, seq: 2, activeActionRequest: {
+      kind: "plan_review", status: "pending", requestId: "p", planRevision: 2,
+      artifactPaths: [], markdownPreview: "", markdownTruncated: false, identity: { requestId: "p" },
+    } });
+  });
+  await expect(page.getByText("批准实施")).toBeDisabled();
+  await page.evaluate(async () => {
+    const { socket } = window.fixture;
+    const questionnaire = {
+      revision: 1, purpose: "plan_interview", title: "选择", questions: [{
+        id: "q", prompt: "哪一种", selectionMode: "single", required: true, maxSelections: 1,
+        options: [{ id: "red", label: "红色" }, { id: "blue", label: "蓝色" }],
+      }],
+    };
+    const identity = { requestId: "r", optionValues: [], questionnaire, status: "pending" };
+    await socket.payload({ type: "delta", baseSeq: 2, seq: 3, activeActionRequest: {
+      ...identity, identity, kind: "user_choice",
+    } });
+  });
+  await page.getByText("红色").click();
+  for (const width of [360, 768, 1024, 600, 360]) {
+    await page.setViewportSize({ width, height: 850 });
+    await expect(page.locator('input[value="red"]')).toBeChecked();
+  }
+  await page.getByText("确认并继续").click();
+  await page.waitForFunction(() => window.fixture.frames.some(f => f.type === "user_choice_decision"));
+  assert.deepEqual(await page.evaluate(() => window.fixture.frames.at(-1).answer.answers[0].selectedValues), ["red"]);
+});
+
+test("timeout retries only the original command and ordinary disconnects reconnect", async t => {
+  const page = await connect(t);
+  await page.evaluate(() => {
+    const schedule = window.setTimeout;
+    window.setTimeout = (fn, ms, ...args) => schedule(fn, ms === 20_000 ? 120 : ms, ...args);
+  });
+  const composer = page.locator(".compose-box textarea");
+  const send = page.getByRole("button", { name: "发送", exact: true });
+  await composer.fill("请在同一个会话重试");
+  await send.click();
+  await expect(page.getByText(/未收到回执/)).toBeVisible();
+  await expect(composer).toHaveValue("请在同一个会话重试");
+  await send.click();
+  await page.waitForFunction(() => window.fixture.frames.filter(m => m.type === "send_instruction").length === 2);
+  const sent = await page.evaluate(() => window.fixture.frames.filter(m => m.type === "send_instruction"));
+  assert.deepEqual(sent[0], sent[1]);
+  assert.equal(sent[0].target.sessionEpoch, "epoch-1");
+  assert.deepEqual(sent[0].contextMentions, []);
+  assert.deepEqual(sent[0].attachedFiles, []);
+  await page.evaluate(() => window.fixture.socket.close(1006));
+  await page.waitForFunction(() => window.fixture.connections === 2);
+  await expect(composer).toHaveValue("请在同一个会话重试");
+});
+
+test("a session, global chat and a new epoch have separate drafts and project controls", async t => {
+  const page = await connect(t);
+  const composer = page.locator(".compose-box textarea");
+  await composer.fill("项目草稿");
+  await page.evaluate(async () => {
+    const { socket, session } = window.fixture;
+    const workspace = { global: true, path: "__MAIN_GLOBAL_CHAT__", name: "全局聊天", available: true };
+    await socket.payload({ ...session, seq: 2, workspace, workspaces: [workspace, session.workspace], sessionTarget: {
+      workspaceKey: workspace.path, sessionKey: workspace.path + ":1", sessionEpoch: "epoch-1",
+    } });
+  });
+  await expect(composer).toHaveValue("");
+  await expect(page.locator(".tool-strip").getByRole("button", { name: "文件", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "添加图片" })).toBeEnabled();
+  await composer.fill("聊天草稿");
+  await page.getByRole("button", { name: "知识库", exact: true }).click();
+  await expect(page.locator(".tools-pane")).toContainText("项目规范");
+  await expect(page.locator(".tools-pane").getByRole("button", { name: "引用", exact: true })).toHaveCount(0);
+  await page.evaluate(async () => {
+    const { socket, session } = window.fixture;
+    await socket.payload({ ...session, seq: 3, sessionTarget: { ...session.sessionTarget, sessionEpoch: "epoch-2" } });
+  });
+  await expect(composer).toHaveValue("");
+  await page.evaluate(() => window.fixture.socket.payload({ ...window.fixture.session, seq: 4 }));
+  await expect(composer).toHaveValue("项目草稿");
+});
+
+test("loading earlier messages preserves reading position and full text can be opened", async t => {
+  const page = await connect(t);
+  await page.evaluate(async () => {
+    const { socket, session } = window.fixture;
+    await socket.payload({ ...session, seq: 2, hasOlderBlocks: true, blocks: Array.from({ length: 25 }, (_, i) =>
+      ({ type: "agent", id: i + 30, content: "当前消息 " + (i + 1), contentTruncated: i === 0 })) });
+  });
+  const visible = page.getByText("当前消息 1", { exact: true });
+  await expect(visible).toBeVisible();
+  await page.locator(".timeline").evaluate(async list => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    list.scrollTop = 0;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  const previousY = (await visible.boundingBox()).y;
+  await page.getByText("加载更早的消息").click();
+  await expect(page.getByText("早期消息 1", { exact: true })).toHaveCount(1);
+  await expect.poll(async () => Math.abs((await visible.boundingBox()).y - previousY)).toBeLessThan(3);
+  await page.getByText("加载全文").click();
+  await expect(page.getByText("完整消息")).toBeVisible();
+  assert.equal(await page.evaluate(() => window.fixture.frames.find(m => m.action?.kind === "history").action.before), 30);
+});
+
+test("themes, narrow English layout, resizable columns and explicit unpairing", async t => {
+  const page = await connect(t);
+  const divider = page.getByRole("separator", { name: "项目栏宽度" });
+  const initial = Number(await divider.getAttribute("aria-valuenow"));
+  await divider.press("ArrowRight");
+  await expect(divider).toHaveAttribute("aria-valuenow", String(initial + 12));
+  await page.evaluate(() => window.fixture.socket.payload({ ...window.fixture.session, language: "en", seq: 2 }));
+  for (const [theme, width] of [["light", 768], ["dark", 600], ["black", 320]]) {
+    await page.setViewportSize({ width, height: 830 });
+    if (width < 710) await page.getByRole("button", { name: "Projects", exact: true }).click();
+    await page.getByRole("button", { name: "Connections" }).click();
+    await page.getByLabel("Web theme").selectOption(theme);
+    await page.getByRole("button", { name: "Close", exact: true }).click();
+    if (width < 710) await page.getByRole("button", { name: "Collapse sidebar" }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+    assert.equal(await page.evaluate(() => document.body.scrollWidth <= innerWidth), true);
+  }
+  await page.getByRole("button", { name: "Projects", exact: true }).click();
+  await page.getByRole("button", { name: "Connections" }).click();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByText("Forget this device").click();
+  await expect(page.getByText("未配对")).toBeVisible();
+  assert.equal(await page.evaluate(async () => {
+    const storage = await import(location.origin + "/src/storage.ts");
+    return !!await storage.loadCredentials();
+  }), false);
+});
+
+test("search, collaboration and knowledge references apply only to the acknowledged draft", async t => {
+  const page = await connect(t);
+  const composer = page.locator(".compose-box textarea");
+  await page.getByRole("button", { name: "联网搜索" }).click();
+  await page.getByRole("button", { name: "优先协作" }).click();
+  await page.getByRole("button", { name: "附加文件" }).click();
+  await page.getByRole("button", { name: "引用知识库" }).click();
+  await expect(page.locator(".tools-pane").getByRole("button", { name: "引用", exact: true })).toHaveCount(1);
+  await page.locator(".tools-pane").getByRole("button", { name: "引用", exact: true }).click();
+  await page.setViewportSize({ width: 360, height: 800 });
+  await expect(page.getByLabel("移除知识库 项目规范")).toBeVisible();
+  await expect(page.getByRole("button", { name: "发送", exact: true })).toBeEnabled();
+  await composer.fill("按项目规范实现");
+  await page.evaluate(() => window.fixture.socket.payload({
+    type: "delta", baseSeq: 1, seq: 2, isGenerating: true, canGuide: true,
+    guidanceTarget: { sessionKey: "session-1", sessionEpoch: "epoch-1", turnId: "t1", runId: "run1", attemptId: "a" },
+  }));
+  await expect(page.getByRole("button", { name: "排队", exact: true })).toBeEnabled();
+  await expect(page.getByTestId("composer-guidance-button")).toHaveCount(0);
+  await page.getByRole("button", { name: "排队", exact: true }).click();
+  await page.waitForFunction(() => window.fixture.frames.some(m => m.type === "send_instruction"));
+  const cmd = await page.evaluate(() => window.fixture.frames.at(-1));
+  assert.equal(cmd.mode, "queue");
+  assert.equal(cmd.webSearchEnabled, true);
+  assert.equal(cmd.preferSubagents, true);
+  assert.deepEqual(cmd.knowledgeReferences, [{ kbId: "guides", indexRevision: "rev4" }]);
+  await page.evaluate(commandId => window.fixture.socket.payload({
+    type: "command_ack", commandId, ok: true,
+  }), cmd.commandId);
+  await expect(composer).toHaveValue("");
+  await expect(page.getByLabel("移除知识库 项目规范")).toHaveCount(0);
+  await page.evaluate(() => window.fixture.socket.payload({
+    type: "delta", baseSeq: 2, seq: 3, isGenerating: false, canGuide: false, guidanceTarget: null,
+  }));
+  await expect(page.getByRole("button", { name: "联网搜索" })).toHaveAttribute("aria-pressed", "false");
+  await expect(page.getByRole("button", { name: "优先协作" })).toHaveAttribute("aria-pressed", "false");
+});
+
+test("failed phone persistence does not fall back to localStorage or report success", async t => {
+  const page = await open(t, { qr: true });
+  await page.evaluate(() => window.fixture.socket.open());
+  await page.waitForFunction(() => window.fixture.frames[0]?.type === "phone_pair");
+  await page.evaluate(async () => {
+    IDBObjectStore.prototype.put = function() { this.transaction.abort(); };
+    const { encryptCipherFrame } = await import(location.origin + "/src/crypto.ts");
+    const { creds, socket } = window.fixture;
+    const pairCipher = await encryptCipherFrame({
+      secret: new Uint8Array(32), roomId: creds.roomId, fromRole: "desktop", phoneId: "pairing", dir: "d2c",
+      seq: 1, epoch: 0, noncePrefix: new Uint8Array(4), pairing: true, payload: { ...creds, relayProtocolVersion: 1 },
+    });
+    socket.receive({ type: "pair_ok", pairCipher, phoneId: creds.phoneId });
+  });
+  await expect(page.getByText(/浏览器无法保存配对信息/)).toBeVisible();
+  assert.equal(await page.evaluate(() => !!localStorage.getItem("main.remote.paired.v1")), false);
+  await expect(page.locator(".chat")).toHaveCount(0);
+});
+
+test("icon-only workbench keeps accessible action names and a useful draft while folding", async t => {
+  const page = await connect(t);
+  await page.evaluate(async () => {
+    const { socket, session } = window.fixture;
+    await socket.payload({
+      ...session, seq: 2,
+      models: [{ id: "local", label: "qwen3.6-35b-a3b", active: true }],
+      autoReview: { enabled: false, locked: false },
+      usage: { profile: "local", historyTokens: 2048, contextLimit: 8192, api: null },
+      workspaces: [session.workspace, { path: "__MAIN_GLOBAL_CHAT__", name: "全局聊天", available: true, global: true, recentSessions: [{id: 11, title: "应用图标设计"}] }],
+      sessions: [
+        { id: 1, title: "购物车数量下限", active: true },
+        { id: 2, title: "订单排序规则", active: false },
+        { id: 3, title: "商品列表分页", active: false },
+      ],
+      blocks: [
+        { id: 1, type: "user", content: "购物车里的商品数量不能减到 0，请修复并补测试。" },
+        ...Array.from({ length: 8 }, (_, i) => ({ id: 100 + i, type: "tool", toolName: "read_file",
+          target: "src/cart-" + i + ".ts", toolStatus: "executed", message: "详细文件内容 " + i })),
+        { id: 2, type: "tool", toolName: "编辑文件", toolStatus: "executed", diff: {
+          path: "src/cart.ts", added: 1, removed: 1,
+          lines: [
+            { type: "unchanged", text: "function decrease(n) {" },
+            { type: "removed", text: "  return n - 1;" },
+            { type: "added", text: "  return Math.max(1, n - 1);" },
+            { type: "unchanged", text: "}" },
+          ],
+        } },
+        { id: 3, type: "tool", toolName: "运行测试", toolStatus: "succeeded", target: "npm test -- cart", message: "8 项测试通过" },
+        { id: 4, type: "agent", turnId: "turn-a", content: "已将最小购买数量设为 **1 件**。连续点击减号时，数量保持为 1，购物车里的商品也会保留。" },
+      ],
+    });
+  });
+  await expect(page.getByText("已执行", { exact: true })).toBeVisible();
+  await expect(page.locator(".activity-toggle")).toHaveCount(1);
+  await expect(page.getByText("详细文件内容 1")).toBeHidden();
+  const draft = "再检查一下直接输入负数的情况。";
+  const composer = page.locator(".compose-box textarea");
+  await composer.fill(draft);
+  for (const width of [1440, 768, 390]) {
+    await page.setViewportSize({ width, height: width === 768 ? 880 : 844 });
+    await expect(page.locator(".pane:visible")).toHaveCount(width >= 768 ? 2 : 1);
+    await expect(composer).toHaveValue(draft);
+    await expect(page.locator(".banner")).toHaveCount(0);
+    const buttons = await page.locator(".tool-strip button, .manage button, .sidebar-bottom button, .compose-controls button")
+      .evaluateAll(nodes => nodes.map(el => ({
+        text: el.textContent, label: el.getAttribute("aria-label"), title: el.title, icon: !!el.querySelector("svg"),
+        width: el.clientWidth, height: el.clientHeight,
+      })));
+    for (const button of buttons) {
+      assert.ok(button.icon && button.label && button.label === button.title);
+      assert.equal(button.text, "");
+      if (button.width) assert.ok(button.width >= 44 && button.height >= 44);
+    }
+    if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) {
+      await composer.blur();
+      await page.screenshot({ path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + width + ".png" });
+    }
+  }
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.setViewportSize({ width: 768, height: 880 });
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await page.locator(".turn-diff").click();
+  await expect(page.locator(".pane:visible")).toHaveCount(3);
+  await expect(page.locator(".diff-lines")).toBeVisible();
+  await expect(page.getByTestId("composer-auto-review-toggle")).toBeInViewport();
+  await expect(page.getByTestId("composer-send-button")).toBeInViewport();
+  if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) {
+    await page.screenshot({ path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "inner-screen.png" });
+  }
+});
+
+test("a save receipt advances the board revision without discarding new edits, and pinching does not drag a node", async t => {
+  const page = await connect(t);
+  const canvas = page.getByRole("button", { name: "Canvas", exact: true });
+  await canvas.click();
+  await page.waitForFunction(() => window.fixture.frames.some(m => m.action?.kind === "canvas"));
+  await page.evaluate(() => {
+    const { frames, socket } = window.fixture;
+    return socket.payload({
+      type: "workbench_result", commandId: frames.findLast(m => m.action?.kind === "canvas").commandId,
+      ok: true, result: { kind: "canvas", boards: [] },
+    });
+  });
+  await page.getByRole("button", { name: "新建画布" }).click();
+  await page.getByRole("button", { name: "新建笔记" }).click();
+  const note = page.getByLabel("笔记正文");
+  const save = page.getByRole("button", { name: "保存", exact: true });
+  await note.fill("第一版");
+  await save.click();
+  await page.waitForFunction(() => window.fixture.frames.some(m => m.action?.edit));
+  await note.fill("第二版");
+  const acknowledge = revision => page.evaluate(revision => {
+    const { frames, socket } = window.fixture;
+    const { commandId, action: { edit } } = frames.findLast(m => m.action?.edit);
+    const board = { ...edit, id: "board-1", revision, edges: [] };
+    return socket.payload({ type: "workbench_result", commandId, ok: true,
+      result: { kind: "canvas", boards: [{ id: board.id, name: board.name }], board } });
+  }, revision);
+  await acknowledge(1);
+  await expect(page.getByText(/后续修改尚未保存/)).toBeVisible();
+  await expect(note).toHaveValue("第二版");
+  await save.click();
+  await page.waitForFunction(() => window.fixture.frames.filter(m => m.action?.edit).length === 2);
+  const action = await page.evaluate(() => window.fixture.frames.findLast(m => m.action?.edit).action);
+  assert.equal(action.id, "board-1");
+  assert.equal(action.edit.revision, 1);
+  assert.equal(action.edit.nodes[0].markdown, "第二版");
+  await acknowledge(2);
+  await expect(page.getByText("画布已保存")).toBeVisible();
+  await expect(save).toBeDisabled();
+
+  const board = page.locator(".rw-board");
+  const cdp = await page.context().newCDPSession(page);
+  await board.scrollIntoViewIfNeeded();
+  const { x, y } = await board.boundingBox();
+  const touch = (type, xs, height = 33) => cdp.send("Input.dispatchTouchEvent", {
+    type, touchPoints: xs.map((offset, i) => ({ x: x + offset, y: y + height, id: i + 1 })),
+  });
+  await touch("touchStart", [45, 100]);
+  await touch("touchMove", [28, 138]);
+  await touch("touchEnd", []);
+  await expect.poll(async () => Number(await page.getByLabel("缩放").inputValue())).toBeGreaterThan(1);
+  await expect(save).toBeDisabled();
+  const scroll = await board.evaluate(e => e.scrollLeft);
+  await touch("touchStart", [50], 135);
+  await touch("touchMove", [142], 135);
+  await touch("touchEnd", []);
+  assert.ok(scroll > 0);
+  await expect.poll(() => board.evaluate(e => e.scrollLeft)).toBeLessThan(scroll);
+  const node = page.locator(".rw-node");
+  const position = await node.boundingBox();
+  await page.mouse.move(position.x + 65, position.y + 24);
+  await page.mouse.down();
+  await page.mouse.move(position.x + 103, position.y + 42);
+  await page.mouse.up();
+  await expect(save).toBeEnabled();
+  assert.ok((await node.boundingBox()).x > position.x + 25);
+});
+
+test("a rejected subagent stop remains visible until an explicit refresh", async t => {
+  const page = await connect(t);
+  await page.getByRole("button", { name: "子智能体", exact: true }).click();
+  await page.waitForFunction(() => window.fixture.frames.some(m => m.action?.kind === "agents"));
+  await page.evaluate(() => {
+    const { frames, socket } = window.fixture;
+    return socket.payload({ type: "workbench_result", commandId: frames.findLast(m => m.action?.kind === "agents").commandId,
+      ok: true, result: { kind: "agents", agents: [{ id: "a", runId: "r", active: true, name: "检查构建", status: "running" }] } });
+  });
+  await page.getByText(/检查构建/).click();
+  await page.locator(".rw-item").getByRole("button", { name: "停止" }).click();
+  await page.waitForFunction(() => window.fixture.frames.some(m => m.action?.stopId === "a"));
+  await page.evaluate(() => {
+    const { frames, socket } = window.fixture;
+    return socket.payload({ type: "workbench_result", commandId: frames.find(m => m.action?.stopId).commandId,
+      ok: false, message: "子智能体已结束或状态已变化" });
+  });
+  await expect(page.locator(".rw-panel [role=alert]")).toHaveText("子智能体已结束或状态已变化");
+  await expect(page.locator(".rw-item").getByRole("button", { name: "停止" })).toBeEnabled();
+  assert.equal(await page.evaluate(() => window.fixture.frames.filter(m => m.action?.kind === "agents").length), 2);
+});
+
+test("side panels start closed, toggle independently, close on narrow screens and stay closed when unfolded", async t => {
+  const page = await connect(t);
+  const button = name => page.getByRole("button", { name, exact: true });
+  const resize = width => page.setViewportSize({ width, height: 834 });
+  const tools = page.locator(".tools-pane");
+  const files = page.locator(".file-pane");
+  const draft = page.locator(".compose-box textarea");
+  await draft.fill("保留这段草稿");
+  await expect(tools).toBeHidden();
+  await expect(files).toBeHidden();
+  assert.equal(await page.evaluate(() => window.fixture.frames.some(f => f.type === "workbench")), false);
+  await button("Diff").click();
+  await expect(tools).toBeVisible();
+  await button("Diff").click();
+  await expect(tools).toBeHidden();
+  await button("文件").click();
+  await button("关闭文件面板").click();
+  await expect(tools).toBeHidden();
+  await resize(1440);
+  await button("Diff").click();
+  await button("文件").click();
+  await expect(page.locator(".pane:visible")).toHaveCount(4);
+  await button("关闭右侧面板").click();
+  await expect(tools).toBeHidden();
+  await expect(files).toBeVisible();
+  await button("文件").click();
+  await expect(page.locator(".pane:visible")).toHaveCount(2);
+  await button("Diff").click();
+  await page.keyboard.press("Escape");
+  await expect(tools).toBeHidden();
+  await resize(390);
+  await button("Diff").click();
+  await expect(draft).toBeHidden();
+  await button("关闭右侧面板").click();
+  await expect(draft).toBeVisible();
+  await button("项目").click();
+  await button("知识库").click();
+  await expect(tools).toBeVisible();
+  await button("关闭右侧面板").click();
+  for (const width of [320, 360, 390, 548, 600, 710, 768, 1024, 1440]) {
+    await resize(width);
+    await expect(tools).toBeHidden();
+    await expect(files).toBeHidden();
+    await expect(draft).toHaveValue("保留这段草稿");
+    await expect(draft).toBeVisible();
+    assert.ok(await page.locator(".chat-head").evaluate(el => el.scrollWidth <= el.clientWidth));
+  }
+  await button("Diff").click();
+  await page.locator(".tools-pane").getByRole("button", { name: "专注" }).click();
+  await expect(page.locator(".pane:visible")).toHaveCount(1);
+  await button("关闭右侧面板").click();
+  await expect(draft).toBeVisible();
+  await expect(page.locator(".sidebar")).toBeVisible();
+  assert.equal(await page.evaluate(() => window.fixture.connections), 1);
+});
+
+test("the shield uses the selected session and confirmed host state, pending actions require their own decisions", async t => {
+  const page = await connect(t);
+  const shield = page.getByTestId("composer-auto-review-toggle");
+  await expect(shield).toBeDisabled(); // old desktop, no toggle in snapshot
+  await page.evaluate(() => window.fixture.socket.payload({
+    type: "delta", baseSeq: 1, seq: 2, autoReview: { enabled: false, locked: false },
+  }));
+  await expect(shield).toBeEnabled();
+  page.once("dialog", dialog => dialog.dismiss());
+  await shield.click();
+  assert.ok(!await page.evaluate(() => window.fixture.frames.some(f => f.type === "set_auto_review")));
+  page.once("dialog", dialog => dialog.accept());
+  await shield.click();
+  await page.waitForFunction(() => window.fixture.frames.some(f => f.type === "set_auto_review"));
+  await expect(shield).toHaveAttribute("aria-pressed", "false");
+  const command = await page.evaluate(() => window.fixture.frames.find(f => f.type === "set_auto_review"));
+  assert.equal(command.enabled, true);
+  assert.equal(command.confirmed, true);
+  assert.deepEqual(command.target, await page.evaluate(() => window.fixture.session.sessionTarget));
+  const identity = { sessionKey: "session-1", sessionEpoch: "epoch-1", requestId: "approval", taskId: 3, turnId: "t", runId: "r" };
+  await page.evaluate(async ({ command, identity }) => {
+    const { socket, session } = window.fixture;
+    await socket.payload({ type: "command_ack", commandId: command.commandId, ok: true });
+    await socket.payload({ ...session, seq: 3, autoReview: { enabled: true, locked: true },
+      blocks: session.blocks.map(b => ({ ...b, turnId: "t" })),
+      activeActionRequest: { kind: "tool_permission", status: "pending", toolName: "edit_file",
+        requestId: "approval", risk: "write", target: "cart.ts", requiresPerCallOnly: false, identity },
+    });
+  }, { command, identity });
+  await expect(shield).toHaveAttribute("aria-pressed", "true");
+  await expect(shield).toBeDisabled();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const once = page.getByTestId("execution-capsule-tool-approve-once");
+  const accept = page.getByTestId("execution-capsule-tool-approve-session");
+  await expect(once).toBeVisible();
+  await expect(accept).toBeVisible();
+  await expect(accept).toBeInViewport();
+  if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) await page.screenshot({ path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "approval.png" });
+  await page.getByText("查看变更", { exact: true }).click();
+  await expect(page.locator(".diff-lines")).toBeVisible();
+  await page.getByRole("button", { name: "返回待确认的对话" }).click();
+  await expect(accept).toBeEnabled();
+  await accept.click();
+  await page.waitForFunction(() => window.fixture.frames.some(f => f.type === "tool_permission_decision"));
+  const decision = await page.evaluate(() => window.fixture.frames.find(f => f.type === "tool_permission_decision"));
+  assert.deepEqual(decision.identity, identity);
+  assert.equal(decision.decision, "allow_session");
+  await page.evaluate(async ({ decision, identity }) => {
+    const { socket } = window.fixture;
+    await socket.payload({ type: "command_ack", commandId: decision.commandId, ok: true });
+    await socket.payload({ type: "delta", baseSeq: 3, seq: 4, activeActionRequest: {
+      kind: "tool_permission", status: "pending", toolName: "desktop_control", requestId: "other", risk: "desktop_control",
+      target: "window", requiresPerCallOnly: true, identity: { ...identity, requestId: "other" },
+    } });
+  }, { decision, identity });
+  await expect(accept).toHaveCount(0);
+  await expect(once).toBeEnabled();
+});
+
+test("execution consent on a paused run reaches the phone and resumes by identity", async t => {
+  const page = await connect(t);
+  await page.setViewportSize({ width: 360, height: 800 });
+  const identity = await page.evaluate(async () => {
+    const { socket, session } = window.fixture;
+    const identity = { ...session.sessionTarget, requestId: "pause", turnId: "t", runId: "r" };
+    await socket.payload({ type: "delta", baseSeq: 1, seq: 2, pendingRunDecision: {
+      kind: "run_decision", status: "pending", decisionKind: "execution_consent", reason: "实施变更", identity, options: [],
+    } });
+    return identity;
+  });
+  await page.getByRole("button", { name: "开启自动审查并执行" }).click();
+  await page.waitForFunction(() => window.fixture.frames.some(f => f.type === "resolve_run_decision"));
+  const cmd = await page.evaluate(() => window.fixture.frames.find(f => f.type === "resolve_run_decision"));
+  assert.deepEqual(cmd.identity, identity);
+  assert.equal(cmd.choice, "approve_thread");
+});
+
+test("a transcript file link opens the intended file and the panel resets on a new owner", async t => {
+  const page = await connect(t);
+  await page.evaluate(async () => {
+    const { socket, session } = window.fixture;
+    await socket.payload({ ...session, seq: 2, capabilities: ["files", "git", "library"],
+      blocks: [{ id: 1, type: "user", content: "检查 src/cart.ts" }] });
+  });
+  await page.locator(".timeline .message-file").first().click();
+  await expect(page.locator(".file-pane pre")).toHaveText("export const total = 1;");
+  assert.deepEqual(await page.evaluate(() => window.fixture.frames.filter(f => f.action?.kind === "read").map(f => f.action.path)),
+    ["src/cart.ts"]);
+  await page.evaluate(() => {
+    const { session, socket } = window.fixture;
+    return socket.payload({ ...session, seq: 3, sessionTarget: { ...session.sessionTarget, sessionEpoch: "next" } });
+  });
+  await expect(page.locator(".file-pane")).toBeHidden();
+  await expect(page.locator(".file-pane pre")).toHaveCount(0);
+  assert.equal(await page.evaluate(() => window.fixture.frames.filter(f => f.action?.kind === "read").length), 1);
+});
+
+test("phone Tasks update live outside activity, stay above the final reply and fold independently", async t => {
+  const page = await connect(t);
+  const card = page.getByTestId("turn-task-progress-card");
+  const toggle = card.getByTestId("turn-task-list-toggle");
+  const items = card.getByTestId("turn-task-item");
+  const activity = page.locator(".activity-toggle");
+  const payload = message => page.evaluate(message => {
+    const { socket, session } = window.fixture;
+    return socket.payload(message.type === "snapshot" ? { ...session, ...message } : message);
+  }, message);
+  const capture = async label => {
+    await expect(card).toBeInViewport();
+    assert(await card.evaluate(el => [el, ...el.querySelectorAll('[data-testid="turn-task-item"],button')]
+      .every(row => row.scrollWidth <= row.clientWidth + 1)));
+    if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) {
+      await page.screenshot({ path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "tasks-" + label + ".png", animations: "disabled" });
+    }
+  };
+  const resize = width => page.setViewportSize({ width, height: width === 768 ? 880 : 844 });
+  const turnId = "cart-fix";
+  const target = { sessionKey: "session-1", sessionEpoch: "epoch-1", turnId, runId: "run", attemptId: "a" };
+  const tasks = [
+    { id: "check", text: "检查购物车的数量校验逻辑", status: "completed" },
+    { id: "fix", text: "限制商品数量，防止连续点击减号时数量变成负数", status: "pending" },
+    { id: "test", text: "补充边界条件测试并验证结果", status: "pending" },
+  ];
+  const live = { turnId, tasks, currentPlanTaskId: "fix", turnStatus: "executing", isLive: true };
+  const edit = { id: 12, turnId, type: "tool", toolName: "edit_file", target: "src/cart.ts" };
+  const verify = { id: 13, turnId, type: "tool", toolName: "run_command", target: "npm test -- cart" };
+  await resize(390);
+  await expect(card).toHaveCount(0);
+  await payload({
+    type: "snapshot", seq: 2, isGenerating: true, canGuide: true, stopTarget: target, guidanceTarget: target,
+    sessions: [{ id: 1, title: "购物车数量校验", active: true }],
+    models: [{ id: "local", label: "qwen3.6-35b-a3b", active: true }],
+    autoReview: { enabled: false, locked: false }, engineManual: { selected: null, paused: null },
+    usage: { profile: "local", historyTokens: 2048, contextLimit: 8192, api: null },
+    blocks: [
+      { type: "user", id: 10, turnId, content: "购物车里的商品数量不能减到 0，请修复并补测试。" },
+      { type: "tool", id: 11, turnId, toolName: "read_file", target: "src/cart.ts", toolStatus: "executed" },
+      { ...edit, toolStatus: "running", taskProgress: live },
+    ],
+  });
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(toggle).toContainText("任务进度 · 1/3");
+  await expect(items).toHaveCount(3);
+  await expect(items.nth(1)).toHaveAttribute("data-task-status", "in_progress");
+  await expect(items.nth(2)).toHaveAttribute("data-task-status", "pending");
+  await expect(activity).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator(".turn-activity").getByTestId("turn-task-progress-card")).toHaveCount(0);
+  await capture("live-390");
+
+  // Checklist-only changes must refresh even if no new tool output arrived.
+  await payload({ type: "delta", baseSeq: 2, seq: 3, upsertBlocks: [
+    { ...edit, toolStatus: "running", taskProgress: {
+      ...live, tasks: [tasks[0], tasks[1], { ...tasks[2], validationStatus: "user" }],
+    } },
+  ] });
+  await expect(items.nth(2)).toContainText("待用户验证");
+
+  // A new last block owns progress. The revised previous block no longer carries it.
+  const applied = {
+    ...edit, toolStatus: "executed", diff: { path: "src/cart.ts", added: 1, removed: 1, lines: [
+      { type: "removed", text: "return n - 1;" },
+      { type: "added", text: "return Math.max(1, n - 1);" },
+    ] },
+  };
+  await payload({ type: "delta", baseSeq: 3, seq: 4, upsertBlocks: [
+    applied, { ...verify, toolStatus: "running", taskProgress: {
+      ...live, currentPlanTaskId: "test",
+      tasks: [tasks[0], { ...tasks[1], status: "applied", validationStatus: "browser" }, tasks[2]],
+    } },
+  ] });
+  await expect(card).toHaveCount(1);
+  await expect(toggle).toContainText("任务进度 · 2/3");
+  await expect(toggle).toContainText("完成 1 · 已写入 1");
+  await expect(card).not.toContainText("待用户验证");
+  await expect(items.nth(1)).toContainText("自动验证");
+  await expect(items.nth(2)).toHaveAttribute("data-task-status", "in_progress");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await resize(768);
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await page.locator(".turn-diff").click();
+  await expect(page.locator(".pane:visible")).toHaveCount(3);
+  await expect(page.locator(".diff-lines")).toBeVisible();
+  await capture("live-768");
+  await page.getByRole("button", { name: "关闭右侧面板" }).click();
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await activity.click();
+  await expect(activity).toHaveAttribute("aria-expanded", "true");
+  await expect(items).toHaveCount(0);
+  await activity.click();
+  await resize(320);
+  await expect(page.locator(".pane:visible")).toHaveCount(1);
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await toggle.click();
+  await expect(items).toHaveCount(3);
+  await expect(activity).toHaveAttribute("aria-expanded", "false");
+
+  const conclusion = "最小购买数量已限制为 1 件，购物车的 8 项测试全部通过。";
+  await payload({ type: "delta", baseSeq: 4, seq: 5, isGenerating: false, canGuide: false,
+    stopTarget: null, guidanceTarget: null, upsertBlocks: [
+      { ...verify, toolStatus: "executed" },
+      { id: 14, type: "agent", turnId, visibility: "assistant_final", content: conclusion, taskProgress: {
+        turnId, tasks: tasks.map(task => ({ ...task, status: "completed" })),
+        currentPlanTaskId: null, turnStatus: "completed", isLive: false,
+      } },
+    ],
+  });
+  const final = page.getByText(conclusion, { exact: true });
+  await expect(final).toBeVisible();
+  await expect(card).toHaveCount(1);
+  await expect(toggle).toContainText("已完成 3/3 项任务");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(card).not.toContainText("自动验证");
+  await expect(items.locator('[data-hex-status="completed"]')).toHaveCount(3);
+  for (const width of [320, 390, 768]) {
+    if (width === 390) await page.emulateMedia({ colorScheme: "light" });
+    await resize(width);
+    await expect(page.locator(".pane:visible")).toHaveCount(width === 768 ? 2 : 1);
+    await expect(final).toBeInViewport();
+    const [archive, checklist, answer] = await Promise.all([activity, card, final].map(row => row.boundingBox()));
+    assert(archive.y + archive.height <= checklist.y + 1 && checklist.y + checklist.height <= answer.y + 1);
+    await capture("done-" + width);
+  }
+  await toggle.click();
+  await expect(items).toHaveCount(0);
+  await expect(final).toBeVisible();
+  await payload({ type: "delta", baseSeq: 5, seq: 6, upsertBlocks: [
+    { id: 15, type: "user", turnId: "follow-up", content: "改了哪个文件？" },
+    { id: 16, type: "agent", turnId: "follow-up", visibility: "assistant_final", content: "修改了 src/cart.ts。" },
+  ] });
+  await expect(page.locator(".agent-message")).toHaveCount(2);
+  await expect(card).toHaveCount(1);
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await toggle.click();
+  await expect(items.first()).toContainText(tasks[0].text);
+  assert.equal(await page.evaluate(() => window.fixture.connections), 1);
+});
+
+async function openCapsule(t) {
+  const page = await connect(t);
+  const get = id => page.getByTestId(id);
+  const capsule = get("agent-explanation-capsule");
+  const resize = width => page.setViewportSize({ width, height: width === 768 ? 880 : 844 });
+  const capture = async (name, panel = capsule.locator(".agent-explanation-scroll-container")) => {
+    await expect(panel).toBeInViewport({ ratio: 0.99 });
+    assert(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await expect(get("composer-textarea")).toBeInViewport();
+    if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) {
+      await page.screenshot({ path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "capsule-" + name + ".png", animations: "disabled" });
+    }
+  };
+  let seq = 1;
+  const publish = patch => page.evaluate(({ seq, patch }) => {
+    const { socket, session } = window.fixture;
+    return socket.payload(seq === 2 ? { ...session, seq, ...patch }
+      : { type: "delta", seq, baseSeq: seq - 1, ...patch });
+  }, { seq: ++seq, patch });
+
+  const turnId = "fix-totals", runId = "cart-run";
+  const target = { sessionKey: "session-1", sessionEpoch: "epoch-1", turnId, runId, attemptId: "a" };
+  const tasks = [
+    { id: "inspect", text: "检查金额计算逻辑", status: "completed" },
+    { id: "fix", text: "修复小数金额的舍入误差", status: "in_progress" },
+    { id: "verify", text: "验证订单和购物车总额一致", status: "pending" },
+  ];
+  const taskProgress = { turnId, tasks, turnStatus: "executing", isLive: true };
+  const tool = { type: "tool", id: 22, turnId, toolName: "read_file", target: "src/cart.ts", toolStatus: "running" };
+  const earlier = { key: "a", at: 1725000000000, content: "我先检查购物车与订单的计价逻辑。", historyOnly: true };
+  const feedback = { key: "b", at: 1725000004000, content: "已找到舍入误差的来源。", streaming: true };
+  const current = { turnId, runId, status: "executing", line: { title: "正在读取", target: tool.target },
+    feedback, history: [earlier, feedback] };
+  await resize(390);
+  await expect(capsule).toHaveCount(0);
+  await publish({
+    isGenerating: true, canGuide: true, stopTarget: target, guidanceTarget: target, capsule: current,
+    sessions: [{ id: 1, title: "购物车金额计算", active: true }],
+    models: [{ id: "local", label: "qwen3.6-35b-a3b", active: true }],
+    autoReview: { enabled: false, locked: false }, engineManual: { selected: null, paused: null },
+    usage: { profile: "local", historyTokens: 2048, contextLimit: 8192, api: null },
+    blocks: [
+      { id: 21, type: "user", turnId, content: "购物车和订单的总额差了 1 分钱，请修复并补测试。" },
+      { ...tool, taskProgress },
+    ],
+  });
+  await expect(capsule).toHaveAttribute("data-turn-id", turnId);
+  await expect(capsule).toHaveAttribute("data-run-id", runId);
+  return { page, get, capsule, publish, capture, resize, current, target, tool, taskProgress };
+}
+
+test("phone Capsule shows live feedback history, latest tool and task changes across folds", async t => {
+  const { page, get, capsule, publish, capture, resize, current, tool, taskProgress } = await openCapsule(t);
+  const primary = get("capsule-primary-feedback");
+  const secondary = get("capsule-secondary-activity");
+  await expect(primary).toHaveText(current.feedback.content);
+  await expect(secondary).toContainText("正在读取 src/cart.ts");
+  await expect(capsule).not.toContainText(current.history[0].content);
+  await capture("live-390");
+
+  await get("capsule-history-toggle").click();
+  const history = get("effective-progress-popover");
+  const rows = history.getByTestId("capsule-feedback-row");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first()).toContainText(current.history[0].content);
+  await expect(rows.last()).toHaveAttribute("data-streaming", "true");
+  const feedback = { ...current.feedback, content: "已找到舍入误差的来源，正在补充回归测试。", streaming: false };
+  const next = { ...current, status: "validating", line: { title: "正在运行测试", target: "npm test -- cart" },
+    feedback, history: [current.history[0], feedback] };
+  const verify = { ...tool, id: 24, toolName: "run_command", target: next.line.target };
+  await publish({ capsule: next, upsertBlocks: [
+    { ...tool, toolStatus: "executed" },
+    { ...tool, id: 23, toolName: "edit_file", toolStatus: "executed", diff: {
+      path: tool.target, added: 1, removed: 1, lines: [
+        { type: "removed", text: "return price * 100;" },
+        { type: "added", text: "return Math.round(price * 100);" },
+      ],
+    } },
+    { ...verify, taskProgress },
+  ] });
+  await expect(primary).toHaveText(feedback.content);
+  await expect(secondary).toContainText(next.line.target);
+  await expect(secondary).not.toContainText(tool.target);
+  await expect(rows).toHaveCount(2);
+  await expect(rows.last()).toContainText(feedback.content);
+  await expect(rows.last()).not.toHaveAttribute("data-streaming", "true");
+  await expect(history).not.toContainText(next.line.target);
+  await capture("history-390", history);
+  await page.getByRole("button", { name: "关闭模型反馈历史" }).click();
+  await expect(history).toBeHidden();
+
+  await page.emulateMedia({ colorScheme: "dark" });
+  await resize(768);
+  await expect(page.locator(".sidebar")).toBeVisible();
+  await page.getByRole("button", { name: "Diff", exact: true }).click();
+  await expect(page.locator(".pane:visible")).toHaveCount(3);
+  await expect(page.locator(".diff-lines")).toBeVisible();
+  await get("capsule-tasks-toggle").click();
+  const tracking = get("tasks-progress-popover");
+  const task = id => tracking.locator('[data-task-id="' + id + '"]');
+  await expect(tracking.locator("[data-task-id]")).toHaveCount(3);
+  await expect(task("fix")).toHaveAttribute("data-task-status", "in_progress");
+  const [inspect, fix, check] = taskProgress.tasks;
+  await publish({ upsertBlocks: [{ ...verify, taskProgress: { ...taskProgress, currentPlanTaskId: check.id,
+    tasks: [inspect, { ...fix, status: "applied" }, { ...check, status: "in_progress" }],
+  } }] });
+  await expect(task("fix")).toHaveAttribute("data-task-status", "applied");
+  await expect(task("verify")).toHaveAttribute("data-task-status", "in_progress");
+  await expect(get("execution-capsule-current-plan-task")).toHaveAttribute("data-task-id", check.id);
+  await expect(task("verify")).toContainText(check.text);
+  await capture("tracking-768", tracking);
+  await page.getByRole("button", { name: "关闭任务跟踪" }).click();
+  await expect(tracking).toBeHidden();
+  await page.getByRole("button", { name: "关闭右侧面板" }).click();
+  await get("capsule-collapse").click();
+  await expect(capsule).toHaveClass(/collapsed-ring/);
+  await resize(320);
+  await expect(page.locator(".pane:visible")).toHaveCount(1);
+  await expect(primary).toBeHidden();
+  await capture("folded-320", get("capsule-expand"));
+  await get("capsule-expand").click();
+  await expect(secondary).toContainText(next.line.target);
+  await expect(primary).toHaveText(feedback.content);
+  await capture("restored-320");
+  assert.equal(await page.evaluate(() => window.fixture.connections), 1);
+});
+
+test("phone Capsule reopens on a new approval and clears prior feedback, tasks and dialogs between turns", async t => {
+  const { page, get, capsule, publish, capture, current, target, tool, taskProgress } = await openCapsule(t);
+  await get("capsule-collapse").click();
+  await expect(get("capsule-expand")).toBeVisible();
+  const identity = { sessionKey: target.sessionKey, sessionEpoch: target.sessionEpoch, requestId: "modify",
+    turnId: current.turnId, runId: current.runId, taskId: 23 };
+  await publish({
+    capsule: { ...current, status: "awaiting_permission", line: { title: "等待审批", target: tool.target } },
+    upsertBlocks: [{ ...tool, toolStatus: "executed" }, { ...tool, id: 23, toolName: "edit_file", toolStatus: "pending", taskProgress }],
+    activeActionRequest: { kind: "tool_permission", status: "pending", toolName: "edit_file", requestId: identity.requestId,
+      risk: "workspace_write", target: tool.target, requiresPerCallOnly: false, identity },
+  });
+  const once = get("execution-capsule-tool-approve-once");
+  await expect(once).toBeEnabled();
+  await expect(once).toBeInViewport();
+  await expect(capsule).not.toHaveClass(/collapsed-ring/);
+  await expect(capsule).toHaveAttribute("data-request-id", identity.requestId);
+  await expect(get("capsule-expand")).toBeHidden();
+  await expect(get("capsule-collapse")).toBeHidden();
+  await capture("approval-390", get("approval-dock-tool"));
+  await once.click();
+  await page.waitForFunction(() => window.fixture.frames.some(f => f.type === "tool_permission_decision"));
+  const decision = await page.evaluate(() => window.fixture.frames.find(f => f.type === "tool_permission_decision"));
+  assert.deepEqual(decision.identity, identity);
+  assert.equal(decision.decision, "allow_once");
+  await page.evaluate(commandId => window.fixture.socket.payload({ type: "command_ack", commandId, ok: true }), decision.commandId);
+  await publish({ activeActionRequest: null, capsule: current });
+  await expect(once).toBeHidden();
+  await expect(get("capsule-collapse")).toBeVisible();
+  await get("capsule-history-toggle").click();
+  await expect(get("capsule-feedback-history")).toBeVisible();
+
+  const next = { ...target, turnId: "test-turn", runId: "test-run" };
+  const run = { turnId: next.turnId, runId: next.runId, status: "validating", history: [],
+    line: { title: "正在验证", target: "checkout.test.ts" } };
+  const check = { id: "regression", text: "运行订单回归测试", status: "in_progress" };
+  await publish({ capsule: run, stopTarget: next, guidanceTarget: next, upsertBlocks: [
+    { ...tool, id: 23, toolName: "edit_file", toolStatus: "executed", taskProgress: { ...taskProgress, isLive: false } },
+    { type: "user", id: 24, turnId: next.turnId, content: "再验证订单场景。" },
+    { ...tool, id: 25, turnId: next.turnId, target: run.line.target,
+      taskProgress: { turnId: next.turnId, tasks: [check], isLive: true } },
+  ] });
+  await expect(capsule).toHaveAttribute("data-turn-id", next.turnId);
+  await expect(get("effective-progress-popover")).toBeHidden();
+  await expect(get("capsule-primary-feedback")).toHaveCount(0);
+  await expect(get("capsule-primary-status")).toContainText(run.line.target);
+  await get("capsule-tasks-toggle").click();
+  const tracking = get("tasks-progress-popover");
+  await expect(tracking.locator("[data-task-id]")).toHaveCount(1);
+  await expect(tracking).toContainText(check.text);
+  await expect(tracking).not.toContainText(taskProgress.tasks[0].text);
+  await publish({ isGenerating: false, canGuide: false, stopTarget: null, guidanceTarget: null, capsule: null, upsertBlocks: [
+    { ...tool, id: 25, turnId: next.turnId, target: run.line.target, toolStatus: "executed" },
+    { id: 26, type: "agent", turnId: next.turnId, visibility: "assistant_final", content: "订单回归测试通过。",
+      taskProgress: { turnId: next.turnId, tasks: [{ ...check, status: "completed" }], isLive: false, turnStatus: "completed" } },
+  ] });
+  await expect(page.getByText("订单回归测试通过。", { exact: true })).toBeVisible();
+  await expect(tracking).toBeHidden();
+  await expect(capsule).toHaveCount(0);
+  await expect(get("turn-task-progress-card").last()).toContainText(check.text);
+  await expect(get("composer-send-button")).toBeInViewport();
+});
+
+test("phone Capsule keeps a focused answer visible when live status arrives under the keyboard", async t => {
+  const { page, get, publish, current, target } = await openCapsule(t);
+  // Simulate the remaining visual viewport on the outer display with the keyboard open.
+  await page.setViewportSize({ width: 320, height: 320 });
+  const identity = {
+    sessionKey: target.sessionKey, turnId: target.turnId, runId: target.runId, requestId: "rounding",
+    status: "pending", allowCustomReply: true, optionValues: Array.from({ length: 8 }, (_, i) => "方案 " + (i + 1)),
+  };
+  await publish({ capsule: null, activeActionRequest: {
+    kind: "user_choice", requestId: identity.requestId, status: identity.status, identity,
+    title: "选择舍入方式", question: "如何处理小数金额？",
+    allowCustomReply: identity.allowCustomReply, optionValues: identity.optionValues,
+  } });
+  const answer = get("approval-dock-choice").locator("input");
+  const draft = "以分为单位，订单汇总后统一舍入";
+  await answer.click();
+  await answer.fill(draft);
+  await expect(answer).toBeInViewport({ ratio: .95 });
+
+  const activity = {
+    ...current, status: "awaiting_choice", feedback: undefined,
+    line: { title: "正在等待你确认购物车和订单的金额舍入规则，确认后将同步修改两处计算逻辑并重新运行测试。" },
+  };
+  for (const capsule of [activity, null]) {
+    await publish({ capsule });
+    await expect(get("capsule-history-toggle")).toHaveCount(capsule ? 1 : 0);
+    await expect(answer).toBeFocused();
+    await expect(answer).toHaveValue(draft);
+    await expect(answer).toBeInViewport({ ratio: .95 });
+  }
+});
