@@ -3,8 +3,10 @@ import type { RuntimeV2CompletionRequirement } from "../../lib/runtime-v2/contra
 import { requestedRuntimeV2NetworkRead, requestedRuntimeV2SelfControlOperation } from "../../lib/runtime-v2/completionRequirement";
 import { normalizeTurnApprovalCapabilities, normalizeTurnCapabilityRestrictions, type TurnCapability } from "../../lib/turnCapabilities";
 import type { SkillCatalogSnapshot } from "../../lib/agentSkills";
+import { decodeSkillDraft } from "../../lib/skillMentions";
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
 import type { ProjectBaselineContext } from "../../lib/projectBaseline";
+import { documentTargetsMatchRequest } from "../../lib/projectValidationOptions";
 import type { TurnInputContextSignals } from "../../lib/turnIntake";
 import type { RuntimeV2PreparedChatAnswer, RuntimeV2PreparedWorkspaceRead } from "../../lib/submissionRuntimeContracts";
 
@@ -61,11 +63,10 @@ export interface RuntimeV2SubmissionContext {
   readonly timerInterval: unknown;
   readonly harnessRunId: string;
   readonly turnInputContextSignals: TurnInputContextSignals;
-  /**
-   * One immutable budget resolved at Run admission. Every provider request,
-   * history compactor, and bounded read in this Run consumes this same value.
-   */
+  /** Immutable for one model decision and the actions it admits. */
   readonly runtimeContextBudget?: RuntimeContextBudget | null;
+  /** Shared only by this live Run. A checkpoint restores its own budget. */
+  readonly contextBudgetRefresh?: import("./contextBudgetRefresh").RuntimeV2BudgetRefresh;
   /** Optional parent-owned objective slice. Preserve its original criterion
    * ids instead of re-admitting a synthesized prompt as a new objective. */
   readonly executeAdmission?: {
@@ -105,7 +106,7 @@ const EDITOR_WAIT_EXCLUSION = /(?:不要|不必|无需|不用|别|do not|don['�
 
 // Only an explicit request for Editor verification selects that route for
 // ordinary script changes. Never infer it from a project name or a past quote.
-function unityEditorPreference(request: string) {
+export function unityEditorPreference(request: string) {
   const text = request.replace(/```[\s\S]*?(?:```|$)|^\s*>.*$|“[^”]*”|「[^」]*」|"[^"\n]*"/gm, " ");
   if (/(?:不(?:要|用|必|需(?:要)?|得)?|禁止|无需|别|避免)\s*(?:再|自动|在后台)?\s*(?:(?:启动|打开|运行|调用|使用|依赖|通过|进入)\s*)?(?:Unity\s*(?:Editor|编辑器)?|编辑器)|\b(?:without|avoid|never|do not|don['’]t|no)\s+(?:(?:open|run|launch|start|use|us|invok)(?:ing|e)?\s+)?(?:the\s+)?(?:Unity\b|Editor\b)/i.test(text)) {
     return { avoidUnityEditor: true as const };
@@ -171,7 +172,15 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
   if (selfControlOp && !workspaceChange) return selfControlOp;
   if (workspaceChange || (!context.semanticIntent && looksLikeExplicitWorkspaceMutationRequest(request))) {
     const conditionalTargets = !editorDiagnostics && !context.executeAdmission && context.semanticIntent?.conditionalTargets;
+    const documents = context.semanticIntent?.documentTargets;
+    const documentTargets = documents?.length && !context.executeAdmission && !context.sourceInvestigationTurnId &&
+      !editorDiagnostics && !conditionalTargets &&
+      !context.semanticIntent?.clarification && (!directive || directive.kind === "file_modify") &&
+      !directive?.exactCommand && !explicitShellCommandFromRequest(request) &&
+      required.every(cap => cap === "workspace_read" || cap === "workspace_write") &&
+      documentTargetsMatchRequest(request, documents) ? documents : undefined;
     return { kind: "workspace_change", ...(conditionalTargets ? { conditionalTargets } : {}),
+      ...(documentTargets ? { documentTargets } : {}),
       ...unityEditorPreference(request), ...compilationRepairRequest(request), ...(editorDiagnostics ? { editorDiagnostics: true } : {}),
       ...(explicitlyRequestsEditorWait(request) ? { waitForEditorVerification: true } : {}) };
   }
@@ -210,18 +219,22 @@ export function resolveRuntimeV2ObjectiveAdmission(
   fallbackObjective: string,
 ): RuntimeV2ObjectiveAdmission {
   const supplied = context.executeAdmission;
-  const completionRequirement = executeCompletionRequirement(context, fallbackObjective);
+  // The Turn retains its encoded Skill references. Only its prose can request effects.
+  const raw = String(fallbackObjective || "");
+  const { text: request } = decodeSkillDraft(raw);
+  const objective = request.trim() || raw.trim();
+  const completionRequirement = executeCompletionRequirement(context, request);
   const restrictions = context.capabilityRestrictions === undefined ? {} : {
     capabilityRestrictions: normalizeTurnCapabilityRestrictions(context.capabilityRestrictions),
   };
   const review = context.approvalRequiredCapabilities === undefined ? {} : {
     approvalRequiredCapabilities: normalizeTurnApprovalCapabilities(context.approvalRequiredCapabilities),
   };
-  const desktop = context.runtimeRunIntent === "execute" && explicitlyRequestsDesktopControl(fallbackObjective)
+  const desktop = context.runtimeRunIntent === "execute" && explicitlyRequestsDesktopControl(request)
     ? { desktopValidationRequested: true as const } : {};
   if (supplied?.acceptanceCriteria.length) {
     return {
-      objective: String(supplied.objective || fallbackObjective).trim(),
+      objective: String(supplied.objective || objective).trim(),
       ...(completionRequirement ? { completionRequirement } : {}),
       ...restrictions,
       ...review,
@@ -232,7 +245,6 @@ export function resolveRuntimeV2ObjectiveAdmission(
       })),
     };
   }
-  const objective = String(fallbackObjective || "").trim();
   return {
     objective,
     ...(completionRequirement ? { completionRequirement } : {}),

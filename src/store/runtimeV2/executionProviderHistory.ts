@@ -1,5 +1,6 @@
 import { buildRuntimeLanguageDirective } from "../../lib/languageContract";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
+import { isRuntimeV2ProviderAnswerHandoff } from "../../lib/runtime-v2/providerAnswer";
 import { CANVAS_ANSWER_INSTRUCTION } from "../../lib/canvasAnswerInstruction";
 import { isChatContext, isReadOnlyContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
 import { renderKnowledgeContextAnchor } from "../../lib/knowledgeReferences";
@@ -20,6 +21,7 @@ import { MAX_TURN_IMAGE_PARTS } from "../../lib/visualContext";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
 import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
 import { approvedContinuationSkillHistory } from "./executionSkillHistory";
+import { mainSkillCatalogQuery } from "./skillCatalogQuery";
 import {
   buildSubagentDelegationGuidance,
 } from "../../lib/turnIntake";
@@ -28,6 +30,7 @@ import type {
   RuntimeV2Command,
   RuntimeV2NormalizedProviderResult,
   RuntimeV2NormalizedToolCall,
+  RuntimeV2TransportVariant,
   TurnAggregateV1,
 } from "../../lib/runtime-v2";
 import type {
@@ -148,6 +151,7 @@ export function restoreRuntimeV2ProviderRecoveryHistory(
       return;
     }
     if (event.type === "command.completed" && event.status === "succeeded") continue;
+    if (isRuntimeV2ProviderAnswerHandoff(event, aggregate.events)) continue;
     if (event.type === "soft_signal.observed" || event.type === "projection.published" || event.type === "guidance.admitted") continue;
     // Tool, validation, source, child, phase and Run boundaries all supersede
     // this reply, including failed work. Recovery pressure is not freshness.
@@ -223,13 +227,35 @@ export function appendRuntimeV2ProviderNativeHistory(
   return true;
 }
 
+/** Log the same presentation decision that the controller persists. Replaying
+ * history calls rememberRuntimeV2ProviderResult directly, without new telemetry. */
+export function recordLiveRuntimeV2ProviderResult(
+  ports: RuntimeV2ExecutionPortsInput,
+  command: RuntimeV2Command,
+  result: RuntimeV2NormalizedProviderResult,
+  tools: readonly unknown[],
+  transport: RuntimeV2TransportVariant | null,
+  reporting?: boolean | "partial",
+  responseChars = result.visibleText?.length ?? 0,
+): RuntimeV2NormalizedProviderResult {
+  const withheldReason = rememberRuntimeV2ProviderResult(ports, result, command, tools, reporting);
+  ports.logStoreEvent("runtime_v2_provider_result", {
+    turnId: command.run.turnId, runId: command.run.runId,
+    commandKey: command.idempotencyKey, transport,
+    toolNames: result.toolCalls.map(call => call.name),
+    responseChars, visibleChars: ports.live.latestVisibleText.length,
+    ...(withheldReason ? { withheldReason } : {}),
+  });
+  return withheldReason ? { ...result, withheldReason } : result;
+}
+
 export function rememberRuntimeV2ProviderResult(
   ports: RuntimeV2ExecutionPortsInput,
   result: RuntimeV2NormalizedProviderResult,
   command?: { payload?: { mode?: string; conclusionKind?: string; allowedToolNames?: readonly string[] } } | null,
   tools?: readonly unknown[] | null,
-  canConcludeWithProse = false,
-): void {
+  reporting: boolean | "partial" = false,
+): RuntimeV2NormalizedProviderResult["withheldReason"] {
   ports.live.latestProviderResult = result;
   const nativeAssistant = appendRuntimeV2ProviderNativeHistory(ports.live, result);
   const toolsClosed =
@@ -260,8 +286,15 @@ export function rememberRuntimeV2ProviderResult(
     result.toolCalls.length === 0 &&
     (command?.payload?.mode === "execute" || command?.payload?.mode === "validate") &&
     command.payload.conclusionKind !== "read_only" &&
-    !(canConcludeWithProse && ports.live.latestVisibleText)
+    !(reporting === true && ports.live.latestVisibleText)
   ) {
+    // A requested partial report awaits the runner's evidence decision.
+    // Keep the reply without injecting contradictory correction instructions.
+    if (reporting === "partial" && ports.live.latestVisibleText && !result.actionReceipts?.length) {
+      if (!nativeAssistant) appendRuntimeV2AssistantTextHistory(ports.live, ports.live.latestVisibleText);
+      ports.live.latestVisibleText = "";
+      return command.payload.mode === "validate" ? "awaiting_verification" : "awaiting_execution_evidence";
+    }
     // A complete reply is not an empty or malformed provider response. It is
     // still insufficient to discharge Execute's effect/validation boundary.
     // Preserve that distinction beside the actual reply in the same transcript
@@ -279,8 +312,10 @@ export function rememberRuntimeV2ProviderResult(
         "No effect ran and no completion evidence was produced. Continue from the committed evidence using an advertised action for the user's authorized objective; do not repeat an empty reply.",
       ].join("\n"),
     });
+    const withheldProse = !!ports.live.latestVisibleText && !result.actionReceipts?.length;
     ports.live.latestVisibleText = "";
-    return;
+    if (!withheldProse) return;
+    return command.payload.mode === "validate" ? "awaiting_verification" : "awaiting_execution_evidence";
   }
   if (ports.live.latestVisibleText && !nativeAssistant) {
     appendRuntimeV2AssistantTextHistory(
@@ -520,6 +555,7 @@ function systemInstruction(input: RuntimeV2ExecutionPortsInput, includeTopology 
   const skillCatalog = renderSkillCatalogContext(
     chat && !input.context.skillCatalog?.explicitSkillIds.length ? null : input.context.skillCatalog,
     skillContextBudget,
+    mainSkillCatalogQuery(input),
   );
   const explicitSkills = renderExplicitSkillActivationContext(
     input.context.skillCatalog,

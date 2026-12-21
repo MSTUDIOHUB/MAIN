@@ -1,4 +1,4 @@
-import { isProjectBaselineIgnoredPath, isProjectBaselineSensitivePath, type ProjectBaselineContext } from "./projectBaseline";
+import { isProjectBaselineIgnoredPath, isProjectBaselineSensitivePath, isProjectMetadataPath, type ProjectBaselineContext } from "./projectBaseline";
 import { analyzeValidationCommand, normalizeValidationWorkspaceCwd, validationPathArgument,
   type FiniteValidationCommandCapability } from "./validationContract";
 
@@ -66,6 +66,38 @@ export function hasExecutableLanguageValidationRule(path: string): boolean {
   const basename = normalized.slice(normalized.lastIndexOf("/") + 1);
   return PROJECT_VALIDATION_MANIFEST_NAME_RE.test(basename) ||
     DOTNET_PROJECT_MANIFEST_RE.test(basename);
+}
+
+const proseExtension = /\.(?:md|markdown|rst|adoc|asciidoc|org)$/i;
+const proseName = /^(?:readme|changelog|changes|license|notice|authors|contributing|todo)(?:\.txt)?$/i;
+
+/** Discard ambiguous intake metadata. A reference in the prompt never becomes
+ * a write target, but an unnamed output must not silently erase a named one. */
+export function documentTargetsMatchRequest(request: string, targets: readonly (string | null)[]): boolean {
+  const named = new Set(targets.filter(path => path !== null));
+  for (const path of named) {
+    const start = request.indexOf(path);
+    if (start < 0 || /[\w./\\-]$/.test(request.slice(0, start)) ||
+        /^(?:[\w/\\-]|\.\w)/.test(request.slice(start + path.length))) return false;
+  }
+  if (!targets.includes(null)) return true;
+  const mentions = request.match(/[\p{L}\p{N}_.@/\\-]+/gu) || [];
+  return !mentions.some(token => {
+    const path = token.replace(/\.$/, "");
+    const name = path.split(/[\\/]/).pop() || "";
+    return !named.has(path) && (proseName.test(name) ||
+      name.lastIndexOf(".") > 0 && (proseExtension.test(name) || /\.txt$/i.test(name)));
+  });
+}
+
+/** Format is only a guard. The admitted task must independently establish the document's role. */
+export function isNonExecutableDocumentPath(path: string, namedDocument = false): boolean {
+  const normalized = path.replace(/\\/g, "/").trim();
+  if (!normalized || hasExecutableLanguageValidationRule(normalized) || isProjectMetadataPath(normalized)) return false;
+  const name = normalized.slice(normalized.lastIndexOf("/") + 1);
+  if (proseExtension.test(name) || proseName.test(name)) return true;
+  // Generic text can also be a dependency manifest, fixture or other input.
+  return namedDocument && /\.txt$/i.test(name) && !/(?:^|\/)(?:requirements|constraints)(?:[./_-]|$)/i.test(normalized);
 }
 
 function isUnitySource(path: string): boolean {

@@ -30,8 +30,8 @@ const shellDenialRecovery = new Map([
   }],
   ["trusted_execution::WorkspacePathEscape", {
     code: "shell_workspace_path_escape",
-    en: "Search the exact workspace-relative directory already identified. For project dependencies, reuse the resolved package path inside the workspace. Submit independent observations as separate tool calls.",
-    zh: "在已确定的工作区相对目录内查询。调查项目依赖时复用工作区内实际解析的包路径。各项独立读取分别提交工具调用。",
+    en: "Search the exact workspace-relative directory already identified. For project dependencies, reuse the resolved package path inside the workspace. Use run_isolated_test for disposable probes when available.",
+    zh: "在已确定的工作区相对目录内查询。调查项目依赖时复用工作区内实际解析的包路径。如需一次性测试，可选用工具列表中的 run_isolated_test。",
   }],
   ["trusted_execution::VariableExpansion", {
     code: "shell_variable_expansion",
@@ -97,7 +97,7 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
       ports: input.ports,
       command: input.command,
       toolName: input.toolName,
-      args: input.args,
+      args: authorization.isolatedRequest ? { ...authorization.isolatedRequest } : input.args,
       target: input.target,
       risk: authorization.risk,
       approvalRequiredCapability: authorization.approvalRequiredCapability,
@@ -178,6 +178,9 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
         const packet = review.shellPermissionApproval;
         const approved = !!command && decision.command === command &&
           decision.decision !== "deny" &&
+          (input.toolName !== "run_isolated_test" || (!!decision.requestDigest &&
+            decision.requestDigest === pendingAuthorization.shellPermissionDecision?.requestDigest &&
+            decision.requestDigest === packet?.requestDigest && packet.scope === "once")) &&
           (!decision.requiresApproval || packet?.command === command);
         authorization = {
           ...authorization,
@@ -206,10 +209,11 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
   const shellValidation = input.command.kind === "execute_validation" && input.toolName === "run_command";
   const rejectedBeforeValidation = shellValidation && isTrustedValidationPreflightRejection(authorization.reason || "");
   const deniedBeforeValidation = shellValidation && authorization.shellPermissionDecision?.decision === "deny";
-  const reasonCode = rejectedBeforeValidation ? TRUSTED_VALIDATION_PREFLIGHT_REASON : correction?.code ||
-    (deniedBeforeValidation ? "shell_validation_policy_denied" : undefined);
+  const reasonCode = authorization.invalidInputReason ?? (rejectedBeforeValidation ? TRUSTED_VALIDATION_PREFLIGHT_REASON : correction?.code ||
+    (deniedBeforeValidation ? "shell_validation_policy_denied" : undefined));
   const content = [
-    rejectedBeforeValidation ? `TOOL_NOT_EXECUTED: ${TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE}`
+    authorization.invalidInputReason ? `TOOL_NOT_EXECUTED: ${authorization.reason}`
+      : rejectedBeforeValidation ? `TOOL_NOT_EXECUTED: ${TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE}`
       : `TOOL_BLOCKED: ${authorization.reason || `${input.toolName} is not authorized for this Turn.`}`,
     rejectedBeforeValidation ? undefined : correction?.[input.ports.context.phaseLanguage],
   ].filter(Boolean).join("\n");
@@ -224,9 +228,10 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
   input.ports.logStoreEvent("runtime_v2_tool_execution_blocked", {
     turnId: input.command.run.turnId,
     runId: input.command.run.runId,
+    commandKey: input.command.idempotencyKey,
     commandKind: input.command.kind,
     toolName: input.toolName,
-    target: input.target || null,
+    target: input.toolName === "run_isolated_test" ? null : input.target || null,
     reason: authorization.reason || "authorization_required",
     ...(reasonCode ? { reasonCode } : {}),
   });
@@ -240,7 +245,7 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
       input.failureContextTarget,
       content,
       "blocked",
-      rejectedBeforeValidation || deniedBeforeValidation ? "not_executed" : "not_authorized",
+      authorization.invalidInputReason || rejectedBeforeValidation || deniedBeforeValidation ? "not_executed" : "not_authorized",
       undefined,
       undefined,
       reasonCode,

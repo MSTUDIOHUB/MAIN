@@ -1555,7 +1555,10 @@ test("Pipeline history does not authorize diagnostic targets or replace a fresh 
   assert.equal(verifiedUnityConsoleRepair(check(compiled, "b", { postCompileConsole: { ...closed, ageMs: 2_001 } })), null);
   assert.equal(verifiedUnityConsoleRepair(check(compiled, "b", { postCompileConsole: closed, editorPid: 23 })), null);
   assert.equal(verifiedUnityConsoleRepair(check(compiled, "c", { postCompileConsole: closed })), null);
-  assert.equal(verifiedUnityConsoleRepair(check(write(state, "b"), "b", { postCompileConsole: closed })), null);
+  const noSource = check(write(state, "b"), "b", { postCompileConsole: closed });
+  assert.equal(verifiedUnityConsoleRepair(noSource), null);
+  const { runtimeV2ExecutionEditorGuidance } = loadTs("src/store/runtimeV2/executionEditorGuidance.ts");
+  assert.match(runtimeV2ExecutionEditorGuidance(noSource, new Set(["unity_cli_console"])).instruction, /before the edit/);
   const search = operationReceipt(state, path, { name: "grep_search", arguments: { pattern: "BreakoutTests" },
     modelContent: ensureVersionedReadFileResultForModel(path, "class BreakoutTests {}", hash("a")),
     evidence: [{ id: "grep-hit", kind: "source", target: path, version: hash("a") }],
@@ -1578,6 +1581,12 @@ test("Pipeline history does not authorize diagnostic targets or replace a fresh 
   assert.equal(shellGate(failed, "unity --version"), null);
   const verified = check(compiled, "b", { postCompileConsole: closed });
   assert.equal(verifiedUnityConsoleRepair(runtime.replayRuntimeV2Events(verified.events))?.receipts.length, 1);
+  const cached = runtime.replayRuntimeV2Events(verified.events.map(item =>
+    item.sequence === verified.nextSequence - 1 ? { ...item, receiptOrigin: "replayed" } : item));
+  assert.equal(verifiedUnityConsoleRepair(cached), null);
+  const outdated = runtime.replayRuntimeV2Events(verified.events.map(item =>
+    item.sequence >= compiled.nextSequence - 1 ? { ...item, at: item.at + closed.sampledAt } : item));
+  assert.equal(verifiedUnityConsoleRepair(outdated), null, "a cached clean sample before the write cannot verify it");
   const restarted = console(verified, { ...initial, instanceId: "unity-cli:23", editorPid: 23,
     pipeline: { ...initial.pipeline, live: closed } });
   assert.equal(verifiedUnityConsoleRepair(restarted), null);
@@ -1593,10 +1602,50 @@ test("Pipeline history does not authorize diagnostic targets or replace a fresh 
     pipeline: { ...initial.pipeline, live: closed } });
   assert.equal(verifiedUnityConsoleRepair(later)?.receipts.length, 1);
 
+  const { runtimeV2OfficialConsoleEvidence } = loadTs("src/lib/runtime-v2/editorConsoleEvidence.ts");
+  const { hasPendingDirectExecutionWork } = loadTs("src/lib/runtime-v2/executeEvidence.ts");
+  const observed = (entries, sample, session = "same-session") => runtimeV2OfficialConsoleEvidence(
+    baseTurn.workspaceKey, binding, { entries, session, counts: { error: 1, warn: 0 }, reset: false, dropped: false,
+      groundTruth: { ageMs: sample.ageMs, sampledUtc: new Date(sample.sampledAt).toISOString(),
+        consoleErrors: sample.errors, consoleWarnings: 0, compiling: sample.compiling, compilationFailed: sample.compilationFailed } });
+  const rows = [{ level: "error", message: `${path}(8,3): error CS1002: missing token.` }];
+  const notes = (prior, targets) => operationReceipt(prior, "update_tasks", { name: "update_tasks", effectKind: "observation",
+    evidence: [], arguments: { tasks: [{ id: "repair", title: "Correct declarations", kind: "change",
+      status: "in_progress", ...(targets ? { targets } : {}) }] } });
+  // A versioned source read can precede a status-only observation. A
+  // later get carries hints, and the other adapter observes the same PID.
+  const prior = read(executeAggregate("acting", [null], { kind: "workspace_change", editorDiagnostics: true }), "a");
+  const status = console(prior, observed([], initial.pipeline.live));
+  const diagnosed = console(status, observed(rows, initial.pipeline.live));
+  const before = check(write(notes(diagnosed), "b"), "b", {});
+  assert.equal(verifiedUnityConsoleRepair(before), null);
+  assert.equal(hasPendingDirectExecutionWork(before), true);
+  const current = observed(rows, closed);
+  const verifiedRepair = runtime.replayRuntimeV2Events(console(before, { ...current, instanceId: "unity-cli:21" }).events);
+  assert.equal(verifiedUnityConsoleRepair(verifiedRepair)?.receipts.length, 1);
+  assert.equal(hasPendingDirectExecutionWork(verifiedRepair), false);
+  assert.equal(runtime.decideRuntimeV2ExecutePhaseTransition(verifiedRepair, { isMutationToolName: () => false }), null);
+  assert.equal(commandOnlyOutcome(providerResult(verifiedRepair, { visibleText: "The current Editor check passed." }))?.resultKind, "success");
+  assert.equal(verifiedUnityConsoleRepair(console(before, observed(rows, closed, "replacement-session"))), null);
+  assert.equal(verifiedUnityConsoleRepair(console(before, observed(rows, { ...closed, compiling: true }))), null);
+  assert.equal(verifiedUnityConsoleRepair(console(before, observed(rows, { ...closed, errors: 1 }))), null);
+  assert.equal(verifiedUnityConsoleRepair(console(before, observed(rows, { ...closed, sampledAt: initialSampleAt }))), null);
+  assert.equal(verifiedUnityConsoleRepair(operationReceipt(before, "unity_cli_console", { name: "unity_cli_console",
+    arguments: {}, effectKind: "observation", evidence: [], receiptOrigin: "replayed", editorConsole: current })), null);
+  const extraTarget = console(check(write(notes(diagnosed, ["Assets/Other.cs"]), "b"), "b", {}), current);
+  assert.equal(hasPendingDirectExecutionWork(extraTarget), true);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(extraTarget), false);
+  assert.equal(hasPendingDirectExecutionWork(notes(verifiedRepair)), true, "a revised list can request more work");
+  assert.equal(verifiedUnityConsoleRepair(write(verifiedRepair, "c")), null);
+
   const { runtimeV2UnityPlayModeBindingForCommand, runtimeV2UnityPlayModeUnavailable } = loadTs("src/lib/runtime-v2/unityPlayMode.ts");
   const filter = "Example.Acceptance.ArenaFixture";
   const cases = [`${filter}.Spawn`, `${filter}.Reset`];
   const discovery = { status: "discovered", suites: [{ filter, cases }] };
+  const needsTest = console(check(write(notes(diagnosed), "b"), "b", { playMode: discovery }), current);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(needsTest), false);
+  assert.equal(runtime.decideRuntimeV2ExecutePhaseTransition(needsTest, { isMutationToolName: () => false })?.to, "validating",
+    "an Editor pass must still allow separately required tests to run");
   const validate = current => runtime.transition(current, event(current, "phase.changed", {
     run: baseRun, phase: "validating", reason: "mutation_committed",
   }));

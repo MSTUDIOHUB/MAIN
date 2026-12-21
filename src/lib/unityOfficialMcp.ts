@@ -1,7 +1,6 @@
-import { invoke } from "@tauri-apps/api/core";
 import { runUnityEditorOperation } from "./ipc";
 import { formatMcpToolCallResult, type MCPServer, type MCPTool } from "./mcpClient";
-import { resolveWorkspaceEngineProfile } from "./workspaceEngineProfile";
+import { unity6WorkspaceVersion, shareUnityDiscovery } from "./unityCli";
 
 export const UNITY_OFFICIAL_MCP_SERVER: MCPServer = Object.freeze({
   name: "Unity Official MCP",
@@ -17,51 +16,17 @@ export interface UnityOfficialMcpBinding {
   readonly editorVersion: string;
 }
 
-export interface UnityCliUpdateStatus {
-  executablePath: string;
-  currentVersion: string;
-  latestVersion: string | null;
-  updateAvailable: boolean;
-  packageManagerCommand?: string;
-  checkError?: string;
-}
-
-export async function checkUnityCliUpdate(): Promise<UnityCliUpdateStatus> {
-  const status = await invoke<UnityCliUpdateStatus>("unity_cli_check_update");
-  if (!status?.currentVersion) throw new Error("UNITY_CLI_VERSION_UNAVAILABLE");
-  return status;
-}
-
-export async function applyUnityCliUpdate(status: UnityCliUpdateStatus): Promise<UnityCliUpdateStatus> {
-  if (!status.updateAvailable || !status.latestVersion || status.packageManagerCommand) {
-    throw new Error("UNITY_CLI_UPDATE_UNAVAILABLE");
-  }
-  const updated = await invoke<UnityCliUpdateStatus>("unity_cli_apply_update", {
-    expectedPath: status.executablePath,
-    expectedVersion: status.currentVersion,
-    targetVersion: status.latestVersion,
-  });
-  if (!updated?.packageManagerCommand && updated?.currentVersion !== status.latestVersion) {
-    throw new Error("UNITY_CLI_UPDATE_UNVERIFIED");
-  }
-  return updated;
-}
-
 export async function scanWorkspaceUnityOfficialMcp(workspace: string, signal: AbortSignal) {
-  if (!workspace) throw new Error("UNITY_OFFICIAL_MCP_WORKSPACE_REQUIRED");
-  const profile = await resolveWorkspaceEngineProfile(workspace);
-  signal.throwIfAborted();
-  if (profile?.manualPresetId !== "unity6" || profile.descriptorPath !== "ProjectSettings/ProjectVersion.txt" || !profile.projectVersion) {
-    throw new Error("UNITY_OFFICIAL_MCP_PROJECT_MISMATCH");
-  }
-  return discoverUnityOfficialMcp(workspace, profile.projectVersion, signal);
+  const version = await unity6WorkspaceVersion(workspace, signal, "UNITY_OFFICIAL_MCP");
+  return discoverUnityOfficialMcp(workspace, version, signal);
 }
 
 export async function discoverUnityOfficialMcp(workspace: string, editorVersion: string, signal: AbortSignal) {
-  const result = await runUnityEditorOperation("unity_official_mcp", { workspace, editorVersion }, signal, Date.now() + 10_000) as {
+  const result = await shareUnityDiscovery("unity_official_mcp", workspace, editorVersion, signal) as {
     editorPid?: number;
     tools?: MCPTool[];
   };
+  signal.throwIfAborted();
   const pid = result?.editorPid;
   const tools = result?.tools;
   if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 || !Array.isArray(tools) || !tools.length ||
@@ -73,7 +38,7 @@ export async function discoverUnityOfficialMcp(workspace: string, editorVersion:
     workspace, instanceId: `unity-official-mcp:${pid}`, editorPid: pid, editorVersion,
   });
   return { binding, server: UNITY_OFFICIAL_MCP_SERVER, tools: tools.map(tool => ({
-    ...tool, _mainMcpOrigin: {
+    ...structuredClone(tool), _mainMcpOrigin: {
       serverName: UNITY_OFFICIAL_MCP_SERVER.name, serverUrl: UNITY_OFFICIAL_MCP_SERVER.url, remoteName: tool.name, connector: "unity_official" as const,
     },
   })) };

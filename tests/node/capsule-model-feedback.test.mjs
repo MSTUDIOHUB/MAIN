@@ -41,6 +41,8 @@ const {
   shouldStreamCommentaryInCapsule,
   collectTurnModelFeedbackHistory,
   buildCapsuleDisplayProjection,
+  capsuleToolResultStatus,
+  pendingCapsuleReply,
 } = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/capsuleModelFeedback.ts"));
 
 test("identifies work-plan milestones separately from interim model feedback blocks", () => {
@@ -331,6 +333,100 @@ test("a newer tool decision without public text moves the old preamble to histor
   const fresh = history("入口已确认。");
   assert.deepEqual(fresh.map(item => item.content), [content, "入口已确认。"]);
   assert.equal(project(fresh, waiting, false).primaryFeedback.content, "入口已确认。");
+});
+
+test("a held reply explains only the active Run's next wait and yields to subsequent facts", () => {
+  const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "r", parentRunId: null, attemptId: "a" };
+  const held = { type: "provider.responded", run, idempotencyKey: "draft", result: { withheldReason: "awaiting_verification" } };
+  const next = { type: "command.scheduled", run, command: { kind: "request_model", payload: { mode: "validate" } } };
+  const aggregate = { run: { status: "running", identity: run }, events: [
+    held, { type: "soft_signal.observed", run }, { type: "projection.published", run, audience: "capsule_live" }, next,
+  ] };
+  assert.deepEqual(pendingCapsuleReply(aggregate, "zh"), {
+    commandKey: "draft", statusTitle: "回复暂未发布，仍需完成必要验证",
+  });
+  for (const status of ["paused", "reviewing", "completed"]) {
+    assert.equal(pendingCapsuleReply({ ...aggregate, run: { identity: run, status } }, "en"), undefined);
+  }
+  for (const field of Object.keys(run)) {
+    const identity = { ...run, [field]: "other" };
+    assert.equal(pendingCapsuleReply({ ...aggregate, run: { ...aggregate.run, identity } }, "en"), undefined, field);
+  }
+  for (const event of [
+    { type: "provider.responded", result: { visibleText: "Accepted reply" } },
+    { type: "provider.responded", result: { diagnostics: [{ code: "rejected" }] } },
+    { type: "command.completed", status: "failed" },
+    { type: "projection.published", audience: "final" },
+    { type: "command.scheduled", command: { kind: "request_model", payload: { mode: "conclude" } } },
+    { type: "command.scheduled", command: { kind: "execute_tool" } },
+    ...["run.paused", "run.resumed", "guidance.admitted", "observation.recorded", "tool.completed",
+      "validation.completed", "subagent.completed", "phase.changed", "turn.completed"].map(type => ({ type })),
+  ]) {
+    const updated = { ...aggregate, events: [...aggregate.events, { run, ...event }] };
+    assert.equal(pendingCapsuleReply(updated, "zh"), undefined, event.type);
+  }
+});
+
+test("a hold replaces stale feedback without claiming a model message or outranking a tool or approval", () => {
+  const pendingReplyStatus = "Reply on hold until required checks are complete";
+  const feedbackHistory = [{ key: "previous", at: 1, content: "Earlier update" }];
+  const baseActivityLine = { title: "Waiting", detail: "Checking files", waitingSince: 2 };
+  const input = { pendingReplyStatus, feedbackHistory, baseActivityLine,
+    hasActionKind: false, hasRunningTool: false, statusLabel: "Awaiting permission" };
+  assert.deepEqual(buildCapsuleDisplayProjection(input), { activityLine: { ...baseActivityLine, statusTitle: pendingReplyStatus } });
+  assert.equal(buildCapsuleDisplayProjection({ ...input, hasActionKind: true }).activityLine.title, input.statusLabel);
+  const tool = { title: "Reading", target: "index.ts" };
+  assert.deepEqual(buildCapsuleDisplayProjection({ ...input, hasRunningTool: true, baseActivityLine: tool }).activityLine, tool);
+  assert.deepEqual(feedbackHistory.map(item => item.content), ["Earlier update"]);
+});
+
+test("a held verification reply survives only its own child acknowledgements", () => {
+  const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "r", parentRunId: null, attemptId: "a" };
+  const response = { type: "provider.responded", eventId: "answer", run, idempotencyKey: "draft",
+    result: { visibleText: "Held draft", withheldReason: "awaiting_verification", toolCalls: [], diagnostics: [] } };
+  const receipt = { type: "subagent.handoff_applied", run, source: "provider_result", sourceEventId: "answer" };
+  const next = { type: "command.scheduled", run, command: { kind: "request_model", payload: { mode: "validate" } } };
+  const value = (...events) => pendingCapsuleReply({ run: { identity: run, status: "running" },
+    events: [response, ...events, { run, type: "soft_signal.observed" }, next] }, "en");
+  assert.equal(value(receipt, { ...receipt }).commandKey, "draft");
+  for (const other of [{ sourceEventId: "other" }, { source: "user" }, { type: "subagent.completed" },
+    { run: { ...run, attemptId: "earlier" } }]) assert.equal(value(receipt, { ...receipt, ...other }), undefined);
+});
+
+test("silent progress uses settled tool facts and yields to actual feedback without inventing a history entry", () => {
+  const run = { sessionKey: "s", sessionEpoch: "e", turnId: "t", runId: "r", parentRunId: null, attemptId: "a" };
+  const blocked = { type: "tool.completed", run, status: "blocked", modelContent: "private",
+    presentation: { toolName: "run_command", target: "private", message: "private" } };
+  const status = (...events) => capsuleToolResultStatus({ run: { identity: run, status: "running" },
+    events: [...events, { type: "phase.changed", run }, { type: "command.scheduled", run,
+      command: { kind: "request_model", payload: { mode: "execute" } } }] }, "en");
+  assert.equal(status(blocked), "Run command · blocked");
+  assert.equal(status(blocked, { type: "recovery.recorded", run, scope: "action" }), "Run command · blocked");
+  assert.equal(status({ ...blocked, receiptOrigin: "replayed" }), undefined);
+  assert.equal(status({ ...blocked, run: { ...run, attemptId: "stale" } }), undefined);
+  assert.equal(status(blocked, { run, type: "provider.responded" }), undefined);
+  assert.equal(status(blocked, { run, type: "guidance.admitted" }), undefined);
+  assert.equal(status(blocked, { run, type: "validation.completed", passed: false, failureKind: "not_executed" }), "This check did not run");
+  const check = { type: "tool.completed", run, status: "succeeded", presentation: { toolName: "run_isolated_test" },
+    isolatedTest: { sourcesCurrent: true, outcome: "exited_zero", cleanup: { verified: true } } };
+  assert.equal(status(check), "Local check · exited successfully without a verified assertion");
+  const compilerFailure = { ...check, status: "failed", isolatedTest: { ...check.isolatedTest,
+    outcome: "process_failed", exitCode: 1, diagnostic: { kind: "compiler", code: "CS1061", origin: "temporary", path: "test/Probe.cs", line: 12 } } };
+  assert.equal(status(check, compilerFailure), "Local check #2 · Test file Probe.cs:12 CS1061");
+  assert.doesNotMatch(status(check, compilerFailure), /directory removed|private/);
+  const uncertain = { ...check, isolatedTest: { sourcesCurrent: false, outcome: "output_matched",
+    cleanup: { verified: false, error: "private" } } };
+  assert.match(status(uncertain), /source versions changed.*output matched.*cleanup unconfirmed/);
+  assert.doesNotMatch(status(uncertain), /private/);
+  assert.equal(status({ ...uncertain, receiptOrigin: "replayed" }), undefined);
+  const input = { toolResultStatus: status(blocked), hasRunningTool: false, hasActionKind: false, feedbackHistory: [],
+    baseActivityLine: { title: "Waiting" }, statusLabel: "Approval" };
+  assert.deepEqual(buildCapsuleDisplayProjection(input), { activityLine: { title: "Waiting", statusTitle: status(blocked) } });
+  assert.deepEqual(input.feedbackHistory, []);
+  const current = { key: "update", content: "Actual commentary" };
+  assert.equal(buildCapsuleDisplayProjection({ ...input, feedbackHistory: [current] }).primaryFeedback, current);
+  assert.equal(buildCapsuleDisplayProjection({ ...input, hasActionKind: true }).activityLine.title, "Approval");
+  assert.notEqual(buildCapsuleDisplayProjection({ ...input, hasRunningTool: true }).activityLine.statusTitle, status(blocked));
 });
 
 test("shows current approved Plan execution activity with earlier feedback kept in history", () => {

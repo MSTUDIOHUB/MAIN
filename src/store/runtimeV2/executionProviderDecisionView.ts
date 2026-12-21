@@ -2,6 +2,7 @@ import type { AgentMessage } from "../../lib/agentMessages";
 import { boundRuntimeMessageGroupsToInputBudget } from "../../lib/runtimeContextBudget";
 import { computeContextBudgets, estimateMessagesTokens } from "../../lib/contextTrim";
 import type { RuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
+import { fitKnowledgeHistory, knowledgeLookups, type KnowledgePart } from "./executionProviderKnowledgeTranscript";
 import { pruneAlternativeRecoveryStaleExamplesAndFeedback, runtimeV2CurrentObjectiveIndex } from "./executionProviderFeedback";
 import {
   runtimeDecisionAnchorIndices,
@@ -480,8 +481,7 @@ export type RuntimeV2DecisionViewOptions = RuntimeV2DecisionViewAnchorOptions;
 function projectRuntimeV2Decision(
   messages: readonly AgentMessage[],
   effects?: RuntimeV2ProviderEffectFacts,
-  options: RuntimeV2DecisionViewOptions = {},
-  retainEarlierSources = false,
+  options: RuntimeV2DecisionViewOptions & { retainEarlierSources?: boolean; retainKnowledge?: boolean } = {},
 ) {
   const groups = collectTranscriptToolGroups(messages);
   const frontier = groups[groups.length - 1] || null;
@@ -523,7 +523,8 @@ function projectRuntimeV2Decision(
     for (const call of group.calls) {
       if (
         call.function.name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME &&
-        !effects?.failedToolCallIds?.has(call.id)
+        !effects?.failedToolCallIds?.has(call.id) &&
+        !effects?.unexecutedToolCallIds?.has(call.id)
       ) {
         latestUpdateTasksCallId = call.id;
       }
@@ -639,7 +640,7 @@ function projectRuntimeV2Decision(
   const spareIds = new Set<string>();
   const secondaryMessages = new Set<AgentMessage>();
   const expansions = new Map<AgentMessage[], AgentMessage[]>();
-  if (retainEarlierSources && effects) {
+  if (options.retainEarlierSources && effects) {
     const latest = new Map([...effects.sourceReadVersionsByToolCallId.values()].map(item => [item.target, item.version]));
     const changed = [...latestCommittedCallIdByTarget.keys()];
     const current = new Set(activeSources.map(source => source.path));
@@ -648,32 +649,30 @@ function projectRuntimeV2Decision(
     for (const source of minimumSourceWindowCover(spare)) spareIds.add(source.callId);
   }
   const anchors = runtimeDecisionAnchorIndices(messages, options);
-  const orderedParts: Array<{
-    readonly order: number;
-    readonly messages: AgentMessage[];
-  }> = [...anchors].map((index) => ({
+  const knowledge = knowledgeLookups(groups, options.retainKnowledge ? effects?.knowledge : undefined);
+  const orderedParts: Array<KnowledgePart & { order: number }> = [...anchors].map((index) => ({
     order: index,
     messages: [messages[index]!],
   }));
   for (const group of groups) {
     const selected = new Set(group.calls.filter(call => selectedCallIds.has(call.id)).map(call => call.id));
     const spare = group.calls.filter(call => spareIds.has(call.id) && !selected.has(call.id));
-    if (!selected.size && !spare.length) continue;
+    const lookups = knowledge.size ? group.calls.flatMap(call => knowledge.get(call.id) ?? []) : [];
+    if (!selected.size && !spare.length && !lookups.length) continue;
     const project = (ids: Set<string>) => transcriptToolGroupMessages(
       group, ids, compactSourceByCallId, group === frontier,
       new Set(latestCorrectiveMutationFailure?.callId ? [latestCorrectiveMutationFailure.callId] : []),
     );
-    const primary = project(selected);
+    let primary = project(selected);
     if (spare.length) {
       const expanded = project(new Set([...selected, ...spare.map(call => call.id)]));
       if (primary.length) expansions.set(primary, expanded);
       else {
         secondaryMessages.add(expanded[0]!);
-        orderedParts.push({ order: group.order, messages: expanded });
-        continue;
+        primary = expanded;
       }
     }
-    orderedParts.push({ order: group.order, messages: primary });
+    orderedParts.push({ order: group.order, messages: primary, ...(lookups.length ? { lookups, project } : {}) });
   }
   if (correctiveMutationFailureInstruction) {
     orderedParts.push({
@@ -688,7 +687,8 @@ function projectRuntimeV2Decision(
     options.pruneStaleExamplesForAlternativeRecovery ||
     (!source.replayed && replayRecoveryVersionsByPath.get(source.path) === source.version)
   ).map(source => source.callId));
-  return { messages: orderedParts.flatMap(part => part.messages), priorityToolCallIds, secondaryMessages, expansions };
+  return { messages: orderedParts.flatMap(part => part.messages), priorityToolCallIds, secondaryMessages, expansions,
+    knowledgeParts: knowledge.size ? orderedParts : undefined };
 }
 
 export function buildRuntimeV2DecisionView(
@@ -720,9 +720,12 @@ export function boundRuntimeV2ProviderConversation(
   ).inputBudget;
   const measureMessages = options.measureMessages || estimateMessagesTokens;
   if (!options.preferWorkset && measureMessages([...messages]) <= inputBudget) return [...messages];
-  const { messages: decision, priorityToolCallIds, secondaryMessages, expansions } = projectRuntimeV2Decision(
-    messages, effects, options, !options.preferWorkset && !options.pruneStaleExamplesForAlternativeRecovery,
-  );
+  const { messages: decision, priorityToolCallIds, secondaryMessages, expansions, knowledgeParts } =
+    projectRuntimeV2Decision(messages, effects, {
+      ...options,
+      retainEarlierSources: !options.preferWorkset && !options.pruneStaleExamplesForAlternativeRecovery,
+      retainKnowledge: true,
+    });
   const guidance = activeRuntimeV2SkillGuidanceWindows(decision);
   for (const window of guidance) priorityToolCallIds.add(window.callId);
   const objectiveIndex = runtimeV2CurrentObjectiveIndex(decision);
@@ -748,7 +751,7 @@ export function boundRuntimeV2ProviderConversation(
         const candidate = [...bounded.slice(0, index), ...expanded, ...bounded.slice(index + primary.length)];
         if (measureMessages(candidate) <= inputBudget) bounded = candidate;
       }
-      return bounded;
+      return knowledgeParts ? fitKnowledgeHistory(bounded, knowledgeParts, expansions, inputBudget, measureMessages) : bounded;
     }
     for (const window of newlyEvicted) evictedIds.add(window.callId);
   }

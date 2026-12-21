@@ -234,7 +234,7 @@ test("downloading a manual is independent of persisted workspace bindings", () =
     removeItem: key => storage.delete(key),
   } });
   try {
-    const { getWorkspaceEngineManualBinding: get, setWorkspaceEngineManualBinding: set } = engineBinding;
+    const { getWorkspaceEngineManualBinding: get, getPausedWorkspaceEngineManual: paused, setWorkspaceEngineManualBinding: set } = engineBinding;
     assert.equal(get("/fixture-a"), null);
     set("/fixture-a", "unity6");
     assert.equal(get("/fixture-a"), "unity6");
@@ -245,7 +245,12 @@ test("downloading a manual is independent of persisted workspace bindings", () =
     set("/fixture-b", "godot");
     set("/fixture-a", null);
     assert.equal(get("/fixture-a"), null);
+    assert.equal(paused("/fixture-a"), "unity-6000.6");
+    assert.equal(paused("/fixture-b"), null);
     assert.equal(get("/fixture-b"), "godot");
+    set("/fixture-a", "tuanjie-1.10");
+    assert.equal(get("/fixture-a"), "tuanjie-1.10");
+    assert.equal(paused("/fixture-a"), null);
   } finally {
     if (previous) Object.defineProperty(globalThis, "localStorage", previous);
     else delete globalThis.localStorage;
@@ -354,6 +359,7 @@ test("a manually selected engine manual reaches read-only API questions, Chat, E
     "./runtimeV2/planRunner": { runSubmitRuntimeV2Plan: returnContext },
     "./runtimeV2/workspaceReadRunner": { runSubmitRuntimeV2WorkspaceRead: returnContext },
     "./runtimeV2/submissionContext": { withRuntimeV2ContextBudget: context => context },
+    "./runtimeV2/contextBudgetRefresh": { createRuntimeV2BudgetRefresh: () => undefined },
     "./runtimeV2/intentClarification": { handleRuntimeV2IntentClarification: async () => null },
     "./prepareKnowledgeContext": { prepareKnowledgeContext },
     "../lib/contextTrim": { estimateMessagesTokens: () => 0 },

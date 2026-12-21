@@ -574,7 +574,7 @@ export async function loadSkillCatalog(input: {
           ...(realBasePath ? { realBasePath } : {}),
           ...(parsed.triggers.length > 0 ? { triggers: parsed.triggers } : {}),
           version: stableContentVersion(admittedBody),
-          allowImplicitInvocation: skill.allowImplicitInvocation !== false && allowImplicitFromConfig(config),
+          allowImplicitInvocation: skill.allowImplicitInvocation !== false && isExternalSkillImplicitAllowed(config, parsed),
           supportingFiles: files.filter((file) => file.startsWith(prefix) && file !== entryPoint && file !== configPath)
             .slice(0, MAX_SUPPORTING_FILES).map((file) => `main-skill://${packageId}/${file}`),
           globalPackageId: packageId, globalResourceBase: base, globalResourcePaths: files,
@@ -681,7 +681,7 @@ export async function loadSkillCatalog(input: {
             basePath,
             ...(parsed.triggers.length > 0 ? { triggers: parsed.triggers } : {}),
             version: stableContentVersion(admittedBody),
-            allowImplicitInvocation: skill.allowImplicitInvocation !== false && await allowImplicitFor(basePath, workspace),
+            allowImplicitInvocation: skill.allowImplicitInvocation !== false && !parsed.disableModelInvocation && await allowImplicitFor(basePath, workspace),
             supportingFiles: await supportingFilesFor(basePath, entryPath, workspace),
           }));
         } catch (error) {
@@ -880,7 +880,7 @@ export function renderSkillCatalogContext(
   if (visible.length === 0) return "";
   if (taskText) {
     const terms = (value: string) => new Set(value.normalize("NFKC").toLowerCase()
-      .match(/[a-z0-9]{3,}|[^\p{ASCII}\s\p{P}\p{S}]+/gu) || []);
+      .match(/[a-z0-9]{2,}|[^\p{ASCII}\s\p{P}\p{S}]+/gu) || []);
     const taskTerms = [...terms(taskText)];
     const relevance = new Map(visible.map(entry => {
       const name = terms(entry.name);
@@ -897,8 +897,8 @@ export function renderSkillCatalogContext(
   const lines = [
     "[AVAILABLE SKILLS]",
     ...guides,
-    "Skills are instructions, not permissions. Use the short ref as load_skill skill_id. Explicit selections below state whether the body is complete.",
-    `${visible.length} visible Skills; descriptions below are summaries. If no summary matches, use load_skill({operation:"list"}) for the complete catalog; follow nextCursor with cursor. Optional query searches all names/descriptions.`,
+    `${visible.length} visible Skills are instructions, not permissions. Use load_skill with a matching ref as skill_id when helpful. Reuse visible guidance.`,
+    'Optional metadata search via load_skill({operation:"list",query:"..."}). Omit query to browse by cursor.',
   ];
   if (lines.join("\n").length > maxChars) {
     return [

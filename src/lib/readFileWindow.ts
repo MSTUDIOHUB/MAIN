@@ -142,7 +142,7 @@ function parseNonNegativeInteger(value: unknown): number | undefined {
   return undefined;
 }
 
-function exactSourceLineRecords(content: string): string[] {
+export function exactSourceLineRecords(content: string): string[] {
   if (!content) return [];
   return (content.match(/[^\r\n]*(?:\r\n|\r|\n|$)/g) || [])
     .filter((record) => record.length > 0);
@@ -401,6 +401,17 @@ export function extractReadFileWindowMetadata(content: string): ReadFileWindowMe
   };
 }
 
+/** Extract the literal body, including partial character pages. This alone
+ * conveys no source coverage or edit authority. */
+export function extractReadFileWindowBody(content: string): string | null {
+  const startMarker = "\n---CONTENT START---\n";
+  const endMarker = "\n---CONTENT END---";
+  const contentStart = content.indexOf(startMarker);
+  const contentEnd = content.lastIndexOf(endMarker);
+  if (contentStart < 0 || contentEnd < contentStart + startMarker.length) return null;
+  return content.slice(contentStart + startMarker.length, contentEnd);
+}
+
 /**
  * Return source text only when the complete, standard READ_FILE_RESULT
  * envelope is still present. Context compaction may preserve range metadata
@@ -412,20 +423,8 @@ export function extractExactReadFileWindow(
 ): ExactReadFileWindow | null {
   const metadata = extractReadFileWindowMetadata(content);
   if (!metadata) return null;
-  const startMarker = "\n---CONTENT START---\n";
-  const endMarker = "\n---CONTENT END---";
-  const contentStart = content.indexOf(startMarker);
-  const contentEnd = content.lastIndexOf(endMarker);
-  if (
-    contentStart < 0 ||
-    contentEnd < contentStart + startMarker.length
-  ) {
-    return null;
-  }
-  const exactContent = content.slice(
-    contentStart + startMarker.length,
-    contentEnd,
-  );
+  const exactContent = extractReadFileWindowBody(content);
+  if (exactContent === null) return null;
   if (
     metadata.nextStartLine !== undefined &&
     metadata.nextStartLine > metadata.totalLines
@@ -505,19 +504,9 @@ export function replayReadFileWindowFromResult(
   ) {
     return null;
   }
-  const startMarker = "\n---CONTENT START---\n";
-  const endMarker = "\n---CONTENT END---";
-  const contentStart = previousResult.indexOf(startMarker);
-  const contentEnd = previousResult.lastIndexOf(endMarker);
-  if (
-    contentStart < 0 ||
-    contentEnd < contentStart + startMarker.length
-  ) {
-    return null;
-  }
-  const cachedLines = exactSourceLineRecords(
-    previousResult.slice(contentStart + startMarker.length, contentEnd),
-  );
+  const cachedBody = extractReadFileWindowBody(previousResult);
+  if (cachedBody === null) return null;
+  const cachedLines = exactSourceLineRecords(cachedBody);
   const expectedCachedLines =
     metadata.returnedEndLine - metadata.returnedStartLine + 1;
   if (cachedLines.length < expectedCachedLines) return null;
@@ -737,20 +726,8 @@ export function ensureVersionedReadFileResultForModel(
   const metadata = extractReadFileWindowMetadata(content);
   if (metadata?.contentVersion) return content;
   if (metadata) {
-    const startMarker = "\n---CONTENT START---\n";
-    const endMarker = "\n---CONTENT END---";
-    const contentStart = content.indexOf(startMarker);
-    const contentEnd = content.lastIndexOf(endMarker);
-    if (
-      contentStart < 0 ||
-      contentEnd < contentStart + startMarker.length
-    ) {
-      return content;
-    }
-    const source = content.slice(
-      contentStart + startMarker.length,
-      contentEnd,
-    );
+    const source = extractReadFileWindowBody(content);
+    if (source === null) return content;
     return formatReadFileWindowPayloadForModel(
       metadata.path || path,
       {

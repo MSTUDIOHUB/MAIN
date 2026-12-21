@@ -5927,7 +5927,7 @@ for (const model of models) {
     test.setTimeout(180_000);
     await page.goto(`/?e2eScenario=real-omlx-plan-flow&workspaceConversation=1&model=${encodeURIComponent(model)}`);
     await page.getByRole("button", { name: /^(系统设置|设置|System Settings|Settings)$/ }).click();
-    await page.getByTestId("settings-tab-mcp").click();
+    await page.getByTestId("settings-tab-unity").click();
     const official = page.getByRole("switch", { name: /^(Unity 官方 MCP|Unity Official MCP)$/ });
     await expect(official).not.toBeChecked();
     if (nativeOperation === "unity_official_mcp") {
@@ -5940,7 +5940,7 @@ for (const model of models) {
       const bridge = host.__CODELY_E2E__;
       const invoke = host.__TAURI_INTERNALS__.invoke;
       host.__TAURI_INTERNALS__.invoke = (command: string, args: unknown) => {
-        if (command === "unity_cli_console" || command === "unity_official_mcp") {
+        if (["unity_cli_catalog", "unity_cli_console", "unity_official_mcp"].includes(command)) {
           (host.__MAIN_E2E_CONSOLE_INVOCATIONS ??= []).push({ command, args });
           return host.__MAIN_E2E_NATIVE_TOOL(command, args);
         }
@@ -6004,7 +6004,7 @@ for (const model of models) {
     expect(originalCases.length).toBeGreaterThan(0);
     await page.goto(`/?e2eScenario=real-omlx-plan-flow&workspaceConversation=1&model=${encodeURIComponent(model)}`);
     await page.getByRole("button", { name: /^(系统设置|设置|System Settings|Settings)$/ }).click();
-    await page.getByTestId("settings-tab-mcp").click();
+    await page.getByTestId("settings-tab-unity").click();
     const official = page.getByRole("switch", { name: /^(Unity 官方 MCP|Unity Official MCP)$/ });
     if (!(await official.isChecked())) await official.click();
     await page.getByTestId("settings-close").click();
@@ -6013,7 +6013,7 @@ for (const model of models) {
       const bridge = host.__CODELY_E2E__;
       const invoke = host.__TAURI_INTERNALS__.invoke;
       host.__TAURI_INTERNALS__.invoke = (command: string, args: unknown) => {
-        if (["unity_official_mcp", "unity_cli_console", "unity_compile_project", "unity_inspect_assemblies", "unity_test_project"].includes(command)) {
+        if (["unity_official_mcp", "unity_cli_catalog", "unity_cli_console", "unity_compile_project", "unity_inspect_assemblies", "unity_test_project"].includes(command)) {
           (host.__MAIN_E2E_CONSOLE_INVOCATIONS ??= []).push({ command, args });
           return host.__MAIN_E2E_NATIVE_TOOL(command, args);
         }
@@ -6690,7 +6690,7 @@ for (const model of models) {
         if (["read_source_navigation", "get_project_skeleton", "validate_workspace_path"].includes(command)) {
           return host.__MAIN_E2E_NATIVE_TOOL(command, args);
         }
-        if (["unity_compile_project", "unity_test_project", "unity_inspect_assemblies", "unity_cli_console", "unity_official_mcp"].includes(command)) {
+        if (["unity_compile_project", "unity_test_project", "unity_inspect_assemblies", "unity_cli_catalog", "unity_cli_console", "unity_official_mcp"].includes(command)) {
           const calls = (host.__MAIN_E2E_MULTIBALL_NATIVE_UNITY ??= []);
           const call: { command: string; args: unknown; at: number; result?: unknown; error?: string } = { command, args, at: Date.now() };
           calls.push(call);

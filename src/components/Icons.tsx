@@ -45,6 +45,8 @@ export const IconPlus = createIcon(<><line x1="12" y1="5" x2="12" y2="19" /><lin
 export const IconEllipsis = createIcon(<><circle cx="5" cy="12" r="1" /><circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /></>);
 export const IconPin = createIcon(<><path d="m16 3 5 5-3 1-4 4v3l-2 2-6-6 2-2h3l4-4z" /><path d="m9 15-6 6" /></>);
 export const IconArrowUp = createIcon(<path d="M12 20V4m-7 7 7-7 7 7" />);
+export const IconDownload = createIcon(<path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4" />);
+export const IconPhone = createIcon(<><rect x="5.5" y="2" width="13" height="20" rx="3" /><path d="M10.5 18.5h3" /></>);
 export const IconExpand = createIcon(<><polyline points="15 3 21 3 21 9" /><polyline points="9 21 3 21 3 15" /><line x1="21" y1="3" x2="14" y2="10" /><line x1="3" y1="21" x2="10" y2="14" /></>);
 export const IconExternalLink = createIcon(<><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /><polyline points="15 3 21 3 21 9" /><line x1="10" y1="14" x2="21" y2="3" /></>);
 export const IconSearch = createIcon(<><circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" /></>);

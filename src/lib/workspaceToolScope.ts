@@ -33,6 +33,7 @@ const WORKSPACE_REQUIRED_TOOL_NAMES: ReadonlySet<string> = new Set([
   "git_diff",
   "delete_workspace_path",
   "run_command",
+  "run_isolated_test",
   "browser_evaluate",
   "computer_use",
   "execute_command",

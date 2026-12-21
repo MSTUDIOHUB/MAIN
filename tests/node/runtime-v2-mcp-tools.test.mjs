@@ -795,6 +795,7 @@ test("Unity Official MCP and a manual HTTP server keep separate tool identities 
   const calls = [];
   let officialFailure = "";
   let officialPid = 30663;
+  let rawConsole;
   const originalWindow = globalThis.window;
   globalThis.window = { __TAURI_INTERNALS__: { invoke: async (command, args) => {
     calls.push({ command, args });
@@ -802,7 +803,7 @@ test("Unity Official MCP and a manual HTTP server keep separate tool identities 
     if (!args.call) return { editorPid: officialPid, tools: [mcpTool("console", "Read or clear Unity Console")] };
     if (officialFailure) return { structuredContent: { success: false, message: officialFailure } };
     if (args.expectedPid !== officialPid) throw new Error("UNITY_OFFICIAL_MCP_EDITOR_UNAVAILABLE");
-    if (!args.consoleObservation) return { content: [{ type: "text", text: "official status" }] };
+    if (!args.consoleObservation) return rawConsole ? { structuredContent: rawConsole } : { content: [{ type: "text", text: "official status" }] };
     return { structuredContent: pipelineConsole };
   } } };
   t.after(() => { globalThis.window = originalWindow; });
@@ -820,11 +821,19 @@ test("Unity Official MCP and a manual HTTP server keep separate tool identities 
   const run = { sessionKey: "session-mcp", sessionEpoch: "epoch-mcp", turnId: "turn-mcp", runId: "run-official-console",
     parentRunId: null, attemptId: "attempt-official-console" };
   assert.equal(authorizationContext.runtimeV2ToolVisibleToProvider(ports, official.exposedName), true);
+  const { resolveRuntimeV2ObjectiveAdmission } = loadTs("src/store/runtimeV2/submissionContext.ts");
+  const { encodeSkillDraft } = loadTs("src/lib/skillMentions.ts");
+  const prompt = encodeSkillDraft("解决console窗口里的报错", [{ name: "unity-pipeline", reference: "s:12345678" }]);
+  const admission = resolveRuntimeV2ObjectiveAdmission({
+    runtimeRunIntent: "execute", semanticIntent: { workType: "investigate" },
+    requiredCapabilities: ["workspace_read", "command"], effectiveCommandDirective: { kind: "shell" },
+  }, prompt);
+  assert.deepEqual(admission.completionRequirement, { kind: "workspace_change", editorDiagnostics: true });
   const repair = runtime.transition(null, {
     schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: 0, eventId: "console-repair", at: 1,
     type: "turn.admitted", turn: { workspaceKey: workspace, sessionKey: run.sessionKey, sessionEpoch: run.sessionEpoch,
-      clientSubmissionId: "console-repair-submission", turnId: run.turnId }, strategy: "execute", objective: "修复console窗口的错误",
-    constraints: [], acceptanceCriteria: [], completionRequirement: { kind: "workspace_change", editorDiagnostics: true },
+      clientSubmissionId: "console-repair-submission", turnId: run.turnId }, strategy: "execute", ...admission,
+    acceptanceCriteria: admission.acceptanceCriteria.map(criterion => criterion.text),
   });
   state.runtimeV2Checkpoints[run.turnId] = runtime.createRuntimeV2Checkpoint({ revision: 1, aggregate: repair, updatedAt: repair.updatedAt });
   const repairTools = authorizationContext.providerToolDefinitionsForCommand(ports, { kind: "request_model", payload: { mode: "execute" } })
@@ -854,6 +863,24 @@ test("Unity Official MCP and a manual HTTP server keep separate tool identities 
     { ...options, isUnityOfficialMcpEnabled: () => false }), /OFFICIAL_MCP_DISABLED/);
   assert.equal(await toolExecutor.executeTool(official.exposedName, { command: "status" }, workspace, run.sessionKey, options), "official status");
   assert.equal(calls.length, 3);
+
+  rawConsole = { entries: [{ level: "error", message: pipelineConsole.data.items[0].message }],
+    groundTruth: pipelineConsole.data.groundTruth, counts: { error: 1, warn: 0 },
+    session: "capture", cursor: 8, reset: false, dropped: false };
+  state.currentTurnExecutionConsent = { turnId: run.turnId, granted: true };
+  const rawRead = await toolPort.execute({ ...call, command: { ...call.command, idempotencyKey: "official-raw-read",
+    payload: { toolName: official.exposedName, toolCallId: "raw-console", arguments: { command: "get", args: {} } } } });
+  assert.equal(rawRead.status, "succeeded", rawRead.modelContent);
+  assert.deepEqual(rawRead.editorConsole, completion.editorConsole);
+  assert.deepEqual(JSON.parse(JSON.parse(rawRead.modelContent).presentation.message), rawConsole, "preserve the provider's original result");
+  const { workspaceUnityOfficialConsoleRead } = loadTs("src/lib/workspaceMcp.ts");
+  const status = { command: "status" };
+  assert.equal(workspaceUnityOfficialConsoleRead(snapshot, workspace, official, status), snapshot.unityOfficialMcp);
+  assert.equal(workspaceUnityOfficialConsoleRead(snapshot, workspace, official, { command: "clear" }), null);
+  assert.equal(workspaceUnityOfficialConsoleRead(snapshot, "/different", official, status), null);
+  assert.equal(workspaceUnityOfficialConsoleRead({ ...snapshot, disabledToolKeys: ["console"] }, workspace, official, status), null);
+  assert.equal(workspaceUnityOfficialConsoleRead(snapshot, workspace,
+    catalog.entries.find(entry => entry.serverUrl === manual._mainMcpOrigin.serverUrl), status), null);
 
   officialPid = 30664;
   const restarted = await toolPort.execute({ ...call, command: { ...call.command, idempotencyKey: "old-pid-console" } });
@@ -1032,4 +1059,90 @@ test("Analyze receives the bound Editor Console result and rejects raw Unity eff
   assert.ok(!authorizationContext.providerToolDefinitionsForCommand(disabledPorts, modelCommand)
     .some(tool => tool.function.name === requested.name));
   assert.equal((await authorization.authorizeToolForCurrentTurn(disabledPorts, requested.name, {})).allowed, false);
+});
+
+test("Unity CLI discovery is searchable within the admitted scope without running a command or activating MCP", async t => {
+  const { bindWorkspaceUnityIntegration } = loadTs("src/lib/workspaceUnity.ts");
+  const { resolveWorkspaceMcpView } = loadTs("src/lib/workspaceMcp.ts");
+  const { runtimeV2UnityRouteGuidance } = loadTs("src/store/runtimeV2/executionEditorGuidance.ts");
+  const ports = portsFor(stateForMcp([], {}));
+  const workspace = ports.context.runWorkspace;
+  const original = globalThis.window;
+  const calls = [];
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (name, args) => {
+    calls.push(name);
+    return { editorVersion: args.editorVersion, editorPid: 99,
+      commands: [{ name: "console get", description: "Read logs" },
+        { name: "scene save", description: "Write the scene" },
+        { name: "custom check_palette", description: "Check colors" }] };
+  } } };
+  t.after(() => { globalThis.window = original; });
+  const snapshot = await bindWorkspaceUnityIntegration(resolveWorkspaceMcpView({
+    workspace, manualServers: [], manualTools: [], manualToolServerMap: {},
+  }), "6000.7.0f1", { officialEnabled: () => false, tuanjie: false, signal: new AbortController().signal });
+  ports.context.workspaceMcpSnapshot = snapshot;
+  const { toolCatalog } = authorizationContext.authorizationFor(ports);
+  const names = mode => new Set(authorizationContext.providerToolDefinitionsForCommand(ports, {
+    kind: "request_model", payload: { mode },
+  }).map(tool => tool.function.name));
+  const available = names("execute");
+  assert.ok(available.has("run_command") && available.has("unity_cli_console"));
+  assert.ok(!available.has("enable_unity_official_mcp"));
+  assert.ok(!available.has("custom check_palette"));
+  const guidance = runtimeV2UnityRouteGuidance(null, available, snapshot, workspace);
+  assert.match(guidance, /--project-path \. --pid 99/);
+  assert.match(guidance, /3 Editor commands/);
+  assert.doesNotMatch(guidance, /check_palette|Write the scene/);
+  assert.equal(runtimeV2UnityRouteGuidance(null, names("analyze"), snapshot, workspace), "");
+  const search = async (query, offered = available, scope = workspace) =>
+    JSON.parse(await toolExecutor.executeTool("tool_search", { query }, scope, ports.context.runSessionKey,
+      { toolCatalog, workspaceMcpSnapshot: snapshot, availableToolNames: offered, advertisedToolNames: available }));
+  const match = await search("unity palette");
+  assert.deepEqual(match.unityCli.commands.map(command => command.name), ["custom check_palette"]);
+  assert.equal(match.unityCli.via, "run_command");
+  assert.ok(match.alreadyAvailable.includes("unity_cli_console"));
+  assert.deepEqual(match.newlyUnlocked, []);
+  assert.deepEqual(await search("unity palette"), match);
+  assert.equal((await search("palette", names("analyze"))).unityCli, undefined);
+  assert.equal((await search("palette", available, "/another")).unityCli, undefined);
+  assert.equal((await search("all")).unityCli.total, 3);
+  assert.equal((await search("all")).unityCli.commands, undefined);
+  const activation = "enable_unity_official_mcp";
+  const explicit = await search(activation, new Set([...available, activation]));
+  assert.deepEqual(explicit.newlyUnlocked, [activation]);
+  assert.ok(names("execute").has(activation));
+  assert.deepEqual(calls, ["unity_cli_catalog"]);
+});
+
+test("after an Editor restart neither adapter keeps its old PID or replays the failed Console read", async t => {
+  const { bindWorkspaceUnityIntegration } = loadTs("src/lib/workspaceUnity.ts");
+  const { resolveWorkspaceMcpView, bindWorkspaceUnityOfficialMcp } = loadTs("src/lib/workspaceMcp.ts");
+  const { recoverRuntimeV2UnityConsole } = loadTs("src/store/runtimeV2/executionUnityOfficialMcp.ts");
+  const ports = portsFor(stateForMcp([], {}));
+  const workspace = ports.context.runWorkspace;
+  const editorVersion = "6000.7.0f1";
+  const signal = new AbortController().signal;
+  const original = globalThis.window;
+  const calls = [];
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (name, args) => {
+    calls.push([name, args.expectedPid, args.call]);
+    if (name === "unity_cli_catalog") return { editorVersion, editorPid: 16, commands: [{ name: "console get", description: "" }] };
+    if (name === "unity_official_mcp") return { editorPid: 16, tools: [mcpTool("console", "Read logs")] };
+    if (name === "unity_cli_console") return { editorVersion, editorPid: 17 };
+    throw new Error(name);
+  } } };
+  t.after(() => { globalThis.window = original; });
+  const initial = await bindWorkspaceUnityIntegration(resolveWorkspaceMcpView({
+    workspace, manualServers: [], manualTools: [], manualToolServerMap: {},
+  }), editorVersion, { officialEnabled: () => false, tuanjie: false, signal });
+  ports.context.workspaceMcpSnapshot = await bindWorkspaceUnityOfficialMcp(initial, editorVersion, signal);
+  assert.ok(ports.context.workspaceMcpSnapshot.unityOfficialMcp);
+  const next = await recoverRuntimeV2UnityConsole(ports, "unity_cli_console", "UNITY_CONSOLE_EDITOR_UNAVAILABLE", signal);
+  assert.equal(next, "unity_cli_console");
+  const refreshed = ports.live.workspaceMcpOverride;
+  assert.equal(refreshed.unityCliConsole.editorPid, 17);
+  assert.equal(refreshed.unityCliCatalog, undefined);
+  assert.equal(refreshed.unityOfficialMcp, undefined);
+  assert.deepEqual(refreshed.mcpDiscoveredTools, []);
+  assert.deepEqual(calls, ["unity_cli_catalog", "unity_official_mcp", "unity_cli_console"].map(name => [name, undefined, undefined]));
 });

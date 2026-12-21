@@ -31,6 +31,7 @@ export interface ApplySubmitVisibleTurnInput {
   reuseCurrentTurn: boolean;
   adoptExistingTurn?: boolean;
   editedTurnId?: string;
+  webSearchEnabledOverride?: boolean;
   admittedUserBlockId?: number;
   uiParentTurnId?: string | null;
   parentPlanTurnId?: string | null;
@@ -100,7 +101,9 @@ export function applySubmitVisibleTurn(
     : "计划已批准，执行已交接到新的回合。";
   const visibleTurnState = input.sessionGet();
   const visibleTurnPatch = buildSubmitVisibleTurnPatch({
-    networkRead: captureNetworkRead(visibleTurnState),
+    networkRead: captureNetworkRead(input.webSearchEnabledOverride === undefined ? visibleTurnState : {
+      webSearchEnabled: input.webSearchEnabledOverride, webSearchProvider: visibleTurnState.webSearchProvider,
+    }),
     taskFlow: visibleTurnState.taskFlow,
     conversationTurns: archiveEditedCancellation(visibleTurnState.conversationTurns, input.editedTurnId),
     text: input.text,

@@ -60,7 +60,10 @@ export function providerModeInstruction(
     readonly hasReadFile: boolean;
     readonly hasProjectSkeleton?: boolean;
     readonly workspaceChange?: "pending" | "started";
+    readonly priorActionBlocked?: boolean;
     readonly validationOutcome?: string;
+    readonly documentReadbackTargets?: readonly string[];
+    readonly missingDocuments?: readonly (string | null)[];
     readonly hasMutation: boolean;
     readonly hasCreateFile?: boolean;
     readonly hasSpawnSubagent: boolean;
@@ -224,6 +227,8 @@ export function providerModeInstruction(
       ? `Previous response had no tool call (${String(recoveryPressure.reason)}). Use the actual prior result: take the next authorized action if work remains, give a complete final report when successful receipts cover the full request, or ask a focused question if user input is required.`
       : recoveryPressure.reason === "non_novel_evidence"
         ? toolSurface.validationOutcome ? "" : "Use the results so far. Check the remaining gap before repeating the last action."
+        : mode === "validate" && recoveryPressure.reason === "repeated_action_rejected"
+          ? "The repeated action did not run. Use the existing receipt and address any remaining verification gap."
         : mode === "validate" || toolSurface.validationCorrectionActive
           ? ""
           : `Previous action made no progress (${String(recoveryPressure.reason || "non_actionable_response")}, attempt ${recoveryOccurrence}, stage ${recoveryStage || "retry"}). Check the latest tool error or file snippet and try a different approach or smaller edit.`
@@ -308,7 +313,12 @@ export function providerModeInstruction(
       ].filter(Boolean).join(" ")
     : "";
   const turnTasksGuidance = String(toolSurface.turnTasksAnchor || "").trim();
-  const validationStep = toolSurface.validationOutcome || (
+  const documentCheck = toolSurface.missingDocuments?.length
+    ? `Check the request for outstanding documents before reporting completion. Missing deliveries (null means filename unspecified): ${JSON.stringify(toolSurface.missingDocuments)}.`
+    : toolSurface.documentReadbackTargets?.length
+    ? `Check the delivered prose against the request. You can use read_file with view="source" on the full current contents of ${JSON.stringify(toolSurface.documentReadbackTargets)}, following nextStartLine or nextStartChar across windows. Correct any gaps or report the result once verified.`
+    : "";
+  const validationStep = toolSurface.validationOutcome || documentCheck || (
     mode !== "validate" ? objectiveGuidance
       : toolSurface.editorDiagnosticRepair
         ? "Use the current Editor compiler and Shader import receipts to check Console diagnostics. Runtime exceptions require a reproduction or test in the project."
@@ -317,7 +327,10 @@ export function providerModeInstruction(
           : "Verify the latest committed mutation with a finite validation tool. Test the requested behavior. Reads and ordinary shell actions remain available but do not replace validation."
   );
   return [
-    recoveryGuidance,
+    toolSurface.validationOutcome && recoveringCompleteReply ? "" : recoveryGuidance,
+    (mode === "execute" || mode === "validate") && (toolSurface.priorActionBlocked || toolSurface.validationCorrectionActive || recoveryStage === "alternative")
+      ? "For a significant blocker or change of approach, briefly explain the observed issue and next step to the user alongside your next native tool call. Skip routine updates and separate progress-only replies."
+      : "",
     validationStep,
     toolSurface.unityProjectFragment
       ? "Unity compilation did not run for this project fragment. Check the requested changes with available evidence and report what remains unverified."
@@ -325,7 +338,7 @@ export function providerModeInstruction(
     ...(toolSurface.validationOutcome ? [] : [sourceGuidance, creationGuidance, validationGuidance]),
     contractGuidance,
     turnTasksGuidance,
-    !toolSurface.validationOutcome && preferredValidationCommand
+    !toolSurface.validationOutcome && !documentCheck && preferredValidationCommand
       ? `Preferred validation command: ${JSON.stringify(preferredValidationCommand)}.`
       : "",
     collaborationStatus,

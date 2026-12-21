@@ -25,7 +25,7 @@
 .sa-panel :is(button, summary):focus-visible { outline: 2px solid var(--accent-light); outline-offset: -2px; }
 .sa-panel strong, .sa-panel h2 { font-weight: 600; color: var(--surface-text-strong); }
 .sa-header, .sa-actions, .sa-line, .sa-row, .sa-fold, .sa-toolbar, .sa-tabs, .sa-state, .sa-metrics,
-.sa-reader-title, .sa-alert h3, .sa-files li, .sa-switch, .sa-related { display: flex; align-items: center; }
+.sa-alert h3, .sa-files li, .sa-switch, .sa-related { display: flex; align-items: center; }
 .sa-header {
   padding: 0 12px 0 16px;
   height: var(--workbench-header-height);
@@ -69,7 +69,7 @@
 .sa-fold span + span::before { content: "·"; margin: 0 7px 0 1px; }
 .sa-fold:hover { background: var(--surface-3); color: var(--surface-text-strong); }
 .sa-folded-name { text-align: left; font-size: 12px; padding: 7px 20px; color: var(--surface-text-muted); }
-.sa-list, .sa-scroll, .sa-contents { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.sa-list, .sa-scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .sa-list { flex-shrink: 0; max-height: min(35%, 340px); padding: 10px; }
 .sa-row {
   width: 100%;
@@ -167,9 +167,8 @@
   background: var(--sa-accent);
   inset: auto 0 0;
 }
-.sa-body, .sa-document { padding: 20px 20px 32px; overflow-wrap: anywhere; }
-.sa-body { line-height: 1.75; }
-.sa-body h3, .sa-contents h3 { font-size: 12px; font-weight: 500; margin: 22px 0 7px; color: var(--surface-text-muted); }
+.sa-body { padding: 20px 20px 32px; overflow-wrap: anywhere; line-height: 1.75; }
+.sa-body h3 { font-size: 12px; font-weight: 500; margin: 22px 0 7px; color: var(--surface-text-muted); }
 .sa-body h3:first-child { margin-top: 0; }
 .sa-live {
   background: var(--surface-1);
@@ -196,13 +195,14 @@
 .sa-steps li { position: relative; padding: 1px 0 17px 19px; }
 .sa-steps li:not(:last-child)::before { content: ""; position: absolute; width: 1px; background: var(--surface-border); inset: 12px auto -10px 0; }
 .sa-steps li::after { content: ""; position: absolute; width: 7px; height: 7px; top: 9px; left: -3px; background: var(--surface-text-subtle); border-radius: 50%; }
-.sa-steps li:first-child::after { background: var(--surface-text-muted); box-shadow: 0 0 0 4px var(--surface-3); }
 .sa-steps time { float: right; font-size: 11px; margin-left: 9px; }
 .sa-steps small, .sa-files small { display: block; }
-.sa-recent li { display: flex; gap: 9px; align-items: baseline; padding-bottom: 16px; }
-.sa-recent span { color: var(--surface-text-muted); font-size: 12px; }
-.sa-recent strong { color: var(--surface-text); font-size: 13px; font-weight: 450; }
-.sa-recent time { flex-shrink: 0; margin-left: auto; }
+.sa-recent { margin-top: 22px; width: 100%; table-layout: fixed; font-size: 12px; color: var(--surface-text-muted); }
+.sa-recent th { padding-bottom: 5px; text-align: left; font-weight: 500; }
+.sa-recent th:last-child, .sa-recent td:last-child { width: 7.5em; text-align: right; }
+.sa-recent td { padding-block: 6px; border-top: 1px solid var(--surface-border-soft); }
+.sa-recent strong { margin-left: 5px; color: var(--surface-text); font-size: 13px; font-weight: 450; }
+.sa-recent time { font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .sa-files li { border-bottom: 1px solid var(--surface-border-soft); padding: 9px 0; gap: 11px; }
 .sa-files svg { color: var(--surface-text-muted); }
 .sa-scope { margin-top: 18px; }
@@ -215,73 +215,6 @@
   line-height: 1.65;
 }
 .sa-alert h3, .sa-body .sa-alert h3 { margin: 0 0 5px; font-weight: 550; font-size: 13px; gap: 6px; color: var(--sa-amber); }
-
-
-.sa-reader {
-  color: var(--surface-text);
-  background: var(--surface-1);
-  margin: auto;
-  inset: 0;
-  width: min(94vw, 1100px);
-  height: min(90vh, 960px);
-  border: 1px solid var(--surface-border);
-  border-radius: 16px;
-  box-shadow: 0 28px 100px #0005;
-  overflow: hidden;
-  padding: 0;
-}
-.sa-reader[open] { display: flex; flex-direction: column; }
-.sa-reader::backdrop { background-color: #07070b90; backdrop-filter: blur(5px); }
-.sa-reader .sa-toolbar { padding: 0 16px 0 24px; height: 55px; }
-.sa-reader-title { color: var(--surface-text-muted); gap: 13px; white-space: nowrap; min-width: 0; }
-.sa-reader-title span { color: var(--surface-text-strong); font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
-.sa-reader-body { display: flex; position: relative; min-height: 0; flex: 1; }
-.sa-page { flex: 1; min-width: 0; position: relative; }
-.sa-page .sa-scroll { height: 100%; }
-.sa-page .sa-scroll:focus-visible { outline: 1px solid var(--accent-subtle-border); outline-offset: -1px; }
-.sa-document { max-width: 820px; margin: auto; }
-.sa-reader .sa-document { padding: 34px clamp(24px, 3.5vw, 52px) 60px; }
-.sa-document .markdown-body :is(p, li) { color: var(--surface-text); }
-.sa-document .markdown-body p { line-height: 1.8; margin-bottom: 12px; }
-.sa-document [data-markdown-heading-level] { margin-top: 23px; margin-bottom: 10px; font-weight: 600; line-height: 1.5; }
-.sa-document [data-markdown-heading-level]:first-child { margin-top: 0; }
-.sa-document [data-markdown-heading-level="1"], .sa-document [data-markdown-heading-level="2"] { font-size: 1.28em !important; }
-.sa-document .markdown-body :is(th, td) { padding: 9px 12px; min-width: 72px; overflow-wrap: break-word; word-break: normal; }
-.sa-document .markdown-body th { white-space: nowrap; }
-.sa-document .markdown-body td { max-width: 350px; }
-.sa-document .markdown-body tr:last-child td { border-bottom: none; }
-.sa-document .markdown-body li + li { margin-top: 9px; }
-.sa-document .markdown-body :is(ul, ol) { line-height: 1.8; }
-.sa-document .markdown-body :not(pre) > code { white-space: normal; overflow-wrap: anywhere; }
-.sa-reader .sa-document [data-testid="markdown-table"] :is(th,td) { padding: 11px 16px; }
-.sa-contents { padding: 13px; }
-.sa-contents h3 { margin: 3px 10px 10px; }
-.sa-contents button {
-  display: block;
-  text-align: left;
-  width: 100%;
-  padding: 8px 10px;
-  font-size: 12.5px;
-  border-radius: 7px;
-  line-height: 1.6;
-  overflow-wrap: anywhere;
-  margin-bottom: 2px;
-}
-.sa-contents button:hover { background: var(--surface-3); }
-.sa-contents button[aria-current] { background: var(--sa-tint); color: var(--sa-accent); font-weight: 500; }
-.sa-reader-body aside { width: min(26%, 252px); display: flex; border-right: 1px solid var(--surface-border); background: var(--surface-2); }
-.sa-reader-body aside:empty { display: none; }
-.sa-reader-body aside .sa-contents { width: 100%; padding-top: 27px; }
-.sa-popover { position: absolute; inset: 0; z-index: 3; }
-.sa-popover .sa-contents {
-  margin: 0 10px 0 auto;
-  width: min(330px, 92%);
-  max-height: 92%;
-  background: var(--surface-2);
-  border: 1px solid var(--surface-border);
-  border-radius: 12px;
-  box-shadow: 0 12px 30px #0003;
-}
 .sa-switch { gap: 3px; margin: 0 0 18px; flex-wrap: wrap; }
 .sa-switch button, .sa-related span {
   border: 1px solid var(--surface-border);
@@ -294,13 +227,6 @@
 .sa-finding .sa-line { margin-bottom: 7px; font-size: 12px; color: var(--surface-text-muted); }
 .sa-finding + .sa-finding { border-top: 1px solid var(--surface-border); margin-top: 15px; padding-top: 15px; }
 .sa-related { gap: 5px; flex-wrap: wrap; }
-@media (min-width: 801px) {
-  .sa-reader .sa-outline-button, .sa-reader .sa-popover { display: none; }
-}
-@media (max-width: 800px) {
-  .sa-reader-body aside { display: none; }
-  .sa-reader .sa-document { padding: 22px; }
-}
 @container (width < 390px) {
   .sa-role { display: none; }
   .sa-fold { font-size: 11px; }
@@ -308,10 +234,10 @@
   .sa-header .sa-icon { width: 25px; }
   .sa-toolbar { padding: 0 8px 0 12px; }
   .sa-tabs { gap: 12px; }
-  .sa-body, .sa-detail > .sa-reader-body .sa-document { padding: 16px 14px 26px; }
+  .sa-body, .sa-detail > .reader-body .reader-document { padding: 16px 14px 26px; }
   .sa-list { padding-inline: 6px; }
   .sa-row { padding: 7px 8px; gap: 8px; }
-  .sa-toolbar .sa-icon { width: 25px; }
+  .sa-toolbar .sa-icon, .sa-toolbar .reader-actions button { width: 25px; }
   .sa-tabs button { font-size: 12px; }
 }
 @container (width < 300px) {
@@ -322,5 +248,5 @@
   .sa-header .sa-logo { display: none; }
   .sa-fold { gap: 2px; padding-inline: 0; }
   .sa-header .sa-actions { gap: 0; }
-  .sa-toolbar .sa-icon { width: 23px; }
+  .sa-toolbar .sa-icon, .sa-toolbar .reader-actions button { width: 23px; }
 }

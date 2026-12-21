@@ -130,3 +130,76 @@ test("production searches use current native file matches, regex errors and work
   assert.deepEqual(match(), ["moved.unknown"]);
   assert.equal(invoke("grep_search", { path: "build.unknown", query }).ok, false);
 });
+
+test("the desktop isolated-test approval and receipt agree with the native runner", { skip: !enabled }, async t => {
+  const { createTsModuleLoader } = await import("./tsModuleLoader.mjs");
+  const { createHash } = await import("node:crypto");
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "main-native-probe-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const workspace = await fs.realpath(dir);
+  const source = "module.exports = 19;\n";
+  const version = "sha256-" + createHash("sha256").update(source).digest("hex");
+  await fs.writeFile(path.join(workspace, "sample.js"), source);
+  const invoke = async (cmd, args) => {
+    const result = JSON.parse(execFileSync("src-tauri/target/debug/examples/runtime_tool_bridge", [], {
+      input: JSON.stringify({ workspace, cmd, args }), encoding: "utf8",
+    }));
+    if (!result.ok) throw new Error(result.error);
+    return result.body;
+  };
+  const load = createTsModuleLoader({ "@tauri-apps/api/core": { invoke } });
+  const { buildShellPermissionApproval } = load("src/lib/shellAutoApproval.ts");
+  const { verifyIsolatedTestOutput } = load("src/lib/isolatedTest.ts");
+  const { isolatedTestPreflight, runIsolatedTest } = load("src/lib/ipc.ts");
+  const request = { command: "node probe.js", description: "Compare the result", expectedStdout: "38\n",
+    sources: [{ path: "sample.js", version }],
+    files: [{ path: "probe.js", content: "console.log(require('./sample') * 2)" }] };
+  const decision = await isolatedTestPreflight(workspace, request);
+  assert.equal(decision.decision, "ask");
+  const approval = buildShellPermissionApproval(decision, "once");
+  const signal = new AbortController().signal;
+  const output = await runIsolatedTest(workspace, request, approval, signal);
+  const result = verifyIsolatedTestOutput(output, request, approval);
+  assert.equal(result.outcome, "output_matched", JSON.stringify(output));
+  assert.equal(result.cleanup.verified, true);
+  assert.equal(result.sourcesCurrent, true);
+  assert.equal(await fs.readFile(path.join(workspace, "sample.js"), "utf8"), source);
+  assert.equal((await fs.readdir(workspace)).includes("probe.js"), false);
+  await assert.rejects(runIsolatedTest(workspace, { ...request, expectedStdout: "5" }, approval, signal), /APPROVAL_REQUIRED/);
+
+  const { isolatedFixtureId } = load("src/lib/runtime-v2/isolatedTestFixture.ts");
+  const { bindIsolatedTestRequest } = load("src/lib/runtime-v2/isolatedTest.ts");
+  const run = { sessionKey: "session", sessionEpoch: "epoch", turnId: "turn", runId: "run", attemptId: "attempt", parentRunId: null };
+  const state = { turn: { ...run, workspaceKey: workspace }, run: { identity: run, status: "running" }, events: [
+    { type: "tool.completed", sequence: 0, run, status: "succeeded", presentation: { toolName: "read_file" },
+      evidence: [{ kind: "source", target: "sample.js", version }] },
+  ] };
+  const script = [
+    "const fs = require('fs');",
+    "if (fs.existsSync('generated')) process.exit(2);",
+    "fs.writeFileSync('generated', 'only in this run');",
+    "console.log(require('./sample') * factor);",
+  ].join("\n");
+  const common = { description: request.description, command: request.command };
+  const args = { ...common, files: [{ path: "probe.js", content: script }], sources: ["sample.js"], expected_stdout: request.expectedStdout };
+  const initial = bindIsolatedTestRequest(state, args);
+  const once = buildShellPermissionApproval(await isolatedTestPreflight(workspace, initial), "once");
+  const failed = verifyIsolatedTestOutput(await runIsolatedTest(workspace, initial, once, signal), initial, once);
+  assert.equal(failed.outcome, "process_failed");
+  assert.equal(failed.cleanup.verified, true);
+  const fixtureId = isolatedFixtureId(workspace, run, initial);
+  const toolName = "run_isolated_test";
+  state.events.push({ type: "command.scheduled", sequence: 1, run, command: { run, kind: "execute_tool",
+    idempotencyKey: "probe", payload: { toolName, arguments: args } } },
+  { type: "tool.completed", sequence: 2, run, idempotencyKey: "probe", status: "failed", evidence: [],
+    presentation: { toolName }, isolatedTest: { ...failed, fixtureId } });
+  const revised = bindIsolatedTestRequest(JSON.parse(JSON.stringify(state)), { ...common, retry_from: fixtureId,
+    edits: [{ path: "probe.js", search_text: "factor", replace_text: "2" }] });
+  await assert.rejects(runIsolatedTest(workspace, revised, once, signal), /APPROVAL_REQUIRED/);
+  const second = buildShellPermissionApproval(await isolatedTestPreflight(workspace, revised), "once");
+  const fixed = verifyIsolatedTestOutput(await runIsolatedTest(workspace, revised, second, signal), revised, second);
+  assert.equal(fixed.outcome, "output_matched");
+  assert.equal(fixed.cleanup.verified, true);
+  assert.equal(await fs.readFile(path.join(workspace, "sample.js"), "utf8"), source);
+  for (const file of ["generated", "probe.js"]) assert.equal((await fs.readdir(workspace)).includes(file), false);
+});

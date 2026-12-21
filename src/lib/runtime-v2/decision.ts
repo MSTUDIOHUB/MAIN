@@ -10,10 +10,11 @@ import { nextRuntimeV2UnityRepairStep } from "./unityRepairLoop";
 import { isRuntimeV2EditorDiagnosticRepair } from "./editorConsoleEvidence";
 import { nextRuntimeV2UnityPlayModeValidation } from "./unityPlayMode";
 import { runtimeV2NovelExecutionObservationSequences } from "./executionObservationProgress";
+import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "./turnTaskReceipt";
 import { analyzeValidationCommand } from "../validationContract";
 import { deriveReadOnlyRecoveryWindow } from "./readOnlyProgress";
 import { exhaustedRuntimeV2ResultKind, unresolvedRuntimeV2WebAnswer } from "./completion";
-import { runtimeV2ProviderAnswerText } from "./providerAnswer";
+import { isRuntimeV2ProviderAnswerHandoff, runtimeV2ProviderAnswerText } from "./providerAnswer";
 import { RUNTIME_V2_PROVIDER_VISIBLE_TEXT_LIMIT, type RuntimeV2Command, type RuntimeV2ExecutionValidationAuthority, type RuntimeV2ResultKind } from "./contracts";
 import type { RuntimeV2Event } from "./events";
 import { boundedCommand, makeCommand } from "./decisionCommand";
@@ -231,17 +232,32 @@ function providerToolCallProgress(
   events: readonly RuntimeV2Event[],
   novelSequences: ReadonlySet<number>,
 ) {
-  const ids = new Map<string, string>();
-  const outcomes = new Map<string, "progress" | "tool_execution_failed" | "non_novel_evidence">();
+  const calls = new Map<string, RuntimeV2Command>();
+  const outcomes = new Map<string, "progress" | "checklist_updated" | "tool_execution_failed" | "non_novel_evidence">();
+  let latestProgress = -1;
+  let progressAtRequest = -1;
+  let reportedThrough = -1;
   for (const event of events) {
+    if (event.type === "run.started" || event.type === "run.resumed") reportedThrough = event.sequence;
+    if (novelSequences.has(event.sequence)) latestProgress = event.sequence;
     if (event.type === "command.scheduled") {
-      const id = String(event.command.payload.toolCallId || "").trim();
-      if (id) ids.set(event.command.idempotencyKey, id);
+      // A checklist can reflect evidence available at the decision, never
+      // a result from another call proposed in that same batch.
+      if (event.command.kind === "request_model") progressAtRequest = latestProgress;
+      if (event.command.payload.toolCallId) calls.set(event.command.idempotencyKey, event.command);
       continue;
     }
     if (event.type !== "tool.completed" && event.type !== "validation.completed") continue;
-    const id = ids.get(event.idempotencyKey);
+    const command = calls.get(event.idempotencyKey);
+    const id = String(command?.payload.toolCallId || "").trim();
     if (!id || outcomes.get(id) === "progress") continue;
+    if (command?.kind === "execute_tool" && command.payload.toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME &&
+        event.type === "tool.completed" && event.status === "succeeded" && event.receiptOrigin !== "replayed" &&
+        progressAtRequest > reportedThrough) {
+      reportedThrough = progressAtRequest;
+      outcomes.set(id, "checklist_updated");
+      continue;
+    }
     const settled = event.type === "tool.completed" ? event.status === "succeeded" : hasRuntimeV2ValidationVerdict(event);
     outcomes.set(id, novelSequences.has(event.sequence) ? "progress"
       : settled ? "non_novel_evidence" : "tool_execution_failed");
@@ -277,6 +293,10 @@ export function deriveRuntimeV2ProviderRecoveryWindow(
         diagnostic.code === "repeated_action_rejected"
       );
       const outcomes = event.result.toolCalls.map(call => toolCallProgress.get(call.id));
+      // Recording new work in a standalone checklist neither adds to the
+      // recovery window nor clears a prior failure or its stall deadline.
+      if (executableProgressRequired && outcomes.length === 1 && outcomes[0] === "checklist_updated" &&
+          !event.result.diagnostics.length && !event.result.actionReceipts?.length) continue;
       const noProgress = outcomes.length > 0 && outcomes.every(outcome => outcome && outcome !== "progress");
       const answerText = runtimeV2ProviderAnswerText(state, event);
       const nonActionable =
@@ -321,7 +341,7 @@ export function deriveRuntimeV2ProviderRecoveryWindow(
       event.type === "work_plan.approved" ||
       event.type === "work_plan.invalidated" ||
       (event.type === "subagent.completed" && novelSequences.has(event.sequence)) ||
-      event.type === "subagent.handoff_applied" ||
+      (event.type === "subagent.handoff_applied" && !isRuntimeV2ProviderAnswerHandoff(event, state.events)) ||
       event.type === "run.started" || event.type === "run.resumed"
     ) {
       break;

@@ -1,4 +1,5 @@
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
+import { compilerHandoffStatus } from "./executionCompilerHandoff";
 import { createTerminalCredentialProjection, projectTerminalCredentialModelMessages } from "../../lib/terminalCredentialHistory";
 import { boundReadOnlyHistory } from "./readOnlyHistory";
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
@@ -22,7 +23,8 @@ import {
   streamChatCompletion,
   type OpenAiToolChoice,
 } from "../../lib/streaming";
-import { runtimeV2ExecutionEditorGuidance } from "./executionEditorGuidance";
+import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
+import { runtimeV2UnityRouteGuidance, runtimeV2ExecutionEditorGuidance } from "./executionEditorGuidance";
 import { runtimeV2UnityCompilerDecision } from "../../lib/runtime-v2/unityRepairLoop";
 import { runtimeV2GameViewRequestContext, withRuntimeV2GameViewFallback } from "./executionUnityGameView";
 import type { ToolDefinition } from "../../lib/toolSchemas";
@@ -110,6 +112,7 @@ type RuntimeV2ProviderRequestResult = RuntimeV2NormalizedProviderResult & {
   /** Consumed by the provider port after it admits the normalized tool call. */
   readonly reasoningActionScope?: string;
   readonly canConcludeWithProse?: boolean;
+  readonly canReportPartial?: boolean;
   /** Process-local next-request budget snapshot used to size admitted tool batches. */
   readonly nextRequestReadBudget?: RuntimeV2NextRequestReadBudgetContext;
 };
@@ -121,8 +124,12 @@ export async function requestRuntimeV2ProviderOnce(
   let deferred = false;
   try {
     const result = await withRuntimeV2GameViewFallback(input.ports, input.command, input.signal, () => performRuntimeV2ProviderRequest(input, activity));
+    // Keep streamed text until the command commits its presentation decision.
+    // Only admission can say why a reply was withheld.
+    const awaitingAdmission = (input.command.payload.mode === "execute" || input.command.payload.mode === "validate") &&
+      !result.canConcludeWithProse && !result.toolCalls.length && !result.diagnostics.length && result.visibleText?.trim();
     if (input.deferPresentationCleanup && !input.signal.aborted && !input.textEnvelope &&
-        runtimeV2PublicProgressCommentary(result)) {
+        (awaitingAdmission || runtimeV2PublicProgressCommentary(result))) {
       input.deferPresentationCleanup(activity.finish);
       deferred = true;
     }
@@ -223,7 +230,12 @@ async function performRuntimeV2ProviderRequest(
   const canConcludeWithProse = canRuntimeV2RequestConcludeWithProse({
     aggregate, requestMode, readOnly: readOnly || input.command.payload.readOnly === true,
   });
-  const canReportValidation = (requestMode === "validate" || requestMode === "execute") && canConcludeWithProse;
+  const executing = requestMode === "validate" || requestMode === "execute";
+  // Allow a report without forcing one more tool. Keep normal acceptance
+  // closed until the runner checks the response against the latest ledger.
+  const canReportPartial = !!(executing && !canConcludeWithProse && aggregate && !editorRepair &&
+    compilerHandoffStatus(aggregate, true)?.delivered && !projectFiniteValidationCommands(input.ports, aggregate).length);
+  const canReportValidation = executing && (canConcludeWithProse || canReportPartial);
   const structuredActionRequired = !readOnly && !canReportValidation && (
     trailingRepetitionFeedback ||
     !!actionWindow ||
@@ -282,13 +294,16 @@ async function performRuntimeV2ProviderRequest(
     aggregate,
     preferredValidation,
     approvedPlan,
-    editorInstruction: editorGuidance.instruction,
+    editorInstruction: [editorGuidance.instruction, runtimeV2UnityRouteGuidance(
+      aggregate, toolNames, runtimeV2WorkspaceMcpSnapshot(input.ports), input.ports.context.runWorkspace,
+    )].filter(Boolean).join("\n"),
     editorDiagnosticRepair: editorRepair,
     projectValidationReceipt,
     executionContract,
     executionContractAdvance,
     validationCorrection,
     canReportValidation,
+    canReportPartial,
     projectValidationCommands,
     phaseLanguage: input.ports.context.phaseLanguage,
     gameViewInstruction: gameView.instruction,
@@ -479,7 +494,7 @@ async function performRuntimeV2ProviderRequest(
     input.live.latestProviderRequestSkillGuidanceWindows = [];
     return { ...input.preparedRead, nextRequestReadBudget };
   }
-  const requestTokenBudget = Math.max(2_048, Math.ceil(approximateMessageChars / 4) + maxOutputTokens);
+  const requestTokenBudget = Math.max(2_048, estimatedInputTokens + maxOutputTokens);
   const logRequestTiming = runtimeV2ProviderTimingLogger(input.command, input.textEnvelope, input.ports.logStoreEvent);
   activity.setContext(buildCapsuleModelActivityContext({
     aggregate,
@@ -490,7 +505,7 @@ async function performRuntimeV2ProviderRequest(
   }));
   activity.setResponseCapabilities({
     canCallTools: providerTools.length > 0,
-    canConcludeWithProse,
+    canConcludeWithProse: canConcludeWithProse || canReportPartial,
   });
   activity.acquiringLane();
   const laneStartedAt = Date.now();
@@ -582,7 +597,8 @@ async function performRuntimeV2ProviderRequest(
       activity.preparing();
       reasoningFallbackApplied = true;
       const partialToolCall = result.streamDiagnostics?.firstToolElapsedMs != null;
-      const reasoningOnly = !!result.reasoningContent?.trim() && !partialToolCall &&
+      const reasoningOnly = (!!result.reasoningContent?.trim() || result.clientStopReason === "reasoning_only_timeout" ||
+        result.clientStopReason === "reasoning_char_limit") && !partialToolCall &&
         !(result.actionableContent || result.semanticContent || result.content).trim();
       if (reasoningOnly) {
         input.live.consecutiveReasoningTruncations += 1;
@@ -617,7 +633,7 @@ async function performRuntimeV2ProviderRequest(
       );
       const truncatedVisibleText = result.semanticContent || streamedText;
       streamedText = "";
-      const recoveryRequiresAction = !toolsClosed && (structuredActionRequired || !canConcludeWithProse);
+      const recoveryRequiresAction = !toolsClosed && (structuredActionRequired || !canConcludeWithProse && !canReportPartial);
       const recoveryHistoryStart = input.live.messages.length;
       appendRuntimeV2ProviderFeedbackHistory(input.live, {
         visibleText: truncatedVisibleText,
@@ -731,6 +747,10 @@ async function performRuntimeV2ProviderRequest(
   const providerResult = result.providerAssistantReplay && !outputTruncated
     ? { ...normalized, providerAssistantReplay: result.providerAssistantReplay }
     : normalized;
+  if (!input.signal.aborted && !normalized.diagnostics.length &&
+      (normalized.toolCalls.length || (!canConcludeWithProse && normalized.visibleText?.trim()))) {
+    void input.ports.context.contextBudgetRefresh?.afterResponse(state.config);
+  }
   input.ports.logStoreEvent("runtime_v2_provider_normalized_shape", {
     turnId: input.command.run.turnId, runId: input.command.run.runId,
     mode: input.command.payload.mode,
@@ -742,6 +762,7 @@ async function performRuntimeV2ProviderRequest(
   return {
     ...providerResult,
     canConcludeWithProse,
+    canReportPartial,
     ...(carryReasoningFallback && normalized.toolCalls.length > 0 && !normalized.diagnostics.length
       ? { reasoningActionScope }
       : {}),

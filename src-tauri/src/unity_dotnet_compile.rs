@@ -278,7 +278,23 @@ pub(super) fn verify(
     canceled: &AtomicBool,
 ) -> Result<Value, String> {
     inspect_editor_check_permission_in_roots(workspace, root, OPERATION)?;
-    let assemblies = snapshot(root, editor, targets, deadline, canceled)?;
+    let assemblies = match snapshot(root, editor, targets, deadline, canceled) {
+        Ok(assemblies) => assemblies,
+        Err(project::InputError::MissingPackage {
+            message,
+            assembly,
+            package,
+            reference,
+        }) => {
+            // A package absent from a readable lock is a configuration fact.
+            // Never discard the reference or claim that Roslyn ran.
+            return Ok(json!({
+                "status": "unavailable", "message": message,
+                "missingPackage": { "assembly": assembly, "package": package, "reference": reference }
+            }));
+        }
+        Err(error) => return Err(error.into()),
+    };
     let dir = tempfile::tempdir().map_err(|_| STAGING)?;
     let temp = dir.path().canonicalize().map_err(|_| STAGING)?;
     let mut check = Check {
@@ -487,6 +503,263 @@ mod tests {
         }
     }
 
+    const RESOLUTION: &str = "Library/PackageManager/projectResolution.json";
+    const LOCK: &str = "Packages/packages-lock.json";
+    const PACKAGE: &str = "Library/PackageCache/com.example.sky@ab12cd34ef56";
+    const CORE: &str = "Runtime/Managed/System.Private.CoreLib.dll";
+
+    fn package_fixture(root: &Path) -> Value {
+        fixture(root);
+        let package = root.join(PACKAGE);
+        let old = format!("Library/PackageCache/com.example.sky@000000000000/{CORE}");
+        fs::write(
+            root.join("Weather.csproj"),
+            METADATA.replace("Library/Core.dll", &old),
+        )
+        .unwrap();
+        fs::create_dir_all(package.join("Runtime/Managed")).unwrap();
+        fs::create_dir_all(root.join("Library/PackageManager")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        let resolution = json!({
+            "context": {
+                "projectPath": compiler_path(&root.join("Packages")),
+                "unityVersion": "6000.8.1f1"
+            },
+            "outputs": {"com.example.sky@1.2.3": {
+                "name": "com.example.sky", "version": "1.2.3", "source": "registry",
+                "resolvedPath": compiler_path(&package),
+                "fingerprint": "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
+            }}
+        });
+        let lock = json!({"dependencies": {"com.example.sky": {
+            "version": "1.2.3", "source": "registry", "depth": 0, "dependencies": {}
+        }}});
+        fs::write(root.join(RESOLUTION), resolution.to_string()).unwrap();
+        fs::write(root.join(LOCK), lock.to_string()).unwrap();
+        fs::write(
+            root.join("Packages/manifest.json"),
+            r#"{"dependencies":{"com.example.sky":"1.2.3"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"com.example.sky","version":"1.2.3"}"#,
+        )
+        .unwrap();
+        resolution
+    }
+
+    fn package_snapshot(root: &Path) -> Result<Vec<Assembly>, String> {
+        let editor = ProjectEditor::read(root).unwrap().unwrap();
+        snapshot(root, &editor, &[], u64::MAX, &AtomicBool::new(false)).map_err(Into::into)
+    }
+
+    fn assert_reference_unavailable(root: &Path) {
+        let message = package_snapshot(root)
+            .err()
+            .expect("reference must be rejected");
+        assert!(
+            message.starts_with("DOTNET_REFERENCE_UNAVAILABLE:"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn removed_package_and_unrelated_cache_files_do_not_supply_a_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut resolution = package_fixture(&root);
+        fs::write(root.join(PACKAGE).join(CORE), "leftover").unwrap();
+        fs::write(root.join(LOCK), r#"{"dependencies":{}}"#).unwrap();
+        resolution["outputs"] = json!({});
+        fs::write(root.join(RESOLUTION), resolution.to_string()).unwrap();
+        let reason = package_snapshot(&root).err().unwrap();
+        assert!(reason.starts_with("DOTNET_REFERENCE_UNAVAILABLE:"));
+        assert!(reason.contains("com.example.sky"), "{reason}");
+        assert!(reason.contains("System.Private.CoreLib.dll"), "{reason}");
+        assert!(!reason.contains(root.to_str().unwrap()));
+        let editor = ProjectEditor::read(&root).unwrap().unwrap();
+        let check = || {
+            verify(
+                &root,
+                &root,
+                &editor,
+                &[],
+                u64::MAX,
+                &AtomicBool::new(false),
+            )
+        };
+        let result = check().unwrap();
+        assert_eq!(result["status"], "unavailable");
+        assert_eq!(
+            result["missingPackage"],
+            json!({
+                "assembly": "Weather",
+                "package": "com.example.sky",
+                "reference": "System.Private.CoreLib.dll"
+            })
+        );
+        fs::write(root.join(LOCK), "invalid").unwrap();
+        assert!(check()
+            .unwrap_err()
+            .starts_with("DOTNET_REFERENCE_UNAVAILABLE:"));
+    }
+
+    #[test]
+    #[ignore = "requires a locally installed .NET SDK"]
+    fn stale_package_hint_requires_one_consistent_package_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let resolution = package_fixture(&root);
+        fs::copy(installed_core(&root), root.join(PACKAGE).join(CORE)).unwrap();
+        package_snapshot(&root).unwrap();
+
+        for (path, from, to) in [
+            (root.join("Packages/manifest.json"), "1.2.3", "1.2.4"),
+            (
+                root.join("Packages/manifest.json"),
+                "com.example.sky",
+                "com.example.other",
+            ),
+            (root.join(LOCK), "1.2.3", "2.0.0"),
+            (root.join(LOCK), "com.example.sky", "com.example.other"),
+            (root.join(LOCK), "registry", "git"),
+            (root.join(PACKAGE).join("package.json"), "1.2.3", "2.0.0"),
+            (root.join(RESOLUTION), "6000.8.1f1", "6000.7.0f1"),
+            (
+                root.join(RESOLUTION),
+                "ab12cd34ef56ab12",
+                "fe65dc43ba21ba12",
+            ),
+            (
+                root.join("Weather.csproj"),
+                r#"Include="System.Private.CoreLib""#,
+                r#"Include="Other.Assembly""#,
+            ),
+        ] {
+            let original = fs::read_to_string(&path).unwrap();
+            fs::write(&path, original.replace(from, to)).unwrap();
+            assert_reference_unavailable(&root);
+            fs::write(path, original).unwrap();
+        }
+
+        let mut conflict = resolution.clone();
+        let mut second = resolution["outputs"]["com.example.sky@1.2.3"].clone();
+        second["version"] = json!("1.3.0");
+        conflict["outputs"]["com.example.sky@1.3.0"] = second;
+        fs::write(root.join(RESOLUTION), conflict.to_string()).unwrap();
+        assert_reference_unavailable(&root);
+        fs::remove_file(root.join(RESOLUTION)).unwrap();
+        assert_reference_unavailable(&root);
+    }
+
+    #[test]
+    #[ignore = "requires a locally installed .NET SDK"]
+    fn resolved_package_must_remain_inside_its_project_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let root = workspace.join("Project");
+        let mut resolution = package_fixture(&root);
+        let package = root.join(PACKAGE);
+        fs::copy(installed_core(&workspace), package.join(CORE)).unwrap();
+        package_snapshot(&root).unwrap();
+        let outside = workspace.join(PACKAGE);
+        fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        fs::rename(&package, &outside).unwrap();
+        resolution["outputs"]["com.example.sky@1.2.3"]["resolvedPath"] =
+            json!(compiler_path(&outside));
+        fs::write(root.join(RESOLUTION), resolution.to_string()).unwrap();
+        assert_reference_unavailable(&root);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &package).unwrap();
+            resolution["outputs"]["com.example.sky@1.2.3"]["resolvedPath"] = json!(&package);
+            fs::write(root.join(RESOLUTION), resolution.to_string()).unwrap();
+            assert_reference_unavailable(&root);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a locally installed .NET SDK"]
+    fn stale_package_hint_checks_subpath_assembly_identity_and_input_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut resolution = package_fixture(&root);
+        let core = installed_core(&root);
+        let package = root.join(PACKAGE);
+        let dll = package.join(CORE);
+        fs::copy(&core, &dll).unwrap();
+        let before = package_snapshot(&root).unwrap();
+        assert_eq!(before[0].references.keys().collect::<Vec<_>>(), [&dll]);
+
+        // Two snapshots of the same path must disagree when the package
+        // identity changes, even if the DLL bytes and timestamp match.
+        resolution["outputs"]["com.example.sky@1.2.3"]["fingerprint"] =
+            json!("ab12cd34ef56ab12cd34ef56ab12cd34ef56ffff");
+        fs::write(root.join(RESOLUTION), resolution.to_string()).unwrap();
+        let after = package_snapshot(&root).unwrap();
+        assert!(before != after);
+        assert_eq!(before[0].references, after[0].references);
+        // The same filename elsewhere in this package does not satisfy the hint.
+        fs::rename(&dll, package.join("System.Private.CoreLib.dll")).unwrap();
+        assert_reference_unavailable(&root);
+        // Nor does a real managed DLL renamed to match the HintPath.
+        fs::copy(core.with_file_name("System.Console.dll"), &dll).unwrap();
+        assert_reference_unavailable(&root);
+    }
+
+    fn installed_core(workspace: &Path) -> PathBuf {
+        let host = sdk(workspace).unwrap().host;
+        fs::read_dir(host.parent().unwrap().join("shared/Microsoft.NETCore.App"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path().join("System.Private.CoreLib.dll"))
+            .find(|path| path.is_file())
+            .unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires a locally installed .NET SDK"]
+    fn offline_roslyn_requires_and_uses_the_current_package_dll() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        package_fixture(&root);
+        let project = fs::read(root.join("Weather.csproj")).unwrap();
+        let dll = root.join(PACKAGE).join(CORE);
+        fs::copy(installed_core(&root), &dll).unwrap();
+        let editor = ProjectEditor::read(&root).unwrap().unwrap();
+        let check = || {
+            verify(
+                &root,
+                &root,
+                &editor,
+                &[],
+                u64::MAX,
+                &AtomicBool::new(false),
+            )
+        };
+        let failed = check().unwrap();
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert_eq!(failed["diagnostics"][0]["code"], "CS0029");
+        assert_eq!(
+            failed["diagnostics"][0]["file"],
+            "Assets/Extension/Sensor.cs"
+        );
+        fs::write(
+            root.join("Assets/Extension/Sensor.cs"),
+            "public class Sensor {}",
+        )
+        .unwrap();
+        let passed = check().unwrap();
+        assert_eq!(passed["status"], "passed", "{passed}");
+        assert_eq!(passed["errorCount"], 0);
+        assert_eq!(fs::read(root.join("Weather.csproj")).unwrap(), project);
+        fs::remove_file(&dll).unwrap();
+        assert!(check()
+            .unwrap_err()
+            .starts_with("DOTNET_REFERENCE_UNAVAILABLE:"));
+    }
+
     #[test]
     #[ignore = "requires a locally installed .NET SDK"]
     fn offline_roslyn_checks_versioned_sources_without_evaluating_the_project() {
@@ -494,14 +767,7 @@ mod tests {
         let workspace = dir.path().canonicalize().unwrap();
         let root = workspace.join("Nested");
         fixture(&root);
-        let host = sdk(&workspace).unwrap().host;
-        let core = fs::read_dir(host.parent().unwrap().join("shared/Microsoft.NETCore.App"))
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.path().join("System.Private.CoreLib.dll"))
-            .find(|path| path.is_file())
-            .unwrap();
-        fs::copy(core, root.join("Library/Core.dll")).unwrap();
+        fs::copy(installed_core(&workspace), root.join("Library/Core.dll")).unwrap();
         let target = "Nested/Assets/Sky/Radar.cs";
         let hinted = "Nested/Assets/Extension/Sensor.cs";
         let verify = || {

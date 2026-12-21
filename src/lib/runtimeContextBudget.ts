@@ -59,7 +59,7 @@ export interface OpenAiLocalModelCapability {
   readonly preserveAssistantReasoning: boolean | null;
 }
 
-interface RuntimeContextConfigLike {
+export interface RuntimeContextConfigLike {
   readonly activeProfile?: string;
   readonly local?: {
     readonly provider?: string;
@@ -70,7 +70,7 @@ interface RuntimeContextConfigLike {
   };
 }
 
-interface RuntimeContextBudgetDependencies {
+export interface RuntimeContextBudgetDependencies {
   readonly getSystemMemory?: () => Promise<SystemMemoryInfo>;
   readonly requestJson?: (
     url: string,
@@ -642,12 +642,13 @@ function localProviderCapabilityReader(
 }
 
 /**
- * Resolve one Run-level budget. Failure to inspect optional provider or
- * memory metadata falls back to the configured limit; it never blocks a Turn.
+ * Admission may fall back to configuration. Refreshing the same local model
+ * needs positive evidence of both loaded capacity and available memory.
  */
 export async function resolveRuntimeContextBudget(
   config: RuntimeContextConfigLike,
   dependencies: RuntimeContextBudgetDependencies = {},
+  refreshFrom?: RuntimeContextBudget,
 ): Promise<RuntimeContextBudget | null> {
   const local = config.local || {};
   const configuredContextLimit = normalizeConfiguredContextLimit(
@@ -659,7 +660,7 @@ export async function resolveRuntimeContextBudget(
   const endpoint = String(local.endpoint || "").trim();
   const model = String(local.model || "").trim();
   if (!endpoint || !model) {
-    return computeRuntimeContextBudget({
+    return refreshFrom ?? computeRuntimeContextBudget({
       configuredContextLimit,
       providerContextLimit: null,
       modelLoaded: null,
@@ -678,26 +679,24 @@ export async function resolveRuntimeContextBudget(
       requestJson,
     }),
   ]);
+  // A zero sample is real memory pressure. Prefer the exact native value to
+  // the display estimate even when the latter is nonzero.
   const availableMemoryBytes = memory.status === "fulfilled"
-    ? Number(memory.value.available_bytes) ||
-      Number(memory.value.available_gb) * GIB ||
-      null
+    ? memory.value.available_bytes ?? Number(memory.value.available_gb) * GIB
     : null;
-  const modelCapability = capability.status === "fulfilled"
-    ? capability.value
-    : {
-        providerContextLimit: null,
-        providerOutputLimit: null,
-        loaded: null,
-        preserveAssistantReasoning: null,
-      };
+  const modelCapability = capability.status === "fulfilled" ? capability.value : null;
+  if (refreshFrom && (
+    !modelCapability?.loaded || !modelCapability.providerContextLimit ||
+    memory.status !== "fulfilled" || !Number.isFinite(availableMemoryBytes) ||
+    memory.value.pressure_level === "critical" || memory.value.pressure_level === "warning"
+  )) return refreshFrom;
   return computeRuntimeContextBudget({
     configuredContextLimit,
-    providerContextLimit: modelCapability.providerContextLimit,
-    providerOutputLimit: modelCapability.providerOutputLimit,
-    modelLoaded: modelCapability.loaded,
+    providerContextLimit: modelCapability?.providerContextLimit ?? null,
+    providerOutputLimit: modelCapability?.providerOutputLimit ?? refreshFrom?.providerOutputLimit,
+    modelLoaded: modelCapability?.loaded ?? null,
     preserveAssistantReasoning:
-      modelCapability.preserveAssistantReasoning,
+      modelCapability?.preserveAssistantReasoning ?? refreshFrom?.preserveAssistantReasoning,
     availableMemoryBytes,
   });
 }

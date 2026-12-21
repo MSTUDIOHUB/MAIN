@@ -1,0 +1,84 @@
+/* The web bundle has no Tailwind. Scope the desktop card's layout to the
+   transcript and follow the ChatArea gutter at the current column width. */
+.timeline .turn-tasks {
+  margin-inline-start: var(--agent-offset);
+  container-type: inline-size;
+  font-variant-numeric: tabular-nums;
+  color: var(--surface-text);
+  font-size: 12px;
+}
+.turn-tasks .turn-process-font-scope {
+  overflow: hidden;
+  border: 1px solid var(--surface-border);
+  border-radius: 12px;
+  background: var(--surface-1);
+}
+.turn-tasks button {
+  display: flex;
+  width: 100%;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+  text-align: start;
+  font-size: 12.5px;
+  color: var(--surface-text-strong);
+}
+.turn-tasks button > div:first-child { display: flex; flex: 1 1 auto; align-items: center; gap: 8px; }
+.turn-tasks button > div:first-child > span {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  column-gap: 8px;
+  font-weight: 600;
+}
+.turn-tasks button span > span { font-size: 11.5px; font-weight: 400; color: var(--surface-text-muted); }
+.turn-tasks button svg:first-child { width: 14px; height: 14px; flex: none; color: var(--surface-text-muted); }
+.turn-tasks button > div:last-child { flex: none; }
+.turn-tasks button div[aria-hidden] {
+  background: var(--surface-3);
+  border-radius: 10px;
+  height: 6px;
+  width: 96px;
+}
+.turn-tasks .theme-plan-progress {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(to right, var(--accent), var(--accent-light));
+}
+.turn-tasks [data-task-status] {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--surface-border-soft);
+  line-height: 20px;
+}
+.turn-tasks [data-task-status] > div { flex: 1; }
+.turn-tasks [data-task-status] > span { color: var(--surface-text-muted); flex: none; font-size: 11px; }
+.turn-tasks [data-task-status] > span:first-of-type { color: var(--surface-text-subtle); font-size: 11.5px; }
+.turn-tasks [data-task-status=pending] > div { color: var(--surface-text-muted); }
+.turn-tasks [data-task-status=in_progress] > div > div:first-child { font-weight: 600; color: var(--surface-text-strong); }
+.turn-tasks [data-task-status] > div > div + div { margin-top: 2px; font-size: 10.5px; color: var(--amber); line-height: 16px; }
+.turn-tasks [data-task-status] .text-\[\#93c5fd\] { color: var(--accent-light); }
+.turn-tasks [data-hex-status] { flex: none; color: var(--accent-light); width: 15px; height: 18px; margin-top: 2px; }
+.turn-tasks button [data-hex-status] { width: 16px; height: 19px; margin-top: 0; }
+.turn-tasks [data-hex-status=pending] { opacity: .65; }
+.turn-tasks [data-hex-status=blocked] { color: var(--amber); }
+.turn-tasks [data-hex-status=failed] { color: var(--red); }
+.turn-tasks [data-hex-status=in_progress] { filter: drop-shadow(0 0 6px var(--accent-subtle)); }
+@media (prefers-reduced-motion:no-preference) {
+  .turn-tasks .theme-plan-progress { transition: width .2s; }
+  .turn-tasks .animate-pulse { animation: timeline-pulse 1.5s ease-in-out infinite; }
+}
+@media (pointer:coarse) {
+  .turn-tasks button { min-height: 44px; }
+}
+@container (max-width: 530px) {
+  .turn-tasks button div[aria-hidden] { width: 64px; }
+}
+@container (max-width: 360px) {
+  .turn-tasks button, .turn-tasks [data-task-status] { padding-inline: 10px; gap: 6px; }
+  .turn-tasks button > div:last-child, .turn-tasks button div[aria-hidden] { width: 100%; }
+  .turn-tasks [data-task-status] > span:last-child { flex-shrink: 1; max-width: 35%; }
+}

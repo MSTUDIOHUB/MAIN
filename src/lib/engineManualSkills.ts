@@ -1,8 +1,6 @@
 import type { SkillCatalogEntry } from "./agentSkills";
-import { engineManualFamilyId } from "./engineManualDetails";
-
-export type EngineManualFamilyId = "unity6" | "tuanjie" | "ue6_verse" | "godot";
-export type EngineManualPresetId = EngineManualFamilyId | `${"unity" | "godot" | "tuanjie"}-${number}.${number}`;
+import { engineManualFamilyId, type EngineManualFamilyId, type EngineManualPresetId } from "./engineManualDetails";
+export type { EngineManualFamilyId, EngineManualPresetId } from "./engineManualDetails";
 
 interface BuiltinEngineSkillSpec {
   readonly presetId: EngineManualPresetId;

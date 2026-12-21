@@ -9,7 +9,7 @@ import {
   executeRuntimeV2ProviderWithDeadline,
 } from "./executionProviderDeadline";
 import {
-  rememberRuntimeV2ProviderResult,
+  recordLiveRuntimeV2ProviderResult,
 } from "./executionProviderHistory";
 import {
   requestRuntimeV2ProviderOnce,
@@ -41,6 +41,7 @@ export async function requestRuntimeV2ProviderWithEmptySurface(input: {
   readonly preparedChatAnswer?: RuntimeV2PreparedChatAnswer;
 }): Promise<RuntimeV2NormalizedProviderResult> {
   let result: RuntimeV2NormalizedProviderResult;
+  let reporting: boolean | "partial" | undefined;
   try {
     result = await executeRuntimeV2ProviderWithDeadline({
       ports: input.ports,
@@ -67,7 +68,8 @@ export async function requestRuntimeV2ProviderWithEmptySurface(input: {
           maxOutputTokens: runtimeV2ExecutionProviderOutputTokenLimit(input.command, false, input.ports.context.runtimeContextBudget),
         });
         // Keep process-local request state (including estimators) out of provider.responded.
-        const { reasoningActionScope: _scope, nextRequestReadBudget: _budget, ...response } = await requestRuntimeV2ProviderOnce({
+        const { reasoningActionScope: _scope, nextRequestReadBudget: _budget, canConcludeWithProse: allowed,
+          canReportPartial, ...response } = await requestRuntimeV2ProviderOnce({
           live: input.ports.live,
           ports: input.ports,
           command: input.command,
@@ -77,6 +79,7 @@ export async function requestRuntimeV2ProviderWithEmptySurface(input: {
           signal: request.signal,
           timeoutMs: request.timeoutMs,
         });
+        reporting = canReportPartial ? "partial" : allowed;
         return response;
       },
     });
@@ -101,6 +104,5 @@ export async function requestRuntimeV2ProviderWithEmptySurface(input: {
       () => input.ports.nextId("provider-tool-call"),
     ),
   };
-  rememberRuntimeV2ProviderResult(input.ports, result, input.command, []);
-  return result;
+  return recordLiveRuntimeV2ProviderResult(input.ports, input.command, result, [], null, reporting);
 }

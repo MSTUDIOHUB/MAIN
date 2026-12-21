@@ -4,6 +4,7 @@ import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
 const runtime = load("src/lib/runtime-v2/index.ts");
+const { turnValidationSummary } = load("src/lib/chat/turnValidationSummary.ts");
 const outcome = load("src/store/runtimeV2/executionOutcome.ts");
 const compiler = load("src/lib/runtime-v2/unityCompilation.ts");
 const controllerRecovery = load("src/lib/runtime-v2/controllerRecovery.ts");
@@ -292,6 +293,7 @@ test("the first cancellation projection explains why a ready contract validator 
   f.append("run.aborted", { reason: "user_cancelled" });
   const projection = runtime.buildRuntimeV2FinalProjection(f.state, "final", "canceled", "user_cancelled", undefined, "en");
   assert.match(projection.markdown, /0\/1 required completed; reason: canceled by user before validation ran/);
+  assert.match(turnValidationSummary(f.state, "zh").label, /必需检查未执行/);
   assert.equal(f.state.terminalOutcome, null, "the markdown is built before run.completed");
 });
 
@@ -307,6 +309,7 @@ test("a stale validation authority digest cannot improve the terminal contract c
   assert.equal(facts.automatedValidations.requiredCount, 1);
   assert.equal(facts.automatedValidations.passedRequiredCount, 0);
   assert.equal(facts.automatedValidations.missingRequiredCount, 1);
+  assert.match(turnValidationSummary(f.state, "zh").label, /待验证（必需检查已通过 0\/1）/);
   assert.equal(facts.allDeliveredAndVerified, false);
 });
 
@@ -321,6 +324,8 @@ test("a skipped contract check leaves the next decision open", () => {
     passed: false, evidence: [], failureKind: "not_executed", failureReasonCode: "provider_batch_predecessor_failed",
   });
   assert.equal(f.terminal(), null, "an unexecuted validator does not prove that validation is impossible");
+  assert.equal(turnValidationSummary(f.state, "zh").compact, "待验证");
+  assert.match(turnValidationSummary(f.state, "en").label, /Required checks not run/);
   assert.equal(runtime.decideNextCommands(f.state)[0].kind, "request_model", "do not replay a skipped command automatically");
   f.finishValidation(f.submitTool("run_command", { command: validator }), true);
   assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), true);

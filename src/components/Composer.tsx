@@ -11,17 +11,16 @@ import KnowledgePicker from "./KnowledgePicker";
 import { getKnowledgePickerSession, applyKnowledgePickerSelection } from "../lib/knowledgePicker";
 import { knowledgeReferenceIdentity, type KnowledgeReference } from "../lib/knowledgeReferences";
 import { GLOBAL_CHAT_KEY, resolveSessionRuntimeKey, resolveSessionWorkspaceKey } from "../lib/sessionTypes";
-import { getLiveTurnProviderUsage, subscribeTurnProviderUsage, summarizeTurnProviderUsage } from "../lib/providerTokenUsage";
+import { getLiveTurnProviderUsage, selectUsageTurnId, subscribeTurnProviderUsage, summarizeTurnProviderUsage } from "../lib/providerTokenUsage";
 import ToggleSwitch from "./ToggleSwitch";
 import type { ProjectInitReviewPhase } from "./ProjectInitReviewModal";
 import { getAllWorkspaceFiles, fuzzyFilterFiles } from "../utils/fsUtils";
 import { compressImage, getImageFilesFromClipboard, processImageFile } from "../utils/imageUtils";
-import { estimateTokens } from "../lib/contextTrim";
+import { estimateAgentMessagesTokens, estimateDraftTokens } from "../lib/tokenEstimation";
 import { ingestAttachmentBytes } from "../lib/ipc";
 import { useAppStore } from "../store/useAppStore";
 import { getPendingSessionCancellation } from "../store/sessionCancellationBarrier";
 import { useEffectiveThemeMode } from "./useThemePalette";
-import type { AgentMessage, ContentPart } from "../lib/agentMessages";
 import { createWorkspaceFileIndexController } from "../lib/workspaceFileIndex";
 import { getIntentPolicy, getMainIntentShortcuts, getRunIntentCategoryLabel, getRunIntentLabel, parseMainDebugShortcut, parseMainIntentShortcutForMode, resolveComposerIntentSuggestion } from "../lib/runIntent";import {
   classifyAttachment,
@@ -88,40 +87,6 @@ function ContextRing({ percentage, themeMode }: { percentage: number; themeMode:
       />
     </svg>
   );
-}
-
-// ── Token Estimation Helpers ────────────────────────────────────────────
-
-function estimateAgentMessagesTokens(messages: AgentMessage[]): number {
-  let total = 0;
-  const len = messages.length;
-  for (let i = 0; i < len; i++) {
-    const msg = messages[i];
-    const isRecent = i >= len - 4; // Keep recent 4 messages verbatim
-    if (typeof msg.content === "string") {
-      // Tool outputs and long messages in older transcript are micro-compacted by context management
-      if (!isRecent && (msg.role === "tool" || msg.content.includes("FILE_UNCHANGED_STUB") || msg.content.length > 2000)) {
-        total += Math.min(estimateTokens(msg.content), 200);
-      } else {
-        total += estimateTokens(msg.content);
-      }
-    } else if (Array.isArray(msg.content)) {
-      for (const part of msg.content as ContentPart[]) {
-        if (part.type === "text") {
-          if (!isRecent && part.text.length > 2000) {
-            total += Math.min(estimateTokens(part.text), 200);
-          } else {
-            total += estimateTokens(part.text);
-          }
-        } else if (part.type === "image_url") {
-          total += 1000;
-        }
-      }
-    }
-    if (msg.tool_calls) total += estimateTokens(JSON.stringify(msg.tool_calls));
-    total += 10; // role + formatting overhead
-  }
-  return total;
 }
 
 function getSlashSession(value: string, cursorPos: number): { anchor: number; query: string } | null {
@@ -261,16 +226,7 @@ export default function Composer({
   const contextLimit = useAppStore((s) => s.config.local.contextLimit);
   const language = useAppStore((s) => s.config.language);
   const usageSessionKey = useAppStore((s) => resolveSessionRuntimeKey(s.currentWorkspace, s.currentSessionId));
-  const usageTurnId = useAppStore((s) => {
-    if (s.currentTurnId && s.conversationTurns.some((turn) => turn.id === s.currentTurnId && turn.uiVisibility !== "internal")) {
-      return s.currentTurnId;
-    }
-    for (let index = s.conversationTurns.length - 1; index >= 0; index--) {
-      const turn = s.conversationTurns[index];
-      if (turn.uiVisibility !== "internal") return turn.id;
-    }
-    return null;
-  });
+  const usageTurnId = useAppStore(selectUsageTurnId);
   const usageCheckpoint = useAppStore((s) => usageTurnId ? s.runtimeV2Checkpoints[usageTurnId] : undefined);
   const usageOwner = useMemo(() => usageSessionKey && usageTurnId
     ? { sessionKey: usageSessionKey, turnId: usageTurnId } : null, [usageSessionKey, usageTurnId]);
@@ -694,9 +650,7 @@ export default function Composer({
 
   const currentTokens = useMemo(() => {
     const historyTokens = estimateAgentMessagesTokens(agentMessages);
-    const inputTokens = estimateTokens(debouncedInput);
-    const imageTokens = pendingImages.length * 1000;
-    return historyTokens + inputTokens + imageTokens;
+    return historyTokens + estimateDraftTokens(debouncedInput, pendingImages.length);
   }, [agentMessages, debouncedInput, pendingImages]);
 
   const isCloudProfile = activeProfile === "cloud";

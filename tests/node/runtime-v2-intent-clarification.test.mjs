@@ -93,6 +93,67 @@ test("a semantic operation reaches the model without a second command-spelling i
   }
 });
 
+test("composer Skill selections are separate from the request and cannot supply preflight evidence", () => {
+  const load = createTsModuleLoader();
+  const { buildIntentPreflightPrompt, normalizePreflightResult } = load("src/lib/intentPreflight.ts");
+  const { encodeSkillDraft, decodeSkillDraft } = load("src/lib/skillMentions.ts");
+  const skills = [{ name: "guide.md", reference: "s:12345678" }, { name: "画面 調整", reference: "s:12345678:2" }];
+  const text = "リリース手順を確認してください。\n\nKeep $notes and @reviewer in the text.";
+  const input = encodeSkillDraft(text, skills);
+  const { userPrompt } = buildIntentPreflightPrompt({ input, language: "en", mainModeKey: "main_mode" });
+  assert.deepEqual(JSON.parse(userPrompt), { currentRequest: text, selectedSkills: skills.map(skill => skill.name) });
+  assert.deepEqual(decodeSkillDraft(input), { text, skills });
+  const semantic = { objective: text, workType: "plan", answerFormat: "answer",
+    requiredCapabilities: ["workspace_read"], forbiddenCapabilities: [], approvalRequiredCapabilities: [] };
+  const normalize = proposal => normalizePreflightResult(proposal, "en", undefined, undefined, input);
+  assert.equal(normalize({ semantic, planRequestExcerpt: "guide.md" }).intent, "analyze");
+  const edit = { ...semantic, workType: "implement", requiredCapabilities: ["workspace_write"] };
+  assert.equal(normalize({ semantic: edit, conditionalTargets: ["guide.md"] }).semantic.conditionalTargets, undefined);
+  assert.equal(normalize({ semantic: edit, documentTargets: ["guide.md"] }).semantic.documentTargets, undefined);
+});
+
+test("fallback routing keeps the exact command separate from selected Skills", () => {
+  const load = createTsModuleLoader();
+  const { inferCommandDirective, resolveTurnRunIntent } = load("src/lib/runIntent.ts");
+  const { encodeSkillDraft } = load("src/lib/skillMentions.ts");
+  const text = "npm test";
+  const input = encodeSkillDraft(text, [{ name: "unity-pipeline", reference: "s:12345678" }]);
+  const context = { hasWorkspace: true, mainModeKey: "main_mode", language: "en" };
+  assert.deepEqual(resolveTurnRunIntent(input, context), resolveTurnRunIntent(text, context));
+  assert.deepEqual(inferCommandDirective(input, "execute"), inferCommandDirective(text, "execute"));
+  assert.equal(inferCommandDirective(input, "execute").exactCommand, text);
+});
+
+test("execute admission with Skill selections preserves the task, its limits and any additional requirements", () => {
+  const load = createTsModuleLoader();
+  const { resolveRuntimeV2ObjectiveAdmission: admit } = load("src/store/runtimeV2/submissionContext.ts");
+  const { encodeSkillDraft } = load("src/lib/skillMentions.ts");
+  const skills = [{ name: "use-computer_use", reference: "s:12345678" }, { name: "review", reference: "s:87654321" }];
+  const context = { runtimeRunIntent: "execute", semanticIntent: { workType: "implement" },
+    requiredCapabilities: ["workspace_read", "workspace_write"], capabilityRestrictions: ["network"],
+    approvalRequiredCapabilities: ["workspace_write"] };
+  const text = "Fix the current Unity Console errors!";
+  const marked = encodeSkillDraft(text, skills);
+  const admission = admit(context, marked);
+  assert.deepEqual(admission, admit(context, text));
+  assert.deepEqual(admission.completionRequirement, { kind: "workspace_change", editorDiagnostics: true });
+  assert.deepEqual(admission.capabilityRestrictions, ["network"]);
+  assert.deepEqual(admission.approvalRequiredCapabilities, ["workspace_write"]);
+  assert.equal(admission.desktopValidationRequested, undefined);
+  assert.equal(admit({ ...context, runtimeRunIntent: "analyze" }, marked).completionRequirement, undefined);
+  const extra = "\n\n请同时补充测试，保留 $notes。";
+  const combined = admit(context, marked + extra);
+  assert.equal(combined.completionRequirement.editorDiagnostics, undefined);
+  assert.equal(combined.objective, text + extra);
+  assert.deepEqual(combined.acceptanceCriteria, [{ id: "criterion-user-objective", text: text + extra }]);
+  const inline = text + " " + encodeSkillDraft("", skills);
+  assert.equal(admit(context, inline).objective, inline);
+  const executeAdmission = { objective: "Parent objective", acceptanceCriteria: [{ id: "parent", text: "Parent criterion" }] };
+  const supplied = admit({ ...context, executeAdmission }, marked);
+  assert.equal(supplied.objective, executeAdmission.objective);
+  assert.deepEqual(supplied.acceptanceCriteria, executeAdmission.acceptanceCriteria);
+});
+
 test("unclassified Execute pauses before any operation and persists the clarified command on the same Run", async () => {
   const run = fixture("Do it for me.", { runtimeRunIntent: "execute" });
   assert.equal((await run.run("execute")).outcome.status, "paused");

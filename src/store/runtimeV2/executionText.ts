@@ -57,7 +57,7 @@ export function boundedRuntimeV2ToolContent(
     return formatSourceNavigationForModel(value, Math.min(share, 8_000));
   }
   if (toolName === "read_file" || toolName === "load_skill") return runtimeV2SourceToolContent(value);
-  if (toolName !== "run_command") {
+  if (toolName !== "run_command" && toolName !== "run_isolated_test") {
     return options.maxWindowChars !== undefined
       ? boundedToolContent(value, capWindowShare(12_000, options.maxWindowChars))
       : boundedToolContent(value);
@@ -177,6 +177,6 @@ export function runtimeV2ParallelReadCount(
 ): number {
   return Math.max(
     1,
-    calls.filter((call) => ["read_file", "get_project_skeleton", "get_file_outline", "load_skill", "run_command", "knowledge_search", "knowledge_get_excerpt"].includes(call.name)).length,
+    calls.filter((call) => ["read_file", "get_project_skeleton", "get_file_outline", "load_skill", "run_command", "run_isolated_test", "knowledge_search", "knowledge_get_excerpt"].includes(call.name)).length,
   );
 }

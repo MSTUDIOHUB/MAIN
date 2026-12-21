@@ -47,6 +47,7 @@ const TOOL_ACTIVITY_COPY: Readonly<Record<string, ToolActivityCopy>> = {
   web_search: { zh: "搜索网页", en: "Search web", enLive: "Searching the web" },
   web_fetch: { zh: "读取网页", en: "Read web page", enLive: "Reading web page", target: "host" },
   run_command: RUN_COMMAND,
+  run_isolated_test: { zh: "运行临时测试", en: "Run isolated test", enLive: "Running isolated test" },
   assert_workspace_files: { zh: "检查文件断言", en: "Check file assertions", enLive: "Checking file assertions" },
   unity_compile_project: { zh: "检查 C# 编译", en: "Check C# compilation", enLive: "Checking C# compilation" },
   execute_command: RUN_COMMAND,

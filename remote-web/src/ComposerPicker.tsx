@@ -1,0 +1,149 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import { IconAt, IconBook, IconFile, IconFolder, IconNote } from "../../src/components/Icons";
+import { applyKnowledgePickerSelection, getKnowledgePickerSession } from "../../src/lib/knowledgePicker";
+import { getMainIntentShortcuts } from "../../src/lib/runIntent";
+import type { RemoteSnapshotPayload, RemoteWorkbenchAction, RemoteWorkbenchResult } from "./protocol";
+
+export type Request = (action: RemoteWorkbenchAction) => Promise<RemoteWorkbenchResult>;
+type Selection =
+  | { type: "plan" }
+  | { type: "file"; path: string }
+  | { type: "knowledge"; kbId: string; indexRevision: string; name: string };
+type Choice = { label: string; detail?: string; action: Selection | { type: "folder"; path: string } };
+type Trigger = { token: "/" | "@" | "#"; start: number; end: number; query: string };
+
+function triggerAt(text: string, cursor: number): Trigger | undefined {
+  const knowledge = getKnowledgePickerSession(text, cursor);
+  if (knowledge) return { token: "#", start: knowledge.anchor, end: cursor, query: knowledge.query };
+  const before = text.slice(0, cursor);
+  const match = before.match(/(?:^|\s)([@/])([^\s@#]*)$/u);
+  if (!match) return;
+  return { token: match[1] as Trigger["token"], start: cursor - match[2].length - 1, end: cursor, query: match[2] };
+}
+
+// Only fetch the directory or library the user opened. Filter typed queries locally.
+export function useComposerPicker(
+  snapshot: RemoteSnapshotPayload, request: Request, input: RefObject<HTMLTextAreaElement | null>,
+  onSelect: (selection: Choice["action"], text: string) => void,
+) {
+  const { language, workspace } = snapshot;
+  const zh = language === "zh";
+  const [session, setTrigger] = useState<Trigger & { request: Request }>();
+  const trigger = session?.request === request ? session : undefined;
+  const [directory, setDirectory] = useState(".");
+  const [loaded, setLoaded] = useState<{ entries: Choice[]; error?: string }>();
+  const [index, setIndex] = useState(0);
+  const list = useRef<HTMLDivElement>(null);
+  const token = trigger?.token;
+  const plan = getMainIntentShortcuts(language).find(s => s.intent === "plan");
+  const query = trigger?.query.toLowerCase() ?? "";
+  const choices: Choice[] = token === "/" ? (
+    plan && [plan.command.slice(1), ...plan.aliases].some(name => name.startsWith(query))
+      ? [{ label: plan.command, detail: plan.description, action: { type: "plan" } }] : []
+  ) : loaded?.entries.filter(entry => entry.label.toLowerCase().includes(query)) ?? [];
+  const open = !!token && (token !== "/" || choices.length > 0);
+
+  useEffect(() => {
+    if (token !== "@" && token !== "#") return;
+    let active = true;
+    setLoaded(undefined);
+    request(token === "@" ? { kind: "list", path: directory } : { kind: "knowledge" }).then(result => {
+      if (!active) return;
+      const entries: Choice[] = [];
+      if (result.kind === "list") {
+        for (const f of result.files) {
+          const path = directory === "." ? f.name : directory + "/" + f.name;
+          entries.push({ label: f.name, action: { type: f.directory ? "folder" : "file", path } });
+        }
+      } else if (result.kind === "knowledge") {
+        for (const kb of result.entries) {
+          if (kb.enabled && kb.indexRevision) entries.push({
+            label: kb.name, detail: kb.description,
+            action: { type: "knowledge", kbId: kb.id, indexRevision: kb.indexRevision, name: kb.name },
+          });
+        }
+      }
+      setLoaded({ entries });
+    }).catch(error => {
+      if (active) setLoaded({ entries: [], error: String(error.message ?? error) });
+    });
+    return () => { active = false; };
+  }, [token, directory, request]);
+
+  useLayoutEffect(() => {
+    list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [index, trigger]);
+
+  const close = useCallback(() => {
+    setTrigger(undefined);
+    setLoaded(undefined);
+    setDirectory(".");
+  }, []);
+
+  function update(textarea: HTMLTextAreaElement) {
+    const { value, selectionStart, selectionEnd } = textarea;
+    const next = !workspace.global && selectionStart === selectionEnd ? triggerAt(value, selectionStart) : undefined;
+    if (!next) return close();
+    if (next.token !== token) setLoaded(undefined);
+    if (next.start !== trigger?.start || next.token !== token) setDirectory(".");
+    setTrigger({ ...next, request });
+    setIndex(0);
+  }
+
+  function choose(action: Choice["action"]) {
+    const field = input.current;
+    if (!field || !trigger) return;
+    const { start, end, token } = trigger;
+    if (field.value.slice(start, end) !== token + trigger.query) return close();
+    const isFolder = action.type === "folder";
+    if (isFolder) {
+      setDirectory(action.path);
+      setLoaded(undefined);
+      setIndex(0);
+      setTrigger({ ...trigger, query: "", end: start + 1 });
+    } else close();
+    const caret = isFolder ? start + 1 : start;
+    const nextValue = token === "#"
+      ? applyKnowledgePickerSelection(field.value, end, { anchor: start, query: trigger.query })?.value
+      : field.value.slice(0, caret) + field.value.slice(end);
+    if (nextValue === undefined) return;
+    onSelect(action, nextValue);
+    field.focus();
+    requestAnimationFrame(() => {
+      if (input.current === field && field.value === nextValue) field.setSelectionRange(caret, caret);
+    });
+  }
+
+  function keyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (!open) return false;
+    if (event.key === "Escape") close();
+    else if (event.key === "ArrowDown") setIndex(Math.min(index + 1, Math.max(choices.length - 1, 0)));
+    else if (event.key === "ArrowUp") setIndex(Math.max(index - 1, 0));
+    else if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey && !event.altKey) {
+      if (choices[index]) choose(choices[index].action);
+      else if (event.key === "Tab") return false;
+    } else return false;
+    event.preventDefault();
+    return true;
+  }
+
+  const Label = token === "@" ? IconAt : token === "#" ? IconBook : IconNote;
+  const title = token === "@" ? (directory === "." ? (zh ? "项目文件" : "Project files") : directory)
+    : token === "#" ? (zh ? "知识库" : "Knowledge") : (zh ? "MAIN 快捷入口" : "MAIN Shortcut");
+  const popup = open && <div ref={list} className="composer-popup" role="listbox" id="composer-picker" aria-label={title}>
+    <div className="composer-picker-title"><Label className="icon" /><span>{title}</span></div>
+    {token === "@" && directory !== "." && <button onClick={() => choose({
+      type: "folder", path: directory.split("/").slice(0, -1).join("/") || ".",
+    })}><IconFolder className="icon" />{zh ? "上一级" : "Parent folder"}</button>}
+    {!choices.length && <p>{loaded?.error || (!loaded ? (zh ? "加载中…" : "Loading…") : (zh ? "无匹配项" : "No matches"))}</p>}
+    {choices.map(({ label, detail, action }, i) => {
+      const Icon = action.type === "folder" ? IconFolder : action.type === "file" ? IconFile : Label;
+      return <button role="option" id={"composer-option-" + i} aria-selected={i === index} key={i}
+        onPointerDown={e => { if (e.pointerType === "mouse") e.preventDefault(); }}
+        onClick={() => choose(action)}>
+        <Icon className="icon" /><span>{label}{detail && <small>{detail}</small>}</span>
+      </button>;
+    })}
+  </div>;
+  return { popup, update, close, keyDown, activeId: open && choices[index] ? "composer-option-" + index : undefined };
+}

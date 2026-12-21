@@ -1,5 +1,6 @@
 import { runtimeV2ProviderOmittedKnowledgeCanReplay } from "./providerReadReceipts";
 import { parseSourceNavigationReceipt } from "../../lib/sourceNavigation";
+import { withRuntimeV2BudgetSnapshot } from "./contextBudgetRefresh";
 import { sha256Hex } from "../../lib/sha256";
 import { runtimeV2BoundEditorObservation } from "./executionAuthorizationContext";
 import { UNITY_GAME_VIEW_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
@@ -25,7 +26,7 @@ import {
   baseProviderProfile,
   deriveRuntimeV2ProviderEffectFacts,
   providerToolDefinitionsForCommand,
-  rememberRuntimeV2ProviderResult,
+  recordLiveRuntimeV2ProviderResult,
   runtimeV2ParallelReadCount,
   type RuntimeV2ExecutionPortsInput,
 } from "./executionContext";
@@ -72,13 +73,15 @@ export { runtimeV2RepeatedActionFeedback } from "./executionProviderFeedback";
 export { runtimeV2ExecutionProviderDeadlineAt };
 
 export function createRuntimeV2ProviderPort(
-  input: RuntimeV2ExecutionPortsInput,
+  ports: RuntimeV2ExecutionPortsInput,
 ): ProviderPort {
-  let preparedChatAnswer = input.context.preparedChatAnswer;
-  let preparedWorkspaceRead = input.context.preparedWorkspaceRead;
+  let preparedChatAnswer = ports.context.preparedChatAnswer;
+  let preparedWorkspaceRead = ports.context.preparedWorkspaceRead;
   return {
     async request({ command, signal, deferPresentationCleanup }) {
       signal.throwIfAborted();
+      const input = withRuntimeV2BudgetSnapshot(ports);
+      input.live.parentDecisionBudget = input.context.runtimeContextBudget;
       input.logStoreEvent("runtime_v2_provider_request_timing", {
         turnId: command.run.turnId,
         runId: command.run.runId,
@@ -101,6 +104,7 @@ export function createRuntimeV2ProviderPort(
       const preparedAnswer = preparedChatAnswer;
       preparedChatAnswer = undefined;
       const allowedToolNames = tools.map((tool) => tool.function.name);
+      input.live.advertisedToolNames = new Set(allowedToolNames);
       const requestDeadlineAt = runtimeV2ExecutionProviderDeadlineAt(
         Date.now(),
         input.lifecycleDeadlineAt,
@@ -156,7 +160,7 @@ export function createRuntimeV2ProviderPort(
         // Therefore the current supported transport is never interrupted by a
         // shorter adapter retry timer.
         try {
-          const { reasoningActionScope, nextRequestReadBudget, canConcludeWithProse, ...providerResult } = await executeRuntimeV2ProviderWithDeadline<Awaited<ReturnType<typeof requestRuntimeV2ProviderOnce>>>({
+          const { reasoningActionScope, nextRequestReadBudget, canConcludeWithProse, canReportPartial, ...providerResult } = await executeRuntimeV2ProviderWithDeadline<Awaited<ReturnType<typeof requestRuntimeV2ProviderOnce>>>({
             ports: input,
             command,
             requestDeadlineAt,
@@ -207,16 +211,13 @@ export function createRuntimeV2ProviderPort(
           if (result.toolCalls.length > 0 && !preparedResult) {
             input.live.provenStructuredToolTransports.add(attempt.variant);
           }
-          if (
-            result.toolCalls.length === 0 &&
-            result.diagnostics.some((diagnostic) =>
-              diagnostic.code === "output_truncated"
-            )
-          ) {
+          const truncated = result.diagnostics.find(diagnostic => diagnostic.code === "output_truncated");
+          if (result.toolCalls.length === 0 && truncated) {
             const protocolError = runtimeV2ProviderProtocolError({
               ports: input,
               command,
               code: "output_truncated",
+              detail: truncated.message,
               requestedToolNames: [],
               allowedToolNames,
             });
@@ -418,20 +419,11 @@ export function createRuntimeV2ProviderPort(
             if (!providerAssistantHistory(result)) appendRuntimeV2RejectedToolCallBatchHistory(input.live, actionReceipts);
             appendRuntimeV2ProviderFeedbackHistory(input.live, { code: "repeated_action_rejected", feedback });
             input.live.latestProviderAssistantReasoning = null;
-            rememberRuntimeV2ProviderResult(input, result, command, tools);
             input.logStoreEvent("runtime_v2_provider_action_rejected", {
               turnId: command.run.turnId, runId: command.run.runId, toolName: rejectedCall.name, reason: resolvedReason, actionIdentity,
             });
-            input.logStoreEvent("runtime_v2_provider_result", {
-              turnId: command.run.turnId,
-              runId: command.run.runId,
-              commandKey: command.idempotencyKey,
-              transport: attempt.variant,
-              toolNames: [],
-              responseChars: providerResult.visibleText?.length ?? 0,
-              visibleChars: 0,
-            });
-            return result;
+            return recordLiveRuntimeV2ProviderResult(input, command, result, tools, attempt.variant,
+              canConcludeWithProse, providerResult.visibleText?.length ?? 0);
           }
           const { selectedCalls, discardedCalls, freshReadCallKeys } = admitRuntimeV2BatchWithReadBudget({
             batchAccepted: batch.accepted, allCalls: schedulingCalls, batchFreshReadCalls: batch.freshReadCalls,
@@ -468,18 +460,8 @@ export function createRuntimeV2ProviderPort(
             const covered = coveredReads[index];
             if (covered) input.live.coveredReadToolResults.set(call.id, covered);
           });
-          rememberRuntimeV2ProviderResult(input, result, command, tools, canConcludeWithProse);
-          input.logStoreEvent("runtime_v2_provider_result", {
-            turnId: command.run.turnId,
-            runId: command.run.runId,
-            commandKey: command.idempotencyKey,
-            transport: attempt.variant,
-            toolNames: result.toolCalls.map((call) => call.name),
-            // An Execute draft can be withheld pending evidence, even when the provider returned a full reply.
-            responseChars: providerResult.visibleText?.length ?? 0,
-            visibleChars: input.live.latestVisibleText.length,
-          });
-          return result;
+          return recordLiveRuntimeV2ProviderResult(input, command, result, tools, attempt.variant,
+            canReportPartial ? "partial" : canConcludeWithProse, providerResult.visibleText?.length ?? 0);
         } catch (error) {
           if (isRuntimeV2LifecycleDeadlineError(error)) {
             lastError = error;

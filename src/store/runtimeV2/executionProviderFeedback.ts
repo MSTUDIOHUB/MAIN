@@ -81,7 +81,7 @@ export function runtimeV2RepeatedActionFeedback(
     if (input.call.name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
       lines.push(
         "effect: none",
-        "The checklist already matches these exact statuses; do not call update_tasks again unless a task status changes. Proceed with any remaining work, verification, or final report.",
+        "The submitted checklist already matches. Repeating it cannot change progress derived from tool receipts. Complete any remaining work or verification, or report the result when ready.",
       );
     } else {
       lines.push("effect: none", "Reuse a committed result. Continue any remaining work or validation against the current version.");

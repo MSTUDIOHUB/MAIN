@@ -12,6 +12,7 @@ const command = (mode, reason) => ({ kind: "request_model", payload: { mode,
 test("pending validation does not describe a rejected duplicate as a failed patch", () => {
   const instruction = providerModeInstruction(command("validate", "repeated_action_rejected"), "", surface);
   assert.match(instruction, /Verify the latest committed mutation/);
+  assert.match(instruction, /repeated action did not run/);
   assert.match(instruction, /finite validation tool/);
   assert.match(instruction, /Reads and ordinary shell actions remain available but do not replace validation/);
   assert.doesNotMatch(instruction, /Previous action made no progress|latest tool error or file snippet|smaller edit/);
@@ -22,6 +23,17 @@ test("an actual failed Execute action retains its recovery instruction", () => {
   assert.match(instruction, /Previous action made no progress/);
   assert.match(instruction, /latest tool error or file snippet/);
   assert.match(instruction, /smaller edit/);
+});
+
+test("a blocker can prompt a short update on the next native action without asking for another reply", () => {
+  for (const mode of ["execute", "validate"]) {
+    const next = { kind: "request_model", payload: { mode } };
+    assert.doesNotMatch(providerModeInstruction(next, "", surface), /progress-only/);
+    const instruction = providerModeInstruction(next, "", { ...surface, priorActionBlocked: true });
+    assert.match(instruction, /alongside your next native tool call/);
+    assert.match(instruction, /Skip routine updates and separate progress-only replies/);
+  }
+  assert.doesNotMatch(providerModeInstruction(command("conclude", "tool_execution_failed"), "", { ...surface, priorActionBlocked: true }), /progress-only/);
 });
 
 test("successful discovery keeps the ordinary execution budget and never invents a tool failure", () => {

@@ -543,11 +543,11 @@ export async function runSubmitRuntimeV2Execute(
         if (controller.snapshot().aggregate?.terminalOutcome) break;
         continue;
       }
-      const projectValidators = before.phase === "validating" && !isRuntimeV2EditorDiagnosticRepair(before) &&
-        providerRecoveryPressure?.reason === "non_actionable_response" ? projectFiniteValidationCommands(input, before) : [];
+      const projectValidators = (before.phase === "validating" || before.phase === "acting") && !isRuntimeV2EditorDiagnosticRepair(before) &&
+        latestRuntimeV2Answer(before) ? projectFiniteValidationCommands(input, before) : [];
       if (await recoverRuntimeV2Validation(controller, {
         aggregate: before, language: input.context.phaseLanguage,
-        hasProjectValidation: projectValidators.length > 0,
+        hasProjectValidation: projectValidators.length > 0, approvalPending,
       }, nextId)) continue;
       const recoveryBlocker = runtimeV2ExecutionRecoveryBlocker({ aggregate: before, pressure: providerRecoveryPressure,
         lease: providerRecoveryLease, now: Date.now(), language: input.context.phaseLanguage });

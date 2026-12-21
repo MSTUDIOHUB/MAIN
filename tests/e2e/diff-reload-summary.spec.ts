@@ -210,6 +210,57 @@ test("diff summary exposes concrete files and remains clickable after reload", a
   await expect(page.getByTestId("diff-panel-title")).toContainText("src/utils/helper.ts");
 });
 
+test("changed files distinguish a failed check from a newer edit awaiting validation", async ({ page }, testInfo) => {
+  await page.goto("/?e2eScenario=diff-reload-summary");
+  await expect(page.getByTestId("turn-changes-toggle")).toBeVisible();
+  for (const editedAgain of [false, true]) {
+    await page.evaluate(async changed => {
+      const storeUrl = performance.getEntriesByType("resource")
+        .filter(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts").at(-1)!.name;
+      const { useAppStore } = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
+      const runtime = await import("/src/lib/runtime-v2/index.ts");
+      const { currentWorkspace, currentTurnId, planLifecycle } = useAppStore.getState();
+      const turn = { workspaceKey: currentWorkspace, turnId: currentTurnId!, clientSubmissionId: "changes",
+        sessionKey: planLifecycle.sessionKey!, sessionEpoch: planLifecycle.sessionEpoch! };
+      const run = { ...turn, runId: "changes-run", parentRunId: null, attemptId: "attempt" };
+      let aggregate: any = null;
+      const append = (type: string, fields: Record<string, unknown>) => {
+        const sequence = aggregate?.nextSequence ?? 0;
+        aggregate = runtime.transition(aggregate, { type, sequence, eventId: String(sequence), at: sequence + 1,
+          schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, ...(sequence ? { run } : {}), ...fields } as any);
+      };
+      append("turn.admitted", { turn, strategy: "execute", objective: "修改文件", constraints: [], acceptanceCriteria: ["测试通过"] });
+      append("run.started", { phase: "acting" });
+      const target = "src/main.ts";
+      const edit = (id: string, previousVersion: string, version: string) => {
+        append("command.scheduled", { command: { run, phase: "acting", kind: "execute_tool", idempotencyKey: id,
+          payload: { toolName: "write_file", arguments: { path: target } } } });
+        append("tool.completed", { idempotencyKey: id, status: "succeeded", effectKind: "workspace_change",
+          evidence: [{ id, kind: "mutation", target, previousVersion, version }] });
+      };
+      edit("write", "a".repeat(64), "b".repeat(64));
+      append("command.scheduled", { command: { run, phase: "acting", kind: "execute_validation", idempotencyKey: "check",
+        payload: { toolName: "run_command", arguments: { command: "npm test" } } } });
+      append("validation.completed", { idempotencyKey: "check", passed: false, failureKind: "execution_failed",
+        evidence: [], ...runtime.deriveRuntimeV2ValidationBoundary(aggregate, [target]) });
+      if (changed) edit("repair", "b".repeat(64), "c".repeat(64));
+      const checkpoint = runtime.createRuntimeV2Checkpoint({ aggregate, revision: aggregate.nextSequence, updatedAt: aggregate.updatedAt });
+      useAppStore.setState({ runtimeV2Checkpoints: { [turn.turnId]: checkpoint } });
+    }, editedAgain);
+
+    const badge = page.getByTestId("turn-validation-summary");
+    const detail = editedAgain ? "当前版本待验证" : "验证未通过";
+    await expect(badge).toHaveText(editedAgain ? "待验证" : "验证未通过");
+    await expect(badge).toHaveAttribute("title", detail);
+    await expect(page.getByTestId("turn-process-archive-toggle")).toContainText(detail);
+    for (const theme of ["light", "dark", "black"]) {
+      await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+      await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+      await badge.screenshot({ path: testInfo.outputPath(`checks-${editedAgain ? "pending" : "failed"}-${theme}.png`) });
+    }
+  }
+});
+
 test("the Diff panel uses a single undo arrow on both revert actions", async ({ page }, testInfo) => {
   await page.goto("/?e2eScenario=diff-reload-summary");
   await page.getByTestId("turn-changes-toggle").click();
@@ -309,4 +360,98 @@ test("diff revert refuses to overwrite later user edits", async ({ page }) => {
   await expect
     .poll(async () => page.evaluate(() => (window as any).__DIFF_REVERT_TEST__.read("src/utils/helper.ts")))
     .toBe("manual edit\n");
+});
+
+test("partial compiler handoff keeps one expanded, attributable report across persisted and legacy final blocks", async ({ page }, testInfo) => {
+  await page.goto("/?e2eScenario=diff-reload-summary");
+  await expect(page.getByTestId("turn-changes-toggle")).toBeVisible();
+  const turnId = await page.evaluate(async () => {
+    const storeUrl = performance.getEntriesByType("resource")
+      .filter(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts").at(-1)!.name;
+    const store = await import(storeUrl) as typeof import("/src/store/useAppStore.ts");
+    const runtime = await import("/src/lib/runtime-v2/index.ts");
+    const state = store.useAppStore.getState();
+    const turn = { workspaceKey: state.currentWorkspace!, turnId: state.currentTurnId!, clientSubmissionId: "report",
+      sessionKey: state.planLifecycle.sessionKey!, sessionEpoch: state.planLifecycle.sessionEpoch! };
+    const run = { ...turn, runId: "report-run", parentRunId: null, attemptId: "attempt" };
+    let aggregate: any = null;
+    const append = (type: string, fields: Record<string, unknown>) => {
+      const sequence = aggregate?.nextSequence ?? 0;
+      aggregate = runtime.transition(aggregate, { type, sequence, eventId: String(sequence), at: sequence + 1,
+        schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, ...(sequence ? { run } : {}), ...fields } as any);
+    };
+    const schedule = (name: string, payload: Record<string, unknown>, kind = "execute_tool") => {
+      append("command.scheduled", { command: { run, phase: "acting", kind, idempotencyKey: name, payload } });
+    };
+    append("turn.admitted", { turn, strategy: "execute", objective: "修复队列清空逻辑", constraints: [],
+      completionRequirement: { kind: "workspace_change" }, acceptanceCriteria: ["修复清空逻辑"] });
+    append("run.started", { phase: "acting" });
+    const path = "Assets/Queue.cs";
+    const version = "sha256-" + "b".repeat(64);
+    schedule("edit", { toolName: "write_file", arguments: { path } });
+    append("tool.completed", { idempotencyKey: "edit", status: "succeeded", effectKind: "workspace_change",
+      evidence: [{ id: "write", kind: "mutation", target: path, previousVersion: "deleted", version }] });
+    const compile = runtime.decideNextCommands(aggregate, { checkUnityCompilation: true })[0]!;
+    append("command.scheduled", { command: compile });
+    append("tool.completed", { idempotencyKey: compile.idempotencyKey, status: "failed", effectKind: "observation",
+      failureKind: "execution_failed", failureReasonCode: "unity_compilation_unavailable", evidence: [],
+      modelContent: JSON.stringify({ status: "unavailable", projectRoot: ".", source: "dotnet_roslyn", kind: "csharp",
+        message: "DOTNET_REFERENCE_UNAVAILABLE: Example.dll", targets: [{ path, version }],
+        missingPackage: { package: "com.example.library", reference: "Example.dll", assembly: "Game" } }) });
+    for (const fail of [true, false]) {
+      const name = fail ? "old" : "new";
+      schedule(name, { toolName: "run_isolated_test", arguments: {} });
+      append("tool.completed", { idempotencyKey: name, status: fail ? "failed" : "succeeded", effectKind: "observation",
+        presentation: { toolName: "run_isolated_test", target: "probe" }, evidence: [],
+        isolatedTest: { sources: [{ path, version }], sourcesCurrent: true, cleanup: { verified: true },
+          requestDigest: name, outcome: fail ? "process_failed" : "exited_zero", exitCode: fail ? 1 : 0 } });
+    }
+    schedule("answer", { mode: "execute" }, "request_model");
+    append("provider.responded", { idempotencyKey: "answer", result: { toolCalls: [], diagnostics: [],
+      visibleText: "<think>PRIVATE_TEXT</think>**队列改动说明**\n\n清空队列时释放已借出的对象。\n\n局部检查已执行，工程编译尚未确认。",
+      withheldReason: "awaiting_execution_evidence" } });
+    const reason = "项目编译依赖不可用。";
+    schedule("final", { resultKind: "partial", resultReason: reason }, "finalize_turn");
+    append("command.completed", { idempotencyKey: "final", status: "succeeded" });
+    const outcome = { resultKind: "partial", reason, completedAt: Date.now(), finalProjectionId: "report-final" };
+    append("phase.changed", { phase: "finalizing", reason: "settle" });
+    append("run.completed", { outcome });
+    const projection = runtime.buildRuntimeV2FinalProjection(aggregate, "report-final", "partial", reason);
+    append("projection.published", { projection, projectionId: projection.id, audience: "final" });
+    append("turn.completed", { outcome, runId: run.runId, turn });
+    const checkpoint = runtime.createRuntimeV2Checkpoint({ aggregate, revision: aggregate.nextSequence, updatedAt: aggregate.updatedAt });
+    const taskFlow = store.sanitizeTaskBlocksForPersist(state.taskFlow.map(block => block.type === "agent"
+      ? { ...block, visibility: "assistant_final", runtimeProjectionKey: projection.dedupeKey, content: projection.markdown } : block));
+    const final = taskFlow.find(block => block.type === "agent");
+    if (final?.runtimeProjectionKey !== projection.dedupeKey) throw new Error("Projection key lost on persist");
+    store.useAppStore.setState({ taskFlow, runtimeV2Checkpoints: runtime.serializeRuntimeV2CheckpointMap({ [turn.turnId]: checkpoint }),
+      conversationTurns: state.conversationTurns.map(item => ({ ...item, clientSubmissionId: turn.clientSubmissionId,
+        summary: projection.markdown, status: "done", runtimeOutcome: { status: "completed", runId: run.runId,
+          resultKind: "partial", parentRunId: null, reason, updatedAt: Date.now() } })) });
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => {
+      (window as any).__copiedReport = text;
+    } } });
+    (window as any).__restoreLegacyReport = () => store.useAppStore.setState({
+      taskFlow: taskFlow.map(block => block.type === "agent" ? { ...block, runtimeProjectionKey: undefined } : block),
+    });
+    return turn.turnId;
+  });
+  const report = page.getByTestId("turn-verification-draft");
+  await expect(report.locator("strong")).toHaveText("队列改动说明");
+  await expect(report.locator("strong")).toBeVisible();
+  await expect(page.locator(".chat-agent-content").filter({ hasText: "已部分完成" })).toHaveCount(1);
+  await expect(page.locator(".chat-agent-content").filter({ hasText: "共 2 次" })).toHaveCount(1);
+  await expect(page.getByText("PRIVATE_TEXT")).toHaveCount(0);
+  await page.evaluate(() => (window as any).__restoreLegacyReport());
+  for (const theme of ["light", "dark", "black"]) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(report.getByText("清空队列时释放已借出的对象。")).toBeVisible();
+    await expect(report).toContainText("未经独立核实");
+    await report.screenshot({ path: testInfo.outputPath("report-" + theme + ".png") });
+  }
+  await page.getByTestId("turn-copy-" + turnId).click();
+  const copied = await page.evaluate(() => (window as any).__copiedReport);
+  expect(copied).toMatch(/已部分完成[\s\S]*模型说明[\s\S]*队列改动说明/);
+  expect(copied).not.toContain("PRIVATE_TEXT");
 });

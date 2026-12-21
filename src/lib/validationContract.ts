@@ -229,6 +229,7 @@ export type ValidationCommandRejectionReason =
   | "mixed_service_and_acceptance"
   | "unbounded_command_segment"
   | "inline_assertion_missing_failure_semantics"
+  | "inline_check_unscoped"
   | "no_validation_segment";
 
 export interface ValidationCommandAnalysis {
@@ -357,8 +358,28 @@ const INLINE_INVOCATION_RE =
 const UNBOUNDED_INLINE_RE =
   /\bsetInterval\s*\(|\bsetTimeout\s*\(|\.listen\s*\(|\bcreateServer\s*\(|\bserve_forever\s*\(|\bwhile\s*\(\s*(?:true|1)\s*\)|\bfor\s*\(\s*;\s*;\s*\)|\bwhile\s+(?:True|1)\s*:|\bloop\s*\{|\bThread\.sleep\s*\(\s*(?:Float::INFINITY|INFINITY)/i;
 
+// Extract only executable Python tokens. A printed example or comment cannot
+// supply a failure branch. Leave compound shell invocations to the shell.
+function inlinePythonBody(command: string): string | undefined {
+  const source = /^python3?\s+-c\s+(?:"((?:\\.|[^"\\])*)"|'([^']*)')\s*$/s.exec(command);
+  if (!source) return;
+  const body = source[2] ?? source[1]!.replace(/\\"/g, '"');
+  return body.replace(/"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|#[^\n]*/g, " ");
+}
+
+function hasConditionalExit(body: string): boolean {
+  // Only claim a conditional status. Even a correct exit convention says
+  // nothing about which project files or behavior the condition tested.
+  const exit = /(?:^|[;\n])\s*sys\.exit\(\s*(\d+)\s+if\s+([^;\n]+?)\s+else\s+(\d+)\s*\)\s*;?\s*$/.exec(body);
+  if (!exit || !/\bimport\s+sys\b/.test(body) || !/[a-z_]/i.test(exit[2]!) ||
+      /^(?:True|False|None)$/.test(exit[2]!)) return false;
+  const codes = [Number(exit[1]), Number(exit[3])];
+  return codes.includes(0) && codes.some(code => code > 0 && code <= 255);
+}
+
 function inlineHasDecidableFailureSemantics(command: string): boolean {
   if (!INLINE_INVOCATION_RE.test(command) || UNBOUNDED_INLINE_RE.test(command)) return false;
+  command = inlinePythonBody(command) ?? command;
 
   // Language runtimes disagree on assertion syntax, but each accepted form
   // either invokes a real assertion or conditionally produces a non-zero/fail
@@ -517,6 +538,10 @@ export function analyzeValidationCommand(
   }
   if (split.segments.some((segment) => segment.connector === "or" || segment.connector === "sequence")) {
     return { command, segments: [], spec: null, rejectionReason: "non_fail_fast_connector" };
+  }
+  const body = split.segments.length === 1 ? inlinePythonBody(stripShellDecorators(command)) : undefined;
+  if (body && hasConditionalExit(body) && !UNBOUNDED_INLINE_RE.test(body) && !inlineHasDecidableFailureSemantics(command)) {
+    return { command, segments: [{ ...split.segments[0]!, role: "unknown" }], spec: null, rejectionReason: "inline_check_unscoped" };
   }
 
   let firstCapability: FiniteValidationCommandCapability | null = null;

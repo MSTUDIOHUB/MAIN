@@ -1,6 +1,6 @@
 [package]
 name = "tauri-app"
-version = "2.6.4"
+version = "2.6.5"
 description = "MAIN open-source local-first desktop agent workbench"
 authors = ["The MAIN Contributors"]
 license = "Apache-2.0"
@@ -29,7 +29,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
@@ -50,8 +50,17 @@ url = "2"
 portable-pty = "0.8"
 # HTTP client for cloud endpoint connectivity test, model discovery & streaming (bypasses CORS)
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "0.26"
+aes-gcm = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+zeroize = { version = "1", features = ["derive"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 futures-util = "0.3"
-tokio = { version = "1", features = ["fs", "io-util", "process", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 # System memory info for VRAM pressure estimation
 sysinfo = "0.34"
 # Protocol Package ZIP extraction
@@ -72,6 +81,7 @@ tree-sitter-c = "0.24.2"
 tree-sitter-cpp = "0.23.4"
 tree-sitter-gdscript = "6.1.0"
 pulldown-cmark = { version = "0.13", default-features = false }
+cildec = "0.1.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.4"
@@ -81,6 +91,13 @@ security-framework = "3.7.0"
 
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-window-state = "2.4.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography",
+  "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects",
+  "Win32_System_Power", "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

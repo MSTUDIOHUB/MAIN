@@ -21,17 +21,19 @@ async function initializePlanFixture(page: Page, theme = "dark", path = "/") {
   await page.goto(path);
 }
 
-async function mountDraft(page: Page, { theme = "dark", language = "zh", draft = true } = {}) {
+async function mountDraft(page: Page, { theme = "dark", language = "zh", draft = true, panel = false } = {}) {
   await initializePlanFixture(page, theme);
-  await page.evaluate(async ({ theme, language, draft }) => {
+  await page.evaluate(async ({ theme, language, draft, panel }) => {
     const { default: React } = await import("/node_modules/.vite/deps/react.js");
     const { default: { createRoot } } = await import("/node_modules/.vite/deps/react-dom_client.js");
     const { default: PlanDocumentCard } = await import("/src/components/PlanDocumentCard.tsx");
+    const { VersionedPlanPanel } = await import("/src/components/PlanPanel.tsx");
     const { formatPlanSubmissionDiagnostic } = await import("/src/lib/planDrafts.ts");
     document.getElementById("root")!.style.display = "none";
     document.documentElement.setAttribute("data-theme", theme);
     const host = document.createElement("div"); host.id = "draft-card-fixture";
     host.style.cssText = "width:700px;max-width:calc(100vw - 48px);margin:40px auto;padding:24px;background:var(--surface-1);color:var(--surface-text);border:1px solid var(--surface-border);border-radius:16px";
+    if (panel) host.style.cssText = "width:340px;height:100vh";
     document.body.append(host);
     const reference = { owner: { workspace: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "epoch-1", turnId: "source-turn" }, documentId: "draft-collector", revision: 1, contentHash: "a".repeat(64), path: "/app-data/plans/draft-collector/rev-1.md", title: "Collector 游戏实施方案", kind: "plan" };
     const record = { schemaVersion: 1, documentRef: reference, source: { turnId: "source-turn", runId: "source-run", providerSequence: 4, toolCallId: "submit-1", candidateHash: "b".repeat(64) }, diagnostics: [
@@ -52,7 +54,10 @@ async function mountDraft(page: Page, { theme = "dark", language = "zh", draft =
     function Harness() {
       const [ref, setRef] = React.useState(reference);
       fixture.replace = () => setRef({ ...reference, revision: 2, contentHash: "c".repeat(64) });
-      return React.createElement(PlanDocumentCard, { reference: ref, draft: draft ? { ...record, documentRef: ref } : undefined, language,
+      return React.createElement(panel ? VersionedPlanPanel : PlanDocumentCard, {
+        reference: ref, draft: draft ? { ...record, documentRef: ref } : undefined, language,
+        ...(panel && { onClose: () => {}, continuationDisabled: false,
+          inlineMarkdown: "# Collector\n\n```md\n## Not a heading\n```\n\n## Acceptance\n\nVerify the score." }),
         onCompleteValidation: async (supplement?: string) => {
           fixture.calls.push(supplement ?? null);
           return fixture.mode === "hold" ? new Promise<boolean>(resolve => fixture.pending.push(resolve)) : fixture.mode === "success";
@@ -60,9 +65,27 @@ async function mountDraft(page: Page, { theme = "dark", language = "zh", draft =
       });
     }
     createRoot(host).render(React.createElement(Harness));
-  }, { theme, language, draft });
+  }, { theme, language, draft, panel });
   await expect(page.getByTestId("plan-document-card")).toBeVisible();
 }
+
+test("the inline plan reader keeps draft answers and excludes code blocks from its outline", async ({ page }) => {
+  await mountDraft(page, { language: "en", panel: true });
+  const panel = page.getByTestId("versioned-plan-panel");
+  await panel.getByRole("button", { name: "Complete validation" }).click();
+  const field = panel.getByRole("textbox");
+  await field.fill("Check the final score.");
+  await panel.getByRole("button", { name: "Plan outline" }).click();
+  await expect(panel.getByRole("navigation").getByRole("button")).toHaveText(["Collector", "Acceptance"]);
+  await page.keyboard.press("Escape");
+  await panel.getByRole("button", { name: "Expand plan" }).click();
+  const reader = page.getByRole("dialog");
+  await expect(reader.getByRole("button", { name: "Copy plan" })).toBeVisible();
+  await expect(reader.getByRole("textbox")).toHaveCount(0);
+  await reader.getByRole("button", { name: "Close reader" }).click();
+  await expect(field).toHaveValue("Check the final score.");
+  expect(await page.evaluate(() => (window as any).__PLAN_DRAFT_CARD__.calls)).toEqual([]);
+});
 
 for (const theme of ["light", "dark", "black"]) test(`${theme}: saved draft exposes validation gaps and no execution approval`, async ({ page }) => {
   await mountDraft(page, { theme });
@@ -153,7 +176,10 @@ test("plan workspace opens the latest owned revision instead of a legacy workspa
   const plan = page.getByTestId("versioned-plan-panel");
   await expect(plan).toContainText("当前会话的实施方案 · v2");
   await expect(plan).not.toContainText("旧会话");
-  await plan.getByRole("button", { name: "查看文档" }).click();
+  await expect(plan.getByRole("button", { name: "复制计划" })).toBeVisible();
+  await plan.getByRole("button", { name: "计划目录" }).click();
+  await plan.getByRole("button", { name: "验收", exact: true }).click();
+  await plan.getByRole("button", { name: "展开阅读" }).click();
   const preview = page.getByRole("dialog");
   await expect(preview).toContainText("保留已确认的新 Input System。");
   await expect(preview).toContainText("/app-data/plans/draft-collector/rev-2.md");

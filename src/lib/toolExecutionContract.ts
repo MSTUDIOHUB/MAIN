@@ -1,4 +1,4 @@
-export const SHELL_EXECUTION_TOOLS = new Set(["run_command", "execute_command"]);
+export const SHELL_EXECUTION_TOOLS = new Set(["run_command", "run_isolated_test", "execute_command"]);
 
 function asNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;

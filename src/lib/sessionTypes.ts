@@ -69,6 +69,8 @@ export interface ProviderCompatibilityRuntimeLaneState {
 
 export interface QueuedUserMessage {
   id: string;
+  /** A queued phone message must not inherit the desktop's model or network switch. */
+  remoteWeb?: { sessionEpoch: string; modelId?: string; webSearchEnabled: boolean };
   /** Session owner captured when the queue entry is created. */
   sessionKey?: string;
   /** Composer messages can be dispatched after this specific Turn concludes. */

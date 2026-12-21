@@ -60,8 +60,12 @@ test("Unity observations require the exact project and version and select it bef
   try {
     const found = await client.discoverAllMcpTools([configured]);
     const view = snapshot({ manualServers: [configured], manualTools: found.tools, manualToolServerMap: found.toolServerMap });
-    assert.deepEqual((await mcp.bindWorkspaceUnityMcpView(view, "6000.0.1f1")).mcpDiscoveredTools, []);
+    const unmatched = await mcp.bindWorkspaceUnityMcpView(view, "6000.0.1f1");
+    assert.deepEqual(unmatched.mcpDiscoveredTools, []);
+    assert.equal(mcp.workspaceUnityAvailability(unmatched, "/a").mcp, "not_bound");
     const bound = await mcp.bindWorkspaceUnityMcpView(view, instance.unity_version);
+    assert.equal(mcp.workspaceUnityAvailability(bound, "/a").mcp, "bound");
+    assert.equal(mcp.workspaceUnityAvailability(bound, "/a").cli, "not_probed");
     assert.deepEqual(mcp.workspaceEditorObservationTools(bound).map(tool => tool.function.name), ["unity_mcp_scene", "unity_mcp_console"]);
     let cliProbes = 0;
     assert.equal(await mcp.bindWorkspaceUnityCliConsole(bound, instance.unity_version, async () => { cliProbes++; }), bound);
@@ -114,10 +118,37 @@ test("workspace Console discovery uses a verified Unity CLI when MCP is disabled
   assert.ok(Object.isFrozen(bound.unityCliConsole));
 
   const unavailable = await mcp.bindWorkspaceUnityCliConsole(view, editorVersion, async () => null);
-  assert.equal(unavailable, view);
-  assert.equal(await mcp.bindWorkspaceUnityCliConsole(view, editorVersion, async () => ({
+  assert.equal(unavailable.unityCliIssue, "inconclusive");
+  assert.deepEqual(mcp.workspaceEditorObservationTools(unavailable), []);
+  const mismatched = await mcp.bindWorkspaceUnityCliConsole(view, editorVersion, async () => ({
     editorPid: 30663, editorVersion: "2022.3.62t16",
-  })), view);
+  }));
+  assert.equal(mismatched.unityCliIssue, "not_bound");
+  assert.deepEqual(mcp.workspaceEditorObservationTools(mismatched), []);
+});
+
+test("workspace probes distinguish unavailable, unconnected, unbound and skipped without disclosing IPC output", async () => {
+  const view = snapshot();
+  const editorVersion = "6000.6.5f1";
+  assert.equal(mcp.workspaceUnityAvailability(await mcp.bindWorkspaceUnityCliConsole(view, undefined,
+    () => assert.fail("no version to match")), "/a"), undefined);
+  const admitted = await mcp.bindWorkspaceUnityMcpView(view, editorVersion);
+  for (const [code, cli] of [
+    ["UNITY_CLI_UNAVAILABLE", "unavailable"], ["UNITY_CONSOLE_EDITOR_UNAVAILABLE", "not_connected"],
+    ["UNITY_CONSOLE_SCOPE_MISMATCH", "not_bound"], ["UNITY_OPERATION_TIMEOUT", "timeout"],
+    ["UNITY_CONSOLE_UNAVAILABLE", "console_unavailable"], ["Unknown failure", "inconclusive"],
+  ]) {
+    const probed = await mcp.bindWorkspaceUnityCliConsole(admitted, editorVersion, async () => {
+      throw new Error(code + ": PRIVATE /hidden/path");
+    });
+    assert.deepEqual(mcp.workspaceEditorObservationTools(probed), []);
+    assert.equal(mcp.workspaceUnityAvailability(probed, "/b"), undefined);
+    assert.deepEqual(mcp.workspaceUnityAvailability(probed, "/a"), { cli, mcp: "not_connected", officialMcp: undefined });
+    assert.doesNotMatch(JSON.stringify(probed), /PRIVATE|hidden/);
+    const connected = await mcp.bindWorkspaceUnityCliConsole(probed, editorVersion, async () => ({ editorVersion, editorPid: 9 }));
+    assert.equal(mcp.workspaceUnityAvailability(connected, "/a").cli, "connected");
+    assert.equal(connected.unityCliIssue, undefined);
+  }
 });
 
 test("attached MCP provenance takes precedence over a legacy server map", () => {
@@ -206,5 +237,117 @@ test("a manually configured HTTP server discovers and calls tools over a real HT
   } finally {
     client.__setMcpInvokeForTests(null);
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+const unity = loadTs("src/lib/workspaceUnity.ts");
+const unityCli = loadTs("src/lib/unityCli.ts");
+const unity6 = "6000.7.0f1";
+function integration(view, enabled = false, signal = new AbortController().signal) {
+  return unity.bindWorkspaceUnityIntegration(view, unity6, { tuanjie: false, officialEnabled: () => enabled, signal });
+}
+function unityBridge(t, handler) {
+  const original = globalThis.window;
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: handler } };
+  t.after(() => { globalThis.window = original; });
+}
+
+test("a single CLI listing scopes the command catalog and Console to this Editor with MCP off", async t => {
+  const calls = [];
+  let commands = [{ name: "scene save", description: "Save a scene" }, { name: "console get", description: "Read logs" }];
+  unityBridge(t, async (name, { workspace, editorVersion }) => {
+    calls.push([name, workspace, editorVersion]);
+    return { editorVersion, editorPid: 31, commands };
+  });
+  const view = await integration(snapshot());
+  assert.deepEqual(calls, [["unity_cli_catalog", "/a", unity6]]);
+  assert.ok(Object.isFrozen(view.unityCliCatalog.commands[0]));
+  assert.equal(view.unityCliConsole.editorPid, 31);
+  assert.equal(view.unityOfficialMcpIssue, "disabled");
+  assert.equal(view.mcpDiscoveredTools.length, 0);
+  assert.equal(await integration(view), view);
+  assert.equal(await mcp.bindWorkspaceUnityCliConsole(view, unity6), view);
+  assert.equal(calls.length, 1);
+  commands = commands.slice(0, 1);
+  const other = await integration(snapshot({ workspace: "/b" }));
+  assert.equal(other.unityCliConsole, undefined);
+  assert.equal(other.unityCliCatalog.commands.length, 1);
+  assert.equal(mcp.workspaceUnityAvailability(other, "/b").cli, "connected");
+  assert.equal(view.unityCliCatalog.commands.length, 2);
+});
+
+test("concurrent Unity listings share only in-flight work, cancel independently and never reuse an old PID", async t => {
+  const calls = [];
+  const pending = [];
+  unityBridge(t, (name, args) => {
+    calls.push({ name, args });
+    if (name === "cancel_unity_editor_operation") return Promise.resolve();
+    return new Promise(resolve => pending.push(pid => resolve({
+      editorVersion: args.editorVersion, editorPid: pid, commands: [{ name: "console get", description: "" }],
+    })));
+  });
+  const first = new AbortController();
+  const a = integration(snapshot(), false, first.signal);
+  const b = integration(snapshot());
+  const other = integration(snapshot({ workspace: "/other" }));
+  assert.equal(calls.length, 2);
+  first.abort();
+  await assert.rejects(a, { name: "AbortError" });
+  assert.equal(calls.length, 2);
+  pending[0](8);
+  pending[1](7);
+  assert.equal((await b).unityCliConsole.editorPid, 8);
+  assert.equal((await other).unityCliConsole.editorPid, 7);
+  const last = new AbortController();
+  const c = integration(snapshot(), false, last.signal);
+  last.abort();
+  await assert.rejects(c, { name: "AbortError" });
+  assert.equal(calls[3].name, "cancel_unity_editor_operation");
+  assert.equal(calls[3].args.operationId, calls[2].args.operationId);
+  const d = integration(snapshot());
+  pending[2](8);
+  pending[3](10);
+  assert.equal((await d).unityCliConsole.editorPid, 10);
+  assert.equal(calls.length, 5);
+});
+
+test("MCP opt-in shares Editor discovery and avoids retrying a missing Pipeline through the CLI", async t => {
+  const calls = [];
+  let failure;
+  unityBridge(t, async (name, args) => {
+    calls.push(name);
+    if (name === "unity_cli_catalog") return { editorVersion: args.editorVersion, editorPid: 20,
+      commands: [{ name: "console get", description: "" }] };
+    if (failure) throw new Error(failure);
+    return { editorPid: 20, tools: [{ name: "console", inputSchema: { type: "object" } }] };
+  });
+  const on = await integration(snapshot(), true);
+  assert.equal(await integration(on, true), on);
+  assert.deepEqual(calls, ["unity_official_mcp"]);
+  assert.deepEqual(mcp.workspaceEditorObservationTools(on).map(tool => tool.function.name), ["unity_official_mcp_console"]);
+  failure = "UNITY_OFFICIAL_MCP_PIPELINE_MISSING";
+  const missing = await integration(snapshot(), true);
+  assert.equal(missing.unityCliIssue, "not_connected");
+  assert.deepEqual(calls, ["unity_official_mcp", "unity_official_mcp"]);
+  failure = "UNITY_OFFICIAL_MCP_LIST_INVALID";
+  const degraded = await integration(snapshot(), true);
+  assert.equal(degraded.unityCliConsole.editorPid, 20);
+  assert.equal(degraded.unityOfficialMcp, undefined);
+  assert.equal(degraded.unityOfficialMcpIssue, "unavailable");
+  assert.deepEqual(calls.slice(2), ["unity_official_mcp", "unity_cli_catalog"]);
+  failure = "UNITY_COMPILE_POLICY_DENIED: unity mcp";
+  const denied = await integration(snapshot(), true);
+  assert.ok(!denied.unityCliCatalog);
+  assert.deepEqual(calls.slice(4), ["unity_official_mcp"]);
+});
+
+test("invalid CLI inventory cannot bind the Editor or manufacture commands", async t => {
+  let reply;
+  unityBridge(t, async () => reply);
+  const command = { name: "console get", description: "" };
+  for (const patch of [{ editorPid: -2 }, { editorVersion: "6000.0.1f1" }, { commands: [] },
+    { commands: [command, command] }, { commands: [{ name: "" }] }]) {
+    reply = { editorVersion: unity6, editorPid: 50, commands: [command], ...patch };
+    await assert.rejects(unityCli.discoverUnityCli("/a", unity6, new AbortController().signal), /UNITY_CLI_CATALOG_INVALID/);
   }
 });

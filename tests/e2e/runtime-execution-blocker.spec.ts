@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { installCapsuleFixtureStartup } from "./capsuleFixtureStartup";
 
 for (const theme of ["light", "dark", "black"]) {
- for (const scenario of ["execution choice", "clarification", "verification", "static verification"] as const) {
+ for (const scenario of ["execution choice", "clarification", "verification", "static verification", "blocked Editor verification"] as const) {
   test(`durable ${scenario} restores from its ledger and dispatches the same Run in ${theme}`, async ({ page }, testInfo) => {
     await installCapsuleFixtureStartup(page);
     await page.goto("/?e2eScenario=awaiting-choice");
@@ -11,9 +11,10 @@ for (const theme of ["light", "dark", "black"]) {
       return useAppStore.getState().harnessRunMarker?.runId;
     })).toBe("run-e2e-awaiting-choice");
     const clarification = scenario === "clarification";
-    const dotnet = scenario === "static verification";
+    const blockedEditor = scenario === "blocked Editor verification";
+    const dotnet = scenario === "static verification" || blockedEditor;
     const verification = scenario === "verification" || dotnet;
-    await page.evaluate(async ({ appearance, clarification, verification, dotnet }) => {
+    await page.evaluate(async ({ appearance, clarification, verification, dotnet, blockedEditor }) => {
       const store = await import("/src/store/useAppStore.ts");
       const runtime = await import("/src/lib/runtime-v2/index.ts");
       const { executionRecoveryOptions } = await import("/src/store/runtimeV2/executionBlocker.ts");
@@ -48,9 +49,16 @@ for (const theme of ["light", "dark", "black"]) {
         const compile = schedule({ checkUnityCompilation: true });
         append("tool.completed", { idempotencyKey: compile.idempotencyKey, status: "succeeded", evidence: [], modelContent: JSON.stringify({
           status: "passed", kind: "csharp", projectRoot: ".", targets: [{ path, version }],
-          ...(dotnet ? { source: "dotnet_roslyn", errorCount: 0, sdkVersion: "9.0.100", assemblies: ["Game"] }
+          ...(dotnet ? { source: "dotnet_roslyn", errorCount: 0, sdkVersion: "9.0.100", assemblies: ["Game"],
+            availability: { mcp: "not_connected", officialMcp: "disabled", cli: "not_connected" } }
             : { editor: "connected", editorPid: 42, editorVersion: "6000.6.5f1" }),
         }) });
+        if (blockedEditor) {
+          const idempotencyKey = "editor-recompile";
+          append("command.scheduled", { command: { kind: "execute_tool", run, phase: "validating", idempotencyKey,
+            payload: { toolName: "run_command", arguments: { command: "unity recompile --project-path .", cwd: "." } } } });
+          append("tool.completed", { idempotencyKey, status: "blocked", evidence: [], failureReasonCode: "unity_editor_unreachable" });
+        }
       }
       aggregate = runtime.transition(aggregate, event("run.paused", { run, blocker: { requestId: "durable-blocker", reasonCode: clarification ? "intent_clarification" : verification ? "recovery_stalled" : "external_state_required",
         evidenceSequence: aggregate.nextSequence - 1, message: clarification ? "请选择目标：staging 或 production。" : "当前需要的条件尚未满足，执行已暂停。", ...executionRecoveryOptions(aggregate),
@@ -79,7 +87,7 @@ for (const theme of ["light", "dark", "black"]) {
         }
         return submit(text, files, options);
       } } as any);
-    }, { appearance: theme, clarification, verification, dotnet });
+    }, { appearance: theme, clarification, verification, dotnet, blockedEditor });
 
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     await expect(page.getByTestId("execution-capsule-awaiting-choice")).toBeVisible();
@@ -91,7 +99,27 @@ for (const theme of ["light", "dark", "black"]) {
       await expect(stages).toBeVisible();
       await expect(stages.locator('[data-stage="dotnet"]')).toContainText(dotnet ? "通过" : "未执行");
       await expect(stages.locator('[data-stage="editor"]')).toContainText(dotnet ? "未执行" : "通过");
-      await expect(stages.locator('[data-stage="playmode"]')).toContainText("未执行");
+      await expect(stages.locator('[data-stage="playmode"]')).toHaveCount(0);
+      const guidance = page.getByTestId("turn-verification-guidance");
+      if (blockedEditor) {
+        const disclosure = guidance.locator("summary");
+        await disclosure.focus();
+        await page.keyboard.press("Enter");
+        await expect(guidance.locator('[data-stage="playmode"]')).toHaveCount(0);
+        const editor = guidance.locator('[data-stage="editor"]');
+        await expect(editor).toContainText("无法连接该项目的 Editor");
+        await expect(editor).toContainText("自定义 Unity MCP 未连接");
+        await expect(editor).toContainText("官方 Unity MCP 未启用");
+        await expect(editor).toContainText("Unity CLI 未连接到此项目");
+        await expect(editor).not.toContainText("未启动");
+        await expect(editor).not.toContainText("打开工程");
+        await guidance.screenshot({ path: testInfo.outputPath(`check-details-${theme}.png`), animations: "disabled" });
+        await disclosure.click();
+        await expect(guidance.locator("dl")).toBeHidden();
+      } else {
+        await expect(guidance).toHaveCount(0);
+        await expect(details).not.toContainText(/Unity CLI|Unity MCP/);
+      }
       await expect(details).toContainText("当前修改仍缺与任务目标对应的自动验收结果");
       await expect(details).toContainText("请按实际场景核对「条件可用」");
       await expect(details).toContainText("如果已手动确认结果，或打算稍后再验证，选“保留修改并结束”");

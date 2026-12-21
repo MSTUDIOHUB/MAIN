@@ -7,6 +7,7 @@ import { aggregateForCurrentTurn } from "./executionAggregate";
 import { authorizationFor } from "./executionAuthorizationContext";
 import { runtimeV2ApprovalRequiredCapabilities, runtimeV2CapabilityRestrictions } from "./executionCapabilityRestrictions";
 import { executeRuntimeV2ToolWithDeadline } from "./executionToolDeadline";
+import { withUnityAvailability } from "./executionUnityOfficialMcp";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 
 export const CSHARP_TIMEOUT_MS = 60_000;
@@ -73,9 +74,10 @@ export async function executeCSharpBaseline(
   ports.logStoreEvent("runtime_v2_csharp_baseline_completed", {
     sessionKey: command.run.sessionKey, turnId: command.run.turnId, runId: command.run.runId,
     commandKey: command.idempotencyKey, status: result.status, errorCount: result.errorCount, assemblies: result.assemblies,
+    reasonCode: /^(?:UNITY|DOTNET)_[A-Z_]+\b/.exec(result.message ?? "")?.[0], missingPackage: result.missingPackage,
   });
   return { type: "tool.completed", run: command.run, idempotencyKey: command.idempotencyKey,
-    status: "succeeded", evidence: [], effectKind: "observation", modelContent: JSON.stringify(result),
+    status: "succeeded", evidence: [], effectKind: "observation", modelContent: JSON.stringify(withUnityAvailability(ports, result, targets)),
     ...(result.status === "not_unity_project" ? {} : { presentation: {
       toolName: UNITY_COMPILE_PROJECT_TOOL, target, message: en ? ".NET C# baseline" : ".NET C# 编译基线", receiptSummary: summary,
     } }),

@@ -216,22 +216,22 @@ export function hasPendingRuntimeV2ImplementationTasks(
   if (deriveRuntimeV2ExecutionContract(aggregate)) {
     return false;
   }
-  const explicit = deriveExplicitRuntimeV2TurnTasks(aggregate);
-  if (!explicit || explicit.length === 0) return false;
-
+  const list = latestTurnTaskReceipt(aggregate);
   const activeRunId = aggregate.run.identity.runId;
+  if (!list || list.event.run.runId !== activeRunId) return false;
   for (let idx = aggregate.events.length - 1; idx >= 0; idx -= 1) {
-    const event = aggregate.events[idx];
-    if (event.type === "provider.responded" && event.run.runId === activeRunId) {
-      // A summary can release untargeted planning notes, not a named change
-      // still open in the current checklist. The model can revise the list.
-      if (event.result.toolCalls.length === 0) return pendingTurnTaskTargets(aggregate).length > 0;
-      break;
+    const event = aggregate.events[idx]!;
+    if (event.sequence <= list.event.sequence) break;
+    // A summary releases advisory notes until the model revises the list.
+    // A later observation must not reopen them or erase a named target.
+    if (event.type === "provider.responded" && event.run.runId === activeRunId && !event.result.toolCalls.length &&
+        event.result.visibleText?.trim() && !event.result.diagnostics.length && !event.result.actionReceipts?.length) {
+      return pendingTurnTaskTargets(aggregate).length > 0;
     }
   }
 
   const delivered = runtimeV2DeliveredWorkspacePaths(aggregate);
-  return explicit.some(task => {
+  return list.tasks.some(task => {
     if (task.status !== "in_progress" && task.status !== "pending") return false;
     const targets = taskChangeTargets(task);
     if (targets?.length) return targets.some(path => !delivered.some(item => workspacePathsReferToSameFile(path, item)));

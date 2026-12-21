@@ -6,11 +6,11 @@ import { formatPlanSubmissionDiagnostics, formatSavedPlanDraftForDisplay, type P
 import MarkdownRenderer from "./MarkdownRenderer";
 
 
-export default function PlanDocumentCard({ reference, draft, language, inlineMarkdown, onReviewRules, onCompleteValidation, continuationDisabled = false }: {
+export default function PlanDocumentCard({ reference, draft, language, inline, onReviewRules, onCompleteValidation, continuationDisabled = false }: {
   reference?: PlanDocumentRef | null;
   draft?: PlanDraftRecord | null;
   language: "zh" | "en";
-  inlineMarkdown?: string;
+  inline?: boolean;
   onCompleteValidation?: (supplement?: string) => Promise<boolean>;
   continuationDisabled?: boolean;
   onReviewRules?: () => void;
@@ -74,7 +74,7 @@ export default function PlanDocumentCard({ reference, draft, language, inlineMar
     <div data-testid="plan-document-card" data-plan-readiness={draft ? "draft" : "document"} className="mt-3 rounded-lg border px-3 py-2 text-left text-xs" style={{ borderColor: "var(--surface-border)", color: "var(--surface-text)", background: "var(--surface-1)" }}>
       <div className="flex flex-wrap items-center gap-2">
         <span className="min-w-0 flex-1 truncate">{reference.title} · v{reference.revision}</span>
-        {!inlineMarkdown && (
+        {!inline && (
           <button type="button" className={buttonClass} style={buttonStyle} onClick={() => void open()}>{zh ? "查看文档" : "View document"}</button>
         )}
         {draft && onCompleteValidation && <button type="button" className={buttonClass} style={buttonStyle} disabled={completing || continuationDisabled}
@@ -110,7 +110,6 @@ export default function PlanDocumentCard({ reference, draft, language, inlineMar
       </form>}
       {completionError && <p role="alert" className="mt-2">{zh ? "无法继续此版本草稿。请确认当前会话和文档未被修改，然后重试。" : "Could not continue this draft revision. Check the current session and document, then retry."}</p>}
     </div>
-    {inlineMarkdown && <div className="px-1 pt-4"><MarkdownRenderer content={displayMarkdown(inlineMarkdown)} sourceId={`plan-panel:${reference.documentId}:${reference.revision}`} /></div>}
     {opened && createPortal(<div className="fixed inset-0 z-[150] flex items-center justify-center bg-black/60 p-5" onMouseDown={event => { if (event.target === event.currentTarget) setOpened(false); }}>
       <section role="dialog" aria-modal="true" aria-label={reference.title} className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border shadow-2xl" style={{ borderColor: "var(--surface-border)", color: "var(--surface-text)", background: "var(--surface-1)" }}>
         <header className="flex items-center gap-3 border-b px-5 py-3" style={{ borderColor: "var(--surface-border)" }}><strong className="min-w-0 flex-1 truncate">{reference.title}</strong><button type="button" onClick={() => setOpened(false)}>{zh ? "关闭" : "Close"}</button></header>

@@ -5,7 +5,11 @@ import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 const load = createTsModuleLoader();
 const runtime = load("src/lib/runtime-v2/index.ts");
 const { buildRuntimeV2UnexecutedActionReceipts: receipts } = load("src/store/runtimeV2/executionProviderFeedback.ts");
-const { runtimeV2ProviderToolCallIdentity: identity } = load("src/store/runtimeV2/providerReadReceipts.ts");
+const { runtimeV2ProviderToolCallIdentity: identity, completedRuntimeV2ProviderToolCallIdentities: completed } = load("src/store/runtimeV2/providerReadReceipts.ts");
+const { deriveRuntimeV2ProviderEffectFacts } = load("src/store/runtimeV2/executionProviderEffectFacts.ts");
+const { boundRuntimeV2ProviderToolCalls: select } = load("src/store/runtimeV2/providerToolSurface.ts");
+const { restoreRuntimeV2ExecutionHistory } = load("src/store/runtimeV2/executionProviderHistory.ts");
+const { buildRuntimeV2DecisionView } = load("src/store/runtimeV2/executionProviderDecisionView.ts");
 const turn = { workspaceKey: "/fixture", sessionKey: "session", sessionEpoch: "epoch", clientSubmissionId: "submit", turnId: "turn" };
 const run = { sessionKey: "session", sessionEpoch: "epoch", turnId: "turn", runId: "run", parentRunId: null, attemptId: "attempt" };
 const call = { id: "mutation", name: "replace_in_file", arguments: { path: "src/example.ts", search_text: "PRIVATE_OLD_BODY", replace_text: "PRIVATE_NEW_BODY" } };
@@ -109,8 +113,92 @@ test("a current successful mutation supersedes its earlier failed attempt in fee
   assert.equal(f.state.events.filter(event => event.type === "tool.completed").length, 2);
 });
 
+function recordTool(f, tool, result) {
+  const key = `request-${tool.id}`;
+  f.append("command.scheduled", { run, command: { kind: "request_model", idempotencyKey: key, phase: "acting", run, payload: { mode: "execute" } } });
+  f.append("provider.responded", { run, idempotencyKey: key, result: { toolCalls: [tool], diagnostics: [], visibleText: "" } });
+  f.append("command.scheduled", { run, command: { kind: "execute_tool", idempotencyKey: tool.id, phase: "acting", run,
+    payload: { toolName: tool.name, arguments: tool.arguments, toolCallId: tool.id } } });
+  f.append("tool.completed", { run, idempotencyKey: tool.id, status: "succeeded", evidence: [], effectKind: "observation", ...result });
+}
+
+function checklist(id, status) {
+  return { id, name: "update_tasks", arguments: { tasks: [
+    { title: "Fix the mapping", kind: "change", targets: [call.arguments.path], status: "completed" },
+    { title: "Check the result", kind: "verify", status },
+    { title: "Optional cleanup", status: "skipped" },
+  ] } };
+}
+
+function recordedEdit() {
+  const f = fixture();
+  recordTool(f, call, { effectKind: "workspace_change", modelContent: "Changed", evidence: [
+    { id: "edit", kind: "mutation", target: call.arguments.path, version: "sha256-" + "a".repeat(64) },
+  ] });
+  return f;
+}
+
+function restoredView(state) {
+  const aggregate = runtime.replayRuntimeV2Events(state.events);
+  const effects = deriveRuntimeV2ProviderEffectFacts(aggregate);
+  const live = { messages: [] };
+  restoreRuntimeV2ExecutionHistory(live, aggregate);
+  return {
+    ids: buildRuntimeV2DecisionView(live.messages, effects).filter(m => m.role === "tool").map(m => m.tool_call_id),
+    attempted: completed(live.messages, effects),
+  };
+}
+
+test("a finished submission keeps evidence-based progress without requesting the same checklist again", () => {
+  const f = recordedEdit();
+  const done = checklist("complete", "completed");
+  recordTool(f, done, { modelContent: runtime.executeUpdateTurnTasksReceiptJson(done.arguments) });
+  f.append("phase.changed", { run, phase: "validating", reason: "mutation_committed" });
+  const anchor = runtime.formatRuntimeV2TurnTasksAnchor(f.state);
+  assert.deepEqual(runtime.deriveRuntimeV2TurnTasks(f.state).map(task => task.status), ["applied", "in_progress", "skipped"]);
+  assert.match(anchor, /applied/);
+  assert.match(anchor, /in_progress/);
+  assert.match(anchor, /Do not call update_tasks again unless/);
+  assert.doesNotMatch(anchor, /revise the list|1\/3 done/);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+});
+
+test("a replacement checklist can reopen an earlier state without reopening completed edits", () => {
+  const f = recordedEdit();
+  const open = checklist("open", "in_progress");
+  const done = checklist("done", "completed");
+  const reopen = checklist("reopen", "in_progress");
+  for (const list of [open, done]) recordTool(f, list, { modelContent: runtime.executeUpdateTurnTasksReceiptJson(list.arguments) });
+  const { attempted } = restoredView(f.state);
+  const echoed = { ...done, id: "echoed", arguments: { tasks: runtime.deriveExplicitRuntimeV2TurnTasks(f.state) } };
+  assert.deepEqual(select([echoed], attempted).accepted, [], "generated IDs from the receipt do not make a new list");
+  assert.deepEqual(select([reopen], attempted).accepted, [reopen]);
+  assert.deepEqual(select([done], attempted).accepted, []);
+  assert.deepEqual(select([call], attempted).accepted, []);
+  recordTool(f, reopen, { modelContent: runtime.executeUpdateTurnTasksReceiptJson(reopen.arguments) });
+  const after = restoredView(f.state);
+  assert.deepEqual(select([open], after.attempted).accepted, []);
+  assert.deepEqual(select([done], after.attempted).accepted, [done]);
+  assert.deepEqual(after.ids, [call.id, reopen.id]);
+});
+
+test("a rejected or failed update cannot displace the last successful checklist in a compacted decision", () => {
+  const f = fixture();
+  const done = checklist("done", "completed");
+  recordTool(f, done, { modelContent: runtime.executeUpdateTurnTasksReceiptJson(done.arguments) });
+  const duplicate = receipts({ calls: [done], aggregate: f.state, completedIdentities: restoredView(f.state).attempted,
+    sourceAlreadyVisibleIdentities: new Set(), workspace: "/fixture", nextId: () => "duplicate" })[0];
+  f.reflect(duplicate);
+  assert.deepEqual(restoredView(f.state).ids, [done.id, duplicate.call.id]);
+  recordTool(f, checklist("failed", "in_progress"), { status: "failed", failureKind: "execution_failed", modelContent: "Tool failed" });
+  recordTool(f, { id: "inspect", name: "glob_search", arguments: { pattern: "src/*" } }, { modelContent: "src/example.ts" });
+  const { ids, attempted } = restoredView(f.state);
+  assert.deepEqual(ids, [done.id, "inspect"]);
+  assert.ok(attempted.has(identity(done)));
+  assert.ok(!attempted.has(identity(checklist("failed", "in_progress"))));
+});
+
 test("already_completed update_tasks stays already_completed across reflections, stops nudging when all done, and trips post-alternative stall", () => {
-  const { deriveRuntimeV2ProviderEffectFacts } = load("src/store/runtimeV2/executionProviderEffectFacts.ts");
   const { formatRuntimeV2TurnTasksAnchor } = load("src/lib/runtime-v2/turnTasks.ts");
   const { isPostAlternativeRepetitionStall } = load("src/store/runtimeV2/executionOutcome.ts");
   const tasksCall = {

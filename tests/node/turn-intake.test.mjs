@@ -1,38 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fsSync from "node:fs";
-import path from "node:path";
-import { createRequire } from "node:module";
+import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
-import ts from "typescript";
-
-const workspaceRoot = process.cwd();
-const transpiledModuleCache = new Map();
-
-function loadTranspiledModuleSync(sourcePath) {
-  const normalizedPath = path.resolve(sourcePath);
-  if (transpiledModuleCache.has(normalizedPath)) {
-    return transpiledModuleCache.get(normalizedPath);
-  }
-
-  const source = fsSync.readFileSync(normalizedPath, "utf8");
-  const transpiled = ts.transpileModule(source, {
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2020,
-    },
-    fileName: normalizedPath,
-  }).outputText;
-
-  const module = { exports: {} };
-  transpiledModuleCache.set(normalizedPath, module.exports);
-  const localRequire = createRequire(normalizedPath);
-  const factory = new Function("exports", "module", "require", transpiled);
-  factory(module.exports, module, localRequire);
-  transpiledModuleCache.set(normalizedPath, module.exports);
-  return module.exports;
-}
-
+const load = createTsModuleLoader();
+const { encodeSkillDraft } = load("src/lib/skillMentions.ts");
 const {
   buildSemanticMetadataContextLines,
   buildSubagentDelegationGuidance,
@@ -44,7 +15,15 @@ const {
   resolveEffectiveSubagentRequirement,
   resolveSubagentDelegationPreference,
   resolveSubagentRequirement,
-} = loadTranspiledModuleSync(path.join(workspaceRoot, "src/lib/turnIntake.ts"));
+} = load("src/lib/turnIntake.ts");
+
+test("a selected Skill does not change delegation preferences or requirements", () => {
+  for (const text of ["Review this", "请使用子智能体检查", "Do not use subagents"]) {
+    const input = encodeSkillDraft(text, [{ name: "parallel-subagents", reference: "s:12345678" }]);
+    assert.equal(resolveSubagentDelegationPreference(input), resolveSubagentDelegationPreference(text));
+    assert.equal(resolveSubagentRequirement(input), resolveSubagentRequirement(text));
+  }
+});
 
 test("turn intake block makes screenshots and files first-class context", () => {
   const block = buildTurnIntakeContextBlock({

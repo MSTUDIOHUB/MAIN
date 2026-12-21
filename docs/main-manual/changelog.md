@@ -16,6 +16,7 @@ sourceFeature: "docs/releases、公开 Release Notes、About update"
 
 下列说明记录各版本发布时的行为，保留当时的术语和操作方式。了解当前用法请参阅 [MAIN 工作流](main-modes.md)。发布说明与安装包是否可用以公开发布页面为准，详见[归档说明](../releases/README.md)。
 
+- [2.6.5](../releases/Release_Notes_2.6.5_ZH.md) · 新增远程控制（中继与移动端 PWA）、设置与引擎手册面板重构、Unity 独立设置与离线 C# 校验优化及上下文预算刷新。
 - [2.6.4](../releases/Release_Notes_2.6.4_ZH.md) · 对话轮次分叉、会话重命名与结论复制、侧边栏 Git 自动刷新及文件/Diff 面板统一。
 - [2.6.3](../releases/Release_Notes_2.6.3_ZH.md) · 模型主导执行与恢复优化、子智能体面板重设计、Unity 离线 C# 编译校验与审批交互改进。
 - [2.6.2](../releases/Release_Notes_2.6.2_ZH.md) · Canvas 可视化回答、本地试算与依赖分析、C# 变更审阅和关联 EditMode 测试。

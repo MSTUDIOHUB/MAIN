@@ -26,6 +26,7 @@ const TERMINAL_TOOL_NAMES = new Set([
   "execute_command",
   "send_pty_input",
   "run_command",
+  "run_isolated_test",
   "read_pty_buffer",
   "read_pty_tail",
   "read_pty_since",
@@ -256,7 +257,7 @@ function buildTerminalPresentation(
   );
   const sections: ToolResultSection[] = [];
 
-  if (toolName === "run_command") {
+  if (toolName === "run_command" || toolName === "run_isolated_test") {
     pushSection(sections, "stdout", readString(parsed, raw, ["stdout"]));
     pushSection(sections, "stderr", readString(parsed, raw, ["stderr"]), "error");
   } else if (toolName === "get_pty_status") {

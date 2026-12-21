@@ -19,6 +19,7 @@ export type WorkspaceToolFailureCode =
   | "subagent_wait_handle_not_found"
   | "subagent_schedule_failed"
   | "unity_project_fragment"
+  | "isolated_test_invalid_input"
   | "shell_workspace_path_escape"
   | "shell_pathname_expansion"
   | "shell_variable_expansion"
@@ -102,6 +103,11 @@ export function describeWorkspaceToolFailure(
   if (!normalized) return undefined;
   const zh = language === "zh";
   switch (normalized) {
+    case "isolated_test_invalid_input":
+      return {
+        cardMessage: zh ? "局部测试输入未通过检查，测试未执行。" : "The local test did not run. Check the supplied inputs.",
+        modelHint: "Correct the supplied inputs or send a new fixture. No process ran.",
+      };
     case "browser_runtime_unavailable":
       return {
         cardMessage: zh ? "无头浏览器运行时不可用，验证未执行。" : "Browser validation did not run because the headless runtime is unavailable.",

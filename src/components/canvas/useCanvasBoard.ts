@@ -5,7 +5,7 @@ import {
 import type { CanvasAnswerTarget } from "../../lib/canvasAnswer";
 import { answerDraftOrigin, appendCanvasDraft, createAnswerDraft } from "../../lib/canvasDocuments";
 import {
-  deleteCanvasBoard, listCanvasBoards, loadCanvasBoard, saveCanvasBoard, type CanvasBoardMeta,
+  deleteCanvasBoard, listCanvasBoards, loadCanvasBoard, saveCanvasBoard, observeRemoteCanvasSaves, type CanvasBoardMeta,
 } from "../../lib/canvasStorage";
 import { safeConfirmAsync } from "../../lib/safeConfirm";
 
@@ -144,6 +144,18 @@ export function useCanvasBoard(
 ) {
   const catalogs = useRef(new Map<string, Catalog>());
   const [, notify] = useReducer((value: number) => value + 1, 0);
+  useEffect(() => observeRemoteCanvasSaves((changedScope, saved) => {
+    const existing = catalogs.current.get(changedScope);
+    if (!existing?.ready || saved.origin) return;
+    const prev = existing.entries.get(saved.id);
+    if (prev && (prev.writing || prev.error || prev.board !== prev.saved ||
+        prev.meta !== prev.savedMeta || prev.revision >= saved.revision)) return;
+    const meta = { id: saved.id, name: saved.name, origin: null };
+    existing.entries.set(saved.id, existing.selected === saved.id
+      ? newEntry(meta, normalizeCanvasBoard(saved.board), saved.revision)
+      : newEntry(meta));
+    notify();
+  }), []);
   let catalog = catalogs.current.get(scope);
   if (!catalog) {
     catalog = { entries: new Map(), selected: localStorage.getItem(selectionKey(scope)) ?? "",

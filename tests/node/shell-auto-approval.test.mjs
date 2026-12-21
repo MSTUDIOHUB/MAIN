@@ -321,3 +321,20 @@ test("game-engine shell commands use the shared MAIN auto approval path", async 
   assert.equal(resolution.requiresUserReview, false);
   assert.equal(canApplyShellAutoReview(resolution), true);
 });
+
+test("an isolated test needs an exact per-request approval and never adds a persistent shell rule", async () => {
+  const args = { command: "python3 check.py", files: [{ path: "check.py", content: "print(2)" }] };
+  const requestDigest = "sha256-" + "e".repeat(64);
+  const inspect = (patch, input = args) => resolveShellAutoApproval({
+    toolName: "run_isolated_test", workspace: "/project", args: input,
+    preflight: async command => createDecision({ command, requiresApproval: true, requestDigest, ...patch }),
+  });
+  const result = await inspect({});
+  assert.equal(result.approval.scope, "once");
+  assert.equal(result.approval.requestDigest, requestDigest);
+  assert.deepEqual(result.approval.rules, []);
+  for (const patch of [{ decision: "deny" }, { requestDigest: undefined }, { decision: "allow" }, { riskLevel: "critical" }]) {
+    assert.equal(canApplyShellAutoReview(await inspect(patch)), false);
+  }
+  assert.equal(canApplyShellAutoReview(await inspect({}, { ...args, files: [{ path: "check.sh", content: "rm important" }] })), false);
+});

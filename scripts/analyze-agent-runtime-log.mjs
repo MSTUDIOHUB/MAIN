@@ -82,7 +82,12 @@ function asNonNegativeInteger(value) {
 }
 
 function incrementCounter(counter, key, amount = 1) {
-  counter[key] = (counter[key] || 0) + amount;
+  const value = (Object.hasOwn(counter, key) ? counter[key] : 0) + amount;
+  Object.defineProperty(counter, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+function localTestMetrics() {
+  return { attempts: 0, reusedInputs: 0, cleanupVerified: 0, cleanupUnconfirmed: 0, outcomes: {}, diagnostics: {} };
 }
 
 export function parseAgentRuntimeLogLine(line) {
@@ -160,6 +165,7 @@ function createRun(event, runIndex) {
     unityCompilationStatus: "not_executed",
     finalProjectionCount: 0,
     validationToolCalls: 0,
+    isolatedTests: localTestMetrics(),
     firstMutationIteration: null,
     noActionStops: 0,
     providerCompatibilityRetries: 0,
@@ -278,6 +284,28 @@ const openedProviderCommands = new WeakMap();
 const committedWriteCommandKeys = new WeakMap();
 const committedMutationFileSets = new WeakMap();
 const completedValidationCommands = new WeakMap();
+const completedIsolatedTests = new WeakMap();
+
+// Count actual process receipts, independently of tool requests, generic
+// completion events and project validators. Older runs lack diagnostics.
+function recordIsolatedTest(run, payload) {
+  const key = asString(payload.commandKey);
+  if (key) {
+    const completed = completedIsolatedTests.get(run) || new Set();
+    if (completed.has(key)) return;
+    completed.add(key);
+    completedIsolatedTests.set(run, completed);
+  }
+  const local = run.isolatedTests;
+  local.attempts++;
+  if (payload.reusedInputs === true) local.reusedInputs++;
+  if (payload.cleanupVerified === true) local.cleanupVerified++;
+  else local.cleanupUnconfirmed++;
+  incrementCounter(local.outcomes, asString(payload.outcome) || "unknown");
+  const kind = asString(payload.diagnosticKind);
+  if (kind) incrementCounter(local.diagnostics, [kind, asString(payload.diagnosticOrigin),
+    asString(payload.diagnosticCode)].filter(Boolean).join("."));
+}
 
 function debugArrayCount(value) {
   if (Array.isArray(value)) return value.length;
@@ -494,6 +522,7 @@ function applyEventToRun(run, event) {
       asString(payload.commandKind) || "execute_tool",
     );
   }
+  if (event.event === "store.runtime_v2_isolated_test_finished") recordIsolatedTest(run, payload);
   if (event.event === "store.runtime_v2_unity_compilation_completed" && (payload.checkKind ?? "csharp") === "csharp") {
     run.unityCompilationStatus = asString(payload.status);
     run.unityCompilationExecuted ||= payload.status === "passed" || payload.status === "failed";
@@ -851,6 +880,7 @@ function buildAggregate(runs) {
     unityCompilationStatus: "not_executed",
     finalProjectionCount: 0,
     validationToolCalls: 0,
+    isolatedTests: localTestMetrics(),
     firstMutationIteration: null,
     runsWithMutation: 0,
     noActionStops: 0,
@@ -928,6 +958,10 @@ function buildAggregate(runs) {
   };
 
   for (const run of runs) {
+    for (const [field, value] of Object.entries(run.isolatedTests)) {
+      if (typeof value === "number") aggregate.isolatedTests[field] += value;
+      else for (const [key, count] of Object.entries(value)) incrementCounter(aggregate.isolatedTests[field], key, count);
+    }
     aggregate.maxIteration = Math.max(aggregate.maxIteration, run.maxIteration);
     aggregate.totalObservedIterations += run.maxIteration;
     for (const field of [

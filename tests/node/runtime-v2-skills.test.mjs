@@ -277,6 +277,80 @@ test("Runtime v2 Execute provider receives Skill metadata but not the body befor
   assert.doesNotMatch(system, /EXECUTE_SKILL_BODY_SENTINEL/);
 });
 
+test("workspace Analyze and Execute can discover a late package Skill or an index and load only the relevant guidance", async () => {
+  const ipc = loadTs(path.join(workspaceRoot, "src/lib/ipc.ts"));
+  const providerTools = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderTools.ts"));
+  const audit = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/providerContextAudit.ts"));
+  const original = {
+    globSearch: ipc.globSearch, loadGlobalSkillPackageCatalog: ipc.loadGlobalSkillPackageCatalog,
+    discoverPersonalAgentSkills: ipc.discoverPersonalAgentSkills, readAgentSkillResource: ipc.readAgentSkillResource,
+  };
+  const packageId = "c".repeat(64);
+  const basePath = "/personal/using-unity";
+  const entryPath = `${basePath}/SKILL.md`;
+  const resource = "references/create-ui/create-ui.md";
+  const reads = [];
+  const names = [...Array.from({ length: 40 }, (_, i) => `unrelated-workflow-${i}`), "create-ui", "restricted-ui"];
+  const documents = names.map(name => ({
+    relativePath: `skills/${name}/SKILL.md`,
+    content: `---\nname: ${name}\ndescription: ${name} guidance\n${name === "restricted-ui" ? "disable-model-invocation: true\n" : ""}---\nBODY_${name}`,
+  }));
+  const files = documents.map(document => document.relativePath);
+  ipc.globSearch = async () => [];
+  ipc.loadGlobalSkillPackageCatalog = async () => ({ meta: { packageId, files, entryPoints: files }, documents });
+  ipc.discoverPersonalAgentSkills = async () => [{
+    entryPath, basePath, platformSource: "codex", supportingFiles: [`${basePath}/${resource}`],
+    content: `---\nname: using-unity\ndescription: Unity workflows\n---\nINDEX_BODY ${resource}`,
+  }];
+  ipc.readAgentSkillResource = async (...args) => { reads.push(args); return "ONLY_THE_CHOSEN_REFERENCE"; };
+  try {
+    const catalog = await agentSkills.loadSkillCatalog({
+      workspace: "/repo", externalSkillSelections: [{ entryPath, workspaceScope: null, mode: "auto" }],
+      activeEnginePresetIds: ["unity6"],
+      skills: [{ id: "collection", name: "Workflows", type: "package", active: true, packageStorage: { kind: "global", packageId } }],
+    });
+    const baseline = {
+      kind: "project_baseline_context", workspace: { canonicalPath: "/repo" }, fingerprints: {}, truncated: {},
+      anchors: [], topology: [], omissions: [], diagnostics: [],
+      facts: { runtimes: [{ name: "unity", provenance: {} }], scripts: [], languages: [], packageManagers: [] },
+    };
+    const get = () => ({ conversationTurns: [{ id: "t", userPrompt: "在项目里加一个 UI 菜单" }] });
+    const context = { turnId: "t", phaseLanguage: "zh", runWorkspace: "/repo", skillCatalog: catalog,
+      projectBaselineContext: baseline, runtimeContextBudget: { contextLimit: 4096 }, turnInputContextSignals: {} };
+    const available = skillTelemetry.runtimeV2ToolDefinitions({}, catalog);
+    for (const mode of ["analyze", "execute"]) {
+      const ports = { get, context: { ...context, runtimeRunIntent: mode } };
+      const command = { run: { turnId: "t" }, payload: { mode } };
+      const tools = providerTools.selectRuntimeV2ProviderToolDefinitions({ ports, command, available });
+      assert.ok(tools.some(tool => tool.function.name === "load_skill"));
+      const system = providerHistory.providerHistory({ messages: [] }, ports).messages[0].content;
+      const summary = audit.runtimeV2MainProviderContextAudit(command, ports).sections().skillCatalog;
+      assert.ok(system.includes(summary) && summary.length <= 512);
+      assert.match(summary, /"create-ui"/);
+      assert.match(summary, /"using-unity"/);
+      assert.doesNotMatch(system, /restricted-ui|BODY_|INDEX_BODY|ONLY_THE_CHOSEN_REFERENCE/);
+    }
+    const foreign = { ...context, runWorkspace: "/different", runtimeRunIntent: "execute" };
+    const other = providerHistory.providerHistory({ messages: [] }, { get, context: foreign }).messages[0].content;
+    assert.match(other, /"create-ui"/);
+    assert.doesNotMatch(other, /"using-unity"/, "foreign runtime facts cannot promote an unrelated index in a small preview");
+    assert.deepEqual(catalog.explicitSkillIds, []);
+    assert.equal(agentSkills.listSkillCatalog(catalog).entries[0].name, names[0], "presentation rank never changes catalog pagination");
+    const read = async args => JSON.parse(await skillExecutor.executeTool("load_skill", args, "/repo", "session", { skillCatalog: catalog }));
+    await assert.rejects(() => read({ skill_id: "restricted-ui" }), /SKILL_NOT_AUTHORIZED/);
+    assert.match((await read({ skill_id: "create-ui" })).content, /BODY_create-ui/);
+    const index = await read({ skill_id: "using-unity" });
+    assert.ok(index.content.includes(resource));
+    assert.deepEqual(reads, []);
+    const reference = await read({ skill_id: index.ref, resource });
+    assert.equal(reference.content, "ONLY_THE_CHOSEN_REFERENCE");
+    assert.equal(reference.effect, "resource_guidance_no_additional_permissions");
+    assert.deepEqual(reads, [[entryPath, resource]]);
+  } finally {
+    Object.assign(ipc, original);
+  }
+});
+
 function longSkillCatalog() {
   const base = skillCatalog();
   return Object.freeze({

@@ -48,6 +48,7 @@ export function getToolTarget(name: string, args: Record<string, unknown>): stri
       typeof args.input === "string" ? args.input : "",
       typeof args.control === "string" ? args.control : undefined,
     );
+    case "run_isolated_test":
     case "run_command": return (args.command as string) || "";
     case "browser_evaluate": return (args.url as string) || "";
     case "computer_use": return (args.app_name as string) || (args.appName as string) || (args.app as string) || "desktop app";

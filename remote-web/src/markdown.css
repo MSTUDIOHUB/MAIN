@@ -1,0 +1,54 @@
+.md-root { overflow-wrap: anywhere; line-height: 1.75; }
+.md-root > :first-child { margin-block-start: 0; }
+.md-root > :last-child { margin-block-end: 0; }
+.md-root p, .md-root ul, .md-root ol { margin: .65em 0; }
+.md-root :is(ul, ol) { padding-inline-start: 1.5em; }
+.md-root li > p, .md-root li > ul, .md-root li > ol { margin: .2em 0; }
+.md-root li + li { margin-top: .2em; }
+.md-root .task-list-item { list-style: none; margin-left: -1.45em; }
+.md-root .task-list-item input { margin: 0 .45em 0 0; accent-color: var(--accent); }
+.md-root :is(h1,h2,h3,h4,h5,h6) { line-height: 1.4; margin: 1.2em 0 .55em; font-weight: 600; }
+.md-root h1 { font-size: 1.42em; }
+.md-root h2 { font-size: 1.28em; }
+.md-root h3 { font-size: 1.16em; }
+.md-root h4 { font-size: 1.1em; }
+.md-root h5 { font-size: 1.02em; }
+.md-root h6 { font-size: .94em; }
+.md-root blockquote { margin: 1em 0; border-left: 2px solid var(--accent-light); padding: .35em 1em; background: var(--surface); border-radius: 0 12px 12px 0; }
+.md-root hr { border: none; border-top: 1px solid var(--border); margin: 1.4em 0; }
+.md-root code { font-family: ui-monospace, Menlo, monospace; }
+.md-root :not(pre) > code, button.message-file {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: .05em .45em;
+  font-size: .91em;
+  background: var(--surface-2);
+}
+button.message-file {
+  display: inline;
+  vertical-align: baseline;
+  min-height: 0;
+  max-width: 100%;
+  text-align: start;
+  color: var(--accent-light);
+}
+button.message-file .icon { width: 1em; height: 1em; margin-right: .25em; vertical-align: -.15em; }
+.md-panel { margin: .85em 0; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+.md-panel .md-bar {
+  display: flex;
+  align-items: center;
+  background: var(--surface);
+  padding: 0 4px 0 12px;
+  font-size: 12px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+}
+.md-panel .md-bar span { margin-right: auto; }
+.md-root .md-panel pre, .md-root .md-table { margin: 0; overflow: auto; overscroll-behavior-x: contain; }
+.md-root .md-panel pre { padding: 12px; font: .91em/1.65 ui-monospace, Menlo, monospace; background: var(--surface); }
+.md-panel pre.md-compact { max-height: 19em; }
+.md-root .md-table table { width: 100%; border-collapse: collapse; font-size: .93em; overflow-wrap: normal; }
+.md-root .md-table th { background: var(--surface); }
+.md-root .md-table :is(th,td) { padding: .45em .85em; text-align: start; border-bottom: 1px solid var(--border); }
+.md-root .md-table tbody tr:last-child td { border: none; }
+.md-root button.md-action .icon, .message-actions .icon { width: 16px; height: 16px; }

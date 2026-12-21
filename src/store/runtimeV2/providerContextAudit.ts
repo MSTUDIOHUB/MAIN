@@ -5,6 +5,7 @@ import { UNITY_MCP_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "../../l
 import type { RuntimeV2Command } from "../../lib/runtime-v2";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 import type { RuntimeV2SubmissionContext } from "./submissionContext";
+import { mainSkillCatalogQuery } from "./skillCatalogQuery";
 
 const EDITOR_MCP_TOOLS = new Set(["unity_mcp_scene", UNITY_MCP_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL]);
 
@@ -32,7 +33,7 @@ export function runtimeV2ProviderContextAudit(
 
 export function runtimeV2MainProviderContextAudit(
   command: RuntimeV2Command,
-  ports: Pick<RuntimeV2ExecutionPortsInput, "context" | "logStoreEvent">,
+  ports: Pick<RuntimeV2ExecutionPortsInput, "context" | "get" | "logStoreEvent">,
   catalog: ToolCatalog | undefined,
   compacted: boolean,
 ): ProviderContextAudit {
@@ -44,7 +45,7 @@ export function runtimeV2MainProviderContextAudit(
     lane: "main",
     compacted,
     log: ports.logStoreEvent,
-  }, ports.context, catalog);
+  }, ports.context, catalog, mainSkillCatalogQuery(ports));
 }
 
 export function runtimeV2ProviderTimingLogger(

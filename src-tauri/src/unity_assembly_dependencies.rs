@@ -104,12 +104,16 @@ fn selected_source_path(value: &str) -> Option<PathBuf> {
     Some(path.to_owned())
 }
 
-fn valid_package_id(value: &str) -> bool {
+pub(crate) fn valid_package_id(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value.split('.').all(|segment| !segment.is_empty())
         && value.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_')
         })
+}
+
+pub(crate) fn package_metadata(path: &Path) -> Option<Value> {
+    json_metadata(&regular_bytes(path, METADATA_BYTES)?)
 }
 
 // An embedded UPM entry uses a file locator, not the manifest version. Only
@@ -119,7 +123,7 @@ fn embedded_package(project: &Path, id: &str, locator: &str) -> Option<Package> 
         return None;
     }
     let root = project.join("Packages").join(id);
-    let manifest = json_metadata(&regular_bytes(&root.join("package.json"), METADATA_BYTES)?)?;
+    let manifest = package_metadata(&root.join("package.json"))?;
     let version = manifest.get("version")?.as_str()?;
     if manifest.get("name")?.as_str()? != id
         || version.is_empty()
@@ -138,8 +142,7 @@ fn embedded_package(project: &Path, id: &str, locator: &str) -> Option<Package> 
 }
 
 fn locked_packages(project: &Path) -> (Vec<Package>, bool, bool) {
-    let lock = regular_bytes(&project.join("Packages/packages-lock.json"), METADATA_BYTES)
-        .and_then(|bytes| json_metadata(&bytes));
+    let lock = package_metadata(&project.join("Packages/packages-lock.json"));
     let Some((lock, dependencies)) = lock
         .as_ref()
         .and_then(|lock| Some((lock, lock.get("dependencies")?.as_object()?)))

@@ -6,6 +6,7 @@ import {
   replayReadFileWindowFromResult,
 } from "../../lib/readFileWindow";
 import type { RuntimeV2NormalizedToolCall } from "../../lib/runtime-v2";
+import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, validateRuntimeV2TurnTasksSubmission } from "../../lib/runtime-v2/turnTaskReceipt";
 import { getShellToolCwd, SHELL_EXECUTION_TOOLS } from "../../lib/toolExecutionContract";
 import { sha256Hex } from "../../lib/sha256";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
@@ -48,7 +49,11 @@ export function runtimeV2ProviderToolCallIdentity(
   call: Pick<RuntimeV2NormalizedToolCall, "name" | "arguments">,
 ): string {
   let args = call.arguments;
-  if (SHELL_EXECUTION_TOOLS.has(call.name)) {
+  if (call.name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
+    // Echoing generated IDs or normalized statuses from the receipt is a no-op.
+    const submission = validateRuntimeV2TurnTasksSubmission(args);
+    if (submission.ok) args = { tasks: submission.tasks };
+  } else if (SHELL_EXECUTION_TOOLS.has(call.name)) {
     // The approval purpose stays on the original call. Only execution
     // inputs identify a shell retry, including stdin and the time limit.
     const { description: _purpose, workdir: _alias, Cwd: _legacy, ...inputs } = args;
@@ -101,6 +106,7 @@ export function completedRuntimeV2ProviderToolCallIdentities(
     readonly arguments: Record<string, unknown>;
   }>();
   const identities = new Set<string>();
+  let latestChecklist: string | undefined;
   for (const message of messages) {
     if (message.role === "assistant" && message.tool_calls?.length) {
       for (const call of message.tool_calls) {
@@ -127,7 +133,14 @@ export function completedRuntimeV2ProviderToolCallIdentities(
     if (mutationTargets) {
       identities.clear();
     }
-    identities.add(runtimeV2ProviderToolCallIdentity(call));
+    const identity = runtimeV2ProviderToolCallIdentity(call);
+    if (call.name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
+      // Each update replaces the entire list. A later revision can legitimately
+      // reopen a task with the same status it had before the last update.
+      if (latestChecklist) identities.delete(latestChecklist);
+      latestChecklist = identity;
+    }
+    identities.add(identity);
   }
   return identities;
 }

@@ -45,20 +45,32 @@ function finalizeTaskStatusesOnTerminal(
   return [...tasks];
 }
 
+function projectSubmittedTasks(
+  aggregate: TurnAggregateV1,
+  submitted: NonNullable<ReturnType<typeof latestTurnTaskReceipt>>,
+): RuntimeV2TurnTaskItem[] {
+  const tasks = aggregate.strategy === "execute" ? projectExecutionTasks(aggregate, submitted) : submitted.tasks;
+  return finalizeTaskStatusesOnTerminal(tasks, aggregate);
+}
+
 export function formatRuntimeV2TurnTasksAnchor(
   aggregate: TurnAggregateV1 | null | undefined,
 ): string {
-  if (!aggregate || !latestTurnTaskReceipt(aggregate)) return "";
-  const explicit = deriveRuntimeV2TurnTasks(aggregate);
-  const completedCount = explicit.filter(
+  const submitted = latestTurnTaskReceipt(aggregate);
+  if (!aggregate || !submitted) return "";
+  const completedCount = submitted.tasks.filter(
     (task) => task.status === "completed" || task.status === "skipped",
   ).length;
-  const progress = `[turn_tasks_v1] Active task checklist (${completedCount}/${explicit.length} done): ${JSON.stringify(explicit)}.`;
-  if (aggregate.strategy === "analyze") return progress;
-  if (explicit.length > 0 && completedCount === explicit.length) {
-    return `${progress} All checklist items are already marked done. Do not call update_tasks again unless a task status actually changes or new work is added.`;
+  const projected = projectSubmittedTasks(aggregate, submitted);
+  if (aggregate.strategy === "analyze") {
+    return `[turn_tasks_v1] Active task checklist (${completedCount}/${projected.length} done): ${JSON.stringify(projected)}.`;
   }
-  return `${progress} Applied and blocked come from receipts. Finish outstanding changes or revise the list with update_tasks (pending, in_progress, completed, skipped, failed). Never repeat successful writes for the list.`;
+  // A submitted completion can still be awaiting verification. Resubmitting
+  // the checklist cannot change the status derived from actual receipts.
+  const submission = completedCount === submitted.tasks.length
+    ? "All checklist items are already marked done or skipped in your last submission."
+    : `Your last submission marked ${completedCount}/${submitted.tasks.length} items done or skipped.`;
+  return `[turn_tasks_v1] ${submission} MAIN updates these statuses automatically from tool receipts. ${JSON.stringify(projected)} Do not call update_tasks again unless the work or a task status changes. Never repeat successful writes for the list.`;
 }
 
 function collectActiveExecutionTargets(aggregate: TurnAggregateV1): string[] {
@@ -126,10 +138,7 @@ export function deriveRuntimeV2TurnTasks(
 
   // Source A: Latest succeeded `update_tasks` receipt in aggregate.events
   const explicit = latestTurnTaskReceipt(aggregate);
-  if (explicit) {
-    const tasks = aggregate.strategy === "execute" ? projectExecutionTasks(aggregate, explicit) : explicit.tasks;
-    return finalizeTaskStatusesOnTerminal(tasks, aggregate);
-  }
+  if (explicit) return projectSubmittedTasks(aggregate, explicit);
 
   // Source B: Derive concise repair/verification tasks from RuntimeV2ExecutionContract when present
   if (aggregate.strategy === "execute") {

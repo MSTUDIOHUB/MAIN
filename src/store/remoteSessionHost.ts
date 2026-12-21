@@ -1,0 +1,720 @@
+import {
+  bindWorkspaceSession, buildNewSessionRecord, buildRestoredSessionRuntimePatch,
+  createSessionRuntimeFromState, sanitizeTaskBlocksForPersist, selectCurrentTurnIngress,
+  syncTaskIdCounterFromBlocks, useAppStore, type AppState, type Session,
+} from "./useAppStore";
+import { allowedRemoteWorkspaces, remoteCapabilities, isRemoteWorkspaceAllowed } from "./remoteAccess";
+import { sessionModelOverride } from "./sessionActionPort";
+import { isWorkspaceClearSubmissionBarrierActive } from "./workspaceClearSubmissionBarrier";
+import { resolveRuntimeV2PlanReviewFromAggregate } from "./runtimeV2/workPlanAdapter";
+import { matchesRuntimeV2PlanReviewRequest } from "./runtimeV2/planApproval";
+import { normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2/checkpoint";
+import { GLOBAL_CHAT_KEY, resolveSessionRuntimeKey, resolveSessionWorkspaceKey } from "../lib/sessionTypes";
+import { deriveThemePalette, resolveEffectiveThemeMode } from "../lib/themePresets";
+import { estimateAgentMessagesTokens } from "../lib/tokenEstimation";
+import { getLiveTurnProviderUsage, selectUsageTurnId, summarizeTurnProviderUsage } from "../lib/providerTokenUsage";
+import { buildForkedSessionSnapshot, normalizeManualSessionTitle } from "../lib/sessionFork";
+import { createPlanLifecycleSessionEpoch } from "../lib/planLifecycle";
+import { buildTypedPlanApprovalIdentity, resolveTypedPlanReviewAuthority } from "../lib/planApprovalIdentity";
+import { isPlanDocumentAvailable, isPlanPreviewAvailable } from "../lib/planFileAvailability";
+import { isPlanConversationTurn } from "../lib/workflowModels";
+import { isPlanReviewCapsulePresentationEligible } from "../lib/turnPresentation";
+import { getHarnessActionRunId } from "../lib/harnessCrashTelemetry";
+import { scheduleRuntimeTask } from "../lib/runtimeScheduling";
+import { createAttachedFileDescriptor } from "../lib/attachments";
+import {
+  deleteChatSessionTempFiles, deleteProjectSession, filterReturnedWorkspaceTranscript,
+  getFileMetadata, knowledgeListBases, loadProjectSession, prepareProjectSessionSnapshotForSave, saveProjectSession,
+  type KnowledgeReference,
+} from "../lib/ipc";
+import type { WorkspaceJsonObject } from "../lib/workspaceInstruction";
+import { shouldRenderPermissionCapsule, type UserChoiceResolutionIdentity } from "../lib/actionRequest";
+import { getPendingToolReviewArgumentDisclosure, summarizePendingReviewText } from "../lib/pendingToolReview";
+import type { RemoteRunDecision, RemoteSessionTarget, RemoteModelOption, RemoteUsage } from "../lib/remoteControl/protocol";
+import { workspaceBasename, type RemoteProjectableState } from "../lib/remoteControl/projector";
+import { sameRemoteSession, type RemoteBridgeHost } from "../lib/remoteControl/bridge";
+import { readRemoteEngineManual } from "../lib/remoteControl/engineManual";
+import { createRemoteTurnTaskResolver } from "../lib/remoteControl/turnTasks";
+import { projectRemoteCapsule } from "../lib/remoteControl/capsule";
+
+export interface RemoteSessionSelection {
+  workspaceKey: string;
+  sessionId: number;
+}
+
+export interface RemoteSessionCallbacks {
+  refreshSessions?: (workspaceKey: string) => Promise<unknown>;
+  isRestoring?: (sessionKey: string) => boolean;
+}
+
+function canAccess(workspace: string) {
+  return isRemoteWorkspaceAllowed(workspace) && !isWorkspaceClearSubmissionBarrierActive(workspace);
+}
+
+function findRecord(state: AppState, selection: RemoteSessionSelection) {
+  return state.sessionsByWorkspace[selection.workspaceKey]?.find(item => item.id === selection.sessionId);
+}
+
+function resolveSelection(selection?: RemoteSessionSelection | null) {
+  const s = useAppStore.getState();
+  return selection ?? { workspaceKey: resolveSessionWorkspaceKey(s.currentWorkspace), sessionId: s.currentSessionId ?? 0 };
+}
+
+/** Read-only projection. Never substitute the foreground for a missing owner. */
+export function readRemoteSessionState(selection?: RemoteSessionSelection | null): AppState | null {
+  const state = useAppStore.getState();
+  const selected = resolveSelection(selection);
+  const { workspaceKey, sessionId } = selected;
+  const key = resolveSessionRuntimeKey(workspaceKey, sessionId);
+  if (!key || !canAccess(workspaceKey)) return null;
+  const record = findRecord(state, selected);
+  if (!record?.planLifecycleEpoch) return null;
+  const active = resolveSessionWorkspaceKey(state.currentWorkspace) === workspaceKey && state.currentSessionId === sessionId;
+  const workspace = workspaceKey === GLOBAL_CHAT_KEY ? "" : workspaceKey;
+  const runtime = active ? state : state.runtimeBySessionKey[key];
+  if (!runtime || runtime.planLifecycle?.sessionKey !== key ||
+      runtime.planLifecycle.sessionEpoch !== record.planLifecycleEpoch) return null;
+  return active ? state : {
+    ...state, ...runtime, currentWorkspace: workspace, currentSessionId: sessionId,
+    config: { ...state.config, workspace },
+  };
+}
+
+// A desktop Session can have only its latest page in memory. Reuse the
+// existing transcript merge so a phone can read history without paging the
+// desktop, overwriting newer blocks, or reviving returned queue entries.
+async function completeRemoteSnapshot(state: AppState) {
+  const workspaceKey = resolveSessionWorkspaceKey(state.currentWorkspace);
+  const sessionId = state.currentSessionId;
+  const { sessionKey, sessionEpoch } = state.planLifecycle;
+  if (!sessionId || sessionKey !== resolveSessionRuntimeKey(workspaceKey, sessionId) ||
+      !canAccess(workspaceKey)) throw new Error("会话已变更");
+  const selection = { workspaceKey, sessionId };
+  const record = findRecord(state, selection);
+  if (!record || record.planLifecycleEpoch !== sessionEpoch) throw new Error("会话已变更");
+  if (!state.transcriptPartial || record.storageStatus !== "ok") return state;
+  const persisted = await loadProjectSession(workspaceKey, sessionId) as Session;
+  const owner = persisted?.runtimeSnapshot?.planLifecycle;
+  if (Number(persisted?.id) !== sessionId || persisted.storageStatus === "missing" ||
+      (persisted.planLifecycleEpoch ?? owner?.sessionEpoch) !== sessionEpoch ||
+      (owner && (owner.sessionEpoch !== sessionEpoch || owner.sessionKey !== sessionKey)) ||
+      readRemoteSessionState(selection)?.planLifecycle.sessionEpoch !== sessionEpoch) {
+    throw new Error("会话已变更");
+  }
+  return prepareProjectSessionSnapshotForSave({
+    ...record, messages: state.taskFlow, transcriptPartial: true,
+    runtimeSnapshot: { ...state.runtimeBySessionKey[sessionKey], conversationTurns: state.conversationTurns,
+      runtimeV2Checkpoints: state.runtimeV2Checkpoints,
+      workspaceInstructionLedger: state.workspaceInstructionLedger },
+  }, persisted, workspaceKey).runtimeSnapshot as NonNullable<Session["runtimeSnapshot"]>;
+}
+
+export async function readRemoteTranscript(state: AppState): Promise<AppState["taskFlow"]> {
+  if (!state.transcriptPartial) return state.taskFlow;
+  return (await completeRemoteSnapshot(state)).taskFlow ?? [];
+}
+
+// A paged-out turn may have its task receipts only in the persisted checkpoint.
+// Keep the merge local to this read and preserve the active session's identity.
+export async function readRemoteHistoryState(state: AppState): Promise<AppState> {
+  if (!state.transcriptPartial) return state;
+  const full = await completeRemoteSnapshot(state);
+  return {
+    ...state,
+    taskFlow: full.taskFlow ?? [],
+    conversationTurns: full.conversationTurns ?? state.conversationTurns,
+    runtimeV2Checkpoints: full.runtimeV2Checkpoints ?? state.runtimeV2Checkpoints,
+  };
+}
+
+// Resolve "system" on the host, just like useActiveThemePalette. Send only
+// the normalized colors used by the web UI, never the desktop preferences.
+export const REMOTE_LIGHT_MODE_QUERY = "(prefers-color-scheme: light)";
+function projectAppearance(config: AppState["config"]) {
+  const light = typeof window !== "undefined" && window.matchMedia?.(REMOTE_LIGHT_MODE_QUERY).matches;
+  const effectiveMode = resolveEffectiveThemeMode(config.themeMode, light);
+  const { surfaces, accentTokens } = deriveThemePalette({
+    effectiveMode, lightTheme: config.lightTheme, darkTheme: config.darkTheme,
+    blackTheme: config.blackTheme, legacyThemeKey: config.theme,
+  });
+  return { effectiveMode, surfaces, accentTokens };
+}
+
+// Reuse estimates across peers while the same immutable transcript is live.
+// Only totals leave the host. Each client adds its own draft and pending images.
+const historyCosts = new WeakMap<AppState["agentMessages"], number>();
+function projectUsage(state: AppState, session: RemoteSessionTarget): RemoteUsage {
+  let historyTokens = historyCosts.get(state.agentMessages);
+  if (historyTokens === undefined) {
+    historyTokens = estimateAgentMessagesTokens(state.agentMessages);
+    historyCosts.set(state.agentMessages, historyTokens);
+  }
+  const turnId = selectUsageTurnId(state);
+  const owner = turnId ? { sessionKey: session.sessionKey, turnId } : null;
+  const usage = owner && summarizeTurnProviderUsage(owner, getLiveTurnProviderUsage(owner),
+    state.runtimeV2Checkpoints[owner.turnId]);
+  return {
+    profile: state.config.activeProfile, historyTokens, contextLimit: state.config.local.contextLimit,
+    api: usage && {
+      reported: usage.reported, unreported: usage.unreported, pending: usage.pending,
+      inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, totalTokens: usage.totalTokens,
+      cachedInputTokens: usage.cachedInputTokens, cacheReports: usage.cacheReports, restored: usage.restored,
+    },
+  };
+}
+
+function modelOptions(config: AppState["config"]): RemoteModelOption[] {
+  const local = config.local.model.trim();
+  return [
+    ...(local ? [{ id: "local", label: local, active: config.activeProfile === "local" }] : []),
+    ...config.cloudServers.filter(server => !!server.model.trim()).map(server => ({
+      id: "cloud:" + server.id, label: [server.name, server.model].filter(Boolean).join(" · "),
+      active: config.activeProfile === "cloud" && config.activeCloudServerId === server.id,
+    })),
+  ];
+}
+
+function reviewedMarkdown(state: AppState, target: RemoteSessionTarget): string | null {
+  const req = state.activeActionRequest;
+  if (req?.kind !== "plan_review" || req.status !== "pending" ||
+      (req.sessionEpoch && req.sessionEpoch !== target.sessionEpoch) ||
+      !isPlanConversationTurn(state.conversationTurns.find(t => t.id === req.turnId)) ||
+      !isPlanDocumentAvailable(state.planFileAvailability, req.documentRef) ||
+      !isPlanPreviewAvailable(state.planFileAvailability, target.sessionKey, target.sessionEpoch, req.turnId)) return null;
+  const raw = state.runtimeV2Checkpoints[req.turnId];
+  const aggregate = raw ? normalizeRuntimeV2Checkpoint(raw, { ...target, turnId: req.turnId })?.aggregate : null;
+  const v2 = resolveRuntimeV2PlanReviewFromAggregate(aggregate);
+  // Never fall back to a legacy file when the originating v2 commit is stale.
+  if (raw && (!v2?.pending || !matchesRuntimeV2PlanReviewRequest(req, v2.commit))) return null;
+  const legacy = !raw && !req.documentRef ? buildTypedPlanApprovalIdentity(state.planArtifacts) : null;
+  const marker = state.harnessRunMarker;
+  if (!isPlanReviewCapsulePresentationEligible({
+    actionKind: req.kind, requestStatus: req.status, requestSessionKey: req.sessionKey,
+    requestTurnId: req.turnId, requestRunId: req.runId, requestPlanRevision: req.planRevision,
+    requestArtifactHash: req.artifactHash, markerStatus: marker?.status, markerSessionKey: marker?.sessionKey,
+    markerTurnId: marker?.turnId, markerRunId: getHarnessActionRunId(marker),
+    expectedSessionKey: target.sessionKey, expectedTurnId: state.currentTurnId,
+    currentPlanRevision: v2?.commit.authority.revision ?? legacy?.revision,
+    currentArtifactHash: v2?.commit.authority.projectionHash ?? legacy?.artifactHash,
+  })) return null;
+  if (v2) return v2.commit.artifact.content;
+  const authority = resolveTypedPlanReviewAuthority(state.planArtifacts);
+  return authority.ok ? authority.artifact.content : null;
+}
+
+// Two identical prompts may have different resolvers. Preserve the identity
+// across refreshes, but never let a previous answer resolve the next prompt.
+const decisionBindings = new WeakMap<NonNullable<AppState["pendingRunDecision"]>, {
+  requestId: string;
+  resolver: AppState["pendingRunDecisionResolver"];
+}>();
+
+function projectRunDecision(state: AppState, session: RemoteSessionTarget): RemoteRunDecision | null {
+  const decision = state.pendingRunDecision;
+  if (!decision || state.activeActionRequest?.status === "pending" ||
+      (decision.turnId && decision.turnId !== state.currentTurnId)) return null;
+  const execution = decision.kind === "execution_consent";
+  const marker = state.harnessRunMarker;
+  if (execution && (!state.pendingRunDecisionResolver || !state.currentTurnId ||
+      (marker && ((marker.status !== "running" && marker.status !== "paused") || marker.sessionKey !== session.sessionKey ||
+        marker.turnId !== state.currentTurnId)))) return null;
+  let binding = decisionBindings.get(decision);
+  if (!binding || binding.resolver !== state.pendingRunDecisionResolver) {
+    binding = { requestId: crypto.randomUUID(), resolver: state.pendingRunDecisionResolver };
+    decisionBindings.set(decision, binding);
+  }
+  return {
+    kind: "run_decision", decisionKind: decision.kind, status: "pending",
+    identity: { ...session, requestId: binding.requestId, turnId: decision.turnId ?? (execution ? state.currentTurnId : null),
+      runId: execution && marker ? getHarnessActionRunId(marker) ?? null : null },
+    title: decision.title, reason: decision.reason, target: decision.target,
+    options: execution ? [] : (decision.options || []).map(({ id, label }) => ({ id, label })),
+  };
+}
+
+function projectToolArgument(state: AppState, session: RemoteSessionTarget) {
+  const request = state.activeActionRequest;
+  const call = state.pendingToolCall;
+  const marker = state.harnessRunMarker;
+  if (request?.kind !== "tool_permission" || !request.toolCallId || request.toolCallId !== call?.toolCallId ||
+      request.toolName !== call.name || marker?.status !== "running" || marker.sessionKey !== session.sessionKey ||
+      !shouldRenderPermissionCapsule({ request, sessionKey: session.sessionKey, turnId: marker.turnId,
+        runId: getHarnessActionRunId(marker), taskId: state.pendingReviewTaskId, requestId: request.requestId })) return;
+  const disclosure = getPendingToolReviewArgumentDisclosure(call);
+  if (disclosure) return {
+    ...disclosure,
+    sameTarget: request.target === disclosure.detail || request.target === summarizePendingReviewText(disclosure.detail),
+  };
+}
+
+export function readProjectableState(selection?: RemoteSessionSelection | null): RemoteProjectableState {
+  const store = useAppStore.getState();
+  const selected = resolveSelection(selection);
+  const { workspaceKey, sessionId } = selected;
+  const currentWorkspace = canAccess(workspaceKey) ? workspaceKey : "";
+  const s = readRemoteSessionState(selected);
+  const sessionTarget = s ? {
+    workspaceKey, sessionKey: resolveSessionRuntimeKey(workspaceKey, sessionId)!,
+    sessionEpoch: s.planLifecycle.sessionEpoch,
+  } : null;
+  const ingress = s && selectCurrentTurnIngress(s);
+  const guidanceTarget = ingress?.runtimeV2Guidance && !ingress.guidancePending ? ingress.guidanceTarget : null;
+  const turnId = s?.currentTurnId;
+  const raw = turnId && s?.runtimeV2Checkpoints[turnId];
+  const checkpoint = turnId && sessionTarget && raw && ingress?.runtimeV2Guidance
+    ? normalizeRuntimeV2Checkpoint(raw, { ...sessionTarget, turnId }) : null;
+  const run = raw ? checkpoint?.aggregate.run : ingress?.activeTurn?.run;
+  const marker = s?.harnessRunMarker;
+  const markerMatches = !marker || (marker.sessionKey === sessionTarget?.sessionKey &&
+    marker.turnId === turnId && getHarnessActionRunId(marker) === run?.identity.runId);
+  const stopTarget = run && (run.status === "running" || run.status === "paused") &&
+    markerMatches && !checkpoint?.aggregate.terminalOutcome && run.identity.turnId === turnId ? run.identity : null;
+  const capabilities = remoteCapabilities(currentWorkspace);
+  const language = store.config.language === "en" ? "en" : "zh";
+  const planMarkdown = sessionTarget && s ? reviewedMarkdown(s, sessionTarget) : null;
+  const activeActionRequest = s?.activeActionRequest?.sessionKey === sessionTarget?.sessionKey ? s?.activeActionRequest ?? null : null;
+  const capsuleRequest = activeActionRequest?.kind === "plan_review" && !planMarkdown ? null : activeActionRequest;
+  return {
+    currentWorkspace,
+    capabilities,
+    appearance: projectAppearance(store.config),
+    usage: s && sessionTarget ? projectUsage(s, sessionTarget) : null,
+    engineManual: sessionTarget && capabilities.includes("library") ? readRemoteEngineManual(currentWorkspace) : null,
+    workspaces: allowedRemoteWorkspaces().map(path => {
+      const workspace = store.workspaces.find(w => w.path === path);
+      const available = !isWorkspaceClearSubmissionBarrierActive(path);
+      const global = path === GLOBAL_CHAT_KEY;
+      // Send only visible navigation metadata. Open a session to load its transcript.
+      const recentSessions = available && path !== currentWorkspace
+        ? (store.sessionsByWorkspace[path] || []).filter(r => r.storageStatus !== "missing")
+          .sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0)).slice(0, 5)
+          .map(r => ({ id: r.id, title: (r.title || `Session ${r.id}`).slice(0, 256) }))
+        : undefined;
+      return {
+        path, name: global ? (store.config.language === "en" ? "Global chat" : "全局聊天") : workspace?.name || workspaceBasename(path),
+        ...(global ? { global: true } : {}),
+        available, pinned: workspace?.pinned === true, recentSessions,
+      };
+    }).sort((a,b) => Number(b.pinned) - Number(a.pinned)),
+    models: modelOptions(store.config),
+    sessionTarget, stopTarget,
+    autoReview: s ? { enabled: s.autoApproveTools, locked: s.autoApproveTools && ingress?.mode !== "submit" } : null,
+    pendingRunDecision: s && sessionTarget ? projectRunDecision(s, sessionTarget) : null,
+    argumentDisclosure: s && sessionTarget ? projectToolArgument(s, sessionTarget) : undefined,
+    planMarkdown,
+    capsule: s && sessionTarget ? projectRemoteCapsule(
+      capsuleRequest === s.activeActionRequest ? s : { ...s, activeActionRequest: capsuleRequest }, language,
+    ) : null,
+    sessionsByWorkspace: currentWorkspace
+      ? { [currentWorkspace]: (store.sessionsByWorkspace[currentWorkspace] || []).filter(r => r.storageStatus !== "missing") }
+      : {},
+    currentSessionId: s?.currentSessionId ?? null,
+    currentSessionKey: sessionTarget?.sessionKey ?? null,
+    agentStatus: s?.agentStatus ?? "idle",
+    isGenerating: s?.isGenerating === true,
+    canGuide: !!guidanceTarget,
+    guidanceTarget,
+    taskFlow: s?.taskFlow ?? [],
+    resolveTurnTasks: s && currentWorkspace !== GLOBAL_CHAT_KEY ? createRemoteTurnTaskResolver(s, language) : undefined,
+    transcriptPartial: s?.transcriptPartial === true,
+    activeActionRequest,
+    planArtifacts: s?.planArtifacts ?? [],
+    reasoningDisplay: store.config.reasoningDisplay,
+    language,
+    hasPersistingEntry: s?.workspaceTurnQueue?.entries.some(e => e.status === "persisting") === true,
+  };
+}
+
+function restoreRuntime(record: Session, workspaceKey: string) {
+  const sessionKey = resolveSessionRuntimeKey(workspaceKey, record.id)!;
+  const epoch = record.planLifecycleEpoch!;
+  const snapshot = record.runtimeSnapshot;
+  const filtered = filterReturnedWorkspaceTranscript({
+    taskFlow: snapshot?.taskFlow?.length ? snapshot.taskFlow : record.messages || [],
+    conversationTurns: snapshot?.conversationTurns || [], ledger: snapshot?.workspaceInstructionLedger,
+    sessionKey, sessionEpoch: epoch,
+  });
+  const restored = buildRestoredSessionRuntimePatch({
+    snapshot: snapshot ?? {}, workspacePath: workspaceKey,
+    fallbackState: { config: useAppStore.getState().config },
+    expectedSessionKey: sessionKey, expectedSessionEpoch: epoch, ...filtered,
+    resetPanels: true,
+  });
+  const runtime = createSessionRuntimeFromState({
+    ...restored, currentWorkspace: workspaceKey === GLOBAL_CHAT_KEY ? "" : workspaceKey, currentSessionId: record.id,
+    config: useAppStore.getState().config,
+  });
+  if (runtime.planLifecycle.sessionKey !== sessionKey || runtime.planLifecycle.sessionEpoch !== epoch) {
+    throw new Error("Session restore owner mismatch");
+  }
+  syncTaskIdCounterFromBlocks(runtime.taskFlow);
+  return runtime;
+}
+
+async function ensureSessionLoaded(selection: RemoteSessionSelection) {
+  const { workspaceKey, sessionId } = selection;
+  const key = resolveSessionRuntimeKey(workspaceKey, sessionId);
+  if (!key || !canAccess(workspaceKey)) return false;
+  const initial = useAppStore.getState();
+  const record = findRecord(initial, selection);
+  if (!record || record.storageStatus === "missing") return false;
+  if (readRemoteSessionState(selection)) return true;
+  if (initial.getCurrentSessionKey() === key || initial.runtimeBySessionKey[key]) return false;
+  const needsLoad = record.storageStatus === "ok" && !record.recordingDisabled;
+  const persisted = needsLoad ? await loadProjectSession(workspaceKey, sessionId) as Session : null;
+  if (!canAccess(workspaceKey)) return false;
+  if (readRemoteSessionState(selection)) return true;
+  const latest = useAppStore.getState();
+  const current = findRecord(latest, selection);
+  if (!current || current.planLifecycleEpoch !== record.planLifecycleEpoch ||
+      latest.getCurrentSessionKey() === key || latest.runtimeBySessionKey[key]) return false;
+  if (needsLoad && !persisted) return false;
+  if (persisted && (Number(persisted.id) !== sessionId || persisted.storageStatus === "missing" ||
+      (persisted.planLifecycleEpoch && record.planLifecycleEpoch &&
+       persisted.planLifecycleEpoch !== record.planLifecycleEpoch))) return false;
+  const hydrated: Session = {
+    ...current, ...persisted, id: sessionId, active: current.active,
+    planLifecycleEpoch: current.planLifecycleEpoch || persisted?.planLifecycleEpoch ||
+      persisted?.runtimeSnapshot?.planLifecycle?.sessionEpoch || createPlanLifecycleSessionEpoch(),
+  };
+  const runtime = restoreRuntime(hydrated, workspaceKey);
+  useAppStore.setState({
+    runtimeBySessionKey: { ...latest.runtimeBySessionKey, [key]: runtime },
+    sessionsByWorkspace: { ...latest.sessionsByWorkspace, [workspaceKey]: latest.sessionsByWorkspace[workspaceKey]
+      .map(s => s.id === sessionId ? hydrated : s) },
+  });
+  return true;
+}
+
+function insertSession(workspaceKey: string, record: Session) {
+  const session = { ...record, active: false };
+  const key = resolveSessionRuntimeKey(workspaceKey, session.id)!;
+  const initial = useAppStore.getState();
+  const existing = initial.sessionsByWorkspace[workspaceKey] || [];
+  if (!canAccess(workspaceKey) || existing.some(r => r.id === session.id)) return false;
+  const runtime = restoreRuntime(session, workspaceKey);
+  useAppStore.setState({
+    sessionsByWorkspace: { ...initial.sessionsByWorkspace, [workspaceKey]: [session, ...existing] },
+    runtimeBySessionKey: { ...initial.runtimeBySessionKey, [key]: runtime },
+  });
+  return true;
+}
+
+function validPath(path: string) {
+  return typeof path === "string" && path.trim() === path && !!path &&
+    !/[\\:\x00-\x1f]/.test(path) && !path.split("/").some(part => ["", ".", ".."].includes(part));
+}
+
+export function remoteSessionActions(selection: RemoteSessionSelection | null): AppState | null {
+  const state = readRemoteSessionState(selection);
+  if (!state) return null;
+  const key = state.planLifecycle.sessionKey;
+  if (!state.runtimeBySessionKey[key] && useAppStore.getState().getCurrentSessionKey() === key) {
+    state.saveCurrentRuntimeToSession();
+  }
+  return bindWorkspaceSession(key, state.planLifecycle.sessionEpoch);
+}
+
+// App's queue effect follows the visible desktop Session. An admitted phone
+// turn also needs that wake-up if the previous Run finishes in the background.
+// Browsing historical snapshots by itself never schedules a dispatch.
+const watchedQueues = new Map<string, string>();
+function watchRemoteQueue({ sessionKey, sessionEpoch }: RemoteSessionTarget) {
+  if (watchedQueues.get(sessionKey) === sessionEpoch) return;
+  const ownsQueue = (s: AppState) => {
+    const queue = s.runtimeBySessionKey[sessionKey]?.workspaceTurnQueue;
+    return queue?.sessionKey === sessionKey && queue.sessionEpoch === sessionEpoch &&
+      queue.entries.some(e => e.instruction.payload.dispatchHints?.remoteWeb === true);
+  };
+  if (!ownsQueue(useAppStore.getState())) return;
+  watchedQueues.set(sessionKey, sessionEpoch);
+  let scheduled = false;
+  const unsubscribe = useAppStore.subscribe((s, previous) => {
+    if (!ownsQueue(s)) {
+      unsubscribe();
+      if (watchedQueues.get(sessionKey) === sessionEpoch) watchedQueues.delete(sessionKey);
+      return;
+    }
+    if (scheduled || s.getCurrentSessionKey() === sessionKey) return;
+    const runtime = s.runtimeBySessionKey[sessionKey];
+    const before = previous.runtimeBySessionKey[sessionKey];
+    if (runtime.isGenerating || runtime.agentStatus === "running" ||
+        (before?.isGenerating === runtime.isGenerating && before.agentStatus === runtime.agentStatus &&
+         before.activeActionRequest === runtime.activeActionRequest &&
+         before.runtimeEvents?.length === runtime.runtimeEvents?.length &&
+         before.workspaceTurnQueue?.version === runtime.workspaceTurnQueue?.version)) return;
+    scheduled = true;
+    scheduleRuntimeTask(() => {
+      scheduled = false;
+      const current = useAppStore.getState();
+      if (current.getCurrentSessionKey() === sessionKey || !ownsQueue(current)) return;
+      const owner = bindWorkspaceSession(sessionKey, sessionEpoch);
+      if (owner && !owner.isGenerating && owner.agentStatus !== "running") {
+        owner.dispatchNextWorkspaceInstruction(sessionKey);
+      }
+    });
+  });
+}
+
+async function sendGlobalChat(
+  target: RemoteSessionTarget,
+  input: Parameters<RemoteBridgeHost["acceptWorkspaceInstruction"]>[0],
+) {
+  const { sessionKey, sessionEpoch } = target;
+  const state = bindWorkspaceSession(sessionKey, sessionEpoch, input.modelId);
+  if (!state || !canAccess(GLOBAL_CHAT_KEY)) return { accepted: false, reason: "session_unavailable" };
+  const hints = input.dispatchHints;
+  const explicitIntent = hints?.explicitIntent === "plan" || hints?.explicitIntent === "discuss" ||
+    hints?.explicitIntent === "execute" ? hints.explicitIntent : undefined;
+  const dispatch = (s: AppState, queuedUserMessageId?: string) => {
+    let preflight: Promise<{ kind: string }> | undefined;
+    const accepted = s.sendMessage(input.text, input.images, {
+      submissionOriginSessionKey: sessionKey, contextMentionsSnapshot: [], attachedFilesSnapshot: [],
+      explicitIntent, queuedUserMessageId, webSearchEnabledOverride: input.webSearchEnabled === true,
+      ...(queuedUserMessageId ? { runtimeIntentOverride: explicitIntent } : {}),
+      ...(input.source === "custom_reply" ? {
+        replyOptionRequestIdentity: hints?.replyOptionRequestIdentity as UserChoiceResolutionIdentity,
+        replyOptionSourceTurnId: String(hints?.replyOptionSourceTurnId), selectedReplyOptionText: input.text,
+        replyOptionIsCustom: hints?.replyOptionIsCustom === true,
+      } : {}),
+      onQueuedReplayPreflight: pending => { preflight = pending; },
+    });
+    return { accepted, preflight };
+  };
+  if (state.isGenerating || state.agentStatus === "running" || state.agentStatus === "pending_review") {
+    // Global Chat has one pending slot. A second client cannot replace it.
+    if (state.queuedUserMessage || !state.currentTurnId || input.source === "custom_reply") {
+      return { accepted: false, reason: "session_busy" };
+    }
+    const queued = state.queueUserMessage(input.text, input.images, {
+      afterTurnId: state.currentTurnId, contextMentions: [], attachedFiles: [], runtimeIntentOverride: explicitIntent,
+      remoteWeb: { sessionEpoch, modelId: input.modelId, webSearchEnabled: input.webSearchEnabled === true },
+    });
+    if (!queued) return { accepted: false, reason: "queue_failed" };
+    // The desktop Composer consumes the visible slot. If this chat remains
+    // in the background, replay under the same owner and queue identity.
+    const unsubscribe = useAppStore.subscribe(latest => {
+      const runtime = latest.runtimeBySessionKey[sessionKey];
+      if (runtime?.queuedUserMessage?.id !== queued.id || runtime.planLifecycle.sessionEpoch !== sessionEpoch) {
+        unsubscribe();
+        return;
+      }
+      if (latest.getCurrentSessionKey() === sessionKey || runtime.isGenerating ||
+          !["idle", "error"].includes(runtime.agentStatus)) return;
+      const outcome = runtime.conversationTurns.find(t => t.id === queued.afterTurnId)?.runtimeOutcome;
+      if (runtime.currentTurnId !== queued.afterTurnId || outcome?.status !== "completed" ||
+          !outcome.resultKind || outcome.resultKind === "canceled") return;
+      unsubscribe();
+      queueMicrotask(() => {
+        const current = bindWorkspaceSession(sessionKey, sessionEpoch, input.modelId);
+        if (!current || current.queuedUserMessage?.id !== queued.id || current.isGenerating ||
+            useAppStore.getState().getCurrentSessionKey() === sessionKey) return;
+        dispatch(current, queued.id);
+      });
+    });
+    return { accepted: true, disposition: "queued" };
+  }
+  const { accepted, preflight } = dispatch(state);
+  if (!accepted) return { accepted: false, reason: "submission_rejected" };
+  if (preflight) {
+    const result = await preflight;
+    if (result.kind !== "resume" && result.kind !== "set_pending_decision") {
+      return { accepted: false, reason: "submission_rejected" };
+    }
+  }
+  return { accepted: true, disposition: "admitted" };
+}
+
+export function createRemoteSessionHost(
+  getSelection: () => RemoteSessionSelection | null,
+  setSelection: (value: RemoteSessionSelection) => void,
+  callbacks: RemoteSessionCallbacks = {},
+): RemoteBridgeHost {
+  const getState = () => readProjectableState(getSelection());
+  const actions = (expected?: RemoteSessionTarget) => {
+    const target = getState().sessionTarget;
+    if (!target || (expected && !sameRemoteSession(target, expected)) ||
+        callbacks.isRestoring?.(target.sessionKey)) throw new Error("Session changed");
+    const bound = remoteSessionActions(getSelection());
+    if (!bound) throw new Error("Session unavailable");
+    return bound;
+  };
+  return {
+    getState,
+    acceptWorkspaceInstruction: async ({
+      modelId, webSearchEnabled, preferSubagents, knowledgeReferences: references = [], ...input
+    }) => {
+      const target = getState().sessionTarget;
+      const reject = (reason: string) => ({ accepted: false, reason });
+      if (!target) return reject("session_target_mismatch");
+      const workspace = target.workspaceKey;
+      if (modelId !== undefined && !sessionModelOverride(useAppStore.getState().config, modelId)) return reject("model_unavailable");
+      const { contextMentions, attachedFiles, images = [] } = input;
+      if (!Array.isArray(images) || images.some(v => typeof v !== "string" || !/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+=*$/.test(v)) ||
+          images.reduce((n, v) => n + v.length, 0) > 10 * 1024 * 1024) return reject("invalid_images");
+      if (!Array.isArray(contextMentions) || !Array.isArray(attachedFiles)) return reject("invalid_files");
+      if (!Array.isArray(references)) return reject("invalid_knowledge_references");
+      const paths = [...contextMentions, ...attachedFiles];
+      if (workspace === GLOBAL_CHAT_KEY) {
+        if (paths.length) return reject("files_not_allowed");
+        if (references.length) return reject("knowledge_not_allowed");
+        actions(target);
+        return sendGlobalChat(target, { ...input, modelId, webSearchEnabled });
+      }
+      if (paths.length) {
+        if (!paths.every(validPath)) return reject("files_not_allowed");
+        await Promise.all(paths.map(path => getFileMetadata(path, workspace)));
+      }
+      const knowledgeReferences: KnowledgeReference[] = [];
+      if (references.length) {
+        const bases = await knowledgeListBases();
+        for (const reference of references) {
+          const base = bases.find(b => b.enabled && b.id === reference?.kbId);
+          if (!base?.indexRevision || base.indexRevision !== reference.indexRevision) return reject("knowledge_stale");
+          knowledgeReferences.push({
+            kind: "base", kbId: base.id, label: base.name, indexRevision: base.indexRevision,
+            activationMode: "explicit_message",
+          });
+        }
+      }
+      if (!canAccess(workspace)) return reject("session_target_mismatch");
+      const files = attachedFiles.map(path => {
+        const desc = createAttachedFileDescriptor(path);
+        if (!desc) throw new Error("Unsupported attachment");
+        return { ...desc, readable: true, workspace };
+      });
+      const result = await actions(target).acceptWorkspaceInstruction({
+        ...input, attachedFiles: files, knowledgeReferences,
+        dispatchHints: {
+          ...input.dispatchHints, remoteWeb: true, ...(modelId ? { remoteModelId: modelId } : {}),
+          webSearchEnabled: webSearchEnabled === true, subagentPreference: preferSubagents === true ? "preferred" : "unspecified",
+        } as WorkspaceJsonObject,
+      });
+      if (result.accepted && result.durability === "memory" && result.queuePosition === 0 &&
+          result.disposition !== "duplicate") return reject("persistence_failed");
+      if (result.accepted) {
+        watchRemoteQueue(target);
+        const current = useAppStore.getState().runtimeBySessionKey[target.sessionKey];
+        const position = current?.workspaceTurnQueue?.entries.findIndex(e =>
+          e.status === "queued" && e.receipt.receiptId === result.receipt.receiptId) ?? -1;
+        if (result.disposition !== "duplicate" && position >= 0 && (position > 0 ||
+            current.isGenerating || current.agentStatus === "running" || current.agentStatus === "pending_review")) {
+          return { accepted: true, disposition: "queued" };
+        }
+      }
+      return result;
+    },
+    dispatchNextWorkspaceInstruction: key => {
+      const target = getState().sessionTarget;
+      return !!target && target.workspaceKey !== GLOBAL_CHAT_KEY && key === target.sessionKey &&
+        actions(target).dispatchNextWorkspaceInstruction(key);
+    },
+    guideWorkspaceRun: input => actions().guideWorkspaceRun(input),
+    stopGeneration: () => actions().stopGeneration({ returnQueuedMessages: false }),
+    setAutoReview: (target, enabled) => actions(target).setAutoApproveTools(enabled),
+    resolveRunDecision: (identity, choice) => {
+      const owner = actions(identity);
+      const decision = owner.pendingRunDecision;
+      if (!decision || decisionBindings.get(decision)?.requestId !== identity.requestId) return false;
+      const selected = choice === "cancel" ? choice : decision.kind === "execution_consent"
+        ? (choice === "approve_once" || choice === "approve_thread" ? choice : null)
+        : decision.options?.find(option => option.id === choice)?.id;
+      if (!selected) return false;
+      owner.resolvePendingRunDecision(selected);
+      return getState().pendingRunDecision?.identity.requestId !== identity.requestId;
+    },
+    allowToolAction: (taskId, identity) => actions().allowToolAction(taskId, identity),
+    approvePendingReviewForSession: identity => actions().approvePendingReviewForSession(identity),
+    rejectToolAction: (taskId, identity) => actions().rejectToolAction(taskId, identity),
+    approvePlan: (choice, expected) => actions().approvePlan(choice, expected),
+    requestPlanRevision: (request, text) => actions().requestPlanRevision(request, text),
+    rejectPlan: expected => actions().rejectPlan(expected),
+    resolveStructuredUserChoice: (answer, id) => actions().resolveStructuredUserChoice(answer, id),
+    resolveExecutionChoice: (choice, id) => actions().resolveExecutionChoice(choice, id),
+    switchSession: async (workspaceKey, sessionId) => {
+      if (!canAccess(workspaceKey) || !Number.isSafeInteger(sessionId) || sessionId < 0) return false;
+      const cached = useAppStore.getState().sessionsByWorkspace[workspaceKey];
+      if (!cached?.length || (sessionId && !cached.some(s => s.id === sessionId))) {
+        await callbacks.refreshSessions?.(workspaceKey);
+      }
+      if (!canAccess(workspaceKey)) return false;
+      const records = useAppStore.getState().sessionsByWorkspace[workspaceKey] || [];
+      const selected = { workspaceKey, sessionId: sessionId || records.find(s => s.storageStatus !== "missing")?.id || 0 };
+      if (selected.sessionId && !await ensureSessionLoaded(selected)) return false;
+      setSelection(selected);
+      return true;
+    },
+    createSession: async workspaceKey => {
+      if (!canAccess(workspaceKey)) return false;
+      if (!useAppStore.getState().sessionsByWorkspace[workspaceKey]?.length) await callbacks.refreshSessions?.(workspaceKey);
+      if (!canAccess(workspaceKey)) return false;
+      const state = useAppStore.getState();
+      const session = buildNewSessionRecord({ state, scopeKey: workspaceKey, affinity: "main_mode",
+        language: state.config.language === "en" ? "en" : "zh" });
+      if (!insertSession(workspaceKey, session)) return false;
+      setSelection({ workspaceKey, sessionId: session.id });
+      return true;
+    },
+    manageSession: async cmd => {
+      if (cmd.type === "pin_workspace") {
+        if (cmd.workspaceKey === GLOBAL_CHAT_KEY || !canAccess(cmd.workspaceKey) ||
+            typeof cmd.pinned !== "boolean") return "workspace_required";
+        useAppStore.getState().setWorkspacePinned(cmd.workspaceKey, cmd.pinned);
+        return null;
+      }
+      const selection = resolveSelection(getSelection());
+      const { workspaceKey, sessionId } = selection;
+      const { sessionKey } = cmd.target;
+      const state = readRemoteSessionState(selection);
+      const valid = () => sameRemoteSession(getState().sessionTarget, cmd.target);
+      if (!state || !valid()) return "session_target_mismatch";
+      const record = findRecord(state, selection)!;
+      if (cmd.type === "rename_session") {
+        const title = normalizeManualSessionTitle(cmd.title);
+        if (!title) return "invalid_title";
+        const patch: Partial<Session> = { title, titleSource: "manual" };
+        if (state.config.sessionRecordingEnabled && !record.recordingDisabled && record.storageStatus === "ok") {
+          const saved = await saveProjectSession(workspaceKey, { id: sessionId, ...patch,
+            storageRevision: record.storageRevision, updatedAt: record.updatedAt, updatedAtMs: record.updatedAtMs },
+            { isCurrent: valid });
+          if (saved?.storageRevision != null) patch.storageRevision = saved.storageRevision;
+        }
+        if (!valid()) return "session_target_mismatch";
+        state.updateSession(workspaceKey, sessionId, patch);
+        return null;
+      }
+      if (cmd.type === "fork_session") {
+        const sourceRuntime = await completeRemoteSnapshot(state);
+        if (!valid()) return "session_target_mismatch";
+        const fork = buildForkedSessionSnapshot({
+          scopeKey: workspaceKey, sourceSession: record, sourceTitle: record.title,
+          sourceRuntime, existingSessions: state.sessionsByWorkspace[workspaceKey],
+          language: state.config.language, sessionRecordingEnabled: state.config.sessionRecordingEnabled,
+          targetTurnId: cmd.turnId, sanitizeTaskBlocks: sanitizeTaskBlocksForPersist,
+        });
+        if (!fork.ok) return fork.reason;
+        const forked: Session = { ...fork.session, active: false,
+          runtimeSnapshot: fork.session.runtimeSnapshot as Session["runtimeSnapshot"] };
+        if (state.config.sessionRecordingEnabled && !forked.recordingDisabled) {
+          const saved = await saveProjectSession(workspaceKey, forked, { isCurrent: valid });
+          forked.storageRevision = saved.storageRevision;
+          forked.storageStatus = "ok";
+        }
+        if (!insertSession(workspaceKey, forked)) return "session_unavailable";
+        setSelection({ workspaceKey, sessionId: forked.id });
+        return null;
+      }
+      if (cmd.confirmed !== true) return "confirmation_required";
+      if (useAppStore.getState().getCurrentSessionKey() === sessionKey) return "desktop_active";
+      if (state.isGenerating || state.activeActionRequest || state.workspaceTurnQueue?.entries.length ||
+          state.queuedUserMessage || state.pendingRunDecision || state.agentStatus === "pending_review" ||
+          state.agentStatus === "running" || state.abortController) return "session_busy";
+      if (record.storageStatus === "ok") await deleteProjectSession(workspaceKey, sessionId);
+      if (!valid() || useAppStore.getState().getCurrentSessionKey() === sessionKey) return "session_target_mismatch";
+      state.removeSession(workspaceKey, sessionId);
+      setSelection({ workspaceKey, sessionId: 0 });
+      await deleteChatSessionTempFiles(sessionKey);
+      return null;
+    },
+  };
+}

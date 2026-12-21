@@ -2,11 +2,11 @@ import {
   RUNTIME_V2_PROVIDER_VISIBLE_STREAM_REPETITION,
   RuntimeV2Controller,
   countDistinctRuntimeV2EvidenceFacts,
+  currentRuntimeV2ValidationAnswer,
   decideRuntimeV2TerminalOutcome,
   deriveRuntimeV2PlanExecutionCoverage,
   deriveRuntimeV2ProviderRecoveryPressure,
   hasPendingDirectExecutionWork,
-  hasPendingRuntimeV2ImplementationTasks,
   latestRuntimeV2Answer,
   latestRuntimeV2ProviderConclusionText,
   runtimeV2DirectExecuteReadyForConclusion,
@@ -18,9 +18,10 @@ import {
   type TurnAggregateV1,
 } from "../../lib/runtime-v2";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
+import { compilerHandoffStatus } from "./executionCompilerHandoff";
 import { runtimeV2CommandToolAvailable, unresolvedRuntimeV2WebAnswer } from "../../lib/runtime-v2/completion";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
-import { deriveUnityCompilation, deriveUnityShaderImport, directUnityFailureForReport, requiresUnityCorrection, retryableUnityEditorCheck, unresolvedUnityEditorCheck, unityCompilationMessage, unityCompilerLocation } from "../../lib/runtime-v2/unityCompilation";
+import { currentCSharpPrerequisite, deriveUnityCompilation, deriveUnityShaderImport, directUnityFailureForReport, requiresUnityCorrection, retryableUnityEditorCheck, unresolvedUnityEditorCheck, unityCompilationMessage, unityCompilerLocation } from "../../lib/runtime-v2/unityCompilation";
 import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorDiagnosticScope } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { deriveRuntimeV2ExecutionContract, runtimeV2ExecutionContractSlots } from "../../lib/runtime-v2/executionContract";
 import { runtimeV2ContractValidationAttempts } from "../../lib/runtime-v2/executionContractCoverage";
@@ -146,8 +147,11 @@ export function runtimeV2ExecuteTerminalDecision(input: {
     return answer ? { resultKind: "partial", resultReason: reason, finalMarkdown: `> ${reason}\n\n${answer}` } : null;
   }
   const compilation = unresolvedUnityEditorCheck(aggregate);
+  const missingPrerequisite = compilation?.result.source === "dotnet_roslyn" &&
+    aggregate.strategy === "execute" && !aggregate.workPlan && !aggregate.sealedWorkPlan &&
+    !deriveRuntimeV2ExecutionContract(aggregate) && currentCSharpPrerequisite(aggregate);
   if (compilation && (decision.resultKind === "success" ||
-      decision.resultKind === "partial" && directUnityFailureForReport(aggregate))) {
+      decision.resultKind === "partial" && (missingPrerequisite || directUnityFailureForReport(aggregate)))) {
     const english = input.language === "en";
     const checkLabel = compilation.result.kind === "shader_import"
       ? (english ? "Shader import" : "Shader 导入")
@@ -164,7 +168,9 @@ export function runtimeV2ExecuteTerminalDecision(input: {
     return {
       resultKind: "partial",
       resultReason: [reason, unityCompilerLocation(compilation.result)].filter(Boolean).join(" "),
-      finalMarkdown: finalMarkdown || [reason, unityCompilationMessage(compilation.result)].filter(Boolean).join("\n\n"),
+      ...(!missingPrerequisite && {
+        finalMarkdown: finalMarkdown || [reason, unityCompilationMessage(compilation.result)].filter(Boolean).join("\n\n"),
+      }),
     };
   }
   return {
@@ -219,56 +225,52 @@ function deferredContractValidation(aggregate: TurnAggregateV1, language: "en" |
   };
 }
 
+function directCompilerHandoff(aggregate: TurnAggregateV1, english: boolean, draft: string) {
+  const eligible = compilerHandoffStatus(aggregate);
+  if (!eligible) return;
+  const { fragment, delivered } = eligible;
+  const resultReason = fragment
+    ? english ? "Unity compilation and tests require a complete project. This workspace contains Unity source without a bound project."
+      : "当前工作区只有 Unity 源码，缺少已绑定的完整工程，无法运行 Unity 编译和测试。"
+    : english ? "The .NET compiler could not check the current changes because a prerequisite is missing."
+      : ".NET 静态编译缺少必要条件，尚未验证当前改动。";
+  // A clean answer signals the end of the edits. The original draft stays
+  // in the ledger. Only the acceptance facts can describe verification.
+  const finalMarkdown = !aggregate.objective.completionRequirement && fragment ? sanitizeAssistantDisplayContent(draft).trim() : "";
+  return { resultKind: delivered ? "partial" as const : "blocked" as const, resultReason,
+    ...(finalMarkdown ? { finalMarkdown } : {}) };
+}
+
 export function runtimeV2ValidationRecoveryDecision(input: {
   aggregate: NonNullable<ReturnType<RuntimeV2Controller["snapshot"]>["aggregate"]>;
   language?: "en" | "zh";
   hasProjectValidation: boolean;
+  approvalPending?: boolean;
 }): { resultKind: "partial" | "blocked"; resultReason: string; finalMarkdown?: string }
   | { pauseMessage: string; evidenceSequence: number }
   | null {
   const { aggregate } = input;
-  if (aggregate.phase !== "validating" || aggregate.run?.status !== "running" ||
+  if (input.approvalPending || (aggregate.phase !== "validating" && aggregate.phase !== "acting") || aggregate.run?.status !== "running" ||
       aggregate.scheduledCommands.length > 0 || aggregate.pendingToolCalls.length > 0 ||
       runtimeV2PendingGuidance(aggregate) ||
       aggregate.subagents.some(job => job.status === "queued" || job.status === "running")) return null;
+  const answer = currentRuntimeV2ValidationAnswer(aggregate);
+  if (!answer || answer.request.phase !== aggregate.phase) return null;
+  const english = input.language === "en";
+  if (!input.hasProjectValidation) {
+    const handoff = directCompilerHandoff(aggregate, english, answer.text);
+    if (handoff) return handoff;
+  }
+  if (aggregate.phase !== "validating") return null;
   const pressure = deriveRuntimeV2ProviderRecoveryPressure(aggregate);
   if (pressure?.reason !== "non_actionable_response") return null;
-  const runId = aggregate.run.identity.runId;
-  const response = [...aggregate.events].reverse().find(event => event.type === "provider.responded" && event.run.runId === runId);
-  if (response?.type !== "provider.responded" || response.result.toolCalls.length || response.result.diagnostics.length) return null;
-  const request = [...aggregate.events].reverse().find(event => event.type === "command.scheduled" &&
-    event.command.kind === "request_model" && event.command.idempotencyKey === response.idempotencyKey);
-  if (request?.type !== "command.scheduled" || request.command.payload.mode !== "validate") return null;
-  const compilation = deriveUnityCompilation(aggregate)?.receipt;
-  const english = input.language === "en";
-  // A verified source-only workspace is a real prerequisite gap. A summary
-  // is only the signal to assess it; it cannot discharge validation.
-  const staticUnavailable = compilation?.result.source === "dotnet_roslyn" && compilation.result.status === "unavailable";
-  if ((compilation?.result.status === "project_fragment" || staticUnavailable) && !input.hasProjectValidation &&
-      aggregate.strategy === "execute" && !aggregate.workPlan && !deriveRuntimeV2ExecutionContract(aggregate)) {
-    if (hasPendingRuntimeV2ImplementationTasks(aggregate)) return null;
-    const reason = staticUnavailable
-      ? english ? "The .NET compiler could not verify these changes. Unity Editor and Play Mode were not checked."
-        : ".NET 静态编译未取得验证结果，Unity Editor 和 Play Mode 未验证。"
-      : english
-      ? "Unity compilation and tests require a complete project. This workspace contains Unity source without a bound project."
-      : "当前工作区只有 Unity 源码，缺少已绑定的完整工程，无法运行 Unity 编译和测试。";
-    const finalMarkdown = sanitizeAssistantDisplayContent(
-      latestRuntimeV2Answer(aggregate),
-    ).trim().slice(0, 24_000);
-    return {
-      resultKind: runtimeV2DeliveredWorkspacePaths(aggregate).length > 0 ? "partial" : "blocked",
-      resultReason: reason,
-      ...(finalMarkdown ? { finalMarkdown } : {}),
-    };
-  }
-  const previousPressure = request.command.payload.recoveryPressure as typeof pressure | undefined;
+  const previousPressure = answer.request.payload.recoveryPressure as typeof pressure | undefined;
   if (previousPressure?.stage !== "alternative" ||
       pressure.occurrence <= previousPressure.occurrence) return null;
   // The alternative recovery was actually offered and produced no validation
   // action at this frontier. Pause rather than resending that same work.
   return {
-    evidenceSequence: response.sequence,
+    evidenceSequence: answer.response.sequence,
     pauseMessage: english
       ? "The current changes still lack an applicable validation result. Provide a runnable project check or recheck the prerequisites."
       : "最新改动仍缺可核验的验证结果。请提供可运行的工程验证命令，或在前置条件就绪后重新检查。",
@@ -458,7 +460,7 @@ export function runtimeV2PhaseTransitionMessage(
     validation_failed: "有限验证未通过；返回修改阶段，根据失败证据进行一次针对性修复。",
     delegated_mutation_active: "已向实现子任务委派写操作，进入实施阶段。",
     delegated_mutation_committed: "实现子任务修改已提交；继续完成其余计划目标。",
-    contract_targets_pending: "执行契约仍有待实施目标；继续完成剩余修改。",
+    contract_targets_pending: "仍有待处理的任务目标，继续核对剩余工作。",
   } as const;
   return messages[reason];
 }

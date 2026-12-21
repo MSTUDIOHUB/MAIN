@@ -223,6 +223,6 @@ export function runtimeV2UnityPlayModeUnavailable(state: TurnAggregateV1) {
   const attempt = [...state.events].reverse().find(event => event.type === "validation.completed" &&
     commands.includes(event.idempotencyKey) && event.sequence > boundary);
   if (attempt?.type === "validation.completed" && !attempt.passed && attempt.failureKind === "not_executed") {
-    return { sequence: current.binding.compilerSequence, reason: "test" as const };
+    return { sequence: current.binding.compilerSequence, reason: "test" as const, reasonCode: attempt.failureReasonCode };
   }
 }

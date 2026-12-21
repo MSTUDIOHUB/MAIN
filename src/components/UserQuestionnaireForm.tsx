@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { UserChoiceActionRequest, UserChoiceResolutionIdentity } from "../lib/actionRequest";
-import { toUserChoiceResolutionIdentity } from "../lib/actionRequest";
+import type { UserChoiceActionRequest, UserChoiceResolutionIdentity } from "../lib/userChoiceContract";
+import { toUserChoiceResolutionIdentity } from "../lib/userChoiceContract";
 import { validateUserChoiceAnswer, type UserChoiceAnswer, type UserQuestion } from "../lib/userQuestions";
 import "./UserQuestionnaireForm.css";
 

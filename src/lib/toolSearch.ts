@@ -1,4 +1,5 @@
 import { FILE_EDIT_TOOL_NAMES } from "./workspaceMutationTools";
+import type { UnityCliCatalog } from "./unityCli";
 import type { ToolCatalog } from "./toolCatalog";
 import type { ToolDefinition } from "./toolSchemas";
 
@@ -15,6 +16,7 @@ export const CORE_DEFAULT_TOOL_NAMES: ReadonlySet<string> = new Set([
   "grep_search",
   "glob_search",
   "run_command",
+  "run_isolated_test",
   "load_skill",
   TOOL_SEARCH_TOOL_NAME,
 ]);
@@ -160,6 +162,25 @@ function describeMatch({ function: tool }: ToolDefinition) {
   return { name: tool.name, description: tool.description.slice(0, 160), requiredParameters: tool.parameters.required || [] };
 }
 
+// Only return descriptions for matching commands. These are lookup results,
+// never executable schemas or permission to run a shell command.
+function searchUnityCliCatalog(catalog: UnityCliCatalog, query: string, limit: number) {
+  const terms = query.toLowerCase().split(/[\s,;+|/]+/).filter(Boolean);
+  const matches = catalog.commands.flatMap(({ name, description }) => {
+    const key = name.toLowerCase();
+    const text = `unity command ${key} ${description.toLowerCase()}`;
+    if (!terms.every(term => text.includes(term))) return [];
+    const score = terms.reduce((total, term) => total + Number(key.includes(term)), 0);
+    return [{ name, description: description.slice(0, 180), score }];
+  }).sort((a, b) => b.score - a.score);
+  if (!matches.length) return undefined;
+  return {
+    via: "run_command", editorPid: catalog.editorPid, editorVersion: catalog.editorVersion,
+    total: matches.length,
+    commands: matches.slice(0, limit).map(({ name, description }) => ({ name, description })),
+  };
+}
+
 export function executeToolSearch(
   args: Record<string, unknown>,
   options: {
@@ -167,6 +188,7 @@ export function executeToolSearch(
     readonly toolCatalog?: ToolCatalog;
     readonly availableToolNames?: ReadonlySet<string>;
     readonly advertisedToolNames?: ReadonlySet<string>;
+    readonly unityCliCatalog?: UnityCliCatalog;
   } = {},
 ): string {
   const rawQuery = String(args.query || "").trim();
@@ -179,6 +201,8 @@ export function executeToolSearch(
   const eligible = catalogDefinitions.filter((def) =>
     !options.availableToolNames || options.availableToolNames.has(def.function.name));
   const candidates = eligible.filter((def) => !CORE_DEFAULT_TOOL_NAMES.has(def.function.name));
+  const unityCli = options.availableToolNames?.has("run_command") &&
+    eligible.some(def => def.function.name === "run_command") ? options.unityCliCatalog : undefined;
   const previousUnlocks = getUnlockedToolsForSession(options.sessionKey);
   const isAlreadyAvailable = (name: string) => advertised?.has(name) || previousUnlocks.has(name);
 
@@ -193,6 +217,7 @@ export function executeToolSearch(
         newlyUnlocked: [],
         alreadyAvailable,
         ...(advertised ? { matchedAdvertised: names.filter(name => advertised.has(name)) } : {}),
+        ...(unityCli ? { unityCli: { via: "run_command", total: unityCli.commands.length } } : {}),
         availableExtendedTools: candidates.map(describeMatch),
       },
     );
@@ -232,6 +257,7 @@ export function executeToolSearch(
     .sort((a, b) => b.score - a.score)
     .slice(0, limit);
 
+  const cliMatches = unityCli && searchUnityCliCatalog(unityCli, rawQuery, limit);
   const matchedDefs = scored.map((item) => item.def);
   const matchedNames = matchedDefs.map((def) => def.function.name);
   const matchedAdvertised = matchedNames.filter((name) => advertised?.has(name));
@@ -243,7 +269,8 @@ export function executeToolSearch(
     {
       type: "tool_search.result",
       query: rawQuery,
-      matchedCount: matchedDefs.length,
+      matchedCount: matchedDefs.length + (cliMatches?.commands.length || 0),
+      ...(cliMatches ? { unityCli: cliMatches } : {}),
       newlyUnlocked,
       ...(advertised ? { matchedAdvertised, alreadyAvailable } : {}),
       unlockedTools: unlockedDefs.map(describeMatch),

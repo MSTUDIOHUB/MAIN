@@ -14,6 +14,12 @@ dist-ssr
 .env
 .env.*
 !cloud-gateway/aimax/.env.example
+!cloud-gateway/remote-relay/.env.example
+cloud-gateway/remote-relay/.dev.vars
+cloud-gateway/remote-relay/.wrangler/
+cloud-gateway/remote-relay/public/
+cloud-gateway/remote-relay/node_modules/
+remote-web/node_modules/
 
 # Editor directories and files
 .vscode/*

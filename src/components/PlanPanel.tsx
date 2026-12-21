@@ -1,5 +1,9 @@
 import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
-import MarkdownRenderer from "./MarkdownRenderer";
+import DocumentReader from "./DocumentReader";
+import PlanDocumentCard from "./PlanDocumentCard";
+import { readPlanDocument } from "../lib/ipc";
+import { samePlanDocumentRef, type PlanDocumentRef } from "../lib/planDocuments";
+import { formatSavedPlanDraftForDisplay, type PlanDraftRecord } from "../lib/planDrafts";
 import { IconCheck, IconChevronDown, IconChevronRight, IconClose, IconFileText, IconSave } from "./Icons";
 import { buildPlanTaskEvidenceAudit, canonicalizePlanArtifactPath, extractPlanTasks, isPlanConversationTurn, isPlanTaskAwaitingBrowserValidation, isPlanTaskAwaitingExternalValidation, isPlanTaskTrustedComplete, type ConversationTurn, type PlanArtifact, type PlanExecutionEvidenceEntry, type PlanStage, type PlanTask } from "../lib/workflowModels";
 import {
@@ -231,6 +235,42 @@ export function PlanPanelToolbar({ language, title, status, statusTone, children
         </button>
       </div>
     </header>
+  );
+}
+
+export function VersionedPlanPanel({ reference, draft, language, inlineMarkdown, onClose, ...controls }: {
+  reference: PlanDocumentRef;
+  draft: PlanDraftRecord | null;
+  language: "zh" | "en";
+  inlineMarkdown?: string;
+  onClose: () => void;
+  onCompleteValidation?: (supplement?: string) => Promise<boolean>;
+  continuationDisabled: boolean;
+}) {
+  const zh = language === "zh";
+  // A restored turn may have only the saved reference. Never substitute a different revision.
+  const [loaded, setLoaded] = useState<string | null>();
+  useEffect(() => {
+    if (inlineMarkdown) return;
+    let canceled = false;
+    readPlanDocument(reference).then(result => {
+      if (!canceled) setLoaded(samePlanDocumentRef(result, reference) && result.markdown ? result.markdown : null);
+    }).catch(() => { if (!canceled) setLoaded(null); });
+    return () => { canceled = true; };
+  }, [reference, inlineMarkdown]);
+  const markdown = inlineMarkdown || loaded || "";
+  const content = draft ? formatSavedPlanDraftForDisplay(markdown, draft) : markdown;
+  return (
+    <div data-testid="versioned-plan-panel" className="plan-panel-versioned flex h-full min-h-0 flex-col">
+      <DocumentReader kind="plan" title={reference.title} subtitle={`v${reference.revision}`} text={content} zh={zh}
+        path={reference.path} sourceId={`plan-panel:${reference.documentId}:${reference.revision}`}
+        toolbar={actions => <PlanPanelToolbar language={language} onClose={onClose}>{actions}</PlanPanelToolbar>}>
+        <PlanDocumentCard reference={reference} draft={draft} language={language} inline {...controls} />
+        {!markdown && (loaded === null
+          ? <p role="alert" className="plan-panel-note">{zh ? "无法读取此版本文档，请检查文件是否被移动或修改。" : "Could not read this document revision. Check whether its file was moved or changed."}</p>
+          : <p role="status" className="plan-panel-note">{zh ? "读取中…" : "Loading…"}</p>)}
+      </DocumentReader>
+    </div>
   );
 }
 
@@ -496,24 +536,28 @@ export default function PlanPanel({
       data-plan-document-kind={runtimeV2Review ? "runtime_v2" : hasReviewablePlanArtifact ? "artifact" : isCandidateOnly ? "candidate" : "empty"}
       className="plan-review-panel flex h-full min-h-0 flex-col"
     >
-      <PlanPanelToolbar language={language} title={runtimeV2Review?.title} status={stageLabel} statusTone={stageTone} onClose={onClose}>
-        {currentDocument && onSaveDocument && (
-          <button
-            type="button"
-            data-testid="plan-save-button"
-            data-save-state={saveState}
-            onClick={() => void handleSaveDocument()}
-            disabled={saveState === "saving"}
-            title={saveButtonLabel}
-            aria-label={saveButtonLabel}
-            className="plan-panel-icon-button"
-          >
-            {saveState === "saved" ? <IconCheck aria-hidden="true" className="h-4 w-4" /> : <IconSave aria-hidden="true" className="h-4 w-4" />}
-          </button>
+      <DocumentReader kind="plan" key={progressKey} zh={language === "zh"}
+        title={currentDocument?.title || copy.workspaceTitle} subtitle={stageLabel} text={currentDocument?.content || ""}
+        toolbar={actions => (
+          <PlanPanelToolbar language={language} title={runtimeV2Review?.title} status={stageLabel} statusTone={stageTone} onClose={onClose}>
+            {actions}
+            {currentDocument && onSaveDocument && (
+              <button
+                type="button"
+                data-testid="plan-save-button"
+                data-save-state={saveState}
+                onClick={() => void handleSaveDocument()}
+                disabled={saveState === "saving"}
+                title={saveButtonLabel}
+                aria-label={saveButtonLabel}
+                className="plan-panel-icon-button"
+              >
+                {saveState === "saved" ? <IconCheck aria-hidden="true" className="h-4 w-4" /> : <IconSave aria-hidden="true" className="h-4 w-4" />}
+              </button>
+            )}
+          </PlanPanelToolbar>
         )}
-      </PlanPanelToolbar>
-
-      <div data-testid="plan-panel-scroll" className="plan-panel-scroll">
+      >
         {isCandidateOnly && <p className="plan-panel-note">{copy.draftPreviewHint}</p>}
         {isTemporaryWorkspace && currentDocument && onSaveDocument && <p className="plan-panel-note">{copy.temporaryWorkspaceHint}</p>}
         {showTaskProgress && (
@@ -707,14 +751,10 @@ export default function PlanPanel({
             ))}
           </div>
         )}
-        {currentDocument?.content ? (
-          <article aria-label={currentDocument.title} className="min-w-0">
-            <MarkdownRenderer content={currentDocument.content} />
-          </article>
-        ) : (
+        {!currentDocument?.content && (
           <p className="plan-panel-note">{presentationBehavior.showChoiceCheckpoint ? copy.waitingChoiceHint : copy.emptyHint}</p>
         )}
-      </div>
+      </DocumentReader>
 
       {(clearPlanFiles || clearValidationFiles || resumeExecution || continuePlanning) && (
         <footer className="plan-panel-footer">

@@ -25,6 +25,7 @@ async function mountPlanTransport(page: Page, fromComposer: boolean | "chat" | "
     const streams: Array<{ streamId: string; body: any }> = [];
     const oneShotRequests: unknown[] = [];
     const reads: string[] = [];
+    const writes: string[] = [];
     const canceledStreams: string[] = [];
     const planDocuments = new Map<string, any>();
     const emit = (event: string, payload: unknown) => {
@@ -39,6 +40,7 @@ async function mountPlanTransport(page: Page, fromComposer: boolean | "chat" | "
     (window as any).__CAPSULE_PLAN_IO__ = {
       streams,
       reads,
+      writes,
       canceledStreams,
       oneShotRequests,
       chunk,
@@ -116,7 +118,13 @@ async function mountPlanTransport(page: Page, fromComposer: boolean | "chat" | "
           const result = { path: args.path, content: sceneContent, contentVersion, startLine: 1, endLine: 2, totalLines: 2, totalChars: sceneContent.length, returnedChars: sceneContent.length, truncated: false, nextStartLine: null };
           return command === "read_source_navigation" ? { kind: "source", window: result } : result;
         }
-        if (command === "read_file" && args.path.endsWith(scenePath)) return sceneContent;
+        if (command === "read_file" && args.path.endsWith(scenePath)) return writes.at(-1) ?? sceneContent;
+        if (command === "check_source_syntax") return { applicable: false };
+        if (command === "write_file" && args.path.endsWith(scenePath)) {
+          if (args.expectedVersion !== contentVersion) throw new Error("WORKSPACE_WRITE_SOURCE_CHANGED");
+          writes.push(args.content);
+          return null;
+        }
         if (["read_file", "read_file_window", "read_source_navigation"].includes(command)) throw new Error("ENOENT");
         if (command === "proxy_request" || command === "proxy_request_detailed") {
           let body: string;
@@ -1029,6 +1037,128 @@ test("Execute offers a checklist after investigation and renders only tasks the 
   await expect(card).toContainText("修复场景名称");
 });
 
+async function startSceneRename(page: Page) {
+  await mountPlanTransport(page, "workspace");
+  const composer = page.getByTestId("composer-textarea");
+  await composer.fill("修复两个场景中的命名错误，并核对结果。");
+  await composer.press("Enter");
+  await expectStreams(page, 1);
+  await page.evaluate(path => (window as any).__CAPSULE_PLAN_IO__.finishText(0, JSON.stringify({
+    semantic: { objective: "修复两个场景中的命名错误", workType: "implement", answerFormat: "answer",
+      requiredCapabilities: ["workspace_read", "workspace_write"], forbiddenCapabilities: [], approvalRequiredCapabilities: [] },
+    firstReads: [{ name: "read_file", arguments: { path } }],
+  })), scenePath);
+  await expect.poll(() => page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.reads.length)).toBe(1);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.releaseRead());
+  await expectStreams(page, 2);
+}
+
+test("Execute replaces a withheld stream with its reason until new activity takes over", async ({ page }, testInfo) => {
+  await startSceneRename(page);
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  const draft = "两个场景中的命名问题已经修复。";
+  await page.evaluate(content => (window as any).__CAPSULE_PLAN_IO__.delta(1, { content }), draft);
+  await expect(capsule.getByTestId("capsule-primary-feedback")).toHaveText(draft);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(1, "已完成核对。"));
+  await expectStreams(page, 3);
+  const notice = "回复暂未发布，尚未确认执行结果";
+  await expect(capsule.getByTestId("capsule-primary-status")).toHaveText(notice);
+  await expect(capsule.getByTestId("capsule-secondary-activity")).toContainText("等待模型响应");
+  await expect(page.getByTestId("assistant-final")).toHaveCount(0);
+  await expect(page.getByTestId("assistant-live-output")).toHaveCount(0);
+  await expect(capsule).not.toContainText(draft);
+  await page.getByRole("button", { name: "查看模型反馈历史" }).click();
+  await expect(page.getByTestId("effective-progress-popover")).toBeVisible();
+  await expect(page.getByTestId("capsule-feedback-row").filter({ hasText: draft })).toHaveCount(0);
+  await expect(page.getByTestId("capsule-feedback-row").filter({ hasText: notice })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  for (const theme of ["light", "dark", "black"] as const) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(capsule.getByTestId("capsule-primary-status")).toBeInViewport({ ratio: 1 });
+    await capsule.screenshot({ path: testInfo.outputPath(`withheld-reply-${theme}.png`), animations: "disabled" });
+  }
+  await page.evaluate(reasoning => (window as any).__CAPSULE_PLAN_IO__.delta(2, { reasoning_content: reasoning }), privateReasoning);
+  await expect(capsule).toHaveAttribute("data-activity-kind", "receiving");
+  await expect(capsule).toContainText(notice);
+  await expect(capsule).not.toContainText(privateReasoning);
+  await page.evaluate(path => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(2, "read_file", { path });
+    io.finish(2);
+  }, executionReadPath);
+  await expect(capsule).toHaveAttribute("data-activity-kind", "tool");
+  await expect(capsule).toContainText("LightingScene.unity");
+  await expect(capsule).not.toContainText(notice);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.releaseRead());
+  await expectStreams(page, 4);
+  await expect(capsule).not.toContainText(notice);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(3, "场景命名已全部修复。"));
+  await expectStreams(page, 5);
+  await expect(capsule.getByTestId("capsule-primary-status")).toHaveText(notice);
+  await page.getByTestId("composer-stop-button").click();
+  await expect(capsule).toBeHidden();
+});
+
+test("Execute shows a silent tool failure as activity only until a public update arrives", async ({ page }, testInfo) => {
+  await startSceneRename(page);
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  await page.evaluate(() => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(1, "read_file", { path: "Assets/Scenes/Missing.unity" });
+    io.finish(1);
+  });
+  await expectStreams(page, 3);
+  const status = capsule.getByTestId("capsule-primary-status");
+  await expect(status).toContainText("目标路径不存在");
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[2].body.messages
+    .some((message: any) => message.content?.includes?.("alongside your next native tool call")))).toBe(true);
+  await expect(capsule.getByTestId("capsule-primary-feedback")).toHaveCount(0);
+  await page.evaluate(reasoning => (window as any).__CAPSULE_PLAN_IO__.delta(2, { reasoning_content: reasoning }), privateReasoning);
+  await expect(capsule).not.toContainText(privateReasoning);
+  await expect(capsule).not.toContainText(privateOutput);
+  for (const theme of ["light", "dark", "black"] as const) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(status).toBeInViewport({ ratio: 1 });
+    await capsule.screenshot({ path: testInfo.outputPath(`tool-status-${theme}.png`), animations: "disabled" });
+  }
+  const update = "场景路径无法读取，我会核对目录。";
+  await page.evaluate(content => (window as any).__CAPSULE_PLAN_IO__.delta(2, { content }), update);
+  await expect(capsule.getByTestId("capsule-primary-feedback")).toHaveText(update);
+  await expect(capsule).not.toContainText("目标路径不存在");
+  await expectStreams(page, 3);
+  await page.getByTestId("composer-stop-button").click();
+});
+
+test("Execute shows a verification hold after an edit and clears it on new public output", async ({ page }, testInfo) => {
+  await startSceneRename(page);
+  await page.evaluate(path => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(1, "replace_in_file", { path, search_text: "sceneName: SampleScene", replace_text: "sceneName: MainScene" });
+    io.finish(1);
+  }, scenePath);
+  await expectStreams(page, 3);
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.writes)).toEqual([sceneContent.replace("SampleScene", "MainScene")]);
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  await expect(capsule.getByTestId("capsule-primary-status")).toHaveText("已保存文件修改");
+  const draft = "已修改场景名称，并通过全部检查。";
+  await page.evaluate(content => (window as any).__CAPSULE_PLAN_IO__.delta(2, { content }), draft);
+  await expect(capsule.getByTestId("capsule-primary-feedback")).toHaveText(draft);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(2, ""));
+  await expectStreams(page, 4);
+  await expect(capsule.getByTestId("capsule-primary-status")).toHaveText("回复暂未发布，仍需完成必要验证");
+  await expect(capsule).not.toContainText(draft);
+  await expect(page.getByTestId("assistant-final")).toHaveCount(0);
+  await capsule.screenshot({ path: testInfo.outputPath("withheld-verification.png"), animations: "disabled" });
+  const update = "我会再检查另一个场景。";
+  await page.evaluate(content => (window as any).__CAPSULE_PLAN_IO__.delta(3, { content }), update);
+  await expect(capsule.getByTestId("capsule-primary-feedback")).toHaveText(update);
+  await expect(capsule).not.toContainText("回复暂未发布");
+  await page.getByTestId("composer-stop-button").click();
+  await expect(capsule).toBeHidden();
+});
+
 test("a conditional edit can finish after the proposed read confirms no edit is needed", async ({ page }) => {
   await mountPlanTransport(page, "workspace");
   const composer = page.getByTestId("composer-textarea");
@@ -1052,4 +1182,59 @@ test("a conditional edit can finish after the proposed read confirms no edit is 
   await page.evaluate(reply => (window as any).__CAPSULE_PLAN_IO__.finishText(1, reply), reply);
   await expect(page.getByTestId("assistant-final")).toHaveText([reply]);
   await expectStreams(page, 2);
+});
+
+test("local retries replace generic cleanup notices with the current diagnostic and keep cleanup warnings", async ({ page }, testInfo) => {
+  await startSceneRename(page);
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  const status = capsule.getByTestId("capsule-primary-status");
+  await page.evaluate(async () => {
+    const storeUrl = performance.getEntriesByType("resource")
+      .filter(entry => new URL(entry.name).pathname === "/src/store/useAppStore.ts").at(-1)!.name;
+    const { useAppStore } = await import(storeUrl);
+    useAppStore.setState({ autoApproveTools: true, autoApproveToolScopes: ["shell"] });
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    const api = (window as any).__TAURI_INTERNALS__;
+    const invoke = api.invoke;
+    io.probes = [];
+    api.invoke = async (command: string, args: any) => {
+      if (command === "isolated_test_preflight") return {
+        decision: "ask", requiresApproval: true, command: args.request.command, segmentDecisions: [],
+        requestDigest: "sha256-" + (io.probes.length ? "b" : "a").repeat(64),
+      };
+      if (command !== "run_isolated_test") return invoke(command, args);
+      io.probes.push(args.request);
+      const first = io.probes.length === 1;
+      return {
+        requestDigest: args.permissionApproval.requestDigest, sources: args.request.sources,
+        sourcesCurrent: true, success: false, canceled: false, exitCode: first ? 1 : 134, timedOut: false,
+        stdout: first ? "Probe.cs(9,3): error CS0103: PRIVATE_DETAIL" : "",
+        stderr: first ? "" : "Stack overflow.\n   at Main()\n   at Main()",
+        stdoutTruncated: false, stderrTruncated: false, cleanup: { verified: first },
+      };
+    };
+    io.tool(1, "run_isolated_test", { description: "Check queue", command: "dotnet run",
+      files: [{ path: "Probe.cs", content: "unknown();" }] });
+    io.finish(1);
+  });
+  await expectStreams(page, 3);
+  await expect(status).toHaveText("局部测试 · 临时文件 Probe.cs:9 CS0103");
+  await expect(capsule).not.toContainText(/PRIVATE_DETAIL|临时目录已清理/);
+  await capsule.screenshot({ path: testInfo.outputPath("local-compiler-diagnostic.png"), animations: "disabled" });
+  await page.evaluate(() => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    const context = io.streams[2].body.messages.map((item: any) => item.content).join("\n");
+    const id = /"test_id":"([^"]+)"/.exec(context)?.[1];
+    if (!id) throw new Error("Missing previous probe on the model wire");
+    io.tool(2, "run_isolated_test", { description: "Check the revised probe", command: "dotnet run",
+      retry_from: id, edits: [{ path: "Probe.cs", search_text: "unknown", replace_text: "Main" }] });
+    io.finish(2);
+  });
+  await expectStreams(page, 4);
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.probes[1].files[0].content)).toBe("Main();");
+  await expect(status).toHaveText("局部测试 #2 · 测试进程栈溢出，清理未确认，可能有残留");
+  await expect(capsule).not.toContainText(/PRIVATE_DETAIL|临时目录已清理|CS0103/);
+  await capsule.screenshot({ path: testInfo.outputPath("local-cleanup-warning.png"), animations: "disabled" });
+  await page.getByTestId("composer-stop-button").click();
+  await expect(capsule).toBeHidden();
 });

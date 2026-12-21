@@ -1057,6 +1057,32 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     type: "function",
     function: {
+      name: "run_isolated_test",
+      description: "隔离运行局部测试。源码按工作区原相对路径复制，工程内的引用相对工程文件解析。临时文件不在工作区，MAIN 自动清理，勿用工作区工具清理。修正测试可用 retry_from 和 edits。正式回归测试仍写入工作区。仅报告实际覆盖的范围。",
+      parameters: {
+        type: "object",
+        properties: {
+          sources: { type: "array", items: { type: "string" }, description: "本轮已读取或修改的工作区相对文件路径。复制时保留路径并核对版本。" },
+          retry_from: { type: "string", description: "本轮回执的 test_id。复用临时输入、源码路径、预期输出和超时，按最新已知版本重新复制源码。重新提供命令和目的。" },
+          edits: { type: "array", items: { type: "object", properties: {
+            path: { type: "string" }, search_text: { type: "string" }, replace_text: { type: "string" },
+          }, required: ["path", "search_text", "replace_text"], additionalProperties: false }, description: "按顺序精确替换临时文件中唯一匹配的片段。需指定 retry_from。" },
+          files: { type: "array", items: { type: "object", properties: {
+            path: { type: "string" }, content: { type: "string" },
+          }, required: ["path", "content"], additionalProperties: false }, description: "新建或替换指定临时文件，路径不得与源码重叠。首次提供 files 或 sources。" },
+          command: { type: "string", description: "从临时目录执行一次的有限命令。断言失败时应非零退出。" },
+          description: { type: "string", description: "测试目的与预期行为，供审批时查看。" },
+          expected_stdout: { type: "string", description: "可选。MAIN 逐字核对完整 stdout，包括换行。只能证实输出是否一致。" },
+          timeout_ms: { type: "number" },
+        },
+        required: ["command", "description"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "browser_evaluate",
       description: "使用 Playwright 打开本地页面进行浏览器级验证，返回 DOM、console、网络失败、空白页诊断、断言、交互元素候选定位器和截图证据。确定性的 selector/验证规格错误会明确返回 validationSpecError；仅允许 localhost/127.0.0.1/[::1]/file://工作区内页面。",
       parameters: {

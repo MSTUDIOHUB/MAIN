@@ -197,6 +197,7 @@ test("selects and replaces the engine manual from the composer in an empty works
     await page.evaluate((mode) => { document.documentElement.setAttribute("data-theme", mode); }, theme);
     await trigger.click();
     await expect(panel.getByTestId("composer-engine-api-godot")).toBeVisible();
+    await expect(panel.getByRole("switch")).toHaveCount(0);
     await panel.screenshot({ path: testInfo.outputPath(`composer-engines-${theme}.png`) });
     await page.keyboard.press("Escape");
     await expect(panel).toBeHidden();
@@ -230,9 +231,64 @@ test("selects and replaces the engine manual from the composer in an empty works
   await expect.poll(() => binding(workspaceB)).toBe("unity6");
   expect(await binding(workspaceA)).toBe("godot");
   await trigger.click();
-  await panel.getByTestId("composer-engine-api-disconnect").click();
+  const toggle = panel.getByRole("switch", { name: "引擎 API" });
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+  await expect(trigger).not.toHaveAttribute("data-engine-preset");
   await expect.poll(() => binding(workspaceB)).toBeNull();
   expect(await binding(workspaceA)).toBe("godot");
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
+  await expect(trigger).not.toHaveClass(/is-active/);
+  await page.getByTestId("sidebar-workspace-row").filter({ hasText: "引擎项目 A" }).click();
+  await expect(trigger).toHaveAttribute("data-engine-preset", "godot");
+  await page.getByTestId("sidebar-workspace-row").filter({ hasText: "引擎项目 B" }).click();
+  await trigger.click();
+  await expect(toggle).not.toBeChecked();
+  await toggle.click();
+  await expect(trigger).toHaveAttribute("data-engine-preset", "unity6");
+  expect(await binding(workspaceB)).toBe("unity6");
+});
+
+test("the composer switch keeps its focus and stays locked while a new manual is downloading", async ({ page }, testInfo) => {
+  const trigger = page.getByTestId("composer-engine-api-trigger");
+  const panel = page.getByTestId("composer-engine-api-panel");
+  const toggle = panel.getByRole("switch", { name: "引擎 API", exact: true });
+  await trigger.click();
+  await panel.getByTestId("composer-engine-api-unity6").click();
+  await trigger.click();
+  await expect(toggle).toHaveClass(/main-toggle-switch/);
+  await expect(panel.getByText("解除关联")).toHaveCount(0);
+  await expect(panel.getByTestId("composer-engine-api-unity6")).toBeVisible();
+  await page.keyboard.press("Tab");
+  await expect(toggle).toBeFocused();
+  for (const theme of ["light", "dark", "black"]) {
+    await page.evaluate((mode) => document.documentElement.setAttribute("data-theme", mode), theme);
+    await expect(toggle).toBeChecked();
+    await toggle.hover();
+    await panel.screenshot({ path: testInfo.outputPath(`engine-on-${theme}.png`), animations: "disabled" });
+    await page.keyboard.press("Space");
+    await expect(toggle).toBeFocused();
+    await expect(toggle).not.toBeChecked();
+    await expect(panel.getByText("Unity 6000.0", { exact: true })).toBeVisible();
+    await expect(panel.getByTestId("composer-engine-api-unity6")).toHaveAttribute("aria-pressed", "false");
+    await panel.screenshot({ path: testInfo.outputPath(`engine-off-${theme}.png`), animations: "disabled" });
+    await page.keyboard.press("Enter");
+    await expect(trigger).toHaveAttribute("data-engine-preset", "unity6");
+  }
+  await toggle.click();
+  await page.reload();
+  await trigger.click();
+  await expect(toggle).not.toBeChecked();
+  await toggle.click();
+  await page.evaluate(() => { (window as any).__HOLD_ENGINE_INDEX__ = true; });
+  await panel.getByTestId("composer-engine-api-godot").click();
+  await expect(toggle).toBeDisabled();
+  await expect(trigger).toHaveAttribute("data-engine-preset", "unity6");
+  await page.evaluate(() => { (window as any).__RESOLVE_ENGINE_INDEX__(); });
+  await expect(trigger).toHaveAttribute("data-engine-preset", "godot");
+  await expect(panel).toBeHidden();
 });
 
 test("refreshes Unity releases in Knowledge and links one exact version from the composer", async ({ page }, testInfo) => {
@@ -267,14 +323,30 @@ test("refreshes Unity releases in Knowledge and links one exact version from the
   const trigger = page.getByTestId("composer-engine-api-trigger");
   await trigger.click();
   const releases = page.getByTestId("composer-engine-api-unity-versions");
+  await expect(releases.locator("summary")).toContainText("3 个版本");
+  await expect(releases).toHaveCSS("border-bottom-width", "0px");
+  await expect(releases.getByTestId("composer-engine-api-unity6")).toBeHidden();
+  await releases.locator("summary").click();
   await expect(releases.getByTestId("composer-engine-api-unity6")).toBeVisible();
   await expect(releases.getByTestId("composer-engine-api-unity-7000.0")).toContainText("Alpha");
   await releases.getByTestId("composer-engine-api-unity-6000.6").click();
   await expect(trigger).toHaveAttribute("data-engine-preset", "unity-6000.6");
   await expect(trigger).toHaveAttribute("title", /6000\.6/);
   await trigger.click();
+  await expect(releases.locator("summary")).toContainText("6000.6");
+  const toggle = page.getByRole("switch", { name: "引擎 API" });
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+  await page.keyboard.press("Escape");
+  await trigger.click();
+  await expect(toggle).not.toBeChecked();
+  await expect(toggle).toHaveAccessibleDescription(/6000\.6/);
+  await toggle.click();
+  await expect(trigger).toHaveAttribute("data-engine-preset", "unity-6000.6");
+  expect(await page.evaluate(() => (window as any).__KNOWLEDGE_MODAL_CALLS__.filter((call: any) => call.command === "knowledge_bootstrap_preset").length)).toBe(1);
+  await releases.locator("summary").click();
   await expect(releases.getByTestId("composer-engine-api-unity-6000.6")).toHaveAttribute("aria-pressed", "true");
-  await page.getByTestId("composer-engine-api-panel").screenshot({ path: testInfo.outputPath("composer-unity-versions.png") });
+  await page.getByTestId("composer-engine-api-panel").screenshot({ path: testInfo.outputPath("composer-unity-versions.png"), animations: "disabled" });
   await releases.getByTestId("composer-engine-api-unity6").click();
   await expect(trigger).toHaveAttribute("data-engine-preset", "unity6");
   await expect(trigger).toHaveAttribute("title", /6000\.0/);
@@ -284,6 +356,7 @@ test("refreshes Godot and Tuanjie releases and binds only the selected exact ver
   await page.getByRole("button", { name: "知识库", exact: true }).click();
   const knowledge = page.getByRole("dialog", { name: "知识库" });
   await knowledge.getByRole("button", { name: "引擎 API", exact: true }).click();
+  await knowledge.getByTestId("knowledge-refresh-unity-versions").click();
   for (const item of [
     { engine: "godot", label: "Godot / GDScript", defaultId: "godot", id: "godot-4.6", version: "Godot 4.6", query: "Node.create_tween" },
     { engine: "tuanjie", label: "团结引擎", defaultId: "tuanjie", id: "tuanjie-1.10", version: "Tuanjie 1.10", query: "Transform.position" },
@@ -311,14 +384,21 @@ test("refreshes Godot and Tuanjie releases and binds only the selected exact ver
 
   const trigger = page.getByTestId("composer-engine-api-trigger");
   await trigger.click();
+  const panel = page.getByTestId("composer-engine-api-panel");
   const godotVersions = page.getByTestId("composer-engine-api-godot-versions");
+  await expect(panel.locator("summary")).toHaveCount(3);
+  await expect(panel.locator("details[open]")).toHaveCount(0);
+  await panel.screenshot({ path: testInfo.outputPath("composer-engine-list.png"), animations: "disabled" });
   await godotVersions.locator("summary").click();
   await godotVersions.getByTestId("composer-engine-api-godot-4.6").click();
   await expect(trigger).toHaveAttribute("data-engine-preset", "godot-4.6");
   await expect(trigger).toHaveAttribute("title", /4\.6/);
   await trigger.click();
+  await expect(godotVersions.locator("summary")).toContainText("4.6");
+  await panel.screenshot({ path: testInfo.outputPath("composer-engine-linked.png"), animations: "disabled" });
+  await godotVersions.locator("summary").click();
   await expect(godotVersions.getByTestId("composer-engine-api-godot-4.6")).toHaveAttribute("aria-pressed", "true");
-  await page.getByTestId("composer-engine-api-panel").screenshot({ path: testInfo.outputPath("composer-godot-versions.png") });
+  await panel.screenshot({ path: testInfo.outputPath("composer-godot-versions.png"), animations: "disabled" });
   const tuanjieVersions = page.getByTestId("composer-engine-api-tuanjie-versions");
   await tuanjieVersions.locator("summary").click();
   await tuanjieVersions.getByTestId("composer-engine-api-tuanjie-1.10").click();

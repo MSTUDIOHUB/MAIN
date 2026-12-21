@@ -13,7 +13,7 @@ import { authorizationFor, runtimeV2ToolApprovalCapability, runtimeV2ToolCapabil
 import { parseResultRecord } from "./executionEvidence";
 import { executeRuntimeV2ToolWithDeadline } from "./executionToolDeadline";
 import { observeBoundUnityMcpDiagnostics } from "./executionUnityMcpDiagnostics";
-import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
+import { runtimeV2WorkspaceMcpSnapshot, withUnityAvailability } from "./executionUnityOfficialMcp";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
 
 export const UNITY_COMPILE_TIMEOUT_MS = 145_000;
@@ -28,42 +28,38 @@ export async function confirmRuntimeV2BoundUnityConsole(
   retryStaleSample = false,
 ) {
   const snapshot = runtimeV2WorkspaceMcpSnapshot(ports);
-  const official = ports.get().config.unityOfficialMcpEnabled && workspaceUnityOfficialConsoleBinding(snapshot);
   const cli = workspaceUnityCliConsoleBinding(snapshot, workspace, {});
-  const candidates = [
-    { toolName: UNITY_OFFICIAL_MCP_CONSOLE_TOOL, binding: official },
-    { toolName: UNITY_CLI_CONSOLE_TOOL, binding: cli },
-  ];
+  const binding = cli || (ports.get().config.unityOfficialMcpEnabled && workspaceUnityOfficialConsoleBinding(snapshot));
+  const toolName = cli ? UNITY_CLI_CONSOLE_TOOL : UNITY_OFFICIAL_MCP_CONSOLE_TOOL;
+  if (!binding || !sameRuntimeV2ConsoleEditor(scope, binding) || runtimeV2ToolApprovalCapability(ports, toolName, {})) return;
   const remainingMs = Math.min(7_000, deadlineAt - Date.now());
   if (remainingMs <= 0) return;
   const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(remainingMs)]);
-  for (const { toolName, binding } of candidates) {
-    if (probeSignal.aborted) return;
-    if (!binding || !sameRuntimeV2ConsoleEditor(scope, binding) || runtimeV2ToolApprovalCapability(ports, toolName, {})) continue;
-    try {
-      if (!(await authorizeToolForCurrentTurn(ports, toolName, {})).allowed) continue;
-      const probe = async () => {
-        const output = await executeTool(toolName, {}, workspace, ports.context.runSessionKey, {
-          toolCatalog: authorizationFor(ports).toolCatalog,
-          workspaceMcpSnapshot: snapshot,
-          unityConsoleSignal: probeSignal,
-          isUnityOfficialMcpEnabled: () => ports.get().config.unityOfficialMcpEnabled === true,
-        });
-        probeSignal.throwIfAborted();
-        const evidence = runtimeV2EditorConsoleEvidence({ workspace, binding, args: {}, result: parseResultRecord(output) });
-        return freshRuntimeV2PipelineConsoleSample(evidence?.pipeline?.live);
-      };
-      let sample = await probe();
-      if (sample && sample.sampledAt < startedAt && retryStaleSample && !probeSignal.aborted) sample = await probe();
-      if (sample && sample.sampledAt >= startedAt) {
-        ports.logStoreEvent("runtime_v2_unity_console_confirmed", {
-          sessionKey: ports.context.runSessionKey, turnId: ports.context.turnId, toolName,
-        });
-        return sample;
-      }
-    } catch {
-      signal.throwIfAborted();
+  if (probeSignal.aborted) return;
+  try {
+    if (!(await authorizeToolForCurrentTurn(ports, toolName, {})).allowed) return;
+    const probe = async () => {
+      const output = await executeTool(toolName, {}, workspace, ports.context.runSessionKey, {
+        toolCatalog: authorizationFor(ports).toolCatalog,
+        workspaceMcpSnapshot: snapshot,
+        unityConsoleSignal: probeSignal,
+        isUnityOfficialMcpEnabled: () => ports.get().config.unityOfficialMcpEnabled === true,
+      });
+      probeSignal.throwIfAborted();
+      const evidence = runtimeV2EditorConsoleEvidence({ workspace, binding, args: {}, result: parseResultRecord(output) });
+      if (!evidence || !sameRuntimeV2ConsoleEditor(scope, evidence)) return;
+      return freshRuntimeV2PipelineConsoleSample(evidence.pipeline?.live);
+    };
+    let sample = await probe();
+    if (sample && sample.sampledAt < startedAt && retryStaleSample && !probeSignal.aborted) sample = await probe();
+    if (sample && sample.sampledAt >= startedAt) {
+      ports.logStoreEvent("runtime_v2_unity_console_confirmed", {
+        sessionKey: ports.context.runSessionKey, turnId: ports.context.turnId, toolName,
+      });
+      return sample;
     }
+  } catch {
+    signal.throwIfAborted();
   }
 }
 
@@ -172,7 +168,7 @@ export async function executeUnityCompilation(
         }
       }
       if (pipeline && nativeResult.status === "passed") {
-        const postCompileConsole = await confirmRuntimeV2BoundUnityConsole(ports, workspace, pipeline.scope, startedAt, deadlineAt, signal);
+        const postCompileConsole = await confirmRuntimeV2BoundUnityConsole(ports, workspace, pipeline.scope, Date.now(), deadlineAt, signal, true);
         if (postCompileConsole) nativeResult = { ...nativeResult, postCompileConsole };
       }
       if (nativeResult.status !== "unavailable" ||
@@ -197,7 +193,7 @@ export async function executeUnityCompilation(
     },
   });
   signal.throwIfAborted();
-  result = { ...result, kind };
+  result = withUnityAvailability(ports, { ...result, kind }, boundary.targets);
   const en = ports.context.phaseLanguage === "en";
   const silent = result.status === "not_unity_project" || result.status === "deferred_closed";
   const projectFragment = result.status === "project_fragment";
@@ -217,6 +213,7 @@ export async function executeUnityCompilation(
     batchAttempts: result.batchAttempts ?? null, batchExitCode: result.batchExitCode ?? null,
     diagnostics: result.diagnostics?.slice(0, 12).map(({ file, line, code }) => ({ file, line, code })),
     source: result.source ?? null, sdkVersion: result.sdkVersion, assemblies: result.assemblies,
+    missingPackage: result.missingPackage,
     addedSourceCount: result.addedSources?.length, origins: result.diagnostics?.slice(0, 12).map(item => item.origin),
   });
   return {

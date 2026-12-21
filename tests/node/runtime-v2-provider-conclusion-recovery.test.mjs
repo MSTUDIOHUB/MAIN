@@ -138,6 +138,10 @@ test("reasoning-only truncation can recover a no-tool conclusion through adapter
   assert.equal(request.shouldRetryRuntimeV2WithoutReasoning(input), true);
   assert.equal(request.shouldRetryRuntimeV2WithoutReasoning({ ...input, providerSupportsReasoningToggle: false }), false);
   assert.equal(request.shouldRetryRuntimeV2WithoutReasoning({ ...input, reasoningChars: 0 }), false);
+  const guard = { ...input, finishReason: null, reasoningChars: 0, clientStopReason: "reasoning_only_timeout" };
+  assert.equal(request.shouldRetryRuntimeV2WithoutReasoning(guard), true);
+  assert.equal(request.shouldRetryRuntimeV2WithoutReasoning({ ...guard, reasoningRequest: "off" }), true);
+  assert.equal(request.shouldRetryRuntimeV2WithoutReasoning({ ...guard, toolCallCount: 1 }), false);
   assert.equal(request.shouldRetryRuntimeV2WithoutReasoning({ ...input, finishReason: "stop" }), false);
 });
 
@@ -189,6 +193,39 @@ test("requests without an action or conclusion surface keep drafts internal", as
       });
       assert.equal(timings.includes("first_public_text"), canStream);
       assert.equal(result.visibleText, completedStream().content, "durable intent and action handling still receive the provider response");
+    });
+  }
+});
+
+test("an Execute or Validate draft stays live until admission and cannot survive abort or cleanup", async () => {
+  for (const mode of ["execute", "validate"]) {
+    const draft = completedStream();
+    await withStreamFixture("omlx", (_attempt, callbacks) => {
+      callbacks.onRequestDispatched?.()?.();
+      callbacks.onPublicText?.(draft.content);
+      return draft;
+    }, async fixture => {
+      const controller = new AbortController();
+      let cleanup;
+      try {
+        const result = await request.requestRuntimeV2ProviderOnce({
+          live: fixture.live, ports: fixture, command: { ...command(mode), idempotencyKey: mode },
+          tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object" } } }],
+          textEnvelope: false, toolChoice: null, signal: controller.signal,
+          deferPresentationCleanup: finish => { cleanup = finish; },
+        });
+        assert.equal(result.canConcludeWithProse, false);
+        assert.equal(result.withheldReason, undefined, "admission has not happened yet");
+        assert.equal(getCapsuleLiveActivitySnapshot()[0]?.publicCommentary, draft.content);
+        assert.equal(typeof cleanup, "function");
+        if (mode === "validate") controller.abort();
+        else cleanup();
+        assert.deepEqual(getCapsuleLiveActivitySnapshot(), []);
+        cleanup();
+        assert.deepEqual(getCapsuleLiveActivitySnapshot(), []);
+      } finally {
+        controller.abort();
+      }
     });
   }
 });
@@ -338,6 +375,30 @@ test(`${surface} cold requests preserve decision provenance and carry the shared
 });
 }
 
+test("closed tool surfaces carry the same reply decision into the live state, ledger and log", async () => {
+  for (const [mode, extra, expected] of [
+    ["execute", {}, "awaiting_execution_evidence"],
+    ["validate", {}, "awaiting_verification"],
+    ["execute", { conclusionKind: "read_only" }, undefined],
+    ["conclude", {}, undefined],
+  ]) {
+    await withStreamFixture("ollama", completedStream, async fixture => {
+      const logs = [];
+      fixture.logStoreEvent = (event, data) => { if (event === "runtime_v2_provider_result") logs.push(data); };
+      const result = await emptySurface.requestRuntimeV2ProviderWithEmptySurface({
+        ports: fixture, command: command(mode, extra), signal: new AbortController().signal,
+      });
+      assert.equal(result.withheldReason, expected);
+      assert.equal("canConcludeWithProse" in result, false);
+      assert.equal("canReportPartial" in result, false);
+      assert.equal(logs.length, 1);
+      assert.equal(logs[0].withheldReason, expected);
+      assert.equal(logs[0].responseChars, completedStream().content.length);
+      assert.equal(fixture.live.latestVisibleText, expected ? "" : completedStream().content);
+    });
+  }
+});
+
 test("empty-surface live request retries as a complete answer and includes the failed draft", async () => {
   await withStreamFixture("omlx", (attempt) => attempt === 1 ? truncatedStream() : completedStream(), async (fixture, calls) => {
     const result = await emptySurface.requestRuntimeV2ProviderWithEmptySurface({ ports: fixture, command: command(), signal: new AbortController().signal });
@@ -394,10 +455,10 @@ test("Execute action recovery still submits an advertised tool after a reasoning
   });
 });
 
-test("a direct Execute can recover from uninterrupted reasoning without imposing a wall deadline on useful output", async () => {
+for (const reasoningContent of ["private", undefined]) test(`a direct Execute can recover a reasoning timeout with ${reasoningContent ? "present" : "elided"} reasoning`, async () => {
   const tool = { type: "function", function: { name: "read_file", description: "read", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } };
   await withStreamFixture("omlx", attempt => attempt === 1
-    ? { content: "", reasoningContent: "private", clientStopReason: "reasoning_only_timeout", toolCalls: [] }
+    ? { content: "", reasoningContent, clientStopReason: "reasoning_only_timeout", toolCalls: [] }
     : { content: "", finishReason: "tool_calls", toolCalls: [{ id: "r", name: "read_file", arguments: { path: "a.ts" } }] },
   async (fixture, calls) => {
     fixture.context.runtimeRunIntent = "execute";
@@ -963,4 +1024,32 @@ test("consecutive reasoning_without_action truncations auto-downgrade reasoning 
     }),
     "off",
   );
+});
+
+test("Editor tasks receive the workspace CLI route without naming a tool, loading every command or requiring MCP", async () => {
+  for (const textEnvelope of [false, true]) {
+    await withStreamFixture("omlx", completedStream, async (fixture, calls) => {
+      fixture.context.runtimeRunIntent = "execute";
+      fixture.context.runWorkspace = "/game";
+      fixture.context.workspaceMcpSnapshot = {
+        workspace: "/game", unityGameViewSupported: true, unityOfficialMcpIssue: "disabled",
+        unityCliCatalog: { editorPid: 7812, editorVersion: "6000.7.0f1",
+          commands: [{ name: "canvas layout", description: "FULL_EDITOR_CATALOG_ENTRY" }] },
+      };
+      fixture.live.messages.splice(1, 3, { role: "user", content: "调整开始菜单的按钮间距，在游戏中检查。" });
+      const tools = ["run_command", "tool_search"].map(name => ({
+        type: "function", function: { name, description: name, parameters: { type: "object", properties: {} } },
+      }));
+      const input = { live: fixture.live, ports: fixture, command: command("execute"),
+        tools, textEnvelope, toolChoice: null, signal: new AbortController().signal };
+      await request.requestRuntimeV2ProviderOnce(input);
+      const wire = JSON.stringify(calls[0].messages);
+      assert.match(wire, /Unity CLI is the primary Editor interface/);
+      assert.match(wire, /--project-path \. --pid 7812/);
+      assert.match(wire, /tool_search can filter/);
+      assert.doesNotMatch(wire, /FULL_EDITOR_CATALOG_ENTRY/);
+      await request.requestRuntimeV2ProviderOnce({ ...input, tools: tools.slice(1) });
+      assert.doesNotMatch(JSON.stringify(calls[1].messages), /--pid 7812/);
+    });
+  }
 });

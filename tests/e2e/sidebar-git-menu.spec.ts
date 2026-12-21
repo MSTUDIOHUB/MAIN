@@ -281,11 +281,13 @@ test("sidebar Git menu replaces project counts and performs basic Git actions", 
   await page.getByTestId("sidebar-git-button").click();
   const menu = page.getByTestId("sidebar-git-menu");
   await expect(menu).toBeVisible();
+  await expect(menu).toHaveAttribute("role", "dialog");
   await expect(menu).toContainText("main");
   await expect(menu).toContainText("+12");
   await expect(menu).toContainText("-3");
   await expect(menu).toContainText("未跟踪");
-  await expect(menu).toHaveCSS("box-shadow", "none");
+  await expect(menu).toHaveCSS("border-radius", "14px");
+  await expect(menu).not.toHaveCSS("box-shadow", "none");
   await expect(menu.getByTestId("sidebar-git-summary-button")).toHaveCount(1);
   await expect(menu.getByText("已暂存")).toHaveCount(1);
   await expect(menu.getByText("未跟踪")).toHaveCount(1);
@@ -305,10 +307,14 @@ test("sidebar Git menu replaces project counts and performs basic Git actions", 
   await page.evaluate(() => (window as any).__GIT_SIDEBAR_TEST__.setDiffMode("empty"));
   await menu.getByTestId("sidebar-git-summary-button").click();
   await expect(menu).toContainText("当前选择没有可显示的 Diff。");
-  await expect(menu).not.toContainText("当前选择没有可显示的 Diff。", { timeout: 6_000 });
+  await expect(menu).not.toContainText("当前选择没有可显示的 Diff。", { timeout: 8_000 });
   await page.evaluate(() => (window as any).__GIT_SIDEBAR_TEST__.setDiffMode("normal"));
 
   await menu.getByRole("button", { name: "提交" }).click();
+  const expandedMenuBox = await menu.boundingBox();
+  expect(expandedMenuBox).not.toBeNull();
+  expect(expandedMenuBox!.y).toBeGreaterThanOrEqual(0);
+  expect(expandedMenuBox!.y + expandedMenuBox!.height).toBeLessThanOrEqual(820);
   await menu.getByRole("button", { name: "AI 生成" }).click();
   await menu.getByRole("button", { name: "确认" }).click();
   await expect(menu).toContainText("已提交全部更改。 feat(sidebar): improve Git sidebar commit generation");
@@ -349,21 +355,25 @@ test("sidebar Git icon stays transparent across themes and empty commit falls ba
   }
 
   await page.evaluate(() => (window as any).__GIT_SIDEBAR_TEST__.setProxyMode("fail"));
-  await page.getByTestId("sidebar-git-button").click();
+  const gitButton = page.getByTestId("sidebar-git-button");
+  await gitButton.click();
   const menu = page.getByTestId("sidebar-git-menu");
   await menu.getByRole("button", { name: "提交" }).click();
   await menu.getByRole("button", { name: "确认" }).click();
+  await expect(menu).toContainText("模型暂不可用，已填充本地摘要");
   await menu.getByRole("button", { name: "确认" }).click();
-  await expect(menu).toContainText("已提交全部更改。 更新 Git 提交体验");
-  await expect(menu).toContainText("提交信息生成");
+  await expect(menu).toContainText("已提交全部更改。 更新 Sidebar、gitCommitMessage");
 
   const calls = await page.evaluate(() => (window as any).__GIT_SIDEBAR_TEST__.calls);
   const commitCall = calls.find((call: any) => call.cmd === "git_commit_all");
-  expect(commitCall?.args.message).toContain("更新 Git 提交体验");
-  expect(commitCall?.args.message).toContain("提交信息生成");
-  expect(commitCall?.args.message).toContain("Git 菜单");
+  expect(commitCall?.args.message).toContain("更新 Sidebar、gitCommitMessage");
+  expect(commitCall?.args.message).not.toContain("更新 Git 提交体验");
   expect(commitCall?.args.message).not.toContain("src/");
   expect(commitCall?.args.message).not.toContain("`");
+
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(gitButton).toBeFocused();
 });
 
 test("sidebar Git icon appears dynamically when a plain workspace becomes a Git repo on window focus", async ({ page }) => {

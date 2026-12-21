@@ -37,7 +37,7 @@ export function getShellPermissionCommandForTool(
   toolName: string,
   args: Record<string, unknown>,
 ): string | null {
-  if (toolName === "run_command" || toolName === "execute_command") {
+  if (toolName === "run_isolated_test" || toolName === "run_command" || toolName === "execute_command") {
     const command = asNonEmptyString(args.command);
     return command;
   }
@@ -58,7 +58,7 @@ export function getShellPermissionCommandForTool(
 export function suggestedShellPermissionRules(
   decision: ShellPermissionDecision | null | undefined,
 ): string[] {
-  if (!decision) return [];
+  if (!decision || decision.requestDigest) return [];
   const seen = new Set<string>();
   const rules: string[] = [];
   const addRule = (rule: unknown) => {
@@ -87,7 +87,8 @@ export function buildShellPermissionApproval(
   return {
     command: decision.command,
     approvedAtMs: Date.now(),
-    scope,
+    scope: decision.requestDigest ? "once" : scope,
+    ...(decision.requestDigest ? { requestDigest: decision.requestDigest } : {}),
     rules: suggestedShellPermissionRules(decision),
     riskLevel: decision.riskLevel || null,
   };
@@ -119,7 +120,13 @@ export async function resolveShellAutoApproval(input: {
 
   try {
     const decision = await input.preflight(command, input.workspace);
+    const isolated = input.toolName === "run_isolated_test";
+    if (isolated && decision.decision !== "deny" && (
+      decision.command !== command || decision.decision !== "ask" || !decision.requiresApproval ||
+      !/^sha256-[a-f0-9]{64}$/.test(decision.requestDigest || "")
+    )) throw new Error("Missing isolated test approval binding.");
     const requiresExplicitReview = looksDangerousShellCommand(command) ||
+      (isolated && Array.isArray(input.args.files) && input.args.files.some(file => looksDangerousShellCommand(file?.content))) ||
       shellDecisionIsCritical(decision);
     const approval = decision.decision === "ask" && !requiresExplicitReview
       ? buildShellPermissionApproval(decision, "session")

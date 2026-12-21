@@ -15,7 +15,7 @@ const auth = load("src/store/runtimeV2/executionAuthorizationContext.ts");
 const { createRuntimeV2LiveExecutionState } = load("src/store/runtimeV2/executionTypes.ts");
 const discovery = load("src/lib/toolSearch.ts");
 const { executeTool } = load("src/lib/toolExecutor.ts");
-const projectTools = ["glob_search", "grep_search", "replace_in_file", "write_file", "apply_patch", "run_command", "get_project_skeleton", "git_status", "browser_evaluate", "computer_use"];
+const projectTools = ["glob_search", "grep_search", "replace_in_file", "write_file", "apply_patch", "run_command", "run_isolated_test", "get_project_skeleton", "git_status", "browser_evaluate", "computer_use"];
 const attachmentTools = ["read_file", "read_document", "analyze_tabular_document", "query_tabular_document"];
 let ordinal = 0;
 const sessions = [];
@@ -163,9 +163,9 @@ test("global web-off does not add network tools even after an old unlock", () =>
   }
 });
 
-test("real project scope preserves the existing core tool order and discovery", () => {
+test("real project scope offers isolated tests beside shell commands on the first request", () => {
   const f = fixture("/fixture", { mutableWorkspace: "" });
-  assert.deepEqual(f.selected(), ["glob_search", "grep_search", "read_file", "replace_in_file", "write_file", "apply_patch", "delete_workspace_path", "run_command", "tool_search", "update_tasks"]);
+  assert.deepEqual(f.selected(), ["glob_search", "grep_search", "read_file", "replace_in_file", "write_file", "apply_patch", "delete_workspace_path", "run_command", "run_isolated_test", "tool_search", "update_tasks"]);
   assert.equal(f.authorization().toolCatalog.lookup("get_project_skeleton").status, "resolved");
   discovery.executeToolSearch({ query: "get_project_skeleton" }, { sessionKey: f.sessionKey, toolCatalog: f.authorization().toolCatalog });
   assert.ok(f.selected().includes("get_project_skeleton"));
@@ -190,4 +190,14 @@ test("the shared native guard still rejects project tools while explicit files r
   assert.equal(await executeTool("read_file", { path: ".MAIN-chat-attachments/brief.txt", __raw: true }, "", "global-session"), "attached bytes");
   assert.equal(await executeTool("read_file", { path: "/explicit/approved.txt", __raw: true }, "", "global-session", { allowExternalLocalRead: true }), "attached bytes");
   assert.deepEqual(fileReads, [{ path: ".MAIN-chat-attachments/brief.txt", workspace: "/chat/global-session" }, { path: ".MAIN-chat-attachments/approved.txt", workspace: "/chat/approved" }]);
+});
+
+test("a disposable directory never grants command or read authority", () => {
+  for (const capability of ["workspace_read", "command"]) {
+    const f = fixture("/fixture", { capabilityRestrictions: [capability] });
+    assert.ok(!f.selected().includes("run_isolated_test"));
+  }
+  for (const strategy of ["analyze", "chat"]) {
+    assert.ok(!fixture("/fixture", { strategy }).selected().includes("run_isolated_test"));
+  }
 });

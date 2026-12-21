@@ -190,7 +190,7 @@ const READ_ONLY_BUILT_INS = new Set([
   ...WORKSPACE_SESSION_READ_TOOL_NAMES,
 ]);
 
-const SHELL_BUILT_INS = new Set(["run_command", "execute_command", "send_pty_input"]);
+const SHELL_BUILT_INS = new Set(["run_command", "run_isolated_test", "execute_command", "send_pty_input"]);
 const BROWSER_CONTROL_BUILT_INS = new Set(["browser_evaluate"]);
 const DESKTOP_CONTROL_BUILT_INS = new Set(["computer_use"]);
 const DESTRUCTIVE_BUILT_INS = new Set(["delete_workspace_path"]);

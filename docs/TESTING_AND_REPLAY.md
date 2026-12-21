@@ -9,14 +9,17 @@
 | 任务为何过早结束、反复读文件或失去结论 | `src/lib/runtime-v2/` 的事件与阶段决策、`src/store/runtimeV2/` 的请求和回执 | `node --test tests/node/runtime-v2-direct-progress.test.mjs tests/node/runtime-v2-provider-conclusion-recovery.test.mjs` |
 | 修复后有没有验证最新改动 | 对照每次修改的文件版本、失败命令及重跑结果，区分工具不可用和测试失败 | `node --test tests/node/runtime-v2-automatic-validation.test.mjs tests/node/project-validation-options.test.mjs` |
 | 冷恢复、队列或取消是否串到别的回合 | [生命周期](RUNTIME_LIFECYCLE.md)和[会话持久化](SESSION_PERSISTENCE.md) | `node --test tests/node/session-runtime-restore.test.mjs tests/node/runtime-v2-cross-turn-and-resilience.test.mjs` |
-| 聊天里看到的进度是否符合真实执行 | 对照当前回合的事件与 Capsule、最终回复，检查受影响主题 | `npx playwright test tests/e2e/capsule-live-activity.spec.ts` |
+| 聊天里看到的进度是否符合真实执行 | 对照当前回合的事件、Capsule、模型说明、最终回复及复制内容，检查会话恢复和受影响主题 | `MAIN_FROZEN_RUNTIME_E2E=1 npx playwright test tests/e2e/{capsule-live-activity,diff-reload-summary}.spec.ts` |
 | 不启动 Unity Editor 能否检出脚本错误 | [Unity 验证路径](UNITY_CLI_SKILL_WORKFLOW.md)中的独立 Roslyn 编译测试 | `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib unity_editor::dotnet_compile::tests -- --include-ignored`，需要本机 .NET SDK |
+| 临时测试是否越权、残留或冒充项目验收 | 查看版本绑定、重试输入、命令批准、进程树回收、恢复和局部输出断言 | `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib isolated_test::`，以及 `node --test tests/node/{shell-auto-approval,isolated-test-retry,runtime-v2-automatic-validation}.test.mjs` |
+| 编译受阻时的交付与反馈 | 回放包含子任务采纳、未完成修改和不同连接状态的事件 | `node --test tests/node/{runtime-v2-compiler-handoff,workspace-mcp,capsule-model-feedback}.test.mjs` |
 
 同一入口应能覆盖“有进展就继续”和“证据齐全就交付”两面。验收任务结果、权限、文件版本和最终状态，给模型保留不同工具顺序、轮数和表述的空间。只有在验证某个协议、边界或特定预算本身时，才把对应的固定序列、数字或提示文本当成断言。
 
 ### 生产回合排查
 
 - `node scripts/analyze-agent-runtime-log.mjs /path/to/main-debug.log` 输出本地诊断摘要。省略参数时按 macOS 默认日志路径读取。优先按 Session、Turn、Run 和命令标识定位，分享前脱敏，保留原始记录。
+- `isolatedTests` 按实际结束回执统计局部测试、输入复用、故障类型和清理情况。旧日志可能缺少诊断。用同一命令的源码复制清单、临时文件、进程输出和 `expected_stdout` 核实覆盖范围。进程退出码为零只能确认进程状态，日志打印的用例数不计入工程验收。
 - 核对同一 Run 的持久化事件、实际发给模型的上下文、工具回执和界面投影。模型提到某一步、清单勾选、一次文件写入都不能证明验收已过。复现停滞时，分别检查新证据、有效修复、剩余目标和不可执行的前提。检查已结束的 Turn 只有一条归属正确的可见结论。
 - 旧故障可使用最小化的事件记录验证恢复，另用不同路径、文件名或输入做对照。把问题修在负责决策、授权、工具执行或展示的对应位置。特定项目的样本留在夹具中。
 

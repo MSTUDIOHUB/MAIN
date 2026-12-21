@@ -16,6 +16,7 @@ import {
   type TurnAggregateV1,
 } from "../../lib/runtime-v2";
 import { deriveUnityCompilation, unresolvedUnityEditorCheck } from "../../lib/runtime-v2/unityCompilation";
+import { runtimeV2DocumentReadback } from "../../lib/runtime-v2/documentReadback";
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
 import { analyzeValidationCommand } from "../../lib/validationContract";
 import { projectLanguageChecks } from "../../lib/projectValidationOptions";
@@ -236,6 +237,7 @@ export function preferredFiniteValidationCommand(
 /** Project scripts are suggestions for the next decision. Acceptance still
  * requires a matching validation receipt under the current authority. */
 export function projectFiniteValidationCommands(input: Pick<RuntimeV2ExecutionPortsInput, "context">, state?: TurnAggregateV1 | null) {
+  if (state && runtimeV2DocumentReadback(state)) return [];
   const baseline = input.context.projectBaselineContext;
   if (!isProjectBaselineForWorkspace(baseline, input.context.runWorkspace || "")) return [];
   const paths = state ? runtimeV2DirectExecuteMutationTargets(state) : [];

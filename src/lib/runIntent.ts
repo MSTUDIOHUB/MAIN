@@ -1,4 +1,5 @@
 import type { MainModeKey } from "./mainModes";
+import { decodeSkillDraft } from "./skillMentions";
 import type { SemanticCapability } from "./turnCapabilities";
 export type { SemanticCapability } from "./turnCapabilities";
 
@@ -116,6 +117,8 @@ export interface SemanticTaskIntent {
   answerFormat: typeof SEMANTIC_ANSWER_FORMATS[number];
   /** Named files whose current contents can settle a conditional edit. */
   conditionalTargets?: readonly string[];
+  /** Standalone prose deliverables. A null entry leaves the filename to the author. */
+  documentTargets?: readonly (string | null)[];
   requiredCapabilities: readonly SemanticCapability[];
   forbiddenCapabilities: readonly SemanticCapability[];
   /** Current request requires human approval for each matching invocation. */
@@ -955,7 +958,7 @@ export function inferCommandDirective(
     controlAction?: RunIntentControlAction;
   } = {},
 ): CommandDirective {
-  return scopeCommandDirectiveToIntent(inferCommandMetadata(input, intent, options), intent);
+  return scopeCommandDirectiveToIntent(inferCommandMetadata(decodeSkillDraft(input).text, intent, options), intent);
 }
 
 function inferCommandMetadata(
@@ -1534,7 +1537,7 @@ export function resolveTurnRunIntent(
 ): RunIntentResolution {
   const language = context.language === "en" ? "en" : "zh";
   const isWorkspaceTurn = context.hasWorkspace === true;
-  const normalizedInput = normalizeInput(input);
+  const normalizedInput = normalizeInput(decodeSkillDraft(input).text);
   const finalize = (resolution: Parameters<typeof finalizeRunIntentResolution>[2]) =>
     finalizeRunIntentResolution(input, context, resolution);
 

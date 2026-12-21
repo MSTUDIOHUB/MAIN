@@ -2,7 +2,8 @@ import { extractReadFileWindowMetadata, recordReadWindowCoverage } from "../read
 import type { TurnAggregateV1 } from "./aggregate";
 import { scheduledCommandsByKey } from "./executionContract";
 import { runtimeV2ToolMayChangeWorkspace } from "./toolReceipt";
-import { hasRuntimeV2ValidationVerdict } from "./validationAttempt";
+import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME } from "./turnTaskReceipt";
+import { hasRuntimeV2ValidationVerdict, isIsolatedTestAttempt } from "./validationAttempt";
 import { comparableMutationVersion } from "./validationReceipt";
 import { validationKey } from "./validationRetry";
 import { runtimeV2EvidenceVersion } from "./evidenceVersion";
@@ -27,7 +28,14 @@ export function runtimeV2NovelExecutionObservationSequences(state: TurnAggregate
   };
   for (const event of state.events) {
     if ("run" in event && event.run.runId !== state.run?.identity.runId) continue;
-    if (event.type === "tool.completed" && event.receiptOrigin === "replayed") continue;
+    if (event.type === "tool.completed" && (event.receiptOrigin === "replayed" ||
+        commands.get(event.idempotencyKey)?.payload.toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME)) continue;
+    if (isIsolatedTestAttempt(event)) {
+      const test = event.isolatedTest;
+      if (remember(JSON.stringify(["local", test.sources, test.outcome, test.exitCode, test.expectedOutputDigest,
+        test.sourcesCurrent, test.cleanup.verified, event.diagnosticVersion]), event.sequence)) discoveryOpen = false;
+      continue;
+    }
     if (event.type === "validation.completed") {
       // Timings and receipt ids change on every run, even for the same check.
       if (hasRuntimeV2ValidationVerdict(event)) {

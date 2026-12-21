@@ -17,6 +17,9 @@ pub(crate) mod canvas_editmode;
 #[path = "unity_game_view.rs"]
 mod game_view;
 pub use game_view::run_unity_game_view_capture;
+#[path = "unity_cli_catalog.rs"]
+mod cli_catalog;
+pub use cli_catalog::run_unity_cli_catalog;
 #[cfg(test)]
 use shader_import::connected_shader_import_result;
 use shader_import::import_shaders_connected;
@@ -440,23 +443,6 @@ fn playmode_command_result<'a>(project: &Path, expected_pid: u64, output: &'a Va
     Some(output)
 }
 
-fn run_cli(project: &Path, label: &str, args: &[&str], timeout: Duration) -> Result<Value, String> {
-    let (code, envelope) = run_cli_result(project, label, args, timeout, None)?;
-    if code != 0 || envelope.get("success").and_then(Value::as_bool) != Some(true) {
-        let diagnostics: String = envelope
-            .get("errors")
-            .unwrap_or(&envelope)
-            .to_string()
-            .chars()
-            .take(2_000)
-            .collect();
-        return Err(format!(
-            "UNITY_COMMAND_FAILED: {label} (exit {code}): {diagnostics}"
-        ));
-    }
-    Ok(envelope)
-}
-
 fn run_cli_result(
     project: &Path,
     label: &str,
@@ -472,6 +458,9 @@ fn run_cli_result(
     let output = output.map_err(|error| format!("UNITY_CLI_UNAVAILABLE: {label}: {error}"))?;
     if output.timed_out {
         return Err(format!("UNITY_COMMAND_TIMEOUT: {label}"));
+    }
+    if output.stdout_truncated {
+        return Err(format!("UNITY_COMMAND_RESULT_UNAVAILABLE: {label} was truncated"));
     }
     let envelope = serde_json::from_str::<Value>(&output.stdout).map_err(|_| {
         format!(
@@ -552,6 +541,14 @@ struct ProjectEditor {
 }
 
 impl ProjectEditor {
+    fn read_unity6(project: &Path, expected_version: &str) -> Result<Option<Self>, String> {
+        Ok(Self::read(project)?.filter(|editor| {
+            editor.tuanjie_version.is_none()
+                && editor.version.starts_with("6000.")
+                && editor.version == expected_version
+        }))
+    }
+
     fn name(&self) -> &'static str {
         if self.tuanjie_version.is_some() {
             "Tuanjie"
@@ -879,7 +876,7 @@ fn running_editor_inventory(
     Ok(result.ok().filter(|(exit, listing)| *exit == 0 && listing["success"] == true).map(|(_, listing)| listing))
 }
 
-fn official_mcp_editor_diagnostic(
+fn editor_connection_issue(
     project: &Path,
     editor: &ProjectEditor,
     status: &Value,
@@ -887,14 +884,14 @@ fn official_mcp_editor_diagnostic(
     canceled: &AtomicBool,
 ) -> Result<&'static str, String> {
     if unity_status_is_starting(status) {
-        return Ok("UNITY_OFFICIAL_MCP_EDITOR_STARTING");
+        return Ok("EDITOR_STARTING");
     }
     let installed = running_editor_inventory(project, project, deadline_at, canceled)?
         .and_then(|listing| pipeline_package_installed(project, editor, &listing));
     Ok(match installed {
-        Some(false) => "UNITY_OFFICIAL_MCP_PIPELINE_MISSING",
-        Some(true) => "UNITY_OFFICIAL_MCP_PIPELINE_UNAVAILABLE",
-        None => "UNITY_OFFICIAL_MCP_EDITOR_UNAVAILABLE",
+        Some(false) => "PIPELINE_MISSING",
+        Some(true) => "PIPELINE_UNAVAILABLE",
+        None => "EDITOR_UNAVAILABLE",
     })
 }
 
@@ -1059,12 +1056,7 @@ pub async fn run_unity_official_mcp(
     let cancel_prepare = canceled.clone();
     let discovery = call.is_none();
     let (command, pid) = tauri::async_runtime::spawn_blocking(move || {
-        let editor = ProjectEditor::read(&project)?
-            .filter(|editor| {
-                editor.tuanjie_version.is_none()
-                    && editor.version.starts_with("6000.")
-                    && editor.version == editor_version
-            })
+        let editor = ProjectEditor::read_unity6(&project, &editor_version)?
             .ok_or("UNITY_OFFICIAL_MCP_PROJECT_MISMATCH")?;
         inspect_editor_check_permission(&project, "unity mcp")?;
         if discovery {
@@ -1089,7 +1081,8 @@ pub async fn run_unity_official_mcp(
             .filter(|pid| expected_pid.is_none_or(|expected| expected == *pid));
         let Some(pid) = pid else {
             if discovery {
-                return Err(official_mcp_editor_diagnostic(&project, &editor, &status, deadline_at, &cancel_prepare)?.into());
+                let issue = editor_connection_issue(&project, &editor, &status, deadline_at, &cancel_prepare)?;
+                return Err(format!("UNITY_OFFICIAL_MCP_{issue}"));
             }
             return Err("UNITY_OFFICIAL_MCP_EDITOR_UNAVAILABLE".into());
         };
@@ -2411,6 +2404,21 @@ try {{
     )
 }
 
+fn scene_save_result(project: &Path, pid: u64, path: &str, exit: i32, reply: &Value) -> Result<(), String> {
+    // Newer Pipeline versions stream the script's returned path directly.
+    // Older ones wrap it in an EvalResponse in the CLI envelope.
+    if exit == 0 && (reply.as_str() == Some(path)
+        || playmode_command_result(project, pid, reply, true).is_some_and(|result| {
+            result["success"] == true && result["result"].as_str() == Some(path)
+        }))
+    {
+        return Ok(());
+    }
+    let diagnostics: String = reply.get("errors").unwrap_or(reply)
+        .to_string().chars().take(2_000).collect();
+    Err(format!("UNITY_COMMAND_FAILED: unity create scene (exit {exit}): {diagnostics}"))
+}
+
 fn create_scene(
     project: &Path,
     path: &str,
@@ -2446,45 +2454,30 @@ fn create_scene(
                 .to_string(),
         );
     }
-    if !matches!(
-        editor_route(project, &editor, deadline_at, canceled)?,
-        EditorRoute::Connected { .. }
-    ) {
+    let EditorRoute::Connected { pid } = editor_route(project, &editor, deadline_at, canceled)? else {
         return Err(
             "UNITY_EDITOR_NOT_READY: open this project in a compatible Pipeline Editor".to_string(),
         );
-    }
+    };
     let project_path = project_argument(project);
-    let discovery = run_cli(
-        project,
-        "unity command discovery",
-        &[
-            "command",
-            "--project-path",
-            &project_path,
-            "--caller",
-            "plugin",
-            "--skill",
-            "unity-cli",
-            "--group-by",
-            "flat",
-            "--limit",
-            "1",
-        ],
-        available_time(deadline_at, canceled, 10)?,
-    )?;
-    if !reports_exact_project(project, &discovery) {
-        return Err(
-            "UNITY_EDITOR_NOT_READY: open this project in a ready Unity Editor and retry"
-                .to_string(),
-        );
-    }
     let compile = compile_connected(project, deadline_at, canceled)?;
     if compile.get("status").and_then(Value::as_str) != Some("passed") {
         return Err(format!("UNITY_COMPILE_FAILED: {compile}"));
     }
+    // Compilation can reload the project. Recheck the files and pin the write
+    // to the already verified Editor instead of listing unrelated commands.
+    if target.revalidate().ok().as_deref() != Some(target.path())
+        || script.revalidate().ok().as_deref() != Some(script.path())
+        || !script.path().is_file()
+        || !target.path().parent().is_some_and(Path::is_dir)
+    {
+        return Err("UNITY_INVALID_ASSET_PATH: scene or script path changed during compilation".into());
+    }
+    if target.path().exists() {
+        return Err("UNITY_SCENE_ALREADY_EXISTS: inspect the scene before making further changes".into());
+    }
     let program = scene_program(path, root_name, script_path);
-    let result = run_cli(
+    let result = run_cli_result(
         project,
         "unity create scene",
         &[
@@ -2493,6 +2486,8 @@ fn create_scene(
             "eval",
             "--project-path",
             &project_path,
+            "--pid",
+            &pid.to_string(),
             "--caller",
             "plugin",
             "--skill",
@@ -2503,21 +2498,15 @@ fn create_scene(
             &program,
         ],
         available_time(deadline_at, canceled, 30)?,
-    );
+        Some(canceled),
+    ).and_then(|(exit, reply)| scene_save_result(project, pid, path, exit, &reply));
     if let Err(error) = &result {
         if target.path().exists() {
             return Err(format!("UNITY_SCENE_RESULT_UNCERTAIN: {error}. The target now exists. Inspect it before continuing."));
         }
     }
-    let result = result?;
-    if result
-        .pointer("/data/result/success")
-        .and_then(Value::as_bool)
-        != Some(true)
-        || result
-            .pointer("/data/result/result")
-            .and_then(Value::as_str)
-            != Some(path)
+    result?;
+    if target.revalidate().ok().as_deref() != Some(target.path())
         || !fs::symlink_metadata(target.path())
             .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
     {
@@ -2613,6 +2602,29 @@ pub async fn unity_probe_editor(
     })
     .await
     .map_err(|error| format!("UNITY_EDITOR_PROBE_FAILED: {error}"))?
+}
+
+#[tauri::command]
+pub async fn unity_cli_catalog(
+    state: State<'_, WorkspaceState>,
+    workspace: String,
+    editor_version: String,
+    operation_id: String,
+    deadline_at: u64,
+) -> Result<Value, String> {
+    if workspace.trim().is_empty() {
+        return Err("UNITY_PROJECT_REQUIRED: no admitted workspace".into());
+    }
+    let project = resolve_workspace_root(&state, Some(workspace))?;
+    let canceled = editor_cancellation(&operation_id)?;
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        run_unity_cli_catalog(&project, &editor_version, deadline_at, &canceled)
+    })
+    .await;
+    if let Ok(mut active) = editor_cancellations().lock() {
+        active.remove(&operation_id);
+    }
+    result.map_err(|_| "UNITY_CLI_CATALOG_UNAVAILABLE".to_string())?
 }
 
 #[tauri::command]
@@ -3766,6 +3778,26 @@ mod tests {
             verify_batch_reports(&root, before).unwrap()[0]["status"],
             "fresh_nonempty_passing_report_unavailable"
         );
+    }
+
+    #[test]
+    fn scene_save_accepts_only_exact_results_from_the_pinned_editor() {
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().canonicalize().unwrap();
+        let scene = "Assets/Level.unity";
+        let raw = json!({"success": true, "result": scene});
+        assert!(scene_save_result(&project, 7, scene, 0, &json!(scene)).is_ok());
+        assert!(scene_save_result(&project, 7, scene, 1, &json!(scene)).is_err());
+        assert!(scene_save_result(&project, 7, scene, 0, &raw).is_ok());
+        assert!(scene_save_result(&project, 7, "Assets/Other.unity", 0, &raw).is_err());
+        let mut envelope = json!({"success": true, "data": {
+            "target": {"projectPath": project, "pid": 7}, "result": raw
+        }});
+        assert!(scene_save_result(&project, 7, scene, 0, &envelope).is_ok());
+        assert!(scene_save_result(&project, 8, scene, 0, &envelope).is_err());
+        assert!(scene_save_result(project.parent().unwrap(), 7, scene, 0, &envelope).is_err());
+        envelope["data"]["result"]["success"] = json!(false);
+        assert!(scene_save_result(&project, 7, scene, 0, &envelope).is_err());
     }
 
     #[test]

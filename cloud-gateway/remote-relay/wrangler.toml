@@ -1,0 +1,31 @@
+name = "main"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+# Use the account's workers.dev hostname. Leave existing DNS and VPS services alone.
+# Copy the HTTPS origin printed by Wrangler into MAIN's relay settings.
+workers_dev = true
+
+# Static assets served from built remote-web/ PWA output.
+# Run `npm run build:web` (automatically executed by `predeploy`) before deploying.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/ws", "/health", "/api/*"]
+
+[[durable_objects.bindings]]
+name = "REMOTE_ROOM"
+class_name = "RemoteRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RemoteRoom"]
+
+# Non-secret defaults. Put secrets via `wrangler secret put`:
+#   wrangler secret put RELAY_INVITE_CODES
+#   wrangler secret put VAPID_PRIVATE_KEY
+#   wrangler secret put VAPID_PUBLIC_KEY
+#   wrangler secret put VAPID_SUBJECT
+[vars]
+ALLOW_OPEN_REGISTRATION = "false"
+MAX_PHONES_PER_ROOM = "5"

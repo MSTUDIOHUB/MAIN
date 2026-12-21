@@ -1,5 +1,5 @@
 import { parseSessionRuntimeKey } from "../../lib/sessionTypes";
-import type { TurnAggregateV1 } from "../../lib/runtime-v2";
+import type { RuntimeV2Command, RuntimeV2Event, TurnAggregateV1 } from "../../lib/runtime-v2";
 import { appendRuntimeV2Checkpoint, normalizeRuntimeV2Checkpoint } from "../../lib/runtime-v2/checkpoint";
 import type { UserChoiceActionRequest, UserChoiceResolutionIdentity } from "../../lib/actionRequest";
 import { isExactUserChoiceResolutionIdentity } from "../../lib/actionRequest";
@@ -7,10 +7,14 @@ import { renderUserChoiceAnswer, validateUserChoiceAnswer, type UserChoiceAnswer
 import { deriveRuntimeV2ExecutionContract, scheduledCommandsByKey } from "../../lib/runtime-v2/executionContract";
 import { runtimeV2DirectExecuteContractCoverage } from "../../lib/runtime-v2/phaseTransition";
 import { deriveRuntimeV2PlanExecutionCoverage } from "../../lib/runtime-v2/planExecution";
-import { deriveRuntimeV2TerminalAcceptanceFacts } from "../../lib/runtime-v2/terminalFacts";
-import { runtimeV2UnityPlayModeUnavailable } from "../../lib/runtime-v2/unityPlayMode";
-import { runtimeV2ProviderAnswerText } from "../../lib/runtime-v2/providerAnswer";
-import { latestRuntimeV2WorkspaceChange } from "../../lib/runtime-v2/validationReceipt";
+import { deriveRuntimeV2TerminalAcceptanceFacts, runtimeV2UnityVerificationStages, unityAcceptanceGap } from "../../lib/runtime-v2/terminalFacts";
+import { decodeSkillDraft, displaySkillMentions } from "../../lib/skillMentions";
+import { isRuntimeV2ProviderAnswerHandoff, runtimeV2ProviderAnswerText } from "../../lib/runtime-v2/providerAnswer";
+import { comparableMutationVersion, deriveRuntimeV2WorkspaceNetChanges, latestRuntimeV2WorkspaceChange } from "../../lib/runtime-v2/validationReceipt";
+import { UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, validateRuntimeV2TurnTasksSubmission } from "../../lib/runtime-v2/turnTaskReceipt";
+import { isRuntimeV2ReadOnlyToolName } from "../../lib/runtime-v2/workspaceReadPolicy";
+import { isReadOnlyShellInspectionToolCall } from "../../lib/repetitionGuard";
+import { normalizeValidationWorkspaceCwd } from "../../lib/validationContract";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
 
 const REPORT_PENDING_VALIDATION = "report_pending_validation";
@@ -53,6 +57,10 @@ function describePendingVerification(aggregate: TurnAggregateV1, language: "zh" 
   const zh = language === "zh";
   const facts = deriveRuntimeV2TerminalAcceptanceFacts(aggregate);
   const { deliveredFiles, automatedValidations, unityChecks, missingTargets } = facts;
+  const stages = runtimeV2UnityVerificationStages(facts, language);
+  const console = stages.find(stage => stage.id === "console");
+  const editor = stages.find(stage => stage.id === "editor");
+  const gap = unityAcceptanceGap(facts, language);
   const passedChecks = [
     ...unityChecks.filter((check) => check.status === "passed").map((check) => check.source === "dotnet_roslyn"
       ? (zh ? ".NET C# 静态编译通过" : ".NET C# static compilation passed") : check.kind === "csharp"
@@ -65,13 +73,15 @@ function describePendingVerification(aggregate: TurnAggregateV1, language: "zh" 
   const verified = [
     deliveredFiles.length > 0 && (zh ? `已保存 ${deliveredFiles.length} 个文件的修改` : `Changes saved in ${deliveredFiles.length} file(s)`),
     ...(passedChecks.length > 0 ? passedChecks : [zh ? "本轮尚无通过的验证记录" : "This turn has no recorded passing checks yet"]),
+    console && [`${console.name} ${console.label}`, console.detail].filter(Boolean).join(" · "),
   ].filter(Boolean).join(zh ? "。" : ". ");
   const commands = scheduledCommandsByKey(aggregate);
   const capture = [...aggregate.events].reverse().find((event) => event.sequence > facts.latestMutationSequence &&
     event.type === "tool.completed" && event.run.runId === aggregate.run?.identity.runId &&
     commands.get(event.idempotencyKey)?.payload.toolName === "capture_unity_game_view");
-  const criteria = [...new Set((aggregate.run?.blocker?.reasonCode === "unity_editor_verification_pending"
-    ? [] : pendingAcceptanceCriteria(aggregate)).flatMap((text) => {
+  const criteria = [...new Set((gap || aggregate.run?.blocker?.reasonCode === "unity_editor_verification_pending"
+    ? [] : pendingAcceptanceCriteria(aggregate)).flatMap((raw) => {
+    const text = displaySkillMentions(decodeSkillDraft(raw).text);
     const listed = [...text.matchAll(/^\s*(?:[-*•]\s+|\d{1,2}[.)、]\s*)([^\r\n]+)/gm)].map((item) => item[1]!);
     return (listed.length > 0 ? listed : [text]).map((item) => item.replace(/\s+/g, " ").trim()).filter(Boolean);
   }))].slice(0, 2).map((text) => text.length <= 140 ? text : `${text.slice(0, 139)}…`);
@@ -85,7 +95,9 @@ function describePendingVerification(aggregate: TurnAggregateV1, language: "zh" 
       return ["pending", "unavailable", "deferred_closed"].includes(check.status)
         ? [zh ? `仍需取得${checkName}结果` : `${checkName} result is pending`] : [];
     }),
-    runtimeV2UnityPlayModeUnavailable(aggregate) && (zh ? "仍需取得 Unity Play Mode 测试结果" : "Unity Play Mode test results are pending"),
+    facts.editorRequired && editor?.status === "not_run" && !facts.editorExcluded &&
+      (zh ? "仍需取得当前版本的 Unity Editor 编译结果" : "Unity Editor compilation for the current revision is pending"),
+    facts.playModeRequired && facts.playModeStatus !== "passed" && (zh ? "仍需取得 Unity Play Mode 测试结果" : "Unity Play Mode test results are pending"),
     missingTargets.length > 0 && (zh ? `还有 ${missingTargets.length} 个计划目标待交付` : `${missingTargets.length} planned target(s) are awaiting delivery`),
     automatedValidations.missingRequiredCount > 0 && (zh
       ? `还有 ${automatedValidations.missingRequiredCount} 项必选验收待通过`
@@ -97,7 +109,8 @@ function describePendingVerification(aggregate: TurnAggregateV1, language: "zh" 
       ? (zh ? "已取得 Game View 截图，画面仍待验收" : "Game View captured, with visual acceptance still pending")
       : (zh ? "仍需取得可供核验的 Game View 截图" : "A usable Game View screenshot is pending")),
   ].filter(Boolean).join(separator);
-  const pendingSummary = pending ? `${pending}${zh ? "。" : "."}` : (zh ? "当前修改仍缺与任务目标对应的自动验收结果。" : "The current changes still need an automated result that covers the task goal.");
+  const pendingSummary = [pending && `${pending}${zh ? "。" : "."}`, gap].filter(Boolean).join(zh ? "" : " ") ||
+    (zh ? "当前修改仍缺与任务目标对应的自动验收结果。" : "The current changes still need an automated result that covers the task goal.");
   const scene = criteria.map((criterion) => zh ? `「${criterion}」` : `“${criterion}”`).join(zh ? "、" : ", ");
   return {
     verified: `${verified}${zh ? "。" : "."}`,
@@ -105,28 +118,80 @@ function describePendingVerification(aggregate: TurnAggregateV1, language: "zh" 
   };
 }
 
+/** An inspection may leave a draft useful for manual handoff. It grants no acceptance credit. */
+function preservesHandoff(
+  aggregate: TurnAggregateV1,
+  command: RuntimeV2Command,
+  receipt: Extract<RuntimeV2Event, { type: "tool.completed" }>,
+): boolean {
+  if (receipt.status !== "succeeded" || (receipt.effectKind && receipt.effectKind !== "observation") ||
+      receipt.observedWorkspaceVersions?.length || receipt.observedWorkspaceRemovals?.length) return false;
+  const name = String(command.payload.toolName || "");
+  const args = (command.payload.arguments ?? {}) as Record<string, unknown>;
+  if (name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
+    const checklist = validateRuntimeV2TurnTasksSubmission(args);
+    return !receipt.evidence.length && checklist.ok && !checklist.tasks.some(task => task.status === "failed");
+  }
+  if (isReadOnlyShellInspectionToolCall(name, args)) return receipt.evidence.every(item => item.kind === "tool");
+  if (!isRuntimeV2ReadOnlyToolName(name)) return false;
+  if (receipt.receiptOrigin === "replayed") return !receipt.evidence.length;
+  // A read can introduce new facts, including drift without a workspace write.
+  const changes = deriveRuntimeV2WorkspaceNetChanges(aggregate);
+  return receipt.evidence.length > 0 && receipt.evidence.every(item => {
+    const path = normalizeValidationWorkspaceCwd(item.target, aggregate.turn.workspaceKey);
+    return item.kind === "source" && item.version && changes.some(change =>
+      change.status !== "unverified" && change.target === path && change.version === comparableMutationVersion(item.version));
+  });
+}
+
 function latestBoundaryProviderHandoff(aggregate: TurnAggregateV1): string {
   const latestMutationSequence = latestRuntimeV2WorkspaceChange(aggregate)?.sequence ?? -1;
-  const runId = aggregate.run?.identity.runId;
+  const run = aggregate.run?.identity;
+  if (!run) return "";
+  const commands = scheduledCommandsByKey(aggregate);
+  const inspections = new Map<string, string>();
+  let report: Extract<RuntimeV2Event, { type: "provider.responded" }> | undefined;
   for (let index = aggregate.events.length - 1; index >= 0; index -= 1) {
     const event = aggregate.events[index]!;
     if (event.sequence <= latestMutationSequence) break;
+    if ("run" in event && (event.run.runId !== run.runId || event.run.attemptId !== run.attemptId)) break;
     if (
-      event.type === "tool.completed" ||
       event.type === "validation.completed" ||
       event.type === "observation.recorded" ||
+      event.type === "guidance.admitted" ||
+      (event.type === "run.decision_recorded" && event.requestId !== aggregate.run?.blocker?.requestId) ||
+      (event.type === "command.completed" && event.status !== "succeeded") ||
       event.type === "subagent.completed" ||
+      event.type === "subagent.handoff_delivered" ||
+      (event.type === "subagent.handoff_applied" && !isRuntimeV2ProviderAnswerHandoff(event, aggregate.events)) ||
       event.type === "run.started"
     ) {
       break;
     }
+    if (event.type === "tool.completed") {
+      const command = commands.get(event.idempotencyKey);
+      if (command?.kind !== "execute_tool" || !preservesHandoff(aggregate, command, event)) break;
+      inspections.set(String(command.payload.toolCallId), String(command.payload.toolName));
+      continue;
+    }
+    // Guidance or evidence arriving while a request was in flight also supersedes its draft.
+    if (report && event.type === "command.scheduled" && event.command.idempotencyKey === report.idempotencyKey) {
+      // The report is available in the draft disclosure. A withheld claim
+      // of success must not become part of the accepted final answer.
+      if (report.result.withheldReason) return "";
+      return displaySkillMentions(sanitizeAssistantDisplayContent(runtimeV2ProviderAnswerText(aggregate, report))).trim().slice(0, 12_000);
+    }
     if (event.type !== "provider.responded") continue;
-    if (runId && event.run.runId !== runId) break;
-    const text = runtimeV2ProviderAnswerText(aggregate, event);
-    if (text) return sanitizeAssistantDisplayContent(text).trim().slice(0, 12_000);
-    if (event.result.toolCalls.length > 0) break;
-    if (event.result.actionReceipts?.length) continue;
-    break;
+    if (report) break;
+    const { toolCalls, actionReceipts, diagnostics } = event.result;
+    if (!toolCalls.length && !actionReceipts?.length) {
+      report = event;
+      continue;
+    }
+    if (diagnostics.some(item => item.code !== "repeated_action_rejected") ||
+        actionReceipts?.some(item => item.status !== "rejected") ||
+        toolCalls.some(call => inspections.get(call.id) !== call.name)) break;
+    inspections.clear();
   }
   return "";
 }
@@ -219,7 +284,9 @@ export function projectRuntimeV2ExecutionBlocker(input: { aggregate: TurnAggrega
 }
 
 /** Exact control entry: durable decision precedes dispatch, no resolver closure. */
-const pendingDecisions = new WeakMap<() => any, Set<string>>();
+// Desktop and paired clients have distinct Store getters, but resolve the
+// same immutable pending request. Serialize on the request they both saw.
+const pendingDecisions = new WeakMap<object, Set<string>>();
 export async function resolveRuntimeV2ExecutionBlocker(input: {
   get: () => any; set: (value: any) => void;
   identity: UserChoiceResolutionIdentity; choice: string; source?: "editor_reconnected"; sessionEpoch: string; answer?: UserChoiceAnswer;
@@ -241,9 +308,9 @@ export async function resolveRuntimeV2ExecutionBlocker(input: {
   if (!checkpoint || !aggregate || !blocker || aggregate.turn.sessionEpoch !== input.sessionEpoch || request.executionBlocker.sessionEpoch !== input.sessionEpoch || aggregate.run?.status !== "paused" || aggregate.run.identity.runId !== request.runId || blocker.requestId !== request.requestId || !blocker.options.includes(choice as any) || (blocker.clarification && choice !== "stop" && !reply)) return false;
   if (blocker.decision && (blocker.decision !== choice || blocker.decisionReply !== reply)) return false;
   const key = `${input.sessionEpoch}:${request.turnId}:${request.runId}:${request.requestId}:${checkpoint.revision}`;
-  const pending = pendingDecisions.get(input.get) || new Set<string>();
+  const pending = pendingDecisions.get(request) || new Set<string>();
   if (pending.has(key)) return false;
-  pendingDecisions.set(input.get, pending);
+  pendingDecisions.set(request, pending);
   pending.add(key);
   try {
   const current = () => input.get().currentTurnId === request.turnId && input.get().activeActionRequest?.requestId === request.requestId &&

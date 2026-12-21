@@ -13,10 +13,12 @@ import {
   type RuntimeV2Command,
   type TurnAggregateV1,
 } from "../../lib/runtime-v2";
-import { sourceValidationHints } from "../../lib/projectValidationOptions";
+import { isNonExecutableDocumentPath, sourceValidationHints } from "../../lib/projectValidationOptions";
 import { latestRuntimeV2WorkspaceChange, runtimeV2DirectExecuteMutationTargets } from "../../lib/runtime-v2/validationReceipt";
 import { unresolvedDirectChecks } from "../../lib/runtime-v2/validationRetry";
 import { deriveUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
+import { isolatedTestReminder } from "../../lib/runtime-v2/isolatedTest";
+import { runtimeV2DocumentReadback } from "../../lib/runtime-v2/documentReadback";
 import { runtimeV2DeclaredUnityPlayModeInstruction } from "../../lib/runtime-v2/unityPlayMode";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import {
@@ -69,6 +71,7 @@ export interface RuntimeV2DecisionInstructionInput {
   readonly phaseLanguage: "zh" | "en";
   readonly gameViewInstruction: () => string;
   readonly canReportValidation?: boolean;
+  readonly canReportPartial?: boolean;
 }
 
 export type RuntimeV2DecisionInstructionBase = Omit<
@@ -126,12 +129,17 @@ export function prepareRuntimeV2DecisionInstruction(
   const direct = aggregate?.strategy === "execute" && !aggregate.workPlan && !aggregate.sealedWorkPlan && !executionContract &&
     (requestMode === "execute" || requestMode === "validate");
   const checked = direct && runtimeV2DirectExecuteReadyForConclusion(aggregate);
+  const documentReadback = direct && !checked ? runtimeV2DocumentReadback(aggregate) : null;
   const pending = checked && !canReportValidation ? runtimeV2PostValidationActions(aggregate).unsettled : undefined;
   const tool = pending?.presentation?.toolName;
-  const validationOutcome = canReportValidation && (requestMode === "validate" || checked)
+  const validationOutcome = input.canReportPartial
     ? input.phaseLanguage === "zh"
-      ? "现在可以直接答复，说明结果、验证情况和未确认项。若仍有具体需求未满足或发现回归，继续处理。"
-      : "You can now report the result, checks and any gaps. Continue if a specific requirement remains unmet or you found a regression."
+      ? "编译前提缺失。完成剩余需求和可行的检查后，可以直接交付部分结果。说明实际改动、验证范围、未验证项和人工验证方法。局部测试不能解决项目编译阻塞。"
+      : "Compilation prerequisites are missing. Finish outstanding work and feasible checks, then report partial results, actual coverage, gaps and manual checks. Local probes cannot resolve the project compilation gap."
+    : canReportValidation && (requestMode === "validate" || checked)
+    ? input.phaseLanguage === "zh"
+      ? "现在可以直接答复，说明结果和实际验证范围。如有影响交付的风险，请一并说明。若仍有具体需求未满足或发现回归，继续处理。"
+      : "You can now report the result and what the checks verified. Mention material risks when relevant. Continue if a specific requirement remains unmet or you found a regression."
     : pending
       ? `Checks cover the current changes. A later action remains unresolved: ${JSON.stringify({
           tool, target: tool && FILE_EDIT_TOOL_NAMES.has(tool) ? pending.presentation?.target?.slice(0, 240) : undefined,
@@ -143,6 +151,8 @@ export function prepareRuntimeV2DecisionInstruction(
   const compilation = deriveUnityCompilation(aggregate);
   const changed = needsChecks ? runtimeV2DirectExecuteMutationTargets(aggregate) : [];
   const hints = !input.projectValidationCommands.length && !compilation ? sourceValidationHints(changed) : [];
+  const suggestContentCheck = !documentReadback && !hints.length && !retry.length && changed.length &&
+    changed.every(path => isNonExecutableDocumentPath(path)) && !aggregate?.objective.acceptanceEvidenceRequirements?.some(Boolean);
   const uncompiled = compilation?.receipt?.result.status === "passed"
     ? changed.filter(path => !compilation.targets.includes(path)) : [];
   const lastCheck = needsChecks && requestMode === "validate" && [...aggregate.events].reverse().find(event =>
@@ -161,12 +171,14 @@ export function prepareRuntimeV2DecisionInstruction(
     ? runtimeV2DirectExecuteContractCoverage(aggregate) : null;
   const playMode = requestMode === "validate" ? runtimeV2DeclaredUnityPlayModeInstruction(aggregate) : "";
   const citations = childCitationInstruction(input);
+  const localCheck = aggregate && toolNames.has("run_isolated_test") ? isolatedTestReminder(aggregate) : "";
   return coverage => ({
     role: "system" as const,
     runtimeSystemOrigin: "main_runtime_v2" as const,
     content: [
       input.approvedPlan?.frontierInstruction || "",
       input.editorInstruction,
+      localCheck,
       playMode,
       suggestChecklist
         ? input.phaseLanguage === "zh"
@@ -174,6 +186,9 @@ export function prepareRuntimeV2DecisionInstruction(
           : "For multi-step work, share a short checklist with update_tasks alongside the first substantive action and keep it current."
         : "",
       input.projectValidationReceipt,
+      suggestContentCheck
+        ? "For a prose deliverable, a finite command can assert expected file contents and exit nonzero on mismatch. File statistics alone cannot establish correctness. Keep any other requested work and checks in scope."
+        : "",
       uncompiled.length
         ? `Changed files outside the compiler check (${uncompiled.length}): ${JSON.stringify(uncompiled.slice(0, 12))}. Check these directly, for example with a finite assertion on the expected contents or relationships.`
         : "",
@@ -193,7 +208,11 @@ export function prepareRuntimeV2DecisionInstruction(
         : "",
       providerModeInstruction(input.command, input.preferredValidation, {
         workspaceChange,
+        priorActionBlocked: latestResult?.type === "tool.completed" ? latestResult.status !== "succeeded"
+          : latestResult?.type === "validation.completed" && !latestResult.passed,
         validationOutcome,
+        missingDocuments: documentReadback?.missingTargets,
+        documentReadbackTargets: toolNames.has("read_file") ? documentReadback?.pendingTargets : undefined,
         hasReadFile: toolNames.has("read_file"),
         hasProjectSkeleton: toolNames.has("get_project_skeleton"),
         editorDiagnosticRepair: input.editorDiagnosticRepair,

@@ -1,15 +1,14 @@
-import { useStaticCSharpCompiler, validCSharpVerdict } from "./csharpCompilation";
+import { csharpBaselinePrerequisite, csharpProjectInputChanged, missingCSharpPrerequisite, scopedMissingPackage, useStaticCSharpCompiler, validCSharpVerdict } from "./csharpCompilation";
 import { compilerRepairCandidates } from "./compilerRepairScope";
 import { canonicalJson } from "../canonicalJson";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
 import { analyzeValidationCommand, commandContainsShellExecutable, normalizeValidationWorkspaceCwd, unityValidationInvocations } from "../validationContract";
-import { unityCommandArguments, unityValidationInvocation } from "../unityValidation";
+import { isUnityStatusQuery, unityCommandArguments, unityValidationInvocation } from "../unityValidation";
 import { FILE_EDIT_TOOL_NAMES, resolveWorkspaceMutationRequests, UNITY_CREATE_SCENE_TOOL } from "../workspaceMutationTools";
 import type { TurnAggregateV1 } from "./aggregate";
-import type { RuntimeV2ValidatedMutationVersion } from "./contracts";
 import { approvedRuntimeV2PlanContinuation } from "./planContinuationBaseline";
-import { freshRuntimeV2PipelineConsoleSample, runtimeV2EditorDiagnosticScope, isRuntimeV2EditorDiagnosticRepair, sameRuntimeV2ConsoleEditor } from "./editorConsoleEvidence";
-import { comparableMutationVersion, deriveRuntimeV2ValidationBoundary, isRuntimeV2FileVersion, runtimeV2DirectExecuteMutationTargets, runtimeV2ValidationBoundaryMatchesCurrent, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
+import { freshRuntimeV2PipelineConsoleSample, hasRuntimeV2ConsoleSourceRead, runtimeV2EditorDiagnosticScope, isRuntimeV2EditorDiagnosticRepair, sameRuntimeV2ConsoleEditor } from "./editorConsoleEvidence";
+import { comparableMutationVersion, deriveRuntimeV2ValidationBoundary, isRuntimeV2FileVersion, runtimeV2DirectExecuteMutationTargets, runtimeV2ValidationBoundaryMatchesCurrent, runtimeV2ValidationHasObservedDrift, runtimeV2WorkspaceChangeReceipts } from "./validationReceipt";
 import { pendingTurnTaskTargets } from "./turnTaskReceipt";
 import { runtimeV2ObservedWorkspaceVersions, runtimeV2ToolMayChangeWorkspace } from "./toolReceipt";
 import { extractExactReadFileWindow } from "../readFileWindow";
@@ -87,7 +86,8 @@ export function runtimeV2UnityBaselineReceipt(state: TurnAggregateV1, scope: Non
     const consoleSequence = commands.get(event.idempotencyKey);
     if (consoleSequence === undefined || consoleSequence >= event.sequence) continue;
     try {
-      const result = event.type === "tool.completed" && event.modelContent ? JSON.parse(event.modelContent) as UnityCompilationResult | null : null;
+      const result = event.type === "tool.completed" && event.receiptOrigin !== "replayed" && event.modelContent
+        ? JSON.parse(event.modelContent) as UnityCompilationResult | null : null;
       if (result && (result.status === "passed" || result.status === "failed") && result.kind === "csharp" &&
           result.editor === "connected" && result.projectRoot === "." && result.editorPid === scope.editorPid &&
           result.editorVersion === scope.editorVersion) return { sequence: event.sequence, consoleSequence, result };
@@ -170,13 +170,6 @@ function compilerTargetVersion(version: string | null) {
   return current === "deleted" ? null : current;
 }
 
-// Only native prerequisite failures are independent of C# source versions.
-// Transient failures, unscoped receipts and compiler verdicts never carry over.
-function missingCSharpPrerequisite(result?: UnityCompilationResult) {
-  return result?.source === "dotnet_roslyn" && result.status === "unavailable" && !!result.projectRoot &&
-    /^DOTNET_(?:REFERENCE|PROJECT|SDK)_UNAVAILABLE:/.test(result.message ?? "");
-}
-
 function computeUnityEditorCheck(aggregate: TurnAggregateV1, kind: UnityEditorCheckKind) {
   const run = aggregate?.run;
   if (!run || (aggregate.strategy !== "execute" &&
@@ -184,6 +177,7 @@ function computeUnityEditorCheck(aggregate: TurnAggregateV1, kind: UnityEditorCh
   const workspace = aggregate.turn.workspaceKey;
   const consoleRepair = isRuntimeV2EditorDiagnosticRepair(aggregate);
   const directBuild = kind === "csharp" && aggregate.strategy === "execute" && !aggregate.workPlan;
+  const baseline = directBuild ? csharpBaselinePrerequisite(aggregate) : undefined;
   const changes = new Set(runtimeV2WorkspaceChangeReceipts(aggregate));
   const scheduled = scheduledCommandsByKey(aggregate);
   const continuation = approvedRuntimeV2PlanContinuation(aggregate.events);
@@ -199,6 +193,9 @@ function computeUnityEditorCheck(aggregate: TurnAggregateV1, kind: UnityEditorCh
   let recheckRequestId: string | undefined;
   for (const event of aggregate.events) {
     if (!("run" in event) || event.run.runId !== run.identity.runId) continue;
+    if (baseline && event.sequence === baseline.sequence) {
+      receipt = { boundary: -1, sequence: baseline.sequence, result: baseline.result, hasImportTargets: false };
+    }
     const changed = (event.type === "tool.completed" || event.type === "subagent.completed") && changes.has(event)
       ? event.evidence.filter(item => item.kind === "mutation")
       : event.type === "work_plan.approved" && event.sequence === continuation?.sequence
@@ -213,13 +210,24 @@ function computeUnityEditorCheck(aggregate: TurnAggregateV1, kind: UnityEditorCh
     if (discoveredDescriptor || descriptorChanges.includes(negativeRoot)) notUnityProjectReceipt = undefined;
     // A command or incomplete rollback can change inputs outside the tracked targets.
     // Retire the verdict, keeping the original version checks and edit evidence.
-    let recheck = !!receipt && event.type === "tool.completed" &&
-      runtimeV2ToolMayChangeWorkspace(scheduled.get(event.idempotencyKey), event);
+    const command = event.type === "tool.completed" ? scheduled.get(event.idempotencyKey) : undefined;
+    let recheck = !!receipt && event.type === "tool.completed" && runtimeV2ToolMayChangeWorkspace(command, event);
     const observed = event.type === "tool.completed" ? runtimeV2ObservedWorkspaceVersions(event) : [];
-    if (missingCSharpPrerequisite(receipt?.result)) {
-      recheck = event.type === "guidance.admitted" || event.type === "run.resumed" ||
-        [...changed, ...observed].some(item => !/\.cs$/i.test(item.target)) ||
-        (recheck && event.type === "tool.completed" && (event.status === "succeeded" || event.failureReasonCode === "workspace_rollback_incomplete"));
+    if (receipt?.result.source === "dotnet_roslyn" && receipt.result.projectRoot) {
+      const projectRoot = receipt.result.projectRoot;
+      const blocked = missingCSharpPrerequisite(receipt.result);
+      if (blocked) {
+        // A nonzero exit or timeout does not rule out an earlier restore.
+        // Observed versions cover tracked files only, not all dependencies.
+        if (recheck && event.type === "tool.completed" && event.failureReasonCode !== "workspace_rollback_incomplete" &&
+            command?.payload.toolName === "run_command" &&
+            isUnityStatusQuery((command.payload.arguments as Record<string, unknown> | undefined)?.command)) recheck = false;
+        recheck ||= event.type === "guidance.admitted" || event.type === "run.resumed";
+      }
+      const scope = receipt.sequence === baseline?.sequence ? baseline.targets : targets;
+      const packageGap = blocked && scopedMissingPackage(receipt.result, scope);
+      recheck ||= [...changed, ...observed].some(item =>
+        csharpProjectInputChanged(item, workspace, projectRoot, blocked ? scope : undefined, packageGap));
     }
     for (const item of observed) {
       const path = normalizeValidationWorkspaceCwd(item.target, workspace);
@@ -333,6 +341,8 @@ function computeUnityEditorCheck(aggregate: TurnAggregateV1, kind: UnityEditorCh
   }
   const effectiveReceipt = receipt && (receipt.boundary === sequence ||
     (missingCSharpPrerequisite(receipt.result) && useStaticCSharpCompiler(aggregate, targets) &&
+      (receipt.sequence !== baseline?.sequence || baseline.targets.every(path => targets.includes(path)) &&
+        (baseline.targets.length === targets.length || scopedMissingPackage(receipt.result, targets))) &&
       targets.every(path => unityCheckTargetInProject(path, receipt!.result.projectRoot))))
     ? { ...receipt, boundary: sequence }
     : notUnityProjectReceipt && targets.every(path => unityCheckTargetInProject(path, notUnityProjectReceipt.result.projectRoot))
@@ -360,6 +370,21 @@ function deriveUnityEditorChecks(aggregate: TurnAggregateV1 | null) {
 
 export function deriveUnityCompilation(aggregate: TurnAggregateV1 | null) {
   return deriveUnityEditorChecks(aggregate)[0];
+}
+
+/** Only a native check at the current project boundary can establish a
+ * prerequisite gap. A replay, transport error or mismatched root cannot. */
+export function currentCSharpPrerequisite(aggregate: TurnAggregateV1) {
+  const check = deriveUnityCompilation(aggregate);
+  const receipt = check?.receipt;
+  if (!check || !receipt || !missingCSharpPrerequisite(receipt.result) ||
+      !useStaticCSharpCompiler(aggregate, check.targets) ||
+      !check.targets.every(path => unityCheckTargetInProject(path, receipt.result.projectRoot))) return;
+  const event = aggregate.events.find(item => item.sequence === receipt.sequence);
+  if (event?.type !== "tool.completed" || event.receiptOrigin === "replayed") return;
+  const payload = scheduledCommandsByKey(aggregate).get(event.idempotencyKey)?.payload;
+  if (payload?.runtimeOwnedUnityCompile && event.status === "failed" ||
+      payload?.runtimeOwnedCSharpBaseline && event.status === "succeeded") return receipt;
 }
 
 export function deriveUnityShaderImport(aggregate: TurnAggregateV1 | null) {
@@ -467,31 +492,20 @@ export function runtimeV2PipelineCompilerBaseline(state: TurnAggregateV1) {
   if (!scope || !scope.editorPid || !sample?.compilationFailed || !sample.errors) return;
   const baseline = state.events.find(event => event.type === "tool.completed" && event.editorConsole === scope);
   if (!baseline) return;
-  const firstWrite = runtimeV2WorkspaceChangeReceipts(state).find(event => event.sequence > baseline.sequence)?.sequence;
-  if (firstWrite === undefined) return;
+  const writes = runtimeV2WorkspaceChangeReceipts(state);
+  const index = writes.findIndex(event => event.sequence > baseline.sequence);
+  if (index < 0) return;
+  const firstWrite = writes[index]!.sequence;
+  const previousWrite = writes[index - 1]?.sequence ?? -1;
   const checked = runtimeV2UnityBaselineReceipt(state, scope);
-  if (checked && checked.consoleSequence >= baseline.sequence && checked.sequence < firstWrite) {
+  const observed = checked && state.events.find(event => event.sequence === checked.consoleSequence);
+  if (checked && checked.sequence < firstWrite && observed?.type === "tool.completed" && observed.sequence > previousWrite &&
+      observed.status === "succeeded" && observed.run.runId === state.run?.identity.runId && observed.receiptOrigin !== "replayed" &&
+      observed.editorConsole && sameRuntimeV2ConsoleEditor(scope, observed.editorConsole)) {
     if (checked.result.status === "failed") return { scope, sample };
     if (checked.result.status === "passed") return;
   }
-  const hintedPaths = new Set(scope.retainedDiagnostics?.flatMap(item => item.kind === "csharp" && item.path ? [item.path] : []));
-  if (!hintedPaths.size) return;
-  const reads = new Set(state.events.flatMap(event =>
-    event.sequence > baseline.sequence && event.sequence < firstWrite && event.type === "command.scheduled" &&
-    event.command.run.runId === state.run?.identity.runId && event.command.kind === "execute_tool" && event.command.payload.toolName === "read_file"
-      ? [event.command.idempotencyKey] : []));
-  const source = state.events.find(event => {
-    if (event.sequence <= baseline.sequence || event.sequence >= firstWrite || event.type !== "tool.completed" ||
-        event.run.runId !== state.run?.identity.runId || event.status !== "succeeded" || !event.modelContent ||
-        !reads.has(event.idempotencyKey)) return false;
-    const source = extractExactReadFileWindow(event.modelContent);
-    const path = source && normalizeValidationWorkspaceCwd(source.metadata.path, state.turn.workspaceKey);
-    const version = source?.metadata.contentVersion?.replace(/^sha256-/, "");
-    return !!path && hintedPaths.has(path) && /^[a-f0-9]{64}$/.test(version || "") && event.evidence.some(item =>
-      item.kind === "source" && normalizeValidationWorkspaceCwd(item.target, state.turn.workspaceKey) === path &&
-      item.version?.replace(/^sha256-/, "") === version);
-  });
-  return source ? { scope, sample } : undefined;
+  return hasRuntimeV2ConsoleSourceRead(state, scope, previousWrite, firstWrite) ? { scope, sample } : undefined;
 }
 
 /** The original Console diagnostics and the final file revisions must both
@@ -510,7 +524,10 @@ export function verifiedUnityConsoleRepair(state: TurnAggregateV1) {
       scope.diagnostics.some(item => item.kind !== "runtime" && !checks.some(check => check.kind === item.kind))) return null;
   const results = checks.flatMap(check => {
     const receipt = check.receipt;
-    if (!receipt || receipt.result.status !== "passed" || (receipt.result.errorCount ?? 0) > 0 || receipt.result.editorVersion !== scope.editorVersion ||
+    const event = receipt && state.events.find(item => item.sequence === receipt.sequence);
+    if (event?.type !== "tool.completed" || event.status !== "succeeded" || event.receiptOrigin === "replayed" ||
+        event.run.runId !== state.run?.identity.runId) return [];
+    if (!receipt || receipt.result.status !== "passed" || (receipt.result.errorCount ?? 0) !== 0 || receipt.result.editorVersion !== scope.editorVersion ||
         (receipt.result.editor !== "connected" && (check.kind !== "csharp" || receipt.result.editor !== "closed")) ||
         (receipt.result.editorInstanceId && receipt.result.editorInstanceId !== scope.instanceId) ||
         (receipt.result.editor === "connected" && scope.editorPid !== undefined && receipt.result.editorPid !== scope.editorPid) ||
@@ -530,19 +547,23 @@ export function verifiedUnityConsoleRepair(state: TurnAggregateV1) {
   if ((!checks.length && !requiresBehavioralValidation) || results.length !== checks.length || nativeInstances.size > 1) return null;
   if (baseline) {
     const compiler = results.find(item => item.result.kind === "csharp");
-    if (compiler?.result.editor !== "connected" || compiler.result.editorPid !== scope.editorPid) return null;
+    if (compiler?.result.editor !== "connected" || compiler.result.editorPid !== scope.editorPid ||
+        compiler.result.projectRoot !== ".") return null;
     const lastCheck = Math.max(...results.map(result => result.sequence));
     const writes = runtimeV2WorkspaceChangeReceipts(state);
     const lastWrite = writes[writes.length - 1]?.sequence ?? -1;
     const after = Math.max(lastCheck, lastWrite);
     const newer = [...state.events].reverse().find(event => event.sequence > after && event.type === "tool.completed" &&
-      event.run.runId === state.run?.identity.runId && event.status === "succeeded" && event.editorConsole?.pipeline);
+      event.run.runId === state.run?.identity.runId && event.status === "succeeded" && event.receiptOrigin !== "replayed" && event.editorConsole?.pipeline);
     const later = newer?.type === "tool.completed" && newer.editorConsole && sameRuntimeV2ConsoleEditor(scope, newer.editorConsole)
       ? newer.editorConsole.pipeline?.live : undefined;
     const checked = newer ? later : results.find(result => result.sequence === after)?.result.postCompileConsole;
     const final = freshRuntimeV2PipelineConsoleSample(checked);
     if (!final || final.compilationFailed || final.errors !== 0 || final.sampledAt <= baseline.sample.sampledAt) return null;
-    if (newer && final.sampledAt < (state.events.find(event => event.sequence === after)?.at ?? Infinity)) return null;
+    // An embedded sample is taken within the check. A separate observation
+    // must be newer than the completed check and all subsequent edits.
+    const boundary = newer ? after : lastWrite;
+    if (final.sampledAt < (state.events.find(event => event.sequence === boundary)?.at ?? Infinity)) return null;
   }
   return { receipts: results, requiresBehavioralValidation };
 }
@@ -556,24 +577,6 @@ export function unityCompilationMessage(result: UnityCompilationResult): string 
 function unityFragmentBlocksAcceptance(aggregate: TurnAggregateV1): boolean {
   return runtimeV2RequiresUnityCompilerEvidence(aggregate) ||
     (aggregate.strategy === "execute" && !aggregate.workPlan && Boolean(deriveRuntimeV2ExecutionContract(aggregate)));
-}
-
-export function unityValidationHasObservedDrift(
-  aggregate: TurnAggregateV1,
-  versions: readonly RuntimeV2ValidatedMutationVersion[],
-): boolean {
-  const pathFor = (target: string) => normalizeValidationWorkspaceCwd(target, aggregate.turn.workspaceKey);
-  const validated = new Map(versions.map(version => [pathFor(version.target), version]));
-  return aggregate.events.some(event => {
-    const evidence = event.type === "observation.recorded" ? [event.evidence] :
-      event.type === "tool.completed" && event.status === "succeeded" && event.receiptOrigin !== "replayed" ? event.evidence : [];
-    return evidence.some(item => {
-      if (item.kind !== "source" || !isRuntimeV2FileVersion(item.version)) return false;
-      const expected = validated.get(pathFor(item.target));
-      return expected !== undefined && event.sequence > expected.mutationSequence &&
-        comparableMutationVersion(item.version) !== comparableMutationVersion(expected.version);
-    });
-  });
 }
 
 /** The native compiler is a finite build for an ordinary static direct edit.
@@ -596,7 +599,9 @@ function currentDirectUnityBuild(state: TurnAggregateV1, status: "passed" | "fai
   const batch = result.source === "unity_editor_batch" && result.editor === "closed" &&
     (status === "failed" || result.batchExitCode === undefined || result.batchExitCode === 0);
   const connected = result.source === "unity_cli" && result.editor === "connected" && Number(result.editorPid) > 0;
-  const staticCheck = result.source === "dotnet_roslyn" && useStaticCSharpCompiler(state) &&
+  const requirement = state.objective.completionRequirement;
+  const staticCheck = result.source === "dotnet_roslyn" && !requirement.waitForEditorVerification &&
+    !requirement.requireUnityEditor && useStaticCSharpCompiler(state) &&
     validCSharpVerdict(result, check.targets, check.expectedVersions);
   if (!staticCheck && ((!batch && !connected) || !result.editorVersion?.trim()) ||
       !result.projectRoot || !Array.isArray(result.targets)) return;
@@ -607,7 +612,7 @@ function currentDirectUnityBuild(state: TurnAggregateV1, status: "passed" | "fai
   const paths = runtimeV2DirectExecuteMutationTargets(state);
   // A recreated file drops out of net delivery but still invalidates the build.
   const versions = deriveRuntimeV2ValidationBoundary(state, check.targets).validatedMutationVersions;
-  if (!paths.length || unityValidationHasObservedDrift(state, versions) ||
+  if (!paths.length || runtimeV2ValidationHasObservedDrift(state, versions) ||
       state.events.some(item => item.sequence > check.sequence && isRuntimeV2ValidationAttempt(item) && !item.passed)) return;
   const covered = paths.every(target => {
     const path = unityCompilationTarget(target, state.turn.workspaceKey);
@@ -660,7 +665,7 @@ export function latestScopedUnityValidation(aggregate: TurnAggregateV1, compiler
       compilation.targets.every(path => path in compilation.expectedVersions &&
         targetPaths.some(target => normalizeValidationWorkspaceCwd(target, workspace) === path));
   });
-  if (latest && !unityValidationHasObservedDrift(aggregate, latest.validatedMutationVersions ?? [])) return latest;
+  if (latest && !runtimeV2ValidationHasObservedDrift(aggregate, latest.validatedMutationVersions ?? [])) return latest;
 }
 
 export function unresolvedUnityCompilation(aggregate: TurnAggregateV1 | null) {

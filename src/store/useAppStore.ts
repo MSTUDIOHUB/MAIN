@@ -31,6 +31,7 @@ import { beginProviderUsageAttempt, type ProviderUsageOwner } from "../lib/provi
 // Zustand global state for Local Agent IDE
 // All state that was previously scattered as useState in the monolith lives here.
 import { create, type StateCreator } from "zustand";
+import { bindSessionActions } from "./sessionActionPort";
 import { createJSONStorage, persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 import type { AgentMessage, ContentPart } from "../lib/agentMessages";
 import type { ToolReviewDecision } from "../lib/toolReviewDecision";
@@ -96,7 +97,8 @@ import { inspectGlobalSkillPackage, promoteLegacySkillPackage } from "../lib/ipc
 import { globalSkillPackageId, migrateLegacySkillRegistrations, upsertGlobalSkillRegistration } from "../lib/globalSkillPackages";
 import { applyGithubSkillPackageCandidate, type GithubSkillUpdateCandidate, type GithubSkillUpdateResult } from "../lib/githubSkillUpdates";
 import { normalizeGithubSkillSource } from "../lib/githubSkillSource";
-import { bindWorkspaceUnityCliConsole, bindWorkspaceUnityMcpView, bindWorkspaceUnityOfficialMcp, resolveWorkspaceMcpView } from "../lib/workspaceMcp";
+import { bindWorkspaceUnityIntegration } from "../lib/workspaceUnity";
+import { bindWorkspaceUnityMcpView, resolveWorkspaceMcpView, workspaceUnityAvailability } from "../lib/workspaceMcp";
 import { sanitizePlanArtifactContent } from "../lib/sanitize";
 import { stripVisualObservationProtocolComments } from "../lib/sanitize";
 import {
@@ -785,6 +787,7 @@ export const translations = {
     clearHistoryConfirm: "Are you sure? This will delete all conversation history for the current workspace.",
     resetSettingsConfirm: "Are you sure? This will reset ALL settings, skills, and sessions to their defaults.",
     imAdapters: "IM Adapters",
+    remoteControl: "Mobile Remote",
     feishuAdapter: "Feishu Remote Control",
     feishuAdapterDesc: "Use a Feishu bot long connection to send tasks to MAIN from private chat.",
     feishuEnable: "Enable Feishu Adapter",
@@ -903,6 +906,7 @@ export const translations = {
     clearHistoryConfirm: "确定要清空吗？此操作将删除当前工作区的所有对话记录。",
     resetSettingsConfirm: "确定要重置吗？此操作将恢复所有设置、技能和会话为默认值。",
     imAdapters: "即时通讯适配器",
+    remoteControl: "手机远程控制",
     feishuAdapter: "飞书远程控制",
     feishuAdapterDesc: "通过飞书机器人长连接，在私聊里远程向 MAIN 发送任务。",
     feishuEnable: "启用飞书适配器",
@@ -1548,6 +1552,7 @@ export interface AppState {
   setPreferSubagents: (v: boolean) => void;
   setWebSearchEnabled: (v: boolean) => void;
   setWebSearchProvider: (provider: WebSearchProvider) => void;
+  resolveExecutionChoice: (choice: string, identity: UserChoiceResolutionIdentity, source?: "editor_reconnected") => Promise<boolean>;
   resolveStructuredUserChoice: (answer: import("../lib/userQuestions").UserChoiceAnswer, identity: UserChoiceResolutionIdentity) => Promise<boolean>;
 
   queueUserMessage: (
@@ -1555,6 +1560,7 @@ export interface AppState {
     images?: string[],
     options?: {
       afterTurnId?: string;
+      remoteWeb?: QueuedUserMessage["remoteWeb"];
       contextMentions?: string[];
       attachedFiles?: AttachedFile[];
       knowledgeReferences?: readonly import("../lib/knowledgeReferences").KnowledgeReference[];
@@ -1633,6 +1639,7 @@ export interface AppState {
       /** Opaque one-shot capability captured before visible UI state is cleared. */
 
       queuedUserMessageId?: string;
+      webSearchEnabledOverride?: boolean;
       fromHistory?: true;
       editedTurnId?: string;
       onQueuedReplayPreflight?: (settled: Promise<{ kind: string }>) => void;
@@ -5575,6 +5582,13 @@ export function normalizeQueuedUserMessage(value: unknown): QueuedUserMessage | 
     ...(typeof record.afterTurnId === "string" && record.afterTurnId.trim()
       ? { afterTurnId: record.afterTurnId.trim() }
       : {}),
+    ...(typeof record.remoteWeb?.sessionEpoch === "string" && record.remoteWeb.sessionEpoch
+      ? { remoteWeb: {
+          sessionEpoch: record.remoteWeb.sessionEpoch,
+          webSearchEnabled: record.remoteWeb.webSearchEnabled === true,
+          ...(typeof record.remoteWeb.modelId === "string" ? { modelId: record.remoteWeb.modelId } : {}),
+        } }
+      : {}),
     text,
     ...(images.length > 0 ? { images } : {}),
     ...(contextMentions.length > 0 ? { contextMentions } : {}),
@@ -5587,7 +5601,7 @@ export function normalizeQueuedUserMessage(value: unknown): QueuedUserMessage | 
   };
 }
 
-function selectCurrentTurnIngress(state: AppState) {
+export function selectCurrentTurnIngress(state: AppState) {
   const workspaceKey = resolveSessionWorkspaceKey(state.currentWorkspace);
   const sessionId = Number(state.currentSessionId);
   const sessionKey = Number.isSafeInteger(sessionId) && sessionId > 0
@@ -5740,7 +5754,7 @@ export function resolveActiveSessionPlanLifecycleEpoch(
   return epoch || null;
 }
 
-function createSessionRuntimeFromState(state: Partial<AppState>): SessionRuntimeState {
+export function createSessionRuntimeFromState(state: Partial<AppState>): SessionRuntimeState {
   const selectedMainModeKey = mapLegacyNexusModeToMainMode(state.selectedMainModeKey);
   const runtimeLaneKey = resolveRuntimeLaneKey(state.config);
   const normalizedContextMemoryLaneMap = normalizeContextMemoryStateByRuntimeKey(state.contextMemoryStateByRuntimeKey);
@@ -6999,6 +7013,7 @@ export function sanitizeTaskBlocksForPersist(blocks: TaskBlock[]): TaskBlock[] {
           content: stripVisualObservationProtocolComments(String(b.content)),
           ...(b.hiddenProcess ? { hiddenProcess: true } : {}),
           ...(b.visibility ? { visibility: b.visibility } : {}),
+          ...(b.runtimeProjectionKey ? { runtimeProjectionKey: b.runtimeProjectionKey } : {}),
           ...(publicProgress ? { publicProgress } : {}),
           ...(b.archivedAfterChoice ? { archivedAfterChoice: true } : {}),
           ...(b.archivedProposal ? { archivedProposal: true } : {}),
@@ -7400,7 +7415,7 @@ export function buildEmptySessionRuntimeSnapshot(
   return snapshot;
 }
 
-function buildNewSessionRecord(params: {
+export function buildNewSessionRecord(params: {
   state: any;
   scopeKey: string;
   affinity: SessionModeAffinity;
@@ -8499,7 +8514,7 @@ function buildRefreshWorkspaceAdmission(
       ? await buildProjectBaselineContext({ workspace, io: projectBaselineIpcIo, metadataOnly: true }).catch(() => null)
       : null;
     const baseline = snapshot.baseline || (refreshedMetadata?.anchors.length ? refreshedMetadata : null);
-    const editorVersion = baseline?.facts.runtimes.find(fact => fact.name === "unity")?.version;
+    const editorVersion = options.avoidUnityEditor ? undefined : baseline?.facts.runtimes.find(fact => fact.name === "unity")?.version;
     // Scoped reads reuse the local catalog. Only an actual editor project
     // needs a new live binding. Never expose unbound editor operations.
     const refresh = discovery || (canRefresh && editorVersion ? discover() : null);
@@ -8514,25 +8529,12 @@ function buildRefreshWorkspaceAdmission(
     const boundMcp = await Promise.race([
       bindWorkspaceUnityMcpView(mcpView, editorVersion),
       new Promise<null>(resolve => setTimeout(() => resolve(null), 800)),
-    ]) || await bindWorkspaceUnityMcpView(mcpView, undefined);
-    const officialVersion = editorVersion?.startsWith("6000.") &&
-      !baseline?.facts.runtimes.some(fact => fact.name === "tuanjie") ? editorVersion : undefined;
-    let officialMcpView = boundMcp;
-    if (officialVersion) {
-      if (get().config.unityOfficialMcpEnabled) {
-        try {
-          const official = await bindWorkspaceUnityOfficialMcp(boundMcp, officialVersion, AbortSignal.timeout(10_000));
-          if (get().config.unityOfficialMcpEnabled) officialMcpView = official;
-        } catch (error) {
-          logStoreEvent("workspace_unity_official_mcp_unavailable", { workspace, reason: String(error) });
-        }
-      } else {
-        officialMcpView = Object.freeze({ ...boundMcp, unityOfficialMcpOfferVersion: officialVersion });
-      }
-    }
-    const mcpSnapshot = await bindWorkspaceUnityCliConsole(officialVersion
-      ? Object.freeze({ ...officialMcpView, unityGameViewSupported: true })
-      : officialMcpView, editorVersion);
+    ]) || Object.freeze({ ...await bindWorkspaceUnityMcpView(mcpView, undefined), unityMcpProbe: "timeout" as const });
+    const mcpSnapshot = await bindWorkspaceUnityIntegration(boundMcp, editorVersion, {
+      tuanjie: !!baseline?.facts.runtimes.some(fact => fact.name === "tuanjie"),
+      officialEnabled: () => get().config.unityOfficialMcpEnabled === true,
+      signal: AbortSignal.timeout(10_000),
+    });
     logStoreEvent("workspace_mcp_admitted", {
       workspace,
       configured: mcpView.mcpServers.length,
@@ -8541,6 +8543,8 @@ function buildRefreshWorkspaceAdmission(
       boundEditors: Object.keys(mcpSnapshot.unityBindings || {}).length,
       unityOfficialMcp: !!mcpSnapshot.unityOfficialMcp,
       unityCliConsole: !!mcpSnapshot.unityCliConsole,
+      unityCliCommands: mcpSnapshot.unityCliCatalog?.commands.length,
+      unityAvailability: workspaceUnityAvailability(mcpSnapshot, workspace),
     });
     return {
       instructions: snapshot.instructions,
@@ -8555,11 +8559,14 @@ function buildRefreshWorkspaceAdmission(
 
 let fileViewerRequestId = 0;
 
-export const useAppStore = create<AppState>()(
-  persist(
-    sessionSyncMiddleware((set, get) => ({
-      // Config Slice
-      ...createConfigSlice(set, get),
+// Reuse the same action implementations for the desktop and for an explicitly
+// bound Session. Factory construction itself does not create or hydrate a Store.
+const createAppState = (
+  set: Parameters<StateCreator<AppState>>[0],
+  get: () => AppState,
+): AppState => ({
+  // Config Slice
+  ...createConfigSlice(set, get),
 
   // Chat
   messages: [],
@@ -12976,6 +12983,27 @@ export const useAppStore = create<AppState>()(
   setWebSearchEnabled: (v) => set({ webSearchEnabled: v }),
   setWebSearchProvider: (provider) => set({ webSearchProvider: normalizeWebSearchProvider(provider) }),
 
+  resolveExecutionChoice: async (choice, executionChoice, source) => {
+    const state = get();
+    const scopeKey = resolveSessionWorkspaceKey(state.currentWorkspace);
+    const sessionKey = resolveSessionRuntimeKey(scopeKey, state.currentSessionId);
+    if (sessionKey !== executionChoice.sessionKey) return false;
+    return resolveRuntimeV2ExecutionBlocker({ get, set, identity: executionChoice,
+      choice,
+      ...(source ? { source } : {}),
+      sessionEpoch: resolveActiveSessionPlanLifecycleEpoch(state, sessionKey) || "",
+      persist: (projected, isCurrent) => persistSubmitRuntimeProjection({ state: projected, scopeKey, sessionId: state.currentSessionId,
+        sanitizeTaskBlocksForPersist, buildRuntimeSnapshot: buildSessionRuntimeSnapshotFromStoreState, persistSessionRecord: saveProjectSession, isCurrent }),
+      dispatch: (turn, requestId) => {
+        const aggregate = normalizeRuntimeV2Checkpoint(get().runtimeV2Checkpoints?.[turn.id])?.aggregate;
+        const intent = runtimeV2BlockerResumeIntent(aggregate);
+        get().sendMessage(turn.userPrompt, undefined, { hidden: true, reuseCurrentTurn: true, turnIdOverride: turn.id,
+          runIdOverride: executionChoice.runId, executionResumeRequestId: requestId, resolvedIntent: intent, runtimeIntentOverride: intent,
+          skipIntentResolution: true, submissionOriginSessionKey: executionChoice.sessionKey });
+      },
+      stop: turnId => { get().closeTurnAsCanceled(turnId, { reason: "user_cancelled", message: "用户停止了暂停的任务。", returnQueuedMessages: true }); },
+    });
+  },
   resolveStructuredUserChoice: async (answer, identity) => {
     const state = get();
     const scopeKey = resolveSessionWorkspaceKey(state.currentWorkspace);
@@ -13009,6 +13037,7 @@ export const useAppStore = create<AppState>()(
       id: `queued-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       sessionKey,
       afterTurnId: options?.afterTurnId,
+      remoteWeb: options?.remoteWeb,
       text,
       images,
       contextMentions: options?.contextMentions,
@@ -13756,7 +13785,9 @@ export const useAppStore = create<AppState>()(
         turnId,
         userBlockId,
         acceptedAt: submittedAt,
-        networkRead: captureNetworkRead(state),
+        networkRead: captureNetworkRead(dispatchHints.remoteWeb === true
+          ? { webSearchEnabled: dispatchHints.webSearchEnabled === true, webSearchProvider: state.webSearchProvider }
+          : state),
       };
       const instruction: WorkspaceInstruction = {
         schemaVersion: WORKSPACE_INSTRUCTION_SCHEMA_VERSION,
@@ -14306,7 +14337,8 @@ export const useAppStore = create<AppState>()(
       resolveSessionWorkspaceKey(state.currentWorkspace),
       state.currentSessionId,
     );
-    if (!sessionKey || (expectedSessionKey && expectedSessionKey !== sessionKey)) return false;
+    if (expectedSessionKey && expectedSessionKey !== sessionKey) return false;
+    if (!sessionKey) return false;
     let queue = state.workspaceTurnQueue;
     if (!queue || queue.sessionKey !== sessionKey) return false;
     const deferDispatchUntilCancellationSettles = (phase: "before_claim" | "claim_race") => {
@@ -14888,11 +14920,15 @@ export const useAppStore = create<AppState>()(
       }
     }
 
-    const started = projectionConflictReason || cancellationFailure || sourcePlanDraftInvalid || workPlanContinuationInvalid
+    const sender = hints.remoteWeb === true
+      ? bindWorkspaceSession(sessionKey, queue.sessionEpoch,
+        typeof hints.remoteModelId === "string" ? hints.remoteModelId : undefined)
+      : get();
+    const started = !sender || projectionConflictReason || cancellationFailure || sourcePlanDraftInvalid || workPlanContinuationInvalid
       ? false
       : pendingReviewActionDecision.actionDecision
         ? pendingReviewActionApplied
-      : get().sendMessage(
+      : sender.sendMessage(
       head.instruction.payload.text,
       head.instruction.payload.images ? [...head.instruction.payload.images] : undefined,
       {
@@ -15425,6 +15461,7 @@ export const useAppStore = create<AppState>()(
     planExecutionInstructionHash?: string;
 
     queuedUserMessageId?: string;
+    webSearchEnabledOverride?: boolean;
     fromHistory?: true;
     editedTurnId?: string;
     onQueuedReplayPreflight?: (settled: Promise<{ kind: string }>) => void;
@@ -15446,24 +15483,10 @@ export const useAppStore = create<AppState>()(
     }
     const executionChoice = options?.editorVerificationReconnect || options?.replyOptionRequestIdentity;
     if (executionChoice && state.activeActionRequest?.kind === "user_choice" && state.activeActionRequest.executionBlocker) {
-      const scopeKey = resolveSessionWorkspaceKey(state.currentWorkspace);
-      const sessionKey = resolveSessionRuntimeKey(scopeKey, state.currentSessionId);
-      if (sessionKey !== executionChoice.sessionKey) return false;
-      void resolveRuntimeV2ExecutionBlocker({ get, set, identity: executionChoice,
-        choice: options?.selectedReplyOptionText || text,
-        ...(options?.editorVerificationReconnect ? { source: "editor_reconnected" as const } : {}),
-        sessionEpoch: resolveActiveSessionPlanLifecycleEpoch(state, sessionKey) || "",
-        persist: (projected, isCurrent) => persistSubmitRuntimeProjection({ state: projected, scopeKey, sessionId: state.currentSessionId,
-          sanitizeTaskBlocksForPersist, buildRuntimeSnapshot: buildSessionRuntimeSnapshotFromStoreState, persistSessionRecord: saveProjectSession, isCurrent }),
-        dispatch: (turn, requestId) => {
-          const aggregate = normalizeRuntimeV2Checkpoint(get().runtimeV2Checkpoints?.[turn.id])?.aggregate;
-          const intent = runtimeV2BlockerResumeIntent(aggregate);
-          get().sendMessage(turn.userPrompt, undefined, { hidden: true, reuseCurrentTurn: true, turnIdOverride: turn.id,
-            runIdOverride: executionChoice.runId, executionResumeRequestId: requestId, resolvedIntent: intent, runtimeIntentOverride: intent,
-            skipIntentResolution: true, submissionOriginSessionKey: executionChoice.sessionKey });
-        },
-        stop: turnId => { get().closeTurnAsCanceled(turnId, { reason: "user_cancelled", message: "用户停止了暂停的任务。", returnQueuedMessages: true }); },
-      }).catch(error => logStoreEvent("runtime_v2_blocker_resolution_failed", { requestId: executionChoice.requestId, error: String(error) }));
+      if (get().getCurrentSessionKey() !== executionChoice.sessionKey) return false;
+      void get().resolveExecutionChoice(options?.selectedReplyOptionText || text, executionChoice,
+        options?.editorVerificationReconnect ? "editor_reconnected" : undefined
+      ).catch(error => logStoreEvent("runtime_v2_blocker_resolution_failed", { requestId: executionChoice.requestId, error: String(error) }));
       return true;
     }
     if (options?.editorVerificationReconnect) return false;
@@ -16651,6 +16674,7 @@ export const useAppStore = create<AppState>()(
     } = titleDecision;
     const visibleTurnSubmission = applySubmitVisibleTurn({
       editedTurnId: options?.editedTurnId,
+      webSearchEnabledOverride: options?.webSearchEnabledOverride,
       sessionGet,
       sessionSet,
       nextTaskId: nextId,
@@ -17540,7 +17564,11 @@ export const useAppStore = create<AppState>()(
     };
   },
 
-    })),
+});
+
+export const useAppStore = create<AppState>()(
+  persist(
+    sessionSyncMiddleware(createAppState),
     {
       name: "local-agent-ide",
       version: LOCAL_PERSIST_SCHEMA_VERSION,
@@ -17893,6 +17921,16 @@ export const useAppStore = create<AppState>()(
 );
 
 installRuntimeV2ExecutionDecisionReplay(useAppStore);
+
+export function bindWorkspaceSession(sessionKey: string, sessionEpoch: string, modelId?: string) {
+  return bindSessionActions({
+    sessionKey, sessionEpoch, modelId,
+    get: useAppStore.getState,
+    set: useAppStore.setState,
+    pick: pickSessionRuntimePatch,
+    createActions: createAppState,
+  });
+}
 
 async function requestSemanticTurnMetadata(params: {
   input: string;

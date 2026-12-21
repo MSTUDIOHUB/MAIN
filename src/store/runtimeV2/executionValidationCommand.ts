@@ -56,6 +56,8 @@ export function validationCommandFixHint(rejectionReason: string): string {
     case "unbounded_command_segment":
     case "no_validation_segment":
       return "未识别到可判定的检查。可直接运行项目构建或测试，或用 python3 -c、node -e 传入带引号且失败时非零退出的断言。静态契约也可用 file_assertions。";
+    case "inline_check_unscoped":
+      return "已识别条件退出码，尚无法确认检查覆盖的文件或行为。保留本次局部结果，项目验收需要与交付目标对应的检查。";
     case "inline_assertion_missing_failure_semantics":
       return "让内联断言失败时非零退出，例如使用 assert 或 throw。";
     default:

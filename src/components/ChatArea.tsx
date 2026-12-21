@@ -45,6 +45,7 @@ import { useAppStore } from "../store/useAppStore";
 import { useEffectiveThemeMode } from "./useThemePalette";
 import { resolveRuntimeV2PlanReviewFromAggregate } from "../store/runtimeV2/workPlanAdapter";
 import { turnValidationSummary as summarizeTurnChecks, type TurnValidationSummary } from "../lib/chat/turnValidationSummary";
+import { turnVerificationDraft } from "../lib/chat/turnVerificationDraft";
 import { deriveRuntimeV2TurnTasks, normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2";
 import { buildInterimCommentaryHistory, trimRepeatedInterimCommentary } from "../lib/runtime-v2/interimCommentary";
 import { hasRuntimeV2UnityProjectFragment } from "../lib/runtime-v2/unityCompilation";
@@ -117,8 +118,10 @@ import { getCapsuleLiveActivitySnapshot, subscribeCapsuleLiveActivity } from "..
 import { formatCapsuleModelDetailWithProgress } from "../lib/capsuleModelContext";
 import {
   buildCapsuleDisplayProjection,
+  capsuleToolResultStatus,
   collectTurnModelFeedbackHistory,
   isTurnInterimFeedbackBlock,
+  pendingCapsuleReply,
   shouldStreamCommentaryInCapsule,
   type CapsuleActivityLine,
 } from "../lib/capsuleModelFeedback";
@@ -1027,26 +1030,44 @@ function TurnVerificationStages({ stages, language }: {
   stages: TurnValidationSummary["stages"];
   language: "zh" | "en";
 }) {
+  const explanations = stages.filter(stage => stage.reason || stage.manual);
   return (
-    <ul
-      data-testid="turn-verification-stages"
-      aria-label={language === "zh" ? "当前版本验证" : "Current version checks"}
-      className="flex min-w-0 flex-wrap gap-x-5 gap-y-1.5 text-[11.5px] text-[var(--surface-text-muted)]"
-    >
-      {stages.map(stage => (
-        <li key={stage.id} data-stage={stage.id} className="inline-flex min-w-0 flex-wrap items-center gap-x-1.5">
-          <span className="text-[var(--surface-text)]">{stage.name}</span>
-          <span className="inline-flex items-center gap-1">
-            {stage.status === "passed" ? <IconCheck aria-hidden="true" className="h-3.5 w-3.5 text-[#10b981]" />
-              : stage.status === "failed" ? <IconClose aria-hidden="true" className="h-3.5 w-3.5 text-[#ef4444]" />
-              : stage.status === "unverified" ? <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-              : <span aria-hidden="true" className="h-px w-2 bg-[var(--surface-text-subtle)]" />}
-            {stage.label}
-          </span>
-          {stage.detail && <span className="break-all">{stage.detail}</span>}
-        </li>
-      ))}
-    </ul>
+    <div className="min-w-0 space-y-1.5 text-[11.5px] leading-relaxed text-[var(--surface-text-muted)]">
+      <ul
+        data-testid="turn-verification-stages"
+        aria-label={language === "zh" ? "当前版本验证" : "Current version checks"}
+        className="flex min-w-0 flex-wrap gap-x-5 gap-y-1.5"
+      >
+        {stages.map(stage => (
+          <li key={stage.id} data-stage={stage.id} className="inline-flex min-w-0 flex-wrap items-center gap-x-1.5">
+            <span className="text-[var(--surface-text)]">{stage.name}</span>
+            <span className="inline-flex items-center gap-1">
+              {stage.status === "passed" ? <IconCheck aria-hidden="true" className="h-3.5 w-3.5 text-[#10b981]" />
+                : stage.status === "failed" ? <IconClose aria-hidden="true" className="h-3.5 w-3.5 text-[#ef4444]" />
+                : stage.status === "unverified" ? <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                : <span aria-hidden="true" className="h-px w-2 bg-[var(--surface-text-subtle)]" />}
+              {stage.label}
+            </span>
+            {stage.detail && <span className="break-all">{stage.detail}</span>}
+          </li>
+        ))}
+      </ul>
+      {explanations.length > 0 && (
+        <details data-testid="turn-verification-guidance" className="min-w-0">
+          <summary className="w-fit cursor-pointer rounded-sm hover:text-[var(--surface-text-strong)]">
+            {language === "zh" ? "验证说明与手动步骤" : "Check details and manual steps"}
+          </summary>
+          <dl className="mt-1.5 space-y-1.5 break-words border-l border-[var(--surface-border)] pl-3">
+            {explanations.map(stage => (
+              <div key={stage.id} data-stage={stage.id}>
+                <dt className="font-medium text-[var(--surface-text)]">{stage.name} · {stage.label}</dt>
+                <dd>{[stage.reason, stage.manual].filter(Boolean).join(language === "zh" ? "" : " ")}</dd>
+              </div>
+            ))}
+          </dl>
+        </details>
+      )}
+    </div>
   );
 }
 
@@ -1138,10 +1159,12 @@ function TurnChangesCard({
         <div className="flex shrink-0 items-center gap-2">
           {validationSummary && showSummary && (
             <span
+              data-testid="turn-validation-summary"
+              title={validationSummary.label}
               className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${
                 validationSummary.level === "failed"
                   ? "border-[#f87171]/30 bg-[#f87171]/10 text-[#f87171]"
-                  : validationSummary.level === "pending" ? "border-amber-500/30 bg-amber-500/10 text-amber-500"
+                  : validationSummary.level === "pending" ? "border-amber-500/30 bg-amber-500/10 turn-validation-pending"
                   : "border-[#10b981]/30 bg-[#10b981]/10 text-[#34d399]"
               }`}
             >
@@ -4395,6 +4418,13 @@ export default function ChatArea({
       language === "en" ? "Turn choice" : "本轮选择",
     );
     const turnValidationSummary = summarizeTurnChecks(turnCheckpointAggregate, language);
+    const verificationDraft = !isActiveRunningTurn && !inlineChoiceRequest && activeSessionKey &&
+      !(activeActionRequest?.turnId === turn.id && activeActionRequest.status === "pending") &&
+      turnVerificationDraft(turnCheckpointAggregate, turn, finalVisibleAgentBlock, activeSessionKey);
+    const reportLabel = language === "zh" ? "模型说明" : "Model report";
+    const reportNotice = language === "zh"
+      ? "模型的验证声明未经独立核实，项目验收状态以上方记录为准。"
+      : "Verification claims in this report are unconfirmed. See the project checks above.";
     const turnRunWindow = resolveTurnRunTimeWindow({
       events: Array.isArray(runtimeEvents) ? runtimeEvents : [],
       turnId: turn.id,
@@ -4553,6 +4583,23 @@ export default function ChatArea({
               </div>
           )}
 
+          {verificationDraft && (
+            <details open
+              key="verification-draft"
+              data-testid="turn-verification-draft"
+              className="ml-9 min-w-0 text-[var(--surface-text-strong)]"
+            >
+              <summary className="cursor-pointer font-medium" style={{ fontSize: resolvedChatFontSize }}>
+                {reportLabel}
+              </summary>
+              <p className="mt-1 text-[12px] text-[var(--surface-text-muted)]">{reportNotice}</p>
+              <div className="mt-2 select-text break-words [overflow-wrap:anywhere]">
+                <MarkdownRenderer content={verificationDraft} baseFontSize={resolvedChatFontSize}
+                  sourceId={`model-report-${turn.id}`} linkWorkspaceFiles />
+              </div>
+            </details>
+          )}
+
           {(shouldShowTurnChanges || !!turnValidationSummary?.stages.length) && (
             <TurnChangesCard
               key="turn-changes-card"
@@ -4625,7 +4672,8 @@ export default function ChatArea({
         </div>
         {(() => {
           const turnConclusionCopyText = isFinishedTurn && !isActiveRunningTurn
-            ? resolveTurnConclusionCopyText(turn, finalVisibleAgentBlock)
+            ? [resolveTurnConclusionCopyText(turn, finalVisibleAgentBlock),
+                verificationDraft && [reportLabel, reportNotice, verificationDraft].join("\n\n")].filter(Boolean).join("\n\n")
             : "";
           const canCopyTurn = Boolean(turnConclusionCopyText);
           const canForkTurn = !!onForkFromTurn && isForkableCompletedTurn(turn, nonForkableTurnIds) && !isActiveRunningTurn;
@@ -4758,7 +4806,12 @@ export default function ChatArea({
   // most recently started tool still in flight.
   const runningTools = currentActivities.filter(activity => activity.kind === "tool");
   const currentTool = runningTools[runningTools.length - 1];
-  const currentModelRequest = currentActivities.find(activity => activity.kind === "model");
+  const pendingReply = capsuleIsRunActive && activityOwner && !hasBlockingCapsuleAction
+    ? pendingCapsuleReply(capsuleAggregate, language) : undefined;
+  // Admission and transient activity cleanup can land in different renders.
+  // Stop showing that command's draft as soon as the decision is committed.
+  const modelActivity = currentActivities.find(activity => activity.kind === "model");
+  const currentModelRequest = modelActivity?.commandKey === pendingReply?.commandKey ? undefined : modelActivity;
   const requestStage = currentModelRequest?.stage;
   const modelRun = currentModelRequest?.run;
   const modelCommandKey = currentModelRequest?.commandKey;
@@ -4865,6 +4918,9 @@ export default function ChatArea({
     hasActionKind: hasBlockingCapsuleAction,
     hasRunningTool: Boolean(currentTool || legacyTool),
     showActivityAsPrimary: approvedPlanExecution,
+    pendingReplyStatus: liveAssistantCommentary ? undefined : pendingReply?.statusTitle,
+    toolResultStatus: capsuleIsRunActive && activityOwner && !liveAssistantCommentary && !pendingReply
+      ? capsuleToolResultStatus(capsuleAggregate, language) : undefined,
     baseActivityLine: capsuleActivityLine,
     statusLabel: capsuleStatusProjection.label,
   });

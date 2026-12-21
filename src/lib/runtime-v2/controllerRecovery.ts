@@ -1,5 +1,6 @@
 import type { TurnAggregateV1 } from "./aggregate";
 import { isRuntimeV2UnexecutedToolReceipt } from "./toolReceipt";
+import { currentCSharpPrerequisite } from "./unityCompilation";
 import type {
   RuntimeV2Command,
   RuntimeV2Projection,
@@ -347,6 +348,10 @@ export function decideRuntimeV2SemanticFailureRecovery(input: {
   readonly kind: "continue" | "hard_stop" | "lifecycle_boundary";
 }> | null {
   if (isRuntimeV2UnexecutedToolReceipt(input.event)) return null;
+  // A native probe reporting a missing compiler prerequisite is not a
+  // rejected provider action. Keep real diagnostics on the correction path.
+  if (input.command.payload.runtimeOwnedUnityCompile === true &&
+      currentCSharpPrerequisite(input.aggregate)?.sequence === input.event.sequence) return null;
   const toolFailed =
     input.event.type === "tool.completed" &&
     input.event.status !== "succeeded";

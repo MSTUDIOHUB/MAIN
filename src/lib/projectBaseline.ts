@@ -172,6 +172,14 @@ const NESTED_METADATA_ANCHORS: readonly AnchorCandidate[] = [
 ];
 
 const DYNAMIC_RULE_DIRECTORIES = [".cursor/rules", ".MAIN/steering", ".MAIN/rules"] as const;
+
+/** Some project controls use the same file formats as prose. */
+export function isProjectMetadataPath(path: string): boolean {
+  const normalized = "/" + path.replace(/\\/g, "/").toLowerCase();
+  return DYNAMIC_RULE_DIRECTORIES.some(dir => normalized.includes("/" + dir.toLowerCase() + "/")) ||
+    [...STATIC_ANCHORS, ...NESTED_METADATA_ANCHORS].some(anchor => normalized.endsWith("/" + anchor.path.toLowerCase()));
+}
+
 const IGNORED_SEGMENTS = new Set([".git", ".main", "node_modules", "dist", "build", "out", "target", "coverage", ".next", ".nuxt", ".svelte-kit", ".cache", "vendor", "pods", "deriveddata", ".venv", "venv", "__pycache__"]);
 const SENSITIVE_DIRECTORIES = new Set([".ssh", ".gnupg", ".aws"]);
 const SENSITIVE_NAMES = new Set([".npmrc", ".pypirc", ".netrc", ".git-credentials", "credentials.json", "credentials.yaml", "credentials.yml", "secrets.json", "secrets.yaml", "secrets.yml", "auth.json", "id_rsa", "id_ed25519"]);

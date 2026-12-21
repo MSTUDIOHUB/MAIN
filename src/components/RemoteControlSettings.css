@@ -1,0 +1,34 @@
+.remote-settings { overflow-wrap: anywhere; }
+.remote-settings .settings-actions + .settings-help { margin-top: 3px; }
+.remote-settings .remote-wrap { flex-wrap: wrap; }
+.remote-settings .remote-wrap > :first-child { flex: 1 1 220px; }
+.remote-settings .remote-feedback[role="status"] { color: var(--settings-success); }
+.remote-settings .remote-feedback[role="alert"] { color: var(--settings-danger); }
+.remote-fields .settings-field { flex: 1 1 190px; }
+.remote-fields .remote-token { flex: 0 1 175px; }
+
+.remote-settings .remote-pairing { justify-content: flex-start; gap: 22px; }
+.remote-pairing img {
+  flex: none;
+  width: min(220px, 100%);
+  height: auto;
+  border-radius: 8px;
+  background: white;
+}
+.remote-pairing > div { display: grid; justify-items: start; gap: 8px; min-width: 0; }
+.remote-audit {
+  overflow-y: auto;
+  max-height: 225px;
+  color: var(--settings-muted);
+  font-size: 12px;
+}
+.remote-audit li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; padding: 7px 0; }
+.remote-audit li + li { border-top: 1px solid var(--settings-line); }
+
+@container settings-content (max-width: 560px) {
+  .remote-settings .remote-pairing { flex-direction: column; gap: 12px; }
+  .remote-fields .remote-token { flex: 1 1 140px; }
+}
+@container settings-content (max-width: 460px) {
+  .remote-fields .settings-field:first-child { flex-basis: 100%; }
+}

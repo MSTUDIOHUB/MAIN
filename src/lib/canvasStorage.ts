@@ -31,6 +31,18 @@ export interface StoredCanvasBoard extends CanvasBoardMeta {
   board: CanvasBoard;
 }
 
+// Only announce committed external edits. The desktop library can then
+// refresh a clean document without changing the selected board.
+type SavedListener = (scope: string, saved: StoredCanvasBoard) => void;
+const remoteSaves = new Set<SavedListener>();
+export function observeRemoteCanvasSaves(listener: SavedListener) {
+  remoteSaves.add(listener);
+  return () => { remoteSaves.delete(listener); };
+}
+export function notifyRemoteCanvasSave(scope: string, saved: StoredCanvasBoard) {
+  remoteSaves.forEach(listener => listener(scope, saved));
+}
+
 export function listCanvasBoards(scope: string): Promise<CanvasBoardMeta[]> {
   return invoke("list_canvas_boards", { scope });
 }

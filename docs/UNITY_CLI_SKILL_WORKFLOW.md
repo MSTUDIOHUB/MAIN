@@ -17,6 +17,26 @@ work in scope. Use the matching connected Editor or an authorized batch route
 where supported. **Batch mode starts an Editor process.** Respect requests to
 keep the Editor closed and identify any engine-specific checks left unverified.
 
+## Console repairs and verification
+
+Keep selected Skill references with the turn. Intake evaluates the user's
+request separately so a Skill name cannot change a repair into a command.
+The model can use the available project evidence in any order.
+
+- A request to fix a reported C# compiler error can finish offline when
+  Roslyn verifies the delivered source versions and covers the entire request.
+  The result identifies static compilation and leaves Editor checks unrun.
+- Resolving live Console errors needs evidence from the matching Editor.
+  CLI and official MCP use the same Pipeline counters. A retained error can
+  outlive the failure. Use a fresh, idle sample for the current error count.
+  For a Pipeline compiler repair, verify the original failure, the project
+  and file versions covered by the Editor check, and the post-check sample.
+  Switching connectors is valid when the Editor identity and available
+  session identifiers agree.
+- Reuse verified observations. An older progress note cannot reopen a
+  verified repair. Outstanding named changes, explicit commands, behavior
+  checks and required Play Mode cases still need their own evidence.
+
 ## Offline C# compilation and repair
 
 `src-tauri/src/unity_dotnet_project.rs` resolves the local C# projects, optional
@@ -26,6 +46,17 @@ on staged inputs. It does not evaluate MSBuild targets, run project analyzers or
 source generators, execute the output DLL or restore missing packages. Missing
 or ambiguous inputs yield an unavailable check. Report the missing prerequisite
 and preserve any completed work.
+
+For a stale Unity package cache hint, `unity_dotnet_packages.rs` checks the
+current project resolution, package lock, manifest, package-relative DLL
+path and managed assembly identity. The compiler may use a uniquely identified
+replacement for this invocation only. It leaves generated project files intact.
+When a generated project references a package missing from a readable lock,
+the native receipt identifies the project, package, DLL and checked targets.
+While that target remains in the build, adding another script cannot restore
+the missing package. Recheck after dependency or project changes. Confirm
+the intended dependencies in Package Manager and regenerate project files in
+Unity. An unresolved assembly reference supplies no C# compiler verdict.
 
 A comparable pre-edit compilation can distinguish existing diagnostics from new
 ones. Only a result covering the changed source versions can verify the edit.
@@ -47,11 +78,40 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib unity_editor::dot
 node --test tests/node/runtime-v2-automatic-validation.test.mjs tests/node/runtime-v2-unity-compilation-fallback.test.mjs tests/node/runtime-v2-unity-playmode-contract.test.mjs
 ```
 
+To exercise the native tool bridge and restore the offline result in MAIN,
+run the following from a POSIX shell with a local .NET SDK.
+
+```sh
+cargo build --locked --manifest-path src-tauri/Cargo.toml --example runtime_tool_bridge
+MAIN_NATIVE_TOOL_BRIDGE_TEST=1 node --test tests/node/runtime-v2-offline-csharp.test.mjs
+```
+
 The [restart](../tests/fixtures/unity/testcli-restart/README.md) and
 [multiball](../tests/fixtures/unity/testcli-multiball/README.md) fixtures are
 optional, scenario-specific Play Mode tests. Their project names, paths and
 expected cases belong to the fixtures. Run them only for those scenarios, on
 disposable copies with permission to launch or use Unity.
+
+## Unity integration in MAIN
+
+System Settings → Unity integration separates Unity 6 from generic MCP
+servers. The diagnostic buttons are optional. A project request can describe
+an outcome without naming a Skill, running a manual scan or specifying a
+tool sequence.
+
+- `src/lib/workspaceUnity.ts` binds the current project to a verified Editor.
+  With official MCP off, `src-tauri/src/unity_cli_catalog.rs` obtains the
+  compact CLI catalog. The model can search the admitted snapshot with
+  `tool_search` when `run_command` is available. Execution keeps its usual
+  command and permission checks.
+- The optional official MCP path uses `unity mcp --tool-groups` with the
+  same Pipeline service. A successful listing supplies the Editor binding
+  and grouped tools without a second CLI inventory. Concurrent readers of
+  the same listing share in-flight work. A later Run observes fresh state.
+  Calls with effects are never replayed by discovery.
+- Skill previews use the task and workspace runtime to order metadata.
+  The model can request relevant guidance and references with `load_skill`.
+  Package policy and individual Skill metadata can require manual selection.
 
 ## When using the Unity CLI and Skills
 

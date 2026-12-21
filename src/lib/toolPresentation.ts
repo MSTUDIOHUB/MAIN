@@ -33,6 +33,7 @@ const TOOL_VERB_LABELS: Record<string, { zh: string; en: string }> = {
   apply_patch: { zh: "应用补丁", en: "Apply patch" },
   delete_workspace_path: { zh: "删除文件", en: "Delete file" },
   execute_command: { zh: "执行命令", en: "Run command" },
+  run_isolated_test: { zh: "运行临时测试", en: "Run isolated test" },
   run_command: { zh: "运行命令", en: "Run command" },
   assert_workspace_files: { zh: "检查文件断言", en: "Check file assertions" },
   unity_compile_project: { zh: "检查 C# 编译", en: "Check C# compilation" },
@@ -103,6 +104,7 @@ const EDIT_TOOLS = new Set(["replace_in_file", "write_file", "apply_patch", "del
 const COMMAND_TOOLS = new Set([
   "execute_command",
   "run_command",
+  "run_isolated_test",
   "browser_evaluate",
   "computer_use",
   "send_pty_input",
@@ -169,7 +171,7 @@ export function compactToolPresentationTarget(
   ) {
     return target.length > 80 ? `${target.slice(0, 77).trim()}...` : target;
   }
-  if (toolName === "run_command" || toolName === "execute_command" || toolName === "browser_evaluate" || toolName === "computer_use") {
+  if (toolName === "run_isolated_test" || toolName === "run_command" || toolName === "execute_command" || toolName === "browser_evaluate" || toolName === "computer_use") {
     return target.length > 80 ? `${target.slice(0, 77).trim()}...` : target;
   }
 

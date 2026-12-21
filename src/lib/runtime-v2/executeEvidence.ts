@@ -1,4 +1,5 @@
 import type { TurnAggregateV1 } from "./aggregate";
+import { runtimeV2DocumentReadback, verifiedDirectDocumentReadbackSequence } from "./documentReadback";
 import { unresolvedDirectChecks } from "./validationRetry";
 import { requiresUnityCorrection, verifiedDirectUnityBuild, verifiedUnityConsoleRepair } from "./unityCompilation";
 import { isRuntimeV2EditorDiagnosticRepair } from "./editorConsoleEvidence";
@@ -17,7 +18,7 @@ import { getShellToolCwd } from "../toolExecutionContract";
 import { analyzeValidationCommand, checkedSourceFiles, unityValidationInvocations } from "../validationContract";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { isRuntimeV2UnexecutedToolReceipt } from "./toolReceipt";
-import { hasPendingRuntimeV2ImplementationTasks, pendingTurnTaskTargets } from "./turnTaskReceipt";
+import { hasPendingRuntimeV2ImplementationTasks, latestTurnTaskReceipt, pendingTurnTaskTargets } from "./turnTaskReceipt";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
 import { canonicalJson } from "../canonicalJson";
 import {
@@ -55,7 +56,15 @@ export function hasPendingDirectExecutionContractTargets(
 }
 
 export function hasPendingDirectExecutionWork(state: TurnAggregateV1): boolean {
-  return hasPendingDirectExecutionContractTargets(state) || hasPendingRuntimeV2ImplementationTasks(state);
+  if (hasPendingDirectExecutionContractTargets(state)) return true;
+  if (!hasPendingRuntimeV2ImplementationTasks(state)) return false;
+  // Progress notes written before a verified change can be stale. A
+  // completed repair may still need separate behavioral validation.
+  const list = latestTurnTaskReceipt(state);
+  return state.strategy !== "execute" || !!state.workPlan || !list ||
+    list.event.sequence >= (latestRuntimeV2WorkspaceChange(state)?.sequence ?? -1) ||
+    pendingTurnTaskTargets(state).length > 0 ||
+    !(verifiedUnityConsoleRepair(state) || runtimeV2DirectExecuteReadyForConclusion(state));
 }
 
 export interface RuntimeV2ExecutePhaseTransitionInput {
@@ -298,6 +307,7 @@ export function runtimeV2DirectExecuteContractCoverage(state: TurnAggregateV1) {
 export function latestRuntimeV2DirectExecuteValidationSequence(state: TurnAggregateV1): number {
   const editor = verifiedUnityConsoleRepair(state);
   return Math.max(verifiedDirectUnityBuild(state)?.sequence ?? -1,
+    verifiedDirectDocumentReadbackSequence(state),
     latestSequence([...currentDirectExecuteValidationPasses(state), ...(editor?.receipts ?? [])].map(event => event.sequence)));
 }
 
@@ -312,7 +322,9 @@ export function runtimeV2DirectExecuteReadyForConclusion(state: TurnAggregateV1)
   if (editor && !runtimeV2UnityPlayModeCovered(state)) return false;
   if (editor && !editor.requiresBehavioralValidation && !requirements.some(item => item === "behavioral" || item === "interaction") &&
       !contract) return true;
-  if (verifiedDirectUnityBuild(state)) return true;
+  const documents = runtimeV2DocumentReadback(state);
+  if (documents?.missingTargets.length) return false;
+  if (verifiedDirectUnityBuild(state) || documents && documents.verifiedSequence >= 0) return true;
   const passes = currentDirectExecuteValidationPasses(state);
   const currentSlots = contract ? new Set(runtimeV2ContractValidationAttempts(state, contract).values()) : null;
   const validPasses = passes.filter(event => (!currentSlots || currentSlots.has(event)) && (!editor?.requiresBehavioralValidation ||

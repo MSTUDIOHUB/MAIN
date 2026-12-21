@@ -10,7 +10,9 @@ import type { ToolCatalogEntry } from "./toolCatalog";
 import type { ToolDefinition } from "./toolSchemas";
 import { UNITY_CLI_CONSOLE_TOOL, UNITY_MCP_CONSOLE_TOOL, UNITY_OFFICIAL_MCP_CONSOLE_TOOL } from "./runtime-v2/workspaceReadPolicy";
 import { discoverUnityOfficialMcp, UNITY_OFFICIAL_MCP_SERVER, type UnityOfficialMcpBinding } from "./unityOfficialMcp";
+import type { UnityCliCatalog } from "./unityCli";
 import { runUnityEditorOperation } from "./ipc";
+import type { UnityEditorAvailability } from "./runtime-v2/unityCompilationContract";
 
 interface UnityCliConsoleBinding {
   readonly instanceId: string;
@@ -24,10 +26,14 @@ export interface WorkspaceMcpSnapshot {
   readonly mcpDiscoveredTools: MCPTool[];
   readonly mcpToolServerMap: Record<string, string>;
   readonly unityBindings?: Readonly<Record<string, UnityMcpWorkspaceBinding>>;
+  readonly unityCliCatalog?: UnityCliCatalog;
   readonly unityCliConsole?: UnityCliConsoleBinding;
   readonly unityGameViewSupported?: true;
   readonly unityOfficialMcp?: UnityOfficialMcpBinding;
   readonly unityOfficialMcpOfferVersion?: string;
+  readonly unityMcpProbe?: UnityEditorAvailability["mcp"];
+  readonly unityOfficialMcpIssue?: UnityEditorAvailability["officialMcp"];
+  readonly unityCliIssue?: UnityEditorAvailability["cli"];
   readonly disabledToolKeys?: readonly string[];
   readonly planObservationsAllowed?: boolean;
 }
@@ -40,7 +46,8 @@ export async function bindWorkspaceUnityMcpView(
     .map(getMcpToolOrigin)
     .filter(origin => origin?.connector === "unity")
     .map(origin => origin!.serverUrl));
-  if (!servers.size) return snapshot;
+  if (!servers.size) return editorVersion
+    ? Object.freeze({ ...snapshot, unityMcpProbe: "not_connected" as const }) : snapshot;
   const matches = editorVersion ? await Promise.all([...servers].map(serverUrl =>
     bindUnityMcpWorkspace({ serverUrl, canonicalWorkspace: snapshot.workspace, editorVersion }).catch(() => null)
   )) : [];
@@ -53,6 +60,7 @@ export async function bindWorkspaceUnityMcpView(
       (unityBindings[origin.serverUrl] && origin.remoteName !== "set_active_instance");
   });
   return Object.freeze({ ...snapshot, unityBindings, mcpDiscoveredTools: tools,
+    unityMcpProbe: editorVersion ? (Object.keys(unityBindings).length ? "bound" as const : "not_bound" as const) : undefined,
     mcpToolServerMap: Object.fromEntries(tools.map(tool => [tool.name, getMcpToolOrigin(tool)?.serverUrl || snapshot.mcpToolServerMap[tool.name]])) });
 }
 
@@ -99,17 +107,66 @@ function editorObservationBinding(snapshot: WorkspaceMcpSnapshot | null | undefi
   return null;
 }
 
+// Never put connector URLs, workspace paths or arbitrary IPC errors into the
+// durable receipt. An unreachable console does not prove the Editor is closed.
+export function unityCliProbeIssue(error: unknown): UnityEditorAvailability["cli"] {
+  if (error instanceof Error && error.name === "TimeoutError") return "timeout";
+  switch (String(error instanceof Error ? error.message : error).split(":", 1)[0]) {
+    case "UNITY_COMMAND_TIMEOUT":
+    case "UNITY_OPERATION_TIMEOUT": return "timeout";
+    case "UNITY_CLI_UNAVAILABLE": return "unavailable";
+    case "UNITY_CLI_PROJECT_MISMATCH":
+    case "UNITY_CONSOLE_SCOPE_MISMATCH": return "not_bound";
+    case "UNITY_CLI_EDITOR_STARTING":
+    case "UNITY_CLI_PIPELINE_MISSING":
+    case "UNITY_CLI_PIPELINE_UNAVAILABLE":
+    case "UNITY_CLI_EDITOR_UNAVAILABLE":
+    case "UNITY_CONSOLE_EDITOR_UNAVAILABLE":
+    case "UNITY_EDITOR_UNREACHABLE": return "not_connected";
+    case "UNITY_CONSOLE_UNAVAILABLE":
+    case "UNITY_CONSOLE_RESULT_INVALID": return "console_unavailable";
+    default: return "inconclusive";
+  }
+}
+
+export function unityOfficialMcpProbeIssue(error: unknown): UnityEditorAvailability["officialMcp"] {
+  if (unityCliProbeIssue(error) === "timeout") return "timeout";
+  const code = String(error instanceof Error ? error.message : error).split(":", 1)[0];
+  if (code === "UNITY_OFFICIAL_MCP_TIMEOUT") return "timeout";
+  if (code === "UNITY_OFFICIAL_MCP_EDITOR_UNAVAILABLE") return "not_connected";
+  return code === "UNITY_OFFICIAL_MCP_PROJECT_MISMATCH" ? "not_bound" : "unavailable";
+}
+
+export function workspaceUnityAvailability(
+  snapshot: WorkspaceMcpSnapshot | null | undefined, workspace: string | undefined,
+): UnityEditorAvailability | undefined {
+  if (!workspace || snapshot?.workspace !== normalizeMcpWorkspace(workspace)) return;
+  const mcp = Object.keys(snapshot.unityBindings ?? {}).length ? "bound" : snapshot.unityMcpProbe;
+  const officialMcp = snapshot.unityOfficialMcp ? "bound" : snapshot.unityOfficialMcpIssue;
+  const cli = snapshot.unityCliCatalog || snapshot.unityCliConsole ? "connected" : snapshot.unityCliIssue;
+  if (mcp || officialMcp || cli) return { mcp, officialMcp, cli: cli ?? "not_probed" };
+}
+
 export async function bindWorkspaceUnityCliConsole(
   snapshot: WorkspaceMcpSnapshot,
   editorVersion: string | undefined,
   probe: (workspace: string, editorVersion: string) => Promise<unknown> = probeWorkspaceUnityCliConsole,
 ): Promise<WorkspaceMcpSnapshot> {
-  if (!snapshot.workspace || !editorVersion || workspaceUnityOfficialConsoleBinding(snapshot) ||
+  if (!snapshot.workspace || !editorVersion || snapshot.unityCliConsole?.editorVersion === editorVersion ||
+      workspaceUnityOfficialConsoleBinding(snapshot) ||
       editorObservationBinding(snapshot, UNITY_MCP_CONSOLE_TOOL)) return snapshot;
-  const result = await probe(snapshot.workspace, editorVersion).catch(() => null) as Partial<UnityCliConsoleBinding> | null;
+  let result: Partial<UnityCliConsoleBinding> | null;
+  try {
+    result = await probe(snapshot.workspace, editorVersion) as Partial<UnityCliConsoleBinding> | null;
+  } catch (error) {
+    return Object.freeze({ ...snapshot, unityCliConsole: undefined, unityCliIssue: unityCliProbeIssue(error) });
+  }
   const pid = result?.editorPid;
-  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 || result?.editorVersion !== editorVersion) return snapshot;
-  return Object.freeze({ ...snapshot, unityCliConsole: Object.freeze({
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 || result?.editorVersion !== editorVersion) {
+    return Object.freeze({ ...snapshot, unityCliConsole: undefined,
+      unityCliIssue: result?.editorVersion && result.editorVersion !== editorVersion ? "not_bound" as const : "inconclusive" as const });
+  }
+  return Object.freeze({ ...snapshot, unityCliIssue: undefined, unityCliConsole: Object.freeze({
     instanceId: `unity-cli:${pid}`, editorPid: pid, editorVersion,
   }) });
 }
@@ -123,12 +180,18 @@ export function probeWorkspaceUnityCliConsole(workspace: string, editorVersion: 
 export async function bindWorkspaceUnityOfficialMcp(
   snapshot: WorkspaceMcpSnapshot, editorVersion: string, signal: AbortSignal,
 ): Promise<WorkspaceMcpSnapshot> {
+  if (snapshot.unityOfficialMcp?.editorVersion === editorVersion) return snapshot;
+  if (snapshot.unityOfficialMcp) snapshot = withoutWorkspaceUnityOfficialMcp(snapshot);
   const official = await discoverUnityOfficialMcp(snapshot.workspace, editorVersion, signal);
+  const current = snapshot.unityCliCatalog || snapshot.unityCliConsole;
+  if (current && (current.editorPid !== official.binding.editorPid || current.editorVersion !== editorVersion)) {
+    snapshot = { ...snapshot, unityCliCatalog: undefined, unityCliConsole: undefined, unityCliIssue: "not_bound" };
+  }
   const tools = [...snapshot.mcpDiscoveredTools, ...official.tools];
   const toolServerMap = { ...snapshot.mcpToolServerMap };
   for (const tool of official.tools) toolServerMap[tool.name] ??= official.server.url;
   return Object.freeze({
-    ...snapshot, unityOfficialMcp: official.binding, unityOfficialMcpOfferVersion: undefined,
+    ...snapshot, unityOfficialMcp: official.binding, unityOfficialMcpOfferVersion: undefined, unityOfficialMcpIssue: undefined,
     mcpServers: Object.freeze([...snapshot.mcpServers, official.server]) as unknown as MCPServer[],
     mcpDiscoveredTools: Object.freeze(tools) as unknown as MCPTool[],
     mcpToolServerMap: Object.freeze(toolServerMap),
@@ -156,6 +219,22 @@ export function workspaceUnityOfficialConsoleBinding(snapshot: WorkspaceMcpSnaps
   const keys = [UNITY_OFFICIAL_MCP_CONSOLE_TOOL, remoteName, `${serverName}:${remoteName}`,
     `${serverName}/${remoteName}`, `${serverUrl}:${remoteName}`, `${serverUrl}#${remoteName}`].map(key => key.toLowerCase());
   return snapshot.disabledToolKeys?.some(key => keys.includes(key.trim().toLowerCase())) ? null : binding;
+}
+
+/** Only attach evidence after an authorized official call. This must not
+ * change the capability or approval policy of the general MCP tool. */
+export function workspaceUnityOfficialConsoleRead(
+  snapshot: WorkspaceMcpSnapshot | null | undefined, workspace: string | undefined,
+  entry: ToolCatalogEntry, args: Readonly<Record<string, unknown>>,
+) {
+  if (!workspace || snapshot?.workspace !== normalizeMcpWorkspace(workspace) || entry.source !== "mcp" ||
+      entry.serverUrl !== UNITY_OFFICIAL_MCP_SERVER.url || (args.command !== "get" && args.command !== "status") ||
+      Object.keys(args).some(key => key !== "command" && key !== "args") ||
+      ("args" in args && (!args.args || typeof args.args !== "object" || Array.isArray(args.args)))) return null;
+  const origin = entry.mcpTool && getMcpToolOrigin(entry.mcpTool);
+  if (origin?.connector !== "unity_official" || origin.remoteName !== "console" || origin.serverUrl !== entry.serverUrl) return null;
+  const binding = workspaceUnityOfficialConsoleBinding(snapshot);
+  return binding?.workspace === snapshot.workspace ? binding : null;
 }
 
 export function workspaceUnityCliConsoleBinding(
@@ -195,14 +274,15 @@ export function boundWorkspaceEditorObservation(
 }
 
 export function workspaceEditorObservationTools(snapshot: WorkspaceMcpSnapshot | null | undefined): ToolDefinition[] {
+  const pipelineConsole = snapshot?.unityCliConsole ? UNITY_CLI_CONSOLE_DEFINITION :
+    workspaceUnityOfficialConsoleBinding(snapshot) ? UNITY_OFFICIAL_MCP_CONSOLE_DEFINITION : null;
   const tools: ToolDefinition[] = Object.entries(EDITOR_OBSERVATIONS).flatMap(([name, observation]) =>
-    editorObservationBinding(snapshot, name)
+    !(pipelineConsole && name === UNITY_MCP_CONSOLE_TOOL) && editorObservationBinding(snapshot, name)
       ? [{ type: "function" as const, function: {
           name, description: observation.description, parameters: { type: "object", properties: {}, required: [] },
         } }]
       : []);
-  if (snapshot?.unityCliConsole) tools.push(UNITY_CLI_CONSOLE_DEFINITION);
-  if (workspaceUnityOfficialConsoleBinding(snapshot)) tools.unshift(UNITY_OFFICIAL_MCP_CONSOLE_DEFINITION);
+  if (pipelineConsole) tools.unshift(pipelineConsole);
   return tools;
 }
 

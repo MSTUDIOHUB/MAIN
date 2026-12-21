@@ -1,0 +1,338 @@
+// Run with node --test remote-web/tests/composer.test.mjs. Set MAIN_REMOTE_TEST_WEBKIT=1 or MAIN_REMOTE_TEST_CHROME=1 to switch browsers.
+import test, { before, after } from "node:test";
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { chromium, expect, webkit } from "@playwright/test";
+import { createServer } from "vite";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+let browser, server;
+before(async () => {
+  // Keep the real Composer, draft store, theme and session ownership. Only replace the paired host.
+  server = await createServer({
+    root, mode: "test", server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
+    plugins: [{
+      name: "mount-composer", enforce: "pre",
+      load(id) {
+        if (id !== root + "src/main.tsx") return;
+        return `
+          import React from "react";
+          import { createRoot } from "react-dom/client";
+          import { Composer, useDrafts } from "./Composer";
+          import { useTheme } from "./useTheme";
+          import "./styles.css";
+          window.commands = [];
+          window.engineActions = [];
+          const bindings = new Map();
+          const binding = path => bindings.get(path) ?? { selected: null, paused: null };
+          const presets = [
+            { presetId:"unity6", name:"Unity 6", documentationVersion:"6000.0", releaseChannel:"lts", indexed:true },
+            { presetId:"unity-6000.6", name:"Unity 6.6", documentationVersion:"6000.6", indexed:true },
+            { presetId:"tuanjie-1.10", name:"团结引擎", documentationVersion:"1.10", indexed:false },
+            { presetId:"ue6_verse", name:"UEFN / Verse", documentationVersion:"Rolling", indexed:false },
+            { presetId:"godot", name:"Godot / GDScript", documentationVersion:"4.7", indexed:true },
+          ];
+          window.selectWorkspace = path => window.update({
+            workspace:{path}, sessionTarget:{workspaceKey:path, sessionKey:"s", sessionEpoch:"current"},
+            engineManual:binding(path),
+          });
+          async function request(action, path) {
+            if (action.kind === "engineManual") {
+              window.engineActions.push({ path, ...action });
+              if ("presetId" in action) {
+                const next = action.presetId ? { selected:action.presetId, paused:null }
+                  : { selected:null, paused:binding(path).selected };
+                bindings.set(path, next);
+                window.update({engineManual:next});
+              }
+              return {kind:"engineManual", ...binding(path), presets};
+            }
+            if (action.kind === "list") return {
+              kind: "list", files: action.path === "." ? [{name:"src", directory:true}] : [{name:"cart.ts"}],
+            };
+            return { kind: "knowledge", entries: [
+              {id:"kb1", name:"项目规范", enabled:true, indexRevision:"r1"},
+              {id:"kb2", name:"未启用", enabled:false, indexRevision:"r1"},
+            ] };
+          }
+          async function send(build) {
+            window.commands.push(build("command"));
+            return window.noAck ? null : {ok:true};
+          }
+          function Demo(){
+            window.theme = useTheme().setTheme;
+            const [snapshot, set] = React.useState({
+              workspace:{path:"/demo"}, language:"zh", autoReview:{locked:false, enabled:false},
+              usage:{profile:"local", historyTokens:2048, contextLimit:8192, api:null},
+              sessionTarget:{workspaceKey:"/demo", sessionKey:"s", sessionEpoch:"current"},
+              isGenerating:false, canGuide:false, guidanceTarget:null, stopTarget:null,
+            });
+            window.update = patch => set(s => ({...s, ...patch}));
+            const requestForWorkspace = React.useCallback(action => request(action, snapshot.workspace.path), [snapshot.workspace.path]);
+            return <main className="chat pane" style={{height:"100%",justifyContent:"end"}}>
+              <Composer snapshot={snapshot} values={useDrafts(snapshot)} request={requestForWorkspace} send={send}
+                notify={msg => window.notice=msg} disabled={false} openKnowledge={()=>window.knowledge=true}
+                openFiles={()=>window.files=true} />
+            </main>;
+          }
+          createRoot(document.querySelector("#root")).render(<React.StrictMode><Demo/></React.StrictMode>);
+        `;
+      },
+    }],
+  });
+  await server.listen();
+  browser = process.env.MAIN_REMOTE_TEST_WEBKIT ? await webkit.launch()
+    : await chromium.launch(process.env.MAIN_REMOTE_TEST_CHROME ? { channel: "chrome" } : {});
+});
+after(async () => { await browser?.close(); await server?.close(); });
+
+async function open(t, hasTouch = true) {
+  const page = await browser.newPage({ viewport: { width: 390, height: 780 }, hasTouch, serviceWorkers: "block" });
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
+  page.setDefaultTimeout(4000);
+  await page.goto(server.resolvedUrls.local[0]);
+  const input = page.getByTestId("composer-textarea");
+  await expect(input).toBeVisible();
+  return { page, input, button: name => page.getByRole("button", { name, exact: true }) };
+}
+
+test("project references, /plan and the one-turn preferences are sent together and cleared on receipt", async t => {
+  const { page, input, button } = await open(t);
+  await input.fill("参考 @");
+  await page.getByRole("option", { name: "src" }).click();
+  await page.getByRole("option", { name: "cart.ts" }).click();
+  await expect(button("移除引用 src/cart.ts")).toBeVisible();
+  await expect(input).toHaveValue("参考 ");
+  await input.fill("参考 #");
+  await expect(page.getByRole("option", { name: "项目规范" })).toBeVisible();
+  await expect(page.getByText("未启用")).toHaveCount(0);
+  await input.press("Enter");
+  await expect(button("移除知识库 项目规范")).toBeVisible();
+  await input.fill("/");
+  await page.getByRole("option", { name: /计划/ }).click();
+  await expect(input).toHaveValue("");
+  await expect(button("移除计划")).toBeVisible();
+  await button("附加文件").click();
+  await button("引用知识库").click();
+  assert(await page.evaluate(() => window.knowledge));
+  await button("联网搜索").click();
+  await button("优先协作").click();
+  await input.fill("测试计划");
+  await button("发送").click();
+  const cmd = await page.evaluate(() => window.commands.at(-1));
+  assert.equal(cmd.text, "测试计划");
+  assert.equal(cmd.explicitIntent, "plan");
+  assert.deepEqual(cmd.contextMentions, ["src/cart.ts"]);
+  assert.deepEqual(cmd.knowledgeReferences, [{ kbId: "kb1", indexRevision: "r1" }]);
+  assert(cmd.webSearchEnabled && cmd.preferSubagents);
+  await expect(input).toHaveValue("");
+  await expect(button("移除计划")).toHaveCount(0);
+  await expect(button("联网搜索")).toHaveAttribute("aria-pressed", "false");
+  await input.press("Shift+Tab");
+  await button("移除计划").click();
+  await input.fill("/plan 先分析");
+  await button("发送").click();
+  const plan = await page.evaluate(() => window.commands.at(-1));
+  assert.equal(plan.explicitIntent, "plan");
+  assert.equal(plan.text, "先分析");
+});
+
+test("guide retries retain identity, queue is independent, and selected options never get discarded", async t => {
+  const { page, input, button } = await open(t);
+  await page.evaluate(() => {
+    window.noAck = true;
+    window.update({ isGenerating: true, canGuide: true, guidanceTarget: { runId: "r" }, stopTarget: { runId: "r" } });
+  });
+  await input.fill("新消息");
+  await button("引导").click();
+  await button("引导").click();
+  await button("排队").click();
+  const [guide, retry, queued] = await page.evaluate(() => window.commands);
+  assert.equal(guide.type, "guide_run");
+  assert.deepEqual(guide, retry);
+  assert.equal(queued.type, "send_instruction");
+  assert.equal(queued.mode, "queue");
+  assert.notEqual(guide.commandId, queued.commandId);
+  await button("联网搜索").click();
+  await expect(button("引导")).toHaveCount(0);
+  await expect(button("排队")).toBeEnabled();
+  await expect(page.getByTestId("composer-auto-review-toggle")).toBeEnabled();
+  await button("停止运行").click();
+  assert.equal(await page.evaluate(() => window.commands.at(-1).type), "stop_generation");
+});
+
+test("usage follows the host and draft, toolbar survives folds and themes, keyboard respects IME", async t => {
+  for (const touch of [true, false]) {
+    const { page, input, button } = await open(t, touch);
+    await button("本地上下文用量").click();
+    await expect(page.getByRole("tooltip")).toContainText("25.0%");
+    await input.fill("1234567890");
+    await button("本地上下文用量").click();
+    await expect(page.getByRole("tooltip")).toContainText("2,052 / 8,192");
+    await input.press("Escape");
+    await page.evaluate(() => window.update({ usage: { profile: "cloud", historyTokens: 0, contextLimit: 8192, api: {
+      reported: 1, pending: 0, unreported: 1, totalTokens: 123, inputTokens: 110, outputTokens: 13, cacheReports: 0,
+    } } }));
+    await button("云端 Token 用量").click();
+    await expect(page.getByRole("tooltip")).toContainText("123 tokens（部分）");
+    await input.press("Escape");
+    for (const [theme, width] of [["dark", 900], ["light", 320], ["black", 390], ["light", 768]]) {
+      await page.setViewportSize({ width, height: 610 });
+      await page.evaluate(value => window.theme(value), theme);
+      await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+      await expect(input).toHaveValue("1234567890");
+      await expect(button("发送")).toBeVisible();
+      await expect(page.getByTestId("composer-auto-review-toggle")).toBeVisible();
+      const valid = await page.locator(".composer").evaluate((footer, touch) =>
+        footer.scrollWidth <= footer.clientWidth && [...footer.querySelectorAll(".compose-controls button")].every(b =>
+          b.textContent === "" && b.title && b.title === b.getAttribute("aria-label") && b.querySelector("svg")
+          && (!touch || (b.clientWidth >= 44 && b.clientHeight >= 44))), touch);
+      assert(valid);
+    }
+    await input.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+    assert.equal(await page.evaluate(() => window.commands.length), 0);
+    await input.press("Enter");
+    if (touch) {
+      await expect(input).toHaveValue("1234567890\n");
+      await input.press("Control+Enter");
+    }
+    await expect(input).toHaveValue("");
+    assert.equal(await page.evaluate(() => window.commands.length), 1);
+  }
+});
+
+test("the code icon selects, pauses and resumes a workspace engine API independently of task mode", async t => {
+  const { page, input, button } = await open(t);
+  await page.setViewportSize({ width: 768, height: 700 });
+  const selectWorkspace = path => page.evaluate(path => window.selectWorkspace(path), path);
+  const trigger = page.getByTestId("composer-engine-api-trigger");
+  const panel = page.getByTestId("composer-engine-api-panel");
+  const toggle = panel.getByTestId("composer-engine-api-toggle");
+  const versions = panel.getByTestId("composer-engine-api-unity-versions");
+  const plan = page.getByTestId("composer-mode-chip-plan");
+  await selectWorkspace("/demo");
+  await expect(trigger).toHaveAccessibleName("引擎 API");
+  await expect(trigger.locator("svg")).toBeVisible();
+  const controls = page.locator(".compose-controls");
+  await expect(controls.getByRole("button", { name: "任务模式" })).toHaveCount(0);
+  const order = await Promise.all(["auto-review-toggle", "engine-api-trigger", "help-button"].map(
+    name => page.getByTestId("composer-" + name).evaluate(el => el.getBoundingClientRect().left)));
+  assert(order[0] < order[1] && order[1] < order[2]);
+
+  await input.fill("检查物理系统");
+  await button("附加文件").click();
+  await page.getByRole("group", { name: "附加文件" }).getByRole("button", { name: "任务模式" }).click();
+  await button("计划").click();
+  await expect(plan).toBeVisible();
+  assert.deepEqual(await page.evaluate(() => window.engineActions), []);
+
+  await trigger.click();
+  await expect(panel).toHaveRole("dialog");
+  await expect(panel).toHaveAccessibleName("引擎 API");
+  await expect(toggle).toHaveCount(0);
+  await expect(versions.locator("summary")).toContainText("2 个版本");
+  await expect(versions.getByTestId("composer-engine-api-unity6")).toBeHidden();
+  assert.deepEqual(await page.evaluate(() => window.engineActions), [{ path: "/demo", kind: "engineManual" }]);
+  await versions.locator("summary").click();
+  await versions.getByTestId("composer-engine-api-unity-6000.6").click();
+  await expect(panel).toBeHidden();
+  await expect(trigger).toHaveAttribute("data-engine-preset", "unity-6000.6");
+  await expect(trigger).toHaveAttribute("title", /6000\.6/);
+  await expect(trigger.locator("img")).toBeVisible();
+  await expect.poll(() => trigger.locator("img").evaluate(img => img.naturalWidth)).toBeGreaterThan(0);
+  await expect(input).toHaveValue("检查物理系统");
+  await expect(plan).toBeVisible();
+
+  await trigger.click();
+  await expect(toggle).toHaveRole("switch");
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+  await expect(trigger).not.toHaveAttribute("data-engine-preset");
+  await expect(panel).toContainText("Unity 6000.6");
+  await page.keyboard.press("Escape");
+  await expect(panel).toBeHidden();
+  await expect(trigger).toBeFocused();
+
+  await selectWorkspace("/other");
+  await expect(input).toHaveValue("");
+  await trigger.click();
+  await expect(panel.getByTestId("composer-engine-api-godot")).toBeVisible();
+  await expect(toggle).toHaveCount(0);
+  await panel.getByTestId("composer-engine-api-godot").click();
+  await expect(trigger).toHaveAttribute("data-engine-preset", "godot");
+  await selectWorkspace("/demo");
+  await expect(input).toHaveValue("检查物理系统");
+  await expect(trigger).not.toHaveAttribute("data-engine-preset");
+  await trigger.click();
+  await expect(toggle).not.toBeChecked();
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+  await expect(trigger).toHaveAttribute("data-engine-preset", "unity-6000.6");
+  await page.keyboard.press("Escape");
+  const writes = await page.evaluate(() => window.engineActions.filter(action => "presetId" in action));
+  assert.deepEqual(writes, [
+    { path: "/demo", kind: "engineManual", presetId: "unity-6000.6", expected: { selected: null, paused: null } },
+    { path: "/demo", kind: "engineManual", presetId: null, expected: { selected: "unity-6000.6", paused: null } },
+    { path: "/other", kind: "engineManual", presetId: "godot", expected: { selected: null, paused: null } },
+    { path: "/demo", kind: "engineManual", presetId: "unity-6000.6", expected: { selected: null, paused: "unity-6000.6" } },
+  ]);
+  await expect(plan).toBeVisible();
+  await button("发送").click();
+  const commands = await page.evaluate(() => window.commands);
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].explicitIntent, "plan");
+  assert.equal(commands[0].text, "检查物理系统");
+  assert.deepEqual(commands[0].knowledgeReferences, []);
+  await expect(trigger).toHaveAttribute("data-engine-preset", "unity-6000.6");
+});
+
+test("engine API stays reachable on narrow screens and is absent with an older host", async t => {
+  const { page, input, button } = await open(t);
+  const trigger = page.getByTestId("composer-engine-api-trigger");
+  const panel = page.getByTestId("composer-engine-api-panel");
+  await expect(trigger).toHaveCount(0);
+  await button("附加文件").click();
+  await expect(button("引擎 API")).toHaveCount(0);
+  await expect(page.getByRole("group", { name: "附加文件" }).getByRole("button", { name: "任务模式" })).toBeVisible();
+  await button("附加文件").click();
+  assert.deepEqual(await page.evaluate(() => window.engineActions), []);
+
+  await page.evaluate(() => window.selectWorkspace("/demo"));
+  await expect(trigger).toBeVisible();
+  await trigger.click();
+  await expect(panel.getByTestId("composer-engine-api-ue6_verse")).toHaveAttribute("title", "获取并关联");
+  await panel.getByTestId("composer-engine-api-unity-versions").locator("summary").click();
+  await expect.poll(() => panel.locator("img").evaluateAll(images =>
+    images.length === 4 && images.every(img => img.complete && img.naturalWidth > 0))).toBe(true);
+  const prefix = process.env.MAIN_REMOTE_CAPTURE_PREFIX;
+  if (prefix) await page.screenshot({ path: prefix + "engine-390.png", animations: "disabled" });
+  await page.keyboard.press("Escape");
+  await expect(panel).toBeHidden();
+  await page.setViewportSize({ width: 320, height: 545 });
+  await input.fill("执行中补充");
+  await page.evaluate(() => window.update({
+    isGenerating: true, canGuide: true, guidanceTarget: { runId: "r" }, stopTarget: { runId: "r" },
+  }));
+  await expect(button("引导")).toBeVisible();
+  await expect(page.getByTestId("composer-auto-review-toggle")).toBeVisible();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  if (!await trigger.isVisible()) await button("附加文件").click();
+  await trigger.click();
+  await expect(panel.getByTestId("composer-engine-api-godot")).toBeVisible();
+  const bounds = await panel.boundingBox();
+  assert(bounds && bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= 320 && bounds.y + bounds.height <= 545);
+  assert(await panel.evaluate(el => el.scrollWidth <= el.clientWidth));
+  if (prefix) await page.screenshot({ path: prefix + "engine-320.png", animations: "disabled" });
+  await panel.getByTestId("composer-engine-api-godot").click();
+  await expect(panel).toBeHidden();
+  await expect(input).toHaveValue("执行中补充");
+  await expect(button("引导")).toBeVisible();
+  await page.setViewportSize({ width: 870, height: 720 });
+  await expect(trigger).toHaveAttribute("data-engine-preset", "godot");
+  await expect(button("任务模式")).toHaveCount(0);
+  await page.evaluate(() => window.update({ engineManual: null }));
+  await expect(trigger).toHaveCount(0);
+});

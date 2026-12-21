@@ -52,6 +52,10 @@ export default defineConfig(async () => ({
       // from triggering a full page reload mid-task.
       ignored: [
         "**/src-tauri/**",
+        // The browser workbench has its own Vite server and build output.
+        // Rebuilding it must not reload an active desktop session.
+        "**/remote-web/**",
+        "**/cloud-gateway/remote-relay/**",
         "**/.protocols/**",
         "**/tracks/**",
         "**/.codely-cli/**",

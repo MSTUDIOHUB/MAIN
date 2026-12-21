@@ -507,6 +507,7 @@ function Heading({
     <div
       id={id}
       data-markdown-heading-level={level}
+      data-markdown-heading-text={id ? text : undefined}
       className={`group first:mt-0 ${
         compact
           ? "mt-3.5 mb-1.5 font-medium text-[var(--surface-text-strong)]"

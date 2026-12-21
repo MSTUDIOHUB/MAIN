@@ -12,6 +12,20 @@ export interface ProviderUsageOwner {
   readonly turnId: string;
 }
 
+export function selectUsageTurnId(s: {
+  currentTurnId: string | null;
+  conversationTurns: readonly { id: string; uiVisibility?: string }[];
+}): string | null {
+  if (s.currentTurnId && s.conversationTurns.some((turn) => turn.id === s.currentTurnId && turn.uiVisibility !== "internal")) {
+    return s.currentTurnId;
+  }
+  for (let index = s.conversationTurns.length - 1; index >= 0; index--) {
+    const turn = s.conversationTurns[index];
+    if (turn.uiVisibility !== "internal") return turn.id;
+  }
+  return null;
+}
+
 interface TurnProviderUsage {
   readonly startedAt: number;
   readonly pending: number;

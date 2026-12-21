@@ -44,6 +44,7 @@ import {
   type SubmitAttachmentContextInput,
 } from "./submitAttachmentContext";
 import { buildSubmitPromptContext } from "./submitPromptContext";
+import { unityEditorPreference } from "./runtimeV2/submissionContext";
 import { resolveRuntimeV2SessionEpoch } from "./runtimeV2/sessionIdentity";
 import { normalizeRuntimeV2Checkpoint } from "../lib/runtime-v2/checkpoint";
 import { resolveBoundPlanDraftCheckpoint } from "./runtimeV2/planDraftSource";
@@ -239,7 +240,7 @@ export interface StartSubmitAsyncWorkflowRunInput<
   refreshWorkspaceAdmission?: (
     workspace: string,
     userPrompt: string,
-    options: { readonly includeProjectBaseline: boolean; readonly mcp: "cached" | "auto" | "discover" },
+    options: { readonly includeProjectBaseline: boolean; readonly mcp: "cached" | "auto" | "discover"; readonly avoidUnityEditor?: true },
   ) => Promise<{
     instructions: ResolvedInstructionSet | null;
     baseline: ProjectBaselineContext | null;
@@ -1944,10 +1945,13 @@ export async function runSubmitAsyncWorkflowRun<
   if (prepareWorkspace && input.refreshWorkspaceAdmission) {
     const admissionRefreshStartedAt = input.nowMs();
     try {
+      const restored = checkpoint?.aggregate.objective.completionRequirement;
+      const avoidUnityEditor = checkpoint ? restored?.kind === "workspace_change" && restored.avoidUnityEditor
+        : unityEditorPreference(admissionTurn?.userPrompt || input.text)?.avoidUnityEditor;
       const admission = await input.refreshWorkspaceAdmission(
         bootstrapWorkspace,
         instructionPrompt,
-        { includeProjectBaseline, mcp },
+        { includeProjectBaseline, mcp, ...(avoidUnityEditor ? { avoidUnityEditor } : {}) },
       );
       resolvedInstructionSnapshot = admission.instructions;
       projectBaselineSnapshot = deferWorkspaceReads ? null : admission.baseline;
