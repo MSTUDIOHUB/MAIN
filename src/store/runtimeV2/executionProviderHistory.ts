@@ -1,3 +1,4 @@
+import { EFFECT_OUTCOME_UNKNOWN, UNCERTAIN_EFFECT_NOTICE } from "../../lib/runtime-v2/effectDispatch";
 import { buildRuntimeLanguageDirective } from "../../lib/languageContract";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
 import { isRuntimeV2ProviderAnswerHandoff } from "../../lib/runtime-v2/providerAnswer";
@@ -54,6 +55,10 @@ export function restoreRuntimeV2ExecutionHistory(live: RuntimeV2LiveExecutionSta
   const planBasis = new Set(plan?.draft.steps.flatMap(step => step.basis));
   const commands = new Map(aggregate.events.flatMap(event => event.type === "command.scheduled" ? [[event.command.idempotencyKey, event.command] as const] : []));
   const results = new Map(aggregate.events.flatMap(event => {
+    if (event.type === "command.completed" && event.failureReasonCode === EFFECT_OUTCOME_UNKNOWN) {
+      const call = commands.get(event.idempotencyKey)?.payload.toolCallId;
+      return typeof call === "string" ? [[call, UNCERTAIN_EFFECT_NOTICE] as const] : [];
+    }
     if (event.type !== "tool.completed" && event.type !== "validation.completed") return [];
     const command = commands.get(event.idempotencyKey);
     const id = String(command?.payload.toolCallId || "");

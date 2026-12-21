@@ -68,7 +68,8 @@ import {
 import { verifyRuntimeV2TerminalProjectionPublished } from "./terminalViewPublication";
 import { runtimeV2UnityGameViewAttachment } from "./executionUnityGameView";
 import { restoreRuntimeV2SkillHistory } from "./executionSkillHistory";
-import { restoreRuntimeV2ExecutionHistory } from "./executionProviderHistory";
+import { appendRuntimeV2ToolResultHistory, restoreRuntimeV2ExecutionHistory } from "./executionProviderHistory";
+import { UNCERTAIN_EFFECT_NOTICE } from "../../lib/runtime-v2/effectDispatch";
 import { projectFiniteValidationCommands } from "./executionProviderContext";
 import { isProjectBaselineForWorkspace } from "../../lib/workspaceAdmission";
 import { pausedAgentLoopOutcome } from "../../lib/runOutcome";
@@ -182,6 +183,8 @@ export async function runSubmitRuntimeV2Execute(
   }, existing ? { aggregate: existing.aggregate, revision: existing.revision } : undefined, {
     abortSignal: signal,
     isExternalCancellationPending: cancellation.isPending,
+    language: input.context.phaseLanguage,
+    onUncertainEffect: command => appendRuntimeV2ToolResultHistory(live, String(command.payload.toolCallId || ""), UNCERTAIN_EFFECT_NOTICE),
     logEvent: input.logStoreEvent,
   });
   recordUserWait = (commandKey, requestId, waiting) => controller.recordUserWait(commandKey, requestId, waiting);

@@ -10,6 +10,7 @@ import {
 import {
   runtimeV2ProviderToolCallIdentity,
 } from "./providerReadReceipts";
+import { EFFECT_OUTCOME_UNKNOWN } from "../../lib/runtime-v2/effectDispatch";
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
 import { isRuntimeV2UnexecutedToolReceipt, runtimeV2ObservedWorkspaceVersions, runtimeV2ToolMayChangeWorkspace } from "../../lib/runtime-v2/toolReceipt";
 import { sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
@@ -272,10 +273,8 @@ export function deriveRuntimeV2ProviderEffectFacts(
         }
       }
     }
-    if (
-      event.type === "subagent.completed" &&
-      writes.has(event)
-    ) {
+    if ((event.type === "subagent.completed" && writes.has(event)) ||
+        (event.type === "command.completed" && event.failureReasonCode === EFFECT_OUTCOME_UNKNOWN)) {
       invalidateWorkspaceReads();
       observationActionsByFingerprint.clear();
       repeatedObservationToolNames.clear();

@@ -4,6 +4,7 @@ export type { RuntimeV2ProviderRecoveryPressure, RuntimeV2ProviderRecoveryWindow
 import type { TurnAggregateV1 } from "./aggregate";
 import { runtimeV2DelegationHints, runtimeV2DelegationRequiresProposal, runtimeV2OptionalDelegationProposal, type RuntimeV2ProactiveCollaboration } from "./collaborationDecision";
 import { canReviewStaticUnityChanges, directUnityFailureForReport, nextUnityEditorCheck, requiresCurrentUnityCompilation, requiresUnityCorrection, unresolvedUnityEditorCheck, UNITY_COMPILE_PROJECT_TOOL } from "./unityCompilation";
+import { repeatsUncertainEffect } from "./effectDispatch";
 import { nextDirectValidationRetry } from "./validationRetry";
 import { nextCSharpBaseline } from "./csharpCompilation";
 import { nextRuntimeV2UnityRepairStep } from "./unityRepairLoop";
@@ -517,6 +518,23 @@ function runtimeV2UnityEditorCheckCommand(state: TurnAggregateV1, flush = false)
 export function decideNextCommands(
   state: TurnAggregateV1,
   input: RuntimeV2DecisionInput = {},
+): readonly RuntimeV2Command[] {
+  const next = nextCommandCandidates(state, input);
+  const candidate = next[0];
+  // A runtime-owned check has no provider call to close. Give control back
+  // instead of rescheduling the same unconfirmed side effect on every tick.
+  if (!candidate || candidate.payload.toolCallId || !repeatsUncertainEffect(state, candidate)) return next;
+  if (input.checkUnityCompilation) return [];
+  if (input.resultKind || state.recovery.exhausted) return [makeCommand(state, "finalize_turn", {
+    resultKind: state.evidence.some(item => item.kind === "mutation") ? "partial" : "blocked",
+    resultReason: "effect_outcome_unknown",
+  })];
+  return [executeModelRequest(state, input)];
+}
+
+function nextCommandCandidates(
+  state: TurnAggregateV1,
+  input: RuntimeV2DecisionInput,
 ): readonly RuntimeV2Command[] {
   if (state.run?.status === "paused") return [];
   if (!state.run || state.run.status === "completed" || state.terminalOutcome) return [];

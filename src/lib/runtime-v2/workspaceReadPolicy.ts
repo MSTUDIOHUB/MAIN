@@ -76,7 +76,7 @@ export function isRuntimeV2WorkspaceReadToolName(toolName: string): boolean {
 }
 
 export function isRuntimeV2ReadOnlyToolName(toolName: string): boolean {
-  return RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(toolName) ||
+  return toolName === "read_command_output" || RUNTIME_V2_SOURCE_READ_TOOL_NAMES.has(toolName) ||
     RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(toolName) ||
     RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(toolName) ||
     RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(toolName) ||

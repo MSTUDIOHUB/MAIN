@@ -41,6 +41,7 @@ import {
   type recordApprovedPlanContext,
 } from "./executionProviderContext";
 import type { deriveRuntimeV2ProviderEffectFacts } from "./executionProviderEffectFacts";
+import { UNCERTAIN_EFFECT_NOTICE, uncertainEffects } from "../../lib/runtime-v2/effectDispatch";
 import { providerModeInstruction } from "./executionProviderInstruction";
 import { runtimeV2CurrentToolSurfaceInstruction } from "./executionProviderRequestPolicy";
 import { selectRuntimeV2ProviderToolDefinitions } from "./executionProviderTools";
@@ -130,7 +131,8 @@ export function prepareRuntimeV2DecisionInstruction(
   const toolNames = new Set(input.tools.map((tool) => tool.function.name));
   const direct = aggregate?.strategy === "execute" && !aggregate.workPlan && !aggregate.sealedWorkPlan && !executionContract &&
     (requestMode === "execute" || requestMode === "validate");
-  const checked = direct && runtimeV2DirectExecuteReadyForConclusion(aggregate);
+  const uncertain = uncertainEffects(aggregate);
+  const checked = direct && !uncertain.length && runtimeV2DirectExecuteReadyForConclusion(aggregate);
   const lastChange = aggregate && latestRuntimeV2WorkspaceChange(aggregate);
   // A single successful shell receipt can be only a prerequisite. Without
   // edits, validation mode still serves the user's full operation request.
@@ -214,7 +216,10 @@ export function prepareRuntimeV2DecisionInstruction(
         : "",
       latestResult?.type === "tool.completed" && latestResult.receiptOrigin === "replayed"
         ? input.phaseLanguage === "zh" ? "上次读取复用了已有结果。" : "The last read reused a cached result." : "",
-      workspaceChange === "pending"
+      uncertain.length
+        ? "Interrupted: " + JSON.stringify(uncertain.slice(-4).map(item => item.payload.toolName)) + ". " + UNCERTAIN_EFFECT_NOTICE
+        : "",
+      !uncertain.length && workspaceChange === "pending"
         ? input.phaseLanguage === "zh"
           ? "用户要求的修改还未落地。已有信息足以确定下一步改动时，就动手实施并验证。"
           : "The requested workspace change is still pending. Once you have enough evidence for the next change, implement it and verify the result."

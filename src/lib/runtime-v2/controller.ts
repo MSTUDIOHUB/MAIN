@@ -1,3 +1,4 @@
+import { EFFECT_OUTCOME_UNKNOWN, mayHaveDispatched, needsEffectDispatch, repeatsUncertainEffect, uncertainEffects, UNCERTAIN_EFFECT_NOTICE } from "./effectDispatch";
 import type { TurnAggregateV1 } from "./aggregate";
 import { parseRuntimeV2FinalizationPayload, runtimeV2TerminalProjection } from "./terminal";
 import { normalizeTurnApprovalCapabilities, normalizeTurnCapabilityRestrictions } from "../turnCapabilities";
@@ -43,6 +44,8 @@ export interface RuntimeV2ControllerSnapshot {
 interface RuntimeV2ControllerOptions {
   readonly abortSignal?: AbortSignal;
   readonly isExternalCancellationPending?: () => boolean;
+  readonly onUncertainEffect?: (command: RuntimeV2Command) => void;
+  readonly language?: "zh" | "en";
   readonly logEvent?: (event: string, data: Record<string, unknown>) => void;
   readonly providerRetryDeadlineAt?: () => number | undefined;
 }
@@ -96,7 +99,8 @@ export class RuntimeV2Controller {
   private async apply(event: RuntimeV2Event): Promise<TurnAggregateV1> {
     const next = transition(this.aggregate, event);
     const checkpoint = await this.ports.checkpoint.append({ owner: next.turn, expectedRevision: this.revision, event });
-    if (checkpoint.disposition === "conflict" || !checkpoint.checkpoint) {
+    if (checkpoint.disposition === "conflict" || !checkpoint.checkpoint ||
+        (event.type === "projection.published" && event.dispatchCommandKey && checkpoint.disposition !== "committed")) {
       throw new Error("Runtime v2 checkpoint ownership or revision conflict.");
     }
     // The durable append may include user guidance admitted during the request.
@@ -308,6 +312,7 @@ export class RuntimeV2Controller {
     const scheduledEvent = asEvent({
       ...this.eventBase(),
       type: "command.scheduled",
+      ...(needsEffectDispatch(command) ? { requiresDispatchCommit: true as const } : {}),
       run: state.run.identity,
       command,
     });
@@ -317,7 +322,7 @@ export class RuntimeV2Controller {
     const projectionStart = modelRequest && this.options?.logEvent ? this.ports.clockId.now() : null;
     await this.recordAppliedSubagentHandoffs(scheduledEvent);
     await this.projectCapsule();
-    if (!modelRequest) {
+    if (!modelRequest && !needsEffectDispatch(command)) {
       await this.publish(buildRuntimeV2TimelineProjection(this.requireAggregate(), command, this.ports.clockId.nextId("timeline")));
     }
     if (projectionStart !== null) this.options?.logEvent?.("runtime_v2_model_schedule_projection_returned", {
@@ -386,6 +391,27 @@ export class RuntimeV2Controller {
     let cleanupProviderPresentation: (() => void) | undefined;
     try {
       const signal = this.abortSignal || new AbortController().signal;
+      signal.throwIfAborted();
+      if (repeatsUncertainEffect(this.requireAggregate(), command)) {
+        const common = {
+          run: command.run, idempotencyKey: command.idempotencyKey, evidence: [],
+          failureReasonCode: "effect_replay_blocked", modelContent: UNCERTAIN_EFFECT_NOTICE,
+          presentation: { toolName: String(command.payload.toolName), target: String(command.payload.target ?? ""), message: UNCERTAIN_EFFECT_NOTICE },
+        };
+        const event = this.rebasePortEvent(command.kind === "execute_validation"
+          ? { ...common, type: "validation.completed", passed: false, failureKind: "not_executed" }
+          : { ...common, type: "tool.completed", status: "blocked", failureKind: "not_authorized" });
+        await this.apply(event);
+        this.options?.onUncertainEffect?.(command);
+        return;
+      }
+      if (needsEffectDispatch(command)) {
+        // Persist the explicit handoff before entering the tool port. Use the
+        // timeline's existing transaction, independent of rendering success.
+        const projection = buildRuntimeV2TimelineProjection(this.requireAggregate(), command, this.ports.clockId.nextId("timeline"));
+        await this.publish(projection, command.idempotencyKey);
+        signal.throwIfAborted();
+      }
       switch (command.kind) {
       case "request_model": {
         const result = await this.ports.provider.request({
@@ -515,6 +541,14 @@ export class RuntimeV2Controller {
         }
         return;
       }
+      const latest = this.requireAggregate();
+      if (latest.scheduledCommands.some(item => item.idempotencyKey === command.idempotencyKey) &&
+          mayHaveDispatched(latest, command)) {
+        // The adapter never supplied a durable receipt. In particular, do
+        // not feed a failed result-save back to the generic action retry.
+        await this.recordUncertainEffect(command);
+        return;
+      }
       await this.handleCommandFailure(command, error);
     } finally {
       cleanupProviderPresentation?.();
@@ -528,9 +562,28 @@ export class RuntimeV2Controller {
     }
     const state = this.requireAggregate();
     const command = state.scheduledCommands[0];
-    if (!command || state.terminalOutcome) return false;
+    if (!command || state.terminalOutcome || state.run?.status !== "running") return false;
+    if (this.abortSignal?.aborted || state.events.some(event => event.type === "run.aborted")) {
+      await this.finishTerminal("canceled", "用户已停止本轮执行。");
+      return false;
+    }
+    // A saved result removes its command from scheduledCommands during
+    // replay. A remaining effect has no receipt to reuse or claim as proof.
+    if (mayHaveDispatched(state, command)) {
+      await this.recordUncertainEffect(command);
+      return true;
+    }
     await this.execute(command);
     return true;
+  }
+
+  private async recordUncertainEffect(command: RuntimeV2Command) {
+    await this.settleScheduledCommand(command, "failed", EFFECT_OUTCOME_UNKNOWN);
+    this.options?.onUncertainEffect?.(command);
+    this.options?.logEvent?.("runtime_v2_effect_outcome_unknown", {
+      turnId: command.run.turnId, runId: command.run.runId,
+      commandKey: command.idempotencyKey, toolName: command.payload.toolName,
+    });
   }
 
   async restoreProactiveSubagents(): Promise<void> {
@@ -652,12 +705,15 @@ export class RuntimeV2Controller {
     await this.publishToStore(buildRuntimeV2CapsuleProjection(state, this.ports.clockId.nextId("capsule")), event);
   }
 
-  private async publish(projection: RuntimeV2Projection): Promise<void> {
+  private async publish(projection: RuntimeV2Projection, dispatchCommandKey?: string): Promise<void> {
     const state = this.requireAggregate();
-    if (!state.run || repeatsRuntimeV2ProjectionInCurrentPhase({ aggregate: state, projection })) return;
+    if (dispatchCommandKey !== undefined && !dispatchCommandKey) throw new Error("Missing effect dispatch key.");
+    if (!state.run) throw new Error("Runtime v2 Run is not active.");
+    if (!dispatchCommandKey && repeatsRuntimeV2ProjectionInCurrentPhase({ aggregate: state, projection })) return;
     const event = asEvent({
       ...this.eventBase(),
       type: "projection.published",
+      ...(dispatchCommandKey ? { dispatchCommandKey } : {}),
       run: state.run.identity,
       audience: projection.audience,
       projectionId: projection.id,
@@ -732,6 +788,15 @@ export class RuntimeV2Controller {
       }));
     }
     const latest = this.requireAggregate();
+    const uncertain = uncertainEffects(latest);
+    if ((resultKind === "success" || resultKind === "partial") && uncertain.length) {
+      resultKind = latest.evidence.some(item => item.kind === "mutation") ? "partial" : "blocked";
+      const tools = [...new Set(uncertain.map(item => String(item.payload.toolName)))].slice(0, 8).join(", ");
+      reason = this.options?.language === "en"
+        ? "An interrupted operation has no saved result (" + tools + "). I did not repeat it. Check the outcome before retrying."
+        : "中断时有操作未保存结果（" + tools + "），可能已经执行。已避免重复操作，请先核对实际结果。";
+      finalMarkdown = reason;
+    }
     const finalProjection = buildRuntimeV2FinalProjection(
       latest,
       this.ports.clockId.nextId("final"),

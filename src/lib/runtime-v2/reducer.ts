@@ -685,6 +685,16 @@ export function tryTransition(
       return { disposition: "applied", state: append(state, event) };
     }
     case "projection.published": {
+      if (event.dispatchCommandKey !== undefined) {
+        const key = event.dispatchCommandKey;
+        if (state.run?.status !== "running" || event.audience !== "timeline" ||
+            !key || !state.scheduledCommands.some(command => command.idempotencyKey === key) ||
+            !state.events.some(item => item.type === "command.scheduled" && item.requiresDispatchCommit &&
+              item.command.idempotencyKey === key) ||
+            state.events.some(item => item.type === "projection.published" && item.dispatchCommandKey === key)) {
+          return rejection(state, "command_identity_mismatch");
+        }
+      }
       if (event.projection.id !== event.projectionId || event.projection.audience !== event.audience) {
         return rejection(state, "final_projection_mismatch");
       }
