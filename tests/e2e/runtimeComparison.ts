@@ -1,9 +1,10 @@
 import { expect, type Page } from "@playwright/test";
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { readBenchmarkWorkspaceFingerprint, summarizeMainBenchmark } from "../../scripts/coding-agent-benchmark.mjs";
-import { coveredMs, measuredUsage } from "../../scripts/runtime-comparison.mjs";
+import { collaborationSummary, coveredMs, measuredUsage } from "../../scripts/runtime-comparison.mjs";
 import { verifyCsvDirectEditRepairFixture } from "./realOmlxDirectEditFixture";
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -36,10 +37,12 @@ export async function runComparison(page: Page, model: string, endpoint: string,
   verifyComparisonTarget(endpoint + "/models", endpoint, null, model);
   await page.goto("/?e2eScenario=real-omlx-plan-flow&workspaceConversation=1&model=" + encodeURIComponent(model));
   await expect.poll(() => page.evaluate(() => !!(window as any).__CODELY_E2E__?.readOnlySnapshot)).toBe(true);
-  const profile = await page.evaluate(async () => {
+  const preferSubagents = process.env.REAL_OMLX_PREFER_SUBAGENTS === "1";
+  const buildRevision = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  const profile = await page.evaluate(async preferred => {
     const { useAppStore } = await import("/src/store/useAppStore.ts");
     const host = window as any;
-    host.__CODELY_E2E__.setPreferSubagents(false);
+    host.__CODELY_E2E__.setPreferSubagents(preferred);
     useAppStore.setState({ autoApproveToolScopes: ["workspace_write", "shell"] });
     const state = useAppStore.getState();
     const config = state.config.local;
@@ -47,8 +50,8 @@ export async function runComparison(page: Page, model: string, endpoint: string,
     return { model: config.model, endpoint: config.endpoint, provider: config.provider, profile: state.config.activeProfile,
       context: config.contextLimit, protocol: config.toolProtocol, scopes: state.autoApproveToolScopes,
       session: state.config.sessionRecordingEnabled, subagents: state.preferSubagents };
-  });
-  expect(profile).toMatchObject({ model, endpoint, provider: "OMLX", profile: "local", session: true });
+  }, preferSubagents);
+  expect(profile).toMatchObject({ model, endpoint, provider: "OMLX", profile: "local", session: true, subagents: preferSubagents });
   const before = await counters();
   expect([before?.active_requests, before?.waiting_requests]).toEqual([0, 0]);
   await page.getByTestId("composer-textarea").fill(manifest.prompt);
@@ -90,6 +93,8 @@ export async function runComparison(page: Page, model: string, endpoint: string,
   const report = { task: manifest.task, sample: manifest.sample, fixtureHash: initial.sha256,
     promptHash: hash(manifest.prompt), oracleHash: manifest.oracleHash, profileHash: hash(JSON.stringify(profile)),
     model, endpoint, timeoutMs, cacheMode: "warm-uncontrolled", started: true, timeout: timedOut,
+    preferSubagents, buildRevision, fixedProfileHash: hash(JSON.stringify({ ...profile, subagents: undefined })),
+    collaboration: collaborationSummary(last.aggregate, wire, requestSpans),
     terminal: last.aggregate?.terminalOutcome?.resultKind ?? last.turnStatus ?? null, visibleFinals: last.finals.length,
     pending: last.pending ?? null, changed, finalHash: final.sha256, approvalRequests: last.events.filter((e: any) =>
       e.event === "store.runtime_v2_tool_permission_requested").length, humanCorrections: 0,

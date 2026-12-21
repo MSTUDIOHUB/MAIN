@@ -43,6 +43,50 @@ export function coveredMs(spans) {
   return total;
 }
 
+// Request overlap is wall time during which two or more HTTP requests were
+// outstanding. It cannot establish simultaneous inference on the device.
+export function requestOverlapMs(spans) {
+  if (spans.some(s => !Number.isFinite(s.at) || !Number.isFinite(s.ms) || s.ms < 0)) return null;
+  const points = spans.flatMap(s => [[s.at, 1], [s.at + s.ms, -1]]).sort((a, b) => a[0] - b[0]);
+  let count = 0, total = 0, previous = 0;
+  for (const [at, delta] of points) {
+    if (count >= 2) total += at - previous;
+    count += delta;
+    previous = at;
+  }
+  return total;
+}
+
+// The preference, actual scheduling, a delivered report and evidence used
+// by the parent are four independent observations. Avoid publishing prompts,
+// child findings, workspace paths, job identities or provider arguments.
+export function collaborationSummary(aggregate, wire, spans) {
+  const events = aggregate?.events ?? [];
+  const jobs = aggregate?.subagents ?? [];
+  const requests = events.filter(e => e.type === "command.scheduled" && e.command.kind === "request_model")
+    .map(e => e.command.payload);
+  const completed = events.filter(e => e.type === "subagent.completed");
+  const receivers = type => new Set(events.filter(e => e.type === type).map(e => e.jobId));
+  const delivered = receivers("subagent.handoff_delivered");
+  const applied = receivers("subagent.handoff_applied");
+  const capacities = requests.map(r => r.maxActiveSubagents).filter(Number.isFinite);
+  return {
+    requirement: aggregate?.subagentRequirement ?? null,
+    favored: requests.some(r => r.collaborationPreferred),
+    offered: wire.some(r => r.tools?.includes("spawn_subagent")),
+    maxCapacity: capacities.length ? Math.max(...capacities) : null,
+    scheduled: jobs.length,
+    completed: jobs.filter(j => j.status === "completed").length,
+    writeJobs: jobs.filter(j => j.accessMode === "write").length,
+    delivered: jobs.filter(j => delivered.has(j.id)).length,
+    applied: jobs.filter(j => applied.has(j.id)).length,
+    reported: completed.filter(e => e.report).length,
+    childEvidenceCount: new Set(completed.flatMap(e => e.evidence.map(item => item.id))).size,
+    statuses: jobs.map(j => j.status),
+    requestOverlapMs: requestOverlapMs(spans),
+  };
+}
+
 export function verdict(run) {
   if (!run.started) return "unverified";
   if (run.timeout) return "timeout";
@@ -65,11 +109,27 @@ export function compareRuns(baseline, candidate) {
     uncachedDelta: delta(baseline.usage?.uncachedInputTokens, candidate.usage?.uncachedInputTokens) };
 }
 
+// A separate experiment varies just the Composer preference on one build.
+// Do not relax the normal old/new version gate or confuse preference with use.
+export function compareCollaboration(off, on) {
+  if (off.preferSubagents !== false || on.preferSubagents !== true ||
+      !off.buildRevision || off.buildRevision !== on.buildRevision ||
+      !off.fixedProfileHash || off.fixedProfileHash !== on.fixedProfileHash ||
+      !off.profileHash || !on.profileHash || off.profileHash === on.profileHash) {
+    throw Error("Use the same build and fixed settings, with collaboration off then on");
+  }
+  const fixed = run => ({ ...run, profileHash: run.fixedProfileHash });
+  return { ...compareRuns(fixed(off), fixed(on)), scheduled: on.collaboration?.scheduled ?? null,
+    applied: on.collaboration?.applied ?? null };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const files = process.argv.slice(2);
+  const collaboration = files[0] === "--collaboration";
+  if (collaboration) files.shift();
   if (files.length !== 2) throw new Error("Supply baseline and candidate measurement JSON paths");
   const runs = await Promise.all(files.map(async file => JSON.parse(await readFile(file, "utf8"))));
-  const result = compareRuns(...runs);
+  const result = collaboration ? compareCollaboration(...runs) : compareRuns(...runs);
   console.log(JSON.stringify(result, null, 2));
   if (result.mismatch.length) process.exitCode = 1;
 }

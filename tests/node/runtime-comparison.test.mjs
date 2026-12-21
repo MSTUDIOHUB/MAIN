@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { comparisonCommandAllowed, compareRuns, coveredMs, measuredUsage, verdict } from "../../scripts/runtime-comparison.mjs";
+import { collaborationSummary, comparisonCommandAllowed, compareCollaboration, compareRuns, coveredMs, measuredUsage, requestOverlapMs, verdict } from "../../scripts/runtime-comparison.mjs";
 
 test("fixture listings accept simple local paths and reject traversal and extra shell actions", () => {
   for (const cmd of ["ls -la", "ls -la src/", "ls ./src/hooks", "pwd", "npm test",
@@ -40,4 +40,45 @@ test("count every dispatch, including retries and child streams, and avoid unrel
   }
   assert.equal(coveredMs([{ at: 9, ms: 3 }, { at: 5, ms: 5 }, { at: 5, ms: 1 }]), 7);
   assert.equal(coveredMs([{ at: 5 }]), null);
+});
+
+test("a collaboration preference is distinct from scheduling, evidence delivery and use", () => {
+  const a = { subagentRequirement: "optional", subagents: [], events: [
+    { type: "command.scheduled", command: { kind: "request_model", payload: { collaborationPreferred: true, maxActiveSubagents: 1 } } },
+  ] };
+  const tools = [{ tools: ["spawn_subagent"] }];
+  const summary = () => collaborationSummary(a, tools, []);
+  assert.equal(summary().favored, true);
+  assert.equal(summary().offered, true);
+  assert.equal(summary().scheduled, 0);
+  a.subagents.push({ id: "x", status: "completed", accessMode: "read" }, { id: "y", status: "degraded", accessMode: "write" });
+  a.events.push({ type: "subagent.completed", jobId: "x", status: "completed", report: { summary: "PRIVATE" },
+    evidence: [{ id: "source" }], inheritedEvidence: [{ id: "inherited" }] },
+    { type: "subagent.handoff_delivered", jobId: "x" });
+  assert.equal(summary().delivered, 1);
+  assert.equal(summary().applied, 0);
+  a.events.push({ type: "subagent.handoff_applied", jobId: "x" }, { type: "subagent.handoff_applied", jobId: "x" });
+  assert.equal(summary().applied, 1);
+  assert.equal(summary().completed, 1);
+  assert.equal(summary().scheduled, 2);
+  assert.equal(summary().writeJobs, 1);
+  assert.equal(summary().childEvidenceCount, 1);
+  assert.doesNotMatch(JSON.stringify(summary()), /PRIVATE|inherited/);
+  assert.equal(requestOverlapMs([{ at: 0, ms: 15 }, { at: 2, ms: 8 }, { at: 5, ms: 10 }]), 13);
+  assert.equal(requestOverlapMs([{ at: 1, ms: 3 }, { at: 4, ms: 2 }]), 0);
+  assert.equal(requestOverlapMs([{ at: 0 }]), null);
+});
+
+test("compare collaboration as one setting on a fixed build with unchanged acceptance", () => {
+  const off = { ...row, buildRevision: "same", preferSubagents: false, fixedProfileHash: "z" };
+  const on = { ...off, profileHash: "enabled", preferSubagents: true, elapsedMs: 72, collaboration: { scheduled: 1, applied: 0 } };
+  assert.equal(compareRuns(off, on).elapsedDeltaMs, null);
+  assert.equal(compareCollaboration(off, on).elapsedDeltaMs, -8);
+  assert.equal(compareCollaboration(off, on).applied, 0);
+  for (const change of [{ buildRevision: "other" }, { fixedProfileHash: "other" }, { preferSubagents: false }]) {
+    assert.throws(() => compareCollaboration(off, { ...on, ...change }));
+  }
+  for (const change of [{ acceptance: null }, { timeout: true }, { model: "other" }, { fixtureHash: "other" }]) {
+    assert.equal(compareCollaboration(off, { ...on, ...change }).elapsedDeltaMs, null);
+  }
 });

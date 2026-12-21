@@ -25,3 +25,9 @@ node scripts/run-real-omlx-plan-e2e.mjs
 - 编辑器在 Chromium 操作真实页面。仅桌面文件选择与桥接接口由测试提供，实际读写临时文件。设置 `RUNTIME_EDITOR_WORKSPACE` 后运行 `PLAYWRIGHT_SKIP_WEB_SERVER=1 npx playwright test runtime-comparison-oracles.spec.ts -g "check the submitted"`。
 - Unity 按 [多球验收方法](../unity/testcli-multiball/README.md) 在新副本运行。保留 CLI 退出码。在命令前记录毫秒时间戳 `RUNTIME_UNITY_STARTED_MS`，将本次唯一 XML 路径传入 `RUNTIME_UNITY_XML`。用同一 Playwright 文件的 `-g "check fresh Play Mode"` 核对。崩溃和缺失结果需单列。
 - `node scripts/runtime-comparison.mjs baseline.json candidate.json` 只对条件吻合、验收通过且有可比用量的两次记录计算差值。耗时各列允许重叠，不能相加。独立界面等待没有直接测量时保持未知。
+
+### 协作开关对照
+
+在同一个固定版本、同一初始工程上分别设置 `REAL_OMLX_PREFER_SUBAGENTS=0` 和 `REAL_OMLX_PREFER_SUBAGENTS=1`，只改变输入框内的协作偏好。关闭时默认保持原有行为。两轮分别完成独立验收后，用 `node scripts/runtime-comparison.mjs --collaboration off.json on.json` 核对。改变问题或明确要求派工的样本须单列。
+
+报告里的 `offered` 表示工具清单提供过派工能力，`scheduled` 计入实际任务，`delivered` 只计已交给主任务的结果，`applied` 需要主任务实际采用的事件。同一个任务多次引用只计一次。证据数排除从父任务继承的记录。请求重叠时间按至少两个 HTTP 请求同时在途的区间计算，服务端也可能排队。总耗时、用量与交付物需要单独比较。
