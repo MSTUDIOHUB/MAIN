@@ -6,7 +6,8 @@ import { compactDebugString } from "../../lib/debugLog";
 import { analyzeValidationCommand } from "../../lib/validationContract";
 import { sha256Hex } from "../../lib/sha256";
 import { classifyWorkspaceReadFailure, describeWorkspaceToolFailure, readFailureReasonCode } from "../../lib/workspaceToolFailure";
-import { knowledgeSearchTraceFields, knowledgeToolReceiptSummary } from "../../lib/knowledgeReferences";
+import { withToolPresentation } from "./executionEvidence";
+import { knowledgeSearchTraceFields } from "../../lib/knowledgeReferences";
 import {
   runtimeV2ApprovalRequiredCapabilities, runtimeV2CapabilityRestrictions, runtimeV2KnowledgeMayFetch,
 } from "./executionCapabilityRestrictions";
@@ -397,36 +398,11 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         const content = failure?.content ?? runtimeV2ToolModelContent(input, toolName, consoleReceipt, { parallelReadCount, maxWindowChars: admittedReadWindowChars });
         const output = consoleVerification?.message ?? (outcome.failureReasonCode === "unity_validation_verdict_unverified"
           ? `The project Editor did not return a verified compilation or test result.\n${content}` : content);
-        let completion = toolCompletionFor(
-          input,
-          command,
-          toolName,
-          args,
-          target,
+        let completion = withToolPresentation(toolCompletionFor(
+          input, command, toolName, args, target,
           consoleVerification || outcome.failureReasonCode === "unity_validation_verdict_unverified" ? output : consoleReceipt,
-          outcome.status,
-          outcome.failureKind,
-          sourceVersion,
-          diffPreview,
-          outcome.failureReasonCode,
-        );
-        // Evaluate the structured result before replacing its display text.
-        if (failure && (completion.type === "tool.completed" || completion.type === "validation.completed") && completion.presentation) {
-          completion = {
-            ...completion,
-            ...(failure.diagnostic ? { diagnostic: failure.diagnostic } : {}),
-            presentation: { ...completion.presentation, message: failure.content, observationSummary: failure.content.slice(0, 1_200) },
-          };
-        }
-        const language = input.context.phaseLanguage;
-        const receiptSummary = toolName === "knowledge_search" || toolName === "knowledge_get_excerpt"
-          ? outcome.status === "succeeded" ? knowledgeToolReceiptSummary(content, language) : undefined
-          : connectorTool?.observation && toolName !== UNITY_CLI_CONSOLE_TOOL
-            ? language === "zh" ? "Unity MCP 已调用" : "Unity MCP called"
-            : undefined;
-        if (completion.type === "tool.completed" && completion.presentation && receiptSummary) {
-          completion = { ...completion, presentation: { ...completion.presentation, receiptSummary } };
-        }
+          outcome.status, outcome.failureKind, sourceVersion, diffPreview, outcome.failureReasonCode,
+        ), toolName, content, input.context.phaseLanguage, !!connectorTool?.observation, failure);
         if (recordedContract && completion.type === "tool.completed" && completion.status === "succeeded") {
           completion = { ...completion, executionContractReceipt: recordedContract.receipt };
         }

@@ -28,6 +28,12 @@ export const READ_COMMAND_OUTPUT = "read_command_output";
 export const COMMAND_DETAIL_TTL_MS = 72 * 60 * 60 * 1000;
 const GAP = "\n[…]\n";
 
+function previewSlice(text: string, start: number, end: number): string {
+  if (start > 0 && /[\uDC00-\uDFFF]/.test(text[start] || "")) start++;
+  if (end < text.length && /[\uDC00-\uDFFF]/.test(text[end] || "")) end--;
+  return text.slice(start, Math.max(start, end));
+}
+
 export function diagnosticPreview(
   result: CommandStreams & { exitCode: number; timedOut?: boolean; stdoutTruncated?: boolean; stderrTruncated?: boolean },
   limit: number, ref?: CommandDiagnostic,
@@ -57,9 +63,37 @@ export function diagnosticPreview(
     const index = match ? first + match.index : first;
     const around = Math.max(first, raw.lastIndexOf("\n", index) + 1, index - 200);
     const end = around + share - first - last - GAP.length * 2;
-    preview += raw.slice(0, first) + GAP + raw.slice(around, Math.min(end, raw.length - last)) + GAP + raw.slice(-last);
+    preview += previewSlice(raw, 0, first) + GAP + previewSlice(raw, around, Math.min(end, raw.length - last)) +
+      GAP + previewSlice(raw, raw.length - last, raw.length);
   }
-  return preview.slice(0, limit);
+  return previewSlice(preview, 0, limit);
+}
+
+/** The preview samples noncontiguous ranges. Reuse the result envelope
+ * without fabricating a single source range. Charge JSON escaping to the
+ * admission budget, while keeping actual line breaks for diagnostic parsing. */
+export function diagnosticResultWindow(
+  result: Parameters<typeof diagnosticPreview>[0], limit: number, diagnostic?: CommandDiagnostic,
+) {
+  const encode = (content: string) => JSON.stringify({
+    type: "tool.result_window", truncated: true, contentFormat: "diagnostic_preview",
+    content, continuationAvailable: !!diagnostic,
+  });
+  const capacity = limit - encode("").length;
+  if (capacity < 32) {
+    const preview = diagnosticPreview(result, limit, diagnostic);
+    return { diagnostic, preview, content: preview };
+  }
+  // Start with the full share. On escape-heavy streams, resample instead
+  // of cutting the end off a serialized receipt or dropping its tail.
+  let size = capacity;
+  for (;;) {
+    const preview = diagnosticPreview(result, size, diagnostic);
+    const content = encode(preview);
+    if (content.length <= limit) return { diagnostic, preview, content };
+    const smaller = Math.min(size - 1, Math.floor(size * capacity / (content.length - limit + capacity)));
+    size = Math.min(smaller, Math.floor(size * 0.95));
+  }
 }
 
 export function diagnosticRequest(args: Record<string, unknown>) {

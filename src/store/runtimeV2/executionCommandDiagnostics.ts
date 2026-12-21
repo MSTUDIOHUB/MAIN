@@ -1,5 +1,5 @@
 import {
-  COMMAND_DETAIL_TTL_MS, diagnosticPreview, diagnosticRequest, diagnosticWindow, READ_COMMAND_OUTPUT,
+  COMMAND_DETAIL_TTL_MS, diagnosticResultWindow, diagnosticRequest, diagnosticWindow, READ_COMMAND_OUTPUT,
   type CommandDiagnostic, type CommandDiagnosticOwner, type CommandStreams,
 } from "../../lib/commandDiagnostics";
 import { readCommandDiagnostic, storeCommandDiagnostic } from "../../lib/ipc";
@@ -101,9 +101,9 @@ export async function captureCommandFailure(
   const flags = { stdoutTruncated: value.stdoutTruncated === true, stderrTruncated: value.stderrTruncated === true };
   if (!flags.stdoutTruncated && !flags.stderrTruncated && body.stdout.length + body.stderr.length + 48 <= limit) return null;
   const result = { ...body, ...flags, exitCode: value.exitCode, timedOut: value.timedOut === true };
-  const preview = (ref?: CommandDiagnostic) => ({ diagnostic: ref, content: diagnosticPreview(result, limit, ref) });
+  const preview = (ref?: CommandDiagnostic) => diagnosticResultWindow(result, limit, ref);
   const scope = task(ports, command, aggregateForCurrentTurn(ports));
-  if (!scope || limit < 192 || signal.aborted || (!body.stdout && !body.stderr) ||
+  if (!scope || limit < 320 || signal.aborted || (!body.stdout && !body.stderr) ||
       (ports.context.fullAccess && !scope.fullAccess) || !globalThis.crypto?.randomUUID) return preview();
   const ref: CommandDiagnostic = {
     id: crypto.randomUUID(), expiresAt: Date.now() + COMMAND_DETAIL_TTL_MS, requiresFullAccess: scope.fullAccess,

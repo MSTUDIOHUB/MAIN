@@ -7,7 +7,7 @@ import test from "node:test";
 import { createTsModuleLoader } from "./tsModuleLoader.mjs";
 
 const load = createTsModuleLoader();
-const { diagnosticRequest, diagnosticWindow, diagnosticPreview } = load("src/lib/commandDiagnostics.ts");
+const { diagnosticRequest, diagnosticWindow, diagnosticPreview, diagnosticResultWindow } = load("src/lib/commandDiagnostics.ts");
 const { createRuntimeV2ToolPort } = load("src/store/runtimeV2/executionToolPort.ts");
 const { createRuntimeV2LiveExecutionState } = load("src/store/runtimeV2/executionTypes.ts");
 const { providerToolDefinitionsForCommand } = load("src/store/runtimeV2/executionAuthorizationContext.ts");
@@ -29,6 +29,27 @@ test("preview preserves error, head, tail, exit and omissions without charging a
   assert.ok(content.length <= 1200);
   assert.ok(!content.includes("private detail"));
   for (const limit of [1, 6, 111, 500, 3000]) assert.ok(diagnosticPreview(failure, limit).length <= limit);
+});
+
+test("diagnostic receipts pay for escaped JSON, preserve identity and never claim a continuous slice", () => {
+  const ref = { id: "12345678-0000-4000-a000-000000000000" };
+  for (const text of ["\u0000".repeat(20000), '"\\\n'.repeat(5000), "👋你好".repeat(3000)]) {
+    for (const limit of [320, 540, 2048, 4096]) {
+      const window = diagnosticResultWindow({ exitCode: 1, stdout: text, stderr: "" }, limit, ref);
+      assert.ok(window.content.length <= limit);
+      const model = JSON.parse(window.content);
+      assert.equal(model.content, window.preview);
+      assert.ok(window.preview.isWellFormed(), "preview samples preserve code points");
+      assert.ok(model.content.includes(ref.id));
+      assert.equal(model.type, "tool.result_window");
+      assert.equal(model.truncated, true);
+      assert.equal(model.continuationAvailable, true);
+      assert.equal(model.returnedRange, undefined);
+    }
+  }
+  const plain = diagnosticResultWindow(failure, 1300);
+  assert.equal(JSON.parse(plain.content).continuationAvailable, false);
+  assert.match(plain.preview, /\nsrc\/model.cs:97: error BAD_NAME/);
 });
 
 test("literal search and paging have a strict argument boundary and stable UTF-16 coordinates", () => {
