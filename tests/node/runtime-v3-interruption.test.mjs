@@ -134,3 +134,38 @@ test("an adapter dying between its effect and its return does not permit a secon
   assert.equal(await f.controller().resumeScheduled(), false);
   assert.equal(f.writes(), "");
 });
+
+test("the legacy migration path preserves a possible dispatch instead of forgetting its effect", async t => {
+  const f = fixture(t, "scheduled");
+  f.replace(f.original.events.map(({ requiresDispatchCommit, ...event }) => event));
+  const controller = f.controller();
+  await controller.reobserveAfterLegacyMigration();
+  const state = f.current().aggregate;
+  assert.equal(state.phase, "observing");
+  assert.equal(state.scheduledCommands.length, 0);
+  const [prior] = uncertainEffects(state);
+  assert.equal(prior.idempotencyKey, "write");
+  assert.equal(repeatsUncertainEffect(state, { ...prior, payload: {
+    toolName: "run_command", arguments: { command: "npm  test", cwd: state.turn.workspaceKey },
+  } }), true);
+  assert.equal(repeatsUncertainEffect(state, { ...prior, payload: {
+    toolName: "run_command", arguments: { command: "npm test", cwd: "client" },
+  } }), false);
+  assert.equal(f.writes(), "");
+  assert.deepEqual(runtime.replayRuntimeV2Events(state.events), state);
+});
+
+test("a new request id and equivalent target spelling cannot replay an interrupted edit", () => {
+  const effect = { kind: "execute_tool", idempotencyKey: "lost", payload: {
+    toolName: "replace_in_file", arguments: { path: "src/example.ts", search_text: "x", replace_text: "xx" } } };
+  const state = { turn: { workspaceKey: "/work" }, events: [
+    { type: "command.scheduled", command: effect },
+    { type: "command.completed", idempotencyKey: "lost", failureReasonCode: EFFECT_OUTCOME_UNKNOWN },
+  ] };
+  const attempt = (path, replace_text = "xx") => ({ ...effect, idempotencyKey: "another-id", payload: {
+    toolName: effect.payload.toolName, arguments: { file_path: path, search_text: "x", replace_text } } });
+  assert.equal(repeatsUncertainEffect(state, attempt("/work/src/example.ts")), true);
+  assert.equal(repeatsUncertainEffect(state, attempt("./src/./example.ts")), true);
+  assert.equal(repeatsUncertainEffect(state, attempt("src/other.ts")), false);
+  assert.equal(repeatsUncertainEffect(state, attempt("src/example.ts", "z")), false);
+});

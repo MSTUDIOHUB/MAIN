@@ -1,4 +1,4 @@
-import { getShellToolCwd } from "../toolExecutionContract";
+import { getShellToolCwd, shellCommandIdentity } from "../toolExecutionContract";
 import { analyzeValidationCommand, normalizeValidationReceiptPath, normalizeValidationWorkspaceCwd, unityValidationInvocations } from "../validationContract";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2Event } from "./events";
@@ -8,13 +8,6 @@ import { latestRuntimeV2WorkspaceChange, resolveRuntimeV2DirectExecuteValidation
 import { validationRunnerUnavailable } from "./validationRunnerUnavailable";
 
 type Attempt = Extract<RuntimeV2Event, { type: "validation.completed" }>;
-
-/** Collapse separator whitespace only in plain commands. Do not rewrite
- * spaces inside quoted paths, shell expressions, or inline programs. */
-export function validationCommandIdentity(value: string) {
-  const command = value.trim();
-  return /^[\p{L}\p{M}\p{N}_./:@+= \t-]+$/u.test(command) ? command.replace(/[ \t]+/g, " ") : command;
-}
 
 export function sameUnavailableValidation(
   state: TurnAggregateV1, failure: Attempt, candidate: Record<string, unknown>,
@@ -28,7 +21,7 @@ export function sameUnavailableValidation(
   const cwd = normalizeValidationReceiptPath(getShellToolCwd(args ?? {}), root);
   if (!command || !cwd || prior?.payload.toolName !== "run_command" ||
       normalizeValidationReceiptPath(getShellToolCwd(candidate), root) !== cwd ||
-      validationCommandIdentity(command) !== validationCommandIdentity(String(candidate.command || candidate.cmd || ""))) return false;
+      shellCommandIdentity(command) !== shellCommandIdentity(String(candidate.command || candidate.cmd || ""))) return false;
 
   const manifest = prior.payload.projectValidationManifestPath ??
     (/^(?:npm|pnpm|yarn|bun)\b/.test(command) ? (cwd === "." ? "" : cwd + "/") + "package.json" : undefined);
@@ -62,7 +55,7 @@ export function validationKey(state: TurnAggregateV1, attempt: Attempt, commands
   const args = scheduled?.payload.arguments as Record<string, unknown> | undefined;
   const cwd = normalizeValidationReceiptPath(getShellToolCwd(args ?? {}), state.turn?.workspaceKey ?? "");
   return JSON.stringify([scheduled?.payload.toolName ?? attempt.presentation?.toolName, cwd,
-    typeof args?.command === "string" ? validationCommandIdentity(args.command) : attempt.presentation?.target]);
+    typeof args?.command === "string" ? shellCommandIdentity(args.command) : attempt.presentation?.target]);
 }
 
 export function pendingValidationFailures(state: TurnAggregateV1): Attempt[] {

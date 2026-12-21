@@ -1,5 +1,12 @@
 export const SHELL_EXECUTION_TOOLS = new Set(["run_command", "run_isolated_test", "execute_command"]);
 
+/** Collapse separator whitespace only in plain commands. Do not rewrite
+ * spaces inside quoted paths, shell expressions, or inline programs. */
+export function shellCommandIdentity(value: string) {
+  const command = value.trim();
+  return /^[\p{L}\p{M}\p{N}_./:@+= \t-]+$/u.test(command) ? command.replace(/[ \t]+/g, " ") : command;
+}
+
 function asNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }

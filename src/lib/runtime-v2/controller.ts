@@ -597,7 +597,8 @@ export class RuntimeV2Controller {
   async discardScheduledForMigration(): Promise<void> {
     const state = this.requireAggregate();
     for (const command of [...state.scheduledCommands]) {
-      await this.settleScheduledCommand(command, "failed");
+      if (mayHaveDispatched(state, command)) await this.recordUncertainEffect(command);
+      else await this.settleScheduledCommand(command, "failed");
     }
   }
 

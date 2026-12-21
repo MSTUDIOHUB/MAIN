@@ -122,6 +122,7 @@ test("diagnostics refer to visible versioned lines and request only missing rang
 
 test("unavailable checks follow the normalized command, directory, launcher state and reason", () => {
   const retry = load("src/lib/runtime-v2/validationRetry.ts");
+  const { shellCommandIdentity } = load("src/lib/toolExecutionContract.ts");
   const message = "npm error Missing script: test";
   const state = stateFor([{ message, cwd: "/work" }]);
   const result = correction(state);
@@ -137,8 +138,8 @@ test("unavailable checks follow the normalized command, directory, launcher stat
   assert.equal(same("./ui"), false);
   assert.equal(same("/work/ui"), false);
   assert.equal(retry.sameUnavailableValidation(state, prior, { command: "npm run build" }), false);
-  assert.notEqual(retry.validationCommandIdentity("tool 'a  b'"), retry.validationCommandIdentity("tool 'a b'"));
-  assert.notEqual(retry.validationCommandIdentity("tool a\\  b"), retry.validationCommandIdentity("tool a\\ b"));
+  assert.notEqual(shellCommandIdentity("tool 'a  b'"), shellCommandIdentity("tool 'a b'"));
+  assert.notEqual(shellCommandIdentity("tool a\\  b"), shellCommandIdentity("tool a\\ b"));
   const command = state.events[1].command.payload;
   command.projectValidationManifestVersion = "original";
   assert.equal(same("/work/.", "original"), true);

@@ -1,5 +1,5 @@
-import { getShellToolCwd } from "../toolExecutionContract";
-import { normalizeValidationWorkspaceCwd } from "../validationContract";
+import { getShellToolCwd, shellCommandIdentity } from "../toolExecutionContract";
+import { normalizeValidationReceiptPath } from "../validationContract";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2Command } from "./contracts";
 import { isRuntimeV2ReadOnlyToolName } from "./workspaceReadPolicy";
@@ -50,10 +50,18 @@ function executionIdentity(command: RuntimeV2Command, workspace: string) {
   const args = (raw ?? {}) as Record<string, unknown>;
   if (toolName === "run_command") {
     // A new description, timeout or transport id cannot make a replay safe.
-    return JSON.stringify([toolName, normalizeValidationWorkspaceCwd(getShellToolCwd(args), workspace),
-      String(args.command ?? args.cmd ?? "").trim(), args.input ?? null]);
+    const cwd = getShellToolCwd(args);
+    return JSON.stringify([toolName, normalizeValidationReceiptPath(cwd, workspace) ?? cwd,
+      shellCommandIdentity(String(args.command ?? args.cmd ?? "")), args.input ?? null]);
   }
-  return JSON.stringify([toolName, args, targets, editorCheckKind, raw ? undefined : target], (_key, item) =>
+  // Only canonicalize known workspace tool path arguments. A connector
+  // parameter named "path" may identify an entirely different resource.
+  const file = args.path ?? args.file_path;
+  const scoped = typeof file === "string" && (toolName === "write_file" || toolName === "replace_in_file" ||
+    toolName === "delete_workspace_path") ? {
+    ...args, file_path: undefined, path: normalizeValidationReceiptPath(file, workspace) ?? file,
+  } : args;
+  return JSON.stringify([toolName, scoped, targets, editorCheckKind, raw ? undefined : target], (_key, item) =>
     item && typeof item === "object" && !Array.isArray(item)
       ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
 }
