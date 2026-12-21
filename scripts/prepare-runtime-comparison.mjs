@@ -51,7 +51,7 @@ if (task === "unity") {
 }
 const { sha256: fixtureHash } = await readBenchmarkWorkspaceFingerprint(workspace);
 const hash = createHash("sha256");
-for (const file of ["tests/e2e/runtimeComparison.ts", "tests/e2e/real-omlx-plan-flow.spec.ts",
+for (const file of ["tests/e2e/runtimeToolBridge.ts", "tests/e2e/runtimeComparison.ts", "tests/e2e/real-omlx-plan-flow.spec.ts",
   "tests/e2e/realOmlxDirectEditFixture.ts", "scripts/runtime-comparison.mjs",
   "tests/e2e/runtime-comparison-oracles.spec.ts", "tests/fixtures/unity/testcli-multiball/MultiballAcceptance.cs",
   "tests/fixtures/unity/testcli-multiball/Breakout.Comparison.PlayModeTests.asmdef"]) hash.update(await fs.readFile(file));

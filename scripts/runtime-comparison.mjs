@@ -4,6 +4,16 @@ import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { summarizeBenchmarkUsage } from "./coding-agent-benchmark.mjs";
 
+// Native shell preflight still runs. The extra comparison boundary admits
+// simple fixture directory listings, never arbitrary find predicates or pipes.
+export function comparisonCommandAllowed(value) {
+  if (typeof value !== "string" || /[\r\n]/.test(value)) return false;
+  const command = value.trim();
+  if (["npm test", "npm run test", "npm run build", "node --check src/main.js", "pwd"].includes(command)) return true;
+  if (/^ls(?: +-[alh1]+)*(?: +(?:\.\/?|(?:\.\/)?[a-zA-Z0-9_][a-zA-Z0-9_-]*(?:\/[a-zA-Z0-9_-]+)*\/?))?$/.test(command)) return true;
+  return /^find +(?:\.|src|tests)\/?(?: +-type +f)? +-name +(?:"\*\.[a-z]+"|'\*\.[a-z]+')(?: +\| +grep +-E +"[a-zA-Z0-9_|() .-]{1,64}")?(?: +\| +head +-\d{1,2})?$/.test(command);
+}
+
 export function measuredUsage(wire, before, after) {
   const usage = summarizeBenchmarkUsage(wire.map(attempt => attempt.usage ?? {}));
   const delta = key => Number.isFinite(before?.[key]) && Number.isFinite(after?.[key]) &&

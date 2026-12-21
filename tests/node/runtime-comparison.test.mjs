@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { compareRuns, coveredMs, measuredUsage, verdict } from "../../scripts/runtime-comparison.mjs";
+import { comparisonCommandAllowed, compareRuns, coveredMs, measuredUsage, verdict } from "../../scripts/runtime-comparison.mjs";
+
+test("fixture listings accept simple local paths and reject traversal and extra shell actions", () => {
+  for (const cmd of ["ls -la", "ls -la src/", "ls ./src/hooks", "pwd", "npm test",
+    'find . -name "*.ts" | grep -E "(csv|type)" | head -10']) assert.equal(comparisonCommandAllowed(cmd), true, cmd);
+  for (const cmd of ["ls /", "ls ../src", "ls --help", "ls ; echo no", "pwd\nnpm test",
+    'find . -name "*" -exec pwd +', 'find . -name "*.ts" | grep -E "$(pwd)"']) assert.equal(comparisonCommandAllowed(cmd), false, cmd);
+});
 
 const row = { task: "repair", sample: 1, model: "local", endpoint: "loopback", fixtureHash: "a",
   promptHash: "b", profileHash: "c", oracleHash: "d", timeoutMs: 100, started: true, terminal: "success",

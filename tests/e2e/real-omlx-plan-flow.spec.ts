@@ -46,6 +46,7 @@ import {
 } from "./realOmlxMdViewerPlanOracle";
 import { expectRuntimeV2ReadOnlyCollaboration } from "./runtimeV2StructuralAssertions";
 import { invokeRuntimeToolBridge } from "./runtimeToolBridge";
+import { comparisonCommandAllowed } from "../../scripts/runtime-comparison.mjs";
 import { runComparison, verifyComparisonTarget, type Span } from "./runtimeComparison";
 import { createCsvCreatorMappingOracle, csvRepairSeedFiles, prepareCsvDirectEditRepairFixture, useDefaultCsvBehaviorOracle, verifyCsvDirectEditRepairFixture } from "./realOmlxDirectEditFixture";
 import { createRealOmlxStreamCapture, createRealOmlxStreamInactivity } from "./realOmlxStreamHarness";
@@ -1503,8 +1504,8 @@ test.beforeEach(async ({ page }, testInfo) => {
   (page as any).__comparisonSpans = spans;
   await page.exposeFunction("__MAIN_E2E_NATIVE_TOOL", async (cmd: string, args: any) => {
     if (!comparison) return invokeRuntimeToolBridge(workspace, cmd, args);
-    if (cmd === "run_command" && !["npm test", "npm run test", "npm run build", "node --check src/main.js"].includes(args?.command?.trim())) {
-      throw Error("Isolated comparison allows only fixture tests and builds. Source checks remain available.");
+    if (cmd === "run_command" && !comparisonCommandAllowed(args?.command)) {
+      throw Error("Isolated comparison allows fixture tests, builds and simple directory listings. Source checks remain available.");
     }
     const at = Date.now();
     try { return await invokeRuntimeToolBridge(workspace, cmd, args); }
@@ -2440,7 +2441,7 @@ test.beforeEach(async ({ page }, testInfo) => {
       if (planOnly && ["run_command", "write_file", "write_file_atomic", "write_file_create_new", "replace_in_file", "spawn_pty", "write_pty"].includes(cmd)) {
         throw new Error(`PLAN_ONLY_UNEXPECTED_EFFECT: ${cmd}`);
       }
-      if (productionTools && ["observe_worktree_versions", "shell_permission_preflight", "run_command", "glob_search", "grep_search", "inspect_unity_source_fragment", "unity_compile_project", "unity_inspect_assemblies", "read_source_navigation", "assert_workspace_files", "inspect_global_skill_package", "read_global_skill_package_file", "save_project_session", "load_project_session", "load_project_session_meta", "list_project_sessions"].includes(cmd)) {
+      if (productionTools && ["store_command_diagnostic", "read_command_diagnostic", "observe_worktree_versions", "shell_permission_preflight", "run_command", "glob_search", "grep_search", "inspect_unity_source_fragment", "unity_compile_project", "unity_inspect_assemblies", "read_source_navigation", "assert_workspace_files", "inspect_global_skill_package", "read_global_skill_package_file", "save_project_session", "load_project_session", "load_project_session_meta", "list_project_sessions"].includes(cmd)) {
         return await (window as any).__MAIN_E2E_NATIVE_TOOL(cmd, args || {});
       }
       if (productionTools && ["browser_evaluate", "spawn_pty", "write_pty"].includes(cmd)) throw new Error(`PRODUCTION_TEST_CAPABILITY_UNAVAILABLE: ${cmd}`);
