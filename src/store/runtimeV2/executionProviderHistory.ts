@@ -9,7 +9,6 @@ import { renderKnowledgeContextAnchor } from "../../lib/knowledgeReferences";
 import { runtimeV2ClarificationMessage } from "./clarificationHistory";
 import type {
   AgentMessage,
-  ContentPart,
 } from "../../lib/agentMessages";
 import { serializeDurableTurnContextForModel } from "../../lib/durableTurnContext";
 import {
@@ -19,7 +18,7 @@ import {
 } from "../../lib/agentSkills";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
 import { extractExactReadFileWindow } from "../../lib/readFileWindow";
-import { MAX_TURN_IMAGE_PARTS } from "../../lib/visualContext";
+import { conversationText, conversationContent, currentTurnUserMessage } from "./executionUserMessage";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
 import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
 import { approvedContinuationSkillHistory } from "./executionSkillHistory";
@@ -636,55 +635,6 @@ function systemInstruction(input: RuntimeV2ExecutionPortsInput, includeTopology 
     skillCatalog,
     explicitSkills,
   ].filter(Boolean).join("\n");
-}
-
-function conversationText(value: unknown): string {
-  return String(value || "").trim();
-}
-
-function conversationContent(
-  content: AgentMessage["content"],
-): AgentMessage["content"] {
-  if (typeof content === "string") return conversationText(content);
-  let images = 0;
-  return content.flatMap((part): ContentPart[] => {
-    if (part.type === "text") {
-      const text = conversationText(part.text);
-      return text ? [{ type: "text", text }] : [];
-    }
-    if (part.type === "image_url" && images < MAX_TURN_IMAGE_PARTS) {
-      images += 1;
-      return [part];
-    }
-    return [];
-  });
-}
-
-function currentTurnUserMessage(
-  state: any,
-  turnId: string,
-  fallback: string,
-  markExecutionTurn: boolean,
-): AgentMessage {
-  const agentMessages = Array.isArray(state?.agentMessages)
-    ? state.agentMessages as AgentMessage[]
-    : [];
-  const exact = [...agentMessages].reverse().find(
-    (message) =>
-      message.role === "user" &&
-      String(message.runtimeTurnId || "").trim() === turnId,
-  );
-  // Restored transcripts intentionally discard process-local runtimeTurnId.
-  // The current submission is still the latest user message at admission.
-  const latestUser = [...agentMessages].reverse().find(
-    (message) => message.role === "user",
-  );
-  const selected = exact || latestUser;
-  return {
-    role: "user",
-    content: selected ? conversationContent(selected.content) : conversationText(fallback) || "请处理当前任务。",
-    ...(exact?.runtimeTurnId || markExecutionTurn ? { runtimeTurnId: turnId } : {}),
-  };
 }
 
 function baseProviderHistory(

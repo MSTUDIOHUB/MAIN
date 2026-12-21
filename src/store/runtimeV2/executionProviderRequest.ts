@@ -33,7 +33,6 @@ import { runtimeV2UnityCompilerDecision } from "../../lib/runtime-v2/unityRepair
 import { runtimeV2GameViewRequestContext, withRuntimeV2GameViewFallback } from "./executionUnityGameView";
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import {
-  normalizeProviderResponseV1,
   runtimeV2PublicProgressCommentary,
   latestRuntimeV2ProactiveSkipReason,
   type RuntimeV2Command,
@@ -83,7 +82,7 @@ import {
   runtimeV2ExecutionEffectiveToolChoice,
   runtimeV2ExecutionProviderOutputTokenLimit,
   runtimeV2ExecutionReasoningRequest,
-  runtimeV2ProviderOutputWasTruncated,
+  normalizeRuntimeV2ExecutionResponse,
   runtimeV2ProviderWireShape,
   runtimeV2RecoveryRequiresStructuredAction,
   shouldRetryRuntimeV2WithoutReasoning,
@@ -766,57 +765,26 @@ async function performRuntimeV2ProviderRequest(
         : "reasoning_content",
     };
   }
-  const outputTruncated = runtimeV2ProviderOutputWasTruncated({
-    finishReason: result.finishReason,
-    clientStopReason: result.clientStopReason,
-    toolCallCount: result.toolCalls.length,
-    availableToolCount: providerTools.length,
-  });
-  const normalized = normalizeProviderResponseV1({
-    visibleText,
-    content: protocolContent,
-    toolCalls: result.toolCalls,
-    usage: result.usage,
-    diagnostics: [
-      ...(result.protocolViolation
-        ? [{
-          code: result.protocolViolation,
-          message: "Provider tool protocol mismatch",
-          retryable: true,
-        }]
-        : []),
-      ...(outputTruncated
-        ? [{
-          code: "output_truncated",
-          message:
-            result.clientStopReason
-              ? `Client ${result.clientStopReason} guard ended output before a structured action or complete conclusion.`
-              : "Provider output reached its token limit before a structured action or complete conclusion.",
-          retryable: true,
-        }]
-        : []),
-    ],
-  });
-  const providerResult = result.providerAssistantReplay && !outputTruncated
-    ? { ...normalized, providerAssistantReplay: result.providerAssistantReplay }
-    : normalized;
-  if (!input.signal.aborted && !normalized.diagnostics.length &&
-      (normalized.toolCalls.length || (!canConcludeWithProse && normalized.visibleText?.trim()))) {
+  const providerResult = normalizeRuntimeV2ExecutionResponse(
+    result, protocolContent, visibleText, providerTools.length,
+  );
+  if (!input.signal.aborted && !providerResult.diagnostics.length &&
+      (providerResult.toolCalls.length || (!canConcludeWithProse && providerResult.visibleText?.trim()))) {
     void input.ports.context.contextBudgetRefresh?.afterResponse(state.config);
   }
   input.ports.logStoreEvent("runtime_v2_provider_normalized_shape", {
     turnId: input.command.run.turnId, runId: input.command.run.runId,
     mode: input.command.payload.mode,
-    toolNames: normalized.toolCalls.map((call) => call.name),
-    diagnosticCodes: normalized.diagnostics.map((item) => item.code),
+    toolNames: providerResult.toolCalls.map((call) => call.name),
+    diagnosticCodes: providerResult.diagnostics.map((item) => item.code),
     explicitActionMarkers: [...new Set(protocolContent.match(/<\/?(?:runtime-v2-tools|tool_call|function_call|tool_use|tool_code)\b/gi) || [])],
-    visibleTextChars: normalized.visibleText?.length || 0,
+    visibleTextChars: providerResult.visibleText?.length || 0,
   });
   return {
     ...providerResult,
     canConcludeWithProse,
     canReportPartial,
-    ...(carryReasoningFallback && normalized.toolCalls.length > 0 && !normalized.diagnostics.length
+    ...(carryReasoningFallback && providerResult.toolCalls.length > 0 && !providerResult.diagnostics.length
       ? { reasoningActionScope }
       : {}),
     ...(nextRequestReadBudget ? { nextRequestReadBudget } : {}),

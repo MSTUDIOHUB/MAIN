@@ -1,18 +1,15 @@
 import { EFFECT_OUTCOME_UNKNOWN, mayHaveDispatched, needsEffectDispatch, repeatsUncertainEffect, uncertainEffects, UNCERTAIN_EFFECT_NOTICE } from "./effectDispatch";
 import type { TurnAggregateV1 } from "./aggregate";
 import { parseRuntimeV2FinalizationPayload, runtimeV2TerminalProjection } from "./terminal";
-import { normalizeTurnApprovalCapabilities, normalizeTurnCapabilityRestrictions } from "../turnCapabilities";
+import { admissionDraft, observationDraft, type RuntimeV2Admission, type RuntimeV2Observation } from "./controllerEvents";
+export type { RuntimeV2Admission } from "./controllerEvents";
 import {
   RUNTIME_V2_EVENT_SCHEMA_VERSION,
-  type RuntimeV2AcceptanceEvidenceRequirementSlot,
   type RuntimeV2Command,
-  type RuntimeV2CompletionRequirement,
   type RuntimeV2Projection,
   type RuntimeV2ResultKind,
   type RuntimeV2RunIdentity,
-  type RuntimeV2Strategy,
   type RuntimeV2TerminalOutcome,
-  type RuntimeV2TurnIdentity,
 } from "./contracts";
 import { decideNextCommands, type RuntimeV2DecisionInput } from "./decision";
 import type { RuntimeV2Event, RuntimeV2EventDraft } from "./events";
@@ -50,25 +47,6 @@ interface RuntimeV2ControllerOptions {
   readonly providerRetryDeadlineAt?: () => number | undefined;
 }
 type RuntimeV2SoftSignal = Extract<RuntimeV2Event, { readonly type: "soft_signal.observed" }>["signal"];
-export interface RuntimeV2Admission {
-  readonly desktopValidationRequested?: true;
-  readonly workspaceInstructionContext?: string;
-  readonly knowledgeContext?: import("../knowledgeReferences").KnowledgeContextPacket;
-  readonly networkRead?: import("../networkRead").NetworkReadPolicy;
-  readonly turn: RuntimeV2TurnIdentity;
-  readonly run: RuntimeV2RunIdentity;
-  readonly strategy: RuntimeV2Strategy;
-  readonly objective: string;
-  readonly subagentRequirement?: TurnAggregateV1["subagentRequirement"];
-  readonly completionRequirement?: RuntimeV2CompletionRequirement;
-  readonly capabilityRestrictions?: readonly import("../turnCapabilities").TurnCapability[];
-  readonly approvalRequiredCapabilities?: readonly import("../turnCapabilities").TurnCapability[];
-  readonly constraints?: readonly string[];
-  readonly acceptanceCriteria?: readonly string[];
-  readonly acceptanceCriterionIds?: readonly string[];
-  readonly acceptanceEvidenceRequirements?: readonly RuntimeV2AcceptanceEvidenceRequirementSlot[];
-  readonly initialPhase?: "preparing" | "observing" | "planning" | "acting" | "validating" | "finalizing";
-}
 function asEvent<T extends RuntimeV2Event>(value: T): T { return value; }
 /** Thin command runner around the pure reducer. It writes `command.scheduled`
  * before every side effect and accepts results only through the same event
@@ -122,36 +100,7 @@ export class RuntimeV2Controller {
 
   async admit(input: RuntimeV2Admission): Promise<TurnAggregateV1> {
     if (this.aggregate) throw new Error("Runtime v2 Turn is already admitted.");
-    await this.apply(asEvent({
-      ...this.eventBase(),
-      type: "turn.admitted",
-      ...(typeof input.workspaceInstructionContext === "string" ? { workspaceInstructionContext: input.workspaceInstructionContext } : {}),
-      ...(input.knowledgeContext ? { knowledgeContext: input.knowledgeContext } : {}),
-      ...(input.networkRead ? { networkRead: input.networkRead } : {}),
-      turn: input.turn,
-      strategy: input.strategy,
-      objective: input.objective,
-      ...(input.desktopValidationRequested === true ? { desktopValidationRequested: true } : {}),
-      ...(input.subagentRequirement ? { subagentRequirement: input.subagentRequirement } : {}),
-      ...(input.completionRequirement ? { completionRequirement: input.completionRequirement } : {}),
-      ...(input.capabilityRestrictions !== undefined ? {
-        capabilityRestrictions: normalizeTurnCapabilityRestrictions(input.capabilityRestrictions),
-      } : {}),
-      ...(input.approvalRequiredCapabilities !== undefined ? {
-        approvalRequiredCapabilities: normalizeTurnApprovalCapabilities(input.approvalRequiredCapabilities),
-      } : {}),
-      constraints: input.constraints || [],
-      acceptanceCriteria: input.acceptanceCriteria || [],
-      ...(input.acceptanceCriterionIds
-        ? { acceptanceCriterionIds: input.acceptanceCriterionIds }
-        : {}),
-      ...(input.acceptanceEvidenceRequirements
-        ? {
-            acceptanceEvidenceRequirements:
-              input.acceptanceEvidenceRequirements,
-          }
-        : {}),
-    }));
+    await this.apply(this.rebasePortEvent(admissionDraft(input)));
     return this.startRun(
       input.run,
       input.initialPhase || (input.strategy === "plan" ? "planning" : "preparing"),
@@ -230,21 +179,10 @@ export class RuntimeV2Controller {
     return this.apply(asEvent({ ...this.eventBase(), type: "run.resumed", run: this.requireAggregate().run!.identity, requestId }));
   }
 
-  async recordObservation(input: { id: string; kind: "source" | "tool" | "validation" | "subagent" | "user"; target: string; version?: string | null; unityProjectFragment?: true }): Promise<TurnAggregateV1> {
+  async recordObservation(input: RuntimeV2Observation): Promise<TurnAggregateV1> {
     const state = this.requireAggregate();
     if (!state.run) throw new Error("Runtime v2 Run is not active.");
-    const next = await this.apply(asEvent({
-      ...this.eventBase(),
-      type: "observation.recorded",
-      run: state.run.identity,
-      ...(input.unityProjectFragment ? { unityProjectFragment: true } : {}),
-      evidence: {
-        id: input.id,
-        kind: input.kind,
-        target: input.target,
-        version: input.version || null,
-      },
-    }));
+    const next = await this.apply(this.rebasePortEvent(observationDraft(input, state.run.identity)));
     await this.publishMilestoneIfEligible(next.events[next.events.length - 1]);
     return next;
   }
