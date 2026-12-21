@@ -8,7 +8,7 @@ export function explicitWriteDirectory(prose: string): string | undefined {
   const roots = new Set<string>();
   for (const clause of prose.split(/[。！？；;\n]|\.(?=\s|$)/u)) {
     if (/^(?:if\b|for example\b|e\.g\.|例如|比如|如果|假设)/i.test(clause.trim())) continue;
-    const text = clause.trim().split(/[，,]/u).at(-1)?.trim() ?? "";
+    const text = clause.trim().split(/[，,]/u).pop()?.trim() ?? "";
     const match = /^(?:请\s*)?(?:只|仅)(?:能|允许|可)?\s*(?:改|修改|编辑|更新)\s*(\S+?)\s*(?:目录)?下(?:面)?的\s*(?:[\w#+.-]+(?:\s*(?:代码|文件|源码|脚本))?|代码|文件|源码|脚本)$/u.exec(text)
       ?? /^(?:please\s+)?only\s+(?:modify|edit|change|update)\s+(?:files|code|scripts)\s+(?:under|inside|in)\s+(\S+)$/i.exec(text);
     if (!match) continue;
