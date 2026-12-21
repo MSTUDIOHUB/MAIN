@@ -1415,6 +1415,47 @@ function validationReceipt(f, command, result = {}, cwd = ".") {
   });
 }
 
+test("a denied isolated probe never counts as a check or invalidates a current independent project pass", () => {
+  const denied = (f, tool = "run_isolated_test", extras = {}) => f.execute(tool, { command: "node probe.mjs" }, {
+    status: "blocked", failureKind: "not_authorized", effectKind: undefined, presentation: { toolName: tool, target: "node probe.mjs" }, ...extras,
+  });
+  const edited = (admission = {}) => {
+    const f = start(admission);
+    f.edit("src/mail.ts", hash("d"));
+    return f;
+  };
+  const f = edited();
+  validationReceipt(f, "npm test");
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), true);
+  denied(f);
+  const replay = runtime.replayRuntimeV2Events(f.state.events);
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(replay), true);
+  const facts = load("src/lib/runtime-v2/terminalFacts.ts");
+  const report = facts.deriveRuntimeV2TerminalAcceptanceFacts(replay);
+  assert.equal(report.automatedValidations.totalCount, 1);
+  assert.equal(report.isolatedTests.length, 0);
+  assert.match(facts.renderRuntimeV2AcceptanceSection(report, "zh"), /临时检查.*未执行/);
+  assert.match(facts.renderRuntimeV2AcceptanceSection(report, "en"), /isolated check.*not run/i);
+  f.edit("src/mail.ts", hash("e"), hash("d"));
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), false);
+  for (const [tool, extras] of [
+    ["run_command", {}], ["run_isolated_test", { status: "failed", failureKind: "execution_failed" }],
+    ["run_isolated_test", { receiptOrigin: "replayed" }], ["run_isolated_test", { effectKind: "external_operation" }],
+  ]) {
+    const g = edited();
+    validationReceipt(g, "npm test");
+    denied(g, tool, extras);
+    assert.equal(runtime.runtimeV2NaturalConclusionReady(g.state), false, tool);
+  }
+  const missing = edited();
+  denied(missing);
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(missing.state), false);
+  const interaction = edited({ acceptanceEvidenceRequirements: ["interaction"] });
+  validationReceipt(interaction, "npm run build");
+  denied(interaction);
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(interaction.state), false);
+});
+
 const commandOperation = { completionRequirement: { kind: "requested_operation", channel: "command" } };
 const commandSummary = state => load("src/lib/chat/turnValidationSummary.ts").turnValidationSummary(state, "zh");
 

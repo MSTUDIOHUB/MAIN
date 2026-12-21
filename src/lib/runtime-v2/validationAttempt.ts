@@ -16,6 +16,19 @@ export function hasRuntimeV2ValidationVerdict(
   return isRuntimeV2ValidationAttempt(event) && event.failureKind !== "protocol_invalid" && event.failureKind !== "not_authorized";
 }
 
+/** A rejected isolated preflight performed no test and produced no side
+ * effect. A failed process, a replay and an unknown effect are distinct. */
+export function isDeniedIsolatedProbe(event: {
+  readonly type: string; readonly receiptOrigin?: string;
+  readonly status?: string; readonly failureKind?: string; readonly effectKind?: string;
+  readonly presentation?: { readonly toolName?: string }; readonly evidence?: readonly unknown[];
+  readonly isolatedTest?: unknown;
+}): boolean {
+  return event.type === "tool.completed" && event.presentation?.toolName === "run_isolated_test" &&
+    event.status === "blocked" && event.failureKind === "not_authorized" && event.receiptOrigin !== "replayed" &&
+    !event.effectKind && !event.isolatedTest && event.evidence?.length === 0;
+}
+
 /** Isolated execution has its own narrow receipt. A replay or denied request
  * supplies neither a fresh diagnostic nor a project validation verdict. */
 export function isIsolatedTestAttempt<T extends {

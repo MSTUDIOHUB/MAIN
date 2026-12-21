@@ -204,6 +204,11 @@ export function renderRuntimeV2AcceptanceSection(
   }
 
   lines.push(...isolatedTestLines(facts.isolatedTests || [], language));
+  if (facts.deniedIsolatedProbes) {
+    lines.push(zh
+      ? `- 本轮有 ${facts.deniedIsolatedProbes} 次临时检查因权限预检受阻，未执行，未计入项目验证。`
+      : `- Permission checks blocked ${facts.deniedIsolatedProbes} isolated check request(s). They were not run or counted as project verification.`);
+  }
   const auto = facts.automatedValidations;
   const formatUnexecutedReason = (code: string) => {
     if (code === "pending_contract_targets") {

@@ -37,7 +37,7 @@ import {
   verifiedUnityConsoleRepair,
 } from "./unityCompilation";
 import { runtimeV2DeclaredUnityPlayModeSourceGaps, runtimeV2UnityPlayModeCovered, runtimeV2UnityPlayModeUnavailable } from "./unityPlayMode";
-import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
+import { isDeniedIsolatedProbe, isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import {
   deriveRuntimeV2ValidationBoundary,
   runtimeV2DeliveredWorkspacePaths,
@@ -90,6 +90,7 @@ export interface RuntimeV2TerminalAcceptanceFacts {
   readonly completedStepCount: number;
   readonly totalExecutableStepCount: number;
   readonly isolatedTests: readonly LocalCheck[];
+  readonly deniedIsolatedProbes?: number;
   readonly automatedValidations: {
     readonly totalCount: number;
     readonly standaloneNonzeroExitCount?: number;
@@ -516,6 +517,9 @@ export function deriveRuntimeV2TerminalAcceptanceCore(
     completedStepCount,
     totalExecutableStepCount,
     isolatedTests: isolatedTestHistory(aggregate),
+    deniedIsolatedProbes: aggregate.events.filter(event =>
+      event.type === "tool.completed" && isDeniedIsolatedProbe(event) && event.run.runId === aggregate.run?.identity.runId &&
+      event.run.attemptId === aggregate.run?.identity.attemptId).length,
     automatedValidations: {
       totalCount: allValidationAttempts.length,
       ...(standaloneNonzeroExitCount ? { standaloneNonzeroExitCount } : {}),
