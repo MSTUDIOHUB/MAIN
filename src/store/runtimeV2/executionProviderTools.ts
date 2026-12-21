@@ -338,7 +338,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     if (needsDelegationContract && definition.function.name === "spawn_subagent") {
       return { ...definition, function: { ...definition.function,
         description: definition.function.description +
-          " 仅委派写入时，先用 record_execution_contract 记录父任务的改动目标和验收方式。修改、删除或保留的文件都需已有源码版本依据。只读分工和父任务自行修改无需此步骤。",
+          " 委派写入前用 record_execution_contract 记录父任务的改动和验收方式。未列出的文件默认不可改，不必列为 preserve。只读分工和父任务自行修改无需此步骤。",
       } };
     }
     if (definition.function.name === TOOL_SEARCH_TOOL_NAME && !input.discovery) {

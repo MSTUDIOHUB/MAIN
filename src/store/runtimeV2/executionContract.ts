@@ -76,13 +76,14 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
           minItems: 1,
           maxItems: RUNTIME_V2_CONTRACT_LIMITS.changesMaxItems,
           description:
-            `Up to ${RUNTIME_V2_CONTRACT_LIMITS.changesMaxItems} planned change entries. Every modify, delete, or preserve target must already have versioned source evidence from this turn or carried over unchanged from an earlier turn in this session. Use operation="create" for new files.`,
+            `Up to ${RUNTIME_V2_CONTRACT_LIMITS.changesMaxItems} entries. Omitted files cannot be edited. List actual changes, not files merely used by checks. Modify, delete and preserve require versioned source evidence from this turn or carried over unchanged. Use create for new files.`,
           items: {
             type: "object",
             properties: {
               operation: {
                 type: "string",
                 enum: ["modify", "create", "delete", "preserve"],
+                description: "Use preserve only for a versioned whole file explicitly reviewed to remain unchanged.",
               },
               targets: {
                 type: "array",
@@ -90,7 +91,7 @@ export const RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL: ToolDefinition = {
                 maxItems: RUNTIME_V2_CONTRACT_LIMITS.changeTargetsMaxItems,
                 items: { type: "string", maxLength: RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars },
                 description:
-                  `1-${RUNTIME_V2_CONTRACT_LIMITS.changeTargetsMaxItems} exact workspace-relative files (each max ${RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars} chars). Use one operation per file. Preserve leaves the entire file unchanged. For edits, put API constraints in the modify description.`,
+                  `1-${RUNTIME_V2_CONTRACT_LIMITS.changeTargetsMaxItems} exact workspace-relative files (each max ${RUNTIME_V2_CONTRACT_LIMITS.targetMaxChars} chars). One operation per file. Put API constraints in the modify description.`,
               },
               change: {
                 type: "string",
