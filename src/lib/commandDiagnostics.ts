@@ -124,6 +124,6 @@ export function diagnosticWindow(text: string, request: NonNullable<ReturnType<t
   if (end < text.length && /[\uDC00-\uDFFF]/.test(text[end])) end--;
   const excerpt = text.slice(start, end);
   const header = ["Retained " + stream + " UTF16[" + start + "," + end + ")/" + text.length,
-    partial && "capture has gaps", end < text.length && "next offset=" + end].filter(Boolean).join(", ");
+    partial && "capture has gaps (original length unknown)", end < text.length && "next offset=" + end].filter(Boolean).join(", ");
   return { content: header + "\n" + excerpt, excerpt };
 }

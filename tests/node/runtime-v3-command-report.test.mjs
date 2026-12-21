@@ -72,6 +72,13 @@ for (const shell of [false, true]) test((shell ? "shell" : "validation") +
     result.resultReason, result.finalMarkdown, "en"));
   assert.ok(text.includes(report));
   assert.equal(text.split(report).length, 2);
+  if (!shell) {
+    assert.match(text, /1 of 1 automated checks returned a non-zero exit code/);
+    assert.doesNotMatch(text, /0 failed at current boundary/);
+    const zh = buildRuntimeV2FinalProjection(restored, "final", "partial", "命令未通过", report, "zh");
+    assert.match(zh.markdown, /本轮共执行 1 次自动检查，其中 1 次返回非零退出码/);
+    assert.doesNotMatch(zh.markdown, /未通过 0 次/);
+  }
   f.tool("read_file", "succeeded", [], { effectKind: "observation" });
   assert.equal(decide(f.state), null, "do not reuse prose after another observation");
   f.reply({ diagnostics: [{ code: "output_truncated" }] });

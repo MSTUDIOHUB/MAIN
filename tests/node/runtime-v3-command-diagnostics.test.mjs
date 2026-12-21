@@ -62,9 +62,12 @@ test("literal search and paging have a strict argument boundary and stable UTF-1
   assert.equal(diagnosticWindow(text, diagnosticRequest({ ...args, query: ".*" }), true, 250).excerpt, "");
   const hit = diagnosticWindow(text, diagnosticRequest({ ...args, query: "[abc]" }), true, 250);
   assert.match(hit.content, /capture has gaps/);
+  assert.match(hit.content, /original length unknown/);
+  assert.ok(hit.content.length <= 250);
   assert.match(hit.excerpt, /\[abc\]/);
   const first = diagnosticWindow(text, diagnosticRequest(args), false, 191);
   assert.equal(first.excerpt.length, 30);
+  assert.doesNotMatch(first.content, /original length unknown/);
   assert.match(first.content, /next offset=30/);
   const next = diagnosticWindow(text, diagnosticRequest({ ...args, offset: 30 }), false, 191);
   assert.equal(first.excerpt + next.excerpt, text.slice(0, 61));

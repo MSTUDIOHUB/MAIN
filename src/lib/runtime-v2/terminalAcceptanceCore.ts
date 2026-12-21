@@ -92,6 +92,7 @@ export interface RuntimeV2TerminalAcceptanceFacts {
   readonly isolatedTests: readonly LocalCheck[];
   readonly automatedValidations: {
     readonly totalCount: number;
+    readonly standaloneNonzeroExitCount?: number;
     readonly currentPassedCount: number;
     readonly currentFailedCount: number;
     readonly requiredCount: number;
@@ -485,6 +486,13 @@ export function deriveRuntimeV2TerminalAcceptanceCore(
 
   const playModeChecks = contractChecks.filter((_, index) => executionContract?.validations[index]?.kind === "unity_playmode");
   const requirement = aggregate.objective?.completionRequirement;
+  // A command-only request can have real exits without any file versions
+  // to validate. Do not promote them into post-change acceptance evidence.
+  const standaloneNonzeroExitCount = requirement?.kind === "requested_operation" && requirement.channel === "command" &&
+    !hasApprovedWorkPlan && !hasExecutionContract && !rawMutationReceipts.length
+    ? allValidationAttempts.filter(event => !event.passed && event.failureKind === "execution_failed" &&
+      event.failureReasonCode === "command_exit_nonzero").length
+    : 0;
   const consoleRepair = !!requirement && isRuntimeV2EditorDiagnosticRepair(aggregate);
   const verifiedRepair = consoleRepair ? verifiedUnityConsoleRepair(aggregate) : undefined;
   const playModeAttempts = currentPlayModeAttempts(aggregate, currentValidations);
@@ -510,6 +518,7 @@ export function deriveRuntimeV2TerminalAcceptanceCore(
     isolatedTests: isolatedTestHistory(aggregate),
     automatedValidations: {
       totalCount: allValidationAttempts.length,
+      ...(standaloneNonzeroExitCount ? { standaloneNonzeroExitCount } : {}),
       currentPassedCount: currentPassed.length,
       currentFailedCount: currentFailed.length,
       requiredCount,

@@ -221,7 +221,11 @@ export function renderRuntimeV2AcceptanceSection(
       : "- Document verification: Complete readbacks matched the latest written versions of all delivered documents.");
   }
   if (auto.totalCount > 0) {
-    if (auto.requiredCount > 0) {
+    if (auto.standaloneNonzeroExitCount && auto.requiredCount === 0) {
+      lines.push(zh
+        ? `- 本轮共执行 ${auto.totalCount} 次自动检查，其中 ${auto.standaloneNonzeroExitCount} 次返回非零退出码。`
+        : `- ${auto.standaloneNonzeroExitCount} of ${auto.totalCount} automated checks returned a non-zero exit code.`);
+    } else if (auto.requiredCount > 0) {
       lines.push(
         zh
           ? `- 最新修改后的自动验证：必选检查 ${auto.passedRequiredCount}/${auto.requiredCount} 通过（当前边界通过 ${auto.currentPassedCount} 次，未通过 ${auto.currentFailedCount} 次，累计执行 ${auto.totalCount} 次）。`
