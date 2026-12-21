@@ -571,7 +571,12 @@ export function verifiedUnityConsoleRepair(state: TurnAggregateV1) {
 export function unityCompilationMessage(result: UnityCompilationResult): string {
   const diagnostics = result.diagnostics?.map(diagnostic =>
     `${diagnostic.file ? `${diagnostic.file}:${diagnostic.line}:${diagnostic.column} ` : ""}${diagnostic.code} ${diagnostic.message}`.trim()) ?? [];
-  return [result.message, ...diagnostics].filter(Boolean).join("\n");
+  const count = result.errorCount;
+  const gap = count !== undefined && count > diagnostics.length
+    ? "Showing " + diagnostics.length + " of " + count + " reported errors. Additional diagnostics unavailable."
+    : count === undefined && diagnostics.length >= 12
+      ? "Diagnostic limit reached. Further errors may be omitted." : "";
+  return [result.message, gap, ...diagnostics].filter(Boolean).join("\n");
 }
 
 function unityFragmentBlocksAcceptance(aggregate: TurnAggregateV1): boolean {

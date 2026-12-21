@@ -87,7 +87,7 @@ export function newUnityMcpDiagnostics(input: {
       column: Number(csharp?.[3] || 0), code: csharp?.[4] || "SHADER_IMPORT",
       message: (csharp?.[5] || shader?.[2] || "").slice(0, 320),
     }];
-  }).slice(0, 12);
+  });
 }
 
 export async function observeBoundUnityMcpDiagnostics(input: {
@@ -236,7 +236,7 @@ export async function observeBoundUnityMcpDiagnostics(input: {
   const receipt = { kind, editor: "connected" as const, editorInstanceId: server.instanceId, editorVersion: server.editorVersion,
     targets: afterFiles };
   if (compilerFailed === false) return { ...receipt, status: "passed", errorCount: 0 };
-  return diagnostics.length || compilerFailed === true ? { ...receipt, status: "failed", diagnostics, errorCount: Math.max(1, diagnostics.length),
+  return diagnostics.length || compilerFailed === true ? { ...receipt, status: "failed", diagnostics: diagnostics.slice(0, 12), errorCount: Math.max(1, diagnostics.length),
     ...(diagnostics.length ? {} : { message: "The bound Editor compiler reported errors. Inspect the existing diagnostic scope." }) } : {
     ...receipt, status: "unavailable",
     message: `${kind === "csharp" ? "UNITY_COMPILE_VERDICT_UNAVAILABLE" : "UNITY_SHADER_IMPORT_UNVERIFIED"}: the bound Editor refreshed without a conclusive check.`,

@@ -16,6 +16,21 @@ const { createRuntimeV2PlanReviewCommit, toRuntimeV2WorkPlanReference } = load("
 const turn = { workspaceKey: "/fixture", sessionKey: "/fixture:1", sessionEpoch: "epoch", clientSubmissionId: "submit", turnId: "turn" };
 const run = { sessionKey: turn.sessionKey, sessionEpoch: turn.sessionEpoch, turnId: turn.turnId, runId: "run", parentRunId: null, attemptId: "run" };
 const target = "Assets/Fix.cs";
+test("compiler gaps stay explicit for native and editor reports without granting complete evidence", () => {
+  const { unityCompilationMessage, hasCompleteUnityDiagnostics } = load("src/lib/runtime-v2/unityCompilation.ts");
+  const { newUnityMcpDiagnostics } = load("src/store/runtimeV2/executionUnityMcpDiagnostics.ts");
+  const all = newUnityMcpDiagnostics({ before: [], kind: "csharp", workspace: "/fixture", targets: [target],
+    after: Array.from({length: 15}, (_, n) => ({ type: "Error", file: target, line: n + 2,
+      message: target + "(" + (n + 2) + ",1): error CS1002: syntax" })) });
+  assert.equal(all.length, 15);
+  const report = { status: "failed", diagnostics: all.slice(0, 12), errorCount: all.length };
+  assert.match(unityCompilationMessage(report), /Showing 12 of 15/);
+  assert.equal(hasCompleteUnityDiagnostics(report), false);
+  assert.match(unityCompilationMessage({ ...report, errorCount: undefined }), /may be omitted/);
+  assert.equal(hasCompleteUnityDiagnostics({ ...report, errorCount: 12 }), true);
+  assert.doesNotMatch(unityCompilationMessage({ ...report, errorCount: 12 }), /Showing|omitted/);
+});
+
 const version = `sha256-${"a".repeat(64)}`;
 const compile = "unity recompile --project-path . --format json --timeout 30 --non-interactive";
 const build = "dotnet build Fixture.csproj -nologo -v q";
