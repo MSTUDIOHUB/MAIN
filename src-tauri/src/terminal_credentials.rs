@@ -113,7 +113,7 @@ pub fn unsafe_command_record(line: &[u8]) -> bool {
     }
     if !line
         .iter()
-        .any(|b| matches!(b, b':' | b'=' | b'\\' | b'-' | b'\x1b'))
+        .any(|b| matches!(b, b':' | b'=' | b'\\' | b'-' | b'\x1b' | b'B' | b'b'))
     {
         return false;
     }
@@ -121,7 +121,8 @@ pub fn unsafe_command_record(line: &[u8]) -> bool {
     let pattern = CONTINUED.get_or_init(|| Regex::new(concat!(
         r#"(?i-u)-----BEGIN [^\r\n]*PRIVATE KEY-----"#,
         r#"|(?:(?:authorization|cookie|api[_-]?key|password|passwd|secret|token|private[_-]?key)["']?\s*[:=]\s*"#,
-        r#"|--?(?:api[_-]?key|password|passwd|secret|(?:access[_-]?|refresh[_-]?)?token)\s+)"#,
+        r#"|--?(?:api[_-]?key|password|passwd|secret|(?:access[_-]?|refresh[_-]?)?token)\s+"#,
+        r#"|\bbearer(?:\s+|$))"#,
         // A quoted value must have a closing, unescaped quote on this line.
         // A header, CLI flag or YAML block on its own may introduce a secret
         // on the next line, even if the two lines end up in different windows.

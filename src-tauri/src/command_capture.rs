@@ -82,6 +82,30 @@ impl Overflow {
     }
 }
 
+// After the line limit we can still safely discard a continuing opaque
+// value. Another field or escape can introduce a multiline credential whose
+// label would be discarded. Drain the pipe in either case, without retaining
+// a second copy of the line or letting the writer block.
+fn discard_continuation(reader: &mut impl BufRead, prefix: &[u8]) -> std::io::Result<bool> {
+    let atom = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    // Look back past the longest standalone credential flag. A cut inside a
+    // new word at the seam is not enough to establish a safe continuation.
+    let mut simple = prefix.iter().rev().take(32).all(atom);
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(simple);
+        }
+        let newline = buf.iter().position(|&b| b == b'\n');
+        let end = newline.unwrap_or(buf.len());
+        simple = simple && buf[..end].iter().all(atom);
+        reader.consume(end + usize::from(newline.is_some()));
+        if newline.is_some() {
+            return Ok(simple);
+        }
+    }
+}
+
 pub(super) fn read(reader: impl Read) -> CapturedPipe {
     let mut reader = BufReader::new(reader);
     let mut prefix = Vec::new();
@@ -109,9 +133,14 @@ pub(super) fn read(reader: impl Read) -> CapturedPipe {
         if count > LIMIT {
             // Drain pathological lines without allocating in proportion to
             // their length. A cut through an unknown secret is not recoverable.
-            if !line.ends_with(b"\n") && reader.skip_until(b'\n').is_err() {
-                truncated = true;
-                break;
+            if !line.ends_with(b"\n") {
+                match discard_continuation(&mut reader, &line) {
+                    Ok(simple) => unsafe_stream |= !simple,
+                    Err(_) => {
+                        unsafe_stream = true;
+                        break;
+                    }
+                }
             }
             line.clear();
             line.extend_from_slice(GAP);
@@ -227,6 +256,32 @@ mod tests {
         assert!(!safe.truncated);
         assert!(safe.text.ends_with("error: proof\n"));
         assert!(!safe.text.contains("demo") && !safe.text.contains("value"));
+    }
+
+    #[test]
+    fn also_checks_discarded_suffixes_and_standalone_authorization_schemes() {
+        for input in [
+            format!("{} API_KEY=\nfake-value\n", "x".repeat(LIMIT + 80)),
+            format!("{} API_KEY=\nfake-value\n", "x".repeat(LIMIT - 4)),
+            format!(
+                "{} password=\"{}\nfake-value\n",
+                "x".repeat(LIMIT + 2),
+                "x".repeat(LIMIT + 3)
+            ),
+            format!(
+                "{}Bearer\nerror: fake-value\n{}",
+                "row\n".repeat(240_000),
+                "row\n".repeat(150_000)
+            ),
+        ] {
+            let capture = read(Cursor::new(input));
+            assert!(capture.truncated && !capture.text.contains("fake-value"));
+        }
+        let simple = read(Cursor::new(format!(
+            "{}\nerror: after long line\n",
+            "x".repeat(LIMIT * 3)
+        )));
+        assert!(simple.truncated && simple.text.ends_with("error: after long line\n"));
     }
 
     #[test]
