@@ -6,6 +6,7 @@ import {
   type RuntimeV2Event,
   type TurnAggregateV1,
 } from "../../lib/runtime-v2";
+import { isRuntimeV2FileVersion } from "../../lib/runtime-v2/validationReceipt";
 import { upsertRuntimeV2ContextAnchor } from "./executionProviderAnchors";
 import type { RuntimeV2ChildResult, RuntimeV2LiveExecutionState } from "./executionTypes";
 
@@ -37,7 +38,16 @@ export function recordRuntimeV2JoinedChildAnchor(
   const deliveredIds = new Set(result.evidence.map(item => item.id).filter(id => !proposed || cited.has(id)));
   const evidenceIds = [...deliveredIds];
   const status = `Status: ${result.status} (${job.accessMode === "write" ? "implementation" : "read-only report"})`;
-  const header = [`Handle: ${runtimeV2SubagentModelHandle(job)}`, status];
+  // Children describe their staging view. Only the parent publishes
+  // mutation receipts, after writeback and readback. Replay the same fact.
+  const written = job.taskKind === "implement" && job.accessMode === "write" &&
+    result.status === "completed" && !result.stagedMutations?.length
+    ? result.evidence.filter(item => deliveredIds.has(item.id) && item.kind === "mutation" &&
+      isRuntimeV2FileVersion(item.version)).map(item => item.target) : [];
+  const receipt = written.length
+    ? `Parent verified the workspace change at join (${job.implementationOperation}): ${JSON.stringify(written)}.`
+    : "";
+  const header = [`Handle: ${runtimeV2SubagentModelHandle(job)}`, status, receipt].filter(Boolean);
   if (proposed && !evidenceIds.length) {
     return { contextEntryId, evidenceIds, delivered: false, citationPrefix: undefined, toolContent: header.join("\n") };
   }
@@ -65,13 +75,15 @@ export function recordRuntimeV2JoinedChildAnchor(
     : "";
   const details = [
     ...(!citationPrefix ? [`Evidence ids: ${evidenceIds.join(", ") || "none"}`] : []),
-    ...(!proposed && !(reportOnly && citationPrefix) ? [`Report: ${result.summary}`] : []),
+    ...(!proposed && !(reportOnly && citationPrefix)
+      ? [`${receipt ? "Child report before join" : "Report"}: ${result.summary}`] : []),
     ...(lines.length ? ["Findings:", ...lines] : []),
     citation,
   ].filter(Boolean);
   const content = [
     `Scope: ${job.scopeKey} (${job.allowedPaths.join(", ")})`,
     status,
+    receipt,
     ...details,
     reportOnly && lines.length
       ? "Verify material findings with available read-only tools as needed. Give exact locations, severity and evidence for confirmed issues. Identify uncertainty and describe possible changes as recommendations."

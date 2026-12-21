@@ -103,6 +103,15 @@ async function checkWriterFailure(t, failureAt) {
   assert.equal(replay.subagents[1].report, null);
   assert.match(replay.subagents[1].summary, /复核|核对/);
   assert.doesNotMatch(JSON.stringify([events, live.messages]), /private device details|工作区未因该事务改变/);
+  const { runtimeV2ChildHistoryRestorer } = load("src/store/runtimeV2/executionSubagentHandoff.ts");
+  const restored = createRuntimeV2LiveExecutionState();
+  replay.events.forEach(runtimeV2ChildHistoryRestorer(restored, replay));
+  for (const history of [live, restored]) {
+    const anchors = history.messages.filter(m => m.role === "system").map(m => m.content).join("\n");
+    assert.match(anchors, /Parent verified the workspace change at join.*a\.js/);
+    assert.match(anchors, /Child report before join/);
+    assert.doesNotMatch(anchors, /Parent verified the workspace change at join.*b\.js/);
+  }
   assert.equal(live.childWriteScopes.size, 0);
   assert.equal(live.childRuns.size, 0);
 }
