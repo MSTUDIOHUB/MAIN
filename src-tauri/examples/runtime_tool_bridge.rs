@@ -490,7 +490,9 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
                 )?))
             }
         }
-        cmd @ ("save_project_session"
+        cmd @ ("store_command_diagnostic"
+        | "read_command_diagnostic"
+        | "save_project_session"
         | "load_project_session"
         | "load_project_session_meta"
         | "list_project_sessions") => {
@@ -507,6 +509,18 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
             let store = SessionStore::open(database_path)
                 .map_err(|e| serde_json::to_string(&e).unwrap_or_else(|_| e.to_string()))?;
             let project = root.to_string_lossy().to_string();
+            if matches!(cmd, "store_command_diagnostic" | "read_command_diagnostic") {
+                let owner: tauri_app_lib::session_store::diagnostics::DiagnosticOwner =
+                    serde_json::from_value(args["owner"].clone()).map_err(|e| e.to_string())?;
+                let key = SessionKey { workspace: project, session_id: owner.session_id.clone() };
+                if cmd == "store_command_diagnostic" {
+                    let body = serde_json::from_value(args["body"].clone()).map_err(|e| e.to_string())?;
+                    store.store_command_diagnostic(&key, &owner, body).map_err(|e| e.to_string())?;
+                    return Ok(Value::Null);
+                }
+                return store.read_command_diagnostic(&key, &owner, args["stream"].as_str().unwrap_or_default(),
+                    args["fullAccess"].as_bool().unwrap_or(false)).map(Value::String).map_err(|e| e.to_string());
+            }
             if cmd == "list_project_sessions" {
                 let rows = store
                     .list_session_snapshots(&project)

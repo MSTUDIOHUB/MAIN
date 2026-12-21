@@ -22,6 +22,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use walkdir::WalkDir;
 
+use crate::session_store::diagnostics::{DiagnosticBody, DiagnosticOwner};
 use crate::network_guard::{
     is_explicit_local_network_url, AuthorizedNetworkTarget, NetworkGrant, NetworkGuardError,
 };
@@ -5991,6 +5992,35 @@ fn rebuild_project_sessions_index(app: AppHandle, workspace: String) -> Result<V
     let store = open_project_session_store(&app)?;
     import_legacy_project_sessions_if_needed(&app, &store, &workspace)?;
     list_sqlite_project_sessions(&store, &workspace)
+}
+
+#[tauri::command]
+async fn store_command_diagnostic(
+    app: AppHandle,
+    workspace: String,
+    owner: DiagnosticOwner,
+    body: DiagnosticBody,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let key = project_session_key(&workspace, owner.session_id.clone());
+        open_project_session_store(&app)?.store_command_diagnostic(&key, &owner, body)
+            .map_err(project_session_store_error)
+    }).await.map_err(|_| "Command detail storage unavailable".to_string())?
+}
+
+#[tauri::command]
+async fn read_command_diagnostic(
+    app: AppHandle,
+    workspace: String,
+    owner: DiagnosticOwner,
+    stream: String,
+    full_access: bool,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let key = project_session_key(&workspace, owner.session_id.clone());
+        open_project_session_store(&app)?.read_command_diagnostic(&key, &owner, &stream, full_access)
+            .map_err(project_session_store_error)
+    }).await.map_err(|_| "Command details unavailable".to_string())?
 }
 
 #[tauri::command]
@@ -14715,6 +14745,20 @@ pub fn run() {
                 - tauri_plugin_window_state::StateFlags::VISIBLE)
             .build())
         .setup(move |app| {
+            if let Ok(data) = app.path().app_data_dir() {
+                let database = data.join("sessions").join("session-store.sqlite3");
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        let path = database.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            if path.is_file() {
+                                let _ = SessionStore::open(path).and_then(|db| db.expire_command_diagnostics());
+                            }
+                        }).await;
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }
+                });
+            }
             if let Ok(cache) = app.path().app_cache_dir() {
                 tauri::async_runtime::spawn_blocking(move || isolated_test::recover(&cache));
             }
@@ -14896,6 +14940,8 @@ pub fn run() {
             list_project_sessions,
             rebuild_project_sessions_index,
             save_project_session,
+            store_command_diagnostic,
+            read_command_diagnostic,
             load_project_session,
             load_project_session_meta,
             load_project_session_page,
