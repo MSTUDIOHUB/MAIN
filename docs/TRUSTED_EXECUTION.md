@@ -77,7 +77,11 @@ Shell 在规则匹配前解析整条命令及每个 segment。无工作区上下
 
 一次性命令的结构化结果包括 command、success、exit code、stdout、stderr、timed out、duration，以及 stdout/stderr 各自的 truncation 标志。受信任 Shell 默认分别保留最多 1 MiB stdout 和 1 MiB stderr，任一流被截断都必须独立标记。
 
-Unix 下命令在独立进程组中运行。超时时 Rust 终止完整进程组并 wait/reap 主进程。内置 `run_command` 也对输出做上限控制，并把开发服务器、watch 等长驻命令引导到 PTY。
+Unix 下命令在独立进程组中运行。超时时 Rust 终止完整进程组并 wait/reap 主进程。内置 `run_command` 拒绝开发服务器、watch 等长驻命令。反馈只能引用当前可用的工具，不能引导模型调用未提供的终端。
+
+[普通命令采集](../src-tauri/src/command_capture.rs)按输出流保留完整行。超限时优先保留开头、部分诊断及其后续行、结尾，并标出缺口。无法安全保留的超长单行可以整行舍弃。采集阶段遮盖可识别的凭据，遇到无法安全分段的敏感记录可拒绝返回整条流。专用检查继续使用其原有精确输出和版本校验。
+
+对于较长的失败输出，模型可以从短预览取得结果编号，再通过 [`read_command_output`](../src/store/runtimeV2/executionCommandDiagnostics.ts) 按流、字面量和 UTF-16 偏移查询保留的部分。身份由运行时从当前会话、回合、主运行及对应命令回执中解析。读取前后复核权限。读取正文不授予源码可见范围或写入权，不改变命令退出状态和验证结论。相同内容不能靠更换编号重复计入新进展。保存范围和清理时间见[会话持久化](SESSION_PERSISTENCE.md#失败命令的短期记录)。
 
 命令非零退出、超时或 MCP permission failure 都是操作级证据。MCP 权限拒绝保留为 `success=false, resultKind=blocked` 的结构化结果和 Trace。TypeScript 必须把它纳入恢复或 `completed(resultKind=error|partial|blocked)`，不能创建应用级 `run.failed`。
 
