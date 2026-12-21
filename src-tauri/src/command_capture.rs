@@ -209,6 +209,27 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_quoted_and_cli_values_cannot_expose_their_next_line() {
+        for stream in [
+            "API_KEY=\"start\nprivate-suffix\"\n",
+            "--password 'first\nprivate-suffix'\n",
+            "--accessToken\nprivate-suffix\n",
+            "--token \"escaped\\\"quote\r\nprivate-suffix\"\r\n",
+            "Authorization: Bearer \"first\nprivate-suffix\"\n",
+            "client_secret: |-\n  private-suffix\n",
+        ] {
+            let result = read(stream.as_bytes());
+            assert_eq!(result.text, WITHHELD);
+            assert!(result.truncated);
+        }
+        let safe =
+            read(b"API_KEY=\"safe\\\"value\"\n--refresh-token demo\nerror: proof\n".as_slice());
+        assert!(!safe.truncated);
+        assert!(safe.text.ends_with("error: proof\n"));
+        assert!(!safe.text.contains("demo") && !safe.text.contains("value"));
+    }
+
+    #[test]
     fn never_keeps_partial_credentials_across_reads_gaps_or_huge_lines() {
         let input = format!("{}--accessToken private-alpha\n{}error: API_KEY=private-beta\n{}password={}\nactual failure\n",
             " ".repeat(8184), "a\n".repeat(550_000), "b\n".repeat(200_000), "private-gamma".repeat(90_000));

@@ -120,8 +120,13 @@ pub fn unsafe_command_record(line: &[u8]) -> bool {
     static CONTINUED: OnceLock<regex::bytes::Regex> = OnceLock::new();
     let pattern = CONTINUED.get_or_init(|| Regex::new(concat!(
         r#"(?i-u)-----BEGIN [^\r\n]*PRIVATE KEY-----"#,
-        r#"|(?:authorization|cookie|api[_-]?key|password|passwd|secret|token|private[_-]?key)["']?\s*[:=]\s*"#,
-        r#"(?:["']?(?:bearer|basic)?\s*|[^\r\n]*\\\s*)$"#,
+        r#"|(?:(?:authorization|cookie|api[_-]?key|password|passwd|secret|token|private[_-]?key)["']?\s*[:=]\s*"#,
+        r#"|--?(?:api[_-]?key|password|passwd|secret|(?:access[_-]?|refresh[_-]?)?token)\s+)"#,
+        // A quoted value must have a closing, unescaped quote on this line.
+        // A header, CLI flag or YAML block on its own may introduce a secret
+        // on the next line, even if the two lines end up in different windows.
+        r#"(?:["']?(?:bearer|basic)?\s*|[>|][-+]?\s*|[^\r\n]*\\\s*"#,
+        r#"|(?:(?:bearer|basic)\s+)?(?:"(?:[^"\\\r\n]|\\[^\r\n])*|'(?:[^'\\\r\n]|\\[^\r\n])*)\r?\n?)$"#,
     )).expect("valid continued credential pattern"));
     pattern.is_match(&control_pattern().replace_all(line, b"".as_slice()))
 }
@@ -133,7 +138,7 @@ pub fn redact_command(value: &str) -> String {
     static SECRET: OnceLock<regex::Regex> = OnceLock::new();
     let pattern = SECRET.get_or_init(|| regex::Regex::new(concat!(
         r#"(?im)(?P<label>\b(?:authorization|proxy-authorization|set-cookie|cookie|(?:[a-z0-9]+[_-])*(?:api[_-]?key|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key))\b["']?\s*[:=]\s*"#,
-        r#"|--?(?:api[_-]?key|password|passwd|secret|token)\s+|\bBearer\s+)"#,
+        r#"|--?(?:api[_-]?key|password|passwd|secret|(?:access[_-]?|refresh[_-]?)?token)\s+|\bBearer\s+)"#,
         r#"[^\r\n]+|\b(?:sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9_]{16,}|github_pat_[a-z0-9_]{16,})\b"#,
         r#"|[a-z][a-z0-9+.-]*://[^\s/@]+:[^\s/@]+@"#,
     )).expect("valid command credential pattern"));
