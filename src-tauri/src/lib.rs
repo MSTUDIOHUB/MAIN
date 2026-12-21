@@ -72,6 +72,7 @@ pub use source_navigation::read_source_navigation_for_harness;
 mod system_memory;
 pub mod task_graph;
 mod terminal_credentials;
+mod command_capture;
 pub mod trusted_execution;
 #[doc(hidden)]
 pub mod isolated_test;
@@ -2853,7 +2854,7 @@ fn run_shell_command_with_access(
             .map_err(|error| terminal_credentials::redact(&error).into_owned());
     }
     let report_checks = unity_editor::batch_report_expectations(workspace, prepared.working_directory(), prepared.inspection());
-    let mut output = capture_command_output(process, trimmed, input, timeout)?;
+    let mut output = capture_process_output(process, trimmed, input, timeout, None, COMMAND_OUTPUT_LIMIT_BYTES, true)?;
     if output.success {
         output.unity_test_reports = unity_editor::verify_batch_reports(workspace, report_checks);
     }
@@ -2861,7 +2862,7 @@ fn run_shell_command_with_access(
 }
 
 fn redact_terminal_command_output(mut output: TerminalCommandOutput) -> TerminalCommandOutput {
-    output.command = terminal_credentials::redact(&output.command).into_owned();
+    output.command = terminal_credentials::redact_command(&output.command);
     output.stdout = terminal_credentials::redact(&output.stdout).into_owned();
     output.stderr = terminal_credentials::redact(&output.stderr).into_owned();
     output
@@ -2887,12 +2888,24 @@ fn capture_command_output_with_cancel(
 }
 
 fn capture_command_output_with_limit(
+    process: ProcessCommand,
+    command: &str,
+    input: Option<String>,
+    timeout: Duration,
+    canceled: Option<&std::sync::atomic::AtomicBool>,
+    stdout_limit: usize,
+) -> Result<TerminalCommandOutput, String> {
+    capture_process_output(process, command, input, timeout, canceled, stdout_limit, false)
+}
+
+fn capture_process_output(
     mut process: ProcessCommand,
     command: &str,
     input: Option<String>,
     timeout: Duration,
     canceled: Option<&std::sync::atomic::AtomicBool>,
     stdout_limit: usize,
+    diagnostic_windows: bool,
 ) -> Result<TerminalCommandOutput, String> {
     let is_canceled = || canceled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
     if is_canceled() {
@@ -2908,11 +2921,17 @@ fn capture_command_output_with_limit(
     let stdout_handle = child
         .stdout
         .take()
-        .map(|stdout| thread::spawn(move || read_limited_pipe(stdout, stdout_limit)));
+        .map(|stdout| thread::spawn(move || {
+            if diagnostic_windows { command_capture::read(stdout) }
+            else { read_limited_pipe(stdout, stdout_limit) }
+        }));
     let stderr_handle = child
         .stderr
         .take()
-        .map(|stderr| thread::spawn(move || read_limited_pipe(stderr, COMMAND_OUTPUT_LIMIT_BYTES)));
+        .map(|stderr| thread::spawn(move || {
+            if diagnostic_windows { command_capture::read(stderr) }
+            else { read_limited_pipe(stderr, COMMAND_OUTPUT_LIMIT_BYTES) }
+        }));
 
     if let Some(stdin) = child.stdin.as_mut() {
         if let Some(payload) = input.as_ref() {

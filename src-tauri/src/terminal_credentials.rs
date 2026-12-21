@@ -105,6 +105,26 @@ pub fn redact(value: &str) -> Cow<'_, str> {
     }
 }
 
+/// Ordinary commands can echo credentials other than Unity arguments. Match
+/// in visible text before any model window or persistent excerpt is made.
+/// Avoid rewriting terminal controls unless the record is sensitive.
+pub fn redact_command(value: &str) -> String {
+    static SECRET: OnceLock<regex::Regex> = OnceLock::new();
+    let pattern = SECRET.get_or_init(|| regex::Regex::new(concat!(
+        r#"(?im)(?P<label>\b(?:authorization|proxy-authorization|set-cookie|cookie|(?:[a-z0-9]+[_-])*(?:api[_-]?key|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key))\b["']?\s*[:=]\s*"#,
+        r#"|--?(?:api[_-]?key|password|passwd|secret|token)\s+|\bBearer\s+)"#,
+        r#"(?:\[REDACTED\]|[^\r\n]+)|\b(?:sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9_]{16,}|github_pat_[a-z0-9_]{16,})\b"#,
+        r#"|[a-z][a-z0-9+.-]*://[^\s/@]+:[^\s/@]+@"#,
+    )).expect("valid command credential pattern"));
+    let legacy = redact(value);
+    let visible = control_pattern().replace_all(legacy.as_bytes(), b"".as_slice());
+    let visible = String::from_utf8_lossy(&visible);
+    match pattern.replace_all(&visible, "$label[REDACTED]") {
+        Cow::Borrowed(_) => legacy.into_owned(),
+        Cow::Owned(clean) => clean,
+    }
+}
+
 /// Historic debug lines can include verbatim echoes of a token first seen in
 /// a process listing. Learn and replace exact values inside this log only.
 pub fn redact_history(value: &str) -> Cow<'_, str> {
@@ -157,6 +177,16 @@ mod tests {
         );
         assert_eq!(redact(input), expected);
         assert_eq!(redact(expected), expected);
+    }
+
+    #[test]
+    fn ordinary_commands_hide_headers_secrets_and_connection_strings() {
+        let raw = "Authorization: Bearer private-alpha\nOPENAI_API_KEY=private-beta\n--password 'private-gamma'\n{\"token\":\"private-delta\"}\nhttps://u:private-epsilon@host\napi\x1b[31m_key=private-zeta\nerror: details\n";
+        let safe = redact_command(raw);
+        assert!(!safe.contains("private-"));
+        assert!(safe.ends_with("error: details\n"));
+        assert_eq!(redact_command(&safe), safe);
+        assert_eq!(redact_command("auth failed\n"), "auth failed\n");
     }
 
     #[test]
