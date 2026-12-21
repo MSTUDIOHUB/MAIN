@@ -138,7 +138,9 @@ pub fn redact_command(value: &str) -> String {
     static SECRET: OnceLock<regex::Regex> = OnceLock::new();
     let pattern = SECRET.get_or_init(|| regex::Regex::new(concat!(
         r#"(?im)(?P<label>\b(?:authorization|proxy-authorization|set-cookie|cookie|(?:[a-z0-9]+[_-])*(?:api[_-]?key|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key))\b["']?\s*[:=]\s*"#,
-        r#"|--?(?:api[_-]?key|password|passwd|secret|(?:access[_-]?|refresh[_-]?)?token)\s+|\bBearer\s+)"#,
+        // -accessToken arguments have already been redacted with exact
+        // byte ranges. Keep the following Unity options and project path.
+        r#"|--?(?:api[_-]?key|password|passwd|secret|(?:refresh[_-]?)?token)\s+|\bBearer\s+)"#,
         r#"[^\r\n]+|\b(?:sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9_]{16,}|github_pat_[a-z0-9_]{16,})\b"#,
         r#"|[a-z][a-z0-9+.-]*://[^\s/@]+:[^\s/@]+@"#,
     )).expect("valid command credential pattern"));
@@ -213,6 +215,10 @@ mod tests {
         assert!(safe.ends_with("error: details\n"));
         assert_eq!(redact_command(&safe), safe);
         assert_eq!(redact_command("auth failed\n"), "auth failed\n");
+        assert_eq!(
+            redact_command("Unity -accessToken demo -projectPath /fixture\n"),
+            "Unity -accessToken [REDACTED] -projectPath /fixture\n"
+        );
     }
 
     #[test]
