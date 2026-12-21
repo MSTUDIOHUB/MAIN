@@ -248,6 +248,7 @@ function collaborationSurfaceFixture(mode, payload = {}, options = {}) {
     schemaVersion: runtime.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence: 0,
     eventId: `admit-${mode}`, at: 1, type: "turn.admitted", turn,
     strategy: "execute",
+    ...(options.requirement ? { subagentRequirement: options.requirement } : {}),
     objective: "在当前 Unity 场景创建一个持续弹跳的粉色球，并核对运行结果。",
     constraints: [], acceptanceCriteria: ["The requested scene is verified."],
     acceptanceCriterionIds: ["criterion-user-objective"],
@@ -276,7 +277,7 @@ function collaborationSurfaceFixture(mode, payload = {}, options = {}) {
       },
     },
     actionWindow: options.actionWindow,
-    available: [
+    available: options.available ?? [
       "glob_search", "grep_search", "read_file", "replace_in_file", "write_file",
       "run_command", "tool_search", "load_skill", "spawn_subagent", "wait_subagents",
       "browser_evaluate", "read_document",
@@ -284,8 +285,38 @@ function collaborationSurfaceFixture(mode, payload = {}, options = {}) {
   });
   assert.deepEqual([...toolSearch.getUnlockedToolsForSession(sessionKey)], [],
     "a collaboration toggle must work without prompt keywords or a prior tool_search unlock");
-  return selected.map((tool) => tool.function.name);
+  return options.definitions ? selected : selected.map((tool) => tool.function.name);
 }
+
+test("explicit collaboration exposes the parent contract only where a direct staged edit can use it", () => {
+  const contract = "record_execution_contract";
+  const available = executionToolDefinitions.runtimeV2ToolDefinitions().filter(tool =>
+    [contract, "spawn_subagent", "tool_search", "read_file", "replace_in_file"].includes(tool.function.name));
+  const offered = (mode, options = {}, request = {}) => Object.fromEntries(collaborationSurfaceFixture(mode,
+    { collaborationRequiresProposal: false, ...request },
+    { requirement: "required", definitions: true, available, ...options },
+  ).map(tool => [tool.function.name, tool.function]));
+  for (const mode of ["execute", "validate"]) {
+    const direct = offered(mode);
+    assert.ok(direct[contract], "the parent can discover the prerequisite before scheduling a write");
+    assert.match(direct.spawn_subagent.description, /record_execution_contract/);
+    assert.ok(direct.spawn_subagent.parameters.properties.task_kind.enum.includes("implement"));
+    assert.ok(direct.replace_in_file, "direct edits stay available");
+    assert.ok(!offered(mode, {}, { collaborationAllowed: false })[contract]);
+    assert.ok(!offered(mode, { requirement: "optional" }, {
+      collaborationRequiresProposal: true, modelDelegationAllowed: true,
+    })[contract]);
+    const restricted = offered(mode, { available: available.filter(tool => tool.function.name !== contract) });
+    assert.ok(!restricted[contract]);
+    assert.doesNotMatch(restricted.spawn_subagent.description, /record_execution_contract/);
+  }
+  const read = offered("analyze");
+  assert.ok(!read[contract]);
+  assert.deepEqual(read.spawn_subagent.parameters.properties.access_mode.enum, ["read"]);
+  assert.ok(!read.spawn_subagent.parameters.properties.implementation_plan);
+  assert.doesNotMatch(read.spawn_subagent.description, /WorkPlan|record_execution_contract/);
+  assert.ok(available.find(tool => tool.function.name === "spawn_subagent").function.parameters.properties.implementation_plan);
+});
 
 test("subagent instructions survive candidate preparation and scheduling with their final constraints intact", () => {
   const runtime = loadTs(path.join(workspaceRoot, "src/lib/runtime-v2/index.ts"));

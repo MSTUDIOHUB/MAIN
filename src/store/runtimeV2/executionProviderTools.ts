@@ -31,6 +31,7 @@ import {
 import { filterToCoreAndUnlockedTools, TOOL_SEARCH_TOOL_NAME } from "../../lib/toolSearch";
 import { runtimeV2WorkspaceMcpSnapshot } from "./executionUnityOfficialMcp";
 import { aggregateForCurrentTurn } from "./executionAggregate";
+import { deriveRuntimeV2ValidationCorrectionWindow } from "./executionValidationCorrection";
 import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
 import {
   RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME,
@@ -99,6 +100,7 @@ export function subagentSpawnTool(
         : readDescription,
       requiresProposal
         ? "Pass objective and required_paths, e.g. a dependency check on another component."
+        : request ? "Join the child to review its findings before concluding."
         : "A planning child explicitly required by the user must be joined before submitting the WorkPlan.",
     ].join(" "),
     parameters: {
@@ -182,8 +184,9 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       risk === "destructive";
   };
   const collaboration = runtimeV2CollaborationProviderToolNames(input);
-  const available = input.command.payload.modelDelegationAllowed === true
-    ? input.available.map(tool => subagentSpawnTool(tool, true, input.command.payload)) : input.available;
+  const proposal = input.command.payload.modelDelegationAllowed === true;
+  const available = proposal || mode === "analyze"
+    ? input.available.map(tool => subagentSpawnTool(tool, proposal, input.command.payload)) : input.available;
   const aggregate = typeof input.ports.get === "function"
     ? aggregateForCurrentTurn(input.ports)
     : null;
@@ -298,6 +301,14 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const deferMcpActivation = (directCli || editor?.unityCliIssue) &&
     executeCandidates.some(tool => tool.function.name === TOOL_SEARCH_TOOL_NAME);
   const contract = deriveRuntimeV2ExecutionContract(aggregate);
+  // A direct staged edit needs a recorded contract unless a failed check
+  // already opened a correction window. Never infer permission from this hint.
+  const needsDelegationContract = !contract && !proposal && collaboration.has("spawn_subagent") &&
+    aggregate?.strategy === "execute" && aggregate.subagentRequirement === "required" &&
+    !aggregate.workPlan && !aggregate.sealedWorkPlan &&
+    executeCandidates.some(tool => isWorkspaceMutationToolName(tool.function.name)) &&
+    executeCandidates.some(tool => tool.function.name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME) &&
+    !deriveRuntimeV2ValidationCorrectionWindow(aggregate).active;
   const contractDeleteTargets = contract
     ? [...new Set(contract.changes.filter(change => change.operation === "delete").flatMap(change => change.targets))]
     : [];
@@ -312,7 +323,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     sessionKey,
     prompt: objectiveText,
     alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, READ_COMMAND_OUTPUT, ...planTools,
-      ...(contract ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
+      ...(contract || needsDelegationContract ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
       ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
       ...globalNetworkTools, ...activeKnowledgeTools,
       ...visibleObservations, ...executeCandidates.map(tool => tool.function.name).filter(isMcpEffect),
@@ -324,6 +335,12 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     definition.function.name === "delete_workspace_path" ? contractDeleteTargets.length > 0
       : contractMutationTargets.length > 0 || !isWorkspaceMutationToolName(definition.function.name)
   )).map((definition) => {
+    if (needsDelegationContract && definition.function.name === "spawn_subagent") {
+      return { ...definition, function: { ...definition.function,
+        description: definition.function.description +
+          " 仅委派写入时，先用 record_execution_contract 记录父任务的改动目标和验收方式。修改、删除或保留的文件都需已有源码版本依据。只读分工和父任务自行修改无需此步骤。",
+      } };
+    }
     if (definition.function.name === TOOL_SEARCH_TOOL_NAME && !input.discovery) {
       const deferred = (name: string) => executeCandidates.some(
         tool => tool.function.name === name && !selected.includes(tool),
