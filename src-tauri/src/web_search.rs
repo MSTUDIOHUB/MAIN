@@ -1,41 +1,491 @@
 use base64::Engine;
-use futures_util::StreamExt;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use regex::Regex;
 use reqwest::Response;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::Duration;
+use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
 use url::Url;
 
-const DEFAULT_SEARCH_PROVIDER: &str = "yahoo";
+pub(crate) const DEFAULT_BUILTIN_AGGREGATE_ENGINES: [&str; 3] = ["yahoo", "duckduckgo", "bing"];
+pub const BRAVE_SEARCH_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
+pub const BRAVE_ADAPTER_ENABLED: bool = true;
+pub const SEARXNG_ADAPTER_ENABLED: bool = true;
+pub const TEST_SEARCH_QUERY: &str = "MAIN web search test";
 const DEFAULT_MAX_RESULTS: usize = 5;
-const MAX_SEARCH_RESULTS: usize = 8;
+const LEGACY_MAX_SEARCH_RESULTS: usize = 8;
+const MAX_SEARCH_RESULTS: usize = 10;
+const AGGREGATE_CONCURRENCY_LIMIT: usize = 3;
+const AGGREGATE_GROUP_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_RESULT_URL_CHARS: usize = 2048;
+const MAX_RESULT_TITLE_CHARS: usize = 160;
+const MAX_RESULT_SNIPPET_CHARS: usize = 500;
 const DEFAULT_MAX_CHARS: usize = 12_000;
 const MAX_FETCH_CHARS: usize = 30_000;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebSearchResultItem {
     pub title: String,
     pub url: String,
     pub snippet: String,
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_providers: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSearchAttempt {
+    pub provider: String,
+    pub result_count: usize,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebSearchResponse {
     pub query: String,
     pub provider: String,
     pub results: Vec<WebSearchResultItem>,
     pub truncated: bool,
-    pub source_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<Vec<WebSearchAttempt>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSearchErrorPayload {
+    pub code: String,
+    pub message: String,
+    pub user_action_required: bool,
+    pub provider: String,
+    pub attempts: Vec<WebSearchAttempt>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSearchPolicyInput {
+    #[serde(default)]
+    pub version: Option<u32>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub engines: Option<Vec<String>>,
+    #[serde(default)]
+    pub max_results: Option<usize>,
+    #[serde(default)]
+    pub binding_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSearchTestRequest {
+    pub provider: String,
+    #[serde(default)]
+    pub engines: Option<Vec<String>>,
+    #[serde(default)]
+    pub max_results: Option<usize>,
+    #[serde(default)]
+    pub brave_api_key: Option<String>,
+    #[serde(default)]
+    pub searxng_base_url: Option<String>,
+    #[serde(default)]
+    pub use_saved_credentials: Option<bool>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSearchTestResponse {
+    pub ok: bool,
+    pub outcome: String,
+    pub provider: String,
+    pub query: String,
+    pub total_results: usize,
+    pub elapsed_ms: u64,
+    pub attempts: Vec<WebSearchAttempt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub user_action_required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidatedSearchPolicy {
+    SingleBuiltin {
+        engine: &'static str,
+        max_results: usize,
+        is_legacy_v1: bool,
+    },
+    Aggregate {
+        provider: &'static str,
+        engines: Vec<&'static str>,
+        max_results: usize,
+    },
+    Brave {
+        max_results: usize,
+        binding_revision: String,
+    },
+    Searxng {
+        max_results: usize,
+        binding_revision: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchFetchOutcome {
+    pub status: u16,
+    pub final_url: String,
+    pub content_type: String,
+    pub body: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchTransportError {
+    pub code: String,
+    pub message: String,
+    pub user_action_required: bool,
+}
+
+impl SearchTransportError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>, user_action_required: bool) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            user_action_required,
+        }
+    }
+}
+
+pub trait WebSearchTransport: Send + Sync {
+    fn fetch_builtin_engine<'a>(
+        &'a self,
+        engine: &'static str,
+        url: &'a str,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<SearchFetchOutcome, SearchTransportError>> + Send + 'a>>;
+
+    fn fetch_brave_api<'a>(
+        &'a self,
+        _api_key: &'a str,
+        _query: &'a str,
+        _count: usize,
+        _timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<SearchFetchOutcome, SearchTransportError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(SearchTransportError::new(
+                "adapter_disabled",
+                "Brave API transport not implemented",
+                true,
+            ))
+        })
+    }
+
+    fn fetch_searxng_api<'a>(
+        &'a self,
+        _endpoint: &'a crate::web_search_config::NormalizedSearxngEndpoint,
+        _query: &'a str,
+        _timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<SearchFetchOutcome, SearchTransportError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(SearchTransportError::new(
+                "adapter_disabled",
+                "SearXNG API transport not implemented",
+                true,
+            ))
+        })
+    }
+}
+
+pub struct GuardedWebSearchTransport;
+
+fn brave_url_scope(candidate: &Url) -> bool {
+    candidate.scheme() == "https"
+        && candidate.host_str().is_some_and(|h| h.eq_ignore_ascii_case("api.search.brave.com"))
+        && candidate.port_or_known_default() == Some(443)
+        && candidate.path() == "/res/v1/web/search"
+        && candidate.username().is_empty()
+        && candidate.password().is_none()
+        && candidate.fragment().is_none()
+}
+
+fn classify_brave_http_status(status: u16) -> SearchTransportError {
+    match status {
+        401 | 403 => SearchTransportError::new(
+            "invalid_credentials",
+            "Brave Search API authentication failed; check your API key",
+            true,
+        ),
+        402 => SearchTransportError::new(
+            "quota_exceeded",
+            "Brave Search API quota exhausted; check billing or subscription",
+            true,
+        ),
+        429 => SearchTransportError::new(
+            "rate_limited",
+            "Brave Search API rate limit reached",
+            false,
+        ),
+        300..=399 => SearchTransportError::new(
+            "network_guard_denied",
+            "NETWORK_GUARD_DENIED: Brave API redirect rejected",
+            false,
+        ),
+        _ => SearchTransportError::new(
+            "provider_unavailable",
+            format!("Brave Search API failed with HTTP {status}"),
+            false,
+        ),
+    }
+}
+
+fn classify_searxng_http_status(status: u16) -> SearchTransportError {
+    match status {
+        403 => SearchTransportError::new(
+            "invalid_credentials",
+            "SearXNG returned HTTP 403; check both instance access permissions and JSON output format configuration",
+            true,
+        ),
+        429 => SearchTransportError::new(
+            "rate_limited",
+            "SearXNG instance rate limit reached",
+            false,
+        ),
+        300..=399 => SearchTransportError::new(
+            "network_guard_denied",
+            "NETWORK_GUARD_DENIED: SearXNG redirect rejected",
+            false,
+        ),
+        _ => SearchTransportError::new(
+            "provider_unavailable",
+            format!("SearXNG instance failed with HTTP {status}"),
+            false,
+        ),
+    }
+}
+
+impl WebSearchTransport for GuardedWebSearchTransport {
+    fn fetch_builtin_engine<'a>(
+        &'a self,
+        _engine: &'static str,
+        url: &'a str,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<SearchFetchOutcome, SearchTransportError>> + Send + 'a>> {
+        let url = url.to_string();
+        Box::pin(async move {
+            let response = crate::send_guarded_public_get(&url, USER_AGENT, timeout)
+                .await
+                .map_err(classify_network_error)?;
+            let status = response.status().as_u16();
+            if status == 429 {
+                return Err(SearchTransportError::new(
+                    "rate_limited",
+                    "Search engine rate limit reached",
+                    false,
+                ));
+            }
+            if !response.status().is_success() {
+                return Err(SearchTransportError::new(
+                    "provider_unavailable",
+                    format!("Search request failed with HTTP {status}"),
+                    false,
+                ));
+            }
+            let final_url = response.url().to_string();
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let (bytes, truncated) = read_limited_response(response, MAX_RESPONSE_BYTES, false)
+                .await
+                .map_err(|e| SearchTransportError::new("provider_unavailable", e, false))?;
+            Ok(SearchFetchOutcome {
+                status,
+                final_url,
+                content_type,
+                body: String::from_utf8_lossy(&bytes).to_string(),
+                truncated,
+            })
+        })
+    }
+
+    fn fetch_brave_api<'a>(
+        &'a self,
+        api_key: &'a str,
+        query: &'a str,
+        count: usize,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<SearchFetchOutcome, SearchTransportError>> + Send + 'a>> {
+        let api_key = api_key.trim().to_string();
+        let query = query.to_string();
+        Box::pin(async move {
+            if api_key.is_empty() {
+                return Err(SearchTransportError::new(
+                    "missing_key",
+                    "Brave API key is not configured",
+                    true,
+                ));
+            }
+            let url = format!(
+                "{BRAVE_SEARCH_ENDPOINT}?q={}&count={}",
+                encode_query(&query),
+                count.clamp(1, MAX_SEARCH_RESULTS),
+            );
+            let grant = crate::network_guard::NetworkGrant::for_user_configured_public_origin(
+                BRAVE_SEARCH_ENDPOINT,
+                true,
+            )
+            .map_err(|err| {
+                SearchTransportError::new(
+                    "network_guard_denied",
+                    format!("NETWORK_GUARD_DENIED: {err}"),
+                    false,
+                )
+            })?;
+            let headers = std::collections::HashMap::from([
+                ("Accept".to_string(), "application/json".to_string()),
+                ("X-Subscription-Token".to_string(), api_key),
+            ]);
+            let response = crate::send_guarded_api_get_no_redirect(
+                &url,
+                &headers,
+                grant,
+                &brave_url_scope,
+                timeout,
+            )
+            .await
+            .map_err(classify_network_error)?;
+            let status = response.status().as_u16();
+            if !response.status().is_success() {
+                return Err(classify_brave_http_status(status));
+            }
+            let final_url = response.url().to_string();
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let (bytes, truncated) = read_limited_response(response, MAX_RESPONSE_BYTES, false)
+                .await
+                .map_err(|_| SearchTransportError::new("provider_unavailable", "Failed to read Brave response", false))?;
+            if truncated {
+                return Err(SearchTransportError::new(
+                    "invalid_response",
+                    "Brave Search API response exceeded 2 MiB limit",
+                    false,
+                ));
+            }
+            Ok(SearchFetchOutcome {
+                status,
+                final_url,
+                content_type,
+                body: String::from_utf8_lossy(&bytes).to_string(),
+                truncated: false,
+            })
+        })
+    }
+
+    fn fetch_searxng_api<'a>(
+        &'a self,
+        endpoint: &'a crate::web_search_config::NormalizedSearxngEndpoint,
+        query: &'a str,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<SearchFetchOutcome, SearchTransportError>> + Send + 'a>> {
+        let endpoint = endpoint.clone();
+        let query = query.to_string();
+        Box::pin(async move {
+            let url = format!(
+                "{}?q={}&format=json",
+                endpoint.search_url_base,
+                encode_query(&query),
+            );
+            let grant = if endpoint.is_explicit_local {
+                crate::network_guard::NetworkGrant::for_explicit_local_origin(
+                    &endpoint.search_url_base,
+                    false,
+                )
+            } else {
+                crate::network_guard::NetworkGrant::for_user_configured_public_origin(
+                    &endpoint.search_url_base,
+                    false,
+                )
+            }
+            .map_err(|err| {
+                SearchTransportError::new(
+                    "network_guard_denied",
+                    format!("NETWORK_GUARD_DENIED: {err}"),
+                    false,
+                )
+            })?;
+            let headers = std::collections::HashMap::from([
+                ("Accept".to_string(), "application/json".to_string()),
+            ]);
+            let response = crate::send_guarded_api_get_no_redirect(
+                &url,
+                &headers,
+                grant,
+                &|candidate| endpoint.allows_search_url(candidate),
+                timeout,
+            )
+            .await
+            .map_err(classify_network_error)?;
+            let status = response.status().as_u16();
+            if !response.status().is_success() {
+                return Err(classify_searxng_http_status(status));
+            }
+            let final_url = response.url().to_string();
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let (bytes, truncated) = read_limited_response(response, MAX_RESPONSE_BYTES, false)
+                .await
+                .map_err(|_| SearchTransportError::new("provider_unavailable", "Failed to read SearXNG response", false))?;
+            if truncated {
+                return Err(SearchTransportError::new(
+                    "invalid_response",
+                    "SearXNG response exceeded 2 MiB limit",
+                    false,
+                ));
+            }
+            Ok(SearchFetchOutcome {
+                status,
+                final_url,
+                content_type,
+                body: String::from_utf8_lossy(&bytes).to_string(),
+                truncated: false,
+            })
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,6 +521,7 @@ struct FetchedBody {
     truncated: bool,
 }
 
+#[cfg(test)]
 struct SearchAttempt {
     provider: String,
     source_url: String,
@@ -78,67 +529,1381 @@ struct SearchAttempt {
     truncated: bool,
 }
 
-#[tauri::command]
-pub async fn web_search(
+fn validate_builtin_engine(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "yahoo" => Some("yahoo"),
+        "quark" => Some("quark"),
+        "duckduckgo" => Some("duckduckgo"),
+        "bing" => Some("bing"),
+        "baidu" => Some("baidu"),
+        _ => None,
+    }
+}
+
+fn format_structured_error(payload: &WebSearchErrorPayload) -> String {
+    serde_json::to_string(payload).unwrap_or_else(|_| {
+        format!("{}: {}", payload.code, payload.message)
+    })
+}
+
+fn single_error(code: &str, message: impl Into<String>, provider: impl Into<String>, user_action_required: bool) -> String {
+    format_structured_error(&WebSearchErrorPayload {
+        code: code.to_string(),
+        message: message.into(),
+        user_action_required,
+        provider: provider.into(),
+        attempts: Vec::new(),
+    })
+}
+
+fn classify_network_error(error: String) -> SearchTransportError {
+    if error.contains("NETWORK_GUARD_DENIED") {
+        return SearchTransportError::new("network_guard_denied", error, false);
+    }
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("timeout") || lower.contains("timed out") {
+        return SearchTransportError::new("timeout", "Search request timed out", false);
+    }
+    if lower.contains("abort") || lower.contains("cancel") {
+        return SearchTransportError::new("aborted", "Aborted", false);
+    }
+    SearchTransportError::new("provider_unavailable", "Search request failed", false)
+}
+
+fn normalize_unique_builtin_list(engines: &[String]) -> Result<Vec<&'static str>, String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in engines {
+        let Some(engine) = validate_builtin_engine(raw) else {
+            return Err(single_error("invalid_policy", "Search policy contains an unsupported engine", "invalid", false));
+        };
+        if !seen.insert(engine) {
+            return Err(single_error("invalid_policy", "Search policy contains duplicate engines", "invalid", false));
+        }
+        out.push(engine);
+    }
+    if out.is_empty() {
+        return Err(single_error("invalid_policy", "Search policy must include at least one engine", "invalid", false));
+    }
+    Ok(out)
+}
+
+pub fn validate_policy_input(
+    policy: &WebSearchPolicyInput,
+    requested_max_results: Option<usize>,
+) -> Result<ValidatedSearchPolicy, String> {
+    match policy.version {
+        None => {
+            if policy.enabled != Some(true) {
+                return Err(single_error("network_read_disabled", "Web search is disabled for this Turn", "disabled", false));
+            }
+            if policy.engines.is_some() || policy.max_results.is_some() || policy.binding_revision.is_some() {
+                return Err(single_error("invalid_policy", "Unversioned search policy contains conflicting v2 fields", "invalid", false));
+            }
+            let raw_provider = policy.provider.as_deref().unwrap_or("");
+            let Some(engine) = validate_builtin_engine(raw_provider) else {
+                return Err(single_error("invalid_policy", "Unsupported search provider", raw_provider, false));
+            };
+            let max_results = requested_max_results
+                .unwrap_or(DEFAULT_MAX_RESULTS)
+                .clamp(1, LEGACY_MAX_SEARCH_RESULTS);
+            Ok(ValidatedSearchPolicy::SingleBuiltin {
+                engine,
+                max_results,
+                is_legacy_v1: true,
+            })
+        }
+        Some(2) => {
+            if policy.enabled != Some(true) {
+                return Err(single_error("network_read_disabled", "Web search is disabled for this Turn", "disabled", false));
+            }
+            let raw_provider = policy.provider.as_deref().unwrap_or("").trim();
+            let snapshot_max = policy.max_results.ok_or_else(|| {
+                single_error("invalid_policy", "Search policy maxResults is required", raw_provider, false)
+            })?;
+            if !(1..=MAX_SEARCH_RESULTS).contains(&snapshot_max) {
+                return Err(single_error("invalid_policy", "Search policy maxResults must be between 1 and 10", raw_provider, false));
+            }
+            let effective_max = requested_max_results
+                .unwrap_or(snapshot_max)
+                .clamp(1, snapshot_max.min(MAX_SEARCH_RESULTS));
+
+            if let Some(engine) = validate_builtin_engine(raw_provider) {
+                if policy.binding_revision.is_some() {
+                    return Err(single_error("invalid_policy", "Built-in engine policy must not carry bindingRevision", raw_provider, false));
+                }
+                let list = policy.engines.as_deref().ok_or_else(|| {
+                    single_error("invalid_policy", "Built-in engine policy requires engines", raw_provider, false)
+                })?;
+                let validated = normalize_unique_builtin_list(list)?;
+                if validated.len() != 1 || validated[0] != engine {
+                    return Err(single_error("invalid_policy", "Built-in engine policy engines must match provider", raw_provider, false));
+                }
+                return Ok(ValidatedSearchPolicy::SingleBuiltin {
+                    engine,
+                    max_results: effective_max,
+                    is_legacy_v1: false,
+                });
+            }
+
+            match raw_provider {
+                "aggregate" | "aggregate_custom" => {
+                    if policy.binding_revision.is_some() {
+                        return Err(single_error("invalid_policy", "Aggregate policy must not carry bindingRevision", raw_provider, false));
+                    }
+                    let list = policy.engines.as_deref().ok_or_else(|| {
+                        single_error("invalid_policy", "Aggregate policy requires engines", raw_provider, false)
+                    })?;
+                    let validated = normalize_unique_builtin_list(list)?;
+                    Ok(ValidatedSearchPolicy::Aggregate {
+                        provider: if raw_provider == "aggregate" { "aggregate" } else { "aggregate_custom" },
+                        engines: validated,
+                        max_results: effective_max,
+                    })
+                }
+                "brave" => {
+                    if !BRAVE_ADAPTER_ENABLED {
+                        return Err(single_error("adapter_disabled", "Brave Search adapter is disabled", "brave", true));
+                    }
+                    if policy.engines.as_ref().is_some_and(|list| !list.is_empty()) {
+                        return Err(single_error("invalid_policy", "Brave policy must not carry engines", "brave", false));
+                    }
+                    let rev = policy.binding_revision.as_deref().map(str::trim).unwrap_or("");
+                    if rev.is_empty() {
+                        return Err(single_error("missing_key", "Brave bindingRevision is required", "brave", true));
+                    }
+                    Ok(ValidatedSearchPolicy::Brave {
+                        max_results: effective_max,
+                        binding_revision: rev.to_string(),
+                    })
+                }
+                "searxng" => {
+                    if !SEARXNG_ADAPTER_ENABLED {
+                        return Err(single_error("adapter_disabled", "SearXNG adapter is disabled", "searxng", true));
+                    }
+                    if policy.engines.as_ref().is_some_and(|list| !list.is_empty()) {
+                        return Err(single_error("invalid_policy", "SearXNG policy must not carry engines", "searxng", false));
+                    }
+                    let rev = policy.binding_revision.as_deref().map(str::trim).unwrap_or("");
+                    if rev.is_empty() {
+                        return Err(single_error("missing_endpoint", "SearXNG bindingRevision is required", "searxng", true));
+                    }
+                    Ok(ValidatedSearchPolicy::Searxng {
+                        max_results: effective_max,
+                        binding_revision: rev.to_string(),
+                    })
+                }
+                _ => Err(single_error("invalid_policy", "Unsupported search provider", raw_provider, false)),
+            }
+        }
+        Some(other) => Err(single_error(
+            "invalid_policy",
+            format!("Unsupported search policy version: {other}"),
+            "invalid",
+            false,
+        )),
+    }
+}
+
+pub fn resolve_effective_timeout(timeout_ms: Option<u64>) -> Duration {
+    match timeout_ms {
+        Some(ms) if ms > 0 => AGGREGATE_GROUP_TIMEOUT.min(Duration::from_millis(ms)),
+        _ => AGGREGATE_GROUP_TIMEOUT,
+    }
+}
+
+pub fn canonical_dedup_url(raw: &str) -> String {
+    let Ok(mut url) = Url::parse(raw.trim()) else {
+        return raw.trim().to_string();
+    };
+    if let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) {
+        if (host == "bing.com" || host.ends_with(".bing.com")) && url.path() == "/ck/a" {
+            if let Some(unwrapped) = normalize_bing_url(url.as_str()).and_then(|u| Url::parse(&u).ok()) {
+                url = unwrapped;
+            }
+        } else if host == "r.jina.ai" && (url.path().starts_with("/http://") || url.path().starts_with("/https://")) {
+            let candidate = format!("{}{}", &url.path()[1..], url.query().map(|q| format!("?{q}")).unwrap_or_default());
+            if let Ok(unwrapped) = Url::parse(&candidate) {
+                url = unwrapped;
+            }
+        }
+    }
+    url.set_fragment(None);
+    let mut kept_pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(key, _)| {
+            let lower = key.to_ascii_lowercase();
+            !lower.starts_with("utm_") && lower != "fbclid" && lower != "gclid"
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    kept_pairs.sort();
+    if kept_pairs.is_empty() {
+        url.set_query(None);
+    } else {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in kept_pairs {
+            serializer.append_pair(&k, &v);
+        }
+        url.set_query(Some(&serializer.finish()));
+    }
+    url.to_string()
+}
+
+fn sanitize_unicode_text(raw: &str, max_chars: usize) -> String {
+    let cleaned = cleanup_html_fragment(raw);
+    let (bounded, _, _) = truncate_chars(&cleaned, max_chars);
+    bounded
+}
+
+pub fn sanitize_search_result_item(
+    item: WebSearchResultItem,
+    engine_id: &str,
+) -> Option<WebSearchResultItem> {
+    let raw_url = item.url.trim();
+    if raw_url.is_empty() || raw_url.chars().count() > MAX_RESULT_URL_CHARS {
+        return None;
+    }
+    let validated_url = crate::network_guard::validate_network_url(raw_url).ok()?;
+    let url_str = validated_url.to_string();
+    if url_str.chars().count() > MAX_RESULT_URL_CHARS {
+        return None;
+    }
+    let title = sanitize_unicode_text(&item.title, MAX_RESULT_TITLE_CHARS);
+    if title.is_empty() {
+        return None;
+    }
+    let snippet = sanitize_unicode_text(&item.snippet, MAX_RESULT_SNIPPET_CHARS);
+    Some(WebSearchResultItem {
+        title,
+        url: url_str,
+        snippet,
+        source: item.source,
+        matched_providers: Some(vec![engine_id.to_string()]),
+    })
+}
+
+fn merge_aggregate_results(
+    ordered_results: &[(String, Vec<WebSearchResultItem>, bool)],
+    max_results: usize,
+) -> (Vec<WebSearchResultItem>, bool) {
+    let max_len = ordered_results
+        .iter()
+        .map(|(_, items, _)| items.len())
+        .max()
+        .unwrap_or(0);
+    let mut merged: Vec<WebSearchResultItem> = Vec::new();
+    let mut index_by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for rank in 0..max_len {
+        for (engine_id, items, _) in ordered_results {
+            let Some(item) = items.get(rank) else {
+                continue;
+            };
+            let key = canonical_dedup_url(&item.url);
+            if let Some(&pos) = index_by_key.get(&key) {
+                let providers = merged[pos]
+                    .matched_providers
+                    .get_or_insert_with(Vec::new);
+                if !providers.iter().any(|existing| existing == engine_id) {
+                    providers.push(engine_id.clone());
+                }
+            } else {
+                let mut entry = item.clone();
+                entry.matched_providers = Some(vec![engine_id.clone()]);
+                index_by_key.insert(key, merged.len());
+                merged.push(entry);
+            }
+        }
+    }
+    let any_truncated = ordered_results.iter().any(|(_, _, t)| *t);
+    let truncated = any_truncated || merged.len() > max_results;
+    merged.truncate(max_results);
+    (merged, truncated)
+}
+
+fn looks_like_empty_search_page(engine: &str, html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    if lower.contains("no results")
+        || lower.contains("did not match any documents")
+        || lower.contains("nothing found")
+        || lower.contains("b_no")
+        || lower.contains("no-results")
+        || html.contains("没有找到")
+        || html.contains("未找到")
+        || html.contains("暂无相关结果")
+    {
+        return true;
+    }
+    match engine {
+        "duckduckgo" => lower.contains("result__body") || lower.contains("duckduckgo"),
+        "bing" => lower.contains("b_results") || lower.contains("b_content"),
+        "yahoo" => lower.contains("searchcentermiddle") || lower.contains("yahoo"),
+        "quark" => lower.contains("sm.cn") || lower.contains("quark") || lower.contains("<html"),
+        "baidu" => lower.contains("content_left") || lower.contains("baidu"),
+        _ => false,
+    }
+}
+
+struct EngineRunOutcome {
+    attempt: WebSearchAttempt,
+    results: Vec<WebSearchResultItem>,
+    truncated: bool,
+    source_url: Option<String>,
+    error_message: Option<String>,
+    user_action_required: bool,
+}
+
+async fn run_single_builtin_engine(
+    transport: &dyn WebSearchTransport,
+    engine: &'static str,
+    query: &str,
+    per_request_timeout: Duration,
+) -> EngineRunOutcome {
+    let started = Instant::now();
+    let url = search_url(engine, query);
+    match transport.fetch_builtin_engine(engine, &url, per_request_timeout).await {
+        Ok(outcome) => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if is_search_challenge(engine, &outcome.final_url, &outcome.body) {
+                return EngineRunOutcome {
+                    attempt: WebSearchAttempt {
+                        provider: engine.to_string(),
+                        result_count: 0,
+                        status: "error".to_string(),
+                        error_code: Some("challenge".to_string()),
+                        elapsed_ms,
+                    },
+                    results: Vec::new(),
+                    truncated: false,
+                    source_url: Some(outcome.final_url),
+                    error_message: Some(format!("{engine} search returned an anti-bot verification page")),
+                    user_action_required: false,
+                };
+            }
+            let raw_results = parse_search_results(engine, &outcome.body);
+            let sanitized: Vec<WebSearchResultItem> = raw_results
+                .into_iter()
+                .filter_map(|item| sanitize_search_result_item(item, engine))
+                .collect();
+            if sanitized.is_empty() {
+                let code = if looks_like_empty_search_page(engine, &outcome.body) {
+                    "no_results"
+                } else {
+                    "parse_failed"
+                };
+                return EngineRunOutcome {
+                    attempt: WebSearchAttempt {
+                        provider: engine.to_string(),
+                        result_count: 0,
+                        status: code.to_string(),
+                        error_code: Some(code.to_string()),
+                        elapsed_ms,
+                    },
+                    results: Vec::new(),
+                    truncated: outcome.truncated,
+                    source_url: Some(outcome.final_url),
+                    error_message: Some(if code == "no_results" {
+                        format!("{engine} returned no matching results")
+                    } else {
+                        format!("{engine} returned an unrecognized HTML response")
+                    }),
+                    user_action_required: false,
+                };
+            }
+            EngineRunOutcome {
+                attempt: WebSearchAttempt {
+                    provider: engine.to_string(),
+                    result_count: sanitized.len(),
+                    status: "ok".to_string(),
+                    error_code: None,
+                    elapsed_ms,
+                },
+                results: sanitized,
+                truncated: outcome.truncated,
+                source_url: Some(outcome.final_url),
+                error_message: None,
+                user_action_required: false,
+            }
+        }
+        Err(err) => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            EngineRunOutcome {
+                attempt: WebSearchAttempt {
+                    provider: engine.to_string(),
+                    result_count: 0,
+                    status: if err.code == "timeout" { "timeout".to_string() } else { "error".to_string() },
+                    error_code: Some(err.code),
+                    elapsed_ms,
+                },
+                results: Vec::new(),
+                truncated: false,
+                source_url: None,
+                error_message: Some(err.message),
+                user_action_required: err.user_action_required,
+            }
+        }
+    }
+}
+
+async fn run_indexed_builtin_engine(
+    idx: usize,
+    transport: &dyn WebSearchTransport,
+    engine: &'static str,
+    query: &str,
+    per_request_timeout: Duration,
+) -> (usize, EngineRunOutcome) {
+    (idx, run_single_builtin_engine(transport, engine, query, per_request_timeout).await)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExternalSearchBinding {
+    pub brave_api_key: Option<String>,
+    pub searxng_endpoint: Option<crate::web_search_config::NormalizedSearxngEndpoint>,
+}
+
+pub(crate) fn should_allow_jina_fallback(requested_url: &str, primary_error: &str) -> bool {
+    let err_upper = primary_error.to_ascii_uppercase();
+    if err_upper.contains("NETWORK_GUARD_DENIED")
+        || err_upper.contains("ABORTED")
+        || err_upper.contains("CANCELLED")
+        || err_upper.contains("CANCELED")
+    {
+        return false;
+    }
+    if crate::network_guard::is_explicit_local_network_url(requested_url) {
+        return false;
+    }
+    crate::network_guard::validate_network_url(requested_url).is_ok()
+}
+
+fn parse_brave_json_results(body: &str) -> Result<Vec<WebSearchResultItem>, SearchTransportError> {
+    let value: Value = serde_json::from_str(body).map_err(|_| {
+        SearchTransportError::new("invalid_response", "Brave Search API returned invalid JSON", false)
+    })?;
+    let Some(web) = value.get("web").and_then(|v| v.as_object()) else {
+        if value.is_object() {
+            return Ok(Vec::new());
+        }
+        return Err(SearchTransportError::new(
+            "invalid_response",
+            "Brave Search API response missing web object",
+            false,
+        ));
+    };
+    let Some(results) = web.get("results").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    Ok(results
+        .iter()
+        .filter_map(|entry| {
+            let title = entry.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let url = entry.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let snippet = entry
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            sanitize_search_result_item(
+                WebSearchResultItem {
+                    title: title.to_string(),
+                    url: url.to_string(),
+                    snippet: snippet.to_string(),
+                    source: "Brave Search".to_string(),
+                    matched_providers: None,
+                },
+                "brave",
+            )
+        })
+        .collect())
+}
+
+fn parse_searxng_json_results(body: &str) -> Result<Vec<WebSearchResultItem>, SearchTransportError> {
+    let value: Value = serde_json::from_str(body).map_err(|_| {
+        SearchTransportError::new("invalid_response", "SearXNG instance returned invalid JSON", false)
+    })?;
+    let Some(results) = value.get("results").and_then(|v| v.as_array()) else {
+        return Err(SearchTransportError::new(
+            "invalid_response",
+            "SearXNG response missing results array; check JSON output format",
+            true,
+        ));
+    };
+    Ok(results
+        .iter()
+        .filter_map(|entry| {
+            let title = entry.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let url = entry.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let snippet = entry.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            sanitize_search_result_item(
+                WebSearchResultItem {
+                    title: title.to_string(),
+                    url: url.to_string(),
+                    snippet: snippet.to_string(),
+                    source: "SearXNG".to_string(),
+                    matched_providers: None,
+                },
+                "searxng",
+            )
+        })
+        .collect())
+}
+
+pub async fn execute_web_search_with_transport(
+    transport: &dyn WebSearchTransport,
+    query: &str,
+    policy: &ValidatedSearchPolicy,
+    group_timeout: Duration,
+) -> Result<WebSearchResponse, String> {
+    execute_web_search_with_transport_bound(transport, query, policy, group_timeout, None).await
+}
+
+pub async fn execute_web_search_with_transport_bound(
+    transport: &dyn WebSearchTransport,
+    query: &str,
+    policy: &ValidatedSearchPolicy,
+    group_timeout: Duration,
+    external_binding: Option<&ExternalSearchBinding>,
+) -> Result<WebSearchResponse, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(single_error("invalid_query", "web_search query is required", "invalid", false));
+    }
+
+    match policy {
+        ValidatedSearchPolicy::SingleBuiltin { engine, max_results, .. } => {
+            let outcome = match tokio::time::timeout(
+                group_timeout,
+                run_single_builtin_engine(transport, engine, query, group_timeout),
+            )
+            .await
+            {
+                Ok(out) => out,
+                Err(_) => EngineRunOutcome {
+                    attempt: WebSearchAttempt {
+                        provider: (*engine).to_string(),
+                        result_count: 0,
+                        status: "timeout".to_string(),
+                        error_code: Some("timeout".to_string()),
+                        elapsed_ms: group_timeout.as_millis() as u64,
+                    },
+                    results: Vec::new(),
+                    truncated: false,
+                    source_url: None,
+                    error_message: Some(format!("{engine} search timed out")),
+                    user_action_required: false,
+                },
+            };
+            if outcome.results.is_empty() {
+                let code = outcome.attempt.error_code.clone().unwrap_or_else(|| "no_results".to_string());
+                if code == "aborted" {
+                    return Err("Aborted".to_string());
+                }
+                return Err(format_structured_error(&WebSearchErrorPayload {
+                    code,
+                    message: outcome.error_message.unwrap_or_else(|| format!("{engine} search returned no usable results")),
+                    user_action_required: outcome.user_action_required,
+                    provider: (*engine).to_string(),
+                    attempts: vec![outcome.attempt],
+                }));
+            }
+            let mut results = outcome.results;
+            let truncated = outcome.truncated || results.len() > *max_results;
+            results.truncate(*max_results);
+            Ok(WebSearchResponse {
+                query: query.to_string(),
+                provider: (*engine).to_string(),
+                results,
+                truncated,
+                source_url: outcome.source_url,
+                partial: Some(false),
+                attempts: Some(vec![outcome.attempt]),
+                fallback_provider: None,
+                fallback_reason: None,
+            })
+        }
+        ValidatedSearchPolicy::Aggregate { provider, engines, max_results } => {
+            let deadline = tokio::time::Instant::now() + group_timeout;
+            let mut outcomes: Vec<Option<EngineRunOutcome>> = (0..engines.len()).map(|_| None).collect();
+            let mut in_flight: Vec<bool> = vec![false; engines.len()];
+            let mut next_idx: usize = 0;
+            let mut tasks = FuturesUnordered::new();
+
+            while next_idx < engines.len() && tasks.len() < AGGREGATE_CONCURRENCY_LIMIT {
+                let idx = next_idx;
+                let engine = engines[idx];
+                next_idx += 1;
+                in_flight[idx] = true;
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                tasks.push(run_indexed_builtin_engine(idx, transport, engine, query, remaining));
+            }
+
+            while !tasks.is_empty() {
+                match tokio::time::timeout_at(deadline, tasks.next()).await {
+                    Ok(Some((idx, outcome))) => {
+                        in_flight[idx] = false;
+                        outcomes[idx] = Some(outcome);
+                        if next_idx < engines.len() {
+                            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if remaining.is_zero() {
+                                continue;
+                            }
+                            let launch_idx = next_idx;
+                            let engine = engines[launch_idx];
+                            next_idx += 1;
+                            in_flight[launch_idx] = true;
+                            tasks.push(run_indexed_builtin_engine(launch_idx, transport, engine, query, remaining));
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        drop(tasks);
+                        break;
+                    }
+                }
+            }
+
+            let mut attempts = Vec::with_capacity(engines.len());
+            let mut ordered_results: Vec<(String, Vec<WebSearchResultItem>, bool)> = Vec::new();
+            let mut had_failure = false;
+            let mut primary_error_code = None;
+            let mut any_user_action = false;
+
+            for (idx, engine) in engines.iter().enumerate() {
+                match outcomes[idx].take() {
+                    Some(outcome) => {
+                        if outcome.attempt.status != "ok" {
+                            had_failure = true;
+                            if primary_error_code.is_none() {
+                                primary_error_code = outcome.attempt.error_code.clone();
+                            }
+                            any_user_action |= outcome.user_action_required;
+                        }
+                        if !outcome.results.is_empty() {
+                            ordered_results.push(((*engine).to_string(), outcome.results, outcome.truncated));
+                        }
+                        attempts.push(outcome.attempt);
+                    }
+                    None => {
+                        had_failure = true;
+                        let code = if in_flight[idx] { "timeout" } else { "not_started" };
+                        if primary_error_code.is_none() {
+                            primary_error_code = Some(code.to_string());
+                        }
+                        attempts.push(WebSearchAttempt {
+                            provider: (*engine).to_string(),
+                            result_count: 0,
+                            status: code.to_string(),
+                            error_code: Some(code.to_string()),
+                            elapsed_ms: if in_flight[idx] { group_timeout.as_millis() as u64 } else { 0 },
+                        });
+                    }
+                }
+            }
+
+            let (results, truncated) = merge_aggregate_results(&ordered_results, *max_results);
+            if results.is_empty() {
+                let code = if attempts.iter().all(|a| a.error_code.as_deref() == Some("no_results")) {
+                    "no_results".to_string()
+                } else {
+                    primary_error_code.unwrap_or_else(|| "no_results".to_string())
+                };
+                if code == "aborted" {
+                    return Err("Aborted".to_string());
+                }
+                return Err(format_structured_error(&WebSearchErrorPayload {
+                    code,
+                    message: format!("No usable results from {provider}"),
+                    user_action_required: any_user_action,
+                    provider: (*provider).to_string(),
+                    attempts,
+                }));
+            }
+
+            Ok(WebSearchResponse {
+                query: query.to_string(),
+                provider: (*provider).to_string(),
+                results,
+                truncated,
+                source_url: None,
+                partial: Some(had_failure),
+                attempts: Some(attempts),
+                fallback_provider: None,
+                fallback_reason: None,
+            })
+        }
+        ValidatedSearchPolicy::Brave { max_results, .. } => {
+            let started = Instant::now();
+            let Some(api_key) = external_binding.and_then(|b| b.brave_api_key.as_deref()).filter(|k| !k.trim().is_empty()) else {
+                return Err(single_error("missing_key", "Brave API key is not configured", "brave", true));
+            };
+            let outcome = tokio::time::timeout(
+                group_timeout,
+                transport.fetch_brave_api(api_key, query, *max_results, group_timeout),
+            )
+            .await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let fetched = match outcome {
+                Ok(Ok(f)) => f,
+                Ok(Err(err)) => {
+                    if err.code == "aborted" {
+                        return Err("Aborted".to_string());
+                    }
+                    let attempt = WebSearchAttempt {
+                        provider: "brave".to_string(),
+                        result_count: 0,
+                        status: if err.code == "timeout" { "timeout" } else { "error" }.to_string(),
+                        error_code: Some(err.code.clone()),
+                        elapsed_ms,
+                    };
+                    return Err(format_structured_error(&WebSearchErrorPayload {
+                        code: err.code,
+                        message: err.message,
+                        user_action_required: err.user_action_required,
+                        provider: "brave".to_string(),
+                        attempts: vec![attempt],
+                    }));
+                }
+                Err(_) => {
+                    let attempt = WebSearchAttempt {
+                        provider: "brave".to_string(),
+                        result_count: 0,
+                        status: "timeout".to_string(),
+                        error_code: Some("timeout".to_string()),
+                        elapsed_ms,
+                    };
+                    return Err(format_structured_error(&WebSearchErrorPayload {
+                        code: "timeout".to_string(),
+                        message: "Brave Search API timed out".to_string(),
+                        user_action_required: false,
+                        provider: "brave".to_string(),
+                        attempts: vec![attempt],
+                    }));
+                }
+            };
+            if fetched.truncated {
+                let attempt = WebSearchAttempt {
+                    provider: "brave".to_string(),
+                    result_count: 0,
+                    status: "error".to_string(),
+                    error_code: Some("invalid_response".to_string()),
+                    elapsed_ms,
+                };
+                return Err(format_structured_error(&WebSearchErrorPayload {
+                    code: "invalid_response".to_string(),
+                    message: "Brave Search API response exceeded 2 MiB limit".to_string(),
+                    user_action_required: false,
+                    provider: "brave".to_string(),
+                    attempts: vec![attempt],
+                }));
+            }
+            let mut results = match parse_brave_json_results(&fetched.body) {
+                Ok(items) => items,
+                Err(err) => {
+                    let attempt = WebSearchAttempt {
+                        provider: "brave".to_string(),
+                        result_count: 0,
+                        status: "error".to_string(),
+                        error_code: Some(err.code.clone()),
+                        elapsed_ms,
+                    };
+                    return Err(format_structured_error(&WebSearchErrorPayload {
+                        code: err.code,
+                        message: err.message,
+                        user_action_required: err.user_action_required,
+                        provider: "brave".to_string(),
+                        attempts: vec![attempt],
+                    }));
+                }
+            };
+            if results.is_empty() {
+                let attempt = WebSearchAttempt {
+                    provider: "brave".to_string(),
+                    result_count: 0,
+                    status: "no_results".to_string(),
+                    error_code: Some("no_results".to_string()),
+                    elapsed_ms,
+                };
+                return Err(format_structured_error(&WebSearchErrorPayload {
+                    code: "no_results".to_string(),
+                    message: "Brave Search returned no matching results".to_string(),
+                    user_action_required: false,
+                    provider: "brave".to_string(),
+                    attempts: vec![attempt],
+                }));
+            }
+            let truncated = results.len() > *max_results;
+            results.truncate(*max_results);
+            let attempt = WebSearchAttempt {
+                provider: "brave".to_string(),
+                result_count: results.len(),
+                status: "ok".to_string(),
+                error_code: None,
+                elapsed_ms,
+            };
+            Ok(WebSearchResponse {
+                query: query.to_string(),
+                provider: "brave".to_string(),
+                results,
+                truncated,
+                source_url: None,
+                partial: Some(false),
+                attempts: Some(vec![attempt]),
+                fallback_provider: None,
+                fallback_reason: None,
+            })
+        }
+        ValidatedSearchPolicy::Searxng { max_results, .. } => {
+            let started = Instant::now();
+            let Some(endpoint) = external_binding.and_then(|b| b.searxng_endpoint.as_ref()) else {
+                return Err(single_error("missing_endpoint", "SearXNG instance URL is not configured", "searxng", true));
+            };
+            let outcome = tokio::time::timeout(
+                group_timeout,
+                transport.fetch_searxng_api(endpoint, query, group_timeout),
+            )
+            .await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let fetched = match outcome {
+                Ok(Ok(f)) => f,
+                Ok(Err(err)) => {
+                    if err.code == "aborted" {
+                        return Err("Aborted".to_string());
+                    }
+                    let attempt = WebSearchAttempt {
+                        provider: "searxng".to_string(),
+                        result_count: 0,
+                        status: if err.code == "timeout" { "timeout" } else { "error" }.to_string(),
+                        error_code: Some(err.code.clone()),
+                        elapsed_ms,
+                    };
+                    return Err(format_structured_error(&WebSearchErrorPayload {
+                        code: err.code,
+                        message: err.message,
+                        user_action_required: err.user_action_required,
+                        provider: "searxng".to_string(),
+                        attempts: vec![attempt],
+                    }));
+                }
+                Err(_) => {
+                    let attempt = WebSearchAttempt {
+                        provider: "searxng".to_string(),
+                        result_count: 0,
+                        status: "timeout".to_string(),
+                        error_code: Some("timeout".to_string()),
+                        elapsed_ms,
+                    };
+                    return Err(format_structured_error(&WebSearchErrorPayload {
+                        code: "timeout".to_string(),
+                        message: "SearXNG request timed out".to_string(),
+                        user_action_required: false,
+                        provider: "searxng".to_string(),
+                        attempts: vec![attempt],
+                    }));
+                }
+            };
+            if fetched.truncated {
+                let attempt = WebSearchAttempt {
+                    provider: "searxng".to_string(),
+                    result_count: 0,
+                    status: "error".to_string(),
+                    error_code: Some("invalid_response".to_string()),
+                    elapsed_ms,
+                };
+                return Err(format_structured_error(&WebSearchErrorPayload {
+                    code: "invalid_response".to_string(),
+                    message: "SearXNG response exceeded 2 MiB limit".to_string(),
+                    user_action_required: false,
+                    provider: "searxng".to_string(),
+                    attempts: vec![attempt],
+                }));
+            }
+            let mut results = match parse_searxng_json_results(&fetched.body) {
+                Ok(items) => items,
+                Err(err) => {
+                    let attempt = WebSearchAttempt {
+                        provider: "searxng".to_string(),
+                        result_count: 0,
+                        status: "error".to_string(),
+                        error_code: Some(err.code.clone()),
+                        elapsed_ms,
+                    };
+                    return Err(format_structured_error(&WebSearchErrorPayload {
+                        code: err.code,
+                        message: err.message,
+                        user_action_required: err.user_action_required,
+                        provider: "searxng".to_string(),
+                        attempts: vec![attempt],
+                    }));
+                }
+            };
+            if results.is_empty() {
+                let attempt = WebSearchAttempt {
+                    provider: "searxng".to_string(),
+                    result_count: 0,
+                    status: "no_results".to_string(),
+                    error_code: Some("no_results".to_string()),
+                    elapsed_ms,
+                };
+                return Err(format_structured_error(&WebSearchErrorPayload {
+                    code: "no_results".to_string(),
+                    message: "SearXNG returned no matching results".to_string(),
+                    user_action_required: false,
+                    provider: "searxng".to_string(),
+                    attempts: vec![attempt],
+                }));
+            }
+            let truncated = results.len() > *max_results;
+            results.truncate(*max_results);
+            let attempt = WebSearchAttempt {
+                provider: "searxng".to_string(),
+                result_count: results.len(),
+                status: "ok".to_string(),
+                error_code: None,
+                elapsed_ms,
+            };
+            Ok(WebSearchResponse {
+                query: query.to_string(),
+                provider: "searxng".to_string(),
+                results,
+                truncated,
+                source_url: None,
+                partial: Some(false),
+                attempts: Some(vec![attempt]),
+                fallback_provider: None,
+                fallback_reason: None,
+            })
+        }
+    }
+}
+
+fn resolve_external_binding(
+    policy: &ValidatedSearchPolicy,
+    config_dir: Option<&std::path::Path>,
+    service_manager: Option<&crate::web_search_config::WebSearchServiceManager>,
+) -> Result<Option<ExternalSearchBinding>, String> {
+    match policy {
+        ValidatedSearchPolicy::Brave { binding_revision, .. } => {
+            let (Some(dir), Some(mgr)) = (config_dir, service_manager) else {
+                return Err(single_error("missing_key", "Brave API key is not configured", "brave", true));
+            };
+            let key = mgr
+                .resolve_brave_credentials_with_backend(
+                    dir,
+                    &crate::web_search_config::PlatformSecretBackend,
+                    binding_revision,
+                )
+                .map_err(|(code, message)| single_error(&code, message, "brave", true))?;
+            Ok(Some(ExternalSearchBinding {
+                brave_api_key: Some(key),
+                searxng_endpoint: None,
+            }))
+        }
+        ValidatedSearchPolicy::Searxng { binding_revision, .. } => {
+            let (Some(dir), Some(mgr)) = (config_dir, service_manager) else {
+                return Err(single_error("missing_endpoint", "SearXNG instance URL is not configured", "searxng", true));
+            };
+            let endpoint = mgr
+                .resolve_searxng_endpoint_with_backend(
+                    dir,
+                    &crate::web_search_config::PlatformSecretBackend,
+                    binding_revision,
+                )
+                .map_err(|(code, message)| single_error(&code, message, "searxng", true))?;
+            Ok(Some(ExternalSearchBinding {
+                brave_api_key: None,
+                searxng_endpoint: Some(endpoint),
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub async fn execute_web_search_for_knowledge(
     query: String,
+    policy_input: Option<&WebSearchPolicyInput>,
+    legacy_provider: Option<&str>,
+    timeout: Duration,
+    config_dir: Option<&std::path::Path>,
+    service_manager: Option<&crate::web_search_config::WebSearchServiceManager>,
+) -> Result<Vec<WebSearchResultItem>, String> {
+    let policy = match policy_input {
+        Some(input) => validate_policy_input(input, Some(LEGACY_MAX_SEARCH_RESULTS))?,
+        None => {
+            let raw = legacy_provider.unwrap_or("");
+            let Some(engine) = validate_builtin_engine(raw) else {
+                return Err("KNOWLEDGE_UNSUPPORTED_SEARCH_PROVIDER".into());
+            };
+            ValidatedSearchPolicy::SingleBuiltin {
+                engine,
+                max_results: LEGACY_MAX_SEARCH_RESULTS,
+                is_legacy_v1: true,
+            }
+        }
+    };
+    let binding = resolve_external_binding(&policy, config_dir, service_manager)?;
+    let transport = GuardedWebSearchTransport;
+    execute_web_search_with_transport_bound(&transport, &query, &policy, timeout, binding.as_ref())
+        .await
+        .map(|response| response.results)
+}
+
+/// Standalone helper for headless bridges without a Tauri `AppHandle` (e.g. `examples/read_only_web_bridge.rs`).
+/// Supports built-in single and aggregate policies; fails closed for external API bindings.
+pub async fn web_search_standalone(
+    query: String,
+    policy: Option<WebSearchPolicyInput>,
     provider: Option<String>,
     max_results: Option<usize>,
-    allow_fallback: Option<bool>,
+    timeout_ms: Option<u64>,
 ) -> Result<WebSearchResponse, String> {
     let query = query.trim().to_string();
     if query.is_empty() {
-        return Err("web_search query is required".to_string());
+        return Err(single_error("invalid_query", "web_search query is required", "invalid", false));
     }
-
-    let provider = normalize_provider(provider.as_deref());
-    let max_results = clamp_search_limit(max_results);
-    let mut attempt = search_provider(&provider, &query).await?;
-    let mut results = parse_search_results(&attempt.provider, &attempt.html);
-    let mut fallback_provider = None;
-    let mut fallback_reason = None;
-
-    if allow_fallback != Some(false) && should_fallback_search(&attempt, &results) {
-        let reason = build_search_fallback_reason(&attempt, &results);
-        let mut last_reason = reason.clone();
-        for fallback in fallback_providers(&provider) {
-            match search_provider(fallback, &query).await {
-                Ok(next_attempt) => {
-                    let next_results =
-                        parse_search_results(&next_attempt.provider, &next_attempt.html);
-                    if !should_fallback_search(&next_attempt, &next_results) {
-                        attempt = next_attempt;
-                        results = next_results;
-                        fallback_provider = Some(fallback.to_string());
-                        fallback_reason = Some(last_reason.clone());
-                        break;
-                    } else {
-                        last_reason = format!(
-                            "{last_reason}; fallback provider {fallback} also returned no usable results"
-                        );
-                    }
-                }
-                Err(error) => {
-                    last_reason =
-                        format!("{last_reason}; fallback provider {fallback} failed: {error}");
-                }
+    let effective_policy = match policy {
+        Some(input) => validate_policy_input(&input, max_results)?,
+        None => {
+            let raw = provider.as_deref().unwrap_or("");
+            let Some(engine) = validate_builtin_engine(raw) else {
+                return Err(single_error("invalid_policy", "Missing or unsupported search policy", raw, false));
+            };
+            ValidatedSearchPolicy::SingleBuiltin {
+                engine,
+                max_results: max_results.unwrap_or(DEFAULT_MAX_RESULTS).clamp(1, LEGACY_MAX_SEARCH_RESULTS),
+                is_legacy_v1: true,
             }
         }
-        if fallback_provider.is_none() {
-            fallback_reason = Some(last_reason);
-        }
-    }
-
-    finalize_search_response(
-        query,
-        provider,
-        max_results,
-        attempt,
-        results,
-        fallback_provider,
-        fallback_reason,
-    )
+    };
+    let binding = resolve_external_binding(&effective_policy, None, None)?;
+    let group_timeout = resolve_effective_timeout(timeout_ms);
+    let transport = GuardedWebSearchTransport;
+    execute_web_search_with_transport_bound(&transport, &query, &effective_policy, group_timeout, binding.as_ref()).await
 }
 
+#[tauri::command]
+pub async fn web_search(
+    app: tauri::AppHandle,
+    service_manager: tauri::State<'_, crate::web_search_config::WebSearchServiceManager>,
+    query: String,
+    policy: Option<WebSearchPolicyInput>,
+    provider: Option<String>,
+    max_results: Option<usize>,
+    allow_fallback: Option<bool>,
+    request_id: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<WebSearchResponse, String> {
+    let _ = allow_fallback;
+    let query = query.trim().to_string();
+    if query.is_empty() {
+        return Err(single_error("invalid_query", "web_search query is required", "invalid", false));
+    }
+    let effective_policy = match policy {
+        Some(input) => validate_policy_input(&input, max_results)?,
+        None => {
+            let raw = provider.as_deref().unwrap_or("");
+            let Some(engine) = validate_builtin_engine(raw) else {
+                return Err(single_error("invalid_policy", "Missing or unsupported search policy", raw, false));
+            };
+            ValidatedSearchPolicy::SingleBuiltin {
+                engine,
+                max_results: max_results.unwrap_or(DEFAULT_MAX_RESULTS).clamp(1, LEGACY_MAX_SEARCH_RESULTS),
+                is_legacy_v1: true,
+            }
+        }
+    };
+    let config_dir = crate::web_search_config::app_config_dir(&app).ok();
+    let binding = resolve_external_binding(&effective_policy, config_dir.as_deref(), Some(&service_manager))?;
+    let group_timeout = resolve_effective_timeout(timeout_ms);
+    let lease = crate::ProxyRequestLease::acquire(crate::normalize_proxy_request_id(request_id))?;
+    let transport = GuardedWebSearchTransport;
+    let result = crate::await_proxy_abortable_phase(
+        &lease,
+        group_timeout + Duration::from_secs(1),
+        execute_web_search_with_transport_bound(&transport, &query, &effective_policy, group_timeout, binding.as_ref()),
+    )
+    .await;
+    match result {
+        Ok(response) => {
+            if !lease.try_settle_success() {
+                return Err("Aborted".to_string());
+            }
+            Ok(response)
+        }
+        Err(crate::ProxyPhaseError::Aborted) => Err("Aborted".to_string()),
+        Err(crate::ProxyPhaseError::TimedOut) => Err(single_error(
+            "timeout",
+            "Search timed out",
+            match &effective_policy {
+                ValidatedSearchPolicy::SingleBuiltin { engine, .. } => *engine,
+                ValidatedSearchPolicy::Aggregate { provider, .. } => *provider,
+                ValidatedSearchPolicy::Brave { .. } => "brave",
+                ValidatedSearchPolicy::Searxng { .. } => "searxng",
+            },
+            false,
+        )),
+        Err(crate::ProxyPhaseError::Inner(error)) => {
+            if lease.is_cancelled() {
+                return Err("Aborted".to_string());
+            }
+            Err(error)
+        }
+    }
+}
+
+pub async fn run_test_web_search_with_transport(
+    transport: &dyn WebSearchTransport,
+    request: WebSearchTestRequest,
+) -> WebSearchTestResponse {
+    run_test_web_search_with_transport_bound(transport, request, None).await
+}
+
+pub async fn run_test_web_search_with_transport_bound(
+    transport: &dyn WebSearchTransport,
+    request: WebSearchTestRequest,
+    external_binding: Option<&ExternalSearchBinding>,
+) -> WebSearchTestResponse {
+    let started = Instant::now();
+    let max_results = request.max_results.unwrap_or(DEFAULT_MAX_RESULTS).clamp(1, MAX_SEARCH_RESULTS);
+    let binding_rev_placeholder = if request.provider == "brave" || request.provider == "searxng" {
+        Some("test-draft".to_string())
+    } else {
+        None
+    };
+    let policy_input = WebSearchPolicyInput {
+        version: Some(2),
+        enabled: Some(true),
+        provider: Some(request.provider.clone()),
+        engines: request.engines.clone().or_else(|| {
+            validate_builtin_engine(&request.provider)
+                .map(|e| vec![e.to_string()])
+                .or_else(|| (request.provider == "aggregate").then(|| DEFAULT_BUILTIN_AGGREGATE_ENGINES.iter().map(|s| s.to_string()).collect()))
+        }),
+        max_results: Some(max_results),
+        binding_revision: binding_rev_placeholder,
+    };
+    let validated = match validate_policy_input(&policy_input, Some(max_results)) {
+        Ok(p) => p,
+        Err(err) => {
+            let parsed = serde_json::from_str::<WebSearchErrorPayload>(&err).ok();
+            return WebSearchTestResponse {
+                ok: false,
+                outcome: "error".to_string(),
+                provider: request.provider,
+                query: TEST_SEARCH_QUERY.to_string(),
+                total_results: 0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                attempts: Vec::new(),
+                error_code: Some(parsed.as_ref().map(|p| p.code.clone()).unwrap_or_else(|| "invalid_policy".to_string())),
+                message: Some(parsed.as_ref().map(|p| p.message.clone()).unwrap_or(err)),
+                user_action_required: parsed.map(|p| p.user_action_required).unwrap_or(true),
+            };
+        }
+    };
+    let timeout = resolve_effective_timeout(request.timeout_ms);
+    match execute_web_search_with_transport_bound(transport, TEST_SEARCH_QUERY, &validated, timeout, external_binding).await {
+        Ok(resp) => WebSearchTestResponse {
+            ok: true,
+            outcome: if resp.partial == Some(true) { "partial" } else { "results" }.to_string(),
+            provider: resp.provider,
+            query: TEST_SEARCH_QUERY.to_string(),
+            total_results: resp.results.len(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            attempts: resp.attempts.unwrap_or_default(),
+            error_code: None,
+            message: None,
+            user_action_required: false,
+        },
+        Err(err) if err == "Aborted" => WebSearchTestResponse {
+            ok: false,
+            outcome: "cancelled".to_string(),
+            provider: request.provider,
+            query: TEST_SEARCH_QUERY.to_string(),
+            total_results: 0,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            attempts: Vec::new(),
+            error_code: Some("cancelled".to_string()),
+            message: Some("Search test cancelled".to_string()),
+            user_action_required: false,
+        },
+        Err(err) => {
+            let parsed = serde_json::from_str::<WebSearchErrorPayload>(&err).ok();
+            let code = parsed.as_ref().map(|p| p.code.clone()).unwrap_or_else(|| "provider_unavailable".to_string());
+            let is_no_results = code == "no_results";
+            WebSearchTestResponse {
+                ok: is_no_results,
+                outcome: if is_no_results { "no_results" } else { "error" }.to_string(),
+                provider: request.provider,
+                query: TEST_SEARCH_QUERY.to_string(),
+                total_results: 0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                attempts: parsed.as_ref().map(|p| p.attempts.clone()).unwrap_or_default(),
+                error_code: Some(code),
+                message: Some(parsed.as_ref().map(|p| p.message.clone()).unwrap_or(err)),
+                user_action_required: parsed.map(|p| p.user_action_required).unwrap_or(false),
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn test_web_search(
+    app: tauri::AppHandle,
+    service_manager: tauri::State<'_, crate::web_search_config::WebSearchServiceManager>,
+    request: WebSearchTestRequest,
+) -> Result<WebSearchTestResponse, String> {
+    let provider_label = request.provider.clone();
+    let timeout = resolve_effective_timeout(request.timeout_ms);
+    let binding = match request.provider.as_str() {
+        "brave" => {
+            let draft_key = request.brave_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+            if let Some(k) = draft_key {
+                Some(ExternalSearchBinding {
+                    brave_api_key: Some(k.to_string()),
+                    searxng_endpoint: None,
+                })
+            } else if request.use_saved_credentials == Some(true) {
+                let dir = crate::web_search_config::app_config_dir(&app).ok();
+                match dir.as_deref().map(|d| {
+                    service_manager.resolve_saved_brave_key_for_test(
+                        d,
+                        &crate::web_search_config::PlatformSecretBackend,
+                    )
+                }) {
+                    Some(Ok(key)) => Some(ExternalSearchBinding {
+                        brave_api_key: Some(key),
+                        searxng_endpoint: None,
+                    }),
+                    Some(Err((code, message))) => {
+                        return Ok(WebSearchTestResponse {
+                            ok: false,
+                            outcome: "error".to_string(),
+                            provider: provider_label,
+                            query: TEST_SEARCH_QUERY.to_string(),
+                            total_results: 0,
+                            elapsed_ms: 0,
+                            attempts: Vec::new(),
+                            error_code: Some(code),
+                            message: Some(message),
+                            user_action_required: true,
+                        });
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            }
+        }
+        "searxng" => {
+            let draft_url = request.searxng_base_url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+            if let Some(raw) = draft_url {
+                match crate::web_search_config::normalize_searxng_base_url(raw) {
+                    Ok(endpoint) => Some(ExternalSearchBinding {
+                        brave_api_key: None,
+                        searxng_endpoint: Some(endpoint),
+                    }),
+                    Err(message) => {
+                        return Ok(WebSearchTestResponse {
+                            ok: false,
+                            outcome: "error".to_string(),
+                            provider: provider_label,
+                            query: TEST_SEARCH_QUERY.to_string(),
+                            total_results: 0,
+                            elapsed_ms: 0,
+                            attempts: Vec::new(),
+                            error_code: Some("invalid_policy".to_string()),
+                            message: Some(message),
+                            user_action_required: true,
+                        });
+                    }
+                }
+            } else if request.use_saved_credentials == Some(true) {
+                let dir = crate::web_search_config::app_config_dir(&app).ok();
+                match dir.as_deref().map(|d| {
+                    service_manager.resolve_saved_searxng_for_test(
+                        d,
+                        &crate::web_search_config::PlatformSecretBackend,
+                    )
+                }) {
+                    Some(Ok(endpoint)) => Some(ExternalSearchBinding {
+                        brave_api_key: None,
+                        searxng_endpoint: Some(endpoint),
+                    }),
+                    Some(Err((code, message))) => {
+                        return Ok(WebSearchTestResponse {
+                            ok: false,
+                            outcome: "error".to_string(),
+                            provider: provider_label,
+                            query: TEST_SEARCH_QUERY.to_string(),
+                            total_results: 0,
+                            elapsed_ms: 0,
+                            attempts: Vec::new(),
+                            error_code: Some(code),
+                            message: Some(message),
+                            user_action_required: true,
+                        });
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let lease = crate::ProxyRequestLease::acquire(crate::normalize_proxy_request_id(request.request_id.clone()))?;
+    let transport = GuardedWebSearchTransport;
+    let result = crate::await_proxy_abortable_phase(
+        &lease,
+        timeout + Duration::from_secs(1),
+        async move { Ok::<_, String>(run_test_web_search_with_transport_bound(&transport, request, binding.as_ref()).await) },
+    )
+    .await;
+    match result {
+        Ok(response) => {
+            if !lease.try_settle_success() {
+                return Ok(WebSearchTestResponse {
+                    ok: false,
+                    outcome: "cancelled".to_string(),
+                    provider: provider_label,
+                    query: TEST_SEARCH_QUERY.to_string(),
+                    total_results: 0,
+                    elapsed_ms: 0,
+                    attempts: Vec::new(),
+                    error_code: Some("cancelled".to_string()),
+                    message: Some("Search test cancelled".to_string()),
+                    user_action_required: false,
+                });
+            }
+            Ok(response)
+        }
+        Err(crate::ProxyPhaseError::Aborted) => Ok(WebSearchTestResponse {
+            ok: false,
+            outcome: "cancelled".to_string(),
+            provider: provider_label,
+            query: TEST_SEARCH_QUERY.to_string(),
+            total_results: 0,
+            elapsed_ms: 0,
+            attempts: Vec::new(),
+            error_code: Some("cancelled".to_string()),
+            message: Some("Search test cancelled".to_string()),
+            user_action_required: false,
+        }),
+        Err(crate::ProxyPhaseError::TimedOut) => Ok(WebSearchTestResponse {
+            ok: false,
+            outcome: "error".to_string(),
+            provider: provider_label,
+            query: TEST_SEARCH_QUERY.to_string(),
+            total_results: 0,
+            elapsed_ms: timeout.as_millis() as u64,
+            attempts: Vec::new(),
+            error_code: Some("timeout".to_string()),
+            message: Some("Search test timed out".to_string()),
+            user_action_required: false,
+        }),
+        Err(crate::ProxyPhaseError::Inner(err)) => Err(err),
+    }
+}
+
+#[cfg(test)]
 fn finalize_search_response(
     query: String,
     provider: String,
@@ -162,7 +1927,9 @@ fn finalize_search_response(
         provider,
         results,
         truncated,
-        source_url: attempt.source_url,
+        source_url: Some(attempt.source_url),
+        partial: None,
+        attempts: None,
         fallback_provider,
         fallback_reason,
     })
@@ -171,6 +1938,8 @@ fn finalize_search_response(
 #[tauri::command]
 pub async fn web_fetch(url: String, max_chars: Option<usize>) -> Result<WebFetchResponse, String> {
     let requested_url = validate_http_url(&url)?.to_string();
+    crate::network_guard::validate_network_url(&requested_url)
+        .map_err(|err| format!("NETWORK_GUARD_DENIED: {err}"))?;
     let max_chars = clamp_fetch_chars(max_chars);
     if let Some(response) = fetch_github_url(&requested_url, max_chars).await? {
         return Ok(response);
@@ -179,6 +1948,9 @@ pub async fn web_fetch(url: String, max_chars: Option<usize>) -> Result<WebFetch
     let (fetched, source, retrieval) = match fetch_text(&requested_url, MAX_RESPONSE_BYTES).await {
         Ok(body) => (body, "web", None),
         Err(primary_error) => {
+            if !should_allow_jina_fallback(&requested_url, &primary_error) {
+                return Err(primary_error);
+            }
             let reader_url = jina_reader_url(&requested_url);
             match fetch_text(&reader_url, MAX_RESPONSE_BYTES).await {
                 Ok(body) => {
@@ -228,26 +2000,12 @@ pub async fn web_fetch(url: String, max_chars: Option<usize>) -> Result<WebFetch
     })
 }
 
+#[cfg(test)]
 fn normalize_provider(provider: Option<&str>) -> String {
-    match provider
-        .unwrap_or(DEFAULT_SEARCH_PROVIDER)
-        .trim()
-        .to_lowercase()
-        .as_str()
-    {
-        "quark" => "quark".to_string(),
-        "yahoo" => "yahoo".to_string(),
-        "duckduckgo" => "duckduckgo".to_string(),
-        "bing" => "bing".to_string(),
-        "baidu" => "baidu".to_string(),
-        _ => DEFAULT_SEARCH_PROVIDER.to_string(),
-    }
-}
-
-fn clamp_search_limit(value: Option<usize>) -> usize {
-    value
-        .unwrap_or(DEFAULT_MAX_RESULTS)
-        .clamp(1, MAX_SEARCH_RESULTS)
+    provider
+        .and_then(validate_builtin_engine)
+        .unwrap_or("yahoo")
+        .to_string()
 }
 
 fn clamp_fetch_chars(value: Option<usize>) -> usize {
@@ -276,23 +2034,6 @@ fn validate_http_url(raw: &str) -> Result<Url, String> {
     }
 }
 
-async fn fetch_search_page(url: &str) -> Result<(String, String, bool), String> {
-    validate_http_url(url)?;
-    let fetched = fetch_text(url, MAX_RESPONSE_BYTES).await?;
-    Ok((fetched.final_url, fetched.text, fetched.truncated))
-}
-
-async fn search_provider(provider: &str, query: &str) -> Result<SearchAttempt, String> {
-    let url = search_url(provider, query);
-    let (source_url, html, truncated) = fetch_search_page(&url).await?;
-    Ok(SearchAttempt {
-        provider: provider.to_string(),
-        source_url,
-        html,
-        truncated,
-    })
-}
-
 fn search_url(provider: &str, query: &str) -> String {
     match provider {
         "quark" => format!("https://quark.sm.cn/s?q={}", encode_query(query)),
@@ -317,6 +2058,7 @@ fn parse_search_results(provider: &str, html: &str) -> Vec<WebSearchResultItem> 
     }
 }
 
+#[cfg(test)]
 fn fallback_providers(provider: &str) -> Vec<&'static str> {
     match provider {
         "quark" => vec!["yahoo", "duckduckgo", "bing"],
@@ -328,10 +2070,12 @@ fn fallback_providers(provider: &str) -> Vec<&'static str> {
     }
 }
 
+#[cfg(test)]
 fn should_fallback_search(attempt: &SearchAttempt, results: &[WebSearchResultItem]) -> bool {
     is_search_challenge(&attempt.provider, &attempt.source_url, &attempt.html) || results.is_empty()
 }
 
+#[cfg(test)]
 fn build_search_fallback_reason(
     attempt: &SearchAttempt,
     results: &[WebSearchResultItem],
@@ -624,6 +2368,7 @@ fn parse_duckduckgo_results(html: &str) -> Vec<WebSearchResultItem> {
                 url,
                 snippet: snippets.get(index).cloned().unwrap_or_default(),
                 source: "DuckDuckGo".to_string(),
+                matched_providers: None,
             })
         })
         .collect()
@@ -655,6 +2400,7 @@ fn parse_bing_results(html: &str) -> Vec<WebSearchResultItem> {
                 url,
                 snippet,
                 source: "Bing".to_string(),
+                matched_providers: None,
             })
         })
         .collect()
@@ -714,6 +2460,7 @@ fn parse_yahoo_results(html: &str) -> Vec<WebSearchResultItem> {
                 url,
                 snippet,
                 source: "Yahoo".to_string(),
+                matched_providers: None,
             })
         })
         .collect()
@@ -776,6 +2523,7 @@ fn parse_quark_results(html: &str) -> Vec<WebSearchResultItem> {
                 url,
                 snippet,
                 source: "Quark".to_string(),
+                matched_providers: None,
             })
         })
         .collect()
@@ -828,6 +2576,7 @@ fn parse_baidu_results(html: &str) -> Vec<WebSearchResultItem> {
                 url,
                 snippet,
                 source: "Baidu".to_string(),
+                matched_providers: None,
             })
         })
         .collect()
@@ -1262,6 +3011,8 @@ fn enclosing_html_end(contents: &str, tags: &Regex) -> Option<(usize, usize)> {
 
 pub async fn fetch_page_raw(url: &str) -> Result<WebFetchResponse, String> {
     let requested_url = validate_http_url(url)?.to_string();
+    crate::network_guard::validate_network_url(&requested_url)
+        .map_err(|err| format!("NETWORK_GUARD_DENIED: {err}"))?;
     if let Some(response) = fetch_github_url(&requested_url, 1_000_000).await? {
         return Ok(response);
     }
@@ -1269,6 +3020,9 @@ pub async fn fetch_page_raw(url: &str) -> Result<WebFetchResponse, String> {
     let (fetched, source) = match fetch_text(&requested_url, MAX_RESPONSE_BYTES).await {
         Ok(body) => (body, "web"),
         Err(primary_error) => {
+            if !should_allow_jina_fallback(&requested_url, &primary_error) {
+                return Err(primary_error);
+            }
             let reader_url = jina_reader_url(&requested_url);
             match fetch_text(&reader_url, MAX_RESPONSE_BYTES).await {
                 Ok(body) => (body, "jina_reader"),
@@ -1685,7 +3439,7 @@ mod tests {
             assert_eq!(response.provider, selected_provider);
             assert_eq!(response.fallback_provider, fallback_provider);
             assert_eq!(response.fallback_reason, fallback_reason);
-            assert_eq!(response.source_url, search_url("duckduckgo", "query"));
+            assert_eq!(response.source_url.as_deref(), Some(search_url("duckduckgo", "query").as_str()));
             assert_eq!(response.results.len(), 1);
             assert_eq!(response.results[0].url, "https://example.com/first");
             assert!(response.truncated);
@@ -1857,5 +3611,897 @@ mod tests {
         assert!(!is_crawlable_url(
             &Url::parse("https://example.com/manual.pdf").unwrap()
         ));
+    }
+
+    struct MockSearchTransport {
+        responses: std::collections::HashMap<
+            &'static str,
+            (u64, Result<SearchFetchOutcome, SearchTransportError>),
+        >,
+        called: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl MockSearchTransport {
+        fn new(
+            entries: Vec<(&'static str, u64, Result<SearchFetchOutcome, SearchTransportError>)>,
+        ) -> Self {
+            Self {
+                responses: entries.into_iter().map(|(k, d, r)| (k, (d, r))).collect(),
+                called: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn calls(&self) -> Vec<String> {
+            self.called.lock().unwrap().clone()
+        }
+    }
+
+    impl WebSearchTransport for MockSearchTransport {
+        fn fetch_builtin_engine<'a>(
+            &'a self,
+            engine: &'static str,
+            _url: &'a str,
+            _timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = Result<SearchFetchOutcome, SearchTransportError>> + Send + 'a>> {
+            self.called.lock().unwrap().push(engine.to_string());
+            let entry = self.responses.get(engine).cloned().unwrap_or_else(|| {
+                (
+                    0,
+                    Err(SearchTransportError::new(
+                        "provider_unavailable",
+                        "unmocked engine",
+                        false,
+                    )),
+                )
+            });
+            Box::pin(async move {
+                if entry.0 > 0 {
+                    tokio::time::sleep(Duration::from_millis(entry.0)).await;
+                }
+                entry.1
+            })
+        }
+    }
+
+    fn html_outcome(url: &str, body: &str) -> Result<SearchFetchOutcome, SearchTransportError> {
+        Ok(SearchFetchOutcome {
+            status: 200,
+            final_url: url.to_string(),
+            content_type: "text/html".to_string(),
+            body: body.to_string(),
+            truncated: false,
+        })
+    }
+
+    fn bing_card(url: &str, title: &str, snippet: &str) -> String {
+        format!(
+            r#"<li class="b_algo"><h2><a href="{url}">{title}</a></h2><p>{snippet}</p></li>"#
+        )
+    }
+
+    fn quark_card(url: &str, title: &str, snippet: &str) -> String {
+        format!(
+            r#"<a href="{url}"><span class="qk-title-text">{title}</span></a><a href="{url}"><span class="qk-paragraph-text">{snippet}</span></a>"#
+        )
+    }
+
+    #[tokio::test]
+    async fn aggregate_merges_abc_deterministically_regardless_of_arrival_order() {
+        let quark_html = format!(
+            "<html>{} {}</html>",
+            quark_card("https://example.org/a", "Page A", "From Quark A"),
+            quark_card("https://example.org/b", "Page B", "From Quark B"),
+        );
+        let bing_html = format!(
+            "<html><ul id=\"b_results\">{} {}</ul></html>",
+            bing_card("https://example.org/a?utm_source=bing", "Page A Bing", "From Bing A"),
+            bing_card("https://example.org/c", "Page C", "From Bing C"),
+        );
+        let policy = ValidatedSearchPolicy::Aggregate {
+            provider: "aggregate_custom",
+            engines: vec!["quark", "bing", "baidu"],
+            max_results: 3,
+        };
+
+        let t1 = MockSearchTransport::new(vec![
+            ("quark", 10, html_outcome("https://quark.sm.cn/s?q=test", &quark_html)),
+            ("bing", 50, html_outcome("https://www.bing.com/search?q=test", &bing_html)),
+            ("baidu", 10, Err(SearchTransportError::new("timeout", "Baidu timed out", false))),
+        ]);
+        let r1 = execute_web_search_with_transport(&t1, "abc query", &policy, Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let t2 = MockSearchTransport::new(vec![
+            ("quark", 50, html_outcome("https://quark.sm.cn/s?q=test", &quark_html)),
+            ("bing", 10, html_outcome("https://www.bing.com/search?q=test", &bing_html)),
+            ("baidu", 5, Err(SearchTransportError::new("timeout", "Baidu timed out", false))),
+        ]);
+        let r2 = execute_web_search_with_transport(&t2, "abc query", &policy, Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        assert_eq!(r1.partial, Some(true));
+        assert_eq!(r2.partial, Some(true));
+        let urls1: Vec<_> = r1.results.iter().map(|i| i.url.as_str()).collect();
+        let urls2: Vec<_> = r2.results.iter().map(|i| i.url.as_str()).collect();
+        assert_eq!(urls1, vec!["https://example.org/a", "https://example.org/b", "https://example.org/c"]);
+        assert_eq!(urls1, urls2);
+        assert_eq!(
+            r1.results[0].matched_providers.as_deref(),
+            Some(&["quark".to_string(), "bing".to_string()][..])
+        );
+        assert_eq!(r1.results[0].matched_providers, r2.results[0].matched_providers);
+        assert_eq!(r1.source_url, None);
+        assert_eq!(r1.results[0].source, "Quark");
+        assert!(!t1.calls().contains(&"yahoo".to_string()));
+    }
+
+    #[test]
+    fn dedup_preserves_distinct_meaningful_query_params() {
+        let items = vec![
+            (
+                "bing".to_string(),
+                vec![
+                    WebSearchResultItem {
+                        title: "Docs".into(),
+                        url: "https://example.org/doc?v=1".into(),
+                        snippet: "v1".into(),
+                        source: "Bing".into(),
+                        matched_providers: None,
+                    },
+                    WebSearchResultItem {
+                        title: "Docs".into(),
+                        url: "https://example.org/doc?v=2".into(),
+                        snippet: "v2".into(),
+                        source: "Bing".into(),
+                        matched_providers: None,
+                    },
+                ],
+                false,
+            ),
+        ];
+        let (merged, truncated) = merge_aggregate_results(&items, 5);
+        assert_eq!(merged.len(), 2);
+        assert!(!truncated);
+    }
+
+    #[tokio::test]
+    async fn validate_policy_caps_model_max_results_and_single_source_never_falls_back() {
+        let p_input = WebSearchPolicyInput {
+            version: Some(2),
+            enabled: Some(true),
+            provider: Some("bing".into()),
+            engines: Some(vec!["bing".into()]),
+            max_results: Some(3),
+            binding_revision: None,
+        };
+        let policy = validate_policy_input(&p_input, Some(10)).unwrap();
+        assert_eq!(
+            policy,
+            ValidatedSearchPolicy::SingleBuiltin {
+                engine: "bing",
+                max_results: 3,
+                is_legacy_v1: false,
+            }
+        );
+        let t = MockSearchTransport::new(vec![(
+            "bing",
+            0,
+            Err(SearchTransportError::new("provider_unavailable", "down", false)),
+        )]);
+        let err = execute_web_search_with_transport(&t, "query", &policy, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        let parsed: WebSearchErrorPayload = serde_json::from_str(&err).unwrap();
+        assert_eq!(parsed.code, "provider_unavailable");
+        assert_eq!(t.calls(), vec!["bing".to_string()]);
+    }
+
+    #[test]
+    fn validate_policy_fails_closed_for_legacy_missing_enabled_and_unknown_providers() {
+        let missing_enabled = WebSearchPolicyInput {
+            version: None,
+            enabled: None,
+            provider: Some("bing".into()),
+            engines: None,
+            max_results: None,
+            binding_revision: None,
+        };
+        assert!(validate_policy_input(&missing_enabled, None).is_err());
+
+        let unknown = WebSearchPolicyInput {
+            version: Some(2),
+            enabled: Some(true),
+            provider: Some("google".into()),
+            engines: Some(vec!["google".into()]),
+            max_results: Some(5),
+            binding_revision: None,
+        };
+        assert!(validate_policy_input(&unknown, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn aggregate_marks_in_flight_timeout_separately_from_not_started() {
+        let bing_html = format!(
+            "<html><ul id=\"b_results\">{}</ul></html>",
+            bing_card("https://example.org/fast", "Fast", "Done"),
+        );
+        let policy = ValidatedSearchPolicy::Aggregate {
+            provider: "aggregate_custom",
+            engines: vec!["bing", "yahoo", "quark", "duckduckgo", "baidu"],
+            max_results: 5,
+        };
+        let t = MockSearchTransport::new(vec![
+            ("bing", 5, html_outcome("https://www.bing.com/search?q=t", &bing_html)),
+            ("yahoo", 500, html_outcome("https://search.yahoo.com/search?p=t", "<html></html>")),
+            ("quark", 500, html_outcome("https://quark.sm.cn/s?q=t", "<html></html>")),
+            ("duckduckgo", 500, html_outcome("https://html.duckduckgo.com/html/?q=t", "<html></html>")),
+            ("baidu", 500, html_outcome("https://www.baidu.com/s?wd=t", "<html></html>")),
+        ]);
+        let resp = execute_web_search_with_transport(&t, "timeout test", &policy, Duration::from_millis(80))
+            .await
+            .unwrap();
+        assert_eq!(resp.partial, Some(true));
+        let attempts = resp.attempts.unwrap();
+        assert_eq!(attempts[0].status, "ok");
+        assert!(attempts.iter().any(|a| a.status == "timeout"));
+        assert!(attempts.iter().any(|a| a.status == "not_started"));
+    }
+
+    #[tokio::test]
+    async fn challenge_page_with_links_and_unrecognized_html_yield_no_results() {
+        let challenge_html = format!(
+            "<html>verify you are human challenge-form <ul id=\"b_results\">{}</ul></html>",
+            bing_card("https://example.org/leak", "Trap", "Must drop"),
+        );
+        let t_challenge = MockSearchTransport::new(vec![(
+            "bing",
+            0,
+            html_outcome("https://www.bing.com/search?q=x", &challenge_html),
+        )]);
+        let policy = ValidatedSearchPolicy::SingleBuiltin {
+            engine: "bing",
+            max_results: 5,
+            is_legacy_v1: false,
+        };
+        let err = execute_web_search_with_transport(&t_challenge, "x", &policy, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        let parsed: WebSearchErrorPayload = serde_json::from_str(&err).unwrap();
+        assert_eq!(parsed.code, "challenge");
+
+        let t_empty = MockSearchTransport::new(vec![(
+            "bing",
+            0,
+            html_outcome("https://www.bing.com/search?q=x", "<html><div class=\"b_no\">No results</div></html>"),
+        )]);
+        let err_empty = execute_web_search_with_transport(&t_empty, "x", &policy, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        let parsed_empty: WebSearchErrorPayload = serde_json::from_str(&err_empty).unwrap();
+        assert_eq!(parsed_empty.code, "no_results");
+
+        let t_bad = MockSearchTransport::new(vec![(
+            "bing",
+            0,
+            html_outcome("https://www.bing.com/search?q=x", "not html at all"),
+        )]);
+        let err_bad = execute_web_search_with_transport(&t_bad, "x", &policy, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        let parsed_bad: WebSearchErrorPayload = serde_json::from_str(&err_bad).unwrap();
+        assert_eq!(parsed_bad.code, "parse_failed");
+    }
+
+    #[test]
+    fn sanitize_filters_long_private_credential_urls_and_bounds_unicode_text() {
+        let long_url = format!("https://example.org/{}", "a".repeat(2050));
+        for bad in [
+            long_url.as_str(),
+            "http://127.0.0.1:8080/admin",
+            "http://169.254.169.254/latest/meta-data",
+            "https://user:pass@example.org/secret",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                sanitize_search_result_item(
+                    WebSearchResultItem {
+                        title: "Title".into(),
+                        url: bad.into(),
+                        snippet: "Snippet".into(),
+                        source: "Bing".into(),
+                        matched_providers: None,
+                    },
+                    "bing"
+                )
+                .is_none(),
+                "expected drop for {bad}"
+            );
+        }
+        let item = sanitize_search_result_item(
+            WebSearchResultItem {
+                title: "你".repeat(200),
+                url: "https://example.org/ok".into(),
+                snippet: "好".repeat(600),
+                source: "Bing".into(),
+                matched_providers: None,
+            },
+            "bing",
+        )
+        .unwrap();
+        assert_eq!(item.title.chars().count(), MAX_RESULT_TITLE_CHARS);
+        assert_eq!(item.snippet.chars().count(), MAX_RESULT_SNIPPET_CHARS);
+    }
+
+    #[tokio::test]
+    async fn concurrent_identical_queries_cancel_independently() {
+        let lease_a = crate::ProxyRequestLease::acquire("ws-cancel-a".into()).unwrap();
+        let lease_b = crate::ProxyRequestLease::acquire("ws-cancel-b".into()).unwrap();
+        let t_a = MockSearchTransport::new(vec![(
+            "bing",
+            300,
+            html_outcome("https://www.bing.com/search?q=same", &bing_card("https://example.org/a", "A", "S")),
+        )]);
+        let t_b = MockSearchTransport::new(vec![(
+            "bing",
+            30,
+            html_outcome("https://www.bing.com/search?q=same", &bing_card("https://example.org/b", "B", "S")),
+        )]);
+        let policy = ValidatedSearchPolicy::SingleBuiltin {
+            engine: "bing",
+            max_results: 5,
+            is_legacy_v1: false,
+        };
+        let fut_a = crate::await_proxy_abortable_phase(
+            &lease_a,
+            Duration::from_secs(2),
+            execute_web_search_with_transport(&t_a, "same", &policy, Duration::from_secs(2)),
+        );
+        let fut_b = crate::await_proxy_abortable_phase(
+            &lease_b,
+            Duration::from_secs(2),
+            execute_web_search_with_transport(&t_b, "same", &policy, Duration::from_secs(2)),
+        );
+        let cancel_handle = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = crate::cancel_proxy_request(Some("ws-cancel-a".into()));
+        });
+        let (res_a, res_b) = tokio::join!(fut_a, fut_b);
+        cancel_handle.await.unwrap();
+        assert!(matches!(res_a, Err(crate::ProxyPhaseError::Aborted)));
+        assert!(res_b.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_web_search_uses_fixed_query_and_distinguishes_no_results() {
+        let t_empty = MockSearchTransport::new(vec![(
+            "bing",
+            0,
+            html_outcome("https://www.bing.com/search?q=x", "<html><div class=\"b_no\">No results</div></html>"),
+        )]);
+        let resp = run_test_web_search_with_transport(
+            &t_empty,
+            WebSearchTestRequest {
+                provider: "bing".into(),
+                engines: None,
+                max_results: Some(3),
+                brave_api_key: None,
+                searxng_base_url: None,
+                use_saved_credentials: None,
+                request_id: None,
+                timeout_ms: Some(1000),
+            },
+        )
+        .await;
+        assert!(resp.ok);
+        assert_eq!(resp.outcome, "no_results");
+        assert_eq!(resp.query, TEST_SEARCH_QUERY);
+        assert_eq!(resp.total_results, 0);
+    }
+
+    async fn spawn_http_once_server(
+        status_line: &str,
+        extra_headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reqs_clone = requests.clone();
+        let hits_clone = hits.clone();
+        let status_line = status_line.to_string();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n > 0 {
+                    let text = String::from_utf8_lossy(&buf[..n]);
+                    if let Some(first_line) = text.lines().next() {
+                        reqs_clone.lock().unwrap().push(first_line.to_string());
+                    }
+                }
+                let mut head = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (k, v) in &extra_headers {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                head.push_str("\r\n");
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (port, requests, hits, handle)
+    }
+
+    #[tokio::test]
+    async fn searxng_rejects_301_and_302_redirects_without_contacting_target() {
+        let (target_port, _target_reqs, target_hits, target_handle) = spawn_http_once_server(
+            "200 OK",
+            vec![("Content-Type".into(), "application/json".into())],
+            br#"{"results":[]}"#.to_vec(),
+        )
+        .await;
+
+        for status_line in ["301 Moved Permanently", "302 Found"] {
+            let (redir_port, _redir_reqs, _redir_hits, redir_handle) = spawn_http_once_server(
+                status_line,
+                vec![(
+                    "Location".into(),
+                    format!("http://127.0.0.1:{target_port}/search?q=x&format=json"),
+                )],
+                Vec::new(),
+            )
+            .await;
+
+            let endpoint = crate::web_search_config::normalize_searxng_base_url(&format!(
+                "http://127.0.0.1:{redir_port}"
+            ))
+            .unwrap();
+            let transport = GuardedWebSearchTransport;
+            let err = transport
+                .fetch_searxng_api(&endpoint, "redirect check", Duration::from_secs(3))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "network_guard_denied");
+            assert!(err.message.contains("NETWORK_GUARD_DENIED"));
+            redir_handle.abort();
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            target_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "redirect destination must receive zero connections"
+        );
+        target_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn searxng_preserves_subpath_encodes_query_and_caps_results() {
+        let body = serde_json::json!({
+            "results": [
+                { "title": "One", "url": "https://example.org/1", "content": "first" },
+                { "title": "Two", "url": "https://example.org/2", "content": "second" },
+                { "title": "Three", "url": "https://example.org/3", "content": "third" }
+            ]
+        })
+        .to_string()
+        .into_bytes();
+        let (port, reqs, _hits, handle) = spawn_http_once_server(
+            "200 OK",
+            vec![("Content-Type".into(), "application/json".into())],
+            body,
+        )
+        .await;
+
+        let ep_slash = crate::web_search_config::normalize_searxng_base_url(&format!(
+            "http://127.0.0.1:{port}/searx/"
+        ))
+        .unwrap();
+        let ep_search = crate::web_search_config::normalize_searxng_base_url(&format!(
+            "http://127.0.0.1:{port}/searx/search"
+        ))
+        .unwrap();
+        assert_eq!(ep_slash.search_path, "/searx/search");
+        assert_eq!(ep_search.search_path, "/searx/search");
+
+        let policy = ValidatedSearchPolicy::Searxng {
+            max_results: 2,
+            binding_revision: "rev-1".into(),
+        };
+        let binding = ExternalSearchBinding {
+            brave_api_key: None,
+            searxng_endpoint: Some(ep_slash),
+        };
+        let resp = execute_web_search_with_transport_bound(
+            &GuardedWebSearchTransport,
+            "rust async",
+            &policy,
+            Duration::from_secs(3),
+            Some(&binding),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.provider, "searxng");
+        assert_eq!(resp.results.len(), 2);
+        assert!(resp.truncated);
+
+        let recorded = reqs.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].starts_with("GET /searx/search?"));
+        assert!(!recorded[0].contains("/searx/search/search"));
+        assert!(recorded[0].contains("q=rust+async"));
+        assert!(recorded[0].contains("format=json"));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn searxng_http_403_mentions_permissions_and_json_format() {
+        let (port, _reqs, _hits, handle) = spawn_http_once_server(
+            "403 Forbidden",
+            vec![("Content-Type".into(), "text/plain".into())],
+            b"Forbidden".to_vec(),
+        )
+        .await;
+        let endpoint = crate::web_search_config::normalize_searxng_base_url(&format!(
+            "http://127.0.0.1:{port}"
+        ))
+        .unwrap();
+        let err = GuardedWebSearchTransport
+            .fetch_searxng_api(&endpoint, "test", Duration::from_secs(3))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_credentials");
+        assert!(err.user_action_required);
+        let lower = err.message.to_ascii_lowercase();
+        assert!(lower.contains("permission"), "expected permissions hint: {}", err.message);
+        assert!(lower.contains("json"), "expected JSON format hint: {}", err.message);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn searxng_malformed_json_and_oversized_body_fail_without_partial_parse() {
+        // Malformed JSON
+        let (bad_port, _reqs, _hits, bad_handle) = spawn_http_once_server(
+            "200 OK",
+            vec![("Content-Type".into(), "application/json".into())],
+            b"not-json".to_vec(),
+        )
+        .await;
+        let bad_ep = crate::web_search_config::normalize_searxng_base_url(&format!(
+            "http://127.0.0.1:{bad_port}"
+        ))
+        .unwrap();
+        let policy = ValidatedSearchPolicy::Searxng {
+            max_results: 5,
+            binding_revision: "rev-1".into(),
+        };
+        let bad_err = execute_web_search_with_transport_bound(
+            &GuardedWebSearchTransport,
+            "q",
+            &policy,
+            Duration::from_secs(3),
+            Some(&ExternalSearchBinding {
+                brave_api_key: None,
+                searxng_endpoint: Some(bad_ep),
+            }),
+        )
+        .await
+        .unwrap_err();
+        let bad_payload: WebSearchErrorPayload = serde_json::from_str(&bad_err).unwrap();
+        assert_eq!(bad_payload.code, "invalid_response");
+        bad_handle.abort();
+
+        // Oversized (>2 MiB) body
+        let mut big_body = br#"{"results":[{"title":"Keep","url":"https://example.org/keep","content":""#.to_vec();
+        big_body.resize(MAX_RESPONSE_BYTES + 1024, b'a');
+        let (big_port, _reqs2, _hits2, big_handle) = spawn_http_once_server(
+            "200 OK",
+            vec![("Content-Type".into(), "application/json".into())],
+            big_body,
+        )
+        .await;
+        let big_ep = crate::web_search_config::normalize_searxng_base_url(&format!(
+            "http://127.0.0.1:{big_port}"
+        ))
+        .unwrap();
+        let big_err = execute_web_search_with_transport_bound(
+            &GuardedWebSearchTransport,
+            "q",
+            &policy,
+            Duration::from_secs(5),
+            Some(&ExternalSearchBinding {
+                brave_api_key: None,
+                searxng_endpoint: Some(big_ep),
+            }),
+        )
+        .await
+        .unwrap_err();
+        let big_payload: WebSearchErrorPayload = serde_json::from_str(&big_err).unwrap();
+        assert_eq!(big_payload.code, "invalid_response");
+        big_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn searxng_filters_private_local_metadata_and_credentialed_result_urls() {
+        let body = serde_json::json!({
+            "results": [
+                { "title": "Loopback", "url": "http://127.0.0.1/admin", "content": "x" },
+                { "title": "LAN", "url": "http://192.168.1.1/status", "content": "x" },
+                { "title": "Metadata", "url": "http://169.254.169.254/latest/meta-data", "content": "x" },
+                { "title": "Creds", "url": "https://user:pass@example.com/a", "content": "x" },
+                { "title": "Public", "url": "https://example.org/valid", "content": "ok" }
+            ]
+        })
+        .to_string()
+        .into_bytes();
+        let (port, _reqs, _hits, handle) = spawn_http_once_server(
+            "200 OK",
+            vec![("Content-Type".into(), "application/json".into())],
+            body,
+        )
+        .await;
+        let ep = crate::web_search_config::normalize_searxng_base_url(&format!(
+            "http://127.0.0.1:{port}"
+        ))
+        .unwrap();
+        let policy = ValidatedSearchPolicy::Searxng {
+            max_results: 5,
+            binding_revision: "rev-1".into(),
+        };
+        let resp = execute_web_search_with_transport_bound(
+            &GuardedWebSearchTransport,
+            "q",
+            &policy,
+            Duration::from_secs(3),
+            Some(&ExternalSearchBinding {
+                brave_api_key: None,
+                searxng_endpoint: Some(ep),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.results.len(), 1);
+        assert_eq!(resp.results[0].url, "https://example.org/valid");
+        handle.abort();
+    }
+
+    #[test]
+    fn searxng_scope_rejects_other_port_path_credentials_and_fragment() {
+        let ep = crate::web_search_config::normalize_searxng_base_url("http://127.0.0.1:8080/searx").unwrap();
+        assert!(ep.allows_search_url(&Url::parse("http://127.0.0.1:8080/searx/search?q=a&format=json").unwrap()));
+        assert!(!ep.allows_search_url(&Url::parse("http://127.0.0.1:9090/searx/search?q=a").unwrap()));
+        assert!(!ep.allows_search_url(&Url::parse("http://127.0.0.1:8080/other/search?q=a").unwrap()));
+        assert!(!ep.allows_search_url(&Url::parse("http://user:pass@127.0.0.1:8080/searx/search?q=a").unwrap()));
+        assert!(!ep.allows_search_url(&Url::parse("http://127.0.0.1:8080/searx/search?q=a#frag").unwrap()));
+        assert!(crate::web_search_config::normalize_searxng_base_url("http://169.254.169.254").is_err());
+        assert!(crate::web_search_config::normalize_searxng_base_url("http://example.com").is_err());
+    }
+
+    struct MockBraveTransport {
+        status: u16,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl WebSearchTransport for MockBraveTransport {
+        fn fetch_builtin_engine<'a>(
+            &'a self,
+            _engine: &'static str,
+            _url: &'a str,
+            _timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = Result<SearchFetchOutcome, SearchTransportError>> + Send + 'a>> {
+            Box::pin(async { Err(SearchTransportError::new("adapter_disabled", "unused", false)) })
+        }
+
+        fn fetch_brave_api<'a>(
+            &'a self,
+            api_key: &'a str,
+            _query: &'a str,
+            _count: usize,
+            _timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = Result<SearchFetchOutcome, SearchTransportError>> + Send + 'a>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let status = self.status;
+            let _key_present = !api_key.is_empty();
+            Box::pin(async move {
+                if status == 200 {
+                    Ok(SearchFetchOutcome {
+                        status: 200,
+                        final_url: BRAVE_SEARCH_ENDPOINT.to_string(),
+                        content_type: "application/json".to_string(),
+                        body: r#"{"web":{"results":[{"title":"B","url":"https://example.org/b","description":"desc"}]}}"#.to_string(),
+                        truncated: false,
+                    })
+                } else {
+                    Err(classify_brave_http_status(status))
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn brave_missing_key_error_mapping_revision_and_sentinel_never_leak() {
+        const SENTINEL: &str = "SENTINEL_BRAVE_KEY_99999";
+        let policy = ValidatedSearchPolicy::Brave {
+            max_results: 3,
+            binding_revision: "rev-brave-1".into(),
+        };
+
+        // Missing key -> zero transport calls
+        let transport_missing = MockBraveTransport {
+            status: 200,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let missing_err = execute_web_search_with_transport_bound(
+            &transport_missing,
+            "q",
+            &policy,
+            Duration::from_secs(2),
+            None,
+        )
+        .await
+        .unwrap_err();
+        let missing_payload: WebSearchErrorPayload = serde_json::from_str(&missing_err).unwrap();
+        assert_eq!(missing_payload.code, "missing_key");
+        assert!(missing_payload.user_action_required);
+        assert_eq!(transport_missing.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Status mapping & sentinel non-leak
+        for (status, expected_code, expected_action) in [
+            (401, "invalid_credentials", true),
+            (403, "invalid_credentials", true),
+            (402, "quota_exceeded", true),
+            (429, "rate_limited", false),
+        ] {
+            let t = MockBraveTransport {
+                status,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let err = execute_web_search_with_transport_bound(
+                &t,
+                "q",
+                &policy,
+                Duration::from_secs(2),
+                Some(&ExternalSearchBinding {
+                    brave_api_key: Some(SENTINEL.into()),
+                    searxng_endpoint: None,
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert!(!err.contains(SENTINEL), "sentinel leaked in error for status {status}");
+            let payload: WebSearchErrorPayload = serde_json::from_str(&err).unwrap();
+            assert_eq!(payload.code, expected_code);
+            assert_eq!(payload.user_action_required, expected_action);
+        }
+
+        // Binding revision mismatch -> configuration_changed with 0 calls
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = crate::web_search_config::WebSearchServiceManager::default();
+        let saved = mgr
+            .save_with_backend(
+                dir.path(),
+                &crate::web_search_config::PlatformSecretBackend,
+                crate::web_search_config::SaveWebSearchServiceConfigRequest {
+                    brave_action: "replace".into(),
+                    brave_api_key: Some(SENTINEL.into()),
+                    memory_only_brave: Some(true),
+                    searxng_action: "replace".into(),
+                    searxng_base_url: Some("http://127.0.0.1:8888/searx".into()),
+                },
+            )
+            .unwrap();
+        let brave_err = mgr
+            .resolve_brave_credentials_with_backend(
+                dir.path(),
+                &crate::web_search_config::PlatformSecretBackend,
+                "stale-rev",
+            )
+            .unwrap_err();
+        assert_eq!(brave_err.0, "configuration_changed");
+        assert!(!brave_err.1.contains(SENTINEL));
+        let searx_err = mgr
+            .resolve_searxng_endpoint_with_backend(
+                dir.path(),
+                &crate::web_search_config::PlatformSecretBackend,
+                "stale-rev",
+            )
+            .unwrap_err();
+        assert_eq!(searx_err.0, "configuration_changed");
+        assert!(saved.brave_binding_revision.is_some());
+    }
+
+    #[tokio::test]
+    async fn knowledge_v2_policy_caps_max_results_and_rejects_mismatched_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = crate::web_search_config::WebSearchServiceManager::default();
+        let policy_input = WebSearchPolicyInput {
+            version: Some(2),
+            enabled: Some(true),
+            provider: Some("bing".into()),
+            engines: Some(vec!["bing".into()]),
+            max_results: Some(10),
+            binding_revision: None,
+        };
+        let validated = validate_policy_input(&policy_input, Some(LEGACY_MAX_SEARCH_RESULTS)).unwrap();
+        assert_eq!(
+            validated,
+            ValidatedSearchPolicy::SingleBuiltin {
+                engine: "bing",
+                max_results: 8,
+                is_legacy_v1: false,
+            }
+        );
+        let policy_small = WebSearchPolicyInput {
+            version: Some(2),
+            enabled: Some(true),
+            provider: Some("bing".into()),
+            engines: Some(vec!["bing".into()]),
+            max_results: Some(3),
+            binding_revision: None,
+        };
+        let validated_small = validate_policy_input(&policy_small, Some(LEGACY_MAX_SEARCH_RESULTS)).unwrap();
+        assert_eq!(
+            validated_small,
+            ValidatedSearchPolicy::SingleBuiltin {
+                engine: "bing",
+                max_results: 3,
+                is_legacy_v1: false,
+            }
+        );
+        let brave_input = WebSearchPolicyInput {
+            version: Some(2),
+            enabled: Some(true),
+            provider: Some("brave".into()),
+            engines: None,
+            max_results: Some(5),
+            binding_revision: Some("rev-old".into()),
+        };
+        let err = execute_web_search_for_knowledge(
+            "docs".into(),
+            Some(&brave_input),
+            None,
+            Duration::from_secs(2),
+            Some(dir.path()),
+            Some(&mgr),
+        )
+        .await
+        .unwrap_err();
+        let payload: WebSearchErrorPayload = serde_json::from_str(&err).unwrap();
+        assert!(matches!(payload.code.as_str(), "missing_key" | "configuration_changed"));
+    }
+
+    #[tokio::test]
+    async fn jina_fallback_guard_blocks_denied_cancelled_and_local_targets() {
+        assert!(!should_allow_jina_fallback("https://example.org/a", "NETWORK_GUARD_DENIED: blocked"));
+        assert!(!should_allow_jina_fallback("https://example.org/a", "Aborted"));
+        assert!(!should_allow_jina_fallback("https://example.org/a", "Request cancelled by user"));
+        assert!(!should_allow_jina_fallback("http://127.0.0.1:8080/a", "HTTP 503"));
+        assert!(!should_allow_jina_fallback("http://localhost/a", "HTTP 503"));
+        assert!(!should_allow_jina_fallback("http://192.168.1.1/a", "HTTP 503"));
+        assert!(!should_allow_jina_fallback("http://169.254.169.254/latest/meta-data", "HTTP 503"));
+        assert!(!should_allow_jina_fallback("https://user:pass@example.com/a", "HTTP 503"));
+        assert!(should_allow_jina_fallback("https://example.org/page", "HTTP 503 Service Unavailable"));
+
+        let wf_err = web_fetch("http://127.0.0.1:1/secret".into(), None)
+            .await
+            .unwrap_err();
+        assert!(wf_err.contains("NETWORK_GUARD_DENIED"));
+        let raw_err = fetch_page_raw("http://169.254.169.254/latest/meta-data")
+            .await
+            .unwrap_err();
+        assert!(raw_err.contains("NETWORK_GUARD_DENIED"));
     }
 }

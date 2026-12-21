@@ -18,6 +18,7 @@ export interface ApplySubmitSessionBootstrapInput {
     preferSubagents: boolean;
     webSearchEnabled: boolean;
     webSearchProvider: unknown;
+    webSearchSelection?: unknown;
     config: {
       language: string;
       sessionRecordingEnabled: boolean;
@@ -67,6 +68,7 @@ export function applySubmitSessionBootstrap(
         preferSubagents: composerPreferences.preferSubagents,
         webSearchEnabled: s.webSearchEnabled,
         webSearchProvider: s.webSearchProvider,
+        webSearchSelection: s.webSearchSelection,
       }),
       // Preserve the live draft's grant for its first submission only. It
       // does not belong to the newly created Session's persisted record.

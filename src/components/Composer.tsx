@@ -23,6 +23,14 @@ import { useAppStore } from "../store/useAppStore";
 import { getPendingSessionCancellation } from "../store/sessionCancellationBarrier";
 import { useEffectiveThemeMode } from "./useThemePalette";
 import { createWorkspaceFileIndexController } from "../lib/workspaceFileIndex";
+import {
+  DEFAULT_BUILTIN_AGGREGATE_ENGINES,
+  ENABLED_EXTERNAL_WEB_SEARCH_ADAPTERS,
+  FOLLOW_DEFAULT_WEB_SEARCH_SELECTION,
+  formatWebSearchProviderName,
+  normalizeWebSearchAppConfig,
+  resolveSessionWebSearchPreview,
+} from "../lib/networkRead";
 import { getIntentPolicy, getMainIntentShortcuts, getRunIntentCategoryLabel, getRunIntentLabel, parseMainDebugShortcut, parseMainIntentShortcutForMode, resolveComposerIntentSuggestion } from "../lib/runIntent";import {
   classifyAttachment,
   createAttachedFileDescriptor,
@@ -200,6 +208,7 @@ export default function Composer({
   const skillLoadRequestIdRef = useRef(0);
   const skillLoadOwnerRef = useRef(null);
   const webSearchPanelRef = useRef<HTMLDivElement>(null);
+  const webSearchToggleRef = useRef<HTMLButtonElement>(null);
   const usageRef = useRef<HTMLDivElement>(null);
   const helpButtonRef = useRef<HTMLButtonElement>(null);
   const slashAnchorRef = useRef(-1);
@@ -256,8 +265,14 @@ export default function Composer({
   const setLockedComposerCommand = useAppStore((s) => s.setLockedComposerCommand);
   const webSearchEnabled = useAppStore((s) => s.webSearchEnabled);
   const webSearchProvider = useAppStore((s) => s.webSearchProvider);
+  const webSearchSelection = useAppStore((s) => s.webSearchSelection);
+  const webSearchServiceStatus = useAppStore((s) => s.webSearchServiceStatus);
+  const webSearchAppConfig = useAppStore((s) => s.config?.webSearch);
   const setWebSearchEnabled = useAppStore((s) => s.setWebSearchEnabled);
   const setWebSearchProvider = useAppStore((s) => s.setWebSearchProvider);
+  const setWebSearchSelection = useAppStore((s) => s.setWebSearchSelection);
+  const setSettingsTab = useAppStore((s) => s.setSettingsTab);
+  const setIsSettingsOpen = useAppStore((s) => s.setIsSettingsOpen);
   const [encodedDraft, setEncodedDraft] = useState(storeInput || "");
   const { text: draftInput, skills: draftSkills } = useMemo(() => decodeSkillDraft(encodedDraft || ""), [encodedDraft]);
   const setDraftInput = useCallback((update) => setEncodedDraft((current) => {
@@ -404,6 +419,46 @@ export default function Composer({
   const subagentPreferenceButtonTitle = subagentPreferenceToggleDisabled
     ? subagentPreferenceLockedTitle
     : subagentPreferenceTitle;
+  const normalizedWebSearchConfig = useMemo(
+    () => normalizeWebSearchAppConfig(webSearchAppConfig),
+    [webSearchAppConfig],
+  );
+  const defaultPreview = useMemo(
+    () => resolveSessionWebSearchPreview({
+      webSearchSelection: FOLLOW_DEFAULT_WEB_SEARCH_SELECTION,
+      webSearchConfig: normalizedWebSearchConfig,
+      webSearchServiceStatus,
+    }),
+    [normalizedWebSearchConfig, webSearchServiceStatus],
+  );
+  const effectiveWebSearch = useMemo(
+    () => resolveSessionWebSearchPreview({
+      webSearchSelection,
+      webSearchProvider,
+      webSearchConfig: normalizedWebSearchConfig,
+      webSearchServiceStatus,
+    }),
+    [normalizedWebSearchConfig, webSearchProvider, webSearchSelection, webSearchServiceStatus],
+  );
+  const formatEffectiveSummary = useCallback((preview) => {
+    const langKey = language === "en" ? "en" : "zh";
+    if (preview.provider === "aggregate" || preview.provider === "aggregate_custom") {
+      const names = preview.engines.map((id) => formatWebSearchProviderName(id, langKey)).join(" / ");
+      return `${formatWebSearchProviderName(preview.provider, langKey)} · ${names}`;
+    }
+    return formatWebSearchProviderName(preview.provider, langKey);
+  }, [language]);
+  const webSearchReasonLabel = useCallback((reason) => {
+    const isEn = language === "en";
+    switch (reason) {
+      case "missing_key": return isEn ? "Missing API key" : "缺少 API 密钥";
+      case "missing_endpoint": return isEn ? "Missing instance URL" : "缺少实例地址";
+      case "configuration_changed": return isEn ? "Service configuration changed" : "服务配置已变更，请重新选择";
+      case "empty_engines": return isEn ? "No engines selected" : "未选择聚合引擎";
+      case "adapter_disabled": return isEn ? "Adapter disabled" : "当前版本未启用该服务";
+      default: return isEn ? "Invalid configuration" : "配置不可用";
+    }
+  }, [language]);
   const webSearchProviderOptions = useMemo(
     () => [
       {
@@ -428,17 +483,95 @@ export default function Composer({
       },
       {
         id: "baidu",
-        label: "Baidu",
+        label: language === "en" ? "Baidu" : "百度",
         detail: language === "en" ? "Chinese web source" : "中文网页兼容源",
       },
     ],
     [language],
   );
-  const activeWebSearchProviderLabel =
-    webSearchProviderOptions.find((item) => item.id === webSearchProvider)?.label || "Yahoo";
-  const webSearchButtonTitle = webSearchEnabled
-    ? `${language === "en" ? "Web search enabled" : "网络搜索已开启"}: ${activeWebSearchProviderLabel}`
-    : (language === "en" ? "Enable web search" : "开启后允许模型在网络上搜索答案");
+  const webSearchQuickOptions = useMemo(() => {
+    const isEn = language === "en";
+    const langKey = isEn ? "en" : "zh";
+    const builtInNames = DEFAULT_BUILTIN_AGGREGATE_ENGINES.map((id) => formatWebSearchProviderName(id, langKey)).join(" / ");
+    const customNames = normalizedWebSearchConfig.customEngines.map((id) => formatWebSearchProviderName(id, langKey)).join(" / ");
+    const items = [
+      {
+        key: "follow_default",
+        label: isEn ? "Follow default" : "跟随默认",
+        detail: defaultPreview.valid
+          ? formatEffectiveSummary(defaultPreview)
+          : webSearchReasonLabel(defaultPreview.reason),
+        selected: effectiveWebSearch.mode === "follow_default",
+        selection: FOLLOW_DEFAULT_WEB_SEARCH_SELECTION,
+        disabled: false,
+      },
+      {
+        key: "aggregate",
+        label: isEn ? "Built-in Aggregate" : "内置聚合",
+        detail: builtInNames,
+        selected: effectiveWebSearch.mode === "pinned" && effectiveWebSearch.provider === "aggregate",
+        selection: { mode: "pinned", provider: "aggregate", engines: [...DEFAULT_BUILTIN_AGGREGATE_ENGINES] },
+        disabled: false,
+      },
+      {
+        key: "aggregate_custom",
+        label: isEn ? "Custom Aggregate" : "自定义聚合",
+        detail: customNames,
+        selected: effectiveWebSearch.mode === "pinned" && effectiveWebSearch.provider === "aggregate_custom",
+        selection: { mode: "pinned", provider: "aggregate_custom", engines: [...normalizedWebSearchConfig.customEngines] },
+        disabled: normalizedWebSearchConfig.customEngines.length === 0,
+      },
+    ];
+    if (ENABLED_EXTERNAL_WEB_SEARCH_ADAPTERS.brave && webSearchServiceStatus?.braveConfigured && webSearchServiceStatus.braveBindingRevision) {
+      items.push({
+        key: "brave",
+        label: "Brave Search",
+        detail: isEn ? "Configured API" : "已配置的 API 服务",
+        selected: effectiveWebSearch.mode === "pinned" && effectiveWebSearch.provider === "brave",
+        selection: { mode: "pinned", provider: "brave", bindingRevision: webSearchServiceStatus.braveBindingRevision },
+        disabled: false,
+      });
+    }
+    if (ENABLED_EXTERNAL_WEB_SEARCH_ADAPTERS.searxng && webSearchServiceStatus?.searxngConfigured && webSearchServiceStatus.searxngBindingRevision) {
+      items.push({
+        key: "searxng",
+        label: "SearXNG",
+        detail: isEn ? "Configured instance" : "已配置的自托管实例",
+        selected: effectiveWebSearch.mode === "pinned" && effectiveWebSearch.provider === "searxng",
+        selection: { mode: "pinned", provider: "searxng", bindingRevision: webSearchServiceStatus.searxngBindingRevision },
+        disabled: false,
+      });
+    }
+    for (const option of webSearchProviderOptions) {
+      items.push({
+        key: option.id,
+        label: option.label,
+        detail: option.detail,
+        selected: effectiveWebSearch.mode === "pinned" && effectiveWebSearch.provider === option.id,
+        selection: { mode: "pinned", provider: option.id, engines: [option.id] },
+        disabled: false,
+      });
+    }
+    return items;
+  }, [
+    defaultPreview,
+    effectiveWebSearch.mode,
+    effectiveWebSearch.provider,
+    formatEffectiveSummary,
+    language,
+    normalizedWebSearchConfig.customEngines,
+    webSearchProviderOptions,
+    webSearchReasonLabel,
+    webSearchServiceStatus,
+  ]);
+  const activeWebSearchSummaryLabel = formatEffectiveSummary(effectiveWebSearch);
+  const webSearchButtonTitle = !effectiveWebSearch.valid && webSearchEnabled
+    ? `${language === "en" ? "Web search unavailable" : "网络搜索不可用"}: ${webSearchReasonLabel(effectiveWebSearch.reason)}`
+    : webSearchEnabled
+      ? (language === "en"
+          ? `Web search enabled: ${activeWebSearchSummaryLabel} (max ${effectiveWebSearch.maxResults})`
+          : `网络搜索已开启: ${activeWebSearchSummaryLabel}（最多 ${effectiveWebSearch.maxResults} 条）`)
+      : (language === "en" ? "Enable web search" : "开启后允许模型在网络上搜索答案");
   const composerIntentSuggestion = useMemo(() => {
     if (selectedCommand) return null;
     return resolveComposerIntentSuggestion({
@@ -1322,16 +1455,41 @@ export default function Composer({
 
   const handleToggleWebSearch = useCallback(() => {
     const nextValue = !webSearchEnabled;
+    if (nextValue && !effectiveWebSearch.valid) {
+      setWebSearchEnabled(false);
+      setIsUsagePinned(false);
+      setShowWebSearchPanel(true);
+      return;
+    }
     setWebSearchEnabled(nextValue);
     setIsUsagePinned(false);
     setShowWebSearchPanel(true);
-  }, [setWebSearchEnabled, webSearchEnabled]);
+  }, [effectiveWebSearch.valid, setWebSearchEnabled, webSearchEnabled]);
 
-  const handleSelectWebSearchProvider = useCallback((provider) => {
-    setWebSearchProvider(provider);
-    setWebSearchEnabled(true);
+  const handleSelectWebSearchOption = useCallback((selection) => {
+    setWebSearchSelection(selection);
+    const preview = resolveSessionWebSearchPreview({
+      webSearchSelection: selection,
+      webSearchConfig: normalizedWebSearchConfig,
+      webSearchServiceStatus,
+    });
+    if (preview.valid) {
+      setWebSearchEnabled(true);
+      setShowWebSearchPanel(false);
+    } else {
+      setWebSearchEnabled(false);
+    }
+  }, [normalizedWebSearchConfig, setWebSearchEnabled, setWebSearchSelection, webSearchServiceStatus]);
+
+  const handleOpenWebSearchSettings = useCallback(() => {
     setShowWebSearchPanel(false);
-  }, [setWebSearchEnabled, setWebSearchProvider]);
+    setSettingsTab("general");
+    setIsSettingsOpen(true);
+    requestAnimationFrame(() => {
+      const target = document.getElementById("settings-web-search-section");
+      target?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }, [setIsSettingsOpen, setSettingsTab]);
 
   const handleSubmitComposerMessage = useCallback(async () => {
     const { input: storeInputAtSubmit, currentSessionId: sessionAtSubmit, currentWorkspace: workspaceAtSubmit } = useAppStore.getState();
@@ -2381,8 +2539,19 @@ export default function Composer({
               </button>
 
               {!isCloudProfile && (
-                <div className="relative" ref={webSearchPanelRef}>
+                <div
+                  className="relative"
+                  ref={webSearchPanelRef}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape" && showWebSearchPanel) {
+                      e.stopPropagation();
+                      setShowWebSearchPanel(false);
+                      requestAnimationFrame(() => webSearchToggleRef.current?.focus());
+                    }
+                  }}
+                >
                   <button
+                    ref={webSearchToggleRef}
                     type="button"
                     data-testid="composer-web-search-toggle"
                     onClick={handleToggleWebSearch}
@@ -2398,42 +2567,67 @@ export default function Composer({
                     <div
                       id="composer-web-search-panel"
                       data-testid="composer-web-search-panel"
-                      className="absolute bottom-[calc(100%+10px)] left-0 z-50 w-56 overflow-hidden rounded-xl border border-[var(--surface-border)] bg-[var(--surface-elevated)] text-[var(--surface-text)] shadow-2xl"
+                      className="absolute bottom-[calc(100%+10px)] left-0 z-50 w-[272px] max-w-[calc(100vw-24px)] overflow-hidden rounded-xl border border-[var(--surface-border)] bg-[var(--surface-elevated)] text-[var(--surface-text)] shadow-2xl"
                     >
                       <div className="flex items-center justify-between gap-3 border-b border-[var(--surface-border)] px-3 py-2 text-[12px] font-semibold">
                         <span id="composer-web-search-label">{language === "en" ? "Web Search" : "网络搜索"}</span>
                         <ToggleSwitch
-                          checked={webSearchEnabled}
+                          checked={webSearchEnabled && effectiveWebSearch.valid}
+                          disabled={!effectiveWebSearch.valid && !webSearchEnabled}
                           onCheckedChange={(enabled) => {
+                            if (enabled && !effectiveWebSearch.valid) {
+                              setWebSearchEnabled(false);
+                              return;
+                            }
                             setWebSearchEnabled(enabled);
                             if (!enabled) setShowWebSearchPanel(false);
                           }}
                           aria-labelledby="composer-web-search-label"
                         />
                       </div>
-                      <div className="p-1.5">
-                        {webSearchProviderOptions.map((option) => {
-                          const selected = webSearchProvider === option.id;
-                          return (
-                            <button
-                              key={option.id}
-                              type="button"
-                              onClick={() => handleSelectWebSearchProvider(option.id)}
-                              aria-pressed={selected}
-                              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left outline-offset-[-2px] transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${
-                                selected
-                                  ? "bg-[var(--accent-subtle)] text-[var(--surface-text-strong)]"
-                                  : "hover:bg-[var(--surface-3)]"
-                              }`}
-                            >
-                              <IconGlobe className="h-4 w-4 shrink-0" aria-hidden="true" />
-                              <span className="min-w-0">
-                                <span className="block truncate text-[13px] font-semibold">{option.label}</span>
-                                <span className="block truncate text-[11px] text-[var(--surface-text-muted)]">{option.detail}</span>
-                              </span>
-                            </button>
-                          );
-                        })}
+                      {!effectiveWebSearch.valid && (
+                        <div className="border-b border-[var(--surface-border)] bg-[var(--danger,#dc2626)]/10 px-3 py-2 text-[11px] text-[var(--danger,#dc2626)]" data-testid="composer-web-search-invalid">
+                          <p>{webSearchReasonLabel(effectiveWebSearch.reason)}</p>
+                          <button
+                            type="button"
+                            onClick={handleOpenWebSearchSettings}
+                            className="mt-1 underline"
+                          >
+                            {language === "en" ? "Fix in settings" : "前往设置修复"}
+                          </button>
+                        </div>
+                      )}
+                      <div className="max-h-[260px] overflow-y-auto p-1.5">
+                        {webSearchQuickOptions.map((option) => (
+                          <button
+                            key={option.key}
+                            type="button"
+                            disabled={option.disabled}
+                            onClick={() => handleSelectWebSearchOption(option.selection)}
+                            aria-pressed={option.selected}
+                            className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left outline-offset-[-2px] transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50 ${
+                              option.selected
+                                ? "bg-[var(--accent-subtle)] text-[var(--surface-text-strong)]"
+                                : "hover:bg-[var(--surface-3)]"
+                            }`}
+                          >
+                            <IconGlobe className="h-4 w-4 shrink-0" aria-hidden="true" />
+                            <span className="min-w-0">
+                              <span className="block truncate text-[13px] font-semibold">{option.label}</span>
+                              <span className="block truncate text-[11px] text-[var(--surface-text-muted)]">{option.detail}</span>
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                      <div className="border-t border-[var(--surface-border)] p-1.5">
+                        <button
+                          type="button"
+                          data-testid="composer-manage-web-search-settings"
+                          onClick={handleOpenWebSearchSettings}
+                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--surface-text-muted)] outline-offset-[-2px] transition-colors hover:bg-[var(--surface-3)] hover:text-[var(--surface-text-strong)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                        >
+                          <span>{language === "en" ? "Manage search settings" : "管理搜索设置"}</span>
+                        </button>
                       </div>
                     </div>
                   )}

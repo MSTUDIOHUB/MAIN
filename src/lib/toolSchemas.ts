@@ -7,7 +7,6 @@ import { RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS, RUNTIME_V2_SUBAGENT_MAX_WRITE_PAT
 import type { Skill } from "./appTypes";
 import type { MCPTool } from "./mcpClient";
 import { TOOL_SEARCH_DEFINITION } from "./toolSearch";
-import { DEFAULT_WEB_SEARCH_PROVIDER, WEB_SEARCH_PROVIDERS } from "./networkRead";
 import {
   SUPPORTED_BROWSER_INTERACTION_ACTION_KINDS,
   SUPPORTED_DESKTOP_INTERACTION_ACTION_KINDS,
@@ -638,8 +637,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         type: "object",
         properties: {
           query: { type: "string", description: "搜索关键词或问题" },
-          provider: { type: "string", description: `可选搜索源：${WEB_SEARCH_PROVIDERS.join("、")}。默认 ${DEFAULT_WEB_SEARCH_PROVIDER}` },
-          max_results: { type: "number", description: "最多返回多少条结果，默认 5，最多 8" },
+          max_results: { type: "integer", description: "最多返回多少条结果（1–10，受当前用户配置上限约束）" },
         },
         required: ["query"],
       },

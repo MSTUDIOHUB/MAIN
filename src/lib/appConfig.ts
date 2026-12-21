@@ -15,6 +15,7 @@ import {
 } from "./toolCapabilities";
 import { createDefaultImAdaptersConfig } from "./imAdapters";
 import { getDefaultBlackThemeConfig, getDefaultThemeVariantConfig } from "./themePresets";
+import { createDefaultWebSearchAppConfig } from "./networkRead";
 
 export const CLOUD_EXPERIMENTAL_LOGIN_AVAILABLE = false;
 
@@ -59,6 +60,7 @@ export function createDefaultAppConfig(): AppConfig {
     activeCloudServerId: "",
     cloudExperimentalLoginEnabled: CLOUD_EXPERIMENTAL_LOGIN_AVAILABLE,
     imAdapters: createDefaultImAdaptersConfig(),
+    webSearch: createDefaultWebSearchAppConfig(),
     workspace: "",
   };
 }

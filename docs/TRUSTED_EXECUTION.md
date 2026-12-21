@@ -99,6 +99,9 @@ PTY 以 `sessionKey` 隔离，提供 spawn、write、resize、增量读取、tai
 - reqwest 自动重定向关闭。最多逐跳处理 8 次，每一跳重新做 origin、DNS 与地址校验。
 - 同源跳转沿用原 exact-origin grant。跨 origin 跳转只能为新的 public origin 建立不继承本地例外和凭证的窄 grant。HTTPS 不得降级到 HTTP，未改写为 GET 的请求体不得跨 origin 转发。跨 origin header 不使用“只删已知密钥”策略，而是只保留 `Accept`、`Accept-Language`、`Accept-Charset`、`User-Agent`、`Range`、`Cache-Control`、`Pragma`、`If-Match`、`If-None-Match`、`If-Modified-Since`、`If-Unmodified-Since` 和 `Content-Type`。认证、Cookie、API key、`Origin` / `Referer` 及未知自定义头全部剥离。
 - curl 只对首个已授权目标提供传输回退，不自动跟随重定向、禁用代理，并用已验证地址固定 DNS 解析。
+- Brave Search API 与 SearXNG 通过专用 `send_guarded_api_get_no_redirect` 发起 GET 请求：禁用自动与手动跳转，所有 `3xx` 响应直接以 `NETWORK_GUARD_DENIED` 拒绝且不发起第二次请求，DNS 结果在连接前复验并固定。`X-Subscription-Token` 纳入跨 origin 敏感头列表。
+- SearXNG 的本地/局域网例外仅对用户明配的协议、主机、有效端口和规范化后的精确 `/search` 路径授予 `NetworkGrant::for_explicit_local_origin` 并附加路径校验（拒绝内嵌凭据、query 与 fragment，公网实例强制 HTTPS）。普通搜索结果、`web_fetch`、官方文档与远端输入均不获得该例外。
+- `web_fetch` 与 `fetch_page_raw` 在触发 `r.jina.ai` 回退前通过 `should_allow_jina_fallback` 核验目标与错误原因：遇到 `NETWORK_GUARD_DENIED`、显式取消/中止或本机/私网/元数据/带凭据目标时直接返回错误，不将 URL 转交第三方；公开 GitHub URL 专用读取逻辑保持不变。搜索结果统一过滤超长、非 HTTP(S)、带凭据与本机/私网/元数据 URL。
 
 网络拒绝使用 `NETWORK_GUARD_DENIED` 边界返回给上层。上层可以换策略或给出受阻结论，但不能自动放宽 origin。
 
@@ -111,6 +114,7 @@ PTY 以 `sessionKey` 隔离，提供 spawn、write、resize、增量读取、tai
 - 非零退出、双流截断、超时后的进程组回收。
 - PTY key 隔离与 close 幂等。
 - DNS 混合答案、metadata 地址、本地模型例外。
+- search API 禁跳转（301/302 零二次请求）、`X-Subscription-Token` 敏感头、SearXNG 子路径与路径边界、Jina Reader 拒绝转发本机/私网/已拒绝目标。
 - caller 路由/分帧 header 拒绝，redirect 逐跳校验，以及跨 origin safe-header allowlist。
 
 仓库根目录可用 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib trusted_execution::tests` 运行原生路径与 Shell 测试。确定性证据如何固化见 [测试、Trace 与 Replay](TESTING_AND_REPLAY.md)。

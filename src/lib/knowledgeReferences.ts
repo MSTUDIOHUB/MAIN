@@ -1,5 +1,11 @@
 import { sha256Hex } from "./sha256";
-import type { NetworkReadPolicy, WebSearchProvider } from "./networkRead";
+import {
+  isBuiltinWebSearchEngine,
+  isExternalWebSearchProvider,
+  normalizeNetworkRead,
+  type NetworkReadPolicy,
+  type WebSearchProvider,
+} from "./networkRead";
 
 /** A reference is authorized by an explicit Composer selection or an active workspace engine manual binding. */
 export type KnowledgeReference = (
@@ -16,7 +22,7 @@ export type KnowledgeReference = (
 export type KnowledgeLookupPolicy =
   | { readonly mode: "local" }
   | { readonly mode: "officialToc" }
-  | { readonly mode: "officialSearch"; readonly provider: WebSearchProvider };
+  | { readonly mode: "officialSearch"; readonly provider: WebSearchProvider; readonly networkRead?: NetworkReadPolicy };
 
 export function knowledgeLookupPolicy(input: {
   readonly references: readonly KnowledgeReference[];
@@ -28,8 +34,19 @@ export function knowledgeLookupPolicy(input: {
       !input.references.some(ref => ref.kind === "base" && ref.activationMode === "workspace_active" && ref.presetId)) {
     return { mode: "local" };
   }
-  if (input.networkRead?.enabled && input.requestWebFallback === true) {
-    return { mode: "officialSearch", provider: input.networkRead.provider };
+  if (input.networkRead && input.requestWebFallback === true) {
+    const normalized = normalizeNetworkRead(input.networkRead);
+    if (normalized.enabled) {
+      if (!("version" in normalized) && isBuiltinWebSearchEngine(normalized.provider)) {
+        return { mode: "officialSearch", provider: normalized.provider };
+      }
+      if ("version" in normalized && normalized.version === 2) {
+        if (isExternalWebSearchProvider(normalized.provider) && !normalized.bindingRevision) {
+          return { mode: "officialToc" };
+        }
+        return { mode: "officialSearch", provider: normalized.provider, networkRead: normalized };
+      }
+    }
   }
   return { mode: "officialToc" };
 }

@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { save } from "@tauri-apps/plugin-dialog";
 import { RemoteControlSettings } from "./RemoteControlSettings";
+import WebSearchSettings from "./WebSearchSettings";
 import {
   IconSettings, IconClose, IconPlus, IconTrash, IconCloud, IconSave, IconCheck, IconGitHub, IconChevronDown, IconChevronUp,
   IconParameter, IconTerminal, IconGauge, IconPackage, IconConnector, IconChat, IconPhone, IconFolder, IconFileText, IconInfo,
@@ -3914,6 +3915,11 @@ export default function SettingsModal({
                     />
                   </div>
                 </section>
+                <WebSearchSettings
+                  config={config}
+                  setConfig={setConfig}
+                  language={language === "en" ? "en" : "zh"}
+                />
                 <AppearanceThemeSettings
                   config={config}
                   setConfig={setConfig}

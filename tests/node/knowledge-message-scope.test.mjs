@@ -14,7 +14,10 @@ function load(file, dependencies = {}) {
   });
   return module.exports;
 }
-const refs = load("src/lib/knowledgeReferences.ts", { "./sha256": load("src/lib/sha256.ts") });
+const refs = load("src/lib/knowledgeReferences.ts", {
+  "./sha256": load("src/lib/sha256.ts"),
+  "./networkRead": load("src/lib/networkRead.ts"),
+});
 const picker = load("src/lib/knowledgePicker.ts");
 const source = { kind: "source", kbId: "kb-1", sourceId: "source-1", sourceRevision: "rev-1", label: "项目约定" };
 const { prepareKnowledgeContext } = load("src/store/prepareKnowledgeContext.ts", { "../lib/knowledgeReferences": refs });
@@ -105,6 +108,7 @@ test("a canceled retrieval cannot settle into the next owner's context", async (
 
 const receipt = load("src/store/runtimeV2/readOnlyToolReceipt.ts", {
   "../../lib/knowledgeReferences": refs,
+  "../../lib/webSearchReceipt": load("src/lib/webSearchReceipt.ts"),
   "../../lib/sourceNavigation": load("src/lib/sourceNavigation.ts"),
   "./readOnlyPolicy": { isChatContext: input => input.context.runtimeIntent === "chat", isReadOnlyContext: () => true },
   "./executionText": { runtimeV2SourceToolContent: value => typeof value === "string" ? value : JSON.stringify(value), boundedRuntimeV2ToolContent: (_name, value) => JSON.stringify(value).slice(0, 12000) },
@@ -208,6 +212,15 @@ test("official TOC and search honor separate authority while explicit selection 
   assert.deepEqual(refs.knowledgeLookupPolicy(defaults), { mode: "officialToc" });
   assert.deepEqual(refs.knowledgeLookupPolicy({ ...defaults, requestWebFallback: "true" }), { mode: "officialToc" });
   assert.deepEqual(refs.knowledgeLookupPolicy({ ...defaults, requestWebFallback: true }), { mode: "officialSearch", provider: "bing" });
+  const v2Aggregate = { version: 2, enabled: true, provider: "aggregate_custom", engines: ["quark", "bing"], maxResults: 3 };
+  assert.deepEqual(
+    refs.knowledgeLookupPolicy({ ...defaults, networkRead: v2Aggregate, requestWebFallback: true }),
+    { mode: "officialSearch", provider: "aggregate_custom", networkRead: v2Aggregate },
+  );
+  assert.deepEqual(
+    refs.knowledgeLookupPolicy({ ...defaults, networkRead: { ...v2Aggregate, enabled: false }, requestWebFallback: true }),
+    { mode: "officialToc" },
+  );
   assert.deepEqual(refs.knowledgeLookupPolicy({ ...defaults, networkRead: { ...networkRead, enabled: false }, requestWebFallback: true }), { mode: "officialToc" });
   assert.deepEqual(refs.knowledgeLookupPolicy({ ...defaults, allowOfficialDocuments: false, requestWebFallback: true }), { mode: "local" });
   assert.deepEqual(refs.knowledgeLookupPolicy({ ...defaults, references: [{ ...active, activationMode: "explicit_message" }], requestWebFallback: true }), { mode: "local" });

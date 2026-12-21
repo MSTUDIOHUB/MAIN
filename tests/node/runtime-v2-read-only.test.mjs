@@ -404,7 +404,7 @@ test("network permission is frozen and absent/invalid legacy snapshots stay disa
   const policy = network.captureNetworkRead(state);
   state.webSearchEnabled = false;
   state.webSearchProvider = "baidu";
-  assert.deepEqual(policy, enabled);
+  assert.deepEqual(policy, { version: 2, enabled: true, provider: "bing", engines: ["bing"], maxResults: 5 });
   assert.equal(Object.isFrozen(policy), true);
   assert.equal(network.normalizeNetworkRead(undefined).enabled, false);
   assert.equal(network.normalizeNetworkRead({ enabled: true, provider: "invalid" }).enabled, false);
@@ -412,13 +412,13 @@ test("network permission is frozen and absent/invalid legacy snapshots stay disa
 
 test("new web selections default to Yahoo while explicit providers and offline restores retain their scope", () => {
   assert.equal(network.DEFAULT_WEB_SEARCH_PROVIDER, "yahoo");
-  assert.deepEqual(network.captureNetworkRead({ webSearchEnabled: true }), { enabled: true, provider: "yahoo" });
+  assert.deepEqual(network.captureNetworkRead({ webSearchEnabled: true }), { version: 2, enabled: true, provider: "yahoo", engines: ["yahoo"], maxResults: 5 });
   for (const provider of ["quark", "yahoo", "duckduckgo", "bing", "baidu"]) {
     assert.deepEqual(network.normalizeNetworkRead({ enabled: true, provider }), { enabled: true, provider });
-    assert.deepEqual(network.captureNetworkRead({ webSearchEnabled: false, webSearchProvider: provider }), { enabled: false, provider });
+    assert.deepEqual(network.captureNetworkRead({ webSearchEnabled: false, webSearchProvider: provider }), { version: 2, enabled: false, provider, engines: [provider], maxResults: 5 });
   }
-  assert.deepEqual(network.normalizeNetworkRead(undefined), { enabled: false, provider: "yahoo" });
-  assert.deepEqual(network.normalizeNetworkRead({ enabled: true, provider: "invalid" }), { enabled: false, provider: "yahoo" });
+  assert.deepEqual(network.normalizeNetworkRead(undefined), { version: 2, enabled: false, provider: "yahoo", engines: ["yahoo"], maxResults: 5 });
+  assert.deepEqual(network.normalizeNetworkRead({ enabled: true, provider: "invalid" }), { version: 2, enabled: false, provider: "yahoo", engines: ["yahoo"], maxResults: 5 });
 });
 
 test("search version ignores query spelling, result order and tracking URLs but keeps changed facts", () => {
@@ -853,7 +853,7 @@ test("executor forces the captured provider and disables Rust cross-provider fal
   ipc.webSearch = async (...args) => { calls.push(args); return resultData(args[0]); };
   try {
     await executor.executeTool("web_search", { query: "test", provider: "baidu", max_results: 3 }, "", "session", { networkRead: enabled });
-    assert.deepEqual(calls, [["test", "bing", 3, false]]);
+    assert.deepEqual(calls.map((entry) => entry.slice(0, 5)), [["test", "bing", 3, false, enabled]]);
     await assert.rejects(() => executor.executeTool("web_search", { query: "test" }, "", "session", { networkRead: network.normalizeNetworkRead(undefined) }), /NETWORK_READ_NOT_AUTHORIZED/);
   } finally { ipc.webSearch = original; }
 });

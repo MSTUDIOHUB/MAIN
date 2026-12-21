@@ -1,4 +1,5 @@
 import { knowledgeLookupPolicy } from "./knowledgeReferences";
+import { normalizeNetworkRead, resolveEffectiveWebSearchMaxResults } from "./networkRead";
 // lib/toolExecutor.ts
 // Routes agent tool calls to the correct execution backend.
 // ALL file operations go through Tauri IPC (invoke) to the Rust backend,
@@ -257,6 +258,8 @@ export interface ToolExecutionOptions {
   unityConsoleSignal?: AbortSignal;
   isUnityOfficialMcpEnabled?: () => boolean;
   networkRead?: import("./networkRead").NetworkReadPolicy;
+  webSearchSignal?: AbortSignal;
+  webSearchTimeoutMs?: number;
   allowExternalLocalRead?: boolean;
   /** Classification of the provider call before Runtime supplied a read budget. */
   sourceReadIntent?: SourceReadIntent;
@@ -597,19 +600,26 @@ export async function executeTool(
     }
 
     case "web_search": {
-      if (options.networkRead && !options.networkRead.enabled) throw new Error("NETWORK_READ_NOT_AUTHORIZED");
+      const policy = normalizeNetworkRead(options.networkRead);
+      if (!policy.enabled) throw new Error("NETWORK_READ_NOT_AUTHORIZED");
       const query = parseOptionalString(args.query);
       if (!query) throw new Error("Missing required parameter 'query'.");
+      const requestedMax = args.max_results ?? args.maxResults;
+      const effectiveMax = resolveEffectiveWebSearchMaxResults(policy, requestedMax);
       return await webSearch(
         query,
-        options.networkRead?.provider ?? parseOptionalString(args.provider),
-        parseOptionalNumber(args.max_results ?? args.maxResults),
-        options.networkRead ? false : undefined,
+        policy.provider,
+        effectiveMax,
+        false,
+        policy,
+        options.webSearchSignal,
+        options.webSearchTimeoutMs,
       );
     }
 
     case "web_fetch": {
-      if (options.networkRead && !options.networkRead.enabled) throw new Error("NETWORK_READ_NOT_AUTHORIZED");
+      const policy = normalizeNetworkRead(options.networkRead);
+      if (!policy.enabled) throw new Error("NETWORK_READ_NOT_AUTHORIZED");
       const url = parseOptionalString(args.url);
       if (!url) throw new Error("Missing required parameter 'url'.");
       return await webFetch(url, parseOptionalNumber(args.max_chars ?? args.maxChars));

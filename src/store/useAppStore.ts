@@ -18,7 +18,21 @@ import { getWorkspaceEngineManualBinding } from "../lib/engineManualBinding";
 import { retireRemovedFeatures } from "../lib/retiredFeatureMigration";
 import { createTerminalCredentialProjection } from "../lib/terminalCredentialHistory";
 import { resolveSessionModeAffinity, normalizeSessionModeAffinity, buildStandardSessionDefaultTitle, type SessionModeAffinity, type SessionModeAffinityLike } from "../lib/mainModes";
-import { captureNetworkRead, DEFAULT_WEB_SEARCH_PROVIDER, normalizeWebSearchProvider, type WebSearchProvider } from "../lib/networkRead";
+import {
+  captureNetworkReadFromState,
+  createDefaultWebSearchServiceStatus,
+  createDisabledNetworkReadPolicy,
+  DEFAULT_WEB_SEARCH_PROVIDER,
+  FOLLOW_DEFAULT_WEB_SEARCH_SELECTION,
+  isBuiltinWebSearchEngine,
+  normalizeNetworkRead,
+  normalizeSessionWebSearchSelection,
+  normalizeWebSearchProvider,
+  type NetworkReadPolicy,
+  type SessionWebSearchSelection,
+  type WebSearchProvider,
+  type WebSearchServiceStatus,
+} from "../lib/networkRead";
 import { MAX_CONCURRENT_MANAGED_WORKSPACE_SESSIONS } from "../lib/mainSelfControl";
 import { createRuntimeV2ExecutionBlockerView, resolveRuntimeV2ExecutionBlocker, resolveRuntimeV2StructuredUserChoice, runtimeV2BlockerResumeIntent } from "./runtimeV2/executionBlocker";
 import { installRuntimeV2ExecutionDecisionReplay } from "./runtimeV2/executionDecisionReplay";
@@ -49,6 +63,7 @@ import {
   filterReturnedWorkspaceTranscript,
   getFileMetadata,
   getProjectSkeleton,
+  getWebSearchServiceConfig,
   globSearch,
   ingestAttachmentFile,
   listDirectory,
@@ -67,7 +82,7 @@ import {
   type ShellPermissionDecision,
 } from "../lib/ipc";
 import { buildShellPermissionApproval, suggestedShellPermissionRules } from "../lib/shellAutoApproval";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { setWorkspaceRoot as setWorkspaceRootIpc } from "../lib/ipc";
 import { appendDebugLog } from "../lib/debugLog";
 import { resolveStoreEventLogLevel, selectStoreLogData } from "../lib/storeLogLevel";
@@ -1049,6 +1064,7 @@ export interface SessionRuntimeSnapshot {
   preferSubagents?: boolean;
   webSearchEnabled?: boolean;
   webSearchProvider?: WebSearchProvider;
+  webSearchSelection?: SessionWebSearchSelection;
   approvedShellPermissionRules?: string[];
   queuedUserMessage?: QueuedUserMessage | null;
   activeGuidance?: ActiveGuidance | null;
@@ -1080,6 +1096,7 @@ export interface SessionRuntimeState extends SessionRuntimeSnapshot {
   preferSubagents: boolean;
   webSearchEnabled: boolean;
   webSearchProvider: WebSearchProvider;
+  webSearchSelection: SessionWebSearchSelection;
   currentTurnExecutionConsent: { turnId: string | null; granted: boolean };
   approvedLocalFileReadPaths: string[];
   approvedShellPermissionRules: string[];
@@ -1536,6 +1553,8 @@ export interface AppState {
   preferSubagents: boolean;
   webSearchEnabled: boolean;
   webSearchProvider: WebSearchProvider;
+  webSearchSelection: SessionWebSearchSelection;
+  webSearchServiceStatus: WebSearchServiceStatus;
   currentTurnExecutionConsent: { turnId: string | null; granted: boolean };
   approvedLocalFileReadPaths: string[];
   approvedShellPermissionRules: string[];
@@ -1555,6 +1574,9 @@ export interface AppState {
   setPreferSubagents: (v: boolean) => void;
   setWebSearchEnabled: (v: boolean) => void;
   setWebSearchProvider: (provider: WebSearchProvider) => void;
+  setWebSearchSelection: (selection: SessionWebSearchSelection) => void;
+  setWebSearchServiceStatus: (status: WebSearchServiceStatus) => void;
+  refreshWebSearchServiceStatus: () => Promise<WebSearchServiceStatus | null>;
   resolveExecutionChoice: (choice: string, identity: UserChoiceResolutionIdentity, source?: "editor_reconnected") => Promise<boolean>;
   resolveStructuredUserChoice: (answer: import("../lib/userQuestions").UserChoiceAnswer, identity: UserChoiceResolutionIdentity) => Promise<boolean>;
 
@@ -1563,6 +1585,8 @@ export interface AppState {
     images?: string[],
     options?: {
       afterTurnId?: string;
+      sessionEpoch?: string;
+      networkRead?: NetworkReadPolicy;
       remoteWeb?: QueuedUserMessage["remoteWeb"];
       contextMentions?: string[];
       attachedFiles?: AttachedFile[];
@@ -1643,6 +1667,7 @@ export interface AppState {
 
       queuedUserMessageId?: string;
       webSearchEnabledOverride?: boolean;
+      networkReadOverride?: NetworkReadPolicy;
       remoteWebSubmission?: boolean;
       suppressFullAccess?: true;
       fromHistory?: true;
@@ -5455,6 +5480,10 @@ export function normalizeSessionRuntimeSnapshot(
     preferSubagents: snapshot.preferSubagents === true,
     webSearchEnabled: snapshot.webSearchEnabled === true,
     webSearchProvider: normalizeWebSearchProvider(snapshot.webSearchProvider),
+    webSearchSelection: normalizeSessionWebSearchSelection(
+      snapshot.webSearchSelection,
+      snapshot.webSearchSelection === undefined ? snapshot.webSearchProvider : undefined,
+    ),
     approvedShellPermissionRules: Array.isArray(snapshot.approvedShellPermissionRules)
       ? snapshot.approvedShellPermissionRules.filter((rule): rule is string => typeof rule === "string" && rule.trim().length > 0)
       : [],
@@ -5579,14 +5608,27 @@ export function normalizeQueuedUserMessage(value: unknown): QueuedUserMessage | 
     ? runtimeIntentCandidate as ResolvedRunIntent
     : undefined;
   if (!text && images.length === 0 && contextMentions.length === 0 && attachedFiles.length === 0 && knowledgeReferences.length === 0) return null;
+  const hasNetworkRead = Object.prototype.hasOwnProperty.call(record, "networkRead") && record.networkRead !== undefined;
+  const networkRead = hasNetworkRead
+    ? normalizeNetworkRead(record.networkRead)
+    : createDisabledNetworkReadPolicy();
+  const networkReadRestoredDisabled = !hasNetworkRead || record.networkReadRestoredDisabled === true;
+  const sessionEpoch = typeof record.sessionEpoch === "string" && record.sessionEpoch.trim()
+    ? record.sessionEpoch.trim()
+    : (typeof record.remoteWeb?.sessionEpoch === "string" && record.remoteWeb.sessionEpoch.trim()
+        ? record.remoteWeb.sessionEpoch.trim()
+        : undefined);
   return {
     id: typeof record.id === "string" && record.id.trim() ? record.id : `queued-${Date.now()}`,
     ...(typeof record.sessionKey === "string" && record.sessionKey.trim()
       ? { sessionKey: record.sessionKey.trim() }
       : {}),
+    ...(sessionEpoch ? { sessionEpoch } : {}),
     ...(typeof record.afterTurnId === "string" && record.afterTurnId.trim()
       ? { afterTurnId: record.afterTurnId.trim() }
       : {}),
+    networkRead,
+    ...(networkReadRestoredDisabled ? { networkReadRestoredDisabled: true } : {}),
     ...(typeof record.remoteWeb?.sessionEpoch === "string" && record.remoteWeb.sessionEpoch
       ? { remoteWeb: {
           sessionEpoch: record.remoteWeb.sessionEpoch,
@@ -5708,6 +5750,7 @@ const sessionRuntimeKeys = [
   "preferSubagents",
   "webSearchEnabled",
   "webSearchProvider",
+  "webSearchSelection",
   "currentTurnExecutionConsent",
   "approvedLocalFileReadPaths",
   "approvedShellPermissionRules",
@@ -5908,6 +5951,10 @@ export function createSessionRuntimeFromState(state: Partial<AppState>): Session
     preferSubagents: state.preferSubagents === true,
     webSearchEnabled: state.webSearchEnabled === true,
     webSearchProvider: normalizeWebSearchProvider(state.webSearchProvider),
+    webSearchSelection: normalizeSessionWebSearchSelection(
+      state.webSearchSelection,
+      state.webSearchSelection === undefined ? state.webSearchProvider : undefined,
+    ),
     currentTurnExecutionConsent: state.currentTurnExecutionConsent || { turnId: null, granted: false },
     approvedLocalFileReadPaths: Array.isArray(state.approvedLocalFileReadPaths)
       ? state.approvedLocalFileReadPaths.filter((path): path is string => typeof path === "string" && path.trim().length > 0)
@@ -7322,6 +7369,10 @@ export function buildSessionRuntimeSnapshotFromStoreState(state: any): SessionRu
     preferSubagents: state.preferSubagents === true,
     webSearchEnabled: state.webSearchEnabled === true,
     webSearchProvider: normalizeWebSearchProvider(state.webSearchProvider),
+    webSearchSelection: normalizeSessionWebSearchSelection(
+      state.webSearchSelection,
+      state.webSearchSelection === undefined ? state.webSearchProvider : undefined,
+    ),
     approvedShellPermissionRules: Array.isArray(state.approvedShellPermissionRules)
       ? state.approvedShellPermissionRules.filter((rule: unknown) => typeof rule === "string")
       : [],
@@ -7407,6 +7458,7 @@ export function buildEmptySessionRuntimeSnapshot(
     preferSubagents: false,
     webSearchEnabled: false,
     webSearchProvider: DEFAULT_WEB_SEARCH_PROVIDER,
+    webSearchSelection: FOLLOW_DEFAULT_WEB_SEARCH_SELECTION,
     approvedShellPermissionRules: [],
     queuedUserMessage: null,
     activeGuidance: null,
@@ -10018,6 +10070,7 @@ const createAppState = (
         preferSubagents: false,
         webSearchEnabled: false,
         webSearchProvider: DEFAULT_WEB_SEARCH_PROVIDER,
+        webSearchSelection: FOLLOW_DEFAULT_WEB_SEARCH_SELECTION,
         approvedLocalFileReadPaths: [],
         approvedShellPermissionRules: [],
         readOnlyAutoApproveForSession: false,
@@ -10078,6 +10131,7 @@ const createAppState = (
         preferSubagents: false,
         webSearchEnabled: false,
         webSearchProvider: DEFAULT_WEB_SEARCH_PROVIDER,
+        webSearchSelection: FOLLOW_DEFAULT_WEB_SEARCH_SELECTION,
         approvedLocalFileReadPaths: [],
         approvedShellPermissionRules: [],
         readOnlyAutoApproveForSession: false,
@@ -10242,6 +10296,7 @@ const createAppState = (
               preferSubagents: false,
               webSearchEnabled: false,
               webSearchProvider: DEFAULT_WEB_SEARCH_PROVIDER,
+              webSearchSelection: FOLLOW_DEFAULT_WEB_SEARCH_SELECTION,
               approvedLocalFileReadPaths: [],
               approvedShellPermissionRules: [],
               readOnlyAutoApproveForSession: false,
@@ -10304,7 +10359,7 @@ const createAppState = (
       },
       ...(s.currentSessionId !== id ? { fullAccess: false, autoApproveTools: false, autoApproveToolScopes: [] } : {}),
       ...(s.currentSessionId !== id ? { preferSubagents: false } : {}),
-      ...(s.currentSessionId !== id ? { webSearchEnabled: false, webSearchProvider: DEFAULT_WEB_SEARCH_PROVIDER } : {}),
+      ...(s.currentSessionId !== id ? { webSearchEnabled: false, webSearchProvider: DEFAULT_WEB_SEARCH_PROVIDER, webSearchSelection: FOLLOW_DEFAULT_WEB_SEARCH_SELECTION } : {}),
       ...(s.currentSessionId !== id ? { readOnlyAutoApproveForSession: false } : {}),
       ...(s.currentSessionId !== id ? { approvedLocalFileReadPaths: [] } : {}),
       ...(s.currentSessionId !== id ? { approvedShellPermissionRules: [] } : {}),
@@ -11217,6 +11272,7 @@ const createAppState = (
         preferSubagents: false,
         webSearchEnabled: false,
         webSearchProvider: DEFAULT_WEB_SEARCH_PROVIDER,
+        webSearchSelection: FOLLOW_DEFAULT_WEB_SEARCH_SELECTION,
         approvedLocalFileReadPaths: [],
         approvedShellPermissionRules: [],
         readOnlyAutoApproveForSession: false,
@@ -11411,6 +11467,7 @@ const createAppState = (
       preferSubagents: false,
       webSearchEnabled: false,
       webSearchProvider: DEFAULT_WEB_SEARCH_PROVIDER,
+      webSearchSelection: FOLLOW_DEFAULT_WEB_SEARCH_SELECTION,
       approvedLocalFileReadPaths: [],
       approvedShellPermissionRules: [],
       readOnlyAutoApproveForSession: false,
@@ -12965,6 +13022,8 @@ const createAppState = (
   preferSubagents: false,
   webSearchEnabled: false,
   webSearchProvider: DEFAULT_WEB_SEARCH_PROVIDER,
+  webSearchSelection: FOLLOW_DEFAULT_WEB_SEARCH_SELECTION,
+  webSearchServiceStatus: createDefaultWebSearchServiceStatus(),
   approvedLocalFileReadPaths: [],
   approvedShellPermissionRules: [],
   readOnlyAutoApproveForSession: false,
@@ -13016,7 +13075,56 @@ const createAppState = (
     logStoreEvent("subagent_preference_toggled", { enabled: v });
   },
   setWebSearchEnabled: (v) => set({ webSearchEnabled: v }),
-  setWebSearchProvider: (provider) => set({ webSearchProvider: normalizeWebSearchProvider(provider) }),
+  setWebSearchProvider: (provider) => set((s: AppState) => {
+    const normalized = isBuiltinWebSearchEngine(provider)
+      ? provider
+      : DEFAULT_WEB_SEARCH_PROVIDER;
+    const selection: SessionWebSearchSelection = isBuiltinWebSearchEngine(provider)
+      ? Object.freeze({ mode: "pinned" as const, provider: normalized, engines: Object.freeze([normalized]) })
+      : normalizeSessionWebSearchSelection({
+          mode: "pinned",
+          provider,
+          ...(provider === "aggregate"
+            ? { engines: ["yahoo", "duckduckgo", "bing"] }
+            : provider === "aggregate_custom"
+              ? { engines: s.config.webSearch.customEngines }
+              : provider === "brave"
+                ? { bindingRevision: s.webSearchServiceStatus.braveBindingRevision ?? undefined }
+                : provider === "searxng"
+                  ? { bindingRevision: s.webSearchServiceStatus.searxngBindingRevision ?? undefined }
+                  : {}),
+        });
+    return {
+      webSearchProvider: normalized,
+      webSearchSelection: selection,
+    };
+  }),
+  setWebSearchSelection: (selection) => set((s: AppState) => {
+    const normalized = normalizeSessionWebSearchSelection(selection);
+    const fallbackProvider = normalized.mode === "pinned" && isBuiltinWebSearchEngine(normalized.provider)
+      ? normalized.provider
+      : isBuiltinWebSearchEngine(s.config.webSearch?.defaultProvider)
+        ? s.config.webSearch.defaultProvider
+        : DEFAULT_WEB_SEARCH_PROVIDER;
+    return {
+      webSearchSelection: normalized,
+      webSearchProvider: fallbackProvider,
+    };
+  }),
+  setWebSearchServiceStatus: (status) => set({ webSearchServiceStatus: status }),
+  refreshWebSearchServiceStatus: async () => {
+    if (!isTauri()) return null;
+    try {
+      const result = await getWebSearchServiceConfig();
+      if (result && typeof result === "object" && typeof result.braveConfigured === "boolean") {
+        set({ webSearchServiceStatus: result });
+        return result;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  },
 
   resolveExecutionChoice: async (choice, executionChoice, source) => {
     const state = get();
@@ -13068,10 +13176,20 @@ const createAppState = (
       });
       return null;
     }
+    const sessionEpoch = options?.sessionEpoch
+      || options?.remoteWeb?.sessionEpoch
+      || (state.planLifecycle?.sessionKey === sessionKey ? state.planLifecycle.sessionEpoch : "");
+    const frozenNetworkRead = options?.networkRead !== undefined
+      ? normalizeNetworkRead(options.networkRead)
+      : captureNetworkReadFromState(state, {
+          enabledOverride: options?.remoteWeb ? options.remoteWeb.webSearchEnabled === true : undefined,
+        });
     const queued = normalizeQueuedUserMessage({
       id: `queued-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       sessionKey,
+      ...(sessionEpoch ? { sessionEpoch } : {}),
       afterTurnId: options?.afterTurnId,
+      networkRead: frozenNetworkRead,
       remoteWeb: options?.remoteWeb,
       text,
       images,
@@ -13822,9 +13940,11 @@ const createAppState = (
         turnId,
         userBlockId,
         acceptedAt: submittedAt,
-        networkRead: captureNetworkRead(dispatchHints.remoteWeb === true
-          ? { webSearchEnabled: dispatchHints.webSearchEnabled === true, webSearchProvider: state.webSearchProvider }
-          : state),
+        networkRead: captureNetworkReadFromState(state, {
+          enabledOverride: dispatchHints.remoteWeb === true
+            ? dispatchHints.webSearchEnabled === true
+            : undefined,
+        }),
       };
       const instruction: WorkspaceInstruction = {
         schemaVersion: WORKSPACE_INSTRUCTION_SCHEMA_VERSION,
@@ -15502,6 +15622,7 @@ const createAppState = (
 
     queuedUserMessageId?: string;
     webSearchEnabledOverride?: boolean;
+    networkReadOverride?: NetworkReadPolicy;
     remoteWebSubmission?: boolean;
     suppressFullAccess?: true;
     fromHistory?: true;
@@ -15516,12 +15637,28 @@ const createAppState = (
     let state = get();
     // The visible Composer and the background Web host can drain the same
     // Global Chat slot. Its owner, not the UI that drains it, sets the origin.
-    const queuedRemote = options?.queuedUserMessageId && options.queuedUserMessageId === state.queuedUserMessage?.id
-      ? state.queuedUserMessage.remoteWeb : undefined;
+    const queuedEntry = options?.queuedUserMessageId && options.queuedUserMessageId === state.queuedUserMessage?.id
+      ? state.queuedUserMessage : undefined;
+    const queuedRemote = queuedEntry?.remoteWeb;
     if (queuedRemote) {
       if (queuedRemote.sessionEpoch !== state.planLifecycle.sessionEpoch) return false;
-      options = { ...options, remoteWebSubmission: true, webSearchEnabledOverride: queuedRemote.webSearchEnabled };
+      options = {
+        ...options,
+        remoteWebSubmission: true,
+        webSearchEnabledOverride: queuedRemote.webSearchEnabled,
+        networkReadOverride: queuedEntry.networkRead ?? createDisabledNetworkReadPolicy(),
+      };
+    } else if (queuedEntry) {
+      if (queuedEntry.sessionEpoch && queuedEntry.sessionEpoch !== state.planLifecycle.sessionEpoch) return false;
+      options = {
+        ...options,
+        networkReadOverride: queuedEntry.networkRead ?? createDisabledNetworkReadPolicy(),
+      };
     }
+    const capturedNetworkRead = captureNetworkReadFromState(state, {
+      enabledOverride: options?.webSearchEnabledOverride,
+      networkReadOverride: options?.networkReadOverride,
+    });
     const remoteWeb: QueuedUserMessage["remoteWeb"] = queuedRemote ?? (options?.remoteWebSubmission && !state.currentWorkspace ? {
       sessionEpoch: state.planLifecycle.sessionEpoch,
       webSearchEnabled: options.webSearchEnabledOverride === true,
@@ -15810,6 +15947,7 @@ const createAppState = (
       if (!reusesExactQueuedMessage) {
         queued = get().queueUserMessage(text, images, {
           remoteWeb,
+          networkRead: capturedNetworkRead,
           contextMentions: replayOptions?.contextMentionsSnapshot || state.contextMentions,
           attachedFiles: (replayOptions?.attachedFilesSnapshot || state.attachedFiles)
             .map((file) => normalizeAttachedFile(file)),
@@ -16091,6 +16229,7 @@ const createAppState = (
         latest.queueUserMessage(queuedText, queuedImages, {
           ...queuedOptions,
           remoteWeb,
+          networkRead: capturedNetworkRead,
           planInterviewMode: options?.planInterviewMode,
           knowledgeReferences: options?.knowledgeReferencesSnapshot || [],
         });
@@ -16382,7 +16521,7 @@ const createAppState = (
                 !options?.knowledgeReferencesSnapshot?.length &&
                 !getWorkspaceEngineManualBinding(state.currentWorkspace) &&
                 !hasExplicitSkillInvocation(request.input) &&
-                !(turnNetworkRead?.enabled ?? state.webSearchEnabled)) {
+                !(options?.networkReadOverride?.enabled ?? turnNetworkRead?.enabled ?? state.webSearchEnabled)) {
               const recentConversation = history.filter((turn) =>
                 (turn.durableContext?.finalAssistantAnswer || ["success", "done", "completed_with_changes"].includes(turn.status))
               ).slice(-2).flatMap((turn) => [
@@ -16743,6 +16882,7 @@ const createAppState = (
     const visibleTurnSubmission = applySubmitVisibleTurn({
       editedTurnId: options?.editedTurnId,
       webSearchEnabledOverride: options?.webSearchEnabledOverride,
+      networkReadOverride: capturedNetworkRead,
       sessionGet,
       sessionSet,
       nextTaskId: nextId,
@@ -17975,6 +18115,12 @@ export const useAppStore = create<AppState>()(
         webSearchProvider: hasHydratedCurrentSession
           ? normalizeWebSearchProvider(persistedState.webSearchProvider)
           : DEFAULT_WEB_SEARCH_PROVIDER,
+        webSearchSelection: hasHydratedCurrentSession
+          ? normalizeSessionWebSearchSelection(
+              persistedState.webSearchSelection,
+              persistedState.webSearchSelection === undefined ? persistedState.webSearchProvider : undefined,
+            )
+          : FOLLOW_DEFAULT_WEB_SEARCH_SELECTION,
         readOnlyAutoApproveForSession: false,
         pendingRunDecision: null,
         pendingRunDecisionResolver: null,

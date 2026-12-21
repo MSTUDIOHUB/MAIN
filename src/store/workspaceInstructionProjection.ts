@@ -1,4 +1,5 @@
 import { normalizePlanDraftRecord } from "../lib/planDrafts";
+import { createDisabledNetworkReadPolicy, normalizeNetworkRead } from "../lib/networkRead";
 import type { TaskBlock } from "../lib/taskTypes";
 import {
   getIntentPolicy,
@@ -188,7 +189,9 @@ export function buildWorkspaceInstructionConversationTurn(input: {
     ...(boundSourcePlanDraft ? { sourcePlanDraft: boundSourcePlanDraft } : {}),
     ...(parentPlanTurnId && parentPlanTurnId !== input.receipt.turnId ? { parentPlanTurnId } : {}),
     runtimeEngineVersion: selectRuntimeEngineVersionForNewTurn(projectedIntent),
-    networkRead: input.receipt.networkRead,
+    networkRead: input.receipt.networkRead
+      ? normalizeNetworkRead(input.receipt.networkRead)
+      : createDisabledNetworkReadPolicy(),
     workspaceInstructionReceiptId: input.receipt.receiptId,
     workspaceInstructionSource: input.instruction.source,
     userPrompt: input.instruction.payload.text,

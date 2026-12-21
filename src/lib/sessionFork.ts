@@ -1,7 +1,11 @@
 import type { AgentMessage } from "./agentMessages";
 import type { Lang } from "./appTypes";
 import { mapLegacyNexusModeToMainMode, resolveSessionModeAffinity, type MainModeKey, type SessionModeAffinity } from "./mainModes";
-import { DEFAULT_WEB_SEARCH_PROVIDER, normalizeWebSearchProvider } from "./networkRead";
+import {
+  DEFAULT_WEB_SEARCH_PROVIDER,
+  normalizeSessionWebSearchSelection,
+  normalizeWebSearchProvider,
+} from "./networkRead";
 import { createPlanLifecycleSessionEpoch, createPlanLifecycleState } from "./planLifecycle";
 import {
   resolveSessionRuntimeKey,
@@ -50,6 +54,7 @@ export interface ForkRuntimeLike {
   preferSubagents?: boolean;
   webSearchEnabled?: boolean;
   webSearchProvider?: unknown;
+  webSearchSelection?: unknown;
   currentTurnId?: string | null;
   isGenerating?: boolean;
   agentStatus?: string;
@@ -531,6 +536,10 @@ export function buildForkedSessionSnapshot(
   const webSearchProvider = sourceRuntime?.webSearchProvider !== undefined
     ? normalizeWebSearchProvider(sourceRuntime.webSearchProvider)
     : DEFAULT_WEB_SEARCH_PROVIDER;
+  const webSearchSelection = normalizeSessionWebSearchSelection(
+    sourceRuntime?.webSearchSelection,
+    sourceRuntime?.webSearchSelection === undefined ? sourceRuntime?.webSearchProvider : undefined,
+  );
 
   const runtimeSnapshot: Record<string, any> = {
     runtimeEventSchemaVersion: MAIN_THREAD_EVENT_SCHEMA_VERSION,
@@ -586,6 +595,7 @@ export function buildForkedSessionSnapshot(
     preferSubagents: sourceRuntime?.preferSubagents === true,
     webSearchEnabled: sourceRuntime?.webSearchEnabled === true,
     webSearchProvider,
+    webSearchSelection,
     approvedShellPermissionRules: [],
     queuedUserMessage: null,
     activeGuidance: null,

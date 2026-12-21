@@ -1,6 +1,7 @@
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
 import { skillCatalogContextCharBudget } from "../../lib/agentSkills";
 import { formatSourceNavigationForModel, isSourceNavigationResult } from "../../lib/sourceNavigation";
+import { boundWebFetchToolResult, boundWebSearchToolResult } from "../../lib/webSearchReceipt";
 
 export function stringValue(value: unknown, max = 24_000): string {
   return typeof value === "string" ? value.trim().slice(0, max) : "";
@@ -57,6 +58,17 @@ export function boundedRuntimeV2ToolContent(
     return formatSourceNavigationForModel(value, Math.min(share, 8_000));
   }
   if (toolName === "read_file" || toolName === "load_skill") return runtimeV2SourceToolContent(value);
+  if (toolName === "web_search" || toolName === "web_fetch") {
+    const admitted = Math.floor(Number(budget?.readWindowChars));
+    const count = Math.max(1, Math.floor(Number(options.parallelReadCount) || 1));
+    const maxChars = capWindowShare(
+      Math.max(1, Math.floor((Number.isFinite(admitted) && admitted > 0 ? admitted : 12_000) / count)),
+      options.maxWindowChars,
+    );
+    return toolName === "web_search"
+      ? boundWebSearchToolResult(value, maxChars)
+      : boundWebFetchToolResult(value, maxChars);
+  }
   if (toolName !== "run_command" && toolName !== "run_isolated_test") {
     return options.maxWindowChars !== undefined
       ? boundedToolContent(value, capWindowShare(12_000, options.maxWindowChars))

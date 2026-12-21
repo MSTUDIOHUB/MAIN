@@ -5,7 +5,6 @@ import { sha256Hex } from "../../lib/sha256";
 import { runtimeV2BoundEditorObservation } from "./executionAuthorizationContext";
 import { UNITY_GAME_VIEW_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { runtimeV2UnityGameViewMessage } from "./executionUnityGameView";
-import { isReadOnlyContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
 import { runtimeV2TranscriptSkillGuidanceWindows } from "./executionProviderSkillTranscript";
 import { normalizePreparedWorkspaceRead } from "./preparedReadOnlyResponse";
 import {
@@ -204,9 +203,7 @@ export function createRuntimeV2ProviderPort(
               providerResult.toolCalls,
               tools,
               input.context.runWorkspace,
-            ).map((call) => isReadOnlyContext(input) && call.name === "web_search"
-              ? { ...call, arguments: { ...call.arguments, provider: readOnlyNetworkPolicy(input).provider } }
-              : call),
+            ),
           };
           if (result.toolCalls.length > 0 && !preparedResult) {
             input.live.provenStructuredToolTransports.add(attempt.variant);

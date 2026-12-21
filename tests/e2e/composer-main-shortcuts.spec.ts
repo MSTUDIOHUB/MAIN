@@ -226,21 +226,23 @@ for (const theme of ["light", "dark", "black"] as const) {
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     const toolbar = page.getByTestId("composer-web-search-toggle");
     await toolbar.click();
-    await expect(toolbar).toHaveAttribute("title", "网络搜索已开启: Yahoo");
+    await expect(toolbar).toHaveAttribute("title", "网络搜索已开启: Yahoo（最多 5 条）");
     const panel = page.getByTestId("composer-web-search-panel");
+    const followDefault = panel.getByRole("button", { name: /^跟随默认/ });
     const yahoo = panel.getByRole("button", { name: /^Yahoo/ });
     const quark = panel.getByRole("button", { name: /^夸克/ });
     const toggle = panel.getByRole("switch", { name: "网络搜索" });
     await expect(panel.getByText("网络搜索", { exact: true })).toHaveCount(1);
     await expect(panel).not.toContainText(/免费|free/i);
-    await expect(yahoo).toHaveAttribute("aria-pressed", "true");
+    await expect(followDefault).toHaveAttribute("aria-pressed", "true");
     await expect(quark).toBeVisible();
     await expect(panel.getByRole("button", { name: /^DuckDuckGo/ })).toBeVisible();
+    await expect(panel.getByRole("button", { name: /^管理搜索设置$/ })).toBeVisible();
     expect((await panel.boundingBox())?.width).toBeLessThan(300);
     expect((await toggle.boundingBox())?.y).toBeLessThan((await yahoo.boundingBox())?.y ?? 0);
     await panel.screenshot({ path: testInfo.outputPath(`web-providers-${theme}.png`) });
     await quark.click();
-    await expect(toolbar).toHaveAttribute("title", "网络搜索已开启: 夸克");
+    await expect(toolbar).toHaveAttribute("title", "网络搜索已开启: 夸克（最多 5 条）");
     await expect(toolbar).toHaveAttribute("aria-pressed", "true");
   });
 }

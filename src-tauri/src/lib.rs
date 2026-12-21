@@ -93,6 +93,7 @@ pub use unity_editor::run_unity_game_view_capture;
 #[doc(hidden)]
 pub use unity_editor::canvas_editmode::run_canvas_editmode;
 pub mod web_search;
+pub mod web_search_config;
 mod workspace_engine;
 mod workspace_file_assertions;
 mod workspace_image;
@@ -9293,7 +9294,7 @@ fn get_proxy_request_registry() -> &'static Mutex<ProxyRequestRegistry> {
     PROXY_REQUEST_REGISTRY.get_or_init(|| Mutex::new(ProxyRequestRegistry::default()))
 }
 
-fn normalize_proxy_request_id(request_id: Option<String>) -> String {
+pub(crate) fn normalize_proxy_request_id(request_id: Option<String>) -> String {
     request_id
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
@@ -9310,14 +9311,14 @@ fn normalize_proxy_request_id(request_id: Option<String>) -> String {
         })
 }
 
-struct ProxyRequestLease {
+pub(crate) struct ProxyRequestLease {
     request_id: String,
     generation: u64,
     cancel_flag: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ProxyRequestLease {
-    fn acquire(request_id: String) -> Result<Self, String> {
+    pub(crate) fn acquire(request_id: String) -> Result<Self, String> {
         let mut registry = get_proxy_request_registry()
             .lock()
             .map_err(|_| "代理请求注册表锁已损坏".to_string())?;
@@ -9345,7 +9346,7 @@ impl ProxyRequestLease {
         })
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         get_proxy_request_registry()
             .lock()
             .ok()
@@ -9361,7 +9362,7 @@ impl ProxyRequestLease {
             .unwrap_or(true)
     }
 
-    fn set_abort_handle(&self, handle: Option<futures_util::future::AbortHandle>) {
+    pub(crate) fn set_abort_handle(&self, handle: Option<futures_util::future::AbortHandle>) {
         let Ok(mut registry) = get_proxy_request_registry().lock() else {
             if let Some(handle) = handle {
                 handle.abort();
@@ -9394,7 +9395,7 @@ impl ProxyRequestLease {
         }
     }
 
-    fn try_settle_success(&self) -> bool {
+    pub(crate) fn try_settle_success(&self) -> bool {
         let Ok(mut registry) = get_proxy_request_registry().lock() else {
             return false;
         };
@@ -9474,7 +9475,7 @@ fn render_limited_http_body(body: CapturedPipe) -> String {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum ProxyPhaseError<E> {
+pub(crate) enum ProxyPhaseError<E> {
     Aborted,
     TimedOut,
     Inner(E),
@@ -9534,7 +9535,7 @@ where
     }
 }
 
-async fn await_proxy_abortable_phase<F, T, E>(
+pub(crate) async fn await_proxy_abortable_phase<F, T, E>(
     request_lease: &ProxyRequestLease,
     timeout: Duration,
     future: F,
@@ -9658,6 +9659,7 @@ fn is_sensitive_cross_origin_header(name: &str) -> bool {
             | "openai-project"
             | "x-csrf-token"
             | "x-xsrf-token"
+            | "x-subscription-token"
     ) || normalized.ends_with("-api-key")
         || normalized.contains("access-token")
         || normalized.contains("auth-token")
@@ -9917,6 +9919,53 @@ async fn send_guarded_proxy_request(
     }
 
     unreachable!("redirect loop returns or advances within the configured bound")
+}
+
+pub(crate) async fn send_guarded_api_get_no_redirect(
+    url: &str,
+    headers: &HashMap<String, String>,
+    grant: NetworkGrant,
+    url_scope: &(dyn Fn(&url::Url) -> bool + Sync),
+    timeout: Duration,
+) -> Result<reqwest::Response, String> {
+    validate_proxy_request_headers(headers)?;
+    let initial_url = url::Url::parse(url)
+        .map_err(|_| "NETWORK_GUARD_DENIED: invalid API URL".to_string())?;
+    if !url_scope(&initial_url) {
+        return Err("NETWORK_GUARD_DENIED: URL outside the granted search API scope".to_string());
+    }
+    let resolved = resolve_proxy_target(&grant, url, None).await?;
+    let host = resolved
+        .target
+        .url
+        .host_str()
+        .ok_or_else(|| "NETWORK_GUARD_DENIED: network URL has no host".to_string())?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .resolve_to_addrs(host, &resolved.addresses)
+        .build()
+        .map_err(|_| "Failed to initialize HTTP client".to_string())?;
+    let mut request = client.get(resolved.target.url.clone());
+    for (key, value) in headers {
+        request = request.header(key.as_str(), value.as_str());
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                "HTTP_RESPONSE_TIMEOUT: request timed out".to_string()
+            } else {
+                "Network request failed".to_string()
+            }
+        })?;
+    if response.status().is_redirection() {
+        return Err("NETWORK_GUARD_DENIED: redirects are not allowed for search API endpoints".to_string());
+    }
+    Ok(response)
 }
 
 pub(crate) async fn send_guarded_public_get(
@@ -10540,7 +10589,7 @@ impl ChatStreamLease {
         })
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         get_stream_registry()
             .lock()
             .ok()
@@ -10556,7 +10605,7 @@ impl ChatStreamLease {
             .unwrap_or(true)
     }
 
-    fn set_abort_handle(&self, handle: Option<futures_util::future::AbortHandle>) {
+    pub(crate) fn set_abort_handle(&self, handle: Option<futures_util::future::AbortHandle>) {
         let Ok(mut registry) = get_stream_registry().lock() else {
             if let Some(handle) = handle {
                 handle.abort();
@@ -10603,7 +10652,7 @@ impl ChatStreamLease {
         }
     }
 
-    fn try_settle_success(&self) -> bool {
+    pub(crate) fn try_settle_success(&self) -> bool {
         let Ok(mut registry) = get_stream_registry().lock() else {
             return false;
         };
@@ -13076,7 +13125,11 @@ pub async fn bootstrap_preset_in_app_data(
     let fetches = futures_util::stream::iter(preset.toc_urls.clone()).map(move |toc_url| {
         let preset = shared_preset.clone();
         async move {
-            let fetched = PublicKnowledgeTransport { lease: None }.fetch(&preset, &toc_url, true).await;
+            let fetched = PublicKnowledgeTransport {
+                lease: None,
+                config_dir: None,
+                service_manager: None,
+            }.fetch(&preset, &toc_url, true).await;
             (toc_url, fetched)
         }
     }).buffer_unordered(4);
@@ -13144,6 +13197,8 @@ pub enum KnowledgeLookupPolicy {
     OfficialToc,
     OfficialSearch {
         provider: String,
+        #[serde(default)]
+        network_read: Option<web_search::WebSearchPolicyInput>,
     },
 }
 
@@ -13159,6 +13214,7 @@ trait KnowledgeTransport {
         &self,
         query: String,
         provider: &str,
+        network_read: Option<&web_search::WebSearchPolicyInput>,
     ) -> impl std::future::Future<Output = Result<Vec<web_search::WebSearchResultItem>, String>> + Send;
 
     fn cancelled(&self) -> bool;
@@ -13166,6 +13222,8 @@ trait KnowledgeTransport {
 
 struct PublicKnowledgeTransport<'a> {
     lease: Option<GuardedRequestLease<'a>>,
+    config_dir: Option<std::path::PathBuf>,
+    service_manager: Option<&'a web_search_config::WebSearchServiceManager>,
 }
 
 impl PublicKnowledgeTransport<'_> {
@@ -13210,15 +13268,18 @@ impl KnowledgeTransport for PublicKnowledgeTransport<'_> {
         &self,
         query: String,
         provider: &str,
+        network_read: Option<&web_search::WebSearchPolicyInput>,
     ) -> Result<Vec<web_search::WebSearchResultItem>, String> {
-        self.request(Duration::from_secs(16), web_search::web_search(
+        let timeout = Duration::from_secs(16);
+        self.request(timeout, web_search::execute_web_search_for_knowledge(
             query,
-            Some(provider.to_owned()),
-            Some(8),
-            Some(false),
+            network_read,
+            Some(provider),
+            timeout,
+            self.config_dir.as_deref(),
+            self.service_manager,
         ))
         .await
-        .map(|response| response.results)
     }
 
     fn cancelled(&self) -> bool {
@@ -13316,11 +13377,13 @@ async fn search_knowledge_with_transport(
     result = knowledge::search(app_data_dir, query, references, resolved_limit)?;
 
     if !knowledge::has_relevant_official_hit(&result, kb_id) {
-        if let KnowledgeLookupPolicy::OfficialSearch { provider } = policy {
-            if !matches!(
-                provider.as_str(),
-                "yahoo" | "quark" | "duckduckgo" | "bing" | "baidu"
-            ) {
+        if let KnowledgeLookupPolicy::OfficialSearch { provider, network_read } = policy {
+            if network_read.is_none()
+                && !matches!(
+                    provider.as_str(),
+                    "yahoo" | "quark" | "duckduckgo" | "bing" | "baidu"
+                )
+            {
                 return Err("KNOWLEDGE_UNSUPPORTED_SEARCH_PROVIDER".into());
             }
             if transport.cancelled() {
@@ -13328,7 +13391,7 @@ async fn search_knowledge_with_transport(
             }
             attempted_tiers.push("official_search".into());
             let scoped_query = format!("{} {}", query.trim(), preset.search_site_filter);
-            match transport.search(scoped_query, &provider).await {
+            match transport.search(scoped_query, &provider, network_read.as_ref()).await {
                 Ok(items) => {
                     let mut seen = std::collections::HashSet::new();
                     let candidates = items
@@ -13406,7 +13469,11 @@ pub async fn search_with_tier_penetration_in_app_data(
         references,
         limit,
         policy,
-        &PublicKnowledgeTransport { lease: None },
+        &PublicKnowledgeTransport {
+            lease: None,
+            config_dir: None,
+            service_manager: None,
+        },
     )
     .await
 }
@@ -13426,8 +13493,12 @@ async fn knowledge_search(
     }
     let app_data_dir = knowledge_app_data_dir(&app, &state)?;
     let lease = ProxyRequestLease::acquire(normalize_proxy_request_id(request_id))?;
+    let config_dir = web_search_config::app_config_dir(&app).ok();
+    let service_manager = app.try_state::<web_search_config::WebSearchServiceManager>();
     let transport = PublicKnowledgeTransport {
         lease: Some(GuardedRequestLease::Proxy(&lease)),
+        config_dir,
+        service_manager: service_manager.as_deref(),
     };
     let result = search_knowledge_with_transport(
         &app_data_dir,
@@ -13505,6 +13576,7 @@ mod knowledge_tier_tests {
             &self,
             query: String,
             provider: &str,
+            _network_read: Option<&web_search::WebSearchPolicyInput>,
         ) -> Result<Vec<web_search::WebSearchResultItem>, String> {
             assert_eq!(provider, "bing");
             assert!(query.starts_with("FixtureSearch site:docs.unity.com/en-us/engine/6000.0"));
@@ -13520,6 +13592,7 @@ mod knowledge_tier_tests {
                 title: "Fixture documentation".into(),
                 snippet: String::new(),
                 source: "fixture".into(),
+                matched_providers: None,
             })
             .collect())
         }
@@ -13561,6 +13634,7 @@ mod knowledge_tier_tests {
             let transport = FakeKnowledgeTransport::default();
             let search_policy = || KnowledgeLookupPolicy::OfficialSearch {
                 provider: "bing".into(),
+                network_read: None,
             };
             let result = search_knowledge_with_transport(
                 root.path(),
@@ -14610,6 +14684,7 @@ pub fn run() {
         .manage(PtyManager::default())
         .manage(FeishuAdapterManager::default())
         .manage(remote_control::RemoteControlManager::default())
+        .manage(web_search_config::WebSearchServiceManager::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -14661,7 +14736,11 @@ pub fn run() {
             glob_search,
             grep_search,
             web_search::web_search,
+            web_search::test_web_search,
             web_search::web_fetch,
+            web_search_config::get_web_search_service_config,
+            web_search_config::save_web_search_service_config,
+            web_search_config::clear_web_search_service_config,
             spawn_pty,
             close_pty,
             resize_pty,
@@ -15260,6 +15339,7 @@ mod tests {
             "api-key",
             "x-goog-api-key",
             "x-amz-security-token",
+            "x-subscription-token",
             "client-secret",
         ] {
             assert!(is_sensitive_cross_origin_header(header), "{header}");

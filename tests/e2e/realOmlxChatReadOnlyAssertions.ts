@@ -50,6 +50,12 @@ export function expectActualWebReadProviders(
     if (call.cmd === "web_search") {
       expect(call.args.provider, "actual IPC must use the frozen selected provider").toBe(policy.provider);
       expect(call.args.allowFallback).toBe(false);
+      if (call.args.policy && "version" in policy && policy.version === 2) {
+        expect(call.args.policy.version).toBe(2);
+        expect(call.args.policy.provider).toBe(policy.provider);
+        expect(call.args.policy.maxResults).toBe(policy.maxResults);
+        if (policy.engines) expect(call.args.policy.engines).toEqual(policy.engines);
+      }
       if (call.status === "fulfilled") {
         expect(call.responseProvider).toBe(policy.provider);
         expect(call.fallbackProvider ?? null).toBeNull();

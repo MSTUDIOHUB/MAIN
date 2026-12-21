@@ -7,7 +7,7 @@ export type { KnowledgeReference } from "./knowledgeReferences";
 import type { PlanDocumentRef, SavePlanDocumentInput } from "./planDocuments";
 export type { PlanDocumentOwner, PlanDocumentRef, PlanDocumentScope, SavePlanDocumentInput } from "./planDocuments";
 import type { GithubSkillSource } from "./githubSkillSource";
-import type { WebSearchProvider } from "./networkRead";
+import type { WebSearchProvider, WebSearchServiceStatus } from "./networkRead";
 import { normalizeRuntimeV2Checkpoint, serializeRuntimeV2CheckpointMap } from "./runtime-v2/checkpoint";
 import { isRuntimeV2TurnTerminallyClosed } from "./runtime-v2/terminal";
 import { mergeRuntimeV2CheckpointMaps } from "./runtime-v2/checkpointMerge";
@@ -1071,6 +1071,89 @@ export interface WebSearchResultItem {
   url: string;
   snippet: string;
   source: string;
+  matchedProviders?: string[];
+}
+
+export interface WebSearchAttempt {
+  provider: string;
+  resultCount: number;
+  status: string;
+  errorCode?: string;
+  elapsedMs: number;
+}
+
+export interface WebSearchErrorPayload {
+  code: string;
+  message: string;
+  userActionRequired: boolean;
+  provider: string;
+  attempts: WebSearchAttempt[];
+}
+
+export class WebSearchToolError extends Error {
+  readonly code: string;
+  readonly userActionRequired: boolean;
+  readonly provider: string;
+  readonly attempts: WebSearchAttempt[];
+
+  constructor(payload: WebSearchErrorPayload) {
+    super(
+      payload.code === "network_guard_denied" && !payload.message.includes("NETWORK_GUARD_DENIED")
+        ? `NETWORK_GUARD_DENIED: ${payload.message}`
+        : payload.message || payload.code,
+    );
+    this.name = "WebSearchToolError";
+    this.code = payload.code;
+    this.userActionRequired = payload.userActionRequired;
+    this.provider = payload.provider;
+    this.attempts = payload.attempts;
+  }
+}
+
+export function normalizeWebSearchIpcError(error: unknown): Error {
+  if (error instanceof WebSearchToolError) return error;
+  const parsePayload = (candidate: unknown): WebSearchErrorPayload | null => {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+    const rec = candidate as Record<string, unknown>;
+    if (typeof rec.code === "string" && typeof rec.message === "string") {
+      return {
+        code: rec.code,
+        message: rec.message,
+        userActionRequired: rec.userActionRequired === true,
+        provider: typeof rec.provider === "string" ? rec.provider : "",
+        attempts: Array.isArray(rec.attempts) ? rec.attempts as WebSearchAttempt[] : [],
+      };
+    }
+    return null;
+  };
+  if (typeof error === "string") {
+    try {
+      const parsed = parsePayload(JSON.parse(error));
+      if (parsed) return new WebSearchToolError(parsed);
+    } catch {
+      // Plain error string
+    }
+    return new Error(error);
+  }
+  if (error instanceof Error) {
+    try {
+      const parsed = parsePayload(JSON.parse(error.message));
+      if (parsed) return new WebSearchToolError(parsed);
+    } catch {
+      // Keep original Error
+    }
+    return error;
+  }
+  const directPayload = parsePayload(error);
+  if (directPayload) return new WebSearchToolError(directPayload);
+  if (error && typeof error === "object" && "message" in error && typeof (error as { message?: unknown }).message === "string") {
+    return new Error((error as { message: string }).message);
+  }
+  try {
+    return new Error(JSON.stringify(error));
+  } catch {
+    return new Error("web_search request failed");
+  }
 }
 
 export interface WebSearchResponse {
@@ -1078,9 +1161,34 @@ export interface WebSearchResponse {
   provider: string;
   results: WebSearchResultItem[];
   truncated: boolean;
-  sourceUrl: string;
+  sourceUrl?: string;
+  partial?: boolean;
+  attempts?: WebSearchAttempt[];
   fallbackProvider?: string;
   fallbackReason?: string;
+}
+
+export interface WebSearchTestRequest {
+  provider: WebSearchProvider | string;
+  engines?: readonly string[];
+  maxResults?: number;
+  braveApiKey?: string;
+  searxngBaseUrl?: string;
+  useSavedCredentials?: boolean;
+  timeoutMs?: number;
+}
+
+export interface WebSearchTestResponse {
+  ok: boolean;
+  outcome: "results" | "no_results" | "partial" | "error" | "cancelled";
+  provider: string;
+  query: string;
+  totalResults: number;
+  elapsedMs: number;
+  attempts: WebSearchAttempt[];
+  errorCode?: string;
+  message?: string;
+  userActionRequired: boolean;
 }
 
 export interface WebFetchResponse {
@@ -1255,13 +1363,102 @@ export function readSourceNavigation(input: {
   return invoke("read_source_navigation", input);
 }
 
-export function webSearch(
+export async function webSearch(
   query: string,
   provider?: WebSearchProvider | string,
   maxResults?: number,
-  allowFallback?: boolean,
+  _allowFallback?: boolean,
+  policy?: import("./networkRead").NetworkReadPolicy,
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<WebSearchResponse> {
-  return invoke<WebSearchResponse>("web_search", { query, provider, maxResults, ...(allowFallback !== undefined ? { allowFallback } : {}) });
+  signal?.throwIfAborted();
+  const requestId = `websearch-${globalThis.crypto.randomUUID()}`;
+  const cancel = () => { void invoke("cancel_proxy_request", { requestId }).catch(() => {}); };
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    signal?.throwIfAborted();
+    return await invoke<WebSearchResponse>("web_search", {
+      query,
+      ...(policy ? { policy } : {}),
+      provider: policy?.provider ?? provider,
+      maxResults,
+      allowFallback: false,
+      requestId,
+      ...(typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? { timeoutMs: Math.floor(timeoutMs) }
+        : {}),
+    });
+  } catch (error) {
+    throw normalizeWebSearchIpcError(error);
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+  }
+}
+
+export async function testWebSearch(
+  request: WebSearchTestRequest,
+  signal?: AbortSignal,
+): Promise<WebSearchTestResponse> {
+  signal?.throwIfAborted();
+  const requestId = `websearch-test-${globalThis.crypto.randomUUID()}`;
+  const cancel = () => { void invoke("cancel_proxy_request", { requestId }).catch(() => {}); };
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    signal?.throwIfAborted();
+    return await invoke<WebSearchTestResponse>("test_web_search", {
+      request: {
+        ...request,
+        requestId,
+      },
+    });
+  } catch (error) {
+    throw normalizeWebSearchIpcError(error);
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+  }
+}
+
+export interface SaveWebSearchServiceConfigRequest {
+  braveAction: "keep" | "replace" | "clear";
+  braveApiKey?: string;
+  memoryOnlyBrave?: boolean;
+  searxngAction: "keep" | "replace" | "clear";
+  searxngBaseUrl?: string;
+}
+
+export interface ClearWebSearchServiceConfigRequest {
+  target: "brave" | "searxng" | "all";
+}
+
+export async function getWebSearchServiceConfig(): Promise<WebSearchServiceStatus> {
+  try {
+    return await invoke<WebSearchServiceStatus>("get_web_search_service_config");
+  } catch (error) {
+    throw normalizeWebSearchIpcError(error);
+  }
+}
+
+export async function saveWebSearchServiceConfig(
+  request: SaveWebSearchServiceConfigRequest,
+): Promise<WebSearchServiceStatus> {
+  try {
+    return await invoke<WebSearchServiceStatus>("save_web_search_service_config", { request });
+  } catch (error) {
+    throw normalizeWebSearchIpcError(error);
+  }
+}
+
+export async function clearWebSearchServiceConfig(
+  target: ClearWebSearchServiceConfigRequest["target"],
+): Promise<WebSearchServiceStatus> {
+  try {
+    return await invoke<WebSearchServiceStatus>("clear_web_search_service_config", {
+      request: { target },
+    });
+  } catch (error) {
+    throw normalizeWebSearchIpcError(error);
+  }
 }
 
 export function webFetch(url: string, maxChars?: number): Promise<WebFetchResponse> {

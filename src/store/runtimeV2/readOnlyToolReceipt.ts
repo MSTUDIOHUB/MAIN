@@ -1,7 +1,8 @@
 import { boundKnowledgeToolResult } from "../../lib/knowledgeReferences";
+import { boundWebFetchToolResult, boundWebSearchToolResult } from "../../lib/webSearchReceipt";
 import type { ToolPort } from "../../lib/runtime-v2/ports";
 import type { RuntimeV2ExecutionPortsInput } from "./executionTypes";
-import { isChatContext, isReadOnlyContext } from "./readOnlyPolicy";
+import { isChatContext } from "./readOnlyPolicy";
 import { boundedRuntimeV2ToolContent, runtimeV2SourceToolContent } from "./executionText";
 import { toolResultContentForModel } from "./executionEvidence";
 import { isSourceNavigationResult } from "../../lib/sourceNavigation";
@@ -23,10 +24,22 @@ export function runtimeV2ToolModelContent(
       : share;
     return boundKnowledgeToolResult(output, input.context.knowledgeContext?.references || [], maxChars);
   }
-  // Rust already bounds these structured receipts. Cutting the JSON string a
-  // second time loses finalUrl/truncated metadata and breaks novelty on replay.
-  if (isReadOnlyContext(input) && ["web_search", "web_fetch"].includes(toolName)) {
-    return runtimeV2SourceToolContent(output);
+  if (toolName === "web_search" || toolName === "web_fetch") {
+    const count = Math.max(1, Math.floor(Number(options.parallelReadCount) || 1));
+    const configuredWindow = input.context.runtimeContextBudget?.readWindowChars;
+    const hasExplicitLimit =
+      (typeof options.maxWindowChars === "number" && Number.isFinite(options.maxWindowChars) && options.maxWindowChars > 0) ||
+      (typeof configuredWindow === "number" && Number.isFinite(configuredWindow) && configuredWindow > 0);
+    if (!hasExplicitLimit) {
+      return runtimeV2SourceToolContent(output);
+    }
+    const share = Math.floor((configuredWindow ?? 12_000) / count);
+    const maxChars = typeof options.maxWindowChars === "number" && Number.isFinite(options.maxWindowChars) && options.maxWindowChars > 0
+      ? Math.max(1, Math.min(share, Math.floor(options.maxWindowChars)))
+      : share;
+    return toolName === "web_search"
+      ? boundWebSearchToolResult(output, maxChars)
+      : boundWebFetchToolResult(output, maxChars);
   }
   return boundedRuntimeV2ToolContent(toolName, toolName === "read_file"
     ? runtimeV2SourceToolContent(output) : toolResultContentForModel(output), input.context.runtimeContextBudget, options);

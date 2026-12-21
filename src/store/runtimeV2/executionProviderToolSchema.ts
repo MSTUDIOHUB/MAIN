@@ -4,6 +4,7 @@ import type {
 } from "../../lib/toolSchemas";
 import type { RuntimeV2NormalizedToolCall } from "../../lib/runtime-v2";
 import { normalizeToolCallForExecution } from "../../lib/toolCallNormalization";
+import { isBuiltinWebSearchEngine, sanitizeWebSearchModelArguments } from "../../lib/networkRead";
 
 function normalizedSchemaScalar(
   schema: ToolParameterSchema | undefined,
@@ -224,9 +225,12 @@ export function normalizeRuntimeV2ProviderToolCalls(
   return calls.map((call) => {
     const schema = schemas.get(call.name);
     if (!schema) return call;
+    const rawArguments = call.name === "web_search"
+      ? sanitizeWebSearchModelArguments(call.arguments)
+      : call.arguments;
     const canonicalArguments = normalizeToolCallForExecution(
       call.name,
-      call.arguments,
+      rawArguments,
       workspace,
       schema,
     );
@@ -243,6 +247,9 @@ export function normalizeRuntimeV2ProviderToolCalls(
         return identityValue === undefined ? [] : [[key, identityValue]];
       }),
     );
+    if (call.name === "web_search" && isBuiltinWebSearchEngine(rawArguments.provider)) {
+      normalizedArguments.provider = rawArguments.provider;
+    }
     return {
       ...call,
       arguments: normalizedArguments,

@@ -9,12 +9,9 @@ import {
   runtimeV2ApprovalRequiredCapabilities, runtimeV2CapabilityRestrictions, runtimeV2KnowledgeMayFetch,
 } from "./executionCapabilityRestrictions";
 import { withRuntimeV2ModelReceipt, runtimeV2ToolModelContent } from "./readOnlyToolReceipt";
-import { readOnlyNetworkPolicy } from "./readOnlyPolicy";
+import { readOnlyNetworkPolicy, runtimeV2WebToolOptions } from "./readOnlyPolicy";
 import { getToolTarget } from "../../lib/toolTarget";
-import {
-  ensureVersionedReadFileResultForModel,
-  extractReadFileWindowMetadata,
-} from "../../lib/readFileWindow";
+import { ensureVersionedReadFileResultForModel, extractReadFileWindowMetadata } from "../../lib/readFileWindow";
 import { executeTool, type ToolExecutionOptions } from "../../lib/toolExecutor";
 import { isSourceNavigationResult, parseSourceNavigationReceipt, sourceReadIntent } from "../../lib/sourceNavigation";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
@@ -227,6 +224,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
         const nativeRoot = resolveRuntimeV2ToolNativeRoot(input, command, toolName);
         const toolExecutionOptions: ToolExecutionOptions = {
           networkRead: readOnlyNetworkPolicy(input),
+          ...runtimeV2WebToolOptions(input, toolName, signal),
           toolCatalog: authorizationFor(input).toolCatalog,
           ...(toolName === "tool_search" ? {
             availableToolNames: discoverableRuntimeV2ToolNames(input, command.run.runId),
@@ -328,6 +326,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
                   const verifyWrite = await boundUnityWorkspaceWriteVersions(input, toolName, executionArgs, target);
                   signal.throwIfAborted();
                   const result = await executeTool(toolName, executionArgs, nativeRoot, input.context.runSessionKey, toolExecutionOptions);
+                  if (toolName === "web_search" || toolName === "web_fetch") signal.throwIfAborted();
                   if (verifyWrite && parseResultRecord(result)?.success === true) verifiedMcpWriteVersions = await verifyWrite();
                   return result;
                 },

@@ -2,6 +2,7 @@ import { buildRuntimeLanguageDirective } from "../../lib/languageContract";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
 import { isRuntimeV2ProviderAnswerHandoff } from "../../lib/runtime-v2/providerAnswer";
 import { CANVAS_ANSWER_INSTRUCTION } from "../../lib/canvasAnswerInstruction";
+import { describeNetworkReadForPrompt } from "../../lib/networkRead";
 import { isChatContext, isReadOnlyContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
 import { renderKnowledgeContextAnchor } from "../../lib/knowledgeReferences";
 import { runtimeV2ClarificationMessage } from "./clarificationHistory";
@@ -572,7 +573,7 @@ function systemInstruction(input: RuntimeV2ExecutionPortsInput, includeTopology 
     "Keep suggestions, assumptions and inferences separate. Leave undecided or deferred choices pending. In summaries cite the user's decision and correct mistaken attributions.",
   ].join(" ");
   const networkInstruction = readOnlyNetworkPolicy(input).enabled
-    ? `Web search is enabled. Search provider: ${readOnlyNetworkPolicy(input).provider}. For explicit web requests or current/time-sensitive external facts, use web_search or web_fetch before answering. Anchor queries to the Current Date (${currentDate}). Check actual results before claiming information is unavailable; cite source URLs and dates, and state any gaps in freshness or precision. Ordinary conversation does not require a search.`
+    ? `Web search is enabled. Search provider: ${describeNetworkReadForPrompt(readOnlyNetworkPolicy(input))}. For explicit web requests or current/time-sensitive external facts, use web_search or web_fetch before answering. Anchor queries to the Current Date (${currentDate}). Check actual results before claiming information is unavailable; cite source URLs and dates, and state any gaps in freshness or precision. Ordinary conversation does not require a search.`
     : "General-purpose web tools are disabled for this Turn.";
   if (chat) return [
     "[MAIN RUNTIME V2]", `Current Date: ${currentDate}`, language, canvas,

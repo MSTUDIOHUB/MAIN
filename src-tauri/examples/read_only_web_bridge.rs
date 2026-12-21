@@ -11,12 +11,23 @@ fn main() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let result = runtime.block_on(async {
         match request["cmd"].as_str() {
-            Some("web_search") => tauri_app_lib::web_search::web_search(
-                args["query"].as_str().unwrap_or_default().into(),
-                args["provider"].as_str().map(str::to_string),
-                args["maxResults"].as_u64().map(|value| value as usize),
-                args["allowFallback"].as_bool(),
-            ).await.map(|value| serde_json::to_value(value).unwrap()),
+            Some("web_search") => match args
+                .get("policy")
+                .filter(|v| !v.is_null())
+                .map(|v| serde_json::from_value(v.clone()).map_err(|err| format!("Invalid policy: {err}")))
+                .transpose()
+            {
+                Ok(policy) => tauri_app_lib::web_search::web_search_standalone(
+                    args["query"].as_str().unwrap_or_default().into(),
+                    policy,
+                    args["provider"].as_str().map(str::to_string),
+                    args["maxResults"].as_u64().map(|value| value as usize),
+                    args["timeoutMs"].as_u64(),
+                )
+                .await
+                .map(|value| serde_json::to_value(value).unwrap()),
+                Err(error) => Err(error),
+            },
             Some("web_fetch") => tauri_app_lib::web_search::web_fetch(
                 args["url"].as_str().unwrap_or_default().into(),
                 args["maxChars"].as_u64().map(|value| value as usize),

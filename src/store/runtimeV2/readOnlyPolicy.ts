@@ -12,6 +12,21 @@ export function readOnlyNetworkPolicy(input: Pick<RuntimeV2ExecutionPortsInput, 
   return normalizeNetworkRead(input.context.networkRead);
 }
 
+/** Web tools inherit the tool call's abort signal and remaining lifecycle budget. */
+export function runtimeV2WebToolOptions(
+  input: Pick<RuntimeV2ExecutionPortsInput, "lifecycleDeadlineAt" | "now">,
+  toolName: string,
+  signal: AbortSignal,
+): { webSearchSignal?: AbortSignal; webSearchTimeoutMs?: number } {
+  if (toolName !== "web_search" && toolName !== "web_fetch") return {};
+  return {
+    webSearchSignal: signal,
+    ...(Number.isFinite(input.lifecycleDeadlineAt)
+      ? { webSearchTimeoutMs: Math.max(1, Math.min(15_000, Math.floor(Number(input.lifecycleDeadlineAt) - input.now()))) }
+      : {}),
+  };
+}
+
 export function isChatContext(input: Pick<RuntimeV2ExecutionPortsInput, "context">): boolean {
   const context = input.context;
   if (context.readOnlyStrategy) return context.readOnlyStrategy === "chat";
