@@ -23,7 +23,8 @@ import {
   RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES,
   RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES,
 } from "./workspaceReadPolicy";
-import { analyzeValidationCommand } from "../validationContract";
+import { getShellToolCwd } from "../toolExecutionContract";
+import { analyzeValidationCommand, normalizeValidationWorkspaceCwd } from "../validationContract";
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
 import { effectiveRuntimeV2CompletionRequirement } from "./completionRequirement";
@@ -53,7 +54,7 @@ export interface RuntimeV2CompletionDecision {
 
 type RequestedOperation = Extract<RuntimeV2CompletionRequirement, { kind: "requested_operation" }>;
 
-function matchedRequestedOperation(requirement: RequestedOperation | undefined, name: string, args: Readonly<Record<string, unknown>>, operationName?: string): string | null {
+function matchedRequestedOperation(requirement: RequestedOperation | undefined, name: string, args: Readonly<Record<string, unknown>>, operationName?: string, workspace?: string): string | null {
   if (!requirement || (requirement.toolName && requirement.toolName !== name && requirement.toolName !== operationName)) return null;
   if (requirement.channel === "network") {
     if (requirement.toolName && name !== requirement.toolName) return null;
@@ -66,6 +67,10 @@ function matchedRequestedOperation(requirement: RequestedOperation | undefined, 
     return name !== "run_command" && (!requirement.action || args.action === requirement.action) ? "requested" : null;
   }
   const command = typeof args.command === "string" ? args.command.trim() : "";
+  if (requirement.exactCwd) {
+    const required = normalizeValidationWorkspaceCwd(requirement.exactCwd, workspace);
+    if (!required || required !== normalizeValidationWorkspaceCwd(getShellToolCwd(args), workspace)) return null;
+  }
   if (requirement.exactCommand) return name === "run_command" && command === requirement.exactCommand.trim() ? "requested" : null;
   if (requirement.action?.startsWith("git:")) {
     const action = requirement.action.slice(4);
@@ -205,7 +210,7 @@ function completedRuntimeV2ActionFacts(
         command.name !== RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME &&
         command.name !== UPDATE_RUNTIME_V2_TASKS_TOOL_NAME &&
         (!readOnly || connectorRead || requirement?.channel === "command" || requirement?.channel === "network")
-        ? matchedRequestedOperation(requirement, command.name, command.args, event.type === "tool.completed" ? event.operationName : undefined) : null,
+        ? matchedRequestedOperation(requirement, command.name, command.args, event.type === "tool.completed" ? event.operationName : undefined, aggregate.turn?.workspaceKey) : null,
     });
   }
   const operations = new Set([...results.values()].map(result => result.operation));

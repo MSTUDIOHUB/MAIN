@@ -242,6 +242,7 @@ export function prepareRuntimeV2DecisionInstruction(
         hasMaterializedSourceEvidence: coverage.length > 0,
         sourceOnlyFrontier: input.sourceOnlyFrontier && coverage.length > 0,
         materializedSourceCoverage: [...coverage],
+        workspaceKey: aggregate?.turn?.workspaceKey,
         actionWindow: input.actionWindow,
         executionContract: validationCorrection.active ? null : executionContract,
         executionContractAdvanceRequired: executionContractAdvance.required,
@@ -252,6 +253,7 @@ export function prepareRuntimeV2DecisionInstruction(
         diagnosticSourceHints: validationCorrection.diagnosticSourceHints,
         validationCommandUnavailable: validationCorrection.validationCommandUnavailable,
         failedValidationCommand: validationCorrection.failedValidationCommand,
+        failedValidationCwd: validationCorrection.failedValidationCwd,
         turnTasksAnchor,
         unityProjectFragment:
           compilation?.receipt?.result.status === "project_fragment" &&

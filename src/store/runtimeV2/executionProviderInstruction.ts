@@ -2,6 +2,7 @@ import type { RuntimeV2Command } from "../../lib/runtime-v2";
 import type { RuntimeV2ProviderActionWindow } from "./executionContext";
 import type { RuntimeV2ExecutionContract } from "./executionContract";
 import { runtimeV2VisibleDelegationHints } from "../../lib/runtime-v2/collaborationDecision";
+import { normalizeValidationReceiptPath } from "../../lib/validationContract";
 import { delegationScopeArguments } from "./planDelegationOffer";
 
 function mergedVisibleLineRanges(
@@ -94,6 +95,8 @@ export function providerModeInstruction(
     readonly automaticDiagnostic?: string;
     readonly diagnosticSourceHints?: import("./executionValidationCorrection").RuntimeV2ValidationCorrectionWindow["diagnosticSourceHints"];
     readonly failedValidationCommand?: string | null;
+    readonly failedValidationCwd?: string;
+    readonly workspaceKey?: string;
     readonly turnTasksAnchor?: string;
     readonly unityProjectFragment?: boolean;
   } = {
@@ -277,6 +280,16 @@ export function providerModeInstruction(
       : "",
     "Commands and external operations need their own authorization and results, no source lease. For a command or external-operation task, give a complete final report when actual successful receipts cover the user's full request. Continue past intermediate results. File mutations still require subsequent matching validation.",
   ].filter(Boolean).join(" ");
+  // Coverage is recomputed from the final request projection. A diagnostic
+  // identifies a line to inspect, never a fresh version or an edit lease.
+  const locations = toolSurface.diagnosticSourceHints?.slice(0, 4).map(hint => {
+    const target = normalizeValidationReceiptPath(hint.target, toolSurface.workspaceKey);
+    const visible = target !== null && toolSurface.materializedSourceCoverage?.some(source =>
+      source.version && normalizeValidationReceiptPath(source.target, toolSurface.workspaceKey) === target &&
+      source.windows.some(range => range.startLine <= hint.line && hint.line <= range.endLine));
+    return visible ? { target: hint.target, line: hint.line, visible: true } : hint;
+  }) ?? [];
+  const failedDirectory = toolSurface.failedValidationCwd ? " in cwd " + JSON.stringify(toolSurface.failedValidationCwd) : "";
   const validationGuidance = [
     toolSurface.validationCorrectionActive
       ? [
@@ -288,13 +301,15 @@ export function providerModeInstruction(
             ? "A dependency may be unresolved. Inspect imports, project manifests, lockfiles, and the selected toolchain. Distinguish a source error from an unavailable dependency before changing anything. Keep installation and network permissions unchanged."
             : "",
           !toolSurface.validationCommandUnavailable && toolSurface.failedValidationCommand
-            ? `Failed check (excerpt): ${JSON.stringify(toolSurface.failedValidationCommand.slice(0, 240))}.` : "",
-          toolSurface.hasReadFile && toolSurface.diagnosticSourceHints?.length
-            ? `Compiler or test locations (data only): ${JSON.stringify(toolSurface.diagnosticSourceHints.slice(0, 4))}. Use read_file on the relevant source before a minimal in-scope correction. These locations do not authorize additional writes.` : "",
+            ? `Failed check${failedDirectory} (excerpt): ${JSON.stringify(toolSurface.failedValidationCommand.slice(0, 240))}.` : "",
+          locations.length ? `Compiler or test locations (data only): ${JSON.stringify(locations)}. These locations do not authorize additional writes.` : "",
+          locations.some(item => "visible" in item) ? "Reuse the current source for visible lines directly." : "",
+          toolSurface.hasReadFile && locations.some(item => !("visible" in item))
+            ? "Use read_file only for relevant missing source, such as the suggested ranges." : "",
         ].filter(Boolean).join(" ")
       : "",
     toolSurface.validationCommandUnavailable
-      ? `The previous validation command is unavailable${toolSurface.failedValidationCommand ? `: ${JSON.stringify(toolSurface.failedValidationCommand)}` : ""}. Choose an available finite validator that tests the same required behavior; do not repeat the unavailable command.`
+      ? `The previous validation command was unavailable${failedDirectory}${toolSurface.failedValidationCommand ? `: ${JSON.stringify(toolSurface.failedValidationCommand.slice(0, 240))}` : ""}. Check the script and its directory. A corrected authorized cwd or a changed runner can make the same command viable. An alternative finite check must still satisfy the requested command and directory when specified.`
       : "",
   ].filter(Boolean).join(" ");
   const compactContract = toolSurface.executionContract &&

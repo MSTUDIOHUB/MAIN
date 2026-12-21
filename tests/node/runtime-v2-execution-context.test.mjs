@@ -3469,6 +3469,15 @@ test("multi-owner direct Execute may edit directly while a recorded contract rem
     repeatedValidator.reasonCode,
     "failed_validation_command_repeated",
   );
+  for (const [cwd, expected] of [["./", false], ["packages/ui", true]]) {
+    const args = { command: "npm run build", cwd };
+    const decision = authorization.validateToolAgainstPhaseAndPlan({
+      ports: unavailablePorts, command: { ...unavailableValidationCommand, payload: {
+        ...unavailableValidationCommand.payload, arguments: args } },
+      toolName: "run_command", args, target: args.command,
+    });
+    assert.equal(decision.allowed, expected, JSON.stringify(decision));
+  }
   const alternateValidator = authorization.validateToolAgainstPhaseAndPlan({
     ports: unavailablePorts,
     command: {

@@ -1,4 +1,4 @@
-import { semanticOperationKind, explicitShellCommandFromRequest, inferCommandDirective, isEditorDiagnosticRepairRequest, looksLikeExplicitWorkspaceMutationRequest, type CommandDirective, type ResolvedRunIntent, type SemanticTaskIntent } from "../../lib/runIntent";
+import { semanticOperationKind, explicitShellRequest, inferCommandDirective, isEditorDiagnosticRepairRequest, looksLikeExplicitWorkspaceMutationRequest, type CommandDirective, type ResolvedRunIntent, type SemanticTaskIntent } from "../../lib/runIntent";
 import type { RuntimeV2CompletionRequirement } from "../../lib/runtime-v2/contracts";
 import { requestedRuntimeV2NetworkRead, requestedRuntimeV2SelfControlOperation } from "../../lib/runtime-v2/completionRequirement";
 import { normalizeTurnApprovalCapabilities, normalizeTurnCapabilityRestrictions, type TurnCapability } from "../../lib/turnCapabilities";
@@ -168,6 +168,7 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
   if (context.runtimeRunIntent !== "execute") return;
   const directive = context.effectiveCommandDirective;
   const required = context.requiredCapabilities || context.semanticIntent?.requiredCapabilities || [];
+  const shellRequest = explicitShellRequest(request);
   const editorDiagnostics = isEditorDiagnosticRepairRequest(request);
   const selfControlOp = requestedRuntimeV2SelfControlOperation(request);
   const workspaceChange = editorDiagnostics || directive?.kind === "file_modify" ||
@@ -179,7 +180,7 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
     const documentTargets = documents?.length && !context.executeAdmission && !context.sourceInvestigationTurnId &&
       !editorDiagnostics && !conditionalTargets &&
       !context.semanticIntent?.clarification && (!directive || directive.kind === "file_modify") &&
-      !directive?.exactCommand && !explicitShellCommandFromRequest(request) &&
+      !directive?.exactCommand && !shellRequest &&
       required.every(cap => cap === "workspace_read" || cap === "workspace_write") &&
       documentTargetsMatchRequest(request, documents) ? documents : undefined;
     return { kind: "workspace_change", ...(conditionalTargets ? { conditionalTargets } : {}),
@@ -187,8 +188,9 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
       ...unityEditorPreference(request), ...compilationRepairRequest(request), ...(editorDiagnostics ? { editorDiagnostics: true } : {}),
       ...(explicitlyRequestsEditorWait(request) ? { waitForEditorVerification: true } : {}) };
   }
-  const exactCommand = explicitShellCommandFromRequest(request) || directive?.exactCommand;
-  if (exactCommand) return { kind: "requested_operation", channel: "command", exactCommand };
+  const exactCommand = shellRequest?.command || directive?.exactCommand;
+  if (exactCommand) return { kind: "requested_operation", channel: "command", exactCommand,
+    ...(shellRequest?.cwd ? { exactCwd: shellRequest.cwd } : {}) };
   // A known command narrows the receipt required for completion. A semantic
   // operation does not need a literal command to start inspecting the project.
   const command = required.includes("command") && !directive?.action ? inferCommandDirective(request, "execute") : directive;

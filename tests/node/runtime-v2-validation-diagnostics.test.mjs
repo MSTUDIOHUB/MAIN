@@ -98,3 +98,68 @@ test("newer unrelated passes and unavailable commands do not erase actionable fa
     { command: "npm test", passed: true, message: "OK" },
   ])).active, false);
 });
+
+test("diagnostics refer to visible versioned lines and request only missing ranges", () => {
+  const hints = correction(stateFor([{ message: "app.ts:5:1: failure\nother.ts:70:2: failure", cwd: "ui" }])).diagnosticSourceHints;
+  const instruction = (materializedSourceCoverage, hasReadFile = true) =>
+    providerModeInstruction({ payload: { mode: "validate" } }, "", {
+      hasReadFile, hasMutation: true, validationCorrectionActive: true, workspaceKey: "/work",
+      diagnosticSourceHints: hints, materializedSourceCoverage,
+    });
+  const files = [{ target: "/work/ui/app.ts", version: "current", windows: [{ startLine: 1, endLine: 5 }] },
+    { target: "./ui/other.ts", version: "current", windows: [{ startLine: 69, endLine: 74 }] }];
+  const visible = instruction(files);
+  assert.match(visible, /Reuse the current source/);
+  assert.doesNotMatch(visible, /Use read_file|startLine/);
+  const partial = instruction([files[0], { ...files[1], windows: [{ startLine: 71, endLine: 100 }] }]);
+  assert.match(partial, /"line":5,"visible":true/);
+  assert.match(partial, /"line":70,"startLine":46/);
+  assert.match(partial, /Use read_file only for relevant missing/);
+  assert.doesNotMatch(instruction([{ ...files[0], version: "" }]), /Reuse the current source/);
+  assert.doesNotMatch(instruction([], false), /Use read_file/);
+  assert.match(visible, /do not authorize additional writes/);
+});
+
+test("unavailable checks follow the normalized command, directory, launcher state and reason", () => {
+  const retry = load("src/lib/runtime-v2/validationRetry.ts");
+  const message = "npm error Missing script: test";
+  const state = stateFor([{ message, cwd: "/work" }]);
+  const result = correction(state);
+  assert.equal(result.failedValidationCwd, ".");
+  const prompt = providerModeInstruction({ payload: { mode: "validate" } }, "", {
+    ...result, hasReadFile: true, validationCorrectionActive: true,
+  });
+  assert.match(prompt, /unavailable in cwd "\."/);
+  assert.match(prompt, /corrected authorized cwd/);
+  const prior = state.events.at(-1);
+  const same = (cwd, version) => retry.sameUnavailableValidation(state, prior, { command: "npm  test", cwd }, version);
+  assert.equal(same("."), true);
+  assert.equal(same("./ui"), false);
+  assert.equal(same("/work/ui"), false);
+  assert.equal(retry.sameUnavailableValidation(state, prior, { command: "npm run build" }), false);
+  assert.notEqual(retry.validationCommandIdentity("tool 'a  b'"), retry.validationCommandIdentity("tool 'a b'"));
+  assert.notEqual(retry.validationCommandIdentity("tool a\\  b"), retry.validationCommandIdentity("tool a\\ b"));
+  const command = state.events[1].command.payload;
+  command.projectValidationManifestVersion = "original";
+  assert.equal(same("/work/.", "original"), true);
+  assert.equal(same(".", "updated"), false);
+  const evidence = { kind: "source", version: "original", target: "/work/package.json" };
+  state.events.push({ type: "observation.recorded", run, sequence: 4, evidence });
+  assert.equal(same("."), true);
+  evidence.version = "new";
+  assert.equal(same("."), false);
+  assert.equal(correction(state).validationCommandUnavailable, false);
+  evidence.target = "ui/package.json";
+  assert.equal(same("."), true);
+  state.events.push({ type: "tool.completed", run, sequence: 5, status: "failed", evidence: [],
+    observedWorkspaceVersions: [{ target: "./package.json", previousVersion: "original", version: "updated" }] });
+  assert.equal(same("."), false);
+  state.events.pop();
+  state.events.push({ type: "run.resumed", run, sequence: 5 });
+  assert.equal(same("."), false);
+  const changedReason = stateFor([{ message }, { message: "AssertionError: expected 7" }]);
+  assert.deepEqual(retry.pendingValidationFailures(changedReason), [changedReason.events.at(-1)]);
+  assert.equal(correction(changedReason).validationCommandUnavailable, false);
+  const changedDirectory = stateFor([{ message }, { cwd: "ui", passed: true, message: "passed" }]);
+  assert.equal(retry.pendingValidationFailures(changedDirectory).length, 1);
+});

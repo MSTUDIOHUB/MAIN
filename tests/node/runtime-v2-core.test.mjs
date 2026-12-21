@@ -1492,6 +1492,25 @@ test("a Console investigation and a no-tool reply cannot conclude an admitted re
   }
 });
 
+test("an explicitly requested project root check cannot be settled by a passing child command", () => {
+  const { resolveRuntimeV2ObjectiveAdmission: admit } = loadTs("src/store/runtimeV2/submissionContext.ts");
+  const context = { runtimeRunIntent: "execute", requiredCapabilities: ["command"] };
+  const expected = { kind: "requested_operation", channel: "command", exactCommand: "npm test", exactCwd: "." };
+  for (const task of ["请在项目根目录运行 `npm test`", "Run `npm test` from the project root.", "From the workspace root, run npm test"]) {
+    assert.deepEqual(admit(context, task).completionRequirement, expected);
+  }
+  assert.equal(admit(context, "Run `echo from the project root`").completionRequirement.exactCwd, undefined);
+  assert.equal(admit(context, "Run `npm test`").completionRequirement.exactCwd, undefined);
+  for (const [cwd, ok] of [["packages/web", false], ["/other", false], ["/fixture", true], ["./", true]]) {
+    const request = providerResult(executeAggregate("observing", [null], expected), {
+      toolCalls: [{ id: `check-${++eventCounter}`, name: "run_command", arguments: { command: "npm test", cwd } }],
+    });
+    const state = executePendingTool(request, { type: "validation.completed", passed: true,
+      evidence: [{ id: "test-result", kind: "validation", target: "npm test", version: "exit-0" }] });
+    assert.equal(commandOnlyOutcome(providerResult(state, { visibleText: "Checked." }))?.resultKind === "success", ok, cwd);
+  }
+});
+
 test("an admitted exact command requires its own executed result", () => {
   const requirement = { kind: "requested_operation", channel: "command", exactCommand: "git status" };
   let state = operationReceipt(executeAggregate("observing", [null], requirement), "pwd");
