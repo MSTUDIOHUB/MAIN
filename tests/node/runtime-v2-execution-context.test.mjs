@@ -6493,6 +6493,41 @@ test("replace_in_file accepts an exact block from any visible source window", ()
   );
 });
 
+test("a damaged match identifies a changed character and exact smaller anchor without granting an edit", () => {
+  const live = executionTypes.createRuntimeV2LiveExecutionState();
+  const target = "src/example.cpp";
+  const ports = { get: () => ({ runtimeV2Checkpoints: {} }), context: { runWorkspace: "/work" }, live };
+  const unique = "        item.notify(value);";
+  const lines = ["void notify()", "{", "    // 总计", "    if (ok)", "    {", unique, "    }", "}"];
+  const check = (source, search, replacement) => {
+    live.mutationSourceCoverageByToolCallId.set("match", [{ target, version: "s1", totalLines: 50,
+      complete: false, windows: [{ startLine: 20, endLine: 19 + source.length, content: source.join("\n") }] }]);
+    return correctiveMutationPolicy.validateRuntimeV2MutationLease({
+      ports, toolCallId: "match", toolName: "replace_in_file", target,
+      args: { path: target, search_text: search, replace_text: replacement },
+    });
+  };
+  const actual = lines.join("\n");
+  const proposed = actual.replace("总计", "\ufffd总计");
+  const result = check(lines, proposed, proposed.replace(unique, "not-visible-replacement"));
+  assert.equal(result.allowed, false);
+  assert.equal(result.reasonCode, "mutation_source_text_mismatch");
+  assert.equal(result.recoveryExcerpt.content, actual);
+  const hints = result.recoveryExcerpt.diffHints.join("\n");
+  assert.match(hints, /U\+FFFD at line 3, column 8.*source line 22/);
+  assert.match(hints, /source line 25.*exact search_text/);
+  assert.ok(hints.includes(JSON.stringify(unique)));
+  assert.doesNotMatch(hints, /Indentation difference|Blank-line difference|not-visible-replacement|\ufffd/);
+  assert.equal(check(lines, unique, "        item.notify(newValue);").allowed, true);
+  assert.equal(check(lines, proposed, "alternate replacement").allowed, false);
+  const repeated = check([...lines, unique], proposed, proposed.replace(unique, ""));
+  assert.doesNotMatch(repeated.recoveryExcerpt.diffHints.join("\n"), /search_text candidate/);
+  const legitimate = proposed.split("\n");
+  assert.equal(check(legitimate, proposed, "another value").allowed, true);
+  const different = check(legitimate, proposed.replace("notify(value)", "notify(n)"), "new");
+  assert.doesNotMatch((different.recoveryExcerpt.diffHints || []).join("\n"), /extra U\+FFFD/);
+});
+
 test("a patch with mismatched context reuses visible versioned source while missing ranges stay blocked", () => {
   const live = executionTypes.createRuntimeV2LiveExecutionState();
   const target = "src/service.ts";
