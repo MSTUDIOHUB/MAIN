@@ -520,7 +520,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
           objective: { type: "string", description: "子智能体要独立完成的明确目标" },
           delegation_reason: { type: "string", description: "可选：为什么该任务值得独立委派；省略时由运行时补充中性原因" },
-          evidence_refs: { type: "string", description: "选择列出的候选时提供证据 ID，逗号或换行分隔。自行调查时省略。" },
+          evidence_refs: { type: "string", description: "选择一个候选时填写该候选的全部证据 ID，逗号或换行分隔。自行调查时省略。" },
           parent_work: { type: "string", description: "主线程同时推进的独立工作。" },
           parent_paths: { type: "string", description: `父线程并行处理的独立路径，与 required_paths 不重叠，最多 ${RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS} 字符。` },
           success_criteria: { type: "string", description: "子任务的可验证交付标准。" },
@@ -528,7 +528,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           role: { type: "string", description: "可选角色，如 explorer、reviewer、tester、docs" },
           scope: { type: "string", description: "可选的职责边界说明；不能替代 objective 和 success_criteria" },
           required_paths: { type: "string", description: `子任务负责的工作区相对路径，逗号分隔，最多 ${RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS} 字符。` },
-          allowed_paths: { type: "string", description: `通常省略。可列出辅助读取文件，逗号分隔。只读最多 ${RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS} 字符，写入限获准文件且最多 ${RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS} 个。` },
+          allowed_paths: { type: "string", description: `默认与 required_paths 相同。需要辅助读取时，填写包含全部 required_paths 和辅助文件的完整范围，逗号分隔。只读最多 ${RUNTIME_V2_SUBAGENT_READ_SCOPE_CHARS} 字符，写入限获准文件且最多 ${RUNTIME_V2_SUBAGENT_MAX_WRITE_PATHS} 个。` },
           access_mode: {
             type: "string",
             enum: [...RUNTIME_V2_SUBAGENT_ACCESS_MODES],

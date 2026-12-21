@@ -208,6 +208,23 @@ test("a behavioral implementation cannot enter review on build and manual checks
   assert.equal(assess(submission, { requireBehavioralValidation: true }).kind, "reviewable");
 });
 
+test("restored evidence levels apply per criterion without changing the remaining untyped slots", () => {
+  const { prepareAdaptiveWorkPlanCandidate } = load("src/store/runtimeV2/planVerificationControl.ts");
+  const aggregate = { objective: { acceptanceEvidenceRequirements: [null, "interaction"] }, subagents: [], events: [] };
+  const submission = candidate();
+  submission.changes[0].criterionIds = ["bundle", "click"];
+  submission.validations = [
+    { kind: "finite_command", command: "pnpm -r build", expectedOutcome: "Packages build.", criterionIds: ["bundle"] },
+    { kind: "finite_command", command: "npm test", expectedOutcome: "Button works.", criterionIds: ["click"] },
+  ];
+  const adaptive = prepareAdaptiveWorkPlanCandidate({ candidate: submission, aggregate, executablePlanSelected: false });
+  const check = () => assess(submission, { ...adaptive, aggregate, criterionIds: ["bundle", "click"] });
+  assert.equal(adaptive.allowManualAdvisoryValidation, false);
+  assert.equal(check().kind, "draft");
+  submission.validations[1] = { kind: "browser", expectedOutcome: "Clicking submit opens the next view.", criterionIds: ["click"] };
+  assert.equal(check().kind, "reviewable");
+});
+
 test("reviewable Markdown cannot use compiler title fallback to bypass a missing required change", () => {
   const submission = candidate();
   delete submission.changes[0].change;

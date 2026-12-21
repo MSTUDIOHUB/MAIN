@@ -39,6 +39,14 @@ test("the web activity uses desktop groupings, keeps final replies and separates
   }
 });
 
+test("failed delegation attempts remain distinct from command failures", () => {
+  const tools = ["spawn_subagent", "run_command", "spawn_subagent"].map((executionName, i) =>
+    ({ ...read(i + 1, "a"), executionName, toolOutcome: "failed", toolStatus: "failed" }));
+  const { issues } = activityModel(tools, "zh");
+  assert.equal(issues.failed, 3);
+  assert.equal(issues.label, "命令失败 1 · 委派失败 2");
+});
+
 test("search does not join turns and failures, partial Diffs and unknown tool names survive grouping", () => {
   const rows = transcriptRows([read(1, "a"), { id: 2, type: "user", content: "Again" }, read(3, "b"),
     { ...read(4, "c"), toolName: "thirdParty", toolOutcome: "failed",
@@ -85,6 +93,25 @@ test("task cards use the latest projection across pages and stay independent of 
   assert.deepEqual(transcriptRows(blocks, "Validate", true), []);
   assert.ok(!transcriptRows(blocks, "", true).some(r => r.kind === "tasks"));
   assert.ok(!transcriptRows([{ ...read(13, "other"), taskProgress: progress }]).some(r => r.kind === "tasks"));
+});
+
+test("turn headers and agents use the newest matching anchor across pages and guidance", () => {
+  const turnId = "fix";
+  const turnDisplay = { turnId, title: "Fix layout", statusLabel: "Completed",
+    subagents: { created: 1, active: 0, closed: 1, recent: [{ name: "Ada", label: "Completed" }] } };
+  const blocks = [
+    { ...read(1, turnId), turnDisplay: { ...turnDisplay, title: "Old title", subagents: undefined, delegationNotice: "Earlier" } },
+    { type: "user", id: 2, turnId, content: "Test it", isGuidance: true, turnDisplay },
+    { type: "user", id: 3, turnId, content: "And report", isGuidance: true },
+    { type: "agent", id: 4, turnId, visibility: "assistant_final", content: "Done.", turnDisplay },
+  ];
+  const rows = transcriptRows(blocks);
+  assert.deepEqual(rows.map(row => row.kind), ["header", "activity", "message", "message", "agents", "message"]);
+  assert.equal(rows[0].turn.title, turnDisplay.title);
+  assert.deepEqual(transcriptRows(blocks, "ADA"), [rows[4]]);
+  assert.deepEqual(transcriptRows(blocks, "earlier"), []);
+  assert.deepEqual(transcriptRows(blocks, "ADA", true), []);
+  assert.deepEqual(transcriptRows([{ ...read(5, "other"), turnDisplay }], "ADA"), []);
 });
 
 test("legacy job lists and completed plan markup each produce one checklist with no raw JSON or hidden thoughts", () => {

@@ -320,7 +320,7 @@ import {
   restorePendingActionRequest,
   stripRestoredUserChoiceControlText,
 } from "../lib/actionRequestRestore";
-import { getFilePreviewExtension, getFilePreviewStrategy, IMAGE_FILE_EXTENSIONS } from "../lib/filePreviewStrategy";
+import { getFilePreviewStrategy, isPreviewImage } from "../lib/filePreviewStrategy";
 import { normalizeExternalSkillSelections, type ExternalSkillSelection } from "../lib/externalSkillSelections";
 import { normalizeExternalSkillSources, type ExternalSkillSource, type ExternalSkillSources } from "../lib/externalSkillSources";
 import {
@@ -8852,7 +8852,7 @@ const createAppState = (
       return;
     }
     try {
-      const isImage = IMAGE_FILE_EXTENSIONS.has(getFilePreviewExtension(path));
+      const isImage = isPreviewImage(path);
       const loadPreview = async (file: string) => {
         if (isImage) {
           const metadata = await getFileMetadata(file, targetWorkspace);
@@ -13303,7 +13303,8 @@ const createAppState = (
     }
     if (parseProjectInitCommand(text)) input = { ...input, dispatchHints: { ...input.dispatchHints, explicitIntent: "plan", planPurpose: "rules" } };
     else if (parseGrillMeCommand(text) && input.dispatchHints?.planInterviewMode !== "grill_then_plan") {
-      input = { ...input, dispatchHints: { ...input.dispatchHints, explicitIntent: "plan", planPurpose: "plan", planInterviewMode: "grill" } };
+      const combined = input.dispatchHints?.explicitIntent === "plan" && !input.dispatchHints.planInterviewMode;
+      input = { ...input, dispatchHints: { ...input.dispatchHints, explicitIntent: "plan", planInterviewMode: combined ? "grill_then_plan" : "grill" } };
     }
     const requestedAt = Date.now();
     const clientSubmissionId = String(input.clientSubmissionId || "").trim() ||
@@ -15527,10 +15528,8 @@ const createAppState = (
       options = { ...options, explicitIntent: "plan", planPurpose: "rules", planInterviewMode: undefined };
     } else if (options?.planInterviewMode === "grill_then_plan") {
       options = { ...options, explicitIntent: "plan", planPurpose: undefined };
-    } else if (parseGrillMeCommand(text)) {
-      options = { ...options, explicitIntent: "plan", planPurpose: "plan", planInterviewMode: "grill" };
-    } else if (options?.planInterviewMode === "grill") {
-      options = { ...options, explicitIntent: "plan", planPurpose: "plan" };
+    } else if (parseGrillMeCommand(text) || options?.planInterviewMode === "grill") {
+      options = { ...options, explicitIntent: "plan", planPurpose: undefined, planInterviewMode: "grill" };
     } else if (requestsExplicitPlanInterview(text) && !options?.planPurpose) {
       options = { ...options, planPurpose: "plan" };
     }

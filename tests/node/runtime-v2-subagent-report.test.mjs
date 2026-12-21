@@ -867,6 +867,38 @@ test("executionSubagentRunner skips empty assistant messages and gives each shor
   }
 });
 
+test("an inherited-only review pinpoints the first uncited finding and repairs it without claiming a child read", async () => {
+  const f = createRunnerFixture({ taskKind: "review" });
+  const context = loadWorkspaceTs("src/store/runtimeV2/executionSubagentContext.ts");
+  const original = context.buildRuntimeV2SubagentContextCapsule;
+  const provider = f.childProvider.requestRuntimeV2ChildStep;
+  const receipt = { id: "E27", kind: "source", version: "v1", target: "src/main.js" };
+  const requests = [];
+  context.buildRuntimeV2SubagentContextCapsule = () => ({
+    context: JSON.stringify({ parentEvidenceCatalog: [{ ...receipt, id: "parent:E27" }] }),
+    inheritedEvidence: [receipt], sourceTargets: [receipt.target],
+  });
+  f.childProvider.requestRuntimeV2ChildStep = async ({ messages }) => {
+    requests.push(structuredClone(messages));
+    const second = requests.length === 1 ? "src/main.js" : "(parent:E27)";
+    return { visibleText: "[ADVISORY] Input can be empty (parent:E27).\n[BLOCKING] Missing check " + second,
+      toolCalls: [], diagnostics: [] };
+  };
+  try {
+    const result = await f.startRuntimeV2Child(f.ports, f.job, new AbortController().signal);
+    assert.equal(requests.length, 2);
+    assert.match(requests[0][0].content, /full ID from parentEvidenceCatalog.*parent: prefix/);
+    assert.match(requests[1].at(-1).content, /finding 2 did not cite/);
+    assert.match(requests[1].at(-1).content, /parent: prefix.*same line/);
+    assert.equal(result.status, "completed");
+    assert.deepEqual(result.report.findings.map(item => item.evidenceIds), [["E27"], ["E27"]]);
+    assert.deepEqual(result.evidence, []);
+  } finally {
+    context.buildRuntimeV2SubagentContextCapsule = original;
+    f.childProvider.requestRuntimeV2ChildStep = provider;
+  }
+});
+
 test("repair citations keep inherited IDs distinct from read paths and never split a reference", () => {
   const evidence = Array.from({length: 24}, (_, n) => ({
     id: `child-${n}`, version: "1", target: `src/${"x".repeat(400)}${n}.js`,

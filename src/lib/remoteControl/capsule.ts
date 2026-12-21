@@ -155,7 +155,7 @@ export function projectRemoteCapsule(state: RemoteCapsuleState, language: Langua
     });
   const presentation = buildTurnPresentationModel({ turn, language, statusOverride });
   const status = buildCapsuleStatusProjection({
-    language, actionKind, agentStatus: state.agentStatus, isRunActive: active,
+    language, actionKind, agentStatus: state.agentStatus, isRunActive: active, planContext: aggregate,
     planStage: state.planStage, planExecutionPhase: snapshot?.phase,
     presentation: executingPlan ? { ...presentation, lifecycle: "active", status: "executing" } : presentation,
     currentTaskExecutionKind: executingPlan ? (run?.phase === "validating" ? "validation" : null)

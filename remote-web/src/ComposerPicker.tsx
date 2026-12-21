@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
-import { IconAt, IconBook, IconFile, IconFolder, IconNote } from "../../src/components/Icons";
+import { IconAt, IconBook, IconCircleHelp, IconFile, IconFolder, IconNote } from "../../src/components/Icons";
+import { GRILL_ME_COMMAND, GRILL_ME_COMMAND_ALIASES } from "../../src/lib/grillMe";
 import { applyKnowledgePickerSelection, getKnowledgePickerSession } from "../../src/lib/knowledgePicker";
 import { getMainIntentShortcuts } from "../../src/lib/runIntent";
 import type { RemoteSnapshotPayload, RemoteWorkbenchAction, RemoteWorkbenchResult } from "./protocol";
@@ -7,10 +8,11 @@ import type { RemoteSnapshotPayload, RemoteWorkbenchAction, RemoteWorkbenchResul
 export type Request = (action: RemoteWorkbenchAction) => Promise<RemoteWorkbenchResult>;
 type Selection =
   | { type: "plan" }
+  | { type: "interview" }
   | { type: "file"; path: string }
   | { type: "knowledge"; kbId: string; indexRevision: string; name: string };
 type Choice = { label: string; detail?: string; action: Selection | { type: "folder"; path: string } };
-type Trigger = { token: "/" | "@" | "#"; start: number; end: number; query: string };
+type Trigger = { token: "/" | "@" | "#"; start: number; end: number; query: string; atStart?: boolean };
 
 function triggerAt(text: string, cursor: number): Trigger | undefined {
   const knowledge = getKnowledgePickerSession(text, cursor);
@@ -18,7 +20,8 @@ function triggerAt(text: string, cursor: number): Trigger | undefined {
   const before = text.slice(0, cursor);
   const match = before.match(/(?:^|\s)([@/])([^\s@#]*)$/u);
   if (!match) return;
-  return { token: match[1] as Trigger["token"], start: cursor - match[2].length - 1, end: cursor, query: match[2] };
+  const start = cursor - match[2].length - 1;
+  return { token: match[1] as Trigger["token"], start, end: cursor, query: match[2], atStart: !before.slice(0, start).trim() };
 }
 
 // Only fetch the directory or library the user opened. Filter typed queries locally.
@@ -37,10 +40,15 @@ export function useComposerPicker(
   const token = trigger?.token;
   const plan = getMainIntentShortcuts(language).find(s => s.intent === "plan");
   const query = trigger?.query.toLowerCase() ?? "";
-  const choices: Choice[] = token === "/" ? (
-    plan && [plan.command.slice(1), ...plan.aliases].some(name => name.startsWith(query))
-      ? [{ label: plan.command, detail: plan.description, action: { type: "plan" } }] : []
-  ) : loaded?.entries.filter(entry => entry.label.toLowerCase().includes(query)) ?? [];
+  const choices: Choice[] = token === "/" ? [] : loaded?.entries.filter(entry => entry.label.toLowerCase().includes(query)) ?? [];
+  if (token === "/") {
+    if (plan && [plan.command.slice(1), ...plan.aliases].some(name => name.startsWith(query))) {
+      choices.push({ label: plan.command, detail: plan.description, action: { type: "plan" } });
+    }
+    if (trigger?.atStart && GRILL_ME_COMMAND_ALIASES.some(name => name.slice(1).startsWith(query))) {
+      choices.push({ label: GRILL_ME_COMMAND[language], detail: zh ? "先提问，澄清需求" : "Clarify requirements first", action: { type: "interview" } });
+    }
+  }
   const open = !!token && (token !== "/" || choices.length > 0);
 
   useEffect(() => {
@@ -102,10 +110,11 @@ export function useComposerPicker(
       setIndex(0);
       setTrigger({ ...trigger, query: "", end: start + 1 });
     } else close();
-    const caret = isFolder ? start + 1 : start;
+    const replacement = isFolder ? "@" : action.type === "interview" ? GRILL_ME_COMMAND[language] + " " : "";
+    const caret = start + replacement.length;
     const nextValue = token === "#"
       ? applyKnowledgePickerSelection(field.value, end, { anchor: start, query: trigger.query })?.value
-      : field.value.slice(0, caret) + field.value.slice(end);
+      : field.value.slice(0, start) + replacement + field.value.slice(end);
     if (nextValue === undefined) return;
     onSelect(action, nextValue);
     field.focus();
@@ -137,7 +146,7 @@ export function useComposerPicker(
     })}><IconFolder className="icon" />{zh ? "上一级" : "Parent folder"}</button>}
     {!choices.length && <p>{loaded?.error || (!loaded ? (zh ? "加载中…" : "Loading…") : (zh ? "无匹配项" : "No matches"))}</p>}
     {choices.map(({ label, detail, action }, i) => {
-      const Icon = action.type === "folder" ? IconFolder : action.type === "file" ? IconFile : Label;
+      const Icon = action.type === "folder" ? IconFolder : action.type === "file" ? IconFile : action.type === "interview" ? IconCircleHelp : Label;
       return <button role="option" id={"composer-option-" + i} aria-selected={i === index} key={i}
         onPointerDown={e => { if (e.pointerType === "mouse") e.preventDefault(); }}
         onClick={() => choose(action)}>

@@ -1,23 +1,51 @@
 import type { ExplicitTurnTaskInput } from "../chat/turnTaskProgressModel";
+import type { TurnAggregateV1 } from "../runtime-v2/aggregate";
 import { normalizeRuntimeV2Checkpoint } from "../runtime-v2/checkpoint";
+import { runtimeV2CompletedTurnElapsedSeconds } from "../runtime-v2/terminal";
 import { deriveRuntimeV2TurnTasks } from "../runtime-v2/turnTasks";
 import { sanitizeAssistantDisplayContent } from "../sanitize";
 import { GLOBAL_CHAT_KEY, resolveSessionRuntimeKey } from "../sessionTypes";
+import { dispositionForRun, dispositionText, subagentStatusLabel } from "../subagentPresentation";
+import { isSubagentActiveStatus, projectSubagentRuns, type SubagentRunRecord } from "../subagents";
 import type { TaskBlock } from "../taskTypes";
-import { buildPlanExecutionCapsuleProjection, buildTurnPresentationModel } from "../turnPresentation";
+import { buildCapsuleStatusProjection, buildPlanExecutionCapsuleProjection, buildTurnPresentationModel } from "../turnPresentation";
 import { deriveTurnProgressItems } from "../turnProgress";
 import {
   buildPlanTaskEvidenceAudit, isConversationTurnRuntimeClosed, isPlanConversationTurn,
   isPlanTaskAwaitingBrowserValidation, isPlanTaskAwaitingExternalValidation,
 } from "../workflowModels";
 import { isRemoteBlockVisible } from "./projector";
-import type { RemoteTurnTaskProgress } from "./protocol";
+import type { RemoteTurnDisplay, RemoteTurnTaskProgress } from "./protocol";
 import type { RemoteTurnTaskState } from "./turnState";
 
 type Language = "zh" | "en";
 
 // Checkpoint ownership is checked before looking up the immutable aggregate.
 const runtimeTasks = new WeakMap<object, Partial<Record<Language, ExplicitTurnTaskInput[]>>>();
+
+function collaborationDisplay(
+  runs: SubagentRunRecord[], aggregate: TurnAggregateV1 | undefined, language: Language,
+): Pick<RemoteTurnDisplay, "subagents" | "collaborationPreferred" | "delegationNotice"> {
+  const owner = aggregate?.run?.identity;
+  const preferred = owner && aggregate?.events.some(event =>
+    event.type === "command.scheduled" && event.command.kind === "request_model" &&
+    event.run.runId === owner.runId && event.run.attemptId === owner.attemptId &&
+    event.command.payload.collaborationPreferred === true);
+  const preference = preferred ? { collaborationPreferred: true } : {};
+  if (!runs.length) {
+    const reason = preferred && aggregate && dispositionForRun(aggregate);
+    return reason ? { ...preference, delegationNotice: dispositionText[reason][language === "zh" ? 0 : 1] } : preference;
+  }
+  const active = runs.filter(run => isSubagentActiveStatus(run.status));
+  return { ...preference, subagents: {
+    created: runs.length, closed: runs.filter(run => run.closedAt != null).length, active: active.length,
+    recent: (active.length ? active : runs).slice(-3).map(run => ({
+      name: run.name.slice(0, 96),
+      label: active.length && run.progress?.title ? run.progress.title.slice(0, 128) : subagentStatusLabel(run.status, language),
+      active: isSubagentActiveStatus(run.status),
+    })),
+  } };
+}
 
 // Old conversations record the entire checklist in a jobList or a completed
 // assistant message. Never treat a plan quoted inside hidden reasoning or a
@@ -32,12 +60,12 @@ function legacyTasks(block: TaskBlock, language: Language): ExplicitTurnTaskInpu
 
 export function createRemoteTurnTaskResolver(
   state: RemoteTurnTaskState, language: Language, taskFlow = state.taskFlow,
-): (page: TaskBlock[]) => Map<number, RemoteTurnTaskProgress> {
+): (page: TaskBlock[], display?: Map<number, RemoteTurnDisplay>) => Map<number, RemoteTurnTaskProgress> {
   const workspaceKey = state.currentWorkspace;
   const sessionKey = resolveSessionRuntimeKey(workspaceKey, state.currentSessionId);
   const lifecycle = state.planLifecycle;
   const sessionEpoch = lifecycle?.sessionEpoch;
-  return page => {
+  return (page, display) => {
     const result = new Map<number, RemoteTurnTaskProgress>();
     if (!workspaceKey || workspaceKey === GLOBAL_CHAT_KEY || !sessionKey || !sessionEpoch ||
         lifecycle.sessionKey !== sessionKey || !page.length) return result;
@@ -51,6 +79,10 @@ export function createRemoteTurnTaskResolver(
       if (group) group.push(block);
       else byTurn.set(block.turnId, [block]);
     }
+    const runs = display ? projectSubagentRuns((state.runtimeEvents ?? []).filter(event =>
+      event.threadId === sessionKey && "turnId" in event && !!event.turnId && byTurn.has(event.turnId) && event.type.startsWith("subagent.") &&
+      (event.type !== "subagent.created" || (event.subagent.threadId === sessionKey && event.subagent.parentTurnId === event.turnId))
+    )) : [];
 
     // Recent pages normally touch only the last few Turns. Do not replay or
     // normalize the rest of the session on each streamed update.
@@ -92,17 +124,26 @@ export function createRemoteTurnTaskResolver(
         }
       }
       const raw = state.runtimeV2Checkpoints?.[turnId];
-      if (!tasks.length && raw) {
-        const aggregate = normalizeRuntimeV2Checkpoint(raw, {
-          workspaceKey, sessionKey, sessionEpoch, turnId, clientSubmissionId: turn.clientSubmissionId,
-        })?.aggregate;
-        if (aggregate) {
-          const cached = runtimeTasks.get(aggregate) ?? {};
-          tasks = cached[language] ??= deriveRuntimeV2TurnTasks(aggregate, language).map(task => ({
-            id: task.id, text: task.title, status: task.status, validationStatus: "none",
-          }));
-          runtimeTasks.set(aggregate, cached);
-        }
+      const aggregate = raw ? normalizeRuntimeV2Checkpoint(raw, {
+        workspaceKey, sessionKey, sessionEpoch, turnId, clientSubmissionId: turn.clientSubmissionId,
+      })?.aggregate : undefined;
+      const presentation = buildTurnPresentationModel({ turn, language });
+      if (display && (!raw || aggregate)) {
+        const status = buildCapsuleStatusProjection({ presentation, language, planContext: aggregate });
+        const elapsed = runtimeV2CompletedTurnElapsedSeconds(aggregate) ?? turn.elapsedTime;
+        display.set(anchor.id, {
+          turnId, title: presentation.title, status: status.kind, statusLabel: status.label,
+          ...(elapsed && elapsed > 0 ? { elapsedSeconds: Math.floor(elapsed) } : {}),
+          ...((aggregate?.networkRead ?? turn.networkRead)?.enabled ? { webSearchEnabled: true } : {}),
+          ...collaborationDisplay(runs.filter(run => run.parentTurnId === turnId), aggregate, language),
+        });
+      }
+      if (!tasks.length && aggregate) {
+        const cached = runtimeTasks.get(aggregate) ?? {};
+        tasks = cached[language] ??= deriveRuntimeV2TurnTasks(aggregate, language).map(task => ({
+          id: task.id, text: task.title, status: task.status, validationStatus: "none",
+        }));
+        runtimeTasks.set(aggregate, cached);
       }
       if (!tasks.length && !plan) {
         for (let j = blocks.length - 1; j >= 0 && !tasks.length; j--) tasks = legacyTasks(blocks[j], language);
@@ -119,7 +160,7 @@ export function createRemoteTurnTaskResolver(
       if (!tasks.length) continue;
       result.set(anchor.id, {
         turnId, tasks, currentPlanTaskId,
-        turnStatus: buildTurnPresentationModel({ turn, language }).status,
+        turnStatus: presentation.status,
         isLive: pinned && !closed && (state.isGenerating || state.agentStatus === "running" ||
           state.agentStatus === "pending_review" || turn.status === "executing"),
       });

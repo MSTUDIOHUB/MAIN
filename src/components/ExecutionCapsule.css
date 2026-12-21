@@ -105,6 +105,7 @@
 
 .agent-explanation-capsule:is(
   [data-capsule-status="analyzing"],
+  [data-capsule-status="clarifying"],
   [data-capsule-status="planning"],
   [data-capsule-status="executing"],
   [data-capsule-status="validating"],
@@ -115,6 +116,7 @@
 
 .agent-explanation-capsule:is(
   [data-capsule-status="analyzing"],
+  [data-capsule-status="clarifying"],
   [data-capsule-status="planning"],
   [data-capsule-status="executing"],
   [data-capsule-status="validating"],
@@ -126,6 +128,7 @@
 
 .agent-explanation-capsule:is(
   [data-capsule-status="analyzing"],
+  [data-capsule-status="clarifying"],
   [data-capsule-status="planning"],
   [data-capsule-status="executing"],
   [data-capsule-status="validating"],
@@ -203,6 +206,7 @@ html[data-theme="black"] .agent-explanation-capsule {
 
   .agent-explanation-capsule:is(
     [data-capsule-status="analyzing"],
+    [data-capsule-status="clarifying"],
     [data-capsule-status="planning"],
     [data-capsule-status="executing"],
     [data-capsule-status="validating"],
@@ -213,6 +217,7 @@ html[data-theme="black"] .agent-explanation-capsule {
 
   .agent-explanation-capsule:is(
     [data-capsule-status="analyzing"],
+    [data-capsule-status="clarifying"],
     [data-capsule-status="planning"],
     [data-capsule-status="executing"],
     [data-capsule-status="validating"],

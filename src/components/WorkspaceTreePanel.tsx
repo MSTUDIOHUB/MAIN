@@ -21,6 +21,7 @@ import {
   IconPackage,
   IconTerminal,
 } from "./Icons";
+import { getFilePreviewExtension, isPreviewImage } from "../lib/filePreviewStrategy";
 import { listDirectory, type FileNode } from "../lib/ipc";
 import { beginWorkspaceFileDrag, endWorkspaceFileDrag } from "../lib/workspaceFileDrag";
 import { useAppStore } from "../store/useAppStore";
@@ -87,7 +88,6 @@ const fileIconByExtension = {
   docx: { icon: IconFileText, className: "text-[#60a5fa]" },
   flac: { icon: IconFileAudio, className: "text-[#c084fc]" },
   gd: { icon: IconFileCode, className: "text-[#60a5fa]" },
-  gif: { icon: IconImageIcon, className: "text-[#f472b6]" },
   glsl: { icon: IconFileCode, className: "text-[#a78bfa]" },
   go: { icon: IconFileCode, className: "text-[#38bdf8]" },
   gz: { icon: IconFileArchive, className: "text-[#a1a1aa]" },
@@ -95,9 +95,6 @@ const fileIconByExtension = {
   hlsl: { icon: IconFileCode, className: "text-[#a78bfa]" },
   hpp: { icon: IconFileCode, className: "text-[#60a5fa]" },
   html: { icon: IconFileCode, className: "text-[#f97316]" },
-  ico: { icon: IconImageIcon, className: "text-[#f472b6]" },
-  jpeg: { icon: IconImageIcon, className: "text-[#f472b6]" },
-  jpg: { icon: IconImageIcon, className: "text-[#f472b6]" },
   js: { icon: IconFileCode, className: "text-[#facc15]" },
   json: { icon: IconFileJson, className: "text-[#f59e0b]" },
   jsx: { icon: IconFileCode, className: "text-[#38bdf8]" },
@@ -112,7 +109,6 @@ const fileIconByExtension = {
   mp4: { icon: IconFileVideo, className: "text-[#fb7185]" },
   ogg: { icon: IconFileAudio, className: "text-[#c084fc]" },
   pdf: { icon: IconFileText, className: "text-[#f87171]" },
-  png: { icon: IconImageIcon, className: "text-[#f472b6]" },
   ps1: { icon: IconTerminal, className: "text-[#60a5fa]" },
   py: { icon: IconFileCode, className: "text-[#facc15]" },
   rar: { icon: IconFileArchive, className: "text-[#a1a1aa]" },
@@ -132,7 +128,6 @@ const fileIconByExtension = {
   txt: { icon: IconFileText, className: "text-[#a1a1aa]" },
   wav: { icon: IconFileAudio, className: "text-[#c084fc]" },
   webm: { icon: IconFileVideo, className: "text-[#fb7185]" },
-  webp: { icon: IconImageIcon, className: "text-[#f472b6]" },
   wgsl: { icon: IconFileCode, className: "text-[#a78bfa]" },
   xls: { icon: IconFileTable, className: "text-[#22c55e]" },
   xlsx: { icon: IconFileTable, className: "text-[#22c55e]" },
@@ -142,12 +137,6 @@ const fileIconByExtension = {
   zip: { icon: IconFileArchive, className: "text-[#a1a1aa]" },
   zsh: { icon: IconTerminal, className: "text-[#a1a1aa]" },
 };
-
-function getFileExtension(name: string): string {
-  const dotIndex = name.lastIndexOf(".");
-  if (dotIndex <= 0 || dotIndex === name.length - 1) return "";
-  return name.slice(dotIndex + 1);
-}
 
 function getWorkspaceTreeIcon(node: FileNode, isExpanded: boolean) {
   const lowerName = node.name.toLowerCase();
@@ -159,12 +148,13 @@ function getWorkspaceTreeIcon(node: FileNode, isExpanded: boolean) {
     };
   }
 
+  if (isPreviewImage(lowerName)) return { icon: IconImageIcon, className: "text-[#f472b6]" };
   if (fileIconByName[lowerName]) return fileIconByName[lowerName];
   if (lowerName.startsWith(".env") || lowerName.includes(".config.")) {
     return { icon: IconFileConfig, className: "text-[#a78bfa]" };
   }
 
-  return fileIconByExtension[getFileExtension(lowerName)] || defaultFileIcon;
+  return fileIconByExtension[getFilePreviewExtension(lowerName)] || defaultFileIcon;
 }
 
 export default function WorkspaceTreePanel({

@@ -95,6 +95,7 @@ pub use unity_editor::canvas_editmode::run_canvas_editmode;
 pub mod web_search;
 mod workspace_engine;
 mod workspace_file_assertions;
+mod workspace_image;
 #[doc(hidden)]
 pub use workspace_file_assertions::{check_workspace_files, FileAssertion, FileAssertionResult};
 
@@ -5190,17 +5191,13 @@ fn ingest_attachment_bytes(
 }
 
 #[tauri::command]
-fn read_workspace_image(
-    state: State<WorkspaceState>,
+async fn read_workspace_image(
+    state: State<'_, WorkspaceState>,
     workspace: String,
     path: String,
 ) -> Result<String, String> {
     let root = resolve_workspace_root(&state, Some(workspace))?;
-    let source = resolve_existing_path(&path, &root)?;
-    if source.metadata().map_err(|e| e.to_string())?.len() > 8 * 1024 * 1024 {
-        return Err("图片超过 8 MiB 预览限制".to_string());
-    }
-    read_attachment_image_data_url(source.to_string_lossy().into_owned())
+    run_file_read_io(move || workspace_image::read(&path, &root)).await
 }
 
 #[tauri::command]

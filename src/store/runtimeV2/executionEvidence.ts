@@ -218,6 +218,10 @@ export function isRuntimeV2ValidationPassed(
     return false;
   }
   if (primitive?.kind === "finite_command") {
+    // A package selector can match nothing and still return zero.
+    if (primitive.segments?.some(segment => /^pnpm\s/.test(segment.command)) &&
+        [result.stdout, result.stderr].some(text => typeof text === "string" &&
+          /^\s*No projects (?:matched the filters|had any of the scripts)\b/im.test(text))) return false;
     const exitCode =
       typeof result.exitCode === "number"
         ? result.exitCode

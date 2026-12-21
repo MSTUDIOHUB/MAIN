@@ -52,6 +52,32 @@ function fallbackScheduleScopeKey(command: Parameters<NonNullable<SchedulerPort[
     command.idempotencyKey.slice(0, 256);
 }
 
+function optionalDelegationFeedback(reason: string, rejectedPlanOffer: boolean): string {
+  switch (reason) {
+    case "proposal_scope_mismatch":
+      if (rejectedPlanOffer) return "The requested paths, task kind or evidence did not match an offered planning scope. Continue the parent task directly and use authorized reads for any missing facts.";
+      return "No child started. Match one current suggestion's task_kind, required_paths and evidence_refs exactly. Omit allowed_paths or include all required_paths within that suggestion. You can continue directly.";
+    case "previous_read_failed":
+      return "An earlier child could not complete this read assignment. Check its available evidence and take over any remaining checks in the parent. Changing citations or auxiliary files cannot restart it.";
+    case "invalid_source_scope":
+      return "Use workspace-relative paths. Omit allowed_paths or include all required_paths in it.";
+    case "no_independent_scope":
+      return "No current suggestion matches these evidence references. Handle this work directly or propose a separate fresh investigation without evidence_refs.";
+    case "already_delegated":
+      return "This work is already assigned. Use its findings when available.";
+    case "source_evidence_mismatch":
+    case "stale_source_evidence":
+      return "The assignment needs current primary evidence for the selected files.";
+    case "missing_implementation_operation":
+      return "No child started. Your write proposal omitted implementation_operation. If you still want to delegate, resend the proposal with implementation_operation set to the exact create, modify or delete operation from the current contract or ready approved step.";
+    case "invalid_implementation_scope":
+      return "Assign one pending contract or ready approved plan file with its exact operation and implementation_plan. Otherwise continue directly.";
+    default:
+      return describeWorkspaceToolFailure(reason, "en")?.modelHint ??
+        "An independent read needs an objective, narrow workspace-relative required_paths and spare capacity. Continue any independent work.";
+  }
+}
+
 export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput): SchedulerPort {
   const checkedSourceScopes = new Set<string>();
   const automaticReviewAdmission = (command: RuntimeV2Command) => {
@@ -140,18 +166,7 @@ export function createRuntimeV2SchedulerPort(input: RuntimeV2ExecutionPortsInput
   };
   const rejectOptional = (command: Parameters<SchedulerPort["execute"]>[0]["command"], reason: string): never => {
     const code = reason === "subagent_path_limit_exceeded" ? reason : "subagent_optional_proposal_rejected";
-    const detail = reason === "proposal_scope_mismatch"
-      ? "The requested paths, task kind or evidence did not match an offered planning scope. Continue the parent task directly and use authorized reads for any missing facts."
-      : reason === "already_delegated"
-        ? "This work is already assigned. Use its findings when available."
-      : reason === "source_evidence_mismatch" || reason === "stale_source_evidence"
-        ? "The assignment needs current primary evidence for the selected files."
-        : reason === "missing_implementation_operation"
-          ? "No child started. Your write proposal omitted implementation_operation. If you still want to delegate, resend the proposal with implementation_operation set to the exact create, modify or delete operation from the current contract or ready approved step."
-        : reason === "invalid_implementation_scope"
-          ? "Assign one pending contract or ready approved plan file with its exact operation and implementation_plan. Otherwise continue directly."
-          : describeWorkspaceToolFailure(reason, "en")?.modelHint ??
-            "An independent read needs an objective, narrow workspace-relative required_paths and spare capacity. Continue any independent work.";
+    const detail = optionalDelegationFeedback(reason, !!command.payload.rejectedPlanDelegationOfferKey);
     closeCollaborationToolCall(input, command, `SUBAGENT_SCHEDULE_REJECTED [code=${code}] [reason=${reason}]: ${detail}`);
     input.logStoreEvent("runtime_v2_subagent_schedule_rejected", {
       turnId: command.run.turnId, runId: command.run.runId, reason, reasonCode: code,

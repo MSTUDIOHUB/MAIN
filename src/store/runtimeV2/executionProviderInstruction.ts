@@ -1,6 +1,9 @@
 import type { RuntimeV2Command } from "../../lib/runtime-v2";
 import type { RuntimeV2ProviderActionWindow } from "./executionContext";
 import type { RuntimeV2ExecutionContract } from "./executionContract";
+import { runtimeV2VisibleDelegationHints } from "../../lib/runtime-v2/collaborationDecision";
+import { delegationScopeArguments } from "./planDelegationOffer";
+
 function mergedVisibleLineRanges(
   windows: readonly {
     readonly startLine: number;
@@ -60,6 +63,7 @@ export function providerModeInstruction(
     readonly hasReadFile: boolean;
     readonly hasProjectSkeleton?: boolean;
     readonly workspaceChange?: "pending" | "started";
+    readonly commandOperation?: boolean;
     readonly priorActionBlocked?: boolean;
     readonly validationOutcome?: string;
     readonly documentReadbackTargets?: readonly string[];
@@ -140,9 +144,8 @@ export function providerModeInstruction(
           const id = String(record.id || "").trim();
           const objective = String(record.objective || "").trim();
           const summary = String(record.summary || "").trim();
-          return id
-            ? `${id}: ${objective} — ${summary || "no structured report"}`.slice(0, 600)
-            : "";
+          const status = record.status === "degraded" ? "partial evidence" : "failed";
+          return id ? `${id} (${status}): ${objective.slice(0, 300)} — ${summary.slice(0, 240) || "no structured report"}` : "";
         })
         .filter(Boolean)
     : [];
@@ -172,9 +175,10 @@ export function providerModeInstruction(
       ? "No active subagents remain. You can use relevant findings directly."
       : "",
   ].filter(Boolean).join("\n");
+  const offered = toolSurface.hasSpawnSubagent ? runtimeV2VisibleDelegationHints(command.payload.delegationHints) : [];
   const collaborationGuidance = [
-    toolSurface.hasSpawnSubagent && Array.isArray(command.payload.delegationHints) && command.payload.delegationHints.length
-      ? `Independent work candidates backed by the Run ledger: ${JSON.stringify(command.payload.delegationHints.slice(0, 4))}. For these suggestions give evidence_refs, success_criteria and the separate path you handle in parent_work.`
+    offered.length
+      ? `Optional read-only assignments: ${JSON.stringify(delegationScopeArguments(offered))}. Select one per call using its exact task_kind, required_paths and evidence_refs. Give success_criteria and independent parent_work. Mention one path from parent_work_paths in parent_work when listed. For a fresh investigation omit evidence_refs.`
       : "",
     toolSurface.hasSpawnSubagent && !allSubagentsSettled && delegationSourceTargets.length
       ? `Other paths available for read-only delegation: ${JSON.stringify(delegationSourceTargets.slice(0, 24).map(target =>
@@ -319,7 +323,7 @@ export function providerModeInstruction(
     ? `Check the delivered prose against the request. You can use read_file with view="source" on the full current contents of ${JSON.stringify(toolSurface.documentReadbackTargets)}, following nextStartLine or nextStartChar across windows. Correct any gaps or report the result once verified.`
     : "";
   const validationStep = toolSurface.validationOutcome || documentCheck || (
-    mode !== "validate" ? objectiveGuidance
+    mode !== "validate" || toolSurface.commandOperation ? objectiveGuidance
       : toolSurface.editorDiagnosticRepair
         ? "Use the current Editor compiler and Shader import receipts to check Console diagnostics. Runtime exceptions require a reproduction or test in the project."
         : toolSurface.validationCorrectionActive || (toolSurface.unityProjectFragment && !preferredValidationCommand)

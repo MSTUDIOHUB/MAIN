@@ -1238,3 +1238,65 @@ test("local retries replace generic cleanup notices with the current diagnostic 
   await page.getByTestId("composer-stop-button").click();
   await expect(capsule).toBeHidden();
 });
+
+test("standalone command receipts advance the linked checklist in all themes without asking for an early report", async ({ page }, testInfo) => {
+  await mountPlanTransport(page, "workspace");
+  const composer = page.getByTestId("composer-textarea");
+  await composer.fill("帮我完成这次工程验证。");
+  await composer.press("Enter");
+  await expectStreams(page, 1);
+  await page.evaluate(() => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    const api = (window as any).__TAURI_INTERNALS__;
+    const invoke = api.invoke;
+    io.commands = [];
+    api.invoke = async (name: string, args: any) => {
+      if (name === "shell_permission_preflight") return {
+        command: args.command, decision: "allow", source: "e2e", riskLevel: "low",
+        segmentDecisions: [{ command: args.command, decision: "allow", riskLevel: "low" }], requiresApproval: false,
+      };
+      if (name !== "run_command") return invoke(name, args);
+      io.commands.push(args.command);
+      return { command: args.command, exitCode: 0, success: true, timedOut: false, durationMs: 10,
+        stdout: "ok", stderr: "", stdoutTruncated: false, stderrTruncated: false };
+    };
+    io.finishText(0, JSON.stringify({ semantic: {
+      objective: "完成工程验证", workType: "operate", answerFormat: "answer",
+      requiredCapabilities: ["workspace_read", "command"], forbiddenCapabilities: [], approvalRequiredCapabilities: [],
+    } }));
+  });
+  await expectStreams(page, 2);
+  await page.evaluate(() => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(1, "update_tasks", { tasks: [
+      { title: "类型检查", command: "npm run typecheck", kind: "verify", status: "in_progress" },
+      { title: "前端构建", command: "npm run build", kind: "verify", status: "pending" },
+    ] });
+    io.tool(1, "run_command", { command: "npm run typecheck", description: "检查类型" }, 1);
+    io.finish(1);
+  });
+  await expectStreams(page, 3);
+  const card = page.getByTestId("turn-task-progress-card");
+  const rows = card.getByTestId("turn-task-item");
+  await expect(rows.first()).toHaveAttribute("data-task-status", "completed");
+  await expect(rows.last()).toHaveAttribute("data-task-status", "pending");
+  const instruction = await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams[2].body.messages.at(-1).content);
+  expect(instruction).toContain("Continue past intermediate results");
+  expect(instruction).not.toContain("现在可以直接答复");
+  await page.evaluate(() => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(2, "run_command", { command: "npm run build", description: "执行构建" });
+    io.finish(2);
+  });
+  await expectStreams(page, 4);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(3, "类型检查和前端构建均已通过。"));
+  await expect(page.getByTestId("assistant-final")).toHaveCount(1);
+  for (const theme of ["light", "dark", "black"]) {
+    await page.evaluate(mode => (window as any).__CODELY_E2E__.setThemeMode(mode), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(card).toContainText("已完成 2/2");
+    await expect(rows.last()).toHaveAttribute("data-task-status", "completed");
+    await card.screenshot({ path: testInfo.outputPath(`command-checklist-${theme}.png`), animations: "disabled" });
+  }
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.commands)).toEqual(["npm run typecheck", "npm run build"]);
+});

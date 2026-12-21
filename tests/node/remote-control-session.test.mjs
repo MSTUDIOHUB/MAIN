@@ -120,6 +120,7 @@ test("a background queue wakes up on completion and keeps phone preferences isol
   await new Promise(resolve => setTimeout(resolve, 60));
   assert.equal(starts.length, 1);
   assert.equal(starts[0].runSessionKey, selected.sessionKey);
+  assert.equal(starts[0].turnInputContextSignals.subagentPreference, "preferred");
   const s = useAppStore.getState();
   assert.equal(s.currentSessionId, 1);
   assert.equal(s.webSearchEnabled, false);
@@ -214,12 +215,27 @@ test("a v2 Plan review shows the exact document even with no legacy artifact or 
   applyReviewProjection({ set: useAppStore.setState }, commit);
   const current = () => buildRemoteSnapshot(f.state(), 1).activeActionRequest;
   assert.equal(current().markdownPreview, plan.markdown);
+  assert.equal((await f.send({ type: "plan_review_decision", decision: "approve", identity: current().identity,
+    feedback: "Change the scope first" })).code, "conflicting_feedback");
   useAppStore.setState({ planArtifacts: [{ content: "DECOY", path: documentRef.path }] });
   assert.equal(current().markdownPreview, plan.markdown);
   const request = useAppStore.getState().activeActionRequest;
   useAppStore.setState({ activeActionRequest: { ...request, documentRef: { ...documentRef, revision: 2 } } });
   assert.equal(current().markdownPreview, "");
   assert.equal((await f.send({ type: "plan_review_decision", decision: "approve", identity: current().identity })).code, "plan_unavailable");
+  useAppStore.setState({ activeActionRequest: null });
+  const snapshot = () => buildRemoteSnapshot(f.state(), 2);
+  assert.equal(snapshot().planArtifacts.length, 1);
+  assert.equal(snapshot().planArtifacts[0].contentPreview, plan.markdown);
+  assert.equal(snapshot().planArtifacts[0].id, documentRef.documentId);
+  assert.equal(snapshot().activeActionRequest, null);
+  const visible = useAppStore.getState().conversationTurns[0];
+  useAppStore.setState({ conversationTurns: [{ ...visible, planDocument: { ...documentRef, revision: 99 } }] });
+  assert.deepEqual(snapshot().planArtifacts, []);
+  useAppStore.setState({ conversationTurns: [{ ...visible, planDocument: {
+    ...documentRef, owner: { ...documentRef.owner, sessionEpoch: "previous" },
+  } }] });
+  assert.deepEqual(snapshot().planArtifacts, []);
 });
 
 test("an execution blocker choice resumes the original Run instead of enqueueing a new message", async () => {

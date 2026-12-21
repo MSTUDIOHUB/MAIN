@@ -8,6 +8,7 @@ import {
   RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME,
   UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
   runtimeV2CanAdvertiseSubagentSpawn,
+  workPlanValidationTool,
   type RuntimeV2Command,
 } from "../../lib/runtime-v2";
 import {
@@ -286,10 +287,17 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const contractDeleteTargets = contract
     ? [...new Set(contract.changes.filter(change => change.operation === "delete").flatMap(change => change.targets))]
     : [];
+  // Required validation tools already have an explicit purpose. Only promote
+  // schemas in the authorized catalog, leaving per-call consent unchanged.
+  const planTools = aggregate?.workPlan?.status === "approved"
+    ? aggregate.sealedWorkPlan?.draft.validations.flatMap(check => {
+        const tool = check.required && workPlanValidationTool(check.kind);
+        return tool ? [tool] : [];
+      }) ?? [] : [];
   const selected = input.discovery ? executeCandidates : filterToCoreAndUnlockedTools(executeCandidates, {
     sessionKey,
     prompt: objectiveText,
-    alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME,
+    alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, ...planTools,
       ...(contract ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
       ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
       ...globalNetworkTools, ...activeKnowledgeTools,

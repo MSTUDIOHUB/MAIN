@@ -376,19 +376,19 @@ export function prepareAdaptiveWorkPlanCandidate(input: {
   readonly allowManualAdvisoryValidation: boolean;
   readonly requireBehavioralValidation: boolean;
 } {
-  const hasExplicitUpstreamHardRequirement = Boolean(
-    input.explicitAdmissionRequirements?.some(
-      (req) => req === "behavioral" || req === "interaction",
-    ),
-  );
+  const requirements = [input.aggregate?.objective?.acceptanceEvidenceRequirements, input.explicitAdmissionRequirements];
+  const needsBehavior = requirements.some(items => items?.some(req => req === "behavioral" || req === "interaction"));
   const hasExplicitHardValidationRequirement =
     input.verificationPolicy?.policy !== "manual_advisory" &&
     (input.executablePlanSelected ||
       input.hasSourcePlanDraft === true ||
       input.hasPlanPurpose === true ||
-      hasExplicitUpstreamHardRequirement);
+      requirements.some(items => items?.some(Boolean)));
   const allowManualAdvisoryValidation = !hasExplicitHardValidationRequirement;
-  const requireBehavioralValidation = hasExplicitHardValidationRequirement;
+  // Choosing a plan for review does not turn an untyped criterion into
+  // an interaction or behavioral test. Preserve explicit acceptance levels.
+  const requireBehavioralValidation = hasExplicitHardValidationRequirement &&
+    (needsBehavior || input.verificationPolicy?.policy === "add_automated_test");
   if (!allowManualAdvisoryValidation) {
     return { candidate: input.candidate, allowManualAdvisoryValidation, requireBehavioralValidation };
   }

@@ -60,6 +60,22 @@ test("Editor shell inspection identifies process listings and waits without read
   assert.equal(commandContainsShellExecutable("grep 'ps aux' README.md", "ps"), false);
 });
 
+test("workspace package checks preserve the exact selector and reject setup, watches and empty selectors", () => {
+  for (const [command, capability] of [
+    ["pnpm -r typecheck", "typecheck"], ["pnpm --filter @org/renderer build", "build"],
+    ["pnpm --recursive run lint", "lint"], ["pnpm -F web run test:ci", "test"],
+    ["pnpm --filter=./packages/ui --fail-if-no-match run check", "check"],
+  ]) {
+    const spec = analyzeValidationCommand(command).spec;
+    assert.equal(spec?.capability, capability, command);
+    assert.equal(spec.command, command);
+  }
+  for (const command of ["pnpm install", "pnpm --filter build", "pnpm --filter web dev", "pnpm -r --if-present test",
+    "pnpm -r run test --watch", "pnpm --filter web build | tail -1", "pnpm -r test || true"]) {
+    assert.notEqual(analyzeValidationCommand(command).spec?.kind, "finite_command", command);
+  }
+});
+
 test("validation command and receipt identity preserve quoted source bytes", () => {
   const command = "python3 -c 'if True:\n    assert \"a  b\" == \"a  b\"'";
   const spec = createValidationCommandSpec(command);

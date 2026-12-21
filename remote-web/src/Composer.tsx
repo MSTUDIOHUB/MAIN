@@ -4,6 +4,7 @@ import {
   IconImageIcon, IconNote, IconPlus, IconStop, IconSubagent, IconZap,
 } from "../../src/components/Icons";
 import { parseMainIntentShortcut } from "../../src/lib/runIntent";
+import { parseGrillMeCommand } from "../../src/lib/grillMe";
 import { useEngineManual } from "./EngineManual";
 import { AutoReviewButton } from "./AutoReviewButton";
 import { useComposerPicker, type Request } from "./ComposerPicker";
@@ -20,6 +21,7 @@ interface Draft {
   intent?: "chat" | "plan" | "execute";
   webSearchEnabled?: boolean;
   preferSubagents?: boolean;
+  preferencesEdited?: boolean;
   knowledge: { kbId: string; indexRevision: string; name: string }[];
   files: string[];
   images: string[];
@@ -41,7 +43,10 @@ export function useDrafts(snapshot: RemoteSnapshotPayload) {
   };
   const clearIfUnchanged = () => {
     setValues(current => current[key] === draft
-      ? { ...current, [key]: { ...blank, modelId: draft.modelId } } : current);
+      ? { ...current, [key]: {
+          ...blank, modelId: draft.modelId,
+          webSearchEnabled: draft.webSearchEnabled, preferSubagents: draft.preferSubagents,
+        } } : current);
   };
   const reference = (path: string) => edit(prev => ({ files: [...new Set([...prev.files, path])] }));
   const addKnowledge = (kbId: string, indexRevision: string, name: string) => edit(prev => ({
@@ -99,7 +104,7 @@ function useToolbar(hasUsage: boolean) {
     observer.observe(buttons);
     return () => { observer.disconnect(); cancelAnimationFrame(frame); };
   }, [hasUsage]);
-  return { toolbar, actions, showEngine: slots >= 5, showHelp: slots >= 6 };
+  return { toolbar, actions, showEngine: slots >= 6, showHelp: slots >= 7 };
 }
 
 function resizeTextarea(input: HTMLTextAreaElement) {
@@ -124,7 +129,8 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
   const picker = useComposerPicker(snapshot, request, input, (choice, text) => {
     if (choice.type === "file") values.reference(choice.path);
     if (choice.type === "knowledge") values.addKnowledge(choice.kbId, choice.indexRevision, choice.name);
-    edit(choice.type === "plan" ? { text, intent: "plan" } : { text });
+    if (choice.type === "interview" && draft.intent !== "plan") edit({ text, intent: undefined });
+    else edit(choice.type === "plan" ? { text, intent: "plan" } : { text });
   });
   const closePicker = picker.close;
   const engine = useEngineManual({
@@ -178,10 +184,12 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
   const shortcut = project ? parseMainIntentShortcut(draft.text) : null;
   const intent = shortcut?.intent === "plan" ? "plan" : draft.intent;
   const text = (shortcut?.intent === "plan" ? shortcut.rest : draft.text).trim();
+  const interview = project && parseGrillMeCommand(text);
   const hasPayload = !!text || hasFiles;
-  // Guidance only carries text. Never silently drop a selected per-task option.
+  // Guidance only carries text. Inherited session defaults do not change a
+  // running turn. A fresh selection belongs on a queued instruction.
   const canGuide = isGenerating && snapshot.canGuide && guidanceTarget && !hasFiles &&
-    !draft.modelId && !intent && !draft.webSearchEnabled && !draft.preferSubagents;
+    !draft.modelId && !intent && !interview && !(draft.preferencesEdited && (draft.webSearchEnabled || draft.preferSubagents));
   const disabledSend = disabled || !sessionTarget || uploading || !hasPayload;
 
   async function submit(action: Submission["type"] = "send_instruction") {
@@ -250,7 +258,7 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
   const imageTitle = zh ? "添加图片" : "Attach images";
   const placeholder = !sessionTarget ? (zh ? "请选择或新建会话" : "Choose or create a session")
     : !project ? (zh ? "输入需求..." : "Describe what you need...")
-    : (zh ? "输入需求，/ 选择计划，# 选择资料..." : "Describe what you need, / for plans, # for references...");
+    : (zh ? "输入需求，/ 选指令，# 选资料…" : "Describe what you need, / for shortcuts, # for references...");
   const ModeIcon = intent === "plan" ? IconNote : intent === "chat" ? IconChat : intent === "execute" ? IconZap : IconParameter;
   const selectMode = (next: Draft["intent"]) => {
     edit({ intent: next, ...(shortcut?.intent === "plan" ? { text: shortcut.rest } : {}) });
@@ -355,7 +363,8 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
             </div>
             <p><IconPlus className="icon" />{zh ? "添加图片，也可以直接粘贴。" : "Attach images or paste them into your message."}</p>
             {project && <>
-              <p><IconNote className="icon" />{zh ? "输入 /计划 或按 Shift + Tab，先审阅计划再执行。" : "Use /plan or Shift + Tab to review a plan before execution."}</p>
+              <p><IconNote className="icon" />{zh ? "点计划模式、输入 /计划 或按 Shift + Tab，先审阅计划再执行。" : "Tap Plan mode, use /plan or press Shift + Tab to review a plan before execution."}</p>
+              <p><IconSubagent className="icon" />{zh ? "联网搜索和优先协作会保留在当前会话，供后续发送和排队使用。引导只发送文字。" : "Web search and delegation stay selected in this session for new and queued messages. Guidance sends text only."}</p>
               <p><IconAt className="icon" />{zh ? "输入 @ 引用项目文件，输入 # 引用知识库。" : "Type @ to reference project files or # to select a knowledge base."}</p>
             </>}
             <p><IconZap className="icon" />{zh ? "执行时，用闪电图标发送文字引导当前任务，用箭头排队。" : "During a run, use the bolt to guide with text or the arrow to queue."}</p>
@@ -367,13 +376,17 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
               {...iconLabel(project ? (zh ? "附加文件" : "Attach file") : imageTitle)}
               aria-expanded={project ? popup === "attachments" : undefined}
               onClick={project ? () => toggle("attachments") : pickImage}><IconPlus className="icon" /></button>
+            {project && <button className="panel-tab-icon-button" data-testid="composer-plan-toggle"
+              disabled={!sessionTarget} aria-pressed={intent === "plan"} {...iconLabel(zh ? "计划模式" : "Plan mode")}
+              onClick={() => selectMode(intent === "plan" ? undefined : "plan")}>
+              <IconNote className="icon" /></button>}
             <button className="panel-tab-icon-button" data-testid="composer-web-search-toggle"
               disabled={!sessionTarget} aria-pressed={!!draft.webSearchEnabled} {...iconLabel(zh ? "联网搜索" : "Search web")}
-              onClick={() => { setPopup(undefined); edit({ webSearchEnabled: !draft.webSearchEnabled }); }}>
+              onClick={() => { setPopup(undefined); edit({ webSearchEnabled: !draft.webSearchEnabled, preferencesEdited: true }); }}>
               <IconGlobe className="icon" /></button>
             {project && <button className="panel-tab-icon-button" data-testid="composer-subagent-preference-toggle"
               disabled={!sessionTarget} aria-pressed={!!draft.preferSubagents} {...iconLabel(zh ? "优先协作" : "Delegate")}
-              onClick={() => { setPopup(undefined); edit({ preferSubagents: !draft.preferSubagents }); }}>
+              onClick={() => { setPopup(undefined); edit({ preferSubagents: !draft.preferSubagents, preferencesEdited: true }); }}>
               <IconSubagent className="icon" /></button>}
             <AutoReviewButton snapshot={snapshot} disabled={disabled} send={send} />
             {showEngine && engine.trigger}

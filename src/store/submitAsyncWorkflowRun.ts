@@ -2245,12 +2245,12 @@ export async function runSubmitAsyncWorkflowRun<
     planPurpose: (() => {
       const explicitPurpose = (input.options as { planPurpose?: unknown } | undefined)?.planPurpose;
       if (explicitPurpose === "rules") return "rules" as const;
-      if (checkpoint?.aggregate.planInterviewMode === "grill_then_plan" ||
-        (input.options as { planInterviewMode?: unknown } | undefined)?.planInterviewMode === "grill_then_plan") return undefined;
+      if (checkpoint?.aggregate.planInterviewMode) return checkpoint.aggregate.planPurpose;
+      if (isPlanInterviewMode((input.options as { planInterviewMode?: unknown } | undefined)?.planInterviewMode)) return undefined;
       if (explicitPurpose === "plan") return "plan" as const;
       if (input.runtimeRunIntent === "plan") {
         const turnPrompt = input.sessionGet().conversationTurns.find((turn: ConversationTurn) => turn.id === input.turnId)?.userPrompt || "";
-        if (parseGrillMeCommand(turnPrompt) || requestsExplicitPlanInterview(turnPrompt)) {
+        if (!parseGrillMeCommand(turnPrompt) && requestsExplicitPlanInterview(turnPrompt)) {
           return "plan" as const;
         }
       }

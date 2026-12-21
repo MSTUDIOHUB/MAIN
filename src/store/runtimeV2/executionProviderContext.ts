@@ -6,6 +6,7 @@ import {
   DEFAULT_PROVIDER_LANE_PROFILE_V1,
   approvedRuntimeV2PlanContinuation,
   deriveRuntimeV2PlanExecutionCoverage,
+  workPlanValidationTool,
   deriveRuntimeV2PlanExecutionFrontier,
   deriveRuntimeV2PlanSourceFreshness,
   deriveRuntimeV2ReviewDispositionLedger,
@@ -65,6 +66,7 @@ export function baseProviderProfile(state: any): ProviderLaneProfileV1 {
 export function recordApprovedPlanContext(
   input: RuntimeV2ExecutionPortsInput,
   aggregate = aggregateForCurrentTurn(input),
+  offeredTools?: ReadonlySet<string>,
 ) {
   const prefix = `${RUNTIME_V2_CONTEXT_ANCHOR_PREFIX} approved-work-plan]`;
   const existing = input.live.messages.findIndex(message =>
@@ -114,7 +116,7 @@ export function recordApprovedPlanContext(
         documentRef: approved.commit.artifact.documentRef ?? null,
       },
       objective: approved.plan.draft.objective,
-      ...(continuation && approved.plan.decisionJournal ? { confirmedChoices: approved.plan.decisionJournal } : {}),
+      ...(approved.plan.decisionJournal ? { confirmedChoices: approved.plan.decisionJournal } : {}),
       summary: approved.plan.draft.summary,
       findings: approved.plan.draft.findings,
       steps: approved.plan.draft.steps,
@@ -138,6 +140,17 @@ export function recordApprovedPlanContext(
   const compilerRepairTargets = compileFailed
     ? deriveUnityCompilation(aggregate)?.targets.filter(target => approvedCrossFileUnityCorrectionVersion(aggregate, target)) || []
     : [];
+  const outstandingChecks = coverage?.missingRequiredValidationIndexes.map(index => {
+    const check = approved.plan.draft.validations[index]!;
+    const tool = workPlanValidationTool(check.kind);
+    return {
+      id: `V${index + 1}`, tool, kind: check.kind,
+      ...(tool && offeredTools ? { available: offeredTools.has(tool) } : {}),
+      ...(check.command ? { command: check.command, cwd: check.cwd ?? "." } : {}),
+      expectedOutcome: check.expectedOutcome,
+    };
+  }) ?? [];
+  const interactionPending = outstandingChecks.some(check => check.kind === "desktop" || check.kind === "browser");
   const manualVerificationOnly = !!frontier?.validationReady &&
     !!coverage &&
     coverage.missingRequiredValidationIndexes.length === 0 &&
@@ -176,6 +189,8 @@ export function recordApprovedPlanContext(
           delegableReadySteps,
           ...(compilerRepairTargets.length > 0 ? { compilerRepairTargets } : {}),
           validationReady: frontier.validationReady && !compileFailed,
+          passedChecks: coverage?.passedRequiredValidationIndexes.map(index => `V${index + 1}`),
+          outstandingChecks,
         } : null,
         ...(pendingBlockingFindings.length > 0 ? { pendingBlockingFindings } : {}),
       }),
@@ -186,7 +201,11 @@ export function recordApprovedPlanContext(
         : manualVerificationOnly
         ? "All planned file changes are applied and no required automated checks remain. Write the final summary clearly separating completed automated checks (if any) from the user-confirmed manual/external verification checklist; never claim automated tests passed when none ran."
         : frontier?.validationReady
-        ? "All planned file changes are applied. Run the planned validations."
+        ? outstandingChecks.length ? [
+          "Address the outstanding checks. Optional reviews and unrelated commands cannot close them.",
+          interactionPending ? "Use the listed interaction tool with an in-scope action and observable post-action checks. A screenshot, file size or shell probe cannot substitute for its receipt." : "",
+          "If verification is unavailable or the plan conflicts with the requested scope, explain the precise gap and request a decision. Do not repeat failed probes or expand scope.",
+        ].filter(Boolean).join(" ") : "All required checks have current receipts."
         : "Follow the approved WorkPlan frontier and dependency order; independent ready steps may execute directly or via bounded implement subagents with exact non-overlapping targets.",
     ].join(" "),
   };

@@ -16,7 +16,15 @@ function fixture() {
         conversationTurns: [], runtimeV2Checkpoints: {} }),
     },
     "@tauri-apps/api/core": { invoke: async name => { calls.push(name); } },
-    "../lib/ipc": { listDirectory: async () => { calls.push("list"); return []; } },
+    "../lib/ipc": {
+      listDirectory: async () => { calls.push("list"); return []; },
+      readWorkspaceImage: async (path, root) => { calls.push(["image", path, root]); return "data:image/png;base64,example"; },
+      getFileMetadata: async (path, root) => { calls.push(["metadata", path, root]); return {}; },
+      readFileWindow: async (path, root) => {
+        calls.push(["text", path, root]);
+        return { content: "code", contentVersion: "v1", startLine: 1, totalLines: 302, nextStartLine: 301 };
+      },
+    },
     "../lib/canvasStorage": {},
   });
   const acl = load("src/store/remoteAccess.ts");
@@ -70,4 +78,28 @@ test("invalid relative paths, expired owners and hidden messages are rejected be
   for (const taskId of [2, 3, 4]) await assert.rejects(f.run({ kind: "message", taskId }), /不可用/);
   let calls = 0;
   await assert.rejects(f.run({ kind: "history", before: 5 }, () => ++calls === 1), /已切换/);
+});
+
+
+test("paired Files shares desktop image formats, enforces scope, and keeps text paging versioned", async () => {
+  const f = fixture();
+  for (const ext of ["ICNS", "png", "gif", "jpg", "JPEG", "bmp", "webp", "avif", "ico"]) {
+    const path = "assets/main." + ext;
+    const data = await f.run({ kind: "read", path });
+    assert.deepEqual(f.calls.pop(), ["image", path, workspace]);
+    assert.match(data.image, /^data:image/);
+    assert.equal(data.text, "");
+  }
+  await assert.rejects(f.run({ kind: "read", path: "../private.icns" }), /相对路径/);
+  assert.deepEqual(f.calls, []);
+  let validCalls = 0;
+  await assert.rejects(f.run({ kind: "read", path: "main.ico" }, () => ++validCalls < 3), /已切换/);
+  assert.deepEqual(f.calls.pop(), ["image", "main.ico", workspace]);
+  await f.run({ kind: "read", path: "archive.zip" });
+  assert.deepEqual(f.calls.pop(), ["metadata", "archive.zip", workspace]);
+  const page = await f.run({ kind: "read", path: "data.csv" });
+  assert.deepEqual(f.calls.pop(), ["text", "data.csv", workspace]);
+  assert.equal(page.nextLine, 301);
+  assert.equal(page.version, "v1");
+  await assert.rejects(f.run({ kind: "read", path: "data.csv", version: "v0" }), /已更新/);
 });

@@ -8,7 +8,7 @@ const { projectRemoteCapsule: project } = load("src/lib/remoteControl/capsule.ts
 const { beginCapsuleModelActivity, beginCapsuleToolActivity } = load("src/lib/capsuleLiveActivity.ts");
 const { GLOBAL_CHAT_KEY } = load("src/lib/sessionTypes.ts");
 
-function fixture(t, { strategy = "execute", mode = strategy, workspaceKey = "/project" } = {}) {
+function fixture(t, { strategy = "execute", mode = strategy, workspaceKey = "/project", planInterviewMode, planPurpose } = {}) {
   const sessionKey = workspaceKey + ":1", sessionEpoch = "epoch";
   const identity = { workspaceKey, sessionKey, sessionEpoch, turnId: "turn", clientSubmissionId: "submission" };
   const run = { sessionKey, sessionEpoch, turnId: "turn", runId: "run", parentRunId: null, attemptId: "attempt" };
@@ -20,7 +20,8 @@ function fixture(t, { strategy = "execute", mode = strategy, workspaceKey = "/pr
       schemaVersion: kernel.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence, eventId: "evt-" + sequence, at: sequence + 1, ...draft,
     });
   }
-  append({ type: "turn.admitted", turn: identity, strategy, objective: "Private runtime objective", constraints: [], acceptanceCriteria: [] });
+  append({ type: "turn.admitted", turn: identity, strategy, planInterviewMode, planPurpose,
+    objective: "Private runtime objective", constraints: [], acceptanceCriteria: [] });
   append({ type: "run.started", run, phase });
   const key = "private-command-key";
   append({ type: "command.scheduled", run, command: { kind: "request_model", phase, run, idempotencyKey: key, payload: { mode } } });
@@ -40,6 +41,14 @@ function fixture(t, { strategy = "execute", mode = strategy, workspaceKey = "/pr
   return { state, key, run, signal, model: () => beginCapsuleModelActivity(run, key, signal) };
 }
 const update = (id, content, patch = {}) => ({ id, content, type: "agent", turnId: "turn", visibility: "assistant_update", ...patch });
+
+test("standalone interviews show clarification until a real decision or action takes priority", t => {
+  const { state } = fixture(t, { strategy: "plan", planInterviewMode: "grill" });
+  assert.equal(project(state, "en").status, "clarifying");
+  assert.equal(project(state, "zh").line.title, "正在澄清需求");
+  const legacy = fixture(t, { strategy: "plan", planInterviewMode: "grill", planPurpose: "plan" });
+  assert.equal(project(legacy.state, "en").status, "planning");
+});
 
 test("remote Capsule follows dispatch, context processing, safe commentary and its settled projection", t => {
   const { state, model, key } = fixture(t);

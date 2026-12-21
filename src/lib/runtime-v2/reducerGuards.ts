@@ -178,6 +178,7 @@ export function hasMatchingRuntimeV2SealedPlanAuthority(input: {
   const { event, state } = input;
   const plan = event.sealedPlan;
   const commit = event.reviewCommit;
+  if (state.planInterviewMode === "grill" && !state.planPurpose) return false;
   const hasDraftSourceAdmission = state.events.some(event => event.type === "turn.admitted" && !!event.sourcePlanDraft);
   const draftSource = state.events.find(event => event.type === "observation.recorded" &&
     event.evidence.id === "plan-draft-source" && isValidRuntimeV2PlanDraftSourceObservation(state, event));

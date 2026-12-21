@@ -228,6 +228,9 @@ async function runRuntimeV2Child(input: {
             ].join(" ")
           : "Use only the provided read/search tools.",
       "When the bounded task is answered, return one concise final summary in ordinary text. Cite supporting sources by their exact file paths or evidence ids. A file path must identify an unambiguous source actually read by this child; cite exact evidence ids for inherited context and other observations.",
+      inheritedEvidence.length
+        ? "For inherited evidence copy the full ID from parentEvidenceCatalog, including the parent: prefix, on every finding it supports. A path alone cannot cite inherited evidence."
+        : "",
       allowAutomaticWorkspaceContext && input.ports.context.workspaceInstructionContext
         ? [
             "LIVE_WORKSPACE_INSTRUCTIONS:",
@@ -322,7 +325,7 @@ async function runRuntimeV2Child(input: {
                 "CHILD_OUTPUT_LIMIT: The previous decision exhausted its output before returning an answer or action.",
                 "Use the retained observations directly. Give a concise answer citing the exact source path or evidence ID for each finding. State any gaps.",
                 input.job.taskKind === "review"
-                  ? "Return the highest-priority findings as plain lines only. Start each line with [ADVISORY] or [BLOCKING], then the full workspace-relative path and line number, then the finding and impact. Repeat the full path on every line. Omit headings, tables, code samples and preambles."
+                  ? "Return the highest-priority findings as plain lines only. Start each line with [ADVISORY] or [BLOCKING], then the exact citation (full prefixed ID for inherited evidence, workspace-relative path and line number for your own source reads), then the finding and impact. Repeat the citation on every line. Omit headings, tables, code samples and preambles."
                   : "",
                 input.job.taskKind === "implement"
                   ? "If a required target still needs staging, take the next authorized action first. Do not repeat staged changes."
@@ -373,6 +376,7 @@ async function runRuntimeV2Child(input: {
                 inheritedEvidence,
                 sourceEvidenceIds,
                 hasPreviousSummary: Boolean(summary.trim()),
+                rejectionReason: reason,
               }),
             });
             continue;

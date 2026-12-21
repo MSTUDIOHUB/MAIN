@@ -163,7 +163,8 @@ test("/问我 and /grill-me enforce interview while ordinary workspace /plan all
     snapshot: { mainModeKey: "main_mode", lockedComposerIntent: null, subagentPreference: "unspecified" },
   });
   assert.equal(hints.explicitIntent, "plan");
-  assert.equal(hints.planPurpose, "plan");
+  assert.equal(hints.planPurpose, undefined);
+  assert.equal(parseGrillMeCommand("/询问 demo").request, "demo");
   assert.equal(hints.planInterviewMode, "grill");
 
   const toolsForLegacyWorkspacePlan = planModelTools({

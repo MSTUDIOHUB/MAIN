@@ -122,6 +122,7 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
   const [selectedDiff, setSelectedDiff] = useState<{ owner: string; id: number }>();
   const [reverting, setReverting] = useState(false);
   const [visited, setVisited] = useState<{ key: string; tabs: WorkbenchTab[] }>({ key, tabs: [] });
+  const [agentLink, setAgentLink] = useState<{ key: string; turnId?: string }>();
   const drafts = useDrafts(snapshot);
   const history = useThreadHistory(snapshot, remote);
   function renderTool(id: WorkbenchTab) {
@@ -133,14 +134,16 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
         : "Update MAIN on the computer to use this feature."}</div>;
     }
     return <WorkbenchTools key={key} tab={id} fileLink={id === "files" && fileLink?.key === key ? fileLink : undefined}
+      agentLink={id === "agents" && agentLink?.key === key ? agentLink : undefined}
       {...{ snapshot, request, connected, onReference }} onKnowledge={globalChat ? undefined : onKnowledge} />;
   }
   const active = (id: Tab) => panels.tools && tab === id;
-  function open(id: Tab | "files") {
+  function open(id: Tab | "files", turnId?: string) {
     if (id === "files") {
       panels.choose("files");
       return;
     }
+    if (id === "agents") setAgentLink({ key, turnId });
     if (id !== "plan" && id !== "diff") {
       const previous = visited.key === key ? visited.tabs : [];
       if (!previous.includes(id)) setVisited({ key, tabs: [...previous, id] });
@@ -241,9 +244,9 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
             {target && <button {...iconLabel(zh ? "搜索对话" : "Search chat")} aria-pressed={searching}
               onClick={toggleSearch}><IconSearch className="icon" /></button>}
             {tools.map(([id, cn, en, Icon]) => (id === "plan" ? showPlan : !globalChat) &&
-              <button key={id} {...iconLabel(zh ? cn : en)}
+              <button key={id} data-testid={"top-" + id + "-panel-button"} {...iconLabel(zh ? cn : en)}
                 aria-pressed={id === "files" ? panels.files : active(id)}
-                onClick={() => toggle(id)}><Icon className="icon" /></button>)}
+                onClick={() => toggle(id)}><Icon className="icon" />{id === "plan" && <span>{zh ? cn : en}</span>}</button>)}
           </div>
         </header>
         {searching && <div className="chat-search">
@@ -252,7 +255,7 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
           <button {...iconLabel(zh ? "关闭搜索" : "Close search")} onClick={toggleSearch}><IconClose className="icon" /></button>
         </div>}
         <Timeline key={key} snapshot={snapshot} history={history} disabled={disabled || !target}
-          filter={searching ? search.text : ""} onOpenFile={onOpenFile}
+          filter={searching ? search.text : ""} onOpenFile={onOpenFile} onAgents={turnId => open("agents", turnId)}
           onReuse={text => {
             drafts.edit(prev => ({ text: prev.text ? prev.text + "\n" + text : text }));
             panels.choose("chat");

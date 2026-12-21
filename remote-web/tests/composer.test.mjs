@@ -98,7 +98,7 @@ async function open(t, hasTouch = true) {
   return { page, input, button: name => page.getByRole("button", { name, exact: true }) };
 }
 
-test("project references, /plan and the one-turn preferences are sent together and cleared on receipt", async t => {
+test("references and /plan are consumed on receipt while search and delegation stay selected in this session", async t => {
   const { page, input, button } = await open(t);
   await input.fill("参考 @");
   await page.getByRole("option", { name: "src" }).click();
@@ -129,7 +129,7 @@ test("project references, /plan and the one-turn preferences are sent together a
   assert(cmd.webSearchEnabled && cmd.preferSubagents);
   await expect(input).toHaveValue("");
   await expect(button("移除计划")).toHaveCount(0);
-  await expect(button("联网搜索")).toHaveAttribute("aria-pressed", "false");
+  for (const name of ["联网搜索", "优先协作"]) await expect(button(name)).toHaveAttribute("aria-pressed", "true");
   await input.press("Shift+Tab");
   await button("移除计划").click();
   await input.fill("/plan 先分析");
@@ -137,6 +137,42 @@ test("project references, /plan and the one-turn preferences are sent together a
   const plan = await page.evaluate(() => window.commands.at(-1));
   assert.equal(plan.explicitIntent, "plan");
   assert.equal(plan.text, "先分析");
+  assert.ok(plan.webSearchEnabled && plan.preferSubagents);
+  assert.deepEqual(plan.contextMentions, []);
+  assert.deepEqual(plan.knowledgeReferences, []);
+  await page.evaluate(() => window.selectWorkspace("/other"));
+  for (const name of ["联网搜索", "优先协作"]) await expect(button(name)).toHaveAttribute("aria-pressed", "false");
+  await page.evaluate(() => window.selectWorkspace("/demo"));
+  for (const name of ["联网搜索", "优先协作"]) await expect(button(name)).toHaveAttribute("aria-pressed", "true");
+  await page.evaluate(() => window.update({ sessionTarget: { workspaceKey: "/demo", sessionKey: "s", sessionEpoch: "new" } }));
+  for (const name of ["联网搜索", "优先协作"]) await expect(button(name)).toHaveAttribute("aria-pressed", "false");
+});
+
+test("the Plan shortcut requests one review and remains distinct from an interview", async t => {
+  const { page, input, button } = await open(t);
+  await page.setViewportSize({ width: 320, height: 700 });
+  const plan = button("计划模式");
+  await plan.click();
+  await expect(plan).toHaveAttribute("aria-pressed", "true");
+  await input.fill("检查构建");
+  await button("发送").click();
+  await expect(plan).toHaveAttribute("aria-pressed", "false");
+  await input.fill("/grill-me 明确范围");
+  await button("发送").click();
+  await input.fill("/grill-me 先问再计划");
+  await plan.click();
+  await button("发送").click();
+  await input.fill("/询问");
+  await page.getByRole("option", { name: /先提问/ }).click();
+  await expect(input).toHaveValue("/问我 ");
+  await input.pressSequentially("Clarify");
+  await button("发送").click();
+  const commands = await page.evaluate(() => window.commands);
+  assert.deepEqual(commands.map(c => [c.text, c.explicitIntent]), [
+    ["检查构建", "plan"], ["/grill-me 明确范围", undefined], ["/grill-me 先问再计划", "plan"], ["/问我 Clarify", undefined],
+  ]);
+  await page.evaluate(() => window.update({ workspace: { global: true } }));
+  await expect(plan).toHaveCount(0);
 });
 
 test("guide retries retain identity, queue is independent, and selected options never get discarded", async t => {

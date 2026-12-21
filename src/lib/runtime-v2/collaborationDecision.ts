@@ -136,11 +136,11 @@ export function runtimeV2DelegationHints(value?: RuntimeV2ProactiveCollaboration
   }));
 }
 
-export function runtimeV2PlanDelegationHints(value: unknown) {
+export function runtimeV2VisibleDelegationHints(value: unknown) {
   return Array.isArray(value) ? value.slice(0, 4) as ReturnType<typeof runtimeV2DelegationHints> : [];
 }
 
-export function runtimeV2PlanDelegationOfferKey(hints: ReturnType<typeof runtimeV2PlanDelegationHints>): string {
+export function runtimeV2PlanDelegationOfferKey(hints: ReturnType<typeof runtimeV2VisibleDelegationHints>): string {
   return sha256Hex(JSON.stringify(hints.map(hint => [
     hint.taskKind, hint.objective, hint.primaryEvidence.map(item => [item.path, item.id]), hint.allowedPaths, hint.parentPaths,
   ])));
@@ -366,6 +366,21 @@ export function runtimeV2OptionalDelegationProposal(input: {
   if ([paths, allowed, proposedList(args.parent_paths)].some(list => !runtimeV2SubagentScopeFits(list))) {
     return reject("subagent_path_limit_exceeded");
   }
+  // A failed optional reader leaves the offer list. Explain that disposition
+  // even when a retry varies the citations or supporting files. A new version
+  // with a live offer must still be matched against its current evidence.
+  if ((request?.mode === "execute" || request?.mode === "validate") &&
+      !("sourceTargets" in input.collaboration) &&
+      !delegationScopes(input.collaboration).some(scope => scope.primaryEvidence.length === paths.length &&
+        scope.primaryEvidence.every(item => paths.includes(item.path))) &&
+      input.state.subagents.some(job => {
+        if (job.parentRunId !== input.state.run?.identity.runId || !job.proactiveKey || job.accessMode !== "read" ||
+            (job.status !== "failed" && job.status !== "degraded")) return false;
+        const original = requestForSpawn(input.state, job.sourceToolCallId);
+        const primary = original && proposedList(normalizeSubagentLists(original.call.arguments)?.required_paths);
+        const assigned = primary?.length ? primary : job.allowedPaths;
+        return assigned.length === paths.length && assigned.every(path => paths.includes(path));
+      })) return reject("previous_read_failed");
   if (!references.length) {
     if (!request || request.modelDelegationAllowed !== true || !runtimeV2CanAdvertiseSubagentSpawn(request)) return reject("incomplete_proposal");
     // Do not let a missing citation turn an offered version-bound task into
@@ -396,11 +411,11 @@ export function runtimeV2OptionalDelegationProposal(input: {
     references.every(ref => candidate.primaryEvidence.some(evidence => ref === evidence.id || ref === evidence.path)) &&
     allowed.every(path => candidate.allowedPaths.includes(path)) &&
     candidate.allowedPaths.length > 0 && (!allowed.length || paths.every(path => allowed.includes(path)));
-  const offered = request?.mode === "plan" ? runtimeV2PlanDelegationHints(request.delegationHints) : null;
-  const offeredScope = offered?.find(matchesProposal);
-  if (offered && !offeredScope) return {
+  const offered = runtimeV2VisibleDelegationHints(request?.delegationHints);
+  const offeredScope = offered.find(matchesProposal);
+  if (!offeredScope && (offered.length || request?.mode === "plan")) return {
     ...reject("proposal_scope_mismatch"),
-    rejectedPlanDelegationOfferKey: runtimeV2PlanDelegationOfferKey(offered),
+    ...(request?.mode === "plan" ? { rejectedPlanDelegationOfferKey: runtimeV2PlanDelegationOfferKey(offered) } : {}),
   };
   const scope = delegationScopes(input.collaboration).find(candidate => matchesProposal(candidate) &&
     (!offeredScope || candidate.primaryEvidence.every(evidence =>

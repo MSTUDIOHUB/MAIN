@@ -61,3 +61,18 @@
 .rw-entry { justify-content: flex-start; }
 .rw-panel input[type=range] { accent-color: var(--accent); }
 @media (pointer: coarse) { .rw-action { width: 44px; height: 44px; } }
+
+.rw-image {
+  display: block; margin-inline: auto; max-height: 70dvh; object-fit: contain;
+  background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px;
+}
+.rw-file > .md-root, .rw-file > p { padding: 10px; user-select: text; }
+.rw-file > .md-bar > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rw-file > .md-bar > button { flex: none; }
+.rw-file > .md-root > .md-table { overflow-x: auto; }
+.rw-file > .md-root > .md-table :is(td, th) { white-space: pre; }
+.rw-file > .rw-source { margin: 0; border-radius: 0; }
+.rw-source .token:is(.comment, .prolog, .doctype) { color: var(--muted); }
+.rw-source .token:is(.string, .attr-value, .char) { color: var(--green); }
+.rw-source .token:is(.keyword, .tag, .property, .attr-name) { color: var(--accent-light); }
+.rw-source .token:is(.number, .boolean, .function, .class-name) { color: var(--amber); }

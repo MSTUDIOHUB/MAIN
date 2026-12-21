@@ -797,10 +797,10 @@ export default function Composer({
         key: "workspace:grill-me",
         optionId: "grill-me",
         command: GRILL_ME_COMMAND[language === "en" ? "en" : "zh"],
-        label: language === "en" ? "Grill-Me Plan Interview" : "先澄清需求",
+        label: language === "en" ? "Grill-Me Interview" : "先澄清需求",
         description: language === "en"
-          ? "Interview me on design tradeoffs and edge cases before finalizing the plan."
-          : "通过提问确认目标、范围和关键取舍，再生成方案。",
+          ? "Clarify decisions in chat. Select Plan too for a reviewable plan."
+          : "通过提问澄清需求。需要生成计划时，同时选择“计划”。",
         aliases: [...GRILL_ME_COMMAND_ALIASES, "interview"],
         disabled: false,
       },

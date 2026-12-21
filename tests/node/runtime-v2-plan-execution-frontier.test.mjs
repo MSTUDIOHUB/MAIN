@@ -854,6 +854,36 @@ test("one mutation receipt can complete only one ready step when targets repeat"
   assert.equal(frontier.validationReady, true);
 });
 
+test("approved checks name the missing receipt and expose only its eligible interaction tool", () => {
+  const { selectRuntimeV2ProviderToolDefinitions } = loadTs("src/store/runtimeV2/executionProviderTools.ts");
+  const { TOOL_DEFINITIONS } = loadTs("src/lib/toolSchemas.ts");
+  for (const [kind, tool, other] of [["browser", "browser_evaluate", "computer_use"], ["desktop", "computer_use", "browser_evaluate"]]) {
+    const plan = sealSnakePlan(snakeSteps().slice(0, 1), [
+      { stepIndexes: [0], kind: "finite_command", command: "python3 -m compileall -q .", cwd: ".", expectedOutcome: "Compiles.", required: true },
+      { stepIndexes: [0], kind, expectedOutcome: "A move changes the score.", required: true },
+      { stepIndexes: [0], kind: "advisory", expectedOutcome: "Inspect a screenshot.", required: false },
+    ]);
+    const state = completePlanValidation(commitMutation(approvedAggregate(plan), "move", "snake.py"), plan, 0, true);
+    const checkpoint = runtime.createRuntimeV2Checkpoint({ revision: state.nextSequence, aggregate: state, updatedAt: state.updatedAt });
+    const ports = { live: { messages: [] }, context: { turnId: turn.turnId, runWorkspace: turn.workspaceKey, runSessionKey: turn.sessionKey },
+      get: () => ({ runtimeV2Checkpoints: { [turn.turnId]: checkpoint } }) };
+    const offered = available => selectRuntimeV2ProviderToolDefinitions({
+      ports, available, command: { kind: "request_model", run, payload: { mode: "validate" } },
+    }).map(t => t.function.name);
+    const names = offered(TOOL_DEFINITIONS);
+    assert.ok(names.includes(tool));
+    assert.ok(!names.includes(other));
+    assert.ok(!offered(TOOL_DEFINITIONS.filter(t => t.function.name !== tool)).includes(tool));
+    const context = providerContext.recordApprovedPlanContext(ports, state, new Set(names));
+    assert.match(context.frontierInstruction, /"passedChecks":\["V1"\]/);
+    assert.ok(context.frontierInstruction.includes(`"outstandingChecks":[{"id":"V2","tool":"${tool}","kind":"${kind}","available":true`));
+    assert.ok(!context.frontierInstruction.includes("Inspect a screenshot"));
+    assert.match(providerContext.recordApprovedPlanContext(ports, state, new Set()).frontierInstruction, /"available":false/);
+    assert.equal(preferredValidation(state), "");
+    assert.equal(runtime.deriveRuntimeV2PlanExecutionCoverage(state).allRequiredValidationsPassed, false);
+  }
+});
+
 test("required Plan validators advance in order and a failed validator opens bounded correction", () => {
   const steps = snakeSteps();
   const plan = sealSnakePlan(steps, [{

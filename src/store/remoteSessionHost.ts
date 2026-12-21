@@ -17,6 +17,8 @@ import { buildForkedSessionSnapshot, normalizeManualSessionTitle } from "../lib/
 import { createPlanLifecycleSessionEpoch } from "../lib/planLifecycle";
 import { buildTypedPlanApprovalIdentity, resolveTypedPlanReviewAuthority } from "../lib/planApprovalIdentity";
 import { isPlanDocumentAvailable, isPlanPreviewAvailable } from "../lib/planFileAvailability";
+import { resolveSessionPlanDocument, resolvePlanDocumentFromAggregate } from "../lib/planDocumentRecords";
+import { samePlanDocumentRef } from "../lib/planDocuments";
 import { isPlanConversationTurn } from "../lib/workflowModels";
 import { isPlanReviewCapsulePresentationEligible } from "../lib/turnPresentation";
 import { getHarnessActionRunId } from "../lib/harnessCrashTelemetry";
@@ -104,6 +106,7 @@ async function completeRemoteSnapshot(state: AppState) {
   return prepareProjectSessionSnapshotForSave({
     ...record, messages: state.taskFlow, transcriptPartial: true,
     runtimeSnapshot: { ...state.runtimeBySessionKey[sessionKey], conversationTurns: state.conversationTurns,
+      runtimeEvents: state.runtimeEvents,
       runtimeV2Checkpoints: state.runtimeV2Checkpoints,
       workspaceInstructionLedger: state.workspaceInstructionLedger },
   }, persisted, workspaceKey).runtimeSnapshot as NonNullable<Session["runtimeSnapshot"]>;
@@ -122,6 +125,7 @@ export async function readRemoteHistoryState(state: AppState): Promise<AppState>
   return {
     ...state,
     taskFlow: full.taskFlow ?? [],
+    runtimeEvents: full.runtimeEvents ?? state.runtimeEvents,
     conversationTurns: full.conversationTurns ?? state.conversationTurns,
     runtimeV2Checkpoints: full.runtimeV2Checkpoints ?? state.runtimeV2Checkpoints,
   };
@@ -172,6 +176,32 @@ function modelOptions(config: AppState["config"]): RemoteModelOption[] {
       active: config.activeProfile === "cloud" && config.activeCloudServerId === server.id,
     })),
   ];
+}
+
+// A saved V2 document remains readable after review. Never use this preview
+// to populate an approval request, even when the paths happen to match.
+function planPreviews(state: AppState, target: RemoteSessionTarget): RemoteProjectableState["planArtifacts"] {
+  if (state.activeActionRequest?.kind === "plan_review" && state.activeActionRequest.status === "pending") return [];
+  const turn = resolveSessionPlanDocument(state.conversationTurns, {
+    ...target, isDocumentAvailable: ref => isPlanDocumentAvailable(state.planFileAvailability, ref) &&
+      isPlanPreviewAvailable(state.planFileAvailability, target.sessionKey, target.sessionEpoch, ref.owner.turnId),
+  });
+  const ref = turn?.planDocument;
+  if (!turn || !ref) {
+    if (!state.planArtifacts?.length) return [];
+    // A legacy copy at the same path must not revive a removed or stale revision.
+    const versionedPaths = new Set(state.conversationTurns.map(item => item.planDocument?.path).filter(Boolean));
+    return state.planArtifacts.filter(artifact => !versionedPaths.has(artifact.path));
+  }
+  const aggregate = normalizeRuntimeV2Checkpoint(state.runtimeV2Checkpoints[turn.id], {
+    ...target, turnId: turn.id, clientSubmissionId: turn.clientSubmissionId,
+  })?.aggregate;
+  const saved = resolvePlanDocumentFromAggregate(aggregate);
+  if (!saved || !samePlanDocumentRef(saved.documentRef, ref)) return [];
+  return [{
+    documentId: ref.documentId, path: ref.path, title: ref.title, revision: ref.revision,
+    content: saved.markdown, updatedAt: turn.createdAt,
+  }];
 }
 
 function reviewedMarkdown(state: AppState, target: RemoteSessionTarget): string | null {
@@ -318,7 +348,7 @@ export function readProjectableState(selection?: RemoteSessionSelection | null):
     resolveTurnTasks: s && currentWorkspace !== GLOBAL_CHAT_KEY ? createRemoteTurnTaskResolver(s, language) : undefined,
     transcriptPartial: s?.transcriptPartial === true,
     activeActionRequest,
-    planArtifacts: s?.planArtifacts ?? [],
+    planArtifacts: s && sessionTarget ? planPreviews(s, sessionTarget) : [],
     reasoningDisplay: store.config.reasoningDisplay,
     language,
     hasPersistingEntry: s?.workspaceTurnQueue?.entries.some(e => e.status === "persisting") === true,

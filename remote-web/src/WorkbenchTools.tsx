@@ -2,10 +2,11 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { RemoteSnapshotPayload, RemoteWorkbenchAction, RemoteWorkbenchResult } from "./protocol";
 import type { RemoteNote } from "../../src/lib/remoteControl/workbench";
 import {
-  IconArrowRight, IconArrowUp, IconAt, IconChevronDown, IconFile, IconFolder, IconFolderOpen,
+  IconArrowUp, IconAt, IconFile, IconFolder, IconFolderOpen,
   IconGitBranch, IconGitCommit, IconGitPush, IconNote, IconPlus, IconRefresh, IconSave,
   IconStop, IconTrash, IconZap,
 } from "../../src/components/Icons";
+import { FilePreview } from "./FilePreview";
 import { ToolButton } from "./ToolButton";
 import { useBoardNavigation } from "./useBoardNavigation";
 import "./workbench-tools.css";
@@ -15,6 +16,7 @@ export type WorkbenchTab = "files" | "git" | "agents" | "canvas" | "skills" | "k
 interface Props {
   tab: WorkbenchTab;
   fileLink?: { path: string };
+  agentLink?: { turnId?: string };
   snapshot: RemoteSnapshotPayload;
   connected: boolean;
   request: (action: RemoteWorkbenchAction) => Promise<RemoteWorkbenchResult>;
@@ -48,7 +50,7 @@ export function WorkbenchTools(props: Props) {
   return <Panel key={key} {...props} id={key} />;
 }
 
-function Panel({ id, tab, fileLink, snapshot, request, connected, onReference, onKnowledge }: Props & { id: string }) {
+function Panel({ id, tab, fileLink, agentLink, snapshot, request, connected, onReference, onKnowledge }: Props & { id: string }) {
   const zh = snapshot.language !== "en";
   const [view] = useState<View>(() => {
     const entry = views.get(id) ?? { scroll: 0 };
@@ -62,7 +64,6 @@ function Panel({ id, tab, fileLink, snapshot, request, connected, onReference, o
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [line, setLine] = useState("");
   const [text, setText] = useState(view.gitText || "");
   const [branch, setBranch] = useState("");
   const [patch, setPatch] = useState("");
@@ -86,7 +87,6 @@ function Panel({ id, tab, fileLink, snapshot, request, connected, onReference, o
       if (token !== seq.current) return;
       if (result.kind === "gitDiff") { setPatch(result.path + "\n" + result.patch); return; }
       if (action.kind === "read" || action.kind === "list") view.current = action;
-      if (result.kind === "read") setLine(String(result.line));
       if (result.kind === "git") {
         setPatch("");
         if (result.suggestion) changeText(result.suggestion);
@@ -128,10 +128,10 @@ function Panel({ id, tab, fileLink, snapshot, request, connected, onReference, o
       if (fileLink && view.openedLink !== fileLink) {
         view.openedLink = fileLink;
         void run({ kind: "read", path: fileLink.path });
-      } else void run(view.current ?? start(tab), true);
+      } else void run(view.current ?? start(tab), !agentLink);
     });
     return () => { seq.current++; };
-  }, [tab, connected, request, fileLink]);
+  }, [tab, connected, request, fileLink, agentLink]);
   useLayoutEffect(() => {
     if (root.current && data) root.current.scrollTop = view.scroll;
   }, [data, view]);
@@ -199,18 +199,10 @@ function Panel({ id, tab, fileLink, snapshot, request, connected, onReference, o
         </button>;
       })}
     </>}
-    {data?.kind === "read" && <>
-      {data.image ? <img src={data.image} alt={data.path} /> : <>
-        <form className="rw-bar" onSubmit={e => { e.preventDefault(); void run({ kind: "read", path: data.path, line: Number(line) }); }}>
-          <input type="number" aria-label={zh ? "行号" : "Line"} min={1} max={data.total || 1} value={line} onChange={e => setLine(e.target.value)} />
-          <span>/ {data.total}</span><ToolButton type="submit" icon={<IconArrowRight className="icon" />} label={zh ? "跳转" : "Go"} disabled={locked} />
-        </form>
-        <pre>{data.text}</pre>
-        {(data.nextLine || data.nextChar != null) && <ToolButton icon={<IconChevronDown className="icon" />} label={zh ? "下一段" : "Next"} disabled={locked} onClick={() => void run({
-          kind: "read", path: data.path, line: data.nextLine || data.line, char: data.nextChar ?? undefined, version: data.version,
-        })} />}
-      </>}
-    </>}
+    {data?.kind === "read" && <FilePreview
+      key={JSON.stringify([data.path, data.version, data.line, data.nextChar])}
+      startChar={view.current?.kind === "read" ? view.current.char : undefined}
+      data={data} zh={zh} locked={locked} read={action => void run(action)} />}
     {data?.kind === "git" && <>
       <strong>{data.branch} · {data.changed} {zh ? "个文件" : "files"} · ↑{data.ahead} ↓{data.behind}</strong>
       <p>{data.upstream || (zh ? "未设置上游分支" : "Upstream not set")}</p>
@@ -228,8 +220,10 @@ function Panel({ id, tab, fileLink, snapshot, request, connected, onReference, o
     </>}
     {data?.kind === "agents" && <>
       {!data.agents.length && <p>{zh ? "本会话暂无子智能体" : "No subagents in this session"}</p>}
-      {data.agents.map(a => <details key={a.id} className="rw-item">
-        <summary>{a.name} · {a.status}</summary><p>{a.objective}</p><p>{a.summary}</p>
+      {[...data.agents].sort((a, b) => Number(b.turnId === agentLink?.turnId) - Number(a.turnId === agentLink?.turnId))
+      .map(a => <details key={a.id} className="rw-item" open={!!agentLink?.turnId && a.turnId === agentLink.turnId}>
+        <summary>{a.name} · {a.statusLabel || a.status}</summary><p>{a.objective}</p>
+        {a.progress && <p>{a.progress}</p>}{a.summary && <p>{a.summary}</p>}
         {a.active && <ToolButton icon={<IconStop className="icon" />} label={zh ? "停止" : "Stop"} className="danger" disabled={locked} onClick={async () => {
           const stopped = await run({ kind: "agents", stopId: a.id, runId: a.runId });
           if (stopped) void run({ kind: "agents" });

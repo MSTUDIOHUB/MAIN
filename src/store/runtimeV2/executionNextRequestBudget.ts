@@ -129,6 +129,12 @@ export function prepareRuntimeV2DecisionInstruction(
   const direct = aggregate?.strategy === "execute" && !aggregate.workPlan && !aggregate.sealedWorkPlan && !executionContract &&
     (requestMode === "execute" || requestMode === "validate");
   const checked = direct && runtimeV2DirectExecuteReadyForConclusion(aggregate);
+  const lastChange = aggregate && latestRuntimeV2WorkspaceChange(aggregate);
+  // A single successful shell receipt can be only a prerequisite. Without
+  // edits, validation mode still serves the user's full operation request.
+  const commandOperation = direct && !lastChange &&
+    aggregate.objective.completionRequirement?.kind === "requested_operation" &&
+    aggregate.objective.completionRequirement.channel === "command";
   const documentReadback = direct && !checked ? runtimeV2DocumentReadback(aggregate) : null;
   const pending = checked && !canReportValidation ? runtimeV2PostValidationActions(aggregate).unsettled : undefined;
   const tool = pending?.presentation?.toolName;
@@ -136,7 +142,7 @@ export function prepareRuntimeV2DecisionInstruction(
     ? input.phaseLanguage === "zh"
       ? "编译前提缺失。完成剩余需求和可行的检查后，可以直接交付部分结果。说明实际改动、验证范围、未验证项和人工验证方法。局部测试不能解决项目编译阻塞。"
       : "Compilation prerequisites are missing. Finish outstanding work and feasible checks, then report partial results, actual coverage, gaps and manual checks. Local probes cannot resolve the project compilation gap."
-    : canReportValidation && (requestMode === "validate" || checked)
+    : canReportValidation && !commandOperation && (requestMode === "validate" || checked)
     ? input.phaseLanguage === "zh"
       ? "现在可以直接答复，说明结果和实际验证范围。如有影响交付的风险，请一并说明。若仍有具体需求未满足或发现回归，继续处理。"
       : "You can now report the result and what the checks verified. Mention material risks when relevant. Continue if a specific requirement remains unmet or you found a regression."
@@ -158,7 +164,6 @@ export function prepareRuntimeV2DecisionInstruction(
   const lastCheck = needsChecks && requestMode === "validate" && [...aggregate.events].reverse().find(event =>
     event.type === "validation.completed" && !event.reusedValidationEventId);
   const manifests = [...new Set(input.projectValidationCommands.map(item => item.manifestPath))];
-  const lastChange = aggregate && latestRuntimeV2WorkspaceChange(aggregate);
   const workspaceChange = requestMode === "execute" && aggregate?.objective.completionRequirement?.kind === "workspace_change"
     ? lastChange ? "started" : "pending" : undefined;
   const latestResult = aggregate && [...aggregate.events].reverse().find(event =>
@@ -208,6 +213,7 @@ export function prepareRuntimeV2DecisionInstruction(
         : "",
       providerModeInstruction(input.command, input.preferredValidation, {
         workspaceChange,
+        commandOperation,
         priorActionBlocked: latestResult?.type === "tool.completed" ? latestResult.status !== "succeeded"
           : latestResult?.type === "validation.completed" && !latestResult.passed,
         validationOutcome,

@@ -6,6 +6,7 @@ import { runtimeV2SubagentsForCurrentRun } from "./subagents";
 import { workspacePathsReferToSameFile } from "../workspacePaths";
 
 import { projectExecutionTasks, taskVerificationStatus } from "./turnTaskEvidence";
+import { legacyTaskNamesCommand } from "./turnTaskCommands";
 import { latestTurnTaskReceipt, stripTaskMarkdown, type RuntimeV2TurnTaskItem, type RuntimeV2TurnTaskStatus } from "./turnTaskReceipt";
 export * from "./turnTaskReceipt";
 
@@ -27,9 +28,10 @@ function finalizeTaskStatusesOnTerminal(
   const kind = aggregate.terminalOutcome.resultKind;
   if (kind === "success") {
     return tasks.map((task) =>
-      !task.targets?.length && !task.kind && (task.status === "in_progress" || task.status === "pending")
+      !task.targets?.length && !task.kind && !task.command && (task.status === "in_progress" || task.status === "pending") &&
+      !(aggregate.strategy === "execute" && legacyTaskNamesCommand(task.title))
         ? { ...task, status: "completed" }
-        : task,
+        : task.status === "in_progress" ? { ...task, status: "pending" } : task,
     );
   }
   if (kind === "error") {
@@ -70,7 +72,7 @@ export function formatRuntimeV2TurnTasksAnchor(
   const submission = completedCount === submitted.tasks.length
     ? "All checklist items are already marked done or skipped in your last submission."
     : `Your last submission marked ${completedCount}/${submitted.tasks.length} items done or skipped.`;
-  return `[turn_tasks_v1] ${submission} MAIN updates these statuses automatically from tool receipts. ${JSON.stringify(projected)} Do not call update_tasks again unless the work or a task status changes. Never repeat successful writes for the list.`;
+  return `[turn_tasks_v1] ${submission} Current progress from linked receipts: ${JSON.stringify(projected)} MAIN tracks file targets and exact commands. Keep other steps current with update_tasks as work advances. Do not call update_tasks again unless the work or a task status changes. Never repeat successful actions for the list.`;
 }
 
 function collectActiveExecutionTargets(aggregate: TurnAggregateV1): string[] {

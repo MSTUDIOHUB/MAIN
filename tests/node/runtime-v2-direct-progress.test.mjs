@@ -39,7 +39,8 @@ function checkResult(f, status, extras = {}) {
 
 function finish(f, resultKind) {
   const outcome = { resultKind, reason: "Delivered", completedAt: 1000, finalProjectionId: "final" };
-  f.emit("phase.changed", { phase: "finalizing", reason: "settle" });
+  if (resultKind === "canceled") f.emit("run.aborted", { reason: "user_cancelled" });
+  else f.emit("phase.changed", { phase: "finalizing", reason: "settle" });
   f.emit("run.completed", { outcome });
   f.emit("projection.published", { audience: "final", projectionId: "final", projection: {
     id: "final", audience: "final", kind: "final", markdown: "Delivered", dedupeKey: "final",
@@ -1342,4 +1343,124 @@ test("command task with non-code supporting file and superseded recoverable pref
   });
   realFailDifferentMutation.runCmd("git add .");
   assert.equal(runtime.runtimeV2CommandTaskReadyForConclusion(realFailDifferentMutation.f.state), false);
+});
+
+function commandReceipt(f, command, result = {}, cwd = ".") {
+  f.execute("run_command", { command, cwd }, {
+    evidence: [{ kind: "tool", id: "shell-" + f.state.nextSequence, target: command, version: hash("a") }], ...result,
+  });
+}
+
+function validationReceipt(f, command, result = {}, cwd = ".") {
+  const idempotencyKey = "check-" + f.state.nextSequence;
+  const authority = runtime.resolveRuntimeV2DirectExecuteValidationAuthority({
+    aggregate: f.state, objective: f.state.objective, turnId: turn.turnId, validationId: idempotencyKey,
+  });
+  f.emit("command.scheduled", { command: { run, kind: "execute_validation", phase: f.state.phase, idempotencyKey,
+    payload: { toolName: "run_command", arguments: { command, cwd }, ...(authority && { validationAuthority: authority }) } } });
+  f.emit("validation.completed", { idempotencyKey, passed: true,
+    ...(authority && { authority, ...runtime.deriveRuntimeV2ValidationBoundary(f.state, authority.targetPaths) }),
+    presentation: { toolName: "run_command", target: command },
+    evidence: [{ kind: "validation", id: "check-" + f.state.nextSequence, target: command, version: hash("b") }], ...result,
+  });
+}
+
+const commandOperation = { completionRequirement: { kind: "requested_operation", channel: "command" } };
+const commandSummary = state => load("src/lib/chat/turnValidationSummary.ts").turnValidationSummary(state, "zh");
+
+test("standalone checks advance only the matching steps in an older checklist and survive cold replay", () => {
+  const f = start(commandOperation);
+  const tasks = ["安装依赖 npm install", "TypeScript 类型检查", "前端 vite build", "无头截图验证", "Rust cargo check"]
+    .map((title, i) => ({ title, kind: i ? "verify" : "compile", status: i ? "pending" : "in_progress" }));
+  f.execute("update_tasks", { tasks });
+  commandReceipt(f, "npm install");
+  validationReceipt(f, "npm run typecheck");
+  assert.deepEqual(statuses(f.state), ["completed", "completed", "pending", "pending", "pending"]);
+  assert.equal(commandSummary(f.state).label, "已通过 1 项检查");
+  finish(f, "success");
+  const replay = runtime.replayRuntimeV2Events(f.state.events);
+  assert.deepEqual(statuses(replay), ["completed", "completed", "pending", "pending", "pending"]);
+  assert.equal(runtime.deriveExplicitRuntimeV2TurnTasks(replay)[0].status, "in_progress");
+});
+
+test("an exact command is display metadata, scoped by directory and outcome, never an executable or success signal", () => {
+  const f = start(commandOperation);
+  const tasks = [
+    { title: "Prepare", status: "pending", command: "tools/prepare" },
+    { title: "Client", status: "pending", kind: "verify", command: "go test ./...", cwd: "client" },
+    { title: "Server", status: "completed", kind: "verify", command: "go test ./...", cwd: "./server" },
+    { title: "Package", status: "pending", command: "tools/package" },
+  ];
+  for (const invalid of [{ command: " " }, { cwd: "../outside" }, { cwd: "/elsewhere" }, { command: undefined, cwd: "src" }]) {
+    assert.equal(runtime.validateRuntimeV2TurnTasksSubmission({ tasks: [{ ...tasks[0], ...invalid }] }).ok, false);
+  }
+  f.execute("update_tasks", { tasks }, { modelContent: runtime.executeUpdateTurnTasksReceiptJson({ tasks }) });
+  assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), false);
+  assert.equal(runtime.decideNextCommands(f.state)[0].kind, "request_model");
+  assert.deepEqual(statuses(f.state), ["pending", "pending", "pending", "pending"]);
+  commandReceipt(f, "tools/prepare", { receiptOrigin: "replayed" });
+  commandReceipt(f, "tools/package", { status: "blocked", failureReasonCode: "provider_batch_predecessor_failed" });
+  validationReceipt(f, "go test ./...", { failureKind: "not_executed" }, "server");
+  validationReceipt(f, "go test ./...", { passed: false, failureKind: "execution_failed" }, "client");
+  assert.deepEqual(statuses(f.state), ["pending", "failed", "pending", "pending"]);
+  assert.equal(commandSummary(f.state).level, "failed");
+  commandReceipt(f, "tools/prepare");
+  validationReceipt(f, "go test ./...", {}, "./client/");
+  validationReceipt(f, "go test ./...", {}, "server");
+  assert.equal(commandSummary(f.state).label, "已通过 2 项检查");
+  finish(f, "canceled");
+  assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), ["completed", "completed", "completed", "pending"]);
+});
+
+test("a validation binds to the latest file revision and never checks off a separate commit", () => {
+  const f = start();
+  f.execute("update_tasks", { tasks: [
+    { title: "Configure app.settings.json", kind: "change", status: "pending" },
+    { title: "Check", command: "npm test", kind: "verify", status: "pending" },
+    { title: "git commit", kind: "verify", status: "pending" },
+  ] });
+  f.edit("config/app.settings.json", hash("a"));
+  validationReceipt(f, "npm test");
+  assert.deepEqual(statuses(f.state), ["applied", "completed", "pending"]);
+  f.edit("config/app.settings.json", hash("b"), hash("a"));
+  assert.deepEqual(statuses(f.state), ["applied", "pending", "pending"]);
+  validationReceipt(f, "npm test");
+  commandReceipt(f, "git commit --dry-run");
+  assert.deepEqual(statuses(f.state), ["applied", "completed", "pending"]);
+  commandReceipt(f, 'git commit -m "Theme"');
+  finish(f, "success");
+  assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), ["completed", "completed", "completed"]);
+});
+
+test("a legacy generated artifact needs independent confirmation and an unambiguous path on terminal success", () => {
+  for (const variant of ["confirmed", "different", "ambiguous", "failed", "partial", "unrelated"]) {
+    const f = start();
+    f.execute("update_tasks", { tasks: [{ title: "Export webp resource", kind: "change", status: "pending" }] });
+    commandReceipt(f, "tools/export", { modelContent: "Output /sandbox/icons/a.webp" });
+    commandReceipt(f, variant === "unrelated" ? "tools/log" : 'git commit -m "Theme"', {
+      modelContent: " create mode 100644 icons/" + (variant === "different" ? "b" : "a") + ".webp" +
+        (variant === "ambiguous" ? "\n create mode 100644 icons/c.webp" : ""),
+      ...(variant === "failed" && { status: "failed", failureKind: "execution_failed" }),
+    });
+    assert.deepEqual(statuses(f.state), ["pending"]);
+    finish(f, variant === "partial" ? "partial" : "success");
+    assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), [variant === "confirmed" ? "completed" : "pending"], variant);
+  }
+});
+
+test("a different check, ambiguous directories and an uncommitted git action stay open on a successful turn", () => {
+  const f = start(commandOperation);
+  f.execute("update_tasks", { tasks: [
+    { title: "cargo test", status: "pending" },
+    { title: "go test", status: "pending", kind: "verify" },
+    { title: "git commit", status: "pending", kind: "verify" },
+    { title: "Build", status: "pending", command: "npm run build" },
+  ] });
+  validationReceipt(f, "npm test");
+  validationReceipt(f, "go test", {}, "client");
+  validationReceipt(f, "go test", {}, "server");
+  commandReceipt(f, "git commit -m trial || true");
+  validationReceipt(f, "npm run build", {}, "app");
+  finish(f, "success");
+  assert.deepEqual(statuses(runtime.replayRuntimeV2Events(f.state.events)), ["pending", "pending", "pending", "pending"]);
 });

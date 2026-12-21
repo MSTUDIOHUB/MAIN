@@ -86,7 +86,7 @@ export default function PlanApprovalDialog({ request, markdown, language, onClos
           {failed && <p role="alert" className="w-full text-xs text-[var(--surface-text-muted)]">{zh ? "未能确认此版计划，请重试。" : "Could not confirm this revision. Try again."}</p>}
           <button ref={closeRef} type="button" disabled={pending} className={`${button} hover:bg-[var(--surface-3)]`} style={{ borderColor: "var(--surface-border)" }} onClick={onClose}>{zh ? "稍后审阅" : "Review later"}</button>
           <button type="button" data-testid="plan-approve-button" disabled={pending} className={`${button} theme-plan-primary`} onClick={() => void confirm()}>
-            {pending ? zh ? "正在确认…" : "Confirming…" : zh ? "确认并执行" : "Confirm and execute"}
+            {pending ? zh ? "正在确认…" : "Confirming…" : zh ? "批准并执行" : "Approve and run"}
           </button>
         </footer>
       </div>

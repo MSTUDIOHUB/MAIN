@@ -68,7 +68,7 @@ export const SUBMIT_WORK_PLAN_TOOL: ToolDefinition = {
               kind: {
                 type: "string",
                 enum: ["finite_command", "browser", "desktop", "assertion", "advisory"],
-                description: "finite_command、browser、desktop 可提供必要验收；assertion、advisory 仅作说明，不提供必要验收覆盖。Unity 或团结 PlayMode 的 useProjectEditor 路线必须使用 finite_command。计划阶段只描述验证，不执行。",
+                description: "finite_command 用于可判定成败的有限检查。browser 由 browser_evaluate 在本地网页执行，desktop 由 computer_use 操作真实桌面应用并逐次审批。交互验收需要操作和可观察断言。人工目检或截图说明用 advisory。assertion、advisory 不提供必要验收覆盖。Unity 或团结 PlayMode 的 useProjectEditor 路线必须使用 finite_command。计划阶段只描述验证，不执行。",
               },
               command: {
                 type: "string",

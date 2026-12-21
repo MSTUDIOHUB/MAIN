@@ -1346,6 +1346,10 @@ export function ingestAttachmentBytes(sessionKey: string, fileName: string, byte
   return invoke<AttachmentIngestResult>("ingest_attachment_bytes", { sessionKey, fileName, bytes });
 }
 
+export function readWorkspaceImage(path: string, workspace: string): Promise<string> {
+  return invoke<string>("read_workspace_image", { workspace, path });
+}
+
 export function readAttachmentImageDataUrl(sourcePath: string): Promise<string> {
   return invoke<string>("read_attachment_image_data_url", { sourcePath });
 }

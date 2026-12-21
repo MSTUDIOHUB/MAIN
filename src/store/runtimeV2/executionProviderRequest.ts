@@ -155,7 +155,7 @@ async function performRuntimeV2ProviderRequest(
   let streamedText = "";
   const aggregate = aggregateForCurrentTurn(input.ports);
   const gameView = runtimeV2GameViewRequestContext(input.ports, input.command, aggregate);
-  const approvedPlan = recordApprovedPlanContext(input.ports, aggregate);
+  const approvedPlan = recordApprovedPlanContext(input.ports, aggregate, new Set(input.tools.map(tool => tool.function.name)));
   const projectValidationReceipt = projectValidationRecoveryReceipt(aggregate);
   const compilerDecision = runtimeV2UnityCompilerDecision(aggregate);
   const compilerRecoveryScope = approvedPlan ? undefined : compilerDecision?.key;

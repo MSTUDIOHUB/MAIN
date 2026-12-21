@@ -104,7 +104,10 @@ const UPDATE_TURN_TASKS_TOOL: ToolDefinition = {
               title: { type: "string", description: "Short imperative task title (2-8 words) in the user's language." },
               kind: { type: "string", enum: ["inspect", "change", "compile", "verify"], description: "For automatic progress, distinguish file reads, edits, compilation and validation." },
               targets: { type: "array", minItems: 1, maxItems: 24, items: { type: "string", maxLength: 520 },
-                description: "For inspect/change, list known workspace-relative file paths for progress tracking. Never grants permission." },
+                description: "For file reads/edits, list workspace-relative file paths. For shell-generated outputs link the command instead. Never grants permission." },
+              command: { type: "string", maxLength: 4096,
+                description: "For a command step, give the exact run_command text when known so progress follows its receipt. This field never executes or authorizes it." },
+              cwd: { type: "string", maxLength: 400, description: "Workspace-relative directory for command, default workspace root." },
               status: {
                 type: "string",
                 enum: ["pending", "in_progress", "completed", "skipped", "failed"],

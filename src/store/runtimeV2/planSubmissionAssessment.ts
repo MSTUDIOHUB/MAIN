@@ -68,8 +68,9 @@ export function assessPlanSubmission(input: {
   }
   const { draft, normalizationReasons, validationOrigins } = compiled;
   const origins = new Map(validationOrigins.map(origin => [origin.fieldPath, origin]));
+  const admitted = input.aggregate?.objective?.acceptanceEvidenceRequirements;
   const evidenceRequirements = input.requireBehavioralValidation && !input.allowManualAdvisoryValidation
-    ? input.criterionIds.map((_, index) => input.aggregate?.objective.acceptanceEvidenceRequirements?.[index] ?? "behavioral")
+    ? admitted?.some(Boolean) ? admitted : input.criterionIds.map(() => "behavioral" as const)
     : undefined;
   const diagnostics: PlanSubmissionDiagnostic[] = admittedPlanCriteriaDiagnostics({
     draft,

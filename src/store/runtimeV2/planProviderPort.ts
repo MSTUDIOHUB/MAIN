@@ -86,6 +86,7 @@ export async function requestPlanModel(input: {
   readonly validationDiscoveryFocus?: boolean;
   readonly logStoreEvent: RuntimeV2PlanLog;
   readonly customTools?: readonly ToolDefinition[];
+  readonly allowInterviewAnswer?: boolean;
   readonly focusedRevision?: boolean;
 }): Promise<RuntimeV2PlanProviderResult> {
   const collaborationRequired = input.collaboration.collaborationRequired === true;
@@ -160,13 +161,14 @@ export async function requestPlanModel(input: {
   const advertisedToolNames = planTools.map((tool) => tool.function.name);
   const canAskPlanQuestions = advertisedToolNames.includes(ASK_PLAN_QUESTIONS);
   const offeredTools = structuredResponse || textEnvelope ? [] : planTools;
+  const allowAnswer = input.allowInterviewAnswer && !requiredCollaborationPending && !activeSubagents.length;
   const toolChoice = structuredResponse || textEnvelope
     ? undefined
-    : requiredSpawn ? { type: "function" as const, function: { name: "spawn_subagent" } } : "required" as const;
+    : requiredSpawn ? { type: "function" as const, function: { name: "spawn_subagent" } } : allowAnswer ? "auto" as const : "required" as const;
   const command = await input.ledger.schedule(input.run, "request_model", {
     mode: "plan",
     stage: input.stage,
-    toolExpectation: "required",
+    toolExpectation: allowAnswer ? "optional" : "required",
     objective: input.ledger.snapshot()?.objective.text || "",
     evidenceIds: input.ledger.snapshot()?.evidence.map((entry) => entry.id) || [],
     transport,
@@ -240,7 +242,7 @@ export async function requestPlanModel(input: {
     const projectHistory = createTerminalCredentialProjection({ events: input.ledger.snapshot()?.events, agentMessages: planRequestMessages });
     const safeRequestMessages = projectTerminalCredentialModelMessages(planRequestMessages, projectHistory);
     const unboundedRequestMessages = textEnvelope
-      ? planTextEnvelopeTranscript(safeRequestMessages, planTools, input.context.phaseLanguage)
+      ? planTextEnvelopeTranscript(safeRequestMessages, planTools, input.context.phaseLanguage, !allowAnswer)
       : safeRequestMessages;
     const maxOutputTokens = input.compactRecovery
       ? Math.min(budget?.outputBudget ?? PLAN_SYNTHESIS_RECOVERY_MAX_TOKENS, PLAN_SYNTHESIS_RECOVERY_MAX_TOKENS)

@@ -33,7 +33,7 @@ export const OFFICE_FILE_EXTENSIONS = new Set([
   "pptm",
 ]);
 
-export const IMAGE_FILE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif"]);
+export const IMAGE_FILE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "icns", "avif"]);
 
 export const UNSUPPORTED_BINARY_FILE_EXTENSIONS = new Set([
   "exe", "dll", "so", "dylib", "bin", "dat",
@@ -50,6 +50,10 @@ export function getFilePreviewExtension(path: string): string {
   const dotIdx = fileName.lastIndexOf(".");
   if (dotIdx <= 0 || dotIdx === fileName.length - 1) return "";
   return fileName.slice(dotIdx + 1);
+}
+
+export function isPreviewImage(path: string): boolean {
+  return IMAGE_FILE_EXTENSIONS.has(getFilePreviewExtension(path));
 }
 
 function normalizeSizeBytes(value: number | null | undefined): number | undefined {

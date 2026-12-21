@@ -71,6 +71,62 @@ test("remote tasks use the desktop V2 receipt once, on the final visible block i
   assert.equal(stopped.isLive, false);
 });
 
+test("turn display updates from public session-owned child events even without a checklist", () => {
+  const event = { threadId: owner.sessionKey, turnId: turn.id, subagentId: "child", runId: "child-run", parentRunId: "parent" };
+  const subagent = { id: event.subagentId, parentTurnId: event.turnId, threadId: event.threadId,
+    runId: event.runId, parentRunId: event.parentRunId, name: "UI audit", objective: "private objective",
+    progress: { title: "Checking layout", target: "/private/path" }, status: "running", createdAt: 1 };
+  const created = { ...event, type: "subagent.created", subagent };
+  const other = { ...created, subagentId: "foreign", subagent: { ...subagent, id: "foreign", name: "private agent" } };
+  const s = state({
+    conversationTurns: [{ ...turn, title: "Inspect UI", networkRead: { enabled: true, provider: "yahoo" } }],
+    runtimeEvents: [created, { ...other, threadId: "/foreign:1" }, { ...other, turnId: "offscreen" },
+      { ...other, subagent: { ...other.subagent, parentTurnId: "unrelated" } }],
+  });
+  const view = (patch = {}) => projectHistoryPage(s.taskFlow, false, undefined, createRemoteTurnTaskResolver({ ...s, ...patch }, "en")).blocks;
+  const live = view();
+  assert.equal(live.filter(block => block.turnDisplay).length, 1);
+  assert.equal(live[1].taskProgress, undefined);
+  assert.equal(live[1].turnDisplay.webSearchEnabled, true);
+  assert.deepEqual(live[1].turnDisplay.subagents, {
+    created: 1, active: 1, closed: 0, recent: [{ name: "UI audit", label: "Checking layout", active: true }],
+  });
+  assert.doesNotMatch(JSON.stringify(live), /private|child-run/);
+  const settled = view({
+    conversationTurns: [{ ...turn, runtimeOutcome: { status: "completed", resultKind: "partial" }, elapsedTime: 45 }],
+    runtimeEvents: [created, { ...event, type: "subagent.closed", reason: "failed", closedAt: 9 }],
+  })[1].turnDisplay;
+  assert.equal(settled.status, "partial");
+  assert.equal(settled.elapsedSeconds, 45);
+  assert.equal(settled.subagents.active, 0);
+  assert.equal(settled.subagents.closed, 1);
+  assert.equal(settled.subagents.recent[0].label, "Failed");
+  assert.equal(view({ runtimeEvents: [created, { ...event, type: "subagent.dismissed" }] })[1].turnDisplay.subagents, undefined);
+  for (const patch of [
+    { conversationTurns: [{ ...turn, uiVisibility: "internal" }] },
+    { planLifecycle: { sessionKey: owner.sessionKey, sessionEpoch: "later" }, runtimeV2Checkpoints: { turn: checkpoint() } },
+    { currentWorkspace: GLOBAL_CHAT_KEY },
+  ]) assert.ok(view(patch).every(block => !block.turnDisplay));
+});
+
+test("preferred collaboration with a recorded capacity limit explains the hold without inventing children", () => {
+  const base = checkpoint().aggregate;
+  const run = base.run.identity;
+  const sequence = base.nextSequence;
+  const aggregate = kernel.transition(base, {
+    type: "command.scheduled", schemaVersion: kernel.RUNTIME_V2_EVENT_SCHEMA_VERSION, sequence, eventId: "next", at: sequence + 1, run,
+    command: { run, kind: "request_model", phase: "acting", idempotencyKey: "next", payload: {
+      mode: "execute", collaborationPreferred: true, collaborationAllowed: true, proactiveSkipReason: "no_parallel_capacity",
+    } },
+  });
+  const raw = kernel.createRuntimeV2Checkpoint({ aggregate, revision: aggregate.nextSequence, updatedAt: aggregate.updatedAt });
+  const s = state({ runtimeV2Checkpoints: { turn: raw } });
+  const { turnDisplay } = projectHistoryPage(s.taskFlow, false, undefined, createRemoteTurnTaskResolver(s, "en")).blocks[1];
+  assert.equal(turnDisplay.collaborationPreferred, true);
+  assert.equal(turnDisplay.subagents, undefined);
+  assert.match(turnDisplay.delegationNotice, /cannot run a child in parallel/);
+});
+
 test("remote tasks reject global, stale, internal and unrelated turns even after a cache hit", () => {
   const s = state({ runtimeV2Checkpoints: { turn: checkpoint() } });
   assert.equal(resolve(s).size, 1);

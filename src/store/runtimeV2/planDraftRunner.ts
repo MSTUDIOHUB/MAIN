@@ -32,8 +32,8 @@ async function completeSavedPlanDraft(runner: RuntimeV2PlanRunnerInput, ledger: 
     return planSettlement(runner.context, terminalPlanOutcome(terminal.resultKind, terminal.reason));
   }
   const reason = runner.context.phaseLanguage === "zh"
-    ? "计划草稿已保存。点击「补全验证」，可补充验收要求，或由 MAIN 先调查验证方式，遇到需要你决定的事项再提问。"
-    : "Plan draft saved. Select Complete validation to add acceptance requirements or let MAIN investigate and ask about decisions you need to make.";
+    ? "计划草稿已保存。选择「请 MAIN 继续核实」即可根据原始要求和项目文件完善验证方式。你也可以补充验收要求。"
+    : "Plan draft saved. Select Ask MAIN to investigate to derive checks from the original request and project files, or add acceptance criteria.";
   await ledger.finishTerminal({ run, resultKind: "partial", reason, finalMarkdown: `${document.markdown}\n\n${reason}` });
   runner.logStoreEvent("runtime_v2_plan_draft_saved", { turnId: run.turnId, runId: run.runId, documentId: record.documentRef.documentId,
     candidateHash: record.source.candidateHash, diagnosticCodes: record.diagnostics.map(item => item.code), resultKind: "partial" });

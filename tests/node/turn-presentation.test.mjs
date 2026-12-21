@@ -35,6 +35,10 @@ test("Capsule status projection exposes only structured high-level lifecycle cop
   const cases = [
     [{ presentation: { intent: "respond", lifecycle: "active", status: "planning" }, isRunActive: true }, "analyzing", "正在分析"],
     [{ presentation: { intent: "plan", lifecycle: "active", status: "planning" }, planStage: "design" }, "planning", "正在制定计划"],
+    [{ presentation: { intent: "plan", lifecycle: "active", status: "planning" }, planContext: { planInterviewMode: "grill" } }, "clarifying", "正在澄清需求"],
+    [{ presentation: { intent: "plan", lifecycle: "active", status: "planning" }, planContext: { planInterviewMode: "grill", planPurpose: "plan" } }, "planning", "正在制定计划"],
+    [{ presentation: { intent: "plan", lifecycle: "active", status: "planning" }, planContext: { planInterviewMode: "grill_then_plan" } }, "planning", "正在制定计划"],
+    [{ presentation: { intent: "plan", lifecycle: "active", status: "planning" }, planContext: { planInterviewMode: "grill" }, actionKind: "user_choice" }, "awaiting_choice", "等待选择"],
     [{ presentation: { intent: "plan", lifecycle: "active", status: "executing" }, planStage: "executing", planExecutionPhase: "tool_start" }, "executing", "正在执行"],
     [{ presentation: { intent: "plan", lifecycle: "active", status: "executing" }, planStage: "executing", currentTaskExecutionKind: "validation" }, "validating", "正在验证"],
     [{ presentation: { intent: "plan", lifecycle: "active", status: "executing" }, planExecutionPhase: "auto_resume" }, "recovering", "正在恢复"],
@@ -100,6 +104,16 @@ function turn(overrides = {}) {
     ...overrides,
   };
 }
+
+test("turn headers distinguish clarification from combined and legacy planning", () => {
+  const model = (planContext) => buildTurnPresentationModel({
+    turn: turn({ mode: "plan", intent: "plan", status: "planning" }),
+    language: "zh", planContext, statusLabel: "规划中",
+  });
+  assert.equal(model({ planInterviewMode: "grill" }).statusLabel, "正在澄清需求");
+  assert.equal(model({ planInterviewMode: "grill_then_plan" }).statusLabel, "规划中");
+  assert.equal(model({ planInterviewMode: "grill", planPurpose: "document" }).statusLabel, "规划中");
+});
 
 test("ordinary turns hide the heavy state anchor while legacy collapsed only folds process", () => {
   const model = buildTurnPresentationModel({

@@ -178,7 +178,8 @@ test("Plan and Ask compose without command text or a separate result-kind interv
   assert.equal(hints.skipIntentResolution, undefined);
 
   const askOnly = build({ text, snapshot: { lockedComposerGrill: true } });
-  assert.equal(askOnly.planPurpose, "plan");
+  assert.equal(askOnly.planPurpose, undefined);
+  assert.match(askOnly.intentSummary, /^Ask · /);
   assert.equal(askOnly.planInterviewMode, "grill");
 });
 

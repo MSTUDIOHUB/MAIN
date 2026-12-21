@@ -382,6 +382,9 @@ export class RemoteCommandBridge {
           };
         }
         if (cmd.decision === "approve") {
+          if (String(cmd.feedback ?? "").trim()) {
+            return { type: "command_ack", commandId, ok: false, code: "conflicting_feedback" };
+          }
           if (!state.planMarkdown?.trim()) {
             return { type: "command_ack", commandId, ok: false, code: "plan_unavailable" };
           }

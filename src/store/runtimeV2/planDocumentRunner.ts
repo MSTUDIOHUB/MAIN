@@ -1,4 +1,6 @@
 import { appendPlanDecisionJournal, buildPlanDecisionJournal, hasConfirmedPlanInterview } from "../../lib/planDecisionJournal";
+import { runtimeV2PendingGuidance } from "../../lib/runtime-v2/guidance";
+import { latestRuntimeV2Answer } from "../../lib/runtime-v2/providerAnswer";
 import { completedAgentLoopOutcome } from "../../lib/runOutcome";
 import type { ProjectInitInspection, RulesDraftReview } from "../../lib/projectInit";
 import { withProjectInitManagedBlock } from "../../lib/projectInit";
@@ -48,6 +50,7 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
   const deadlineAt = resolveRuntimeV2PlanSubmissionLifecycle({ aggregate: ledger.snapshot()!, run, fallbackStartedAt: Date.now() }).originalDeadlineAt;
   const collaboration = createRuntimeV2PlanCollaboration({ runner: input, ledger, run, messages, evidence, evidenceContents,
     deadlineAt, logStoreEvent: input.logStoreEvent });
+  const askOnly = input.context.planInterviewMode === "grill" && !input.context.planPurpose;
   const combinedPlanAndAsk = input.context.planInterviewMode === "grill_then_plan";
   const requiresInterviewConfirmation = combinedPlanAndAsk || Boolean(input.context.planPurpose);
   const hasConfirmedDecision = () => combinedPlanAndAsk
@@ -87,6 +90,17 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
       throw new Error(PROVIDER_REQUEST_REJECTED);
     }
     if (Date.now() >= deadlineAt) throw new Error("PLAN_DOCUMENT_CALLER_DEADLINE");
+    const answered = askOnly && hasConfirmedPlanInterview(ledger.snapshot()!);
+    if (answered && !recoveryCalls && !runtimeV2PendingGuidance(ledger.snapshot())) {
+      // Also covers a restart between persisting the reply and publishing it.
+      const finalMarkdown = latestRuntimeV2Answer(ledger.snapshot()!);
+      const policy = collaboration.current().payload;
+      if (finalMarkdown && (policy.collaborationRequired !== true || policy.collaborationRequirementMet === true)) {
+        const reason = input.context.phaseLanguage === "zh" ? "已澄清需求。" : "Requirements clarified.";
+        await ledger.finishTerminal({ run, resultKind: "success", reason, finalMarkdown });
+        return createRuntimeV2RunnerSettlement(input.context, completedAgentLoopOutcome(reason));
+      }
+    }
     if (!recoveryCalls && await collaboration.advanceProactive()) continue;
     const collaborationPayload = collaboration.current().payload;
     const admissionRecovery = !recoveryCalls
@@ -101,7 +115,9 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
     }
     const narrowRejectionSynthesis = admissionRecovery.action === "narrow_to_synthesis";
     if (narrowRejectionSynthesis) {
-      const directive = collaboration.activeChildCount() === 0
+      const directive = askOnly
+        ? "Use ask_plan_questions for an unresolved decision. After the user answers, summarize the requirements in chat."
+        : collaboration.activeChildCount() === 0
         ? "STOP calling discovery or subagent tools (all subagents have already completed and reports are in context). Choose only from the narrowed submission tools (ask_plan_questions or submit_plan_document)."
         : "STOP calling unadvertised tools. Use only the narrowed submission tools next.";
       if (!messages.some(message => message.role === "system" && message.content === directive)) {
@@ -115,7 +131,7 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
         throw new Error(PLAN_PROVIDER_RECOVERY_STALLED);
       }
       // Stalled exploration changes guidance, never the truth of the Turn.
-      const content = "Retained evidence has not yielded a saved plan. Name one missing fact, ask one consequential user question, or submit the current reviewable document. Do not repeat an unchanged action.";
+      const content = askOnly ? "Ask only about remaining decisions or summarize the confirmed scope." : "Retained evidence has not yielded a saved plan. Name one missing fact, ask one consequential user question, or submit the current reviewable document. Do not repeat an unchanged action.";
       const index = messages.findIndex(message => message.role === "system" && message.content === content);
       if (index < 0) messages.push({ role: "system", content });
     }
@@ -131,7 +147,7 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
       if (!recovered && !await waitForPlanProviderRetry({ aggregate: ledger.snapshot()!, deadlineAt,
         recoveryStartedAt: recovery?.startedAt, signal: input.context.abortCtrl.signal })) continue;
       response = recovered ? { visibleText: "", toolCalls: recovered.calls } : await requestPlanModel({ get: input.get, context: input.context, ledger, run, messages, deadlineAt,
-        stage: narrowRejectionSynthesis ? "synthesis" : "discovery", compactRecovery: narrowRejectionSynthesis, evidence, evidenceContents, collaboration: collaborationPayload,
+        stage: narrowRejectionSynthesis && !askOnly ? "synthesis" : "discovery", allowInterviewAnswer: answered, compactRecovery: narrowRejectionSynthesis, evidence, evidenceContents, collaboration: collaborationPayload,
         submissionRepairPending: false, customTools: documentCustomTools.length > 0 ? documentCustomTools : baseDocumentTools, logStoreEvent: input.logStoreEvent });
     } catch (error) {
       if (runtimeV2CheckpointWriteFailureReason(error) ||
@@ -148,8 +164,12 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
       continue;
     }
     if (!response.toolCalls.length) {
+      if (answered && response.visibleText?.trim()) {
+        if (collaboration.activeChildCount()) await collaboration.joinActive("interview_summary", true);
+        if (latestRuntimeV2Answer(ledger.snapshot()!)) continue;
+      }
       await ledger.recordSoftSignal(run, response.visibleText?.trim() ? "no_tool_call" : "empty_response");
-      messages.push({ role: "system", content: "No document has been saved. Ask a specific user-owned question, read one missing fact, or submit the completed document through submit_plan_document." });
+      messages.push({ role: "system", content: askOnly ? "Use ask_plan_questions to clarify the user’s decisions. Once answered, summarize them directly." : "No document has been saved. Ask a specific user-owned question, read one missing fact, or submit the completed document through submit_plan_document." });
       continue;
     }
     for (const call of response.toolCalls) {
@@ -161,7 +181,7 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
         await feedback("A user question or document submission must be a single control call, after other tool results have settled."); continue;
       }
       if (call.name === ASK_PLAN_QUESTIONS) {
-        const pause = await handlePlanQuestionTool({ runner: input, ledger, run, call, messages, includeResultChoice: !combinedPlanAndAsk,
+        const pause = await handlePlanQuestionTool({ runner: input, ledger, run, call, messages,
           receiptAlreadySettled: recovered?.settledQuestion,
           joinChildren: async () => !collaboration.activeChildCount() || collaboration.joinActive("plan_question_requires_joined_children", true),
         });
@@ -169,6 +189,7 @@ export async function runPlanDocumentInterview({ input, ledger, turn, run, objec
         continue;
       }
       if (call.name === SUBMIT_PLAN_DOCUMENT) {
+        if (askOnly) { await feedback("This interview only supports a direct summary in chat."); continue; }
         if (requiresInterviewConfirmation && !hasConfirmedDecision()) { await feedback("No user confirmation has been received. Investigate and ask the consequential user-owned questions before saving a plan."); continue; }
         if (input.context.planPurpose === "rules" && !inspection) { await feedback("The captured AGENTS.md base is missing. No rules draft can be saved without its original review base."); continue; }
         const rawTitle = typeof call.arguments.title === "string" ? call.arguments.title.trim() : "";

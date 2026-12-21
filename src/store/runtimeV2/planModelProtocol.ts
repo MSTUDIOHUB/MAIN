@@ -24,6 +24,7 @@ import { renderPlanSkillContext } from "./planSkillContext";
 import { workspaceEditorObservationTools } from "../../lib/workspaceMcp";
 import { SUBMIT_WORK_PLAN_TOOL, SUBMIT_WORK_PLAN_TOOL_NAME } from "./planSubmissionToolSchema";
 
+const PLAN_CHECK_GUIDANCE = "Derive checks from the request, referenced specification and available project tools. Put installation, startup and repository changes in implementation steps. Use finite checks with exit status for builds and tests. For headless UI use browser with local browser_evaluate actions and observable checks, or a runnable test. Desktop requires computer_use on a real application with user approval, an action and a post-action assertion. Manual inspection is advisory. Never turn an optional fallback into a required check.";
 const PLAN_ASSUMPTION_GUIDANCE = "Preserve explicit user-visible outcomes, including requested counts or limits. Use assumptions for routine, reversible implementation defaults that preserve those outcomes and acceptance criteria. A user-visible choice still needs clarification when it materially changes the outcome, even if the value can be configured later. Keep confirmed user choices in the plan as requirements.";
 
 export { SUBMIT_WORK_PLAN_TOOL, SUBMIT_WORK_PLAN_TOOL_NAME };
@@ -217,6 +218,7 @@ export function validationRepairTranscript(input: {
     { role: "system", content: "Repair only acceptance for this WorkPlan. Return a JSON object with planMarkdown and validations. Preserve the confirmed intent and implementation steps. Plan only; do not execute a check." },
     { role: "user", content: [input.objective?.text, input.decisionJournal].filter(Boolean).join("\n\n") },
     { role: "system", content: [
+      PLAN_CHECK_GUIDANCE,
       `Unchanged implementation steps: ${JSON.stringify(input.candidate.changes)}`,
       `Admitted constraints: ${JSON.stringify(input.objective?.constraints || [])}`,
       `Admitted acceptance criteria: ${JSON.stringify(input.objective?.acceptanceCriteria || [])}`,
@@ -288,7 +290,8 @@ export function providerPlanMessages(input: {
           "For Unity or Tuanjie tests, check the project's existing test and runtime assembly definitions and references. Include each necessary .asmdef in the reviewed changes, with dependencies. A PlayMode test using yield must return IEnumerator. Bind PlayMode to a named suite with useProjectEditor and expectedTestCases so the same reviewed check can use the exact Editor or batch mode.",
         ] : []),
         "Submit one concise WorkPlan via submit_runtime_v2_work_plan with scope, key approach tradeoffs, a file-structure map (single responsibility and key interfaces per created/modified file), structured changes, and runnable validations. Right-size each step in changes[] to one self-contained, verifiable responsibility with exact targets—do not bundle unrelated modules into one vague step, and state concrete symbols, interfaces, and behavior decisions rather than generic intent. If the request spans multiple independent subsystems, propose splitting when ask_plan_questions is available or bound the phase clearly in risks. Give each check its working directory where needed and a concrete pass/fail outcome. Keep manual checks supplemental.",
-        "Implementation acceptance normally needs a runnable behavioral test, executable assertion, or supported interaction that observes the user's outcome. Build, lint and typecheck are supplemental unless the admitted criterion explicitly asks for static verification.",
+        PLAN_CHECK_GUIDANCE,
+        "Match each check to the requested outcome. Builds, lint and type checks can verify static requirements. For behavior use a runnable test, executable assertion or supported interaction. A build alone cannot demonstrate behavior.",
         `[ADMITTED CRITERIA]\n${criteria.map((criterion) => `${criterion.id}: ${criterion.text}`).join("\n")}`,
         collaborationRequired
           ? "[REQUIRED COLLABORATION]\nThe user explicitly requires a planning child. Before submitting, admit at least one bounded read-only child through spawn_subagent, later join it, assess its result, and cite any adopted exact evidence ID. This is a hard admission condition, not a collaboration preference."
@@ -319,10 +322,10 @@ export function boundedPlanTranscript(
 }
 
 export function planTextEnvelopeTranscript(messages: readonly AgentMessage[], tools: readonly ToolDefinition[],
-  language: "zh" | "en"): AgentMessage[] {
+  language: "zh" | "en", toolRequired = true): AgentMessage[] {
   return [
     ...messages,
-    { role: "system", content: containsProviderTextEnvelopePrompt(language, true) },
+    { role: "system", content: containsProviderTextEnvelopePrompt(language, toolRequired) },
     { role: "system", content: buildRuntimeV2TextEnvelopeCatalog(tools) },
   ];
 }

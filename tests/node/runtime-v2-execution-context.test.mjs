@@ -10767,6 +10767,16 @@ test("read-only production history uses only the captured workspace baseline and
   }
 });
 
+test("pnpm workspace selection cannot pass without matching projects or scripts", () => {
+  const { analyzeValidationCommand } = loadTs("src/lib/validationContract.ts");
+  const spec = analyzeValidationCommand("pnpm --filter @app/desktop build").spec;
+  assert.equal(spec.kind, "finite_command");
+  const passed = result => evidence.isRuntimeV2ValidationPassed("run_command", { exitCode: 0, ...result }, spec);
+  assert.equal(passed({ stdout: "No projects matched the filters in /repo" }), false);
+  assert.equal(passed({ stderr: "No projects had any of the scripts build" }), false);
+  assert.equal(passed({ stdout: "built in 125ms" }), true);
+});
+
 test("browser validation requires passed assertions and no page errors", () => {
   const passed = {
     success: true,

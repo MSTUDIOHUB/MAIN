@@ -481,7 +481,13 @@ function classifyFiniteSegment(
   const fileCheck = fileCheckCapability(command);
   if (fileCheck) return { capability: fileCheck, inlineMissingAssertion: false };
 
-  const packageScript = command.match(
+  // Classify the selected script without rewriting the command used for
+  // receipt matching. Restrict filters to literal package names and paths.
+  const packageCommand = command.replace(
+    /^pnpm(?:\s+(?:-r|--recursive|--fail-if-no-match|(?:--filter(?:=|\s+)|-F\s+)(?:@[\w.-]+\/|\.\/)?[\w][\w.\/-]*))+(?=\s)/,
+    "pnpm",
+  );
+  const packageScript = /(?:^|\s)--if-present(?:\s|$)/.test(packageCommand) ? "" : packageCommand.match(
     /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?((?:test|build|lint|typecheck|type-check|check)(?::[A-Za-z0-9_.-]+)?)(?=\s|$)/i,
   )?.[1]?.toLowerCase() || "";
   if (packageScript.startsWith("test")) return { capability: "test", inlineMissingAssertion: false };

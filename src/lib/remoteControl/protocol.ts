@@ -189,11 +189,31 @@ export interface RemoteTurnTaskProgress {
   isLive?: boolean;
 }
 
+/** The host projects these labels and counts from the same public turn as
+ * the checklist. Child reports and commands stay behind the Agents panel. */
+export interface RemoteTurnDisplay {
+  turnId: string;
+  title: string;
+  status: string;
+  statusLabel: string;
+  elapsedSeconds?: number;
+  webSearchEnabled?: boolean;
+  collaborationPreferred?: boolean;
+  delegationNotice?: string;
+  subagents?: {
+    created: number;
+    closed: number;
+    active: number;
+    recent: { name: string; label: string; active: boolean }[];
+  };
+}
+
 export interface RemoteTaskBlock {
   id: number;
   type: "user" | "agent" | "tool" | "thought" | "progress" | "system" | "jobList";
   turnId?: string;
   taskProgress?: RemoteTurnTaskProgress;
+  turnDisplay?: RemoteTurnDisplay;
   content?: string;
   contentTruncated?: boolean;
   streaming?: boolean;

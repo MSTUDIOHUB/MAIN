@@ -4,12 +4,12 @@ import {
   getSubagentLiveProgressSnapshot, subagentLiveProgressFor, subscribeSubagentLiveProgress,
   type SubagentLiveProgress,
 } from "../lib/subagentLiveProgress";
-import { isSubagentActiveStatus, type SubagentRunRecord, type SubagentStatus } from "../lib/subagents";
+import { isSubagentActiveStatus, type SubagentRunRecord } from "../lib/subagents";
 import {
   IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCode, IconFileCode, IconInfo,
   IconSearch, IconShield, IconStop, IconSubagent, IconTestTube, IconTrash,
 } from "./Icons";
-import type { SubagentDisposition } from "./useSubagentDisposition";
+import { dispositionText, subagentStatusLabel as statusLabel, type SubagentDisposition } from "../lib/subagentPresentation";
 import SubagentReport from "./SubagentReport";
 import "./SubagentsPanel.css";
 
@@ -24,35 +24,6 @@ interface SubagentsPanelProps {
   onStopAll: () => void;
   onClearEnded: () => void;
 }
-
-function statusLabel(status: SubagentStatus, language: "zh" | "en"): string {
-  const labels: Record<SubagentStatus, { zh: string; en: string }> = {
-    queued: { zh: "排队中", en: "Queued" },
-    starting: { zh: "启动中", en: "Starting" },
-    running: { zh: "执行中", en: "Running" },
-    summarizing: { zh: "整理中", en: "Summarizing" },
-    completed: { zh: "已完成", en: "Completed" },
-    blocked: { zh: "已受阻", en: "Blocked" },
-    degraded: { zh: "已降级由主体接管", en: "Handed back to main" },
-    failed: { zh: "失败", en: "Failed" },
-    canceled: { zh: "已取消", en: "Canceled" },
-  };
-  return labels[status][language];
-}
-
-const dispositionText: Record<SubagentDisposition, readonly [string, string]> = {
-  model_no_request: ["本轮允许模型自主委派，尚未收到委派请求。", "The model could delegate this turn. No delegation request was recorded."],
-  proposal_rejected: ["模型已提出委派请求，但请求未通过检查。", "The model requested delegation, but the request did not pass the checks."],
-  memory_pressure_warning: ["上次检查时系统内存压力达到警告级别，MAIN 暂停了新增子智能体。", "A system memory warning paused new subagents."],
-  memory_pressure_critical: ["上次检查时系统内存压力达到严重级别，MAIN 暂停了新增子智能体。", "Critical system memory pressure paused new subagents."],
-  memory_reserve: ["当时可用内存低于并发所需的预估余量。", "Available memory was below the estimated reserve for parallel requests."],
-  memory_probe_unavailable: ["当时无法读取系统内存，未启动新的子智能体。", "System memory could not be checked, so no new subagent was started."],
-  no_independent_scope: ["当前证据尚未支持独立委派", "Current evidence has not established an independent scope"],
-  no_parallel_capacity: ["模型通道当前无法同时运行子请求", "The model lane currently cannot run a child in parallel"],
-  slots_in_use: ["当前可用的子请求槽位均已占用", "All available child request slots are occupied"],
-  workspace_read_restricted: ["当前工作区读取受限", "Workspace reads are restricted"],
-  insufficient_runway: ["剩余运行时间不足", "The remaining run time is too short"],
-};
 
 function formatTime(timestamp: number | undefined, language: "zh" | "en"): string {
   if (!timestamp) return language === "zh" ? "尚未开始" : "Not started";

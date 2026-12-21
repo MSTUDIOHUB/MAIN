@@ -159,7 +159,12 @@ test("Plan reading and Capsule review stay legible in light, dark, and black the
   await expect(panel.getByTestId("plan-adjust-input")).toHaveCount(0);
   await expect(page.getByTestId("plan-panel-heading")).toHaveText("计划");
   await page.getByLabel("文件", { exact: true }).click();
+  await expect(page.getByTestId("plan-adjust-open")).toHaveText("补充或修改");
   await page.getByTestId("plan-adjust-open").click();
+  await page.getByTestId("plan-adjust-input").fill("限定为本地运行");
+  await expect(capsule.getByTestId("plan-review-capsule-approve")).toBeDisabled();
+  await page.getByTestId("plan-adjust-input").clear();
+  await expect(capsule.getByTestId("plan-review-capsule-approve")).toBeEnabled();
 
   for (const themeMode of ["light", "dark", "black"] as const) {
     await page.evaluate((mode) => (window as any).__CODELY_E2E__?.setThemeMode?.(mode), themeMode);

@@ -244,7 +244,7 @@ for (const { language, query, command, alias, request } of [
       const entry = [...sessions].reverse().flatMap(session => session?.runtimeSnapshot?.workspaceTurnQueue?.entries || [])
         .find(candidate => candidate.instruction.payload.text === text);
       return entry?.instruction.payload.dispatchHints;
-    }, request)).toMatchObject({ explicitIntent: "plan", planPurpose: "plan", planInterviewMode: "grill" });
+    }, request)).toMatchObject({ explicitIntent: "plan", planInterviewMode: "grill" });
     await expect(askChip).toHaveCount(0);
 
     for (const prefix of [command, alias]) {
@@ -257,7 +257,7 @@ for (const { language, query, command, alias, request } of [
         const entry = [...sessions].reverse().flatMap(session => session?.runtimeSnapshot?.workspaceTurnQueue?.entries || [])
           .find(candidate => candidate.instruction.payload.text === text);
         return entry?.instruction.payload.dispatchHints;
-      }, prompt)).toMatchObject({ explicitIntent: "plan", planPurpose: "plan", planInterviewMode: "grill" });
+      }, prompt)).toMatchObject({ explicitIntent: "plan", planInterviewMode: "grill" });
     }
   });
 }
