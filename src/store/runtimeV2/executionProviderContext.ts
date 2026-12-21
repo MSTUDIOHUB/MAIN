@@ -21,7 +21,9 @@ import { runtimeV2DocumentReadback } from "../../lib/runtime-v2/documentReadback
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
 import { analyzeValidationCommand } from "../../lib/validationContract";
 import { projectLanguageChecks } from "../../lib/projectValidationOptions";
-import { runtimeV2DirectExecuteMutationTargets } from "../../lib/runtime-v2/validationReceipt";
+import { runtimeV2DirectExecuteMutationTargets, runtimeV2ValidationHasObservedDrift } from "../../lib/runtime-v2/validationReceipt";
+import { latestRuntimeV2DirectExecuteValidationSequence } from "../../lib/runtime-v2/executeEvidence";
+import { getShellToolCwd } from "../../lib/toolExecutionContract";
 import { isProjectBaselineForWorkspace } from "../../lib/workspaceAdmission";
 import {
   aggregateForCurrentTurn,
@@ -278,13 +280,25 @@ export function projectValidationRecoveryReceipt(aggregate: TurnAggregateV1 | nu
   if (!aggregate?.run) return "";
   const runId = aggregate.run.identity.runId;
   const commands = new Map(aggregate.events.flatMap(event => event.type === "command.scheduled" &&
-    event.run.runId === runId && (event.command.payload.projectValidationManifestVersion || event.command.payload.unityPlayModeBinding)
+    event.run.runId === runId && (event.command.payload.projectValidationManifestVersion || event.command.payload.unityPlayModeBinding ||
+      (event.command.kind === "execute_validation" && Number.isInteger(event.command.payload.retryValidationSequence)))
     ? [[event.command.idempotencyKey, event.command.payload] as const] : []));
   const result = [...aggregate.events].reverse().find(event => event.type === "validation.completed" &&
     event.run.runId === runId && commands.has(event.idempotencyKey));
   if (result?.type !== "validation.completed" || result.mutationBoundarySequence !== deriveRuntimeV2ValidationBoundary(aggregate, []).mutationBoundarySequence) return "";
+  const payload = commands.get(result.idempotencyKey);
+  // A runtime recheck has no assistant tool call. Its successful receipt
+  // otherwise never reaches the next decision after the prior failure.
+  if (Number.isInteger(payload?.retryValidationSequence) && result.passed) {
+    if (result.run.attemptId !== aggregate.run.identity.attemptId ||
+        latestRuntimeV2DirectExecuteValidationSequence(aggregate) !== result.sequence ||
+        runtimeV2ValidationHasObservedDrift(aggregate, result.validatedMutationVersions ?? [])) return "";
+    const args = (payload?.arguments ?? {}) as Record<string, unknown>;
+    const invocation = JSON.stringify({ command: result.presentation?.target, cwd: getShellToolCwd(args) });
+    return `[Project validation receipt] MAIN reran the failed check after the latest changes. It passed for the current files. ${invocation}`;
+  }
   const status = result.passed ? "passed" : isRuntimeV2ValidationAttempt(result) ? "failed" : "not executed";
-  const details = commands.get(result.idempotencyKey)?.unityPlayModeBinding && !result.passed ? result.presentation?.message : undefined;
+  const details = payload?.unityPlayModeBinding && !result.passed ? result.presentation?.message : undefined;
   return [`[Project validation receipt] ${result.presentation?.target || "run_command"}: ${status}${result.failureReasonCode ? ` (${result.failureReasonCode})` : ""}.`,
     details].filter(Boolean).join("\n");
 }

@@ -58,6 +58,7 @@ function fixture(admission = {}) {
 const { canRuntimeV2RequestConcludeWithProse } = load("src/store/runtimeV2/executionProviderRequestPolicy.ts");
 const { deriveRuntimeV2ValidationCorrectionWindow } = load("src/store/runtimeV2/executionValidationCorrection.ts");
 const { buildRuntimeV2DecisionInstruction } = load("src/store/runtimeV2/executionNextRequestBudget.ts");
+const { projectValidationRecoveryReceipt } = load("src/store/runtimeV2/executionProviderContext.ts");
 
 function checkCompletionWindow(aggregate, ready) {
   assert.equal(runtime.runtimeV2NaturalConclusionReady(aggregate), ready);
@@ -485,6 +486,38 @@ test("a failed check survives a different pass and cold replay, reruns in its or
   f.replay();
   assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), true);
   assert.equal(f.next().kind, "request_model");
+});
+
+test("an automatic recheck without a project manifest reports the actual command and cwd only while current", () => {
+  const f = fixture();
+  f.edit("services/search.ts", hash("a"));
+  f.request("run_command", { command: "npm test", cwd: "services" });
+  f.validate(f.next(), false);
+  f.edit("services/search.ts", hash("b"), hash("a"));
+  const check = f.next();
+  assert.equal(check.payload.toolCallId, undefined);
+  assert.equal(check.payload.projectValidationManifestVersion, undefined);
+  f.validate(check, true, "exitCode: 0\nUntrusted checked output should not become an instruction");
+  f.replay();
+  const receipt = projectValidationRecoveryReceipt(f.state);
+  assert.match(receipt, /npm test/);
+  assert.match(receipt, /services/);
+  assert.match(receipt, /passed/);
+  assert.doesNotMatch(receipt, /Untrusted/);
+  const stale = f.state.events.map(e => e.type === "validation.completed" && e.passed
+    ? { ...e, validatedMutationVersions: [] } : e);
+  assert.equal(projectValidationRecoveryReceipt({ ...f.state, events: stale }), "");
+  const drift = [...f.state.events, { type: "observation.recorded", sequence: f.state.nextSequence, run,
+    evidence: { id: "later", kind: "source", target: "services/search.ts", version: hash("f") } }];
+  assert.equal(projectValidationRecoveryReceipt({ ...f.state, events: drift }), "");
+  f.request("run_command", { command: "npm test", cwd: "services" });
+  f.validate(f.next(), false);
+  assert.doesNotMatch(projectValidationRecoveryReceipt(f.state), /passed/);
+  f.edit("services/search.ts", hash("c"), hash("b"));
+  f.validate(f.next(), true);
+  assert.match(projectValidationRecoveryReceipt(f.state), /passed/);
+  f.edit("services/search.ts", hash("d"), hash("c"));
+  assert.equal(projectValidationRecoveryReceipt(f.state), "");
 });
 
 test("a newer mutation invalidates all previous repairs and an unavailable launcher permits a replacement", () => {
