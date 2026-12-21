@@ -108,7 +108,7 @@ export interface RuntimeV2RunIdentity {
 
 export type RuntimeV2CompletionRequirement =
   | { readonly kind: "workspace_change"; readonly conditionalTargets?: readonly string[]; readonly editorDiagnostics?: true; readonly waitForEditorVerification?: true; readonly avoidUnityEditor?: true; readonly requireUnityEditor?: true;
-      readonly repairCompilation?: true; readonly fixedChangeScope?: true;
+      readonly repairCompilation?: true; readonly fixedChangeScope?: true; readonly writeDirectory?: string;
       readonly documentTargets?: readonly (string | null)[] }
   | { readonly kind: "requested_operation"; readonly channel: "command" | "external";
       readonly exactCommand?: string; readonly exactCwd?: string; readonly toolName?: string; readonly action?: string }

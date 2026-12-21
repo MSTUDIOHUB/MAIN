@@ -1,9 +1,10 @@
 import type { TurnAggregateV1 } from "../../lib/runtime-v2/aggregate";
 import { compilerRepairDiagnostics } from "../../lib/runtime-v2/compilerRepairScope";
 import { deriveRuntimeV2ExecutionContract } from "../../lib/runtime-v2/executionContract";
+import { userWriteDirectoryRejection } from "../../lib/runtime-v2/userWriteDirectory";
 import { deriveUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
 import type { WorkspaceWriteFileTargetFact } from "../../lib/workspaceMutationPreflight";
-import { resolveWorkspaceMutationRequests } from "../../lib/workspaceMutationTools";
+import { isWorkspaceMutationToolCall, resolveWorkspaceMutationRequests } from "../../lib/workspaceMutationTools";
 import { normalizeWorkspacePathIdentity } from "../../lib/workspacePaths";
 import { normalizeRuntimeV2WorkspacePath } from "./executionProviderContext";
 import type { RuntimeV2PlanToolAuthorizationResult } from "./executionPlanAuthorization";
@@ -24,6 +25,11 @@ export function directMutationScopeRejection(
   if (!aggregate) return null;
   const contract = deriveRuntimeV2ExecutionContract(aggregate);
   const requests = resolveWorkspaceMutationRequests(input.toolName, input.args, input.target);
+  const restriction = isWorkspaceMutationToolCall(input.toolName, input.args) &&
+    userWriteDirectoryRejection(aggregate, requests.map(request => request.target));
+  if (restriction) return {
+    allowed: false, reason: restriction, failureKind: "not_authorized", reasonCode: "user_write_directory",
+  };
   const identity = (path: string) => normalizeWorkspacePathIdentity(normalizeRuntimeV2WorkspacePath(path, workspace));
   const matchesOperation = (operation: string, requested: string | null) => {
     if (input.toolName !== "write_file") return operation === requested;

@@ -1,5 +1,6 @@
 import type { ToolDefinition } from "../../lib/toolSchemas";
 import { compilerRepairDiagnostics } from "../../lib/runtime-v2/compilerRepairScope";
+import { userWriteDirectoryRejection } from "../../lib/runtime-v2/userWriteDirectory";
 import { deriveUnityCompilation, requiresCurrentUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
 import type { TurnAggregateV1 } from "../../lib/runtime-v2";
 import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
@@ -230,6 +231,9 @@ export function validateRuntimeV2ExecutionContractSubmission(input: {
   const rawIssues = collectRuntimeV2ExecutionContractRawIssues(input.args);
   const parsed = parseRuntimeV2ExecutionContractArguments(input.args);
   const issues: string[] = rawIssues.map((issue) => issue.message);
+  const writes = parsed.changes.flatMap(change => change.operation === "preserve" ? [] : change.targets);
+  const restriction = writes.length && userWriteDirectoryRejection(input.aggregate, writes);
+  if (restriction) issues.push(restriction);
   if (rawIssues.length === 0) {
     if (!parsed.summary || parsed.rootCauses.length === 0) {
       issues.push(

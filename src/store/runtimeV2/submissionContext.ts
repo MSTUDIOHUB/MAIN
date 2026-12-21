@@ -3,6 +3,7 @@ import type { RuntimeV2CompletionRequirement } from "../../lib/runtime-v2/contra
 import { requestedRuntimeV2NetworkRead, requestedRuntimeV2SelfControlOperation } from "../../lib/runtime-v2/completionRequirement";
 import { normalizeTurnApprovalCapabilities, normalizeTurnCapabilityRestrictions, type TurnCapability } from "../../lib/turnCapabilities";
 import type { SkillCatalogSnapshot } from "../../lib/agentSkills";
+import { explicitWriteDirectory } from "../../lib/runtime-v2/userWriteDirectory";
 import { decodeSkillDraft } from "../../lib/skillMentions";
 import type { RuntimeContextBudget } from "../../lib/runtimeContextBudget";
 import type { ProjectBaselineContext } from "../../lib/projectBaseline";
@@ -121,8 +122,8 @@ export function unityEditorPreference(request: string) {
 
 // This distinction only applies to an already admitted implementation.
 // Checking a build is not a request to change unrelated pre-existing errors.
-function compilationRepairRequest(request: string) {
-  const prose = request.replace(/```[\s\S]*?(?:```|$)|^\s*>.*$|“[^”]*”|「[^」]*」|"[^"\n]*"/gm, " ");
+function workspaceChangeRestrictions(request: string) {
+  const prose = request.replace(/```[\s\S]*?(?:```|$)/g, " ").replace(/^\s*>.*$|“[^”]*”|「[^」]*」|"[^"\n]*"/gm, " ");
   const repair = [
     /(?:修复|修好|修正|解决|消除|处理)[^，。；,\n]{0,18}(?:编译(?:报错|失败|错误|问题|不通过)|CS\d{4})/i,
     /编译(?:检查|验证)?\s*(?:并且?|和|后|与)\s*(?:自动|直接)?修复|(?:确保|保证|直到|让).{0,20}(?:编译(?:成功|通过|无错)|通过编译|能(?:够)?编译)/,
@@ -137,9 +138,11 @@ function compilationRepairRequest(request: string) {
     /\b(?:limit|restrict|confine)\b.{0,32}\bto\b|\b(?:edit|modify|change|update|touch|fix)\b.{0,64}\bonly\b/i,
   ];
   const forbidden = deny.test(prose);
+  const writeDirectory = explicitWriteDirectory(prose);
   return {
     ...(repair.some(pattern => pattern.test(prose)) && !forbidden ? { repairCompilation: true as const } : {}),
-    ...(forbidden || limited.some(pattern => pattern.test(prose)) ? { fixedChangeScope: true as const } : {}),
+    ...(writeDirectory ? { writeDirectory } : {}),
+    ...(writeDirectory || forbidden || limited.some(pattern => pattern.test(prose)) ? { fixedChangeScope: true as const } : {}),
   };
 }
 
@@ -185,7 +188,7 @@ function executeCompletionRequirement(context: RuntimeV2SubmissionContext, reque
       documentTargetsMatchRequest(request, documents) ? documents : undefined;
     return { kind: "workspace_change", ...(conditionalTargets ? { conditionalTargets } : {}),
       ...(documentTargets ? { documentTargets } : {}),
-      ...unityEditorPreference(request), ...compilationRepairRequest(request), ...(editorDiagnostics ? { editorDiagnostics: true } : {}),
+      ...unityEditorPreference(request), ...workspaceChangeRestrictions(request), ...(editorDiagnostics ? { editorDiagnostics: true } : {}),
       ...(explicitlyRequestsEditorWait(request) ? { waitForEditorVerification: true } : {}) };
   }
   const exactCommand = shellRequest?.command || directive?.exactCommand;

@@ -1042,6 +1042,56 @@ test("an unrelated validation pass cannot settle an actionable compiler error in
   assert.equal(answerAfterCheck(f, "The new version compiles.").resultKind, "success");
 });
 
+test("a literal user directory limits direct mutations, revisions and staged children on replay", () => {
+  const objective = "请修复渲染问题，仅修改 client/ui 下的代码。验证由我另做。";
+  const requirement = resolveObjective(objective);
+  assert.equal(requirement.writeDirectory, "client/ui");
+  const f = start({ objective, completionRequirement: requirement });
+  const state = runtime.replayRuntimeV2Events(f.state.events);
+  const { directMutationScopeRejection } = load("src/store/runtimeV2/executionDirectMutationScope.ts");
+  const check = (path, toolName = "write_file", args = { path }) =>
+    directMutationScopeRejection(state, { toolName, target: path, args }, turn.workspaceKey);
+  for (const path of ["client/ui/editor.ts", "./client/ui/views/box.ts", "/sandbox/client/ui/a.ts"]) {
+    assert.equal(check(path), null, path);
+  }
+  for (const path of ["scratch.mjs", "client/ui2/index.ts", "client/ui/../a.ts", "client/ui", "/other/client/ui/main.ts"]) {
+    assert.equal(check(path)?.reasonCode, "user_write_directory", path);
+  }
+  assert.equal(check("client/app.ts", "delete_workspace_path")?.reasonCode, "user_write_directory");
+  const patch = "*** Begin Patch\n*** Update File: client/ui/editor.ts\n*** Move to: test/editor.ts\n@@\n-old\n+new\n*** End Patch";
+  assert.equal(check("client/ui/editor.ts", "apply_patch", { patch })?.reasonCode, "user_write_directory");
+  const delegate = paths => runtime.authorizeRuntimeV2WriteDelegation({
+    aggregate: state, workspace: turn.workspaceKey, taskKind: "implement", accessMode: "write",
+    implementationOperation: "create", allowedPaths: paths,
+    directExecuteScope: { validationCorrectionActive: true, hasContract: false, targetsAllowed: true },
+  });
+  assert.equal(delegate(["client/ui/test.ts"]).allowed, true);
+  assert.equal(delegate(["client/ui/test.ts", "extra.ts"]).reasonCode, "user_write_directory");
+  const revise = path => contractTools.validateRuntimeV2ExecutionContractSubmission({ aggregate: state, args: {
+    summary: "Add a check", root_causes: ["Incorrect rendering"],
+    changes: [{ operation: "create", targets: [path], change: "Check layouts", expected_outcome: "Box fits" }],
+    validations: [{ kind: "finite_command", command: "npm test", expected_outcome: "Tests pass" }],
+  } });
+  assert.equal(revise("client/ui/check.ts").allowed, true);
+  assert.match(revise("extra.ts").reason, /client\/ui/);
+  // Even a recorded contract outside that directory cannot broaden the user's instruction.
+  f.contract(["extra.ts"]);
+  assert.equal(directMutationScopeRejection(f.state, { toolName: "write_file", args: { path: "extra.ts" }, target: "extra.ts" },
+    turn.workspaceKey)?.reasonCode, "user_write_directory");
+});
+
+test("a fixed change scope alone never guesses a directory from examples, multiple roots or exclusions", () => {
+  for (const [text, expected] of [
+    ["仅修改 src 下的代码。", "src"], ["只改 Assets/Scripts/Game 下的 C#。", "Assets/Scripts/Game"],
+    ["Only edit files under `./lib/worker/`.", "lib/worker"], ["Only change code in modules/parse.", "modules/parse"],
+  ]) assert.equal(resolveObjective(text).writeDirectory, expected, text);
+  for (const text of ["只改当前文件", "不只改 src 下的代码。", "仅修改 src 和 test 下的代码。", "仅修改 src 下的代码和文档中的示例。",
+    "Only change code in production.", "如果需要，只改 src 下的代码。", "Only modify files in src and test.", "Only edit files in ../other.", "Do not change code in lib.", "Review the example.\n> Only edit files in src.",
+    "仅修改 src 下的代码。只改 test 下的代码。", "修复日志。\n```\n仅修改 src 下的代码。\n```"]) {
+    assert.equal(resolveObjective(text).writeDirectory, undefined, text);
+  }
+});
+
 test("compilation repair is an explicit request, independent from file-scope limits and validation alone", () => {
   for (const text of ["修复所有编译错误，不要启动 Unity 编辑器", "更新模块，确保 C# 编译通过", "Fix compilation errors", "Make sure the project compiles",
     "完成 C# 编译验证和自动修复", "Compile and fix any errors", "修复编译错误，不要修改其他文件"]) {
