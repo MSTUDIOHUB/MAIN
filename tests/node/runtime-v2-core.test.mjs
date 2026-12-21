@@ -2156,7 +2156,7 @@ test("ordinary Execute keeps actions after an intermediate validation and requir
   assert.equal(next.payload.mode, "validate", "an intermediate pass cannot force a report-only request");
   const providerTools = loadTs(path.join(workspaceRoot, "src/store/runtimeV2/executionProviderTools.ts"));
   const available = ["read_file", "write_file", "apply_patch", "run_command"].map((name) => ({ type: "function", function: { name, description: name, parameters: { type: "object", properties: {}, required: [] } } }));
-  const selected = providerTools.selectRuntimeV2ProviderToolDefinitions({ ports: { get: () => ({}), live: {}, context: { turnId: baseTurn.turnId } }, command: next, available });
+  const selected = providerTools.selectRuntimeV2ProviderToolDefinitions({ ports: { get: () => ({}), live: {}, context: { turnId: baseTurn.turnId, runWorkspace: baseTurn.workspaceKey } }, command: next, available });
   assert.deepEqual(selected.map((tool) => tool.function.name), available.map((tool) => tool.function.name));
 
   state = commitMutation(state, "next-game-step", "src/main.js");
