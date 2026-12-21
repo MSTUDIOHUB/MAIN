@@ -1,4 +1,3 @@
-import type { AppState } from "../../store/useAppStore";
 import { shouldRenderPermissionCapsule } from "../actionRequest";
 import { streamingAnswerText } from "../canvasAnswerMarkdown";
 import { getCapsuleLiveActivitySnapshot, type CapsuleLiveActivity } from "../capsuleLiveActivity";
@@ -25,6 +24,7 @@ import {
   buildPlanTaskEvidenceAudit, deriveVisibleConversationTurnStatus, isConversationTurnRuntimeClosed, isPlanConversationTurn,
 } from "../workflowModels";
 import type { RemoteCapsule } from "./protocol";
+import type { RemoteCapsuleState } from "./turnState";
 
 type Language = "zh" | "en";
 type ModelActivity = Extract<CapsuleLiveActivity, { kind: "model" }>;
@@ -92,7 +92,7 @@ function publicHistory(items: readonly CapsuleModelFeedbackItem[]) {
 }
 
 /** Presentation only. Permission controls retain their own exact request identities. */
-export function projectRemoteCapsule(state: AppState, language: Language): RemoteCapsule | null {
+export function projectRemoteCapsule(state: RemoteCapsuleState, language: Language): RemoteCapsule | null {
   const workspaceKey = resolveSessionWorkspaceKey(state.currentWorkspace);
   const sessionKey = resolveSessionRuntimeKey(workspaceKey, state.currentSessionId);
   const sessionEpoch = state.planLifecycle?.sessionEpoch;

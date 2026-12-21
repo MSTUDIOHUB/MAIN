@@ -1,4 +1,3 @@
-import type { AppState } from "../../store/useAppStore";
 import type { ExplicitTurnTaskInput } from "../chat/turnTaskProgressModel";
 import { normalizeRuntimeV2Checkpoint } from "../runtime-v2/checkpoint";
 import { deriveRuntimeV2TurnTasks } from "../runtime-v2/turnTasks";
@@ -13,6 +12,7 @@ import {
 } from "../workflowModels";
 import { isRemoteBlockVisible } from "./projector";
 import type { RemoteTurnTaskProgress } from "./protocol";
+import type { RemoteTurnTaskState } from "./turnState";
 
 type Language = "zh" | "en";
 
@@ -31,7 +31,7 @@ function legacyTasks(block: TaskBlock, language: Language): ExplicitTurnTaskInpu
 }
 
 export function createRemoteTurnTaskResolver(
-  state: AppState, language: Language, taskFlow = state.taskFlow,
+  state: RemoteTurnTaskState, language: Language, taskFlow = state.taskFlow,
 ): (page: TaskBlock[]) => Map<number, RemoteTurnTaskProgress> {
   const workspaceKey = state.currentWorkspace;
   const sessionKey = resolveSessionRuntimeKey(workspaceKey, state.currentSessionId);
