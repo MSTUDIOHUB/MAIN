@@ -151,6 +151,7 @@ test("two-phase atomic join commit preserves externally created/modified files a
   const { sha256Hex } = createTsModuleLoader()("src/lib/sha256.ts");
   fs.mkdirSync(path.join(workspace, "Assets/Core"), { recursive: true });
   const written = [];
+  let failReadback = false;
 
   const load = createTsModuleLoader({
     "../../lib/ipc": {
@@ -164,6 +165,13 @@ test("two-phase atomic join commit preserves externally created/modified files a
     },
     "../../lib/toolExecutor": {
       executeTool: async (name, args) => {
+        if (name === "replace_in_file") {
+          const full = path.join(workspace, args.path);
+          fs.writeFileSync(full, args.diff.split("=======\n")[1].split(">>>>>>> REPLACE")[0]);
+          written.push(args.path);
+          return JSON.stringify({ success: true });
+        }
+        if (name === "read_file" && failReadback && written.includes(args.path)) throw Error("readback unavailable");
         if (name === "read_file") return fs.readFileSync(path.join(workspace, args.path), "utf8");
         if (name === "write_file") {
           const full = path.join(workspace, args.path);
@@ -334,4 +342,20 @@ test("two-phase atomic join commit preserves externally created/modified files a
   assert.match(modCommit.message, /changed externally before child join/i);
   assert.equal(fs.readFileSync(path.join(workspace, "Assets/Core/M1.cs"), "utf8"), "class M1 {}\n");
   assert.equal(fs.readFileSync(path.join(workspace, "Assets/Core/M2.cs"), "utf8"), "// external edit to M2\n");
+
+  // A read error after a successful write does not prove deletion.
+  fs.writeFileSync(path.join(workspace, "Assets/Core/M2.cs"), "class M2 {}\n");
+  failReadback = true;
+  const { commitCompletedRuntimeV2ChildTransaction } = load("src/store/runtimeV2/executionSubagentJoin.ts");
+  const joined = await commitCompletedRuntimeV2ChildTransaction({
+    ports, command: { idempotencyKey: "join-3", kind: "join_subagents", run, phase: "acting", payload: {} },
+    signal: new AbortController().signal,
+    result: { job: modJob, status: "completed", evidence: [], inheritedEvidence: [],
+      summary: "prepared", stagedMutations: [m1Stage.staged, m2Stage.staged] },
+  });
+  assert.deepEqual(written, ["Assets/Core/M1.cs"], joined.summary);
+  assert.equal(joined.status, "failed");
+  assert.match(joined.summary, /Check the current contents/);
+  assert.deepEqual(joined.evidence, []);
+  assert.equal(fs.existsSync(path.join(workspace, "Assets/Core/M1.cs")), true);
 });
