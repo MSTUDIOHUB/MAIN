@@ -10,7 +10,7 @@ fn argument_pattern() -> &'static Regex {
             r#"(?i-u)(?:^|[\s\"'`(=\[\]{,:])(?P<argument>--?access[-_]?token)"#,
             r#"(?:(?:[ \t]|\\t)*=(?:[ \t]|\\t)*|(?:[ \t]|\\t)+)"#,
             r#"(?:(?:\\?\")(?P<double>[^\"\r\n]*?)\\?\"|(?:\\?')(?P<single>[^'\r\n]*?)\\?'|"#,
-            r#"(?P<plain>\[REDACTED\]|[^\s\\\"',;\]\})]+)|\\?[\"'](?P<open>[^\r\n]+))"#,
+            r#"(?P<plain>\[REDACTED\][^\s\\\"',;\]\})]*|[^\s\\\"',;\]\})]+)|\\?[\"'](?P<open>[^\r\n]+))"#,
         ))
         .expect("valid terminal argument pattern")
     })
@@ -105,6 +105,27 @@ pub fn redact(value: &str) -> Cow<'_, str> {
     }
 }
 
+/// Detect records which cannot be redacted safely line by line. Check
+/// before eviction too, since the following value may survive in the tail.
+pub fn unsafe_command_record(line: &[u8]) -> bool {
+    if line.contains(&0) {
+        return true;
+    }
+    if !line
+        .iter()
+        .any(|b| matches!(b, b':' | b'=' | b'\\' | b'-' | b'\x1b'))
+    {
+        return false;
+    }
+    static CONTINUED: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    let pattern = CONTINUED.get_or_init(|| Regex::new(concat!(
+        r#"(?i-u)-----BEGIN [^\r\n]*PRIVATE KEY-----"#,
+        r#"|(?:authorization|cookie|api[_-]?key|password|passwd|secret|token|private[_-]?key)["']?\s*[:=]\s*"#,
+        r#"(?:["']?(?:bearer|basic)?\s*|[^\r\n]*\\\s*)$"#,
+    )).expect("valid continued credential pattern"));
+    pattern.is_match(&control_pattern().replace_all(line, b"".as_slice()))
+}
+
 /// Ordinary commands can echo credentials other than Unity arguments. Match
 /// in visible text before any model window or persistent excerpt is made.
 /// Avoid rewriting terminal controls unless the record is sensitive.
@@ -113,7 +134,7 @@ pub fn redact_command(value: &str) -> String {
     let pattern = SECRET.get_or_init(|| regex::Regex::new(concat!(
         r#"(?im)(?P<label>\b(?:authorization|proxy-authorization|set-cookie|cookie|(?:[a-z0-9]+[_-])*(?:api[_-]?key|password|passwd|secret|token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key))\b["']?\s*[:=]\s*"#,
         r#"|--?(?:api[_-]?key|password|passwd|secret|token)\s+|\bBearer\s+)"#,
-        r#"(?:\[REDACTED\]|[^\r\n]+)|\b(?:sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9_]{16,}|github_pat_[a-z0-9_]{16,})\b"#,
+        r#"[^\r\n]+|\b(?:sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9_]{16,}|github_pat_[a-z0-9_]{16,})\b"#,
         r#"|[a-z][a-z0-9+.-]*://[^\s/@]+:[^\s/@]+@"#,
     )).expect("valid command credential pattern"));
     let legacy = redact(value);

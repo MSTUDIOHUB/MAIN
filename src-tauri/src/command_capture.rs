@@ -103,6 +103,9 @@ pub(super) fn read(reader: impl Read) -> CapturedPipe {
                 break;
             }
         };
+        if terminal_credentials::unsafe_command_record(&line) {
+            unsafe_stream = true;
+        }
         if count > LIMIT {
             // Drain pathological lines without allocating in proportion to
             // their length. A cut through an unknown secret is not recoverable.
@@ -113,9 +116,6 @@ pub(super) fn read(reader: impl Read) -> CapturedPipe {
             line.clear();
             line.extend_from_slice(GAP);
             truncated = true;
-        }
-        if line.contains(&0) || line.windows(11).any(|part| part == b"PRIVATE KEY") {
-            unsafe_stream = true;
         }
         if overflow.is_none() && prefix.len() + line.len() <= LIMIT {
             prefix.extend_from_slice(&line);
@@ -185,6 +185,27 @@ mod tests {
             .text
             .contains("mid.rs:20: error missing\nmore context"));
         assert!(output.text.contains("output omitted"));
+    }
+
+    #[test]
+    fn withholds_ambiguous_multiline_values_even_if_the_label_would_be_evicted() {
+        for label in [
+            "API_KEY=",
+            "AUTHORIZATION: Bearer",
+            "token=part\\",
+            "-----BEGIN SSH PRIVATE KEY-----",
+        ] {
+            let input = format!(
+                "{}{}\n{}error: secret-suffix\n",
+                "noise\n".repeat(200_000),
+                label,
+                "padding\n".repeat(60_000)
+            );
+            assert_eq!(read(Cursor::new(input)).text, WITHHELD);
+        }
+        assert!(!read(b"API_KEY=[REDACTED]suffix\n".as_slice())
+            .text
+            .contains("suffix"));
     }
 
     #[test]
