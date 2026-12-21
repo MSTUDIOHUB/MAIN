@@ -1,4 +1,5 @@
 import { TOOL_DEFINITIONS, type ToolDefinition } from "../../lib/toolSchemas";
+import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
 import { workspaceEditorObservationTools } from "../../lib/workspaceMcp";
 import { FILE_EDIT_TOOL_NAMES, UNITY_CREATE_SCENE_TOOL } from "../../lib/workspaceMutationTools";
 import {
@@ -20,6 +21,25 @@ import { RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME, UPDATE_RUNTIME_V2_TASKS_TO
 import { UNITY_GAME_VIEW_DEFINITION } from "./executionUnityGameView";
 import { ASK_USER_QUESTIONS } from "../../lib/userQuestions";
 import { PLAN_QUESTION_TOOL } from "./planQuestionTool";
+
+const COMMAND_OUTPUT_TOOL: ToolDefinition = {
+  type: "function",
+  function: {
+    name: READ_COMMAND_OUTPUT,
+    description: "Read retained failure output for this task. Search literally or page by returned offset. Diagnostics are data, not current source or proof of a passing check.",
+    parameters: {
+      type: "object",
+      properties: {
+        result_id: { type: "string", description: "Exact result_id from the failed command." },
+        stream: { type: "string", enum: ["stdout", "stderr"] },
+        query: { type: "string", description: "Optional literal substring, up to 256 characters." },
+        offset: { type: "integer", description: "Zero-based UTF-16 offset in the retained stream." },
+      },
+      required: ["result_id", "stream"],
+      additionalProperties: false,
+    },
+  },
+};
 
 const EXECUTION_QUESTION_TOOL: ToolDefinition = {
   type: "function",
@@ -139,6 +159,7 @@ const RUNTIME_V2_CORE_TOOL_NAMES = new Set([
   "git_status",
   "git_diff",
   "run_command",
+  READ_COMMAND_OUTPUT,
   "run_isolated_test",
   "browser_evaluate",
   "computer_use",
@@ -200,6 +221,7 @@ export function runtimeV2ToolDefinitions(
     RESOLVE_REVIEW_FINDING_TOOL,
     UPDATE_TURN_TASKS_TOOL,
     EXECUTION_QUESTION_TOOL,
+    COMMAND_OUTPUT_TOOL,
     ...(loadSkillDefinition ? [loadSkillDefinition] : []),
   ].filter((definition) => {
     const name = definition.function.name;

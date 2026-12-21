@@ -61,7 +61,7 @@ export function restoreRuntimeV2ExecutionHistory(live: RuntimeV2LiveExecutionSta
     // The Skill-specific restorer validates the exact typed body and unwraps
     // Plan's evidence prefix. A generic result would shadow that pair.
     if (command?.payload.toolName === "load_skill") return [];
-    const content = event.type === "tool.completed" ? event.modelContent : undefined;
+    const content = event.modelContent;
     if (!approval || event.sequence >= approval.sequence) {
       return [[id, content || event.presentation?.message || "Tool completed without a model receipt."] as const];
     }

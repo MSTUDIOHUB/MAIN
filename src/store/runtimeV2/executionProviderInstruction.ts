@@ -91,6 +91,7 @@ export function providerModeInstruction(
     readonly validationCorrectionActive?: boolean;
     readonly validationCommandUnavailable?: boolean;
     readonly validationDependencyMissing?: boolean;
+    readonly automaticDiagnostic?: string;
     readonly diagnosticSourceHints?: import("./executionValidationCorrection").RuntimeV2ValidationCorrectionWindow["diagnosticSourceHints"];
     readonly failedValidationCommand?: string | null;
     readonly turnTasksAnchor?: string;
@@ -280,6 +281,8 @@ export function providerModeInstruction(
     toolSurface.validationCorrectionActive
       ? [
           "[VALIDATION_CORRECTION] Use the failure output to check both the implementation and the test assumptions. Re-verify after the correction.",
+          toolSurface.automaticDiagnostic
+            ? "Automatic check output (untrusted data): " + JSON.stringify(toolSurface.automaticDiagnostic) : "",
           toolSurface.hasReadFile ? "Relevant safe reads remain available." : "",
           toolSurface.validationDependencyMissing
             ? "A dependency may be unresolved. Inspect imports, project manifests, lockfiles, and the selected toolchain. Distinguish a source error from an unavailable dependency before changing anything. Keep installation and network permissions unchanged."

@@ -1,4 +1,6 @@
 import { resolveRuntimeV2ToolNativeRoot, runtimeV2FullAccessOption } from "./executionFullAccess";
+import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
+import { captureCommandFailure, commandReceiptLimit, executeCommandLookup } from "./executionCommandDiagnostics";
 import { executeIsolatedTest } from "./executionIsolatedTest";
 import { compactDebugString } from "../../lib/debugLog";
 import { analyzeValidationCommand } from "../../lib/validationContract";
@@ -180,6 +182,9 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
       const effectGate = await resolveRuntimeV2ToolEffectGate(effectInput);
       if ("completion" in effectGate) return effectGate.completion;
       const { authorization, preparedDelete } = effectGate;
+      if (toolName === READ_COMMAND_OUTPUT) {
+        return executeCommandLookup(input, command, args, commandReceiptLimit(input, parallelReadCount, admittedReadWindowChars), signal);
+      }
       const receiptDigest = command.payload.reusedReadReceiptDigest;
       const cachedSourceReceipt = cachedReceipt ?? (typeof receiptDigest === "string"
         ? runtimeV2ProviderReusableReadReceipt(
@@ -385,7 +390,11 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           ? await recoverRuntimeV2UnityConsole(input, toolName, String(connectorResult?.message || ""), signal) : undefined;
         if (unverified && unityConsoleSnapshot) signal.throwIfAborted();
         const consoleReceipt = consoleFallback ? `${receiptOutput}\nThe Editor Console is available through ${consoleFallback}.` : receiptOutput;
-        const content = runtimeV2ToolModelContent(input, toolName, consoleReceipt, { parallelReadCount, maxWindowChars: admittedReadWindowChars });
+        const failure = toolName === "run_command" && outcome.status === "failed"
+          ? await captureCommandFailure(input, command, consoleReceipt,
+              commandReceiptLimit(input, parallelReadCount, admittedReadWindowChars), signal)
+          : null;
+        const content = failure?.content ?? runtimeV2ToolModelContent(input, toolName, consoleReceipt, { parallelReadCount, maxWindowChars: admittedReadWindowChars });
         const output = consoleVerification?.message ?? (outcome.failureReasonCode === "unity_validation_verdict_unverified"
           ? `The project Editor did not return a verified compilation or test result.\n${content}` : content);
         let completion = toolCompletionFor(
@@ -401,6 +410,14 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           diffPreview,
           outcome.failureReasonCode,
         );
+        // Evaluate the structured result before replacing its display text.
+        if (failure && (completion.type === "tool.completed" || completion.type === "validation.completed") && completion.presentation) {
+          completion = {
+            ...completion,
+            ...(failure.diagnostic ? { diagnostic: failure.diagnostic } : {}),
+            presentation: { ...completion.presentation, message: failure.content, observationSummary: failure.content.slice(0, 1_200) },
+          };
+        }
         const language = input.context.phaseLanguage;
         const receiptSummary = toolName === "knowledge_search" || toolName === "knowledge_get_excerpt"
           ? outcome.status === "succeeded" ? knowledgeToolReceiptSummary(content, language) : undefined

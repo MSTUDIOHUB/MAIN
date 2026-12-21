@@ -56,9 +56,13 @@ export function withRuntimeV2ModelReceipt(input: RuntimeV2ExecutionPortsInput, p
       throw new Error("RUNTIME_V2_CHAT_EFFECT_SURFACE_DENIED");
     }
     const event = await port.execute(request);
-    if (event.type !== "tool.completed" || event.modelContent !== undefined) return event;
+    if ((event.type !== "tool.completed" && event.type !== "validation.completed") || event.modelContent !== undefined) return event;
     const callId = String(request.command.payload.toolCallId || "");
+    // Automatic validators have no assistant tool call to pair with.
+    if (event.type === "validation.completed" && (!callId || !event.diagnostic)) return event;
     const message = [...input.live.messages].reverse().find((item) => item.role === "tool" && item.tool_call_id === callId);
+    if (event.type === "validation.completed") return typeof message?.content === "string"
+      ? { ...event, modelContent: message.content } : event;
     return { ...event, modelContent: typeof message?.content === "string" ? message.content : JSON.stringify({ status: event.status, presentation: event.presentation }) };
   } };
 }

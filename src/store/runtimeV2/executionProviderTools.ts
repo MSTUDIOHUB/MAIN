@@ -1,3 +1,5 @@
+import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
+import { hasCommandDiagnostics } from "./executionCommandDiagnostics";
 import { runtimeV2FullAccess } from "./executionFullAccess";
 import { isGlobalFileTool } from "../../lib/workspaceToolScope";
 import { isChatContext, runtimeV2ChatToolNames } from "./readOnlyPolicy";
@@ -269,6 +271,8 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       (aggregate?.strategy === "execute" || aggregate?.workPlan?.status === "approved");
     if (name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) return mode === "execute" || mode === "validate";
     if (name === UNITY_CREATE_SCENE_TOOL) return unitySceneApproved === true;
+    if (name === READ_COMMAND_OUTPUT) return (mode === "execute" || mode === "validate") && hasWorkspace &&
+      hasCommandDiagnostics(input.ports, input.command, aggregate);
     if (name === "run_isolated_test") return hasWorkspace && aggregate?.strategy === "execute";
     if (name === RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME) return hasCompletedReviewSubagent;
     if (name === RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME || name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) {
@@ -307,7 +311,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
   const selected = input.discovery ? executeCandidates : filterToCoreAndUnlockedTools(executeCandidates, {
     sessionKey,
     prompt: objectiveText,
-    alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, ...planTools,
+    alwaysInclude: new Set([...collaboration, UPDATE_RUNTIME_V2_TASKS_TOOL_NAME, READ_COMMAND_OUTPUT, ...planTools,
       ...(contract ? [RECORD_RUNTIME_V2_EXECUTION_CONTRACT_TOOL_NAME] : []),
       ...(hasCompletedReviewSubagent ? [RESOLVE_RUNTIME_V2_REVIEW_FINDING_TOOL_NAME] : []),
       ...globalNetworkTools, ...activeKnowledgeTools,

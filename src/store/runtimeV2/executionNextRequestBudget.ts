@@ -243,6 +243,7 @@ export function prepareRuntimeV2DecisionInstruction(
         executionContractPendingTargets: executionContractAdvance.pendingTargets,
         validationCorrectionActive: validationCorrection.active,
         validationDependencyMissing: validationCorrection.validationDependencyMissing,
+        automaticDiagnostic: validationCorrection.automaticDiagnostic,
         diagnosticSourceHints: validationCorrection.diagnosticSourceHints,
         validationCommandUnavailable: validationCorrection.validationCommandUnavailable,
         failedValidationCommand: validationCorrection.failedValidationCommand,

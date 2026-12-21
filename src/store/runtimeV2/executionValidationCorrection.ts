@@ -15,6 +15,7 @@ export interface RuntimeV2ValidationCorrectionWindow {
    * not invent a source-read loop. */
   readonly validationCommandUnavailable: boolean;
   readonly validationDependencyMissing?: true;
+  readonly automaticDiagnostic?: string;
   readonly failedValidationCommand: string | null;
   readonly diagnosticSourceHints: readonly {
     readonly target: string;
@@ -100,7 +101,10 @@ export function deriveRuntimeV2ValidationCorrectionWindow(
     const unavailable = !!command && failure.failureKind === "execution_failed" && validationRunnerUnavailable(message);
     const dependency = !unavailable && validationDependencyMissing(message);
     const hints = unavailable ? [] : diagnosticSourceHints(message, aggregate.turn?.workspaceKey, getShellToolCwd(args ?? {}));
-    return { failure, command, unavailable, dependency, hints };
+    const scheduled = commands.get(failure.idempotencyKey);
+    const automatic = scheduled?.kind === "execute_validation" &&
+      scheduled.payload.toolName === "run_command" && !scheduled.payload.toolCallId;
+    return { failure, command, unavailable, dependency, hints, automatic };
   });
   const selected = candidates.find(item => item.hints.length && !item.dependency)
     ?? candidates.find(item => !item.unavailable) ?? candidates[0];
@@ -112,5 +116,7 @@ export function deriveRuntimeV2ValidationCorrectionWindow(
     ...(selected.dependency ? { validationDependencyMissing: true } : {}),
     failedValidationCommand: selected.command,
     diagnosticSourceHints: selected.hints,
+    ...(selected.automatic && selected.failure.presentation?.message
+      ? { automaticDiagnostic: selected.failure.presentation.message.slice(0, 1600) } : {}),
   };
 }

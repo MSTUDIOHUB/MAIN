@@ -397,6 +397,17 @@ export interface HookCommandOutput {
   timedOut: boolean;
 }
 
+// Only trusted execution adapters construct these owners. Neither IPC accepts a path to a log.
+export function storeCommandDiagnostic(workspace: string, owner: import("./commandDiagnostics").CommandDiagnosticOwner,
+  body: import("./commandDiagnostics").CommandStreams) {
+  return invoke<void>("store_command_diagnostic", { workspace, owner, body });
+}
+
+export function readCommandDiagnostic(workspace: string, owner: import("./commandDiagnostics").CommandDiagnosticOwner,
+  stream: keyof import("./commandDiagnostics").CommandStreams, fullAccess: boolean) {
+  return invoke<string>("read_command_diagnostic", { workspace, owner, stream, fullAccess });
+}
+
 export interface TerminalCommandOutput {
   command: string;
   stdout: string;

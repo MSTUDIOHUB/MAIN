@@ -1,3 +1,4 @@
+import { READ_COMMAND_OUTPUT } from "../commandDiagnostics";
 import { extractReadFileWindowMetadata, recordReadWindowCoverage } from "../readFileWindow";
 import type { TurnAggregateV1 } from "./aggregate";
 import { scheduledCommandsByKey } from "./executionContract";
@@ -30,6 +31,12 @@ export function runtimeV2NovelExecutionObservationSequences(state: TurnAggregate
     if ("run" in event && event.run.runId !== state.run?.identity.runId) continue;
     if (event.type === "tool.completed" && (event.receiptOrigin === "replayed" ||
         commands.get(event.idempotencyKey)?.payload.toolName === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME)) continue;
+    if (event.type === "tool.completed" && event.presentation?.toolName === READ_COMMAND_OUTPUT) {
+      // IDs, offsets and queries carry no novelty. Only the actual returned data does.
+      if (event.status === "succeeded" && event.diagnosticVersion &&
+          remember("diagnostic:" + event.diagnosticVersion, event.sequence)) discoveryOpen = false;
+      continue;
+    }
     if (isIsolatedTestAttempt(event)) {
       const test = event.isolatedTest;
       if (remember(JSON.stringify(["local", test.sources, test.outcome, test.exitCode, test.expectedOutputDigest,
