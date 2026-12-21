@@ -233,7 +233,7 @@ export function renderRuntimeV2AcceptanceSection(
     } else if (auto.requiredCount > 0) {
       lines.push(
         zh
-          ? `- 最新修改后的自动验证：必选检查 ${auto.passedRequiredCount}/${auto.requiredCount} 通过（当前边界通过 ${auto.currentPassedCount} 次，未通过 ${auto.currentFailedCount} 次，累计执行 ${auto.totalCount} 次）。`
+          ? `- 最新修改后的自动验证：必选检查 ${auto.passedRequiredCount}/${auto.requiredCount} 通过（当前版本通过 ${auto.currentPassedCount} 次，未通过 ${auto.currentFailedCount} 次，各项检查累计执行 ${auto.totalCount} 次）。`
           : `- Automated checks after latest change: ${auto.passedRequiredCount}/${auto.requiredCount} required passed (${auto.currentPassedCount} passed, ${auto.currentFailedCount} failed at current boundary; ${auto.totalCount} total runs).`,
       );
     } else {
@@ -282,7 +282,15 @@ export function renderRuntimeV2AcceptanceSection(
         ? (zh ? "本轮未要求真实桌面验证" : "Real desktop validation was not requested")
         : playModeIssueDescription(check.reasonCode, zh) || describeWorkspaceToolFailure(check.reasonCode, language)?.cardMessage || check.detail;
       const detail = reason?.trim().replace(/\s+/g, " ").slice(0, 400);
-      return `  - ${decodeSkillDraft(check.expectedOutcome).text.replace(/\s+/g, " ")} · ${statuses[check.status]}${detail ? ` · ${detail}` : ""}`;
+      const expected = decodeSkillDraft(check.expectedOutcome).text.replace(/\s+/g, " ");
+      const actual = check.executed;
+      if (actual) {
+        const name = actual.kind === "files" ? (zh ? "文件内容检查" : "File assertions")
+          : actual.name ? markdownCode(actual.name) : (zh ? "命令检查" : "Command check");
+        const exit = actual.kind === "command" && actual.exitedZero ? (zh ? " 退出码 0" : " exit code 0") : "";
+        return `  - ${name}${exit} · ${statuses[check.status]} · ${zh ? "预期" : "Expected"} ${expected}`;
+      }
+      return `  - ${expected} · ${statuses[check.status]}${detail ? ` · ${detail}` : ""}`;
     });
     lines.push(`${zh ? "- 当前契约验收清单" : "- Current contract checks"}\n${checks.join("\n")}`);
   }

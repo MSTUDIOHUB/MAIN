@@ -74,6 +74,9 @@ export interface RuntimeV2TerminalManualCheckFact {
 
 interface RuntimeV2TerminalContractCheckFact {
   readonly expectedOutcome: string;
+  readonly executed?: { readonly kind: "files" } | {
+    readonly kind: "command"; readonly name?: string; readonly exitedZero: boolean;
+  };
   readonly status: "passed" | "failed" | "not_executed" | "unverified";
   readonly reasonCode?: string;
   readonly detail?: string;
@@ -359,8 +362,24 @@ export function deriveRuntimeV2TerminalAcceptanceCore(
           : !contractCoverage.missingValidationIndexes.includes(index) ? "passed"
           : attempt && isRuntimeV2ValidationAttempt(attempt) ? (attempt.passed ? "unverified" : "failed")
           : "not_executed";
+        // Expected outcomes are authored by the model. Label the actual
+        // current receipt separately. Never promote arbitrary arguments,
+        // inline code, or stdout into the trusted conclusion summary.
+        let executed: RuntimeV2TerminalContractCheckFact["executed"];
+        if (status === "passed" && attempt?.passed && isRuntimeV2ValidationAttempt(attempt)) {
+          const receipt = attempt.presentation;
+          if (check.fileAssertions && receipt?.toolName === "assert_workspace_files") {
+            executed = { kind: "files" };
+          } else if (check.command && receipt?.toolName === "run_command") {
+            const name = receipt.target === check.command &&
+              /^(?:[a-z][\w.-]{0,30} )?(?:run )?(?:test|check|lint|typecheck|build)$/i.test(check.command)
+              ? check.command : undefined;
+            executed = { kind: "command", name, exitedZero: /^exitCode: 0(?:\r?\n|$)/.test(receipt.message || "") };
+          }
+        }
         return {
           expectedOutcome: check.expectedOutcome,
+          ...(executed && { executed }),
           status,
           ...(status !== "passed" && {
             reasonCode: desktopNotRequested ? "desktop_validation_not_requested" : attempt?.failureReasonCode,

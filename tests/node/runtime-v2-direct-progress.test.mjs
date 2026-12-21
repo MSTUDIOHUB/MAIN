@@ -825,6 +825,43 @@ test("an uncommitted companion target still requires a correction after a failed
   assert.equal(load("src/lib/runtime-v2/unityCompilation.ts").unityErrorsOutsideDirectTargets(f.state), false);
 });
 
+test("conclusion and user receipt separate the executed command from expected results and file checks", () => {
+  const f = start();
+  const path = "src/quota.js";
+  f.contract([path], [
+    { kind: "finite_command", command: "npm test", cwd: ".", expected_outcome: "Underlying script checks source" },
+    { kind: "assertion", file_assertions: [{ path, operator: "contains", text: "quota" }], expected_outcome: "Quota present" },
+  ]);
+  f.edit(path, hash("c"));
+  f.emit("phase.changed", { phase: "validating", reason: "mutation_committed" });
+  const render = (state, language = "en") => runtime.renderRuntimeV2AcceptanceSection(
+    runtime.deriveRuntimeV2TerminalAcceptanceFacts(state), language);
+  assert.doesNotMatch(render(f.state), /exit code 0/i, "unrun plan slots supply no receipt");
+  for (const toolName of ["run_command", "assert_workspace_files"]) {
+    const [command] = runtime.decideNextCommands(f.state);
+    assert.equal(command.payload.toolName, toolName);
+    f.emit("command.scheduled", { command });
+    const authority = command.payload.validationAuthority;
+    f.emit("validation.completed", {
+      idempotencyKey: command.idempotencyKey, passed: true, authority,
+      ...runtime.deriveRuntimeV2ValidationBoundary(f.state, authority.targetPaths),
+      evidence: [{ id: toolName, kind: "validation", target: toolName, version: "passed" }],
+      presentation: { toolName, target: toolName === "run_command" ? "npm test" : "Quota present",
+        message: toolName === "run_command" ? "exitCode: 0\nnpm notice run node --check src/quota.js\nPRIVATE_LOG" : "matched" },
+    });
+  }
+  const state = runtime.replayRuntimeV2Events(f.state.events);
+  const { buildCompactRuntimeV2ConcludeConversation } = load("src/store/runtimeV2/executionConcludeContext.ts");
+  const anchor = buildCompactRuntimeV2ConcludeConversation({ messages: [], aggregate: state, language: "zh" }).at(-1).content;
+  assert.match(anchor, /`npm test`.*退出码 0.*通过/);
+  assert.match(anchor, /文件内容检查.*通过/);
+  assert.doesNotMatch(anchor, /PRIVATE_LOG|node --check/);
+  assert.match(render(state), /`npm test`.*exit code 0.*Passed/);
+  assert.match(render(state), /File assertions.*Passed/);
+  f.edit(path, hash("d"), hash("c"));
+  assert.doesNotMatch(render(f.state), /exit code 0/i, "an earlier pass is not evidence for a new version");
+});
+
 function staticReview() {
   const f = start();
   f.contract(targets, staticChecks);
