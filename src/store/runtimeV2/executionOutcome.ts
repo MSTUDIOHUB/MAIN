@@ -228,8 +228,11 @@ function deferredContractValidation(aggregate: TurnAggregateV1, language: "en" |
 function directCompilerHandoff(aggregate: TurnAggregateV1, english: boolean, draft: string) {
   const eligible = compilerHandoffStatus(aggregate);
   if (!eligible) return;
-  const { fragment, delivered } = eligible;
-  const resultReason = fragment
+  const { fragment, restricted, delivered } = eligible;
+  const resultReason = restricted
+    ? english ? "This task excludes running commands. The C# compiler did not run. Compilation and runtime behavior remain unverified."
+      : "本轮要求不运行命令，未执行 C# 编译。编译结果和运行行为仍待验证。"
+    : fragment
     ? english ? "Unity compilation and tests require a complete project. This workspace contains Unity source without a bound project."
       : "当前工作区只有 Unity 源码，缺少已绑定的完整工程，无法运行 Unity 编译和测试。"
     : english ? "The .NET compiler could not check the current changes because a prerequisite is missing."

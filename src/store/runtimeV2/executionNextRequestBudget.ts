@@ -142,7 +142,11 @@ export function prepareRuntimeV2DecisionInstruction(
   const documentReadback = direct && !checked ? runtimeV2DocumentReadback(aggregate) : null;
   const pending = checked && !canReportValidation ? runtimeV2PostValidationActions(aggregate).unsettled : undefined;
   const tool = pending?.presentation?.toolName;
-  const validationOutcome = input.canReportPartial
+  const validationOutcome = input.canReportPartial && aggregate?.objective.capabilityRestrictions?.includes("command")
+    ? input.phaseLanguage === "zh"
+      ? "本轮限制了命令执行。完成授权内可行的检查后，可以直接说明改动、已核对内容和余下的验证方法。未执行的检查保持未验证。"
+      : "Commands are restricted. After feasible authorized checks, you may report changes, actual coverage and remaining verification steps. Keep unrun checks unverified."
+    : input.canReportPartial
     ? input.phaseLanguage === "zh"
       ? "编译前提缺失。完成剩余需求和可行的检查后，可以直接交付部分结果。说明实际改动、验证范围、未验证项和人工验证方法。局部测试不能解决项目编译阻塞。"
       : "Compilation prerequisites are missing. Finish outstanding work and feasible checks, then report partial results, actual coverage, gaps and manual checks. Local probes cannot resolve the project compilation gap."

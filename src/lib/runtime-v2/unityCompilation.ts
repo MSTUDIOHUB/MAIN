@@ -387,6 +387,18 @@ export function currentCSharpPrerequisite(aggregate: TurnAggregateV1) {
       payload?.runtimeOwnedCSharpBaseline && event.status === "succeeded") return receipt;
 }
 
+/** An admitted command restriction and a current runtime check together
+ * explain why the compiler could not run. Preserve its unverified status. */
+export function restrictedCSharpCheck(aggregate: TurnAggregateV1) {
+  if (!aggregate.objective.capabilityRestrictions?.includes("command")) return;
+  const receipt = deriveUnityCompilation(aggregate)?.receipt;
+  if (receipt?.result.status !== "unavailable" || receipt.result.source !== "dotnet_roslyn" ||
+      !receipt.result.message?.startsWith("DOTNET_PERMISSION_REQUIRED:")) return;
+  const event = aggregate.events.find(item => item.sequence === receipt.sequence);
+  if (event?.type === "tool.completed" && event.status === "failed" && event.receiptOrigin !== "replayed" &&
+      scheduledCommandsByKey(aggregate).get(event.idempotencyKey)?.payload.runtimeOwnedUnityCompile === true) return receipt;
+}
+
 export function deriveUnityShaderImport(aggregate: TurnAggregateV1 | null) {
   return deriveUnityEditorChecks(aggregate)[1];
 }
@@ -762,7 +774,6 @@ export function directUnityFailureForReport(state: TurnAggregateV1) {
 export function requiresUnityCorrection(state: TurnAggregateV1): boolean {
   return unresolvedUnityEditorCheck(state)?.result.status === "failed" && !unityErrorsOutsideDirectTargets(state);
 }
-
 
 export function retryableUnityEditorCheck(aggregate: TurnAggregateV1) {
   const receipt = unresolvedUnityEditorCheck(aggregate);
