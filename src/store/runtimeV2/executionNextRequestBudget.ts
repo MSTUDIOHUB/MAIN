@@ -142,7 +142,11 @@ export function prepareRuntimeV2DecisionInstruction(
   const documentReadback = direct && !checked ? runtimeV2DocumentReadback(aggregate) : null;
   const pending = checked && !canReportValidation ? runtimeV2PostValidationActions(aggregate).unsettled : undefined;
   const tool = pending?.presentation?.toolName;
-  const validationOutcome = input.canReportPartial && aggregate?.objective.capabilityRestrictions?.includes("command")
+  const validationOutcome = input.canReportPartial && commandOperation
+    ? input.phaseLanguage === "zh"
+      ? "指定命令已返回非零退出码。可按需查询本次实际输出，信息足够后直接报告结果、失败原因和未知项。遵守用户对运行次数及修改范围的限制。"
+      : "The requested command returned a non-zero exit code. Inspect its actual output as needed, then report the result, failure and unknowns. Respect the requested run count and scope."
+    : input.canReportPartial && aggregate?.objective.capabilityRestrictions?.includes("command")
     ? input.phaseLanguage === "zh"
       ? "本轮限制了命令执行。完成授权内可行的检查后，可以直接说明改动、已核对内容和余下的验证方法。未执行的检查保持未验证。"
       : "Commands are restricted. After feasible authorized checks, you may report changes, actual coverage and remaining verification steps. Keep unrun checks unverified."
@@ -251,7 +255,7 @@ export function prepareRuntimeV2DecisionInstruction(
         executionContract: validationCorrection.active ? null : executionContract,
         executionContractAdvanceRequired: executionContractAdvance.required,
         executionContractPendingTargets: executionContractAdvance.pendingTargets,
-        validationCorrectionActive: validationCorrection.active,
+        validationCorrectionActive: validationCorrection.active && !(input.canReportPartial && commandOperation),
         validationDependencyMissing: validationCorrection.validationDependencyMissing,
         automaticDiagnostic: validationCorrection.automaticDiagnostic,
         diagnosticSourceHints: validationCorrection.diagnosticSourceHints,

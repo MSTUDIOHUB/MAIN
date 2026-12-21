@@ -19,7 +19,7 @@ import {
 } from "../../lib/runtime-v2";
 import { sanitizeAssistantDisplayContent } from "../../lib/sanitize";
 import { compilerHandoffStatus } from "./executionCompilerHandoff";
-import { runtimeV2CommandToolAvailable, unresolvedRuntimeV2WebAnswer } from "../../lib/runtime-v2/completion";
+import { runtimeV2CommandFailureForReport, runtimeV2CommandToolAvailable, unresolvedRuntimeV2WebAnswer } from "../../lib/runtime-v2/completion";
 import { isWorkspaceMutationToolName } from "../../lib/workspaceMutationTools";
 import { currentCSharpPrerequisite, deriveUnityCompilation, deriveUnityShaderImport, directUnityFailureForReport, requiresUnityCorrection, retryableUnityEditorCheck, unresolvedUnityEditorCheck, unityCompilationMessage, unityCompilerLocation } from "../../lib/runtime-v2/unityCompilation";
 import { isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorDiagnosticScope } from "../../lib/runtime-v2/editorConsoleEvidence";
@@ -118,6 +118,15 @@ export function runtimeV2ExecuteTerminalDecision(input: {
       ? "The shell cannot enforce all the restrictions in this request. I left the command unexecuted."
       : "通用命令工具无法保证遵守本轮的全部限制，指定的命令未执行。";
     return { resultKind: "blocked", resultReason: reason, finalMarkdown: reason };
+  }
+  if (!signal.aborted && runtimeV2CommandFailureForReport(aggregate)) {
+    const report = sanitizeAssistantDisplayContent(latestRuntimeV2Answer(aggregate)).trim();
+    if (report) {
+      const reason = input.language === "en"
+        ? "The requested command returned a non-zero exit code. The check failed."
+        : "指定命令已执行，返回非零退出码，检查未通过。";
+      return { resultKind: "partial", resultReason: reason, finalMarkdown: "> " + reason + "\n\n" + report };
+    }
   }
   const deferred = !signal.aborted && deferredContractValidation(aggregate, input.language);
   if (deferred) return deferred;

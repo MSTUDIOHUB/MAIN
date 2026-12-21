@@ -4,6 +4,7 @@ import { RuntimeContextBudgetExceededError } from "../../lib/runtimeContextBudge
 import { runtimeV2FullAccess } from "./executionFullAccess";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
 import { compilerHandoffStatus } from "./executionCompilerHandoff";
+import { runtimeV2CommandFailureForReport } from "../../lib/runtime-v2/completion";
 import { createTerminalCredentialProjection, projectTerminalCredentialModelMessages } from "../../lib/terminalCredentialHistory";
 import { boundReadOnlyHistory } from "./readOnlyHistory";
 import { beginCapsuleModelActivity } from "../../lib/capsuleLiveActivity";
@@ -260,7 +261,8 @@ async function performRuntimeV2ProviderRequest(
   // Allow a report without forcing one more tool. Keep normal acceptance
   // closed until the runner checks the response against the latest ledger.
   const canReportPartial = !!(executing && !canConcludeWithProse && aggregate && !editorRepair &&
-    compilerHandoffStatus(aggregate, true)?.delivered && !projectFiniteValidationCommands(input.ports, aggregate).length);
+    (runtimeV2CommandFailureForReport(aggregate) ||
+      compilerHandoffStatus(aggregate, true)?.delivered && !projectFiniteValidationCommands(input.ports, aggregate).length));
   const canReportValidation = executing && (canConcludeWithProse || canReportPartial);
   const structuredActionRequired = !readOnly && !canReportValidation && (
     trailingRepetitionFeedback ||

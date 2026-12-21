@@ -28,6 +28,7 @@ import { analyzeValidationCommand, normalizeValidationWorkspaceCwd } from "../va
 import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
 import { effectiveRuntimeV2CompletionRequirement } from "./completionRequirement";
+import { uncertainEffects } from "./effectDispatch";
 import { normalizedEvidenceUrl } from "./readOnlyProgress";
 import { runtimeV2PendingGuidance } from "./guidance";
 import { canReviewStaticUnityChanges, directUnityFailureForReport, requiresUnityCorrection } from "./unityCompilation";
@@ -278,6 +279,39 @@ function standaloneOperation(aggregate: TurnAggregateV1): boolean {
     summarizeRuntimeV2ExecuteEvidence(aggregate, {
       isMutationToolName: isWorkspaceMutationToolName,
     }).mutationCount === 0;
+}
+
+/** A requested run can produce an unsuccessful observation. Offer the
+ * parent a partial report without satisfying the success predicate or
+ * turning a request for the output into authorization to repair the project. */
+export function runtimeV2CommandFailureForReport(aggregate: TurnAggregateV1) {
+  const request = aggregate.objective.completionRequirement;
+  if (request?.kind !== "requested_operation" || request.channel !== "command" ||
+      aggregate.run?.status !== "running" || aggregate.recovery.exhausted ||
+      aggregate.objective.desktopValidationRequested || runtimeV2PendingGuidance(aggregate) ||
+      uncertainEffects(aggregate).length || !standaloneOperation(aggregate) || pendingTurnTaskTargets(aggregate).length ||
+      deriveRuntimeV2ReviewDispositionLedger(aggregate).pendingBlockingCount) return;
+  const commands = scheduledCommandsByKey(aggregate);
+  for (let i = aggregate.events.length - 1; i >= 0; i--) {
+    const event = aggregate.events[i]!;
+    if (event.type !== "validation.completed" && event.type !== "tool.completed") continue;
+    if (event.run.runId !== aggregate.run.identity.runId || event.run.attemptId !== aggregate.run.identity.attemptId) return;
+    const command = commands.get(event.idempotencyKey);
+    const name = String(command?.payload.toolName ?? "");
+    if (isRuntimeV2ReadOnlyToolName(name) || name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME) continue;
+    // A newer operation supersedes the earlier result. A denial, timeout,
+    // replay or syntactically valid tool call alone does not show an exit.
+    const args = command?.payload.arguments as Record<string, unknown> | undefined;
+    if (name !== "run_command" || !command?.payload.toolCallId || typeof args?.command !== "string" ||
+        !args.command.trim() || event.failureKind !== "execution_failed" || event.failureReasonCode !== "command_exit_nonzero" ||
+        !matchedRequestedOperation(request, name, args, undefined, aggregate.turn.workspaceKey)) return;
+    if (event.type === "validation.completed") {
+      if (command.kind === "execute_validation" && !event.passed && isRuntimeV2ValidationAttempt(event) &&
+          event.evidence.some(item => item.kind === "validation" && item.version)) return event;
+    } else if (command.kind === "execute_tool" && event.status === "failed" &&
+        event.receiptOrigin !== "replayed" && event.diagnosticVersion) return event;
+    return;
+  }
 }
 
 /** Keep an answer grounded in a fallback source without claiming a missing
