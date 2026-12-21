@@ -1,4 +1,13 @@
-import type { RuntimeV2TerminalAcceptanceFacts, RuntimeV2TerminalUnityCheckFact, VerificationStatus } from "./terminalAcceptanceCore";
+import type { RuntimeV2TerminalAcceptanceCore, RuntimeV2TerminalAcceptanceFacts, RuntimeV2TerminalUnityCheckFact, VerificationStatus } from "./terminalAcceptanceCore";
+
+/** An inventory probe describes a capability. Surface it only for a
+ * relevant requirement or an actual verification obstacle. */
+export function unityEditorRouteRelevant(facts: RuntimeV2TerminalAcceptanceCore): boolean {
+  if (facts.editorExcluded) return false;
+  if (facts.editorRequired || (facts.playModeRequired && facts.playModeStatus !== "passed")) return true;
+  return facts.unityChecks.some(check => check.editorIssue || check.status === "unavailable" ||
+    check.status === "deferred_closed" || check.status === "project_fragment");
+}
 
 function staticIssue(message: string, zh: boolean, gap?: RuntimeV2TerminalUnityCheckFact["missingPackage"]) {
   switch (message.split(":", 1)[0]) {
@@ -99,7 +108,8 @@ export function unityVerificationGuidance(
     : check?.editorIssue === "unity_editor_closed" && !connected
       ? (zh ? "请用项目指定的 Unity 版本打开工程，等待编译完成后复查 Console。" : "Open the project in its specified Unity version and recheck the Console after compilation.")
       : (zh ? "请在此项目的 Editor 中确认最新脚本的编译结果。" : "Check the latest scripts’ compilation result in this project's Editor.");
-  const route = check && !facts.consoleObservation && (editor === "not_run" || editor === "unverified") ? editorRoute(check, zh) : "";
+  const route = check && !facts.consoleObservation && (editor === "not_run" || editor === "unverified") && unityEditorRouteRelevant(facts)
+    ? editorRoute(check, zh) : "";
   const editorReason = excluded ? (zh ? "本轮按要求跳过 Editor 验证。" : "Editor checks were excluded for this request.")
     : editor === "failed" ? (zh ? "Editor 检查未通过。" : "The Editor check failed.")
     : editor === "unverified" || needed && editor === "not_run" ? (zh ? "尚未取得当前版本的 Editor 编译结果。" : "No confirmed Editor compilation result for this revision.")

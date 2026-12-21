@@ -138,8 +138,8 @@ export function prepareRuntimeV2DecisionInstruction(
       : "Compilation prerequisites are missing. Finish outstanding work and feasible checks, then report partial results, actual coverage, gaps and manual checks. Local probes cannot resolve the project compilation gap."
     : canReportValidation && (requestMode === "validate" || checked)
     ? input.phaseLanguage === "zh"
-      ? "现在可以直接答复，说明结果、验证情况和未确认项。若仍有具体需求未满足或发现回归，继续处理。"
-      : "You can now report the result, checks and any gaps. Continue if a specific requirement remains unmet or you found a regression."
+      ? "现在可以直接答复，说明结果和实际验证范围。如有影响交付的风险，请一并说明。若仍有具体需求未满足或发现回归，继续处理。"
+      : "You can now report the result and what the checks verified. Mention material risks when relevant. Continue if a specific requirement remains unmet or you found a regression."
     : pending
       ? `Checks cover the current changes. A later action remains unresolved: ${JSON.stringify({
           tool, target: tool && FILE_EDIT_TOOL_NAMES.has(tool) ? pending.presentation?.target?.slice(0, 240) : undefined,

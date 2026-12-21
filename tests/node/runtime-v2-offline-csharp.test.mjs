@@ -23,8 +23,12 @@ const { deriveRuntimeV2TerminalAcceptanceFacts } = load("src/lib/runtime-v2/term
 const { turnValidationSummary } = load("src/lib/chat/turnValidationSummary.ts");
 const { runtimeV2ExecuteTerminalDecision } = load("src/store/runtimeV2/executionOutcome.ts");
 const { resolveRuntimeV2ObjectiveAdmission } = load("src/store/runtimeV2/submissionContext.ts");
+const { runtimeV2ExecutionEditorGuidance, runtimeV2UnityRouteGuidance } = load("src/store/runtimeV2/executionEditorGuidance.ts");
+const { buildRuntimeV2DecisionInstruction } = load("src/store/runtimeV2/executionNextRequestBudget.ts");
+const { canRuntimeV2RequestConcludeWithProse } = load("src/store/runtimeV2/executionProviderRequestPolicy.ts");
+const { deriveRuntimeV2ValidationCorrectionWindow } = load("src/store/runtimeV2/executionValidationCorrection.ts");
 
-function fixture({ workspace = "/sandbox", requirement, admission, validation, content = fixed } = {}) {
+function fixture({ workspace = "/sandbox", requirement, admission, validation, content = fixed, unityCliIssue = "not_connected" } = {}) {
   const turn = { workspaceKey: workspace, sessionKey: "session", sessionEpoch: "epoch", clientSubmissionId: "submit", turnId: "turn" };
   const run = { ...turn, runId: "run", parentRunId: null, attemptId: "attempt" };
   let state = null;
@@ -57,7 +61,7 @@ function fixture({ workspace = "/sandbox", requirement, admission, validation, c
     emit("command.scheduled", { command });
     const checkpoint = runtime.createRuntimeV2Checkpoint({ revision: state.nextSequence, aggregate: state, updatedAt: state.updatedAt });
     const workspaceMcpSnapshot = { workspace, mcpServers: [], mcpDiscoveredTools: [], mcpToolServerMap: {},
-      unityMcpProbe: "not_connected", unityOfficialMcpIssue: "disabled", unityCliIssue: "not_connected" };
+      unityMcpProbe: "not_connected", unityOfficialMcpIssue: "disabled", unityCliIssue };
     const ports = { context: { runWorkspace: workspace, runSessionKey: turn.sessionKey, turnId: turn.turnId,
       phaseLanguage: "en", workspaceMcpSnapshot }, live: load("src/store/runtimeV2/executionTypes.ts").createRuntimeV2LiveExecutionState(),
       get: () => ({ runtimeV2Checkpoints: { [turn.turnId]: checkpoint } }), now: Date.now, logStoreEvent() {} };
@@ -110,6 +114,76 @@ test("an offline C# repair can finish from its current static compiler receipt a
     assert.deepEqual(result.availability, { mcp: "not_connected", officialMcp: "disabled", cli: "not_connected" });
     f.conclude();
   }
+});
+
+const disconnected = { workspace: "/sandbox", unityGameViewSupported: true, unityCliIssue: "not_connected" };
+
+function decisionInstruction(aggregate, snapshot, phaseLanguage) {
+  const [command] = runtime.decideNextCommands(aggregate);
+  assert.equal(command.kind, "request_model");
+  const tools = new Set(["run_command", "read_file", "replace_in_file"]);
+  if (snapshot.unityCliConsole) tools.add("unity_cli_console");
+  const guidance = runtimeV2ExecutionEditorGuidance(aggregate, tools);
+  const route = runtimeV2UnityRouteGuidance(aggregate, tools, snapshot, aggregate.turn.workspaceKey);
+  return buildRuntimeV2DecisionInstruction({
+    command, aggregate, phaseLanguage, tools: [...tools].map(name => ({ function: { name } })),
+    editorInstruction: [guidance.instruction, route].filter(Boolean).join("\n"), editorDiagnosticRepair: guidance.editorRepair,
+    coverage: [], preferredValidation: "", projectValidationCommands: [], gameViewInstruction: () => "",
+    executionContractAdvance: { required: false }, validationCorrection: deriveRuntimeV2ValidationCorrectionWindow(aggregate),
+    canReportValidation: canRuntimeV2RequestConcludeWithProse({ aggregate, requestMode: command.payload.mode }),
+  }).content;
+}
+
+test("a verified offline change reports its scope without turning Editor discovery into a missing check", async () => {
+  for (const unityCliIssue of ["not_connected", "timeout", "unavailable"]) {
+    const f = fixture({ unityCliIssue });
+    const receipt = await f.check();
+    assert.equal(receipt.availability.cli, unityCliIssue);
+    assert.equal(runtime.runtimeV2NaturalConclusionReady(f.state), true);
+    for (const language of ["zh", "en"]) {
+      const instruction = decisionInstruction(f.state, { ...disconnected, unityCliIssue }, language);
+      assert.match(instruction, /Roslyn|static compil|静态编译/i);
+      assert.match(instruction, /验证范围|checks verified|verification scope/i);
+      assert.doesNotMatch(instruction, /not_connected|no live Editor|CLI discovery|未连接|探测超时|not connected|timed out|timeout|unavailable/i);
+      assert.doesNotMatch(instruction, /验证情况和未确认项|checks and any gaps/i);
+      assert.match(instruction, /风险|risk/i);
+      assert.match(instruction, /run_command/);
+    }
+  }
+});
+
+test("live Console work still receives the connection state or the available project-scoped CLI binding", () => {
+  const { state } = fixture({ requirement: { editorDiagnostics: true } });
+  const missing = runtimeV2UnityRouteGuidance(state, new Set(["run_command"]), disconnected, state.turn.workspaceKey);
+  assert.match(missing, /Editor|Pipeline/);
+  assert.match(missing, /not[_ ]connected|no .*Editor|unavailable|not bound|could not/i);
+  const bound = { ...disconnected, unityCliIssue: undefined,
+    unityCliConsole: { instanceId: "unity-cli:211", editorVersion: "6000.7.0f1", editorPid: 211 } };
+  const available = decisionInstruction(state, bound, "en");
+  assert.match(available, /--pid 211/);
+  assert.match(available, /--project-path \./);
+  assert.equal(runtimeV2UnityRouteGuidance(state, new Set(["read_file"]), bound, bound.workspace), "");
+});
+
+test("explicit Editor verification keeps the distinction between discovery timeouts and a missing executable", () => {
+  for (const requirement of [{ requireUnityEditor: true }, { waitForEditorVerification: true }]) {
+    const { state } = fixture({ requirement });
+    const guidance = unityCliIssue => decisionInstruction(state, { ...disconnected, unityCliIssue }, "en");
+    assert.match(guidance("not_connected"), /no .*Editor connection|not connected/i);
+    assert.match(guidance("timeout"), /timed out|timeout/i);
+    assert.match(guidance("unavailable"), /CLI.*(?:unavailable|not found)/i);
+  }
+});
+
+test("an explicit command only receives a live probe for the project and connection it needs", () => {
+  const route = exactCommand => {
+    const { state } = fixture({ admission: { completionRequirement: { kind: "requested_operation", channel: "command", exactCommand } } });
+    return runtimeV2UnityRouteGuidance(state, new Set(["run_command"]), disconnected, state.turn.workspaceKey);
+  };
+  assert.match(route("unity recompile --project-path ."), /Editor connection/);
+  assert.equal(route("unity recompile --project-path Nested"), "");
+  assert.equal(route("unity status --project-path ."), "");
+  assert.equal(route("unity test . --mode PlayMode"), "");
 });
 
 test("offline compilation cannot replace Editor, live Console, interaction or named checks", async () => {

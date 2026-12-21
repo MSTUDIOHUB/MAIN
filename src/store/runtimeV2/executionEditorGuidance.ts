@@ -5,6 +5,9 @@ import type { TurnAggregateV1 } from "../../lib/runtime-v2/aggregate";
 import { deriveUnityCompilation, deriveUnityShaderImport, hasRuntimeV2UnityProjectFragment, runtimeV2PipelineCompilerBaseline, unresolvedUnityCompilation, unityCompilationMessage, unityCompilationTarget, unityErrorsOutsideDirectTargets, verifiedUnityConsoleRepair } from "../../lib/runtime-v2/unityCompilation";
 import { freshRuntimeV2PipelineConsoleSample, isRuntimeV2EditorDiagnosticRepair, runtimeV2EditorDiagnosticScope, runtimeV2EditorRepairInstruction } from "../../lib/runtime-v2/editorConsoleEvidence";
 import { runtimeV2DirectExecuteReadyForConclusion } from "../../lib/runtime-v2/phaseTransition";
+import { deriveRuntimeV2TerminalAcceptanceCore } from "../../lib/runtime-v2/terminalAcceptanceCore";
+import { unityEditorRouteRelevant } from "../../lib/runtime-v2/unityVerificationGuidance";
+import { unityEditorShellRoute } from "../../lib/validationContract";
 import { UNITY_CONSOLE_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { decodeRuntimeV2UnityAssemblyReport, runtimeV2UnityCompilerDecision, runtimeV2UnityRepairContext, type RuntimeV2UnityAssemblyReference, type RuntimeV2UnityAssemblyReport } from "../../lib/runtime-v2/unityRepairLoop";
 import { normalizeMcpWorkspace, type WorkspaceMcpSnapshot } from "../../lib/workspaceMcp";
@@ -100,6 +103,9 @@ function staticCompilerGuidance(state: TurnAggregateV1) {
   const baseline = !compilation && csharpBaselineReceipt(state)?.result;
   const compiler = result ?? baseline;
   if (!compiler || compiler.source !== "dotnet_roslyn" || !["passed", "failed", "unavailable"].includes(compiler.status)) return "";
+  if (result?.status === "passed" && runtimeV2DirectExecuteReadyForConclusion(state)) {
+    return "Roslyn static compilation passed for the affected assemblies at the current source versions without launching Unity. This result covers compilation only.";
+  }
   const requirement = state.objective.completionRequirement;
   const repair = requirement?.kind === "workspace_change" && requirement.repairCompilation;
   const candidate = compilerRepairCandidates(state, compilation)[0];
@@ -136,12 +142,28 @@ export function runtimeV2UnityRouteGuidance(
       (requirement?.kind === "workspace_change" && requirement.avoidUnityEditor)) return "";
   const editor = snapshot.unityCliCatalog ?? snapshot.unityCliConsole ?? snapshot.unityOfficialMcp;
   if (!editor) {
-    if (!snapshot.unityGameViewSupported || !snapshot.unityCliIssue) return "";
-    return `Unity CLI discovery for this project returned ${snapshot.unityCliIssue}. Live CLI and Unity Official MCP share the same Editor and Pipeline connection. Source work can proceed independently.`;
+    const issue = snapshot.unityCliIssue;
+    if (!aggregate || !snapshot.unityGameViewSupported || !issue) return "";
+    const requested = requirement?.kind === "requested_operation" && requirement.channel === "command" &&
+      requirement.exactCommand && unityEditorShellRoute({ command: requirement.exactCommand }, workspace);
+    const facts = deriveRuntimeV2TerminalAcceptanceCore(aggregate);
+    const needsLiveCommand = requested && !requested.refresh && requested.projectRoot === ".";
+    if (!needsLiveCommand && !unityEditorRouteRelevant(facts)) return "";
+    // The live binding can come from a shared MCP probe. It says nothing
+    // about the result of an independent compiler or batch invocation.
+    switch (issue) {
+      case "unavailable": return "The Unity CLI executable was unavailable during discovery. Independent source checks may still be available.";
+      case "not_connected": return "No live Editor connection through Pipeline was confirmed for this project. This affects interactive CLI and official MCP calls. Offline checks are independent. Batch operations can launch an Editor process when permitted.";
+      case "not_bound": return "Discovery could not match the live Editor to this project and version.";
+      case "console_unavailable": return "The live Editor Console could not be read through Unity CLI.";
+      case "timeout": return "Discovery of this project's live Editor timed out. Its connection state is unknown.";
+      case "inconclusive": return "Discovery could not confirm a live Editor for this project.";
+      default: return "";
+    }
   }
   if (!editor.editorVersion.startsWith("6000.")) return "";
   return [
-    `Unity CLI is the primary Editor interface. This workspace was connected to Unity ${editor.editorVersion} at PID ${editor.editorPid}. For direct calls use run_command with cwd "." and unity command <name> --project-path . --pid ${editor.editorPid}.`,
+    `Unity CLI is the primary Editor interface. Direct calls for Unity ${editor.editorVersion} use run_command with cwd "." and unity command <name> --project-path . --pid ${editor.editorPid}.`,
     snapshot.unityCliCatalog && tools.has("tool_search")
       ? `tool_search can filter the ${snapshot.unityCliCatalog.commands.length} Editor commands already discovered.` : "",
     snapshot.unityOfficialMcp ? "Unity Official MCP groups the same Pipeline operations. Choose one interface for an action and verify uncertain effects before retrying." : "",

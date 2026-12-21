@@ -179,15 +179,48 @@ test("a scoped connector observation survives replay without adding unrequested 
   assert.doesNotMatch(issue, /Package Manager|package lock/);
 });
 
-test("a skipped probe, a failed connection, a binding mismatch and a user exclusion stay distinct", () => {
-  const advice = (availability, avoidUnityEditor) => turnValidationSummary(
-    compilationFixture({ dotnet: true, editorStatus: "passed", command: build, availability, avoidUnityEditor }), "zh").stages;
+test("a static verdict keeps optional Editor discovery out of the answer and the chat footer", () => {
+  for (const editorStatus of ["passed", "failed"]) {
+    for (const availability of [
+      { cli: "not_connected", mcp: "not_connected", officialMcp: "disabled" },
+      { cli: "connected", officialMcp: "bound" },
+      { cli: "timeout", mcp: "not_bound" },
+    ]) {
+      const state = compilationFixture({ dotnet: true, command: build, editorStatus, availability, skipValidation: true });
+      const facts = runtime.deriveRuntimeV2TerminalAcceptanceFacts(state);
+      assert.deepEqual(facts.unityChecks[0].availability, availability);
+      for (const language of ["zh", "en"]) {
+        const summary = turnValidationSummary(state, language);
+        assert.deepEqual(summary.stages.map(stage => stage.status), [editorStatus, "not_run"]);
+        assert.equal(summary.stages[1].reason, "");
+        assert.equal(summary.stages[1].manual, "");
+        const markdown = runtime.renderRuntimeV2AcceptanceSection(facts, language);
+        assert.match(markdown, /Unity Editor.*(?:未执行|not run)/);
+        assert.doesNotMatch(markdown, /CLI|MCP|not_connected/);
+        if (editorStatus === "failed") assert.match(markdown, /CS0029/);
+      }
+    }
+  }
+});
+
+test("required Editor probes distinguish a failed connection, a binding mismatch and a user exclusion", () => {
+  const advice = availability => turnValidationSummary(
+    compilationFixture({ command: build, availability, waitForEditorVerification: true }), "zh").stages;
   assert.doesNotMatch(advice()[1].reason, /未启动|未连接|不可用|MCP|CLI/);
   assert.match(advice({ cli: "not_connected" })[1].reason, /未连接到此项目/);
   assert.match(advice({ mcp: "not_bound", cli: "timeout" })[1].reason, /未绑定此项目.*超时/);
   assert.match(advice({ cli: "connected" })[1].reason, /已连接/);
-  for (const stage of advice({ cli: "unavailable" }, true).slice(1)) {
+  const offline = runtime.deriveRuntimeV2TerminalAcceptanceFacts(compilationFixture({
+    dotnet: true, editorStatus: "passed", availability: { cli: "not_connected" }, skipValidation: true,
+  }));
+  for (const required of [{ editorRequired: true }, { playModeRequired: true }]) {
+    assert.match(runtime.renderRuntimeV2AcceptanceSection({ ...offline, ...required }, "en"), /Unity CLI was not connected/);
+  }
+  const excluded = compilationFixture({ dotnet: true, editorStatus: "passed", command: build,
+    availability: { cli: "unavailable" }, avoidUnityEditor: true });
+  for (const stage of turnValidationSummary(excluded, "zh").stages.slice(1)) {
     assert.match(stage.reason, /按要求跳过/);
+    assert.doesNotMatch(stage.reason, /CLI|MCP/);
     assert.equal(stage.manual, "");
   }
 });
@@ -197,7 +230,8 @@ test("the latest same-project Editor observation is the only authority for a clo
     dotnet: true, editorStatus: "passed", command: build, editorIssue: "unity_editor_closed", ...overrides,
   }), "zh").stages[1];
   assert.match(stage().reason, /该项目的 Editor 未启动/);
-  assert.match(stage({ editorIssue: "unity_editor_unreachable" }).reason, /无法连接/);
+  const blocked = stage({ editorIssue: "unity_editor_unreachable", availability: { cli: "not_connected" } });
+  assert.match(blocked.reason, /无法连接.*Unity CLI 未连接到此项目/);
   assert.doesNotMatch(stage({ probedProject: "nested" }).reason, /未启动/);
   assert.doesNotMatch(stage({ reconnect: true }).reason, /未启动/);
 });
