@@ -1501,9 +1501,19 @@ test.beforeEach(async ({ page }, testInfo) => {
       packageStorage: { kind: "global", packageId }, entryPoint: meta.entryPoint, entryPoints: meta.entryPoints };
   })) : undefined;
   const spans: Span[] = [];
+  const comparisonWrites = new Set<string>();
+  (page as any).__comparisonWrites = comparisonWrites;
   (page as any).__comparisonSpans = spans;
   await page.exposeFunction("__MAIN_E2E_NATIVE_TOOL", async (cmd: string, args: any) => {
     if (!comparison) return invokeRuntimeToolBridge(workspace, cmd, args);
+    if (cmd === "run_isolated_test" || cmd === "isolated_test_preflight") {
+      throw Error("This comparison does not run model-generated test programs. Fixture checks and source inspection remain available.");
+    }
+    if (cmd === "run_command" && /^npm /.test(String(args?.command).trim()) &&
+        (path.resolve(workspace, args?.cwd || ".") !== workspace ||
+          [...comparisonWrites].some(file => !file.startsWith("src/")))) {
+      throw Error("Fixture scripts require the original project root and unmodified test inputs.");
+    }
     if (cmd === "run_command" && !comparisonCommandAllowed(args?.command)) {
       throw Error("Isolated comparison allows fixture tests, builds and simple directory listings. Source checks remain available.");
     }
@@ -1618,6 +1628,7 @@ test.beforeEach(async ({ page }, testInfo) => {
       throw new Error(`WORKSPACE_WRITE_SOURCE_CHANGED: ${rawPath}`);
     }
     await fs.writeFile(absolute, content, { encoding: "utf8", flag: createNew ? "wx" : "w" });
+    if (comparison) comparisonWrites.add(path.relative(workspace, absolute).split(path.sep).join("/"));
     return null;
   });
   await page.exposeFunction("__MAIN_E2E_DISK_METADATA", async (rawPath: string) => {
@@ -2438,8 +2449,11 @@ test.beforeEach(async ({ page }, testInfo) => {
           throw error;
         }
       }
-      if (planOnly && ["run_command", "write_file", "write_file_atomic", "write_file_create_new", "replace_in_file", "spawn_pty", "write_pty"].includes(cmd)) {
+      if (planOnly && ["run_isolated_test", "run_command", "write_file", "write_file_atomic", "write_file_create_new", "replace_in_file", "spawn_pty", "write_pty"].includes(cmd)) {
         throw new Error(`PLAN_ONLY_UNEXPECTED_EFFECT: ${cmd}`);
+      }
+      if (productionTools && ["isolated_test_preflight", "run_isolated_test"].includes(cmd)) {
+        throw new Error(`PRODUCTION_TEST_CAPABILITY_UNAVAILABLE: ${cmd}. Use fixture checks or report this check as not executed.`);
       }
       if (productionTools && ["store_command_diagnostic", "read_command_diagnostic", "observe_worktree_versions", "shell_permission_preflight", "run_command", "glob_search", "grep_search", "inspect_unity_source_fragment", "unity_compile_project", "unity_inspect_assemblies", "read_source_navigation", "assert_workspace_files", "inspect_global_skill_package", "read_global_skill_package_file", "save_project_session", "load_project_session", "load_project_session_meta", "list_project_sessions"].includes(cmd)) {
         return await (window as any).__MAIN_E2E_NATIVE_TOOL(cmd, args || {});

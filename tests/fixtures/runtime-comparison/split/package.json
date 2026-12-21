@@ -1,0 +1,8 @@
+{
+  "name": "order-tools",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --check src/price.js && node --check src/stock.js"
+  }
+}

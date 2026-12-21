@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { collaborationSummary, comparisonCommandAllowed, compareCollaboration, compareRuns, coveredMs, measuredUsage, requestOverlapMs, verdict } from "../../scripts/runtime-comparison.mjs";
+import { collaborationSummary, comparisonCommandAllowed, comparisonScopeOk, compareCollaboration, compareRuns, coveredMs, measuredUsage, requestOverlapMs, verdict } from "../../scripts/runtime-comparison.mjs";
 
 test("fixture listings accept simple local paths and reject traversal and extra shell actions", () => {
   for (const cmd of ["ls -la", "ls -la src/", "ls ./src/hooks", "pwd", "npm test",
@@ -13,6 +13,37 @@ const row = { task: "repair", sample: 1, model: "local", endpoint: "loopback", f
   promptHash: "b", profileHash: "c", oracleHash: "d", timeoutMs: 100, started: true, terminal: "success",
   elapsedMs: 80, visibleFinals: 1, scopeOk: true, acceptance: true, cacheMode: "warm-uncontrolled",
   usage: { isolated: true, uncachedInputTokens: 450 } };
+
+test("the compiler cannot mask a reverted out-of-scope write or an incorrect status report", () => {
+  const allowed = ["src/", "README.md"];
+  assert.equal(comparisonScopeOk(allowed, ["src/ok.ts"], ["README.md"]), true);
+  for (const path of ["other.ts", "src-copy/file.ts", "src/../extra.ts", "src/./extra.ts", "src/..\\a", "README.md.bak"]) {
+    assert.equal(comparisonScopeOk(allowed, ["src/ok.ts"], [path]), false);
+  }
+  assert.equal(verdict({ ...row, answerAccurate: false }), "incomplete");
+  assert.equal(compareRuns(row, { ...row, answerAccurate: false }).elapsedDeltaMs, null);
+});
+
+test("a required staged edit needs an actual mutation and a reviewed final report for that job", () => {
+  const aggregate = { subagents: [
+    { id: "x", status: "completed", accessMode: "write" }, { id: "y", status: "completed", accessMode: "read" },
+  ], events: [
+    { type: "subagent.completed", jobId: "x", report: {}, status: "completed", evidence: [{ id: "source", kind: "source" }] },
+    { type: "subagent.completed", jobId: "y", report: {}, status: "completed", evidence: [{ id: "proof", kind: "subagent" }] },
+    { type: "subagent.handoff_delivered", jobId: "x" }, { type: "subagent.handoff_delivered", jobId: "y" },
+    { type: "subagent.handoff_applied", jobId: "y" },
+  ] };
+  const trial = () => ({ ...row, requiredSubagent: "write", collaboration: collaborationSummary(aggregate, [], []) });
+  assert.equal(verdict(trial()), "incomplete");
+  assert.equal(trial().collaboration.adoptedReads, 1);
+  aggregate.events.push({ type: "subagent.handoff_applied", jobId: "x" });
+  assert.equal(verdict(trial()), "incomplete");
+  aggregate.events[0].evidence.push({ id: "write", kind: "mutation" });
+  assert.equal(verdict(trial()), "unverified");
+  const approved = { ...trial(), answerAccurate: true };
+  assert.equal(verdict(approved), "passed");
+  assert.equal(compareRuns(approved, row).elapsedDeltaMs, null);
+});
 
 test("cost deltas need matching independent acceptance, request conditions and usable counters", () => {
   assert.equal(compareRuns(row, { ...row, elapsedMs: 70 }).elapsedDeltaMs, -10);

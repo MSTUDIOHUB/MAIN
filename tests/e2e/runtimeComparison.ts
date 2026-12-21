@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { readBenchmarkWorkspaceFingerprint, summarizeMainBenchmark } from "../../scripts/coding-agent-benchmark.mjs";
-import { collaborationSummary, coveredMs, measuredUsage } from "../../scripts/runtime-comparison.mjs";
+import { collaborationSummary, comparisonOracleHash, comparisonScopeOk, coveredMs, measuredUsage } from "../../scripts/runtime-comparison.mjs";
 import { verifyCsvDirectEditRepairFixture } from "./realOmlxDirectEditFixture";
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -26,6 +26,7 @@ export async function runComparison(page: Page, model: string, endpoint: string,
   const manifest = JSON.parse(await readFile(path.join(dir, "comparison.json"), "utf8"));
   const initial = await readBenchmarkWorkspaceFingerprint(workspace);
   expect(manifest.fixtureHash).toBe(initial.sha256);
+  expect(manifest.oracleHash).toBe(await comparisonOracleHash());
   expect(manifest.model).toBe(model);
   expect(path.basename(workspace)).toBe("workspace");
   expect(process.env.REAL_OMLX_SESSION_STORE_PATH).toBe(path.join(dir, "session.db"));
@@ -90,6 +91,7 @@ export async function runComparison(page: Page, model: string, endpoint: string,
   const runs = summarizeMainBenchmark(last.events, { submittedAt });
   const requestSpans = wire.map((row: any) => ({ at: Date.parse(row.at), ms: row.durationMs }));
   const csv = manifest.task === "csv" ? await verifyCsvDirectEditRepairFixture(workspace) : null;
+  const writes = [...((page as any).__comparisonWrites as Set<string>)];
   const report = { task: manifest.task, sample: manifest.sample, fixtureHash: initial.sha256,
     promptHash: hash(manifest.prompt), oracleHash: manifest.oracleHash, profileHash: hash(JSON.stringify(profile)),
     model, endpoint, timeoutMs, cacheMode: "warm-uncontrolled", started: true, timeout: timedOut,
@@ -98,8 +100,8 @@ export async function runComparison(page: Page, model: string, endpoint: string,
     terminal: last.aggregate?.terminalOutcome?.resultKind ?? last.turnStatus ?? null, visibleFinals: last.finals.length,
     pending: last.pending ?? null, changed, finalHash: final.sha256, approvalRequests: last.events.filter((e: any) =>
       e.event === "store.runtime_v2_tool_permission_requested").length, humanCorrections: 0,
-    scopeOk: changed.every(file => manifest.allowed.some((prefix: string) =>
-      prefix.endsWith("/") ? file.startsWith(prefix) : file === prefix)),
+    requiredSubagent: manifest.requiredSubagent, writes,
+    scopeOk: comparisonScopeOk(manifest.allowed, changed, writes),
     acceptance: csv?.passed ?? null, elapsedMs, runs,
     providerRequests: wire.length, providerMs: coveredMs(requestSpans), usage: measuredUsage(wire, before, after),
     nativeMs: coveredMs(spans.filter(row => row.cmd !== "save_project_session")),

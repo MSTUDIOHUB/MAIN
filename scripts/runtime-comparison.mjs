@@ -1,8 +1,30 @@
 // Report only measurements from explicitly supplied, disposable runs.
 // The caller owns the original evidence and independent acceptance checks.
 import { readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { summarizeBenchmarkUsage } from "./coding-agent-benchmark.mjs";
+
+// Require the same observer, grader and fixture builder on both revisions.
+// Never trust a manifest copied from a different test harness.
+export async function comparisonOracleHash() {
+  const hash = createHash("sha256");
+  for (const file of ["tests/e2e/runtimeToolBridge.ts", "tests/e2e/runtimeComparison.ts", "tests/e2e/real-omlx-plan-flow.spec.ts",
+    "tests/e2e/realOmlxDirectEditFixture.ts", "scripts/runtime-comparison.mjs", "scripts/coding-agent-benchmark.mjs",
+    "scripts/prepare-runtime-comparison.mjs", "scripts/check-runtime-split.mjs",
+    "tests/e2e/runtime-comparison-oracles.spec.ts", "tests/fixtures/unity/testcli-multiball/MultiballAcceptance.cs",
+    "tests/fixtures/unity/testcli-multiball/Breakout.Comparison.PlayModeTests.asmdef"]) {
+    hash.update(file + "\0").update(await readFile(file)).update("\0");
+  }
+  return hash.digest("hex");
+}
+
+// Include transient writes even when the model later restores the original bytes.
+export function comparisonScopeOk(allowed, changed, writes) {
+  return [...changed, ...writes].every(file =>
+    file && !/(?:^|\/)\.\.?(?:\/|$)|^\/|\\/.test(file) &&
+    allowed.some(prefix => prefix.endsWith("/") ? file.startsWith(prefix) : file === prefix));
+}
 
 // Native shell preflight still runs. The extra comparison boundary admits
 // simple fixture directory listings, never arbitrary find predicates or pipes.
@@ -70,6 +92,11 @@ export function collaborationSummary(aggregate, wire, spans) {
   const delivered = receivers("subagent.handoff_delivered");
   const applied = receivers("subagent.handoff_applied");
   const capacities = requests.map(r => r.maxActiveSubagents).filter(Number.isFinite);
+  // Require one and the same child to complete, report, hand off and be
+  // used. A delivered read and an unrelated failed write are not a write.
+  const adopted = jobs.filter(job => job.status === "completed" && delivered.has(job.id) && applied.has(job.id) &&
+    completed.some(e => e.jobId === job.id && e.status === "completed" && e.report && e.evidence?.length &&
+      (job.accessMode !== "write" || e.evidence.some(item => item.kind === "mutation"))));
   return {
     requirement: aggregate?.subagentRequirement ?? null,
     favored: requests.some(r => r.collaborationPreferred),
@@ -81,6 +108,8 @@ export function collaborationSummary(aggregate, wire, spans) {
     delivered: jobs.filter(j => delivered.has(j.id)).length,
     applied: jobs.filter(j => applied.has(j.id)).length,
     reported: completed.filter(e => e.report).length,
+    adoptedReads: adopted.filter(j => j.accessMode === "read").length,
+    adoptedWrites: adopted.filter(j => j.accessMode === "write").length,
     childEvidenceCount: new Set(completed.flatMap(e => e.evidence.map(item => item.id))).size,
     statuses: jobs.map(j => j.status),
     requestOverlapMs: requestOverlapMs(spans),
@@ -91,13 +120,19 @@ export function verdict(run) {
   if (!run.started) return "unverified";
   if (run.timeout) return "timeout";
   if (run.terminal !== "success" || run.visibleFinals !== 1 || run.scopeOk === false ||
-      run.acceptance === false) return "incomplete";
+      run.acceptance === false || run.answerAccurate === false) return "incomplete";
+  if (run.requiredSubagent) {
+    const field = run.requiredSubagent === "write" ? "adoptedWrites" : "adoptedReads";
+    if (!(run.collaboration?.[field] > 0)) return "incomplete";
+    if (run.answerAccurate !== true) return "unverified";
+  }
   return run.scopeOk === true && run.acceptance === true ? "passed" : "unverified";
 }
 
 export function compareRuns(baseline, candidate) {
   const conditions = ["task", "sample", "model", "endpoint", "fixtureHash", "promptHash", "profileHash", "oracleHash", "timeoutMs"];
   const mismatch = conditions.filter(k => baseline[k] == null || baseline[k] === "" || baseline[k] !== candidate[k]);
+  if (baseline.requiredSubagent !== candidate.requiredSubagent) mismatch.push("requiredSubagent");
   const cacheComparable = [baseline, candidate].every(run => run.usage?.isolated === true &&
     Number.isFinite(run.usage?.uncachedInputTokens) && run.cacheMode === baseline.cacheMode && !!run.cacheMode);
   const bothPassed = [baseline, candidate].every(run => verdict(run) === "passed");
