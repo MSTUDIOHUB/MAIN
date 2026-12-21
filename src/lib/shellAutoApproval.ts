@@ -120,6 +120,9 @@ export async function resolveShellAutoApproval(input: {
 
   try {
     const decision = await input.preflight(command, input.workspace);
+    if (!decision || !["allow", "ask", "deny"].includes(decision.decision)) {
+      throw new Error("Shell permission preflight unavailable. Command not executed. Keep the current scope and report any unverified checks.");
+    }
     const isolated = input.toolName === "run_isolated_test";
     if (isolated && decision.decision !== "deny" && (
       decision.command !== command || decision.decision !== "ask" || !decision.requiresApproval ||

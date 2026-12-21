@@ -322,6 +322,19 @@ test("game-engine shell commands use the shared MAIN auto approval path", async 
   assert.equal(canApplyShellAutoReview(resolution), true);
 });
 
+test("a missing shell preflight result never grants a command or exposes a null access error", async () => {
+  for (const toolName of ["run_isolated_test", "run_command"]) {
+    for (const response of [null, undefined, {}, { decision: "invalid" }]) {
+      const result = await resolveShellAutoApproval({
+        toolName, workspace: "/project", args: { command: "node check.mjs" }, preflight: async () => response,
+      });
+      assert.equal(canApplyShellAutoReview(result), false);
+      assert.equal(result.approval, undefined);
+      assert.match(result.error, /permission preflight.*unavailable.*not executed/i);
+    }
+  }
+});
+
 test("an isolated test needs an exact per-request approval and never adds a persistent shell rule", async () => {
   const args = { command: "python3 check.py", files: [{ path: "check.py", content: "print(2)" }] };
   const requestDigest = "sha256-" + "e".repeat(64);
