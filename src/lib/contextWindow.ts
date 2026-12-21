@@ -7,21 +7,19 @@ const UNKNOWN_CONTEXT_RETRY_HEADROOM_RATIO = 0.7;
 const MIN_REACTIVE_CONTEXT_LIMIT = 4096;
 
 const EXPLICIT_CONTEXT_ERROR_PATTERNS = [
-  /CONTEXT_LENGTH_EXCEEDED/i,
-  /context_length_exceeded/i,
-  /maximum context length/i,
-  /max(?:imum)? context window/i,
-  /prompt too long/i,
-  /context too (?:large|long)/i,
-  /prefill memory guard/i,
-  /token limit(?: exceeded)?/i,
-  /number of tokens to keep.*context length/i,
+  /\b(?:context_length_exceeded|prompt_too_long|input_too_long)\b/i,
+  /\b(?:prompt|input(?: text| sequence)?) (?:is )?too (?:large|long)\b/i,
+  /\bcontext (?:is )?too (?:large|long)\b/i,
+  /\b(?:prompt|input|messages?|request|tokens?)[^\n]{0,100}\b(?:exceed\w*|greater than|longer than)[^\n]{0,90}\b(?:context|input token|maximum allowed)\b/i,
+  /\b(?:context (?:window|length)|input token limit) (?:was |is |has been )?exceeded\b/i,
+  /\bmax(?:imum)? context (?:length|window)[^\n]{0,120}\b(?:requested|resulted in|you sent|exceeded)\b/i,
+  /number of tokens to keep.*greater than.*context length/i,
 ];
 
 export function isExplicitContextWindowError(message: string): boolean {
   const text = String(message || "");
   if (!text.trim()) return false;
-  if (/empty completion/i.test(text)) return false;
+  if (/empty completion|(?:completion|output|generation) (?:length|token(?:s| limit)?) (?:was |is )?(?:exceeded|too (?:large|long|high))|\bmax_(?:completion_|output_)?tokens\b.{0,30}(?:too (?:large|high)|must be|cannot exceed)/i.test(text)) return false;
   return EXPLICIT_CONTEXT_ERROR_PATTERNS.some((pattern) => pattern.test(text));
 }
 

@@ -21,18 +21,21 @@ export function createRuntimeV2WireCallbacks(input: {
   activity: ReturnType<typeof beginCapsuleModelActivity>;
   logRequestTiming: (stage: string, data?: Record<string, unknown>) => void;
   appendStreamedText: (token: string) => void;
+  onResponseStarted?: () => void;
+  onDispatch?: () => void;
   contextAudit?: ProviderContextAudit;
   allowPublicText?: boolean;
   phaseLanguage?: "zh" | "en";
 }) {
   return (
-    attempt: "initial" | "reasoning_retry",
+    attempt: "initial" | "reasoning_retry" | "input_retry",
   ): Parameters<typeof streamChatCompletion>[2] => {
     let dispatchAt = 0;
     let dispatchCount = 0;
     let modelProgressSeen = false;
     let publicTextSeen = false;
     const onModelProgress = () => {
+      input.onResponseStarted?.();
       input.lane.markFirstToken();
       if (modelProgressSeen) return;
       modelProgressSeen = true;
@@ -51,6 +54,7 @@ export function createRuntimeV2WireCallbacks(input: {
       ...(input.allowPublicText
         ? {
             onPublicText: (text: string) => {
+              if (text) input.onResponseStarted?.();
               const publicText = !hasRuntimeV2ToolMarkup(text) &&
                 (!input.phaseLanguage || shouldPublishPublicCommentary(text, input.phaseLanguage).allow)
                 ? text : "";
@@ -71,6 +75,7 @@ export function createRuntimeV2WireCallbacks(input: {
       onRequestDispatched() {
         dispatchAt = Date.now();
         dispatchCount += 1;
+        input.onDispatch?.();
         modelProgressSeen = false;
         publicTextSeen = false;
         input.logRequestTiming("dispatched", { attempt, dispatchCount });
@@ -87,6 +92,7 @@ export function createRuntimeV2WireCallbacks(input: {
         }
         if (event.phase === "model_progress") onModelProgress();
         if (event.phase === "first_chunk") {
+          input.onResponseStarted?.();
           input.logRequestTiming("first_chunk", {
             attempt,
             dispatchCount,

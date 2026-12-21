@@ -144,6 +144,7 @@ export function createRuntimeV2ProviderPort(
         throw new RuntimeV2ProviderTransportsUnavailableError();
       }
       let lastError: unknown = null;
+      let rebuiltInput = false;
       while (
         !Number.isFinite(requestDeadlineAt) ||
         Date.now() < Number(requestDeadlineAt)
@@ -184,6 +185,8 @@ export function createRuntimeV2ProviderPort(
               });
               return requestRuntimeV2ProviderOnce({
                 preparedRead: preparedResult,
+                allowInputRebuild: epoch.attempted.length === 1,
+                onInputRebuild: () => { rebuiltInput = true; },
                 live: input.live,
                 ports: input,
                 command,
@@ -282,7 +285,7 @@ export function createRuntimeV2ProviderPort(
           );
           const schedulingCalls = result.toolCalls.map(call => runtimeV2BoundEditorObservation(input, call.name, call.arguments)
             ? { ...call, boundEditorObservation: true as const } : call);
-          const staticReadWindowChars = input.context.runtimeContextBudget?.readWindowChars ?? 12_000;
+          const staticReadWindowChars = input.live.parentDecisionBudget?.readWindowChars ?? 12_000;
           const readShare = resolvePreliminaryRuntimeV2ReadShare({
             schedulingCalls, coveredReadReceipts, providerResult, nextRequestReadBudget, staticReadWindowChars,
             assistantReasoning: input.live.latestProviderAssistantReasoning,
@@ -477,7 +480,7 @@ export function createRuntimeV2ProviderPort(
           // Changing the tool-call wire format is capability negotiation,
           // not a generic retry. A timeout, network failure, or semantic
           // rejection says nothing about whether text envelopes are safer.
-          if (!classified.protocolFallbackAllowed) {
+          if (rebuiltInput || !classified.protocolFallbackAllowed) {
             break;
           }
         }

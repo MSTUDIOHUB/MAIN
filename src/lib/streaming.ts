@@ -3038,21 +3038,8 @@ async function streamChatCompletionAttempt(
       errorBody = await response.text();
     } catch { /* ignore */ }
 
-    const isContextError =
-      errorBody.includes("context_length_exceeded") ||
-      errorBody.includes("context window") ||
-      errorBody.includes("maximum context length") ||
-      errorBody.includes("context length") ||
-      errorBody.includes("token limit") ||
-      errorBody.includes("prefill memory guard") ||
-      errorBody.includes("context too large");
-
-    const httpErr = isContextError
-      ? new Error(`CONTEXT_LENGTH_EXCEEDED: ${errorBody.slice(0, 500)}`)
-      : createProviderHttpError(response.status, response.statusText, errorBody, response.headers.get("retry-after"));
-    if (isContextError) {
-      (httpErr as Error & { isContextError?: boolean }).isContextError = true;
-    }
+    // Preserve status and Retry-After even when the body mentions a token limit.
+    const httpErr = createProviderHttpError(response.status, response.statusText, errorBody, response.headers.get("retry-after"));
     onError(httpErr);
     throw httpErr;
   }

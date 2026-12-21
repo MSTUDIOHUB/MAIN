@@ -53,6 +53,18 @@ function httpFailureCode(body: string): string | undefined {
   }
 }
 
+/** Only a prompt rejection can justify another send. In particular the
+ * status of a rate limit or upstream failure outranks incidental body text. */
+export function explicitProviderInputOverflow(error: unknown): string | null {
+  const response = (error as { httpFailure?: HttpFailure } | null)?.httpFailure;
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  const prefix = message.match(LEGACY_HTTP_STATUS);
+  const status = response?.status ?? (prefix ? Number(prefix[1]) : null);
+  if (status === null ? !/^CONTEXT_LENGTH_EXCEEDED:/i.test(message) : ![400, 413, 422].includes(status)) return null;
+  const body = response?.body ?? message.slice(prefix?.[0].length ?? 0);
+  return isExplicitContextWindowError(body) ? body : null;
+}
+
 export function classifyProviderRequestFailure(error: unknown): ProviderRequestFailure | null {
   const causes = error && typeof error === "object" ? error as {
     readonly httpFailure?: HttpFailure;
@@ -60,7 +72,7 @@ export function classifyProviderRequestFailure(error: unknown): ProviderRequestF
     readonly cause?: { readonly code?: unknown };
   } : null;
   const message = error instanceof Error ? error.message : String(error ?? "");
-  if (isExplicitContextWindowError(message)) return null;
+  if (explicitProviderInputOverflow(error) !== null) return null;
   const legacyStatus = message.match(LEGACY_HTTP_STATUS);
   const legacyRetryAfter = message.match(/\r?\nRetry-After:[ \t]*([^\r\n]+)$/i);
   const http = causes?.httpFailure ?? (legacyStatus
@@ -71,7 +83,6 @@ export function classifyProviderRequestFailure(error: unknown): ProviderRequestF
       }
     : null);
   if (http) {
-    if (isExplicitContextWindowError(http.body)) return null;
     const code = httpFailureCode(http.body);
     if (TRANSIENT_HTTP_STATUS.has(http.status) && !(code && TERMINAL_RATE_LIMIT_CODES.has(code))) {
       return { kind: "transient", status: http.status, code, retryAfterMs: http.retryAfterMs };
