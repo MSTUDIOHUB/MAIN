@@ -1,7 +1,7 @@
 import type { TurnAggregateV1 } from "./aggregate";
 import { deriveRuntimeV2ExecutionContract, scheduledCommandsByKey, normalizeContractTarget, RUNTIME_V2_CONTRACT_LIMITS } from "./executionContract";
 import { runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
-import { workspacePathsReferToSameFile } from "../workspacePaths";
+import { sameRuntimeV2File } from "./fileIdentity";
 import { normalizeValidationWorkspaceCwd } from "../validationContract";
 export const UPDATE_RUNTIME_V2_TASKS_TOOL_NAME = "update_tasks" as const;
 export const RUNTIME_V2_TURN_TASKS_RECEIPT_SCHEMA_VERSION = "runtime-v2-turn-tasks.v1" as const;
@@ -212,7 +212,7 @@ export function pendingTurnTaskTargets(aggregate: TurnAggregateV1) {
   if (!list || list.event.run.runId !== aggregate.run?.identity.runId) return [];
   const delivered = runtimeV2DeliveredWorkspacePaths(aggregate);
   return list.tasks.flatMap(task => task.status === "pending" || task.status === "in_progress"
-    ? taskChangeTargets(task)?.filter(path => !delivered.some(item => workspacePathsReferToSameFile(path, item))) ?? []
+    ? taskChangeTargets(task)?.filter(path => !delivered.some(item => sameRuntimeV2File(path, item, aggregate.turn.workspaceKey))) ?? []
     : []);
 }
 
@@ -248,7 +248,7 @@ export function hasPendingRuntimeV2ImplementationTasks(
   return list.tasks.some(task => {
     if (task.status !== "in_progress" && task.status !== "pending") return false;
     const targets = taskChangeTargets(task);
-    if (targets?.length) return targets.some(path => !delivered.some(item => workspacePathsReferToSameFile(path, item)));
+    if (targets?.length) return targets.some(path => !delivered.some(item => sameRuntimeV2File(path, item, aggregate.turn.workspaceKey)));
     return task.kind ? task.kind === "change" || task.kind === "inspect" : !isPureVerificationTurnTaskTitle(task.title);
   });
 }

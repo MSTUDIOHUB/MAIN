@@ -2,7 +2,7 @@ import { knowledgeLookupPolicy } from "./knowledgeReferences";
 // lib/toolExecutor.ts
 // Routes agent tool calls to the correct execution backend.
 // ALL file operations go through Tauri IPC (invoke) to the Rust backend,
-// which uses std::fs and enforces workspace-scoped path safety.
+// which enforces the path scope of each admitted call.
 // This avoids tauri-plugin-fs permission dialogs entirely.
 // ────────────────────────────────────────────────────────────────────
 
@@ -179,9 +179,9 @@ function shouldUseChatTempStorage(workspace: string, sessionKey?: string): boole
   return !workspace.trim() && !!sessionKey;
 }
 
-async function writeExistingWorkspaceFile(path: string, content: string, workspace: string, version: string) {
+async function writeExistingWorkspaceFile(path: string, content: string, workspace: string, version: string, fullAccess?: boolean) {
   try {
-    await writeFile(path, content, workspace, version);
+    await writeFile(path, content, workspace, version, fullAccess);
   } catch (error) {
     if (String(error).includes("WORKSPACE_WRITE_SOURCE_CHANGED:")) {
       throw new WorkspaceMutationSourceMismatch(path, null, "File changed before the edit was committed.");
@@ -244,6 +244,8 @@ function buildChatTempSuccessMessage(
 }
 
 export interface ToolExecutionOptions {
+  /** Runtime-only authority. Recheck the live owner before issuing native I/O. */
+  fullAccess?: () => boolean;
   /** Preflight bytes for this invocation only. Native writes verify them under the write lock. */
   preparedSources?: ReadonlyMap<string, string>;
   /** Internal Runtime preparation fact; model arguments never supply this. */
@@ -290,6 +292,7 @@ async function prepareExternalLocalReadArgs(
   if (!sessionKey) {
     throw new Error("Reading a local file outside the workspace requires an active session.");
   }
+  if (workspace && options.fullAccess?.()) return { args, workspace };
   if (!options.allowExternalLocalRead) {
     throw new Error("Reading a local file outside the workspace requires user approval.");
   }
@@ -447,6 +450,7 @@ export async function executeTool(
   workspace = prepared.workspace;
   const effectiveSessionKey = prepared.externalLocalReadIngested ? undefined : sessionKey;
   assertWorkspaceAvailableForTool(name, args, workspace, effectiveSessionKey);
+  const fullAccess = () => !!workspace && !!effectiveSessionKey && options.fullAccess?.() === true;
 
   switch (name) {
     // ── Tauri IPC (std::fs on Rust side) ──────────────────────
@@ -454,7 +458,7 @@ export async function executeTool(
     case "list_directory": {
       const rawPath = (args.path as string) || ".";
       const dirPath = rawPath === "." ? workspace : rawPath;
-      const nodes = await invoke<Array<{ name: string; path: string; is_dir: boolean }>>("list_directory", { path: dirPath, workspace });
+      const nodes = await invoke<Array<{ name: string; path: string; is_dir: boolean }>>("list_directory", { path: dirPath, workspace, ...(fullAccess() ? { fullAccess: true } : {}) });
       return formatDirectoryNodesForTool(nodes, workspace);
     }
 
@@ -475,7 +479,7 @@ export async function executeTool(
         } else if (shouldUseChatTempStorage(workspace, sessionKey)) {
           content = await readChatTempFile(sessionKey!, rawPath);
         } else {
-          content = await readFile(rawPath, workspace);
+          content = await readFile(rawPath, workspace, fullAccess());
         }
         return content;
       }
@@ -488,6 +492,7 @@ export async function executeTool(
         if (workspaceSource && (intent !== "source" || expectedVersion)) {
           try {
             const result = await readSourceNavigation({
+              ...(fullAccess() ? { fullAccess: true } : {}),
               path: rawPath, workspace, startLine, endLine, maxLines, maxChars, startChar, expectedVersion,
               autoOutline: intent === "auto" && !expectedVersion,
               ...(intent === "symbol" ? { symbol: parseOptionalString(args.symbol)?.trim() } : {}),
@@ -509,11 +514,12 @@ export async function executeTool(
             maxLines,
             maxChars,
             startChar,
+            readWorkspace === workspace && fullAccess(),
           );
           return formatReadFileWindowPayloadForModel(rawPath, payload, args);
         } catch (error) {
           if (!isMissingReadCommand(error, "read_file_window")) throw error;
-          content = await readFile(rawPath, readWorkspace);
+          content = await readFile(rawPath, readWorkspace, readWorkspace === workspace && fullAccess());
           return formatReadFileWindowForModel(rawPath, content, args);
         }
       }
@@ -523,7 +529,7 @@ export async function executeTool(
       } else if (shouldUseChatTempStorage(workspace, sessionKey)) {
         content = await readChatTempFile(sessionKey!, rawPath);
       } else {
-        content = await readFile(rawPath, workspace);
+        content = await readFile(rawPath, workspace, fullAccess());
       }
       return formatReadFileWindowForModel(rawPath, content, args);
     }
@@ -540,6 +546,7 @@ export async function executeTool(
         parseOptionalNumber(args.max_rows),
         parseOptionalString(args.sheet),
         readWorkspace,
+        readWorkspace === workspace && fullAccess(),
       );
     }
 
@@ -554,6 +561,7 @@ export async function executeTool(
         parseOptionalNumber(args.sample_rows),
         parseOptionalString(args.focus_columns),
         readWorkspace,
+        readWorkspace === workspace && fullAccess(),
       );
     }
 
@@ -573,6 +581,7 @@ export async function executeTool(
         parseOptionalNumber(args.row_offset),
         parseOptionalNumber(args.limit),
         readWorkspace,
+        readWorkspace === workspace && fullAccess(),
       );
     }
 
@@ -584,7 +593,7 @@ export async function executeTool(
     case "grep_search": {
       const query = args.query as string;
       const path = (args.path as string) || ".";
-      return await grepSearch(query, path, workspace);
+      return await grepSearch(query, path, workspace, fullAccess());
     }
 
     case "web_search": {
@@ -901,6 +910,7 @@ export async function executeTool(
         workspace,
         options.shellPermissionApproval,
         getShellToolCwd(args),
+        fullAccess(),
       );
     }
 
@@ -962,6 +972,7 @@ export async function executeTool(
       if (workspace && outlinePath) {
         try {
           const result = await readSourceNavigation({ path: outlinePath, workspace, outlineOnly: true,
+            ...(fullAccess() ? { fullAccess: true } : {}),
             maxChars: Math.min(parseWindowLineArg(args, "max_chars") ?? 8_000, 8_000) });
           if (result.kind === "navigation") {
             const { kind: _kind, ...navigation } = result;
@@ -1015,7 +1026,7 @@ export async function executeTool(
       if (!searchText) throw new Error("Missing required parameter 'search_text'.");
       const original = shouldUseChatTempStorage(workspace, sessionKey)
         ? await readChatTempFile(sessionKey!, replacePath)
-        : options.preparedSources?.get(replacePath) ?? await readFile(replacePath, workspace);
+        : options.preparedSources?.get(replacePath) ?? await readFile(replacePath, workspace, fullAccess());
       if (!original.includes(searchText)) {
         throw new WorkspaceMutationSourceMismatch(
           replacePath, inferMutationRecoveryRange(original, searchText), "search_text no longer matches the file.",
@@ -1036,7 +1047,7 @@ export async function executeTool(
         return buildChatTempSuccessMessage("updated", replacePath, temporaryPath);
       }
       const previousVersion = `sha256-${sha256Hex(original)}`;
-      await writeExistingWorkspaceFile(replacePath, updated, workspace, previousVersion);
+      await writeExistingWorkspaceFile(replacePath, updated, workspace, previousVersion, fullAccess());
       return JSON.stringify({
         success: true,
         changedPaths: [replacePath],
@@ -1057,7 +1068,7 @@ export async function executeTool(
       // the interval between staging and committing the file.
       if (!reviewed || (reviewed.exists && (temporary || original === writeContent))) {
         try {
-          original = temporary ? await readChatTempFile(sessionKey!, writePath) : await readFile(writePath, workspace);
+          original = temporary ? await readChatTempFile(sessionKey!, writePath) : await readFile(writePath, workspace, fullAccess());
         } catch (error) {
           const missing = String(error instanceof Error ? error.message : error).startsWith("READ_TARGET_NOT_FOUND:");
           if (reviewed || (!temporary && !missing)) throw error;
@@ -1075,8 +1086,8 @@ export async function executeTool(
         return buildChatTempSuccessMessage("written", writePath, temporaryPath);
       }
       const previousVersion = original === undefined ? "deleted" : `sha256-${sha256Hex(original)}`;
-      if (original === undefined) await writeFileCreateNew(writePath, writeContent, workspace);
-      else await writeExistingWorkspaceFile(writePath, writeContent, workspace, previousVersion);
+      if (original === undefined) await writeFileCreateNew(writePath, writeContent, workspace, fullAccess());
+      else await writeExistingWorkspaceFile(writePath, writeContent, workspace, previousVersion, fullAccess());
       return JSON.stringify({
         success: true,
         changedPaths: [writePath],
@@ -1181,7 +1192,7 @@ export async function executeTool(
           message: `Temporary chat path ${targetPath} deleted successfully.`,
         });
       }
-      const deletion = await deleteWorkspacePath(targetPath, workspace, options.workspaceDeleteTarget?.expectedVersion).catch((error) => {
+      const deletion = await deleteWorkspacePath(targetPath, workspace, options.workspaceDeleteTarget?.expectedVersion, fullAccess()).catch((error) => {
         const message = error instanceof Error ? error.message : String(error);
         if (message.startsWith("WORKSPACE_DELETE_SOURCE_CHANGED:")) {
           throw new WorkspaceMutationSourceMismatch(targetPath, null, message.slice("WORKSPACE_DELETE_SOURCE_CHANGED: ".length));

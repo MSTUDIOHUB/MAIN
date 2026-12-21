@@ -1,5 +1,5 @@
 import { isolatedTestHistory, type LocalCheck } from "./isolatedTest";
-import { workspacePathsReferToSameFile } from "../workspacePaths";
+import { sameRuntimeV2File } from "./fileIdentity";
 import { currentUnityEditorIssue } from "./unityEditorIssue";
 import { canonicalJson } from "../canonicalJson";
 import { unityCommandArguments, unityValidationInvocation } from "../unityValidation";
@@ -150,7 +150,7 @@ function uniqueOrderedPaths(paths: readonly string[]): readonly string[] {
   for (const candidate of paths) {
     const clean = candidate.trim();
     if (!clean) continue;
-    if (!seen.some((item) => workspacePathsReferToSameFile(item, clean))) {
+    if (!seen.some((item) => sameRuntimeV2File(item, clean))) {
       seen.push(clean);
     }
   }

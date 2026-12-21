@@ -7,7 +7,7 @@ import { isRuntimeV2ValidationAttempt } from "./validationAttempt";
 import { isRuntimeV2FileVersion, latestRuntimeV2WorkspaceChange, runtimeV2DeliveredWorkspacePaths } from "./validationReceipt";
 import { analyzeValidationCommand } from "../validationContract";
 import { unresolvedDirectChecks } from "./validationRetry";
-import { workspacePathsReferToSameFile } from "../workspacePaths";
+import { sameRuntimeV2File } from "./fileIdentity";
 import { commandTaskProgress } from "./turnTaskCommands";
 import { pendingTurnTaskTargets, taskChangeTargets, type latestTurnTaskReceipt, type RuntimeV2TurnTaskItem, type RuntimeV2TurnTaskStatus } from "./turnTaskReceipt";
 
@@ -25,7 +25,7 @@ function readProgress(state: TurnAggregateV1, list: TaskReceipt) {
     if (command?.payload.toolName !== "read_file") continue;
     const path = (command.payload.arguments as { path?: string } | undefined)?.path;
     if (!path || !event.evidence.some(item => item.kind === "source" && item.version && isRuntimeV2FileVersion(item.version) &&
-        workspacePathsReferToSameFile(item.target, path))) continue;
+        sameRuntimeV2File(item.target, path, state.turn.workspaceKey))) continue;
     sources.push(path);
     if (event.run.runId === list.event.run.runId && typeof command.payload.toolCallId === "string") {
       readCalls.add(command.payload.toolCallId);
@@ -42,7 +42,7 @@ function readProgress(state: TurnAggregateV1, list: TaskReceipt) {
   const batchComplete = calls.length > 0 && calls.every(call => call.name === "read_file" && readCalls.has(call.id));
   return (task: RuntimeV2TurnTaskItem) => {
     if (task.kind === "inspect" && task.targets?.length) {
-      const read = (path: string) => sources.some(source => workspacePathsReferToSameFile(source, path));
+      const read = (path: string) => sources.some(source => sameRuntimeV2File(source, path, state.turn.workspaceKey));
       return task.targets.every(path => {
         if (read(path)) return true;
         // A task may be declared before discovery, with module directories.
@@ -150,10 +150,10 @@ export function projectExecutionTasks(state: TurnAggregateV1, list: TaskReceipt)
     const paths = taskChangeTargets(task) ??
       (target && legacy.indexOf(target) === legacy.lastIndexOf(target) ? [target] : undefined);
     if (!paths?.length) return task;
-    if (!paths.every(path => targets.some(t => workspacePathsReferToSameFile(path, t)))) {
+    if (!paths.every(path => targets.some(t => sameRuntimeV2File(path, t, state.turn.workspaceKey)))) {
       return task.status === "completed" ? { ...task, status: "pending" } : task;
     }
-    if (paths.every(path => settled.some(t => workspacePathsReferToSameFile(t, path)))) {
+    if (paths.every(path => settled.some(t => sameRuntimeV2File(t, path, state.turn.workspaceKey)))) {
       return { ...task, status: succeeded ? "completed" : "applied" };
     }
     if (task.status === "failed") return task;

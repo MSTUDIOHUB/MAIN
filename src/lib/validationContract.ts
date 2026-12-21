@@ -23,6 +23,18 @@ export function normalizeValidationWorkspaceCwd(value: unknown, workspace?: stri
   return (windows ? parts.join("/").toLowerCase() : parts.join("/")) || ".";
 }
 
+/** Identity of a recorded path only. Permission and workspace-only contracts
+ * are checked separately, before a command can run. */
+export function normalizeValidationReceiptPath(value: string, workspace?: string): string | null {
+  const relative = normalizeValidationWorkspaceCwd(value, workspace);
+  if (relative !== null) return relative;
+  const path = value.trim().replace(/\\/g, "/");
+  const prefix = path.match(/^(?:[A-Za-z]:\/|\/\/|\/)/)?.[0];
+  if (!prefix || /[\u0000-\u001f]/.test(path)) return null;
+  const parts = path.slice(prefix.length).split("/").filter(part => part && part !== ".");
+  return parts.includes("..") ? null : prefix + parts.join("/");
+}
+
 /**
  * Provider-neutral validation primitives.  These records describe runtime
  * work; they are not a second evidence ledger and never own task completion.
@@ -433,14 +445,18 @@ export function validationPathArgument(relative: string): string | null {
  * test suites are evaluated under their regular validation authority. */
 export function checkedSourceFiles(command: string, cwd: string, workspace: string): string[] | undefined {
   const { segments } = analyzeValidationCommand(command);
-  let base = normalizeValidationWorkspaceCwd(cwd, workspace);
+  // A named file in an external working directory stays scoped to that file.
+  // Losing the directory here would turn its check into project-wide evidence.
+  const checkedPath = (path: string) => normalizeValidationReceiptPath(path, workspace);
+  let base = checkedPath(cwd);
   const paths: string[] = [];
   for (const segment of segments) {
     const text = stripShellDecorators(segment.command);
     const directory = /^cd\s+(.+)$/.exec(text)?.[1];
     const localPath = (value: string) => {
       const path = value.replace(/^(["'])(.+)\1$/, "$2");
-      return base && normalizeValidationWorkspaceCwd(base === "." ? path : base + "/" + path, workspace);
+      if (isAbsoluteWorkspacePath(path)) return checkedPath(path);
+      return base && checkedPath(base === "." ? path : base.replace(/\/$/, "") + "/" + path);
     };
     if (directory) { base = localPath(directory); continue; }
     const python = /^python3?\s+-m\s+py_compile\s+(.+)$/.exec(text)?.[1];

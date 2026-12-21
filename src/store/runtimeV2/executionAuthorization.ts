@@ -1,3 +1,4 @@
+import { fullAccessCriticalShellDecision, resolveRuntimeV2FullAccessBuiltIn, resolveRuntimeV2ShellTarget } from "./executionFullAccess";
 import { isChatContext, readOnlyNetworkPolicy } from "./readOnlyPolicy";
 import {
   getLocalFileReadPathForToolCall,
@@ -360,10 +361,15 @@ export async function authorizeToolForCurrentTurn(
     reason: `TURN_CAPABILITY_RESTRICTED: ${restriction}`,
     allowExternalLocalRead: false,
   };
+  const { fullAccess, denial: globalDenial } = resolveRuntimeV2FullAccessBuiltIn(
+    input, catalogResolution.entry.source, catalogResolution.entry.executionName, scopedCall?.command,
+  );
+  if (globalDenial) return globalDenial;
   const localFileReadPath = getLocalFileReadPathForToolCall(
     exposedName,
     args,
     input.context.runWorkspace,
+    fullAccess,
   );
   // Approval changes whether the call needs review; it must not erase the
   // fact that execution still crosses the workspace boundary. Preserve the
@@ -460,16 +466,16 @@ export async function authorizeToolForCurrentTurn(
       ? isolatedRequestForReview(aggregate, input.context, scopedCall?.command, args) : undefined;
     if (local && "denial" in local) return local.denial;
     const isolatedRequest = local?.request;
+    const target = resolveRuntimeV2ShellTarget(input, scopedCall?.command, exposedName, fullAccess);
+    if ("denial" in target) return target.denial;
     const shell = await resolveShellAutoApproval({
       toolName: exposedName,
       args: isolatedRequest ? { ...isolatedRequest } : args,
-      workspace: input.context.runWorkspace || "",
+      workspace: target.workspace,
       preflight: isolatedRequest
-        ? () => isolatedTestPreflight(input.context.runWorkspace || "", isolatedRequest)
-        : scopedCall?.command.kind === "execute_validation"
-        ? (command, workspace) => shellPermissionPreflight(command, workspace, {
-          cwd: getShellToolCwd(args),
-        })
+        ? () => isolatedTestPreflight(target.workspace, isolatedRequest)
+        : target.fullCommand || scopedCall?.command.kind === "execute_validation"
+        ? (command, workspace) => shellPermissionPreflight(command, workspace, { cwd: getShellToolCwd(args), ...(target.fullCommand ? { fullAccess: true } : {}) })
         : shellPermissionPreflight,
     });
     if (shell.error || shell.decision?.decision === "deny") {
@@ -481,6 +487,8 @@ export async function authorizeToolForCurrentTurn(
       };
     }
     const binding = isolatedRequest ? { isolatedRequest } : {};
+    const critical = fullAccessCriticalShellDecision(target.fullCommand, shell.decision, authorization.policy.disabledRiskLevels, manualReview);
+    if (critical) return critical;
     if (manualReview) return { ...manualReview, ...binding, ...(shell.decision ? { shellPermissionDecision: shell.decision } : {}) };
     const autoReviewAllowed = state.autoApproveTools === true &&
       isAllowedBySessionAutoApprove(

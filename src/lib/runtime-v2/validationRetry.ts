@@ -1,5 +1,5 @@
 import { getShellToolCwd } from "../toolExecutionContract";
-import { analyzeValidationCommand, normalizeValidationWorkspaceCwd, unityValidationInvocations } from "../validationContract";
+import { analyzeValidationCommand, normalizeValidationReceiptPath, unityValidationInvocations } from "../validationContract";
 import type { TurnAggregateV1 } from "./aggregate";
 import type { RuntimeV2Event } from "./events";
 import { deriveRuntimeV2ExecutionContract, scheduledCommandsByKey } from "./executionContract";
@@ -16,7 +16,7 @@ export function validationKey(state: TurnAggregateV1, attempt: Attempt, commands
   if (slot) return JSON.stringify([slot.revision, slot.slotId]);
   const scheduled = commands.get(attempt.idempotencyKey);
   const args = scheduled?.payload.arguments as Record<string, unknown> | undefined;
-  const cwd = normalizeValidationWorkspaceCwd(getShellToolCwd(args ?? {}), state.turn?.workspaceKey ?? "");
+  const cwd = normalizeValidationReceiptPath(getShellToolCwd(args ?? {}), state.turn?.workspaceKey ?? "");
   return JSON.stringify([scheduled?.payload.toolName ?? attempt.presentation?.toolName, cwd,
     typeof args?.command === "string" ? args.command.trim() : attempt.presentation?.target]);
 }
@@ -64,7 +64,7 @@ export function unresolvedDirectChecks(state: TurnAggregateV1) {
     if (scheduled?.kind !== "execute_validation" || scheduled.payload.toolName !== "run_command") continue;
     const args = scheduled.payload.arguments as Record<string, unknown> | undefined;
     const command = typeof args?.command === "string" ? args.command.trim() : "";
-    const cwd = normalizeValidationWorkspaceCwd(getShellToolCwd(args ?? {}), state.turn.workspaceKey);
+    const cwd = normalizeValidationReceiptPath(getShellToolCwd(args ?? {}), state.turn.workspaceKey);
     if (!cwd || !command || !args || Object.keys(args).some(key => !["cwd", "workdir", "Cwd", "command", "description", "timeout_ms"].includes(key))) continue;
     const key = validationKey(state, event, commands);
     if (event.passed && authority) {

@@ -136,13 +136,53 @@ enum QuoteState {
     Double,
 }
 
+/// File access for one call. The workspace that owns the permission
+/// policy stays fixed, even when a command targets another volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileSystemAccess {
+    Workspace,
+    Full,
+}
+
+impl FileSystemAccess {
+    pub(crate) fn from_full_access(full_access: Option<bool>) -> Self {
+        match full_access {
+            Some(true) => Self::Full,
+            _ => Self::Workspace,
+        }
+    }
+
+    pub(crate) fn root_for<'a>(self, root: &'a Path, requested: &'a Path) -> &'a Path {
+        if self == Self::Full && is_local_absolute(requested) && !requested.starts_with(root) {
+            requested.ancestors().last().unwrap_or(root)
+        } else {
+            root
+        }
+    }
+}
+
+fn is_local_absolute(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        // Network shares and device namespaces are not local drive grants.
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return false;
+        };
+        if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
+            return false;
+        }
+    }
+    path.is_absolute()
+}
+
 /// Parse the complete shell string before policy matching. Unsupported shell
 /// expansion fails closed so an approval can never authorize a different
 /// command than the one that was inspected.
 pub fn inspect_shell_command(
     command: &str,
 ) -> Result<TrustedShellInspection, ShellValidationError> {
-    inspect_shell_command_with_workspace(command, None)
+    inspect_shell_command_with_access(command, None, FileSystemAccess::Workspace)
 }
 
 /// Absolute argv paths require a concrete workspace and canonical containment.
@@ -151,12 +191,17 @@ pub fn inspect_shell_command_in_workspace(
     command: &str,
     workspace_root: impl AsRef<Path>,
 ) -> Result<TrustedShellInspection, ShellValidationError> {
-    inspect_shell_command_with_workspace(command, Some(workspace_root.as_ref()))
+    inspect_shell_command_with_access(
+        command,
+        Some(workspace_root.as_ref()),
+        FileSystemAccess::Workspace,
+    )
 }
 
-fn inspect_shell_command_with_workspace(
+pub(crate) fn inspect_shell_command_with_access(
     command: &str,
     workspace_root: Option<&Path>,
+    access: FileSystemAccess,
 ) -> Result<TrustedShellInspection, ShellValidationError> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -179,8 +224,8 @@ fn inspect_shell_command_with_workspace(
     let mut segments = Vec::with_capacity(raw_segments.len());
     let mut overall_risk = TrustedExecutionRisk::Low;
     for (raw, connector_after) in raw_segments {
-        let (words, redirections) = parse_segment_words_and_redirections(&raw)?;
-        validate_segment_semantics(&raw, &words, workspace_root)?;
+        let (words, redirections) = parse_segment_words_and_redirections(&raw, access)?;
+        validate_segment_semantics(&raw, &words, workspace_root, access)?;
         let risk = if !redirections.is_empty() {
             TrustedExecutionRisk::High
         } else if connector_after.is_some() {
@@ -462,6 +507,7 @@ fn push_structured_segment(
 
 fn parse_segment_words_and_redirections(
     segment: &str,
+    access: FileSystemAccess,
 ) -> Result<(Vec<String>, Vec<ShellRedirection>), ShellValidationError> {
     let chars: Vec<char> = segment.chars().collect();
     let mut words = Vec::new();
@@ -577,13 +623,9 @@ fn parse_segment_words_and_redirections(
                 }
                 Some(source_fd.unwrap_or(1))
             } else {
-                validate_workspace_path_token(&target, segment, true, None)?;
-                // Ordinary redirection paths also participate in the later
-                // workspace checks. The OS null device is not an argv path
-                // and has already been admitted specifically as a redirect.
-                if !is_null_device_redirection(&target) {
-                    words.push(target.clone());
-                }
+                // Redirects are checked separately during execution. Keeping
+                // them out of argv preserves the executable in ">log rm file".
+                validate_workspace_path_token(&target, segment, true, None, access)?;
                 source_fd
             };
             redirections.push(ShellRedirection {
@@ -672,15 +714,50 @@ fn push_word(words: &mut Vec<String>, current: &mut String) {
     }
 }
 
+pub(crate) fn executable_index(words: &[String]) -> usize {
+    words
+        .iter()
+        .position(|word| !is_environment_assignment(word))
+        .unwrap_or(0)
+}
+
+// cmd also accepts attached switches ("rd/s/q") and an echo-suppression
+// prefix. These built-ins do not have an executable path on disk.
+pub(crate) fn is_cmd_removal(executable: &str) -> bool {
+    let mut words = executable.trim_start_matches('@').split('/');
+    matches!(
+        words
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "rd" | "rmdir" | "del" | "erase" | "move"
+    ) && words.all(is_cmd_removal_flag)
+}
+
+fn is_cmd_removal_flag(flag: &str) -> bool {
+    matches!(
+        flag.to_ascii_lowercase().as_str(),
+        "q" | "s" | "f" | "p" | "a" | "y" | "-y"
+    )
+}
+
+fn is_delete_switch(access: FileSystemAccess, executable: &str, word: &str) -> bool {
+    cfg!(windows)
+        && access == FileSystemAccess::Full
+        && is_cmd_removal(executable)
+        && word
+            .strip_prefix('/')
+            .is_some_and(|flags| flags.split('/').all(is_cmd_removal_flag))
+}
+
 fn validate_segment_semantics(
     segment: &str,
     words: &[String],
     workspace_root: Option<&Path>,
+    access: FileSystemAccess,
 ) -> Result<(), ShellValidationError> {
-    let executable_index = words
-        .iter()
-        .position(|word| !is_environment_assignment(word))
-        .unwrap_or(0);
+    let executable_index = executable_index(words);
     let executable = words
         .get(executable_index)
         .map(|word| command_basename(word).to_ascii_lowercase())
@@ -728,7 +805,10 @@ fn validate_segment_semantics(
     }
 
     for word in words {
-        validate_workspace_path_token(word, segment, false, workspace_root)?;
+        if is_delete_switch(access, &words[executable_index], word) {
+            continue;
+        }
+        validate_workspace_path_token(word, segment, false, workspace_root, access)?;
     }
     Ok(())
 }
@@ -743,7 +823,7 @@ fn is_environment_assignment(word: &str) -> bool {
         })
 }
 
-fn command_basename(word: &str) -> &str {
+pub(crate) fn command_basename(word: &str) -> &str {
     word.rsplit(['/', '\\']).next().unwrap_or(word)
 }
 
@@ -780,6 +860,7 @@ fn validate_workspace_path_token(
     segment: &str,
     redirection: bool,
     workspace_root: Option<&Path>,
+    access: FileSystemAccess,
 ) -> Result<(), ShellValidationError> {
     if redirection && is_null_device_redirection(word) {
         return Ok(());
@@ -795,11 +876,16 @@ fn validate_workspace_path_token(
         return Ok(());
     }
     let path = Path::new(&candidate);
-    let trusted_absolute = !redirection
-        && path.is_absolute()
-        && workspace_root.is_some_and(|root| {
-            resolve_workspace_path(root, path, WorkspacePathMode::AllowMissing).is_ok()
-        });
+    let trusted_absolute = match access {
+        FileSystemAccess::Full => is_local_absolute(path),
+        FileSystemAccess::Workspace => {
+            !redirection
+                && path.is_absolute()
+                && workspace_root.is_some_and(|root| {
+                    resolve_workspace_path(root, path, WorkspacePathMode::AllowMissing).is_ok()
+                })
+        }
+    };
     let escapes = ((path.is_absolute() || is_windows_absolute_path(&candidate))
         && !trusted_absolute)
         || candidate.starts_with('~')
@@ -821,7 +907,9 @@ fn validate_workspace_path_token(
                 ShellViolationKind::WorkspacePathEscape
             },
             Some(segment),
-            if redirection {
+            if access == FileSystemAccess::Full {
+                "use an explicit absolute path or a relative path without home expansion or '..'"
+            } else if redirection {
                 "redirection target must be a workspace-relative path"
             } else {
                 if workspace_root.is_some() {
@@ -1162,16 +1250,46 @@ pub fn prepare_trusted_shell_execution(
     working_directory: impl AsRef<Path>,
     command: &str,
 ) -> Result<PreparedTrustedShellExecution, TrustedExecutionError> {
-    let inspection = inspect_shell_command_in_workspace(command, workspace_root.as_ref())?;
-    let trusted_working_directory =
-        resolve_workspace_working_directory(workspace_root.as_ref(), working_directory)?;
+    prepare_shell_execution_with_access(
+        workspace_root.as_ref(),
+        working_directory.as_ref(),
+        command,
+        FileSystemAccess::Workspace,
+    )
+}
+
+pub(crate) fn prepare_shell_execution_with_access(
+    workspace_root: &Path,
+    working_directory: &Path,
+    command: &str,
+    access: FileSystemAccess,
+) -> Result<PreparedTrustedShellExecution, TrustedExecutionError> {
+    let inspection = inspect_shell_command_with_access(command, Some(workspace_root), access)?;
+    let trusted_working_directory = resolve_workspace_working_directory(
+        access.root_for(workspace_root, working_directory),
+        working_directory,
+    )?;
+    // Relative paths keep their existing containment checks. A caller can
+    // select another directory explicitly, without changing the workspace.
+    let cwd = trusted_working_directory.path();
+    let validate_path = |argument: &str| {
+        let path = Path::new(argument);
+        let root = if access == FileSystemAccess::Full
+            && !path.is_absolute()
+            && !cwd.starts_with(workspace_root)
+        {
+            cwd
+        } else {
+            access.root_for(workspace_root, path)
+        };
+        resolve_workspace_path(root, cwd.join(path), WorkspacePathMode::AllowMissing)
+    };
     for segment in &inspection.segments {
-        let executable_index = segment
-            .words
-            .iter()
-            .position(|word| !is_environment_assignment(word))
-            .unwrap_or(0);
+        let executable_index = executable_index(&segment.words);
         for (index, word) in segment.words.iter().enumerate() {
+            if is_delete_switch(access, &segment.words[executable_index], word) {
+                continue;
+            }
             let Some(candidate) = normalized_workspace_path_candidate(word) else {
                 continue;
             };
@@ -1186,17 +1304,11 @@ pub fn prepare_trusted_shell_execution(
             {
                 continue;
             }
-            let candidate_path = trusted_working_directory.path().join(&candidate);
             let obvious_path = candidate.starts_with(['/', '~', '.'])
                 || candidate.contains('/')
                 || candidate.contains('\\');
-            let existing_path = fs::symlink_metadata(&candidate_path).is_ok();
-            if obvious_path || existing_path {
-                resolve_workspace_path(
-                    workspace_root.as_ref(),
-                    candidate_path,
-                    WorkspacePathMode::AllowMissing,
-                )?;
+            if obvious_path || fs::symlink_metadata(cwd.join(&candidate)).is_ok() {
+                validate_path(&candidate)?;
             }
         }
         for redirection in &segment.redirections {
@@ -1205,11 +1317,7 @@ pub fn prepare_trusted_shell_execution(
             {
                 continue;
             }
-            resolve_workspace_path(
-                trusted_working_directory.root(),
-                trusted_working_directory.path().join(&redirection.target),
-                WorkspacePathMode::AllowMissing,
-            )?;
+            validate_path(&redirection.target)?;
         }
     }
     Ok(PreparedTrustedShellExecution {
@@ -1399,6 +1507,43 @@ mod tests {
 
     fn workspace() -> tempfile::TempDir {
         tempfile::tempdir().expect("temp workspace")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn full_access_only_extends_to_local_drive_roots() {
+        let workspace = Path::new(r"C:\project");
+        let full = FileSystemAccess::Full;
+        assert_eq!(
+            full.root_for(workspace, Path::new(r"D:\Cache")),
+            Path::new(r"D:\")
+        );
+        for target in [
+            r"\\host\share\folder",
+            r"\\?\UNC\host\share\folder",
+            r"\\.\PhysicalDrive0",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1",
+        ] {
+            assert_eq!(full.root_for(workspace, Path::new(target)), workspace);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_access_still_checks_implicit_workspace_symlink_targets() {
+        let temp = workspace();
+        let project = temp.path().join("project");
+        let external = temp.path().join("cache");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&external).unwrap();
+        std::os::unix::fs::symlink(&external, project.join("alias")).unwrap();
+        let project = project.canonicalize().unwrap();
+        let prepare = |command: &str| {
+            prepare_shell_execution_with_access(&project, &project, command, FileSystemAccess::Full)
+        };
+        assert!(prepare("ls alias").is_err());
+        assert!(prepare(&format!("ls '{}/alias'", project.display())).is_err());
+        assert!(prepare(&format!("ls '{}'", external.display())).is_ok());
     }
 
     #[test]

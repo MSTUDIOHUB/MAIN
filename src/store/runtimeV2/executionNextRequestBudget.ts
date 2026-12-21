@@ -60,6 +60,8 @@ export interface RuntimeV2DecisionInstructionInput {
   readonly actionWindow: RuntimeV2ProviderActionWindow | null;
   readonly preferredValidation: string;
   readonly approvedPlan: ReturnType<typeof recordApprovedPlanContext>;
+  readonly fullAccess?: boolean;
+  readonly globalChatRoot?: string;
   readonly editorInstruction: string;
   readonly editorDiagnosticRepair: boolean;
   readonly projectValidationReceipt: string;
@@ -183,6 +185,12 @@ export function prepareRuntimeV2DecisionInstruction(
     content: [
       input.approvedPlan?.frontierInstruction || "",
       input.editorInstruction,
+      input.fullAccess ? [
+        input.globalChatRoot
+          ? "Full Access is on in Global Chat. There is no project. Use absolute local paths for files on this computer. Relative paths and the default command cwd refer to this session's temporary folder " + JSON.stringify(input.globalChatRoot) + "."
+          : "Full Access is on for this session. Available file tools accept literal absolute local paths outside the workspace. Relative paths and apply_patch stay workspace-scoped.",
+        toolNames.has("run_command") ? "run_command accepts absolute paths and cwd. Use exact paths without ~ or variable expansion. For directory or binary maintenance, verify targets and use a precise command. Destructive operations require individual approval." : "",
+      ].filter(Boolean).join(" ") : "",
       localCheck,
       playMode,
       suggestChecklist

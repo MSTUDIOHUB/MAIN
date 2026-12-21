@@ -96,7 +96,7 @@ export default function MainOnboardingPanel({
           {
             label: "Controls",
             title: "Auto Review & Collaboration",
-            description: "The shield controls non-destructive approvals. The collaboration button lets MAIN use available child capacity for independent work.",
+            description: "The shield toggles Auto Review. Use the arrow beside it to enable Full Access to files on your computer in a project or global chat. Collaboration lets MAIN delegate independent work.",
           },
         ],
       }
@@ -133,7 +133,7 @@ export default function MainOnboardingPanel({
           {
             label: "控制",
             title: "自动审查与协作",
-            description: "盾牌按钮控制非破坏性操作的自动批准；协作按钮允许 MAIN 为独立任务使用可用的子智能体容量。",
+            description: "点击盾牌切换自动审查。项目会话和全局聊天都可点盾牌旁的箭头，选择“完全访问”来读写电脑上的文件。协作按钮允许 MAIN 将独立任务交给子智能体。",
           },
         ],
       };

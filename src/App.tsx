@@ -2932,6 +2932,7 @@ export default function App() {
       pendingReviewResolve: null,
       pendingReviewTaskId: null,
       pendingToolCall: null,
+      fullAccess: false,
       autoApproveTools: false,
       autoApproveToolScopes: [],
       preferSubagents: false,

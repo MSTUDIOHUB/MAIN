@@ -1,3 +1,4 @@
+import { runtimeV2FullAccess } from "./executionFullAccess";
 import type {
   RuntimeV2Command,
   RuntimeV2EventDraft,
@@ -206,6 +207,8 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
   }
 
   const correction = shellDenialRecovery.get(authorization.shellPermissionDecision?.matchedRule || "");
+  const explicitPath = input.toolName === "run_command" && runtimeV2FullAccess(input.ports, input.command) &&
+    (correction?.code === "shell_workspace_path_escape" || correction?.code === "shell_working_directory_change");
   const shellValidation = input.command.kind === "execute_validation" && input.toolName === "run_command";
   const rejectedBeforeValidation = shellValidation && isTrustedValidationPreflightRejection(authorization.reason || "");
   const deniedBeforeValidation = shellValidation && authorization.shellPermissionDecision?.decision === "deny";
@@ -215,7 +218,11 @@ export async function resolveRuntimeV2ToolAuthorization(input: {
     authorization.invalidInputReason ? `TOOL_NOT_EXECUTED: ${authorization.reason}`
       : rejectedBeforeValidation ? `TOOL_NOT_EXECUTED: ${TRUSTED_VALIDATION_PREFLIGHT_GUIDANCE}`
       : `TOOL_BLOCKED: ${authorization.reason || `${input.toolName} is not authorized for this Turn.`}`,
-    rejectedBeforeValidation ? undefined : correction?.[input.ports.context.phaseLanguage],
+    rejectedBeforeValidation ? undefined : explicitPath
+      ? input.ports.context.phaseLanguage === "zh"
+        ? "请使用本机绝对路径，工作目录填入 cwd，避免在命令中切换目录、使用 ~、变量或 ..。"
+        : "Use literal absolute local paths and set cwd directly. Avoid cd, ~, variables and .. in the command."
+      : correction?.[input.ports.context.phaseLanguage],
   ].filter(Boolean).join("\n");
   recordToolResultHistory({
     ports: input.ports,

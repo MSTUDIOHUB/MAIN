@@ -4,10 +4,27 @@
 
 ## 连接与权限
 
-1. 在电脑端「系统设置 → 手机远程控制」填入可信的中继地址，点击「连接并生成二维码」。MAIN 会先检测服务器，只有私有中继才需要在电脑端填写邀请码。已连接的电脑可以直接点击「生成配对二维码」。
-2. 用自己的手机相机在五分钟内扫码并打开链接。直接打开中继首页也可查看引导，但只有配对链接才包含一次性凭据。使用已有中继无需 Cloudflare 账号、Wrangler 或安装 PWA。推送单独启用。需要自建服务时参见[中继部署指南](../cloud-gateway/remote-relay/CLOUDFLARE_SETUP_ZH.md)。
-3. **所有已配对设备（包括升级前已经配对的设备）默认能访问 MAIN 中的全部项目和全局聊天。** 手机可以操作后台项目、修改文件、提交和推送代码，请只在自己的设备上配对。项目从 MAIN 移除后无法继续访问。全局聊天不关联项目文件。
-4. 在「已配对设备」中检查并移除不再信任的设备。离线移除会先在本机禁用，重连后等待中继确认。清除浏览器数据只会清除本地副本。中继的注册策略只控制哪些电脑能注册，不授予访问已注册电脑的权限。
+在「系统设置 → 手机远程控制」选择连接方式。需要切换时先关闭当前连接。两种方式分别配对，切换不会改写已保存的中继地址和邀请码。新安装的 MAIN 不预填中继地址，也不会自动开启直连。
+
+### 局域网直连
+
+1. 电脑和手机接入同一可信局域网。电脑可以接网线，手机连接同一子网的 Wi-Fi。选择「局域网直连」，选中与手机同网的本机 IPv4 地址，点击「开启直连并生成二维码」。无需部署中继或提供公网地址。
+2. 用系统相机在五分钟内扫码，用系统浏览器打开。首次连接时，本机自签 HTTPS 证书可能触发浏览器提示。核对地址，并逐字节比对手机证书详情和电脑设置页的完整 SHA-256 指纹。指纹不符、无法查看或浏览器不支持信任该证书时，请停止连接并改用可信云中继。
+3. 同一地址再次开启时，已配对浏览器可以直接打开设置页所示的 HTTPS 地址。更换 IP 后需重新扫码。关闭直连会断开设备并使未使用的二维码失效，重启 MAIN 后需手动开启。
+4. 扫码后网页打不开时，检查是否用了访客 Wi-Fi、是否开启了设备隔离、系统防火墙是否允许 MAIN 在可信局域网接收入站 TCP 17321。不要向公网转发端口。电脑切换网络后，若检测到地址失效或子网掩码改变，MAIN 会停止直连。连接可信网络后，刷新地址再开启。
+
+直连由电脑提供手机网页和加密连接，不经过 Cloudflare。直连不提供 Web Push。已启用的 Bark 和 ntfy 仍会按设置向各自服务发送通知。模型、网络搜索等功能仍使用电脑原有的网络配置。
+
+### 云中继
+
+1. 选择「云中继」，填入可信的中继地址，点击「连接并生成二维码」。MAIN 会先检测服务器，只有私有中继才需要在电脑端填写邀请码。已连接的电脑可以直接点击「生成配对二维码」。
+2. 用自己的手机相机在五分钟内扫码并打开链接。直接打开中继首页也可查看引导，只有配对链接才包含一次性凭据。使用已有中继无需 Cloudflare 账号、Wrangler 或安装 PWA。推送单独启用。需要自建服务时参见[Cloudflare 中继部署指南](../cloud-gateway/remote-relay/CLOUDFLARE_SETUP_ZH.md)。
+
+### 配对与授权
+
+**所有已配对设备（包括升级前已经配对的设备）默认能访问 MAIN 中的全部项目和全局聊天。** 手机可以操作后台项目、修改文件、提交和推送代码，请只在自己的设备上配对。项目从 MAIN 移除后无法继续访问。全局聊天不关联项目文件。
+
+在「已配对设备」中检查并移除不再信任的设备。直连设备移除后立即失效。云中继设备离线移除时会先在本机禁用，重连后等待对应中继确认。清除浏览器数据只会清除本地副本。中继的注册策略只控制哪些电脑能注册，不授予访问已注册电脑的权限。
 
 | 范围 | 网页可用操作 | 核对方式 |
 | --- | --- | --- |
@@ -38,7 +55,9 @@
 
 ## 数据与执行边界
 
-[连接预检](../src-tauri/src/remote_probe.rs)只访问所填地址的 `/health`，不带房间号、令牌或邀请码。不同中继分别保存主机凭据。新版 MAIN 需配套支持二维码注册回执的中继，在桌面确认连接且中继确认登记后才显示二维码。自建服务应先更新 Worker 和网页资源，再更新桌面程序。
+[局域网服务](../src-tauri/src/remote_lan_server.rs)只监听选定的本机私有 IPv4 地址，接收同子网连接，校验 Host 和 WebSocket Origin。浏览器只能请求[构建时嵌入的手机网页资源](../scripts/build-remote-lan.mjs)和当前房间的手机 WebSocket。[直连主机](../src-tauri/src/remote_lan.rs)复用原有的一次性配对、设备授权、加密帧和审计流程。每个地址的证书和私钥保存在应用数据目录的 `remote-control/lan-<IP>.pem`，请勿分享该文件。证书到期后，下次开启服务时会续签，请重新核对指纹。
+
+[云中继连接预检](../src-tauri/src/remote_probe.rs)只访问所填地址的 `/health`，不带房间号、令牌或邀请码。不同中继分别保存主机凭据。云中继模式需配套支持二维码注册回执的中继，在桌面确认连接且中继确认登记后才显示二维码。自建服务应先更新 Worker 和网页资源，再更新桌面程序。
 
 [协议](../src/lib/remoteControl/protocol.ts)沿用 v1 加密信封。每台设备使用独立密钥，方向与序号参与认证。每个最终传输帧最多 128 KiB，[收发两端](../src/lib/remoteControl/framing.ts)按字节拆分和重组，单条逻辑消息最多 16 MiB。历史按页读取，长文本按需展开，Diff 有单独的显示上限。超限或未取得完整计划时禁止批准。
 
@@ -75,9 +94,13 @@ npm run build
 npm --prefix remote-web run build
 npm --prefix cloud-gateway/remote-relay run typecheck
 npm --prefix cloud-gateway/remote-relay test
-node --test tests/node/remote-control*.test.mjs
+node --test tests/node/remote-control*.test.mjs tests/node/remote-lan*.test.mjs
+npx playwright test tests/e2e/remote-control-lan.spec.ts
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib lan_browser_roundtrip -- --ignored
 node --test --test-concurrency=1 remote-web/tests/*.test.mjs
 (cd src-tauri && cargo check --locked && cargo test --locked --lib -- remote_ tests::pty_ tests::parse_git_ tests::git_ terminal_utf8_tests::)
 ```
 
-双浏览器联调使用本地 Worker、SQLite、加密 WebSocket 和真实桌面 Store。原生文件、Git 与系统存储在该场景中使用测试替身，原生逻辑另用 Rust 测试验证。上线前仍需在打包的 MAIN 和实体设备上验证折叠、软键盘、休眠唤醒、托盘、真实模型及锁屏推送。
+直连联调用一次性测试证书和回环地址运行原生 HTTPS/WSS 服务。Chromium 限定信任测试公钥，验证配对、收发、重连、接管、二维码单次使用和撤销。手机端源码变动后可运行 `npm run build:lan` 再编译 Rust。
+
+云中继双浏览器联调使用本地 Worker、SQLite、加密 WebSocket 和真实桌面 Store。原生文件、Git 与系统存储在该场景中使用测试替身，原生逻辑另用 Rust 测试验证。上线前仍需在打包的 MAIN 和实体设备上验证折叠、软键盘、休眠唤醒、托盘、真实模型及锁屏推送。

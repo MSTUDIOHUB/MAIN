@@ -836,6 +836,13 @@ fn resolve_workspace_root(
     }
 }
 
+// Only an explicit absolute target can opt out of workspace containment.
+// The selected workspace (including its permission rules) never changes.
+fn file_tool_root<'a>(workspace: &'a Path, path: &'a str, full_access: Option<bool>) -> &'a Path {
+    trusted_execution::FileSystemAccess::from_full_access(full_access)
+        .root_for(workspace, Path::new(path))
+}
+
 fn normalize_pty_session_key(session_key: Option<String>) -> String {
     let raw = session_key
         .as_deref()
@@ -2778,11 +2785,20 @@ fn resolve_command_working_directory(
     workspace: &Path,
     working_directory: Option<&str>,
 ) -> Result<PathBuf, String> {
+    resolve_run_command_directory(workspace, working_directory, trusted_execution::FileSystemAccess::Workspace)
+}
+
+fn resolve_run_command_directory(
+    workspace: &Path,
+    working_directory: Option<&str>,
+    access: trusted_execution::FileSystemAccess,
+) -> Result<PathBuf, String> {
     let requested = working_directory
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(".");
-    trusted_execution::resolve_workspace_working_directory(workspace, requested)
+    let root = access.root_for(workspace, Path::new(requested));
+    trusted_execution::resolve_workspace_working_directory(root, requested)
         .map(|trusted| trusted.path().to_path_buf())
         .map_err(|error| format!("WORKING_DIRECTORY_REJECTED: {error}"))
 }
@@ -2795,6 +2811,21 @@ pub fn run_workspace_shell_command(
     timeout: Duration,
     permission_approval: Option<harness::permissions::ShellPermissionApproval>,
 ) -> Result<TerminalCommandOutput, String> {
+    run_shell_command_with_access(
+        workspace, working_directory, command, input, timeout, permission_approval,
+        trusted_execution::FileSystemAccess::Workspace,
+    )
+}
+
+fn run_shell_command_with_access(
+    workspace: &Path,
+    working_directory: &Path,
+    command: String,
+    input: Option<String>,
+    timeout: Duration,
+    permission_approval: Option<harness::permissions::ShellPermissionApproval>,
+    access: trusted_execution::FileSystemAccess,
+) -> Result<TerminalCommandOutput, String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err("命令不能为空".to_string());
@@ -2805,11 +2836,11 @@ pub fn run_workspace_shell_command(
                 .to_string(),
         );
     }
-    harness::permissions::PermissionGuard::from_workspace(workspace)
+    harness::permissions::PermissionGuard::for_run_command(workspace, access)
         .and_then(|guard| guard.validate_with_approval(trimmed, permission_approval.as_ref()))
         .map_err(|error| terminal_credentials::redact(&error.to_string()).into_owned())?;
     let prepared =
-        trusted_execution::prepare_trusted_shell_execution(workspace, working_directory, trimmed)
+        trusted_execution::prepare_shell_execution_with_access(workspace, working_directory, trimmed, access)
             .map_err(|error| terminal_credentials::redact(&format!("TRUSTED_EXECUTION_REJECTED: {error}")).into_owned())?;
 
     let mut process = build_workspace_shell_command(trimmed);
@@ -4063,8 +4094,11 @@ async fn read_file(
     state: State<'_, WorkspaceState>,
     path: String,
     workspace: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<String, String> {
-    run_logged_workspace_read(app, &state, path, workspace, "read_file", read_file_in_workspace).await
+    run_logged_workspace_read(app, &state, path, workspace, "read_file", move |path, root| {
+        read_file_in_workspace(path, file_tool_root(root, path, full_access))
+    }).await
 }
 
 async fn run_logged_workspace_read<T: Send + 'static>(
@@ -4073,7 +4107,7 @@ async fn run_logged_workspace_read<T: Send + 'static>(
     path: String,
     workspace: Option<String>,
     name: &'static str,
-    read: fn(&str, &Path) -> Result<T, String>,
+    read: impl FnOnce(&str, &Path) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let workspace = workspace.filter(|root| !root.trim().is_empty());
     let root = match &workspace {
@@ -4377,12 +4411,14 @@ fn get_file_metadata(
     state: State<WorkspaceState>,
     path: String,
     workspace: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<FileMetadata, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
+    let root = file_tool_root(&workspace, &path, full_access);
     let raw_path = if Path::new(&path).is_absolute() {
         PathBuf::from(&path)
     } else {
-        workspace.join(&path)
+        root.join(&path)
     };
     let real_path = match raw_path.canonicalize() {
         Ok(real_path) => real_path,
@@ -4391,7 +4427,9 @@ fn get_file_metadata(
         }
         Err(error) => return Err(format!("FILE_METADATA_UNAVAILABLE: {error}")),
     };
-    ensure_in_workspace(&real_path, &workspace)
+    // Windows returns a verbatim drive prefix for a canonicalized path.
+    let root = root.canonicalize().map_err(|error| format!("FILE_METADATA_UNAVAILABLE: {error}"))?;
+    ensure_in_workspace(&real_path, &root)
         .map_err(|error| format!("FILE_METADATA_UNAVAILABLE: {error}"))?;
     if !real_path.is_file() {
         return Err("FILE_METADATA_UNAVAILABLE: get_file_metadata 目标不是文件".to_string());
@@ -4432,10 +4470,20 @@ pub fn observe_workspace_versions(
     paths: &[String],
     include_present: bool,
 ) -> Vec<(String, String)> {
+    observe_file_versions(workspace, paths, include_present, None)
+}
+
+fn observe_file_versions(
+    workspace: &Path,
+    paths: &[String],
+    include_present: bool,
+    full_access: Option<bool>,
+) -> Vec<(String, String)> {
     paths
         .iter()
         .take(32)
         .filter_map(|path| {
+            let workspace = file_tool_root(workspace, path, full_access);
             let trusted = trusted_execution::resolve_workspace_path(
                 workspace,
                 path,
@@ -4459,19 +4507,24 @@ pub fn observe_workspace_versions(
 async fn observe_worktree_versions(
     workspace: String,
     paths: Vec<String>,
+    full_access: Option<bool>,
 ) -> Result<Vec<(String, String)>, String> {
     run_file_read_io(move || {
         let workspace = canonicalize_workspace_dir(&workspace)?;
-        Ok(observe_workspace_versions(&workspace, &paths, true))
+        Ok(observe_file_versions(&workspace, &paths, true, full_access))
     })
     .await
 }
 
 #[tauri::command]
-async fn observe_worktree_absence(workspace: String, paths: Vec<String>) -> Result<Vec<String>, String> {
+async fn observe_worktree_absence(
+    workspace: String,
+    paths: Vec<String>,
+    full_access: Option<bool>,
+) -> Result<Vec<String>, String> {
     run_file_read_io(move || {
         let workspace = canonicalize_workspace_dir(&workspace)?;
-        Ok(observe_workspace_versions(&workspace, &paths, false)
+        Ok(observe_file_versions(&workspace, &paths, false, full_access)
             .into_iter()
             .map(|(path, _)| path)
             .collect())
@@ -4632,6 +4685,7 @@ async fn read_file_window(
     max_lines: Option<usize>,
     max_chars: Option<usize>,
     start_char: Option<usize>,
+    full_access: Option<bool>,
 ) -> Result<ReadFileWindowResult, String> {
     let default_root = if workspace
         .as_deref()
@@ -4643,8 +4697,9 @@ async fn read_file_window(
     };
     run_file_read_io(move || {
         let workspace = resolve_workspace_root(&WorkspaceState::new(default_root), workspace)?;
+        let root = file_tool_root(&workspace, &path, full_access).to_path_buf();
         read_file_window_in_workspace(
-            path, &workspace, start_line, end_line, max_lines, max_chars, start_char,
+            path, &root, start_line, end_line, max_lines, max_chars, start_char,
         )
     })
     .await
@@ -4679,22 +4734,28 @@ fn write_file(
     content: String,
     workspace: Option<String>,
     expected_version: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<(), String> {
     let _lock = get_workspace_write_lock().lock().unwrap();
     let workspace = resolve_workspace_root(&state, workspace)?;
-    let real_path = resolve_write_path(&path, &workspace)?;
+    let root = file_tool_root(&workspace, &path, full_access);
+    if root != workspace && expected_version.is_none() {
+        return Err("WORKSPACE_WRITE_SOURCE_CHANGED: external replacement requires the reviewed file version".into());
+    }
+    let workspace = root;
+    let real_path = resolve_write_path(&path, workspace)?;
     if real_path.exists() && real_path.is_dir() {
         return Err("write_file 目标是目录，无法写入".to_string());
     }
     if let Some(parent) = real_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {e}"))?;
     }
-    let real_path = revalidate_write_path(&real_path, &workspace)?;
+    let real_path = revalidate_write_path(&real_path, workspace)?;
     if real_path.is_dir() {
         return Err("write_file 目标是目录，无法写入".to_string());
     }
     if let Some(expected) = expected_version {
-        return replace_workspace_file_if_current(real_path, content, &workspace, &expected);
+        return replace_workspace_file_if_current(real_path, content, workspace, &expected);
     }
     fs::write(real_path, content).map_err(|e| format!("写入文件失败: {e}"))
 }
@@ -4738,14 +4799,16 @@ fn write_file_create_new(
     path: String,
     content: String,
     workspace: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<(), String> {
     let _lock = get_workspace_write_lock().lock().unwrap();
     let workspace = resolve_workspace_root(&state, workspace)?;
-    let real_path = resolve_write_path(&path, &workspace)?;
+    let workspace = file_tool_root(&workspace, &path, full_access);
+    let real_path = resolve_write_path(&path, workspace)?;
     if let Some(parent) = real_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {e}"))?;
     }
-    let real_path = revalidate_write_path(&real_path, &workspace)?;
+    let real_path = revalidate_write_path(&real_path, workspace)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -6189,14 +6252,25 @@ async fn list_directory(
     state: State<'_, WorkspaceState>,
     path: String,
     workspace: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<Vec<FileNode>, String> {
     run_logged_workspace_read(
-        app, &state, path, workspace, "list_directory", list_directory_in_workspace,
+        app, &state, path, workspace, "list_directory", move |path, root| {
+            if full_access == Some(true) {
+                list_directory_entries(path, file_tool_root(root, path, full_access), true)
+            } else {
+                list_directory_in_workspace(path, root)
+            }
+        },
     )
     .await
 }
 
 fn list_directory_in_workspace(path: &str, workspace: &Path) -> Result<Vec<FileNode>, String> {
+    list_directory_entries(path, workspace, false)
+}
+
+fn list_directory_entries(path: &str, workspace: &Path, include_hidden: bool) -> Result<Vec<FileNode>, String> {
     let real_path = resolve_existing_path(path, workspace)?;
     if !real_path.is_dir() {
         return Err("list_directory 目标不是目录".to_string());
@@ -6209,7 +6283,7 @@ fn list_directory_in_workspace(path: &str, workspace: &Path) -> Result<Vec<FileN
         let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
         let is_symlink = meta.file_type().is_symlink();
         let is_dir = !is_symlink && meta.is_dir();
-        if should_hide_list_directory_entry(&file_name, is_dir) {
+        if !include_hidden && should_hide_list_directory_entry(&file_name, is_dir) {
             continue;
         }
         nodes.push(FileNode {
@@ -6738,9 +6812,10 @@ async fn grep_search(
     query: String,
     path: String,
     workspace: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<String, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
-    run_file_read_io(move || grep_search_in_workspace(&workspace, &query, &path)).await
+    run_file_read_io(move || grep_search_with_access(&workspace, &query, &path, full_access)).await
 }
 
 pub fn grep_search_in_workspace(
@@ -6748,8 +6823,17 @@ pub fn grep_search_in_workspace(
     query: &str,
     path: &str,
 ) -> Result<String, String> {
+    grep_search_with_access(workspace, query, path, None)
+}
+
+fn grep_search_with_access(
+    workspace: &Path,
+    query: &str,
+    path: &str,
+    full_access: Option<bool>,
+) -> Result<String, String> {
     let regex = Regex::new(query).map_err(|e| format!("无效正则表达式: {e}"))?;
-    let target = resolve_existing_path(path, workspace)?;
+    let target = resolve_existing_path(path, file_tool_root(workspace, path, full_access))?;
 
     let mut output = String::new();
     let mut matched = 0_usize;
@@ -7334,22 +7418,25 @@ async fn run_command(
     workspace: Option<String>,
     permission_approval: Option<harness::permissions::ShellPermissionApproval>,
     working_directory: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<TerminalCommandOutput, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
+    let access = trusted_execution::FileSystemAccess::from_full_access(full_access);
     let working_directory =
-        resolve_command_working_directory(&workspace, working_directory.as_deref())?;
+        resolve_run_command_directory(&workspace, working_directory.as_deref(), access)?;
     let timeout = Duration::from_millis(timeout_ms.unwrap_or(60_000).clamp(100, 600_000));
     tauri::async_runtime::spawn_blocking(move || {
         let _lock = get_workspace_write_lock().lock().map_err(|_| {
             "RUN_COMMAND_LOCK_POISONED: workspace command lock is unavailable".to_string()
         })?;
-        run_workspace_shell_command(
+        run_shell_command_with_access(
             &workspace,
             &working_directory,
             command,
             input,
             timeout,
             permission_approval,
+            access,
         )
     })
     .await
@@ -7688,9 +7775,13 @@ fn shell_permission_preflight(
     workspace: Option<String>,
     working_directory: Option<String>,
     validate_execution: Option<bool>,
+    full_access: Option<bool>,
 ) -> Result<harness::permissions::PermissionDecision, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
-    inspect_workspace_shell_permission(&workspace, &command, working_directory.as_deref(), validate_execution == Some(true))
+    inspect_shell_permission_with_access(
+        &workspace, &command, working_directory.as_deref(), validate_execution == Some(true),
+        trusted_execution::FileSystemAccess::from_full_access(full_access),
+    )
 }
 
 #[doc(hidden)]
@@ -7700,16 +7791,28 @@ pub fn inspect_workspace_shell_permission(
     working_directory: Option<&str>,
     validate_execution: bool,
 ) -> Result<harness::permissions::PermissionDecision, String> {
+    inspect_shell_permission_with_access(
+        workspace, command, working_directory, validate_execution, trusted_execution::FileSystemAccess::Workspace,
+    )
+}
+
+fn inspect_shell_permission_with_access(
+    workspace: &Path,
+    command: &str,
+    working_directory: Option<&str>,
+    validate_execution: bool,
+    access: trusted_execution::FileSystemAccess,
+) -> Result<harness::permissions::PermissionDecision, String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err("命令不能为空".to_string());
     }
-    let decision = harness::permissions::PermissionGuard::from_workspace(workspace)
+    let decision = harness::permissions::PermissionGuard::for_run_command(workspace, access)
         .map(|guard| guard.inspect(trimmed))
         .map_err(|error| error.to_string())?;
     if validate_execution && decision.decision != harness::permissions::PermissionDecisionKind::Deny {
-        let cwd = resolve_command_working_directory(workspace, working_directory)?;
-        trusted_execution::prepare_trusted_shell_execution(workspace, &cwd, trimmed)
+        let cwd = resolve_run_command_directory(workspace, working_directory, access)?;
+        trusted_execution::prepare_shell_execution_with_access(workspace, &cwd, trimmed, access)
             .map_err(|error| terminal_credentials::redact(&format!("TRUSTED_EXECUTION_REJECTED: {error}")).into_owned())?;
     }
     Ok(decision)
@@ -12202,9 +12305,11 @@ fn read_document(
     max_rows: Option<usize>,
     sheet: Option<String>,
     workspace: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<Value, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
-    let real_path = resolve_existing_path(&path, &workspace)?;
+    let workspace = file_tool_root(&workspace, &path, full_access);
+    let real_path = resolve_existing_path(&path, workspace)?;
     if !real_path.is_file() {
         return Err("read_document 目标不是文件".to_string());
     }
@@ -12220,7 +12325,7 @@ fn read_document(
         "sheet": sheet,
     });
 
-    run_document_reader(&workspace, &payload)
+    run_document_reader(workspace, &payload)
 }
 
 #[tauri::command]
@@ -12232,9 +12337,11 @@ fn analyze_tabular_document(
     sample_rows: Option<usize>,
     focus_columns: Option<String>,
     workspace: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<Value, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
-    let real_path = resolve_existing_path(&path, &workspace)?;
+    let workspace = file_tool_root(&workspace, &path, full_access);
+    let real_path = resolve_existing_path(&path, workspace)?;
     if !real_path.is_file() {
         return Err("analyze_tabular_document 目标不是文件".to_string());
     }
@@ -12249,7 +12356,7 @@ fn analyze_tabular_document(
         "focusColumns": focus_columns,
     });
 
-    run_document_reader(&workspace, &payload)
+    run_document_reader(workspace, &payload)
 }
 
 #[tauri::command]
@@ -12266,9 +12373,11 @@ fn query_tabular_document(
     row_offset: Option<usize>,
     limit: Option<usize>,
     workspace: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<Value, String> {
     let workspace = resolve_workspace_root(&state, workspace)?;
-    let real_path = resolve_existing_path(&path, &workspace)?;
+    let workspace = file_tool_root(&workspace, &path, full_access);
+    let real_path = resolve_existing_path(&path, workspace)?;
     if !real_path.is_file() {
         return Err("query_tabular_document 目标不是文件".to_string());
     }
@@ -12288,7 +12397,7 @@ fn query_tabular_document(
         "limit": limit.unwrap_or(50).clamp(1, 500),
     });
 
-    run_document_reader(&workspace, &payload)
+    run_document_reader(workspace, &payload)
 }
 
 #[tauri::command]
@@ -13650,15 +13759,25 @@ fn delete_workspace_path(
     path: String,
     workspace: Option<String>,
     expected_version: Option<String>,
+    full_access: Option<bool>,
 ) -> Result<DeletedWorkspaceEntry, String> {
     let _lock = get_workspace_write_lock().lock().unwrap();
     let workspace = resolve_workspace_root(&state, workspace)?;
+    let root = file_tool_root(&workspace, &path, full_access);
+    if root != workspace && expected_version.is_none() {
+        return Err("WORKSPACE_DELETE_SOURCE_CHANGED: external deletion requires the reviewed file version".into());
+    }
+    if root != workspace && Path::new(&path).components().any(|part| part == std::path::Component::ParentDir) {
+        return Err("External deletion requires an absolute path without parent traversal".into());
+    }
+    let root = root.canonicalize().map_err(|error| format!("无法解析删除范围: {error}"))?;
+    let workspace = &root;
     let raw_path = if Path::new(&path).is_absolute() {
         PathBuf::from(&path)
     } else {
         workspace.join(&path)
     };
-    delete_path_within_workspace_if_current(&raw_path, &workspace, expected_version.as_deref())
+    delete_path_within_workspace_if_current(&raw_path, workspace, expected_version.as_deref())
 }
 
 #[tauri::command]
@@ -14698,6 +14817,9 @@ pub fn run() {
             test_feishu_adapter_connection,
             apply_app_icon_variant,
             remote_control::remote_control_get_state,
+            remote_control::lan::remote_control_lan_addresses,
+            remote_control::lan::remote_control_lan_start,
+            remote_control::lan::remote_control_lan_stop,
             remote_control::remote_probe::remote_control_probe_relay,
             remote_control::remote_control_update_config,
             remote_control::remote_control_start_if_enabled,
@@ -15689,6 +15811,157 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
         let root = std::env::temp_dir().join(format!("main-workspace-{name}-{unique}"));
         fs::create_dir_all(&root).unwrap();
         root.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn full_access_file_tools_keep_external_paths_and_check_versions() {
+        use super::{
+            delete_path_within_workspace_if_current, file_tool_root, grep_search_with_access,
+            list_directory_entries, observe_file_versions, replace_workspace_file_if_current,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let cache = temp.path().join("Other App Caches");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir_all(cache.join("Library")).unwrap();
+        let target = cache.join("sample.cache");
+        let workspace = workspace.canonicalize().unwrap();
+        let path = target.to_str().unwrap();
+        let paths = [path.to_owned()];
+        fs::write(&target, "initial").unwrap();
+        for grant in [None, Some(false)] {
+            let root = file_tool_root(&workspace, path, grant);
+            assert!(read_file_in_workspace(path, root).is_err());
+            assert!(resolve_write_path(path, root).is_err());
+            assert!(grep_search_with_access(&workspace, "initial", path, grant).is_err());
+            assert!(observe_file_versions(&workspace, &paths, true, grant).is_empty());
+        }
+
+        let full = Some(true);
+        let root = file_tool_root(&workspace, path, full);
+        let listed = list_directory_entries(cache.to_str().unwrap(), root, true).unwrap();
+        assert!(listed.iter().any(|node| node.name == "Library" && node.is_dir));
+        assert!(listed.iter().any(|node| node.name == "sample.cache"));
+        assert_eq!(read_file_in_workspace(path, root).unwrap(), "initial");
+        let hits = grep_search_with_access(&workspace, "initial", path, full).unwrap();
+        assert!(hits.contains("sample.cache:1:initial"));
+        let versions = observe_file_versions(&workspace, &paths, true, full);
+        assert_eq!(versions[0].0, path);
+        let before = &versions[0].1;
+        let resolved = resolve_write_path(path, root).unwrap();
+        replace_workspace_file_if_current(resolved.clone(), "changed".into(), root, before).unwrap();
+        assert!(replace_workspace_file_if_current(resolved, "stale".into(), root, before).is_err());
+        assert!(delete_path_within_workspace_if_current(&target, root, Some(before)).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "changed");
+        let after = observe_file_versions(&workspace, &paths, true, full);
+        assert!(delete_path_within_workspace_if_current(&target, root, Some(&after[0].1)).unwrap().changed);
+        assert!(!target.exists());
+        assert_eq!(observe_file_versions(&workspace, &paths, false, full)[0].1, "deleted");
+
+        let relative = "../Other App Caches/sample.cache";
+        assert!(resolve_write_path(relative, file_tool_root(&workspace, relative, full)).is_err());
+        assert_eq!(file_tool_root(&workspace, "relative.txt", full), workspace);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn global_full_access_uses_the_sessions_native_temp_root_as_default_cwd() {
+        use super::{get_chat_temp_root, resolve_run_command_directory, run_shell_command_with_access};
+        use super::trusted_execution::FileSystemAccess;
+        use std::path::PathBuf;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let nonce = fixture.path().file_name().unwrap().to_string_lossy();
+        let root_for = |id| PathBuf::from(
+            get_chat_temp_root(format!("__MAIN_GLOBAL_CHAT__:test-{nonce}-{id}")).unwrap()
+        );
+        let first = root_for(1);
+        let second = root_for(2);
+        assert_ne!(first, second);
+        let full = FileSystemAccess::Full;
+        let cwd = resolve_run_command_directory(&first, None, full).unwrap();
+        let output = run_shell_command_with_access(
+            &first, &cwd, "pwd".to_owned(), None, Duration::from_secs(5), None, full,
+        ).unwrap();
+        assert!(output.success, "{}", output.stderr);
+        assert_eq!(PathBuf::from(output.stdout.trim()), first);
+        assert_eq!(resolve_run_command_directory(&second, Some("."), full).unwrap(), second);
+        let outside = fixture.path().to_str();
+        assert!(resolve_run_command_directory(&first, outside, FileSystemAccess::Workspace).is_err());
+        assert_eq!(resolve_run_command_directory(&first, outside, full).unwrap(), fixture.path().canonicalize().unwrap());
+        fs::remove_dir(first).unwrap();
+        fs::remove_dir(second).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_access_shell_uses_external_paths_only_for_the_requested_call() {
+        use super::harness::permissions::{PermissionDecisionKind, ShellPermissionApproval};
+        use super::trusted_execution::FileSystemAccess;
+        use super::{inspect_shell_permission_with_access, resolve_run_command_directory, run_shell_command_with_access};
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let cache = temp.path().join("Other App Caches");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        let target = cache.join("temporary.txt");
+        let command = format!("printf cache > '{}' && wc -c '{}'", target.display(), target.display());
+        let approve = |command: &str| ShellPermissionApproval {
+            command: command.to_owned(),
+            approved_at_ms: None,
+            scope: Some("once".to_owned()),
+            rules: Vec::new(),
+            risk_level: None,
+        };
+        let run = |access, cwd: &std::path::Path, command: &str, approval| {
+            run_shell_command_with_access(
+                &workspace, cwd, command.to_owned(), None, Duration::from_secs(5), approval, access,
+            )
+        };
+        let full = FileSystemAccess::from_full_access(Some(true));
+        for flag in [None, Some(false)] {
+            let access = FileSystemAccess::from_full_access(flag);
+            assert!(resolve_run_command_directory(&workspace, cache.to_str(), access).is_err());
+            let decision = inspect_shell_permission_with_access(&workspace, &command, None, true, access).unwrap();
+            assert_eq!(decision.decision, PermissionDecisionKind::Deny);
+            assert!(run(access, &workspace, &command, Some(approve(&command))).is_err());
+            assert!(!target.exists());
+        }
+
+        let cwd = resolve_run_command_directory(&workspace, cache.to_str(), full).unwrap();
+        assert_eq!(cwd, cache.canonicalize().unwrap());
+        let decision = inspect_shell_permission_with_access(&workspace, &command, cache.to_str(), true, full).unwrap();
+        assert_eq!(decision.decision, PermissionDecisionKind::Ask);
+        assert!(run(full, &cwd, &command, None).is_err());
+        assert!(run(full, &cwd, &command, Some(approve("printf"))).is_err());
+        assert!(!target.exists());
+        let output = run(full, &cwd, &command, Some(approve(&command))).unwrap();
+        assert!(output.success, "{}", output.stderr);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "cache");
+        assert!(run(full, &cwd, "wc -c temporary.txt", None).unwrap().success);
+        assert!(run_workspace_shell_command(
+            &workspace, &cwd, "pwd".to_string(), None, Duration::from_secs(5), None,
+        ).is_err());
+
+        // Only this temporary fixture may be removed; review is bound to the
+        // concrete command, and a later workspace deny still wins.
+        let cleanup = format!("rm -rf '{}'", target.display());
+        let review = inspect_shell_permission_with_access(&workspace, &cleanup, None, true, full).unwrap();
+        assert_eq!(review.decision, PermissionDecisionKind::Ask);
+        assert!(run(full, &workspace, &cleanup, None).is_err());
+        let mut session = approve(&cleanup);
+        session.scope = Some("session".to_owned());
+        assert!(run(full, &workspace, &cleanup, Some(session)).is_err());
+        fs::create_dir(workspace.join(".MAIN")).unwrap();
+        let policy = workspace.join(".MAIN/permissions.yaml");
+        fs::write(&policy, "shell:\n  deny:\n    - rm\n").unwrap();
+        assert!(run(full, &cwd, &cleanup, Some(approve(&cleanup))).is_err());
+        assert!(target.exists());
+        fs::remove_file(policy).unwrap();
+        assert!(run(full, &workspace, &cleanup, Some(approve(&cleanup))).unwrap().success);
+        assert!(!target.exists());
     }
 
     #[cfg(unix)]

@@ -7,9 +7,10 @@ import {
   resolveWorkspaceMutationRequests,
   resolveWorkspaceMutationTargets,
 } from "../../lib/workspaceMutationTools";
-import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
+import { isAbsoluteWorkspacePath } from "../../lib/workspacePaths";
+import { normalizeRuntimeV2FileIdentity, sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
+import { runtimeV2FullAccess } from "./executionFullAccess";
 import type { TurnAggregateV1 } from "../../lib/runtime-v2";
-import { normalizeRuntimeV2WorkspacePath } from "./executionProviderContext";
 import { aggregateForCurrentTurn } from "./executionAggregate";
 import { approvedCrossFileUnityCorrectionVersion, requiresApprovedPlanRepairLease } from "./executionPlanAuthorization";
 import type {
@@ -40,7 +41,8 @@ export function approvedPlanMutationPostImages(
     : resolveWorkspaceMutationRequests(toolName, args, target);
   const postImages = new Map(requests.flatMap(request => {
     const version = request.operation === "modify" && approvedCrossFileUnityCorrectionVersion(aggregate, request.target);
-    return version ? [[normalizeRuntimeV2WorkspacePath(request.target, aggregate.turn.workspaceKey), version] as const] : [];
+    const path = normalizeRuntimeV2FileIdentity(request.target, aggregate.turn.workspaceKey);
+    return version && path ? [[path, version] as const] : [];
   }));
   return (toolName === "apply_patch" && requests.length > 1) || postImages.size > 0 ||
     requiresApprovedPlanRepairLease(aggregate, toolName, args, target) ? postImages : null;
@@ -68,7 +70,8 @@ export function runtimeV2MutationLeases(
 ): RuntimeV2MutationLease[] {
   const coverage =
     input.live.mutationSourceCoverageByToolCallId.get(toolCallId) || [];
-  return coverage.map((source) => ({
+  const eligible = coverage.filter(source => !isAbsoluteWorkspacePath(source.target) || runtimeV2FullAccess(input));
+  return eligible.map((source) => ({
     target: source.target,
     authority: "materialized_provider_source" as const,
     evidenceId:
@@ -475,7 +478,7 @@ function matchMutationSource(
     const parsed = parseApplyPatch(String(args.patch || ""));
     if (!parsed.ok) return false;
     const operations = parsed.operations.filter((operation) =>
-      normalizeRuntimeV2WorkspacePath(operation.path, workspace) === target
+      sameRuntimeV2File(operation.path, target, workspace)
     );
     if (operations.length === 0) return false;
     for (const operation of operations) {
@@ -511,16 +514,16 @@ export function runtimeV2MaterializedSourceCoversMutation(input: {
     input.toolName,
     args,
     String(input.target || ""),
-  ).map((target) => normalizeRuntimeV2WorkspacePath(target, workspace));
+  );
   if (requestedTargets.length === 0) return false;
 
-  const additions = input.toolName === "apply_patch"
-    ? resolveWorkspaceMutationCreationTargets(input.toolName, args).map(path => normalizeRuntimeV2WorkspacePath(path, workspace))
-    : [];
-  return requestedTargets.every((target) => {
-    if (additions.includes(target)) return true;
+  const additions = input.toolName === "apply_patch" ? resolveWorkspaceMutationCreationTargets(input.toolName, args) : [];
+  return requestedTargets.every((path) => {
+    const target = normalizeRuntimeV2FileIdentity(path, workspace);
+    if (!target) return false;
+    if (additions.some(addition => sameRuntimeV2File(addition, target, workspace))) return true;
     const coverage = input.sourceCoverage.find((candidate) =>
-      workspacePathsReferToSameFile(candidate.target, target)
+      sameRuntimeV2File(candidate.target, target, workspace)
     );
     if (!coverage) return false;
     const lease: RuntimeV2MutationLease = {
@@ -566,19 +569,14 @@ export function validateRuntimeV2MutationLease(input: {
     input.toolName,
     input.args,
     input.target,
-  ).map((target) =>
-    normalizeRuntimeV2WorkspacePath(
-      target,
-      input.ports.context.runWorkspace || "",
-    )
-  );
+  ).map(target => normalizeRuntimeV2FileIdentity(target, workspace) ?? target);
   const creationTargets = new Set(
     (input.writeFileTarget?.exists ? [] : resolveWorkspaceMutationCreationTargets(
       input.toolName,
       input.args,
       input.target,
     )).map((target) =>
-      normalizeRuntimeV2WorkspacePath(target, workspace)
+      normalizeRuntimeV2FileIdentity(target, workspace)
     ),
   );
   const leasesByTarget = new Map(

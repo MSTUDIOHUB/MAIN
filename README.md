@@ -56,6 +56,7 @@ MAIN 按最新文件版本核对交付情况。比如测试失败后又通过了
 | 知识库 | 输入 `#` 为当前消息选择个人资料。通过输入框下方的「引擎 API」给工作区关联手册并查看官方正文、来源和文档版本。[知识库](docs/main-manual/knowledge-base.md) |
 | Skills 与 MCP | 关联本地 `SKILL.md`，或从 ZIP、GitHub 添加技能包。输入 `$` 为当前消息选择技能。配置 MCP 服务器接入外部工具。[技能与协议包](docs/main-manual/skills-and-protocols.md) · [MCP 服务器](docs/main-manual/mcp.md) |
 | 游戏引擎项目 | 任务需要时识别 Unity、Godot、Unreal Engine 和 UEFN 工程，结合项目元数据、已配置的手册与现有验证命令工作。具备 .NET SDK、工程文件和本地引用时，Unity 脚本可离线静态编译。编辑器导入和 Play Mode 需另行验证。[Unity 工具链](docs/UNITY_CLI_SKILL_WORKFLOW.md) |
+| 手机网页工作台 | 在「系统设置 → 手机远程控制」选择同一网络下的局域网直连，或通过 Cloudflare 云中继跨网连接。用手机扫码配对后即可查看会话、跟进任务和处理审批。[手机远程控制](docs/REMOTE_CONTROL.md) |
 | 飞书远程控制 | 配置适配器并配对后，可以通过飞书私聊向已关联的工作区会话提交任务。[飞书远程控制](docs/main-manual/feishu-remote-control.md) |
 
 ## 修改 MAIN

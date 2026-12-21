@@ -1,3 +1,5 @@
+import { runtimeV2FullAccess } from "./executionFullAccess";
+import { isGlobalFileTool } from "../../lib/workspaceToolScope";
 import { isChatContext, runtimeV2ChatToolNames } from "./readOnlyPolicy";
 import { compilerRepairCandidates } from "../../lib/runtime-v2/compilerRepairScope";
 import { deriveUnityCompilation } from "../../lib/runtime-v2/unityCompilation";
@@ -185,7 +187,12 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
     : null;
   const sessionKey = input.ports.context?.runSessionKey;
   const objectiveText = aggregate?.objective?.text || "";
+  const fullAccess = runtimeV2FullAccess(input.ports, input.command);
   const hasWorkspace = !!String(input.ports.context.runWorkspace || "").trim();
+  // The frozen catalog may outlive a grant. Recheck it for both the model
+  // request and tool_search, including tools already unlocked by the session.
+  const globalFileTool = (name: string) => fullAccess && isGlobalFileTool(name, mode === "execute" || mode === "validate") &&
+    input.capabilityRegistry?.tools[name]?.enabled === true;
   const isBoundEditorObservation = (name: string) => {
     const capability = input.capabilityRegistry?.tools[name];
     return hasWorkspace && RUNTIME_V2_EDITOR_READ_TOOL_NAMES.has(name) &&
@@ -218,6 +225,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       ? input.available.filter((definition) => {
           const name = definition.function.name;
           return RUNTIME_V2_ATTACHMENT_READ_TOOL_NAMES.has(name) ||
+            globalFileTool(name) ||
             knowledgeTool(name) ||
             RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(name) ||
             RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(name) ||
@@ -226,6 +234,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       : available.filter((definition) => {
           const name = definition.function.name;
           return RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES.has(name) ||
+            (fullAccess && RUNTIME_V2_ATTACHMENT_READ_TOOL_NAMES.has(name)) ||
             name === UPDATE_RUNTIME_V2_TASKS_TOOL_NAME ||
             WORKSPACE_SESSION_READ_TOOL_NAMES.has(name) ||
             knowledgeTool(name) ||
@@ -255,6 +264,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       step.targets.some(target => target.endsWith(".unity")));
   const executeCandidates = available.filter((definition) => {
     const name = definition.function.name;
+    if (!hasWorkspace && isGlobalFileTool(name, true)) return globalFileTool(name);
     if (name === ASK_USER_QUESTIONS) return (mode === "execute" || mode === "validate") &&
       (aggregate?.strategy === "execute" || aggregate?.workPlan?.status === "approved");
     if (name === ENABLE_UNITY_OFFICIAL_MCP_TOOL) return mode === "execute" || mode === "validate";
@@ -268,7 +278,7 @@ export function selectRuntimeV2ProviderToolDefinitions(input: {
       (hasWorkspace && WORKSPACE_SESSION_READ_TOOL_NAMES.has(name)) ||
       name === CREATE_SKILL_TOOL_NAME ||
       (hasWorkspace && WORKSPACE_SESSION_WRITE_TOOL_NAMES.has(name)) ||
-      (!hasWorkspace && RUNTIME_V2_ATTACHMENT_READ_TOOL_NAMES.has(name)) ||
+      ((!hasWorkspace || fullAccess) && RUNTIME_V2_ATTACHMENT_READ_TOOL_NAMES.has(name)) ||
       knowledgeTool(name) ||
       RUNTIME_V2_SKILL_READ_TOOL_NAMES.has(name) ||
       RUNTIME_V2_WORKSPACE_NETWORK_READ_TOOL_NAMES.has(name) ||

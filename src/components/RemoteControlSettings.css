@@ -6,6 +6,18 @@
 .remote-settings .remote-feedback[role="alert"] { color: var(--settings-danger); }
 .remote-fields .settings-field { flex: 1 1 190px; }
 .remote-fields .remote-token { flex: 0 1 175px; }
+.remote-method .settings-button.is-selected:disabled { opacity: 1; }
+.remote-fingerprint {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-0);
+  color: var(--surface-text-strong);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.remote-fingerprint span { display: inline-block; max-width: 100%; }
 
 .remote-settings .remote-pairing { justify-content: flex-start; gap: 22px; }
 .remote-pairing img {

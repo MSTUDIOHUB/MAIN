@@ -5,16 +5,23 @@ import {
   WORKSPACE_SESSION_WRITE_TOOL_NAMES,
 } from "./runtime-v2/workspaceReadPolicy";
 
-/** Built-ins whose existing execution contract requires a real project root.
- * Global file reads have their own attachment/approval guards. */
+const GLOBAL_FILE_READ_TOOLS = new Set(["list_directory", "grep_search", "get_file_outline"]);
+const GLOBAL_FILE_EXECUTE_TOOLS = new Set(["run_command", "write_file", "replace_in_file", "delete_workspace_path"]);
+
+/** These built-ins can use a locally authorized file root without a project.
+ * Attachment tools keep their own read and approval guards. */
+export function isGlobalFileTool(name: string, allowExecute: boolean): boolean {
+  return GLOBAL_FILE_READ_TOOLS.has(name) || (allowExecute && GLOBAL_FILE_EXECUTE_TOOLS.has(name));
+}
+
 const WORKSPACE_REQUIRED_TOOL_NAMES: ReadonlySet<string> = new Set([
+  ...GLOBAL_FILE_READ_TOOLS,
+  ...GLOBAL_FILE_EXECUTE_TOOLS,
   ...RUNTIME_V2_EDITOR_READ_TOOL_NAMES,
   ...WORKSPACE_SESSION_READ_TOOL_NAMES,
   ...WORKSPACE_SESSION_WRITE_TOOL_NAMES,
   ENABLE_UNITY_OFFICIAL_MCP_TOOL,
-  "list_directory",
   "glob_search",
-  "grep_search",
   "repo_map_status",
   "repo_map_search",
   "repo_map_context",
@@ -23,16 +30,11 @@ const WORKSPACE_REQUIRED_TOOL_NAMES: ReadonlySet<string> = new Set([
   "code_ast_query",
   "find_symbol_references",
   "get_project_skeleton",
-  "get_file_outline",
   "index_workspace_documents",
-  "replace_in_file",
-  "write_file",
   "apply_patch",
   "unity_create_scene",
   "git_status",
   "git_diff",
-  "delete_workspace_path",
-  "run_command",
   "run_isolated_test",
   "browser_evaluate",
   "computer_use",

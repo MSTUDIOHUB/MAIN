@@ -2,8 +2,9 @@
 import { isQueuedChatGuidanceEligible, isQueuedWorkspaceGuidanceEligible } from "../store/workspaceGuidance";
 import { resolveComposerSubmissionText } from "../store/workspaceComposerIntentAdmission";
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
-import { IconAt, IconBook, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconSearch, IconStop, IconZap, IconGlobe, IconShield, IconSubagent, IconGauge, IconCircleHelp } from "./Icons";
+import { IconAt, IconBook, IconFile, IconClose, IconArrowUp, IconPlus, IconCode, IconSearch, IconStop, IconZap, IconGlobe, IconSubagent, IconGauge, IconCircleHelp } from "./Icons";
 import ComposerEngineManual from "./ComposerEngineManual";
+import ComposerPermissions from "./ComposerPermissions";
 import ComposerSkillPicker, { skillPickerListId, skillPickerOptionId } from "./ComposerSkillPicker";
 import MainOnboardingPanel from "./MainOnboardingPanel";
 import ProjectInitReviewModal from "./ProjectInitReviewModal";
@@ -30,7 +31,6 @@ import { getIntentPolicy, getMainIntentShortcuts, getRunIntentCategoryLabel, get
   mergeAttachedFiles,
   normalizeAttachedFile,
 } from "../lib/attachments";
-import { safeConfirmAsync } from "../lib/safeConfirm";
 import type { CanonicalRunIdentity } from "../lib/turnRuntimeContract";
 import type { TurnIngressMode } from "../lib/turnIngress";
 import {
@@ -319,12 +319,6 @@ export default function Composer({
     : (language === "en"
       ? "Enter queues this message. Queued messages start in order after normal completion and return to the composer when you stop the current turn."
       : "回车默认排队。当前回合正常结束后按顺序发送，手动停止时退回输入框。");
-  const autoReviewTitle = language === "en"
-    ? "Auto Review approves eligible actions within this session’s allowed scopes. Desktop control and destructive actions require approval each time."
-    : "自动审查会批准本会话授权范围内的操作。桌面控制和破坏性操作每次单独审批。";
-  const autoReviewLockedTitle = language === "en"
-    ? "Auto Review is active for this run and can be changed after it stops. Desktop control and destructive actions require approval each time."
-    : "自动审查已在本轮启用，可在本轮结束后修改。桌面控制和破坏性操作每次单独审批。";
   const subagentPreferenceTitle = language === "en"
     ? preferSubagents
       ? "The model can delegate independent investigation, review and scoped edits when capacity allows. The parent integrates changes and runs final checks."
@@ -406,8 +400,6 @@ export default function Composer({
         : draftHasExplicitTurnIntent
           ? "计划等显式意图必须排队为独立回合。"
           : "在下一次模型迭代引导当前执行，不创建新回合。";
-  const autoReviewToggleDisabled = Boolean(autoApproveTools && composerRunActive);
-  const autoReviewButtonTitle = autoReviewToggleDisabled ? autoReviewLockedTitle : autoReviewTitle;
   const subagentPreferenceToggleDisabled = Boolean(composerRunActive);
   const subagentPreferenceButtonTitle = subagentPreferenceToggleDisabled
     ? subagentPreferenceLockedTitle
@@ -1313,21 +1305,15 @@ export default function Composer({
     setStoreInput(encodeSkillDraft(nextInput, skillChips), { preserveLockedComposerIntent: true });
   };
 
-  const handleToggleAutoReview = useCallback(async () => {
-    if (!onToggleAutoApprove) return;
-    if (autoApproveTools && composerRunActive) return;
-    const nextValue = !autoApproveTools;
-    if (nextValue) {
-      const confirmed = await safeConfirmAsync(
-        language === "en"
-          ? "Turn on Auto Review for this session? MAIN will approve eligible file changes, commands, local file reads, MCP actions, and browser validation. Desktop control and destructive actions require approval each time."
-          : "要为本会话开启自动审查吗？MAIN 会自动批准授权范围内的文件修改、命令、本地读取、MCP 动作和浏览器验证。桌面控制和破坏性操作每次单独审批。",
-        { source: "Composer", action: "toggle_auto_review" },
-      );
-      if (!confirmed) return;
-    }
-    onToggleAutoApprove(nextValue);
-  }, [autoApproveTools, composerRunActive, language, onToggleAutoApprove]);
+  const handleOpenToolbarPanel = () => {
+    closeMentionMenu();
+    closeSlashMenu();
+    closeSkillMenu();
+    setKnowledgeSession(null);
+    setShowWebSearchPanel(false);
+    setShowMainOnboarding(false);
+    setIsUsagePinned(false);
+  };
 
   const handleToggleSubagentPreference = useCallback(() => {
     if (!onTogglePreferSubagents || composerRunActive) return;
@@ -1822,7 +1808,7 @@ export default function Composer({
         />
       )}
       <div
-        className="absolute chat-overlay-inset z-20 pointer-events-none flex justify-center"
+        className="absolute chat-overlay-inset z-20 has-[.composer-permissions-panel]:z-50 pointer-events-none flex justify-center"
         style={{ bottom: `calc(env(safe-area-inset-bottom, 0px) + 1.5rem - ${COMPOSER_BOTTOM_EXTENSION_PX}px)` }}
       >
         <div
@@ -1893,7 +1879,7 @@ export default function Composer({
 
         <div
           data-testid="composer-input-shell"
-          className={`relative z-20 flex flex-col bg-[var(--surface-2)] ${activeDiffTask ? "rounded-b-xl" : "rounded-xl"}`}
+          className={`relative z-20 has-[.composer-permissions-panel]:z-50 flex flex-col bg-[var(--surface-2)] ${activeDiffTask ? "rounded-b-xl" : "rounded-xl"}`}
           style={{ paddingBottom: COMPOSER_BOTTOM_EXTENSION_PX }}
         >
 
@@ -2477,31 +2463,21 @@ export default function Composer({
               )}
               <div className="flex shrink-0 items-center gap-2">
                 {onToggleAutoApprove && (
-                  <button
-                    type="button"
-                    data-testid="composer-auto-review-toggle"
-                    onClick={handleToggleAutoReview}
-                    disabled={autoReviewToggleDisabled}
-                    className={`panel-tab-icon-button flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] p-0 transition-all duration-150 disabled:cursor-not-allowed disabled:opacity-70 ${autoApproveTools ? "is-active" : ""}`}
-                    title={autoReviewButtonTitle}
-                    aria-pressed={autoApproveTools}
-                  >
-                    <IconShield className="h-4 w-4" />
-                  </button>
+                  <ComposerPermissions
+                    key={knowledgeOwnerKey}
+                    language={language === "en" ? "en" : "zh"}
+                    globalChat={isChatComposer}
+                    running={composerRunActive}
+                    autoReview={autoApproveTools}
+                    onToggleAutoApprove={onToggleAutoApprove}
+                    onOpen={handleOpenToolbarPanel}
+                  />
                 )}
                 <ComposerEngineManual
                   key={currentWorkspace || "global"}
                   workspace={currentWorkspace}
                   language={language === "en" ? "en" : "zh"}
-                  onOpen={() => {
-                    closeMentionMenu();
-                    closeSlashMenu();
-                    closeSkillMenu();
-                    setKnowledgeSession(null);
-                    setShowWebSearchPanel(false);
-                    setShowMainOnboarding(false);
-                    setIsUsagePinned(false);
-                  }}
+                  onOpen={handleOpenToolbarPanel}
                 />
                 <button
                   ref={helpButtonRef}

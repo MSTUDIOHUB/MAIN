@@ -320,6 +320,7 @@ pub(crate) async fn read_source_navigation(
     max_lines: Option<usize>,
     max_chars: Option<usize>,
     start_char: Option<usize>,
+    full_access: Option<bool>,
 ) -> Result<SourceNavigationResult, String> {
     let default_root = if workspace
         .as_deref()
@@ -331,9 +332,10 @@ pub(crate) async fn read_source_navigation(
     };
     run_file_read_io(move || {
         let workspace = resolve_workspace_root(&WorkspaceState::new(default_root), workspace)?;
+        let root = crate::file_tool_root(&workspace, &path, full_access).to_path_buf();
         read_in_workspace(
             path,
-            &workspace,
+            &root,
             &ReadRequest {
                 symbol,
                 expected_version,

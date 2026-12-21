@@ -1,3 +1,4 @@
+import { runtimeV2FullAccess } from "./executionFullAccess";
 import { appendRuntimeV2GuidanceHistory } from "../../lib/runtime-v2/guidance";
 import { compilerHandoffStatus } from "./executionCompilerHandoff";
 import { createTerminalCredentialProjection, projectTerminalCredentialModelMessages } from "../../lib/terminalCredentialHistory";
@@ -291,6 +292,8 @@ async function performRuntimeV2ProviderRequest(
         preserveAssistantReasoning: false,
       };
   const decisionContextBase = {
+    fullAccess: runtimeV2FullAccess(input.ports, input.command),
+    globalChatRoot: input.ports.context.globalChatRoot,
     aggregate,
     preferredValidation,
     approvedPlan,

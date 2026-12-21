@@ -12,9 +12,8 @@ import {
 } from "./providerReadReceipts";
 import { isRuntimeV2ValidationAttempt } from "../../lib/runtime-v2/validationAttempt";
 import { isRuntimeV2UnexecutedToolReceipt, runtimeV2ObservedWorkspaceVersions, runtimeV2ToolMayChangeWorkspace } from "../../lib/runtime-v2/toolReceipt";
-import { workspacePathsReferToSameFile } from "../../lib/workspacePaths";
+import { sameRuntimeV2File } from "../../lib/runtime-v2/fileIdentity";
 import { runtimeV2WorkspaceChangeReceipts } from "../../lib/runtime-v2/validationReceipt";
-import { sourceTargetsOverlap } from "./executionProviderSourceTranscript";
 import { RUNTIME_V2_KNOWLEDGE_READ_TOOL_NAMES, RUNTIME_V2_WORKSPACE_SOURCE_TOOL_NAMES, UNITY_GAME_VIEW_TOOL } from "../../lib/runtime-v2/workspaceReadPolicy";
 import type { KnowledgeReference } from "../../lib/knowledgeReferences";
 import { isSameCanonicalRunIdentity } from "../../lib/turnRuntimeContract";
@@ -131,6 +130,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
   aggregate: TurnAggregateV1 | null,
 ): RuntimeV2ProviderEffectFacts {
   const writes = new Set(aggregate ? runtimeV2WorkspaceChangeReceipts(aggregate) : []);
+  const sameFile = (a: string, b: string) => sameRuntimeV2File(a, b, aggregate?.turn?.workspaceKey);
   const packet = aggregate?.knowledgeContext;
   const knowledge = packet?.references.length && packet.state !== "stale" && packet.state !== "error"
     ? { references: packet.references, receipts: new Map<string, { name: string; content: string }>() }
@@ -180,7 +180,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
         effectiveVersion &&
         verifiedUnchanged.some(entry =>
           entry.version === effectiveVersion &&
-          workspacePathsReferToSameFile(entry.target, fact.target)
+          sameFile(entry.target, fact.target)
         ),
       );
       if (stillUnchanged) continue;
@@ -299,8 +299,8 @@ export function deriveRuntimeV2ProviderEffectFacts(
     )] : [];
     if (targets.length) {
       for (const [id, fact] of sourceReadVersionsByToolCallId) {
-        if (!targets.some(target => sourceTargetsOverlap(target, fact.target))) continue;
-        const version = event.evidence.find(item => item.kind === "mutation" && item.target === fact.target)?.version;
+        if (!targets.some(target => sameFile(target, fact.target))) continue;
+        const version = event.evidence.find(item => item.kind === "mutation" && sameFile(item.target, fact.target))?.version;
         if (event.run?.runId !== aggregate?.run?.identity.runId || !version || !/^sha256-[a-f0-9]{64}$/.test(version)) {
           invalidatedSourceReadToolCallIds.add(id);
         } else {
@@ -343,15 +343,15 @@ export function deriveRuntimeV2ProviderEffectFacts(
         event.failureReasonCode === "mutation_preflight_search_text_mismatch" ||
         event.failureReasonCode === "mutation_preflight_invalid_patch"
       );
-      rejectedTargets = needsFreshSource && candidates.some(target => workspacePathsReferToSameFile(target, receiptTarget))
+      rejectedTargets = needsFreshSource && candidates.some(target => sameFile(target, receiptTarget))
         ? [receiptTarget]
         : candidates;
       if (needsFreshSource) {
         for (const [readCallId, source] of sourceReadVersionsByToolCallId) {
-          if (rejectedTargets.some(target => workspacePathsReferToSameFile(target, source.target))) invalidatedSourceReadToolCallIds.add(readCallId);
+          if (rejectedTargets.some(target => sameFile(target, source.target))) invalidatedSourceReadToolCallIds.add(readCallId);
         }
         for (const [readCallId, target] of replayedSourceTargetsByToolCallId) {
-          if (rejectedTargets.some(drifted => workspacePathsReferToSameFile(drifted, target))) invalidatedSourceReadToolCallIds.add(readCallId);
+          if (rejectedTargets.some(drifted => sameFile(drifted, target))) invalidatedSourceReadToolCallIds.add(readCallId);
         }
       }
       if (toolCallId) {
@@ -429,7 +429,7 @@ export function deriveRuntimeV2ProviderEffectFacts(
             priorRun.turnId !== readRun.turnId || priorRun.runId !== readRun.runId ||
             priorRun.parentRunId !== readRun.parentRunId || priorRun.attemptId !== readRun.attemptId) continue;
         prerequisite.remainingTargets = prerequisite.remainingTargets.filter(target =>
-          !workspacePathsReferToSameFile(target, source.target));
+          !sameFile(target, source.target));
         if (prerequisite.remainingTargets.length > 0) continue;
         // This only reopens provider eligibility for an unexecuted proposal.
         // The next request must still materialize current source and pass the

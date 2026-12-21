@@ -32,6 +32,9 @@ export interface RuntimeV2SubmissionContext {
   readonly runSessionKey: string;
   /** Canonical Session owner frozen from the accepted admission. */
   readonly runSessionEpoch?: string;
+  readonly fullAccess?: boolean;
+  /** Native I/O base only. Global Chat has no project or project authority. */
+  readonly globalChatRoot?: string;
   readonly runSessionId: number | null | undefined;
   readonly runScopeKey: string;
   readonly phaseLanguage: "zh" | "en";

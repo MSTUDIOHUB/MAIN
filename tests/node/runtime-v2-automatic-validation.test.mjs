@@ -247,6 +247,54 @@ test("a moved path can return to the exact written version without crediting unk
   }
 });
 
+test("full access preserves external versions and keeps a same-suffix workspace file out of its validation", () => {
+  const net = load("src/lib/runtime-v2/validationReceipt.ts");
+  const { normalizeRuntimeV2FileIdentity } = load("src/lib/runtime-v2/fileIdentity.ts");
+  const inside = "tools/check.js";
+  const outside = "/other/tools/check.js";
+  assert.equal(normalizeRuntimeV2FileIdentity("/sandbox/" + inside, turn.workspaceKey), inside);
+  assert.equal(normalizeRuntimeV2FileIdentity("D:\\other\\tools\\check.js", "C:/sandbox"), "D:/other/tools/check.js");
+  for (const bad of ["/other/../file", "../file", "/other/\0file", "/"]) {
+    assert.equal(normalizeRuntimeV2FileIdentity(bad, turn.workspaceKey), null);
+  }
+  const f = fixture();
+  f.edit(inside, hash("a"));
+  f.edit(outside, hash("b"), hash("c"));
+  f.replay();
+  assert.deepEqual(net.runtimeV2DeliveredWorkspacePaths(f.state), [inside, outside]);
+  assert.deepEqual(runtime.deriveRuntimeV2TerminalAcceptanceFacts(f.state).deliveredFiles, [inside, outside]);
+  const boundary = net.deriveRuntimeV2ValidationBoundary(f.state, [inside, outside]);
+  assert.deepEqual(boundary.validatedMutationVersions.map(({ target, version }) => [target, version]),
+    [[inside, hash("a")], [outside, hash("b")]]);
+  f.request("run_command", { command: "node --check tools/check.js", cwd: "/other" });
+  f.validate(f.next(), true);
+  f.replay();
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+  f.request("run_command", { command: "node --check tools/check.js", cwd: "." });
+  f.validate(f.next(), true);
+  f.replay();
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), true);
+  const drift = target => net.runtimeV2ValidationHasObservedDrift({
+    ...f.state, events: [...f.state.events, { type: "observation.recorded", sequence: f.state.nextSequence,
+      evidence: { kind: "source", target, version: hash("c") } }],
+  }, [boundary.validatedMutationVersions[1]]);
+  assert.equal(drift(inside), false);
+  assert.equal(drift("/different/tools/check.js"), false);
+  assert.equal(drift(outside), true);
+});
+
+test("a successful validation in another external directory cannot erase a failed check", () => {
+  const f = fixture();
+  f.edit("/other/main.js", hash("a"));
+  for (const [cwd, passed] of [["/other", false], ["/different", true]]) {
+    f.request("run_command", { command: "node --test", cwd });
+    f.validate(f.next(), passed);
+  }
+  f.replay();
+  assert.deepEqual(retry.unresolvedDirectChecks(f.state).map(check => check.cwd), ["/other"]);
+  assert.equal(runtime.runtimeV2DirectExecuteReadyForConclusion(f.state), false);
+});
+
 test("post-command version probes cover every written version in bounded batches under existing read permission", async () => {
   const f = fixture();
   const paths = Array.from({ length: 34 }, (_, i) => "src/item-" + i + ".ts");

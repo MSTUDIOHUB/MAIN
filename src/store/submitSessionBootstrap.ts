@@ -13,6 +13,7 @@ export interface ApplySubmitSessionBootstrapInput {
     sessionsByWorkspace: Record<string, Array<{ id: number; active?: boolean }>>;
     activeSessionByWorkspace: Record<string, number | null>;
     autoApproveTools: boolean;
+    fullAccess?: boolean;
     autoApproveToolScopes: unknown[];
     preferSubagents: boolean;
     webSearchEnabled: boolean;
@@ -56,8 +57,8 @@ export function applySubmitSessionBootstrap(
   });
 
   if (decision.autoSession) {
-    input.set((s: typeof state) =>
-      buildSubmitSessionBootstrapPatch({
+    input.set((s: typeof state) => ({
+      ...buildSubmitSessionBootstrapPatch({
         decision,
         sessionsByWorkspace: s.sessionsByWorkspace,
         activeSessionByWorkspace: s.activeSessionByWorkspace,
@@ -66,8 +67,11 @@ export function applySubmitSessionBootstrap(
         preferSubagents: composerPreferences.preferSubagents,
         webSearchEnabled: s.webSearchEnabled,
         webSearchProvider: s.webSearchProvider,
-      }) || {},
-    );
+      }),
+      // Preserve the live draft's grant for its first submission only. It
+      // does not belong to the newly created Session's persisted record.
+      fullAccess: s.fullAccess === true && s.autoApproveTools && !s.currentSessionId,
+    }));
   }
 
   input.updateSession(decision.runScopeKey, decision.runSessionId, {

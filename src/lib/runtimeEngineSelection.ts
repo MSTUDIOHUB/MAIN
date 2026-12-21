@@ -59,6 +59,7 @@ export function resolveRuntimeV2VisibleRunnerKind(input: {
   readonly runtimeIntent: ResolvedRunIntent | null | undefined;
   readonly runWorkspace: string | null | undefined;
   readonly hasAttachedFiles?: boolean;
+  readonly globalFileAccess?: boolean;
   readonly webSearchEnabled?: boolean;
   readonly requiredCapabilities?: readonly TurnCapability[];
   readonly checkpointStrategy?: "chat" | "analyze";
@@ -71,7 +72,10 @@ export function resolveRuntimeV2VisibleRunnerKind(input: {
   if (!isRuntimeV2ChatIntent(input.runtimeIntent)) return null;
   if (input.checkpointStrategy) return input.checkpointStrategy === "analyze" ? "workspace_read" : "chat";
   if (input.hasAttachedFiles === true) return "workspace_read";
-  if (!String(input.runWorkspace || "").trim()) return "chat";
+  if (!String(input.runWorkspace || "").trim()) {
+    return input.globalFileAccess && (input.runtimeIntent === "analyze" ||
+      input.requiredCapabilities?.includes("workspace_read")) ? "workspace_read" : "chat";
+  }
   // Older submissions did not capture semantic capabilities and used the
   // project-bound strategy for every read-only turn.
   return input.requiredCapabilities === undefined ||

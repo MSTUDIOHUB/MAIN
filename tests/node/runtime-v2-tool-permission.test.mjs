@@ -751,3 +751,56 @@ test('the permission presentation adapter discloses optional canonical review me
     assert.equal(f.state.currentTurnExecutionConsent, null, 'presentation metadata cannot grant Turn consent');
   }
 });
+
+function fullAccessFixture() {
+  const f = fixture({ command: "du -sk /other/cache", decision: "ask", autoApproveTools: true,
+    autoApproveToolScopes: ["shell", "local_file_read"], consent: { turnId: "turn", granted: true } });
+  Object.assign(f.state, { currentWorkspace: "/fixture", currentSessionId: 1, fullAccess: true,
+    sessionsByWorkspace: { "/fixture": [{ id: 1, planLifecycleEpoch: "epoch" }] } });
+  Object.assign(f.ports.context, { runScopeKey: "/fixture", runSessionId: 1, runSessionEpoch: "epoch", fullAccess: true });
+  return f;
+}
+
+test("Full Access requires the admitted live session, epoch and run, never tool arguments", async () => {
+  for (const [i, change] of [
+    () => {},
+    f => { f.ports.context.fullAccess = false; },
+    f => { f.state.fullAccess = false; },
+    f => { f.state.currentWorkspace = "/other"; },
+    f => { f.state.currentSessionId = 2; },
+    f => { f.state.sessionsByWorkspace["/fixture"][0].planLifecycleEpoch = "replacement"; },
+    f => { f.state.harnessRunMarker.runId = "replacement"; },
+    f => { f.ports.context.runtimeRunIntent = "plan"; },
+    f => { f.request.command.run.turnId = "stale"; },
+  ].entries()) {
+    const f = fullAccessFixture();
+    change(f);
+    let inspected;
+    ipc.shellPermissionPreflight = async (command, workspace, execution) => {
+      inspected = { command, workspace, execution };
+      return f.preflight;
+    };
+    const args = { ...f.request.args, cwd: "/other/cache", fullAccess: true, full_access: true };
+    await authorizeToolForCurrentTurn(f.ports, "run_command", args, f.request);
+    assert.deepEqual(inspected, { command: f.request.args.command, workspace: "/fixture",
+      execution: i === 0 ? { cwd: "/other/cache", fullAccess: true } : undefined }, String(i));
+  }
+});
+
+test("Full Access honors read policy, manual consent and command bans", async () => {
+  const f = fullAccessFixture();
+  const args = { path: "/other/cache" };
+  const list = () => authorizeToolForCurrentTurn(f.ports, "list_directory", args, f.request);
+  assert.equal((await list()).allowed, true);
+  f.ports.context.approvalRequiredCapabilities = ["workspace_read"];
+  assert.equal((await list()).approvalRequired, true);
+  f.ports.context.approvalRequiredCapabilities = [];
+  const policy = f.ports.live.authorization.policy;
+  f.ports.live.authorization.policy = { ...policy, disabledRiskLevels: ["local_file_read"] };
+  assert.equal((await list()).allowed, false);
+  f.ports.context.capabilityRestrictions = ["command"];
+  ipc.shellPermissionPreflight = async () => assert.fail("restricted command reached preflight");
+  const denied = await authorizeToolForCurrentTurn(f.ports, "run_command", f.request.args, f.request);
+  assert.equal(denied.allowed, false);
+  assert.match(denied.reason, /TURN_CAPABILITY_RESTRICTED/);
+});

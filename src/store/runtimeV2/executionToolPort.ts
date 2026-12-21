@@ -1,3 +1,4 @@
+import { resolveRuntimeV2ToolNativeRoot, runtimeV2FullAccessOption } from "./executionFullAccess";
 import { executeIsolatedTest } from "./executionIsolatedTest";
 import { compactDebugString } from "../../lib/debugLog";
 import { analyzeValidationCommand } from "../../lib/validationContract";
@@ -223,6 +224,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
           : replayCompletion;
       }
       try {
+        const nativeRoot = resolveRuntimeV2ToolNativeRoot(input, command, toolName);
         const toolExecutionOptions: ToolExecutionOptions = {
           networkRead: readOnlyNetworkPolicy(input),
           toolCatalog: authorizationFor(input).toolCatalog,
@@ -246,6 +248,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
             },
           } : {}),
           allowExternalLocalRead: authorization.allowExternalLocalRead,
+          ...runtimeV2FullAccessOption(input, command, signal),
           ...(preparedDelete ? { workspaceDeleteTarget: preparedDelete } : {}),
           ...(toolName === "read_file" ? { sourceReadIntent: sourceReadIntent(args) } : {}),
           ...(toolName === "unity_create_scene" ? { unitySceneAuthority: { signal, lifecycleDeadlineAt: input.lifecycleDeadlineAt } } : {}),
@@ -324,7 +327,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
                   }
                   const verifyWrite = await boundUnityWorkspaceWriteVersions(input, toolName, executionArgs, target);
                   signal.throwIfAborted();
-                  const result = await executeTool(toolName, executionArgs, input.context.runWorkspace || "", input.context.runSessionKey, toolExecutionOptions);
+                  const result = await executeTool(toolName, executionArgs, nativeRoot, input.context.runSessionKey, toolExecutionOptions);
                   if (verifyWrite && parseResultRecord(result)?.success === true) verifiedMcpWriteVersions = await verifyWrite();
                   return result;
                 },
@@ -353,7 +356,7 @@ export function createRuntimeV2ToolPort(ports: RuntimeV2ExecutionPortsInput): To
                 task: () => executeTool(
                   "read_file",
                   { ...args, __raw: true },
-                  input.context.runWorkspace || "",
+                  nativeRoot,
                   input.context.runSessionKey,
                   toolExecutionOptions,
                 ),

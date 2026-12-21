@@ -1116,8 +1116,14 @@ export function getSystemMemory(): Promise<SystemMemoryInfo> {
   return invoke("get_system_memory");
 }
 
-export function readFile(path: string, workspace?: string): Promise<string> {
-  return invoke<string>("read_file", { path, workspace });
+// Omit the grant entirely on the default path. Callers pass it separately
+// from model-supplied arguments, just like the shell approval packet.
+function fileAccessArgs(fullAccess?: boolean) {
+  return fullAccess === true ? { fullAccess: true } : {};
+}
+
+export function readFile(path: string, workspace?: string, fullAccess?: boolean): Promise<string> {
+  return invoke<string>("read_file", { path, workspace, ...fileAccessArgs(fullAccess) });
 }
 
 export type { GithubSkillSource } from "./githubSkillSource";
@@ -1217,10 +1223,12 @@ export function readFileWindow(
   maxLines?: number,
   maxChars?: number,
   startChar?: number,
+  fullAccess?: boolean,
 ): Promise<ReadFileWindowResult> {
   return invoke<ReadFileWindowResult>("read_file_window", {
     path,
     workspace,
+    ...fileAccessArgs(fullAccess),
     startLine,
     endLine,
     maxLines,
@@ -1230,6 +1238,7 @@ export function readFileWindow(
 }
 
 export function readSourceNavigation(input: {
+  fullAccess?: boolean;
   path: string;
   workspace: string;
   symbol?: string;
@@ -1259,16 +1268,16 @@ export function webFetch(url: string, maxChars?: number): Promise<WebFetchRespon
   return invoke<WebFetchResponse>("web_fetch", { url, maxChars });
 }
 
-export function getFileMetadata(path: string, workspace?: string): Promise<FileMetadata> {
-  return invoke<FileMetadata>("get_file_metadata", { path, workspace });
+export function getFileMetadata(path: string, workspace?: string, fullAccess?: boolean): Promise<FileMetadata> {
+  return invoke<FileMetadata>("get_file_metadata", { path, workspace, ...fileAccessArgs(fullAccess) });
 }
 
-export function observeWorktreeVersions(workspace: string, paths: readonly string[]): Promise<readonly (readonly [string, string])[]> {
-  return invoke("observe_worktree_versions", { workspace, paths });
+export function observeWorktreeVersions(workspace: string, paths: readonly string[], fullAccess?: boolean): Promise<readonly (readonly [string, string])[]> {
+  return invoke("observe_worktree_versions", { workspace, paths, ...fileAccessArgs(fullAccess) });
 }
 
-export function observeWorktreeAbsence(workspace: string, paths: readonly string[]): Promise<readonly string[]> {
-  return invoke("observe_worktree_absence", { workspace, paths });
+export function observeWorktreeAbsence(workspace: string, paths: readonly string[], fullAccess?: boolean): Promise<readonly string[]> {
+  return invoke("observe_worktree_absence", { workspace, paths, ...fileAccessArgs(fullAccess) });
 }
 
 export function inspectProjectInitTarget(
@@ -1310,12 +1319,12 @@ export function inspectUnitySourceFragment(workspace: string): Promise<boolean> 
   return invoke("inspect_unity_source_fragment", { workspace });
 }
 
-export function writeFile(path: string, content: string, workspace?: string, expectedVersion?: string): Promise<void> {
-  return invoke<void>("write_file", { path, content, workspace, ...(expectedVersion ? { expectedVersion } : {}) });
+export function writeFile(path: string, content: string, workspace?: string, expectedVersion?: string, fullAccess?: boolean): Promise<void> {
+  return invoke<void>("write_file", { path, content, workspace, ...(expectedVersion ? { expectedVersion } : {}), ...fileAccessArgs(fullAccess) });
 }
 
-export function writeFileCreateNew(path: string, content: string, workspace?: string): Promise<void> {
-  return invoke<void>("write_file_create_new", { path, content, workspace });
+export function writeFileCreateNew(path: string, content: string, workspace?: string, fullAccess?: boolean): Promise<void> {
+  return invoke<void>("write_file_create_new", { path, content, workspace, ...fileAccessArgs(fullAccess) });
 }
 
 export function writeChatTempFile(sessionKey: string, path: string, content: string): Promise<string> {
@@ -1419,8 +1428,8 @@ export function readPlanDocument(reference: PlanDocumentRef): Promise<PlanDocume
   return invoke("read_plan_document", { reference });
 }
 
-export function deleteWorkspacePath(path: string, workspace?: string, expectedVersion?: string): Promise<{ changed: boolean; previousVersion: string }> {
-  return invoke("delete_workspace_path", { path, workspace, ...(expectedVersion ? { expectedVersion } : {}) });
+export function deleteWorkspacePath(path: string, workspace?: string, expectedVersion?: string, fullAccess?: boolean): Promise<{ changed: boolean; previousVersion: string }> {
+  return invoke("delete_workspace_path", { path, workspace, ...(expectedVersion ? { expectedVersion } : {}), ...fileAccessArgs(fullAccess) });
 }
 
 export function deleteChatTempPath(sessionKey: string, path: string): Promise<void> {
@@ -1624,8 +1633,8 @@ export async function globSearch(pattern: string, workspace?: string, sourceSear
     : [];
 }
 
-export function grepSearch(query: string, path: string, workspace?: string): Promise<string> {
-  return invoke<string>("grep_search", { query, path, workspace });
+export function grepSearch(query: string, path: string, workspace?: string, fullAccess?: boolean): Promise<string> {
+  return invoke<string>("grep_search", { query, path, workspace, ...fileAccessArgs(fullAccess) });
 }
 
 export async function getProjectSkeleton(depth?: number, workspace?: string): Promise<string> {
@@ -1645,6 +1654,7 @@ export function readDocument(
   maxRows?: number,
   sheet?: string,
   workspace?: string,
+  fullAccess?: boolean,
 ): Promise<ReadDocumentResult> {
   return invoke<ReadDocumentResult>("read_document", {
     path,
@@ -1654,6 +1664,7 @@ export function readDocument(
     maxRows,
     sheet,
     workspace,
+    ...fileAccessArgs(fullAccess),
   });
 }
 
@@ -1664,6 +1675,7 @@ export function analyzeTabularDocument(
   sampleRows?: number,
   focusColumns?: string,
   workspace?: string,
+  fullAccess?: boolean,
 ): Promise<AnalyzeTabularDocumentResult> {
   return invoke<AnalyzeTabularDocumentResult>("analyze_tabular_document", {
     path,
@@ -1672,6 +1684,7 @@ export function analyzeTabularDocument(
     sampleRows,
     focusColumns,
     workspace,
+    ...fileAccessArgs(fullAccess),
   });
 }
 
@@ -1687,6 +1700,7 @@ export function queryTabularDocument(
   rowOffset?: number,
   limit?: number,
   workspace?: string,
+  fullAccess?: boolean,
 ): Promise<QueryTabularDocumentResult> {
   return invoke<QueryTabularDocumentResult>("query_tabular_document", {
     path,
@@ -1700,6 +1714,7 @@ export function queryTabularDocument(
     rowOffset,
     limit,
     workspace,
+    ...fileAccessArgs(fullAccess),
   });
 }
 
@@ -1879,12 +1894,14 @@ export function runCommand(
   workspace?: string,
   permissionApproval?: ShellPermissionApproval,
   workingDirectory?: string,
+  fullAccess?: boolean,
 ): Promise<TerminalCommandOutput> {
   return invoke<TerminalCommandOutput>("run_command", {
     command,
     input,
     timeoutMs,
     workspace,
+    ...fileAccessArgs(fullAccess),
     permissionApproval,
     workingDirectory,
   }).then(output => {
@@ -1939,12 +1956,13 @@ export function computerUse(
 export function shellPermissionPreflight(
   command: string,
   workspace?: string,
-  execution?: { readonly cwd?: string },
+  execution?: { readonly cwd?: string; readonly fullAccess?: boolean },
 ): Promise<ShellPermissionDecision> {
   return invoke<ShellPermissionDecision>("shell_permission_preflight", {
     command,
     workspace,
     ...(execution ? { workingDirectory: execution.cwd, validateExecution: true } : {}),
+    ...fileAccessArgs(execution?.fullAccess),
   });
 }
 

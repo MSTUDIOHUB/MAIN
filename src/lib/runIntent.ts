@@ -177,6 +177,7 @@ export interface IntentPreflightResult {
 export interface PendingRunDecision {
   kind: PendingRunDecisionKind;
   source: PendingRunDecisionSource;
+  remoteWebSubmission?: boolean;
   originalInput: string;
   originalImages?: string[];
   suggestedIntent: ResolvedUserIntent;

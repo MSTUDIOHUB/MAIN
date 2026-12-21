@@ -1,6 +1,6 @@
 use crate::trusted_execution::{
-    canonical_workspace_root, inspect_shell_command, inspect_shell_command_in_workspace,
-    TrustedExecutionRisk,
+    canonical_workspace_root, command_basename, executable_index,
+    inspect_shell_command_with_access, is_cmd_removal, FileSystemAccess, TrustedExecutionRisk,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -22,7 +22,8 @@ pub struct ShellPermissions {
     pub deny: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Increasing restriction. A later segment cannot weaken an earlier decision.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionDecisionKind {
     Allow,
@@ -136,6 +137,7 @@ pub struct PermissionGuard {
     source: String,
     source_path: Option<PathBuf>,
     workspace_root: Option<PathBuf>,
+    path_access: FileSystemAccess,
 }
 
 impl PermissionConfig {
@@ -288,6 +290,7 @@ impl PermissionGuard {
             source: "builtin_default".to_string(),
             source_path: None,
             workspace_root: None,
+            path_access: FileSystemAccess::Workspace,
         }
     }
 
@@ -301,6 +304,7 @@ impl PermissionGuard {
             source: source.into(),
             source_path,
             workspace_root: None,
+            path_access: FileSystemAccess::Workspace,
         }
     }
 
@@ -329,12 +333,22 @@ impl PermissionGuard {
         Ok(guard)
     }
 
+    pub(crate) fn for_run_command(
+        workspace: &Path,
+        path_access: FileSystemAccess,
+    ) -> Result<Self, PermissionError> {
+        let mut guard = Self::from_workspace(workspace)?;
+        guard.path_access = path_access;
+        Ok(guard)
+    }
+
     pub fn inspect(&self, command: &str) -> PermissionDecision {
         let trimmed = command.trim();
-        let inspection = match &self.workspace_root {
-            Some(root) => inspect_shell_command_in_workspace(trimmed, root),
-            None => inspect_shell_command(trimmed),
-        };
+        let inspection = inspect_shell_command_with_access(
+            trimmed,
+            self.workspace_root.as_deref(),
+            self.path_access,
+        );
         let trusted_inspection = match inspection {
             Ok(inspection) => inspection,
             Err(error) => {
@@ -357,7 +371,7 @@ impl PermissionGuard {
             }
         };
 
-        if let Some(rule) = critical_shell_rule(trimmed) {
+        if let Some(rule) = critical_shell_rule(trimmed, self.path_access) {
             return self.build_decision(
                 trimmed,
                 PermissionDecisionKind::Deny,
@@ -372,7 +386,7 @@ impl PermissionGuard {
         }
 
         let mut segment_decisions = Vec::new();
-        let mut overall = PermissionDecisionKind::Allow;
+        let full_access = self.path_access == FileSystemAccess::Full;
         let trusted_segment_risks: Vec<PermissionRiskLevel> = trusted_inspection
             .segments
             .iter()
@@ -380,14 +394,31 @@ impl PermissionGuard {
             .collect();
         for trusted_segment in trusted_inspection.segments {
             let segment = trusted_segment.command;
-            if let Some(rule) = self
-                .config
-                .shell
-                .deny
-                .iter()
-                .find(|rule| command_mentions_rule(&segment, rule))
-            {
-                overall = PermissionDecisionKind::Deny;
+            let words = &trusted_segment.words;
+            let removal = if full_access {
+                removal_command(words)
+            } else {
+                None
+            };
+            if removal.is_some() && words.iter().any(|word| is_volume_root_target(word)) {
+                segment_decisions.push(build_segment_decision(
+                    segment,
+                    PermissionDecisionKind::Deny,
+                    Some("filesystem root".to_string()),
+                    None,
+                    Some("Cannot remove a filesystem root".to_string()),
+                ));
+                continue;
+            }
+            if let Some(rule) = self.config.shell.deny.iter().find(|rule| {
+                // The parsed root check above replaces the default literal
+                // pattern. Explicit workspace denials always stay in force.
+                if full_access && self.source == "builtin_default" && rule.as_str() == "rm -rf /" {
+                    return false;
+                }
+                command_mentions_rule(&segment, rule)
+                    || (full_access && matches_program_rule(words, rule))
+            }) {
                 segment_decisions.push(build_segment_decision(
                     segment,
                     PermissionDecisionKind::Deny,
@@ -398,6 +429,19 @@ impl PermissionGuard {
                 continue;
             }
 
+            if let Some(program) = removal {
+                let mut review = build_segment_decision(
+                    segment,
+                    PermissionDecisionKind::Ask,
+                    Some(program.to_owned()),
+                    None,
+                    Some("Removing files requires approval for this exact command".to_string()),
+                );
+                review.risk_level = PermissionRiskLevel::Critical;
+                segment_decisions.push(review);
+                continue;
+            }
+
             if let Some(rule) = self
                 .config
                 .shell
@@ -405,7 +449,6 @@ impl PermissionGuard {
                 .iter()
                 .find(|rule| command_starts_with_rule(&segment, rule))
             {
-                overall = PermissionDecisionKind::Ask;
                 let review_reason = ask_review_reason(&segment, Some(rule)).to_string();
                 segment_decisions.push(build_segment_decision(
                     segment,
@@ -425,9 +468,6 @@ impl PermissionGuard {
                 .find(|rule| command_starts_with_rule(&segment, rule))
             {
                 if let Some(review_reason) = allow_rule_needs_review(&segment, rule) {
-                    if !matches!(overall, PermissionDecisionKind::Deny) {
-                        overall = PermissionDecisionKind::Ask;
-                    }
                     segment_decisions.push(build_segment_decision(
                         segment,
                         PermissionDecisionKind::Ask,
@@ -449,9 +489,6 @@ impl PermissionGuard {
 
             // Unknown commands default to Ask (require approval) instead of Deny,
             // so users can approve them rather than being outright blocked.
-            if !matches!(overall, PermissionDecisionKind::Deny) {
-                overall = PermissionDecisionKind::Ask;
-            }
             segment_decisions.push(build_segment_decision(
                 segment.clone(),
                 PermissionDecisionKind::Ask,
@@ -461,7 +498,9 @@ impl PermissionGuard {
             ));
         }
 
+        let mut overall = PermissionDecisionKind::Allow;
         for (segment, trusted_risk) in segment_decisions.iter_mut().zip(trusted_segment_risks) {
+            overall = overall.max(segment.decision.clone());
             segment.risk_level = segment.risk_level.clone().max(trusted_risk);
         }
         self.build_decision(trimmed, overall, segment_decisions)
@@ -480,7 +519,16 @@ impl PermissionGuard {
         match decision.decision {
             PermissionDecisionKind::Allow => Ok(decision),
             PermissionDecisionKind::Ask => {
-                if approval_matches_decision(&decision, approval) {
+                let approved = if self.path_access == FileSystemAccess::Full {
+                    approval.is_some_and(|packet| {
+                        packet.command.trim() == decision.command
+                            && (decision.risk_level != PermissionRiskLevel::Critical
+                                || packet.scope.as_deref() == Some("once"))
+                    })
+                } else {
+                    approval_matches_decision(&decision, approval)
+                };
+                if approved {
                     Ok(decision)
                 } else {
                     Err(PermissionError::ApprovalRequired {
@@ -817,7 +865,87 @@ fn command_mentions_external_path(command: &str) -> bool {
     })
 }
 
-fn critical_shell_rule(command: &str) -> Option<String> {
+fn removal_command(words: &[String]) -> Option<&str> {
+    let removes = |word: &str| {
+        let name = command_basename(word).to_ascii_lowercase();
+        matches!(
+            name.strip_suffix(".exe").unwrap_or(&name),
+            "rm" | "rmdir"
+                | "unlink"
+                | "del"
+                | "erase"
+                | "rd"
+                | "remove-item"
+                | "mv"
+                | "move"
+                | "trash"
+                | "shred"
+        )
+    };
+    let (executable, args) = words[executable_index(words)..].split_first()?;
+    let name = command_basename(executable).to_ascii_lowercase();
+    let program = name.strip_suffix(".exe").unwrap_or(&name);
+    if removes(executable)
+        || is_cmd_removal(executable)
+        || (program == "find" && args.iter().any(|arg| arg == "-delete"))
+    {
+        return Some(executable);
+    }
+    // Wrappers can name the actual program after options and their values.
+    // Ordinary arguments, e.g. `echo rm` and `ls /bin/rm`, are data.
+    if matches!(
+        program,
+        "env"
+            | "command"
+            | "builtin"
+            | "exec"
+            | "xargs"
+            | "nice"
+            | "time"
+            | "nohup"
+            | "busybox"
+            | "git"
+            | "sudo"
+    ) || (program == "find"
+        && args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")))
+    {
+        return args.iter().find(|arg| removes(arg)).map(String::as_str);
+    }
+    None
+}
+
+// An absolute executable such as /usr/bin/sudo still matches a workspace
+// rule naming the program. Compare parsed words to cover quoted paths.
+fn matches_program_rule(words: &[String], rule: &str) -> bool {
+    let mut parts = rule.split_whitespace();
+    let Some(program) = parts.next() else {
+        return false;
+    };
+    words.iter().enumerate().any(|(index, word)| {
+        command_basename(word) == program
+            && parts
+                .clone()
+                .enumerate()
+                .all(|(offset, part)| words.get(index + 1 + offset).is_some_and(|arg| arg == part))
+    })
+}
+
+fn is_volume_root_target(word: &str) -> bool {
+    let path = Path::new(word);
+    path.has_root()
+        && (path.parent().is_none()
+            || path
+                .components()
+                .find(|part| matches!(part, std::path::Component::Normal(_)))
+                .is_some_and(|part| part.as_os_str().to_string_lossy().contains(['*', '?', '[']))
+            || path
+                .canonicalize()
+                .is_ok_and(|resolved| resolved.parent().is_none()))
+}
+
+fn critical_shell_rule(command: &str, access: FileSystemAccess) -> Option<String> {
     let lower = command.to_ascii_lowercase();
     if lower.contains("curl")
         && (lower.contains("| sh") || lower.contains("| bash") || lower.contains("| zsh"))
@@ -829,7 +957,11 @@ fn critical_shell_rule(command: &str) -> Option<String> {
     {
         return Some("wget | shell".to_string());
     }
-    if lower.contains("rm -rf /") || lower.contains("rm -fr /") {
+    // Full access admits absolute arguments. Check their parsed targets above
+    // so a root and an ordinary directory below it have distinct decisions.
+    if access == FileSystemAccess::Workspace
+        && (lower.contains("rm -rf /") || lower.contains("rm -fr /"))
+    {
         return Some("rm -rf /".to_string());
     }
     if lower.contains(".env")
@@ -983,6 +1115,10 @@ mod tests {
             .expect_err("sudo must be denied");
 
         assert!(matches!(error, PermissionError::Denied { .. }));
+        assert_eq!(
+            guard.inspect("sudo whoami && curl example.org").decision,
+            super::PermissionDecisionKind::Deny
+        );
     }
 
     #[test]
@@ -1049,6 +1185,118 @@ mod tests {
             configured.inspect(&outside).decision,
             super::PermissionDecisionKind::Deny
         );
+    }
+
+    #[test]
+    fn full_access_retains_command_structure_and_deny_precedence() {
+        use super::{FileSystemAccess, PermissionDecisionKind, PermissionRiskLevel};
+        let temp = tempfile::tempdir().unwrap();
+        let guard = PermissionGuard::for_run_command(temp.path(), FileSystemAccess::Full).unwrap();
+        for command in [
+            "cd / && ls",
+            "echo $HOME",
+            "ls ~/Library",
+            "ls ../other",
+            "echo ok 2>&3",
+            "ls $(pwd)",
+            "/bin/sh -c 'pwd'",
+            "/usr/bin/sudo whoami && curl example.org",
+            "sudo whoami && rm example.txt",
+            "rm -rf /",
+            "rm -fr '//'",
+            "/bin/rm -rf -- '/./'",
+            "rm -r -f '/*'",
+            "rm -rf /.*",
+            "rm -rf --no-preserve-root / && curl example.org",
+        ] {
+            assert_eq!(
+                guard.inspect(command).decision,
+                PermissionDecisionKind::Deny,
+                "{command}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("root-alias");
+            std::os::unix::fs::symlink("/", &alias).unwrap();
+            let command = format!("rm -rf '{}' ", alias.display());
+            assert_eq!(
+                guard.inspect(&command).decision,
+                PermissionDecisionKind::Deny
+            );
+            for command in ["rm -rf /tmp/cache", "/bin/rm -fr -- '/tmp/App Cache'"] {
+                let review = guard.inspect(command);
+                assert_eq!(review.decision, PermissionDecisionKind::Ask, "{command}");
+                assert_eq!(review.risk_level, PermissionRiskLevel::Critical);
+            }
+        }
+    }
+
+    #[test]
+    fn full_access_deletion_uses_program_and_requires_one_time_approval() {
+        use super::{
+            FileSystemAccess, PermissionDecisionKind, PermissionRiskLevel, ShellPermissionApproval,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let guard = PermissionGuard::for_run_command(temp.path(), FileSystemAccess::Full).unwrap();
+        for command in [
+            "rmdir cache",
+            "unlink old.log",
+            "mv old new",
+            "DEL /F /Q old.log",
+            "RD /s /q Cache",
+            "@del/f/q old.log",
+            "rd/s/q cache",
+            "erase old.log",
+            "Remove-Item cache",
+            "move src dst",
+            "rm.exe old.log",
+            "env LANG=C unlink old.log",
+            ">log rmdir cache",
+            "ls | xargs -n 1 rm",
+            "find cache -type f -delete",
+        ] {
+            let decision = guard.inspect(command);
+            assert_eq!(decision.decision, PermissionDecisionKind::Ask, "{command}");
+            assert_eq!(
+                decision.risk_level,
+                PermissionRiskLevel::Critical,
+                "{command}"
+            );
+            let mut packet = ShellPermissionApproval {
+                command: command.to_owned(),
+                approved_at_ms: None,
+                scope: Some("session".to_owned()),
+                rules: vec![],
+                risk_level: None,
+            };
+            assert!(guard
+                .validate_with_approval(command, Some(&packet))
+                .is_err());
+            packet.scope = Some("once".to_owned());
+            assert!(guard.validate_with_approval(command, Some(&packet)).is_ok());
+        }
+        for command in [
+            "echo rm",
+            "echo unlink",
+            "printf rm",
+            "ls bin/rm",
+            "echo ok >rm",
+        ] {
+            assert_eq!(
+                guard.inspect(command).decision,
+                PermissionDecisionKind::Allow,
+                "{command}"
+            );
+        }
+        #[cfg(unix)]
+        for command in ["rmdir /", "unlink /", "env rm -rf /", "find / -delete"] {
+            assert_eq!(
+                guard.inspect(command).decision,
+                PermissionDecisionKind::Deny,
+                "{command}"
+            );
+        }
     }
 
     #[test]

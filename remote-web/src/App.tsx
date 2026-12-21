@@ -10,6 +10,7 @@ import { iconLabel } from "./iconLabel";
 import { ApprovalDock } from "./ApprovalDock";
 import { ExecutionCapsule } from "./ExecutionCapsule";
 import { PairingGuide } from "./PairingGuide";
+import { isDirectLan } from "./transport";
 import { Composer, useDrafts } from "./Composer";
 import { Timeline, DiffPanel, PlanPanel, useThreadHistory } from "./Timeline";
 import { clearWorkbenchViews, WorkbenchTools, type WorkbenchTab } from "./WorkbenchTools";
@@ -95,11 +96,15 @@ function ConnectionDialog({ remote, panels, preference, close }: { preference: T
       <button className="btn" onClick={() => { remote.reconnect(); close(); }}>
         {remote.state === "replaced" ? (zh ? "接管连接" : "Take over") : (zh ? "立即重新连接" : "Reconnect")}
       </button>
-      <button className="btn" disabled={pending || !creds} onClick={() => void enablePush()}>
-        {zh ? "开启锁屏通知（Web Push）" : "Enable Web Push"}
-      </button>
-      {isIosSafariWithoutStandalone() && <div className="muted">iOS Safari 请通过「分享 → 添加到主屏幕」打开后开启锁屏通知。</div>}
-      {pushMessage && <div role="status">{pushMessage}</div>}
+      {isDirectLan ? <div className="muted">{zh
+        ? "当前通过局域网直连电脑，请保持在同一网络。直连不支持 Web Push。"
+        : "Direct LAN connection. Stay on the same network. Web Push is unavailable."}</div> : <>
+        <button className="btn" disabled={pending || !creds} onClick={() => void enablePush()}>
+          {zh ? "开启锁屏通知（Web Push）" : "Enable Web Push"}
+        </button>
+        {isIosSafariWithoutStandalone() && <div className="muted">iOS Safari 请通过「分享 → 添加到主屏幕」打开后开启锁屏通知。</div>}
+        {pushMessage && <div role="status">{pushMessage}</div>}
+      </>}
       <button className="btn danger" onClick={() => {
         if (confirm(zh ? "清除此浏览器的配对信息？" : "Clear this browser’s pairing?")) {
           close();

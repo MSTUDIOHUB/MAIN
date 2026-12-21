@@ -19,6 +19,7 @@ export function isChatContext(input: Pick<RuntimeV2ExecutionPortsInput, "context
     effectiveIntent: context.effectiveRunIntent,
     runtimeIntent: context.runtimeRunIntent,
     runWorkspace: context.runWorkspace,
+    globalFileAccess: !!context.globalChatRoot && context.fullAccess,
     hasAttachedFiles: !!(context.turnInputContextSignals?.attachedFilePaths?.length || context.turnInputContextSignals?.mentionedFilePaths?.length),
     requiredCapabilities: context.requiredCapabilities,
   }) === "chat";

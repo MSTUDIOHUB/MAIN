@@ -16,6 +16,8 @@ export interface CreateSubmitRuntimeContextInput {
   runWorkspace: string | undefined;
   runSessionKey: string;
   runSessionEpoch?: string;
+  fullAccess?: boolean;
+  globalChatRoot?: string;
   runSessionId: number | null | undefined;
   runScopeKey: string;
   phaseLanguage: "zh" | "en";
@@ -70,6 +72,9 @@ export function createSubmitRuntimeContext(
     runWorkspace: input.runWorkspace,
     runSessionKey: input.runSessionKey,
     runSessionEpoch: input.runSessionEpoch,
+    ...(input.fullAccess === true ? { fullAccess: true } : {}),
+    ...(input.fullAccess && input.globalChatRoot && !input.runWorkspace
+      ? { globalChatRoot: input.globalChatRoot } : {}),
     runSessionId: input.runSessionId,
     runScopeKey: input.runScopeKey,
     phaseLanguage: input.phaseLanguage,

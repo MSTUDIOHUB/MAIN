@@ -1,3 +1,4 @@
+import { getShellToolCwd } from "./toolExecutionContract";
 import { summarizeApplyPatchTarget } from "./applyPatchTool";
 import type { TaskBlock } from "./taskTypes";
 import {
@@ -184,6 +185,10 @@ export function derivePendingReviewArgumentDisclosure(
     const detail = redactPendingReviewSecrets(JSON.stringify(args, null, 2));
     return { argumentName: "run_isolated_test", detail, summaryTruncated: detail.length > 240 };
   }
+  if (toolName === "delete_workspace_path" && typeof args.path === "string") {
+    const detail = redactPendingReviewSecrets(args.path);
+    return { argumentName: "path", detail, summaryTruncated: detail.length > 240 };
+  }
   const preferredKeys = toolName === "run_command" || toolName === "execute_command"
     ? ["command", "cmd", "input"]
     : toolName === "send_pty_input"
@@ -193,7 +198,8 @@ export function derivePendingReviewArgumentDisclosure(
     typeof args[key] === "string" && String(args[key]).trim().length > 0
   );
   if (!argumentName) return null;
-  const raw = String(args[argumentName]);
+  const cwd = toolName === "run_command" ? getShellToolCwd(args) : ".";
+  const raw = cwd === "." ? String(args[argumentName]) : `cwd: ${cwd}\n${args[argumentName]}`;
   const detail = redactPendingReviewSecrets(raw).trim();
   if (!detail) return null;
   return {

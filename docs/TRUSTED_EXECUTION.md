@@ -14,7 +14,7 @@
 
 ## Workspace 路径
 
-Rust 先确定工作区根目录的规范路径，再解析请求目标。
+默认权限和自动审查下，Rust 先确定工作区根目录的规范路径，再解析请求目标。
 
 - 现有路径必须 canonicalize 后仍位于工作区根目录。
 - 允许新建的路径会先寻找最近的现有父目录，canonicalize 父目录后再拼回缺失部分。
@@ -22,6 +22,16 @@ Rust 先确定工作区根目录的规范路径，再解析请求目标。
 - 真实 mutation 前必须重新校验路径身份，不跨越无关 await 长期持有旧解析结果。
 
 生产文件入口通过 `resolve_existing_path()` / `resolve_write_path()` 进入同一个 root resolver。主要工作区、临时文件、附件和 MCP workspace 写入会在真实 mutation 前调用 `revalidate_write_path()` 或现有目标复验。新文件使用 `create_new`，原子写入在临时文件创建和 rename 前分别复验。MCP `filesystem.*` 与 Unity 工作区资产路径通过 `workspace_path()` 复用同一 resolver。
+
+### 会话完全访问
+
+用户在桌面端为项目会话或全局聊天确认完全访问后，本机提交的任务才可使用此权限。授权只保存在会话内存中。[执行层](../src/store/runtimeV2/executionFullAccess.ts)核对提交时的权限、当前会话及运行归属，独立于模型参数向原生工具传递 `fullAccess`。恢复持久化状态、远程提交和计划编写不会取得这项权限。
+
+全局聊天保留原有全局会话标识和空的项目路径。经授权的本机文件任务通过 `get_chat_temp_root` 取得会话专属临时目录，作为文件工具和一次性命令的默认工作目录。普通问答不加载这个目录。只读调查可以列目录、搜索和读取文件，执行任务才可写入或请求删除、运行命令。项目索引、项目会话管理和交互式终端等项目工具仍需要工作区。
+
+对于支持完全访问的内置文件工具和 `run_command`，[原生路径解析](../src-tauri/src/trusted_execution.rs)允许工作区外的本机绝对路径，以目标所在卷的根目录校验。相对文件路径仍从项目解析。外部文件直接读取原件，修改和删除按原件的绝对路径核对版本。补丁、隔离测试、PTY 和 MCP 保留各自的范围限制。
+
+一次性命令可指定工作区外的绝对工作目录、参数和重定向目标。命令预检与执行都以同一目录加载权限规则。项目会话使用原工作区，全局聊天使用当前会话临时目录。禁止规则和不支持的动态展开仍然生效。破坏性操作逐次审批。完全访问不会提高 MAIN 在操作系统中的账户权限。
 
 mutation-adjacent revalidation 能显著缩窄 symlink/rename 竞态窗口，但在没有 OS capability 的情况下不能数学上消除外部 TOCTOU。文件删除等高风险操作仍需要自己的最终目标复核。没有迁移到统一入口的功能也不能仅凭模块名称宣称受到同等约束。
 
@@ -41,7 +51,7 @@ mutation-adjacent revalidation 能显著缩窄 symlink/rename 竞态窗口，但
 
 [工具参数规范化](../src/lib/toolCallNormalization.ts) 可以把单个合法的前置 `cd 子目录 && 命令` 转换为结构化 `cwd` 和命令。动态表达式、越界路径及无法安全拆分的形式不会据此取得执行权。Rust 仍会解析真实目录，拒绝留在 Shell 内的目录切换。
 
-Shell 在规则匹配前解析整条命令及每个 segment。无工作区上下文的 `inspect_shell_command()` 继续拒绝绝对路径。已绑定工作区的预检与执行通过 `inspect_shell_command_in_workspace()` 复用同一解析器，仅允许经 canonical containment 确认的工作区内绝对 argv 路径，包括根目录本身。命令原文不被重写，这项路径判断也不代替 allow/ask/deny 审批。以下形式会被拒绝。
+Shell 在规则匹配前解析整条命令及每个 segment。无工作区上下文的 `inspect_shell_command()` 继续拒绝绝对路径。在默认权限和自动审查下，已绑定工作区的预检与执行复用同一解析器，仅允许经 canonical containment 确认的工作区内绝对 argv 路径，包括根目录本身。命令原文不被重写，这项路径判断也不代替 allow/ask/deny 审批。以下形式会被拒绝。
 
 - NUL、多行、未闭合引号或不完整转义。
 - 命令替换、变量展开、后台执行和不支持的控制操作符。
@@ -55,7 +65,7 @@ Shell 在规则匹配前解析整条命令及每个 segment。无工作区上下
 
 内置 `run_command`、普通 Agent PTY 输入、hooks、MCP `git.*` / `terminal.run` 和 runtime verifier 在执行前复用 `prepare_trusted_shell_execution()` 或 `execute_trusted_shell()`。它们重新解析命令、验证 canonical 工作目录，并对可识别为路径或已经存在的 argv 目标及每个重定向目标做 workspace / symlink containment。该检查只约束 shell/argv 中 MAIN 能识别的路径。它不能证明任意外部程序的全部内部文件访问都留在工作区内。
 
-路径复验保留已解析 argv 中有意义的空格，不能把带尾空格的文件名裁剪成另一路径。原始和 canonical workspace 根拼写使用同一个 resolver。其他绝对重定向目标继续拒绝。
+路径复验保留已解析 argv 中有意义的空格，不能把带尾空格的文件名裁剪成另一路径。原始和 canonical workspace 根拼写使用同一个 resolver。除上述完全访问的情形外，其他绝对重定向目标继续拒绝。
 
 ## 专用检查与通用命令
 

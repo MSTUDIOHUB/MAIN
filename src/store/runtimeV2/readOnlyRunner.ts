@@ -140,13 +140,15 @@ export async function runSubmitRuntimeV2ReadOnly(
     throw new Error("RUNTIME_V2_READ_ONLY_REJECTS_NON_READ_ONLY_CHECKPOINT");
   }
   const strategy = savedStrategy ?? requestedStrategy;
-  if (!existing && strategy === "analyze" && !workspace && !hasAttachedFiles) {
+  const globalFileAccess = !!input.context.globalChatRoot && input.context.fullAccess === true;
+  if (!existing && strategy === "analyze" && !workspace && !hasAttachedFiles && !globalFileAccess) {
     throw new Error("RUNTIME_V2_BOUNDED_READ_REQUIRES_SOURCE_SCOPE");
   }
   if (!existing && strategy === "chat" && resolveRuntimeV2VisibleRunnerKind({
     effectiveIntent: input.context.effectiveRunIntent,
     runtimeIntent: input.context.runtimeRunIntent,
     runWorkspace: workspace,
+    globalFileAccess,
     hasAttachedFiles,
     requiredCapabilities: input.context.requiredCapabilities,
   }) !== "chat") {

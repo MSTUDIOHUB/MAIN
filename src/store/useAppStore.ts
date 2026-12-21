@@ -1075,6 +1075,7 @@ export interface SessionRuntimeState extends SessionRuntimeSnapshot {
   pendingRunDecisionResolver:
     | ((choice: "approve_once" | "approve_thread" | "cancel") => void)
     | null;
+  fullAccess: boolean;
   autoApproveTools: boolean;
   preferSubagents: boolean;
   webSearchEnabled: boolean;
@@ -1529,6 +1530,7 @@ export interface AppState {
     localFileReadPath?: string;
     shellPermissionDecision?: ShellPermissionDecision;
   } | null;
+  fullAccess: boolean;
   autoApproveTools: boolean;
   autoApproveToolScopes: SessionAutoApproveScope[];
   preferSubagents: boolean;
@@ -1548,6 +1550,7 @@ export interface AppState {
   pendingRunDecisionResolver:
     | ((choice: "approve_once" | "approve_thread" | "cancel") => void)
     | null;
+  setFullAccess: (enabled: boolean) => void;
   setAutoApproveTools: (v: boolean) => void;
   setPreferSubagents: (v: boolean) => void;
   setWebSearchEnabled: (v: boolean) => void;
@@ -1640,6 +1643,8 @@ export interface AppState {
 
       queuedUserMessageId?: string;
       webSearchEnabledOverride?: boolean;
+      remoteWebSubmission?: boolean;
+      suppressFullAccess?: true;
       fromHistory?: true;
       editedTurnId?: string;
       onQueuedReplayPreflight?: (settled: Promise<{ kind: string }>) => void;
@@ -5697,6 +5702,7 @@ const sessionRuntimeKeys = [
   "lockedComposerCommand",
   "pendingRunDecision",
   "pendingRunDecisionResolver",
+  "fullAccess",
   "autoApproveTools",
   "autoApproveToolScopes",
   "preferSubagents",
@@ -5895,6 +5901,8 @@ export function createSessionRuntimeFromState(state: Partial<AppState>): Session
     lockedComposerCommand: state.lockedComposerCommand ?? null,
     pendingRunDecision: state.pendingRunDecision ?? null,
     pendingRunDecisionResolver: state.pendingRunDecisionResolver ?? null,
+    // Live session authority only. Never include this flag in a durable snapshot.
+    fullAccess: state.fullAccess === true && state.autoApproveTools === true,
     autoApproveTools: normalizedAutoApproveToolScopes.length > 0,
     autoApproveToolScopes: normalizedAutoApproveToolScopes,
     preferSubagents: state.preferSubagents === true,
@@ -6333,6 +6341,7 @@ function buildHistoryClearRevokedRuntime(
 
   return {
     ...runtime,
+    fullAccess: false,
     currentTurnState: createDefaultCurrentTurnState(),
     isGenerating: false,
     agentStatus: "idle",
@@ -6534,6 +6543,7 @@ export function buildRestoredSessionRuntimePatch(input: {
     // Guidance is a process-local one-shot Run input. It never survives a
     // cold restore, even when its serialized identity remains well formed.
     activeGuidance: null,
+    fullAccess: false,
     readOnlyAutoApproveForSession: false,
     lockedComposerIntent: sanitizeHydratedLockedComposerIntent(
       input.fallbackState.lockedComposerIntent,
@@ -8291,6 +8301,10 @@ const sessionSyncMiddleware =
         // runtimeBySessionKey/updateRuntimeForSession; inferring ownership from
         // the post-transition key can overwrite a live background Session.
         const changesSessionOwner = currentSessionKey !== sessionKey;
+        if ((changesSessionOwner || nextWorkspace !== s.currentWorkspace) &&
+            s.fullAccess && patch.fullAccess === undefined) {
+          return { ...patch, fullAccess: false };
+        }
         if (sessionKey && !changesSessionOwner && Object.keys(runtimePatch).length > 0) {
           const existing = s.runtimeBySessionKey[sessionKey] || createSessionRuntimeFromState(s);
           return {
@@ -9385,6 +9399,7 @@ const createAppState = (
       get().sendMessage(pending.originalInput, originalImages, {
         // A mode choice constrains task interpretation. It is not approval of
         // a concrete tool, and must not erase restrictions in the original body.
+        ...(pending.remoteWebSubmission ? { remoteWebSubmission: true } : {}),
         ...({ explicitIntent: intentChoice }),
         intentSummary: buildRunIntentSummary({
           input: pending.originalInput,
@@ -9927,6 +9942,7 @@ const createAppState = (
   restoreRuntimeForSession: (sessionKey: string | null, options: { requireTranscript?: boolean; resetPanels?: boolean } = {}) => {
     if (!sessionKey) return false;
     const state = get();
+    if (!isSessionRuntimeActive(state, sessionKey)) return false;
     const storedRuntime = state.runtimeBySessionKey[sessionKey];
     // runtimeBySessionKey is an in-process cache, not a restart boundary. Running
     // Harness owners and Plan execution leases must survive an ordinary Session
@@ -9959,7 +9975,9 @@ const createAppState = (
   updateRuntimeForSession: (sessionKey, patchOrUpdater) => {
     if (!sessionKey) return;
     set((s) => {
-      const existing = s.runtimeBySessionKey[sessionKey] || createSessionRuntimeFromState(s);
+      const existing = s.runtimeBySessionKey[sessionKey] || createSessionRuntimeFromState(
+        isSessionRuntimeActive(s, sessionKey) ? s : { ...s, fullAccess: false },
+      );
       const patch =
         typeof patchOrUpdater === "function"
           ? patchOrUpdater(existing)
@@ -9994,6 +10012,7 @@ const createAppState = (
           workflowMode: "chat",
         },
         sessionHookCache: [],
+        fullAccess: false,
         autoApproveTools: false,
         autoApproveToolScopes: [],
         preferSubagents: false,
@@ -10053,6 +10072,7 @@ const createAppState = (
           ),
         },
         sessionHookCache: [],
+        fullAccess: false,
         autoApproveTools: false,
         autoApproveToolScopes: [],
         preferSubagents: false,
@@ -10216,6 +10236,7 @@ const createAppState = (
         runtimeBySessionKey,
         ...(isCurrentSession
           ? {
+              fullAccess: false,
               autoApproveTools: false,
               autoApproveToolScopes: [],
               preferSubagents: false,
@@ -10281,7 +10302,7 @@ const createAppState = (
         ...s.activeSessionByWorkspace,
         [resolveSessionWorkspaceKey(s.currentWorkspace)]: id,
       },
-      ...(s.currentSessionId !== id ? { autoApproveTools: false, autoApproveToolScopes: [] } : {}),
+      ...(s.currentSessionId !== id ? { fullAccess: false, autoApproveTools: false, autoApproveToolScopes: [] } : {}),
       ...(s.currentSessionId !== id ? { preferSubagents: false } : {}),
       ...(s.currentSessionId !== id ? { webSearchEnabled: false, webSearchProvider: DEFAULT_WEB_SEARCH_PROVIDER } : {}),
       ...(s.currentSessionId !== id ? { readOnlyAutoApproveForSession: false } : {}),
@@ -11190,6 +11211,7 @@ const createAppState = (
         pendingToolCall: null,
         executionConsentPolicy: "ask_per_turn",
         currentTurnExecutionConsent: { turnId: null, granted: false },
+        fullAccess: false,
         autoApproveTools: false,
         autoApproveToolScopes: [],
         preferSubagents: false,
@@ -11383,6 +11405,7 @@ const createAppState = (
       elapsedTime: 0,
       executionConsentPolicy: "ask_per_turn",
       currentTurnExecutionConsent: { turnId: null, granted: false },
+      fullAccess: false,
       autoApproveTools: false,
       autoApproveToolScopes: [],
       preferSubagents: false,
@@ -12936,6 +12959,7 @@ const createAppState = (
   pendingReviewTaskId: null,
   activeActionRequest: null,
   pendingToolCall: null,
+  fullAccess: false,
   autoApproveTools: false,
   autoApproveToolScopes: [],
   preferSubagents: false,
@@ -12953,9 +12977,19 @@ const createAppState = (
   transcriptLoadedTurns: 0,
   transcriptTotalTurns: 0,
   pendingRunDecisionResolver: null,
+  setFullAccess: (enabled) => {
+    const state = get();
+    if (selectCurrentTurnIngress(state).mode !== "submit") return;
+    set({
+      fullAccess: enabled,
+      autoApproveTools: enabled,
+      autoApproveToolScopes: buildSessionAutoApproveScopes(enabled),
+    });
+  },
   setAutoApproveTools: (v) => {
     const state = get();
-    if (!v && state.autoApproveTools && (state.isGenerating || state.agentStatus === "running")) {
+    if ((state.fullAccess && selectCurrentTurnIngress(state).mode !== "submit") ||
+        (!v && state.autoApproveTools && (state.isGenerating || state.agentStatus === "running"))) {
       logStoreEvent("auto_review_disable_blocked", {
         agentStatus: state.agentStatus,
         isGenerating: state.isGenerating,
@@ -12964,6 +12998,7 @@ const createAppState = (
     }
 
     set({
+      fullAccess: false,
       autoApproveTools: v,
       autoApproveToolScopes: v ? buildSessionAutoApproveScopes(true) : [],
     });
@@ -13439,6 +13474,7 @@ const createAppState = (
         },
         currentSessionId: autoSession.id,
         ...autoSessionRuntimePatch,
+        fullAccess: state.fullAccess && state.autoApproveTools,
         // Composer evidence and its one-shot intent belong to the submission
         // that is creating this Session. Preserve them until admission has
         // captured the exact payload/capability and the UI performs its
@@ -14950,6 +14986,7 @@ const createAppState = (
         adoptExistingTurn: true,
         admittedUserBlockId: admittedUserBlock!.id,
         workspaceInstructionClaim: exactClaim,
+        ...(hints.remoteWeb === true ? { remoteWebSubmission: true } : {}),
         skipAutoPlanHydration: true,
         ...(hintedIntent ? { resolvedIntent: hintedIntent } : {}),
         ...(normalizeWorkspaceInstructionIntentHint(hints.explicitIntent)
@@ -15307,7 +15344,9 @@ const createAppState = (
     const shellApproval = shellDecision?.requiresApproval
       ? buildShellPermissionApproval(
           shellDecision,
-          isShellDecisionCoveredBySessionRules(shellDecision, state.approvedShellPermissionRules) ? "session" : "once",
+          !requiresPerCallToolPermissionApproval(request.risk, request.approvalRequiredCapability) &&
+            shellDecision.riskLevel !== "critical" && isShellDecisionCoveredBySessionRules(shellDecision, state.approvedShellPermissionRules)
+            ? "session" : "once",
         )
       : undefined;
 
@@ -15463,6 +15502,8 @@ const createAppState = (
 
     queuedUserMessageId?: string;
     webSearchEnabledOverride?: boolean;
+    remoteWebSubmission?: boolean;
+    suppressFullAccess?: true;
     fromHistory?: true;
     editedTurnId?: string;
     onQueuedReplayPreflight?: (settled: Promise<{ kind: string }>) => void;
@@ -15473,6 +15514,20 @@ const createAppState = (
     subagentPreferenceOverride?: SubagentDelegationPreference;
   }) => {
     let state = get();
+    // The visible Composer and the background Web host can drain the same
+    // Global Chat slot. Its owner, not the UI that drains it, sets the origin.
+    const queuedRemote = options?.queuedUserMessageId && options.queuedUserMessageId === state.queuedUserMessage?.id
+      ? state.queuedUserMessage.remoteWeb : undefined;
+    if (queuedRemote) {
+      if (queuedRemote.sessionEpoch !== state.planLifecycle.sessionEpoch) return false;
+      options = { ...options, remoteWebSubmission: true, webSearchEnabledOverride: queuedRemote.webSearchEnabled };
+    }
+    const remoteWeb: QueuedUserMessage["remoteWeb"] = queuedRemote ?? (options?.remoteWebSubmission && !state.currentWorkspace ? {
+      sessionEpoch: state.planLifecycle.sessionEpoch,
+      webSearchEnabled: options.webSearchEnabledOverride === true,
+      modelId: state.config.activeProfile === "local" ? "local"
+        : state.config.activeCloudServerId ? `cloud:${state.config.activeCloudServerId}` : undefined,
+    } : undefined);
     if (options?.sourcePlanDraft && !resolvePlanDraftContinuationSource(state, options.sourcePlanDraft)) {
       logStoreEvent("plan_draft_continuation_rejected", { reason: "source_owner_or_receipt_changed" });
       return false;
@@ -15754,6 +15809,7 @@ const createAppState = (
         });
       if (!reusesExactQueuedMessage) {
         queued = get().queueUserMessage(text, images, {
+          remoteWeb,
           contextMentions: replayOptions?.contextMentionsSnapshot || state.contextMentions,
           attachedFiles: (replayOptions?.attachedFilesSnapshot || state.attachedFiles)
             .map((file) => normalizeAttachedFile(file)),
@@ -16034,6 +16090,7 @@ const createAppState = (
         }
         latest.queueUserMessage(queuedText, queuedImages, {
           ...queuedOptions,
+          remoteWeb,
           planInterviewMode: options?.planInterviewMode,
           knowledgeReferences: options?.knowledgeReferencesSnapshot || [],
         });
@@ -16279,10 +16336,13 @@ const createAppState = (
         });
       },
       startBlockingPreflight: (blockingPreflightEffect) => {
+        const hadFullAccess = state.fullAccess && !options?.suppressFullAccess && !remoteFeishu && !options?.remoteWebSubmission;
+        const chatOwner = hadFullAccess && !blockingPreflightEffect.request.hasWorkspace
+          ? resolveSubmissionSessionKey(state) : null;
         // A global resend has no durable FIFO claim. Only the same idle
         // session generation may adopt it after the model returns.
         const historyChat = options?.fromHistory && !blockingPreflightEffect.request.hasWorkspace;
-        const epoch = historyChat && resolveActiveSessionPlanLifecycleEpoch(state, sendOriginSessionKey);
+        const epoch = resolveActiveSessionPlanLifecycleEpoch(state, sendOriginSessionKey);
         const priorTurn = state.currentTurnId;
         const preflight = startSubmitBlockingPreflightEffect({
           effect: blockingPreflightEffect,
@@ -16312,9 +16372,11 @@ const createAppState = (
                 preceding.runtimeOutcome.resultKind === "success")) &&
               resolveConversationTurnIntent(preceding) === "analyze"
               ? { turnId: preceding.id, request: preceding.userPrompt, findings } : undefined;
+            const intakeRequest = hadFullAccess
+              ? { ...request, fullAccess: true } : request;
             const intake = previousInvestigation
-              ? { ...request, previousRequest: previousInvestigation.request, previousInvestigation, usageOwner }
-              : { ...request, ...(options?.fromHistory ? { previousRequest: preceding?.userPrompt } : {}), usageOwner };
+              ? { ...intakeRequest, previousRequest: previousInvestigation.request, previousInvestigation, usageOwner }
+              : { ...intakeRequest, ...(options?.fromHistory ? { previousRequest: preceding?.userPrompt } : {}), usageOwner };
             if (!request.explicitIntent && !remoteFeishu &&
                 !images?.length && !attachedFilesSnapshot.length &&
                 !options?.knowledgeReferencesSnapshot?.length &&
@@ -16348,7 +16410,10 @@ const createAppState = (
             (latest.agentStatus === "idle" || latest.agentStatus === "error") &&
             latest.activeActionRequest?.status !== "pending" && !getPendingSessionCancellation(key)
             : isSessionRuntimeActive,
-          applyPreRunSessionPatch,
+          applyPreRunSessionPatch: ({ pendingRunDecision }) => applyPreRunSessionPatch({
+            pendingRunDecision: options?.remoteWebSubmission
+              ? { ...pendingRunDecision, remoteWebSubmission: true } : pendingRunDecision,
+          }),
           concludeWithoutExecution: (action) => {
             const originalOptions = blockingPreflightEffect.originalOptions;
             const claim = originalOptions?.workspaceInstructionClaim;
@@ -16401,6 +16466,10 @@ const createAppState = (
           },
           resumeSubmission: (nextText, nextImages, nextOptions) => {
             const current = get();
+            if (chatOwner && (resolveSubmissionSessionKey(current) !== chatOwner ||
+                resolveActiveSessionPlanLifecycleEpoch(current, sendOriginSessionKey) !== epoch)) return false;
+            // A later permission change cannot elevate an already submitted message.
+            const accessCeiling = hadFullAccess ? {} : { suppressFullAccess: true as const };
             const decision = nextOptions.planContinuation;
             const ceiling = blockingPreflightEffect.request.explicitIntent;
             if (!nextOptions.semanticIntent?.clarification &&
@@ -16413,12 +16482,12 @@ const createAppState = (
                 turnId: nextOptions.turnIdOverride, sourceTurnId: source.reference.turn.turnId, intent,
               });
               return current.sendMessage(nextText, nextImages, {
-                ...nextOptions, resolvedIntent: intent, runtimeIntentOverride: intent,
+                ...nextOptions, ...accessCeiling, resolvedIntent: intent, runtimeIntentOverride: intent,
                 approvedPlanContinuation: { ...source.reference, ...(intent === "plan" ? { revise: true } : {}) },
                 preservePlanState: true,
               });
             }
-            return current.sendMessage(nextText, nextImages, nextOptions);
+            return current.sendMessage(nextText, nextImages, { ...nextOptions, ...accessCeiling });
           },
           onWorkspaceResumeAccepted: (nextOptions) => {
             const claim = nextOptions.workspaceInstructionClaim;
@@ -17164,6 +17233,7 @@ const createAppState = (
         });
     const seededRuntime: SessionRuntimeState = {
       ...baseRuntime,
+      fullAccess: false,
       taskFlow: nextTaskFlow,
       conversationTurns: nextConversationTurns,
       currentTurnId: turnId,
@@ -17897,6 +17967,7 @@ export const useAppStore = create<AppState>()(
         activeActionRequest: normalizedHydratedRuntime?.activeActionRequest || null,
         rulesDraftReview: normalizedHydratedRuntime?.rulesDraftReview || null,
         pendingToolCall: null,
+        fullAccess: false,
         autoApproveTools: false,
         autoApproveToolScopes: [],
         preferSubagents: normalizedHydratedRuntime?.preferSubagents === true,

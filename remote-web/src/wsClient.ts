@@ -263,7 +263,7 @@ export class RemoteWsClient {
       if (pairSent) {
         this.pause("rescan", "未收到配对结果。二维码可能已使用，请在电脑端检查设备并生成新的二维码。");
       } else {
-        this.pause("pair_retry", "未能连上中继，请检查网络并重试配对。");
+        this.pause("pair_retry", "无法连接，请检查网络和电脑端远程控制状态后重试。");
       }
       return;
     }
