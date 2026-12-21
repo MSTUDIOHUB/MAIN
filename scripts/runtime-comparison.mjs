@@ -1,0 +1,65 @@
+// Report only measurements from explicitly supplied, disposable runs.
+// The caller owns the original evidence and independent acceptance checks.
+import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import { summarizeBenchmarkUsage } from "./coding-agent-benchmark.mjs";
+
+export function measuredUsage(wire, before, after) {
+  const usage = summarizeBenchmarkUsage(wire.map(attempt => attempt.usage ?? {}));
+  const delta = key => Number.isFinite(before?.[key]) && Number.isFinite(after?.[key]) &&
+    after[key] >= before[key] ? after[key] - before[key] : null;
+  const isolated = wire.length > 0 && delta("total_requests") === wire.length &&
+    [before, after].every(s => s.active_requests === 0 && s.waiting_requests === 0);
+  if (isolated) {
+    usage.inputTokens ??= delta("total_prompt_tokens");
+    usage.cachedInputTokens ??= delta("total_cached_tokens");
+    usage.outputTokens ??= delta("total_completion_tokens");
+  }
+  if (usage.inputTokens !== null && usage.cachedInputTokens > usage.inputTokens) usage.cachedInputTokens = null;
+  usage.uncachedInputTokens = usage.inputTokens !== null && usage.cachedInputTokens !== null
+    ? usage.inputTokens - usage.cachedInputTokens : null;
+  return { ...usage, isolated };
+}
+
+// Compute the union within one lane. Persistence, inference and tool spans
+// can overlap. These intervals must never be subtracted from one another.
+export function coveredMs(spans) {
+  if (spans.some(s => !Number.isFinite(s.at) || !Number.isFinite(s.ms) || s.ms < 0)) return null;
+  let end = -Infinity, total = 0;
+  for (const { at, ms } of [...spans].sort((a, b) => a.at - b.at)) {
+    total += Math.max(0, at + ms - Math.max(at, end));
+    end = Math.max(end, at + ms);
+  }
+  return total;
+}
+
+export function verdict(run) {
+  if (!run.started) return "unverified";
+  if (run.timeout) return "timeout";
+  if (run.terminal !== "success" || run.visibleFinals !== 1 || run.scopeOk === false ||
+      run.acceptance === false) return "incomplete";
+  return run.scopeOk === true && run.acceptance === true ? "passed" : "unverified";
+}
+
+export function compareRuns(baseline, candidate) {
+  const conditions = ["task", "sample", "model", "endpoint", "fixtureHash", "promptHash", "profileHash", "oracleHash", "timeoutMs"];
+  const mismatch = conditions.filter(k => baseline[k] == null || baseline[k] === "" || baseline[k] !== candidate[k]);
+  const cacheComparable = [baseline, candidate].every(run => run.usage?.isolated === true &&
+    Number.isFinite(run.usage?.uncachedInputTokens) && run.cacheMode === baseline.cacheMode && !!run.cacheMode);
+  const bothPassed = [baseline, candidate].every(run => verdict(run) === "passed");
+  const delta = (a, b) => !mismatch.length && bothPassed && cacheComparable &&
+    Number.isFinite(a) && Number.isFinite(b) ? b - a : null;
+  return { task: baseline.task, sample: baseline.sample, mismatch, cacheComparable,
+    baseline: verdict(baseline), candidate: verdict(candidate),
+    elapsedDeltaMs: delta(baseline.elapsedMs, candidate.elapsedMs),
+    uncachedDelta: delta(baseline.usage?.uncachedInputTokens, candidate.usage?.uncachedInputTokens) };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const files = process.argv.slice(2);
+  if (files.length !== 2) throw new Error("Supply baseline and candidate measurement JSON paths");
+  const runs = await Promise.all(files.map(async file => JSON.parse(await readFile(file, "utf8"))));
+  const result = compareRuns(...runs);
+  console.log(JSON.stringify(result, null, 2));
+  if (result.mismatch.length) process.exitCode = 1;
+}

@@ -1,0 +1,6 @@
+{
+  "name": "markdown-editor-fixture",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --check src/main.js && node --check src/files.js" }
+}
