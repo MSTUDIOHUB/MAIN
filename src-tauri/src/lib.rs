@@ -2835,7 +2835,7 @@ fn run_shell_command_with_access(
     }
     if looks_long_running_shell_command(trimmed) {
         return Err(
-            "run_command 只适合会自行结束的命令。检测到开发服务器或 watch 类长驻命令，请改用 execute_command 并通过 read_pty_since/read_pty_tail/get_pty_status 观察输出。"
+            "run_command 只适合会自行结束的命令。检测到长驻服务或 watch 命令。若一次性验证能满足目标，可用项目已有的非监听测试或构建。若需要长驻服务，请使用本次可用且已授权的服务工具，缺少该能力时如实说明。"
                 .to_string(),
         );
     }

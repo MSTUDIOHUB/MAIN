@@ -140,7 +140,8 @@ test("submit prompt context summarizes previous unfinished execute turn", () => 
   assert.match(result, /上一轮原始请求：修复测试/);
   assert.match(result, /上一轮状态：paused。/);
   assert.match(result, /上一轮最后工具活动：run_command npm test。/);
-  assert.match(result, /一次性检查\/测试优先用 `run_command`/);
+  assert.match(result, /可用 `run_command` 做一次性检查/);
+  assert.doesNotMatch(result, /execute_command|read_pty/);
   assert.match(result, /现有上下文$/);
 });
 

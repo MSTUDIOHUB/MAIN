@@ -44,7 +44,7 @@ export function validateShellToolContract(name: string, args: Record<string, unk
   }
 
   if (name === "run_command" && looksLongRunningShellCommand(args.command)) {
-    return "Tool 'run_command' is for finite commands. This command looks like a long-running dev server or watcher; use `execute_command` with the same `cwd`, then inspect it with `read_pty_since`, `read_pty_tail`, or `get_pty_status`.";
+    return "Tool 'run_command' is for finite commands. This looks like a persistent server or watcher. If a one-shot check meets the goal, use the project's non-watch test or build. Otherwise use an available authorized service tool or report the missing capability.";
   }
 
   return null;

@@ -364,8 +364,8 @@ export function buildPlanCommandExecutionHint(
     : "For diagnostics, prefer inline `run_command` and avoid creating temporary diagnostic scripts in the project root; if a script file is truly needed, list it in the current task list or persisted tasks.md first and use an explicit temporary path or cleanup strategy.";
   if (focus.length === 0) {
     return language === "zh"
-      ? "如果某个任务需要 shell 命令，请把精确命令写在当前任务清单里并用反引号包裹；如果本轮选择持久化 tasks.md，也同步写入对应 checkbox。执行阶段看到这些命令时，一次性命令优先用 run_command 并检查 exitCode/stdout/stderr，长驻或交互式命令用 execute_command 后再用 read_pty_since/read_pty_tail/get_pty_status 检查输出。" + diagnosticHint
-      : "If a task needs shell work, place the exact command in the current task list using backticks; if this run persists tasks.md, mirror it in the matching checkbox. During execution, prefer run_command for finite commands and inspect exitCode/stdout/stderr; use execute_command for long-running or interactive commands, then verify with read_pty_since/read_pty_tail/get_pty_status. " + diagnosticHint;
+      ? "如果某个任务需要 shell 命令，请把精确命令写在当前任务清单里并用反引号包裹；如果本轮选择持久化 tasks.md，也同步写入对应 checkbox。执行时可用 run_command 做一次性检查并核对退出状态和输出。长驻服务需要本轮可用且已授权的相应工具，缺少时说明限制。" + diagnosticHint
+      : "If a task needs shell work, place the exact command in the current task list using backticks; if this run persists tasks.md, mirror it in the matching checkbox. For finite commands use run_command and inspect the exit code and output. Use an available authorized service tool for persistent processes or report the capability gap. " + diagnosticHint;
   }
 
   const lines = focus
@@ -377,8 +377,8 @@ export function buildPlanCommandExecutionHint(
     .join("\n\n");
 
   return language === "zh"
-    ? "以下未完成任务里已经包含明确的 shell 命令，恢复执行后请优先真实运行它们：一次性命令用 run_command；长驻或交互式命令用 execute_command 后再读取 PTY 日志。不要只复述：\n\n" + lines + "\n\n" + diagnosticHint
-    : "The remaining tasks already include concrete shell commands. After resuming, run them for real: use run_command for finite commands; use execute_command and then read PTY logs for long-running or interactive commands. Do not only describe them:\n\n" + lines + "\n\n" + diagnosticHint;
+    ? "以下未完成任务包含 shell 命令。恢复后用可用且已授权的工具执行并核对结果。run_command 适用于一次性命令，缺少长驻服务所需工具时请说明限制。\n\n" + lines + "\n\n" + diagnosticHint
+    : "The remaining tasks include shell commands. On resume, execute them with available authorized tools and check the results. Use run_command for finite commands and report any missing service capability.\n\n" + lines + "\n\n" + diagnosticHint;
 }
 
 export function ensureApprovedPlanRuntimeTasksForState(
