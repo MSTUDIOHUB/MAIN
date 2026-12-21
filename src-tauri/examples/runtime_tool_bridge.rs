@@ -552,6 +552,11 @@ async fn dispatch(request: &Value) -> Result<Value, String> {
             let record = if cmd == "save_project_session" {
                 let expected_revision = snapshot["storageRevision"].as_u64().unwrap_or(0);
                 let now = snapshot["updatedAtMs"].as_i64().unwrap_or(0);
+                // Match save_project_session's committed snapshot, including
+                // projections that were temporary while the write was pending.
+                let object = snapshot.as_object_mut().ok_or("Expected Session object")?;
+                object.insert("storageStatus".into(), json!("ok"));
+                object.insert("storageRevision".into(), json!(expected_revision.checked_add(1).ok_or("Invalid revision")?));
                 Some(
                     store
                         .compare_and_swap_session_snapshot_before(

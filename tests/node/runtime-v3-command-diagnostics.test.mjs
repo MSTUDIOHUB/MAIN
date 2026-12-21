@@ -217,7 +217,9 @@ test("native commands and validation details survive a new process and the next 
     t.mock.method(ipc, "readCommandDiagnostic", async (_, owner, stream, fullAccess) =>
       bridge("read_command_diagnostic", { owner, stream, fullAccess }));
     let revision = 0;
-    const save = () => bridge("save_project_session", { session: { ...f.session, storageRevision: revision++,
+    // The submit adapter marks pending projections temporary until the
+    // native save commits. A committed row must contain the durable status.
+    const save = () => bridge("save_project_session", { session: { ...f.session, storageStatus: "temporary", storageRevision: revision++,
       runtimeSnapshot: { runtimeV2Checkpoints: f.state.runtimeV2Checkpoints } } });
     for (const kind of ["execute_tool", "execute_validation"]) {
       const cmd = f.command("run_command", { command: "npm test" }, kind);
