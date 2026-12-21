@@ -2,7 +2,7 @@
 
 在两个隔离工作树中使用相同的评测文件。每版分别安装锁定依赖、构建前端和本地 `runtime_tool_bridge`，一次只启动一个测试。对照版只同步评测脚本、测试和样本。保留生成目录及检查结果，不向仓库提交其中的会话和日志。
 
-下面的示例使用 Node 26，要求本机回环地址上的 oMLX 仅加载一个指定模型。先检查空闲与缓存状态。用 `prepare-runtime-comparison.mjs` 一次性生成相同种子，复制到每轮新目录，确保其中的 TypeScript 检查使用同一编译器路径。样本号为 1、2、3，`read` 会改变文件名、行数和问题。其他任务为 `csv`、`editor`、`unity`。最后一种需要额外传入独立 TestCli 种子目录。
+下面的示例使用 Node 26，要求本机回环地址上的 oMLX 仅加载一个指定模型。先检查空闲与缓存状态。用 `prepare-runtime-comparison.mjs` 一次性生成相同种子，复制到每轮新目录，确保其中的 TypeScript 检查使用同一编译器路径。`read` 的样本 1 至 3 会改变文件名、行数和问题，样本 4 明确要求只读分工。`csv`、`editor`、`unity` 采用样本 1 至 3。Unity 需要额外传入独立 TestCli 种子目录。`diagnostic` 的样本 1 要求报告一次预期失败命令的本次随机标识、首个错误、退出码及缺口。`split` 的样本 1 允许自主决定分工，样本 2 明确分配两个文件。
 
 ```sh
 export OMLX_MODELS='<唯一已加载模型>'
@@ -31,3 +31,13 @@ node scripts/run-real-omlx-plan-e2e.mjs
 在同一个固定版本、同一初始工程上分别设置 `REAL_OMLX_PREFER_SUBAGENTS=0` 和 `REAL_OMLX_PREFER_SUBAGENTS=1`，只改变输入框内的协作偏好。关闭时默认保持原有行为。两轮分别完成独立验收后，用 `node scripts/runtime-comparison.mjs --collaboration off.json on.json` 核对。改变问题或明确要求派工的样本须单列。
 
 报告里的 `offered` 表示工具清单提供过派工能力，`scheduled` 计入实际任务，`delivered` 只计已交给主任务的结果，`applied` 需要主任务实际采用的事件。同一个任务多次引用只计一次。证据数排除从父任务继承的记录。请求重叠时间按至少两个 HTTP 请求同时在途的区间计算，服务端也可能排队。总耗时、用量与交付物需要单独比较。
+
+明确分工的样本须确认同一个子任务已交付并被采用。人工逐条核对答复、主任务写回和验收回执，在另存的报告中记录 `answerAccurate`。此类样本需要该值及独立验收 `acceptance` 均为真，同时满足范围、采用和正常结束等要求。
+
+订单修复先审阅交付物，再在隔离副本中独立验证价格的 101,101 组输入和库存的 40,401 组输入，两项错误数都应为零。
+
+```sh
+node --permission --allow-fs-read="$REAL_OMLX_WORKSPACE" \
+  --allow-fs-read="$PWD/scripts/check-runtime-split.mjs" \
+  scripts/check-runtime-split.mjs "$REAL_OMLX_WORKSPACE"
+```

@@ -32,6 +32,7 @@
 
 - **对话与执行**　[语义路由](SEMANTIC_INTENT_ROUTING.md) · [回合生命周期](RUNTIME_LIFECYCLE.md) · [会话持久化](SESSION_PERSISTENCE.md) · [受信任执行](TRUSTED_EXECUTION.md)
 - **项目与工具**　[项目基线和规则](PROJECT_INIT_BASELINE_DESIGN_ZH.md) · [全局技能包](GLOBAL_SKILL_PACKAGES.md) · [Unity 工作流](UNITY_CLI_SKILL_WORKFLOW.md) · [AIMAX 网关](../cloud-gateway/aimax/README.md)
+- **运行时评估**　[Runtime v3 改动、实测与回退](RUNTIME_V3.md) · [本地对照方法](../tests/fixtures/runtime-comparison/README.md)
 - **交付**　[贡献指南](../CONTRIBUTING.md) · [测试与回放](TESTING_AND_REPLAY.md) · [桌面发布](Release_Guide_ZH.md) · [安全报告](../SECURITY.md)
 
 ## 文档发生冲突时
