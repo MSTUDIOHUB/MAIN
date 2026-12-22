@@ -636,6 +636,48 @@ test("simultaneous clients can resolve a pending choice only once, with no deskt
   assert.equal(useAppStore.getState().workspaceTurnQueue.entries.length, 0);
 });
 
+test("only explicit composer toggles sync the exact session and survive a queued instruction", async () => {
+  const f = setup();
+  const { diffSnapshots } = load("src/lib/remoteControl/projector.ts");
+  const snapshot = seq => buildRemoteSnapshot(f.state(), seq);
+  const first = snapshot(1);
+  assert.deepEqual(first.composerPreferences, { webSearchEnabled: false, preferSubagents: false });
+  useAppStore.getState().setWebSearchEnabled(true);
+  assert.deepEqual(diffSnapshots(first, snapshot(2)).composerPreferences, { webSearchEnabled: true, preferSubagents: false });
+  const toggle = { type: "set_composer_preference", target, preference: "preferSubagents", enabled: true };
+  assert.equal((await f.send({ ...toggle, enabled: "true" })).ok, false);
+  assert.equal((await f.send({ ...toggle, preference: "fullAccess" })).ok, false);
+  assert.equal((await f.send({ ...toggle, target: { ...target, sessionEpoch: "old" } })).code, "session_target_mismatch");
+  assert.equal((await f.send(toggle)).ok, true);
+  assert.equal(useAppStore.getState().preferSubagents, true);
+  assert.equal(useAppStore.getState().input, "desktop");
+  assert.equal(useAppStore.getState().autoApproveTools, false);
+  assert.equal(useAppStore.getState().fullAccess, false);
+  assert.equal((await f.send({ type: "create_session", workspaceKey })).ok, true);
+  const selected = f.state().sessionTarget;
+  assert.deepEqual(snapshot(3).composerPreferences, first.composerPreferences);
+  assert.equal((await f.send({ ...toggle, enabled: false })).code, "session_target_mismatch");
+  assert.equal((await f.send({ ...toggle, target: selected })).ok, true);
+  const set = patch => useAppStore.getState().updateRuntimeForSession(selected.sessionKey, patch);
+  set({ isGenerating: true, agentStatus: "running" });
+  assert.equal((await f.send({ ...toggle, target: selected, enabled: false })).code, "session_busy");
+  assert.equal((await f.send({ ...toggle, target: selected, preference: "webSearchEnabled" })).ok, true);
+  const both = { webSearchEnabled: true, preferSubagents: true };
+  const queued = await f.send({ type: "send_instruction", target: selected, text: "Research", mode: "queue", ...both });
+  assert.equal(queued.ok, true);
+  assert.deepEqual(snapshot(4).composerPreferences, both);
+  assert.equal(f.state().sessionTarget.sessionEpoch, selected.sessionEpoch);
+  assert.equal((await f.send({ ...toggle, target: selected, preference: "webSearchEnabled", enabled: false })).ok, true);
+  assert.equal(useAppStore.getState().webSearchEnabled, true);
+  assert.equal(f.state().composerPreferences.webSearchEnabled, false);
+  const saved = useAppStore.getState().runtimeBySessionKey[selected.sessionKey].workspaceTurnQueue.entries[0];
+  assert.equal(saved.receipt.networkRead.enabled, true);
+  assert.equal(saved.instruction.payload.dispatchHints.subagentPreference, "preferred");
+  set({ fullAccess: true });
+  assert.equal(snapshot(5).composerPreferences, null);
+  assert.equal((await f.send({ ...toggle, target: selected, preference: "webSearchEnabled" })).ok, false);
+});
+
 test("Auto Review syncs in both directions for the selected generation, never changes another session, and locks during a run", async () => {
   const f = setup();
   const { diffSnapshots } = load("src/lib/remoteControl/projector.ts");

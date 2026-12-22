@@ -1,7 +1,8 @@
 // region: Tauri IPC 类型定义
 
-import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { ShellPermissionWatch } from "./systemPermission";
 import type { KnowledgeReference } from "./knowledgeReferences";
 export type { KnowledgeReference } from "./knowledgeReferences";
 import type { PlanDocumentRef, SavePlanDocumentInput } from "./planDocuments";
@@ -2103,16 +2104,28 @@ export function runCommand(
   permissionApproval?: ShellPermissionApproval,
   workingDirectory?: string,
   fullAccess?: boolean,
+  deadlineUnixMs?: number,
+  watch?: ShellPermissionWatch,
 ): Promise<TerminalCommandOutput> {
+  watch?.signal.throwIfAborted();
+  const updates = watch && typeof window !== "undefined" && "__TAURI_INTERNALS__" in window &&
+    typeof Channel === "function" && typeof navigator !== "undefined" && /Mac/i.test(navigator.platform)
+    ? new Channel(watch.update) : null;
+  const stop = () => {
+    if (updates) void emit("runtime-shell-stop-" + updates.id).catch(() => {});
+  };
+  if (updates) watch?.signal.addEventListener("abort", stop, { once: true });
   return invoke<TerminalCommandOutput>("run_command", {
     command,
     input,
     timeoutMs,
+    ...(deadlineUnixMs !== undefined ? { deadlineUnixMs } : {}),
+    ...(updates ? { permissionWatch: { updates, lifecycleDeadlineUnixMs: watch?.lifecycleDeadlineUnixMs } } : {}),
     workspace,
     ...fileAccessArgs(fullAccess),
     permissionApproval,
     workingDirectory,
-  }).then(output => {
+  }).finally(() => watch?.signal.removeEventListener("abort", stop)).then(output => {
     // A serialized receipt would spread into character keys, losing the
     // exit status and bypassing redaction of the original streams.
     if (!output || typeof output !== "object" || Array.isArray(output)) {

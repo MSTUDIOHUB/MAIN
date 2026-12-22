@@ -1,4 +1,5 @@
 import type { TurnAggregateV1 } from "../../lib/runtime-v2/aggregate";
+import { preferredDelegation } from "./preferredDelegation";
 import {
   runtimeV2CanAdvertiseSubagentSpawn,
   runtimeV2VisibleDelegationHints,
@@ -21,6 +22,7 @@ export function planDelegationOffer(
   aggregate: TurnAggregateV1 | null,
   runId: string,
   collaboration: Readonly<Record<string, unknown>>,
+  language?: "zh" | "en",
 ) {
   const candidates = runtimeV2VisibleDelegationHints(collaboration.delegationHints);
   const key = candidates.length ? runtimeV2PlanDelegationOfferKey(candidates) : null;
@@ -32,6 +34,7 @@ export function planDelegationOffer(
   const scopes = delegationScopeArguments(hints);
   const guidance = [
     scopes.length ? `Optional planning scopes for spawn_subagent: ${JSON.stringify(scopes)}. To select a suggestion, use its task_kind, required_paths and evidence_refs. Give success_criteria and independent parent_work within the listed scope.` : "",
+    spawnAllowed ? preferredDelegation(collaboration, "plan", language) : "",
     collaboration.modelDelegationAllowed === true
       ? "You may also propose your own read-only investigation before reading the files yourself. Use narrow workspace-relative required_paths and omit evidence_refs for a fresh investigation."
       : "",

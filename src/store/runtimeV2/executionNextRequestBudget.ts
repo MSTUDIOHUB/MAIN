@@ -233,6 +233,7 @@ export function prepareRuntimeV2DecisionInstruction(
           : "The requested workspace change is still pending. Once you have enough evidence for the next change, implement it and verify the result."
         : "",
       providerModeInstruction(input.command, input.preferredValidation, {
+        phaseLanguage: input.phaseLanguage,
         workspaceChange,
         commandOperation,
         priorActionBlocked: latestResult?.type === "tool.completed" ? latestResult.status !== "succeeded"

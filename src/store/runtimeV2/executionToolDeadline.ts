@@ -3,6 +3,8 @@ import { RuntimeV2LifecycleDeadlineError, type RuntimeV2Command } from "../../li
 import { beginCapsuleToolActivity } from "../../lib/capsuleLiveActivity";
 import { RUNTIME_V2_SOURCE_READ_TOOL_NAMES } from "../../lib/runtime-v2/workspaceReadPolicy";
 import { withRuntimeV2HardDeadline } from "./hardDeadline";
+import type { ShellPermissionWatch } from "../../lib/systemPermission";
+import { commandPermissionWait } from "./commandPermissionWait";
 
 export const RUNTIME_V2_SOURCE_TOOL_TIMEOUT_MS = 45_000;
 export const RUNTIME_V2_VALIDATION_TOOL_TIMEOUT_MS = 120_000;
@@ -27,8 +29,10 @@ export function runtimeV2ToolDeadlineMs(toolName: string): number | null {
 
 export async function executeRuntimeV2ToolWithDeadline<T>(input: {
   readonly toolName: string;
-  readonly task: () => Promise<T>;
+  /** The wall-clock cutoff for native work includes time spent waiting for IPC and locks. */
+  readonly task: (deadlineUnixMs?: number, permissionWatch?: ShellPermissionWatch) => Promise<T>;
   readonly activity?: Parameters<typeof beginCapsuleToolActivity>[0];
+  readonly logStoreEvent?: RuntimeV2ExecutionPortsInput["logStoreEvent"];
   readonly lifecycleDeadlineAt?: number;
   readonly toolTimeoutMs?: number;
   readonly now?: () => number;
@@ -46,40 +50,53 @@ export async function executeRuntimeV2ToolWithDeadline<T>(input: {
     input.onTimeout?.(0, "lifecycle");
     throw new RuntimeV2LifecycleDeadlineError();
   }
-  const lifecycleOwnsDeadline =
+  let lifecycleOwnsDeadline =
     lifecycleRemainingMs !== null &&
     (
       configuredTimeoutMs === null ||
       lifecycleRemainingMs <= configuredTimeoutMs
     );
-  const timeoutMs = Math.max(
-    1,
-    lifecycleOwnsDeadline
-      ? lifecycleRemainingMs
-      : configuredTimeoutMs!,
-  );
+  const timeoutMs = Math.max(1, Math.min(lifecycleRemainingMs ?? Infinity, configuredTimeoutMs ?? Infinity));
   let timedOut = false;
-  let finishActivity: (() => void) | undefined;
+  let finishActivity: ReturnType<typeof beginCapsuleToolActivity> | undefined;
+  let permission: ReturnType<typeof commandPermissionWait> | undefined;
   const activity = input.activity;
-  const task = activity ? () => {
-    finishActivity = beginCapsuleToolActivity(activity);
-    return input.task();
-  } : input.task;
+  const start = Date.now();
+  const lifecycleEnd = lifecycleRemainingMs === null ? undefined : start + Math.floor(lifecycleRemainingMs);
+  const task = (deadlineUnixMs?: number) => {
+    if (activity) {
+      activity.signal.throwIfAborted();
+      finishActivity = beginCapsuleToolActivity(activity);
+      if (input.toolName === "run_command") {
+        permission = commandPermissionWait(activity, finishActivity, lifecycleEnd, input.logStoreEvent);
+      }
+    }
+    return input.task(deadlineUnixMs, permission?.watch);
+  };
   try {
     if (!configuredTimeoutMs && lifecycleRemainingMs === null) {
       return await task();
     }
+    const deadlineUnixMs = start + Math.floor(timeoutMs);
     return await withRuntimeV2HardDeadline({
       timeoutMs,
+      remainingAfterPermissionWait: () => {
+        const pause = permission?.elapsedPause();
+        if (!pause || permission?.watch.signal.aborted) return 0;
+        const end = deadlineUnixMs + pause;
+        lifecycleOwnsDeadline = lifecycleEnd !== undefined && lifecycleEnd <= end;
+        return Math.min(4_000, Math.min(lifecycleEnd ?? Infinity, end) - Date.now());
+      },
       timeoutError: `RUNTIME_V2_TOOL_TIMEOUT:${input.toolName}`,
       onTimeout: () => {
         timedOut = true;
+        permission?.cancel();
         input.onTimeout?.(
           timeoutMs,
           lifecycleOwnsDeadline ? "lifecycle" : "tool",
         );
       },
-      task,
+      task: () => task(deadlineUnixMs),
     });
   } catch (error) {
     if (timedOut && lifecycleOwnsDeadline) {
@@ -87,6 +104,7 @@ export async function executeRuntimeV2ToolWithDeadline<T>(input: {
     }
     throw error;
   } finally {
+    permission?.close();
     finishActivity?.();
   }
 }

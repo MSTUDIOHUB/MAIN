@@ -1,4 +1,5 @@
 import { knowledgeLookupPolicy } from "./knowledgeReferences";
+import type { ShellPermissionWatch } from "./systemPermission";
 import { normalizeNetworkRead, resolveEffectiveWebSearchMaxResults } from "./networkRead";
 // lib/toolExecutor.ts
 // Routes agent tool calls to the correct execution backend.
@@ -264,6 +265,9 @@ export interface ToolExecutionOptions {
   /** Classification of the provider call before Runtime supplied a read budget. */
   sourceReadIntent?: SourceReadIntent;
   shellPermissionApproval?: ShellPermissionApproval;
+  /** Issued by the runtime only. Never accept this deadline from tool arguments. */
+  commandDeadlineUnixMs?: number;
+  commandPermissionWatch?: ShellPermissionWatch;
   toolCatalog?: ToolCatalog;
   availableToolNames?: ReadonlySet<string>;
   advertisedToolNames?: ReadonlySet<string>;
@@ -921,6 +925,8 @@ export async function executeTool(
         options.shellPermissionApproval,
         getShellToolCwd(args),
         fullAccess(),
+        options.commandDeadlineUnixMs,
+        options.commandPermissionWatch,
       );
     }
 

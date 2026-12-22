@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import CapsuleActivityPopover, { CapsuleActivityText } from "../../src/components/CapsuleActivityPopover";
 import { IconClose, IconLogoM } from "../../src/components/Icons";
 import StudioHexCheckbox from "../../src/components/StudioHexCheckbox";
+import { SystemPermissionNotice } from "../../src/components/SystemPermissionNotice";
 import { buildTurnTaskProgressModel, turnTaskStateLabel } from "../../src/lib/chat/turnTaskProgressModel";
 import { iconLabel } from "./iconLabel";
 import type { RemoteActionRequest, RemoteRunDecision, RemoteSnapshotPayload, RemoteTurnTaskProgress } from "./protocol";
@@ -64,7 +65,14 @@ export function ExecutionCapsule({ snapshot, active, request, children }: Capsul
   const historyButton = useRef<HTMLButtonElement>(null);
   const tasksButton = useRef<HTMLButtonElement>(null);
   const expandButton = useRef<HTMLButtonElement>(null);
-  const collapsed = hidden && !request;
+  const systemPermission = showActivity && !request ? capsule.systemPermission : undefined;
+  const collapsed = hidden && !request && !systemPermission;
+  useLayoutEffect(() => {
+    if (systemPermission) {
+      setPopover(null);
+      if (scroll.current) scroll.current.scrollTop = 0;
+    }
+  }, [systemPermission]);
 
   let progress: RemoteTurnTaskProgress | undefined;
   if (showActivity && !snapshot.workspace.global) {
@@ -194,8 +202,9 @@ export function ExecutionCapsule({ snapshot, active, request, children }: Capsul
             <IconLogoM className="capsule-icon" style={{}} />
           </button>
           <div className="capsule-copy" data-testid={capsule.feedback ? "capsule-guidance-label" : "capsule-status-label"}>
-            <CapsuleActivityText line={details ? { ...details, detail: undefined, waitingSince: undefined } : capsule.line}
-              feedback={capsule.feedback} language={language} compact={capsule.compact} announce={active} />
+            {systemPermission ? <SystemPermissionNotice area={systemPermission} language={language} /> :
+              <CapsuleActivityText line={details ? { ...details, detail: undefined, waitingSince: undefined } : capsule.line}
+                feedback={capsule.feedback} language={language} compact={capsule.compact} announce={active} />}
             {capsule.unityFragment && <p role="status" data-testid="capsule-unity-fragment">
               {zh ? "缺少完整 Unity 工程，无法运行 Unity 编译。"
                 : "Unity compilation is unavailable because this workspace lacks a complete Unity project."}
@@ -208,7 +217,7 @@ export function ExecutionCapsule({ snapshot, active, request, children }: Capsul
               <path strokeLinecap="round" strokeLinejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" />
             </svg>
           </button>}
-          {!request && <button type="button" data-testid="capsule-collapse" {...iconLabel(zh ? "隐藏" : "Hide")}
+          {!request && !systemPermission && <button type="button" data-testid="capsule-collapse" {...iconLabel(zh ? "隐藏" : "Hide")}
             onClick={event => {
               setHidden(true);
               if (!event.detail) requestAnimationFrame(() => expandButton.current?.focus({ preventScroll: true }));

@@ -129,6 +129,54 @@ function task(t, workspace, options = {}) {
 }
 
 for (const kind of ["execute_tool", "execute_validation"]) {
+  test(kind + " forwards the runtime deadline to native code and rejects an expired command before launch", async t => {
+    const f = task(t, "/fixture");
+    const captured = [];
+    const native = createTsModuleLoader({
+      "@tauri-apps/api/core": {
+        async invoke(name, args) {
+          captured.push({ name, args });
+          throw new Error("RUN_COMMAND_NOT_STARTED: command expired before launch");
+        },
+      },
+    })("src/lib/ipc.ts");
+    t.mock.method(ipc, "runCommand", native.runCommand);
+    const before = Date.now();
+    if (kind === "execute_tool") f.ports.lifecycleDeadlineAt = before + 8_000;
+    const event = await f.execute(f.command("run_command", {
+      command: "npm test", timeout_ms: 600_000, deadlineUnixMs: 42,
+    }, kind));
+    assert.equal(captured.length, 1);
+    const [{ name, args }] = captured;
+    assert.equal(name, "run_command");
+    assert.equal(args.timeoutMs, 600_000);
+    const budget = kind === "execute_tool" ? 8_000 : 120_000;
+    assert.ok(args.deadlineUnixMs >= before + budget && args.deadlineUnixMs <= Date.now() + budget);
+    if (kind === "execute_validation") assert.equal(event.failureKind, "not_executed");
+    else assert.equal(event.status, "blocked");
+    assert.equal(event.failureReasonCode, "command_expired_before_launch");
+    assert.equal(event.evidence.length, 0);
+    if (kind === "execute_validation") assert.equal(event.passed, false);
+    assert.match(event.presentation.message, /TOOL_NOT_EXECUTED/);
+  });
+
+  test(kind + " distinguishes a timed-out process from a command that never started", async t => {
+    const f = task(t, "/fixture");
+    const traces = [];
+    f.ports.logStoreEvent = (event, data) => traces.push({ event, data });
+    t.mock.method(executor, "executeTool", async () => ({
+      success: false, timedOut: true, durationMs: 1234, exitCode: -1, stdout: "", stderr: "",
+    }));
+    const event = await f.execute(f.command("run_command", { command: "npm test" }, kind));
+    assert.equal(event.failureReasonCode, "command_timed_out");
+    assert.equal(event.failureKind, "execution_failed");
+    const log = traces.find(item => item.event === "runtime_v2_tool_execution_completed").data;
+    assert.equal(log.processDurationMs, 1234);
+    assert.equal(log.failureReasonCode, "command_timed_out");
+    assert.equal(log.target, null);
+    assert.ok(!JSON.stringify(log).includes("npm test"));
+  });
+
   test(kind + " stores a small failure and exposes a scoped observation only after the receipt", async t => {
     const f = task(t, "/fixture");
     const execute = t.mock.method(executor, "executeTool", async () => failure);

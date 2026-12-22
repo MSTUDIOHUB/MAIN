@@ -243,6 +243,15 @@ export function renderRuntimeV2AcceptanceSection(
           : `- Automated checks after latest change: ${auto.currentPassedCount} passed, ${auto.currentFailedCount} failed at current boundary (${auto.totalCount} total runs).`,
       );
     }
+    if (auto.staticChecksOnly?.length) {
+      const labels = zh
+        ? { build: "构建", typecheck: "类型检查", lint: "代码规范检查" }
+        : { build: "build", typecheck: "type checking", lint: "lint" };
+      const checks = auto.staticChecksOnly.map(kind => labels[kind]).join(zh ? "、" : ", ");
+      lines.push(zh
+        ? `- 最新修改后通过的自动检查只涉及${checks}。仅凭这些检查无法确认运行时表现。`
+        : `- The passing checks cover ${checks}. These results alone cannot verify runtime behavior.`);
+    }
   } else if (facts.isManualVerification) {
     lines.push(
       zh

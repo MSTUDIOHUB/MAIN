@@ -7,8 +7,72 @@ const load = createTsModuleLoader({
 });
 const runtime = load("src/lib/runtime-v2/collaborationDecision.ts");
 const { providerModeInstruction } = load("src/store/runtimeV2/executionProviderInstruction.ts");
+const { subagentSpawnTool } = load("src/store/runtimeV2/executionProviderTools.ts");
+const { planDelegationOffer } = load("src/store/runtimeV2/planDelegationOffer.ts");
 const { createRuntimeV2SchedulerPort } = load("src/store/runtimeV2/executionSchedulerPort.ts");
 const run = { runId: "run", turnId: "turn" };
+
+test("ordinary execution reads keep the preferred split visible alongside the actual permitted read tool", () => {
+  const definition = { type: "function", function: { name: "spawn_subagent", description: "original",
+    parameters: { type: "object", properties: { objective: { type: "string" }, required_paths: { type: "string" } } } } };
+  const payload = { mode: "execute", collaborationPreferred: true, collaborationAllowed: true,
+    modelDelegationAllowed: true, remainingSubagentCapacity: 1, collaborationRequestMode: "parallel",
+    effectPressure: { reason: "source_only_frontier", mutationBoundarySequence: 0, sourceBoundarySequence: 5 },
+    delegationSourceTargets: [{ path: "docs/design.md", id: "read" }] };
+  const instruction = (patch, phaseLanguage = "en") => providerModeInstruction({ payload: { ...payload, ...patch } }, "", {
+    phaseLanguage,
+    hasSpawnSubagent: true, hasMutation: true, workspaceChange: "pending", sourceOnlyFrontier: true,
+    materializedSourceCoverage: [{ target: "docs/design.md", windows: [], complete: true }],
+  });
+  const tool = patch => subagentSpawnTool(definition, true, { ...payload, ...patch }).function;
+  assert.match(instruction(), /prefers collaboration.*spawn_subagent alongside/i);
+  const prefetch = { recoveryPressure: { reason: "non_novel_evidence", occurrence: 1, stage: "reconsider" } };
+  assert.match(instruction(prefetch, "zh"), /优先协作.*spawn_subagent.*只读调查.*required_paths/);
+  assert.match(planDelegationOffer(null, "run", payload, "zh").guidance, /优先协作.*约束或依赖/);
+  assert.match(tool().description, /user-enabled parallel investigation/i);
+  assert.deepEqual(Object.keys(tool().parameters.properties).sort(), ["objective", "required_paths"]);
+  assert.equal(definition.function.description, "original");
+  for (const change of [{ collaborationPreferred: false }, { remainingSubagentCapacity: 0 },
+    { recoveryPressure: { reason: "repeated_action_rejected" } }, { allSubagentsSettled: true },
+    { recoveryPressure: { reason: "non_novel_evidence", occurrence: 3, stage: "alternative" } },
+    { activeSubagents: [{ id: "reader" }] }, { collaborationRequestMode: "serialized" }]) {
+    assert.doesNotMatch(instruction(change), /prefers collaboration/i);
+    assert.doesNotMatch(instruction(change, "zh"), /优先协作/);
+    assert.doesNotMatch(tool(change).description, /user-enabled parallel investigation/i);
+  }
+});
+
+test("preferred parallel work gives a usable first split even when the parent already sees every source", () => {
+  const targets = ["src/view.ts", "tests/timing.ts", "models/state.ts"].map((path, i) => ({ path, id: "own-id-" + i }));
+  const payload = { collaborationPreferred: true, collaborationAllowed: true, modelDelegationAllowed: true,
+    remainingSubagentCapacity: 1, collaborationRequestMode: "parallel", delegationSourceTargets: targets, mode: "execute" };
+  const prompt = (patch = {}, surface = {}) => providerModeInstruction({ payload: { ...payload, ...patch } }, "", {
+    hasSpawnSubagent: true, hasReadFile: true, hasMutation: true, materializedSourceCoverage: targets.map(t => ({
+      target: t.path, version: "v1", complete: true, windows: [],
+    })), ...surface });
+  for (const mode of ["execute", "analyze"]) {
+    const guidance = prompt({ mode });
+    assert.match(guidance, /speed or quality.*call spawn_subagent/i);
+    assert.match(guidance, /objective.*required_paths/);
+    assert.match(guidance, /src\/view\.ts.*tests\/timing\.ts/);
+    assert.match(guidance, /continue.*independent/i);
+    assert.doesNotMatch(guidance, /own-id-|must delegate|implementation_plan/i);
+  }
+  assert.match(prompt({ delegationSourceTargets: [] }), /before reading/i);
+  assert.match(prompt({}, { workspaceChange: "started" }), /independent read-only check/i);
+  assert.match(prompt({ mode: "validate" }), /while you verify/i);
+  assert.match(planDelegationOffer(null, "run", payload).guidance, /speed or quality.*spawn_subagent/i);
+  for (const override of [
+    { collaborationPreferred: false }, { modelDelegationAllowed: false }, { collaborationAllowed: false },
+    { collaborationRequestMode: "serialized" }, { activeSubagents: [{ id: "reader" }] },
+    { remainingSubagentCapacity: 0 }, { mode: "conclude" }, { allSubagentsSettled: true },
+    { collaborationRequired: true }, { recoveryPressure: { reason: "repeated_action_rejected" } },
+  ]) assert.doesNotMatch(prompt(override), /speed or quality|independent read-only check/);
+  assert.doesNotMatch(prompt({}, { hasSpawnSubagent: false }), /spawn_subagent/);
+  assert.doesNotMatch(prompt({}, { validationOutcome: "publish" }), /spawn_subagent/);
+  assert.doesNotMatch(planDelegationOffer(null, "run", { ...payload, collaborationPreferred: false }).guidance,
+    /speed or quality/);
+});
 const first = {
   taskKind: "review", scopeKey: "ui", proactiveKey: "a".repeat(64),
   primaryEvidence: [{ path: "src/a.rs", id: "E1" }, { path: "src/b.rs", id: "E2" }],

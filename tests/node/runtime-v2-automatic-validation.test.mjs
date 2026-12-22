@@ -68,6 +68,39 @@ function checkCompletionWindow(aggregate, ready) {
   }
 }
 
+test("current automatic checks report their actual scope without turning a build into behavioral verification", () => {
+  const f = fixture();
+  const pass = command => {
+    f.request("run_command", { command, cwd: "." });
+    f.validate(f.next(), true, "exitCode: 0");
+    f.replay();
+  };
+  const report = language => runtime.renderRuntimeV2AcceptanceSection(
+    runtime.deriveRuntimeV2TerminalAcceptanceFacts(f.state), language);
+  f.edit("widget.ts", hash("a"));
+  pass("npm test");
+  assert.doesNotMatch(report("en"), /alone cannot verify/);
+  f.edit("widget.ts", hash("b"), hash("a"));
+  pass("pnpm run build");
+  pass("pnpm typecheck && pnpm build");
+  const before = runtime.deriveRuntimeV2TerminalAcceptanceFacts(f.state);
+  assert.equal(before.automatedValidations.currentPassedCount, 2);
+  assert.deepEqual(before.automatedValidations.staticChecksOnly, ["build", "typecheck"]);
+  assert.match(report("zh"), /构建、类型检查.*无法确认运行时表现/);
+  assert.match(report("en"), /build, type checking.*alone cannot verify/);
+  const outcome = runtime.decideRuntimeV2TerminalOutcome(f.state, {
+    canceled: false, mutationCount: 2, passedValidationCount: 2, hasAcceptanceValidation: true,
+    failedValidationCount: 0, stalledValidationCount: 0, hasProviderConclusion: true,
+  });
+  assert.equal(outcome.resultKind, "success");
+  const visible = runtime.buildRuntimeV2FinalProjection(f.state, "done", "success", outcome.resultReason, "检查结束", "zh");
+  assert.match(visible.markdown, /构建、类型检查/);
+  assert.doesNotMatch(visible.markdown, /最新工作区效果已由|workspace_static_checks_passed/);
+  pass("npm test");
+  assert.equal(runtime.deriveRuntimeV2TerminalAcceptanceFacts(f.state).automatedValidations.staticChecksOnly, undefined);
+  assert.doesNotMatch(report("zh"), /无法确认运行时表现/);
+});
+
 test("correcting an ad hoc assertion permits a natural answer without closing the action surface", () => {
   const f = fixture();
   f.edit("calc.py", hash("a"));

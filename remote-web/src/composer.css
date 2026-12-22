@@ -96,7 +96,12 @@ footer.composer {
   color: var(--accent-light);
 }
 .composer-toolbar .compose-controls button:is([aria-pressed=true], [aria-expanded=true], .is-active)::before {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
   border-color: color-mix(in srgb, var(--accent-light) 72%, transparent);
+}
+/* A running turn can lock an enabled setting. Keep its selection visible. */
+.composer-toolbar .compose-controls button:is([aria-pressed=true], .is-active):disabled {
+  opacity: 1;
 }
 .composer-toolbar .composer-actions button[title]::before {
   inset: calc((var(--action-size) - 32px) / 2);

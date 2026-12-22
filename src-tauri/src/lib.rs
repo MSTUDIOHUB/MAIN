@@ -74,6 +74,8 @@ mod system_memory;
 pub mod task_graph;
 mod terminal_credentials;
 mod command_capture;
+mod command_deadline;
+mod command_permission;
 pub mod trusted_execution;
 #[doc(hidden)]
 pub mod isolated_test;
@@ -2815,8 +2817,9 @@ pub fn run_workspace_shell_command(
     permission_approval: Option<harness::permissions::ShellPermissionApproval>,
 ) -> Result<TerminalCommandOutput, String> {
     run_shell_command_with_access(
-        workspace, working_directory, command, input, timeout, permission_approval,
-        trusted_execution::FileSystemAccess::Workspace,
+        workspace, working_directory, command, input,
+        Instant::now().checked_add(timeout).ok_or("RUN_COMMAND_INVALID_TIMEOUT")?, permission_approval,
+        trusted_execution::FileSystemAccess::Workspace, None,
     )
 }
 
@@ -2825,9 +2828,10 @@ fn run_shell_command_with_access(
     working_directory: &Path,
     command: String,
     input: Option<String>,
-    timeout: Duration,
+    deadline: Instant,
     permission_approval: Option<harness::permissions::ShellPermissionApproval>,
     access: trusted_execution::FileSystemAccess,
+    watch: Option<&command_permission::Watch>,
 ) -> Result<TerminalCommandOutput, String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -2849,13 +2853,15 @@ fn run_shell_command_with_access(
     let mut process = build_workspace_shell_command(trimmed);
     process.current_dir(prepared.working_directory());
     if let Some(filter) = unity_editor::live_playmode_filter(prepared.inspection()) {
+        let timeout = command_deadline::remaining(deadline)?;
         return unity_editor::run_live_playmode(workspace, prepared.working_directory(), filter, timeout, None, None,
             |remaining| capture_command_output(process, trimmed, input, remaining))
             .map(redact_terminal_command_output)
             .map_err(|error| terminal_credentials::redact(&error).into_owned());
     }
     let report_checks = unity_editor::batch_report_expectations(workspace, prepared.working_directory(), prepared.inspection());
-    let mut output = capture_process_output(process, trimmed, input, timeout, None, COMMAND_OUTPUT_LIMIT_BYTES, true)?;
+    let timeout = command_deadline::remaining(deadline)?;
+    let mut output = capture_process_output(process, trimmed, input, timeout, None, COMMAND_OUTPUT_LIMIT_BYTES, true, watch)?;
     if output.success {
         output.unity_test_reports = unity_editor::verify_batch_reports(workspace, report_checks);
     }
@@ -2896,7 +2902,7 @@ fn capture_command_output_with_limit(
     canceled: Option<&std::sync::atomic::AtomicBool>,
     stdout_limit: usize,
 ) -> Result<TerminalCommandOutput, String> {
-    capture_process_output(process, command, input, timeout, canceled, stdout_limit, false)
+    capture_process_output(process, command, input, timeout, canceled, stdout_limit, false, None)
 }
 
 fn capture_process_output(
@@ -2907,8 +2913,10 @@ fn capture_process_output(
     canceled: Option<&std::sync::atomic::AtomicBool>,
     stdout_limit: usize,
     diagnostic_windows: bool,
+    watch: Option<&command_permission::Watch>,
 ) -> Result<TerminalCommandOutput, String> {
-    let is_canceled = || canceled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+    let is_canceled = || canceled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) ||
+        watch.is_some_and(command_permission::Watch::canceled);
     if is_canceled() {
         return Err("COMMAND_CANCELED".to_string());
     }
@@ -2917,7 +2925,9 @@ fn capture_process_output(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    let started_at = Instant::now();
     let mut child = process.spawn().map_err(|e| format!("启动命令失败: {e}"))?;
+    let mut clock = command_permission::Clock::start(watch, started_at, child.id());
 
     let stdout_handle = child
         .stdout
@@ -2934,16 +2944,11 @@ fn capture_process_output(
             else { read_limited_pipe(stderr, COMMAND_OUTPUT_LIMIT_BYTES) }
         }));
 
-    if let Some(stdin) = child.stdin.as_mut() {
-        if let Some(payload) = input.as_ref() {
-            stdin
-                .write_all(payload.as_bytes())
-                .map_err(|e| format!("写入命令输入失败: {e}"))?;
-        }
-    }
-    let _ = child.stdin.take();
-
-    let started_at = Instant::now();
+    // A child may fill its stdin pipe without consuming the payload. Keep
+    // the supervisor free to enforce the same deadline during the write.
+    let stdin_handle = child.stdin.take().zip(input).map(|(mut stdin, payload)| {
+        thread::spawn(move || stdin.write_all(payload.as_bytes()))
+    });
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
@@ -2953,7 +2958,7 @@ fn capture_process_output(
                     terminate_timed_out_child(&mut child)?;
                     return Err("COMMAND_CANCELED".to_string());
                 }
-                if started_at.elapsed() >= timeout {
+                if clock.remaining(Instant::now(), timeout).is_zero() {
                     timed_out = true;
                     break terminate_timed_out_child(&mut child)?;
                 }
@@ -2963,9 +2968,32 @@ fn capture_process_output(
         }
     };
 
+    // A shell can exit before descendants close the inherited pipes. The
+    // workspace lock must not be held indefinitely waiting for those threads.
+    if diagnostic_windows {
+        let drained = || {
+            stdin_handle.as_ref().is_none_or(JoinHandle::is_finished)
+                && stdout_handle.as_ref().is_none_or(JoinHandle::is_finished)
+                && stderr_handle.as_ref().is_none_or(JoinHandle::is_finished)
+        };
+        let left = clock.remaining(Instant::now(), timeout);
+        if !command_deadline::wait_for_io(left.min(trusted_execution::PIPE_DRAIN_TIMEOUT), drained) {
+            if !timed_out {
+                trusted_execution::terminate_process_group(Some(child.id()));
+                timed_out = true;
+            }
+            if !command_deadline::wait_for_io(Duration::from_millis(400), drained) {
+                return Err("RUN_COMMAND_PIPE_TIMEOUT: command pipes did not close after termination".into());
+            }
+        }
+    }
+    if let Some(writer) = stdin_handle.filter(|_| !timed_out) {
+        writer.join().map_err(|_| "写入命令线程异常退出")?
+            .map_err(|e| format!("写入命令输入失败: {e}"))?;
+    }
     let stdout = join_captured_pipe(stdout_handle, "stdout")?;
     let stderr = join_captured_pipe(stderr_handle, "stderr")?;
-    let exit_code = status.code().unwrap_or(if timed_out { -1 } else { 1 });
+    let exit_code = if timed_out { -1 } else { status.code().unwrap_or(1) };
 
     Ok(TerminalCommandOutput {
         command: command.to_string(),
@@ -7462,31 +7490,34 @@ fn get_pty_status(
 #[tauri::command]
 async fn run_command(
     state: State<'_, WorkspaceState>,
+    webview: tauri::Webview,
+    permission_watch: Option<command_permission::WatchRequest>,
     command: String,
     input: Option<String>,
     timeout_ms: Option<u64>,
+    deadline_unix_ms: Option<u64>,
     workspace: Option<String>,
     permission_approval: Option<harness::permissions::ShellPermissionApproval>,
     working_directory: Option<String>,
     full_access: Option<bool>,
 ) -> Result<TerminalCommandOutput, String> {
+    let deadline = command_deadline::from_request(timeout_ms, deadline_unix_ms);
+    let watch = permission_watch.map(|request| request.connect(webview));
     let workspace = resolve_workspace_root(&state, workspace)?;
     let access = trusted_execution::FileSystemAccess::from_full_access(full_access);
     let working_directory =
         resolve_run_command_directory(&workspace, working_directory.as_deref(), access)?;
-    let timeout = Duration::from_millis(timeout_ms.unwrap_or(60_000).clamp(100, 600_000));
     tauri::async_runtime::spawn_blocking(move || {
-        let _lock = get_workspace_write_lock().lock().map_err(|_| {
-            "RUN_COMMAND_LOCK_POISONED: workspace command lock is unavailable".to_string()
-        })?;
+        let _lock = command_deadline::lock_until(get_workspace_write_lock(), deadline, watch.as_ref())?;
         run_shell_command_with_access(
             &workspace,
             &working_directory,
             command,
             input,
-            timeout,
+            deadline,
             permission_approval,
             access,
+            watch.as_ref(),
         )
     })
     .await
@@ -16028,7 +16059,7 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
         let full = FileSystemAccess::Full;
         let cwd = resolve_run_command_directory(&first, None, full).unwrap();
         let output = run_shell_command_with_access(
-            &first, &cwd, "pwd".to_owned(), None, Duration::from_secs(5), None, full,
+            &first, &cwd, "pwd".to_owned(), None, std::time::Instant::now() + Duration::from_secs(5), None, full, None,
         ).unwrap();
         assert!(output.success, "{}", output.stderr);
         assert_eq!(PathBuf::from(output.stdout.trim()), first);
@@ -16063,7 +16094,7 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
         };
         let run = |access, cwd: &std::path::Path, command: &str, approval| {
             run_shell_command_with_access(
-                &workspace, cwd, command.to_owned(), None, Duration::from_secs(5), approval, access,
+                &workspace, cwd, command.to_owned(), None, std::time::Instant::now() + Duration::from_secs(5), approval, access, None,
             )
         };
         let full = FileSystemAccess::from_full_access(Some(true));

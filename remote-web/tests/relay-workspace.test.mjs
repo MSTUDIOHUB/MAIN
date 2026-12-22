@@ -1,5 +1,5 @@
 // Local integration. Uses real encrypted browser frames and the SQLite room.
-// Only the native process, file data, and Git operations are fixtures.
+// Native operations and the model are local fixtures.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
@@ -68,6 +68,7 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
   const crypto = createTsModuleLoader()(path("remote-web/src/crypto.ts"));
   const listeners = new Map();
   const devices = new Map();
+  const pushes = [];
   let board;
   let commits = 0;
   let seenFiles = 0;
@@ -80,6 +81,7 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
     },
     async invoke(name, args) {
       switch (name) {
+        case "remote_control_trigger_push": pushes.push(args); return;
         case "remote_control_send_payload": {
           const device = devices.get(args.targetPhoneId);
           if (!device) return 0;
@@ -124,7 +126,19 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
     setItem: (key, value) => storage.set(key, value),
     removeItem: key => storage.delete(key),
   } });
-  const load = createTsModuleLoader({ "@tauri-apps/api/core": native, "@tauri-apps/api/event": native });
+  const starts = [];
+  const load = createTsModuleLoader({
+    "@tauri-apps/api/core": native, "@tauri-apps/api/event": native,
+    "../lib/intentPreflight": { runIntentPreflight: async req => ({
+      intent: "plan", confidence: 1, needsUserChoice: false,
+      semantic: { objective: req.input, workType: "plan", answerFormat: "plan",
+        requiredCapabilities: [], forbiddenCapabilities: [], approvalRequiredCapabilities: [] },
+    }) },
+    "./submitAsyncWorkflowRun": { startSubmitAsyncWorkflowRun: input => {
+      input.elapsedTimer.dispose();
+      starts.push(input);
+    } },
+  });
   const { useAppStore, buildEmptySessionRuntimeSnapshot } = load(path("src/store/useAppStore.ts"));
   const { mountRemoteControlController } = load(path("src/store/remoteControlController.ts"));
   const initial = useAppStore.getState();
@@ -193,6 +207,22 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
   const a = await pair("ph_local_client_001");
   const b = await pair("ph_local_client_002");
   const click = name => a.getByRole("button", { name, exact: true }).first().click();
+  const search = p => p.getByTestId("composer-web-search-toggle");
+  const delegate = p => p.getByTestId("composer-subagent-preference-toggle");
+  useAppStore.getState().setPreferSubagents(true);
+  await expect(delegate(a)).toHaveAttribute("aria-pressed", "true");
+  await search(a).tap();
+  await expect(search(b)).toHaveAttribute("aria-pressed", "true");
+  assert.equal(useAppStore.getState().webSearchEnabled, true);
+  assert.equal(useAppStore.getState().input, "desktop draft");
+  await a.reload();
+  await expect(search(a)).toHaveAttribute("aria-pressed", "true");
+  await expect(delegate(a)).toHaveAttribute("aria-pressed", "true");
+  await delegate(b).tap();
+  await expect(delegate(a)).toHaveAttribute("aria-pressed", "false");
+  assert.equal(useAppStore.getState().preferSubagents, false);
+  useAppStore.getState().setWebSearchEnabled(false);
+  await expect(search(a)).toHaveAttribute("aria-pressed", "false");
   const shield = p => p.getByTestId("composer-auto-review-toggle");
   await expect(shield(a)).toHaveAttribute("aria-pressed", "false");
   a.once("dialog", dialog => dialog.accept());
@@ -320,6 +350,24 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
     await expect(a.getByTestId("agent-explanation-capsule")).toHaveCount(0);
     finished();
     await expect(capsule).not.toContainText("Intro.unity");
+    const shell = beginCapsuleToolActivity({ run, commandKey: "private-key", signal: controller.signal,
+      toolName: "run_command", target: "private-command" });
+    await b.getByTestId("capsule-collapse").click();
+    shell.systemPermission("documents");
+    const prompt = b.getByTestId("system-permission-notice");
+    await expect(prompt).toContainText("文稿");
+    await expect(prompt).toContainText("允许后自动继续");
+    await expect(capsule).not.toContainText("private-command");
+    await expect(a.getByTestId("system-permission-notice")).toHaveCount(0);
+    await expect.poll(() => pushes.filter(p => p.event === "system_permission").length).toBe(1);
+    await b.reload();
+    await expect(prompt).toBeVisible();
+    await expect(b.getByTestId("execution-capsule-tool-approve-once")).toHaveCount(0);
+    shell.systemPermission(null);
+    await expect(prompt).toHaveCount(0);
+    shell();
+    const seen = pushes.filter(p => p.event === "system_permission");
+    assert.deepEqual(seen, [{ event: "system_permission", seq: seen[0].seq, toolName: null }]);
   } finally {
     controller.abort();
   }
@@ -327,6 +375,35 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
     conversationTurns: s.conversationTurns.map(item => ({ ...item, status: "done" })) }));
   await expect(capsule).toHaveCount(0);
   await expect(card).toContainText("2/2");
+
+  // The phone is editing a background session. Exercise the real admission,
+  // store and encrypted snapshots on both sides of the send acknowledgement.
+  await a.setViewportSize({ width: 390, height: 844 });
+  await search(a).tap();
+  await delegate(a).tap();
+  a.once("dialog", dialog => dialog.accept());
+  await shield(a).tap();
+  await a.getByTestId("composer-permissions-auto").tap();
+  await expect(shield(a)).toHaveAttribute("aria-pressed", "true");
+  const field = a.getByTestId("composer-textarea");
+  await field.fill("第一条指令");
+  await a.getByTestId("composer-send-button").tap();
+  await expect(field).toHaveValue("");
+  await expect.poll(() => starts.length).toBe(1);
+  assert.equal(starts[0].turnInputContextSignals.subagentPreference, "preferred");
+  assert.equal(starts[0].sessionGet().conversationTurns.at(-1).networkRead.enabled, true);
+  starts[0].sessionSet({ isGenerating: true, agentStatus: "running" });
+  await expect(delegate(a)).toBeDisabled();
+  for (const control of [search, delegate, shield]) {
+    await expect(control(a)).toHaveAttribute("aria-pressed", "true");
+    await expect(control(b)).toHaveAttribute("aria-pressed", "false");
+  }
+  await field.fill("下一条指令");
+  await a.getByTestId("composer-queue-button").tap();
+  await expect(field).toHaveValue("");
+  for (const control of [search, delegate, shield]) await expect(control(a)).toHaveAttribute("aria-pressed", "true");
+  assert.equal(useAppStore.getState().input, "desktop draft");
+  assert.equal(starts.length, 1);
   assert.deepEqual(errors, []);
   socket.close(1000, "done");
 });

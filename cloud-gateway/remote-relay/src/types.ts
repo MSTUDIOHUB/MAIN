@@ -11,6 +11,7 @@ export interface Env {
 
 export type PushEventKind =
   | "approval_needed"
+  | "system_permission"
   | "plan_review"
   | "user_choice"
   | "task_done"

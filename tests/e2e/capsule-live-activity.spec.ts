@@ -1239,6 +1239,69 @@ test("local retries replace generic cleanup notices with the current diagnostic 
   await expect(capsule).toBeHidden();
 });
 
+test("a Mac permission wait reopens the folded desktop capsule, retains one command, then continues", async ({ page }, testInfo) => {
+  await mountPlanTransport(page, "workspace");
+  await page.getByTestId("composer-textarea").fill("请构建当前项目并报告构建结果。");
+  await page.getByTestId("composer-textarea").press("Enter");
+  await expectStreams(page, 1);
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "platform", { value: "MacIntel", configurable: true });
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    const api = (window as any).__TAURI_INTERNALS__;
+    const invoke = api.invoke;
+    io.commands = [];
+    api.invoke = async (name: string, args: any) => {
+      if (name === "shell_permission_preflight") return {
+        command: args.command, decision: "allow", source: "e2e", riskLevel: "low",
+        segmentDecisions: [{ command: args.command, decision: "allow", riskLevel: "low" }], requiresApproval: false,
+      };
+      if (name !== "run_command") return invoke(name, args);
+      io.commands.push(args.command);
+      io.updates = args.permissionWatch.updates;
+      await new Promise<void>(resolve => { io.releaseCommand = resolve; });
+      return { command: args.command, exitCode: 0, success: true, timedOut: false, durationMs: 300,
+        stdout: "built", stderr: "", stdoutTruncated: false, stderrTruncated: false };
+    };
+    io.finishText(0, JSON.stringify({ semantic: {
+      objective: "构建项目", workType: "operate", answerFormat: "answer",
+      requiredCapabilities: ["workspace_read", "command"], forbiddenCapabilities: [], approvalRequiredCapabilities: [],
+    } }));
+  });
+  await expectStreams(page, 2);
+  await page.evaluate(() => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.tool(1, "run_command", { command: "npm run build", description: "构建项目" });
+    io.finish(1);
+  });
+  await page.waitForFunction(() => !!(window as any).__CAPSULE_PLAN_IO__.updates);
+  const capsule = page.getByTestId("agent-explanation-capsule");
+  await capsule.locator('button[title="隐藏"]').click();
+  await expect(capsule).toHaveClass(/collapsed-ring/);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.updates.onmessage({ waitingFor: "documents", pausedMs: 0 }));
+  const notice = capsule.getByTestId("system-permission-notice");
+  await expect(notice).toContainText("文稿");
+  await expect(notice).toContainText("允许后自动继续");
+  await expect(capsule).not.toHaveClass(/collapsed-ring/);
+  await expect(page.getByTestId("execution-capsule-tool-review")).toHaveCount(0);
+  for (const theme of ["light", "dark", "black"]) {
+    await page.evaluate(value => (window as any).__CODELY_E2E__.setThemeMode(value), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(notice).toBeInViewport({ ratio: 0.99 });
+    await capsule.screenshot({ path: testInfo.outputPath(`mac-permission-${theme}.png`), animations: "disabled" });
+  }
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.streams.length)).toBe(2);
+  await page.evaluate(() => {
+    const io = (window as any).__CAPSULE_PLAN_IO__;
+    io.updates.onmessage({ waitingFor: null, pausedMs: 100 });
+    io.releaseCommand();
+  });
+  await expect(notice).toHaveCount(0);
+  await expectStreams(page, 3);
+  await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.finishText(2, "项目已构建成功。"));
+  await expect(page.getByTestId("assistant-final")).toHaveCount(1);
+  expect(await page.evaluate(() => (window as any).__CAPSULE_PLAN_IO__.commands)).toEqual(["npm run build"]);
+});
+
 test("standalone command receipts advance the linked checklist in all themes without asking for an early report", async ({ page }, testInfo) => {
   await mountPlanTransport(page, "workspace");
   const composer = page.getByTestId("composer-textarea");

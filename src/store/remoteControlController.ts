@@ -4,7 +4,8 @@ import { useAppStore } from "./useAppStore";
 import { parseSessionRuntimeKey, resolveSessionWorkspaceKey } from "../lib/sessionTypes";
 import { subscribeTurnProviderUsage } from "../lib/providerTokenUsage";
 import { subscribeWorkspaceEngineManual } from "../lib/engineManualBinding";
-import { subscribeCapsuleLiveActivity } from "../lib/capsuleLiveActivity";
+import { getCapsuleLiveActivitySnapshot, subscribeCapsuleLiveActivity } from "../lib/capsuleLiveActivity";
+import { projectRemoteCapsule } from "../lib/remoteControl/capsule";
 import { RemoteCommandBridge, sameRemoteSession } from "../lib/remoteControl/bridge";
 import { extractDiffDetailForTask } from "../lib/remoteControl/projector";
 import { RemoteStream } from "../lib/remoteControl/stream";
@@ -46,6 +47,14 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
     const state = useAppStore.getState();
     const key = state.getCurrentSessionKey();
     if (key) tracker.observe(key, state);
+    for (const item of getCapsuleLiveActivitySnapshot()) {
+      tracker.observeSystemPermission(item, () => {
+        const selection = parseSessionRuntimeKey(item.run.sessionKey);
+        const session = selection && readRemoteSessionState(selection);
+        if (!session || session.planLifecycle.sessionEpoch !== item.run.sessionEpoch) return false;
+        return !!projectRemoteCapsule(session, "en", item.key)?.systemPermission;
+      });
+    }
     for (const [id, runtime] of Object.entries(state.runtimeBySessionKey)) {
       if (id !== key && (runtime.harnessRunMarker || runtime.isGenerating || runtime.activeActionRequest)) {
         tracker.observe(id, runtime);
@@ -79,16 +88,20 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
     };
     const bridge = new RemoteCommandBridge(createRemoteSessionHost(() => selection, select, callbacks));
 
+    function publish(force: boolean) {
+      const revision = remoteAccessRevision();
+      return stream.publish(read, force, state =>
+        revision === remoteAccessRevision() && (!state.currentWorkspace || isRemoteWorkspaceAllowed(state.currentWorkspace))
+      ).catch(() => false);
+    }
+
     function schedule(force = false) {
       if (disposed || !connected || (!force && pending)) return;
       if (force) clearTimeout(timer);
       pending = true;
       timer = setTimeout(async () => {
         const token = generation;
-        const revision = remoteAccessRevision();
-        const sent = await stream.publish(read, force || retry > 0, state =>
-          revision === remoteAccessRevision() && (!state.currentWorkspace || isRemoteWorkspaceAllowed(state.currentWorkspace))
-        ).catch(() => false);
+        const sent = await publish(force || retry > 0);
         if (generation !== token || disposed || !connected) return;
         pending = false;
         if (!sent) {
@@ -179,6 +192,13 @@ export function mountRemoteControlController(callbacks: RemoteSessionCallbacks):
       }
       const ack = await bridge.handleCommand(phoneId, cmd);
       if (disposed || !connected || generation !== token) return;
+      // A tap followed by Send must use the newly selected value. Publish
+      // before the acknowledgement unlocks the phone's composer.
+      if (ack?.ok && (cmd.type === "set_composer_preference" || cmd.type === "set_auto_review")) {
+        const sent = await publish(false);
+        if (disposed || !connected || generation !== token) return;
+        if (!sent) schedule(true);
+      }
       if (ack) await stream.send(ack);
       schedule(cmd.type === "switch_session" || cmd.type === "create_session" || !ack?.ok);
     }

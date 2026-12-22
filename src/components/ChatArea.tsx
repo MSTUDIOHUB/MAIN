@@ -115,6 +115,7 @@ import { isSubagentActiveStatus, projectSubagentRuns } from "../lib/subagents";
 import { useSubagentDisposition } from "./useSubagentDisposition";
 import { getHarnessActionRunId } from "../lib/harnessCrashTelemetry";
 import { getCapsuleLiveActivitySnapshot, subscribeCapsuleLiveActivity } from "../lib/capsuleLiveActivity";
+import { SystemPermissionNotice } from "./SystemPermissionNotice";
 import { formatCapsuleModelDetailWithProgress } from "../lib/capsuleModelContext";
 import {
   buildCapsuleDisplayProjection,
@@ -2711,7 +2712,7 @@ export default function ChatArea({
   // region: 输入区上方执行胶囊状态
   const [previewImageItem, setPreviewImageItem] = useState<UserContextItem | null>(null);
   const [approvalDialogRequest, setApprovalDialogRequest] = useState<PlanReviewActionRequest | null>(null);
-  const [isCapsuleCollapsed, setIsCapsuleCollapsed] = useState(false);
+  const [capsuleFolded, setIsCapsuleCollapsed] = useState(false);
   const [capsulePopover, setCapsulePopover] = useState<"progress" | "tasks" | null>(null);
   const showProgressPopover = capsulePopover === "progress";
   const showTasksPopover = capsulePopover === "tasks";
@@ -2767,7 +2768,7 @@ export default function ChatArea({
 
   useEffect(() => {
     setCapsulePopover(null);
-  }, [isCapsuleCollapsed, activeSessionKey]);
+  }, [capsuleFolded, activeSessionKey]);
 
   // endregion
 
@@ -4800,6 +4801,11 @@ export default function ChatArea({
   // Snapshot order reflects starts, so a completed parallel tool reveals the
   // most recently started tool still in flight.
   const runningTools = currentActivities.filter(activity => activity.kind === "tool");
+  const systemPermission = runningTools.find(tool => tool.systemPermission)?.systemPermission;
+  const isCapsuleCollapsed = capsuleFolded && !systemPermission;
+  useEffect(() => {
+    if (systemPermission) setCapsulePopover(null);
+  }, [systemPermission]);
   const currentTool = runningTools[runningTools.length - 1];
   const pendingReply = capsuleIsRunActive && activityOwner && !hasBlockingCapsuleAction
     ? pendingCapsuleReply(capsuleAggregate, language) : undefined;
@@ -5554,7 +5560,9 @@ export default function ChatArea({
                           <div className="min-w-0 flex-1 text-left">
                             <div data-testid={!capsuleDisplay.primaryFeedback && ["action", "status"].includes(capsuleActivityKind) ? "capsule-status-label" : "capsule-guidance-label"}
                               className="min-w-0 text-[var(--surface-text-strong)]">
-                              <CapsuleActivityText line={inlineCapsuleActivity} feedback={capsuleDisplay.primaryFeedback} language={language} announce compact={compactPlanActivity} />
+                              {systemPermission
+                                ? <SystemPermissionNotice area={systemPermission} language={language} />
+                                : <CapsuleActivityText line={inlineCapsuleActivity} feedback={capsuleDisplay.primaryFeedback} language={language} announce compact={compactPlanActivity} />}
                             </div>
                             {showUnityFragmentNotice && (
                               <p role="status" data-testid="capsule-unity-fragment" className="mt-1 text-[11px] text-[var(--surface-text-muted)]">
@@ -5583,7 +5591,7 @@ export default function ChatArea({
                           </button>
                         )}
 
-                        {!planReviewActionRequest && !userChoiceActionRequest && (
+                        {!systemPermission && !planReviewActionRequest && !userChoiceActionRequest && (
                           <button
                             onClick={(e) => {
                               e.stopPropagation();

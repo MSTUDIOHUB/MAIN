@@ -2602,6 +2602,7 @@ fn push_event_text(
                 "有操作等待审批，请打开手机端处理".to_string()
             }
         }
+        "system_permission" => "请在 Mac 上查看系统权限弹窗，允许后任务会自动继续。".to_string(),
         "plan_review" => "实施计划已生成，等待你审阅".to_string(),
         "user_choice" => "任务需要你的回答或确认".to_string(),
         "task_done" => "当前任务已完成".to_string(),
@@ -3133,7 +3134,7 @@ fn enqueue_web_push(
         .as_ref()
         .ok_or_else(|| unavailable("offline"))?;
     let mut msg = json!({ "type": "push_notify", "event": event, "seq": seq });
-    if inner.persisted.push.include_tool_name {
+    if event != "system_permission" && inner.persisted.push.include_tool_name {
         if let Some(tool) = tool_name {
             msg["toolName"] = Value::String(tool.chars().take(64).collect());
         }
@@ -3709,6 +3710,23 @@ mod tests {
         restarted.retry_revocations();
         assert!(rx.try_recv().is_err());
         assert!(restarted.accepts_phone("ph_device_b"));
+    }
+
+    #[test]
+    fn system_permission_alert_excludes_the_command_even_when_tool_names_are_enabled() {
+        let mut inner = paired_fixture();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        inner.outbound_tx = Some(tx);
+        inner.connection_status = "connected".into();
+        inner.persisted.push.include_tool_name = true;
+        let private = Some("private-command");
+        enqueue_web_push(&mut inner, "system_permission", 42, private, false).unwrap();
+        let frame: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["event"], "system_permission");
+        assert!(frame.get("toolName").is_none());
+        assert!(!frame.to_string().contains("private-command"));
+        let (_, copy) = push_event_text("system_permission", private, true);
+        assert!(copy.contains("Mac") && !copy.contains("private-command"));
     }
 
     #[tokio::test]

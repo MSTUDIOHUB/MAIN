@@ -4,6 +4,7 @@ import type { RuntimeV2ExecutionContract } from "./executionContract";
 import { runtimeV2VisibleDelegationHints } from "../../lib/runtime-v2/collaborationDecision";
 import { normalizeValidationReceiptPath } from "../../lib/validationContract";
 import { delegationScopeArguments } from "./planDelegationOffer";
+import { preferredDelegation } from "./preferredDelegation";
 
 function mergedVisibleLineRanges(
   windows: readonly {
@@ -61,6 +62,7 @@ export function providerModeInstruction(
   command: RuntimeV2Command,
   preferredValidationCommand = "",
   toolSurface: {
+    readonly phaseLanguage?: "zh" | "en";
     readonly hasReadFile: boolean;
     readonly hasProjectSkeleton?: boolean;
     readonly workspaceChange?: "pending" | "started";
@@ -161,9 +163,16 @@ export function providerModeInstruction(
     command.payload.allSubagentsSettled === true &&
     activeSubagents.length === 0;
   const suggestInvestigation = mode !== "validate" && toolSurface.workspaceChange !== "started" && !allSubagentsSettled;
+  const preference = toolSurface.hasSpawnSubagent && !activeSubagents.length && !allSubagentsSettled
+    ? preferredDelegation(command.payload, mode === "validate" ? "verify" : suggestInvestigation ? "investigate" : "implement",
+      toolSurface.phaseLanguage)
+    : "";
   const visiblePaths = new Set(toolSurface.hasMutation ? toolSurface.materializedSourceCoverage?.map(item => item.target) : []);
+  // A file already visible to the parent can still support an independent
+  // check. Keep a small set of exact choices even when all reads fit.
   const delegationSourceTargets = Array.isArray(command.payload.delegationSourceTargets)
-    ? command.payload.delegationSourceTargets.filter(item => item.parentOnly || suggestInvestigation && !visiblePaths.has(item.path)) : [];
+    ? command.payload.delegationSourceTargets.filter(item =>
+      item.parentOnly || suggestInvestigation && (preference || !visiblePaths.has(item.path))) : [];
   const collaborationStatus = [
     failedSubagents.length > 0
       ? `Take over any unfinished work still needed: ${failedSubagents.join("; ")}.`
@@ -185,8 +194,8 @@ export function providerModeInstruction(
       ? `Optional read-only assignments: ${JSON.stringify(delegationScopeArguments(offered))}. Select one per call using its exact task_kind, required_paths and evidence_refs. Give success_criteria and independent parent_work. Mention one path from parent_work_paths in parent_work when listed. For a fresh investigation omit evidence_refs.`
       : "",
     toolSurface.hasSpawnSubagent && !allSubagentsSettled && delegationSourceTargets.length
-      ? `Other paths available for read-only delegation: ${JSON.stringify(delegationSourceTargets.slice(0, 24).map(target =>
-          target.parentOnly ? { parentOnly: target.path } : target.path))}. Use required_paths to select files. Evidence is matched by path.`
+      ? `Known paths for read-only delegation: ${JSON.stringify(delegationSourceTargets.slice(0, preference ? 6 : 24).map(target =>
+          target.parentOnly ? { parentOnly: target.path } : target.path))}. Use required_paths to select files. Evidence is matched by path.${preference ? " New paths are also allowed for investigation." : ""}`
       : "",
     toolSurface.hasSpawnSubagent && remainingSubagentCapacity > 0
       ? (() => {
@@ -201,11 +210,6 @@ export function providerModeInstruction(
             serializedLane
               ? "The current lane runs requests sequentially. Continue directly."
               : `${freeSlots} free child request slot${freeSlots === 1 ? "" : "s"}.`,
-            !serializedLane && command.payload.collaborationPreferred && !activeSubagents.length && !allSubagentsSettled
-              ? suggestInvestigation
-                ? "The user prefers collaboration. For independent work, you can call spawn_subagent alongside your own reads."
-                : "The user prefers collaboration."
-              : "",
           ].filter(Boolean).join(" ");
         })()
       : toolSurface.hasSpawnSubagent && remainingSubagentCapacity === 0
@@ -251,6 +255,7 @@ export function providerModeInstruction(
       mode === "chat"
         ? "Answer the user directly, using available read/search tools only when needed."
         : "Inspect the relevant files or sources with read-only tools, then provide a complete Markdown answer.",
+      mode === "analyze" ? preference : "",
       mode === "analyze" && toolSurface.hasProjectSkeleton
         ? "For a broad review, use get_project_skeleton with detail:symbols to locate modules, then read the relevant symbols or line ranges to substantiate findings."
         : "",
@@ -353,6 +358,7 @@ export function providerModeInstruction(
     (mode === "execute" || mode === "validate") && (toolSurface.priorActionBlocked || toolSurface.validationCorrectionActive || recoveryStage === "alternative")
       ? "For a significant blocker or change of approach, briefly explain the observed issue and next step to the user alongside your next native tool call. Skip routine updates and separate progress-only replies."
       : "",
+    toolSurface.validationOutcome ? "" : preference,
     validationStep,
     toolSurface.unityProjectFragment
       ? "Unity compilation did not run for this project fragment. Check the requested changes with available evidence and report what remains unverified."

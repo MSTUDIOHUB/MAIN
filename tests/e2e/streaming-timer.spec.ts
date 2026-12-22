@@ -386,8 +386,10 @@ test("composer subagent preference toggle activates after the current run stops"
   await expect(subagentToggle).toBeDisabled();
   await page.evaluate(() => (window as any).__CODELY_E2E__?.clearModelRuntimeLock?.());
   await expect(subagentToggle).toBeEnabled();
+  await expect(subagentToggle).toHaveAttribute("title", /优先协作.*只读/);
   await subagentToggle.click();
   await expect(subagentToggle).toHaveAttribute("aria-pressed", "true");
+  await expect(subagentToggle).toHaveAttribute("title", /优先分工.*简单任务/);
   await expect(page.getByTestId("composer-subagent-preference-status")).toContainText("协作已开启");
   const autoReviewToggle = page.getByTestId("composer-auto-review-toggle");
   await autoReviewToggle.click();

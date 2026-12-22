@@ -31,6 +31,7 @@ export interface RemoteCipherFrame {
 
 export type RemotePushEventKind =
   | "approval_needed"
+  | "system_permission"
   | "plan_review"
   | "user_choice"
   | "task_done"
@@ -326,6 +327,11 @@ export interface RemoteSessionTarget {
   sessionEpoch: string;
 }
 
+export interface RemoteComposerPreferences {
+  webSearchEnabled: boolean;
+  preferSubagents: boolean;
+}
+
 export interface RemoteAutoReview {
   enabled: boolean;
   locked: boolean;
@@ -458,6 +464,7 @@ export interface RemoteCapsule {
   history: CapsuleModelFeedbackItem[];
   compact?: boolean;
   unityFragment?: boolean;
+  systemPermission?: import("../systemPermission").SystemPermissionArea;
 }
 
 export interface RemoteSnapshotPayload {
@@ -485,6 +492,7 @@ export interface RemoteSnapshotPayload {
   hasOlderBlocks?: boolean;
   activeActionRequest: RemoteActionRequest | null;
   autoReview?: RemoteAutoReview | null;
+  composerPreferences?: RemoteComposerPreferences | null;
   pendingRunDecision?: RemoteRunDecision | null;
   planArtifacts: RemotePlanArtifactSummary[];
   reasoningVisible: boolean;
@@ -519,6 +527,7 @@ export interface RemoteDeltaPayload {
   removedBlockIds?: number[];
   activeActionRequest?: RemoteActionRequest | null;
   autoReview?: RemoteAutoReview | null;
+  composerPreferences?: RemoteComposerPreferences | null;
   pendingRunDecision?: RemoteRunDecision | null;
   planArtifacts?: RemotePlanArtifactSummary[];
   reasoningVisible?: boolean;
@@ -595,6 +604,7 @@ export type RemoteAppPhoneToDesktop =
       target: RemoteCanonicalRunIdentity;
     }
   | { type: "stop_generation"; commandId: string; target: RemoteCanonicalRunIdentity }
+  | { type: "set_composer_preference"; commandId: string; target: RemoteSessionTarget; preference: keyof RemoteComposerPreferences; enabled: boolean }
   | { type: "set_auto_review"; commandId: string; target: RemoteSessionTarget; enabled: boolean; confirmed?: true }
   | { type: "resolve_run_decision"; commandId: string; identity: RemoteRunDecision["identity"]; choice: string }
   | { type: "pin_workspace"; commandId: string; workspaceKey: string; pinned: boolean }

@@ -5,6 +5,7 @@ import {
 } from "./useAppStore";
 import { allowedRemoteWorkspaces, remoteCapabilities, isRemoteWorkspaceAllowed } from "./remoteAccess";
 import { sessionModelOverride } from "./sessionActionPort";
+import { resolveSessionWebSearchPreview } from "../lib/networkRead";
 import { isWorkspaceClearSubmissionBarrierActive } from "./workspaceClearSubmissionBarrier";
 import { resolveRuntimeV2PlanReviewFromAggregate } from "./runtimeV2/workPlanAdapter";
 import { matchesRuntimeV2PlanReviewRequest } from "./runtimeV2/planApproval";
@@ -331,6 +332,10 @@ export function readProjectableState(selection?: RemoteSessionSelection | null):
     }).sort((a,b) => Number(b.pinned) - Number(a.pinned)),
     models: modelOptions(store.config),
     sessionTarget, stopTarget,
+    composerPreferences: s && !desktopOnly ? {
+      webSearchEnabled: s.webSearchEnabled,
+      preferSubagents: currentWorkspace !== GLOBAL_CHAT_KEY && s.preferSubagents,
+    } : null,
     autoReview: s && !desktopOnly ? { enabled: s.autoApproveTools, locked: s.autoApproveTools && ingress?.mode !== "submit" } : null,
     pendingRunDecision: s && sessionTarget && !desktopOnly ? projectRunDecision(s, sessionTarget) : null,
     argumentDisclosure: s && sessionTarget && !desktopOnly ? projectToolArgument(s, sessionTarget) : undefined,
@@ -649,6 +654,15 @@ export function createRemoteSessionHost(
     },
     guideWorkspaceRun: async input => controls()?.guideWorkspaceRun(input) ?? false,
     stopGeneration: () => actions().stopGeneration({ returnQueuedMessages: false }),
+    setComposerPreference: (target, preference, enabled) => {
+      const owner = controls(target);
+      if (!owner) return;
+      if (preference === "webSearchEnabled") {
+        if (!enabled || resolveSessionWebSearchPreview(owner).valid) owner.setWebSearchEnabled(enabled);
+      } else if (preference === "preferSubagents" && target.workspaceKey !== GLOBAL_CHAT_KEY) {
+        owner.setPreferSubagents(enabled);
+      }
+    },
     setAutoReview: (target, enabled) => controls(target)?.setAutoApproveTools(enabled),
     resolveRunDecision: (identity, choice) => {
       const owner = controls(identity);

@@ -4,6 +4,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { readFile } from "node:fs/promises";
+import { runInNewContext } from "node:vm";
 import { createTsModuleLoader } from "../../tests/node/tsModuleLoader.mjs";
 
 const { RemoteWsClient } = createTsModuleLoader({
@@ -14,6 +16,28 @@ const { RemoteWsClient } = createTsModuleLoader({
     decryptCipherFrame: async ({ frame }) => frame,
   },
 })(fileURLToPath(new URL("../src/wsClient.ts", import.meta.url)));
+
+test("a Mac permission push tells the phone to check the computer without exposing tool details", async () => {
+  const handlers = {}, notifications = [];
+  runInNewContext(await readFile(new URL("../public/sw.js", import.meta.url), "utf8"), {
+    self: {
+      addEventListener(name, handler) { handlers[name] = handler; },
+      registration: { async showNotification(title, options) { notifications.push({ title, ...options }); } },
+    },
+  });
+  let task;
+  handlers.push({
+    data: { json: () => ({ event: "system_permission", seq: 9, toolName: "private", command: "private", area: "documents" }) },
+    waitUntil(promise) { task = promise; },
+  });
+  await task;
+  assert.equal(notifications.length, 1);
+  const [notice] = notifications;
+  assert.match(notice.title, /Mac 授权/);
+  assert.match(notice.body, /Mac.*自动继续/);
+  assert.equal(notice.data.seq, 9);
+  assert.doesNotMatch(JSON.stringify(notice), /private|documents|手机端处理/);
+});
 
 const credentials = {
   relayOrigin: "https://relay.example.test", roomId: "wake", phoneId: "phone",

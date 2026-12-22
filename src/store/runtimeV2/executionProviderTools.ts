@@ -1,5 +1,6 @@
 import { READ_COMMAND_OUTPUT } from "../../lib/commandDiagnostics";
 import { hasCommandDiagnostics } from "./executionCommandDiagnostics";
+import { preferInitialSplit } from "./preferredDelegation";
 import { runtimeV2FullAccess } from "./executionFullAccess";
 import { isGlobalFileTool } from "../../lib/workspaceToolScope";
 import { isChatContext, runtimeV2ChatToolNames } from "./readOnlyPolicy";
@@ -60,7 +61,9 @@ export function subagentSpawnTool(
     (request.mode === "execute" || request.mode === "validate");
   const parameters = source.function.parameters;
   const properties = { ...parameters.properties };
-  const readDescription = "Delegate one focused read-only question about the assigned files, even before you read them. The child returns findings in parallel. You handle the edits.";
+  const readDescription = requiresProposal && request && preferInitialSplit(request)
+    ? "User-enabled parallel investigation. Use this first for an independent component, dependency or test check while you handle another part. Assign files and a focused read-only question. The child reports evidence, you own edits."
+    : "Delegate one focused read-only question about the assigned files, even before you read them. The child returns findings in parallel. You handle the edits.";
   if (!implementationAllowed) properties.objective = {
     type: "string", description: "只读调查或复核的问题。子任务返回有依据的结论，文件修改由父任务完成。",
   };

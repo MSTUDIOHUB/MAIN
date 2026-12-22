@@ -592,6 +592,54 @@ test("themes, narrow English layout, resizable columns and explicit unpairing", 
   }), false);
 });
 
+test("shared controls stay highlighted through send, running resync, queue and completion", async t => {
+  const page = await connect(t);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const input = page.getByTestId("composer-textarea");
+  const tools = ["web-search-toggle", "subagent-preference-toggle", "auto-review-toggle"].map(
+    id => page.getByTestId("composer-" + id));
+  const selected = { webSearchEnabled: true, preferSubagents: true };
+  const status = (seq, running) => page.evaluate(({ seq, running, selected }) => {
+    const { socket, session } = window.fixture;
+    Object.assign(session, {
+      seq, isGenerating: running, agentStatus: running ? "running" : "idle", composerPreferences: selected,
+      autoReview: { enabled: true, locked: running }, engineManual: { selected: "godot", paused: null },
+    });
+    return socket.payload(session);
+  }, { seq, running, selected });
+  const assertSelected = async () => {
+    for (const tool of tools) await expect(tool).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("composer-engine-api-trigger")).toHaveAttribute("data-engine-preset", "godot");
+  };
+  await status(2, false);
+  await assertSelected();
+  for (const [index, mode] of ["send", "queue"].entries()) {
+    await input.fill("第" + index + "条");
+    await page.getByTestId("composer-" + mode + "-button").tap();
+    await page.waitForFunction(mode => window.fixture.frames.some(m => m.type === "send_instruction" && m.mode === mode), mode);
+    const cmd = await page.evaluate(() => window.fixture.frames.at(-1));
+    assert.equal(cmd.webSearchEnabled, true);
+    assert.equal(cmd.preferSubagents, true);
+    if (index === 0) await status(3, true);
+    await page.evaluate(commandId => window.fixture.socket.payload({ type: "command_ack", commandId, ok: true }), cmd.commandId);
+    await expect(input).toHaveValue("");
+    if (index === 1) await status(4, true);
+    await assertSelected();
+    await expect(tools[1]).toBeDisabled();
+    await expect(tools[2]).toBeDisabled();
+  }
+  await page.evaluate(() => window.fixture.socket.payload({
+    type: "delta", baseSeq: 4, seq: 5, isGenerating: false, agentStatus: "idle", autoReview: { enabled: true, locked: false },
+  }));
+  await expect(tools[1]).toBeEnabled();
+  await assertSelected();
+  await page.evaluate(() => window.fixture.socket.payload({
+    type: "delta", baseSeq: 5, seq: 6, composerPreferences: { webSearchEnabled: false, preferSubagents: true },
+  }));
+  await expect(tools[0]).toHaveAttribute("aria-pressed", "false");
+  await expect(tools[1]).toHaveAttribute("aria-pressed", "true");
+});
+
 test("search and collaboration stay selected when queued references clear, without blocking subsequent guidance", async t => {
   const page = await connect(t);
   const composer = page.locator(".compose-box textarea");
@@ -1316,6 +1364,39 @@ async function openCapsule(t) {
   await expect(capsule).toHaveAttribute("data-run-id", runId);
   return { page, get, capsule, publish, capture, resize, current, target, tool, taskProgress };
 }
+
+test("phone Capsule prioritizes a Mac permission wait over folding and stale feedback without offering authorization", async t => {
+  const { page, get, capsule, publish, current, resize, capture, tool, taskProgress } = await openCapsule(t);
+  const button = name => page.getByRole("button", { name, exact: true });
+  await get("capsule-collapse").click();
+  await expect(get("capsule-expand")).toBeVisible();
+  await publish({
+    models: [{ id: "local", label: "本地模型", active: true }],
+    upsertBlocks: [{ ...tool, toolName: "run_command", target: "构建项目", taskProgress }],
+    capsule: { ...current, systemPermission: "documents" },
+  });
+  const notice = get("system-permission-notice");
+  await expect(notice).toContainText("等待 Mac 授权");
+  await expect(notice).toContainText("允许后自动继续");
+  await expect(get("capsule-primary-feedback")).toHaveCount(0);
+  await expect(capsule.getByTestId("execution-capsule-tool-approve-once")).toHaveCount(0);
+  await expect(get("capsule-collapse")).toHaveCount(0);
+  for (const [theme, width] of [["light", 390], ["dark", 360], ["black", 320]]) {
+    await resize(width);
+    await button("项目").click();
+    await button("连接与通知").click();
+    await page.getByLabel("网页主题").selectOption(theme);
+    await button("关闭").click();
+    await button("收起侧栏").click();
+    await expect(notice).toBeInViewport({ ratio: 0.99 });
+    await capture("permission-" + theme);
+  }
+  await publish({ capsule: current });
+  await expect(notice).toHaveCount(0);
+  await expect(get("capsule-expand")).toBeVisible();
+  await get("capsule-expand").click();
+  await expect(get("capsule-primary-feedback")).toContainText(current.feedback.content);
+});
 
 test("phone Capsule shows live feedback history, latest tool and task changes across folds", async t => {
   const { page, get, capsule, publish, capture, resize, current, tool, taskProgress } = await openCapsule(t);

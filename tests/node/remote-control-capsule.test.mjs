@@ -101,6 +101,46 @@ test("remote Capsule picks the newest running tool belonging to the exact attemp
   assert.equal(project(state, "en").line.count, undefined);
 });
 
+test("Mac waits follow the live attempt, suppress command details and expire without granting remote access", t => {
+  const { state, run, signal } = fixture(t);
+  const shell = (patch = {}) => beginCapsuleToolActivity({ run: { ...run, ...patch }, signal,
+    commandKey: "private-id", toolName: "run_command", target: "private-command" });
+  state.fullAccess = true;
+  for (const patch of [{ attemptId: "old" }, { sessionEpoch: "old" }, { runId: "other" }, { sessionKey: "elsewhere" }]) {
+    const stale = shell(patch);
+    stale.systemPermission("documents");
+    assert.equal(project(state, "en").systemPermission, undefined);
+    stale();
+  }
+  const first = shell();
+  first.systemPermission("documents");
+  const late = shell({ attemptId: "retired" });
+  late.systemPermission("documents");
+  const { getCapsuleLiveActivitySnapshot } = load("src/lib/capsuleLiveActivity.ts");
+  const waiting = getCapsuleLiveActivitySnapshot().filter(item => item.systemPermission);
+  assert.equal(waiting.length, 2);
+  for (const activity of waiting) {
+    assert.equal(Boolean(project(state, "en", activity.key)), activity.run.attemptId === run.attemptId);
+  }
+  late();
+  const value = project(state, "en");
+  assert.equal(value.systemPermission, "documents");
+  assert.match(value.line.title, /Documents/);
+  assert.doesNotMatch(JSON.stringify(value), /private|command|approve/i);
+  assert.match(project(state, "zh").line.detail, /自动继续/);
+  const second = shell();
+  first.systemPermission("desktop");
+  assert.equal(project(state, "zh").systemPermission, undefined);
+  second.systemPermission("downloads");
+  first();
+  assert.equal(project(state, "zh").systemPermission, "downloads");
+  second.systemPermission(null);
+  assert.equal(project(state, "zh").systemPermission, undefined);
+  second();
+  second.systemPermission("desktop");
+  assert.equal(project(state, "zh").systemPermission, undefined);
+});
+
 test("blocking decisions replace live activity while stale requests do not", t => {
   const { state, run, model } = fixture(t);
   const activity = model();

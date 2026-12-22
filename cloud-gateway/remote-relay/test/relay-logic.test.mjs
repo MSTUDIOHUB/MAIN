@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
 
 async function sha256Hex(input) {
   const buf = await crypto.webcrypto.subtle.digest(
@@ -60,17 +62,23 @@ test("Web Push RFC 8291 encryption structure works with Node Web Crypto", async 
   assert.equal(auth.length, 16);
 });
 
-test("metadata-only push payload never embeds code/command/prompt fields", () => {
-  const meta = {
-    v: 1,
-    event: "approval_needed",
-    roomId: "room_1234567890",
-    seq: 42,
-    ts: Date.now(),
-  };
-  const keys = Object.keys(meta);
-  assert.equal(keys.includes("command"), false);
-  assert.equal(keys.includes("content"), false);
-  assert.equal(keys.includes("diff"), false);
-  assert.equal(keys.includes("prompt"), false);
+test("push metadata omits private fields and never includes a tool name for a Mac wait", async () => {
+  const { outputFiles } = await build({
+    entryPoints: [fileURLToPath(new URL("../src/webpush.ts", import.meta.url))],
+    bundle: true, write: false, format: "esm",
+  });
+  const { buildPushNotificationMetadata } = await import(
+    "data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64")
+  );
+  for (const event of ["approval_needed", "system_permission"]) {
+    const meta = JSON.parse(buildPushNotificationMetadata({
+      event, roomId: "room_1234567890", seq: 42, toolName: "run_command",
+      command: "private", content: "private", diff: "private", prompt: "private", area: "documents",
+    }));
+    assert.ok(Number.isSafeInteger(meta.ts));
+    assert.deepEqual(meta, {
+      v: 1, event, roomId: "room_1234567890", seq: 42, ts: meta.ts,
+      ...(event === "approval_needed" ? { toolName: "run_command" } : {}),
+    });
+  }
 });

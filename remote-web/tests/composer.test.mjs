@@ -169,6 +169,38 @@ test("references and /plan are consumed on receipt while search and delegation s
   for (const name of ["联网搜索", "优先协作"]) await expect(button(name)).toHaveAttribute("aria-pressed", "false");
 });
 
+test("the active toolbar retains its fill, border and contrast when controls lock after sending", async t => {
+  const { page, input, button } = await open(t);
+  const tools = ["web-search-toggle", "subagent-preference-toggle", "auto-review-toggle", "engine-api-trigger"]
+    .map(id => page.getByTestId("composer-" + id));
+  await page.evaluate(() => window.update({
+    composerPreferences: { webSearchEnabled: true, preferSubagents: true }, autoReview: { enabled: true, locked: false },
+    engineManual: { selected: "godot", paused: null },
+  }));
+  await input.fill("验证高亮");
+  await button("发送").tap();
+  await expect(input).toHaveValue("");
+  await page.evaluate(() => window.update({
+    isGenerating: true, agentStatus: "running", autoReview: { enabled: true, locked: true },
+  }));
+  for (const theme of ["light", "dark", "black"]) {
+    await page.evaluate(value => window.theme(value), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    for (const tool of tools) {
+      await expect(tool).toBeVisible();
+      await expect(tool).toHaveCSS("opacity", "1");
+      await expect.poll(() => tool.evaluate(node => {
+        const style = getComputedStyle(node, "::before");
+        return [style.backgroundColor, style.borderTopColor].every(value =>
+          value && value !== "transparent" && value !== "rgba(0, 0, 0, 0)");
+      })).toBe(true);
+    }
+    if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) await page.getByTestId("composer-shell").screenshot({
+      path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "active-" + theme + ".png", animations: "disabled",
+    });
+  }
+});
+
 test("the single shield opens a permission menu without granting access and follows the active session", async t => {
   const { page, input, button } = await open(t);
   const shield = page.getByTestId("composer-auto-review-toggle");

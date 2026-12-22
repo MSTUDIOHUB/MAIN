@@ -76,6 +76,7 @@ export interface RemoteProjectableState {
   transcriptPartial?: boolean;
   activeActionRequest: ActionRequest | null;
   autoReview?: RemoteSnapshotPayload["autoReview"];
+  composerPreferences?: RemoteSnapshotPayload["composerPreferences"];
   pendingRunDecision?: RemoteSnapshotPayload["pendingRunDecision"];
   argumentDisclosure?: Extract<RemoteActionRequest, { kind: "tool_permission" }>["argumentDisclosure"];
   planArtifacts: RemoteProjectablePlanArtifact[];
@@ -539,6 +540,7 @@ export function buildRemoteSnapshot(
       state,
     ),
     autoReview: state.autoReview ?? null,
+    composerPreferences: state.composerPreferences ?? null,
     pendingRunDecision: state.pendingRunDecision ?? null,
     planArtifacts,
     reasoningVisible,
@@ -661,6 +663,10 @@ export function diffSnapshots(
   }
   if (JSON.stringify(prev.activeActionRequest) !== JSON.stringify(next.activeActionRequest)) {
     delta.activeActionRequest = next.activeActionRequest;
+    changed = true;
+  }
+  if (JSON.stringify(prev.composerPreferences) !== JSON.stringify(next.composerPreferences)) {
+    delta.composerPreferences = next.composerPreferences ?? null;
     changed = true;
   }
   if (JSON.stringify(prev.autoReview) !== JSON.stringify(next.autoReview)) {

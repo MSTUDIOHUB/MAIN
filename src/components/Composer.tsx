@@ -336,11 +336,11 @@ export default function Composer({
       : "回车默认排队。当前回合正常结束后按顺序发送，手动停止时退回输入框。");
   const subagentPreferenceTitle = language === "en"
     ? preferSubagents
-      ? "The model can delegate independent investigation, review and scoped edits when capacity allows. The parent integrates changes and runs final checks."
-      : "Allow adaptive collaboration for the next turn, including scoped investigation and planned non-overlapping implementation when useful."
+      ? "Collaboration on. MAIN prioritizes independent research, reviews and authorized edits in parallel. The lead agent integrates and verifies results. Simple tasks can run solo."
+      : "Prefer collaboration. A read-only agent can investigate a separate question while the lead agent works."
     : preferSubagents
-      ? "已开启主动协作。并发允许时，模型可自主委派独立调查、审查和范围明确的代码修改。主线程负责整合与最终验证。"
-      : "允许下一轮自适应协作，包括范围明确的调查及方案明确、互不重叠的实现任务。";
+      ? "已开启优先协作。独立调查、复核和已授权的独立修改优先分工，主智能体负责整合与验证。简单任务可以单独完成。"
+      : "开启优先协作。主智能体推进任务时，可同时让一个只读子智能体调查独立问题。";
   const subagentPreferenceLockedTitle = language === "en"
     ? "Subagent collaboration is captured for the current run and can be changed after it stops."
     : "本轮已捕获子智能体协作设置，执行停止后才能更改。";

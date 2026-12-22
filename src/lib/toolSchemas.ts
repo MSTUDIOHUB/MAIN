@@ -1045,7 +1045,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           description: { type: "string", description: "本次命令的简短目的说明。必须说明为什么要执行，供审批与审计显示。" },
           cwd: { type: "string", description: "工作区相对目录，根目录用 `.`。完全访问时也可指定本机绝对路径。不要使用 `..`。" },
           workdir: { type: "string", description: "cwd 的兼容别名；优先使用 cwd。" },
-          timeout_ms: { type: "number", description: "超时时间毫秒，默认 60000，最大 600000" },
+          timeout_ms: { type: "number", description: "超时毫秒数，默认 60000，最大 600000。等待工作区锁也会计时，实际执行受工具和当前任务的剩余时间限制。" },
           input: { type: "string", description: "可选 stdin 输入" },
         },
         required: ["command", "description"],

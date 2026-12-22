@@ -208,6 +208,10 @@ test("real SQLite room confirms removals, excludes revoked phones, and reports W
   assert.deepEqual(await desktop.wait("push_ack"), {
     type: "push_ack", event: "test", requestId: "after", sent: 0, failed: 0,
   });
+  desktop.send({ type: "push_notify", event: "system_permission", requestId: "mac-wait", seq: 11 });
+  assert.deepEqual(await desktop.wait("push_ack"), {
+    type: "push_ack", event: "system_permission", requestId: "mac-wait", sent: 0, failed: 0,
+  });
   const stale = await connect(room, "phone");
   stale.send({ type: "phone_hello", protocolVersion: 1, roomId, phoneId, phoneAuthToken });
   await stale.wait("revoked");

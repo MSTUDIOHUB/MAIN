@@ -2,6 +2,7 @@ import { isolatedTestHistory, type LocalCheck } from "./isolatedTest";
 import { sameRuntimeV2File } from "./fileIdentity";
 import { currentUnityEditorIssue } from "./unityEditorIssue";
 import { canonicalJson } from "../canonicalJson";
+import { analyzeValidationCommand } from "../validationContract";
 import { unityCommandArguments, unityValidationInvocation } from "../unityValidation";
 import type { TurnAggregateV1 } from "./aggregate";
 import { verifiedDirectDocumentReadbackSequence } from "./documentReadback";
@@ -98,6 +99,7 @@ export interface RuntimeV2TerminalAcceptanceFacts {
     readonly totalCount: number;
     readonly standaloneNonzeroExitCount?: number;
     readonly currentPassedCount: number;
+    readonly staticChecksOnly?: readonly ("build" | "typecheck" | "lint")[];
     readonly currentFailedCount: number;
     readonly requiredCount: number;
     readonly passedRequiredCount: number;
@@ -213,6 +215,31 @@ function latestUnityConsoleObservation(
     retainedErrors: retained && Number.isSafeInteger(retained) && retained > 0 ? retained : undefined,
     retainedCodes: [...new Set(codes)].slice(0, 3),
   };
+}
+
+// Describe the scope of current passes using the scheduled validators. The
+// number of runs and the model's description cannot establish test coverage.
+function staticChecksOnly(
+  state: TurnAggregateV1,
+  passed: readonly Extract<RuntimeV2Event, { type: "validation.completed" }>[],
+) {
+  if (!passed.length) return;
+  const commands = scheduledCommandsByKey(state);
+  const kinds = new Set<"build" | "typecheck" | "lint">();
+  for (const event of passed) {
+    const command = commands.get(event.idempotencyKey);
+    if (command?.kind !== "execute_validation" || command.payload.toolName !== "run_command") return;
+    const text = (command.payload.arguments as { command?: unknown })?.command;
+    if (typeof text !== "string") return;
+    const { spec } = analyzeValidationCommand(text);
+    if (spec?.kind !== "finite_command") return;
+    for (const { role, capability } of spec.segments) {
+      if (role === "prelude") continue;
+      if (capability !== "build" && capability !== "typecheck" && capability !== "lint") return;
+      kinds.add(capability);
+    }
+  }
+  return kinds.size ? [...kinds] : undefined;
 }
 
 // Discovery, a compiler pass, or a successful unrelated shell command cannot
@@ -543,6 +570,7 @@ export function deriveRuntimeV2TerminalAcceptanceCore(
       totalCount: allValidationAttempts.length,
       ...(standaloneNonzeroExitCount ? { standaloneNonzeroExitCount } : {}),
       currentPassedCount: currentPassed.length,
+      staticChecksOnly: staticChecksOnly(aggregate, currentPassed),
       currentFailedCount: currentFailed.length,
       requiredCount,
       passedRequiredCount,

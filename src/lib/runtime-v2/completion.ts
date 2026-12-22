@@ -3,7 +3,7 @@ import { verifiedDirectDocumentReadbackSequence } from "./documentReadback";
 import type { RuntimeV2CompletionRequirement, RuntimeV2ResultKind } from "./contracts";
 import { deriveRuntimeV2PlanExecutionCoverage } from "./planExecution";
 import { deriveRuntimeV2ReviewDispositionLedger } from "./reviewFindings";
-import { canFinalizeApprovedWorkPlanWithoutModel } from "./terminalAcceptanceCore";
+import { canFinalizeApprovedWorkPlanWithoutModel, deriveRuntimeV2TerminalAcceptanceCore } from "./terminalAcceptanceCore";
 import { latestRuntimeV2Answer } from "./providerAnswer";
 import {
   deriveRuntimeV2ExecutionContract,
@@ -553,6 +553,8 @@ export function decideRuntimeV2TerminalOutcome(
         resultKind: "success",
         resultReason: verifiedDirectDocumentReadbackSequence(aggregate) >= 0
           ? "已完整回读最新版本的交付文档，并根据实际证据生成完成报告。"
+          : deriveRuntimeV2TerminalAcceptanceCore(aggregate).automatedValidations.staticChecksOnly
+          ? "workspace_static_checks_passed"
           : "最新工作区效果已由后续有限验证确认，并已生成基于实际证据的完成报告。",
       };
     }

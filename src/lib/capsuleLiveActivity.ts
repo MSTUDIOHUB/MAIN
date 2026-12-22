@@ -1,5 +1,6 @@
 import type { RuntimeV2RunIdentity } from "./runtime-v2/contracts";
 import type { CapsuleModelActivityContext, CapsulePromptProgress } from "./capsuleModelContext";
+import type { SystemPermissionArea } from "./systemPermission";
 
 export type CapsuleModelStage = "preparing" | "acquiring_lane" | "waiting" | "receiving";
 
@@ -26,7 +27,8 @@ export type CapsuleLiveActivity = CapsuleActivityBase & (
       readonly canCallTools?: boolean;
       readonly canConcludeWithProse?: boolean;
     }
-  | { readonly kind: "tool"; readonly toolName: string; readonly target: string; readonly validation: boolean }
+  | { readonly kind: "tool"; readonly toolName: string; readonly target: string; readonly validation: boolean;
+      readonly systemPermission?: SystemPermissionArea }
 );
 
 interface ActivityEntry {
@@ -155,8 +157,8 @@ export function beginCapsuleToolActivity(owner: CapsuleActivityOwner & {
   readonly toolName: string;
   readonly target: string;
   readonly validation?: boolean;
-}): () => void {
-  return openActivity(owner, {
+}) {
+  const entry = openActivity(owner, {
     kind: "tool",
     run: owner.run,
     commandKey: owner.commandKey,
@@ -165,5 +167,11 @@ export function beginCapsuleToolActivity(owner: CapsuleActivityOwner & {
     toolName: owner.toolName,
     target: owner.target,
     validation: owner.validation === true,
-  }).close;
+  });
+  return Object.assign(entry.close, {
+    systemPermission(area: SystemPermissionArea | null) {
+      entry.update(current => current.kind === "tool" && current.toolName === "run_command" &&
+        current.systemPermission !== (area ?? undefined) ? { ...current, systemPermission: area ?? undefined } : current);
+    },
+  });
 }

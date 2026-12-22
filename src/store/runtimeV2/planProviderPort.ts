@@ -128,7 +128,7 @@ export async function requestPlanModel(input: {
   const activeSubagents = Array.isArray(input.collaboration.activeSubagents) ? input.collaboration.activeSubagents : [];
   const remainingSubagentCapacity = Math.max(0, Math.floor(Number(input.collaboration.remainingSubagentCapacity) || 0));
   const collaborationAllowed = input.collaboration.collaborationAllowed === true;
-  const delegation = planDelegationOffer(input.ledger.snapshot(), input.run.runId, input.collaboration);
+  const delegation = planDelegationOffer(input.ledger.snapshot(), input.run.runId, input.collaboration, input.context.phaseLanguage);
   const planTools = selectPlanModelTools({
     submissionStage,
     submissionRepairPending: input.submissionRepairPending,

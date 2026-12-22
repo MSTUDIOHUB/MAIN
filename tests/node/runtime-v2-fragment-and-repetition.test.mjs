@@ -220,7 +220,7 @@ test("a Unity fragment observed before the phase change permits the finite check
   assert.match(f.terminal()?.resultReason, /compilation evidence/);
   const final = runtime.buildRuntimeV2FinalProjection(f.state, "final", "partial", "compilation evidence unavailable", undefined, "en");
   assert.match(final.markdown, /Delivered files \(1\).*Assets\/Pool.cs/);
-  assert.match(final.markdown, /Tests pass · Passed/);
+  assert.match(final.markdown, /`npm test` · Passed · Expected Tests pass/);
   assert.match(final.markdown, /Compilation did not run/);
   assert.notEqual(runtime.decideNextCommands(f.state)[0]?.payload.mode, "conclude");
 });
