@@ -7,8 +7,6 @@ import { execFileSync } from "node:child_process";
 import YAML from "yaml";
 
 import {
-  collectPublicReleaseArtifacts,
-  preparePublicRelease,
   syncReleaseVersions,
   toMacBundleVersion,
   toWindowsWixVersion,
@@ -119,78 +117,6 @@ test("syncReleaseVersions updates all version sources", async () => {
   assert.equal(tauriWindowsConfig.bundle.windows.wix.version, "1.2.0.2");
   assert.match(cargoToml, /^version = "1.2.0-beta.2"$/m);
   assert.equal(await fs.readFile(cargoLockPath, "utf8"), originalLock.replace('version = "1.1.1"', 'version = "1.2.0-beta.2"'));
-});
-
-test("collectPublicReleaseArtifacts discovers Apple Silicon and Windows assets from supported targets", async () => {
-  const rootDir = await createTempWorkspace();
-  const version = "1.1.1";
-  const baseDir = path.join(rootDir, "src-tauri", "target", "release");
-  const macDir = path.join(rootDir, "src-tauri", "target", "aarch64-apple-darwin", "release");
-  const oldMacDir = path.join(rootDir, "src-tauri", "target", "universal-apple-darwin", "release", "bundle", "macos");
-  const shareName = `MAIN-${version}-macOS-apple-silicon-unsigned-share.zip`;
-
-  await fs.mkdir(path.join(baseDir, "bundle", "macos"), { recursive: true });
-  await fs.mkdir(path.join(macDir, "bundle", "macos"), { recursive: true });
-  await fs.mkdir(path.join(macDir, "bundle", "dmg"), { recursive: true });
-  await fs.mkdir(oldMacDir, { recursive: true });
-  await fs.mkdir(path.join(baseDir, "portable"), { recursive: true });
-  await fs.mkdir(path.join(baseDir, "bundle", "nsis"), { recursive: true });
-
-  await fs.writeFile(path.join(macDir, "bundle", "macos", shareName), "arm64 share placeholder");
-  await fs.writeFile(path.join(baseDir, "bundle", "macos", `MAIN-${version}-macOS-unsigned-share.zip`), "stale share placeholder");
-  await fs.writeFile(path.join(oldMacDir, shareName), "stale share placeholder in an unsupported directory");
-  await fs.writeFile(path.join(macDir, "bundle", "dmg", `MAIN_${version}_aarch64.dmg`), "dmg placeholder");
-  await fs.writeFile(path.join(macDir, "bundle", "dmg", `MAIN_${version}_x64.dmg`), "stale dmg placeholder");
-  await fs.writeFile(path.join(baseDir, "portable", `MAIN-${version}-windows-portable.exe`), "portable");
-  await fs.writeFile(path.join(baseDir, "portable", `MAIN_${version}_windows_x64.zip`), "portable with runtime");
-  await fs.writeFile(path.join(baseDir, "bundle", "nsis", `MAIN_${version}_x64-setup.exe`), "nsis");
-
-  const artifacts = await collectPublicReleaseArtifacts({ rootDir, version });
-  assert.equal(artifacts[0].sourcePath, path.join(macDir, "bundle", "macos", shareName));
-  assert.deepEqual(
-    artifacts.map((artifact) => artifact.fileName),
-    [
-      shareName,
-      `MAIN_${version}_aarch64.dmg`,
-      `MAIN_${version}_windows_x64.zip`,
-      `MAIN_${version}_x64-setup.exe`,
-    ],
-  );
-});
-
-test("preparePublicRelease copies assets and writes metadata", async () => {
-  const rootDir = await createTempWorkspace();
-  const version = "1.1.1";
-  const baseDir = path.join(rootDir, "src-tauri", "target", "release");
-  const macDirectory = path.join(rootDir, "src-tauri", "target", "aarch64-apple-darwin", "release", "bundle", "macos");
-  const shareName = `MAIN-${version}-macOS-apple-silicon-unsigned-share.zip`;
-
-  await fs.mkdir(macDirectory, { recursive: true });
-  await fs.mkdir(path.join(baseDir, "portable"), { recursive: true });
-
-  await fs.writeFile(path.join(macDirectory, shareName), "zip-content");
-  await fs.writeFile(path.join(baseDir, "portable", `MAIN_${version}_windows_x64.zip`), "portable with runtime");
-
-  const result = await preparePublicRelease({
-    rootDir,
-    version,
-    publicRepo: "mstudiohub/MAIN-Releases",
-  });
-
-  const metadata = JSON.parse(await fs.readFile(result.metadataPath, "utf8"));
-  const notes = await fs.readFile(result.notesPath, "utf8");
-  const copiedAssetNames = (await fs.readdir(result.assetsDir)).sort();
-  const stageFileNames = (await fs.readdir(result.stageDir)).sort();
-
-  assert.equal(metadata.latestUrl, "https://github.com/mstudiohub/MAIN-Releases/releases/latest");
-  assert.equal(metadata.assets.length, 2);
-  assert.deepEqual(copiedAssetNames, [
-    shareName,
-    `MAIN_${version}_windows_x64.zip`,
-  ]);
-  assert.deepEqual(stageFileNames, ["assets", "release-metadata.json", "release-notes.md", "website-links.json"]);
-  assert.doesNotMatch(notes, /SHA256SUMS/);
-  assert.match(notes, /gh release create v1\.1\.1/);
 });
 
 test("writeUpdaterManifest writes local updater entries and preserves existing platforms", async () => {
@@ -314,12 +240,6 @@ async function writeArchivedNotes(rootDir, version, text) {
   await fs.writeFile(path.join(directory, `Release_Notes_${version}_ZH.md`), text, "utf8");
 }
 
-async function writePublicArtifact(rootDir, version) {
-  const directory = path.join(rootDir, "src-tauri", "target", "release", "portable");
-  await fs.mkdir(directory, { recursive: true });
-  await fs.writeFile(path.join(directory, `MAIN_${version}_windows_x64.zip`), "portable with runtime");
-}
-
 async function writeWindowsUpdater(assetsDir, version) {
   await fs.mkdir(assetsDir, { recursive: true });
   const updaterPath = path.join(assetsDir, `MAIN_${version}_updater_windows_x86_64.exe`);
@@ -327,16 +247,16 @@ async function writeWindowsUpdater(assetsDir, version) {
   await fs.writeFile(`${updaterPath}.sig`, "new-windows-signature\n");
 }
 
-test("public staging and a merged updater publish the same exact authored notes", async () => {
+test("a merged updater publishes the exact authored archive notes over stale existing notes", async () => {
   const rootDir = await createTempWorkspace();
   const version = "1.2.3";
   const authored = "# MAIN 1.2.3\r\n\r\n修复与功能说明。  \r\n\r\n";
   await writeArchivedNotes(rootDir, version, authored);
   await writeArchivedNotes(rootDir, "1.2.2", "WRONG_VERSION_NOTES");
-  await writePublicArtifact(rootDir, version);
-  const staged = await preparePublicRelease({ rootDir, version, publicRepo: "owner/releases" });
-  assert.equal(await fs.readFile(staged.notesPath, "utf8"), authored);
-  await writeWindowsUpdater(staged.assetsDir, version);
+  const assetsDir = path.join(rootDir, "release-assets");
+  await writeWindowsUpdater(assetsDir, version);
+  const notesPath = path.join(assetsDir, "release_notes.md");
+  await fs.writeFile(notesPath, "STALE_STAGED_NOTES");
   const existingManifestPath = path.join(rootDir, "existing.json");
   const preservedMac = {
     signature: "preserved-mac-signature",
@@ -345,12 +265,11 @@ test("public staging and a merged updater publish the same exact authored notes"
   await fs.writeFile(existingManifestPath, JSON.stringify({ version, notes: "OLD_INCORRECT_NOTES", platforms: {
     "darwin-aarch64": preservedMac, "darwin-aarch64-app": preservedMac,
   } }));
-  await fs.writeFile(staged.notesPath, "STALE_STAGED_NOTES");
-  const result = await writeUpdaterManifest({ rootDir, assetsDir: staged.assetsDir, version,
-    updateRepo: "owner/updates", notesPath: staged.notesPath, existingManifestPath, preserveExistingNotes: true });
+  const result = await writeUpdaterManifest({ rootDir, assetsDir, version,
+    updateRepo: "owner/updates", notesPath, existingManifestPath, preserveExistingNotes: true });
   const manifest = JSON.parse(await fs.readFile(result.outputPath, "utf8"));
   assert.equal(manifest.notes, authored, "an asset-only Windows merge cannot preserve incorrect notes over the archive");
-  assert.equal(await fs.readFile(staged.notesPath, "utf8"), authored);
+  assert.equal(await fs.readFile(notesPath, "utf8"), authored);
   assert.deepEqual(manifest.platforms["darwin-aarch64"], preservedMac);
   assert.deepEqual(manifest.platforms["darwin-aarch64-app"], preservedMac);
   assert.equal(manifest.platforms["windows-x86_64"].signature, "new-windows-signature");
@@ -358,18 +277,11 @@ test("public staging and a merged updater publish the same exact authored notes"
   assert.doesNotMatch(JSON.stringify(manifest), /WRONG_VERSION_NOTES|OLD_INCORRECT_NOTES|STALE_STAGED_NOTES/);
 });
 
-test("an empty authored archive rejects staging and manifest generation without replacing prior outputs", async () => {
+test("an empty authored archive rejects manifest generation without replacing prior outputs", async () => {
   for (const authored of ["", " \r\n\t\n"]) {
     const rootDir = await createTempWorkspace();
     const version = "1.1.1";
     await writeArchivedNotes(rootDir, version, authored);
-    await writePublicArtifact(rootDir, version);
-    const stageDir = path.join(rootDir, "release-output", "public", `v${version}`);
-    await fs.mkdir(stageDir, { recursive: true });
-    const sentinel = path.join(stageDir, "previous-output.txt");
-    await fs.writeFile(sentinel, "previous output");
-    await assert.rejects(preparePublicRelease({ rootDir, version, publicRepo: "owner/releases" }), /empty.*release notes|release notes.*empty/i);
-    assert.equal(await fs.readFile(sentinel, "utf8"), "previous output");
     const assetsDir = path.join(rootDir, "release-assets");
     await writeWindowsUpdater(assetsDir, version);
     const notesPath = path.join(assetsDir, "release_notes.md");
@@ -380,19 +292,19 @@ test("an empty authored archive rejects staging and manifest generation without 
   }
 });
 
-test("release notes cannot read a different version or accept path-shaped versions", async () => {
+test("updater manifest generation cannot read a different version or accept path-shaped versions", async () => {
   const rootDir = await createTempWorkspace();
   await writeArchivedNotes(rootDir, "1.1.0", "WRONG_ARCHIVE");
-  await writePublicArtifact(rootDir, "1.1.1");
-  const staged = await preparePublicRelease({ rootDir, version: "1.1.1", publicRepo: "owner/releases" });
-  const notes = await fs.readFile(staged.notesPath, "utf8");
-  assert.match(notes, /MAIN 1\.1\.1/);
-  assert.match(notes, /TODO: summarize/);
-  assert.doesNotMatch(notes, /WRONG_ARCHIVE/);
-  await writeWindowsUpdater(staged.assetsDir, "1.1.1");
+  const assetsDir = path.join(rootDir, "release-assets");
+  await writeWindowsUpdater(assetsDir, "1.1.1");
+  const notesPath = path.join(assetsDir, "release_notes.md");
+  await fs.writeFile(notesPath, "# MAIN 1.1.1\nProvided fallback notes.\n");
+  const result = await writeUpdaterManifest({ rootDir, assetsDir, version: "1.1.1", updateRepo: "owner/updates", notesPath });
+  const manifest = JSON.parse(await fs.readFile(result.outputPath, "utf8"));
+  assert.equal(manifest.notes, "# MAIN 1.1.1\nProvided fallback notes.\n");
+  assert.doesNotMatch(manifest.notes, /WRONG_ARCHIVE/);
   for (const version of ["../1.1.0", "1.1.1/../../outside", ""]) {
-    await assert.rejects(preparePublicRelease({ rootDir, version, publicRepo: "owner/releases" }), /Unsupported app version/);
-    await assert.rejects(writeUpdaterManifest({ rootDir, assetsDir: staged.assetsDir, version, updateRepo: "owner/updates", notesPath: staged.notesPath }), /Unsupported app version/);
+    await assert.rejects(writeUpdaterManifest({ rootDir, assetsDir, version, updateRepo: "owner/updates", notesPath }), /Unsupported app version/);
   }
 });
 

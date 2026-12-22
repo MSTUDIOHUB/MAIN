@@ -27,7 +27,6 @@ clean_xattrs() {
 clean_xattrs \
   "$ROOT_DIR/public/LogoM.png" \
   "$ROOT_DIR/public/LogoM_app.svg" \
-  "$ROOT_DIR/public/logoM_black.svg" \
   "$ROOT_DIR/src-tauri/icons"
 
 npm run icon:app

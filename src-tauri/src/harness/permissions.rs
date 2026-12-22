@@ -187,7 +187,6 @@ impl PermissionConfig {
                     "mv".to_string(),
                     "printf".to_string(),
                     "echo".to_string(),
-                    "node scripts/plan_completion_check.mjs".to_string(),
                 ],
                 ask: vec![
                     "pnpm".to_string(),

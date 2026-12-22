@@ -33,8 +33,8 @@ function loadTs(sourcePath) {
   return module.exports;
 }
 
-const { runRuntimeV2ChatLoop } = loadTs(
-  path.join(workspaceRoot, "src/lib/runtime-v2/chat.ts"),
+const { runRuntimeV2ReadOnlyLoop: runRuntimeV2ChatLoop } = loadTs(
+  path.join(workspaceRoot, "src/lib/runtime-v2/readOnly.ts"),
 );
 const { buildRuntimeV2ChatIdentities } = loadTs(
   path.join(workspaceRoot, "src/store/runtimeV2/chatRunner.ts"),

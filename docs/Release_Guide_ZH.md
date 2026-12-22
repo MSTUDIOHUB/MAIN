@@ -156,7 +156,7 @@ release-output/local/v<version>/assets/
 
 ## 发布说明来源
 
-先编写 `docs/releases/Release_Notes_<version>_ZH.md`。GitHub Actions、本地发布与公开资产暂存均优先使用该文件的完整内容，统一写入 GitHub Release 正文、发布说明资产和 updater `latest.json` 的 `notes`；同版本分平台补传也不能保留与归档不一致的旧文案。空归档会使发布失败；不存在归档时才使用脚本生成说明的兼容路径。
+先编写 `docs/releases/Release_Notes_<version>_ZH.md`。GitHub Actions 与本地发布均优先使用该文件的完整内容，统一写入 GitHub Release 正文、发布说明资产和 updater `latest.json` 的 `notes`；同版本分平台补传也不能保留与归档不一致的旧文案。空归档会使发布失败；不存在归档时才使用脚本生成说明的兼容路径。
 
 应用「系统设置 → 关于」读取 MAIN Releases 的 `latest.json`，展示其中的 `notes`，并链接到对应版本的 Release。修正发布文案时，应同步更新 GitHub Release 正文、发布说明资产和 `latest.json`。
 
