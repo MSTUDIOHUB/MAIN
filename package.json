@@ -81,7 +81,7 @@
     "refractor": "^5.0.0",
     "ts-morph": "^28.0.0",
     "typescript": "~5.8.3",
-    "vite": "^7.0.4"
+    "vite": "^7.3.8"
   },
   "optionalDependencies": {
     "@tauri-apps/cli-darwin-arm64": "^2.10.1"

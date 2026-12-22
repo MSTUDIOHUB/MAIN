@@ -65,11 +65,13 @@ futures-util = "0.3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 # System memory info for VRAM pressure estimation
 sysinfo = "0.34"
-# Protocol Package ZIP extraction
-zip = "2.3"
+# Skill and protocol imports use unencrypted archives. Keep the existing compression formats.
+zip = { version = "9.10", default-features = false, features = ["bzip2", "deflate64", "deflate", "lzma", "xz", "zstd"] }
 flate2 = "1"
 tempfile = "3"
-tauri-plugin-updater = "2"
+# MAIN publishes signed NSIS executables directly on Windows. The macOS
+# updater has built-in tar.gz support and also needs no ZIP fallback.
+tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
 tauri-plugin-process = "2"
 rusqlite = { version = "0.40.0", features = ["bundled"] }
 tree-sitter = "0.26.11"

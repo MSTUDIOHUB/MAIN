@@ -12161,10 +12161,13 @@ fn extract_package_archive_in_workspace(
                 .by_index(i)
                 .map_err(|e| format!("读取 ZIP 条目失败: {e}"))?;
 
+            let entry_name = entry
+                .name()
+                .map_err(|e| format!("读取 ZIP 条目名称失败: {e}"))?;
             let enclosed = entry
                 .enclosed_name()
-                .ok_or_else(|| format!("ZIP 条目路径越界: {}", entry.name()))?;
-            if entry.name().contains('\\')
+                .ok_or_else(|| format!("ZIP 条目路径越界: {entry_name}"))?;
+            if entry_name.contains('\\')
                 || enclosed
                     .components()
                     .any(|component| !matches!(component, Component::Normal(_)))
@@ -12172,11 +12175,11 @@ fn extract_package_archive_in_workspace(
                     .unix_mode()
                     .is_some_and(|mode| mode & 0o170000 == 0o120000)
             {
-                return Err(format!("ZIP 条目路径或链接不受支持: {}", entry.name()));
+                return Err(format!("ZIP 条目路径或链接不受支持: {entry_name}"));
             }
             let entry_identity = enclosed.to_string_lossy().to_lowercase();
             if !entry_paths.insert(entry_identity) {
-                return Err(format!("ZIP 条目路径重复: {}", entry.name()));
+                return Err(format!("ZIP 条目路径重复: {entry_name}"));
             }
             let out_path = target_dir.join(enclosed);
             if let Some(parent) = out_path.parent() {
@@ -12185,7 +12188,7 @@ fn extract_package_archive_in_workspace(
                     .canonicalize()
                     .map_err(|e| format!("无法解析 ZIP 条目父目录: {e}"))?;
                 if !canonical_parent.starts_with(&canonical_target) {
-                    return Err(format!("ZIP 条目父目录越界: {}", entry.name()));
+                    return Err(format!("ZIP 条目父目录越界: {entry_name}"));
                 }
             }
 
@@ -16469,6 +16472,7 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
                     "class Example {}",
                 ),
                 ("skills-main/skills/alpha/resources/icon.svg", "<svg/>"),
+                ("skills-main/skills/alpha/文档/示例.md", "# 示例"),
                 (
                     "nested/vendor/owner/repository/skills/deep/SKILL.md",
                     "# Deep skill",
@@ -16498,6 +16502,7 @@ fn legacy_snapshot_enumeration_discovers_unlisted_owners_and_fails_closed_on_unk
                 "class Example {}",
             ),
             ("skills-main/skills/alpha/resources/icon.svg", "<svg/>"),
+            ("skills-main/skills/alpha/文档/示例.md", "# 示例"),
         ] {
             assert_eq!(
                 fs::read_to_string(installed.join(relative)).unwrap(),
