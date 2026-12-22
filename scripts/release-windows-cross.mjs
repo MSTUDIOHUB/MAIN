@@ -8,7 +8,7 @@ import { APP_NAME, parseAppVersion, toWindowsWixVersion } from "./release_tools.
 const WINDOWS_TARGET = "x86_64-pc-windows-msvc";
 const WINDOWS_PLATFORM = "win32-x64";
 const APP_EXE = `${APP_NAME}.exe`;
-const ADAPTERS = ["browser_evaluate.mjs", "computer_use.mjs"];
+const ADAPTERS = ["browser_evaluate.mjs", "computer_use.mjs", "feishu_adapter_sidecar.mjs"];
 const AMD64 = 0x8664;
 const I386 = 0x014c;
 

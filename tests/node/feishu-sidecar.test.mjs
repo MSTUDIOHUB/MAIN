@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { buildFeishuSidecar } from "../../scripts/build-feishu-sidecar.mjs";
 
 const workspaceRoot = process.cwd();
 const sidecarUrl = pathToFileURL(path.join(workspaceRoot, "scripts/feishu_adapter_sidecar.mjs")).href;
@@ -13,6 +17,24 @@ const {
   sendCard,
   sendText,
 } = await import(sidecarUrl);
+
+test("the packaged Feishu adapter starts outside the checkout and closes on host EOF", async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "main-feishu-test-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const adapter = path.join(dir, "feishu_adapter_sidecar.mjs");
+  await buildFeishuSidecar(adapter);
+  // Keep the event loop alive like an open socket, without using credentials or the network.
+  const keepAlive = "data:text/javascript,setInterval(() => {}, 60000)";
+  const result = spawnSync(process.execPath, ["--import", keepAlive, adapter], {
+    cwd: dir, env: { ...process.env, NODE_PATH: "" }, input: "", encoding: "utf8",
+    timeout: 10000, killSignal: "SIGKILL",
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr.slice(-1000));
+  const ready = JSON.parse(result.stdout.trim());
+  assert.equal(ready.adapter, "feishu");
+  assert.equal(ready.status, "idle");
+});
 
 test("builds Feishu send attempts with chat, open id, then reply fallback", () => {
   assert.deepEqual(

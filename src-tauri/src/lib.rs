@@ -14095,10 +14095,15 @@ fn computer_use_script_path() -> PathBuf {
     runtime_script_path("computer_use.mjs")
 }
 
-fn feishu_sidecar_script_path() -> PathBuf {
-    feishu_project_root()
-        .join("scripts")
-        .join("feishu_adapter_sidecar.mjs")
+fn feishu_sidecar_script_path(app: &AppHandle) -> Result<PathBuf, String> {
+    // Only development builds may use the source checkout. A packaged app
+    // must send its configuration to the adapter in its own resources.
+    let root = if tauri::is_dev() {
+        feishu_project_root()
+    } else {
+        app.path().resource_dir().map_err(|e| e.to_string())?
+    };
+    Ok(root.join("scripts").join("feishu_adapter_sidecar.mjs"))
 }
 
 fn node_executable_name() -> &'static str {
@@ -14339,8 +14344,8 @@ fn start_feishu_adapter(
         return Err("请先填写飞书 App ID 和 App Secret".to_string());
     }
 
-    let script_path = feishu_sidecar_script_path();
-    if !script_path.exists() {
+    let script_path = feishu_sidecar_script_path(&app)?;
+    if !script_path.is_file() {
         return Err(format!("未找到飞书适配器脚本: {}", script_path.display()));
     }
 
@@ -14385,8 +14390,8 @@ fn start_feishu_adapter(
 
     let mut command = ProcessCommand::new(&node_path);
     command
-        .arg(script_path)
-        .current_dir(feishu_project_root())
+        .arg(&script_path)
+        .current_dir(script_path.parent().ok_or("飞书适配器目录无效")?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

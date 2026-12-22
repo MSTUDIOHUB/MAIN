@@ -33,6 +33,7 @@
     "resources": {
       "../scripts/browser_evaluate.mjs": "scripts/browser_evaluate.mjs",
       "../scripts/computer_use.mjs": "scripts/computer_use.mjs",
+      "sidecars": "scripts",
       "browser-runtime": "browser-runtime"
     },
     "icon": [
