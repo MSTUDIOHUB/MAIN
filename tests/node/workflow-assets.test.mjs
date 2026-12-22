@@ -3,11 +3,6 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-import {
-  buildPlanCompletionHookResponse,
-  parsePlanTasks,
-} from "../../scripts/plan_completion_check.mjs";
-
 const workspaceRoot = process.cwd();
 
 test("runtime foundation validation assets are wired", async () => {
@@ -40,66 +35,6 @@ test("runtime foundation validation assets are wired", async () => {
       }
     }),
   );
-});
-
-test("parsePlanTasks extracts checkbox tasks", () => {
-  const tasks = parsePlanTasks([
-    "# Tasks",
-    "",
-    "- [x] 第一项",
-    "- [ ] 第二项",
-  ].join("\n"));
-
-  assert.deepEqual(tasks.map((task) => task.status), ["completed", "pending"]);
-  assert.equal(tasks[1].text, "第二项");
-});
-
-test("completion hook reminds the model when tasks remain", async () => {
-  const response = await buildPlanCompletionHookResponse(
-    {
-      workflowMode: "plan",
-      workspace: workspaceRoot,
-      toolName: "write_file",
-      toolArgs: { path: "src/App.tsx" },
-      isError: false,
-    },
-    {
-      readFile: async () => [
-        "# Tasks",
-        "",
-        "- [x] 已完成任务",
-        "- [ ] 剩余任务",
-      ].join("\n"),
-    },
-  );
-
-  assert.ok(response);
-  assert.match(response.additionalContext[0], /unfinished checkbox tasks/);
-  assert.match(response.additionalContext[1], /剩余任务/);
-});
-
-test("completion hook switches to finalization guidance when tasks are done", async () => {
-  const response = await buildPlanCompletionHookResponse(
-    {
-      workflowMode: "plan",
-      workspace: workspaceRoot,
-      toolName: "write_file",
-      toolArgs: { path: "src/App.tsx" },
-      isError: false,
-    },
-    {
-      readFile: async () => [
-        "# Tasks",
-        "",
-        "- [x] 第一项",
-        "- [x] 第二项",
-      ].join("\n"),
-    },
-  );
-
-  assert.ok(response);
-  assert.match(response.additionalContext[0], /all checkbox tasks/);
-  assert.match(response.additionalContext[1], /verify the implemented result/);
 });
 
 test("desktop release workflow publishes Apple Silicon and Windows updater manifests and signatures", async () => {

@@ -551,7 +551,6 @@ async function buildMacAssets({ rootDir, version, assetsDir, skipBuild, locked =
     [
       path.join(rootDir, "public", "LogoM.png"),
       path.join(rootDir, "public", "LogoM_app.svg"),
-      path.join(rootDir, "public", "logoM_black.svg"),
       path.join(rootDir, "src-tauri", "icons"),
     ],
     rootDir,

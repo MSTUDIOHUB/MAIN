@@ -18,7 +18,6 @@ async function mountSwitchFixture(page: Page, theme: string) {
     import ThemeStyles from "/src/components/ThemeStyles.tsx";
     import { useAppStore } from "/src/store/useAppStore.ts";
     import "/src/index.css";
-    import "/src/App.css";
     useAppStore.setState({ config: { ...useAppStore.getState().config, theme: "purple", themeMode: ${JSON.stringify(theme)} } });
     const h = React.createElement;
     const root = ReactDOM.createRoot(document.getElementById("root"));

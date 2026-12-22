@@ -20,10 +20,6 @@ const e2eBridgeSource = fs.readFileSync(
   path.join(process.cwd(), "tests/e2e/harness/e2e.ts"),
   "utf8",
 );
-const legacyProbeSource = fs.readFileSync(
-  path.join(process.cwd(), "scripts/validate-omlx-plan-flow.mjs"),
-  "utf8",
-);
 
 test("real OMLX validation selects only a fully loaded model", () => {
   assert.match(source, /\/models\/status/);
@@ -41,15 +37,6 @@ test("real OMLX validation selects only a fully loaded model", () => {
   assert.match(source, /readSingleModelStatusWithRetry\(selectedModelIds\[0\], "preflight"\)/);
   assert.match(source, /readSingleModelStatusWithRetry\(selectedModelIds\[0\], "postflight"\)/);
   assert.match(source, /验收后单模型安全检查失败/);
-});
-
-test("legacy OMLX probe cannot address or implicitly load two models", () => {
-  assert.doesNotMatch(legacyProbeSource, /gemma-4-26b-a4b-it-8bit,Qwen3\.6-35B-A3B-6bit/);
-  assert.match(legacyProbeSource, /models\.length !== 1/);
-  assert.match(legacyProbeSource, /\/models\/status/);
-  assert.match(legacyProbeSource, /Number\(modelStatus\?\.loaded_count\) !== 1/);
-  assert.match(legacyProbeSource, /loadedModelIds\[0\] !== models\[0\]/);
-  assert.match(legacyProbeSource, /refusing an implicit load or overlapping model memory/);
 });
 
 test("real OMLX spec fails closed unless parent and subagents share one explicit model", () => {

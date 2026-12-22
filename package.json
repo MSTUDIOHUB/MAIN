@@ -41,7 +41,6 @@
     "release:mac:upload": "node scripts/release-local.mjs mac",
     "release:windows:x64": "node scripts/release-local.mjs windows",
     "release:mac": "node scripts/release-mac.mjs",
-    "release:stage": "node scripts/prepare-public-release.mjs",
     "aimax:gateway": "node cloud-gateway/aimax/server.mjs",
     "test:aimax-gateway": "node --test tests/node/aimax-gateway.test.mjs"
   },
