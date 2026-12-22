@@ -286,7 +286,8 @@ test("sidebar Git menu replaces project counts and performs basic Git actions", 
   await expect(menu).toContainText("+12");
   await expect(menu).toContainText("-3");
   await expect(menu).toContainText("未跟踪");
-  await expect(menu).toHaveCSS("border-radius", "14px");
+  await expect(menu).toContainText("E2E Git Workspace");
+  await expect(menu).toHaveCSS("border-radius", "8px");
   await expect(menu).not.toHaveCSS("box-shadow", "none");
   await expect(menu.getByTestId("sidebar-git-summary-button")).toHaveCount(1);
   await expect(menu.getByText("已暂存")).toHaveCount(1);
@@ -374,6 +375,36 @@ test("sidebar Git icon stays transparent across themes and empty commit falls ba
   await page.keyboard.press("Escape");
   await expect(menu).toHaveCount(0);
   await expect(gitButton).toBeFocused();
+});
+
+test("Git summary and expanded actions fit the current theme and viewport", async ({ page }, info) => {
+  await page.goto("/");
+  const trigger = page.getByTestId("sidebar-git-button");
+  const menu = page.getByTestId("sidebar-git-menu");
+  for (const themeMode of ["light", "dark", "black"]) {
+    await page.evaluate(async mode => {
+      const { useAppStore } = await import("/src/store/useAppStore.ts");
+      useAppStore.getState().setConfig({ themeMode: mode });
+    }, themeMode);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", themeMode);
+    await page.setViewportSize({ width: 1120, height: 740 });
+    await trigger.click();
+    await expect(menu.getByTestId("sidebar-git-summary-button")).toContainText("+12");
+    await menu.screenshot({ path: info.outputPath(`git-${themeMode}.png`), animations: "disabled" });
+    await menu.getByRole("button", { name: "提交", exact: true }).click();
+    await expect(menu.getByRole("textbox")).toBeFocused();
+    await page.setViewportSize({ width: 740, height: 395 });
+    await expect(menu).toBeInViewport({ ratio: 1 });
+    await menu.getByRole("button", { name: "创建分支" }).scrollIntoViewIfNeeded();
+    await expect(menu.getByRole("button", { name: "创建分支" })).toBeInViewport();
+    for (const section of await menu.locator(".git-popover-body > section").all()) {
+      expect(await section.evaluate(node => node.scrollHeight - node.clientHeight)).toBeLessThanOrEqual(1);
+    }
+    expect(await menu.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+    await menu.screenshot({ path: info.outputPath(`git-short-${themeMode}.png`), animations: "disabled" });
+    await page.keyboard.press("Escape");
+    await expect(trigger).toBeFocused();
+  }
 });
 
 test("sidebar Git icon appears dynamically when a plain workspace becomes a Git repo on window focus", async ({ page }) => {

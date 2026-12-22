@@ -1302,7 +1302,7 @@ test("standalone command receipts advance the linked checklist in all themes wit
 });
 
 async function enableFullAccess(page: Page) {
-  await page.getByTestId("composer-permissions-trigger").click();
+  await page.getByTestId("composer-auto-review-toggle").click();
   page.once("dialog", dialog => dialog.accept());
   await page.getByTestId("composer-permissions-full").click();
   await expect(page.getByTestId("composer-auto-review-toggle")).toHaveText("完全访问");
@@ -1427,16 +1427,15 @@ test("a global chat request cannot gain Full Access from a permission change dur
 for (const entry of ["workspace", "global chat"] as const) {
   test(`Full Access in ${entry} permits external cache inspection and requires separate approval for each removal`, async ({ page }) => {
     await mountPlanTransport(page, "workspace");
-    const trigger = page.getByTestId("composer-permissions-trigger");
+    const shield = page.getByTestId("composer-auto-review-toggle");
     const globalChat = entry === "global chat";
     const workspace = globalChat ? globalChatRoot : "/tmp/e2e-capsule-live-plan";
     if (globalChat) {
       await page.getByTitle("新建聊天", { exact: true }).click();
-      await expect(trigger).toHaveAttribute("aria-label", "会话权限 · 默认");
+      await expect(shield).toHaveAttribute("aria-label", "会话权限 · 默认");
     }
     const { cache, calls, call, listCacheDirectory } = await mockCacheTools(page);
     const command = `du -sk ${cache}`;
-    const shield = page.getByTestId("composer-auto-review-toggle");
     await enableFullAccess(page);
 
     const composer = page.getByTestId("composer-textarea");

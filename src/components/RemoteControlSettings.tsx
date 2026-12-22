@@ -3,7 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { IconCopy, IconRefresh, IconShield } from "./Icons";
 import ToggleSwitch from "./ToggleSwitch";
-import { REMOTE_RELAY_URL_EXAMPLE } from "../lib/remoteControl/protocol";
+import RelaySetupGuide from "./RelaySetupGuide";
+import RelayDeployment from "./RelayDeployment";
 import "./RemoteControlSettings.css";
 
 interface RemotePushConfig {
@@ -25,7 +26,7 @@ interface PairedPhoneMeta {
   lanDirect?: boolean;
 }
 
-interface RemoteStateView {
+export interface RemoteStateView {
   enabled: boolean;
   lan?: { origin: string; fingerprint: string } | null;
   relayUrl: string;
@@ -114,6 +115,22 @@ function errorText(error: unknown) {
 interface RelayStatus {
   origin: string;
   registrationMode: "open" | "invite" | "closed";
+}
+
+// Newly published workers.dev routes can take a moment to propagate. Only
+// repeat anonymous checks, never the publish, enable or pairing operations.
+async function probeRelay(relayUrl: string, published: boolean, mounted: () => boolean) {
+  const started = Date.now();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await invoke<RelayStatus>("remote_control_probe_relay", { relayUrl });
+    } catch (error) {
+      if (!published || attempt >= 3 || Date.now() - started >= 12_000 ||
+          !/^relay_(dns|network|http_(404|5\d\d))$/.test(errorText(error))) throw error;
+      await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** attempt));
+      if (!mounted()) throw error;
+    }
+  }
 }
 
 function lanHelp(error: unknown, en: boolean) {
@@ -330,24 +347,33 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
     return () => clearTimeout(timer);
   }, [waitingFor, isEn]);
 
-  function connectAndPair() {
-    if (!state || disabled || !relay.trim() || waitingFor) return;
+  function connectAndPair(published?: RemoteStateView) {
+    const current = published ?? state;
+    const relayUrl = published?.relayUrl ?? relay.trim();
+    if (!current || disabled || !relayUrl || waitingFor) return;
+    if (published) {
+      setState(published);
+      setRelayDraft(null);
+      setInviteDraft("");
+      setInviteOrigin("");
+    }
     setChecking(true);
     void runAction("relay", async () => {
       try {
-        const status = await invoke<RelayStatus>("remote_control_probe_relay", { relayUrl: relay.trim() });
+        const status = await probeRelay(relayUrl, !!published, () => mounted.current);
         if (!mounted.current) return;
         if (!status?.origin || !["open", "invite", "closed"].includes(status.registrationMode)) throw new Error("not_main_relay");
         if (status.registrationMode === "closed") throw new Error("registration_closed");
         const { origin } = status;
-        const same = origin === state.relayUrl;
-        const invite = status.registrationMode === "invite" && (same || inviteOrigin === origin) ? inviteDraft.trim() : "";
-        if (status.registrationMode === "invite" && !invite && (!same || !state.hasInviteCode || state.statusMessage?.startsWith("invalid_invite_code"))) {
+        const same = origin === current.relayUrl;
+        if (published && (!same || status.registrationMode !== "invite")) throw new Error("not_main_relay");
+        const invite = !published && status.registrationMode === "invite" && (same || inviteOrigin === origin) ? inviteDraft.trim() : "";
+        if (status.registrationMode === "invite" && !invite && (!same || !current.hasInviteCode || current.statusMessage?.startsWith("invalid_invite_code"))) {
           setInviteOrigin(origin);
           setRelayDraft(origin);
           return;
         }
-        if (state.relayUrl && !same && state.enabled && state.pairedPhones.some(p => !p.revoked) &&
+        if (current.relayUrl && !same && current.enabled && current.pairedPhones.some(p => !p.revoked) &&
             !window.confirm(isEn ? "Switch relays? This disconnects phones on the previous relay." : "更换中继会断开原中继上的手机，确认切换？")) return;
         setChecking(false);
         const next = await invoke<RemoteStateView>("remote_control_update_config", {
@@ -360,6 +386,9 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
         setState(next);
         setWaitingFor(origin);
       } catch (err) {
+        if (published) throw new Error(isEn
+          ? "Published. MAIN could not verify the connection. Wait a moment and connect again without redeploying."
+          : "已发布，暂时无法验证连接。请稍后点击「连接并生成二维码」，无需重新部署。");
         throw new Error(relayHelp(errorText(err), isEn));
       }
     }).finally(() => setChecking(false));
@@ -558,22 +587,29 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
             ? "Use only trusted Wi-Fi. On your phone, trust this computer’s self-signed HTTPS certificate only if its full SHA-256 fingerprint matches. If you cannot verify or trust it, stop LAN access and use the cloud relay."
             : "仅在可信 Wi-Fi 下使用。首次扫码时，在手机的证书详情中核对完整指纹，完全一致才可信任本机自签 HTTPS 证书。无法核对或信任时，请关闭直连并改用云中继。"}</p>
         </div>}
-        {showSetup && <form className="settings-block" onSubmit={e => { e.preventDefault(); connectAndPair(); }}>
-          <label className="settings-label" htmlFor="remote-relay">{isEn ? "Relay URL" : "中继服务器地址"}</label>
+        {showSetup && <div className="settings-block">
+          <div className="settings-actions justify-between">
+            <label className="settings-label" htmlFor="remote-relay">{isEn ? "Relay URL" : "中继服务器地址"}</label>
+            <RelaySetupGuide isEn={isEn} />
+          </div>
           <div className="settings-actions remote-fields">
-            <input id="remote-relay" className="settings-field" type="url" autoComplete="off" required spellCheck={false}
-              value={relay} disabled={disabled} placeholder={REMOTE_RELAY_URL_EXAMPLE}
-              onChange={e => { setRelayDraft(e.target.value); setInviteOrigin(""); setInviteDraft(""); setFeedback(null); }} />
-            {requestInvite && <>
-              <label htmlFor="remote-invite" className="settings-label">{isEn ? "Invite code" : "邀请码"}</label>
-              <input id="remote-invite" type="password" autoComplete="off" required value={inviteDraft} disabled={disabled}
-                className="settings-field" onChange={e => setInviteDraft(e.target.value)}
-                placeholder={isEn ? "From the relay administrator" : "请填写中继管理员提供的邀请码"} />
-            </>}
-            <button type="submit" className="settings-button is-primary" disabled={disabled || !relay.trim() || (!!requestInvite && !inviteDraft.trim())}>
-              {checking ? (isEn ? "Checking relay…" : "检查中继…") : waitingFor ? (isEn ? "Connecting…" : "正在连接…")
-                : (isEn ? "Connect & generate QR code" : "连接并生成二维码")}
-            </button>
+            <form id="relay-connect" onSubmit={e => { e.preventDefault(); connectAndPair(); }}>
+              <input id="remote-relay" className="settings-field" type="url" autoComplete="off" required spellCheck={false}
+                value={relay} disabled={disabled}
+                onChange={e => { setRelayDraft(e.target.value); setInviteOrigin(""); setInviteDraft(""); setFeedback(null); }} />
+              {requestInvite && <>
+                <label htmlFor="remote-invite" className="settings-label">{isEn ? "Invite code" : "邀请码"}</label>
+                <input id="remote-invite" type="password" autoComplete="off" required value={inviteDraft} disabled={disabled}
+                  className="settings-field" onChange={e => setInviteDraft(e.target.value)}
+                  placeholder={isEn ? "From the relay administrator" : "请填写中继管理员提供的邀请码"} />
+              </>}
+              <button type="submit" className="settings-button is-primary" disabled={disabled || !relay.trim() || (!!requestInvite && !inviteDraft.trim())}>
+                {checking ? (isEn ? "Checking relay…" : "检查中继…") : waitingFor ? (isEn ? "Connecting…" : "正在连接…")
+                  : (isEn ? "Connect & generate QR code" : "连接并生成二维码")}
+              </button>
+            </form>
+            {!state.enabled && !requestInvite && <RelayDeployment address={relay} disabled={disabled}
+              isEn={isEn} onPublished={connectAndPair} />}
             {relayDraft !== null && !!state.relayUrl && <button type="button" className="settings-button" disabled={disabled}
               onClick={() => { setRelayDraft(null); setInviteDraft(""); setInviteOrigin(""); setFeedback(null); }}>
               {isEn ? "Cancel" : "取消"}
@@ -581,7 +617,7 @@ export function RemoteControlSettings({ language }: { language: "zh" | "en" }) {
           </div>
           {requestInvite && <p className="settings-help" role="status">{isEn ? "This relay requires an invite code on the computer only." : "此中继需要邀请码，只需在电脑上填写。"}</p>}
           {notice("relay")}
-        </form>}
+        </div>}
       </div>
 
       {(!firstPair || connected || removed || !!state?.pairingError || feedback?.area === "pairing") && <section className="settings-group">

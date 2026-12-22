@@ -75,7 +75,7 @@ interface ComposerProps {
   request: Request;
 }
 
-type Popup = "attachments" | "engine" | "mode" | "help" | "usage";
+type Popup = "permissions" | "attachments" | "engine" | "mode" | "help" | "usage";
 
 // Measure the space left by the current run actions and optional usage ring.
 // Secondary tools move into + when the chat column narrows, including on folds.
@@ -104,7 +104,7 @@ function useToolbar(hasUsage: boolean) {
     observer.observe(buttons);
     return () => { observer.disconnect(); cancelAnimationFrame(frame); };
   }, [hasUsage]);
-  return { toolbar, actions, showEngine: slots >= 6, showHelp: slots >= 7 };
+  return { toolbar, actions, showEngine: slots >= 5, showHelp: slots >= 6 };
 }
 
 function resizeTextarea(input: HTMLTextAreaElement) {
@@ -363,7 +363,7 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
             </div>
             <p><IconPlus className="icon" />{zh ? "添加图片，也可以直接粘贴。" : "Attach images or paste them into your message."}</p>
             {project && <>
-              <p><IconNote className="icon" />{zh ? "点计划模式、输入 /计划 或按 Shift + Tab，先审阅计划再执行。" : "Tap Plan mode, use /plan or press Shift + Tab to review a plan before execution."}</p>
+              <p><IconNote className="icon" />{zh ? "输入 /计划 或按 Shift + Tab 起草计划。生成后，点顶部「计划」查看详情。" : "Use /plan or Shift + Tab to draft a plan. Open Plan in the title bar to see it."}</p>
               <p><IconSubagent className="icon" />{zh ? "联网搜索和优先协作会保留在当前会话，供后续发送和排队使用。引导只发送文字。" : "Web search and delegation stay selected in this session for new and queued messages. Guidance sends text only."}</p>
               <p><IconAt className="icon" />{zh ? "输入 @ 引用项目文件，输入 # 引用知识库。" : "Type @ to reference project files or # to select a knowledge base."}</p>
             </>}
@@ -376,10 +376,6 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
               {...iconLabel(project ? (zh ? "附加文件" : "Attach file") : imageTitle)}
               aria-expanded={project ? popup === "attachments" : undefined}
               onClick={project ? () => toggle("attachments") : pickImage}><IconPlus className="icon" /></button>
-            {project && <button className="panel-tab-icon-button" data-testid="composer-plan-toggle"
-              disabled={!sessionTarget} aria-pressed={intent === "plan"} {...iconLabel(zh ? "计划模式" : "Plan mode")}
-              onClick={() => selectMode(intent === "plan" ? undefined : "plan")}>
-              <IconNote className="icon" /></button>}
             <button className="panel-tab-icon-button" data-testid="composer-web-search-toggle"
               disabled={!sessionTarget} aria-pressed={!!draft.webSearchEnabled} {...iconLabel(zh ? "联网搜索" : "Search web")}
               onClick={() => { setPopup(undefined); edit({ webSearchEnabled: !draft.webSearchEnabled, preferencesEdited: true }); }}>
@@ -388,7 +384,9 @@ export function Composer({ snapshot, values, openFiles, openKnowledge, disabled,
               disabled={!sessionTarget} aria-pressed={!!draft.preferSubagents} {...iconLabel(zh ? "优先协作" : "Delegate")}
               onClick={() => { setPopup(undefined); edit({ preferSubagents: !draft.preferSubagents, preferencesEdited: true }); }}>
               <IconSubagent className="icon" /></button>}
-            <AutoReviewButton snapshot={snapshot} disabled={disabled} send={send} />
+            <AutoReviewButton snapshot={snapshot} disabled={disabled} send={send}
+              open={popup === "permissions"}
+              onOpenChange={open => open ? toggle("permissions") : setPopup(previous => previous === "permissions" ? undefined : previous)} />
             {showEngine && engine.trigger}
             {(!project || showHelp) && <button className="panel-tab-icon-button" data-testid="composer-help-button" {...iconLabel(helpTitle)}
               aria-expanded={popup === "help"} aria-controls="main-onboarding-panel" onClick={() => toggle("help")}>

@@ -238,6 +238,7 @@ test("composer explicitly queues additional durable Turns while a run is active 
 
   page.once("dialog", (dialog) => dialog.accept());
   await autoReviewToggle.click();
+  await page.getByTestId("composer-permissions-auto").click();
   await expect
     .poll(async () => page.evaluate(() => Boolean((window as any).__CODELY_E2E__?.getSnapshot?.().autoApproveTools)))
     .toBe(true);
@@ -390,6 +391,7 @@ test("composer subagent preference toggle activates after the current run stops"
   await expect(page.getByTestId("composer-subagent-preference-status")).toContainText("协作已开启");
   const autoReviewToggle = page.getByTestId("composer-auto-review-toggle");
   await autoReviewToggle.click();
+  await page.getByTestId("composer-permissions-auto").click();
   await expect(autoReviewToggle).toHaveAttribute("aria-pressed", "true");
   await expect
     .poll(async () => page.evaluate(() => Boolean((window as any).__CODELY_E2E__?.getSnapshot?.().preferSubagents)))

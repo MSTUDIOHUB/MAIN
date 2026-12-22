@@ -37,6 +37,17 @@ export function useComposerPicker(
   const [loaded, setLoaded] = useState<{ entries: Choice[]; error?: string }>();
   const [index, setIndex] = useState(0);
   const list = useRef<HTMLDivElement>(null);
+  // Restore the caret as the controlled value commits. A deferred frame may
+  // run after the user has already selected text for their next edit.
+  const pendingCaret = useRef<{ field: HTMLTextAreaElement; value: string; offset: number } | null>(null);
+  useLayoutEffect(() => {
+    const pending = pendingCaret.current;
+    if (!pending) return;
+    pendingCaret.current = null;
+    if (input.current === pending.field && pending.field.value === pending.value) {
+      pending.field.setSelectionRange(pending.offset, pending.offset);
+    }
+  });
   const token = trigger?.token;
   const plan = getMainIntentShortcuts(language).find(s => s.intent === "plan");
   const query = trigger?.query.toLowerCase() ?? "";
@@ -116,11 +127,9 @@ export function useComposerPicker(
       ? applyKnowledgePickerSelection(field.value, end, { anchor: start, query: trigger.query })?.value
       : field.value.slice(0, start) + replacement + field.value.slice(end);
     if (nextValue === undefined) return;
+    pendingCaret.current = { field, value: nextValue, offset: caret };
     onSelect(action, nextValue);
     field.focus();
-    requestAnimationFrame(() => {
-      if (input.current === field && field.value === nextValue) field.setSelectionRange(caret, caret);
-    });
   }
 
   function keyDown(event: KeyboardEvent<HTMLTextAreaElement>) {

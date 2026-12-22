@@ -14965,6 +14965,7 @@ pub fn run() {
             remote_control::lan::remote_control_lan_start,
             remote_control::lan::remote_control_lan_stop,
             remote_control::remote_probe::remote_control_probe_relay,
+            remote_control::deploy::remote_control_deploy_relay,
             remote_control::remote_control_update_config,
             remote_control::remote_control_start_if_enabled,
             remote_control::remote_control_create_pairing,

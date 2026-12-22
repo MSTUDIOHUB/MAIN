@@ -195,7 +195,7 @@ function Workspace({ remote, snapshot, panels, showConnections }: { showConnecti
   const toggleSearch = () => setSearch(searching ? undefined : { key, text: "" });
   const title = [...tools, ...sidebarTools].find(t => t[0] === tab)?.[zh ? 1 : 2];
   const selectDiff = (id: number) => { setDiff(id); open("diff"); };
-  const showPlan = req?.kind === "plan_review" || !!snapshot.planArtifacts.length;
+  const showPlan = !!target && (req?.kind === "plan_review" || snapshot.planArtifacts.length > 0);
   const pendingButton = !panels.chat && req?.status === "pending" &&
     <button className="pending-button" {...iconLabel(zh ? "返回待确认的对话" : "Review pending request")}
       onClick={() => panels.choose("chat")}><IconShield className="icon" /></button>;

@@ -41,6 +41,8 @@ pub(crate) mod lan;
 #[path = "remote_lan_server.rs"]
 mod lan_server;
 
+#[path = "remote_deploy.rs"]
+pub(crate) mod deploy;
 #[path = "remote_probe.rs"]
 pub(crate) mod remote_probe;
 
@@ -175,6 +177,8 @@ impl Default for PersistedRemoteState {
 struct RelayCredentials {
     desktop_token: String,
     invite_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_deployment: Option<deploy::Pending>,
 }
 
 impl Drop for RelayCredentials {
@@ -218,6 +222,7 @@ impl RemoteSecrets {
                     existing
                 },
                 invite_code: std::mem::take(&mut self.invite_code),
+                pending_deployment: None,
             },
         );
         true
@@ -241,6 +246,7 @@ impl RemoteSecrets {
             RelayCredentials {
                 desktop_token: random_b64url(32),
                 invite_code: String::new(),
+                pending_deployment: None,
             }
         });
         let replacement = if clear {
@@ -252,6 +258,7 @@ impl RemoteSecrets {
             if credentials.invite_code != value {
                 credentials.invite_code.zeroize();
                 credentials.invite_code = value.to_owned();
+                credentials.pending_deployment = None;
                 changed = true;
             }
         }
@@ -1681,6 +1688,7 @@ impl InnerState {
 #[derive(Default)]
 pub struct RemoteControlManager {
     inner: Arc<Mutex<InnerState>>,
+    deployment: tokio::sync::Mutex<()>,
     shutting_down: AtomicBool,
 }
 
@@ -2651,6 +2659,15 @@ pub fn remote_control_update_config(
     manager: State<'_, RemoteControlManager>,
     input: RemoteUpdateConfigInput,
 ) -> Result<RemoteStateView, String> {
+    let _deployment = if input.relay_url.is_some()
+        || input.enabled == Some(true)
+        || input.invite_code.is_some()
+        || input.clear_invite_code.is_some()
+    {
+        Some(manager.deployment.try_lock().map_err(|_| "deploy_busy")?)
+    } else {
+        None
+    };
     let validated_relay = if let Some(raw) = &input.relay_url {
         Some(validate_relay_http_url(raw)?)
     } else {
@@ -2774,7 +2791,7 @@ pub fn remote_control_update_config(
 
     if needs_restart {
         manager.restart_worker_if_needed(app.clone());
-        return remote_control_get_state(app, manager);
+        return remote_control_get_state(app, manager.clone());
     }
     Ok(view)
 }

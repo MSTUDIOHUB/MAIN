@@ -484,7 +484,7 @@ export default function AppearanceThemeSettings({
   return (
     <>
       <section className="settings-group">
-        <h4 className="settings-heading">{t.themeMode}</h4>
+        <h4 className="settings-heading">{language === "en" ? "Display and typography" : "显示与排版"}</h4>
         <div className="settings-card">
           <div className="settings-row is-responsive">
             <span id="settings-theme-mode" className="settings-label">

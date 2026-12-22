@@ -5519,6 +5519,7 @@ for (const model of models) {
       const reviewToggle = page.getByTestId("composer-auto-review-toggle");
       await expect(reviewToggle).toHaveAttribute("aria-pressed", "true");
       await reviewToggle.click();
+      await page.getByTestId("composer-permissions-default").click();
       await expect(reviewToggle).toHaveAttribute("aria-pressed", "false");
       for (const [index, prompt] of prompts.entries()) {
         const previousTurnId = records.at(-1)?.snapshot?.currentTurnId || null;
@@ -5529,6 +5530,7 @@ for (const model of models) {
             await dialog.accept();
           });
           await reviewToggle.click();
+          await page.getByTestId("composer-permissions-auto").click();
           await expect(reviewToggle).toHaveAttribute("aria-pressed", "true");
         }
         await expect(reviewToggle).toHaveAttribute("aria-pressed", String(index >= 3));

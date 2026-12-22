@@ -34,5 +34,15 @@ export default defineConfig({
   build: {
     outDir: path.resolve(__dirname, "../cloud-gateway/remote-relay/public"),
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        // Keep chunk names compatible with the LAN and relay asset allowlists.
+        chunkFileNames: chunk => "assets/" + chunk.name.replace(/[^\w-]/g, "-") + "-[hash].js",
+        manualChunks(id) {
+          // Reuse the React runtime across mobile UI updates.
+          if (/\/node_modules\/(react|react-dom|scheduler)\//.test(id.replace(/\\/g, "/"))) return "react";
+        },
+      },
+    },
   },
 });

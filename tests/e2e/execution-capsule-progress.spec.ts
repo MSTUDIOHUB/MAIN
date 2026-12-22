@@ -803,6 +803,7 @@ for (const risk of ["destructive", "explicit-command"] as const) {
       await expect(page.getByTestId("action-card-review-reason")).toContainText("需要单独批准");
     }
     await toggle.click();
+    await page.getByTestId("composer-permissions-auto").click();
     await expect(toggle).toHaveAttribute("aria-pressed", "true");
     await expect(card).toBeVisible();
     await expect(page.getByTestId("execution-capsule-tool-approve-session")).toHaveCount(0);

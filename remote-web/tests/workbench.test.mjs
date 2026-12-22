@@ -190,6 +190,9 @@ test("project names only toggle their own sessions across navigation, reordering
   await group("聊天", false);
   await group("Delta", true);
   await expect(button("跨项目检查")).toHaveAttribute("aria-current", "true");
+  await expect(button("Delta")).toHaveAttribute("aria-current", "true");
+  await expect(button("Delta")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(sidebar.locator(".session-row[data-active=true]")).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   await button("Orbit").click();
   await expect(button("测试")).toBeVisible();
   await group("Luna", false);
@@ -800,6 +803,8 @@ test("a save receipt advances the board revision without discarding new edits, a
 test("turn headers, subagent activity and saved plans follow desktop deltas on narrow screens", async t => {
   const page = await connect(t);
   const button = name => page.getByRole("button", { name, exact: true });
+  const plan = page.locator(".chat-head").getByTestId("top-plan-panel-button");
+  await expect(plan).toHaveCount(0);
   const turnId = "turn-a";
   const turnDisplay = { turnId, status: "executing", statusLabel: "正在执行", title: "构建并验证第一阶段",
     webSearchEnabled: true, collaborationPreferred: true, subagents: { created: 2, closed: 1, active: 1,
@@ -826,15 +831,16 @@ test("turn headers, subagent activity and saved plans follow desktop deltas on n
     await button("关闭").click();
     await button("收起侧栏").click();
     await expect(notice).toBeInViewport();
-    await expect(button("计划模式")).toBeInViewport();
-    await expect(button("计划")).toBeInViewport();
+    await expect(page.getByTestId("composer-plan-toggle")).toHaveCount(0);
+    await expect(page.locator(".composer").getByRole("button", { name: "计划", exact: true })).toHaveCount(0);
+    await expect(plan.locator("span")).toBeInViewport();
     assert.ok(await page.locator(".chat-head, .timeline, .composer").evaluateAll(nodes =>
       nodes.every(el => el.scrollWidth <= el.clientWidth)));
     if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) {
       await page.screenshot({ path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "agents-" + theme + ".png" });
     }
   }
-  await button("计划").click();
+  await plan.click();
   await expect(page.locator(".tools-pane")).toContainText("检查依赖，再构建应用。");
   await button("关闭右侧面板").click();
   await notice.getByRole("button").click();
@@ -1025,11 +1031,16 @@ test("the shield uses the selected session and confirmed host state, pending act
     type: "delta", baseSeq: 1, seq: 2, autoReview: { enabled: false, locked: false },
   }));
   await expect(shield).toBeEnabled();
-  page.once("dialog", dialog => dialog.dismiss());
+  const auto = page.getByTestId("composer-permissions-auto");
   await shield.click();
+  await expect(page.getByTestId("composer-permissions-full")).toBeDisabled();
   assert.ok(!await page.evaluate(() => window.fixture.frames.some(f => f.type === "set_auto_review")));
-  page.once("dialog", dialog => dialog.accept());
+  page.once("dialog", dialog => dialog.dismiss());
+  await auto.click();
+  assert.ok(!await page.evaluate(() => window.fixture.frames.some(f => f.type === "set_auto_review")));
   await shield.click();
+  page.once("dialog", dialog => dialog.accept());
+  await auto.click();
   await page.waitForFunction(() => window.fixture.frames.some(f => f.type === "set_auto_review"));
   await expect(shield).toHaveAttribute("aria-pressed", "false");
   const command = await page.evaluate(() => window.fixture.frames.find(f => f.type === "set_auto_review"));

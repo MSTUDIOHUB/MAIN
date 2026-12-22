@@ -11,7 +11,7 @@ test("conversation width follows the chat pane and remembers the reader's choice
   const width = async (element: typeof chat) => (await element.boundingBox())!.width;
   const openSettings = async () => {
     await page.getByTestId("model-settings-button").click();
-    await page.getByTestId("settings-tab-general").click();
+    await page.getByTestId("settings-tab-appearance").click();
   };
   await expect(history).toBeVisible();
   const initialWidth = await width(history);

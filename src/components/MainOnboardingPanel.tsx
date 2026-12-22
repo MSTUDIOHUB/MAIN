@@ -96,7 +96,7 @@ export default function MainOnboardingPanel({
           {
             label: "Controls",
             title: "Auto Review & Collaboration",
-            description: "The shield toggles Auto Review. Use the arrow beside it to enable Full Access to files on your computer in a project or global chat. Collaboration lets MAIN delegate independent work.",
+            description: "In project sessions and global chat, open the shield menu to choose Default, Auto Review or Full Access. Collaboration lets MAIN delegate independent work.",
           },
         ],
       }
@@ -133,7 +133,7 @@ export default function MainOnboardingPanel({
           {
             label: "控制",
             title: "自动审查与协作",
-            description: "点击盾牌切换自动审查。项目会话和全局聊天都可点盾牌旁的箭头，选择“完全访问”来读写电脑上的文件。协作按钮允许 MAIN 将独立任务交给子智能体。",
+            description: "在项目会话和全局聊天中，点击盾牌可选择“默认”“自动审查”或“完全访问”。协作按钮允许 MAIN 将独立任务交给子智能体。",
           },
         ],
       };

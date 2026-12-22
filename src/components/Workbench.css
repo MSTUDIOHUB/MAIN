@@ -3,9 +3,6 @@
   border-radius: 9px;
   padding-block: 6px;
 }
-[data-workbench-surface="main"] [data-testid="sidebar-workspace-row"][data-active="true"] {
-  background: transparent;
-}
 [data-workbench-surface="main"] .sidebar-label { font-weight: 560; }
 [data-workbench-surface="main"] [data-testid^="session-item-"] {
   min-height: 34px;

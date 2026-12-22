@@ -23,6 +23,7 @@ pub fn remote_control_lan_start(
     manager: State<'_, RemoteControlManager>,
     ip: String,
 ) -> Result<RemoteStateView, String> {
+    let _deployment = manager.deployment.try_lock().map_err(|_| "deploy_busy")?;
     let mut inner = manager.inner.lock().map_err(|_| "lan_unavailable")?;
     RemoteControlManager::ensure_loaded(&mut inner, &app)?;
     if lan_asset("/").is_none() {

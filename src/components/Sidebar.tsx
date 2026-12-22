@@ -40,6 +40,9 @@ import {
 } from "../lib/sidebarLayout";
 import "./SidebarGitMenu.css";
 
+const sidebarMenuSurface = "fixed z-[1000] rounded-lg border border-[var(--surface-border)] bg-[var(--surface-elevated)] p-1 text-[var(--surface-text)] shadow-lg";
+const sidebarMenuItem = "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] hover:bg-[var(--surface-3)] focus-visible:bg-[var(--surface-3)] focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent";
+
 interface GitMenuState {
   workspacePath: string;
   top: number;
@@ -695,7 +698,7 @@ export default function Sidebar({
         unstaged: "未暂存",
         conflicts: "冲突",
         untracked: "未跟踪",
-        clean: "干净",
+        clean: "无更改",
         commit: "提交",
         push: "推送",
         createBranch: "创建分支",
@@ -795,6 +798,7 @@ export default function Sidebar({
       return;
     }
 
+    setGitMenuCachedTime(null);
     setGitMenu(buildGitMenuPlacement(event.currentTarget.getBoundingClientRect(), workspacePath));
     setGitActionMode(null);
     setGitFeedback(null);
@@ -1425,9 +1429,7 @@ export default function Sidebar({
                       <div
                         data-testid="sidebar-workspace-row"
                         data-active={isActiveWorkspace}
-                        className={`group flex w-full items-center gap-2 rounded-md px-2 py-2 transition-colors ${
-                          isActiveWorkspace ? "bg-[#18181b]" : "hover:bg-[#18181b]"
-                        }`}
+                        className="group flex w-full items-center gap-2 rounded-md px-2 py-2 transition-colors hover:bg-[var(--surface-3)]"
                       >
                         <button
                           type="button"
@@ -1637,7 +1639,6 @@ export default function Sidebar({
             ? Math.max(margin, rect.top - estimatedHeight - gap)
             : Math.max(margin, rect.bottom + gap);
         }
-        const itemClass = "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] hover:bg-[var(--surface-3)] focus-visible:bg-[var(--surface-3)] focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent";
         const currentMenu = sessionMenu;
         const closeAndRun = (action: () => void, restoreFocus = true) => {
           setSessionMenu(null);
@@ -1652,7 +1653,7 @@ export default function Sidebar({
             data-testid="sidebar-session-menu"
             role="menu"
             aria-label={menuTitle}
-            className="fixed z-[1000] rounded-lg border border-[var(--surface-border)] bg-[var(--surface-elevated)] p-1 text-[var(--surface-text)] shadow-lg"
+            className={sidebarMenuSurface}
             style={{ width: estimatedWidth, left, top }}
             onClick={(event) => event.stopPropagation()}
             onKeyDown={(event) => {
@@ -1685,7 +1686,7 @@ export default function Sidebar({
               data-testid={`session-fork-${menuSession.id}`}
               disabled={!canFork || isForkingSession}
               title={!canFork ? noCompletedTurnsLabel : undefined}
-              className={itemClass}
+              className={sidebarMenuItem}
               onClick={() => closeAndRun(() => onForkSession?.(currentMenu.scopeKey, menuSession.id))}
             >
               <IconFork aria-hidden="true" className="h-4 w-4 shrink-0" />
@@ -1696,7 +1697,7 @@ export default function Sidebar({
               role="menuitem"
               tabIndex={-1}
               data-testid={`session-rename-${menuSession.id}`}
-              className={itemClass}
+              className={sidebarMenuItem}
               onClick={() => closeAndRun(() => {
                 setRenamingSession({
                   scopeKey: currentMenu.scopeKey,
@@ -1713,7 +1714,7 @@ export default function Sidebar({
               role="menuitem"
               tabIndex={-1}
               data-testid={`session-delete-${menuSession.id}`}
-              className={`${itemClass} sidebar-menu-danger`}
+              className={`${sidebarMenuItem} sidebar-menu-danger`}
               onClick={() => closeAndRun(() => onDeleteSession?.(currentMenu.scopeKey, menuSession.id))}
             >
               <IconTrash aria-hidden="true" className="h-4 w-4 shrink-0" />
@@ -1731,7 +1732,6 @@ export default function Sidebar({
         const width = Math.min(config.language === "en" ? 208 : 184, window.innerWidth - 2 * margin);
         const left = Math.max(margin, Math.min(anchor.right - width, window.innerWidth - width - margin));
         const placeAbove = window.innerHeight - anchor.bottom < 120 && anchor.top > window.innerHeight - anchor.bottom;
-        const itemClass = "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] hover:bg-[var(--surface-3)] focus-visible:bg-[var(--surface-3)] focus-visible:outline-none";
         const select = (action: () => void) => {
           setWorkspaceMenu(null);
           workspaceMenu.trigger.focus({ preventScroll: true });
@@ -1744,7 +1744,7 @@ export default function Sidebar({
             data-testid="sidebar-workspace-menu"
             role="menu"
             aria-label={workspaceMenuEntry.name}
-            className="fixed z-[1000] rounded-lg border border-[var(--surface-border)] bg-[var(--surface-elevated)] p-1 text-[var(--surface-text)] shadow-lg"
+            className={sidebarMenuSurface}
             style={{
               width,
               left,
@@ -1773,19 +1773,19 @@ export default function Sidebar({
               items[nextIndex]?.focus();
             }}
           >
-            <button type="button" role="menuitem" tabIndex={-1} className={itemClass}
+            <button type="button" role="menuitem" tabIndex={-1} className={sidebarMenuItem}
               onClick={() => select(() => onSetWorkspacePinned(workspaceMenuEntry.path, !workspaceMenuEntry.pinned))}>
               <IconPin aria-hidden="true" className="h-4 w-4" />
               {workspaceMenuEntry.pinned
                 ? (config.language === "en" ? "Unpin" : "取消置顶")
                 : (config.language === "en" ? "Pin" : "置顶")}
             </button>
-            <button type="button" role="menuitem" tabIndex={-1} className={itemClass}
+            <button type="button" role="menuitem" tabIndex={-1} className={sidebarMenuItem}
               onClick={() => select(() => onRemoveWorkspaceEntry(workspaceMenuEntry.path))}>
               <IconFolderMinus aria-hidden="true" className="h-4 w-4" />
               {config.language === "en" ? "Remove from Workspace" : "从工作区移除"}
             </button>
-            <button type="button" role="menuitem" tabIndex={-1} className={`${itemClass} sidebar-menu-danger`}
+            <button type="button" role="menuitem" tabIndex={-1} className={`${sidebarMenuItem} sidebar-menu-danger`}
               onClick={() => select(() => onClearWorkspaceSessions(workspaceMenuEntry.path))}>
               <IconTrash aria-hidden="true" className="h-4 w-4" />
               {config.language === "en" ? "Clear All Sessions" : "清空所有会话"}
@@ -1804,7 +1804,12 @@ export default function Sidebar({
         const statusUnavailable = Boolean(
           activeGitStatus?.error || !activeGitStatus?.gitAvailable || !activeGitStatus?.isRepo,
         );
-        const headerStatus = activeGitLoading
+        const projectName = workspaceEntries.find(entry => entry.path === gitMenu.workspacePath)?.name || getWorkspaceName(gitMenu.workspacePath);
+        const refresh = isEn ? "Refresh Git status" : "刷新 Git 状态";
+        const updated = gitMenuCachedTime && !statusUnavailable
+          ? `${isEn ? "Updated" : "更新于"} ${new Date(gitMenuCachedTime).toLocaleTimeString()}`
+          : "";
+        const summaryStatus = activeGitLoading
           ? { tone: "is-accent", label: isEn ? "Loading" : "加载中" }
           : statusUnavailable
             ? { tone: "is-error", label: isEn ? "Unavailable" : "异常" }
@@ -1822,7 +1827,7 @@ export default function Sidebar({
             aria-modal="false"
             aria-label={gitCopy.title}
             data-testid="sidebar-git-menu"
-            className="sidebar-git-popover"
+            className={`${sidebarMenuSurface} sidebar-git-popover`}
             style={{ left: `${gitMenu.left}px`, top: `${gitMenu.top}px`, maxHeight: `${gitMenu.maxHeight}px` }}
             onClick={(event) => event.stopPropagation()}
           >
@@ -1830,23 +1835,23 @@ export default function Sidebar({
               <div className="git-popover-heading">
                 <IconGitBranch className="h-4 w-4 shrink-0 text-[var(--git-accent)]" aria-hidden="true" />
                 <span className="git-popover-title">{gitCopy.title}</span>
-                <span className={`git-popover-status ${headerStatus.tone}`}>{headerStatus.label}</span>
+                <span className="git-popover-project" title={gitMenu.workspacePath}>{projectName}</span>
               </div>
               <div className="git-popover-header-actions">
                 <button
                   type="button"
                   onClick={() => void refreshGitStatus(gitMenu.workspacePath, true)}
                   disabled={activeGitLoading}
-                  className="git-popover-icon-btn"
-                  title={isEn ? "Refresh" : "刷新"}
-                  aria-label={isEn ? "Refresh Git status" : "刷新 Git 状态"}
+                  className={panelIconButtonClass}
+                  title={updated ? `${refresh} · ${updated}` : refresh}
+                  aria-label={refresh}
                 >
                   <IconRefresh className={`h-3.5 w-3.5 ${activeGitLoading ? "animate-spin" : ""}`} aria-hidden="true" />
                 </button>
                 <button
                   type="button"
                   onClick={() => closeGitMenu(true)}
-                  className="git-popover-icon-btn"
+                  className={panelIconButtonClass}
                   title={isEn ? "Close" : "关闭"}
                   aria-label={isEn ? "Close Git menu" : "关闭 Git 菜单"}
                 >
@@ -1856,14 +1861,7 @@ export default function Sidebar({
             </header>
 
             <div className="git-popover-body">
-              {gitMenuCachedTime && (
-                <div className="git-popover-meta-time">
-                  <span>{isEn ? "Updated" : "更新于"} · {new Date(gitMenuCachedTime).toLocaleTimeString()}</span>
-                  <span className="truncate" title={gitMenu.workspacePath}>{getWorkspaceName(gitMenu.workspacePath)}</span>
-                </div>
-              )}
-
-              <section className="git-popover-card" aria-label={gitCopy.branch}>
+              <section className="git-popover-branches" aria-label={gitCopy.branch}>
                 <div className="git-popover-row">
                   <span className="git-popover-row-label">{gitCopy.branch}</span>
                   <span className="git-popover-row-value is-strong">
@@ -1884,20 +1882,14 @@ export default function Sidebar({
                 </div>
               </section>
 
-              <section className="git-popover-card" aria-label={gitCopy.changed}>
+              <section className="git-popover-changes" aria-label={gitCopy.changed}>
                 <button
                   type="button"
                   data-testid="sidebar-git-summary-button"
                   onClick={handleSummaryDiffClick}
                   className="git-popover-summary-btn"
                 >
-                  <div className="min-w-0">
-                    <div className="git-popover-row-label">{gitCopy.changed}</div>
-                    <div className="git-popover-summary-count">
-                      <span>{changedFiles}</span>
-                      <span className="git-popover-summary-unit">{isEn ? "files" : "个文件"}</span>
-                    </div>
-                  </div>
+                  <span className={`git-popover-status ${summaryStatus.tone}`}>{summaryStatus.label}</span>
                   <div className="git-popover-summary-right">
                     <span className="git-popover-diff-stats">
                       <span className="is-added">+{activeGitStatus?.insertions ?? 0}</span>
@@ -1906,7 +1898,7 @@ export default function Sidebar({
                     <IconChevronRight className="git-popover-chevron h-3.5 w-3.5" aria-hidden="true" />
                   </div>
                 </button>
-                <div className="git-popover-section git-popover-metrics">
+                <div className="git-popover-metrics">
                   <div className="git-popover-metric">
                     <span>{gitCopy.staged}</span>
                     <span className="git-popover-metric-val">{activeGitStatus?.stagedFiles ?? 0}</span>
@@ -1947,8 +1939,8 @@ export default function Sidebar({
                 </div>
               )}
 
-              <section className="git-popover-card" aria-label={isEn ? "Actions" : "操作"}>
-                <div className="git-popover-section">
+              <section className="git-popover-actions" aria-label={isEn ? "Actions" : "操作"}>
+                <div>
                   <button
                     type="button"
                     disabled={gitOperationsDisabled || activeGitStatus?.clean || conflictedFiles > 0}
@@ -1957,7 +1949,7 @@ export default function Sidebar({
                       setGitActionMode((mode) => (mode === "commit" ? null : "commit"));
                       setGitFeedback(null);
                     }}
-                    className={`git-popover-action ${gitActionMode === "commit" ? "is-selected" : ""}`}
+                    className={`${sidebarMenuItem} git-popover-action ${gitActionMode === "commit" ? "is-selected" : ""}`}
                   >
                     <span className="git-popover-action-label">
                       <IconGitCommit className="h-4 w-4" aria-hidden="true" />
@@ -1975,7 +1967,8 @@ export default function Sidebar({
                         onKeyDown={handleTextareaKeyDown}
                         rows={3}
                         className="git-popover-field"
-                        placeholder={gitCopy.autoCommitPlaceholder || gitCopy.commitPlaceholder}
+                        aria-label={gitCopy.commitPlaceholder}
+                        placeholder={gitCopy.autoCommitPlaceholder}
                       />
                       <div className="git-popover-form-footer">
                         <button
@@ -2001,12 +1994,12 @@ export default function Sidebar({
                   )}
                 </div>
 
-                <div className="git-popover-section">
+                <div>
                   <button
                     type="button"
                     disabled={gitOperationsDisabled}
                     onClick={handleGitPush}
-                    className="git-popover-action"
+                    className={`${sidebarMenuItem} git-popover-action`}
                   >
                     <span className="git-popover-action-label">
                       <IconGitPush className="h-4 w-4" aria-hidden="true" />
@@ -2015,7 +2008,7 @@ export default function Sidebar({
                   </button>
                 </div>
 
-                <div className="git-popover-section">
+                <div>
                   <button
                     type="button"
                     disabled={gitOperationsDisabled}
@@ -2024,7 +2017,7 @@ export default function Sidebar({
                       setGitActionMode((mode) => (mode === "branch" ? null : "branch"));
                       setGitFeedback(null);
                     }}
-                    className={`git-popover-action ${gitActionMode === "branch" ? "is-selected" : ""}`}
+                    className={`${sidebarMenuItem} git-popover-action ${gitActionMode === "branch" ? "is-selected" : ""}`}
                   >
                     <span className="git-popover-action-label">
                       <IconGitBranch className="h-4 w-4" aria-hidden="true" />
@@ -2039,6 +2032,7 @@ export default function Sidebar({
                         value={gitBranchName}
                         onChange={(event) => setGitBranchName(event.target.value)}
                         className="git-popover-field"
+                        aria-label={gitCopy.createBranch}
                         placeholder={gitCopy.branchPlaceholder}
                       />
                       <div className="git-popover-form-actions justify-end">

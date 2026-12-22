@@ -57,6 +57,18 @@ fn embed_lan_assets() {
     fs::write(out, index).unwrap();
 }
 
+fn embed_relay() {
+    let file = Path::new("../cloud-gateway/remote-relay/dist/embedded.json");
+    let out = Path::new(&env::var_os("OUT_DIR").unwrap()).join("remote_relay.json");
+    println!("cargo:rerun-if-changed={}", file.display());
+    if !file.exists() && tauri_build::is_dev() {
+        fs::write(out, "").unwrap();
+        return;
+    }
+    assert!(!file.parent().unwrap().is_symlink() && !file.is_symlink());
+    fs::copy(file, out).expect("Build the Cloudflare deployment bundle with npm run build:relay");
+}
+
 fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS");
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo target architecture");
@@ -65,5 +77,6 @@ fn main() {
         "MAIN supports macOS on Apple Silicon only."
     );
     embed_lan_assets();
+    embed_relay();
     tauri_build::build()
 }

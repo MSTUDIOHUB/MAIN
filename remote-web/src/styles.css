@@ -48,7 +48,7 @@ button, select {
   overflow-wrap: anywhere;
 }
 button:disabled, select:disabled { opacity: .5; cursor: default; }
-button[aria-pressed=true], button[aria-current=true] {
+button[aria-pressed=true], button[aria-current=true]:not(.project-name) {
   background: var(--accent-soft);
   color: var(--accent-light);
   font-weight: 600;
@@ -241,7 +241,7 @@ summary { cursor: pointer; }
 .tool-strip { margin-left: auto; gap: 0; flex: none; }
 .tool-strip > button:has(span) { width: auto; min-width: 44px; padding-inline: 7px; font-size: 12px; }
 @container (max-width: 355px) {
-  .tool-strip > button > span { display: none; }
+  .tool-strip > button:has(span) .icon { display: none; }
 }
 .tool-strip > button[aria-pressed=true] { color: var(--accent-light); background: var(--accent-soft); }
 .chat-search { padding: 4px 14px; display: flex; align-items: center; gap: 4px; }

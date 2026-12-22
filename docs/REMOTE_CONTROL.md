@@ -17,6 +17,10 @@
 
 ### 云中继
 
+首次自建可点击「Cloudflare 自建指南」。在 Cloudflare 准备 `workers.dev` 子域名和限定到该账户、具有 Workers Scripts 编辑权限的短期 API 令牌。把子域名填入 MAIN，点击「一键部署」，核对完整地址后确认。桌面端会创建新 Worker，上传内置网页和中继，生成并保存专属邀请码。检查通过后自动连接并显示二维码。仅部署时需要令牌，MAIN 不保存令牌，也不把令牌或邀请码交给模型。部署后可撤销令牌。详见[一键部署与手动维护](../cloud-gateway/remote-relay/CLOUDFLARE_SETUP_ZH.md)。
+
+使用已有中继时按以下步骤连接。
+
 1. 选择「云中继」，填入可信的中继地址，点击「连接并生成二维码」。MAIN 会先检测服务器，只有私有中继才需要在电脑端填写邀请码。已连接的电脑可以直接点击「生成配对二维码」。
 2. 用自己的手机相机在五分钟内扫码并打开链接。直接打开中继首页也可查看引导，只有配对链接才包含一次性凭据。使用已有中继无需 Cloudflare 账号、Wrangler 或安装 PWA。推送单独启用。需要自建服务时参见[Cloudflare 中继部署指南](../cloud-gateway/remote-relay/CLOUDFLARE_SETUP_ZH.md)。
 
@@ -32,7 +36,7 @@
 | Git 与撤销 | 查看状态与差异、新建分支、提交全部、推送、撤销有完整文件快照的变更 | 提交和推送分开确认，仓库内容或目标变化时重新核对 |
 | 技能、知识库、主题和语言 | 启停技能、创建与启停知识库、重建索引、引用资料、修改主机主题和语言 | 可能修改全局配置。「连接与通知」里的网页主题仅影响当前浏览器 |
 
-配对不会代替 MAIN 运行中的工具审批、计划批准和问卷回答。输入栏盾牌可为当前会话开启自动审查。已经暂停的请求需要在审批卡片中明确选择，例如「开启自动审查并批准」。桌面控制和破坏性操作仍须逐次审批。网页不提供交互式终端。
+配对不会代替 MAIN 运行中的工具审批、计划批准和问卷回答。点击输入栏的盾牌可选择「默认」或「自动审查」。手机端「完全访问」标为仅限电脑，无法开启，也不会继承电脑的完全访问权限。已经暂停的请求需要在审批卡片中明确选择，例如「开启自动审查并批准」。桌面控制和破坏性操作仍须逐次审批。网页不提供交互式终端。
 
 远控关闭时，正常桌面关闭流程仍然可用。只有开启远控、选择关窗驻留且托盘可用时，才尝试保留后台窗口。
 
@@ -41,7 +45,7 @@
 - 侧栏中点项目名可以展开或收起该项目的会话，点会话名进入对话。点其他项目右侧的箭头可以切换项目并打开完整列表。切换会话、折叠屏幕或收到新消息时，其他项目和聊天分组保持原来的展开状态。
 - 运行时，输入框上方的 Capsule 显示当前活动。点 M 查看本轮最近的模型反馈，点清单图标跟踪任务。可收起为圆形 M，再点恢复。需要审批或回答问题时，操作区会自动展开。
 - 项目会话输入栏的 `<>` 打开「引擎 API」。选择版本后，电脑会按需获取索引，并在当前项目中启用该手册。再次点引擎图标可暂停或恢复。空间不足时入口收进「＋」。要切换自动、计划、对话或执行，点「＋」里的「任务模式」。
-- 输入栏的「计划模式」只作用于下一条指令。单独使用 `/问我`、`/询问` 或 `/grill-me` 先澄清需求，同时选中计划模式才会在访谈后起草计划。审阅时可「批准并执行」或「补充或修改」。填写意见后批准按钮会停用，提交后重新审阅。会话中已保存的计划可从顶部「计划」打开。
+- 从「＋ → 任务模式」选择「计划」，只作用于下一条指令。单独使用 `/问我`、`/询问` 或 `/grill-me` 先澄清需求，同时选中计划模式才会在访谈后起草计划。审阅时可「批准并执行」或「补充或修改」。填写意见后批准按钮会停用，提交后重新审阅。当前会话生成计划后，标题栏会出现「计划」按钮，点击即可查看详情。
 - 网页会在当前页面按会话记住「联网搜索」和「优先协作」开关，发送和排队后继续保留。切换开关只影响后续指令，文字引导不会改变已开始的任务。回合标题旁的图标表示该回合允许联网或已启用优先协作，实际搜索和委派情况以活动记录为准。
 - 展开内屏可同时查看项目、对话和工具。宽度足够时文件与工具分别停靠，可拖动分隔条或用方向键调宽。右栏默认关闭，再点同一图标或点面板的关闭图标即可收起。窄屏使用单面板，在面板中遇到待审批任务可点盾牌回到对话。侧栏的手机图标打开「连接与通知」，可选自动、紧凑多栏或专注布局，默认跟随 MAIN 主题。
 - 「文件」支持代码高亮、Markdown、JSON/JSONC、CSV/TSV 和 SVG，能切换到原文。长文件分段读取，JSON 和 SVG 仅在当前窗口包含完整文件时渲染。PNG、JPEG、GIF、WebP、BMP、ICO、AVIF 和 ICNS 图片限 8 MiB，主机提取 ICNS 内嵌的 PNG，macOS 主机还能转换旧式图标。其他二进制文件请在电脑上打开。
@@ -95,7 +99,9 @@ npm --prefix remote-web run build
 npm --prefix cloud-gateway/remote-relay run typecheck
 npm --prefix cloud-gateway/remote-relay test
 node --test tests/node/remote-control*.test.mjs tests/node/remote-lan*.test.mjs
-npx playwright test tests/e2e/remote-control-lan.spec.ts
+npx playwright test tests/e2e/remote-control-lan.spec.ts tests/e2e/remote-control-onboarding.spec.ts
+npm run build:lan && npm run build:relay
+MAIN_REMOTE_EMBEDDED=1 node --test remote-web/tests/relay-workspace.test.mjs
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib lan_browser_roundtrip -- --ignored
 node --test --test-concurrency=1 remote-web/tests/*.test.mjs
 (cd src-tauri && cargo check --locked && cargo test --locked --lib -- remote_ tests::pty_ tests::parse_git_ tests::git_ terminal_utf8_tests::)
@@ -103,4 +109,4 @@ node --test --test-concurrency=1 remote-web/tests/*.test.mjs
 
 直连联调用一次性测试证书和回环地址运行原生 HTTPS/WSS 服务。Chromium 限定信任测试公钥，验证配对、收发、重连、接管、二维码单次使用和撤销。手机端源码变动后可运行 `npm run build:lan` 再编译 Rust。
 
-云中继双浏览器联调使用本地 Worker、SQLite、加密 WebSocket 和真实桌面 Store。原生文件、Git 与系统存储在该场景中使用测试替身，原生逻辑另用 Rust 测试验证。上线前仍需在打包的 MAIN 和实体设备上验证折叠、软键盘、休眠唤醒、托盘、真实模型及锁屏推送。
+云中继双浏览器联调使用本地 Worker、SQLite、加密 WebSocket 和真实桌面 Store。`MAIN_REMOTE_EMBEDDED=1` 会直接使用[构建脚本](../scripts/build-remote-relay.mjs)生成的内置包。[部署测试](../src-tauri/src/remote_deploy_test.rs)通过回环地址模拟 Cloudflare，检查账户、凭据、分批上传、发布及中断恢复，不操作真实账户。原生文件、Git 与系统存储在该场景中使用测试替身，原生逻辑另用 Rust 测试验证。上线前仍需在打包的 MAIN 和实体设备上验证折叠、软键盘、休眠唤醒、托盘、真实模型及锁屏推送。

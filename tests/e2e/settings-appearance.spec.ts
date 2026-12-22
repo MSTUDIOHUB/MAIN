@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { installCapsuleFixtureStartup } from "./capsuleFixtureStartup";
 
-const tabs = ["general", "local", "cloud", "context", "unity", "mcp", "im", "remote", "data", "debug", "about"];
+const tabs = ["general", "appearance", "local", "cloud", "context", "unity", "mcp", "im", "remote", "data", "debug", "about"];
 type Theme = "light" | "dark" | "black";
 
 async function openSettings(page: Page, themeMode: Theme, language: "zh" | "en" = "zh") {

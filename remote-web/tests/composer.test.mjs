@@ -98,6 +98,27 @@ async function open(t, hasTouch = true) {
   return { page, input, button: name => page.getByRole("button", { name, exact: true }) };
 }
 
+test("accepting a reference does not move a new selection on the next frame", async t => {
+  const { page, input, button } = await open(t);
+  await input.fill("参考 #");
+  await expect(page.getByRole("option", { name: "项目规范" })).toBeVisible();
+  // The user's next select-all can land between committing the picker choice
+  // and the next paint. It must still replace the entire draft when typing /.
+  const selection = await input.evaluate(async field => {
+    const selected = new Promise(resolve => requestAnimationFrame(() => {
+      field.select();
+      requestAnimationFrame(() => resolve([field.selectionStart, field.selectionEnd]));
+    }));
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    return selected;
+  });
+  await expect(button("移除知识库 项目规范")).toBeVisible();
+  await expect(input).toHaveValue("参考 ");
+  assert.deepEqual(selection, [0, 3]);
+  await input.press("/");
+  await expect(input).toHaveValue("/");
+});
+
 test("references and /plan are consumed on receipt while search and delegation stay selected in this session", async t => {
   const { page, input, button } = await open(t);
   await input.fill("参考 @");
@@ -148,19 +169,65 @@ test("references and /plan are consumed on receipt while search and delegation s
   for (const name of ["联网搜索", "优先协作"]) await expect(button(name)).toHaveAttribute("aria-pressed", "false");
 });
 
-test("the Plan shortcut requests one review and remains distinct from an interview", async t => {
+test("the single shield opens a permission menu without granting access and follows the active session", async t => {
+  const { page, input, button } = await open(t);
+  const shield = page.getByTestId("composer-auto-review-toggle");
+  const menu = page.getByRole("dialog", { name: "会话权限" });
+  await input.fill("保留草稿");
+  for (const [theme, width] of [["light", 390], ["dark", 360], ["black", 320]]) {
+    await page.setViewportSize({ width, height: 740 });
+    await page.evaluate(value => window.theme(value), theme);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await expect(page.getByTestId("composer-permissions").getByRole("button")).toHaveCount(1);
+    await shield.tap();
+    await expect(menu).toBeInViewport();
+    const bounds = await menu.boundingBox();
+    assert.ok(bounds.y + bounds.height <= (await input.boundingBox()).y);
+    await expect(menu.getByRole("button")).toHaveCount(3);
+    await expect(page.getByTestId("composer-permissions-default")).toBeFocused();
+    const full = page.getByTestId("composer-permissions-full");
+    await expect(full).toBeDisabled();
+    await expect(full).toContainText("仅限电脑");
+    await expect(full).toBeInViewport();
+    assert.ok(await menu.evaluate(el => el.scrollWidth <= el.clientWidth));
+    if (process.env.MAIN_REMOTE_CAPTURE_PREFIX) await page.screenshot({
+      path: process.env.MAIN_REMOTE_CAPTURE_PREFIX + "permissions-" + theme + ".png",
+    });
+    await page.keyboard.press("Escape");
+    await expect(shield).toBeFocused();
+    await expect(menu).toBeHidden();
+    await shield.tap();
+    await button("附加文件").tap();
+    await expect(menu).toBeHidden();
+    await expect(page.getByRole("group", { name: "附加文件" })).toBeVisible();
+    await page.touchscreen.tap(8, 8);
+    await expect(page.getByRole("group", { name: "附加文件" })).toBeHidden();
+    await input.tap();
+    await expect(input).toHaveValue("保留草稿");
+  }
+  await shield.tap();
+  await page.evaluate(() => window.selectWorkspace("/another"));
+  await expect(menu).toBeHidden();
+  assert.deepEqual(await page.evaluate(() => window.commands), []);
+});
+
+test("Plan remains in task modes and Shift+Tab without a separate toolbar shortcut", async t => {
   const { page, input, button } = await open(t);
   await page.setViewportSize({ width: 320, height: 700 });
-  const plan = button("计划模式");
-  await plan.click();
-  await expect(plan).toHaveAttribute("aria-pressed", "true");
+  const plan = page.getByTestId("composer-mode-chip-plan");
+  await expect(page.getByTestId("composer-plan-toggle")).toHaveCount(0);
+  await button("附加文件").click();
+  await button("任务模式").click();
+  await button("计划").click();
+  await expect(plan).toBeVisible();
   await input.fill("检查构建");
   await button("发送").click();
-  await expect(plan).toHaveAttribute("aria-pressed", "false");
+  await expect(plan).toHaveCount(0);
   await input.fill("/grill-me 明确范围");
   await button("发送").click();
   await input.fill("/grill-me 先问再计划");
-  await plan.click();
+  await input.press("Shift+Tab");
+  await expect(plan).toBeVisible();
   await button("发送").click();
   await input.fill("/询问");
   await page.getByRole("option", { name: /先提问/ }).click();

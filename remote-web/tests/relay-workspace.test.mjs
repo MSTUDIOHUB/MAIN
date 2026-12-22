@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { chromium, expect, webkit } from "@playwright/test";
@@ -16,28 +17,44 @@ const { build } = relay("esbuild");
 const hash = input => createHash("sha256").update(input).digest("hex");
 
 test("local relay + actual desktop Store: unfolding, project tools, independent sessions and final delivery", { timeout: 75_000 }, async t => {
-  const code = await build({
+  // A release check can run this same encrypted workflow with exactly the
+  // Worker and PWA shipped in the desktop, without contacting Cloudflare.
+  const bundle = process.env.MAIN_REMOTE_EMBEDDED === "1"
+    ? JSON.parse(await readFile(path("cloud-gateway/remote-relay/dist/embedded.json"), "utf8")) : null;
+  const code = bundle ? null : await build({
     entryPoints: [path("cloud-gateway/remote-relay/src/index.ts")], write: false,
     bundle: true, format: "esm", external: ["cloudflare:workers"],
   });
   const mf = new Miniflare(convertV4MiniflareOptions({ workers: [{
-    name: "main-web-integration", script: code.outputFiles[0].text, modules: true,
-    compatibilityDate: "2026-01-01", bindings: { ALLOW_OPEN_REGISTRATION: "true" },
+    name: "main-web-integration", script: bundle?.worker ?? code.outputFiles[0].text, modules: true,
+    compatibilityDate: "2026-01-01",
+    bindings: { ALLOW_OPEN_REGISTRATION: "false", RELAY_INVITE_CODES: "fixture-invite" },
+    serviceBindings: bundle ? {
+      ASSETS: request => {
+        const name = new URL(request.url).pathname;
+        const asset = bundle.assets[name === "/" ? "/index.html" : name];
+        return asset ? new Response(Buffer.from(asset.content, "base64"), { headers: { "Content-Type": asset.mime } })
+          : new Response(null, { status: 404 });
+      },
+    } : {},
     durableObjects: { REMOTE_ROOM: { className: "RemoteRoom", useSQLite: true } },
     outboundService: () => { throw new Error("Only local test services may be used"); },
   }] }));
   const ready = await mf.ready;
-  const server = await createServer({
+  const health = await (await mf.dispatchFetch(ready.origin + "/health")).json();
+  assert.equal(health.registrationMode, "invite");
+  const server = bundle ? null : await createServer({
     root: path("remote-web/"), mode: "test", logLevel: "error",
     server: { host: "127.0.0.1", port: 0, hmr: false, proxy: { "/ws": { target: ready.origin, ws: true } } },
   });
-  await server.listen();
+  await server?.listen();
+  const webUrl = server?.resolvedUrls.local[0] ?? ready.origin + "/";
   const browser = await (process.env.MAIN_REMOTE_TEST_WEBKIT === "1" ? webkit : chromium).launch();
   let dispose;
   t.after(async () => {
     dispose?.();
     await browser.close();
-    await server.close();
+    await server?.close();
     await mf.dispose();
   });
 
@@ -157,7 +174,7 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
     }).catch(e => errors.push(String(e)));
   });
   const sync = frame => new Promise(resolve => { barrier = resolve; emit(frame); });
-  await sync({ type: "desktop_hello", desktopToken: "local-integration-token", protocolVersion: 1, roomId });
+  await sync({ type: "desktop_hello", desktopToken: "local-integration-token", inviteCode: "fixture-invite", protocolVersion: 1, roomId });
   async function pair(id) {
     pendingDevice = { id, secret: randomBytes(32), token: randomBytes(24).toString("hex"),
       pairKey: randomBytes(32), prefix: crypto.randomPrefix4(), seq: 0 };
@@ -168,7 +185,7 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
     const page = await browser.newPage({ viewport: { width: 768, height: 880 }, hasTouch: true, serviceWorkers: "block" });
     page.setDefaultTimeout(5500);
     page.on("pageerror", err => errors.push(String(err)));
-    await page.goto(server.resolvedUrls.local[0] + "#r=" + roomId + "&t=" + pairingToken + "&pk=" + crypto.bytesToBase64Url(pendingDevice.pairKey));
+    await page.goto(webUrl + "#r=" + roomId + "&t=" + pairingToken + "&pk=" + crypto.bytesToBase64Url(pendingDevice.pairKey));
     await expect(page.getByText("Browser fixture", { exact: true }).first()).toBeVisible();
     await expect(page.locator(".chat")).toContainText("丙".repeat(50));
     return page;
@@ -180,9 +197,13 @@ test("local relay + actual desktop Store: unfolding, project tools, independent 
   await expect(shield(a)).toHaveAttribute("aria-pressed", "false");
   a.once("dialog", dialog => dialog.accept());
   await shield(a).click();
+  await expect(a.getByTestId("composer-permissions-full")).toBeDisabled();
+  assert.equal(useAppStore.getState().autoApproveTools, false);
+  await a.getByTestId("composer-permissions-auto").click();
   await expect(shield(b)).toHaveAttribute("aria-pressed", "true");
   assert.equal(useAppStore.getState().autoApproveTools, true);
   await shield(b).click();
+  await b.getByTestId("composer-permissions-default").click();
   await expect(shield(a)).toHaveAttribute("aria-pressed", "false");
   assert.equal(useAppStore.getState().autoApproveTools, false);
   useAppStore.setState(s => ({ config: { ...s.config, themeMode: "black" } }));

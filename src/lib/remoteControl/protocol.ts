@@ -5,8 +5,6 @@ import type { CapsuleActivityLine, CapsuleModelFeedbackItem } from "../capsuleMo
 export type { RemoteEngineManualBinding, RemoteEngineManualPreset, RemoteWorkbenchAction, RemoteWorkbenchResult } from "./workbench";
 
 export const REMOTE_PROTOCOL_VERSION = 1;
-// The Cloudflare account owns the subdomain. This is UI guidance only.
-export const REMOTE_RELAY_URL_EXAMPLE = "https://main.<subdomain>.workers.dev";
 export const REMOTE_MAX_FRAME_BYTES = 128 * 1024;
 export const REMOTE_MAX_ONLINE_PHONES = 5;
 export const REMOTE_PAIRING_TTL_MS = 5 * 60 * 1000;

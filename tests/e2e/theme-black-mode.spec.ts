@@ -10,6 +10,14 @@ test("black appearance mode persists and applies the pure black theme", async ({
 
   await page.getByTestId("model-settings-button").click();
   await page.getByTestId("settings-tab-general").click();
+  await expect(page.locator("#settings-language")).toBeVisible();
+  await expect(page.getByTestId("theme-mode-black")).toHaveCount(0);
+  await expect(page.getByTestId("chat-font-size-slider")).toHaveCount(0);
+  await expect(page.getByTestId("settings-tab-appearance")).toHaveAccessibleName("外观");
+  await page.getByTestId("settings-tab-appearance").click();
+  await expect(page.locator("#settings-page-title")).toHaveText("外观");
+  await expect(page.locator("#settings-language")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "黑底白 M" })).toBeVisible();
   await page.getByRole("button", { name: "黑色" }).click();
 
   await expect(page.getByRole("button", { name: "黑色" })).toHaveAttribute("aria-pressed", "true");
@@ -45,7 +53,7 @@ test("light preset selection updates CSS tokens, supports custom hex editing, an
   await page.goto("/?e2eScenario=process-display");
 
   await page.getByTestId("model-settings-button").click();
-  await page.getByTestId("settings-tab-general").click();
+  await page.getByTestId("settings-tab-appearance").click();
   await page.getByTestId("theme-mode-light").click();
 
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
@@ -79,7 +87,7 @@ test("light preset selection updates CSS tokens, supports custom hex editing, an
     .toBe("#EAECF0");
 
   await page.getByTestId("model-settings-button").click();
-  await page.getByTestId("settings-tab-general").click();
+  await page.getByTestId("settings-tab-appearance").click();
   await expect(page.getByTestId("theme-preset-select-light")).toHaveValue("catppuccin");
 
   const bgInput = page.getByTestId("theme-color-light-background");
@@ -106,7 +114,7 @@ test("system appearance mode follows prefers-color-scheme and displays both ligh
   await page.goto("/?e2eScenario=process-display");
 
   await page.getByTestId("model-settings-button").click();
-  await page.getByTestId("settings-tab-general").click();
+  await page.getByTestId("settings-tab-appearance").click();
   await page.getByTestId("theme-mode-system").click();
 
   await expect(page.getByTestId("theme-card-light")).toBeVisible();

@@ -21,6 +21,8 @@ async function setup(page: Page, themeMode: "dark" | "light" | "black" = "light"
     let listenerId = 0;
     host.registrations = 0;
     host.writes = [];
+    host.deployments = [];
+    host.probes = [];
     host.transformCallback = (fn: (event: object) => void) => { callbacks.set(++listenerId, fn); return listenerId; };
     host.invoke = async (cmd: string, args: any = {}) => {
       if (cmd === "plugin:event|listen" && args.event === "remote-control-status") {
@@ -32,10 +34,20 @@ async function setup(page: Page, themeMode: "dark" | "light" | "black" = "light"
       }
       if (cmd === "remote_control_read_audit_log") return [];
       if (cmd === "remote_control_get_state") return structuredClone(config);
+      if (cmd === "remote_control_deploy_relay") {
+        host.deployments.push({ origin: args.origin, correctToken: args.apiToken === "test-only-token" });
+        args.progress.onmessage("assets");
+        if (host.failDeployment) throw host.failDeployment;
+        if (host.pauseDeployment) await new Promise(resolve => { host.resumeDeployment = resolve; });
+        Object.assign(config, { relayUrl: args.origin, hasInviteCode: true });
+        return structuredClone(config);
+      }
       if (cmd === "remote_control_probe_relay") {
+        host.probes.push(args);
+        if (host.waitForRoute && host.probes.length === 1) throw new Error("relay_http_404");
         if (Object.keys(args).join() !== "relayUrl") throw new Error("Unexpected data on health request");
         const { origin, hostname } = new URL(args.relayUrl);
-        const mode = hostname.split(".")[0];
+        const mode = hostname.endsWith(".workers.dev") ? host.publishedMode || "invite" : hostname.split(".")[0];
         if (mode === "missing") throw new Error("relay_http_404");
         if (mode === "legacy") throw new Error("upgrade_relay");
         return { origin, registrationMode: mode };
@@ -67,6 +79,37 @@ async function setup(page: Page, themeMode: "dark" | "light" | "black" = "light"
     writes: () => page.evaluate(() => (window as any).__TAURI_INTERNALS__.writes),
     status: (patch: object) => page.evaluate(patch => (window as any).__TAURI_INTERNALS__.emitRemote(patch), patch),
   };
+}
+
+for (const theme of ["light", "dark", "black"] as const) {
+  test(`relay address starts blank and the Cloudflare guide preserves a draft (${theme})`, async ({ page }, info) => {
+    const { panel, address, connect, writes } = await setup(page, theme);
+    if (theme === "black") await page.setViewportSize({ width: 430, height: 700 });
+    await expect(address).toHaveValue("");
+    expect(await address.getAttribute("placeholder")).toBeNull();
+    await expect(connect).toBeDisabled();
+    const guideButton = panel.getByRole("button", { name: "Cloudflare 自建指南" });
+    const guide = page.getByRole("dialog", { name: "在 Cloudflare 自建 MAIN 中继" });
+    await address.fill("https://invite.example.test");
+    await guideButton.click();
+    await expect(guide).toBeVisible();
+    await expect(guide.getByRole("link", { name: "Cloudflare 控制台" })).toHaveAttribute("href", "https://dash.cloudflare.com/");
+    await expect(guide.getByRole("link", { name: "创建 API 令牌" })).toHaveAttribute("href", "https://dash.cloudflare.com/profile/api-tokens");
+    await expect(guide).toContainText("仅限邀请码");
+    await expect(guide).toContainText("填入地址，一键部署");
+    await expect(guide.locator('a[href*="github.com"]')).toHaveCount(0);
+    expect(await guide.locator(".relay-guide-body").evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    await guide.screenshot({ path: info.outputPath(`relay-guide-${theme}.png`) });
+    await page.keyboard.press("Escape");
+    await expect(guide).toBeHidden();
+    await expect(guideButton).toBeFocused();
+    await guideButton.click();
+    await guide.getByRole("button", { name: "去填写地址" }).click();
+    await expect(address).toBeFocused();
+    await expect(guide).toBeHidden();
+    await expect(address).toHaveValue("https://invite.example.test");
+    expect(await writes()).toEqual([]);
+  });
 }
 
 test("one action connects an open relay and waits for the host and the registered QR", async ({ page }, info) => {
@@ -125,4 +168,90 @@ test("a private relay asks only after discovery and never carries a typed invite
   await connect.click();
   await expect.poll(writes).toEqual([{ relayUrl: "https://invite.second.test", enabled: true, inviteCode: "demo-only" }]);
   expect(await panel.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+});
+
+test("Cloudflare deployment needs a separate confirmation and verifies a private relay before QR registration", async ({ page }, info) => {
+  const { panel, address, qr, writes, status } = await setup(page);
+  const deploy = panel.getByRole("button", { name: "一键部署" });
+  const dialog = page.getByRole("dialog", { name: "部署到 Cloudflare" });
+  const publish = dialog.getByRole("button", { name: "确认发布并连接" });
+  const token = dialog.getByLabel("Cloudflare API 令牌");
+  const origin = "https://main.alice.workers.dev";
+  const deployments = () => page.evaluate(() => (window as any).__TAURI_INTERNALS__.deployments);
+  await expect(deploy).toBeDisabled();
+  await address.fill("alice.workers.dev");
+  await deploy.click();
+  await expect(dialog).toContainText(origin);
+  await expect(publish).toBeDisabled();
+  await expect(token).toHaveAttribute("type", "password");
+  expect(await token.evaluate(el => el.clientHeight)).toBeLessThanOrEqual(44);
+  await token.fill("discard");
+  await token.press("Enter");
+  expect(await deployments()).toEqual([]);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await deploy.click();
+  await expect(token).toHaveValue("");
+  await dialog.screenshot({ path: info.outputPath("relay-confirm-light.png") });
+  await token.fill("test-only-token");
+  await page.evaluate(() => Object.assign((window as any).__TAURI_INTERNALS__, { pauseDeployment: true, waitForRoute: true }));
+  await publish.click();
+  await expect(dialog.getByRole("status")).toHaveText("正在上传手机网页…");
+  await expect(token).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeVisible();
+  expect(await deployments()).toEqual([{ origin, correctToken: true }]);
+  expect(await writes()).toEqual([]);
+  await page.evaluate(() => (window as any).__TAURI_INTERNALS__.resumeDeployment());
+  await expect(dialog).toBeHidden();
+  await expect.poll(writes).toEqual([{ relayUrl: origin, enabled: true }]);
+  expect(await page.evaluate(() => (window as any).__TAURI_INTERNALS__.probes)).toEqual([{ relayUrl: origin }, { relayUrl: origin }]);
+  expect(await deployments()).toHaveLength(1);
+  await expect(address).toHaveValue(origin);
+  await expect(qr).toHaveCount(0);
+  await status({ connectionStatus: "connected" });
+  await expect.poll(() => page.evaluate(() => (window as any).__TAURI_INTERNALS__.registrations)).toBe(1);
+  await page.evaluate(() => (window as any).__TAURI_INTERNALS__.finishQr());
+  await expect(qr).toBeVisible();
+  expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).not.toContain("test-only-token");
+});
+
+test("Cloudflare accepts only workers.dev origins and never echoes provider errors", async ({ page }, info) => {
+  const { panel, address, writes } = await setup(page, "black");
+  await page.setViewportSize({ width: 430, height: 700 });
+  const deploy = panel.getByRole("button", { name: "一键部署" });
+  const dialog = page.getByRole("dialog", { name: "部署到 Cloudflare" });
+  for (const value of ["https://bad.workers.dev.evil.test", "http://alice.workers.dev", "a.b.workers.dev/path", "a.b.workers.dev#key"]) {
+    await address.fill(value);
+    await deploy.click();
+    await expect(dialog.locator("input")).toHaveCount(0);
+    await dialog.getByRole("button", { name: "返回" }).click();
+  }
+  await address.fill("https://my-relay.alice.workers.dev/");
+  await deploy.click();
+  await expect(dialog).toContainText("https://my-relay.alice.workers.dev");
+  for (const [error, message] of [["deploy_domain", "地址与令牌所属账号不符"], ["deploy_conflict", "已存在"], ["test-only-token", "未能确认部署结果"]]) {
+    await page.evaluate(value => { (window as any).__TAURI_INTERNALS__.failDeployment = value; }, error);
+    await dialog.getByLabel("Cloudflare API 令牌").fill("test-only-token");
+    await dialog.getByRole("button", { name: "确认发布并连接" }).click();
+    await expect(dialog.getByRole("alert")).toContainText(message);
+    await expect(dialog).not.toContainText("test-only-token");
+    await expect(dialog.getByLabel("Cloudflare API 令牌")).toHaveValue("");
+  }
+  expect(await dialog.locator(".relay-guide-body").evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await dialog.screenshot({ path: info.outputPath("relay-confirm-black.png") });
+  expect(await writes()).toEqual([]);
+});
+
+test("a published address that reports open registration never activates or generates a pairing", async ({ page }) => {
+  const { panel, address, qr, writes } = await setup(page, "dark");
+  await page.evaluate(() => { (window as any).__TAURI_INTERNALS__.publishedMode = "open"; });
+  await address.fill("alice.workers.dev");
+  await panel.getByRole("button", { name: "一键部署" }).click();
+  await page.getByLabel("Cloudflare API 令牌").fill("test-only-token");
+  await page.getByRole("button", { name: "确认发布并连接" }).click();
+  await expect(panel.getByRole("alert")).toContainText("已发布");
+  await expect(address).toHaveValue("https://main.alice.workers.dev");
+  await expect(qr).toHaveCount(0);
+  expect(await writes()).toEqual([]);
 });

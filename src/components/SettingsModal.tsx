@@ -6,7 +6,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { RemoteControlSettings } from "./RemoteControlSettings";
 import WebSearchSettings from "./WebSearchSettings";
 import {
-  IconSettings, IconClose, IconPlus, IconTrash, IconCloud, IconSave, IconCheck, IconGitHub, IconChevronDown, IconChevronUp,
+  IconSettings, IconAppearance, IconClose, IconPlus, IconTrash, IconCloud, IconSave, IconCheck, IconGitHub, IconChevronDown, IconChevronUp,
   IconParameter, IconTerminal, IconGauge, IconPackage, IconConnector, IconChat, IconPhone, IconFolder, IconFileText, IconInfo,
 } from "./Icons";
 import "./SettingsModal.css";
@@ -3801,6 +3801,7 @@ export default function SettingsModal({
 
   const tabs = [
     { id: "general", title: t.general, icon: IconParameter },
+    { id: "appearance", title: language === "zh" ? "外观" : "Appearance", icon: IconAppearance },
     { id: "local", title: t.localSetup, icon: IconTerminal },
     { id: "cloud", title: t.cloudSetup, icon: IconCloud },
     { id: "context", title: t.contextSetup, icon: IconGauge },
@@ -3857,7 +3858,7 @@ export default function SettingsModal({
               <IconClose className="size-[18px]" aria-hidden="true" />
             </button>
           </div>
-            {/* GENERAL SETTINGS + THEME */}
+            {/* GENERAL SETTINGS */}
             {settingsTab === 'general' && (
               <div className="settings-page">
                 <section className="settings-card">
@@ -3920,19 +3921,17 @@ export default function SettingsModal({
                   setConfig={setConfig}
                   language={language === "en" ? "en" : "zh"}
                 />
+              </div>
+            )}
+
+            {settingsTab === 'appearance' && (
+              <div className="settings-page">
                 <AppearanceThemeSettings
                   config={config}
                   setConfig={setConfig}
                   language={language === "en" ? "en" : "zh"}
                   t={t}
                 />
-              </div>
-            )}
-
-            {/* ABOUT / UPDATES */}
-            {settingsTab === 'about' && (
-              <div className="settings-page">
-                <p className="settings-help">{copy.aboutDesc}</p>
                 <div className="settings-card">
                   <div className="settings-row is-responsive">
                     <div>
@@ -3975,7 +3974,15 @@ export default function SettingsModal({
                       )}
                     </div>
                   </div>
+                </div>
+              </div>
+            )}
 
+            {/* ABOUT / UPDATES */}
+            {settingsTab === 'about' && (
+              <div className="settings-page">
+                <p className="settings-help">{copy.aboutDesc}</p>
+                <div className="settings-card">
                   <div className="settings-row">
                     <div>
                       <label className="block settings-label">{t.currentVersion}</label>

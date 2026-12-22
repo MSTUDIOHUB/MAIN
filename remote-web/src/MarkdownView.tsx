@@ -1,6 +1,4 @@
-import { memo, useEffect, useRef, useState, type ReactNode } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { lazy, memo, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { IconCheck, IconClose, IconCode, IconCopy, IconExpand, IconFileText, IconMinus } from "../../src/components/Icons";
 import { linkWorkspaceFilesInMarkdown } from "../../src/lib/chat/rehypeWorkspaceFileLinks";
 import { findWorkspaceFileLinks } from "../../src/lib/chat/workspaceFileLinks";
@@ -9,6 +7,13 @@ import {
 } from "../../src/lib/markdownDisplay";
 import { iconLabel } from "./iconLabel";
 import "./markdown.css";
+
+function PlainText({ children }: { children?: string | null }) {
+  return <span style={{ whiteSpace: "pre-wrap" }}>{children}</span>;
+}
+
+const MarkdownParser = lazy<typeof import("./MarkdownParser").default>(() =>
+  import("./MarkdownParser").catch(() => ({ default: PlainText })));
 
 export interface MessageTextProps {
   text: string;
@@ -83,37 +88,39 @@ function CodeBlock({ language, code, zh }: { language: string; code: string; zh:
 export const MarkdownView = memo(function MarkdownView({ text, zh = true, workspace, onOpenFile }: MessageTextProps) {
   const source = normalizeMarkdownForDisplay(text);
   return <div className="md-root">
-    <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml
-      rehypePlugins={workspace && onOpenFile ? [linkWorkspaceFilesInMarkdown(workspace)] : []}
-      components={{
-        // Rendering a reply must never automatically contact an external host.
-        img: ({ alt }) => alt || null,
-        a({ node, children, href }) {
-          const path = node?.properties?.["data-workspace-file-path"];
-          if (typeof path === "string" && onOpenFile) {
-            return <FileLink path={path} onOpenFile={onOpenFile}>{children}</FileLink>;
-          }
-          return href && /^https?:\/\//i.test(href)
-            ? <a target="_blank" rel="noopener noreferrer" href={href}>{children}</a>
-            : <>{children}</>;
-        },
-        code: ({ children }) => <code>{decodeInlineMathCode(String(children))}</code>,
-        pre({ node, children }) {
-          const el = node?.children[0];
-          if (el?.type !== "element" || el.children[0]?.type !== "text") return <pre>{children}</pre>;
-          const language = /language-([\w-]+)/.exec(String(el.properties.className || ""))?.[1] || "";
-          return <CodeBlock code={el.children[0].value.replace(/\n$/, "")} language={language} zh={zh} />;
-        },
-        table({ node, children }) {
-          const markdown = extractMarkdownNodeSource(source, node?.position);
-          return <div className="md-panel">
-            <div className="md-bar">
-              <span>{zh ? "表格" : "Table"}</span>
-              <CopyButton text={markdownTableToTsv(markdown) || markdown} zh={zh} label={zh ? "复制表格" : "Copy table"} />
-            </div>
-            <div className="md-table"><table>{children}</table></div>
-          </div>;
-        },
-      }}>{source}</ReactMarkdown>
+    <Suspense fallback={<PlainText>{text}</PlainText>}>
+      <MarkdownParser
+        rehypePlugins={workspace && onOpenFile ? [linkWorkspaceFilesInMarkdown(workspace)] : []}
+        components={{
+          // Rendering a reply must never automatically contact an external host.
+          img: ({ alt }) => alt || null,
+          a({ node, children, href }) {
+            const path = node?.properties?.["data-workspace-file-path"];
+            if (typeof path === "string" && onOpenFile) {
+              return <FileLink path={path} onOpenFile={onOpenFile}>{children}</FileLink>;
+            }
+            return href && /^https?:\/\//i.test(href)
+              ? <a target="_blank" rel="noopener noreferrer" href={href}>{children}</a>
+              : <>{children}</>;
+          },
+          code: ({ children }) => <code>{decodeInlineMathCode(String(children))}</code>,
+          pre({ node, children }) {
+            const el = node?.children[0];
+            if (el?.type !== "element" || el.children[0]?.type !== "text") return <pre>{children}</pre>;
+            const language = /language-([\w-]+)/.exec(String(el.properties.className || ""))?.[1] || "";
+            return <CodeBlock code={el.children[0].value.replace(/\n$/, "")} language={language} zh={zh} />;
+          },
+          table({ node, children }) {
+            const markdown = extractMarkdownNodeSource(source, node?.position);
+            return <div className="md-panel">
+              <div className="md-bar">
+                <span>{zh ? "表格" : "Table"}</span>
+                <CopyButton text={markdownTableToTsv(markdown) || markdown} zh={zh} label={zh ? "复制表格" : "Copy table"} />
+              </div>
+              <div className="md-table"><table>{children}</table></div>
+            </div>;
+          },
+        }}>{source}</MarkdownParser>
+    </Suspense>
   </div>;
 });
