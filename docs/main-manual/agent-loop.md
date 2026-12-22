@@ -5,7 +5,7 @@ description: "了解 MAIN 怎样选用工具、协作、处理失败和展示任
 category: "core-concepts"
 order: 30
 status: "draft"
-sourceFeature: "Runtime v2、Composer、ExecutionCapsule、任务清单与验证结果"
+sourceFeature: "Runtime v3、Composer、ExecutionCapsule、任务清单与验证结果"
 ---
 
 # Agent 如何工作

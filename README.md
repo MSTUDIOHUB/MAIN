@@ -11,6 +11,8 @@
   </p>
 </div>
 
+> **MAIN 3.0.0 正式发布**　Runtime v3 改进了长任务的失败回查、中断恢复与协作。已安装 2.6.5 的用户可在「系统设置 → 关于」检查更新。[下载 3.0.0](https://github.com/MSTUDIOHUB/MAIN/releases/tag/v3.0.0) · [发布说明](docs/releases/Release_Notes_3.0.0_ZH.md) · [本地实测](docs/RUNTIME_V3_RESULTS.md)
+
 ## 快速开始
 
 1. 下载与你的系统匹配的 ZIP，解压后启动 MAIN。当前支持 macOS Apple Silicon 和 Windows x64。[下载最新版本](https://github.com/MSTUDIOHUB/MAIN/releases/latest) · [安装与更新](docs/main-manual/install-and-update.md)
@@ -44,7 +46,7 @@ MAIN 按最新文件版本核对交付情况。比如测试失败后又通过了
 
 - **会话与恢复**　工作区内每次提交记录为一个回合（Turn），推进该回合的每次尝试记录为一次运行（Run）。切换会话或重启后，可以恢复历史、待审计划和符合恢复条件的任务。[工作区与会话](docs/main-manual/workspaces-and-sessions.md)
 - **排队与引导**　任务运行时，「排队」保存一个按顺序处理的新回合。「引导」把一条文本补充发给当前运行，供下一次模型请求使用。
-- **子智能体**　开启协作后，模型可按任务需要委派独立调查或审查，实际并行度取决于服务与设备容量。符合授权和范围要求的改动可由子智能体暂存，交给主智能体核验、写入并统一验收。
+- **子智能体**　开启「优先协作」后，有独立问题和并行名额时，模型会优先委派只读调查，同时推进其他工作。实际并行度取决于服务与设备容量。符合授权和范围要求的改动可由子智能体暂存，交给主智能体核验、写入并统一验收。
 
 ## 工作区能力
 
@@ -67,12 +69,12 @@ MAIN 按最新文件版本核对交付情况。比如测试失败后又通过了
 
 ### 架构
 
-MAIN 使用 React 和 Tauri 2 构建桌面工作台。TypeScript Runtime v2 负责生产任务的意图路由、模型循环、审批、恢复和结论。Rust 宿主负责本机操作校验、进程管理和会话存储。模型适配层处理不同服务的请求、流式响应与工具协议，任务状态由运行时根据计划和工具回执推进。
+MAIN 使用 React 和 Tauri 2 构建桌面工作台。TypeScript Runtime v3 负责生产任务的意图路由、模型循环、审批、恢复和结论。Rust 宿主负责本机操作校验、进程管理和会话存储。模型适配层处理不同服务的请求、流式响应与工具协议，任务状态由运行时根据计划和工具回执推进。Runtime v3 沿用原有的源码目录和会话标记，只有一套执行内核。[重构说明](docs/RUNTIME_V3.md)
 
 ```mermaid
 flowchart LR
     UI["桌面工作台"] --> Intake["回合接纳与意图识别"]
-    Intake --> Runtime["TypeScript Runtime v2"]
+    Intake --> Runtime["TypeScript Runtime v3"]
     Runtime <-->|模型请求与响应| Model["本地或云端模型"]
     Runtime -->|本机工具请求| Host["Rust / Tauri 宿主"]
     Host -->|操作回执| Runtime
@@ -82,7 +84,7 @@ flowchart LR
 
 | 开发方向 | 源码入口 |
 | --- | --- |
-| 任务路由、计划与恢复 | [提交入口](src/store/submitAsyncWorkflowRun.ts) · [运行时分发](src/store/submitRuntimeRunner.ts) · [生产 Runner](src/store/runtimeV2/) · [Runtime v2 核心](src/lib/runtime-v2/) |
+| 任务路由、计划与恢复 | [提交入口](src/store/submitAsyncWorkflowRun.ts) · [运行时分发](src/store/submitRuntimeRunner.ts) · [生产 Runner](src/store/runtimeV2/) · [Runtime v3 核心](src/lib/runtime-v2/) |
 | 模型协议与工具扩展 | [本地 Provider 路由](src/lib/localProviderRouting.ts) · [云端协议](src/lib/cloudProtocol.ts) · [工具定义](src/lib/toolSchemas.ts) · [工具执行](src/lib/toolExecutor.ts) |
 | 桌面交互、权限与持久化 | [React 组件](src/components/) · [受信任执行](src-tauri/src/trusted_execution.rs) · [网络校验](src-tauri/src/network_guard.rs) · [会话存储](src-tauri/src/session_store.rs) |
 | 确定性回放与回归 | [Rust Harness](src-tauri/src/harness/) · [评测夹具](benchmark/) · [Node 与 Playwright 测试](tests/) |
