@@ -106,6 +106,8 @@ npm run build:lan && npm run build:relay
 MAIN_REMOTE_EMBEDDED=1 node --test remote-web/tests/relay-workspace.test.mjs
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib lan_browser_roundtrip -- --ignored
 node --test --test-concurrency=1 remote-web/tests/*.test.mjs
+# 在 Chromium 全量检查后补测 WebKit。画布双指缩放用例需要 Chromium 的触摸调试接口。
+MAIN_REMOTE_TEST_WEBKIT=1 MAIN_REMOTE_EMBEDDED=1 node --test --test-concurrency=1 --test-skip-pattern='pinching does not drag a node' remote-web/tests/*.test.mjs
 (cd src-tauri && cargo check --locked && cargo test --locked --lib -- remote_ tests::pty_ tests::parse_git_ tests::git_ terminal_utf8_tests::)
 ```
 

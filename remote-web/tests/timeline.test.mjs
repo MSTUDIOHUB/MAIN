@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
-import { chromium, expect } from "@playwright/test";
+import { chromium, expect, webkit } from "@playwright/test";
 import { createServer } from "vite";
 import { createTsModuleLoader } from "../../tests/node/tsModuleLoader.mjs";
 
@@ -158,7 +158,7 @@ async function mountTimeline(t) {
   });
   t.after(() => server.close());
   await server.listen();
-  const browser = await chromium.launch();
+  const browser = await (process.env.MAIN_REMOTE_TEST_WEBKIT === "1" ? webkit : chromium).launch();
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
   const errors = [];
